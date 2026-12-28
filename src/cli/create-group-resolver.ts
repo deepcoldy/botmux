@@ -29,11 +29,20 @@ export interface BotInfoForResolve {
 export interface BotInfoForKickoff {
   larkAppId: string;
   botOpenId: string | null;
+  botName?: string | null;
+  cliId?: string | null;
 }
 
 export type ResolvedKickoff =
-  | { ok: true; targetLarkAppId?: string; prompt?: string }
+  | { ok: true; targetLarkAppId?: string; prompt?: string; ambiguousWarnings?: string[] }
   | { ok: false; error: string };
+
+export interface ResolveKickoffOptions {
+  /** Owner-delegated delivery can wake the creator; an ordinary bot message cannot. */
+  allowCreator?: boolean;
+  /** Enables the same display-name / cliId fallback accepted by --bot. */
+  botConfigs?: BotConfigForResolve[];
+}
 
 export interface ResolvedBots {
   /** Resolved larkAppIds in input order, deduped. First element is creator. */
@@ -55,11 +64,16 @@ export interface CreateGroupCompletionStatus {
   kickoffRequested: boolean;
   kickoffMessageId: string | null;
   kickoffError: string | null;
+  /** Opt-in fields: omitted for callers that did not request --worktree. */
+  worktreePath?: string;
+  worktreeBranch?: string;
+  worktreeBound?: boolean;
+  worktreeBindingError?: string | null;
 }
 
-/** Build the machine-readable terminal status for create-group. Success means
- * an explicitly requested kickoff (if any) was sent. `collaborationReady` reports
- * whether the best-effort bot-to-bot grants were written: a miss there is a
+/** Build the machine-readable terminal status for create-group. Success requires
+ * both an explicitly requested kickoff (if any) and a requested worktree binding.
+ * `collaborationReady` reports whether the best-effort bot-to-bot grants were written: a miss there is a
  * warning, and must not make callers that retry on failure create a second
  * group. `shareLink` / `shareLinkError` are best-effort metadata and likewise
  * do not flip `success` to false. */
@@ -71,11 +85,13 @@ export function createGroupCompletionStatus(input: {
   kickoffRequested: boolean;
   kickoffMessageId: string | null;
   kickoffError: string | null;
+  worktree?: { path: string; branch: string; bound: boolean; bindingError: string | null };
 }): CreateGroupCompletionStatus {
   const kickoffAccepted = !input.kickoffRequested
     || (!!input.kickoffMessageId && !input.kickoffError);
+  const worktreeAccepted = !input.worktree || input.worktree.bound;
   return {
-    success: kickoffAccepted,
+    success: kickoffAccepted && worktreeAccepted,
     chatCreated: true,
     chatId: input.chatId,
     shareLink: input.shareLink ?? null,
@@ -85,6 +101,12 @@ export function createGroupCompletionStatus(input: {
     kickoffRequested: input.kickoffRequested,
     kickoffMessageId: input.kickoffMessageId,
     kickoffError: input.kickoffError,
+    ...(input.worktree ? {
+      worktreePath: input.worktree.path,
+      worktreeBranch: input.worktree.branch,
+      worktreeBound: input.worktree.bound,
+      worktreeBindingError: input.worktree.bindingError,
+    } : {}),
   };
 }
 
@@ -209,20 +231,27 @@ export type ParsedCreateGroupCliArgs =
     name?: string;
     chatMode?: string;
     workingDir?: string;
+    worktree?: string;
+    worktreeBranch?: string;
+    worktreeBase?: string;
     kickoffBot?: string;
     kickoffPrompt?: string;
+    kickoffPromptFile?: string;
+    kickoffAsOwner: boolean;
     jsonStatus: boolean;
   };
 
 const CREATE_GROUP_KNOWN_FLAGS = new Set([
-  '--help', '-h', '--json-status',
+  '--help', '-h', '--json-status', '--kickoff-as-owner',
   '--bot', '--name', '--chat-mode', '--working-dir', '--cwd', '--dir',
-  '--kickoff-bot', '--kickoff-prompt', '--chat', '--team', '--agent',
+  '--worktree', '--worktree-branch', '--worktree-base',
+  '--kickoff-bot', '--kickoff-prompt', '--kickoff-prompt-file', '--chat', '--team', '--agent',
 ]);
 
 const CREATE_GROUP_VALUE_FLAG_PREFIXES = [
   '--bot=', '--name=', '--chat-mode=', '--working-dir=', '--cwd=', '--dir=',
-  '--kickoff-bot=', '--kickoff-prompt=', '--chat=', '--team=', '--agent=',
+  '--worktree=', '--worktree-branch=', '--worktree-base=',
+  '--kickoff-bot=', '--kickoff-prompt=', '--kickoff-prompt-file=', '--chat=', '--team=', '--agent=',
 ];
 
 function looksLikeKnownCreateGroupFlag(token: string): boolean {
@@ -245,13 +274,23 @@ export function parseCreateGroupCliArgs(rest: readonly string[]): ParsedCreateGr
   let name: string | undefined;
   let chatMode: string | undefined;
   let workingDir: string | undefined;
+  let worktree: string | undefined;
+  let worktreeBranch: string | undefined;
+  let worktreeBase: string | undefined;
   let kickoffBot: string | undefined;
   let kickoffPrompt: string | undefined;
+  let kickoffPromptFile: string | undefined;
+  let kickoffAsOwner = false;
   let jsonStatus = false;
   let hasChat = false;
   let hasTeamOrAgent = false;
+  let seenWorkingDir = false;
+  let seenWorktree = false;
+  let seenWorktreeBranch = false;
+  let seenWorktreeBase = false;
   let seenKickoffBot = false;
   let seenKickoffPrompt = false;
+  let seenKickoffPromptFile = false;
   let pendingError: string | undefined;
 
   const takeValue = (
@@ -273,6 +312,10 @@ export function parseCreateGroupCliArgs(rest: readonly string[]): ParsedCreateGr
     if (token === '--help' || token === '-h') return { kind: 'help' };
     if (token === '--json-status') {
       jsonStatus = true;
+      continue;
+    }
+    if (token === '--kickoff-as-owner') {
+      kickoffAsOwner = true;
       continue;
     }
     if (token === '--chat' || token.startsWith('--chat=')) {
@@ -308,11 +351,42 @@ export function parseCreateGroupCliArgs(rest: readonly string[]): ParsedCreateGr
       || token === '--cwd' || token.startsWith('--cwd=')
       || token === '--dir' || token.startsWith('--dir=')
     ) {
+      seenWorkingDir = true;
       const flag = token.startsWith('--working-dir') ? '--working-dir'
         : token.startsWith('--cwd') ? '--cwd' : '--dir';
       const { nextIndex, value } = takeValue(i, flag);
       i = nextIndex;
       if (workingDir === undefined && value !== undefined) workingDir = value;
+      continue;
+    }
+    if (
+      token === '--worktree' || token.startsWith('--worktree=')
+      || token === '--worktree-branch' || token.startsWith('--worktree-branch=')
+      || token === '--worktree-base' || token.startsWith('--worktree-base=')
+    ) {
+      const flag = token.startsWith('--worktree-branch') ? '--worktree-branch'
+        : token.startsWith('--worktree-base') ? '--worktree-base' : '--worktree';
+      const alreadySeen = flag === '--worktree' ? seenWorktree
+        : flag === '--worktree-branch' ? seenWorktreeBranch : seenWorktreeBase;
+      if (flag === '--worktree') seenWorktree = true;
+      else if (flag === '--worktree-branch') seenWorktreeBranch = true;
+      else seenWorktreeBase = true;
+      if (alreadySeen) pendingError ??= `${flag} 不能重复指定。`;
+      const { nextIndex, value, fromEq } = takeValue(i, flag);
+      if (value === undefined || (!fromEq && looksLikeKnownCreateGroupFlag(value))) {
+        pendingError ??= `${flag} 缺少值。`;
+        continue;
+      }
+      i = nextIndex;
+      if (!value.trim()) {
+        pendingError ??= `${flag} 不能为空。`;
+        continue;
+      }
+      if (!alreadySeen) {
+        if (flag === '--worktree') worktree = value;
+        else if (flag === '--worktree-branch') worktreeBranch = value;
+        else worktreeBase = value;
+      }
       continue;
     }
     if (token === '--kickoff-bot' || token.startsWith('--kickoff-bot=')) {
@@ -355,10 +429,42 @@ export function parseCreateGroupCliArgs(rest: readonly string[]): ParsedCreateGr
       kickoffPrompt = value;
       continue;
     }
+    if (token === '--kickoff-prompt-file' || token.startsWith('--kickoff-prompt-file=')) {
+      if (seenKickoffPromptFile) {
+        pendingError ??= '--kickoff-prompt-file 不能重复指定。';
+        if (token === '--kickoff-prompt-file' && i + 1 < rest.length && !looksLikeKnownCreateGroupFlag(rest[i + 1]!)) i++;
+        continue;
+      }
+      seenKickoffPromptFile = true;
+      const { nextIndex, value, fromEq } = takeValue(i, '--kickoff-prompt-file');
+      if (value === undefined || (!fromEq && value !== '-' && looksLikeKnownCreateGroupFlag(value))) {
+        pendingError ??= '--kickoff-prompt-file 缺少值（文件路径或 -）。';
+        continue;
+      }
+      i = nextIndex;
+      if (!value.trim()) {
+        pendingError ??= '--kickoff-prompt-file 不能为空。';
+        continue;
+      }
+      kickoffPromptFile = value;
+      continue;
+    }
   }
 
   if (hasChat) return { kind: 'deprecated-chat' };
   if (hasTeamOrAgent) return { kind: 'team' };
+  if (seenWorkingDir && seenWorktree) {
+    return { kind: 'error', error: '--worktree 与 --working-dir / --cwd / --dir 互斥，不能同时指定。' };
+  }
+  if (seenKickoffPrompt && seenKickoffPromptFile) {
+    return { kind: 'error', error: '--kickoff-prompt 与 --kickoff-prompt-file 互斥，不能同时指定。' };
+  }
+  if ((seenWorktreeBranch || seenWorktreeBase) && !seenWorktree) {
+    return { kind: 'error', error: '--worktree-branch / --worktree-base 需配合 --worktree <repoPath> 使用。' };
+  }
+  if (kickoffAsOwner && !seenKickoffPrompt && !seenKickoffPromptFile) {
+    return { kind: 'error', error: '--kickoff-as-owner 需配合 --kickoff-prompt 或 --kickoff-prompt-file 使用。' };
+  }
   if (pendingError) return { kind: 'error', error: pendingError };
   return {
     kind: 'ok',
@@ -366,8 +472,13 @@ export function parseCreateGroupCliArgs(rest: readonly string[]): ParsedCreateGr
     name,
     chatMode,
     workingDir,
+    worktree,
+    worktreeBranch,
+    worktreeBase,
     kickoffBot,
     kickoffPrompt,
+    kickoffPromptFile,
+    kickoffAsOwner,
     jsonStatus,
   };
 }
@@ -444,20 +555,17 @@ const KICKOFF_LARK_APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/;
 const KICKOFF_BOT_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,160}$/;
 
 /**
- * Validate the optional kickoff pair and resolve the target bot reference
- * (`botOpenId` `ou_...` or `larkAppId` `cli_...`) to a selected `larkAppId`.
+ * Validate the optional kickoff and resolve its target to a selected local
+ * `larkAppId`. Besides app-scoped `ou_...` and exact `cli_...`, callers that
+ * pass `botConfigs` get the same display-name / cliId resolution as `--bot`.
  *
- * The two identifier namespaces (`ou_` vs `cli_`) are strictly disjoint so
- * resolution is unambiguous:
- * - `cli_...` resolves directly against `selectedLarkAppIds` (and optional
- *   `knownLarkAppIds`), working even when `bots-info.json` is absent or stale.
- * - `ou_...` resolves via `botInfo` (`bots-info.json`) to a unique `larkAppId`.
- * - Any other value (display name, cliId, `local_*`, flag token, etc.) fails
- *   closed so kickoff never guesses an ambiguous target.
+ * With a prompt and exactly one selected local bot, an omitted target means
+ * that bot. Creator self-kickoff is accepted only with `allowCreator`; the CLI
+ * sets that exclusively for the owner-delegated delivery path.
  *
- * The service later obtains the target bot's observer-scoped `open_id` from the
- * creator app before sending the `@mention`; a bot's self-reported `open_id` is
- * never used across Lark apps.
+ * The ordinary sender later obtains the target's observer-scoped `open_id`
+ * from the creator app before sending an `@mention`; a bot's self-reported
+ * `open_id` is never used across Lark apps.
  */
 export function resolveKickoff(
   botRefRaw: string | undefined,
@@ -465,16 +573,19 @@ export function resolveKickoff(
   selectedLarkAppIds: string[],
   botInfo: BotInfoForKickoff[],
   knownLarkAppIds?: readonly string[],
+  options: ResolveKickoffOptions = {},
 ): ResolvedKickoff {
-  const botRef = botRefRaw?.trim() || undefined;
   const prompt = promptRaw?.trim() || undefined;
+  const botRef = botRefRaw?.trim()
+    || (prompt && selectedLarkAppIds.length === 1 ? selectedLarkAppIds[0] : undefined);
 
   if (!botRef && !prompt) return { ok: true };
   if (!botRef || !prompt) {
-    return { ok: false, error: '--kickoff-bot 与 --kickoff-prompt 必须同时提供且不能为空。' };
+    return { ok: false, error: '--kickoff-bot 与 --kickoff-prompt 必须同时提供且不能为空；仅有一个本机 Bot 时可省略 --kickoff-bot。' };
   }
 
   let targetLarkAppId: string;
+  let ambiguousWarnings: string[] = [];
   if (KICKOFF_LARK_APP_ID_RE.test(botRef)) {
     if (selectedLarkAppIds.includes(botRef)) {
       targetLarkAppId = botRef;
@@ -502,18 +613,36 @@ export function resolveKickoff(
     if (!selectedLarkAppIds.includes(targetLarkAppId)) {
       return { ok: false, error: '--kickoff-bot 必须属于本次 --bot 列表。' };
     }
+  } else if (options.botConfigs) {
+    const resolved = resolveBotRefs([botRef], options.botConfigs, botInfo);
+    ambiguousWarnings = resolved.ambiguousWarnings;
+    if (resolved.larkAppIds.length !== 1) {
+      return { ok: false, error: `--kickoff-bot 未匹配到本机 bot: ${botRef}` };
+    }
+    targetLarkAppId = resolved.larkAppIds[0]!;
+    if (!selectedLarkAppIds.includes(targetLarkAppId)) {
+      return { ok: false, error: '--kickoff-bot 必须属于本次 --bot 列表。' };
+    }
   } else {
     return {
       ok: false,
-      error: `--kickoff-bot 格式无效（仅支持 botOpenId (ou_...) 或 larkAppId (cli_...)）: ${botRef}`,
+      error: `--kickoff-bot 格式无效（仅支持显示名、botOpenId (ou_...) 或 larkAppId (cli_...)）: ${botRef}`,
     };
   }
 
-  if (targetLarkAppId === selectedLarkAppIds[0]) {
-    return { ok: false, error: '--kickoff-bot 不能是 creator（第一个 --bot）。' };
+  if (targetLarkAppId === selectedLarkAppIds[0] && !options.allowCreator) {
+    return {
+      ok: false,
+      error: 'creator 自己发出的 kickoff 会被飞书忽略；单 Bot 任务群请添加 --kickoff-as-owner，由管家以 owner 身份发送。',
+    };
   }
 
-  return { ok: true, targetLarkAppId, prompt };
+  return {
+    ok: true,
+    targetLarkAppId,
+    prompt,
+    ...(ambiguousWarnings.length ? { ambiguousWarnings } : {}),
+  };
 }
 
 export interface TeamDirectoryEntryForResolve {

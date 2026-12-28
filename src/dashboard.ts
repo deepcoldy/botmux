@@ -105,6 +105,7 @@ import {
   type GroupsMatrix,
 } from './dashboard/groups-matrix-snapshot.js';
 import { createInsightsSummaryCache } from './dashboard/insights-summary-cache.js';
+import { handleInsightsTrajectoryApi } from './dashboard/insights-trajectory-api.js';
 import {
   parseDashboardAskAnswerRequest,
   proxyDashboardAskAnswer,
@@ -6561,6 +6562,14 @@ const server = createServer(async (req, res) => {
       });
       return jsonRes(res, 200, result);
     }
+    if (await handleInsightsTrajectoryApi(req, res, url, {
+      canManageHost: authed,
+      isHostOwner: legacyAuthed || platformOwner,
+      enforceCsrf: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      listSessions: () => aggregator.getSessions(),
+      getSession: (sid) => aggregator.getSession(sid),
+      invalidateInsightsSummary: () => insightsSummaryCache.clear(),
+    })) return;
     if (req.method === 'GET' && url.pathname === '/api/insights/summary') {
       const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '200', 10) || 200, 1), 500);
       const overview = await insightsSummaryCache.get(limit, { force: url.searchParams.get('refresh') === '1' });

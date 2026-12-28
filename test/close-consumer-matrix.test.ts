@@ -290,6 +290,11 @@ const CONSUMERS: Record<string, Rule> = {
       + 'and canonical-replaced skips are logged, and the result returns to the single-flight sweeper.',
     count: 1,
   },
+  'daemon.ts::close::closeSession': {
+    category: 'user_surface',
+    why: 'Human-confirmed session rotation: core/session-rotate.ts keeps the session and replies the '
+      + 'reason in the topic on a refusal, and replies closeResidualClause on a residual.',
+  },
   'daemon.ts::closeSession::closeSession': {
     category: 'infrastructure',
     why: 'Injects the raw typed close result into the durable card-control runtime; '

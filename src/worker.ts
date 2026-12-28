@@ -67,6 +67,12 @@ import {
 import { runtimePluginSandboxConflict, runtimePluginSetting } from './core/runtime-plugin-setting.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { isMaintenanceTurnId } from './core/turn-outcome.js';
+import {
+  SessionRotationOriginTracker,
+  classifyRawSessionRotationCommand,
+  resolveRotationSupersededMeta,
+  type ArmedSessionRotationOrigin,
+} from './services/rotation-command-origin.js';
 import { IDLE_AUTO_COMPACT_TURN_PREFIX } from './core/idle-auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
@@ -660,7 +666,7 @@ import {
   SESSION_ID_FILENAME_RE,
   type PidFollowResult,
 } from './services/bridge-rotation-policy.js';
-import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexPendingTurn } from './services/codex-bridge-queue.js';
+import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexCotSupersededContext, type CodexPendingTurn } from './services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from './services/structured-uncollected-notice.js';
 import { StructuredMissingFinalWatchdog } from './services/structured-missing-final.js';
 import {
@@ -6445,6 +6451,40 @@ function sendTerminalTurnStarted(turn: {
     ...(turn.replyContextTurnId ? { replyContextTurnId: turn.replyContextTurnId } : {}) });
 }
 
+/** Tracker turn captured when a bridge turn is marked or locally started.
+ *  A late predecessor answer must not clear a successor's active limit. */
+const bridgeTurnUsageSeq = new WeakMap<object, number>();
+
+function currentUsageLimitTurnSeq(): number | undefined {
+  return typeof usageLimitTracker?.currentTurn === 'function'
+    ? usageLimitTracker.currentTurn()
+    : undefined;
+}
+
+function rememberBridgeTurnUsageSeq(turn: object): void {
+  const seq = currentUsageLimitTurnSeq();
+  if (seq !== undefined && !bridgeTurnUsageSeq.has(turn)) bridgeTurnUsageSeq.set(turn, seq);
+}
+
+function noteBridgeTurnCompleted(
+  turn: { turnId: string; dispatchAttempt?: number },
+  outcome: 'answered' | 'failed',
+): void {
+  const seq = bridgeTurnUsageSeq.get(turn);
+  if (seq !== undefined) {
+    usageLimitTracker.noteTurnCompleted(outcome, seq);
+    return;
+  }
+  // Restored/local turns may predate the in-memory WeakMap. Exact current
+  // capture identity is sufficient; an unrelated predecessor gets no recovery
+  // authority over the current active limit.
+  if (turn.turnId === currentBotmuxTurnId && turn.dispatchAttempt === currentBotmuxDispatchAttempt) {
+    const seq = currentUsageLimitTurnSeq();
+    if (seq !== undefined) usageLimitTracker.noteTurnCompleted(outcome, seq);
+    else usageLimitTracker.noteTurnCompleted(outcome);
+  }
+}
+
 function notifyTerminalTurnStarted(
   turn: { turnId: string; markTimeMs?: number; replyContextTurnId?: string }
     & Partial<Pick<
@@ -6452,6 +6492,7 @@ function notifyTerminalTurnStarted(
       'wakeNonTerminalMonitor' | 'isLocal' | 'userUuid' | 'isScheduled' | 'isBackgroundWake' | 'backgroundWakeUnrouted' | 'terminalOutcome' | 'directSubmitLive'
     >>,
 ): void {
+  rememberBridgeTurnUsageSeq(turn);
   if (turn.isLocal && !turn.isScheduled && !turn.isBackgroundWake && !turn.backgroundWakeUnrouted
     && turn.turnId.startsWith('local-') && !turn.turnId.startsWith('local-headless-')
     && typeof directSubmitBindingTracker !== 'undefined') {
@@ -10967,8 +11008,19 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     let recoveryFailureReason: string | undefined;
     let claudePreStart: LocalPassthroughClaudePreStartEvidence | undefined;
     const isPiRawSessionSwitch = structuredBridgeIs('pi') && isPiSessionSwitchRawCommand(msg.content);
+    const rotationCliId = structuredBridgeIs('pi') ? 'pi' as const
+      : structuredBridgeIs('antigravity') ? 'antigravity' as const
+      : undefined;
+    const rotationCommandKind = classifyRawSessionRotationCommand(rotationCliId, msg.content);
+    let armedRotationOriginId: number | undefined;
     let previousPiSessionId: string | undefined;
     const writeGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+    const cancelArmedRotationOrigin = () => {
+      if (armedRotationOriginId !== undefined && typeof sessionRotationOrigins !== 'undefined') {
+        sessionRotationOrigins.cancel(armedRotationOriginId);
+        armedRotationOriginId = undefined;
+      }
+    };
     try {
       const isCodebuddy = structuredBridgeIs('codebuddy');
       const previousNativeId = isCodebuddy
@@ -11029,6 +11081,17 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         )) {
           throw new Error(`turn authority mismatch before raw CLI write (${msg.turnId ?? '-'})`);
         }
+        if (rotationCliId && rotationCommandKind && typeof sessionRotationOrigins !== 'undefined') {
+          armedRotationOriginId = sessionRotationOrigins.arm({
+            cliId: rotationCliId,
+            commandKind: rotationCommandKind,
+            turnId: msg.turnId,
+            armedAtMs: Date.now(),
+            cliSpawnGeneration: writeGeneration,
+            ...(rotationCliId === 'pi' && previousPiSessionId ? { previousSessionId: previousPiSessionId } : {}),
+            ...(codexBridgeRolloutPath ? { previousRolloutPath: codexBridgeRolloutPath } : {}),
+          });
+        }
         if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
         // A passthrough is a real CLI turn and can settle with a terminal, so it
         // gets the same write-anchored execution window as a queued message.
@@ -11056,6 +11119,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         await reconcileCodebuddyNativeResetAfterRawCommand(msg.content, previousNativeId, targetBackend);
       }
       if (fence && !adoptWriteFenceIsCurrent(fence)) {
+        cancelArmedRotationOrigin();
         send({
           type: 'user_notify',
           message: `Passthrough command ${msg.content} became ambiguous because the adopted CLI backend changed while it was being written. Its dependent follow-up was withheld; please verify the terminal and retry the bundle explicitly.`,
@@ -11063,6 +11127,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         sent = false;
       }
     } catch (err: any) {
+      cancelArmedRotationOrigin();
       if (isPiRawSessionSwitch && msg.content.trim().toLowerCase() === '/new'
         && typeof piSessionPersistenceOwners !== 'undefined') {
         piSessionPersistenceOwners.cancel(msg.turnId);
@@ -11186,8 +11251,11 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     if (accepted && isPiRawSessionSwitch) {
       await reconcilePiSessionRotationAfterRawCommand(msg.content, previousPiSessionId, targetBackend);
     }
-    if (!accepted && !msg.queuedActivationToken) {
-      log(`Passthrough slash command was not accepted by the backend: ${msg.content}`);
+    if (!accepted) {
+      cancelArmedRotationOrigin();
+      if (!msg.queuedActivationToken) {
+        log(`Passthrough slash command was not accepted by the backend: ${msg.content}`);
+      }
     }
     return accepted;
   };
@@ -18605,6 +18673,35 @@ function cancelScheduledAdmissionRetry(item?: PendingCliInput): void {
   scheduledAdmissionRetry = undefined;
 }
 
+function automaticScheduleQuotaIsActive(item: PendingCliInput): boolean {
+  if (!automaticScheduledInputTask(item)) return false;
+  const turnSeq = usageLimitTracker.currentTurn();
+  // Extracted legacy scopes may only implement the historical query. The real
+  // tracker always provides the active query; recovery paths must not fall back
+  // to treating a detected-then-answered limit as still blocking.
+  return typeof usageLimitTracker.limitActiveThisTurn === 'function'
+    ? usageLimitTracker.limitActiveThisTurn(turnSeq)
+    : usageLimitTracker.detectedThisTurn(turnSeq);
+}
+
+function holdAutomaticScheduleForQuota(item: PendingCliInput): boolean {
+  const currentTurnSeq = usageLimitTracker.currentTurn();
+  const failedTurnId = lastTurnFailureSurfacedTurnId;
+  const activeTurnId = currentBotmuxTurnId;
+  if (!automaticScheduleQuotaIsActive(item)) return false;
+  // Keep the backlog held, but let a new Codex tick after this same failed
+  // logical/tracker turn try on its own schedule. A later human turn may hit a
+  // new limit before its terminal: T0's timestamp must not exempt a tick then.
+  // Retirement may clear capture identity without opening another tracker turn;
+  // that undefined identity still belongs to the recorded failed turn.
+  const sameFailedTurn = failedTurnId !== undefined && lastTurnFailureSurfacedTurnSeq === currentTurnSeq
+    && (activeTurnId === undefined || activeTurnId === failedTurnId);
+  const freshCodexTick = lastInitConfig?.cliId === 'codex' && item.scheduledRun?.trigger === 'scheduler'
+    && sameFailedTurn && item.turnId !== failedTurnId && item.enqueuedAt !== undefined
+    && lastTurnFailureSurfacedAtMs !== undefined && item.enqueuedAt > lastTurnFailureSurfacedAtMs;
+  return !freshCodexTick;
+}
+
 function scheduleScheduledAdmissionRetry(item: PendingCliInput): void {
   const targetBackend = backend;
   if (!targetBackend) return;
@@ -18892,9 +18989,13 @@ async function runScheduledCliInputWrite<T>(
     const held = scheduledAdmissionWasStopped(item) ? 'reject'
       : scheduledAdmissionWasLiteralInvalidated(item) ? 'retain'
       : scheduledCliInputWriteHold(item, isCurrent, requireQueueOwner) ?? decision;
-    if (held !== 'allow') {
-      settleScheduledCliInputHold(item, held, onHold);
-      throw new Error(`scheduled_input_${held}`);
+    // This is the last async admission before prepare()/write(). Preserve STOP
+    // and other authoritative outcomes, but never use a pre-await allow after
+    // another logical/tracker turn has closed the quota fence.
+    const fenced = held === 'allow' && holdAutomaticScheduleForQuota(item) ? 'retain' : held;
+    if (fenced !== 'allow') {
+      settleScheduledCliInputHold(item, fenced, onHold);
+      throw new Error(`scheduled_input_${fenced}`);
     }
     cancelScheduledAdmissionRetry(item);
   }
@@ -20334,7 +20435,7 @@ function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn):
     : `Turn ${turn.turnId.substring(0, 8)} progress posted live (${reply.text.length} chars)`);
 }
 codexBridgeQueue.setMidTurnReplyObserver(observeCodexMidTurnReply);
-function observeCodexCotSuperseded(turn: CodexPendingTurn): void {
+function observeCodexCotSuperseded(turn: CodexPendingTurn, meta?: CodexCotSupersededContext): void {
   // A confirmed same-native correction removes its predecessor from the bridge
   // queue. Retire only that RPC lifecycle lease; the merged final still owns
   // the predecessor's completion metadata and no terminal is synthesized here.
@@ -20351,13 +20452,35 @@ function observeCodexCotSuperseded(turn: CodexPendingTurn): void {
   // A dynamic reply card can exist before any activity was observed.
   // Still retire that card, without flushing/resetting another turn's CoT.
   if (ownsThinking) flushThinkingUpdate(true);
+  const successorIsLocal = meta?.successorIsLocal === true;
   send({
     type: 'thinking_superseded', sessionId, turnId: turn.turnId,
     ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+    ...(!successorIsLocal && meta?.successorTurnId ? { successorTurnId: meta.successorTurnId } : {}),
+    ...(!successorIsLocal && meta?.successorDispatchAttempt !== undefined
+      ? { successorDispatchAttempt: meta.successorDispatchAttempt }
+      : {}),
+    ...(successorIsLocal ? { successorIsLocal: true as const } : {}),
   });
   if (ownsThinking) resetThinkingChannel();
 }
 codexBridgeQueue.setCotSupersededObserver(observeCodexCotSuperseded);
+/** Causality tracker for Lark-originated raw rotation commands armed only at
+ *  actual PTY write time (`deliverRawInput`), consumed FIFO one-shot per
+ *  observed rotation so non-rotating, deferred, or failed commands never mask
+ *  local-terminal or cross-topic rotations. */
+const sessionRotationOrigins = new SessionRotationOriginTracker();
+let activeRotationOriginContext: { origin: ArmedSessionRotationOrigin | undefined } | undefined;
+function resolveRecentRotationSupersededMeta(
+  retiredTurnId?: string,
+  retiredMarkTimeMs?: number,
+): { supersededByTurnId?: string; supersededByLocal?: true } | undefined {
+  return resolveRotationSupersededMeta(
+    activeRotationOriginContext?.origin,
+    retiredTurnId,
+    retiredMarkTimeMs,
+  );
+}
 let codexBridgeWatcher: FSWatcher | null = null;
 let codexBridgeTimer: NodeJS.Timeout | null = null;
 let ompQuietCandidateKey: string | undefined;
@@ -25078,6 +25201,8 @@ function bridgeMarkPendingTurn(
     ...(extraExactContents ? { extraExactContents } : {}),
     ...(dispatchAttempt === undefined ? { nativeAttributionScope: bridgeNativeAttributionScope() } : {}),
   });
+  const marked = bridgeQueue.peek().find(turn => turn.turnId === turnId && turn.dispatchAttempt === dispatchAttempt);
+  if (marked) rememberBridgeTurnUsageSeq(marked);
   // Journal the mark so a worker/daemon restart mid-turn can restore it
   // (bridgeAbsorbBaseline). Excluded:
   //   - adopt mode: its baseline absorbs the whole transcript with different
@@ -25348,6 +25473,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
               sessionId,
               chatId,
               rootMessageId: lastInitConfig?.rootMessageId,
+              turnId: turn.replyAnchorTurnId,
             }, marker);
           }),
         };
@@ -25378,7 +25504,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       && foldBackgroundUpdatesEnabled() && !monitorNeedsInput && !monitorHasExplicitReplies) {
       suppressedMonitorWakes.add(turn);
       if (!turn.rateLimited && turn.assistantUuids.length > 0) {
-        usageLimitTracker.noteTurnCompleted('answered');
+        noteBridgeTurnCompleted(turn, 'answered');
       }
       log(`Bridge final suppressed for turn ${turn.turnId.substring(0, 8)} (non-terminal Monitor mid-stream wake)`);
       continue;
@@ -25637,7 +25763,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       // no failure terminal at all (no terminalStatus field), so reaching a ready
       // turn here already means completed. The claude family's limits arrive via
       // maybeEmitStructuredRateLimit → noteStructuredLimit, which revokes this.
-      usageLimitTracker.noteTurnCompleted('answered');
+      noteBridgeTurnCompleted(turn, 'answered');
       const reason = turn.isScheduled ? 'scheduled turn already sent / silent'
         : forwardBackgroundWake ? 'background wake already sent / silent' : 'local-typed';
       log(`Bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (${reason})`);
@@ -25708,7 +25834,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         // limit that parked it — mirror the daemon's final_output self-heal
         // (worker-pool clears ds.usageLimit there) by dropping the tracker's
         // re-emit latch so the next classify() does not re-pin the card.
-        usageLimitTracker.noteTurnCompleted('answered');
+        noteBridgeTurnCompleted(turn, 'answered');
         const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
         send({
           type: 'final_output',
@@ -25726,7 +25852,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       // Headless local turn — see formatHeadlessLocalTurnContent for context.
       const headlessContent = formatHeadlessLocalTurnContent(postText);
       if (!headlessContent) continue;
-      usageLimitTracker.noteTurnCompleted('answered');
+      noteBridgeTurnCompleted(turn, 'answered');
       const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
       send({
         type: 'final_output',
@@ -25766,7 +25892,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         }
       }
     };
-    usageLimitTracker.noteTurnCompleted('answered');
+    noteBridgeTurnCompleted(turn, 'answered');
     const handoffOutput = { sessionId: sessionId!, content: deliveredText, lastUuid: lastUuid!, turnId: turn.turnId };
     if (workerFinalOutputHandoff && handoffTurnIds.has(turn.turnId) && !turn.isLocal && turn.dispatchAttempt === undefined
       && !isLateRecovery
@@ -26103,6 +26229,8 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
           message: t('worker.local_turn_failed', { cliName: cliName(), errorCode: notice.errorCode }),
         });
         lastTurnFailureSurfacedAtMs = Date.now();
+        lastTurnFailureSurfacedTurnId = turn.turnId;
+        lastTurnFailureSurfacedTurnSeq = currentUsageLimitTurnSeq();
         continue;
       }
       deferredTerminalTurnStarts.delete(turn);
@@ -26457,6 +26585,19 @@ function ompBridgeState(): OmpTranscriptState {
  *  flush may refuse waiting narration; detach alone cannot settle that owner,
  *  especially when adopt's next input has a different sourceTurnId. */
 function retireAntigravityBridgeTurn(): void {
+  const previousRotationOriginContext = typeof activeRotationOriginContext !== 'undefined'
+    ? activeRotationOriginContext
+    : undefined;
+  const claimedRotationOrigin = typeof sessionRotationOrigins !== 'undefined'
+    ? sessionRotationOrigins.consumeForRotation({
+        cliId: 'antigravity',
+        cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+        now: Date.now(),
+        reason: 'new',
+        previousRolloutPath: codexBridgeRolloutPath,
+      })
+    : undefined;
+  activeRotationOriginContext = { origin: claimedRotationOrigin };
   const settleRetiredOwner = () => {
     // The drain itself may discover a queued input or advance to another input
     // in the retired log. Select its remaining owner after that attribution.
@@ -26475,19 +26616,23 @@ function retireAntigravityBridgeTurn(): void {
     emitReadyCodexTurns();
   };
   try {
-    codexBridgeIngest({
-      flushAntigravityTrailingFinal: true,
-      retireAntigravityPendingTurns: true,
-    });
-  } catch (err: any) {
-    // Post-ingest hooks can fail after the old owner became visible. Still
-    // settle it before the caller detaches, without masking the original error.
-    try { settleRetiredOwner(); } catch (settleErr: any) {
-      log(`Antigravity retirement settlement failed after ${err.message}: ${settleErr.message}`);
+    try {
+      codexBridgeIngest({
+        flushAntigravityTrailingFinal: true,
+        retireAntigravityPendingTurns: true,
+      });
+    } catch (err: any) {
+      // Post-ingest hooks can fail after the old owner became visible. Still
+      // settle it before the caller detaches, without masking the original error.
+      try { settleRetiredOwner(); } catch (settleErr: any) {
+        log(`Antigravity retirement settlement failed after ${err.message}: ${settleErr.message}`);
+      }
+      throw err;
     }
-    throw err;
+    settleRetiredOwner();
+  } finally {
+    activeRotationOriginContext = previousRotationOriginContext;
   }
-  settleRetiredOwner();
 }
 
 /** An authoritative startup id corrects an early sibling bind for the SAME
@@ -27525,6 +27670,14 @@ function codexBridgeStartTimer(): void {
                 } catch (err: any) {
                   log(`Antigravity late-rotation bridge drain failed: ${err.message}`);
                 }
+              } else if (typeof sessionRotationOrigins !== 'undefined') {
+                sessionRotationOrigins.consumeForRotation({
+                  cliId: 'antigravity',
+                  cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+                  now: Date.now(),
+                  reason: 'new',
+                  previousRolloutPath: codexBridgeRolloutPath,
+                });
               }
               log(`Antigravity bridge late-rotated ${codexBridgeRolloutPath ?? '?'} → ${action.path}`);
               codexBridgeDetachFile();
@@ -28676,7 +28829,7 @@ function acknowledgeAuthoritativeAntigravityInputConsumed(): void {
  *  Structured Bridge can never drift onto different conversations. */
 function applyAuthoritativeAntigravitySessionId(
   cliSessionId: string,
-  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number; receiptAuthority?: boolean } = {},
+  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number; confirmedSubmitStartedAtMs?: number; receiptAuthority?: boolean } = {},
 ): void {
   if (!cliSessionId) return;
   if (cliAdapter?.runnerFramedInput) return;
@@ -29211,6 +29364,7 @@ function noteTraexProcessFileSource(pid: number): void {
 function codexBridgeNotifyCliSessionId(
   cliSessionId: string,
   options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number;
+    confirmedSubmitStartedAtMs?: number;
     transcriptFloorOffset?: number; transcriptFloorPath?: string; transcriptFloorFileIdentity?: string } = {},
 ): void {
   if (lastInitConfig?.cliId === 'cursor' && cursorHcLaunch) return;
@@ -29531,6 +29685,15 @@ function codexBridgeNotifyCliSessionId(
       if (pendingMatchesReport) {
         codexBridgePendingSessionId = undefined;
         antigravityPendingRebind = false;
+        const confirmedAfterMs = options.confirmedSubmitStartedAtMs ?? options.adoptRotationStartMs;
+        if (confirmedAfterMs !== undefined && typeof sessionRotationOrigins !== 'undefined') {
+          sessionRotationOrigins.disarmUnrotated({
+            cliId: 'antigravity',
+            cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+            currentRolloutPath: codexBridgeRolloutPath,
+            maxArmedAtMs: confirmedAfterMs,
+          });
+        }
       }
       return;
     }
@@ -29575,6 +29738,14 @@ function codexBridgeNotifyCliSessionId(
           } catch (err: any) {
             log(`Antigravity pre-rotation bridge drain failed: ${err.message}`);
           }
+        } else if (typeof sessionRotationOrigins !== 'undefined') {
+          sessionRotationOrigins.consumeForRotation({
+            cliId: 'antigravity',
+            cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+            now: Date.now(),
+            reason: 'new',
+            previousRolloutPath: codexBridgeRolloutPath,
+          });
         }
         log(`Antigravity bridge rebound ${codexBridgeRolloutPath ?? '?'} → ${action.path}`);
         const attachMode = codexBridgeQueue.peek().length === 0
@@ -29781,9 +29952,23 @@ function flushPiSessionPersistencePending(): void {
  *  Returns true when at least one old-generation owner was forcibly retired. */
 function retirePiBridgeTurnBeforeRotation(
   previousPath: string,
-  rotation: Pick<PiActiveSessionState, 'updatedAtMs'> & { stateFileMtimeMs?: number } = {},
+  rotation: Pick<PiActiveSessionState, 'updatedAtMs' | 'reason'> & { stateFileMtimeMs?: number } = {},
 ): boolean {
   piRotationReconciling = true;
+  const previousRotationOriginContext = typeof activeRotationOriginContext !== 'undefined'
+    ? activeRotationOriginContext
+    : undefined;
+  const claimedRotationOrigin = typeof sessionRotationOrigins !== 'undefined'
+    ? sessionRotationOrigins.consumeForRotation({
+        cliId: 'pi',
+        cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+        now: Date.now(),
+        reason: rotation.reason,
+        previousRolloutPath: previousPath,
+        previousSessionId: typeof piSessionIdFromPath === 'function' ? piSessionIdFromPath(previousPath) : undefined,
+      })
+    : undefined;
+  activeRotationOriginContext = { origin: claimedRotationOrigin };
   try {
   let retiredOpenTurn = false;
   const belongsToOutgoingSession = (turn: CodexPendingTurn): boolean => {
@@ -29842,7 +30027,18 @@ function retirePiBridgeTurnBeforeRotation(
       const dropped = dropStructuredPendingTurn(queued.turnId, queued.dispatchAttempt);
       if (!dropped) continue;
       retiredOpenTurn = true;
-      emitTurnTerminal(queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt);
+      const rotationMeta = typeof resolveRecentRotationSupersededMeta === 'function'
+        ? resolveRecentRotationSupersededMeta(queued.turnId, queued.markTimeMs)
+        : undefined;
+      if (rotationMeta) {
+        emitTurnTerminal(
+          queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt,
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+          rotationMeta,
+        );
+      } else {
+        emitTurnTerminal(queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt);
+      }
     }
   };
   const remarkIncomingOwners = () => {
@@ -29902,6 +30098,7 @@ function retirePiBridgeTurnBeforeRotation(
   resetPiPendingTurnState(previousPath);
   return retiredOpenTurn;
   } finally {
+    activeRotationOriginContext = previousRotationOriginContext;
     piRotationReconciling = false;
   }
 }
@@ -29961,11 +30158,13 @@ function maybeFollowPiSessionRotation(): void {
   });
 
   let retiredOpenTurn = false;
+  let consumedRotationOrigin = false;
   if (action.kind === 'attach-or-rotate') {
     const previousPath = codexBridgeRolloutPath;
     if (action.detachCurrent && codexBridgeRolloutPath) {
       if (typeof armPendingArgvOpeningPromptCatalog === 'function') armPendingArgvOpeningPromptCatalog(undefined);
       retiredOpenTurn = retirePiBridgeTurnBeforeRotation(codexBridgeRolloutPath, { ...observed, stateFileMtimeMs });
+      consumedRotationOrigin = true;
       codexBridgeDetachFile();
     }
     codexBridgePendingSessionId = undefined;
@@ -29979,6 +30178,7 @@ function maybeFollowPiSessionRotation(): void {
     if (action.detachCurrent && codexBridgeRolloutPath) {
       if (typeof armPendingArgvOpeningPromptCatalog === 'function') armPendingArgvOpeningPromptCatalog(undefined);
       retiredOpenTurn = retirePiBridgeTurnBeforeRotation(codexBridgeRolloutPath, { ...observed, stateFileMtimeMs });
+      consumedRotationOrigin = true;
       codexBridgeDetachFile();
     }
     codexBridgePendingSessionId = action.sessionId;
@@ -29987,6 +30187,18 @@ function maybeFollowPiSessionRotation(): void {
     piPendingSessionOffset = action.fromOffset;
     log(`Pi session rotated${observed?.reason ? ` (${observed.reason})` : ''}: ${previousPath ?? 'unbound'} → pending ${action.sessionId}`);
     codexBridgeStartTimer();
+  }
+  if (!consumedRotationOrigin
+    && (action.kind === 'attach-or-rotate' || action.kind === 'wait-pending')
+    && observed?.reason && observed.reason !== 'startup'
+    && typeof sessionRotationOrigins !== 'undefined') {
+    sessionRotationOrigins.consumeForRotation({
+      cliId: 'pi',
+      cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+      now: Date.now(),
+      reason: observed.reason,
+      previousSessionId: resumeTargetSessionId,
+    });
   }
 
   if (action.persistSessionId) {
@@ -31377,12 +31589,11 @@ function codexBridgeMarkPendingTurn(
     submittedMessage,
     cursorInputMarker,
   );
-  if (markWallTimeMs !== undefined) {
-    const marked = codexBridgeQueue.peek().find(turn => turn.turnId === turnId && turn.dispatchAttempt === dispatchAttempt);
-    if (marked) {
-      piTurnMarkWallTimeMs?.set(marked, markWallTimeMs);
-      piTurnMarkTimeMs?.set(marked, markTimeMs);
-    }
+  const marked = codexBridgeQueue.peek().find(turn => turn.turnId === turnId && turn.dispatchAttempt === dispatchAttempt);
+  if (marked) rememberBridgeTurnUsageSeq(marked);
+  if (markWallTimeMs !== undefined && marked) {
+    piTurnMarkWallTimeMs?.set(marked, markWallTimeMs);
+    piTurnMarkTimeMs?.set(marked, markTimeMs);
   }
   if (typeof cliHeldInputWriteGenerations === 'object' && cliHeldInputWriteGenerations !== null) {
     const markedTurns = codexBridgeQueue.peek();
@@ -32574,6 +32785,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     ? remaining[0].markTimeMs
     : undefined;
   const supersededFinalDeliveredTurns = new Set<(typeof ready)[number]>();
+  const supersededFinalSourceByTurn = new Map<(typeof ready)[number], string>();
   const foldedHostFinalDeliveredTurns = new Set<(typeof ready)[number]>();
   const erroredSupersededHostTurns = new Set<(typeof ready)[number]>();
   // Codex PTY folds several gateway requests into one native execution. The
@@ -32749,7 +32961,11 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       && typeof attributableSupersededFinalMarkers === 'function'
       ? attributableSupersededFinalMarkers(gateInput, nextBoundaryMs, markers)
       : [];
-    if (supersededFinalMarkers.length > 0) supersededFinalDeliveredTurns.add(turn);
+    if (supersededFinalMarkers.length > 0) {
+      supersededFinalDeliveredTurns.add(turn);
+      const sourceTurnId = supersededFinalMarkers.at(-1)?.turnId;
+      if (sourceTurnId) supersededFinalSourceByTurn.set(turn, sourceTurnId);
+    }
     if (turn.steeredMidTurn && turn.sourceTurnId && turn.supersededTurns?.length
       && lastInitConfig?.cliId === 'codex' && lastInitConfig.apiOnly === true
       && lastInitConfig.chatId?.startsWith('http_async_') && gatewayMergedTurnsEnabled()
@@ -32922,7 +33138,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       }
     }
     if (!content || foldedHostFinalMarkers.length > 0 || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
-      usageLimitTracker.noteTurnCompleted(turnOutcome);
+      noteBridgeTurnCompleted(turn, turnOutcome);
     }
     if (!content || foldedHostFinalMarkers.length > 0 || (fallbackKind === 'empty_completed' && requiresReply)) continue;
     if (!durableAnswer && shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
@@ -32977,7 +33193,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
       }
       log(`Antigravity final for turn ${turn.turnId.substring(0, 8)} duplicates an acknowledged wakeup preview; skipping duplicate final send`);
-      usageLimitTracker.noteTurnCompleted(turnOutcome);
+      noteBridgeTurnCompleted(turn, turnOutcome);
       continue;
     }
     if (turn.isLocal && !turn.isScheduled && !zeroPromptTerminalSync()) {
@@ -32989,7 +33205,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       if (!fields) continue;
       // Harvested answer → drop the structured-limit re-emit latch (mirrors
       // the daemon's final_output self-heal; see emitReadyTurns).
-      usageLimitTracker.noteTurnCompleted(turnOutcome);
+      noteBridgeTurnCompleted(turn, turnOutcome);
       const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
       send({
         type: 'final_output',
@@ -33006,7 +33222,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       });
       continue;
     }
-    usageLimitTracker.noteTurnCompleted(turnOutcome);
+    noteBridgeTurnCompleted(turn, turnOutcome);
     const merged = mergedGatewayTurns.get(turn);
     const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
     send({
@@ -33080,15 +33296,22 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // Publish the answer once on the surviving trigger. The gateway receives
       // the other triggers' host link before their completion becomes visible.
       // A failed execution must fail every member, even after a partial send.
+      const mergedSupersededSource = supersededFinalSourceByTurn.get(turn);
+      const mergedSupersededMeta = supersededFinalDeliveredTurns.has(turn)
+        ? {
+            supersededFinalDelivered: true as const,
+            ...(mergedSupersededSource ? { supersededFinalSourceTurnId: mergedSupersededSource } : {}),
+          }
+        : {};
       if (structuredNativeTurnId) {
         emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
           undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
-          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) },
+          { absorbedTurnIds: merged.members, ...mergedSupersededMeta },
           undefined, true, structuredNativeTurnId);
       } else {
         emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
           undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
-          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) });
+          { absorbedTurnIds: merged.members, ...mergedSupersededMeta });
       }
       for (const member of merged.members) {
         emitTurnTerminal(member, status, turn.terminalErrorCode, undefined,
@@ -33128,6 +33351,39 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       }
       continue;
     }
+    const terminalErrorCode = erroredSupersededHostTurns.has(turn)
+      ? 'structured_turn_aborted'
+      : turn.terminalErrorCode;
+    const supersededOriginMeta = (() => {
+      if (turn.terminalStatus !== 'ambiguous') return undefined;
+      if (terminalErrorCode !== 'grok_turn_cancelled'
+        && terminalErrorCode !== 'antigravity_turn_superseded'
+        && terminalErrorCode !== 'antigravity_conversation_retired'
+        && terminalErrorCode !== 'pi_session_rotated') {
+        return undefined;
+      }
+      if (terminalErrorCode === 'pi_session_rotated' || terminalErrorCode === 'antigravity_conversation_retired') {
+        return typeof resolveRecentRotationSupersededMeta === 'function'
+          ? resolveRecentRotationSupersededMeta(turn.turnId, turn.markTimeMs)
+          : undefined;
+      }
+      const following = [...ready.slice(i + 1), ...remaining];
+      const nextTurn = following[0];
+      if (nextTurn) {
+        if (nextTurn.isLocal || nextTurn.isScheduled
+          || nextTurn.turnId.startsWith('local-')
+          || nextTurn.turnId.startsWith('codex-local-')
+          || nextTurn.turnId.startsWith('scheduled-')) {
+          return { supersededByLocal: true as const };
+        }
+        if (nextTurn.turnId && nextTurn.turnId !== turn.turnId
+          && (!nextTurn.terminalStatus || nextTurn.terminalStatus === 'completed')) {
+          return { supersededByTurnId: nextTurn.turnId };
+        }
+        return undefined;
+      }
+      return undefined;
+    })();
     if (
       turn.terminalStatus
       && turn.terminalStatus !== 'completed'
@@ -33136,15 +33392,22 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // The provider's sanitized error summary and retryability.
       if (structuredNativeTurnId) {
         emitTurnTerminal(
-          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          turn.turnId, turn.terminalStatus, terminalErrorCode, turn.dispatchAttempt,
           nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
           turn.terminalRetryable, undefined, turn.terminalErrorSummary,
-          undefined, undefined, undefined, undefined, undefined, true,
+          undefined, undefined, undefined, supersededOriginMeta, undefined, true,
           structuredNativeTurnId,
+        );
+      } else if (supersededOriginMeta) {
+        emitTurnTerminal(
+          turn.turnId, turn.terminalStatus, terminalErrorCode, turn.dispatchAttempt,
+          nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+          turn.terminalRetryable, undefined, turn.terminalErrorSummary,
+          undefined, undefined, undefined, supersededOriginMeta,
         );
       } else {
         emitTurnTerminal(
-          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          turn.turnId, turn.terminalStatus, terminalErrorCode, turn.dispatchAttempt,
           nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
           turn.terminalRetryable, undefined, turn.terminalErrorSummary,
         );
@@ -33154,13 +33417,17 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const outputDisposition = nothingToSendTurns.has(turn) ? 'nothing_to_send'
       : !turn.isLocal && !turn.finalText?.trim() && frozenImReplyTurn(turn.turnId) ? 'empty_answer'
       : undefined;
+    const supersededFinalSourceTurnId = supersededFinalSourceByTurn.get(turn);
     const supersededFinalMeta = supersededFinalDeliveredTurns.has(turn)
       && (!turn.terminalStatus || turn.terminalStatus === 'completed')
-      ? { supersededFinalDelivered: true as const }
+      ? {
+          supersededFinalDelivered: true as const,
+          ...(supersededFinalSourceTurnId ? { supersededFinalSourceTurnId } : {}),
+        }
       : undefined;
-    const terminalErrorCode = erroredSupersededHostTurns.has(turn)
-      ? 'structured_turn_aborted'
-      : turn.terminalErrorCode;
+    const terminalMergedMeta = supersededFinalMeta || supersededOriginMeta
+      ? { ...(supersededFinalMeta ?? {}), ...(supersededOriginMeta ?? {}) }
+      : undefined;
     if (structuredNativeTurnId) {
       emitTurnTerminal(
         turn.turnId,
@@ -33174,12 +33441,12 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         undefined,
         undefined,
         undefined,
-        supersededFinalMeta,
+        terminalMergedMeta,
         undefined,
         true,
         structuredNativeTurnId,
       );
-    } else if (supersededFinalMeta) {
+    } else if (terminalMergedMeta) {
       emitTurnTerminal(
         turn.turnId,
         turn.terminalStatus ?? 'completed',
@@ -33192,7 +33459,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         undefined,
         undefined,
         undefined,
-        supersededFinalMeta,
+        terminalMergedMeta,
       );
     } else {
       emitTurnTerminal(
@@ -33295,6 +33562,8 @@ function stopCodexBridge(): void {
   piSessionPersistencePending = undefined;
   piSessionPersistenceOwner = undefined;
   if (typeof piSessionPersistenceOwners !== 'undefined') piSessionPersistenceOwners.reset();
+  if (typeof sessionRotationOrigins !== 'undefined') sessionRotationOrigins.reset();
+  activeRotationOriginContext = undefined;
   grokBridgePidProbeLastMs = 0;
   traexBridgePidProbeLastMs = 0;
   traexFileSourceLogKey = undefined;
@@ -34950,7 +35219,7 @@ async function writeAdoptMessage(
   if (!adoptWriteFenceIsCurrent(executionFence)) return 'stale-before-write';
   if (turnId && parseScheduledTurnId(turnId)) {
     const item = scheduledItem;
-    if (automaticScheduledInputTask(item) && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn())) return 'stale-before-write';
+    if (holdAutomaticScheduleForQuota(item)) return 'stale-before-write';
     const decision = await requestScheduledWriteAdmission(item);
     if (scheduledAdmissionWasStopped(item)) {
       cancelScheduledAdmissionRetry(item);
@@ -34964,6 +35233,10 @@ async function writeAdoptMessage(
       discardUnwrittenScheduledInput(item);
       return 'admission-rejected';
     }
+    // Host admission may await while another turn opens and hits a fresh
+    // limit. An authoritative reject above still settles; an allowed write
+    // must recheck the quota/turn fence before acquiring turn ownership.
+    if (decision === 'allow' && holdAutomaticScheduleForQuota(item)) return 'stale-before-write';
     if (decision !== 'allow') {
       scheduleScheduledAdmissionRetry(item);
       return 'stale-before-write';
@@ -43341,6 +43614,21 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   if (typeof settlePendingLocalPassthroughTurns === 'function') {
     settlePendingLocalPassthroughTurns();
   }
+  if (typeof structuredBridgeIs === 'function' && structuredBridgeIs('pi')
+    && typeof sessionRotationOrigins !== 'undefined') {
+    if (typeof maybeFollowPiSessionRotation === 'function' && !piRotationReconciling) {
+      try { maybeFollowPiSessionRotation(); } catch { /* best-effort reconcile before disarm */ }
+    }
+    const piObserved = typeof readFreshPiSessionState === 'function' ? readFreshPiSessionState() : undefined;
+    const currentSid = typeof currentPiObservedSessionId === 'function' ? currentPiObservedSessionId() : undefined;
+    sessionRotationOrigins.disarmUnrotated({
+      cliId: 'pi',
+      cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+      ...(currentSid ? { currentSessionId: currentSid } : {}),
+      ...(codexBridgeRolloutPath ? { currentRolloutPath: codexBridgeRolloutPath } : {}),
+      ...(piObserved?.updatedAtMs !== undefined ? { observedRotationAtMs: piObserved.updatedAtMs } : {}),
+    });
+  }
   if (onlyloopsQueueDrainConfirmed) {
     if (typeof onlyloopsRunnerState !== 'undefined') {
       onlyloopsRunnerState.activeTurn = undefined;
@@ -45902,12 +46190,10 @@ function promotePendingHumanInterruption(): boolean {
   if (durableTurnInFlight || directRpcTurnBlocksTypeAhead()) return false;
   const queue = lastInitConfig?.adoptMode && pendingAdoptMessages.length > 0 ? pendingAdoptMessages : pendingMessages;
   const head = queue[0] ?? {};
-  const quotaBlockedAutomaticHead = isPromptReady && automaticScheduledInputTask(head) !== undefined
-    && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn());
-  if (quotaBlockedAutomaticHead) {
-    // The quota-blocked CLI is idle, so this remains a serial queue selection,
-    // not type-ahead. It applies equally to adopt and idle remote backends; their
-    // busy-transport exclusions must not suppress an in-memory reorder.
+  if (isPromptReady && automaticScheduleQuotaIsActive(head)) {
+    // Even a fresh Codex tick that may attempt its own write must not swallow
+    // the owner's live interruption behind that attempt. Admission freshness
+    // and human queue promotion are deliberately separate decisions.
     return promoteInteractiveInputPastQuotaSchedules(queue, input =>
       !activeTurnAuthority.blocks(turnAuthorityIdentity(input)));
   }
@@ -46332,9 +46618,7 @@ async function flushPending(): Promise<void> {
   const isDeferredIdleHoldScheduledHead = (candidate: PendingCliInput | undefined, readyNow: boolean): boolean => (
     !!candidate && readyNow
     && !!(candidate.turnId && typeof parseScheduledTurnId === 'function' && parseScheduledTurnId(candidate.turnId))
-    && !(typeof automaticScheduledInputTask === 'function' && automaticScheduledInputTask(candidate) !== undefined
-      && typeof usageLimitTracker !== 'undefined'
-      && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn()))
+    && !holdAutomaticScheduleForQuota(candidate)
     && canSupersedeIdleHoldFor(candidate)
   );
   if (pendingMessages.length > 0 && canSupersedeIdleHoldFor(pendingMessages[0]!)) {
@@ -47016,8 +47300,7 @@ async function flushPending(): Promise<void> {
         && admitTraexCatalogModelBeforeInput(catalogAdmissionHead.turnId, catalogAdmissionHead.dispatchAttempt)) break;
       const scheduledHead = pendingMessages[0]!;
       if (scheduledHead.turnId && parseScheduledTurnId(scheduledHead.turnId)) {
-        if (automaticScheduledInputTask(scheduledHead)
-          && usageLimitTracker.detectedThisTurn(usageLimitTracker.currentTurn())) {
+        if (holdAutomaticScheduleForQuota(scheduledHead)) {
           keepPromptReadyAfterHold();
           break;
         }
@@ -47050,6 +47333,13 @@ async function flushPending(): Promise<void> {
           itemsDroppedInThisFlush++;
           keepPromptReadyAfterHold();
           continue;
+        }
+        // A later turn can fail while host admission is pending. Preserve an
+        // authoritative reject above, but never turn its stale allow into a
+        // write after the new turn's quota fence has closed.
+        if (decision === 'allow' && holdAutomaticScheduleForQuota(scheduledHead)) {
+          keepPromptReadyAfterHold();
+          break;
         }
         if (decision !== 'allow') {
           scheduleScheduledAdmissionRetry(scheduledHead);
@@ -48809,7 +49099,13 @@ async function flushPending(): Promise<void> {
       if (result?.cliSessionId) {
         if (lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput) {
           const preserveLiveTurn = shouldPreserveAntigravitySubmittedTurn(bridgeTurnId);
-          applyAuthoritativeAntigravitySessionId(result.cliSessionId, preserveLiveTurn ? { preserveLiveTurn: true } : {});
+          const confirmedSubmitStartedAtMs = inputDeliveryEvidence.writeStartedAtMs({
+            turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, cliGeneration: cliSpawnGeneration,
+          });
+          applyAuthoritativeAntigravitySessionId(result.cliSessionId, {
+            ...(preserveLiveTurn ? { preserveLiveTurn: true } : {}),
+            ...(confirmedSubmitStartedAtMs !== undefined ? { confirmedSubmitStartedAtMs } : {}),
+          });
         } else {
           persistCliSessionId(result.cliSessionId);
           // First successful Codex submit also reveals the rollout path.
@@ -50718,6 +51014,8 @@ function handleClaudeStopFailure(
         message: t('worker.claude_stop_failure_unsettled', { cliName: cliName(), errorCode }),
       });
       lastTurnFailureSurfacedAtMs = Date.now();
+      lastTurnFailureSurfacedTurnId = replyTurnId ?? currentBotmuxTurnId;
+      lastTurnFailureSurfacedTurnSeq = currentUsageLimitTurnSeq();
     },
     log,
   }, opts);
@@ -59630,6 +59928,8 @@ async function spawnCliBody(
   piSessionPersistencePending = undefined;
   piSessionPersistenceOwner = undefined;
   if (typeof piSessionPersistenceOwners !== 'undefined') piSessionPersistenceOwners.reset();
+  if (typeof sessionRotationOrigins !== 'undefined') sessionRotationOrigins.reset();
+  activeRotationOriginContext = undefined;
   if (cfg.cliId === 'pi' && !cfg.adoptMode && !isRemoteBackendType(effectiveBackendType)) {
     // A later sandbox migration may need the previous directory even when
     // the preceding generation used a plain PTY.
@@ -66557,8 +66857,12 @@ if(isTouch){(function(){
 type TurnTerminalStatus = Extract<WorkerToDaemon, { type: 'turn_terminal' }>['status'];
 const emittedTurnTerminals = new TurnTerminalDeduper();
 /** When a failed/ambiguous terminal or failure notice last went out: lets a
- *  Claude StopFailure report tell whether anything surfaced its failure. */
+ *  Claude StopFailure report tell whether anything surfaced its failure. The
+ *  logical and tracker identities fence Codex's next-tick exception to that
+ *  exact failed turn, never to a later turn whose terminal is still pending. */
 let lastTurnFailureSurfacedAtMs: number | undefined;
+let lastTurnFailureSurfacedTurnId: string | undefined;
+let lastTurnFailureSurfacedTurnSeq: number | undefined;
 /** Opens at each turn's literal CLI write, closes at its terminal. See
  *  turn-execution-clock.ts for why queueing time is deliberately excluded. */
 const turnExecutionClock = new TurnExecutionClock();
@@ -67050,6 +67354,9 @@ function emitTurnTerminal(
     absorbedIntoDispatchAttempt?: number;
     absorbedCoverage?: AbsorbedTurnCoverage;
     supersededFinalDelivered?: true;
+    supersededFinalSourceTurnId?: string;
+    supersededByTurnId?: string;
+    supersededByLocal?: true;
   },
   remoteMeta?: {
     recoveredRemoteTurn?: true;
@@ -67111,7 +67418,11 @@ function emitTurnTerminal(
       dispatchAttempt,
     });
   }
-  if (status !== 'completed') lastTurnFailureSurfacedAtMs = Date.now();
+  if (status !== 'completed') {
+    lastTurnFailureSurfacedAtMs = Date.now();
+    lastTurnFailureSurfacedTurnId = turnId;
+    lastTurnFailureSurfacedTurnSeq = currentUsageLimitTurnSeq();
+  }
   traexAutoModelController?.endTurn(turnId);
   const timing = retryTerminal ? undefined : turnExecutionClock.settle(turnId, dispatchAttempt, completedAtMs);
   const hasOtherQueuedTypeAhead = typeof queuedTypeAheadTurns !== 'undefined'
@@ -67204,6 +67515,9 @@ function emitTurnTerminal(
       ...(mergedTurnMeta.absorbedCoverage ? { absorbedCoverage: mergedTurnMeta.absorbedCoverage } : {}),
     } : {}),
     ...(mergedTurnMeta?.supersededFinalDelivered ? { supersededFinalDelivered: true as const } : {}),
+    ...(mergedTurnMeta?.supersededFinalSourceTurnId ? { supersededFinalSourceTurnId: mergedTurnMeta.supersededFinalSourceTurnId } : {}),
+    ...(mergedTurnMeta?.supersededByTurnId ? { supersededByTurnId: mergedTurnMeta.supersededByTurnId } : {}),
+    ...(mergedTurnMeta?.supersededByLocal ? { supersededByLocal: true as const } : {}),
     ...(remoteMeta?.recoveredRemoteTurn ? { recoveredRemoteTurn: true as const } : {}),
     ...(remoteMeta?.failureAfterFinalDelivered ? { failureAfterFinalDelivered: true as const } : {}),
   };

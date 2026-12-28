@@ -11531,7 +11531,10 @@ export function createLarkEventDispatcherRuntime(
       // slot only now, from their final values; never carry an earlier personal
       // lane into a legacy trigger or a converted chat.
       let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
+      // Direct @Bot commands and Bot DMs must address the same session as ordinary input.
+      // Only unaddressed group commands need a sender-specific substitute lane.
       if (!substituteTrigger && isControlCommand && !messageListener
+          && chatType === 'group' && !explicitlyMentionedThisBot
           && substituteCfg?.personalSubstitute && sender?.sender_type === 'user') {
         // Slash commands are not substitute turns and deliberately have no
         // substituteTrigger. Select their process-isolation lane from the same

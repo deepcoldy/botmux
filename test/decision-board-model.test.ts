@@ -45,11 +45,11 @@ describe('private entry guide compatibility', () => {
     { enabled: true, dispatchChatId: 'oc_x', workerBot: 'cli_x', guideText: 'custom {{派活群}} {{接活bot}} {{owner}}', guideMode: 'replace' as const },
   ];
   // SHA-256 snapshots of the composed guide. Cases 0–2 embed the built-in preset,
-  // so their hashes moved when the decide/waiting ownership wording was clarified;
+  // so their hashes move with intentional native create-group dispatch guidance;
   // case 3 is guideMode=replace with custom text and stays byte-identical.
   const hashes = {
-    zh: ['e273b1ec27dedac7e16c91236b3e18cdc1b3f43f2abad2cb8a0c0a88df21f1c9', '9139ea5cf6f540861c02bccbae00be8b2734fbc92dc710cb4d1f460b17339f4f', '621231f8b5b0d28f2788b8671fed7bc93a7647288e60d88760cf68200cd610fc', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
-    en: ['cededaa5e161c033894728e6efdd7bc796e3f032d855b7017a13e896a463b7e1', '6409043801929f59473a03986540e488a4031661590be99b0295b66cd8445629', '0ba90332a65386809b4f32ad6ad38e9a027055de6481f78dd1dbe240a5eeb334', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    zh: ['ab555c6f852d33048ff47b5efa9c1eb25192c9d8fa579d50c353a8a4579b1c17', 'cc0fafbc0f8efaebac2ca40e4bda4e0738c82cdcdfb7a6715ce51f7c9d513e91', '5e267dfff6f5a1365df27a0e24ee3d529150c7ef4423c72f759b3b2ab32d57a2', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
+    en: ['06bc215edb0aa8332d32c7b158fe782bdbc05cee0a44d5906323a12231cc8b10', 'd4a71791e85b1e0888befac642de5abd145292e32ce08074733ac7ff3bb9f3e4', 'bfa6c68cdcc0e53541c72b6908df6515c244b7bf556f75b680f0564bac2e76a8', '9655d320df25d4de96c4783f6086ae6a1fe91ce0821f08b761c4bce5694ab496'],
   };
   it.each(['zh', 'en'] as const)('keeps inactive and custom %s guides byte-identical to master', locale => {
     for (const [i, cfg] of cases.entries()) {

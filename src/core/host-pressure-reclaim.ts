@@ -65,6 +65,21 @@ export function evaluateHostPressure(
   const evaluation = evaluateOverload(prev.overloadState, reading, thresholds, now);
   const overloaded = evaluation.nextState.overloaded;
 
+  // Unknown/invalid sample: the decision function skipped the tick, so do not
+  // advance strikes, arm the cooldown, or reclaim on this reading.
+  if (evaluation.skipped) {
+    return {
+      state: {
+        overloadState: evaluation.nextState,
+        strikes: prev.strikes,
+        cooldownUntil: prev.cooldownUntil,
+      },
+      overloaded,
+      strikes: prev.strikes,
+      shouldReclaim: false,
+    };
+  }
+
   if (!overloaded) {
     // Only an overloaded → healthy EDGE starts a cooldown. A healthy tick
     // before the first overload must not arm one: a daemon that boots on a
