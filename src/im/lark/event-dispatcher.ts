@@ -1873,6 +1873,9 @@ const cardActionInFlight = new Set<string>();
 /** The newest update still under way for a clicked card, by app and message.
  *  Click order prevents a late timeout fallback from displacing a newer retry. */
 const latestCardUpdates = new Map<string, { id: symbol; clickGeneration: number }>();
+/** Latest card-producing click per message, retained after its request settles. */
+const latestCardResultGenerations = new Map<string, number>();
+const CARD_RESULT_GENERATION_LIMIT = 1_024;
 let cardActionClickGeneration = 0;
 const CARD_ACK_REBIND = Symbol('card-ack-rebind');
 const CARD_IN_ACK_MAX_MS = 1_500;
@@ -1880,6 +1883,26 @@ const CARD_ACTION_LOCK_RETRY_MS = 1_000;
 
 function cardActionMessageId(data: any): string | undefined {
   return data?.context?.open_message_id ?? data?.open_message_id ?? data?.message_id;
+}
+
+function cardActionResultSuperseded(larkAppId: string, data: any, clickGeneration: number): boolean {
+  const messageId = cardActionMessageId(data);
+  if (!messageId) return false;
+  return (latestCardResultGenerations.get(`${larkAppId}:${messageId}`) ?? 0) > clickGeneration;
+}
+
+function claimCardActionResultGeneration(larkAppId: string, data: any, clickGeneration: number): void {
+  const messageId = cardActionMessageId(data);
+  if (!messageId) return;
+  const key = `${larkAppId}:${messageId}`;
+  if ((latestCardResultGenerations.get(key) ?? 0) > clickGeneration) return;
+  latestCardResultGenerations.delete(key);
+  latestCardResultGenerations.set(key, clickGeneration);
+  while (latestCardResultGenerations.size > CARD_RESULT_GENERATION_LIMIT) {
+    const oldest = latestCardResultGenerations.keys().next().value;
+    if (oldest === undefined) break;
+    latestCardResultGenerations.delete(oldest);
+  }
 }
 
 function cardActionAckBudgetMs(larkAppId: string): number {
@@ -2036,7 +2059,8 @@ async function updateClickedCardByToken(
   const key = `${larkAppId}:${messageId ?? token}`;
   const revision = messageId && peekCardSnapshotWriteRevision(messageId);
   const existing = latestCardUpdates.get(key);
-  if (existing && existing.clickGeneration > clickGeneration) {
+  if (cardActionResultSuperseded(larkAppId, data, clickGeneration)
+    || (existing && existing.clickGeneration > clickGeneration)) {
     throw new Error('card action update superseded by a newer click');
   }
   const attempt = Symbol(key);
@@ -2049,6 +2073,7 @@ async function updateClickedCardByToken(
     // A gate retry before this lock response already spent the token's second use.
     if (getLarkGatePriorAttemptErrors(err).length > 0) throw err;
     await new Promise(resolve => setTimeout(resolve, CARD_ACTION_LOCK_RETRY_MS));
+    if (cardActionResultSuperseded(larkAppId, data, clickGeneration)) throw err;
     if (latestCardUpdates.get(key)?.id !== attempt) throw err;
     if (messageId && peekCardSnapshotWriteRevision(messageId) !== revision) throw err;
     await updateInteractiveCardByToken(larkAppId, token, card, { singleAttempt: true });
@@ -2113,6 +2138,10 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
   const messageId = cardActionMessageId(data);
   const card = shapedResult?.card ?? shapedResult?.deferredCard;
   if (!card) return;
+  if (cardActionResultSuperseded(larkAppId, data, clickGeneration)) {
+    throw new Error('card action update superseded by a newer click');
+  }
+  claimCardActionResultGeneration(larkAppId, data, clickGeneration);
   const raw = card.type === 'raw' ? card.data : card;
   // Two-phase cross-plugin rebind token attached by the gateway on the raw
   // envelope (not part of the Lark card body). Commit only after the update
@@ -2154,6 +2183,9 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
     if (!body) {
       rollbackStagedCardRebind(rebindToken);
       return;
+    }
+    if (cardActionResultSuperseded(larkAppId, data, clickGeneration)) {
+      throw new Error('card action update superseded by a newer click');
     }
     await updateMessage(larkAppId, messageId, body);
   }
@@ -2233,7 +2265,10 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
       // A result such as {card: running, afterAck: publishResult} has two writes
       // to the same message. Settle the intermediate update before starting the
       // continuation; otherwise a slow token request can overwrite the result.
-      if (result.deferredCard) deferredCardUpdateScheduled = true;
+      if (result.deferredCard) {
+        deferredCardUpdateScheduled = true;
+        claimCardActionResultGeneration(larkAppId, data, clickGeneration);
+      }
       if (typeof result.afterAck === 'function') afterAckScheduled = true;
       setTimeout(() => {
         void (async () => {
@@ -2322,6 +2357,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
   // Only a card that actually wins this callback's ACK retires an older retry.
   // A late result after the timeout must leave a newer click's marker intact.
   if (result?.card) {
+    claimCardActionResultGeneration(larkAppId, data, clickGeneration);
     const updateKey = `${larkAppId}:${cardActionMessageId(data)}`;
     const inFlight = latestCardUpdates.get(updateKey);
     if (!inFlight || inFlight.clickGeneration <= clickGeneration) latestCardUpdates.delete(updateKey);
@@ -2346,6 +2382,7 @@ export function __resetEventClaimsForTest(): void {
   eventClaims.clear();
   cardActionInFlight.clear();
   latestCardUpdates.clear();
+  latestCardResultGenerations.clear();
   cardActionClickGeneration = 0;
   // The message path now dedupes via the persistent seen-message store; clear its
   // in-memory cache too so cases reusing the same message_id don't suppress each other.

@@ -18321,29 +18321,51 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledWith(MY_APP_ID, 'token-om_slow', v2);
     });
 
-    it('keeps a newer click lock retry when an earlier timed-out handler returns a bare card', async () => {
-      const id = 'om_late_bare_versus_retry';
+    it.each([
+      ['while the newer retry is pending', 'deferred', true],
+      ['after the newer retry completed', 'completed', true],
+      ['after the newer card entered its ACK', 'ack', true],
+      ['when the old callback has no token and falls back to message.patch', 'no-token', false],
+    ])('keeps the newer card %s', async (_name, mode, oldHasToken) => {
+      const id = `om_late_bare_${mode}`;
       let releaseOld!: () => void;
+      const newCard = { ...v2, generation: 'new' };
       handlers.handleCardAction
         .mockImplementationOnce(() => new Promise(resolve => {
           releaseOld = () => resolve({ ...v2, generation: 'old' });
         }) as any)
-        .mockResolvedValueOnce({ deferredCard: { type: 'raw', data: { ...v2, generation: 'new' } } } as any);
-      mockUpdateInteractiveCardByToken.mockRejectedValueOnce(new Error('msg: [card action is lock], code: 11310'));
+        .mockResolvedValueOnce((mode === 'ack'
+          ? { card: { type: 'raw', data: newCard } }
+          : { deferredCard: { type: 'raw', data: newCard } }) as any);
+      if (mode !== 'ack') {
+        mockUpdateInteractiveCardByToken.mockRejectedValueOnce(new Error('msg: [card action is lock], code: 11310'));
+      }
+      if (mode === 'no-token') {
+        mockUpdateMessage.mockImplementation(async (_app, _message, cardJson) => {
+          recordCardSnapshot(id, cardJson);
+        });
+      }
 
       vi.useFakeTimers();
       try {
         const oldCall = click(id, {
-          token: 'tok1', action: { value: { action: 'old_slow_bare' } },
+          token: oldHasToken ? 'tok1' : undefined,
+          action: { value: { action: 'old_slow_bare' } },
         });
         await vi.advanceTimersByTimeAsync(3_000);
         expect(await oldCall).toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
 
-        expect(await click(id, {
-          token: 'tok2', action: { value: { action: 'new_locked_card' } },
-        })).toEqual({});
-        await vi.advanceTimersByTimeAsync(0);
-        expect(mockUpdateInteractiveCardByToken.mock.calls.map(([, token]) => token)).toEqual(['tok2']);
+        const newAnswer = await click(id, {
+          token: 'tok2', action: { value: { action: 'new_card' } },
+        });
+        if (mode === 'ack') {
+          expect(newAnswer).toEqual({ card: { type: 'raw', data: { ...newCard, prepared: true } } });
+        } else {
+          expect(newAnswer).toEqual({});
+          await vi.advanceTimersByTimeAsync(0);
+          expect(mockUpdateInteractiveCardByToken.mock.calls.map(([, token]) => token)).toEqual(['tok2']);
+          if (mode === 'completed') await vi.advanceTimersByTimeAsync(1_000);
+        }
 
         releaseOld();
         await vi.runAllTimersAsync();
@@ -18351,8 +18373,12 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
         vi.useRealTimers();
       }
 
-      // The late old card neither enters its old ACK nor displaces tok2's retry.
-      expect(mockUpdateInteractiveCardByToken.mock.calls.map(([, token]) => token)).toEqual(['tok2', 'tok2']);
+      // The old result cannot write through either token or message.patch after
+      // the newer result has settled; nor may it cancel a pending newer retry.
+      expect(mockUpdateInteractiveCardByToken.mock.calls.map(([, token]) => token)).toEqual(
+        mode === 'ack' ? [] : ['tok2', 'tok2'],
+      );
+      expect(mockUpdateMessage).not.toHaveBeenCalled();
     });
 
     it.each([[1_500, true], [1_501, false]])('after %i ms of handling, card in the ACK: %s', async (ms, inAck) => {
