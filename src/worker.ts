@@ -67,6 +67,12 @@ import {
 import { runtimePluginSandboxConflict, runtimePluginSetting } from './core/runtime-plugin-setting.js';
 import { shouldDeferAutoCompactForAwaySummary, type AutoCompactMaintenanceMessage } from './core/auto-compact.js';
 import { isMaintenanceTurnId } from './core/turn-outcome.js';
+import {
+  SessionRotationOriginTracker,
+  classifyRawSessionRotationCommand,
+  resolveRotationSupersededMeta,
+  type ArmedSessionRotationOrigin,
+} from './services/rotation-command-origin.js';
 import { IDLE_AUTO_COMPACT_TURN_PREFIX } from './core/idle-auto-compact.js';
 import { readTraexEffortComposer, validateTraexTopicEffortRestart, type TraexTopicEffortRestart } from './utils/traex-session-effort.js';
 import { deploymentContinuationTemplate } from './services/deployment-continuation.js';
@@ -660,7 +666,7 @@ import {
   SESSION_ID_FILENAME_RE,
   type PidFollowResult,
 } from './services/bridge-rotation-policy.js';
-import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexPendingTurn } from './services/codex-bridge-queue.js';
+import { CodexBridgeQueue, CodexMidTurnReplyCollector, CURSOR_BUSY_REFRESH_MAX_MS, codexBridgeEventRolloutOffset, preStartAttributionLeaseRemainingMs, pruneExpiredPreStartHeadsAndEmit, selectStaleRestoredJournalTurns, wholeInputHash, type CodexCotSupersededContext, type CodexPendingTurn } from './services/codex-bridge-queue.js';
 import { uncollectedTurnsNeedingNotice } from './services/structured-uncollected-notice.js';
 import { StructuredMissingFinalWatchdog } from './services/structured-missing-final.js';
 import {
@@ -10996,8 +11002,19 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     let recoveryFailureReason: string | undefined;
     let claudePreStart: LocalPassthroughClaudePreStartEvidence | undefined;
     const isPiRawSessionSwitch = structuredBridgeIs('pi') && isPiSessionSwitchRawCommand(msg.content);
+    const rotationCliId = structuredBridgeIs('pi') ? 'pi' as const
+      : structuredBridgeIs('antigravity') ? 'antigravity' as const
+      : undefined;
+    const rotationCommandKind = classifyRawSessionRotationCommand(rotationCliId, msg.content);
+    let armedRotationOriginId: number | undefined;
     let previousPiSessionId: string | undefined;
     const writeGeneration = typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0;
+    const cancelArmedRotationOrigin = () => {
+      if (armedRotationOriginId !== undefined && typeof sessionRotationOrigins !== 'undefined') {
+        sessionRotationOrigins.cancel(armedRotationOriginId);
+        armedRotationOriginId = undefined;
+      }
+    };
     try {
       const isCodebuddy = structuredBridgeIs('codebuddy');
       const previousNativeId = isCodebuddy
@@ -11058,6 +11075,17 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         )) {
           throw new Error(`turn authority mismatch before raw CLI write (${msg.turnId ?? '-'})`);
         }
+        if (rotationCliId && rotationCommandKind && typeof sessionRotationOrigins !== 'undefined') {
+          armedRotationOriginId = sessionRotationOrigins.arm({
+            cliId: rotationCliId,
+            commandKind: rotationCommandKind,
+            turnId: msg.turnId,
+            armedAtMs: Date.now(),
+            cliSpawnGeneration: writeGeneration,
+            ...(rotationCliId === 'pi' && previousPiSessionId ? { previousSessionId: previousPiSessionId } : {}),
+            ...(codexBridgeRolloutPath ? { previousRolloutPath: codexBridgeRolloutPath } : {}),
+          });
+        }
         if (typeof refreshHostedHostToolsForActiveTurn === 'function') refreshHostedHostToolsForActiveTurn();
         // A passthrough is a real CLI turn and can settle with a terminal, so it
         // gets the same write-anchored execution window as a queued message.
@@ -11085,6 +11113,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         await reconcileCodebuddyNativeResetAfterRawCommand(msg.content, previousNativeId, targetBackend);
       }
       if (fence && !adoptWriteFenceIsCurrent(fence)) {
+        cancelArmedRotationOrigin();
         send({
           type: 'user_notify',
           message: `Passthrough command ${msg.content} became ambiguous because the adopted CLI backend changed while it was being written. Its dependent follow-up was withheld; please verify the terminal and retry the bundle explicitly.`,
@@ -11092,6 +11121,7 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         sent = false;
       }
     } catch (err: any) {
+      cancelArmedRotationOrigin();
       if (isPiRawSessionSwitch && msg.content.trim().toLowerCase() === '/new'
         && typeof piSessionPersistenceOwners !== 'undefined') {
         piSessionPersistenceOwners.cancel(msg.turnId);
@@ -11215,8 +11245,11 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
     if (accepted && isPiRawSessionSwitch) {
       await reconcilePiSessionRotationAfterRawCommand(msg.content, previousPiSessionId, targetBackend);
     }
-    if (!accepted && !msg.queuedActivationToken) {
-      log(`Passthrough slash command was not accepted by the backend: ${msg.content}`);
+    if (!accepted) {
+      cancelArmedRotationOrigin();
+      if (!msg.queuedActivationToken) {
+        log(`Passthrough slash command was not accepted by the backend: ${msg.content}`);
+      }
     }
     return accepted;
   };
@@ -20396,7 +20429,7 @@ function observeCodexMidTurnReply(ev: CodexBridgeEvent, turn: CodexPendingTurn):
     : `Turn ${turn.turnId.substring(0, 8)} progress posted live (${reply.text.length} chars)`);
 }
 codexBridgeQueue.setMidTurnReplyObserver(observeCodexMidTurnReply);
-function observeCodexCotSuperseded(turn: CodexPendingTurn): void {
+function observeCodexCotSuperseded(turn: CodexPendingTurn, meta?: CodexCotSupersededContext): void {
   // A confirmed same-native correction removes its predecessor from the bridge
   // queue. Retire only that RPC lifecycle lease; the merged final still owns
   // the predecessor's completion metadata and no terminal is synthesized here.
@@ -20413,13 +20446,35 @@ function observeCodexCotSuperseded(turn: CodexPendingTurn): void {
   // A dynamic reply card can exist before any activity was observed.
   // Still retire that card, without flushing/resetting another turn's CoT.
   if (ownsThinking) flushThinkingUpdate(true);
+  const successorIsLocal = meta?.successorIsLocal === true;
   send({
     type: 'thinking_superseded', sessionId, turnId: turn.turnId,
     ...(turn.dispatchAttempt !== undefined ? { dispatchAttempt: turn.dispatchAttempt } : {}),
+    ...(!successorIsLocal && meta?.successorTurnId ? { successorTurnId: meta.successorTurnId } : {}),
+    ...(!successorIsLocal && meta?.successorDispatchAttempt !== undefined
+      ? { successorDispatchAttempt: meta.successorDispatchAttempt }
+      : {}),
+    ...(successorIsLocal ? { successorIsLocal: true as const } : {}),
   });
   if (ownsThinking) resetThinkingChannel();
 }
 codexBridgeQueue.setCotSupersededObserver(observeCodexCotSuperseded);
+/** Causality tracker for Lark-originated raw rotation commands armed only at
+ *  actual PTY write time (`deliverRawInput`), consumed FIFO one-shot per
+ *  observed rotation so non-rotating, deferred, or failed commands never mask
+ *  local-terminal or cross-topic rotations. */
+const sessionRotationOrigins = new SessionRotationOriginTracker();
+let activeRotationOriginContext: { origin: ArmedSessionRotationOrigin | undefined } | undefined;
+function resolveRecentRotationSupersededMeta(
+  retiredTurnId?: string,
+  retiredMarkTimeMs?: number,
+): { supersededByTurnId?: string; supersededByLocal?: true } | undefined {
+  return resolveRotationSupersededMeta(
+    activeRotationOriginContext?.origin,
+    retiredTurnId,
+    retiredMarkTimeMs,
+  );
+}
 let codexBridgeWatcher: FSWatcher | null = null;
 let codexBridgeTimer: NodeJS.Timeout | null = null;
 let ompQuietCandidateKey: string | undefined;
@@ -25412,6 +25467,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
               sessionId,
               chatId,
               rootMessageId: lastInitConfig?.rootMessageId,
+              turnId: turn.replyAnchorTurnId,
             }, marker);
           }),
         };
@@ -26523,6 +26579,19 @@ function ompBridgeState(): OmpTranscriptState {
  *  flush may refuse waiting narration; detach alone cannot settle that owner,
  *  especially when adopt's next input has a different sourceTurnId. */
 function retireAntigravityBridgeTurn(): void {
+  const previousRotationOriginContext = typeof activeRotationOriginContext !== 'undefined'
+    ? activeRotationOriginContext
+    : undefined;
+  const claimedRotationOrigin = typeof sessionRotationOrigins !== 'undefined'
+    ? sessionRotationOrigins.consumeForRotation({
+        cliId: 'antigravity',
+        cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+        now: Date.now(),
+        reason: 'new',
+        previousRolloutPath: codexBridgeRolloutPath,
+      })
+    : undefined;
+  activeRotationOriginContext = { origin: claimedRotationOrigin };
   const settleRetiredOwner = () => {
     // The drain itself may discover a queued input or advance to another input
     // in the retired log. Select its remaining owner after that attribution.
@@ -26541,19 +26610,23 @@ function retireAntigravityBridgeTurn(): void {
     emitReadyCodexTurns();
   };
   try {
-    codexBridgeIngest({
-      flushAntigravityTrailingFinal: true,
-      retireAntigravityPendingTurns: true,
-    });
-  } catch (err: any) {
-    // Post-ingest hooks can fail after the old owner became visible. Still
-    // settle it before the caller detaches, without masking the original error.
-    try { settleRetiredOwner(); } catch (settleErr: any) {
-      log(`Antigravity retirement settlement failed after ${err.message}: ${settleErr.message}`);
+    try {
+      codexBridgeIngest({
+        flushAntigravityTrailingFinal: true,
+        retireAntigravityPendingTurns: true,
+      });
+    } catch (err: any) {
+      // Post-ingest hooks can fail after the old owner became visible. Still
+      // settle it before the caller detaches, without masking the original error.
+      try { settleRetiredOwner(); } catch (settleErr: any) {
+        log(`Antigravity retirement settlement failed after ${err.message}: ${settleErr.message}`);
+      }
+      throw err;
     }
-    throw err;
+    settleRetiredOwner();
+  } finally {
+    activeRotationOriginContext = previousRotationOriginContext;
   }
-  settleRetiredOwner();
 }
 
 /** An authoritative startup id corrects an early sibling bind for the SAME
@@ -27591,6 +27664,14 @@ function codexBridgeStartTimer(): void {
                 } catch (err: any) {
                   log(`Antigravity late-rotation bridge drain failed: ${err.message}`);
                 }
+              } else if (typeof sessionRotationOrigins !== 'undefined') {
+                sessionRotationOrigins.consumeForRotation({
+                  cliId: 'antigravity',
+                  cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+                  now: Date.now(),
+                  reason: 'new',
+                  previousRolloutPath: codexBridgeRolloutPath,
+                });
               }
               log(`Antigravity bridge late-rotated ${codexBridgeRolloutPath ?? '?'} → ${action.path}`);
               codexBridgeDetachFile();
@@ -28742,7 +28823,7 @@ function acknowledgeAuthoritativeAntigravityInputConsumed(): void {
  *  Structured Bridge can never drift onto different conversations. */
 function applyAuthoritativeAntigravitySessionId(
   cliSessionId: string,
-  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number; receiptAuthority?: boolean } = {},
+  options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number; confirmedSubmitStartedAtMs?: number; receiptAuthority?: boolean } = {},
 ): void {
   if (!cliSessionId) return;
   if (cliAdapter?.runnerFramedInput) return;
@@ -29277,6 +29358,7 @@ function noteTraexProcessFileSource(pid: number): void {
 function codexBridgeNotifyCliSessionId(
   cliSessionId: string,
   options: { preserveLiveTurn?: boolean; tryRebindLiveTurn?: boolean; adoptRotationStartMs?: number;
+    confirmedSubmitStartedAtMs?: number;
     transcriptFloorOffset?: number; transcriptFloorPath?: string; transcriptFloorFileIdentity?: string } = {},
 ): void {
   if (lastInitConfig?.cliId === 'cursor' && cursorHcLaunch) return;
@@ -29597,6 +29679,15 @@ function codexBridgeNotifyCliSessionId(
       if (pendingMatchesReport) {
         codexBridgePendingSessionId = undefined;
         antigravityPendingRebind = false;
+        const confirmedAfterMs = options.confirmedSubmitStartedAtMs ?? options.adoptRotationStartMs;
+        if (confirmedAfterMs !== undefined && typeof sessionRotationOrigins !== 'undefined') {
+          sessionRotationOrigins.disarmUnrotated({
+            cliId: 'antigravity',
+            cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+            currentRolloutPath: codexBridgeRolloutPath,
+            maxArmedAtMs: confirmedAfterMs,
+          });
+        }
       }
       return;
     }
@@ -29641,6 +29732,14 @@ function codexBridgeNotifyCliSessionId(
           } catch (err: any) {
             log(`Antigravity pre-rotation bridge drain failed: ${err.message}`);
           }
+        } else if (typeof sessionRotationOrigins !== 'undefined') {
+          sessionRotationOrigins.consumeForRotation({
+            cliId: 'antigravity',
+            cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+            now: Date.now(),
+            reason: 'new',
+            previousRolloutPath: codexBridgeRolloutPath,
+          });
         }
         log(`Antigravity bridge rebound ${codexBridgeRolloutPath ?? '?'} → ${action.path}`);
         const attachMode = codexBridgeQueue.peek().length === 0
@@ -29847,9 +29946,23 @@ function flushPiSessionPersistencePending(): void {
  *  Returns true when at least one old-generation owner was forcibly retired. */
 function retirePiBridgeTurnBeforeRotation(
   previousPath: string,
-  rotation: Pick<PiActiveSessionState, 'updatedAtMs'> & { stateFileMtimeMs?: number } = {},
+  rotation: Pick<PiActiveSessionState, 'updatedAtMs' | 'reason'> & { stateFileMtimeMs?: number } = {},
 ): boolean {
   piRotationReconciling = true;
+  const previousRotationOriginContext = typeof activeRotationOriginContext !== 'undefined'
+    ? activeRotationOriginContext
+    : undefined;
+  const claimedRotationOrigin = typeof sessionRotationOrigins !== 'undefined'
+    ? sessionRotationOrigins.consumeForRotation({
+        cliId: 'pi',
+        cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+        now: Date.now(),
+        reason: rotation.reason,
+        previousRolloutPath: previousPath,
+        previousSessionId: typeof piSessionIdFromPath === 'function' ? piSessionIdFromPath(previousPath) : undefined,
+      })
+    : undefined;
+  activeRotationOriginContext = { origin: claimedRotationOrigin };
   try {
   let retiredOpenTurn = false;
   const belongsToOutgoingSession = (turn: CodexPendingTurn): boolean => {
@@ -29908,7 +30021,18 @@ function retirePiBridgeTurnBeforeRotation(
       const dropped = dropStructuredPendingTurn(queued.turnId, queued.dispatchAttempt);
       if (!dropped) continue;
       retiredOpenTurn = true;
-      emitTurnTerminal(queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt);
+      const rotationMeta = typeof resolveRecentRotationSupersededMeta === 'function'
+        ? resolveRecentRotationSupersededMeta(queued.turnId, queued.markTimeMs)
+        : undefined;
+      if (rotationMeta) {
+        emitTurnTerminal(
+          queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt,
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+          rotationMeta,
+        );
+      } else {
+        emitTurnTerminal(queued.turnId, 'ambiguous', 'pi_session_rotated', queued.dispatchAttempt);
+      }
     }
   };
   const remarkIncomingOwners = () => {
@@ -29968,6 +30092,7 @@ function retirePiBridgeTurnBeforeRotation(
   resetPiPendingTurnState(previousPath);
   return retiredOpenTurn;
   } finally {
+    activeRotationOriginContext = previousRotationOriginContext;
     piRotationReconciling = false;
   }
 }
@@ -30027,11 +30152,13 @@ function maybeFollowPiSessionRotation(): void {
   });
 
   let retiredOpenTurn = false;
+  let consumedRotationOrigin = false;
   if (action.kind === 'attach-or-rotate') {
     const previousPath = codexBridgeRolloutPath;
     if (action.detachCurrent && codexBridgeRolloutPath) {
       if (typeof armPendingArgvOpeningPromptCatalog === 'function') armPendingArgvOpeningPromptCatalog(undefined);
       retiredOpenTurn = retirePiBridgeTurnBeforeRotation(codexBridgeRolloutPath, { ...observed, stateFileMtimeMs });
+      consumedRotationOrigin = true;
       codexBridgeDetachFile();
     }
     codexBridgePendingSessionId = undefined;
@@ -30045,6 +30172,7 @@ function maybeFollowPiSessionRotation(): void {
     if (action.detachCurrent && codexBridgeRolloutPath) {
       if (typeof armPendingArgvOpeningPromptCatalog === 'function') armPendingArgvOpeningPromptCatalog(undefined);
       retiredOpenTurn = retirePiBridgeTurnBeforeRotation(codexBridgeRolloutPath, { ...observed, stateFileMtimeMs });
+      consumedRotationOrigin = true;
       codexBridgeDetachFile();
     }
     codexBridgePendingSessionId = action.sessionId;
@@ -30053,6 +30181,18 @@ function maybeFollowPiSessionRotation(): void {
     piPendingSessionOffset = action.fromOffset;
     log(`Pi session rotated${observed?.reason ? ` (${observed.reason})` : ''}: ${previousPath ?? 'unbound'} → pending ${action.sessionId}`);
     codexBridgeStartTimer();
+  }
+  if (!consumedRotationOrigin
+    && (action.kind === 'attach-or-rotate' || action.kind === 'wait-pending')
+    && observed?.reason && observed.reason !== 'startup'
+    && typeof sessionRotationOrigins !== 'undefined') {
+    sessionRotationOrigins.consumeForRotation({
+      cliId: 'pi',
+      cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+      now: Date.now(),
+      reason: observed.reason,
+      previousSessionId: resumeTargetSessionId,
+    });
   }
 
   if (action.persistSessionId) {
@@ -32639,6 +32779,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     ? remaining[0].markTimeMs
     : undefined;
   const supersededFinalDeliveredTurns = new Set<(typeof ready)[number]>();
+  const supersededFinalSourceByTurn = new Map<(typeof ready)[number], string>();
   const foldedHostFinalDeliveredTurns = new Set<(typeof ready)[number]>();
   const erroredSupersededHostTurns = new Set<(typeof ready)[number]>();
   // Codex PTY folds several gateway requests into one native execution. The
@@ -32814,7 +32955,11 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       && typeof attributableSupersededFinalMarkers === 'function'
       ? attributableSupersededFinalMarkers(gateInput, nextBoundaryMs, markers)
       : [];
-    if (supersededFinalMarkers.length > 0) supersededFinalDeliveredTurns.add(turn);
+    if (supersededFinalMarkers.length > 0) {
+      supersededFinalDeliveredTurns.add(turn);
+      const sourceTurnId = supersededFinalMarkers.at(-1)?.turnId;
+      if (sourceTurnId) supersededFinalSourceByTurn.set(turn, sourceTurnId);
+    }
     if (turn.steeredMidTurn && turn.sourceTurnId && turn.supersededTurns?.length
       && lastInitConfig?.cliId === 'codex' && lastInitConfig.apiOnly === true
       && lastInitConfig.chatId?.startsWith('http_async_') && gatewayMergedTurnsEnabled()
@@ -33145,15 +33290,22 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // Publish the answer once on the surviving trigger. The gateway receives
       // the other triggers' host link before their completion becomes visible.
       // A failed execution must fail every member, even after a partial send.
+      const mergedSupersededSource = supersededFinalSourceByTurn.get(turn);
+      const mergedSupersededMeta = supersededFinalDeliveredTurns.has(turn)
+        ? {
+            supersededFinalDelivered: true as const,
+            ...(mergedSupersededSource ? { supersededFinalSourceTurnId: mergedSupersededSource } : {}),
+          }
+        : {};
       if (structuredNativeTurnId) {
         emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
           undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
-          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) },
+          { absorbedTurnIds: merged.members, ...mergedSupersededMeta },
           undefined, true, structuredNativeTurnId);
       } else {
         emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
           undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
-          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) });
+          { absorbedTurnIds: merged.members, ...mergedSupersededMeta });
       }
       for (const member of merged.members) {
         emitTurnTerminal(member, status, turn.terminalErrorCode, undefined,
@@ -33193,6 +33345,39 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       }
       continue;
     }
+    const terminalErrorCode = erroredSupersededHostTurns.has(turn)
+      ? 'structured_turn_aborted'
+      : turn.terminalErrorCode;
+    const supersededOriginMeta = (() => {
+      if (turn.terminalStatus !== 'ambiguous') return undefined;
+      if (terminalErrorCode !== 'grok_turn_cancelled'
+        && terminalErrorCode !== 'antigravity_turn_superseded'
+        && terminalErrorCode !== 'antigravity_conversation_retired'
+        && terminalErrorCode !== 'pi_session_rotated') {
+        return undefined;
+      }
+      if (terminalErrorCode === 'pi_session_rotated' || terminalErrorCode === 'antigravity_conversation_retired') {
+        return typeof resolveRecentRotationSupersededMeta === 'function'
+          ? resolveRecentRotationSupersededMeta(turn.turnId, turn.markTimeMs)
+          : undefined;
+      }
+      const following = [...ready.slice(i + 1), ...remaining];
+      const nextTurn = following[0];
+      if (nextTurn) {
+        if (nextTurn.isLocal || nextTurn.isScheduled
+          || nextTurn.turnId.startsWith('local-')
+          || nextTurn.turnId.startsWith('codex-local-')
+          || nextTurn.turnId.startsWith('scheduled-')) {
+          return { supersededByLocal: true as const };
+        }
+        if (nextTurn.turnId && nextTurn.turnId !== turn.turnId
+          && (!nextTurn.terminalStatus || nextTurn.terminalStatus === 'completed')) {
+          return { supersededByTurnId: nextTurn.turnId };
+        }
+        return undefined;
+      }
+      return undefined;
+    })();
     if (
       turn.terminalStatus
       && turn.terminalStatus !== 'completed'
@@ -33201,15 +33386,22 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // The provider's sanitized error summary and retryability.
       if (structuredNativeTurnId) {
         emitTurnTerminal(
-          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          turn.turnId, turn.terminalStatus, terminalErrorCode, turn.dispatchAttempt,
           nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
           turn.terminalRetryable, undefined, turn.terminalErrorSummary,
-          undefined, undefined, undefined, undefined, undefined, true,
+          undefined, undefined, undefined, supersededOriginMeta, undefined, true,
           structuredNativeTurnId,
+        );
+      } else if (supersededOriginMeta) {
+        emitTurnTerminal(
+          turn.turnId, turn.terminalStatus, terminalErrorCode, turn.dispatchAttempt,
+          nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+          turn.terminalRetryable, undefined, turn.terminalErrorSummary,
+          undefined, undefined, undefined, supersededOriginMeta,
         );
       } else {
         emitTurnTerminal(
-          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          turn.turnId, turn.terminalStatus, terminalErrorCode, turn.dispatchAttempt,
           nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
           turn.terminalRetryable, undefined, turn.terminalErrorSummary,
         );
@@ -33219,13 +33411,17 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const outputDisposition = nothingToSendTurns.has(turn) ? 'nothing_to_send'
       : !turn.isLocal && !turn.finalText?.trim() && frozenImReplyTurn(turn.turnId) ? 'empty_answer'
       : undefined;
+    const supersededFinalSourceTurnId = supersededFinalSourceByTurn.get(turn);
     const supersededFinalMeta = supersededFinalDeliveredTurns.has(turn)
       && (!turn.terminalStatus || turn.terminalStatus === 'completed')
-      ? { supersededFinalDelivered: true as const }
+      ? {
+          supersededFinalDelivered: true as const,
+          ...(supersededFinalSourceTurnId ? { supersededFinalSourceTurnId } : {}),
+        }
       : undefined;
-    const terminalErrorCode = erroredSupersededHostTurns.has(turn)
-      ? 'structured_turn_aborted'
-      : turn.terminalErrorCode;
+    const terminalMergedMeta = supersededFinalMeta || supersededOriginMeta
+      ? { ...(supersededFinalMeta ?? {}), ...(supersededOriginMeta ?? {}) }
+      : undefined;
     if (structuredNativeTurnId) {
       emitTurnTerminal(
         turn.turnId,
@@ -33239,12 +33435,12 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         undefined,
         undefined,
         undefined,
-        supersededFinalMeta,
+        terminalMergedMeta,
         undefined,
         true,
         structuredNativeTurnId,
       );
-    } else if (supersededFinalMeta) {
+    } else if (terminalMergedMeta) {
       emitTurnTerminal(
         turn.turnId,
         turn.terminalStatus ?? 'completed',
@@ -33257,7 +33453,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         undefined,
         undefined,
         undefined,
-        supersededFinalMeta,
+        terminalMergedMeta,
       );
     } else {
       emitTurnTerminal(
@@ -33360,6 +33556,8 @@ function stopCodexBridge(): void {
   piSessionPersistencePending = undefined;
   piSessionPersistenceOwner = undefined;
   if (typeof piSessionPersistenceOwners !== 'undefined') piSessionPersistenceOwners.reset();
+  if (typeof sessionRotationOrigins !== 'undefined') sessionRotationOrigins.reset();
+  activeRotationOriginContext = undefined;
   grokBridgePidProbeLastMs = 0;
   traexBridgePidProbeLastMs = 0;
   traexFileSourceLogKey = undefined;
@@ -43410,6 +43608,21 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   if (typeof settlePendingLocalPassthroughTurns === 'function') {
     settlePendingLocalPassthroughTurns();
   }
+  if (typeof structuredBridgeIs === 'function' && structuredBridgeIs('pi')
+    && typeof sessionRotationOrigins !== 'undefined') {
+    if (typeof maybeFollowPiSessionRotation === 'function' && !piRotationReconciling) {
+      try { maybeFollowPiSessionRotation(); } catch { /* best-effort reconcile before disarm */ }
+    }
+    const piObserved = typeof readFreshPiSessionState === 'function' ? readFreshPiSessionState() : undefined;
+    const currentSid = typeof currentPiObservedSessionId === 'function' ? currentPiObservedSessionId() : undefined;
+    sessionRotationOrigins.disarmUnrotated({
+      cliId: 'pi',
+      cliSpawnGeneration: typeof cliSpawnGeneration === 'number' ? cliSpawnGeneration : 0,
+      ...(currentSid ? { currentSessionId: currentSid } : {}),
+      ...(codexBridgeRolloutPath ? { currentRolloutPath: codexBridgeRolloutPath } : {}),
+      ...(piObserved?.updatedAtMs !== undefined ? { observedRotationAtMs: piObserved.updatedAtMs } : {}),
+    });
+  }
   if (onlyloopsQueueDrainConfirmed) {
     if (typeof onlyloopsRunnerState !== 'undefined') {
       onlyloopsRunnerState.activeTurn = undefined;
@@ -48880,7 +49093,13 @@ async function flushPending(): Promise<void> {
       if (result?.cliSessionId) {
         if (lastInitConfig?.cliId === 'antigravity' && !cliAdapter?.runnerFramedInput) {
           const preserveLiveTurn = shouldPreserveAntigravitySubmittedTurn(bridgeTurnId);
-          applyAuthoritativeAntigravitySessionId(result.cliSessionId, preserveLiveTurn ? { preserveLiveTurn: true } : {});
+          const confirmedSubmitStartedAtMs = inputDeliveryEvidence.writeStartedAtMs({
+            turnId: item.turnId, dispatchAttempt: item.dispatchAttempt, cliGeneration: cliSpawnGeneration,
+          });
+          applyAuthoritativeAntigravitySessionId(result.cliSessionId, {
+            ...(preserveLiveTurn ? { preserveLiveTurn: true } : {}),
+            ...(confirmedSubmitStartedAtMs !== undefined ? { confirmedSubmitStartedAtMs } : {}),
+          });
         } else {
           persistCliSessionId(result.cliSessionId);
           // First successful Codex submit also reveals the rollout path.
@@ -59703,6 +59922,8 @@ async function spawnCliBody(
   piSessionPersistencePending = undefined;
   piSessionPersistenceOwner = undefined;
   if (typeof piSessionPersistenceOwners !== 'undefined') piSessionPersistenceOwners.reset();
+  if (typeof sessionRotationOrigins !== 'undefined') sessionRotationOrigins.reset();
+  activeRotationOriginContext = undefined;
   if (cfg.cliId === 'pi' && !cfg.adoptMode && !isRemoteBackendType(effectiveBackendType)) {
     // A later sandbox migration may need the previous directory even when
     // the preceding generation used a plain PTY.
@@ -67127,6 +67348,9 @@ function emitTurnTerminal(
     absorbedIntoDispatchAttempt?: number;
     absorbedCoverage?: AbsorbedTurnCoverage;
     supersededFinalDelivered?: true;
+    supersededFinalSourceTurnId?: string;
+    supersededByTurnId?: string;
+    supersededByLocal?: true;
   },
   remoteMeta?: {
     recoveredRemoteTurn?: true;
@@ -67285,6 +67509,9 @@ function emitTurnTerminal(
       ...(mergedTurnMeta.absorbedCoverage ? { absorbedCoverage: mergedTurnMeta.absorbedCoverage } : {}),
     } : {}),
     ...(mergedTurnMeta?.supersededFinalDelivered ? { supersededFinalDelivered: true as const } : {}),
+    ...(mergedTurnMeta?.supersededFinalSourceTurnId ? { supersededFinalSourceTurnId: mergedTurnMeta.supersededFinalSourceTurnId } : {}),
+    ...(mergedTurnMeta?.supersededByTurnId ? { supersededByTurnId: mergedTurnMeta.supersededByTurnId } : {}),
+    ...(mergedTurnMeta?.supersededByLocal ? { supersededByLocal: true as const } : {}),
     ...(remoteMeta?.recoveredRemoteTurn ? { recoveredRemoteTurn: true as const } : {}),
     ...(remoteMeta?.failureAfterFinalDelivered ? { failureAfterFinalDelivered: true as const } : {}),
   };

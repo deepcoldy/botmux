@@ -137,10 +137,16 @@ const PRE_EXECUTION_ERROR_CODES: ReadonlySet<string> = new Set([
 export interface TurnFailureNoticeInput {
   status: FailureNoticeStatus;
   errorCode?: string;
+  /** Whether this turn's own conversation genuinely has an active or completed
+   *  follow-up that owns delivery from here. When explicitly `false`,
+   *  superseded-by-newer-input codes must NOT stay silent or render as
+   *  "continued in a later message". Omitted preserves standalone policy calls. */
+  hasSameConversationFollowUp?: boolean;
 }
 
 /** Whether this terminal is an `ambiguous` turn explicitly superseded by newer input. */
 export function isSupersededByNewerInputFailure(turn: TurnFailureNoticeInput): boolean {
+  if (turn.hasSameConversationFollowUp === false) return false;
   return turn.status === 'ambiguous'
     && turn.errorCode !== undefined
     && SUPERSEDED_BY_NEWER_INPUT_ERROR_CODES.has(turn.errorCode);
