@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { applyInlineMentions } from '../src/im/lark/inline-mentions.js';
 import {
   acceptedDispatchBotAppIds,
   activeConversationBotOpenIds,
@@ -162,7 +163,7 @@ describe('prototype key isolation and duplicate botName fail-closed', () => {
       convoBotAppIds: new Set(),
     });
     expect(result.mentions).toEqual([]);
-    expect(result.unresolved).toEqual(['constructor', 'toString', 'valueOf']);
+    expect([...result.unresolved].sort()).toEqual(['constructor', 'toString', 'valueOf']);
   });
 
   it('handles null or blank crossRef entries safely in resolveProseBotMentions and activeConversationBotOpenIds', () => {
@@ -283,6 +284,55 @@ describe('prototype key isolation and duplicate botName fail-closed', () => {
       crossRef: { [left]: 'ou_a', [right]: 'ou_b' },
     });
     expect(active).toEqual(new Set());
+  });
+
+  it('keeps a longer prefix name authoritative and never falls back to a shorter alias', () => {
+    const entries = [
+      { larkAppId: 'cli_short', botName: 'Claude', cliId: 'claude' },
+      { larkAppId: 'cli_long', botName: 'Claude-Code', cliId: 'claude-code' },
+    ];
+    const crossRef = { Claude: 'ou_short', 'Claude-Code': 'ou_long' };
+
+    const longResult = resolveProseBotMentions({
+      text: '@Claude-Code hi',
+      botEntries: entries,
+      crossRef,
+      selfAppId: 'cli_self',
+      convoBotAppIds: new Set(),
+    });
+    expect(longResult.mentions).toEqual([{ open_id: 'ou_long', name: 'Claude-Code' }]);
+    expect(longResult.unresolved).toEqual([]);
+    expect(applyInlineMentions('@Claude-Code hi', longResult.mentions).text)
+      .toBe('<at id=ou_long></at> hi');
+
+    const shortResult = resolveProseBotMentions({
+      text: '@Claude hi',
+      botEntries: entries,
+      crossRef,
+      selfAppId: 'cli_self',
+      convoBotAppIds: new Set(),
+    });
+    expect(shortResult.mentions).toEqual([{ open_id: 'ou_short', name: 'Claude' }]);
+  });
+
+  it('does not fall back to a shorter prefix when the longest name is ambiguous', () => {
+    const result = resolveProseBotMentions({
+      text: '@Claude-Code hi',
+      botEntries: [
+        { larkAppId: 'cli_short', botName: 'Claude', cliId: 'claude' },
+        { larkAppId: 'cli_long_a', botName: 'Claude-Code', cliId: 'claude-code-a' },
+        { larkAppId: 'cli_long_b', botName: 'Claude-Code', cliId: 'claude-code-b' },
+      ],
+      crossRef: {
+        Claude: 'ou_short',
+        'Claude-Code': 'ou_long',
+      },
+      selfAppId: 'cli_self',
+      convoBotAppIds: new Set(),
+    });
+    expect(result.mentions).toEqual([]);
+    expect(result.unresolved).toContain('Claude-Code');
+    expect(result.unresolved).not.toContain('Claude');
   });
 });
 
@@ -500,10 +550,10 @@ describe('recordDispatchInputCommit burst retention, monotonicity & key safety',
     expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(10), dispatchAttempt: 2 });
     // A higher attempt is authoritative even when the clock moved backwards.
     expect(recordDispatchInputCommit(session, 'om_mono', 5, at(5), 3)).toBe(true);
-    expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(5), dispatchAttempt: 3 });
+    expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(10), dispatchAttempt: 3 });
     expect(recordDispatchInputCommit(session, 'om_mono', 5, at(11), 2)).toBe(false);
     expect(recordDispatchInputCommit(session, 'om_mono', 5, at(11))).toBe(false);
-    expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(5), dispatchAttempt: 3 });
+    expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(10), dispatchAttempt: 3 });
     // Equal attempt still follows timestamp monotonicity.
     expect(recordDispatchInputCommit(session, 'om_mono', 5, at(4), 3)).toBe(false);
     expect(recordDispatchInputCommit(session, 'om_mono', 5, at(12), 3)).toBe(true);
@@ -512,7 +562,7 @@ describe('recordDispatchInputCommit burst retention, monotonicity & key safety',
     // An attemptless receipt can be upgraded by a later explicit attempt.
     expect(recordDispatchInputCommit(session, 'om_upgrade', 5, at(10))).toBe(true);
     expect(recordDispatchInputCommit(session, 'om_upgrade', 5, at(5), 2)).toBe(true);
-    expect(session.dispatchInputReceipts?.om_upgrade).toMatchObject({ committedAt: at(5), dispatchAttempt: 2 });
+    expect(session.dispatchInputReceipts?.om_upgrade).toMatchObject({ committedAt: at(10), dispatchAttempt: 2 });
 
     // Invalid dispatchAttempt values are rejected.
     for (const badAttempt of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
@@ -529,7 +579,38 @@ describe('recordDispatchInputCommit burst retention, monotonicity & key safety',
     expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, at(11))).toBe(false);
     expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, at(5), 3)).toBe(true);
     expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, at(11), 2)).toBe(false);
-    expect(saSession.superAgentInputReceipts?.['sa-mono']).toMatchObject({ committedAt: at(5), dispatchAttempt: 3 });
+    expect(saSession.superAgentInputReceipts?.['sa-mono']).toMatchObject({ committedAt: at(10), dispatchAttempt: 3 });
+  });
+
+  it('keeps acceptance valid after a higher attempt upgrades an older wall clock', () => {
+    const at = (second: number) => `2026-07-14T09:00:${String(second).padStart(2, '0')}.000Z`;
+    const session: DispatchAcceptanceSession = {
+      larkAppId: 'cli_worker',
+      chatId: 'oc_target',
+      rootMessageId: 'om_seed',
+      status: 'active',
+      pid: 1234,
+      workerGeneration: 5,
+    };
+    const accept = (turnId: string) => acceptedDispatchBotAppIds({
+      sessions: [session],
+      targetAppIds: ['cli_worker'],
+      chatId: 'oc_target',
+      threadRootId: 'om_seed',
+      turnId,
+      notBeforeMs: Date.parse(at(10)),
+      isWorkerAlive: () => true,
+    });
+
+    expect(recordDispatchInputCommit(session, 'om_attempt', 5, at(10), 1)).toBe(true);
+    expect(accept('om_attempt')).toEqual(['cli_worker']);
+    expect(recordDispatchInputCommit(session, 'om_attempt', 5, at(5), 2)).toBe(true);
+    expect(accept('om_attempt')).toEqual(['cli_worker']);
+
+    expect(recordDispatchInputCommit(session, 'om_upgrade', 5, at(10))).toBe(true);
+    expect(accept('om_upgrade')).toEqual(['cli_worker']);
+    expect(recordDispatchInputCommit(session, 'om_upgrade', 5, at(5), 1)).toBe(true);
+    expect(accept('om_upgrade')).toEqual(['cli_worker']);
   });
 
   it('rejects prototype-reserved turnIds, inherited replyTargets, and blank rootMessageId', () => {

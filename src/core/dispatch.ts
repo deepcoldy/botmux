@@ -845,6 +845,22 @@ function shouldRejectReceiptUpdate(
   return existingMs > committedAtMs;
 }
 
+function monotonicReceiptCommittedAt(
+  existing: { committedAt?: string } | undefined,
+  incomingCommittedAt: string,
+  committedAtMs: number,
+): string {
+  const existingMs = typeof existing?.committedAt === 'string'
+    ? Date.parse(existing.committedAt)
+    : Number.NaN;
+  // A higher attempt can arrive after clock rollback. Keep the acceptance
+  // watermark monotonic by retaining the later valid observation time.
+  if (Number.isFinite(existingMs) && existingMs > committedAtMs && typeof existing?.committedAt === 'string') {
+    return existing.committedAt;
+  }
+  return incomingCommittedAt;
+}
+
 function compareReceiptEntries<T extends { committedAt?: string }>(
   a: [string, T],
   b: [string, T],
@@ -933,11 +949,14 @@ export function recordDispatchInputCommit(
     ) {
       return false;
     }
+    const effectiveCommittedAt = monotonicReceiptCommittedAt(
+      existingSuperAgent, committedAt, committedAtMs,
+    );
     session.superAgentInputReceipts = buildBoundedReceiptMap(
       session.superAgentInputReceipts,
       exactTurnId,
       {
-        committedAt,
+        committedAt: effectiveCommittedAt,
         workerGeneration,
         ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
       },
@@ -957,12 +976,15 @@ export function recordDispatchInputCommit(
   ) {
     return false;
   }
+  const effectiveCommittedAt = monotonicReceiptCommittedAt(
+    existingReceipt, committedAt, committedAtMs,
+  );
   session.dispatchInputReceipts = buildBoundedReceiptMap(
     session.dispatchInputReceipts,
     exactTurnId,
     {
       rootMessageId,
-      committedAt,
+      committedAt: effectiveCommittedAt,
       workerGeneration,
       ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
     },
@@ -1150,9 +1172,6 @@ export function resolveProseBotMentions(input: {
   const validEntries = Array.isArray(input.botEntries)
     ? input.botEntries.filter((entry): entry is BotMentionEntry => !!entry && typeof entry === 'object')
     : [];
-  const sortedEntries = [...validEntries].sort(
-    (a, b) => (b.botName?.length ?? 0) - (a.botName?.length ?? 0),
-  );
   const selfAliases = new Set(
     validEntries
       .filter(entry => entry.larkAppId === input.selfAppId)
@@ -1160,41 +1179,15 @@ export function resolveProseBotMentions(input: {
       .filter((name): name is string => !!name)
       .map(name => name.toLowerCase()),
   );
-  const patternCache = new Map<string, RegExp>();
-  const mentionPattern = (name: string): RegExp => {
-    let pattern = patternCache.get(name);
-    if (!pattern) {
-      pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![\\p{L}\\p{N}_])`, 'iu');
-      patternCache.set(name, pattern);
-    }
-    return pattern;
+  type MentionCandidate = {
+    start: number;
+    end: number;
+    entry: BotMentionEntry;
+    appKey: string;
   };
-  // Compare the actual matched token against every eligible alias. A plain
-  // toLowerCase() grouping misses Unicode case-fold equivalents (s/ſ, σ/ς,
-  // µ/μ) that the /iu scanner can match; this keeps ambiguity fail-closed.
-  const matchingAppIdsForToken = (token: string): Set<string> => {
-    const appIds = new Set<string>();
-    validEntries.forEach((candidate, index) => {
-      const aliases = eligibleAutoMentionAliases({
-        botName: candidate.botName ?? undefined,
-        cliId: candidate.cliId ?? undefined,
-        larkAppId: candidate.larkAppId ?? undefined,
-        selfAliases,
-        convoBotAppIds: input.convoBotAppIds,
-      });
-      if (candidate.larkAppId === input.selfAppId && candidate.botName) aliases.push(candidate.botName);
-      if (aliases.some(alias => mentionPattern(alias).test(token))) {
-        appIds.add(candidate.larkAppId ? `app:${candidate.larkAppId}` : `anon:${index}`);
-      }
-    });
-    return appIds;
-  };
-  const mentioned = new Set(input.alreadyMentioned);
-  const mentions: Array<Required<OutgoingMention>> = [];
-  const unresolved: string[] = [];
-  const unresolvedSet = new Set<string>();
-  for (const entry of sortedEntries) {
-    if (!entry.botName || entry.larkAppId === input.selfAppId) continue;
+  const candidates: MentionCandidate[] = [];
+  validEntries.forEach((entry, index) => {
+    if (!entry.botName || entry.larkAppId === input.selfAppId) return;
     const names = eligibleAutoMentionAliases({
       botName: entry.botName,
       cliId: entry.cliId ?? undefined,
@@ -1202,25 +1195,63 @@ export function resolveProseBotMentions(input: {
       selfAliases,
       convoBotAppIds: input.convoBotAppIds,
     });
+    const appKey = entry.larkAppId ? `app:${entry.larkAppId}` : `anon:${index}`;
     for (const name of names) {
-      const match = mentionPattern(name).exec(textForBotScan);
-      if (!match) continue;
-      const isAmbiguousName = matchingAppIdsForToken(match[0]).size > 1;
-      const senderScopedId = isAmbiguousName
-        ? undefined
-        : readOwnValidMentionOpenId(input.crossRef, entry.botName);
-      if (!senderScopedId) {
-        if (!unresolvedSet.has(entry.botName)) {
-          unresolvedSet.add(entry.botName);
-          unresolved.push(entry.botName);
-        }
-        break;
+      const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![\\p{L}\\p{N}_])`, 'giu');
+      for (const match of textForBotScan.matchAll(pattern)) {
+        const start = match.index ?? 0;
+        candidates.push({ start, end: start + match[0].length, entry, appKey });
       }
-      if (mentioned.has(senderScopedId)) break;
-      mentions.push({ open_id: senderScopedId, name: entry.botName });
-      mentioned.add(senderScopedId);
-      break;
     }
+  });
+
+  const groups = new Map<number, MentionCandidate[]>();
+  for (const candidate of candidates) {
+    const group = groups.get(candidate.start);
+    if (group) group.push(candidate);
+    else groups.set(candidate.start, [candidate]);
+  }
+
+  const mentioned = new Set(input.alreadyMentioned);
+  const blockedAppKeys = new Set<string>();
+  const mentions: Array<Required<OutgoingMention>> = [];
+  const unresolved: string[] = [];
+  const unresolvedSet = new Set<string>();
+  for (const start of [...groups.keys()].sort((a, b) => a - b)) {
+    const group = groups.get(start)!;
+    // A shorter prefix can match before a longer name (`@Claude-Code` also
+    // matches `@Claude`). Keep only the longest alias at this position; an
+    // ambiguous longest match must not fall back to that short prefix.
+    const maxEnd = Math.max(...group.map(candidate => candidate.end));
+    const longest = group.filter(candidate => candidate.end === maxEnd);
+    const appIds = new Set(longest.map(candidate => candidate.appKey));
+    if (appIds.size > 1) {
+      for (const appKey of appIds) blockedAppKeys.add(appKey);
+      for (const candidate of longest) {
+        const name = candidate.entry.botName!;
+        if (!unresolvedSet.has(name)) {
+          unresolvedSet.add(name);
+          unresolved.push(name);
+        }
+      }
+      continue;
+    }
+
+    const chosen = longest[0]!.entry;
+    const chosenAppKey = longest[0]!.appKey;
+    if (blockedAppKeys.has(chosenAppKey)) continue;
+    const senderScopedId = readOwnValidMentionOpenId(input.crossRef, chosen.botName!);
+    if (!senderScopedId) {
+      const name = chosen.botName!;
+      if (!unresolvedSet.has(name)) {
+        unresolvedSet.add(name);
+        unresolved.push(name);
+      }
+      continue;
+    }
+    if (mentioned.has(senderScopedId)) continue;
+    mentions.push({ open_id: senderScopedId, name: chosen.botName! });
+    mentioned.add(senderScopedId);
   }
   return { mentions, unresolved };
 }
