@@ -2126,7 +2126,12 @@ export class CodexBridgeQueue {
         const hasRemainingSibling = [...this.closedOneShotScheduleOwners.values()].some(
           other => other.turnId === owner.turnId && other.dispatchAttempt === owner.dispatchAttempt,
         ) || this.queue.some(turn =>
+          // The turn that created this task is already represented by the
+          // closed-owner entry above; do not count it as its own live sibling.
+          // Other scheduled turns, including closed finals awaiting delivery,
+          // must still defer cancellation until they drain.
           turn.isScheduled === true
+          && !turn.createdOneShotScheduleTaskIds?.includes(taskId)
           && turn.replyAnchorTurnId === owner.turnId
           && turn.replyAnchorDispatchAttempt === owner.dispatchAttempt);
         if (!hasRemainingSibling) {

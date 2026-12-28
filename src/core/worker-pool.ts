@@ -19406,6 +19406,15 @@ function getScheduledWaitTurn(
   return { found: false };
 }
 
+function hasAmbiguousScheduledTurnResultBindings(
+  ds: DaemonSession,
+  turnId: string,
+  dispatchAttempt?: number,
+): boolean {
+  return dispatchAttempt === undefined
+    && (getTurnResultRuntime()?.eligibleBindingCount(ds.larkAppId, ds.session.sessionId, turnId) ?? 0) > 1;
+}
+
 function hasAnyScheduledWaitTurns(ds: DaemonSession): boolean {
   return (ds.scheduledWaitTurns?.size ?? 0) > 0
     || (ds.session.scheduledWaitTurns !== undefined && Object.keys(ds.session.scheduledWaitTurns).length > 0);
@@ -37203,6 +37212,7 @@ function setupWorkerHandlers(
         const dispatchAttempt = msg.dispatchAttempt ?? (waited.found ? waited.dispatchAttempt : undefined);
         const existingLookup = getTurnResultRuntime()?.read(ds.larkAppId, ds.session.sessionId, msg.turnId, dispatchAttempt);
         if (!waited.found && existingLookup?.status === 'ready') break;
+        if (hasAmbiguousScheduledTurnResultBindings(ds, msg.turnId, dispatchAttempt)) break;
         const binding = scheduledTurnResultBinding(ds, msg.turnId, dispatchAttempt, workerGeneration);
         observeTurnResultDelivery(binding,
           { status: 'unavailable', reason: 'scheduled_wait_cancelled' },
@@ -43541,13 +43551,15 @@ function setupWorkerHandlers(
             })();
             const explicitScheduledWaitOriginTurnId = explicitScheduledWaitOrigin?.turnId;
             const explicitScheduledWaitOriginAttempt = explicitScheduledWaitOrigin?.dispatchAttempt;
-            if (explicitScheduledWaitOriginTurnId !== undefined) {
+            const explicitScheduledWaitOriginAmbiguous = explicitScheduledWaitOriginTurnId !== undefined
+              && hasAmbiguousScheduledTurnResultBindings(ds, explicitScheduledWaitOriginTurnId, explicitScheduledWaitOriginAttempt);
+            if (explicitScheduledWaitOriginTurnId !== undefined && !explicitScheduledWaitOriginAmbiguous) {
               deleteScheduledWaitTurn(ds, explicitScheduledWaitOriginTurnId);
               void finishTurnReactions(ds, { turnId: explicitScheduledWaitOriginTurnId, delivered: true, owns: ownsWorkerSession });
             }
             const binding = explicitScheduledWaitOriginTurnId !== undefined
-              ? scheduledTurnResultBinding(ds, explicitScheduledWaitOriginTurnId, explicitScheduledWaitOriginAttempt, workerGeneration)
-                ?? turnResultBinding(ds, explicitScheduledWaitOriginTurnId, explicitScheduledWaitOriginAttempt, workerGeneration)
+              ? scheduledTurnResultBinding(ds, explicitScheduledWaitOriginTurnId, explicitScheduledWaitOriginAttempt,
+                workerGeneration, { legacyFallback: true })
               : turnResultBinding(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
             observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
               channel: 'im', platform: 'lark',
@@ -50334,13 +50346,16 @@ function deliverFinalOutput(
     : { found: false as const };
   const scheduledWaitOriginTurnId = scheduledWaitOrigin.found ? msg.replyTurnId : undefined;
   const scheduledWaitOriginAttempt = scheduledWaitOrigin.found ? scheduledWaitOrigin.dispatchAttempt : undefined;
+  const scheduledWaitOriginAmbiguous = scheduledWaitOriginTurnId !== undefined
+    && hasAmbiguousScheduledTurnResultBindings(ds, scheduledWaitOriginTurnId, scheduledWaitOriginAttempt);
   const settleScheduledWaitOrigin = (delivered: boolean): void => {
+    if (scheduledWaitOriginAmbiguous) return;
     if (!scheduledWaitOriginTurnId || !deleteScheduledWaitTurn(ds, scheduledWaitOriginTurnId)) return;
     void finishTurnReactions(ds, { turnId: scheduledWaitOriginTurnId, delivered, owns: isStillOwned });
   };
   const resultBinding = scheduledWaitOriginTurnId !== undefined
-    ? scheduledTurnResultBinding(ds, scheduledWaitOriginTurnId, scheduledWaitOriginAttempt)
-      ?? turnResultBinding(ds, scheduledWaitOriginTurnId, scheduledWaitOriginAttempt)
+    ? scheduledTurnResultBinding(ds, scheduledWaitOriginTurnId, scheduledWaitOriginAttempt,
+      undefined, { legacyFallback: true })
     : turnResultBinding(ds, msg.turnId, msg.dispatchAttempt);
   const resultTarget = frozenReplyTarget ? { ...frozenReplyTarget } : undefined;
   let finalPublication: { output: TurnResult['output']; receipt: Pick<TurnDeliveryReceipt, 'status' | 'messages' | 'reason'> } | undefined;

@@ -120,6 +120,8 @@ function createEmitHarness(opts: {
   scope.restoreScheduledTaskAnchorsOnce = loadWorkerFunction('restoreScheduledTaskAnchorsOnce', scope);
   scope.emittedOneShotScheduleOriginTerminals = new Set<string>();
   scope.oneShotScheduleOriginKey = loadWorkerFunction('oneShotScheduleOriginKey', scope);
+  scope.oneShotScheduleOriginProofKey = loadWorkerFunction('oneShotScheduleOriginProofKey', scope);
+  scope.oneShotScheduleOriginAttemptFromProofKey = loadWorkerFunction('oneShotScheduleOriginAttemptFromProofKey', scope);
   scope.flushRetiredOneShotScheduleOwners = loadWorkerFunction('flushRetiredOneShotScheduleOwners', scope);
   scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
   queue.setScheduledTaskAnchorObserver(
@@ -1536,6 +1538,110 @@ describe('Antigravity native scheduled turn forwarding', () => {
     ]);
   });
 
+  it('settles a chained one-shot retirement arriving in the same poll as its final', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-chain-same-poll-'));
+    dirs.push(dir);
+    const task1 = 'cid/task-same-poll-1';
+    const task2 = 'cid/task-same-poll-2';
+    const h1 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir,
+    });
+    h1.queue.mark('om_same_poll_origin', '盯 CI', 1_000, 3);
+    h1.queue.ingest([
+      { uuid: 'sp-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'sp-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: task1, scheduledOneShot: true },
+      { uuid: 'sp-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    h1.scope.emitReadyCodexTurns();
+
+    const h2 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir,
+    });
+    h2.scope.restoreScheduledTaskAnchorsOnce('structured');
+    // The scheduled final and its retirement are consumed before drainEmittable.
+    // The closed scheduled turn must not count as its own remaining sibling.
+    h2.queue.ingest([
+      { uuid: 'sp-s1', timestampMs: 2_000, kind: 'scheduled_turn_start', text: '', scheduledTaskId: task1, scheduledFireId: `${task1}@step-4` },
+      { uuid: 'sp-r1', timestampMs: 2_001, kind: 'scheduled_task_retired', text: '', scheduledTaskId: task1 },
+      { uuid: 'sp-c2', timestampMs: 2_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: task2, scheduledOneShot: true },
+      { uuid: 'sp-f2', timestampMs: 2_003, kind: 'assistant_final', text: 'Waiting for Build Check (90s timer scheduled).' },
+      { uuid: 'sp-r2', timestampMs: 2_004, kind: 'scheduled_task_retired', text: '', scheduledTaskId: task2 },
+    ]);
+    h2.scope.emitReadyCodexTurns();
+    expect(h2.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toMatchObject([
+      { turnId: 'om_same_poll_origin', dispatchAttempt: 3 },
+    ]);
+  });
+
+  it('drains a substantive sibling wake before considering another timer cancellation', () => {
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true });
+    const task1 = 'cid/task-sibling-answer-1';
+    const task2 = 'cid/task-sibling-answer-2';
+    h.queue.mark('om_sibling_origin', '盯 CI', 1_000, 3);
+    h.queue.ingest([
+      { uuid: 'sb-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'sb-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: task1, scheduledOneShot: true },
+      { uuid: 'sb-c2', timestampMs: 1_003, kind: 'scheduled_task_created', text: '', scheduledTaskId: task2, scheduledOneShot: true },
+      { uuid: 'sb-f1', timestampMs: 1_004, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    h.queue.ingest([
+      { uuid: 'sb-s1', timestampMs: 2_000, kind: 'scheduled_turn_start', text: '',
+        scheduledTaskId: task1, scheduledFireId: `${task1}@step-4` },
+      { uuid: 'sb-f2', timestampMs: 2_001, kind: 'assistant_final', text: 'CI 全部通过。' },
+      { uuid: 'sb-r2', timestampMs: 2_002, kind: 'scheduled_task_retired', text: '', scheduledTaskId: task2 },
+    ]);
+    const order: string[] = [];
+    h.scope.send = (msg: any) => {
+      h.sent.push(msg);
+      if (msg.type === 'scheduled_wait_cancelled') order.push(`cancel:${msg.dispatchAttempt ?? ''}`);
+      if (msg.type === 'final_output') order.push(`final:${msg.content}`);
+    };
+    h.scope.emitReadyCodexTurns();
+    h.scope.emitReadyCodexTurns();
+    expect(order).toEqual(['final:CI 全部通过。']);
+  });
+
+  it('does not cancel a numeric chained origin ahead of an attemptless replayed origin', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-mixed-queued-origin-'));
+    dirs.push(dir);
+    const task1 = 'cid/task-mixed-origin-1';
+    const task2 = 'cid/task-mixed-origin-2';
+    const h1 = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h1.queue.mark('om_chain_origin', '盯 CI', 1_000, 3);
+    h1.queue.ingest([
+      { uuid: 'mq-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'mq-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: task1, scheduledOneShot: true },
+      { uuid: 'mq-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    h1.scope.emitReadyCodexTurns();
+
+    const h2 = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h2.scope.restoreScheduledTaskAnchorsOnce('structured');
+    h2.queue.mark('om_chain_origin', '盯 CI', 1_500);
+    h2.queue.ingest([
+      { uuid: 'mq-legacy-u', timestampMs: 1_501, kind: 'user', text: '盯 CI' },
+      { uuid: 'mq-legacy-c', timestampMs: 1_502, kind: 'scheduled_task_created', text: '',
+        scheduledTaskId: 'cid/task-mixed-legacy', scheduledOneShot: true },
+      { uuid: 'mq-legacy-f', timestampMs: 1_503, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+      { uuid: 'mq-s1', timestampMs: 2_000, kind: 'scheduled_turn_start', text: '',
+        scheduledTaskId: task1, scheduledFireId: `${task1}@step-4` },
+      { uuid: 'mq-r1', timestampMs: 2_001, kind: 'scheduled_task_retired', text: '', scheduledTaskId: task1 },
+      { uuid: 'mq-c2', timestampMs: 2_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: task2, scheduledOneShot: true },
+      { uuid: 'mq-f2', timestampMs: 2_003, kind: 'assistant_final', text: 'Waiting for Build Check (90s timer scheduled).' },
+      { uuid: 'mq-r2', timestampMs: 2_004, kind: 'scheduled_task_retired', text: '', scheduledTaskId: task2 },
+    ]);
+    h2.scope.emitReadyCodexTurns();
+    h2.scope.emitReadyCodexTurns();
+    expect(h2.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
+    expect(h2.emittedTerminals.some(args => args[0] === 'om_chain_origin' && args[4] === 'scheduled_wait')).toBe(true);
+  });
+
   it('orders turn_terminal strictly before scheduled_wait_cancelled when the first terminal IPC attempt fails', () => {
     const h = createEmitHarness({
       zeroPrompt: false,
@@ -1580,5 +1686,65 @@ describe('Antigravity native scheduled turn forwarding', () => {
       'terminal:om_ipc_order:scheduled_wait',
       'cancel:om_ipc_order:4',
     ]);
+  });
+
+  it('rejects cancellation on attemptless-plus-numeric proof ambiguity but still accepts a unique attemptless proof', () => {
+    const ambiguous = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true });
+    ambiguous.queue.mark('om_chain_origin', '盯 CI', 1_000);
+    ambiguous.queue.ingest([
+      { uuid: 'amb-user', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'amb-create-1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '',
+        scheduledTaskId: 'cid/task-chain-1', scheduledOneShot: true },
+      { uuid: 'amb-final-1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    ambiguous.scope.emitReadyCodexTurns();
+    ambiguous.scope.emittedOneShotScheduleOriginTerminals.add(
+      ambiguous.scope.oneShotScheduleOriginKey('om_chain_origin'),
+    );
+    ambiguous.scope.emittedOneShotScheduleOriginTerminals.add(
+      ambiguous.scope.oneShotScheduleOriginKey('om_chain_origin', 2),
+    );
+    // An exact numeric miss must not borrow the sole attemptless proof.
+    expect(ambiguous.scope.oneShotScheduleOriginProofKey({ turnId: 'om_chain_origin', dispatchAttempt: 3 })).toBeUndefined();
+    ambiguous.queue.ingest([
+      { uuid: 'amb-wake-1', timestampMs: 1_004, kind: 'scheduled_turn_start', text: '',
+        scheduledTaskId: 'cid/task-chain-1', scheduledFireId: 'cid/task-chain-1@step-4' },
+      { uuid: 'amb-create-2', timestampMs: 1_005, kind: 'scheduled_task_created', text: '',
+        scheduledTaskId: 'cid/task-chain-2', scheduledOneShot: true },
+      { uuid: 'amb-final-2', timestampMs: 1_006, kind: 'assistant_final', text: 'Waiting for the next CI poll (90s timer scheduled).' },
+    ]);
+    ambiguous.scope.emitReadyCodexTurns();
+    ambiguous.queue.ingest([
+      { uuid: 'amb-retire-2', timestampMs: 1_007, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'cid/task-chain-2' },
+    ]);
+    ambiguous.scope.emitReadyCodexTurns();
+    expect(ambiguous.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
+
+    const unique = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true });
+    unique.queue.mark('om_chain_origin', '盯 CI', 1_000);
+    unique.queue.ingest([
+      { uuid: 'unique-user', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'unique-create-1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '',
+        scheduledTaskId: 'cid/task-chain-1', scheduledOneShot: true },
+      { uuid: 'unique-final-1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    unique.scope.emitReadyCodexTurns();
+    unique.queue.ingest([
+      { uuid: 'unique-wake-1', timestampMs: 1_004, kind: 'scheduled_turn_start', text: '',
+        scheduledTaskId: 'cid/task-chain-1', scheduledFireId: 'cid/task-chain-1@step-4' },
+      { uuid: 'unique-create-2', timestampMs: 1_005, kind: 'scheduled_task_created', text: '',
+        scheduledTaskId: 'cid/task-chain-2', scheduledOneShot: true },
+      { uuid: 'unique-final-2', timestampMs: 1_006, kind: 'assistant_final', text: 'Waiting for the next CI poll (90s timer scheduled).' },
+    ]);
+    unique.scope.emitReadyCodexTurns();
+    unique.queue.ingest([
+      { uuid: 'unique-retire-2', timestampMs: 1_007, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'cid/task-chain-2' },
+    ]);
+    unique.scope.emitReadyCodexTurns();
+    expect(unique.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toMatchObject([{
+      turnId: 'om_chain_origin', dispatchAttempt: undefined,
+    }]);
   });
 });

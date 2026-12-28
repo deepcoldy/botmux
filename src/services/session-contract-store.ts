@@ -316,6 +316,11 @@ export class SessionContractStore {
   resultBinding(ref: ContractSessionRef, turnId: string, dispatchAttempt?: number): TurnResultBinding | undefined {
     return this.entity(ref, 'result_binding', JSON.stringify([turnId, dispatchAttempt ?? null]));
   }
+  resultBindingsForTurn(ref: ContractSessionRef, turnId: string): TurnResultBinding[] {
+    const rows = this.db.prepare("SELECT value FROM entities WHERE session_key=? AND kind='result_binding' AND json_extract(value,'$.ref.turnId')=?")
+      .all(sessionKey(ref), turnId) as Array<{ value: string }>;
+    return rows.map(row => JSON.parse(row.value) as TurnResultBinding);
+  }
   rememberResultDelivery(ref: ContractSessionRef, turnId: string, dispatchAttempt: number | undefined,
     output: TurnResult['output'], receipt: TurnDeliveryReceipt): void {
     this.transaction(() => {

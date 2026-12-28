@@ -100,23 +100,39 @@ export function createTurnResultRuntime(deps: TurnResultRuntimeDeps) {
         return undefined;
       }
       const ref = { botId, sessionId, turnId, ...(dispatchAttempt === undefined ? {} : { dispatchAttempt }) };
-      const binding = deps.store.readBinding(ref);
-      if (!binding) return undefined;
-      if (!deps.eligible(binding)) {
-        deps.store.forget(ref);
-        return undefined;
-      }
-      if (deps.owns(binding)) return binding;
-      if (currentWorkerGeneration !== undefined
-        && Number.isSafeInteger(currentWorkerGeneration)
-        && currentWorkerGeneration > binding.workerGeneration) {
-        const rebound: TurnResultBinding = { ...binding, workerGeneration: currentWorkerGeneration };
-        if (deps.owns(rebound)) {
-          deps.store.rebindGeneration(binding.ref, binding.source, currentWorkerGeneration);
-          return rebound;
+      const accept = (candidate: TurnResultBinding): TurnResultBinding | undefined => {
+        if (!deps.eligible(candidate)) {
+          if (dispatchAttempt !== undefined) deps.store.forget(ref);
+          return undefined;
         }
+        if (deps.owns(candidate)) return candidate;
+        if (currentWorkerGeneration !== undefined
+          && Number.isSafeInteger(currentWorkerGeneration)
+          && currentWorkerGeneration > candidate.workerGeneration) {
+          const rebound: TurnResultBinding = { ...candidate, workerGeneration: currentWorkerGeneration };
+          if (deps.owns(rebound)) {
+            deps.store.rebindGeneration(candidate.ref, candidate.source, currentWorkerGeneration);
+            return rebound;
+          }
+        }
+        return undefined;
+      };
+      if (dispatchAttempt !== undefined) {
+        const binding = deps.store.readBinding(ref);
+        return binding ? accept(binding) : undefined;
       }
-      return undefined;
+      const candidates = deps.store.readBindingsForTurn(ref).filter(candidate => deps.eligible(candidate));
+      // An omitted attempt never licenses a first-match shortcut. Only a unique
+      // eligible candidate (including a legacy attemptless one) can prove origin.
+      return candidates.length === 1 ? accept(candidates[0]!) : undefined;
+    },
+    eligibleBindingCount(botId: string, sessionId: string, turnId: string): number {
+      if (closed || !deps.enabled(botId)) {
+        deps.store.clearBot(botId);
+        return 0;
+      }
+      return deps.store.readBindingsForTurn({ botId, sessionId, turnId })
+        .filter(candidate => deps.eligible(candidate)).length;
     },
     readContract(botId: string, sessionId: string, turnId: string, dispatchAttempt?: number) {
       if (closed || !deps.enabled(botId)) return undefined;

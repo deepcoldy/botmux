@@ -32656,15 +32656,49 @@ const emittedOneShotScheduleOriginTerminals = new Set<string>();
 function oneShotScheduleOriginKey(turnId: string, dispatchAttempt?: number): string {
   return `${turnId}\0${dispatchAttempt ?? ''}`;
 }
+function oneShotScheduleOriginProofKey(
+  candidate: { turnId: string; dispatchAttempt?: number },
+  allowUnprovenNumeric = false,
+): string | undefined {
+  const exact = oneShotScheduleOriginKey(candidate.turnId, candidate.dispatchAttempt);
+  if (candidate.dispatchAttempt !== undefined) {
+    // A chained scheduled turn carries the durable originating attempt. It may
+    // settle after a worker restart without this process's in-memory proof;
+    // never substitute a different attempt's unique proof for an exact miss.
+    if (emittedOneShotScheduleOriginTerminals.has(exact)) return exact;
+    // An attemptless replay is positive ambiguity evidence. Without an exact
+    // numeric terminal from this generation, do not let the durable chained
+    // attempt bypass that legacy origin's own settlement.
+    if (allowUnprovenNumeric
+      && !emittedOneShotScheduleOriginTerminals.has(oneShotScheduleOriginKey(candidate.turnId))) return exact;
+    return undefined;
+  }
+  const prefix = `${candidate.turnId}\0`;
+  const matches = [...emittedOneShotScheduleOriginTerminals].filter(key => key.startsWith(prefix));
+  // Only a unique proof may supply an omitted attempt. Mixed attemptless and
+  // numeric proofs must never be resolved by first-match order.
+  return matches.length === 1 ? matches[0]! : undefined;
+}
+function oneShotScheduleOriginAttemptFromProofKey(key: string): number | undefined {
+  const separator = key.lastIndexOf('\0');
+  if (separator < 0) return undefined;
+  const raw = key.slice(separator + 1);
+  return raw === '' ? undefined : Number(raw);
+}
 function flushRetiredOneShotScheduleOwners(): void {
   if (!sessionId || lastInitConfig?.cliId !== 'antigravity') return;
   for (const candidate of codexBridgeQueue.peekRetiredOneShotScheduleOwners()) {
-    const key = oneShotScheduleOriginKey(candidate.turnId, candidate.dispatchAttempt);
+    const key = oneShotScheduleOriginProofKey(candidate, candidate.fromScheduledContinuation === true);
+    if (!key) continue;
     if (candidate.fromScheduledContinuation) {
       const originStillQueued = codexBridgeQueue.peek().some(turn =>
         !turn.isScheduled
         && turn.turnId === candidate.turnId
-        && turn.dispatchAttempt === candidate.dispatchAttempt);
+        // An attemptless replay cannot be distinguished from this numeric
+        // candidate; hold cancellation until its terminal is public. Different
+        // explicit numeric attempts remain isolated from one another.
+        && (turn.dispatchAttempt === undefined || candidate.dispatchAttempt === undefined
+          || turn.dispatchAttempt === candidate.dispatchAttempt));
       if (originStillQueued) continue;
     } else if (!emittedOneShotScheduleOriginTerminals.has(key)) {
       continue;
@@ -32688,7 +32722,7 @@ function flushRetiredOneShotScheduleOwners(): void {
     }
     try {
       send({ type: 'scheduled_wait_cancelled', sessionId,
-        turnId: candidate.turnId, dispatchAttempt: candidate.dispatchAttempt });
+        turnId: candidate.turnId, dispatchAttempt: oneShotScheduleOriginAttemptFromProofKey(key) });
       codexBridgeQueue.takeRetiredOneShotScheduleOwner(candidate.taskId);
       emittedOneShotScheduleOriginTerminals.delete(key);
     } catch { /* Keep the candidate and terminal proof for the next drain tick. */ }

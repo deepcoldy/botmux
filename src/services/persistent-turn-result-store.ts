@@ -30,6 +30,20 @@ export class PersistentTurnResultStore extends TurnResultStore {
     const { store, session } = this.contract(ref);
     return store.resultBinding(session, ref.turnId, ref.dispatchAttempt) ?? super.readBinding(ref);
   }
+  override readBindingsForTurn(ref: Omit<TurnResult['ref'], 'dispatchAttempt'>): TurnResultBinding[] {
+    const { store, session } = this.contract(ref);
+    const durable = store.resultBindingsForTurn(session, ref.turnId);
+    // A binding can reach the volatile superclass cache before its durable
+    // second write fails. Merge both views or that half-written candidate would
+    // disappear and an omitted attempt could be mistaken for a unique origin.
+    const byRef = new Map<string, TurnResultBinding>();
+    for (const candidate of [...super.readBindingsForTurn(ref), ...durable]) {
+      const key = JSON.stringify([candidate.ref.botId, candidate.ref.sessionId,
+        candidate.ref.turnId, candidate.ref.dispatchAttempt ?? null]);
+      byRef.set(key, candidate);
+    }
+    return [...byRef.values()];
+  }
   override recordDelivery(binding: TurnResultBinding, output: TurnResult['output'], receipt: TurnDeliveryReceipt): void {
     super.recordDelivery(binding, output, receipt);
     const { store, session } = this.contract(binding.ref);
