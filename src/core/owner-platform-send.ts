@@ -606,6 +606,10 @@ async function sendOwnerTextViaPlatformInner(
   const needsSignatureBot = !!input.personalPost && contentParts.signature.includes('@{{bot}}');
   const prepareRequest = (resolved: readonly ResolvedMention[]) =>
     buildOwnerPlatformRequest(input, contentParts, resolved, inlineMentions.value, signatureBot);
+  // Master #6476 introduced the outer provider identity fence; the PR's
+  // request builder computes the same deterministic uuid internally. Share the
+  // value here so requestIdentity.providerUuid matches the wire body uuid.
+  const uuid = ownerPlatformMessageUuid(input.clientRequestId);
   // Conservative preflight uses longest-valid unknown bot IDs; the exact
   // provider body is rebuilt and checked again after bot resolution.
   const preflight = prepareRequest(mentions);
