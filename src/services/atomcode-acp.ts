@@ -755,15 +755,24 @@ class AtomcodeAcpConnection {
       };
     });
 
+    let exitFinalized = false;
+
     const finalizeExitFailure = () => {
+      if (exitFinalized) return;
+      exitFinalized = true;
       clearTimeout(this.exitDrainTimer);
       this.exitDrainTimer = undefined;
       this.exitDrainDeadline = undefined;
       this.destroyStreams();
-      if (!this.wireClosed) this.fail(this.formatExitError('atomcode_acp_process_exited'));
+      if (!this.wireClosed) {
+        this.fail(this.formatExitError(
+          this.childExited ? 'atomcode_acp_process_exited' : 'atomcode_acp_stdout_eof',
+        ));
+      }
     };
 
     const scheduleExitDrain = () => {
+      if (exitFinalized) return;
       clearTimeout(this.exitDrainTimer);
       this.exitDrainDeadline ??= Date.now() + EXIT_STDIO_DRAIN_MAX_MS;
       const remaining = this.exitDrainDeadline - Date.now();
@@ -808,18 +817,26 @@ class AtomcodeAcpConnection {
     const streamsDrained = () =>
       (this.child.stdout.readableEnded || this.child.stdout.destroyed)
       && (this.child.stderr.readableEnded || this.child.stderr.destroyed);
-    // Settle immediately once both stdout and stderr reach EOF after exit; if a
-    // detached grandchild still holds a pipe open, scheduleExitDrain bounds teardown.
-    this.child.stdout.once('end', () => {
-      if (this.childExited && streamsDrained()) finalizeExitFailure();
-    });
+    // Settle immediately once both stdout and stderr reach EOF after exit; if
+    // stdout closes early while the child is still alive (or a detached
+    // grandchild still holds a pipe open), scheduleExitDrain bounds teardown.
+    const handleStdoutClosed = () => {
+      if (this.wireClosed || this.failure || exitFinalized) return;
+      if (this.childExited && streamsDrained()) {
+        finalizeExitFailure();
+      } else {
+        scheduleExitDrain();
+      }
+    };
+    this.child.stdout.once('end', handleStdoutClosed);
+    this.child.stdout.once('close', handleStdoutClosed);
     // Retain a bounded 16 KiB tail ring buffer of stderr so exit/crash errors carry actionable diagnostics.
     this.child.stderr.on('data', (chunk: Buffer) => {
       this.recordStderr(chunk);
       if (this.onStderr) {
         try { this.onStderr(chunk.toString('utf8')); } catch { /* diagnostics must not break ACP */ }
       }
-      if (this.childExited && this.exitDrainTimer && !this.wireClosed && !this.failure) {
+      if (this.exitDrainTimer && !this.wireClosed && !this.failure) {
         scheduleExitDrain();
       }
     });
@@ -827,7 +844,10 @@ class AtomcodeAcpConnection {
       if (this.childExited && streamsDrained()) finalizeExitFailure();
     });
     this.child.stdin.on('error', () => this.fail(this.formatExitError('atomcode_acp_transport_closed')));
-    this.child.stdout.on('error', () => { /* ignore errors after bounded pipe destroy */ });
+    this.child.stdout.on('error', () => {
+      if (this.wireClosed || this.failure || exitFinalized) return;
+      this.fail(this.formatExitError('atomcode_acp_transport_closed'));
+    });
     this.child.stderr.on('error', () => { /* ignore errors after bounded pipe destroy */ });
     this.child.on('error', () => {
       markExited();
@@ -987,7 +1007,9 @@ class AtomcodeAcpConnection {
       && this.child.exitCode === null
       && this.child.signalCode === null
       && !this.child.stdin.destroyed
-      && !this.child.stdin.writableEnded;
+      && !this.child.stdin.writableEnded
+      && !this.child.stdout.readableEnded
+      && !this.child.stdout.destroyed;
   }
 
   getStderrDiagnostics(): string {
@@ -1267,7 +1289,16 @@ class AtomcodeAcpConnection {
       }
       // Close the live session before EOF so AtomCode releases the native session
       // lease immediately before any subsequent local resume or reconnect.
-      if (graceful && !this.failure && !this.childExited && this.canClose && this.sessionId && !this.activeTurn) {
+      if (
+        graceful
+        && !this.failure
+        && !this.childExited
+        && this.canClose
+        && this.sessionId
+        && !this.activeTurn
+        && !this.child.stdout.readableEnded
+        && !this.child.stdout.destroyed
+      ) {
         await this.request('session/close', { sessionId: this.sessionId }, CLOSE_REQUEST_TIMEOUT_MS)
           .catch(() => {});
       }
@@ -1465,7 +1496,11 @@ class AtomcodeAcpConnection {
       try {
         this.write({ id, method, params });
       } catch (error) {
-        this.fail(error instanceof Error ? error : new Error('atomcode_acp_write_failed'));
+        const err = error instanceof Error ? error : new Error('atomcode_acp_write_failed');
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
+        this.fail(err);
       }
     });
   }

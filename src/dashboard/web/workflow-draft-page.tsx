@@ -12,6 +12,7 @@ import { SectionHeader } from './dashboard-components.js';
 import { confirm } from './confirm-modal.js';
 import { setLeaveGuard } from './leave-guard.js';
 import { useT } from './react-hooks.js';
+import { startVisibilityAwarePolling, useVisibilityAwareInterval } from './visibility-poll.js';
 import { DagGraph } from './v3-components.js';
 import { V3_POLL_MS, formatV3Duration } from './v3-model.js';
 import {
@@ -89,10 +90,6 @@ import type { BotSearchOption } from './bot-search-model.js';
 import { createWorkbenchApi } from './agent-workbench-api.js';
 
 type Translate = ReturnType<typeof useT>;
-
-function isDocumentHidden(): boolean {
-  return typeof document !== 'undefined' && document.hidden;
-}
 
 /** 错误码 → 本地化文案；不认识的码带上服务端的 message。 */
 export function describeError(tr: Translate, result: { error: string; message?: string }): string {
@@ -173,20 +170,16 @@ export function WorkflowDraftsSection(): React.JSX.Element {
 
   useEffect(() => {
     let disposed = false;
-    let timer: number | null = null;
-    async function poll(): Promise<void> {
-      if (disposed) return;
-      if (!isDocumentHidden()) {
-        const result = await fetchDrafts();
-        if (disposed) return;
-        if (result.ok) setDrafts(result.drafts);
-      }
-      if (!disposed) timer = window.setTimeout(() => { void poll(); }, V3_POLL_MS);
-    }
-    void poll();
+    const stopPolling = startVisibilityAwarePolling(async () => {
+      const result = await fetchDrafts();
+      if (!disposed && result.ok) setDrafts(result.drafts);
+    }, V3_POLL_MS, {
+      immediate: true,
+      refreshOnVisible: true,
+    });
     return () => {
       disposed = true;
-      if (timer !== null) window.clearTimeout(timer);
+      stopPolling();
     };
   }, [tick]);
 
@@ -530,27 +523,23 @@ function useDraft(runId: string): {
 
   useEffect(() => {
     let disposed = false;
-    let timer: number | null = null;
-    async function poll(): Promise<void> {
+    const stop = startVisibilityAwarePolling(async (stopSelf) => {
+      const result = await fetchDraft(runId);
       if (disposed) return;
-      let stop = false;
-      if (!isDocumentHidden()) {
-        const result = await fetchDraft(runId);
-        if (disposed) return;
-        if (result.ok) {
-          setView(result.draft);
-          setMissing(false);
-        } else if (result.status === 404) {
-          setMissing(true);
-          stop = true;
-        }
+      if (result.ok) {
+        setView(result.draft);
+        setMissing(false);
+      } else if (result.status === 404) {
+        setMissing(true);
+        stopSelf();
       }
-      if (!disposed && !stop) timer = window.setTimeout(() => { void poll(); }, V3_POLL_MS);
-    }
-    void poll();
+    }, V3_POLL_MS, {
+      immediate: true,
+      refreshOnVisible: true,
+    });
     return () => {
       disposed = true;
-      if (timer !== null) window.clearTimeout(timer);
+      stop();
     };
   }, [runId, setView, tick]);
 
@@ -1203,11 +1192,11 @@ function ArchitectPanel(props: { view: WorkflowDraftView; fetchedAt: number; can
   const { view } = props;
   const running = view.phase === 'architect_running';
   const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!running) return undefined;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [running]);
+  useVisibilityAwareInterval(
+    () => setNow(Date.now()),
+    running ? 1000 : null,
+    { refreshOnVisible: true },
+  );
   const elapsed = (view.architect?.elapsedMs ?? 0) + (running ? Math.max(0, now - props.fetchedAt) : 0);
   const failed = view.architect && ['failed', 'cancelled', 'timed_out', 'interrupted'].includes(view.architect.state);
 
