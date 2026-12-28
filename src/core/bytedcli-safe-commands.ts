@@ -64,14 +64,19 @@ export async function runBytedcliSafeCommand(
     const catalog = prefix === 'root' ? projected
       : projected.filter(entry => entry.id === prefix || entry.id.startsWith(prefix + '.')
         ||requested.length>0&&requested.length<=entry.path.length&&requested.every((word,i)=>word===entry.path[i]));
+    // Registry default before command-specific rules, for root and scoped help alike.
+    const unmatchedIdentity = authority.operationPolicy?.registry?.unmatched.identity ?? 'actor';
     return response({ auditedCliVersion: authority.operationPolicy?.registry?.cliVersion??BYTEDCLI_AUDITED_RELEASE,
       catalogVersion: authority.operationPolicy?.registry?.catalogVersion??BYTEDCLI_OPERATION_CATALOG_VERSION,
       versionScope: 'audited-contract-not-installed-version',
-      ...(prefix === 'version' ? {} : { catalog,
+      ...(prefix === 'version' ? {} : { catalog, catalogScope: 'registered-operations-not-exhaustive-allowlist',
+        unmatched: { effect: 'unknown', enabled: unmatchedIdentity === 'actor',
+          executionIdentity: unmatchedIdentity === 'actor' ? 'actor' : 'none', execution: 'isolated-native' },
+        executionGuidance: 'For business commands absent from catalog, apply matching customCommands or unmatched defaults. Execute the requested operation to obtain the actual host decision. If actor_auth_required is returned, complete the private authorization card or /login bytedcli before retrying. Service permission failures require an actual upstream response.',
         customCommands: projectBytedcliCustomCommands(authority.operationPolicy).filter(row => prefix === 'root'
           || row.path.join('.').startsWith(prefix + '.') || row.path.join('.') === prefix),
         restrictions: ['cn-only', 'noninteractive', 'explicit-repository',
-          'unknown-business-explicit-policy-or-actor-isolated-write-like', 'invalid-registered-arguments-refused', 'personal-auth-control-required', 'fresh-linux-isolation-required'] }) });
+          'unknown-business-explicit-policy-or-unmatched-default-isolated-write-like', 'invalid-registered-arguments-refused', 'personal-auth-control-required', 'fresh-linux-isolation-required'] }) });
   }
   if (operation.effect !== 'auth') throw new BytedcliBrokerError('unsupported_operation');
   const actor = authority.actor;
