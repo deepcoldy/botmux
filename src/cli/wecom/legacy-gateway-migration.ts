@@ -219,6 +219,9 @@ interface Candidate {
   /** The recovery journal could not be written; the run must not signal this
    *  candidate because the persisted evidence would be missing. */
   journalWriteFailed?: boolean;
+  /** `core` was verified from a descriptor/process this run (not backfilled
+   *  from an older journal). Only fresh evidence may clear blocked state. */
+  coreFresh?: boolean;
 }
 
 export interface LegacyMigrationSummary {
@@ -618,7 +621,7 @@ function journal(candidate: Candidate, deps: LegacyGatewayMigrationDeps): void {
     ...(candidate.core ? { core: candidate.core } : {}),
     ...(candidate.orphan ? { orphan: true } : {}),
     ...(candidate.keepStopped ? { keptStopped: true } : {}),
-    ...(candidate.coreBlocked && !candidate.core ? { coreBlocked: true } : {}),
+    ...(candidate.coreBlocked && !candidate.coreFresh ? { coreBlocked: true } : {}),
   };
   atomicWriteFileSync(candidate.path, serializeJournal(candidate, migration), {
     mode: 0o600,
@@ -964,14 +967,18 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
 
   for (const candidate of live) {
     const identification = identifyCore(candidate, deps);
-    if (identification.status === 'verified') candidate.core = identification.core;
-    else if (identification.status === 'untrusted') candidate.coreBlocked = true;
+    if (identification.status === 'verified') {
+      candidate.core = identification.core;
+      candidate.coreFresh = true;
+    } else if (identification.status === 'untrusted') {
+      candidate.coreBlocked = true;
+    }
     if (!candidate.core && candidate.job.journaledCore) candidate.core = candidate.job.journaledCore;
     // A previous run found the descriptor blocked and persisted that evidence.
-    // A later live re-entry must not let ENOENT/absent erase it: only a verified
-    // replacement core (candidate.core above) is independent evidence that can
-    // clear the marker.
-    if (!candidate.core && candidate.job.journalBlocked) candidate.coreBlocked = true;
+    // A later live re-entry must not let ENOENT/absent erase it, and a
+    // journal-backfilled core is not fresh evidence that clears it: only a
+    // descriptor verified this run may.
+    if (!candidate.coreFresh && candidate.job.journalBlocked) candidate.coreBlocked = true;
     // The journal names a core identity that cannot be trusted. Never replace
     // that reference with a different verified core Y: Y does not discharge
     // the responsibility for the unknown X the journal recorded. Preserve the
@@ -1005,7 +1012,11 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
         + '未处理并保留迁移记录，下一次 `botmux start` / `botmux restart` 会再检查。');
       continue;
     }
-    if (candidate.job.journaledCore) {
+    if (candidate.job.journalBlocked) {
+      // Historical blocked evidence must not be discharged by an older
+      // journaledCore backfill. Seek a freshly verified descriptor below;
+      // ENOENT/unconfirmed keeps the job via the verdict handling.
+    } else if (candidate.job.journaledCore) {
       candidate.core = candidate.job.journaledCore;
       candidate.orphan = candidate.job.journaledOrphan;
       continue;
@@ -1013,6 +1024,7 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
     const verdict = identifyOrphanCore(candidate, deps);
     if (verdict.kind === 'orphan') {
       candidate.core = verdict.core;
+      candidate.coreFresh = true;
       if (candidate.job.journaledLive) {
         candidate.keepStopped = candidate.job.journaledKeptStopped;
       } else {
@@ -1103,11 +1115,11 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
         + '迁移记录保留，下一次 `botmux start` / `botmux restart` 再检查。');
       continue;
     }
-    // The descriptor path/file failed a hardening check and no exact core was
-    // resolved: the gateway's own shutdown (even on SIGTERM) is not proof that
-    // its core exited, so without independent core-gone evidence the job must
-    // survive for a later run.
-    if (candidate.coreBlocked && !core) {
+    // The descriptor was blocked and no replacement core was freshly verified
+    // this run (a journal-backfilled core is not such evidence): the gateway's
+    // own shutdown is not proof that the blocked descriptor's core exited, so
+    // without independent core-gone evidence the job must survive for a later run.
+    if (candidate.coreBlocked && !candidate.coreFresh) {
       summary.remaining.push(candidate.connection.configId);
       deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：core 描述符未通过安全校验，无法确认 core 已退出；`
         + '迁移记录保留，下一次 `botmux start` / `botmux restart` 再检查。');

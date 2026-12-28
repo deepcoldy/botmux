@@ -1217,6 +1217,49 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     expect(second.remaining).toEqual([conn.configId]);
   });
 
+  it('does not let a journal-fallback core X discharge a blocked descriptor naming another live core Y', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'fallback-core-blocked');
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit' });
+    const xPid = 101; // valid identity from the old journal, stopped by fallback
+    const yPid = 102; // the live child named by the blocked symlink descriptor
+    f.world.spawn(xPid, { start: 'c101', ppid: 1, onTerm: 'exit' });
+    f.world.spawn(yPid, { start: 'c102', ppid: 100, onTerm: 'ignore' });
+    const descriptor = writeCoreDescriptor(conn.stateDir, 'local_fallback-core-blocked', {
+      pid: yPid,
+      processStartIdentity: 'c102',
+      ipcPort: 18080,
+    });
+    const external = join(f.root, 'external-descriptor.json');
+    writeFileSync(external, readFileSync(descriptor, 'utf8'));
+    rmSync(descriptor);
+    symlinkSync(external, descriptor);
+    // A valid old journal names X; the descriptor is blocked and names Y.
+    const jobPath = writeJob(f, conn.configId, {
+      pid: 100,
+      processStart: 'g100',
+      migration: {
+        startedAt: '2026-11-10T08:01:00.000Z',
+        core: { pid: xPid, processStart: 'c101' },
+      },
+    });
+
+    const first = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(xPid)!.alive).toBe(false);
+    expect(f.world.procs.get(yPid)!.alive).toBe(true);
+    expect(f.world.signals.some(s => s.pid === yPid)).toBe(false);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(first.remaining).toEqual([conn.configId]);
+    // The blocked evidence must be persisted despite the fallback core X.
+    expect(JSON.parse(readFileSync(jobPath, 'utf8')).migration.coreBlocked).toBe(true);
+
+    // Run 2 (gateway gone): the blocked marker still keeps Y accounted for.
+    const second = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(yPid)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(second.remaining).toEqual([conn.configId]);
+  });
+
   it('keeps the job after graceful SIGTERM even when the gateway took its core down but the descriptor is blocked', async () => {
     const f = makeFixture();
     const conn = addConnection(f, 'live-graceful-blocked-descriptor');
