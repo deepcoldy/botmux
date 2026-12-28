@@ -424,7 +424,7 @@ export function isGlobalRouterSurface(
   if (config?.enabled !== true) return false;
   if (chatType !== 'p2p' && chatType !== 'group') return false;
   const normalizedChatId = normalizeLookupId(chatId);
-  if (normalizedChatId && hasChatId(config.excludedChatIds, normalizedChatId)) {
+  if (isExcludedChatId(config, chatId)) {
     return false;
   }
   if (chatType === 'p2p') {
@@ -452,6 +452,13 @@ export function isFinalOnlyOrigin(config: SuperAgentConfig | undefined, chatId: 
   return hasChatId(config.finalOnlyOriginChats, normalizedChatId);
 }
 
+/** 当前会话是否命中 excludedChatIds（入参与配置元素统一 trim 后精确匹配，避免空白差异绕过黑名单）。 */
+export function isExcludedChatId(config: SuperAgentConfig | undefined, chatId: string | undefined): boolean {
+  if (config?.enabled !== true) return false;
+  const normalizedChatId = normalizeLookupId(chatId);
+  return normalizedChatId !== null && hasChatId(config.excludedChatIds, normalizedChatId);
+}
+
 /** 当前群是否属于 `all_chats` 泛化覆盖到的外部群（不在显式 `globalChatIds` 中且非私聊）。 */
 export function isExternalAllChatsGroup(
   config: SuperAgentConfig | undefined,
@@ -462,7 +469,7 @@ export function isExternalAllChatsGroup(
   if (chatType !== 'group') return false;
   const normalizedChatId = normalizeLookupId(chatId);
   if (!normalizedChatId) return false;
-  if (hasChatId(config.excludedChatIds, normalizedChatId)) return false;
+  if (isExcludedChatId(config, chatId)) return false;
   return !hasChatId(config.globalChatIds, normalizedChatId);
 }
 
