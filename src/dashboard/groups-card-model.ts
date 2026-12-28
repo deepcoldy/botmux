@@ -99,9 +99,10 @@ export function parseGroupsMatrix(body: unknown): GroupsMatrix | undefined {
       if (!isOptionalString(rawMember.botName)) return undefined;
       if (rawMember.oncallChat !== undefined && rawMember.oncallChat !== null) {
         const oncall = rawMember.oncallChat;
+        // 与 normalizeOncallChats 一致：字段必须是字符串；空串是合法的已绑定状态。
         if (!isRecord(oncall)
-          || !isOptionalString(oncall.chatId)
-          || !isOptionalString(oncall.workingDir)) {
+          || typeof oncall.chatId !== 'string'
+          || typeof oncall.workingDir !== 'string') {
           return undefined;
         }
       }

@@ -991,6 +991,8 @@ export function groupsResponseFailureReason(body: unknown, status: number): stri
 function bodyOk(body: unknown): boolean {
   if (!isPlainRecord(body)) return false;
   if (hasOwn(body, 'error') && Boolean(body.error)) return false;
+  // 顶层失败标志优先于 result：不能让部分/单项成功数组覆盖整响应的 ok:false。
+  if (hasOwn(body, 'ok') && body.ok !== true) return false;
   if (hasOwn(body, 'result')) {
     if (!Array.isArray(body.result) || body.result.length === 0) return false;
     return body.result.every((x: unknown) =>

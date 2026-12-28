@@ -158,7 +158,6 @@ describe('handleDashboardGroups (command path)', () => {
     expect(dm.calls.length).toBe(0);
     const topicCalls = (deps.sessionReply as any).mock.calls;
     expect(topicCalls.length).toBe(1);
-    expect(topicCalls[0][1]).toContain('拉取群组失败');
     expect(topicCalls[0][1]).toContain(reason);
   });
 

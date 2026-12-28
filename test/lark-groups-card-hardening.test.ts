@@ -475,6 +475,8 @@ describe('groups-card 写/读响应严格校验与异常容错', () => {
     { label: 'HTTP 200 空对象缺少成功凭据', resp: { status: 200, body: {} }, expectedReason: 'invalid_response' },
     { label: 'HTTP 200 空 result', resp: { status: 200, body: { result: [] } }, expectedReason: 'invalid_response' },
     { label: 'HTTP 200 result 项缺少 ok', resp: { status: 200, body: { result: [{ id: 'cli_other' }] } }, expectedReason: 'invalid_response' },
+    { label: 'HTTP 200 顶层 ok:false 绕过成功 result', resp: { status: 200, body: { ok: false, result: [{ id: 'cli_other', ok: true }] } }, expectedReason: 'invalid_response' },
+    { label: 'HTTP 200 字符串 ok 绕过成功 result', resp: { status: 200, body: { ok: 'false', result: [{ id: 'cli_other', ok: true }] } }, expectedReason: 'invalid_response' },
     { label: 'HTTP 200 仅带 error 字段', resp: { status: 200, body: { error: 'denied' } }, expectedReason: 'denied' },
     { label: 'HTTP 200 字符串 ok:"false"', resp: { status: 200, body: { ok: 'false' } }, expectedReason: 'invalid_response' },
     { label: 'HTTP 200 批量部分失败仅带 error', resp: { status: 200, body: { result: [{ error: 'partial' }] } }, expectedReason: 'partial' },
@@ -552,6 +554,8 @@ describe('groups-card 写/读响应严格校验与异常容错', () => {
     { label: 'chats 含 null', body: { chats: [null], bots: [] }, expectedReason: 'invalid_response' },
     { label: 'chat memberBots 为 null', body: { chats: [{ chatId: 'oc_bad', memberBots: null }], bots: [] }, expectedReason: 'invalid_response' },
     { label: 'member 缺 larkAppId', body: { chats: [{ chatId: 'oc_bad', memberBots: [{ botName: 'bot' }] }], bots: [] }, expectedReason: 'invalid_response' },
+    { label: 'oncall workingDir 为 null', body: { chats: [{ chatId: 'oc_bad', memberBots: [{ larkAppId: 'cli_x', oncallChat: { chatId: 'oc_bad', workingDir: null } }] }], bots: [{ larkAppId: 'cli_x', botName: 'x' }] }, expectedReason: 'invalid_response' },
+    { label: 'oncall chatId 缺失', body: { chats: [{ chatId: 'oc_bad', memberBots: [{ larkAppId: 'cli_x', oncallChat: { workingDir: '/repo' } }] }], bots: [{ larkAppId: 'cli_x', botName: 'x' }] }, expectedReason: 'invalid_response' },
     { label: 'bots 含 null', body: { chats: [], bots: [null] }, expectedReason: 'invalid_response' },
     { label: 'bot 缺 botName', body: { chats: [], bots: [{ larkAppId: 'cli_x' }] }, expectedReason: 'invalid_response' },
     { label: 'bots 缺失', body: { chats: [] }, expectedReason: 'invalid_response' },
@@ -633,6 +637,37 @@ describe('groups-card 写/读响应严格校验与异常容错', () => {
     expect(roleInput?.default_value).toBe('');
   });
 
+  it('oncall 字段为字符串且 workingDir 为空串时按已绑定状态接受', async () => {
+    const deps = makeDeps(async () => ({
+      status: 200,
+      body: {
+        chats: [chat({
+          chatId: 'oc_oncall_empty',
+          memberBots: [member({
+            inChat: true,
+            oncallChat: { chatId: 'oc_oncall_empty', workingDir: '' },
+          })],
+        })],
+        bots: [SELF_BOT],
+      },
+      raw: '',
+    }));
+
+    const r = await handleGroupsCardAction(
+      makeAction({
+        action: GROUPS_ACTION_DETAIL,
+        invoker_open_id: INVOKER,
+        chat_id: 'oc_oncall_empty',
+      }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.toast).toBeUndefined();
+    expect(r.card?.type).toBe('raw');
+    expect(JSON.stringify(r.card?.data)).toContain('dash_groups_oncall_unbind');
+  });
+
   it.each([
     null,
     undefined,
@@ -698,25 +733,28 @@ describe('groups-card 写/读响应严格校验与异常容错', () => {
 });
 
 describe('groups-card 分页除零修复', () => {
+  const chats = Array.from({ length: 12 }, (_, i) =>
+    chat({ chatId: `oc_p${i}`, name: `room-${i}` }),
+  );
+
   it.each([0.5, 0.01, 0.999, 0, -2, Number.NaN, Number.POSITIVE_INFINITY])(
-    'pageSize=%s 时回退默认每页条数，正常渲染群行且不出现 Infinity 或 page_size=0',
+    'pageSize=%s 时回退默认每页条数，保持 3 页且不出现 Infinity 或 page_size=0',
     (badPageSize) => {
       const json = buildGroupsCard(
-        {
-          chats: [
-            chat({ chatId: 'oc_p1', name: 'room-alpha' }),
-            chat({ chatId: 'oc_p2', name: 'room-beta' }),
-          ],
-          bots: [SELF_BOT],
-        },
+        { chats, bots: [SELF_BOT] },
         { invokerOpenId: INVOKER, locale: 'zh', page: 1, pageSize: badPageSize },
       );
-
-      expect(json).toContain('room-alpha');
-      expect(json).toContain('room-beta');
       const card = JSON.parse(json);
-      const actionValues = collectActionValues(card);
-      expect(actionValues.some(v => v.page_size === '0')).toBe(false);
+
+      expect(jumpPageInitialOption(card)).toBe('1');
+      const select = card.elements
+        .filter((el: any) => el?.tag === 'action')
+        .flatMap((el: any) => el.actions ?? [])
+        .find((a: any) => a?.tag === 'select_static');
+      expect(select.options.map((option: any) => option.value)).toEqual(['1', '2', '3']);
+      const values = collectActionValues(card);
+      expect(values.some(v => v.action === GROUPS_ACTION_PAGE && v.page === '2')).toBe(true);
+      expect(values.some(v => v.page_size === '0')).toBe(false);
       expect(json).not.toContain('Infinity');
     },
   );
