@@ -332,7 +332,7 @@ export function redactObservabilityDiagnostic(text: string, maxLen = 240): strin
 
   // Redact common secret key-value pairs in errors, query strings, or JSON snippets.
   sanitized = sanitized.replace(
-    /\b([a-z0-9_-]{0,32}(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|cookie|auth[-_]?key|session[-_]?key|dsn|connection[-_]?string|response|nonce|cnonce|signature)[a-z0-9_-]{0,32})(["']?\s{0,8}[:=]\s{0,8})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\&;}\]])*|'(?:\\.|[^'\\&;}\]])*|[^\s,&;}\]]+)/gi,
+    /\b([a-z0-9_-]{0,32}(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|cookie|auth[-_]?key|session[-_]?key|dsn|connection[-_]?string|response|nonce|cnonce|signature)[a-z0-9_-]{0,32})(["']?\s{0,8}[:=]\s{0,8})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*|'(?:\\.|[^'\\])*|[^\s,&;}\]]+)/gi,
     '$1$2[REDACTED]',
   );
 

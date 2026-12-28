@@ -389,6 +389,16 @@ describe('durable-cluster-observability hardening', () => {
         expect(out).toContain('[REDACTED]');
       }
 
+      for (const quote of ['"', "'"]) {
+        for (const delimiter of ['&', ';', '}', ']']) {
+          const delimiterSecret = `delimiter_secret_${quote === '"' ? 'double' : 'single'}_${delimiter}`;
+          const input = `password=${quote}a${delimiter}${delimiterSecret}`;
+          const out = redactObservabilityDiagnostic(input, 2_000);
+          expect(out, `quote=${quote} delimiter=${delimiter}`).not.toContain(delimiterSecret);
+          expect(out).toContain('[REDACTED]');
+        }
+      }
+
       const longPassword = 'p'.repeat(600);
       const longUserinfo = `postgres://user:${longPassword}@db.internal:5432/db`;
       const longOut = redactObservabilityDiagnostic(longUserinfo, 800);
