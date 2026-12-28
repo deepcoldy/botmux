@@ -92,11 +92,18 @@ export function createClaudeQueuedSubmitProbe(options: {
       return;
     }
     if (event.operation === 'popAll') {
-      // The user took the whole queue back into the composer.
+      // The user took the whole queue back into the composer. This is not a
+      // dequeue and must not leave decisive dequeue evidence behind.
+      dequeuedAtMs = undefined;
       if (queue.some(item => item.maybeOurs)) releasedAtMs = atMs;
       queue = [];
       unidentifiedLeft = 0;
       return;
+    }
+    if (event.operation === 'remove') {
+      // A remove/absorption is a different release operation. Do not let an
+      // older dequeue timestamp outlive the latest ownership transition.
+      dequeuedAtMs = undefined;
     }
     let index = 0;
     if (event.operation === 'dequeue') {

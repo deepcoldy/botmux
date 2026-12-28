@@ -163,6 +163,17 @@ describe('an input Claude queued without recording its text', () => {
     expect(afterGrace).not.toHaveProperty('maybeQueued');
   });
 
+  it('clears decisive dequeue evidence when a later popAll returns input to the composer', async () => {
+    const w = worker();
+    const result = await w.send('second', SECOND_TEXT, () => queueOp('enqueue'));
+    if (!result?.recheck) throw new Error('expected an unconfirmed adapter recheck');
+    queueOp('dequeue');
+    queueOp('popAll');
+    const afterPopAll = await result.recheck();
+    expect(afterPopAll).toMatchObject({ submitted: false, maybeQueued: true });
+    expect(afterPopAll).not.toHaveProperty('queueDequeueAtMs');
+  });
+
   it('does not skip the full receipt fan-out when dequeue evidence is present', async () => {
     const w = worker();
     const result = await w.send('second', SECOND_TEXT, () => queueOp('enqueue'));

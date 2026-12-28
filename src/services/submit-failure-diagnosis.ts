@@ -117,7 +117,7 @@ const CLAUDE_SCREEN_RULE_RE = /^\s*[─━═╌-]{3,}\s*$/;
 // Claude Code status/footer rows rendered below the composer's closing rule.
 // Anchored to the full row so a draft shaped like "bypass permissions on my
 // files" is not accepted as UI chrome.
-const CLAUDE_FOOTER_ROW_RE = /^\s*(?:[⏵⏵⏶⏷]+\s*)?(?:bypass permissions|auto mode|accept edits|plan mode|default|normal mode)\s+on(?:\s*\([^)]*\))?(?:\s*·\s*(?:← for agents|\d+\s+shells?))?\s*$|^\s*\?\s*for shortcuts\s*$|^\s*←\s*for agents\s*$/;
+const CLAUDE_FOOTER_ROW_RE = /^\s*(?:[⏵⏵⏶⏷]+\s*)?(?:bypass permissions|auto mode|accept edits|plan mode|default|normal mode)\s+on(?:\s*\([^)]*\))?(?:\s*·\s*(?:← for agents|\d+\s+shells?))?\s*$|^\s*\?\s*for shortcuts\s*$|^\s*←\s*for agents\s*$|^\s*[⚠ⓘ◐◆✻✱✧].*$|^\s*(?:update|plugin|cache-keeper|mcp)\b.*$|^\s*git:[^\s]+(?:\s|$)/i;
 // The rejection is painted in the transcript region immediately above the
 // composer. Searching only the viewport tail prevents a command from an older
 // scrolled-up turn from being attributed to the current submission.
@@ -147,7 +147,7 @@ function firstSubmittedClaudeSlashCommand(submittedInput: string): string | unde
  *  transcript echoes of submitted commands appear earlier and carry text. A
  *  missing composer, a non-empty prompt/draft continuation, or any later
  *  transcript output fails closed instead of being mistaken for the tail. */
-function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number): boolean {
+function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number, viewportCols?: number): boolean {
   let promptIndex = -1;
   for (let i = rows.length - 1; i > matchIndex; i -= 1) {
     if (/^❯/.test(rows[i].trim())) {
@@ -169,8 +169,15 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number):
     }
     // `∷`/`⎿` lines are the rejection block's own continuations only before its
     // closing rule; after a separator they would be a newer output block.
+    // An unmarked indented row is a wrap candidate only when the previous visual
+    // row reaches the viewport width. Ordinary indented output is not a wrap.
+    if (!blockClosed && /^❯/.test(row)) return false;
+    const previousRow = rows[i - 1] ?? '';
+    const wrappedAtViewport = typeof viewportCols === 'number' && viewportCols > 0
+      && previousRow.length >= viewportCols;
     if (!blockClosed && (row.startsWith('∷') || row.startsWith('⎿')
-      || row.startsWith('Args from unknown skill:'))) continue;
+      || row.startsWith('Args from unknown skill:')
+      || (/^[ \t]/.test(rows[i]) && wrappedAtViewport))) continue;
     // Any other row is later transcript output or a non-empty ❯ echo.
     return false;
   }
@@ -255,6 +262,7 @@ function claudeUnknownCommandMatch(
   submittedInput: string | undefined,
   baselineScreen: string | null | undefined,
   occurrenceEvidenceAllowed: boolean,
+  viewportCols?: number,
 ): { command: string; rejectionKey: string } | undefined {
   if (!submittedInput) return undefined;
   const command = firstSubmittedClaudeSlashCommand(submittedInput);
@@ -286,13 +294,15 @@ function claudeUnknownCommandMatch(
       ? rejectionBlockContentKey(baselineRows, baselineIndex)
       : undefined;
     const unchangedLogicalBlock = baselineContentKey === contentKey;
+    // Equal count and equal logical content is old history, even if its row moved.
+    // A row change alone can be scrolling, so it cannot manufacture new evidence.
     if (now === before && unchangedLogicalBlock) return undefined;
     // Occurrence-only growth is not proof after a viewport geometry change:
     // older history may simply have become visible. Require a stable viewport
     // before treating an otherwise unchanged block as a new occurrence.
     if (now > before && unchangedLogicalBlock && !occurrenceEvidenceAllowed) return undefined;
   }
-  if (!rejectionIsAtComposerTail(rows, latestIndex)) return undefined;
+  if (!rejectionIsAtComposerTail(rows, latestIndex, viewportCols)) return undefined;
   return { command, rejectionKey };
 }
 
@@ -394,6 +404,7 @@ export function diagnoseSubmitFailure(input: SubmitFailureDiagnosisInput): Submi
       && input.baselineViewportSize.rows === input.currentViewportSize.rows;
     const unknownCommand = claudeUnknownCommandMatch(
       screen, input.submittedInput, input.baselineScreen, occurrenceEvidenceAllowed,
+      input.currentViewportSize?.cols,
     );
     if (unknownCommand) {
       return {

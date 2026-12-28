@@ -1765,6 +1765,28 @@ describe('Claude unknown-command rejection settlement overlap', () => {
   });
 
 
+  it('does not fail an activation already settled by the independent observer', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_already_confirmed', dispatchAttempt: 3, content: '/worktree x' },
+    });
+    // A receipt settles while this deferred screen recheck is still in flight.
+    h.queuedActivationReceipts.claimOnce('tok-act-001');
+    modelWriteScreens(h, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalled();
+    expect(h.notifyMessages()).toHaveLength(0);
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.submitFailureChains.size()).toBe(0);
+  });
+
   it('does not terminalize a durable attempt when the rejection predates the write', async () => {
     vi.useFakeTimers();
     const h = createActivationSubmitHarness({
@@ -1877,7 +1899,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     );
   });
 
-  it('keeps the existing latch across dequeue when the rejection is unchanged and peers may remain', async () => {
+  it('does not turn an unchanged latched rejection into a definite failure on owned dequeue', async () => {
     vi.useFakeTimers();
     const h = createActivationSubmitHarness({
       cliId: 'claude-code',
@@ -1894,7 +1916,6 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     const settle = vi.fn(async () => ({
       action: { kind: 'suppress-active', evidence: 'pty-output' },
-      maybeQueued: true,
       queueDequeueAtMs: 20_000,
       stale: false,
     }));
@@ -1909,15 +1930,15 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     await vi.advanceTimersByTimeAsync(20_000);
     expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
 
-    // A later dequeue may belong to a peer. The unchanged block must stay
-    // non-decisive even while the probe still reports another item queued.
+    // The same rejection stays non-decisive after dequeue. Ending queue hold
+    // may fall back to generic unconfirmed, never a definite unknown-command.
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
-    expect(h.ackMessages()).toHaveLength(0);
-    expect(h.submitFailureChains.size()).toBe(1);
-    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
-      expect.any(String), expect.anything(), false, true,
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m)).toContainEqual(
+      expect.objectContaining({ type: 'turn_terminal', errorCode: 'submit_unconfirmed' }),
     );
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.ackMessages()).toHaveLength(0);
   });
 
   it('keeps the latch when a later recheck reports an error', async () => {

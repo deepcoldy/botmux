@@ -398,6 +398,96 @@ describe('Claude Code unknown slash command rejection', () => {
     expect(d.reason).toBe('unknown');
   });
 
+  it('does not use row movement alone to turn an old rejection into new evidence', () => {
+    const baselineScreen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const postWriteScreen = [
+      'older output line 1',
+      'older output line 2',
+      'older output line 3',
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen,
+      baselineViewportSize: { cols: 80, rows: 24 },
+      currentViewportSize: { cols: 80, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('accepts an indented unmarked continuation of a long rejection argument', () => {
+    const screenText = [
+      '⎿  Unknown command: /btw how do I use this very long command',
+      '  and continue the argument on the next row',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      currentViewportSize: { cols: 40, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/btw how do I use this very long command and continue the argument on the next row',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/btw');
+  });
+
+  it('rejects indented ordinary output instead of treating it as a wrapped rejection', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '  const answer = unrelatedLaterOutput();',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      currentViewportSize: { cols: 40, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('accepts normal notification and status rows below the composer', () => {
+    const screenText = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '⚠ cache-keeper: cache-keeper stopped · cache not served',
+      'git:main',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
+
   it('does not treat viewport reflow of the same rejection block as new evidence', () => {
     const baselineScreen = [
       '∷ Unknown command: /worktree',

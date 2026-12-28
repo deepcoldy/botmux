@@ -44648,12 +44648,26 @@ function scheduleSubmitFailureNotify(
         }
       }
     }
-    const queueHoldActive = settlement.maybeQueued === true || queuedRejectionLatch !== undefined;
+    // An owned dequeue ends the queue hold, not the latch itself: an unchanged
+    // rejection now falls back to generic unconfirmed, never definite failure.
+    const queueHoldActive = settlement.maybeQueued === true
+      || (queuedRejectionLatch !== undefined
+        && (settlement.queueDequeueAtMs === undefined || settlement.recheckError !== undefined));
     const strongSuccessEvidence = action.kind === 'suppress-active'
       && (action.evidence === 'structured-transcript' || action.evidence === 'botmux-send');
     if (submitDiagnosis.reason === 'unknown_command'
       && action.kind !== 'suppress-confirmed'
       && !strongSuccessEvidence) {
+      if (turnIdentity?.queuedActivationToken
+        && typeof queuedActivationReceipts.isSettled === 'function'
+        && queuedActivationReceipts.isSettled(turnIdentity.queuedActivationToken)) {
+        // The independent observer already confirmed this activation while the
+        // deferred screen recheck was in flight. A late unknown-command match
+        // must not turn that success into a failure or drop its bridge mark.
+        log(`Discarded unknown-command settlement for already-settled activation ${turnIdentity.queuedActivationToken.substring(0, 8)}`);
+        submitFailureChains.cancel(chainKey);
+        return;
+      }
       // The CLI rejected the slash command locally and will not append a normal
       // user record. Do not retain the receipt mark or wait through the generic
       // confirmation window: settle the exact activation/bridge ownership and
