@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { logger } from '../utils/logger.js';
 
 /**
@@ -47,6 +48,8 @@ export function isTransientWorkerSpawnError(error: unknown): error is Error {
 /** Four total attempts over fourteen seconds; no configuration surface. */
 const DEFAULT_RETRY_DELAYS_MS = [2_000, 4_000, 8_000] as const;
 
+export type TransientWorkerSpawnRetryTerminalReason = 'exhausted' | 'aborted' | 'invalidated' | 'rejected' | 'permanent_error';
+
 export interface TransientWorkerSpawnRetryOptions {
   label: string;
   /** Millisecond delays are injectable so tests never wait in real seconds. */
@@ -62,16 +65,14 @@ export interface TransientWorkerSpawnRetryOptions {
     maxRetries: number;
     delayMs: number;
   }) => void;
-  /** Last marked failure after the full bounded budget, before rethrowing it. */
-  onExhausted?: (context: {
+  /** Exactly one terminal exit after a marked failure established retry ownership.
+   * The error is the terminal cause; code is the latest marked spawn errno. */
+  onTerminal?: (context: {
     error: unknown;
     code: TransientWorkerSpawnErrorCode;
     attempts: number;
-  }) => void;
-  /** Aborted after a marked failure, before any further spawn attempt. */
-  onAborted?: (context: {
-    error: unknown;
-    code: TransientWorkerSpawnErrorCode;
+    reason: TransientWorkerSpawnRetryTerminalReason;
+    retryOwner: string;
   }) => void;
 }
 
@@ -93,74 +94,146 @@ async function waitForRetry(delayMs: number, signal?: AbortSignal): Promise<bool
   });
 }
 
-/**
- * Depth of synchronous operations owned by withTransientWorkerSpawnRetry.
- * The capacity layer only installs its same-boot drain fence for a head whose
- * spawn failure is owned by an explicit bounded retry. Background drains and
- * other direct launchers keep the legacy rollback reason, so their periodic
- * dequeue retries are unchanged. The depth is cleared before every backoff
- * await: the flag must never leak into an unrelated session's drain tick.
- *
- * This helper is synchronous by contract: if operation() returned a promise
- * whose continuation spawned, ownership would no longer be observable.
- */
-let retryOwnedDepth = 0;
+interface RetryOwnership {
+  id: string;
+  lastTransientCode?: TransientWorkerSpawnErrorCode;
+  unspawnedWorkerGenerations: Map<string, number>;
+  originalInputs: Map<string, unknown>;
+}
+
+/** Synchronous operation stack. Each retry operation has its own frame; the
+ * stack is empty during backoff, so concurrent sessions cannot leak ownership,
+ * generation reuse or input snapshots into one another. */
+const retryOwnershipStack: RetryOwnership[] = [];
+function activeRetryOwnership(): RetryOwnership | undefined {
+  return retryOwnershipStack[retryOwnershipStack.length - 1];
+}
 
 export function isTransientWorkerSpawnRetryOwned(): boolean {
-  return retryOwnedDepth > 0;
+  return activeRetryOwnership() !== undefined;
+}
+
+export function transientWorkerSpawnRetryOwner(): string | undefined {
+  return activeRetryOwnership()?.id;
+}
+
+/** True only after an earlier attempt in this same retry operation proved that
+ * its synchronous spawn returned no child. A first permanent failure must keep
+ * the legacy direct-launch behavior. */
+export function isTransientWorkerSpawnRetryRecovering(): boolean {
+  return activeRetryOwnership()?.lastTransientCode !== undefined;
+}
+
+/** Remember the exact generation whose real spawn catch proved no child was
+ * returned. Direct drains have no active frame and therefore record nothing. */
+export function noteUnspawnedWorkerGenerationForRetry(sessionId: string, workerGeneration: number): void {
+  activeRetryOwnership()?.unspawnedWorkerGenerations.set(sessionId, workerGeneration);
+}
+
+/** A later attempt may reuse only the generation recorded by this same retry
+ * frame. The caller additionally verifies both runtime and persisted current
+ * generations before selecting it. */
+export function reusableUnspawnedWorkerGenerationForRetry(sessionId: string): number | undefined {
+  const active = activeRetryOwnership();
+  if (!active?.lastTransientCode) return undefined;
+  return active.unspawnedWorkerGenerations.get(sessionId);
+}
+
+/** Preserve the capacity-admission input before LinkRefs/group-context freeze
+ * mutates launch data. Nested fork calls receive a fresh clone, and every later
+ * attempt starts from the same immutable original snapshot. */
+export function workerSpawnRetryInputForAttempt<T>(sessionId: string, input: T): T {
+  const active = activeRetryOwnership();
+  if (!active) return input;
+  if (!active.originalInputs.has(sessionId)) {
+    active.originalInputs.set(sessionId, structuredClone(input));
+    return input;
+  }
+  return structuredClone(active.originalInputs.get(sessionId)) as T;
 }
 
 /**
  * Retry a synchronous, pre-admission worker launch without blocking the daemon
- * event loop. The operation itself stays synchronous: if it returns, even with
- * a deferred admission, this helper never second-guesses that ownership. Only
- * an error marked by the real spawn catch can enter the bounded backoff loop.
+ * event loop. The operation itself stays synchronous. Accepted/deferred returns
+ * end retry ownership; an exact false/"rejected" return after a marked failure
+ * is a terminal admission rejection and receives the same settlement callback.
+ * Only an error marked by the real spawn catch can enter the bounded backoff loop.
  */
 export async function withTransientWorkerSpawnRetry<T>(
   operation: (attempt: number) => T,
   options: TransientWorkerSpawnRetryOptions,
 ): Promise<T> {
   const delays = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
+  const ownership: RetryOwnership = { id: randomUUID(), unspawnedWorkerGenerations: new Map(), originalInputs: new Map() };
   let attempt = 0;
-  for (;;) {
-    let outcome: { ok: true; value: T } | { ok: false; error: unknown };
-    retryOwnedDepth++;
-    try {
-      outcome = { ok: true, value: operation(attempt) };
-    } catch (error) {
-      outcome = { ok: false, error };
-    } finally {
-      retryOwnedDepth--;
-    }
-    if (outcome.ok) return outcome.value;
-    const error = outcome.error;
-    const code = isTransientWorkerSpawnError(error) ? transientWorkerSpawnErrorCode(error) : undefined;
-    if (!code) throw error;
-    if (attempt >= delays.length) {
-      logger.error(
-        `[${options.label}] Worker executable spawn remained unavailable (${code}) `
-        + `after ${attempt + 1} attempts; preserving the original delivery failure path: `
-        + `${error instanceof Error ? error.message : String(error)}`,
+  let terminalReason: TransientWorkerSpawnRetryTerminalReason = 'permanent_error';
+  let terminalNotified = false;
+  const notifyTerminal = (error: unknown, reason: TransientWorkerSpawnRetryTerminalReason): void => {
+    if (terminalNotified || !ownership.lastTransientCode) return;
+    terminalNotified = true;
+    options.onTerminal?.({
+      error, code: ownership.lastTransientCode, attempts: attempt + 1, reason, retryOwner: ownership.id,
+    });
+  };
+  try {
+    for (;;) {
+      terminalReason = 'permanent_error';
+      let outcome: { ok: true; value: T } | { ok: false; error: unknown };
+      retryOwnershipStack.push(ownership);
+      try {
+        outcome = { ok: true, value: operation(attempt) };
+      } catch (error) {
+        outcome = { ok: false, error };
+      } finally {
+        retryOwnershipStack.pop();
+      }
+      if (outcome.ok) {
+        const value = outcome.value as unknown;
+        if (ownership.lastTransientCode && (value === false || value === 'rejected')) {
+          notifyTerminal(new Error('Worker spawn retry ended with a rejected admission'), 'rejected');
+        }
+        return outcome.value;
+      }
+      const error = outcome.error;
+      const code = isTransientWorkerSpawnError(error) ? transientWorkerSpawnErrorCode(error) : undefined;
+      if (!code) throw error;
+      ownership.lastTransientCode = code;
+      if (attempt >= delays.length) {
+        terminalReason = 'exhausted';
+        logger.error(
+          `[${options.label}] Worker executable spawn remained unavailable (${code}) `
+          + `after ${attempt + 1} attempts; preserving the original delivery failure path: `
+          + `${error instanceof Error ? error.message : String(error)}`,
+        );
+        throw error;
+      }
+      if (options.signal?.aborted) {
+        terminalReason = 'aborted';
+        throw error;
+      }
+      if (options.shouldRetry?.() === false) {
+        terminalReason = 'invalidated';
+        throw error;
+      }
+      const delayMs = Math.max(0, Math.floor(delays[attempt]!));
+      const retry = attempt + 1;
+      options.beforeRetry?.({ error, code, retry, maxRetries: delays.length, delayMs });
+      logger.warn(
+        `[${options.label}] Worker executable is being replaced (${code}); `
+        + `retry ${retry}/${delays.length} in ${delayMs}ms; synchronous spawn returned no child process`,
       );
-      options.onExhausted?.({ error, code, attempts: attempt + 1 });
-      throw error;
+      if (!await waitForRetry(delayMs, options.signal) || options.signal?.aborted) {
+        terminalReason = 'aborted';
+        throw error;
+      }
+      if (options.shouldRetry?.() === false) {
+        terminalReason = 'invalidated';
+        throw error;
+      }
+      attempt++;
     }
-    if (options.signal?.aborted || options.shouldRetry?.() === false) {
-      if (options.signal?.aborted) options.onAborted?.({ error, code });
-      throw error;
-    }
-    const delayMs = Math.max(0, Math.floor(delays[attempt]!));
-    const retry = attempt + 1;
-    options.beforeRetry?.({ error, code, retry, maxRetries: delays.length, delayMs });
-    logger.warn(
-      `[${options.label}] Worker executable is being replaced (${code}); `
-      + `retry ${retry}/${delays.length} in ${delayMs}ms; synchronous spawn returned no child process`,
-    );
-    if (!await waitForRetry(delayMs, options.signal) || options.signal?.aborted) {
-      options.onAborted?.({ error, code });
-      throw error;
-    }
-    if (options.shouldRetry?.() === false) throw error;
-    attempt++;
+  } catch (error) {
+    notifyTerminal(error, terminalReason);
+    throw error;
   }
 }

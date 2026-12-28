@@ -15,6 +15,30 @@ export type ExecutionCapacityPhase = 'reserved' | 'executing' | 'waiting_for_cap
  * returned. A same-boot retry of that exact prepared head may reserve it again
  * instead of mistaking it for a user duplicate. */
 export const TRANSIENT_WORKER_SPAWN_RETRY_REASON = 'transient_worker_spawn_retryable';
+
+/** Active same-boot retry operations that own a durable fenced head. An absent
+ * entry may be adopted only by another bounded retry, never by a direct fork. */
+const transientWorkerSpawnRetryOwners = new Map<string, string>();
+function transientWorkerSpawnRetryOwnerKey(botId: string, sessionId: string, requestId: string, bootId: string): string {
+  return JSON.stringify([botId, sessionId, requestId, bootId]);
+}
+function transientWorkerSpawnRetryOwnerAllowed(key: string, retryOwner: string | undefined): boolean {
+  if (!retryOwner) return false;
+  const active = transientWorkerSpawnRetryOwners.get(key);
+  return active === undefined || active === retryOwner;
+}
+export function releaseTransientWorkerSpawnRetryOwner(args: {
+  botId: string; sessionId: string; bootId: string; retryOwner: string;
+}): void {
+  for (const [key, owner] of transientWorkerSpawnRetryOwners) {
+    if (owner !== args.retryOwner) continue;
+    const [botId, sessionId, , bootId] = JSON.parse(key) as [string, string, string, string];
+    if (botId === args.botId && sessionId === args.sessionId && bootId === args.bootId) {
+      transientWorkerSpawnRetryOwners.delete(key);
+    }
+  }
+}
+
 export interface ExecutionCapacityProjection {
   phase: ExecutionCapacityPhase;
   initiator: string;
@@ -234,6 +258,12 @@ function reserve(state: ExecutionCapacityState, record: ExecutionCapacityRecord,
   state.cursor = record.initiator;
   return { kind: 'dispatch', token: record.token, ownerEpoch: record.ownerEpoch, request: structuredClone(request) };
 }
+function deferredUnspawnedWorkerGeneration(record: ExecutionCapacityRecord): number | undefined {
+  return record.reason === 'worker_spawn_retry_deferred'
+    && typeof record.workerGeneration === 'number'
+    && Number.isSafeInteger(record.workerGeneration)
+    ? record.workerGeneration : undefined;
+}
 function retainLatestResolved<T>(values: T[], resolved: (value: T) => boolean): T[] {
   let remaining = 128;
   // Unresolved responsibility is never charged to or evicted by this window.
@@ -447,6 +477,8 @@ export function admitExecutionCapacity(args: {
   /** Route a new cold start through the durable queue so runtime pacing can
    *  apply before any spawn. Held-session follow-ups ignore this flag. */
   forceQueue?: boolean;
+  /** Active bounded retry operation claiming its exact fenced head. */
+  retryOwner?: string;
 }): CapacityAdmission {
   return mutateExecutionCapacity(args.botId, (state, rows) => {
     const row = rows.get(args.sessionId);
@@ -471,6 +503,8 @@ export function admitExecutionCapacity(args: {
     if (record && record.initiator !== initiator) return { kind: 'rejected', reason: 'creator_identity_changed' };
     if (record && !record.token) record.scheduled = scheduled;
     const previous = record && [...record.pending, ...record.inFlight, ...record.history].find(request => request.id === args.request.id);
+    const transientRetryKey = previous
+      ? transientWorkerSpawnRetryOwnerKey(args.botId, args.sessionId, previous.id, args.bootId) : undefined;
     const transientUnspawnedRetry = !!record && !!previous
       && record.bootId === args.bootId
       && record.phase === 'waiting_for_capacity'
@@ -483,7 +517,9 @@ export function admitExecutionCapacity(args: {
       && record.pending[0] === previous
       && previous.state === 'prepared'
       && previous.outcome === undefined
-      && record.reason?.startsWith(`${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:`) === true;
+      && record.reason?.startsWith(`${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:`) === true
+      && transientRetryKey !== undefined
+      && transientWorkerSpawnRetryOwnerAllowed(transientRetryKey, args.retryOwner);
     // Request identity is immutable in every state. Check content before the
     // held/queued duplicate fast path so edited input is never silently dropped.
     const payloadMatches = previous
@@ -534,13 +570,16 @@ export function admitExecutionCapacity(args: {
     // A new creator cannot steal a shared total slot from existing waiters.
     const anyWaiting = Object.values(state.records).some(other => other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0);
     // A same-session arrival cannot bypass its own durable head while a slot
-    // becomes available. Only the shared dequeuer may reserve that head.
-    if (record.pending.length === (transientUnspawnedRetry ? 1 : 0) && !sameCreatorWaiting && !anyWaiting && !args.forceQueue
+    // becomes available. The exact transient retry already owns that head and
+    // may reserve it ahead of its own followers, but never ahead of other
+    // sessions' waiters or without capacity room.
+    if ((record.pending.length === 0 || transientUnspawnedRetry) && !sameCreatorWaiting && !anyWaiting && !args.forceQueue
       && (!args.policy.enabled || room(state, initiator, creator, args.policy, scheduled))) {
       if (transientUnspawnedRetry) record.pending.shift();
       if (previous) record.history = record.history.filter(candidate => candidate !== previous);
       const result = reserve(state, record, structuredClone(input), args.bootId);
       publish(rows, record);
+      if (transientUnspawnedRetry && transientRetryKey) transientWorkerSpawnRetryOwners.delete(transientRetryKey);
       return result;
     }
     if (record.phase !== 'waiting_for_capacity'
@@ -571,8 +610,17 @@ export function admitExecutionCapacity(args: {
     if (transientUnspawnedRetry) record.pending.shift();
     if (previous) record.history = record.history.filter(candidate => candidate !== previous);
     record.phase = 'waiting_for_capacity';
-    record.pending.push(structuredClone(input));
+    if (transientUnspawnedRetry) {
+      // This return ends the explicit retry operation. Keep the exact head in
+      // place, but transfer it to the ordinary drain instead of leaving a
+      // record-wide same-boot fence with no remaining retry owner.
+      record.pending.unshift(structuredClone(input));
+      record.reason = 'worker_spawn_retry_deferred';
+    } else {
+      record.pending.push(structuredClone(input));
+    }
     publish(rows, record);
+    if (transientUnspawnedRetry && transientRetryKey) transientWorkerSpawnRetryOwners.delete(transientRetryKey);
     return { kind: 'waiting' };
   });
 }
@@ -588,7 +636,13 @@ export function dequeueExecutionCapacity(args: {
   /** Mark a selected reservation as a new cold start and persist its wave time.
    * Undefined means pacing is disabled and no timestamp is written. */
   isColdStart?: (record: ExecutionCapacityRecord) => boolean;
-}): { sessionId: string; token: string; ownerEpoch?: string; request: CapacityRequest } | undefined {
+}): {
+  sessionId: string;
+  token: string;
+  ownerEpoch?: string;
+  request: CapacityRequest;
+  unspawnedWorkerGeneration?: number;
+} | undefined {
   return mutateExecutionCapacity(args.botId, (state, rows) => {
     const now = finiteTimestamp(args.now, Date.now());
     for (const record of Object.values(state.records)) {
@@ -678,10 +732,14 @@ export function dequeueExecutionCapacity(args: {
           && record.token !== undefined && record.inFlight.length === 0;
         if (args.policy.enabled && !selfLeaseReplacement && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
         const request = record.pending.shift()!;
+        const unspawnedWorkerGeneration = deferredUnspawnedWorkerGeneration(record);
         const result = reserve(state, record, request, args.bootId);
         if (result.kind === 'dispatch' && args.isColdStart?.(record) === true) state.lastColdStartAt = now;
         publish(rows, record);
-        if (result.kind === 'dispatch') return { sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request };
+        if (result.kind === 'dispatch') return {
+          sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request,
+          ...(unspawnedWorkerGeneration !== undefined ? { unspawnedWorkerGeneration } : {}),
+        };
       }
       return undefined;
     }
@@ -700,10 +758,14 @@ export function dequeueExecutionCapacity(args: {
           && record.token !== undefined && record.inFlight.length === 0;
         if (args.policy.enabled && !selfLeaseReplacement && !room(state, record.initiator, record.creatorOpenId, args.policy, record.scheduled)) continue;
         const request = record.pending.shift()!;
+        const unspawnedWorkerGeneration = deferredUnspawnedWorkerGeneration(record);
         const result = reserve(state, record, request, args.bootId);
         if (result.kind === 'dispatch' && args.isColdStart?.(record) === true) state.lastColdStartAt = now;
         publish(rows, record);
-        if (result.kind === 'dispatch') return { sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request };
+        if (result.kind === 'dispatch') return {
+          sessionId: record.sessionId, token: result.token, ownerEpoch: result.ownerEpoch, request: result.request,
+          ...(unspawnedWorkerGeneration !== undefined ? { unspawnedWorkerGeneration } : {}),
+        };
       }
       return undefined;
     };
@@ -808,6 +870,7 @@ export function rollbackExecutionCapacityUnspawnedStart(args: {
   ownerEpoch?: string;
   bootId: string;
   reason: string;
+  retryOwner?: string;
 }): boolean {
   return mutateExecutionCapacity(args.botId, (state, rows) => {
     const record = state.records[args.sessionId];
@@ -820,6 +883,12 @@ export function rollbackExecutionCapacityUnspawnedStart(args: {
     record.inFlight = [];
     releaseForegroundSlot(record, args.reason, { phase: 'waiting_for_capacity' });
     publish(rows, record);
+    const retryKey = transientWorkerSpawnRetryOwnerKey(args.botId, args.sessionId, record.pending[0].id, args.bootId);
+    if (args.reason.startsWith(`${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:`)) {
+      if (args.retryOwner) transientWorkerSpawnRetryOwners.set(retryKey, args.retryOwner);
+    } else {
+      transientWorkerSpawnRetryOwners.delete(retryKey);
+    }
     return true;
   });
 }

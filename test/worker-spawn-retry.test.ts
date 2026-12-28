@@ -31,6 +31,7 @@ import { admitExecutionCapacity } from '../src/services/execution-capacity.js';
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 import * as pool from '../src/core/worker-pool.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
+import { freezePrincipalLaneTurnBinding } from '../src/core/principal-lane-turn.js';
 import {
   isTransientWorkerSpawnError,
   withTransientWorkerSpawnRetry,
@@ -409,6 +410,272 @@ describe('synchronous executable replacement retry', () => {
       ds, 'abort must not leave a background execution', { resume: true, turnId: 'om_aborted_capacity' },
     ), { label: 'aborted-capacity-explicit-retry', retryDelaysMs: [] })).resolves.toBe(true);
     expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not let a drain execute input after a later permanent spawn failure', async () => {
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+    const ds = makeSession('permanent_after_transient');
+    pool.resumeExecutionCapacityQueue();
+    const permanent = spawnError('EACCES');
+    spawn.mockImplementationOnce(() => { throw spawnError('ENOEXEC'); })
+      .mockImplementationOnce(() => { throw permanent; });
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, 'must stay unstarted after permanent failure', { resume: true, turnId: 'om_permanent_after_transient' },
+    ), { label: 'permanent-after-transient', retryDelaysMs: [10, 10] });
+    const rejection = expect(result).rejects.toBe(permanent);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(10);
+    await rejection;
+
+    spawn.mockClear();
+    spawn.mockImplementation(() => fakeWorker());
+    pool.drainExecutionCapacityQueue();
+    expect(spawn).not.toHaveBeenCalled();
+    const record = sessionStore.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
+    expect(record.pending).toEqual([]);
+    expect(record.history.filter(input => input.turnId === 'om_permanent_after_transient'))
+      .toEqual([expect.objectContaining({ outcome: 'not_started' })]);
+  });
+
+  it('keeps a first permanent capacity failure on the legacy periodic drain path', async () => {
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+    const ds = makeSession('first_permanent_capacity');
+    pool.resumeExecutionCapacityQueue();
+    const permanent = spawnError('EACCES');
+    spawn.mockImplementation(() => { throw permanent; });
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, 'first permanent failure keeps legacy retry', { resume: true, turnId: 'om_first_permanent_capacity' },
+    ), { label: 'first-permanent-capacity', retryDelaysMs: [10] });
+    await expect(result).rejects.toBe(permanent);
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    spawn.mockClear();
+    spawn.mockImplementation(() => fakeWorker());
+    pool.drainExecutionCapacityQueue();
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(ds.worker).not.toBeNull();
+  });
+
+  it('transfers a deferred transient retry to the ordinary drain without reordering its head', async () => {
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 2, totalPerBot: 2 };
+    const policy = resolveExecutionConcurrencyPolicy({ enabled: true, defaultPerInitiator: 2, totalPerBot: 2 });
+    const ds = makeSession('deferred_transient_retry');
+    const other = makeSession('other_capacity_waiter');
+    pool.resumeExecutionCapacityQueue();
+    spawn.mockImplementationOnce(() => { throw spawnError('ETXTBSY'); })
+      .mockImplementation(() => fakeWorker());
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, 'deferred original stays first', { resume: true, turnId: 'om_deferred_transient_retry' },
+    ), { label: 'deferred-transient-retry', retryDelaysMs: [10] });
+    const resolution = expect(result).resolves.toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    const otherRequest = {
+      id: 'other-capacity-waiter-r1', kind: 'input' as const, turnId: 'om_other_capacity_waiter',
+      payload: { content: 'other waiter' }, admittedAt: Date.now(), state: 'prepared' as const,
+    };
+    expect(admitExecutionCapacity({
+      botId: APP, sessionId: other.session.sessionId, request: otherRequest, policy,
+      bootId: pool.getDaemonBootId(), forceQueue: true,
+    }).kind).toBe('waiting');
+    await vi.advanceTimersByTimeAsync(10);
+    await resolution;
+    // Another waiter prevented direct reservation, so this attempt ended as a
+    // normal deferred admission rather than spawning or retaining a retry fence.
+    expect(spawn).toHaveBeenCalledTimes(1);
+    let record = sessionStore.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
+    expect(record.pending.map(input => input.turnId)).toEqual(['om_deferred_transient_retry']);
+    const unspawnedGeneration = ds.workerGeneration;
+
+    pool.drainExecutionCapacityQueue();
+    expect(spawn.mock.calls.length).toBeGreaterThan(1);
+    expect(ds.worker).not.toBeNull();
+    expect(ds.workerGeneration).toBe(unspawnedGeneration);
+    record = sessionStore.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
+    expect(record.inFlight.map(input => input.turnId)).toEqual(['om_deferred_transient_retry']);
+  });
+
+  it('does not let an external same-turn call steal the fenced head before abort', async () => {
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+    const ds = makeSession('external_exact_retry');
+    pool.resumeExecutionCapacityQueue();
+    const controller = new AbortController();
+    const transient = spawnError('ETXTBSY');
+    spawn.mockImplementationOnce(() => { throw transient; })
+      .mockImplementationOnce(() => { throw spawnError('EACCES'); });
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, 'original retry owns the head', { resume: true, turnId: 'om_external_exact_retry' },
+    ), { label: 'original-exact-retry', retryDelaysMs: [10, 10], signal: controller.signal });
+    const rejection = expect(result).rejects.toBe(transient);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    let externalAccepted: boolean | undefined;
+    expect(() => {
+      externalAccepted = pool.forkWorker(
+        ds, 'original retry owns the head', { resume: true, turnId: 'om_external_exact_retry' },
+      );
+    }).not.toThrow();
+    expect(externalAccepted).toBe(true);
+    // The non-owner observes the existing durable input but cannot reserve it.
+    expect(spawn).toHaveBeenCalledTimes(1);
+    controller.abort();
+    await rejection;
+
+    const record = sessionStore.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
+    expect(record.pending).toEqual([]);
+    expect(record.history.filter(input => input.turnId === 'om_external_exact_retry'))
+      .toEqual([expect.objectContaining({ outcome: 'not_started' })]);
+    spawn.mockClear();
+    spawn.mockImplementation(() => fakeWorker());
+    pool.drainExecutionCapacityQueue();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('settles a transient head when a later admission returns rejection', async () => {
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+    const ds = makeSession('later_capacity_rejection');
+    pool.resumeExecutionCapacityQueue();
+    spawn.mockImplementationOnce(() => { throw spawnError('ETXTBSY'); });
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, 'later rejection must settle', { resume: true, turnId: 'om_later_capacity_rejection' },
+    ), { label: 'later-capacity-rejection', retryDelaysMs: [10] });
+    const resolution = expect(result).resolves.toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 0 };
+    await vi.advanceTimersByTimeAsync(10);
+    await resolution;
+
+    const record = sessionStore.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
+    expect(record.pending).toEqual([]);
+    expect(record.history.filter(input => input.turnId === 'om_later_capacity_rejection'))
+      .toEqual([expect.objectContaining({ outcome: 'not_started' })]);
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+    spawn.mockClear();
+    spawn.mockImplementation(() => fakeWorker());
+    pool.drainExecutionCapacityQueue();
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('settles the transient head when session ownership invalidates a retry', async () => {
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+    const ds = makeSession('invalidated_capacity');
+    pool.resumeExecutionCapacityQueue();
+    const error = spawnError('ETXTBSY');
+    let owned = true;
+    spawn.mockImplementation(() => { throw error; });
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, 'invalidated retry must settle', { resume: true, turnId: 'om_invalidated_capacity' },
+    ), { label: 'invalidated-capacity', retryDelaysMs: [10], shouldRetry: () => owned });
+    const rejection = expect(result).rejects.toBe(error);
+    await vi.advanceTimersByTimeAsync(0);
+    owned = false;
+    await vi.advanceTimersByTimeAsync(10);
+    await rejection;
+
+    const record = sessionStore.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
+    expect(record.pending).toEqual([]);
+    expect(record.history.filter(input => input.turnId === 'om_invalidated_capacity'))
+      .toEqual([expect.objectContaining({ outcome: 'not_started' })]);
+  });
+
+  it('retries a principal-lane turn with its original unspawned generation', async () => {
+    const ds = makeSession('principal_lane_retry');
+    ds.session.principalLane = {
+      sourceSessionId: ds.session.sessionId, laneId: 'lane-retry', principalKey: 'principal-retry',
+    } as any;
+    const generations: number[] = [];
+    spawn.mockImplementationOnce(() => { throw spawnError('ETXTBSY'); })
+      .mockImplementation(() => fakeWorker());
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, 'principal lane retry', {
+        resume: true, turnId: 'turn_principal_lane_retry',
+        onWorkerGenerationReserved: generation => {
+          generations.push(generation);
+          freezePrincipalLaneTurnBinding(ds, 'turn_principal_lane_retry', generation);
+        },
+      },
+    ), { label: 'principal-lane-retry', retryDelaysMs: [10] });
+    const resolution = expect(result).resolves.toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(10);
+    await resolution;
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(generations).toHaveLength(2);
+    expect(generations[1]).toBe(generations[0]);
+  });
+
+  it('retries the original capacity payload after LinkRefs admission freezes it', async () => {
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+    getBot(APP).config.linkRefs = { mode: 'disabled' };
+    const ds = makeSession('link_refs_retry');
+    const payload = {
+      content: 'payload with links https://example.test',
+      linkRefs: { mode: 'enabled' as const, sources: [
+        { sourceType: 'user_message' as const, kind: 'text' as const, text: 'https://example.test' },
+      ] },
+    };
+    spawn.mockImplementationOnce(() => { throw spawnError('ETXTBSY'); })
+      .mockImplementation(() => fakeWorker());
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, payload, { resume: true, turnId: 'om_link_refs_retry' },
+    ), { label: 'link-refs-retry', retryDelaysMs: [10] });
+    const resolution = expect(result).resolves.toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(10);
+    await resolution;
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(sentInit(ds.worker)).toHaveLength(1);
+  });
+
+  it('does not roll back a pending resume import on a retryable attempt', async () => {
+    const ds = makeSession('resume_import_retry');
+    ds.session.cliSessionId = 'imported-native';
+    ds.session.pendingSharedResumeImport = 'imported-native';
+    ds.session.pendingSharedResumeImportPrevious = {
+      workingDir: dataDir, cliSessionId: 'previous-native', title: 'Previous',
+      projectRouteRevision: 0, projectImportSource: 'bind', pendingSharedResumeImport: undefined,
+      pendingSharedResumeImportGeneration: undefined, pendingForkSession: false,
+      projectImportPending: false, hasHistory: true,
+    } as any;
+    spawn.mockImplementationOnce(() => { throw spawnError('ETXTBSY'); })
+      .mockImplementation(() => fakeWorker());
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, '', { resume: true, turnId: 'om_resume_import_retry' },
+    ), { label: 'resume-import-retry', retryDelaysMs: [10] });
+    const resolution = expect(result).resolves.toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(10);
+    await resolution;
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(ds.session.cliSessionId).toBe('imported-native');
+  });
+
+  it('keeps the transient head ahead of a concurrent empty wake and starts it', async () => {
+    getBot(APP).config.executionConcurrency = { enabled: true, defaultPerInitiator: 1, totalPerBot: 1 };
+    const ds = makeSession('external_wake_capacity');
+    pool.resumeExecutionCapacityQueue();
+    spawn.mockImplementationOnce(() => { throw spawnError('ETXTBSY'); })
+      .mockImplementation(() => fakeWorker());
+    const result = pool.withWorkerSpawnRetry(ds, () => pool.forkWorker(
+      ds, 'external wake must not strand the head', { resume: true, turnId: 'om_external_wake_capacity' },
+    ), { label: 'external-wake-capacity', retryDelaysMs: [10, 10] });
+    const resolution = expect(result).resolves.toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    const wakeAccepted = pool.forkWorker(ds, '', { resume: true, turnId: 'om_external_wake' });
+    expect(wakeAccepted).toBe(true);
+    expect(ds.worker).toBeNull();
+    expect(spawn).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10);
+    await resolution;
+    expect(spawn).toHaveBeenCalledTimes(2);
+    expect(ds.worker).not.toBeNull();
+    const record = sessionStore.readExecutionCapacityState(APP)!.records[ds.session.sessionId];
+    expect(record.inFlight.map(input => input.turnId)).toEqual(['om_external_wake_capacity']);
+    expect(record.pending.map(input => input.turnId)).toEqual(['om_external_wake']);
   });
 
   it('uses the same guarded retry for adopt and sends one bridge init', async () => {
