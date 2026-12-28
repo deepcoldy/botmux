@@ -44618,7 +44618,11 @@ function scheduleSubmitFailureNotify(
       && (action.evidence === 'structured-transcript' || action.evidence === 'botmux-send');
     if (submitDiagnosis.reason === 'unknown_command'
       && action.kind !== 'suppress-confirmed'
-      && !strongSuccessEvidence) {
+      && !strongSuccessEvidence
+      // The adapter reports the input as queued in the running turn's queue, so
+      // a same-name rejection left on screen is not proof this attempt was
+      // rejected; keep the receipt/queue path alive.
+      && settlement.maybeQueued !== true) {
       // The CLI rejected the slash command locally and will not append a normal
       // user record. Do not retain the receipt mark or wait through the generic
       // confirmation window: settle the exact activation/bridge ownership and
@@ -45280,7 +45284,14 @@ function scheduleSubmitFailureNotify(
                   ? 'submitDiag.interactive_menu'
                   : submitDiagnosis.reason === 'draft_parked'
                     // Later input is held behind this exact draft: say so.
-                    ? (quarantineAtSchedule && !pendingInputGone ? 'submitDiag.draft_parked_held' : 'submitDiag.draft_parked')
+                    ? (quarantineAtSchedule && !pendingInputGone
+                      ? 'submitDiag.draft_parked_held'
+                      // An activation/queued token still owns the receipt; tell
+                      // the user not to resend from Feishu (that would enqueue
+                      // a duplicate) and to submit/clear in the terminal.
+                      : turnIdentity?.queuedActivationToken && activationTurnHasReceiptTarget
+                        ? 'submitDiag.draft_parked_activation'
+                        : 'submitDiag.draft_parked')
                     : isOpeningActivationTurn && activationTurnHasReceiptTarget
                       ? 'worker.activation_submit_unconfirmed'
                       : turnIdentity?.queuedActivationToken && activationTurnHasReceiptTarget

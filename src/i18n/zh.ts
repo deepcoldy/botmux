@@ -3679,6 +3679,7 @@ export const messages: Record<string, string> = {
   'submitDiag.interactive_menu': '⚠️ 消息没有进入模型：{cliName} 停在等待键盘选择的界面\n阶段：输入提交\n错误码：submit_unconfirmed\n终端当前停在需要键盘选择的界面（更新、数据迁移、hooks review 或确认框等），这条消息没有进入模型。\n请打开 Web 终端完成选择，或按 Esc 取消该界面后再重发；BotMux 不会替你做选择。\n原消息：{preview}',
   'submitDiag.draft_parked': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n消息正文仍停在输入框，提交尚未成功。\n请打开 Web 终端按 Enter 提交；若确认不需要执行，再回到飞书重发。\n原消息：{preview}',
   'submitDiag.draft_parked_held': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n消息正文仍停在输入框，提交尚未成功；在它被提交或清空之前，后续消息先暂存，不会贴进输入框。\n请打开 Web 终端：要执行就按 Enter 提交，回复照常转发到这里；不需要就清空输入框，暂存的后续消息随后发出。不要在飞书重发这一条，否则可能执行两次。\n原消息：{preview}',
+  'submitDiag.draft_parked_activation': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n这是会话激活/排队消息，BotMux 仍在等待它的提交回执；在你于 Web 终端提交或清空之前，后续消息会继续排队。不要在飞书重发这一条，否则可能重复执行。\n请打开 Web 终端：确认正文仍在输入框后按 Enter 提交；若不需要，清空输入框，排队消息随后继续处理。\n原消息：{preview}',
   'submitDiag.session_locked': '⚠️ 会话被占用，消息提交未确认：{cliName}\n阶段：输入提交\n错误码：submit_unconfirmed\n当前会话的写锁被另一进程持有。请先确认是哪份会话正在使用它（终端可能显示 Owner PID），正常退出该会话后按 R 重试。\nBotMux 不会终止占用进程或自动重发这条未确认消息；请先核对会话记录，避免重复执行。\n原消息：{preview}',
   'submitDiag.unknown_command': '⚠️ 消息未发起新一轮对话：{cliName} 不识别命令 {command}\n阶段：输入提交\n错误码：unknown_command\n{cliName} 已在终端本地拒绝该斜杠命令，BotMux 忽略了这条输入；它没有进入模型，也不会产生新的对话轮次。\n无需等待确认或重启，队列中的后续消息会继续处理。如需使用 BotMux 内置命令，请发送 /help。\n原消息：{preview}',
   // ─── schedulePos: 定时任务「本任务专属话题」执行位置（opt-in 任务级隔离） ─────

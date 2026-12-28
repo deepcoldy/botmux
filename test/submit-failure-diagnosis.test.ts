@@ -185,6 +185,7 @@ describe('Claude Code unknown slash command rejection', () => {
     '∷ Args from unknown skill: /root/example-repo',
     '────────────────────────────────────────',
     '❯ ',
+    '────────────────────────────────────────',
     '  bypass permissions on',
   ].join('\n');
 
@@ -495,6 +496,67 @@ describe('Claude Code unknown slash command rejection', () => {
     });
     expect(d.reason).toBe('unknown_command');
   });
+
+  it('does not treat assistant prose quoting the error as a rejection row', () => {
+    const screenText = [
+      '● Earlier turn finished.',
+      '  The log said "Unknown command: /foo" in the old session.',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('rejects a footer-shaped draft line without the composer closing rule', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+      '  bypass permissions on my files',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('rejects an exact footer-shaped continuation before the closing rule', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /tmp/x',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('detects a command prefixed by a zero-width space', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: '\u200B/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/worktree');
+  });
 });
 
 describe('diagnoseSubmitFailure still_active 活跃度', () => {
@@ -570,6 +632,7 @@ const DIAG_KEYS = [
   'submitDiag.interactive_menu',
   'submitDiag.draft_parked',
   'submitDiag.draft_parked_held',
+  'submitDiag.draft_parked_activation',
   'submitDiag.session_locked',
   'submitDiag.unknown_command',
 ] as const;

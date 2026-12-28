@@ -1832,6 +1832,53 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     expect(h.ackMessages()).toHaveLength(0);
   });
 
+  it('vetoes unknown-command settlement when the adapter reports the input queued', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_maybe_queued', dispatchAttempt: 6, content: '/foo' },
+    });
+    const fooScreen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, fooScreen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      maybeQueued: true,
+      stale: false,
+    }));
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.ackMessages()).toHaveLength(0);
+  });
+
+  it('uses activation-aware draft copy when an activation receipt is still pending', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_act_draft', content: 'opening task' },
+    });
+    h.scope.diagnoseBackendSubmitFailure = vi.fn(() => ({
+      reason: 'draft_parked',
+      evidence: 'screen',
+      matched: 'draft_parked:claude_composer',
+    }));
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()[0].message).toBe('submitDiag.draft_parked_activation');
+  });
+
   it('performs no rejection settlement after the CLI generation changes during the wait', async () => {
     vi.useFakeTimers();
     const h = createActivationSubmitHarness({

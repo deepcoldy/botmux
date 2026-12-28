@@ -10,7 +10,7 @@
  */
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
 import { doubaoComposerState } from '../adapters/cli/doubao-screen.js';
-import { extractMessageContentForFingerprint } from '../adapters/cli/claude-code.js';
+import { extractMessageContentForFingerprint, sanitizeClaudeInput } from '../adapters/cli/claude-code.js';
 import { classifyStuckPage } from '../utils/stuck-detector.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from './claude-transcript.js';
 import { parseTestMsEnv } from '../utils/timing.js';
@@ -100,18 +100,23 @@ const DRAFT_PARKED_RULES: readonly ScreenRule[] = [
 
 const CLAUDE_SUBMITTED_SLASH_COMMAND_RE = /^(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$)/;
 const CLAUDE_LEADING_MENTION_RE = /^(?:@[^\s@]+(?:\s+|$))+/;
-const CLAUDE_UNKNOWN_COMMAND_RE = /Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)/i;
+const CLAUDE_UNKNOWN_COMMAND_RE = /^\s*(?:∷\s*)?Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)\s*$/i;
 const CLAUDE_SCREEN_RULE_RE = /^\s*[─━═╌-]{3,}\s*$/;
-// Claude Code status/footer rows rendered under the composer. Unknown rows are
-// treated as draft/body so a clipped or hand-typed continuation fails closed.
-const CLAUDE_FOOTER_ROW_RE = /^\s*(?:[⏵⏵⏶⏷]+\s*)?(?:bypass permissions|auto mode|accept edits|plan mode|default|normal mode)\s+on\b|^\s*\?\s*for shortcuts\b|^\s*←\s*for agents\b/;
+// Claude Code status/footer rows rendered below the composer's closing rule.
+// Anchored to the full row so a draft shaped like "bypass permissions on my
+// files" is not accepted as UI chrome.
+const CLAUDE_FOOTER_ROW_RE = /^\s*(?:[⏵⏵⏶⏷]+\s*)?(?:bypass permissions|auto mode|accept edits|plan mode|default|normal mode)\s+on(?:\s*\([^)]*\))?(?:\s*·\s*(?:← for agents|\d+\s+shells?))?\s*$|^\s*\?\s*for shortcuts\s*$|^\s*←\s*for agents\s*$/;
 // The rejection is painted in the transcript region immediately above the
 // composer. Searching only the viewport tail prevents a command from an older
 // scrolled-up turn from being attributed to the current submission.
 const CLAUDE_UNKNOWN_COMMAND_TAIL_LINES = 24;
 
 function firstSubmittedClaudeSlashCommand(submittedInput: string): string | undefined {
-  const content = extractMessageContentForFingerprint(submittedInput, { unwrapPastedContent: false });
+  // Use the same sanitized bytes the adapter writes (U+200B etc. are stripped
+  // from the edges), so invisible prefix characters cannot hide the command.
+  const content = sanitizeClaudeInput(
+    extractMessageContentForFingerprint(submittedInput, { unwrapPastedContent: false }),
+  );
   for (const rawLine of content.split(/\r?\n/)) {
     let line = rawLine.trim();
     if (!line) continue;
@@ -160,13 +165,19 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number):
   // The composer prompt itself must be empty.
   if (!/^❯\s*$/.test(rows[promptIndex].trim())) return false;
 
-  // Remaining rows belong to the multi-line composer body or its footer.
-  // Only blank, rule and known footer/status rows are acceptable; arbitrary
-  // text is a draft continuation or newer output.
+  // Lines after the prompt are the multi-line composer body until its closing
+  // rule, then the footer. Any non-empty body line is draft continuation;
+  // footer rows are accepted only after the closing rule and must match a
+  // known status shape.
+  let closingRuleSeen = false;
   for (let i = promptIndex + 1; i < rows.length; i += 1) {
     const row = rows[i].trim();
     if (!row) continue;
-    if (CLAUDE_SCREEN_RULE_RE.test(row)) continue;
+    if (CLAUDE_SCREEN_RULE_RE.test(row)) {
+      closingRuleSeen = true;
+      continue;
+    }
+    if (!closingRuleSeen) return false;
     if (CLAUDE_FOOTER_ROW_RE.test(row)) continue;
     return false;
   }
