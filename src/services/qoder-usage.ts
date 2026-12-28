@@ -553,12 +553,21 @@ export function openQoderJsonlNoSymlinks(jsonlPath: string, writableTreeRoot?: s
   }
 }
 
-/** Open and read a regular JSONL file strictly bounded to `MAX_QODER_JSONL_BYTES`
- *  without following protected-parent/leaf symlinks or stalling on a FIFO. */
-function readRegularJsonlBounded(
+interface QoderJsonlReadResult {
+  content: string;
+  stat: BigIntStats;
+  measuredAtMs?: number;
+}
+
+type QoderJsonlReadOutcome =
+  | { status: 'stable'; result: QoderJsonlReadResult }
+  | { status: 'unstable' }
+  | null;
+
+function readRegularJsonlBoundedOnce(
   jsonlPath: string,
   writableTreeRoot?: string,
-): { content: string; stat: BigIntStats; measuredAtMs?: number } | null {
+): QoderJsonlReadOutcome {
   let fd: number | undefined;
   try {
     fd = openQoderJsonlNoSymlinks(jsonlPath, writableTreeRoot);
@@ -566,8 +575,13 @@ function readRegularJsonlBounded(
     const stat = fstatSync(openedFd, { bigint: true });
     if (!stat.isFile() || stat.size > BigInt(MAX_QODER_JSONL_BYTES)) return null;
     if (stat.size === 0n) {
+      // Keep the empty content paired with the pre-read stat. A later append is
+      // visible to the next path stat instead of stamping its mtime onto ''.
       const measuredAtMs = qoderMtimeMs(stat.mtimeNs);
-      return { content: '', stat, ...(measuredAtMs !== undefined ? { measuredAtMs } : {}) };
+      return {
+        status: 'stable',
+        result: { content: '', stat, ...(measuredAtMs !== undefined ? { measuredAtMs } : {}) },
+      };
     }
 
     const chunks: Buffer[] = [];
@@ -582,23 +596,32 @@ function readRegularJsonlBounded(
       chunks.push(Buffer.from(buf.subarray(0, bytesRead)));
     }
 
-    const content = total > 0 ? Buffer.concat(chunks, total).toString('utf8') : '';
-    // Re-stat the SAME descriptor after reaching EOF. Only promote `current`
-    // as both the cached stat and observation mtime when `content` covers its
-    // exact byte length; otherwise fall back to pre-read `stat` so concurrent
-    // post-EOF appends never stamp unread writes onto stale content and the
-    // next lookup immediately observes the changed stat.
+    const content = Buffer.concat(chunks, total).toString('utf8');
     const current = fstatSync(openedFd, { bigint: true });
-    const effectiveStat = current.isFile()
+    if (!current.isFile() || current.size > BigInt(MAX_QODER_JSONL_BYTES)) return null;
+    // A non-empty read is a snapshot only when the same descriptor retained its
+    // full signature across the read. This covers same-size rewrites as well as
+    // append/truncate interleavings. Even when every appended byte was consumed,
+    // retrying once from that new boundary is preferable to pairing content with
+    // a stat observed before some of those bytes were written. As with the
+    // existing unchanged-cache contract, a same-size rewrite that restores mtime
+    // and stays within the inode clock's ctime granularity is not observable from
+    // stat alone; this guard does not claim content-level detection of that case.
+    const stable = current.dev === stat.dev
+      && current.ino === stat.ino
+      && current.size === stat.size
       && current.size === BigInt(total)
-      && current.size <= BigInt(MAX_QODER_JSONL_BYTES)
-      ? current
-      : stat;
-    const measuredAtMs = qoderMtimeMs(effectiveStat.mtimeNs);
+      && current.mtimeNs === stat.mtimeNs
+      && current.ctimeNs === stat.ctimeNs;
+    if (!stable) return { status: 'unstable' };
+    const measuredAtMs = qoderMtimeMs(current.mtimeNs);
     return {
-      content,
-      stat: effectiveStat,
-      ...(measuredAtMs !== undefined ? { measuredAtMs } : {}),
+      status: 'stable',
+      result: {
+        content,
+        stat: current,
+        ...(measuredAtMs !== undefined ? { measuredAtMs } : {}),
+      },
     };
   } catch {
     return null;
@@ -607,6 +630,23 @@ function readRegularJsonlBounded(
       try { closeSync(fd); } catch { /* already closed */ }
     }
   }
+}
+
+/** Open and read a regular JSONL file strictly bounded to `MAX_QODER_JSONL_BYTES`
+ *  without following protected-parent/leaf symlinks or stalling on a FIFO. Retry
+ *  concurrent non-empty mutations a bounded number of times. Report persistent
+ *  instability separately so the caller can retain a compatible stable cache;
+ *  malformed, oversized, or unsafe opens still fail closed. */
+function readRegularJsonlBounded(
+  jsonlPath: string,
+  writableTreeRoot?: string,
+): QoderJsonlReadOutcome {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = readRegularJsonlBoundedOnce(jsonlPath, writableTreeRoot);
+    if (result === null) return null;
+    if (result.status === 'stable') return result;
+  }
+  return { status: 'unstable' };
 }
 
 interface QoderContextRatio {
@@ -659,6 +699,21 @@ function hasMeaningfulUserContentBlock(blocks: readonly unknown[]): boolean {
     if (block.type === 'image' || block.type === 'document') {
       return true;
     }
+    // Mirror the ACP prompt-block contract for resource-only human prompts.
+    if (block.type === 'resource_link') {
+      if (typeof block.uri === 'string' && block.uri.trim().length > 0
+        && typeof block.name === 'string') {
+        return true;
+      }
+    }
+    if (block.type === 'resource') {
+      const resource = block.resource;
+      if (isRecord(resource)
+        && typeof resource.uri === 'string' && resource.uri.trim().length > 0
+        && (typeof resource.text === 'string' || typeof resource.blob === 'string')) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -685,9 +740,15 @@ function isMeaningfulQoderUserEvent(ev: Record<string, unknown>): boolean {
     if (nonToolContent.length === 0 || !hasMeaningfulUserContentBlock(nonToolContent)) {
       return false;
     }
+    // Bare string items follow the same interrupt/synthetic classification as
+    // the scalar string branch; the shared Claude classifiers only inspect text
+    // and content fields on object blocks.
+    const normalizedNonToolContent = nonToolContent.map(block =>
+      typeof block === 'string' ? { type: 'text', text: block } : block
+    );
     const nonToolEvent = {
       ...ev,
-      message: { ...msg, content: nonToolContent },
+      message: { ...msg, content: normalizedNonToolContent },
     } as TranscriptEvent;
     return !isClaudeUserInterruptEvent(nonToolEvent) && !isSyntheticUserPrefixEvent(nonToolEvent);
   }
@@ -1143,11 +1204,26 @@ export function readQoderUsageWithMtime(
     }
   }
 
-  const read = readRegularJsonlBounded(jsonlPath, opts.writableTreeRoot);
-  if (!read) {
+  const readOutcome = readRegularJsonlBounded(jsonlPath, opts.writableTreeRoot);
+  if (readOutcome === null) {
     usageCache.delete(jsonlPath);
     return null;
   }
+  if (readOutcome.status === 'unstable') {
+    // A writer that never stabilizes must not erase a newer compatible JSONL
+    // snapshot and thereby let an older live ACP context win by default. Keep
+    // both the last stable content and its original stat/timestamp; do not
+    // re-anchor checkedAtMs, so a later lookup retries rather than extending
+    // this fallback as a fresh observation. A missing/inode-mismatched cache
+    // has no such safe fallback and remains fail-closed.
+    if (cached && cached.dev === st.dev && cached.ino === st.ino) {
+      touchCacheEntry(usageCache, jsonlPath, cached);
+      return cachedResult(cached);
+    }
+    usageCache.delete(jsonlPath);
+    return null;
+  }
+  const read = readOutcome.result;
 
   const snapshot = parseQoderUsageJsonl(read.content);
   evictOldestIfFull(usageCache, USAGE_CACHE_MAX_ENTRIES, jsonlPath);

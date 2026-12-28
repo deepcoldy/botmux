@@ -68,6 +68,10 @@ import {
   readQoderUsage,
   readQoderUsageWithMtime,
 } from '../src/services/qoder-usage.js';
+import {
+  mergeQoderLiveUsage,
+  mergeQoderLiveUsageWithSnapshot,
+} from '../src/services/qoder-live-notifications.js';
 
 const SESSION_ID = 'a1b2c3d4-5e6f-4a7b-8c9d-0123456789ef';
 
@@ -249,7 +253,7 @@ describe('qoder-usage hardening: concurrent read stat/content/measuredAtMs consi
   );
 
   it.skipIf(process.platform === 'win32')(
-    'falls back to pre-read stat when a concurrent append lands after EOF',
+    'retries to a stable snapshot when a concurrent append lands after EOF',
     () => {
       const projDir = join(root, 'c-post-eof', 'projects', '-proj');
       mkdirSync(projDir, { recursive: true });
@@ -270,11 +274,16 @@ describe('qoder-usage hardening: concurrent read stat/content/measuredAtMs consi
 
       const first = readQoderUsageWithMtime(filePath, { fresh: true });
       expect(appendedAfterEof).toBe(true);
-      expect(first?.snapshot.credits).toBe(0.11);
-      expect(first?.measuredAtMs).toBe(t1.getTime());
+      expect(first?.snapshot.credits).toBe(0.88);
+      expect(first?.snapshot.context).toEqual({ usedTokens: 0, percentUsed: 55 });
+      expect(first?.measuredAtMs).toBe(t2.getTime());
 
-      // Cache stored pre-read stat (t1, smaller size), so the next fresh read picks up m2.
+      // The retry caches the stable post-append signature, so even a fresh hit
+      // does not read again or regress its observation timestamp.
+      let readCalls = 0;
+      fsHooks.onReadReturn = () => { readCalls += 1; };
       const second = readQoderUsageWithMtime(filePath, { fresh: true });
+      expect(readCalls).toBe(0);
       expect(second?.snapshot.credits).toBe(0.88);
       expect(second?.snapshot.context).toEqual({ usedTokens: 0, percentUsed: 55 });
       expect(second?.measuredAtMs).toBe(t2.getTime());
@@ -282,7 +291,196 @@ describe('qoder-usage hardening: concurrent read stat/content/measuredAtMs consi
   );
 
   it.skipIf(process.platform === 'win32')(
-    'promotes post-read stat to cache when bytes appended mid-read are fully consumed, preventing mtime regression',
+    're-reads a same-size rewrite at EOF instead of pinning old content to the new stat',
+    () => {
+      const projDir = join(root, 'c-same-size-rewrite', 'projects', '-proj');
+      mkdirSync(projDir, { recursive: true });
+      const filePath = join(projDir, `${SESSION_ID}.jsonl`);
+      const before = assistantLine('m1', { credits: 0.11, context_usage_ratio: 0.1 });
+      const after = assistantLine('m2', { credits: 0.22, context_usage_ratio: 0.2 });
+      expect(Buffer.byteLength(before)).toBe(Buffer.byteLength(after));
+      writeFileSync(filePath, before, 'utf8');
+      const t1 = new Date('2026-06-01T11:10:00.000Z');
+      const t2 = new Date('2026-06-01T11:10:30.000Z');
+      utimesSync(filePath, t1, t1);
+
+      let rewritten = false;
+      fsHooks.onReadReturn = (_fd, bytesRead) => {
+        if (!rewritten && bytesRead === 0) {
+          rewritten = true;
+          writeFileSync(filePath, after, 'utf8');
+          utimesSync(filePath, t2, t2);
+        }
+      };
+
+      const first = readQoderUsageWithMtime(filePath, { fresh: true });
+      expect(rewritten).toBe(true);
+      expect(first?.snapshot.credits).toBe(0.22);
+      expect(first?.snapshot.context).toEqual({ usedTokens: 0, percentUsed: 20 });
+      expect(first?.measuredAtMs).toBe(t2.getTime());
+
+      let readCalls = 0;
+      fsHooks.onReadReturn = () => { readCalls += 1; };
+      const second = readQoderUsageWithMtime(filePath, { fresh: true });
+      expect(readCalls).toBe(0);
+      expect(second?.snapshot.credits).toBe(0.22);
+      expect(second?.measuredAtMs).toBe(t2.getTime());
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'retries a mid-read append consumed before another post-EOF append, preserving JSONL/live ordering',
+    () => {
+      const projDir = join(root, 'c-combined-append', 'projects', '-proj');
+      mkdirSync(projDir, { recursive: true });
+      const filePath = join(projDir, `${SESSION_ID}.jsonl`);
+      writeFileSync(filePath, assistantLine('m1', {
+        input_tokens: 100, output_tokens: 10, credits: 0.11, context_usage_ratio: 0.1,
+      }), 'utf8');
+      const t1 = Date.parse('2026-06-01T11:20:00.000Z');
+      const t2 = t1 + 20_000;
+      const t3 = t1 + 30_000;
+      utimesSync(filePath, t1 / 1000, t1 / 1000);
+
+      let appendedMidRead = false;
+      let appendedAfterEof = false;
+      fsHooks.onReadReturn = (_fd, bytesRead) => {
+        if (!appendedMidRead && bytesRead > 0) {
+          appendedMidRead = true;
+          appendFileSync(filePath, assistantLine('m2', {
+            input_tokens: 200, output_tokens: 20, credits: 0.33, context_usage_ratio: 0.2,
+          }), 'utf8');
+          utimesSync(filePath, t2 / 1000, t2 / 1000);
+        } else if (appendedMidRead && !appendedAfterEof && bytesRead === 0) {
+          appendedAfterEof = true;
+          appendFileSync(filePath, assistantLine('m3', {
+            input_tokens: 300, output_tokens: 30, credits: 0.77, context_usage_ratio: 0.3,
+          }), 'utf8');
+          utimesSync(filePath, t3 / 1000, t3 / 1000);
+        }
+      };
+
+      const first = readQoderUsageWithMtime(filePath, { fresh: true });
+      expect(appendedMidRead && appendedAfterEof).toBe(true);
+      expect(first?.snapshot.credits).toBe(1.21);
+      expect(first?.snapshot.context).toEqual({ usedTokens: 300, percentUsed: 30 });
+      expect(first?.measuredAtMs).toBe(t3);
+
+      // A live sample older than the consumed B write must not override the
+      // stable JSONL snapshot merely because an earlier attempt began at t1.
+      const live = mergeQoderLiveUsage(
+        undefined,
+        'native-session',
+        { used: 150, size: 1000 },
+        t1 + 10_000,
+      );
+      const merged = mergeQoderLiveUsageWithSnapshot(
+        first!.snapshot,
+        live,
+        'native-session',
+        first!.measuredAtMs,
+      );
+      expect(merged.context).toEqual({ usedTokens: 300, percentUsed: 30 });
+
+      let readCalls = 0;
+      fsHooks.onReadReturn = () => { readCalls += 1; };
+      const second = readQoderUsageWithMtime(filePath, { fresh: true });
+      expect(readCalls).toBe(0);
+      expect(second?.snapshot.credits).toBe(1.21);
+      expect(second?.measuredAtMs).toBe(t3);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'fails closed without leaking descriptors when a file never reaches a stable read',
+    () => {
+      const projDir = join(root, 'c-continuous-writes', 'projects', '-proj');
+      mkdirSync(projDir, { recursive: true });
+      const filePath = join(projDir, `${SESSION_ID}.jsonl`);
+      writeFileSync(filePath, assistantLine('m0', { credits: 0.01 }), 'utf8');
+      let eofCount = 0;
+      fsHooks.trackFds = true;
+      fsHooks.openedFds.clear();
+      fsHooks.onReadReturn = (_fd, bytesRead) => {
+        if (bytesRead !== 0) return;
+        eofCount += 1;
+        appendFileSync(filePath, assistantLine(`m${eofCount}`, { credits: eofCount / 100 }), 'utf8');
+      };
+
+      expect(readQoderUsageWithMtime(filePath, { fresh: true })).toBeNull();
+      // More than one EOF proves the unstable attempt was retried; returning at
+      // all proves the retry loop is bounded without pinning its exact budget.
+      expect(eofCount).toBeGreaterThan(1);
+      expect(fsHooks.openedFds.size).toBe(0);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'retains a compatible last-stable cache after retry exhaustion so older live usage cannot override it',
+    () => {
+      const projDir = join(root, 'c-cached-continuous-writes', 'projects', '-proj');
+      mkdirSync(projDir, { recursive: true });
+      const filePath = join(projDir, `${SESSION_ID}.jsonl`);
+      const cachedAt = Date.parse('2026-06-01T11:30:00.000Z');
+      writeFileSync(filePath, assistantLine('m0', {
+        input_tokens: 300, output_tokens: 30, context_usage_ratio: 0.3,
+      }), 'utf8');
+      utimesSync(filePath, cachedAt / 1000, cachedAt / 1000);
+      const initial = readQoderUsageWithMtime(filePath, { fresh: true });
+      expect(initial?.snapshot.context).toEqual({ usedTokens: 300, percentUsed: 30 });
+      expect(initial?.measuredAtMs).toBe(cachedAt);
+
+      // Move the path signature away from the stable cache, then keep every
+      // non-empty read unstable until the bounded retry budget is exhausted.
+      appendFileSync(filePath, assistantLine('m1', {
+        input_tokens: 400, output_tokens: 40, context_usage_ratio: 0.4,
+      }), 'utf8');
+      utimesSync(filePath, (cachedAt + 1000) / 1000, (cachedAt + 1000) / 1000);
+      let eofCount = 0;
+      fsHooks.trackFds = true;
+      fsHooks.openedFds.clear();
+      fsHooks.onReadReturn = (_fd, bytesRead) => {
+        if (bytesRead !== 0) return;
+        eofCount += 1;
+        appendFileSync(filePath, assistantLine(`m-live-${eofCount}`, {
+          input_tokens: 400, output_tokens: 40, context_usage_ratio: 0.4,
+        }), 'utf8');
+        const writtenAt = cachedAt + (eofCount + 1) * 1000;
+        utimesSync(filePath, writtenAt / 1000, writtenAt / 1000);
+      };
+
+      const fallback = readQoderUsageWithMtime(filePath, { fresh: true });
+      expect(eofCount).toBeGreaterThan(1);
+      expect(fallback?.snapshot.context).toEqual({ usedTokens: 300, percentUsed: 30 });
+      expect(fallback?.measuredAtMs).toBe(cachedAt);
+      expect(fsHooks.openedFds.size).toBe(0);
+
+      const live = mergeQoderLiveUsage(
+        undefined,
+        'native-session',
+        { used: 150, size: 1000 },
+        cachedAt - 10_000,
+      );
+      const merged = mergeQoderLiveUsageWithSnapshot(
+        fallback!.snapshot,
+        live,
+        'native-session',
+        fallback!.measuredAtMs,
+      );
+      expect(merged.context).toEqual({ usedTokens: 300, percentUsed: 30 });
+
+      // The fallback is not a new watermark: once writes stop, a fresh lookup
+      // reparses and advances to the actual stable content.
+      fsHooks.onReadReturn = undefined;
+      const recovered = readQoderUsageWithMtime(filePath, { fresh: true });
+      expect(recovered?.snapshot.context).toEqual({ usedTokens: 400, percentUsed: 40 });
+      expect(recovered?.measuredAtMs).toBeGreaterThan(cachedAt);
+      expect(fsHooks.openedFds.size).toBe(0);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'caches a fully consumed mid-read append at its stable post-read stat without mtime regression',
     () => {
       vi.useFakeTimers();
       vi.setSystemTime(new Date('2026-06-01T12:00:00.000Z'));
@@ -482,6 +680,10 @@ describe('qoder-usage hardening: meaningful user event turn-boundary detection',
       [{ type: 'text', text: '   ' }],
       [null, {}, { type: 'unknown', value: 123 }],
       ['   '],
+      ['[Request interrupted by user]'],
+      ['<command-name>/model</command-name>'],
+      [{ type: 'resource_link', uri: '   ', name: 'invalid.ts' }],
+      [{ type: 'resource', resource: { uri: '', text: 'missing authority' } }],
       [
         { type: 'tool_result', tool_use_id: 't1', content: 'ok' },
         { type: 'text', text: '   ' },
@@ -499,12 +701,16 @@ describe('qoder-usage hardening: meaningful user event turn-boundary detection',
     }
   });
 
-  it('starts a new turn for substantive text, string, image, and document user content arrays', () => {
+  it('starts a new turn for substantive text, string, image, document, and resource user content arrays', () => {
     const substantiveArrays: unknown[][] = [
       [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }, { type: 'text', text: 'Follow-up human question' }],
       ['Direct string item in array'],
       [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } }],
       [{ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: 'AAAA' } }],
+      [{ type: 'resource_link', uri: 'file:///tmp/a.ts', name: 'a.ts' }],
+      [{ type: 'resource', resource: { uri: 'file:///tmp/b.ts', text: 'export const x = 1;' } }],
+      [{ type: 'resource_link', uri: '   ', name: 'invalid.ts' }, { type: 'text', text: 'Valid follow-up' }],
+      [{ type: 'resource', resource: { uri: '', text: '' } }, 'Valid string after invalid resource'],
     ];
 
     for (const content of substantiveArrays) {
