@@ -861,7 +861,14 @@ function copyIsolatedAuthFile(
     }
     if (size > MAX_AUTH_FILE_BYTES) return fail('config_too_large');
     const after = fstatSync(fd);
-    if (after.ino !== stat.ino || after.dev !== stat.dev || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) {
+    if (
+      after.ino !== stat.ino
+      || after.dev !== stat.dev
+      || after.size !== stat.size
+      || after.mtimeMs !== stat.mtimeMs
+      || after.nlink !== stat.nlink
+      || after.ctimeMs !== stat.ctimeMs
+    ) {
       return fail('config_changed');
     }
     data = buffer.subarray(0, size);
