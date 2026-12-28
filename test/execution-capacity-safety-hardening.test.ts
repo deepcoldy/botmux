@@ -341,6 +341,34 @@ describe('execution-capacity forceQueue held-slot leak and followup hardening', 
     expect(rec.history.at(-1)).toMatchObject({ id: 'stale-pending', outcome: 'rejected', terminalReason: 'capacity_wait_expired' });
   });
 
+  it('does not replace a held lease with attempted inFlight when a legacy waiting record is still within maxWait', () => {
+    const p = policy({ defaultPerInitiator: 2, totalPerBot: 2, maxWaitMs: 5_000 });
+    const s = makeSession('ou_lease_rotate');
+    const g = admitExecutionCapacity({ botId: APP, sessionId: s.sessionId, request: makeRequest('attempted-head', 10_000), policy: p, bootId: BOOT });
+    if (g.kind !== 'dispatch') throw new Error('expected dispatch');
+    markExecutionCapacityDispatch(APP, s.sessionId, g.token, 'attempted-head', 1, { ownerEpoch: g.ownerEpoch });
+
+    store.mutateExecutionCapacity(APP, state => {
+      const rec = state.records[s.sessionId]!;
+      rec.phase = 'waiting_for_capacity';
+      rec.queuedAt = 10_000;
+      rec.pending.push(makeRequest('queued-followup', 10_100));
+      rec.queueNotice = { requestId: 'queued-followup', position: 1, queuedAt: 10_100, uuid: 'u-lease', state: 'pending' };
+    });
+
+    const next = dequeueExecutionCapacity({
+      botId: APP, policy: p, bootId: BOOT, now: 10_500,
+      allowed: () => true, registered: () => true, canSendFollowup: () => false,
+    });
+
+    expect(next).toBeUndefined();
+    const rec = recordOf(s.sessionId)!;
+    expect(rec.token).toBe(g.token);
+    expect(rec.ownerEpoch).toBe(g.ownerEpoch);
+    expect(rec.inFlight.map(request => request.id)).toEqual(['attempted-head']);
+    expect(rec.pending.map(request => request.id)).toEqual(['queued-followup']);
+  });
+
   it('iterates past invalid/closed/identity-changed followup candidates to dispatch valid followups and restores phase', () => {
     const p = policy({ defaultPerInitiator: 4, totalPerBot: 4 });
     const sClosed = makeSession('ou_u1');

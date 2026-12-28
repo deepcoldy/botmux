@@ -639,7 +639,12 @@ export function dequeueExecutionCapacity(args: {
       publish(rows, followup);
     }
     const waiters = Object.values(state.records).filter(record => record.phase === 'waiting_for_capacity'
-      && record.pending.length && (!Number.isFinite(record.retryNotBefore) || record.retryNotBefore! <= now)).sort((a, b) => a.order - b.order);
+      && record.pending.length
+      // A held lease with outstanding inFlight work can only be replaced after
+      // its exact receipt settles; legacy corrupted records are handled by the
+      // expiry/recovery paths instead of rotating the lease here.
+      && !(record.token !== undefined && record.inFlight.length > 0)
+      && (!Number.isFinite(record.retryNotBefore) || record.retryNotBefore! <= now)).sort((a, b) => a.order - b.order);
     if (!waiters.length) return undefined;
     if (args.policy.queueStrategy === 'fifo') {
       for (const record of waiters) {
