@@ -106,6 +106,14 @@ function collectActionValues(cardObj: any): Array<Record<string, unknown>> {
   return out;
 }
 
+function jumpPageInitialOption(cardObj: any): string | undefined {
+  const actions = (cardObj.elements ?? [])
+    .filter((el: any) => el?.tag === 'action')
+    .flatMap((el: any) => el.actions ?? []);
+  const select = actions.find((a: any) => a?.tag === 'select_static');
+  return select?.initial_option;
+}
+
 describe('groups-card Markdown/URL 注入与换行控制字符防护', () => {
   it('buildGroupsCard 转义群名中的 Markdown 链接/图片并折叠单行换行与控制字符', () => {
     const evilName = 'room [phish](https://evil.example) ![img](https://evil.example/x.png)\n# spoof\r\n\u0000tail';
@@ -331,10 +339,9 @@ describe('groups-card 回调路径穿越与非法工作目录阻断', () => {
   it.each([
     '/repo\u0000/dir',
     '/repo\n/dir',
-    '\n/repo',
     '/repo\r\n/dir',
     '/repo\u0007/dir',
-  ])('oncall_bind 拒绝含控制字符的 working_dir (%j)，0 次 POST 请求', async (badDir) => {
+  ])('oncall_bind 拒绝路径内部含控制字符的 working_dir (%j)，0 次 POST 请求', async (badDir) => {
     const deps = makeDeps(async () => ({
       status: 200,
       body: {
@@ -415,6 +422,44 @@ describe('groups-card 回调路径穿越与非法工作目录阻断', () => {
       expect(r.card?.type).toBe('raw');
     },
   );
+
+  it('primary 工作目录为纯空白时回退 legacy working_dir', async () => {
+    const deps = makeDeps(async (req: any) => {
+      if (req.method === 'GET') {
+        return {
+          status: 200,
+          body: {
+            chats: [chat({ chatId: 'oc_bind_trim', memberBots: [member({ inChat: true, oncallChat: null })] })],
+            bots: [SELF_BOT],
+          },
+          raw: '',
+        };
+      }
+      return { status: 200, body: { ok: true }, raw: '{"ok":true}' };
+    });
+
+    const r = await handleGroupsCardAction(
+      makeAction(
+        { action: GROUPS_ACTION_ONCALL_BIND, invoker_open_id: INVOKER, chat_id: 'oc_bind_trim', app_id: LARK_APP_ID },
+        {
+          formValue: {
+            [`working_dir_${oncallSuffix(LARK_APP_ID)}`]: '   ',
+            working_dir: '/legacy-dir',
+          },
+        },
+      ),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(deps.requestSpy).toHaveBeenCalledTimes(3);
+    expect(deps.requestSpy.mock.calls[1]![0]).toEqual({
+      method: 'POST',
+      path: '/__daemon/groups/oc_bind_trim/oncall/cli_test/bind',
+      body: { workingDir: '/legacy-dir' },
+    });
+    expect(r.toast).toBeUndefined();
+  });
 });
 
 describe('groups-card 写/读响应严格校验与异常容错', () => {
@@ -427,6 +472,9 @@ describe('groups-card 写/读响应严格校验与异常容错', () => {
     { label: 'HTTP 200 HTML 报错页', resp: { status: 200, body: '<html>502 Bad Gateway</html>' }, expectedReason: 'invalid_response' },
     { label: 'HTTP 200 null 载荷', resp: { status: 200, body: null }, expectedReason: 'invalid_response' },
     { label: 'HTTP 200 数组载荷', resp: { status: 200, body: [] }, expectedReason: 'invalid_response' },
+    { label: 'HTTP 200 空对象缺少成功凭据', resp: { status: 200, body: {} }, expectedReason: 'invalid_response' },
+    { label: 'HTTP 200 空 result', resp: { status: 200, body: { result: [] } }, expectedReason: 'invalid_response' },
+    { label: 'HTTP 200 result 项缺少 ok', resp: { status: 200, body: { result: [{ id: 'cli_other' }] } }, expectedReason: 'invalid_response' },
     { label: 'HTTP 200 仅带 error 字段', resp: { status: 200, body: { error: 'denied' } }, expectedReason: 'denied' },
     { label: 'HTTP 200 字符串 ok:"false"', resp: { status: 200, body: { ok: 'false' } }, expectedReason: 'invalid_response' },
     { label: 'HTTP 200 批量部分失败仅带 error', resp: { status: 200, body: { result: [{ error: 'partial' }] } }, expectedReason: 'partial' },
@@ -501,6 +549,11 @@ describe('groups-card 写/读响应严格校验与异常容错', () => {
     { label: 'null body', body: null, expectedReason: 'invalid_response' },
     { label: 'HTML 字符串', body: '<html>err</html>', expectedReason: 'invalid_response' },
     { label: 'chats 非数组', body: { chats: 'bad', bots: [] }, expectedReason: 'invalid_response' },
+    { label: 'chats 含 null', body: { chats: [null], bots: [] }, expectedReason: 'invalid_response' },
+    { label: 'chat memberBots 为 null', body: { chats: [{ chatId: 'oc_bad', memberBots: null }], bots: [] }, expectedReason: 'invalid_response' },
+    { label: 'member 缺 larkAppId', body: { chats: [{ chatId: 'oc_bad', memberBots: [{ botName: 'bot' }] }], bots: [] }, expectedReason: 'invalid_response' },
+    { label: 'bots 含 null', body: { chats: [], bots: [null] }, expectedReason: 'invalid_response' },
+    { label: 'bot 缺 botName', body: { chats: [], bots: [{ larkAppId: 'cli_x' }] }, expectedReason: 'invalid_response' },
     { label: 'bots 缺失', body: { chats: [] }, expectedReason: 'invalid_response' },
     { label: '200 带 ok:false 与 error', body: { ok: false, error: 'db_down', chats: [], bots: [] }, expectedReason: 'db_down' },
     { label: '200 仅带 error', body: { error: 'stale_token', chats: [], bots: [] }, expectedReason: 'stale_token' },
@@ -580,7 +633,13 @@ describe('groups-card 写/读响应严格校验与异常容错', () => {
     expect(roleInput?.default_value).toBe('');
   });
 
-  it.each([null, undefined, 'raw-err'])('请求抛出非 Error 值 (%j) 不触发二次崩溃', async (thrown) => {
+  it.each([
+    null,
+    undefined,
+    'raw-err',
+    Object.create(null),
+    { toString() { throw new Error('toString failed'); } },
+  ])('请求抛出非 Error 值 (%j) 不触发二次崩溃', async (thrown) => {
     const depsList = makeDeps(async () => { throw thrown; });
     const listRes = await handleGroupsCardAction(
       makeAction({ action: GROUPS_ACTION_REFRESH, invoker_open_id: INVOKER }),
@@ -670,7 +729,7 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
       const deps = makeDeps(async () => ({ status: 200, body: { chats: [], bots: [] }, raw: '' }));
       const r = await handleGroupsCardAction(makeAction(badValue), LARK_APP_ID, deps);
       expect(r.card).toBeUndefined();
-      expect(r.toast?.content).toContain('🔒');
+      expect(r.toast?.type).toBe('info');
       expect(deps.createClient).not.toHaveBeenCalled();
     },
   );
@@ -684,7 +743,7 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
       deps,
     );
     expect(blankRes.card).toBeUndefined();
-    expect(blankRes.toast?.content).toContain('🔒');
+    expect(blankRes.toast?.type).toBe('info');
 
     const inheritedValue = Object.create({
       action: GROUPS_ACTION_REFRESH,
@@ -692,7 +751,7 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
     });
     const protoRes = await handleGroupsCardAction(makeAction(inheritedValue), LARK_APP_ID, deps);
     expect(protoRes.card).toBeUndefined();
-    expect(protoRes.toast?.content).toContain('🔒');
+    expect(protoRes.toast?.type).toBe('info');
     expect(deps.createClient).not.toHaveBeenCalled();
   });
 
@@ -739,7 +798,7 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
       LARK_APP_ID,
       deps,
     );
-    expect(JSON.stringify(fallbackRes.card?.data)).toContain('第 2/3 页');
+    expect(jumpPageInitialOption(fallbackRes.card?.data)).toBe('2');
 
     const dirtyPageRes = await handleGroupsCardAction(
       makeAction({ action: GROUPS_ACTION_PAGE, invoker_open_id: INVOKER, page: '2evil' }),
@@ -747,7 +806,7 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
       deps,
     );
     // "2evil" 被拒绝后回退到第 1 页（而非 parseInt 的 2）
-    expect(JSON.stringify(dirtyPageRes.card?.data)).toContain('第 1/3 页');
+    expect(jumpPageInitialOption(dirtyPageRes.card?.data)).toBe('1');
 
     const dirtyPageSizeRes = await handleGroupsCardAction(
       makeAction({ action: GROUPS_ACTION_REFRESH, invoker_open_id: INVOKER, page_size: '2evil' }),
@@ -755,7 +814,7 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
       deps,
     );
     // "2evil" 被拒绝后使用默认 pageSize=5（3 页，而非 6 页）
-    expect(JSON.stringify(dirtyPageSizeRes.card?.data)).toContain('第 1/3 页');
+    expect(jumpPageInitialOption(dirtyPageSizeRes.card?.data)).toBe('1');
   });
 
   it('buildGroupsDetailCard 与 buildGroupsRoleCard 规范化 opts.page，拒绝负数/越界并将小数取整', () => {

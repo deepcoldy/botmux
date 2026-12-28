@@ -25,10 +25,10 @@ import type {
   GroupCoverageStatus,
   GroupDetailMemberDto,
   GroupRowDto,
-  GroupsBotInput,
   GroupsChatInput,
+  GroupsMatrix,
 } from '../../dashboard/groups-card-model.js';
-import { buildGroupDetail, buildGroupRow } from '../../dashboard/groups-card-model.js';
+import { buildGroupDetail, buildGroupRow, parseGroupsMatrix } from '../../dashboard/groups-card-model.js';
 import type { DaemonClient } from '../../dashboard/daemon-internal-client.js';
 import { type Locale, t } from '../../i18n/index.js';
 
@@ -121,14 +121,27 @@ function normalizeProjectWorkerAppIds(ids: ReadonlyArray<string> | undefined): s
   return out;
 }
 
-function formatThrownError(e: unknown): string {
-  if (e instanceof Error && e.message) return e.message;
-  if (isPlainRecord(e) && hasOwn(e, 'message') && typeof e.message === 'string' && e.message.length > 0) {
-    return e.message;
+function safeStringify(e: unknown): string {
+  try {
+    return String(e);
+  } catch {
+    return 'unknown_error';
   }
-  if (typeof e === 'string' && e.length > 0) return e;
-  if (e === null || e === undefined) return 'unknown_error';
-  return String(e);
+}
+
+export function formatThrownError(e: unknown): string {
+  try {
+    if (e instanceof Error && e.message) return e.message;
+    if (isPlainRecord(e) && hasOwn(e, 'message') && typeof e.message === 'string' && e.message.length > 0) {
+      return e.message;
+    }
+    if (typeof e === 'string' && e.length > 0) return e;
+    if (e === null || e === undefined) return 'unknown_error';
+    const text = safeStringify(e);
+    return text.length > 0 ? text : 'unknown_error';
+  } catch {
+    return 'unknown_error';
+  }
 }
 
 /** Mapping from coverage status to a stable colour-emoji prefix. Pure. */
@@ -181,11 +194,6 @@ interface GroupsNavOpts {
   projectCoordinatorAppId?: string;
   projectWorkerAppIds?: string[];
 }
-
-type GroupsMatrix = {
-  chats: ReadonlyArray<GroupsChatInput>;
-  bots: ReadonlyArray<GroupsBotInput>;
-};
 
 function clampPageSize(pageSize: number | undefined): number {
   if (typeof pageSize !== 'number' || !Number.isFinite(pageSize) || pageSize < 1) return DASH_PAGE_SIZE;
@@ -880,18 +888,6 @@ function cardResult(cardJson: string): GroupsCardHandlerResult {
   };
 }
 
-function matrixFromBody(body: unknown): GroupsMatrix | undefined {
-  if (!isPlainRecord(body)) return undefined;
-  if (hasOwn(body, 'error') && Boolean(body.error)) return undefined;
-  if (hasOwn(body, 'ok') && body.ok !== true) return undefined;
-  if (!hasOwn(body, 'chats') || !Array.isArray(body.chats)) return undefined;
-  if (!hasOwn(body, 'bots') || !Array.isArray(body.bots)) return undefined;
-  return {
-    chats: body.chats as ReadonlyArray<GroupsChatInput>,
-    bots: body.bots as ReadonlyArray<GroupsBotInput>,
-  };
-}
-
 async function loadGroupsMatrix(
   client: DaemonClient,
   pathSuffix: string,
@@ -907,17 +903,17 @@ async function loadGroupsMatrix(
     };
   }
   if (r.status !== 200) {
-    const reason = actionFailureReason(r.body, r.status);
+    const reason = groupsResponseFailureReason(r.body, r.status);
     return {
       ok: false,
       result: errorToast('card.dashboard.groups.list_failed', { reason }, locale),
     };
   }
-  const matrix = matrixFromBody(r.body);
+  const matrix = parseGroupsMatrix(r.body);
   if (!matrix) {
     return {
       ok: false,
-      result: errorToast('card.dashboard.groups.list_failed', { reason: actionFailureReason(r.body, r.status) }, locale),
+      result: errorToast('card.dashboard.groups.list_failed', { reason: groupsResponseFailureReason(r.body, r.status) }, locale),
     };
   }
   return { ok: true, matrix };
@@ -969,19 +965,19 @@ function isHttp2xx(status: unknown): boolean {
   return typeof status === 'number' && Number.isInteger(status) && status >= 200 && status < 300;
 }
 
-function actionFailureReason(body: unknown, status: number): string {
+export function groupsResponseFailureReason(body: unknown, status: number): string {
   if (isPlainRecord(body)) {
     if (hasOwn(body, 'error') && body.error) {
-      return typeof body.error === 'string' ? body.error : String(body.error);
+      return typeof body.error === 'string' ? body.error : safeStringify(body.error);
     }
     if (hasOwn(body, 'result') && Array.isArray(body.result)) {
       const failed = body.result.find((x: unknown) =>
         !isPlainRecord(x)
-        || (hasOwn(x, 'ok') && x.ok !== true)
+        || x.ok !== true
         || (hasOwn(x, 'error') && Boolean(x.error)),
       );
       if (isPlainRecord(failed) && hasOwn(failed, 'error') && failed.error) {
-        return typeof failed.error === 'string' ? failed.error : String(failed.error);
+        return typeof failed.error === 'string' ? failed.error : safeStringify(failed.error);
       }
       if (failed !== undefined && isHttp2xx(status)) {
         return 'invalid_response';
@@ -995,16 +991,16 @@ function actionFailureReason(body: unknown, status: number): string {
 function bodyOk(body: unknown): boolean {
   if (!isPlainRecord(body)) return false;
   if (hasOwn(body, 'error') && Boolean(body.error)) return false;
-  if (hasOwn(body, 'ok') && body.ok !== true) return false;
   if (hasOwn(body, 'result')) {
-    if (!Array.isArray(body.result)) return false;
+    if (!Array.isArray(body.result) || body.result.length === 0) return false;
     return body.result.every((x: unknown) =>
       isPlainRecord(x)
-      && (!hasOwn(x, 'ok') || x.ok === true)
+      && hasOwn(x, 'ok')
+      && x.ok === true
       && !(hasOwn(x, 'error') && Boolean(x.error)),
     );
   }
-  return true;
+  return hasOwn(body, 'ok') && body.ok === true;
 }
 
 async function writeGroupAction(
@@ -1021,7 +1017,7 @@ async function writeGroupAction(
     return errorToast('card.dashboard.groups.action_failed', { reason: formatThrownError(e) }, locale);
   }
   if (!isHttp2xx(r.status) || (r.status !== 204 && !bodyOk(r.body))) {
-    return errorToast('card.dashboard.groups.action_failed', { reason: actionFailureReason(r.body, r.status) }, locale);
+    return errorToast('card.dashboard.groups.action_failed', { reason: groupsResponseFailureReason(r.body, r.status) }, locale);
   }
   return undefined;
 }
@@ -1205,13 +1201,12 @@ export async function handleGroupsCardAction(
     // the shared `working_dir` field, so fall back to it for in-flight cards.
     const primaryRawWorkingDir = rawFormString(data, `working_dir_${oncallFormNameSuffix(member.larkAppId)}`);
     const fallbackRawWorkingDir = rawFormString(data, 'working_dir');
-    const rawWorkingDir = (primaryRawWorkingDir !== undefined && primaryRawWorkingDir.length > 0)
+    const primaryWorkingDir = primaryRawWorkingDir?.trim() ?? '';
+    // 与旧 formValue(...).trim() || legacy 的选择顺序一致：纯空白 primary 视为未填写。
+    const selectedRawWorkingDir = primaryWorkingDir.length > 0
       ? primaryRawWorkingDir
       : fallbackRawWorkingDir;
-    if (rawWorkingDir !== undefined && /[\u0000-\u001f\u007f]/.test(rawWorkingDir)) {
-      return errorToast('card.dashboard.groups.action_not_allowed', { reason: 'invalid_working_dir' }, locale);
-    }
-    const workingDir = (rawWorkingDir ?? '').trim();
+    const workingDir = (selectedRawWorkingDir ?? '').trim();
     if (!workingDir) {
       return errorToast('card.dashboard.groups.working_dir_required', undefined, locale);
     }
@@ -1259,7 +1254,7 @@ export async function handleGroupsCardAction(
       || !hasOwn(r.body, 'content')
       || (r.body.content !== null && typeof r.body.content !== 'string')
     ) {
-      return errorToast('card.dashboard.groups.action_failed', { reason: actionFailureReason(r.body, r.status) }, locale);
+      return errorToast('card.dashboard.groups.action_failed', { reason: groupsResponseFailureReason(r.body, r.status) }, locale);
     }
     // 未配置 Role 时 daemon 返回 content: null；与旧卡片一致按空编辑器处理。
     const roleContent = r.body.content ?? '';
