@@ -113,6 +113,14 @@ function actionKey(action: Action): string {
   return JSON.stringify([action.tool, action.target, Object.entries(action.parameters).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]);
 }
 
+function followupKey(draft: Draft): string {
+  const exact = (draft.native ? 'native:' : '') + actionKey(draft.action);
+  const comment = draft.action.parameters.comment;
+  if (draft.native || draft.editableComment !== true || draft.effect !== 'write' || draft.reason === 'unverified'
+      || typeof comment !== 'string' || !comment.trim()) return exact;
+  return 'editable:' + actionKey({ ...draft.action, parameters: { ...draft.action.parameters, comment: '' } });
+}
+
 // Compare every property including parameter presence and type. The only
 // non-frozen field is a human-visible comment explicitly named on the card
 // AND attested by the current binding. No wildcard resource/action grants.
@@ -150,6 +158,9 @@ function decideEffect(action: Action, spec: ToolSpec | undefined, inspected: boo
   return 'allow_readonly';
 }
 
+const DRAFT_LIMIT = 16;
+const DRAFT_BYTES = 16000;
+
 /** One controller per turn. The only execution sink receives server-selected
  * tools and a host-owned origin. No credential, CLI command or grant in input. */
 export class GovernedTurn {
@@ -182,6 +193,18 @@ export class GovernedTurn {
   get uncertain() { return this.dispatchFailed; }
   get receipt() { return this.receipts.join('\n'); }
   get drafts() { return structuredClone([...this.pending.values()]); }
+  /** Re-seal unconsumed originals together with expanded actions. Fresh pending
+   * definitions win for both exact actions and attested editable comments.
+   * Never emit a follow-up larger than one governable turn. */
+  get followupDrafts() {
+    const merged = new Map<string, Draft>();
+    for (const draft of [...this.remaining.values(), ...this.pending.values()]) merged.set(followupKey(draft), draft);
+    const drafts = [...merged.values()];
+    if (drafts.length > DRAFT_LIMIT || Buffer.byteLength(JSON.stringify(drafts)) > DRAFT_BYTES) {
+      throw new Error('guest_draft_limit');
+    }
+    return structuredClone(drafts);
+  }
   get incomplete() { return this.remaining.size !== 0; }
   close() { this.closed = true; this.remaining.clear(); this.inspected.clear(); this.consumed.clear(); }
 
@@ -229,8 +252,8 @@ export class GovernedTurn {
     if (approved) this.expanded = true;
     const draft: Draft = { native: true, action: structuredClone(action), revision: spec.revision, effect: spec.effect,
       description: publicText(spec.description), reason: approved ? 'scope_expansion' : reason === 'unknown' ? 'unverified' : 'approval' };
-    if (!this.pending.has(key) && (this.pending.size >= 16 ||
-        Buffer.byteLength(JSON.stringify([...this.pending.values(), draft])) > 16000)) return result('deny', 'draft_limit');
+    if (!this.pending.has(key) && (this.pending.size >= DRAFT_LIMIT ||
+        Buffer.byteLength(JSON.stringify([...this.pending.values(), draft])) > DRAFT_BYTES)) return result('deny', 'draft_limit');
     this.pending.set(key, draft);
     return result('need_approval', draft.reason);
   }
@@ -303,8 +326,8 @@ export class GovernedTurn {
         const draft: Draft = { ...(editable ? { editableComment: true as const } : {}), action, effect: spec?.effect ?? 'unknown', revision: spec?.revision ?? '',
           description: publicText(spec?.description ?? '未核实的操作').slice(0, 180),
           reason: reason === 'unverified' ? 'unverified' : this.expanded ? 'scope_expansion' : 'approval' };
-        if (Buffer.byteLength(JSON.stringify([...this.pending.values(), draft])) > 16000) return { decision: 'deny', reason: 'draft_limit' };
-        if (this.pending.size >= 16 && !this.pending.has(key)) return { decision: 'deny', reason: 'draft_limit' };
+        if (Buffer.byteLength(JSON.stringify([...this.pending.values(), draft])) > DRAFT_BYTES) return { decision: 'deny', reason: 'draft_limit' };
+        if (this.pending.size >= DRAFT_LIMIT && !this.pending.has(key)) return { decision: 'deny', reason: 'draft_limit' };
         this.pending.set(key, draft);
         audit({ tool, decision: 'need_approval', reason: draft.reason });
         return { decision: 'need_approval', reason: draft.reason, executed: false };

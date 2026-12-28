@@ -338,6 +338,61 @@ it.each([
   } finally { ledger.close(); }
 });
 
+it('carries unconsumed native grants into an expansion follow-up without replay', async () => {
+  const ledger = new GuestLedger(join(root, 'ledger'));
+  const uncertain = vi.fn(async () => {});
+  const granted: string[] = [];
+  const answers: string[] = [];
+  const action = (target: string) => ({ tool: 'update', target, parameters: { value: target } });
+  const [a, b, c] = [action('ticket-a'), action('ticket-b'), action('ticket-c')];
+  let approvedRound = 0;
+  const workflow = new GuestWorkflow({
+    native: true, ledger, current: () => true,
+    tools: () => ({ names: [], inspect: () => undefined, execute: vi.fn() }),
+    agent: async req => {
+      const decide = (value: typeof a) => req.beforeNative!({ action: value,
+        spec: { native: true, effect: 'write', description: 'update', revision: 'v1' } });
+      if (req.lane === 'guest') {
+        await decide(a);
+        await decide(b);
+        return 'two native changes need approval';
+      }
+      approvedRound++;
+      if (approvedRound === 1) {
+        expect((await decide(a)).decision).toBe('allow_granted');
+        granted.push(a.target);
+        expect((await decide(c)).decision).toBe('need_approval');
+        return 'partially applied';
+      }
+      for (const value of [b, c]) {
+        expect((await decide(value)).decision).toBe('allow_granted');
+        granted.push(value.target);
+      }
+      return 'follow-up completed';
+    },
+    answer: async (_, text) => { answers.push(text); },
+    ask: async () => ({ card: 'card', dm: 'dm' }), uncertain,
+  });
+  const ok = { senderType: 'user', openId: origin.ownerId, appId: origin.appId, chatId: origin.chatId,
+    rootId: origin.rootId, decision: 'approve' as const };
+  try {
+    const row = await workflow.receive(origin, 'guest', 'update A and B', []);
+    await workflow.decide(row.id, ok);
+    const follow = ledger.previous(origin, row.id)!;
+    expect(ledger.read(row.id)?.state).toBe('completed');
+    expect(follow.state).toBe('pending');
+    expect(follow.drafts.map(d => d.action.target).sort()).toEqual(['ticket-b', 'ticket-c']);
+    expect(follow.drafts).toHaveLength(2);
+    expect(granted).toEqual(['ticket-a']);
+    expect(answers.at(-1)).toContain('原批准项未全部执行，未执行项已转入重新审批');
+
+    await workflow.decide(follow.id, ok);
+    expect(ledger.read(follow.id)?.state).toBe('completed');
+    expect(granted).toEqual(['ticket-a', 'ticket-b', 'ticket-c']);
+    expect(uncertain).not.toHaveBeenCalled();
+  } finally { ledger.close(); }
+});
+
 it('does not interpret the contents of an approved read_file as a command exit header', async () => {
   const ledger = new GuestLedger(join(root, 'ledger'));
   let calls = 0;

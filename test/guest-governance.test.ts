@@ -284,18 +284,163 @@ it('rechecks authorization after a pause and stops further calls', async () => {
 it('pauses an expanded scope and requests a new decision before any effect', async () => {
   const h = harness();
   const row = await h.receive();
+  const expanded = { ...edit, parameters: { ...edit.parameters, branch: 'release' } };
   h.services.agent = async req => {
     await req.call(check);
-    await req.call({ ...edit, parameters: { ...edit.parameters, branch: 'release' } });
+    await req.call(expanded);
     await req.call(sensitive);
     return 'more scope needed';
   };
   await h.workflow.decide(row.id, owner);
   const follow = ledger.previous(origin, row.id)!;
-  expect(follow.drafts.map(d => d.reason)).toEqual(['scope_expansion', 'scope_expansion']);
+  expect(follow.drafts).toHaveLength(3);
+  expect(follow.drafts.map(d => d.action)).toEqual(expect.arrayContaining([edit, expanded, sensitive]));
+  expect(follow.drafts.find(d => d.action.target === edit.target && d.action.parameters.branch === 'dev')?.reason).toBe('approval');
+  expect(follow.drafts.filter(d => d.reason === 'scope_expansion')).toHaveLength(2);
   expect(follow.state).toBe('pending');
   expect(h.cards).toHaveLength(2);
   expect(h.calls.filter(a => a.tool !== read.tool)).toHaveLength(0);
+  expect(h.answers.at(-1)).toContain('原批准项未全部执行，未执行项已转入重新审批');
+});
+
+it('carries partially consumed grants into an expansion follow-up without replaying completed work', async () => {
+  const h = harness();
+  const a = { ...edit, target: 'ticket-a' };
+  const b = { ...edit, target: 'ticket-b' };
+  const c = { ...edit, target: 'ticket-c' };
+  let approvedRound = 0;
+  h.services.agent = async req => {
+    if (req.lane === 'guest') {
+      await req.call(a);
+      await req.call(b);
+      return 'two changes need approval';
+    }
+    approvedRound++;
+    expect((await req.call(check)).grants).toHaveLength(2);
+    if (approvedRound === 1) {
+      expect((await req.call(a)).decision).toBe('allow_granted');
+      expect(await req.call(c)).toMatchObject({ decision: 'need_approval', reason: 'scope_expansion', executed: false });
+      return 'partially applied';
+    }
+    for (const action of [b, c]) expect((await req.call(action)).decision).toBe('allow_granted');
+    return 'follow-up completed';
+  };
+  const row = await h.receive();
+  await h.workflow.decide(row.id, owner);
+  const follow = ledger.previous(origin, row.id)!;
+  expect(ledger.read(row.id)?.state).toBe('completed');
+  expect(follow.state).toBe('pending');
+  expect(follow.drafts.map(d => d.action.target).sort()).toEqual(['ticket-b', 'ticket-c']);
+  expect(follow.drafts).toHaveLength(2);
+  expect(h.calls.map(a => a.target)).toEqual(['ticket-a']);
+  expect(h.answers.at(-1)).toContain('原批准项未全部执行，未执行项已转入重新审批');
+
+  await h.workflow.decide(follow.id, owner);
+  expect(ledger.read(follow.id)?.state).toBe('completed');
+  expect(h.calls.map(a => a.target)).toEqual(['ticket-a', 'ticket-b', 'ticket-c']);
+  expect(h.uncertain).not.toHaveBeenCalled();
+});
+
+it('deduplicates editable-comment re-registration into one follow-up execution', async () => {
+  const writes: Action[] = [];
+  const spec = { effect: 'write' as const, editableComment: true as const, description: 'update', revision: 'v1' };
+  const h = harness({
+    tools: () => ({ names: ['update'], inspect: () => spec,
+      execute: async action => { writes.push(action); return { publicSummary: action.target }; } }),
+  });
+  const original = { tool: 'update', target: 'ticket-a', parameters: { comment: 'original', repo: 'shop' } };
+  const revised = { ...original, parameters: { ...original.parameters, comment: 'revised' } };
+  const expanded = { tool: 'update', target: 'ticket-b', parameters: { comment: 'expanded', repo: 'shop' } };
+  let approvedRound = 0;
+  h.services.agent = async req => {
+    if (req.lane === 'guest') {
+      await req.call(original);
+      return 'one editable change needs approval';
+    }
+    approvedRound++;
+    await req.call(check);
+    if (approvedRound === 1) {
+      expect(await req.call(expanded)).toMatchObject({ decision: 'need_approval', reason: 'scope_expansion' });
+      expect(await req.call(revised)).toMatchObject({ decision: 'need_approval', reason: 'scope_expansion' });
+      return 'scope expanded before comment update';
+    }
+    expect((await req.call(original)).decision).toBe('allow_granted');
+    expect(await req.call(revised)).toMatchObject({ decision: 'deny', reason: 'already_consumed' });
+    expect((await req.call(expanded)).decision).toBe('allow_granted');
+    return 'follow-up completed';
+  };
+  const row = await h.receive();
+  await h.workflow.decide(row.id, owner);
+  const follow = ledger.previous(origin, row.id)!;
+  expect(follow.state).toBe('pending');
+  expect(follow.drafts).toHaveLength(2);
+  expect(follow.drafts.filter(d => d.action.target === 'ticket-a')).toEqual([
+    expect.objectContaining({ action: revised }),
+  ]);
+
+  await h.workflow.decide(follow.id, owner);
+  expect(ledger.read(follow.id)?.state).toBe('completed');
+  expect(writes.filter(a => a.target === 'ticket-a')).toHaveLength(1);
+  expect(writes.map(a => a.target).sort()).toEqual(['ticket-a', 'ticket-b']);
+  expect(h.uncertain).not.toHaveBeenCalled();
+});
+
+it('uses the fresh definition once when an unconsumed action is re-registered', async () => {
+  let revision = '1';
+  const execute = vi.fn(async (action: Action) => ({ publicSummary: action.tool }));
+  const h = harness({
+    tools: () => ({ ...host, execute, inspect: action => ({ ...host.inspect(action, origin), revision }) }),
+  });
+  h.services.agent = async req => {
+    if (req.lane === 'guest') {
+      await req.call(edit);
+      return 'initial definition';
+    }
+    await req.call(check);
+    revision = '2';
+    expect(await req.call(edit)).toMatchObject({ decision: 'need_approval', reason: 'scope_expansion', executed: false });
+    return 'definition changed';
+  };
+  const row = await h.receive();
+  expect(row.drafts[0].revision).toBe('1');
+  await h.workflow.decide(row.id, owner);
+  const follow = ledger.previous(origin, row.id)!;
+  expect(follow.drafts).toHaveLength(1);
+  expect(follow.drafts[0]).toMatchObject({ action: edit, revision: '2', reason: 'scope_expansion' });
+  expect(execute).not.toHaveBeenCalled();
+});
+
+it('settles uncertain instead of staging an over-budget combined follow-up', async () => {
+  const h = harness();
+  const a = { ...edit, target: 'ticket-a' };
+  const b = { ...edit, target: 'ticket-b' };
+  h.services.agent = async req => {
+    if (req.lane === 'guest') {
+      await req.call(a);
+      await req.call(b);
+      return 'two changes need approval';
+    }
+    await req.call(check);
+    expect((await req.call(a)).decision).toBe('allow_granted');
+    let refused = false;
+    for (let index = 0; index < 32; index++) {
+      const result = await req.call({ ...edit, target: `expanded-${index}` });
+      if (result.decision === 'deny') {
+        expect(result.reason).toBe('draft_limit');
+        refused = true;
+        break;
+      }
+      expect(result.decision).toBe('need_approval');
+    }
+    expect(refused).toBe(true);
+    return 'combined follow-up exceeds the per-turn budget';
+  };
+  const row = await h.receive();
+  await h.workflow.decide(row.id, owner);
+  expect(ledger.read(row.id)?.state).toBe('uncertain');
+  expect(ledger.previous(origin, row.id)).toBeUndefined();
+  expect(h.calls.map(a => a.target)).toEqual(['ticket-a']);
+  expect(h.uncertain).toHaveBeenCalledTimes(1);
 });
 
 it('combines a staged multi-repository change, preproduction deployment and notice in one bounded task', async () => {

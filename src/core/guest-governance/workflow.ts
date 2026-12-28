@@ -173,10 +173,12 @@ export class GuestWorkflow {
       // the filtered fallback when an explanation is unavailable.
       const includeReceipt = !summary || !/^[\s]*[\[{]/.test(turn.receipt);
       const receipt = approved ? [...new Set([
-        includeReceipt ? turn.receipt : '', summary, turn.drafts.length ? '新增范围未执行，需重新审批。' : '',
+        includeReceipt ? turn.receipt : '', summary,
+        turn.incomplete ? '原批准项未全部执行，未执行项已转入重新审批。' : '',
+        turn.drafts.length ? '新增范围未执行，需重新审批。' : '',
       ].filter(Boolean))].join('\n') : reply;
       if (!receipt.trim()) throw new Error('guest_receipt_missing');
-      return { reply: publicText(receipt), drafts: turn.drafts };
+      return { reply: publicText(receipt), drafts: turn.followupDrafts };
     } finally {
       clearTimeout(timeout);
       turn.close();
