@@ -265,7 +265,7 @@ export interface PersonalSubstituteGateInput {
   chatId: string;
   /** Authenticated open/provider/preferred aliases for the same bridge chat. */
   chatIds?: readonly string[];
-  bridge?: Pick<NonNullable<PersonalSubstituteTurnEvidence['bridge']>, 'external' | 'chatMode' | 'forwarded' | 'leadingMention' | 'ownerSelfChat' | 'p2pPeer'>;
+  bridge?: Pick<NonNullable<PersonalSubstituteTurnEvidence['bridge']>, 'external' | 'chatMode' | 'forwarded' | 'leadingMention' | 'selfMentionAfterPrefix' | 'ownerSelfChat' | 'p2pPeer'>;
   sender: PersonalSubstituteSenderIdentity;
   /** Routing text after leading Lark mentions have been removed. */
   text: string;
@@ -464,7 +464,14 @@ export function evaluatePersonalSubstituteGate(
   if (keywords.length > 0 && !keywordMatched) {
     return denied('keyword_miss', explicitPrefix, dutyActive);
   }
-  const promptText = prefix?.text ?? input.text.trim();
+  let promptText = prefix?.text ?? input.text.trim();
+  // All peer, sender, scope and keyword gates above inspect the original.
+  // Only project out an authenticated self mention from the model view.
+  const selfMention = selfChat && input.bridge?.selfMentionAfterPrefix;
+  if (selfMention && configuredPrefix
+      && promptText.startsWith(selfMention) && /^(?:\s|$)/u.test(promptText.slice(selfMention.length))) {
+    promptText = promptText.slice(selfMention.length).trimStart();
+  }
   if (!promptText && !input.hasAttachments) return denied('empty_prompt', explicitPrefix, dutyActive);
   return {
     ok: true,

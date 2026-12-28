@@ -13,7 +13,7 @@ import { composeEffectiveSubstituteMode, resolveEffectiveSubstituteMode } from '
 import { tieredForScene } from '../personal-substitute-config.js';
 import { matchesPersonalPeer, planPersonalReply } from '../personal-substitute-reply-plan.js';
 import { personalSubstituteReactions } from '../personal-substitute-reactions.js';
-import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../substitute-owner-reply.js';
+import { personalSubstituteReminders, sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../substitute-owner-reply.js';
 import { scopedGuestTools } from '../plugins/mcp/guest-tools.js';
 import { boundOwner } from './identity.js';
 import { directQuestion, publicMessages, tieredRole } from './ingress.js';
@@ -39,7 +39,9 @@ function createService(appId: string, bindings: GuestBindings) {
     if (!ownerId || stopped) throw new Error('guest_disabled');
     const runtime = guestRuntime(cfg, dataDir);
     const cliId = cfg.cliId === 'dsh' && cfg.dshRuntime === 'tui' ? 'dsh-tui' : cfg.cliId;
-    const revision = digest([mode, cliId, cfg.model, cfg.reasoningEffort, runtime, bindings.revision, cfg.plugins, global.plugins]);
+    // Presentation changes must not invalidate or re-authorize pending approvals.
+    const policy = { ...mode, personalSubstitute: { ...mode.personalSubstitute, replyFormat: undefined, progressReminderSec: undefined } };
+    const revision = digest([policy, cliId, cfg.model, cfg.reasoningEffort, runtime, bindings.revision, cfg.plugins, global.plugins]);
     return { identity: { appId, ownerId, cliId, model: cfg.model!, revision }, dmScope: mode.personalSubstitute?.dmScope };
   };
   function current(origin: TaskOrigin) {
@@ -71,6 +73,7 @@ function createService(appId: string, bindings: GuestBindings) {
 
   const workflow = new GuestWorkflow({
     ledger, current, native: true, sentinel: bindings.guard,
+    progressReminderSec: () => readGlobalConfig().personalSubstitute?.progressReminderSec,
     publicHistory: async (origin, signal) => {
       if (origin.chatType !== 'group' || origin.delivery?.ownerPolicy.personalBridge) return [];
       await checkAudience(origin);
@@ -82,8 +85,20 @@ function createService(appId: string, bindings: GuestBindings) {
       // Previous ledger entries and approved continuations must never open
       // another OnIt for the original message.
       const { chatId, messageId, delivery } = request.origin;
-      if (request.lane === 'guest') personalSubstituteReactions.begin(appId, chatId, messageId, delivery?.ownerPolicy);
-      return runNativeGuest(request, guestRuntime(bot(), dataDir), bot().reasoningEffort);
+      if (request.lane !== 'guest') return runNativeGuest(request, guestRuntime(bot(), dataDir), bot().reasoningEffort);
+      request.signal.throwIfAborted();
+      personalSubstituteReactions.begin(appId, chatId, messageId, delivery?.ownerPolicy);
+      personalSubstituteReminders.begin({
+        appId, chatId, turnId: messageId, sessionId: digest([appId, chatId, messageId]),
+        ownerPolicy: delivery?.ownerPolicy, startedAtMs: Date.now(), signal: request.signal,
+        current: () => current(request.origin) && !ledger.hasStaged(request.origin),
+      });
+      try {
+        return await runNativeGuest(request, guestRuntime(bot(), dataDir), bot().reasoningEffort);
+      } finally {
+        // Retire before staging a public draft or entering the private approval wait.
+        personalSubstituteReminders.end(appId, chatId, messageId);
+      }
     },
     tools(origin, history) {
       const tools = scopedGuestTools(history, bindings.tools?.(structuredClone(origin)), undefined, bindings.workspace?.forOrigin(origin));

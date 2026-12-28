@@ -1,5 +1,5 @@
-import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
-import { samePersonalTarget } from './personal-substitute-reply-plan.js';
+import type { OutputProviderRequestIdentity, PersonalDeliveryPhase } from '../services/output-delivery-journal.js';
+import { personalFinalFormat, samePersonalTarget } from './personal-substitute-reply-plan.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import {
@@ -12,6 +12,7 @@ import {
 export interface SubstituteOwnerPlatformSendInput {
   bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
   ownerPolicy: SubstituteOwnerTurnPolicy;
+  phase?: PersonalDeliveryPhase;
   sessionId: string;
   chatId: string;
   target: FrozenSessionReplyTarget;
@@ -25,6 +26,7 @@ export interface SubstituteOwnerPlatformSendInput {
   timeoutMs?: number;
   /** Revalidate turn/config authority before asking for a credential. */
   beforeGrant(): void;
+  checkCapabilities?(): Promise<void>;
   /** The journal's exact external-effect boundary, called after the grant. */
   beforeSend(identity: OutputProviderRequestIdentity): void;
 }
@@ -75,13 +77,19 @@ export async function sendSubstituteOwnerPlatform(
     text: input.text,
     ...(input.ownerSendSignature !== undefined ? { ownerSendSignature: input.ownerSendSignature } : {}),
     personalPost: input.ownerPolicy.personal
-      ? { chatIds: ownerChatAliases(input.chatId, bridge), journaled: !!source }
+      ? { chatIds: ownerChatAliases(input.chatId, bridge),
+          journaled: !!source,
+          senderOpenId: source?.senderOpenId,
+          reminder: input.phase === 'reminder',
+          replyFormat: input.phase === 'final' || input.phase === 'reminder' ? personalFinalFormat(input.ownerPolicy) : undefined }
       : undefined,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     clientRequestId: input.clientRequestId,
     ...(input.signal ? { signal: input.signal } : {}),
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    ...(input.phase === 'reminder' ? { totalTimeoutMs: 20_000 } : {}),
     beforeGrant: input.beforeGrant,
+    checkCapabilities: input.checkCapabilities,
     beforeSend: input.beforeSend,
   }, overrides);
 }

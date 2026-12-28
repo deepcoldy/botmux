@@ -1,5 +1,5 @@
 import { larkThreadReply } from '../im/lark/thread-placement.js';
-import type { FrozenSessionReplyTarget } from '../types.js';
+import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import { tieredForScene, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 import type { ImUserBridgeInboundMessage } from './plugins/im-user-bridge/protocol.js';
 
@@ -20,6 +20,14 @@ export interface PersonalReplyPlan {
   target: FrozenSessionReplyTarget;
 }
 
+/** A format preference alone never upgrades a legacy turn or a Bot answer. */
+export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' | 'post' | undefined {
+  const source = policy?.personalBridge?.source;
+  if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId
+      || !source?.prefixedRequest || !source.internal || !source.replyTarget) return;
+  return policy.replyFormat === 'card' || policy.replyFormat === 'post' ? policy.replyFormat : undefined;
+}
+
 /** Keep the CLI isolation key independent of the Lark reply operation. Only a
  * native topic group supplies topic evidence without a thread identifier. */
 export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source: PersonalReplyPosition): PersonalReplyPlan | undefined {
@@ -27,7 +35,9 @@ export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source
   const native = larkThreadReply({ root_id: rootMessageId, parent_id: parentMessageId, thread_id: threadId });
   if (threadId !== undefined && (!native || !threadId.trim() || native.rootMessageId === messageId
       || parentMessageId === messageId || (config.transport === 'platform' && !/^om_[\w-]+$/.test(native.rootMessageId)))) return;
-  const root = native?.rootMessageId ?? (chatMode === 'topic' ? rootMessageId ?? messageId : undefined);
+  // Older topic-group readers may only supply a parent. Keep that anchor
+  // local to topic groups so a timeline quote never becomes a thread.
+  const root = native?.rootMessageId ?? (chatMode === 'topic' ? rootMessageId ?? parentMessageId ?? messageId : undefined);
   const dm = chatType === 'p2p';
   const tiered = tieredForScene(config, chatType);
   // Legacy self and tiered DMs were plain. Older non-tiered DMs quoted

@@ -260,7 +260,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     expect(body.msg_type).toBe('post');
     expect(JSON.parse(body.content).zh_cn.content).toEqual([
       [{ tag: 'text',
-        text: 'before <\u200bat user_id="on_target">Target<\u200b/at> after\n&lt;at user_id="on_literal"&gt;literal&lt;/at&gt;',
+        text: 'before Target after\nliteral',
         un_escape: true }],
       [{ tag: 'md', text: '> 本条消息由AI回答' }],
     ]);

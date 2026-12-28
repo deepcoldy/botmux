@@ -117,6 +117,8 @@ export async function migratePersonalSubstitute(
   // first one-click migration.
   const candidate = input.config ?? (current?.enabled === true ? current : legacyToGlobal(target));
   const normalized = normalizePersonalSubstituteConfig({
+    // A migration retry from an older form must not reset the selected Bot's format.
+    ...(current?.targetBotAppId === target.larkAppId && current.replyFormat ? { replyFormat: current.replyFormat } : {}),
     ...candidate,
     enabled: true,
     targetBotAppId: input.targetBotAppId,

@@ -422,6 +422,8 @@ export type ApplySettingsWriteError =
   | 'invalid_personalSubstitute'
   | 'invalid_personalSubstitute_dmScope'
   | 'invalid_personalSubstitute_dmReplyMode'
+  | 'invalid_personalSubstitute_progressReminderSec'
+  | 'invalid_personalSubstitute_replyFormat'
   | 'personalSubstitute_self_chat_required'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
@@ -1110,6 +1112,8 @@ export async function applySettingsWrite(
     if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
     // An explicit scope change is required to make DMs inherit a broader group policy.
     if (incoming.dmScope === null) return { ok: false, error: 'invalid_personalSubstitute_dmScope' };
+    if (incoming.progressReminderSec === null) return { ok: false, error: 'invalid_personalSubstitute_progressReminderSec' };
+    if (incoming.replyFormat === null) return { ok: false, error: 'invalid_personalSubstitute_replyFormat' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
     // latest raw block in the write lock. Unknown keys from the REQUEST are
     // still dropped by strict normalization; unknown keys already on disk survive.

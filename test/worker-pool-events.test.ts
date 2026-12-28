@@ -5,6 +5,7 @@
  *  - CLI no-progress notice timer & generation fencing
  */
 import { EventEmitter } from 'node:events';
+import { personalSubstituteReminders } from '../src/core/substitute-owner-reply.js';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -405,6 +406,34 @@ describe('CLI progress timer at actual worker IPC seam', () => {
 
   beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.clearAllMocks(); policy.enabled = true; policy.cliEnabled = true; asks.length = 0; });
   afterEach(() => { progressConfig.cotEnabled = true; vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it.each(['codex-app', 'claude-code'])('binds personal progress to the active %s execution, excluding pending asks and terminal events', async cli => {
+    const { ds, worker, start, reply } = setup('p2p', cli);
+    const ownerPolicy = { personal: true, transport: 'platform' };
+    ds.session.substitutePersonalBridge = true;
+    ds.session.replyTargets = { om_turn: { substituteOwnerPolicy: ownerPolicy } } as any;
+    const begin = vi.spyOn(personalSubstituteReminders, 'begin').mockImplementation(() => {});
+    const end = vi.spyOn(personalSubstituteReminders, 'end');
+    try {
+      start();
+      await advance(1);
+      const [execution] = begin.mock.calls[0];
+      expect(execution).toMatchObject({ turnId: 'om_turn', ownerPolicy, sessionId: ds.session.sessionId });
+      expect(execution.current()).toBe(true);
+      asks.push({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId });
+      expect(execution.current()).toBe(false);
+      asks.length = 0;
+      expect(execution.current()).toBe(true);
+      worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'cancelled' });
+      await advance(1);
+      expect(end).toHaveBeenCalledWith(ds.larkAppId, ds.chatId, 'om_turn');
+      expect(execution.current()).toBe(false);
+      expect(reply).not.toHaveBeenCalled();
+    } finally {
+      begin.mockRestore();
+      end.mockRestore();
+    }
+  });
 
   it('projects a rejected steer on the matching live card without an extra chat reply', async () => {
     const { ds, worker, reply } = setup('p2p', 'codex-app', false, false, {

@@ -10495,6 +10495,66 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
 
+  it('screens early card echoes before owner presence, thread routing and history replay without swallowing manual cards', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), SUBST_TEST_TMP_PREFIX + 'card-'));
+    const previousDataDir = config.session.dataDir;
+    try {
+      config.session.dataDir = dataDir;
+      const { notePersonalSubstituteOwnerOutbound, beginPersonalCardPost } = await import('../src/services/personal-substitute-state-store.js');
+      const { personalReplyPayloads } = await import('../src/core/personal-substitute-card.js');
+      const { shouldSilenceSubstituteHistoryMessage } = await import('../src/im/lark/event-dispatcher.js');
+      setupBotState({ botOpenId: MY_OPEN_ID, botName: 'Demo', cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+      personalRuntimeFixture.global = {
+        enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+        transport: 'platform', ownerSendSignature: 'AI', ownerPresencePauseMinutes: 5,
+        requireMention: false, groupRequirePrefix: false,
+      };
+      mockGetChatMode.mockResolvedValue('group');
+      const card = (text: string) => personalReplyPayloads('card', text, 'AI').next().value!.content;
+      const content = card('# 结论\n\n|项目|结果|\n|---|---|\n|回执|成功|\n\n## 详细说明\n合成明细');
+      const chatId = 'oc_hall';
+      notePersonalSubstituteOwnerOutbound(MY_APP_ID, 'early', 'interactive', content, [chatId], { openId: USER_OPEN_ID });
+      const send = async (messageId: string, content: string, messageType = 'interactive', rootId?: string) => {
+        const event = makeUserMessageEvent({ chatId, senderOpenId: USER_OPEN_ID, messageId, content, messageType, rootId });
+        Object.assign(event.message, { create_time: String(Date.now()) });
+        await capturedHandlers['im.message.receive_v1'](event);
+        await flushEventWork();
+      };
+      const silence = (content: string) => shouldSilenceSubstituteHistoryMessage(MY_APP_ID, chatId,
+        makeHistoryMessage({ chatId, senderOpenId: USER_OPEN_ID, messageType: 'interactive', content }));
+      await send('om_early', JSON.stringify({ user_dsl: content }), 'interactive', 'om_active');
+      expect(await silence(content)).toBe(true);
+      expect(mockGetMessageDetail).not.toHaveBeenCalled();
+      const row = { message_id: 'om_opaque', chat_id: chatId, msg_type: 'interactive', body: { content } };
+      mockGetMessageDetail.mockResolvedValueOnce({ items: [row] });
+      await send('om_opaque', '{}', 'nonsupport');
+      expect(mockGetMessageDetail).toHaveBeenCalledOnce();
+      const finish = beginPersonalCardPost(MY_APP_ID, 'early');
+      const pending = send('om_unreadable', '{}', 'nonsupport');
+      await flushEventWork();
+      expect(mockGetMessageDetail).toHaveBeenCalledTimes(2);
+      personalRuntimeFixture.echo = true;
+      finish();
+      await pending;
+      await send('om_receipt', '{}', 'interactive');
+      expect(mockGetMessageDetail).toHaveBeenCalledTimes(2);
+      personalRuntimeFixture.echo = false;
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+
+      const manual = content.replace('成功', '待确认');
+      expect(await silence(manual)).toBe(false);
+      mockGetMessageDetail.mockResolvedValueOnce({ items: [row] });
+      expect(await silence('{}')).toBe(false);
+      await send('om_manual_card', manual);
+      expect(personalRuntimeFixture.noteOwner).toHaveBeenCalled();
+    } finally {
+      config.session.dataDir = previousDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it.each(['本条消息由AI回答', '🤖 [Demo](https://example.org/open) 回复',
     '**AI** 回复\n\n[Demo](https://example.org/open) · {{model}}',
     '🤖 @{{bot}} 回复 · by {{model}}'])('drops a signed owner post without receipt evidence: %s', async signature => {

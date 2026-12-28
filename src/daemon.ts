@@ -740,6 +740,8 @@ import { codexServiceTierBadge } from './services/codex-service-tier.js';
 import { sessionConfiguredRuntimeDisplayName } from './core/cli-runtime-display.js';
 import { isLocalCliOpenReady } from './services/local-cli-opener.js';
 import { SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './core/pending-response.js';
+import { modelMentions, personalSelfChat } from './core/personal-substitute-prompt.js';
+import { personalSubstituteReminders } from './core/substitute-owner-reply.js';
 import { personalSubstituteReactions } from './core/personal-substitute-reactions.js';
 import { startTurnReceivedReaction, streamingCardDisabledFor } from './core/turn-reaction-receipt.js';
 import { t as tr, localeForBot } from './i18n/index.js';
@@ -5714,6 +5716,8 @@ async function prepareSubstituteModeAdmission(
     ...(mode?.personalSubstitute ? {
       ...(trigger.ownerPolicy?.ownerCommand ? { ownerCommand: true as const } : {}),
       transport: mode.personalSubstitute.transport ?? 'plugin' as const,
+      ...(personalBridgeInbound && trigger.personalEvidence?.bridge?.prefixedRequest && trigger.ownerPolicy?.replyFormat
+        ? { replyFormat: trigger.ownerPolicy.replyFormat } : {}),
       personalOwner: {
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
         ...(trigger.target.unionId ? { unionId: trigger.target.unionId } : {}),
@@ -5729,6 +5733,7 @@ async function prepareSubstituteModeAdmission(
           source: {
             chatType: trigger.personalEvidence.chatType,
             messageId: trigger.personalEvidence.messageId,
+            ...(personalBridgeInbound && trigger.personalEvidence.bridge.prefixedRequest ? { prefixedRequest: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.reactionPluginId
               ? { reactionPluginId: trigger.personalEvidence.bridge.reactionPluginId } : {}),
             rootMessageId: trigger.personalEvidence.bridge.rootMessageId,
@@ -38702,8 +38707,9 @@ async function handleThreadReplyAdmittedInner(
     let enriched = zeroInjection ? buildZeroPromptInput(promptContent, attachments)
       : attachmentHint ? `${promptContent}${attachmentHint}` : promptContent;
     if (attachmentHint) codexAppFollowUpContextParts.push(attachmentHint);
-    if (!zeroInjection && parsed.mentions && parsed.mentions.length > 0) {
-      const mentionLines = parsed.mentions.map(m => {
+    const visibleMentions = modelMentions(parsed.mentions, substituteTrigger?.ownerPolicy);
+    if (!zeroInjection && visibleMentions?.length) {
+      const mentionLines = visibleMentions.map(m => {
         const idPart = m.openId ? ` → open_id: ${m.openId}` : '';
         return `- @${m.name}${idPart}`;
       });
@@ -38730,7 +38736,7 @@ async function handleThreadReplyAdmittedInner(
     const hadBufferedFollowUps = (ds.pendingFollowUps?.length ?? 0) > 0;
     const sameInitialCaller = !!followUpSender?.openId
       && followUpSender.openId === ds.pendingSender?.openId;
-    if (!zeroInjection && followUpSender?.openId && followUpSender.openId !== ds.pendingSender?.openId) {
+    if (!zeroInjection && !personalSelfChat(substituteTrigger?.ownerPolicy) && followUpSender?.openId && followUpSender.openId !== ds.pendingSender?.openId) {
       // This buffer folds into the opening <user_message> after repo selection,
       // so pair the foreign sender tag with the cursor anti-echo note: without
       // the adjacent note a cursor session sees an inline ou_xxx:name with no
@@ -44750,7 +44756,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         logger.warn(`[${tag(ds)}] queued /fork cancellation failed: ${String(error)}`));
     },
     async onSessionClosed(session, context) {
-      if (session.substitutePersonalBridge) personalSubstituteReactions.endSession(session.sessionId);
+      if (session.substitutePersonalBridge) {
+        personalSubstituteReminders.endSession(session.sessionId);
+        personalSubstituteReactions.endSession(session.sessionId);
+      }
       autoCompactCoordinator.cancel(session.sessionId);
       await bytedcliRetireSession?.(session.sessionId, context.workerGeneration);
       await finalizeClosedXpiSharedCwdMember(session, context);

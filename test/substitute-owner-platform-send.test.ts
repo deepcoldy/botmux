@@ -131,7 +131,7 @@ describe('substitute owner platform OpenAPI transport', () => {
       ownerSendSignature: '-- signed',
     }), { requestGrant: vi.fn(async () => grantResult()), resolveUnionId, post });
     expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content).toEqual([
-      [{ tag: 'text', text: 'before <\u200bat user_id="ou_target">Target<\u200b/at> after\n&lt;at user_id="ou_literal"&gt;literal&lt;/at&gt;', un_escape: true }],
+      [{ tag: 'text', text: 'before Target after\nliteral', un_escape: true }],
       [{ tag: 'md', text: '> -- signed' }],
     ]);
     expect(resolveUnionId).not.toHaveBeenCalled();
@@ -152,7 +152,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(get).toHaveBeenCalledTimes(appId === 'cli_target' ? 0 : 1);
     const rows = JSON.parse(post.mock.calls[0][1].content).zh_cn.content;
     expect(rows[0]).toEqual([{ tag: 'text',
-      text: 'Example @{{bot}} <\u200bat user_id="all">all<\u200b/at>', un_escape: true }]);
+      text: 'Example @{{bot}} all', un_escape: true }]);
     const expectedId = appId === 'cli_target' ? 'ou_self' : 'ou_platform';
     expect(rows.at(-1)).toEqual([{ tag: 'md',
       text: `> 🤖 <at user_id="${expectedId}">Demo</at> 回复 · by Model` }]);
@@ -177,7 +177,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     });
     expect(post.mock.calls[0][1].msg_type).toBe('text');
     expect(JSON.parse(post.mock.calls[0][1].content)).toEqual({
-      text: 'before <\u200bat user_id="on_target">Target<\u200b/at> after',
+      text: 'before Target after',
     });
   });
 
@@ -191,7 +191,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     const body = post.mock.calls[0]![1] as any;
     expect(body.msg_type).toBe('text');
     expect(JSON.parse(body.content).text.endsWith('\n\n-- signed')).toBe(true);
-    expect(JSON.parse(body.content).text).toContain('<\u200bat user_id="on_target">Target<\u200b/at>');
+    expect(JSON.parse(body.content).text).toBe('x'.repeat(31 * 1024) + 'Target\n\n-- signed');
   });
 
   it.each(['-- signed', '🤖 @{{bot}}'])('rejects a text request above 150 KB before grant or provider effects (signature=%s)', async ownerSendSignature => {

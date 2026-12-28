@@ -1723,6 +1723,21 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
 });
 
 describe('applySettingsWrite — personalSubstitute', () => {
+  it('validates a format-only edit without resetting the owner or routes', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
+      inboundTransport: 'plugin' as const, targets: [{ openId: 'ou_owner', unionId: 'on_owner' }] };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const write = (replyFormat: unknown) => applySettingsWrite({ personalSubstitute: { replyFormat } }, deps);
+    for (const invalid of [true, null, '', 'streaming']) {
+      expect(await write(invalid)).toMatchObject({ ok: false, error: 'invalid_personalSubstitute_replyFormat' });
+    }
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    for (const replyFormat of ['card', 'post', 'legacy']) {
+      expect((await write(replyFormat)).ok).toBe(true);
+      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, replyFormat });
+    }
+  });
+
   it('persists independent DM policies and rejects malformed edits instead of silently opening DMs', async () => {
     const original = { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
       inboundTransport: 'plugin' as const, chatScope: 'all' as const, enableDm: true, chats: ['oc_self'],

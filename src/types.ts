@@ -292,6 +292,8 @@ export interface SubstituteOwnerTurnPolicy {
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
    * default, legacy undefined may inherit the steward signature. */
   ownerSendSignature?: string;
+  /** Rendering is fixed at admission. Old turns retain the legacy payload. */
+  replyFormat?: import('./core/personal-substitute-config.js').PersonalSubstituteReplyFormat;
   /** Exact owner-answer channel selected at admission. Old turns without this
    * field remain on the legacy plugin channel and cannot change mid-turn. */
   transport?: import('./core/personal-substitute-config.js').PersonalSubstituteTransport;
@@ -311,6 +313,8 @@ export interface SubstituteOwnerTurnPolicy {
       senderOpenId?: string;
       p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
       replyTarget?: FrozenSessionReplyTarget;
+      /** Only directly authored, authenticated questions with a configured prefix. */
+      prefixedRequest?: true;
       /** Exact bridge that authenticated a status-eligible original question. */
       reactionPluginId?: string;
     };
@@ -2295,6 +2299,8 @@ export interface PersonalSubstituteTurnEvidence {
   bridge?: {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
+    prefixedRequest?: true;
+    selfMentionAfterPrefix?: string;
     reactionPluginId?: string;
     ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];
     p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];

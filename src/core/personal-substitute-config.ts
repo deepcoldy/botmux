@@ -3,6 +3,12 @@ import { COMMANDS } from './command-schema.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from './owner-send-signature.js';
 import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.js';
 
+export const DEFAULT_PROGRESS_REMINDER_SEC = 300;
+export const MAX_PROGRESS_REMINDER_SEC = 7200;
+export function validProgressReminderSec(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_PROGRESS_REMINDER_SEC;
+}
+
 export const PERSONAL_SUBSTITUTE_PROMPT_MAX = 4_000;
 export const PERSONAL_SUBSTITUTE_PREFIX_MAX = 32;
 export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
@@ -33,6 +39,11 @@ export type PersonalSubstituteTransport = 'plugin' | 'platform';
 export type PersonalSubstituteInboundTransport = PersonalSubstituteTransport | 'auto';
 export type PersonalSubstituteDmScope = 'inherit' | 'owner_self_only' | 'allowlist' | 'all_internal_human';
 export type PersonalSubstituteDmReplyMode = 'plain' | 'quote' | 'thread';
+export type PersonalSubstituteReplyFormat = 'legacy' | 'post' | 'card';
+
+export function isPersonalSubstituteReplyFormat(value: unknown): value is PersonalSubstituteReplyFormat {
+  return value === 'legacy' || value === 'post' || value === 'card';
+}
 
 export function isPersonalSubstituteDmReplyMode(value: unknown): value is PersonalSubstituteDmReplyMode {
   return value === 'plain' || value === 'quote' || value === 'thread';
@@ -131,6 +142,10 @@ export interface PersonalSubstituteGlobalConfig {
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
   replyMode?: 'thread' | 'quote';
+  /** Only authenticated prefixed platform replies opt into rich rendering. */
+  replyFormat?: PersonalSubstituteReplyFormat;
+  /** One notice per verified, prefixed platform turn. Zero disables it. */
+  progressReminderSec?: number;
   dmReplyMode?: PersonalSubstituteDmReplyMode;
   topicGroups?: boolean;
   topicActiveSessionTrigger?: boolean;
@@ -159,7 +174,7 @@ export interface PersonalSubstituteGlobalConfig {
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'dmScope', 'chats', 'alwaysOnChats',
   'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'dmReplyMode', 'topicGroups',
-  'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
+  'replyFormat', 'progressReminderSec', 'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
   'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
@@ -262,6 +277,10 @@ export function normalizePersonalSubstituteConfig(
   read<'all' | 'allowlist' | 'blocklist'>('chatScope', chatScope === 'all' || chatScope === 'allowlist' || chatScope === 'blocklist'
     ? chatScope : undefined, value => { out.chatScope = value; });
   read('dmScope', isPersonalSubstituteDmScope(dmScope) ? dmScope : undefined, value => { out.dmScope = value; });
+  read('progressReminderSec', validProgressReminderSec(input.progressReminderSec) ? input.progressReminderSec : undefined,
+    value => { out.progressReminderSec = value; });
+  read('replyFormat', isPersonalSubstituteReplyFormat(input.replyFormat) ? input.replyFormat : undefined,
+    value => { out.replyFormat = value; });
   read('dmReplyMode', isPersonalSubstituteDmReplyMode(input.dmReplyMode) ? input.dmReplyMode : undefined,
     value => { out.dmReplyMode = value; });
   read<'thread' | 'quote'>('replyMode', input.replyMode === 'thread' || input.replyMode === 'quote' ? input.replyMode : undefined,

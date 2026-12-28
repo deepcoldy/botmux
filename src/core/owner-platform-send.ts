@@ -1,6 +1,12 @@
 import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
-import { notePersonalSubstituteOwnerOutbound } from '../services/personal-substitute-state-store.js';
+import {
+  beginPersonalCardPost, notePersonalSubstituteOwnerMessageAliases, notePersonalSubstituteOwnerOutbound, personalCardEvidence,
+} from '../services/personal-substitute-state-store.js';
 import { resolveSignatureBot } from './substitute-signature-bot.js';
+import { getAllBots } from '../bot-registry.js';
+import { inertPersonalText, sanitizePersonalAnswer, signedPersonalText } from './personal-substitute-sanitize.js';
+import { personalFlatMarkdown, personalReplyPayloads, type PersonalPayload } from './personal-substitute-card.js';
+import type { PersonalSubstituteReplyFormat } from './personal-substitute-config.js';
 import { logger } from '../utils/logger.js';
 import { createHash } from 'node:crypto';
 import type { BotConfig } from '../bot-registry.js';
@@ -53,7 +59,7 @@ export interface OwnerPlatformSendInput {
   target: OwnerPlatformSendTarget;
   /** Unsigned body, or an already-signed body for an idempotent upstream caller. */
   text: string;
-  personalPost?: { chatIds?: readonly string[]; journaled?: boolean };
+  personalPost?: { chatIds?: readonly string[]; journaled?: boolean; replyFormat?: PersonalSubstituteReplyFormat; senderOpenId?: string; reminder?: boolean };
   /** Configured signature; non-empty values switch to a rich-post quote block. */
   ownerSendSignature?: string;
   /** Explicit mentions. Human open_id values are converted first; bot names are
@@ -66,6 +72,8 @@ export interface OwnerPlatformSendInput {
   /** Whole-operation deadline, including lookups, grant and the provider POST. */
   totalTimeoutMs?: number;
   beforeGrant?(): void;
+  /** Optional tiered-access probe, after local size validation. */
+  checkCapabilities?(): Promise<void>;
   /** Exact provider identity persisted by the output journal before the POST.
    * Replays must rebuild precisely this URL/body/uuid or the journal fails closed. */
   beforeSend?(identity: OutputProviderRequestIdentity): void;
@@ -79,7 +87,7 @@ export interface OwnerPlatformSendDeps {
 }
 
 export type OwnerPlatformSendOutcome =
-  | { ok: true; messageId: string; openMessageId?: string }
+  | { ok: true; messageId: string; openMessageId?: string; ownerAliasesRecorded?: true }
   | { ok: false; code: string; providerAttempted: boolean; authorizeUrl?: string };
 
 /** Feishu bounds uuid to 50 bytes. Hashing also removes arbitrary caller text. */
@@ -152,6 +160,7 @@ const BOT_LIST_RESPONSE_MAX_BYTES = 256 * 1024;
 export const OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS = 80_000;
 const INLINE_AT_RE = /<at\b[^>]*\buser_id\s*=\s*(?:"(all|[A-Za-z0-9_-]{1,128})"|'(all|[A-Za-z0-9_-]{1,128})')[^>]*>/gi;
 const POST_REQUEST_MAX_BYTES = 30 * 1024;
+const PERSONAL_RICH_MAX_BYTES = 30_000;
 const TEXT_REQUEST_MAX_BYTES = 150 * 1024;
 
 interface ResolvedMention {
@@ -269,13 +278,6 @@ function encodeMentionName(value: string): string {
 
 type SignatureBot = Awaited<ReturnType<typeof resolveSignatureBot>>;
 
-/** Model prose is untrusted in the personal substitute path. Explicit caller
- * mentions and the frozen bot signature use separate, trusted channels. Lark
- * interprets at tags even in text, so invisibly break every model-provided tag. */
-function neutralizePersonalModelBody(body: string): string {
-  return body.replace(/<(?=\/?at\b)/gi, '<\u200b');
-}
-
 function ownerSignatureWithBot(signature: string, bot: SignatureBot | undefined, native: boolean): string {
   if (!bot) return signature;
   const replacement = native && bot.openId && OPEN_ID_RE.test(bot.openId)
@@ -362,28 +364,44 @@ function ownerPlatformContent(
 }
 
 type OwnerPlatformRequestResult =
-  | { ok: true; body: Record<string, unknown> }
+  | { ok: true; body: PersonalPayload & { uuid: string; receive_id?: string; reply_in_thread?: boolean } }
   | { ok: false; code: 'text_too_large' };
 
 /** Build and size the exact provider request. Shared by the real POST and the
  * no-send preflight so nested JSON escaping cannot drift between the two. */
 function buildOwnerPlatformRequest(
-  input: Pick<OwnerPlatformSendInput, 'target' | 'clientRequestId'>,
+  input: Pick<OwnerPlatformSendInput, 'target' | 'clientRequestId' | 'personalPost' | 'owner'>,
   contentParts: OwnerSendSignatureParts,
   resolved: readonly ResolvedMention[],
   inlineMentions: readonly InlineMention[],
   signatureBot?: SignatureBot,
+  skipCard = false,
 ): OwnerPlatformRequestResult {
   const uuid = ownerPlatformMessageUuid(input.clientRequestId);
   const replying = input.target.replyToMessageId !== undefined;
-  const buildRequestBody = (payloadValue: { msg_type: 'text' | 'post'; content: string }) => replying
+  const buildRequestBody = (payloadValue: PersonalPayload) => replying
     ? { ...payloadValue, reply_in_thread: input.target.replyInThread === true, uuid }
     : { receive_id: input.target.chatId, ...payloadValue, uuid };
+  const format = input.personalPost?.replyFormat;
+  if ((format === 'card' || format === 'post') && !resolved.length) {
+    const chatIds = input.personalPost?.chatIds ?? [input.target.chatId];
+    for (const payload of personalReplyPayloads(skipCard ? 'post' : format, contentParts)) {
+      if (payload.msg_type === 'interactive' && !personalCardEvidence(payload.content, input.owner?.openId, chatIds)) continue;
+      const body = buildRequestBody(payload);
+      const budget = payload.msg_type === 'text' ? TEXT_REQUEST_MAX_BYTES : PERSONAL_RICH_MAX_BYTES;
+      if (Buffer.byteLength(JSON.stringify(body), 'utf8') <= budget) return { ok: true, body };
+    }
+    return { ok: false, code: 'text_too_large' };
+  }
   let payload = ownerPlatformContent(contentParts, resolved, inlineMentions, signatureBot);
   let body = buildRequestBody(payload);
   if (payload.msg_type === 'post' && Buffer.byteLength(JSON.stringify(body), 'utf8') > POST_REQUEST_MAX_BYTES) {
     // Feishu caps post requests at 30 KB while text requests allow 150 KB.
-    payload = ownerPlatformTextPayload(contentParts, resolved, inlineMentions, signatureBot);
+    payload = input.personalPost && !resolved.length
+      ? { msg_type: 'text', content: JSON.stringify({ text: signedPersonalText({
+        body: contentParts.body, signature: ownerSignatureWithBot(contentParts.signature, signatureBot, false),
+      }) }) }
+      : ownerPlatformTextPayload(contentParts, resolved, inlineMentions, signatureBot);
     body = buildRequestBody(payload);
   }
   return Buffer.byteLength(JSON.stringify(body), 'utf8') > TEXT_REQUEST_MAX_BYTES
@@ -420,6 +438,7 @@ export function checkOwnerPlatformTextRequest(
   }
   const parts = splitOwnerSendSignature(input.text, input.ownerSendSignature);
   const result = buildOwnerPlatformRequest({
+    owner: undefined,
     target: input.target.replyToMessageId !== undefined
       ? input.target
       : { chatId: MAX_CHAT_ID_PLACEHOLDER },
@@ -586,10 +605,16 @@ async function sendOwnerTextViaPlatformInner(
     if ('ok' in resolved) return { ok: false, code: resolved.code, providerAttempted: false };
     mentions.push(resolved);
   }
-  const signatureParts = splitOwnerSendSignature(input.text, input.ownerSendSignature);
+  const format = input.personalPost?.replyFormat;
+  const rich = (format === 'card' || format === 'post') && !mentions.length;
+  const name = rich || input.personalPost?.reminder ? getAllBots().find(b => b.config.larkAppId === input.bot.larkAppId)?.botName || 'bot' : undefined;
   const contentParts = input.personalPost
-    ? { ...signatureParts, body: neutralizePersonalModelBody(signatureParts.body) }
-    : signatureParts;
+    ? sanitizePersonalAnswer(input.text, input.ownerSendSignature,
+      [input.owner?.openId, input.owner?.unionId, input.personalPost.senderOpenId].filter((id): id is string => !!id), name)
+    : splitOwnerSendSignature(input.text, input.ownerSendSignature);
+  if (input.personalPost && !rich) {
+    contentParts.body = inertPersonalText(personalFlatMarkdown(contentParts.body, 'text'));
+  }
   const inlineMentions = contentParts.signature && !input.personalPost
     ? await resolveInlineMentions(contentParts.body, resolveOpenId)
     : { ok: true as const, value: [] as InlineMention[] };
@@ -604,18 +629,16 @@ async function sendOwnerTextViaPlatformInner(
     ? `${origin}/open-apis/im/v1/messages/${encodeURIComponent(input.target.replyToMessageId!)}/reply`
     : `${origin}/open-apis/im/v1/messages?receive_id_type=chat_id`;
   let signatureBot: SignatureBot | undefined;
-  const needsSignatureBot = !!input.personalPost && contentParts.signature.includes('@{{bot}}');
-  const prepareRequest = (resolved: readonly ResolvedMention[]) =>
-    buildOwnerPlatformRequest(input, contentParts, resolved, inlineMentions.value, signatureBot);
-  // Master #6476 introduced the outer provider identity fence; the PR's
-  // request builder computes the same deterministic uuid internally. Share the
-  // value here so requestIdentity.providerUuid matches the wire body uuid.
-  const uuid = ownerPlatformMessageUuid(input.clientRequestId);
+  const chatIds = input.personalPost?.chatIds ?? [input.target.chatId];
+  const needsSignatureBot = !rich && !!input.personalPost && contentParts.signature.includes('@{{bot}}');
+  const prepareRequest = (resolved: readonly ResolvedMention[], skipCard = false) =>
+    buildOwnerPlatformRequest(input, contentParts, resolved, inlineMentions.value, signatureBot, skipCard);
   // Conservative preflight uses longest-valid unknown bot IDs; the exact
   // provider body is rebuilt and checked again after bot resolution.
   const preflight = prepareRequest(mentions);
   if (!preflight.ok) return { ok: false, code: preflight.code, providerAttempted: false };
   const prepared = botMentions.length || needsSignatureBot ? undefined : preflight;
+  if (input.checkCapabilities) await input.checkCapabilities();
 
   // Identity lookups and authority revalidation live in the shared grant path,
   // which applies the exact scopes this request needs.
@@ -717,7 +740,7 @@ async function sendOwnerTextViaPlatformInner(
     }
   }
 
-  const request = prepared ?? prepareRequest(mentions);
+  let request = prepared ?? prepareRequest(mentions);
   if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
   // Human ID mapping and bot pagination can all yield while live authority or
   // request cancellation changes. This is the final synchronous pre-POST fence.
@@ -727,9 +750,31 @@ async function sendOwnerTextViaPlatformInner(
   if (input.signal?.aborted) {
     return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
   }
+  if (input.personalPost) {
+    // Validate and persist before the journal claim. Never switch payloads
+    // after beforeSend, including on a timeout or ambiguous receipt.
+    try { input.beforeGrant?.(); }
+    catch (error) { return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false }; }
+    const recordBody = (body: PersonalPayload) => notePersonalSubstituteOwnerOutbound(
+      input.bot.larkAppId, input.clientRequestId, body.msg_type, body.content, chatIds, input.owner, Date.now(),
+      signatureBot?.openId && signatureBot.echoIds?.length ? { [signatureBot.openId]: signatureBot.echoIds } : undefined,
+    );
+    try {
+      recordBody(request.body);
+    } catch {
+      if (request.body.msg_type === 'interactive') {
+        request = prepareRequest(mentions, true);
+        if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
+        try { recordBody(request.body); }
+        catch { return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false }; }
+      } else if (input.personalPost.reminder) {
+        return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
+      } else logger.warn('[personal-substitute] failed to persist outbound echo evidence');
+    }
+  }
   const requestIdentity: OutputProviderRequestIdentity = {
     provider: 'lark-send-as-user',
-    providerUuid: uuid,
+    providerUuid: request.body.uuid,
     requestFingerprint: createHash('sha256').update(JSON.stringify([url, request.body])).digest('hex'),
   };
   try {
@@ -740,73 +785,72 @@ async function sendOwnerTextViaPlatformInner(
     if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
     return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false };
   }
-  if (input.personalPost) {
-    try {
-      const outboundBody = request.body as { msg_type?: 'text' | 'post'; content?: string };
-      if (outboundBody.msg_type && typeof outboundBody.content === 'string') {
-        notePersonalSubstituteOwnerOutbound(
-          input.bot.larkAppId,
-          input.clientRequestId,
-          outboundBody.msg_type,
-          outboundBody.content,
-          input.personalPost.chatIds ?? [input.target.chatId],
-          input.owner,
-          Date.now(),
-          signatureBot?.openId && signatureBot.echoIds?.length
-            ? { [signatureBot.openId]: signatureBot.echoIds } : undefined,
-        );
-      }
-    } catch (error) {
-      // Provider delivery remains the source of truth. A persistence failure
-      // must not create a second owner-answer attempt; ID evidence applies later.
-      logger.warn(`[personal-substitute] failed to persist outbound echo evidence: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
 
-  let response: { status: number; json: unknown };
-  const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
-  const postStartedAt = Date.now();
+  const body = request.body;
+  const finish = body.msg_type === 'interactive'
+    ? beginPersonalCardPost(input.bot.larkAppId, input.clientRequestId) : undefined;
   try {
-    response = await withHardTimeout(
-      signal => (overrides.post ?? postJson)(url, request.body, {
-        headers: { authorization: `Bearer ${token}` },
-        timeoutMs: postTimeoutMs,
-        freshConnection: true,
-        signal,
-      }),
-      postTimeoutMs,
-      input.signal,
-    );
-  } catch (error) {
-    logLarkTransportFailure(error, postStartedAt);
-    return providerFailure('lark_send_network');
+    let response: { status: number; json: unknown };
+    const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
+    const postStartedAt = Date.now();
+    try {
+      response = await withHardTimeout(
+        signal => (overrides.post ?? postJson)(url, body, {
+          headers: { authorization: `Bearer ${token}` },
+          timeoutMs: postTimeoutMs,
+          freshConnection: true,
+          signal,
+        }),
+        postTimeoutMs,
+        input.signal,
+      );
+    } catch (error) {
+      logLarkTransportFailure(error, postStartedAt);
+      return providerFailure('lark_send_network');
+    }
+    // A provider response body can contain unrelated sensitive data; only status,
+    // a validated numeric business code and the structured message id cross
+    // this boundary. Check the business code before HTTP status so legacy
+    // frequency-control responses carried as HTTP 400 remain retryable.
+    const rec = response.json && typeof response.json === 'object' && !Array.isArray(response.json)
+      ? response.json as Record<string, unknown>
+      : {};
+    const businessCode = structuredLarkCode(rec);
+    if (businessCode !== undefined && TRANSIENT_LARK_CODES.has(businessCode)) {
+      return providerFailure(`lark_send_transient_${businessCode}`);
+    }
+    if (response.status < 200 || response.status >= 300) return providerFailure(`lark_send_http_${response.status}`);
+    if (rec.code !== 0) {
+      // Only the non-replaying bridge journal retains a numeric rejection code.
+      // Other callers depend on the exact terminal error class.
+      const code = typeof rec.code === 'number' || typeof rec.code === 'string' ? String(rec.code) : '';
+      return providerFailure(input.personalPost?.journaled && /^-?\d{1,12}$/.test(code)
+        ? 'lark_send_rejected_' + code : 'lark_send_rejected');
+    }
+    const data = rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)
+      ? rec.data as Record<string, unknown>
+      : {};
+    if (typeof data.message_id !== 'string' || !data.message_id.trim()) return providerFailure('lark_invalid_response');
+    const openMessageId = data.open_message_id;
+    const result = {
+      ok: true as const, messageId: data.message_id,
+      ...(typeof openMessageId === 'string' && /^om_[\w-]{1,251}$/.test(openMessageId) ? { openMessageId } : {}),
+    };
+    if (!finish) return result;
+    // Publish IDs and retire this fingerprint in one mutation before releasing
+    // any early, opaque WS events. The journal will still confirm independently.
+    try {
+      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId,
+        input.personalPost?.chatIds ?? [input.target.chatId],
+        result.openMessageId ? [result.messageId, result.openMessageId] : [result.messageId],
+        Date.now(), input.clientRequestId);
+      return { ...result, ownerAliasesRecorded: true };
+    } catch {
+      // The alias batch is also fenced in RAM. Retry only the local bookkeeping
+      // in the outer receipt handler, never the HTTP operation.
+      return result;
+    }
+  } finally {
+    finish?.();
   }
-  // A provider response body can contain unrelated sensitive data; only status,
-  // a validated numeric business code and the structured message id cross
-  // this boundary. Check the business code before HTTP status so legacy
-  // frequency-control responses carried as HTTP 400 remain retryable.
-  const rec = response.json && typeof response.json === 'object' && !Array.isArray(response.json)
-    ? response.json as Record<string, unknown>
-    : {};
-  const businessCode = structuredLarkCode(rec);
-  if (businessCode !== undefined && TRANSIENT_LARK_CODES.has(businessCode)) {
-    return providerFailure(`lark_send_transient_${businessCode}`);
-  }
-  if (response.status < 200 || response.status >= 300) return providerFailure(`lark_send_http_${response.status}`);
-  if (rec.code !== 0) {
-    // Only the non-replaying bridge journal retains a numeric rejection code.
-    // Other callers depend on the exact terminal error class.
-    const code = typeof rec.code === 'number' || typeof rec.code === 'string' ? String(rec.code) : '';
-    return providerFailure(input.personalPost?.journaled && /^-?\d{1,12}$/.test(code)
-      ? 'lark_send_rejected_' + code : 'lark_send_rejected');
-  }
-  const data = rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)
-    ? rec.data as Record<string, unknown>
-    : {};
-  if (typeof data.message_id !== 'string' || !data.message_id.trim()) return providerFailure('lark_invalid_response');
-  const openMessageId = data.open_message_id;
-  return {
-    ok: true, messageId: data.message_id,
-    ...(typeof openMessageId === 'string' && /^om_[\w-]{1,251}$/.test(openMessageId) ? { openMessageId } : {}),
-  };
 }

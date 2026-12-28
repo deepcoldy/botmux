@@ -17,6 +17,10 @@ import {
   isPersonalSubstituteInboundTransport,
   isPersonalSubstituteDmScope,
   isPersonalSubstituteDmReplyMode,
+  isPersonalSubstituteReplyFormat,
+  DEFAULT_PROGRESS_REMINDER_SEC,
+  MAX_PROGRESS_REMINDER_SEC,
+  validProgressReminderSec,
   missingSelfChat,
   parsePersonalSubstitutePrefixText,
   validatePersonalSubstituteCommandConflicts,
@@ -206,6 +210,8 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     targets: parseTargets(source.targets),
     ...(isPersonalSubstituteDmReplyMode(source.dmReplyMode) ? { dmReplyMode: source.dmReplyMode } : {}),
     replyMode: source.replyMode === 'thread' ? 'thread' : 'quote',
+    progressReminderSec: validProgressReminderSec(source.progressReminderSec) ? source.progressReminderSec : DEFAULT_PROGRESS_REMINDER_SEC,
+    replyFormat: isPersonalSubstituteReplyFormat(source.replyFormat) ? source.replyFormat : 'legacy',
     topicGroups: source.topicGroups !== false,
     topicActiveSessionTrigger: source.topicActiveSessionTrigger !== false,
     disableControlCard: source.disableControlCard === true,
@@ -301,6 +307,8 @@ export function personalSubstituteConfigForSave(
     allowExternal: value.allowExternal,
     targets: normalizedTargets(value.targets),
     replyMode: value.replyMode,
+    replyFormat: value.replyFormat,
+    progressReminderSec: value.progressReminderSec,
     ...(value.dmReplyMode ? { dmReplyMode: value.dmReplyMode } : {}),
     topicGroups: value.topicGroups,
     topicActiveSessionTrigger: value.topicActiveSessionTrigger,
@@ -791,7 +799,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (first) patch({ activeHours: { ...hours, ...first, additional: additional.length ? additional : undefined } });
   };
   const invalidHours = !validPersonalSubstituteHours(hours);
-  const validation = missingSelfChat(candidate) ? 'missingSelfChat' : invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
+  const validation = !validProgressReminderSec(draft.progressReminderSec) ? 'reminder' : missingSelfChat(candidate) ? 'missingSelfChat' : invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
     ? 'presence'
     : !openIdsValid
       ? 'openIds'
@@ -1581,6 +1589,26 @@ export function PersonalSubstituteSettingsEditor(props: {
             {invalidHours && <p role="alert" className="hint-warn-inline">{tr('settings.personalHoursInvalid')}</p>}
           </>}
           {draft.transport === 'platform' && <>
+            <label className="personal-substitute-field">
+              <FieldTitle help={tr('settings.personalSubstituteReplyFormatHelp')}>{tr('settings.personalSubstituteReplyFormat')}</FieldTitle>
+              <select data-testid="personal-substitute-reply-format" aria-label={tr('settings.personalSubstituteReplyFormat')}
+                value={draft.replyFormat} disabled={controlsDisabled} onChange={event => {
+                  const value = event.currentTarget.value;
+                  if (isPersonalSubstituteReplyFormat(value)) patch({ replyFormat: value });
+                }}>
+                <option value="legacy">{tr('settings.personalSubstituteFormatLegacy')}</option>
+                <option value="card">{tr('settings.personalSubstituteFormatCard')}</option>
+                <option value="post">{tr('settings.personalSubstituteFormatPost')}</option>
+              </select>
+            </label>
+            <label className="personal-substitute-field">
+              <FieldTitle help={tr('settings.personalProgressReminderHelp')}>{tr('settings.personalProgressReminder')}</FieldTitle>
+              <input type="number" min={0} max={MAX_PROGRESS_REMINDER_SEC} step={1}
+                data-testid="personal-substitute-progress-reminder" disabled={controlsDisabled}
+                value={Number.isFinite(draft.progressReminderSec) ? draft.progressReminderSec : ''}
+                onChange={event => patch({ progressReminderSec: event.currentTarget.valueAsNumber })} />
+              {validation === 'reminder' && <span role="alert">{tr('settings.personalProgressReminderInvalid')}</span>}
+            </label>
             <ToggleRow title={tr('settings.ownerCommands')} help={tr('settings.ownerCommandsHelp')}
               checked={draft.ownerCommandEnabled} disabled={controlsDisabled} dataAction="personal-substitute-owner-commands"
               onChange={ownerCommandEnabled => patch({ ownerCommandEnabled })} />

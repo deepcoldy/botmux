@@ -441,6 +441,17 @@ describe('personal bridge admission without a Bot in chat', () => {
     expect(admit(topic, { topicGroups: false })).toMatchObject({ ok: false, reason: 'topic_disabled' });
   });
 
+  it('keeps legacy parent-only anchors exclusive to native topic groups', () => {
+    const parentMessageId = 'om_parent';
+    expect(admit(message({ chatMode: 'topic', parentMessageId }))).toMatchObject({
+      ok: true, replyTarget: { mode: 'thread', rootMessageId: parentMessageId },
+      replyPlan: { scope: 'thread', anchor: parentMessageId },
+    });
+    expect(admit(message({ chatMode: 'group', parentMessageId }))).toMatchObject({
+      ok: true, replyTarget: { mode: 'quote' }, replyPlan: { scope: 'chat' },
+    });
+  });
+
   it('deduplicates Bot WS + bridge by either message id and by the short fallback fingerprint', () => {
     const ledger = new PersonalSubstituteMessageDedupLedger();
     const msg = message();

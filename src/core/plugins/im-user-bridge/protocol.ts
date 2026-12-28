@@ -554,6 +554,8 @@ export interface ImUserBridgeInboundSender extends ImUserBridgeInboundIdentity {
 }
 
 export interface ImUserBridgeInboundMention extends ImUserBridgeInboundIdentity {
+  /** Verified provider placeholder immediately after the authored prefix. */
+  afterPrefix?: true;
   key?: string;
   isSelf?: boolean;
 }
@@ -1086,6 +1088,7 @@ export function parseImUserBridgeInboundMessage(
     return {
       ...identity,
       ...(key ? { key } : {}),
+      ...(mentionRecord.afterPrefix === true && key ? { afterPrefix: true as const } : {}),
       ...(mentionRecord.isSelf !== undefined ? { isSelf: mentionRecord.isSelf as boolean } : {}),
     };
   });

@@ -106,6 +106,7 @@ import {
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
+import { modelMentions, personalAnswerInstruction, personalSelfChat } from './personal-substitute-prompt.js';
 import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -1166,8 +1167,10 @@ export function renderBufferedSenderBlock(
   return note ? `${tag}\n${note}` : tag;
 }
 
-function substituteInstruction(disclosure: NonNullable<SubstituteTrigger['disclosure']>): string {
-  return disclosure === 'none'
+function substituteInstruction(trigger: SubstituteTrigger): string {
+  const personal = personalAnswerInstruction(trigger.ownerPolicy);
+  if (personal) return personal;
+  return trigger.disclosure === 'none'
     ? 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target when appropriate.'
     : 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target and clearly disclose that you are answering for them.';
 }
@@ -1214,12 +1217,12 @@ function renderLegacySubstituteTarget(trigger: SubstituteTrigger): string {
  * terminal CLIs; Codex App uses the two trust-separated renderers below. */
 function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = trigger.disclosure ?? 'prefix';
+  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_trigger>',
-    `  ${renderLegacySubstituteTarget(trigger)}`,
+    ...(personalSelfChat(trigger.ownerPolicy) ? [] : [`  ${renderLegacySubstituteTarget(trigger)}`]),
     `  <disclosure>${xmlEscape(disclosure)}</disclosure>`,
-    `  <instruction>${xmlEscape(substituteInstruction(disclosure))}</instruction>`,
+    `  <instruction>${xmlEscape(substituteInstruction(trigger))}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
     '</substitute_trigger>',
   ].join('\n');
@@ -1229,12 +1232,12 @@ function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
  * this block because Codex App promotes it to developer-role context. */
 function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = trigger.disclosure ?? 'prefix';
+  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_policy>',
     `  <match>${trigger.personalSubstitute === true ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
     `  <disclosure>${disclosure}</disclosure>`,
-    `  <instruction>${substituteInstruction(disclosure)}</instruction>`,
+    `  <instruction>${substituteInstruction(trigger)}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
     '</substitute_policy>',
   ].join('\n');
@@ -1244,7 +1247,7 @@ function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
  * saved Lark profile or the current event. Keep the two sources distinct so a
  * matching user_id cannot make conflicting observed IDs look canonical. */
 function renderSubstituteTarget(trigger?: SubstituteTrigger): string {
-  if (!trigger) return '';
+  if (!trigger || personalSelfChat(trigger.ownerPolicy)) return '';
   const observedMention = renderSubstituteIdentity('observed_mention', trigger.observedMention);
   return [
     '<substitute_target>',
@@ -2572,6 +2575,10 @@ export function buildNewTopicBlocks(
   const chatContextPolicyBlock = renderChatContextPolicyBlock(opts?.chatContext, locale);
   const chatContextBlock = renderChatContextBlock(opts?.chatContext);
 
+  if (personalSelfChat(opts?.substituteTrigger?.ownerPolicy)) {
+    sender = undefined;
+    mentions = modelMentions(mentions, opts?.substituteTrigger?.ownerPolicy);
+  }
   const mentionBlock = renderMentionBlock(mentions);
   const botBlock = renderAvailableBotsBlock(availableBots, mentions, locale);
 
@@ -2766,6 +2773,10 @@ export function buildNewTopicCliInput(
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, cliId),
     workflowNodeSession: opts?.workflowNodeSession ?? isWorkflowNodeSessionRow(sessionId),
   };
+  if (personalSelfChat(opts.substituteTrigger?.ownerPolicy)) {
+    sender = undefined;
+    mentions = modelMentions(mentions, opts.substituteTrigger?.ownerPolicy);
+  }
   const background = backgroundForInput(sessionId, cliId, opts);
   if (background) {
     opts = { ...opts, sharedGroupContext: background.body };
@@ -3105,6 +3116,7 @@ function buildFollowUpBlocksResult(
   opts?: FollowUpOpts,
   hookMode = false,
 ): FollowUpBlocksResult {
+  opts = followUpModelView(opts);
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
     const baseZero = buildZeroPromptInput(content, opts?.attachments);
     const refusalLines = formatZeroPromptAttachmentRefusals(opts?.attachmentRefusals, opts?.locale);
@@ -3941,13 +3953,18 @@ function finalizeCliTurnInput(
   };
 }
 
+function followUpModelView(opts?: FollowUpOpts): FollowUpOpts | undefined {
+  const policy = opts?.substituteTrigger?.ownerPolicy;
+  return personalSelfChat(policy) ? { ...opts, sender: undefined, mentions: modelMentions(opts?.mentions, policy) } : opts;
+}
+
 /** Follow-up counterpart of buildNewTopicCliInput. */
 function buildFollowUpCliInputUnmarked(
   content: string,
   sessionId: string,
   opts?: FollowUpOpts,
 ): CliTurnPayload {
-  opts = { ...opts,
+  opts = { ...followUpModelView(opts),
     compactDecision: {},
     relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, opts?.cliId) };

@@ -46,6 +46,17 @@ function harness(bots: any[]) {
 }
 
 describe('personal substitute one-click migration', () => {
+  it('keeps the format on an older form retry and allows an explicit switch', async () => {
+    const h = harness([bot('cli_a', true)]);
+    const migrate = (config: PersonalSubstituteGlobalConfig) =>
+      migratePersonalSubstitute({ targetBotAppId: 'cli_a', config }, h.deps);
+    await migrate({ enabled: true, replyFormat: 'card' });
+    await migrate({ enabled: true });
+    expect(h.current()?.replyFormat).toBe('card');
+    await migrate({ enabled: true, replyFormat: 'post' });
+    expect(h.current()?.replyFormat).toBe('post');
+  });
+
   it('rejects a stale migration before global write or legacy cleanup', async () => {
     const h = harness([bot('cli_a', true)]);
     await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a', revision: 'stale' }, h.deps))

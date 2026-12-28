@@ -50,7 +50,7 @@ Cleanup or online reload failures identify the affected Bots and can be retried.
 
 ## Separate owner and guest access
 
-`personalSubstitute.tieredAccessEnabled` defaults to `false`. Omitting it preserves existing sessions and the `readOnlyTools` preference. Enable **Separate owner and guest access** in AI Twin to let colleagues run ordinary queries and ask you to approve sensitive actions.
+`personalSubstitute.tieredAccessEnabled` defaults to `false`. Omitting it preserves existing sessions and the `readOnlyTools` preference, except that `all_internal_human` DMs always enforce separate owner and guest access. Enable **Separate owner and guest access** in AI Twin to let colleagues run ordinary queries and ask you to approve sensitive actions.
 
 1. Choose a standalone local CLI, an explicit model and a trusted working directory. Bind exactly one human owner with an `openId` issued by the selected Bot's app. Display names, forwarded messages, quotes and message text cannot prove identity.
 2. For `transport: "platform"`, supply the same owner's `unionId`. With no inbound override, only groups are supported. The transport requires a bound platform that supports sending as the owner and valid authorization from that owner. The Dashboard checks readiness when saving. Tiered delivery checks identity and authorization again before sending and stops if verification fails.
@@ -98,6 +98,14 @@ Modules run with daemon privileges. Administrators should load them only from tr
 - `replyMode` accepts `thread` or `quote` and defaults to `quote`.
 - `dmReplyMode` independently selects `plain`, `quote`, or `thread` for DMs. Omit it to preserve existing behavior. Native threads keep their root. A quoted message alone does not establish a thread.
 - `disableControlCard`: suppress the existing substitute control card.
+
+## Reply format and progress reminders
+
+These options apply to verified internal requests matching `triggerPrefixes` when a plugin receives messages and the platform sends as the owner. The same options work with any configured prefix. Self-chat replies answer directly. Before delivery, Botmux removes redundant introductions and raw mention tags and applies the configured signature once.
+
+- Omit `replyFormat` or choose `legacy` for the existing format. The Dashboard lets you select rich text (`post`), a static card (`card`), or switch back. Cards show the conclusion first and collapse recognized detail sections. Narrow tables render natively and wide tables use labeled rows. Before sending, Botmux checks the 30,000-byte request limit, 200 elements and four native tables. It can fall back to rich text, then plain text. An uncertain send stops automatic retries.
+- Set `progressReminderSec` to an integer from 0 to 7200. The default is 300 and 0 disables reminders. A running request with no substantive reply can receive one reminder in the original conversation or thread. Waiting for approval suppresses reminders. Eligible initial guest turns with reminders enabled have a 420-second deadline. A longer reminder interval does not extend that deadline.
+- With optional `react` support, the plugin adds `OnIt` on acceptance. Botmux removes it only by the reaction ID returned for this turn. Only confirmed final delivery earns `DONE`. Reminders, pending approvals, failures and cancellations leave the request unmarked as complete.
 
 ## Trigger rules
 

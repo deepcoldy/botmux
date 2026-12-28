@@ -486,7 +486,10 @@ function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: Im
 }
 
 function bridgeGateEvidence(message: ImUserBridgeInboundMessage, stripped: string) {
+  const selfName = message.ownerSelfChat && message.mentions.find(m =>
+    m.afterPrefix && m.key && m.isSelf && m.openId === message.sender.openId)?.name;
   return {
+    ...(selfName ? { selfMentionAfterPrefix: '@' + selfName } : {}),
     external: message.isExternal, chatMode: message.chatMode,
     ...(message.ownerSelfChat ? { ownerSelfChat: { ...message.ownerSelfChat } } : {}),
     ...(message.p2pPeer ? { p2pPeer: { ...message.p2pPeer } } : {}),
@@ -828,12 +831,12 @@ export function createPersonalSubstituteInboundDelivery(
       const gateText = stripLeadingMentionNames(message.text, message.mentions);
       // Freeze only the authenticated source of a directly authored, prefixed
       // question. Actual execution admission is checked separately by each lane.
-      const reactionPluginId = mode.personalSubstitute.transport === 'platform' && admission.gate.explicitPrefix
-        && matchPersonalSubstitutePrefix(gateText, mode.personalSubstitute.triggerPrefixes)?.text
+      const prefixedRequest = mode.personalSubstitute.transport === 'platform' && admission.gate.explicitPrefix
+        && !!matchPersonalSubstitutePrefix(gateText, mode.personalSubstitute.triggerPrefixes)?.text
         && message.isExternal === false && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
-        && (message.chatType === 'group' || message.ownerSelfChat || message.p2pPeer)
-        ? context?.pluginId : undefined;
+        && (message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
+      const reactionPluginId = prefixedRequest ? context?.pluginId : undefined;
       // Keep the full event through every daemon routing/classification pass.
       // Only the post-classification execution payload is capped by the daemon.
       const data = personalSubstituteInboundLarkEvent(message);
@@ -874,6 +877,7 @@ export function createPersonalSubstituteInboundDelivery(
           ...(message.hasAttachments ? { hasAttachments: true } : {}),
           bridge: {
             ...bridgeGateEvidence(message, gateText),
+            ...(prefixedRequest ? { prefixedRequest: true as const } : {}),
             ...(reactionPluginId ? { reactionPluginId } : {}),
             ...(message.chatName ? { chatName: message.chatName } : {}),
             providerMessageId: providerMessageId ?? messageId,
@@ -890,6 +894,7 @@ export function createPersonalSubstituteInboundDelivery(
         ownerPolicy: {
           personal: true,
           transport: mode.personalSubstitute.transport ?? 'plugin',
+          ...(prefixedRequest && mode.personalSubstitute.replyFormat ? { replyFormat: mode.personalSubstitute.replyFormat } : {}),
           personalOwner: {
             ...(targetOpenId ? { openId: targetOpenId } : {}),
             ...(targetUnionId ? { unionId: targetUnionId } : {}),

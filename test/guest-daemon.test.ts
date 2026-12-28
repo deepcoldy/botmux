@@ -10,7 +10,7 @@ import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 
 const state = vi.hoisted(() => ({
   app: 'cli_guest', dataDir: '', external: false, paused: false, live: true, model: 'fixture',
-  allInternal: false, humanDm: false, react: vi.fn(),
+  allInternal: false, humanDm: false, react: vi.fn(), notice: vi.fn(), reminderSec: undefined as number | undefined,
   reply: vi.fn(), agent: vi.fn(), answer: vi.fn(), ask: vi.fn(), execute: vi.fn(), load: vi.fn(), botLookup: vi.fn(),
 }));
 vi.mock('../src/config.js', () => ({ config: { session: state } }));
@@ -18,7 +18,7 @@ vi.mock('../src/bot-registry.js', () => ({
   getBot: () => ({ config: { larkAppId: state.app, cliId: 'codex-app', model: state.model } }),
 }));
 vi.mock('../src/global-config.js', () => ({
-  readGlobalConfig: () => ({ personalSubstitute: { enabled: true, targetBotAppId: state.app,
+  readGlobalConfig: () => ({ personalSubstitute: { enabled: true, targetBotAppId: state.app, progressReminderSec: state.reminderSec,
     ...(state.allInternal ? { chatScope: 'all', dmScope: 'owner_self_only', allowExternal: false,
       transport: 'platform', inboundTransport: 'plugin', chats: ['oc_self'], enableDm: true } : {}),
     ...(state.humanDm ? { chatScope: 'all', dmScope: 'all_internal_human', dmReplyMode: 'thread',
@@ -42,7 +42,10 @@ vi.mock('../src/core/guest-governance/bindings.js', () => ({
 vi.mock('../src/core/plugins/im-user-bridge/gateway.js', () => ({
   createImUserBridgeGateway: () => ({ react: state.react }),
 }));
-vi.mock('../src/core/substitute-owner-reply.js', () => ({
+vi.mock('../src/core/substitute-owner-reply.js', async () => ({
+  personalSubstituteReminders: new (await import('../src/core/personal-substitute-reminder.js')).PersonalSubstituteReminders(
+    async input => { input.assertCurrent?.(); return state.notice(input); },
+  ),
   SubstituteOwnerSendError: class extends Error { uncertain = true; },
   sendSubstituteOwnerFinal: (input: any) => { input.assertCurrent(); return state.answer(input); },
 }));
@@ -104,6 +107,8 @@ beforeEach(() => {
 });
 afterEach(async () => {
   close();
+  state.reminderSec = undefined;
+  vi.useRealTimers();
   await Promise.resolve();
   rmSync(state.dataDir, { recursive: true, force: true });
 });
@@ -311,6 +316,42 @@ function peerQuestion() {
       internal: true, senderOpenId: 'ou_guest', p2pPeer, replyTarget: target } } };
   return { data, ctx };
 }
+
+it.each(['running', 'awaiting approval', 'disabled', 'cancelled'])('handles a prefixed guest turn at five minutes when %s', async scenario => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  state.humanDm = true;
+  if (scenario === 'disabled') state.reminderSec = 0;
+  const { data, ctx } = peerQuestion();
+  ctx.substituteTrigger!.ownerPolicy!.personalBridge!.source!.prefixedRequest = true;
+  let release!: (answer: string) => void;
+  if (scenario !== 'awaiting approval') state.agent.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const turn = handleTieredTurn(data, ctx, async () => undefined, false);
+  const finished = turn.catch(error => error.message);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(state.agent).toHaveBeenCalledOnce();
+  if (scenario === 'awaiting approval') {
+    await turn;
+    expect(state.ask).toHaveBeenCalledOnce();
+  }
+  if (scenario === 'cancelled') state.paused = true;
+  await vi.advanceTimersByTimeAsync(299_999);
+  expect(state.notice).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  if (scenario === 'running') {
+    expect(state.notice).toHaveBeenCalledOnce();
+    expect(state.notice.mock.calls[0][0]).toMatchObject({ phase: 'reminder', target: { mode: 'thread', rootMessageId: ctx.messageId } });
+    expect(state.answer).not.toHaveBeenCalled();
+    release('done');
+    await turn;
+    expect(state.answer).toHaveBeenCalledOnce();
+    expect(state.answer.mock.calls[0][0].phase).toBe('final');
+  } else {
+    expect(state.notice).not.toHaveBeenCalled();
+    if (scenario !== 'awaiting approval') release('done');
+    if (scenario === 'disabled') expect(await finished).toBe('guest_deadline');
+    else await finished;
+  }
+});
 
 it('uses the approval workflow for internal human DMs even when groups are not tiered', async () => {
   state.humanDm = true;

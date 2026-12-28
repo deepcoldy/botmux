@@ -9,10 +9,10 @@ import type { AuditEntry, Draft, TaskOrigin } from './policy.js';
 // available too. Legacy rows keep the strict host binding time.
 const PROVIDER_SKEW_MS = 5_000;
 
-/** The agy print budget is 360 s. Leave room for context refresh, process
- * startup and teardown, without renewing the claim or extending other CLIs. */
-export function guestTurnTimeoutMs(cliId: string, approved: boolean): number {
-  return cliId === 'antigravity' ? 420_000 : approved ? 180_000 : 300_000;
+/** The agy print budget is 360 s. Reuse its longer deadline for initial
+ * prefixed requests with reminders. Approval deadlines remain independent. */
+export function guestTurnTimeoutMs(cliId: string, approved: boolean, reminderEnabled = false): number {
+  return cliId === 'antigravity' || (reminderEnabled && !approved) ? 420_000 : approved ? 180_000 : 300_000;
 }
 
 export type State = 'draft' | 'answered' | 'pending' | 'executing' | 'completed' | 'rejected'
@@ -106,6 +106,12 @@ export class GuestLedger {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  /** A reminder must never perform read()'s approval expiry transitions. */
+  hasStaged(origin: TaskOrigin): boolean {
+    const key = JSON.stringify([origin.appId, origin.chatId, origin.messageId, '']);
+    return !!this.db.prepare('SELECT 1 FROM approvals WHERE dedup=?').get(key);
   }
 
   previous(origin: TaskOrigin, parent = ''): Approval | undefined {

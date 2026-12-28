@@ -15,7 +15,7 @@ import {
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
 } from './core/personal-substitute-config.js';
-export type { PersonalSubstituteGlobalConfig } from './core/personal-substitute-config.js';
+export type { PersonalSubstituteGlobalConfig, PersonalSubstituteReplyFormat } from './core/personal-substitute-config.js';
 import { normalizeOwnerReadDelegationConfig, type OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
 import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from './core/host-overload-alert.js';
 export type { OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
