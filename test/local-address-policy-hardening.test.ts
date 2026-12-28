@@ -408,6 +408,40 @@ describe('local-address-policy hardening', () => {
       expect(out).toContain('Keep');
     });
 
+    it('does not treat an escaped quote as the overflow title closer', () => {
+      const title = `${'x'.repeat(20_001)}\n\\"\n./escaped-quote-tail.md\n`;
+      const input = `See [plan][ref]\n\n[ref]: ./dest.md "${title}"\n\nKeep`;
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toContain('./escaped-quote-tail.md');
+      expect(out).not.toContain('./dest.md');
+      expect(out).toContain('Keep');
+    });
+
+    it('does not treat an escaped paren as the overflow title closer', () => {
+      const title = `${'y'.repeat(20_001)}\n\\)\n./escaped-paren-tail.md\n`;
+      const input = `See [plan][ref]\n\n[ref]: ./dest2.md (${title})\n\nKeep`;
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toContain('./escaped-paren-tail.md');
+      expect(out).not.toContain('./dest2.md');
+      expect(out).toContain('Keep');
+    });
+
+    it('preserves prose trailing on a title line that is not a valid title', () => {
+      const input = 'See [plan][ref]\n\n[ref]: ./dest.md\n"title" PUBLIC_PARAGRAPH_MUST_SURVIVE\n\nKeep';
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).toContain('PUBLIC_PARAGRAPH_MUST_SURVIVE');
+      expect(out).not.toContain('./dest.md');
+      expect(out).toContain('Keep');
+    });
+
+    it('keeps a paragraph immediately following a valid title', () => {
+      const input = 'See [plan][ref]\n\n[ref]: ./a.md\n"title"\nPUBLIC_AFTER_TITLE';
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).toContain('PUBLIC_AFTER_TITLE');
+      expect(out).not.toContain('"title"');
+      expect(out).not.toContain('./a.md');
+    });
+
     it('keeps the paragraph immediately following a definition', () => {
       const input = 'See [plan][ref]\n\n[ref]: ./a.md\nbar paragraph\n';
       const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });

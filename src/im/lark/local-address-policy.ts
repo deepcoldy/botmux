@@ -881,6 +881,22 @@ function stripContainerMarkers(line: string): string {
 const REF_LABEL_MAX_CHARS = 999;
 const REF_TITLE_MAX_CHARS = 20_000;
 
+// CommonMark backslash escapes: a closer preceded by an odd run of backslashes
+// is escaped and does not close the title.
+function hasUnescapedCloser(line: string, closer: string): boolean {
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] !== closer) continue;
+    let backslashes = 0;
+    let j = i - 1;
+    while (j >= 0 && line[j] === '\\') {
+      backslashes++;
+      j--;
+    }
+    if (backslashes % 2 === 0) return true;
+  }
+  return false;
+}
+
 function consumeRefTitleLines(
   lines: readonly TextLine[],
   startLine: number,
@@ -901,8 +917,8 @@ function consumeRefTitleLines(
     if (cont.trim() === '') break;
     lastGathered = j;
     if (overflow) {
-      // Past the budget, only scan cheaply for the closing delimiter.
-      if (cont.includes(closer)) break;
+      // Past the budget, only scan cheaply for an unescaped closing delimiter.
+      if (hasUnescapedCloser(cont, closer)) break;
       continue;
     }
     parts.push(cont);
@@ -912,8 +928,12 @@ function consumeRefTitleLines(
   const combined = parts.join('\n');
   const parsed = md.helpers.parseLinkTitle(combined, 0, combined.length);
   if (parsed.ok) {
-    // Only remove through the line holding the closing delimiter; later
-    // gathered lines (e.g. a following paragraph) stay intact.
+    // Only accept a title whose own closing line has no trailing prose; the
+    // rest of that line is a paragraph when the title is invalid.
+    const closeLineRemainder = (combined.slice(parsed.pos).split('\n')[0] ?? '').trim();
+    if (closeLineRemainder !== '') return undefined;
+    // Remove through the line holding the closing delimiter; later gathered
+    // lines (e.g. a following paragraph) stay intact.
     const newlines = (combined.slice(0, parsed.pos).match(/\n/g) ?? []).length;
     return startLine + newlines;
   }
