@@ -253,6 +253,53 @@ describe('connectors-page async load race and error recovery', () => {
     expect(text(renderer!.root)).toContain('Keep Me');
   });
 
+  it('fills initial bot/group when Create opens before first load and a draft is already typed', async () => {
+    stubBrowserGlobals();
+    const botsGate = deferred<Response>();
+    const groupsGate = deferred<Response>();
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/bots') return botsGate.promise;
+      if (url === '/api/groups') return groupsGate.promise;
+      if (url === '/api/connectors') return jsonResponse({ connectors: [] });
+      throw new Error(`unexpected ${url}`);
+    }));
+
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = TestRenderer.create(React.createElement(ConnectorsPage, { tab: 'webhooks' }));
+      await flushMicrotasks();
+    });
+
+    const openCreate = renderer!.root.findByProps({ className: 'page-primary-action connector-create-trigger' });
+    await act(async () => openCreate.props.onClick());
+    expect(renderer!.root.findAllByProps({ id: 'cn-bot' })[0].props.value).toBe('');
+
+    await act(async () => {
+      renderer!.root.findByProps({ id: 'cn-name' }).props.onChange({ currentTarget: { value: 'Draft Before Load' } });
+    });
+
+    await act(async () => {
+      botsGate.resolve(jsonResponse({ bots: [{ larkAppId: 'cli_a', botName: 'Bot A' }] }));
+      groupsGate.resolve(jsonResponse({
+        chats: [{ chatId: 'oc_g1', name: 'Group 1', memberBots: [{ larkAppId: 'cli_a', inChat: true }] }],
+      }));
+      await flushMicrotasks();
+    });
+
+    expect(renderer!.root.findAllByProps({ id: 'cn-bot' })[0].props.value).toBe('cli_a');
+    expect(renderer!.root.findByProps({ id: 'cn-name' }).props.value).toBe('Draft Before Load');
+
+    await act(async () => {
+      renderer!.root.findAllByProps({ id: 'cn-mode' })[0].props.onChange('fixed');
+    });
+    const chatPicker = renderer!.root.findAllByType(SearchableGroupPicker)
+      .find(picker => picker.props.id === 'cn-chat-sel')!;
+    expect(chatPicker.props.value).toBe('oc_g1');
+
+    await act(async () => renderer!.unmount());
+  });
+
   it('preserves dirty edit form fields when a background load completes while the modal is open', async () => {
     stubBrowserGlobals();
     const c1 = sampleConnector({
@@ -687,6 +734,13 @@ describe('connectors-page URL/curl escaping and input validation bounds', () => 
     expect(quotedUrlCmd).toBe(
       "curl -X POST 'https://hook.example/webhook/a'\\''b/tok' -H 'content-type: application/json' -d '{}'",
     );
+
+    // Well-formed emoji are encoded normally; a lone surrogate stored by the API
+    // must not make the one-time credential panel crash while rendering.
+    const emojiChatCmd = buildWebhookCurlCommand('https://hook.example/webhook/c1/tok', true, '🚀');
+    expect(emojiChatCmd).toContain('chatId=%F0%9F%9A%80');
+    const surrogateChatCmd = buildWebhookCurlCommand('https://hook.example/webhook/c1/tok', true, '\uD800');
+    expect(surrogateChatCmd).toContain('chatId=%EF%BF%BD');
   });
 
   it('enforces topic message length and strict extractor schema (blocking prototype pollution and invalid paths)', () => {
@@ -710,16 +764,26 @@ describe('connectors-page URL/curl escaping and input validation bounds', () => 
       '{{title}}',
       '{"__proto__":{"path":"$.title","kind":"text"}}',
     )).toEqual({ ok: false, error: 'connectors.errTopicExtractors' });
-    expect(buildConnectorTopicMessageConfig(
+    // constructor/prototype aliases are accepted by the server as own properties;
+    // keep the client compatible with connector configs created through the API.
+    const constructorResult = buildConnectorTopicMessageConfig(
       'template',
       '{{constructor}}',
       '{"constructor":{"path":"$.title","kind":"text"}}',
-    )).toEqual({ ok: false, error: 'connectors.errTopicExtractors' });
-    expect(buildConnectorTopicMessageConfig(
+    );
+    expect(constructorResult.ok).toBe(true);
+    if (constructorResult.ok) {
+      expect(Object.hasOwn(constructorResult.value.extractors, 'constructor')).toBe(true);
+    }
+    const prototypeResult = buildConnectorTopicMessageConfig(
       'template',
       '{{prototype}}',
       '{"prototype":{"path":"$.title","kind":"text"}}',
-    )).toEqual({ ok: false, error: 'connectors.errTopicExtractors' });
+    );
+    expect(prototypeResult.ok).toBe(true);
+    if (prototypeResult.ok) {
+      expect(Object.hasOwn(prototypeResult.value.extractors, 'prototype')).toBe(true);
+    }
 
     // Unsafe path segments, invalid kind, missing path, and > 20 extractors must be rejected.
     expect(buildConnectorTopicMessageConfig(

@@ -218,6 +218,17 @@ function escapePosixSingleQuoted(value: string): string {
   return value.replace(/'/g, "'\\''");
 }
 
+function encodeChatIdForUrl(value: string): string {
+  // API-written chat IDs are normally ASCII, but a lone surrogate can reach
+  // the stored connector and make encodeURIComponent throw. Replace invalid
+  // code units so the one-time credential panel can still render.
+  const wellFormed = Array.from(value, character => {
+    const codePoint = character.codePointAt(0) ?? 0;
+    return codePoint >= 0xd800 && codePoint <= 0xdfff ? '\uFFFD' : character;
+  }).join('');
+  return encodeURIComponent(wellFormed);
+}
+
 function normalizeFormForDirtyCheck(form: CreateForm): unknown {
   return {
     agent: entryAgentKey(form.agent),
@@ -285,7 +296,7 @@ export function buildConnectorTopicMessageConfig(
     }
     const extractors: Record<string, ConnectorTopicMessageExtractor> = {};
     for (const alias of keys) {
-      if (UNSAFE_OBJECT_KEYS.has(alias) || !CONNECTOR_TOPIC_EXTRACTOR_ALIAS_PATTERN.test(alias)) {
+      if (!CONNECTOR_TOPIC_EXTRACTOR_ALIAS_PATTERN.test(alias)) {
         return { ok: false, error: 'connectors.errTopicExtractors' };
       }
       const entry = parsed[alias];
@@ -413,7 +424,7 @@ export function buildWebhookCurlCommand(
     const trimmedChat = exampleChat.trim();
     const encodedChat = !trimmedChat || trimmedChat === '<chatId>'
       ? '<chatId>'
-      : encodeURIComponent(trimmedChat);
+      : encodeChatIdForUrl(trimmedChat);
     const sep = callUrl.includes('?') ? '&' : '?';
     callUrl = `${callUrl}${sep}chatId=${encodedChat}`;
   }
@@ -633,7 +644,9 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       setBots(resolved.data.bots);
       setGroups(resolved.data.groups);
       setConnectors(resolved.data.connectors);
-      if (!createOpenRef.current) {
+      const canNormalizeForm = !createOpenRef.current
+        || (editingConnectorRef.current === null && !formRef.current.botId);
+      if (canNormalizeForm) {
         normalizeFormForLoadedData(resolved.data.bots, resolved.data.groups);
       }
       return true;
