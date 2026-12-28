@@ -67,6 +67,29 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     }
   });
 
+  it('reserveTicketId 原子预占编号，建单复用预占号且不回退序号', () => {
+    const { store } = createTempStore();
+    try {
+      expect(store.reserveTicketId('cli_r')).toBe('T-1');
+      expect(store.reserveTicketId('cli_r')).toBe('T-2');
+      const created = store.createTicket({
+        routerAppId: 'cli_r', title: '预占号建单', originChatId: 'oc_dm', reservedTicketId: 'T-1', now: 1000,
+      });
+      expect(created.ticketId).toBe('T-1');
+      expect(store.createTicket({ routerAppId: 'cli_r', title: '下一个', originChatId: 'oc_dm', now: 2000 }).ticketId).toBe('T-3');
+      expect(() => store.createTicket({
+        routerAppId: 'cli_r', title: '非法预占号', originChatId: 'oc_dm', reservedTicketId: 'bad', now: 3000,
+      })).toThrow('invalid reserved ticket id');
+      // 重复使用已占用的预占号必须失败并整体回滚，不能覆盖已有工单。
+      expect(() => store.createTicket({
+        routerAppId: 'cli_r', title: '重复预占号', originChatId: 'oc_dm', reservedTicketId: 'T-1', now: 4000,
+      })).toThrow();
+      expect(store.getTicket('cli_r', 'T-1')?.title).toBe('预占号建单');
+    } finally {
+      store.close();
+    }
+  });
+
   it('支持 N:M 订阅、退订与关单自动退出活跃直通集合', () => {
     const { store } = createTempStore();
     try {
