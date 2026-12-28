@@ -22,7 +22,11 @@ import {
 import { bridgeTurnOutcome } from '../src/utils/usage-limit-tracker.js';
 import {
   deleteScheduledTaskAnchor,
+  markScheduledTaskFired,
+  markScheduledTaskPendingCancel,
+  markScheduledTaskWaitOriginEmitted,
   readScheduledTaskAnchorAttempts,
+  readScheduledTaskAnchorState,
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
 } from '../src/services/bridge-scheduled-anchors.js';
@@ -106,15 +110,23 @@ function createEmitHarness(opts: {
     LOCAL_TURN_ASSISTANT_MAX: 6000,
     log: vi.fn(),
     readScheduledTaskAnchorAttempts,
+    readScheduledTaskAnchorState,
     readScheduledTaskAnchors,
     upsertScheduledTaskAnchor,
+    markScheduledTaskWaitOriginEmitted,
+    markScheduledTaskFired,
+    markScheduledTaskPendingCancel,
     deleteScheduledTaskAnchor,
     scheduledAnchorsRestored: false,
   };
   scope.formatLocalTurnFields = loadWorkerFunction('formatLocalTurnFields', scope);
   scope.scheduledTaskAnchorsFilePath = () =>
     opts.sessionDataDir ? join(opts.sessionDataDir, 'turn-marks', 'sess-agy-cron.cron-anchors.json') : undefined;
+  scope.currentScheduledAnchorWriterGeneration = loadWorkerFunction('currentScheduledAnchorWriterGeneration', scope);
   scope.persistScheduledTaskAnchor = loadWorkerFunction('persistScheduledTaskAnchor', scope);
+  scope.persistScheduledTaskWaitOrigin = loadWorkerFunction('persistScheduledTaskWaitOrigin', scope);
+  scope.persistScheduledTaskFired = loadWorkerFunction('persistScheduledTaskFired', scope);
+  scope.persistScheduledTaskPendingCancel = loadWorkerFunction('persistScheduledTaskPendingCancel', scope);
   scope.removePersistedScheduledTaskAnchor = loadWorkerFunction('removePersistedScheduledTaskAnchor', scope);
   scope.syncCronTaskAnchorsToDaemon = loadWorkerFunction('syncCronTaskAnchorsToDaemon', scope);
   scope.restoreScheduledTaskAnchorsOnce = loadWorkerFunction('restoreScheduledTaskAnchorsOnce', scope);
@@ -132,6 +144,12 @@ function createEmitHarness(opts: {
     (taskId) => {
       scope.removePersistedScheduledTaskAnchor(taskId);
       scope.syncCronTaskAnchorsToDaemon();
+    },
+    (taskId) => {
+      scope.persistScheduledTaskFired(taskId);
+    },
+    (owner) => {
+      scope.persistScheduledTaskPendingCancel(owner);
     },
   );
   return { scope, queue, sent, emittedTerminals };
@@ -1746,5 +1764,160 @@ describe('Antigravity native scheduled turn forwarding', () => {
     expect(unique.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toMatchObject([{
       turnId: 'om_chain_origin', dispatchAttempt: undefined,
     }]);
+  });
+
+  it('cancels a direct one-shot wait after worker restart via durable wait-origin proof, without false-cancelling natural wakeups, pre-terminal crashes, or substantive finals', () => {
+    // 1. Direct one-shot timer retired in worker gen 2 before any wakeup -> MUST emit scheduled_wait_cancelled and then remove anchor.
+    const dir1 = mkdtempSync(join(tmpdir(), 'bmx-agy-direct-restart-cancel-'));
+    dirs.push(dir1);
+    const task1 = 'cid/task-direct-restart-1';
+    const anchorsPath1 = join(dir1, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    const g1 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir1,
+    });
+    g1.scope.workerSessionEventScope = { worker: { workerId: 'w-1', generation: 1 }, provesExecutionEvent: () => true };
+    g1.queue.mark('om_direct_restart', '盯 CI', 1_000, 2);
+    g1.queue.ingest([
+      { uuid: 'dr-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'dr-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: task1, scheduledOneShot: true },
+      { uuid: 'dr-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    g1.scope.emitReadyCodexTurns();
+    expect(g1.emittedTerminals).toHaveLength(1);
+    expect(g1.emittedTerminals[0][4]).toBe('scheduled_wait');
+    expect(readScheduledTaskAnchorState(anchorsPath1).waitOrigins.get(task1)).toEqual({
+      turnId: 'om_direct_restart', dispatchAttempt: 2,
+    });
+
+    // Worker gen 2 restarts, restores durable state, receives scheduled_task_retired before any wakeup.
+    const g2 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir1,
+    });
+    g2.scope.workerSessionEventScope = { worker: { workerId: 'w-2', generation: 2 }, provesExecutionEvent: () => true };
+    g2.scope.restoreScheduledTaskAnchorsOnce('structured');
+    g2.queue.ingest([
+      { uuid: 'dr-r1', timestampMs: 2_000, kind: 'scheduled_task_retired', text: '', scheduledTaskId: task1 },
+    ]);
+    // Crash window: if send('scheduled_wait_cancelled') throws, durable anchor stays as pendingCancel!
+    let failOnce = true;
+    const origSend = g2.scope.send;
+    g2.scope.send = vi.fn((msg: any) => {
+      if (msg.type === 'scheduled_wait_cancelled' && failOnce) {
+        failOnce = false;
+        throw new Error('ipc_down');
+      }
+      origSend(msg);
+    });
+    g2.scope.emitReadyCodexTurns();
+    expect(g2.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
+    expect(readScheduledTaskAnchorState(anchorsPath1).pendingCancels.get(task1)).toEqual({
+      turnId: 'om_direct_restart', dispatchAttempt: 2,
+    });
+
+    // Worker gen 3 restarts after that crash, restores pendingCancels directly, delivers scheduled_wait_cancelled, and deletes anchor.
+    const g3 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir1,
+    });
+    g3.scope.workerSessionEventScope = { worker: { workerId: 'w-3', generation: 3 }, provesExecutionEvent: () => true };
+    g3.scope.restoreScheduledTaskAnchorsOnce('structured');
+    g3.scope.emitReadyCodexTurns();
+    expect(g3.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toMatchObject([
+      { turnId: 'om_direct_restart', dispatchAttempt: 2 },
+    ]);
+    expect(readScheduledTaskAnchors(anchorsPath1).has(task1)).toBe(false);
+
+    // 2. Natural wakeup after restart -> persists fired=true so even a subsequent restart before retirement emits ZERO cancellations.
+    const dir2 = mkdtempSync(join(tmpdir(), 'bmx-agy-direct-restart-wake-'));
+    dirs.push(dir2);
+    const task2 = 'cid/task-direct-restart-wake';
+    const anchorsPath2 = join(dir2, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    const w1 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir2,
+    });
+    w1.queue.mark('om_direct_wake', '盯 CI', 1_000, 3);
+    w1.queue.ingest([
+      { uuid: 'dw-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'dw-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: task2, scheduledOneShot: true },
+      { uuid: 'dw-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    w1.scope.emitReadyCodexTurns();
+    const w2 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir2,
+    });
+    w2.scope.restoreScheduledTaskAnchorsOnce('structured');
+    w2.queue.ingest([
+      { uuid: 'dw-s1', timestampMs: 2_000, kind: 'scheduled_turn_start', text: '', scheduledTaskId: task2, scheduledFireId: `${task2}@step-4` },
+      { uuid: 'dw-f2', timestampMs: 2_005, kind: 'assistant_final', text: 'CI 全部通过。' },
+    ]);
+    w2.scope.emitReadyCodexTurns();
+    expect(readScheduledTaskAnchorState(anchorsPath2).firedTaskIds.has(task2)).toBe(true);
+    expect(readScheduledTaskAnchorState(anchorsPath2).waitOrigins.has(task2)).toBe(false);
+    // Gen 3 restarts before scheduled_task_retired lands: MUST NOT cancel!
+    const w3 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir2,
+    });
+    w3.scope.restoreScheduledTaskAnchorsOnce('structured');
+    w3.queue.ingest([
+      { uuid: 'dw-r1', timestampMs: 2_010, kind: 'scheduled_task_retired', text: '', scheduledTaskId: task2 },
+    ]);
+    w3.scope.emitReadyCodexTurns();
+    expect(w3.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
+
+    // 3. Absorbed history during reconcile: natural wake before retire -> ZERO cancel; offline kill without wake -> cancel!
+    const dir3 = mkdtempSync(join(tmpdir(), 'bmx-agy-direct-restart-absorb-'));
+    dirs.push(dir3);
+    const taskFiredOffline = 'cid/task-offline-fired';
+    const taskKilledOffline = 'cid/task-offline-killed';
+    const anchorsPath3 = join(dir3, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    markScheduledTaskWaitOriginEmitted(anchorsPath3, taskFiredOffline, { turnId: 'om_off_fired', dispatchAttempt: 1 }, 1_000, 1);
+    markScheduledTaskWaitOriginEmitted(anchorsPath3, taskKilledOffline, { turnId: 'om_off_killed', dispatchAttempt: 4 }, 1_001, 1);
+    const ab = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir3,
+    });
+    ab.scope.workerSessionEventScope = { worker: { workerId: 'w-2', generation: 2 }, provesExecutionEvent: () => true };
+    ab.scope.restoreScheduledTaskAnchorsOnce('structured');
+    ab.queue.absorb([
+      { uuid: 'ab-s1', timestampMs: 1_500, kind: 'scheduled_turn_start', text: '', scheduledTaskId: taskFiredOffline, scheduledFireId: `${taskFiredOffline}@step-4` },
+      { uuid: 'ab-r1', timestampMs: 1_501, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskFiredOffline },
+      { uuid: 'ab-r2', timestampMs: 1_502, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskKilledOffline },
+    ]);
+    ab.scope.emitReadyCodexTurns();
+    expect(ab.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toMatchObject([
+      { turnId: 'om_off_killed', dispatchAttempt: 4 },
+    ]);
+    expect(readScheduledTaskAnchors(anchorsPath3).has(taskKilledOffline)).toBe(false);
+
+    // 4. Plain anchor without terminalEmitted proof (e.g. substantive reply or pre-terminal crash) -> NEVER guesses cancel!
+    const dir4 = mkdtempSync(join(tmpdir(), 'bmx-agy-direct-restart-no-proof-'));
+    dirs.push(dir4);
+    const taskSubstantive = 'cid/task-substantive-restart';
+    const s1 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir4,
+    });
+    s1.queue.mark('om_substantive_restart', '45 秒后提醒我', 1_000, 5);
+    s1.queue.ingest([
+      { uuid: 'sr-u1', timestampMs: 1_001, kind: 'user', text: '45 秒后提醒我' },
+      { uuid: 'sr-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: taskSubstantive, scheduledOneShot: true },
+      { uuid: 'sr-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Timer scheduled for 45 seconds. I will report the CI result then.' },
+    ]);
+    s1.scope.emitReadyCodexTurns();
+    const s2 = createEmitHarness({
+      zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir4,
+    });
+    s2.scope.restoreScheduledTaskAnchorsOnce('structured');
+    s2.queue.ingest([
+      { uuid: 'sr-r1', timestampMs: 2_000, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskSubstantive },
+    ]);
+    s2.scope.emitReadyCodexTurns();
+    expect(s2.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
   });
 });

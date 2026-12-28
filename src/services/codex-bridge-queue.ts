@@ -130,6 +130,10 @@ export interface CodexRetiredOneShotScheduleOwner {
    *  whose originating IM turn already emitted its terminal earlier (possibly
    *  in a previous worker generation). */
   fromScheduledContinuation?: true;
+  /** True when the originating IM turn's `scheduled_wait` terminal emission was
+   *  durably proved on disk before a worker restart (and no natural fire was
+   *  observed). */
+  durableOriginProof?: true;
 }
 
 export interface CodexPendingTurn {
@@ -491,6 +495,8 @@ export class CodexBridgeQueue {
   private lastLocalTurnId: string | undefined;
   private scheduledTaskAnchorObserver?: (taskId: string, anchor: string | undefined, dispatchAttempt?: number) => void;
   private scheduledTaskRetiredObserver?: (taskId: string) => void;
+  private scheduledTaskFiredObserver?: (taskId: string) => void;
+  private scheduledTaskPendingCancelObserver?: (owner: CodexRetiredOneShotScheduleOwner) => void;
   /** Retirements whose live scheduled turn still needs the durable anchor for
    *  crash recovery. The in-memory map entry is gone, but the durable observer
    *  runs only after an open-fire checkpoint (or final recovery cleanup) lands. */
@@ -1002,33 +1008,98 @@ export class CodexBridgeQueue {
           // forget the surviving task even though this worker recognized it.
           try { this.scheduledTaskAnchorObserver?.(ev.scheduledTaskId, undefined); } catch { /* observer only */ }
         }
+      } else if (ev.kind === 'scheduled_turn_start' && ev.scheduledTaskId) {
+        // A natural wakeup inside absorbed history proves the task fired
+        // before any retirement; clear any restored wait-origin proof so a
+        // subsequent historical retirement is never misclassified as cancelled.
+        this.markScheduledTaskFired(ev.scheduledTaskId);
       } else if (ev.kind === 'scheduled_task_retired' && ev.scheduledTaskId) {
+        const taskId = ev.scheduledTaskId;
+        const alreadyFired = this.firedScheduledTaskIds.has(taskId)
+          || this.queue.some(turn => turn.isScheduled === true && turn.scheduledTaskId === taskId);
+        const owner = this.closedOneShotScheduleOwners.get(taskId);
+        this.closedOneShotScheduleOwners.delete(taskId);
+        let queuedCancel = false;
+        if (!alreadyFired && owner?.durableOriginProof) {
+          const hasRemainingSibling = [...this.closedOneShotScheduleOwners.values()].some(
+            other => other.turnId === owner.turnId && other.dispatchAttempt === owner.dispatchAttempt,
+          ) || this.queue.some(turn =>
+            turn.isScheduled === true
+            && !turn.createdOneShotScheduleTaskIds?.includes(taskId)
+            && turn.replyAnchorTurnId === owner.turnId
+            && turn.replyAnchorDispatchAttempt === owner.dispatchAttempt);
+          if (!hasRemainingSibling) {
+            this.retiredOneShotScheduleOwners.set(taskId, owner);
+            if (this.retiredOneShotScheduleOwners.size > MAX_BUFFERED_UNMATCHED_EVENTS) {
+              this.retiredOneShotScheduleOwners.delete(this.retiredOneShotScheduleOwners.keys().next().value!);
+            }
+            queuedCancel = true;
+            try { this.scheduledTaskPendingCancelObserver?.(owner); } catch { /* observer only */ }
+          }
+        }
         // Historical retirement still reconciles the durable store and daemon
         // pins: a kill folded into absorbed history must not leave a zombie
-        // anchor that a later restore treats as a live cron.
-        if (this.scheduledTaskAnchors.delete(ev.scheduledTaskId)) {
-          this.scheduledTaskAnchorAttempts.delete(ev.scheduledTaskId);
-          try { this.scheduledTaskRetiredObserver?.(ev.scheduledTaskId); } catch { /* observer only */ }
+        // anchor that a later restore treats as a live cron. When a proven
+        // scheduled wait was killed offline, defer durable deletion until
+        // `scheduled_wait_cancelled` IPC succeeds.
+        if (this.scheduledTaskAnchors.delete(taskId)) {
+          this.scheduledTaskAnchorAttempts.delete(taskId);
+          if (queuedCancel) {
+            this.deferredScheduledTaskAnchorRetirements.add(taskId);
+          } else {
+            try { this.scheduledTaskRetiredObserver?.(taskId); } catch { /* observer only */ }
+          }
         }
       }
     }
+  }
+
+  /** Record durable/in-memory natural-fire proof for a scheduled task so any
+   *  subsequent retirement cannot misclassify it as a cancelled wait. */
+  markScheduledTaskFired(taskId: string): void {
+    if (!taskId) return;
+    this.retiredOneShotScheduleOwners.delete(taskId);
+    this.closedOneShotScheduleOwners.delete(taskId);
+    this.firedScheduledTaskIds.add(taskId);
+    if (this.firedScheduledTaskIds.size > MAX_BUFFERED_UNMATCHED_EVENTS) {
+      this.firedScheduledTaskIds.delete(this.firedScheduledTaskIds.values().next().value!);
+    }
+    try { this.scheduledTaskFiredObserver?.(taskId); } catch { /* observer only */ }
   }
 
   /** Register persistence/sync observers for CLI-native scheduled task anchors. */
   setScheduledTaskAnchorObserver(
     onAnchored?: (taskId: string, anchor: string | undefined, dispatchAttempt?: number) => void,
     onRetired?: (taskId: string) => void,
+    onFired?: (taskId: string) => void,
+    onPendingCancel?: (owner: CodexRetiredOneShotScheduleOwner) => void,
   ): void {
     this.scheduledTaskAnchorObserver = onAnchored;
     this.scheduledTaskRetiredObserver = onRetired;
+    this.scheduledTaskFiredObserver = onFired;
+    this.scheduledTaskPendingCancelObserver = onPendingCancel;
   }
 
-  /** Restore task→anchor pairs from the worker's durable store after a
+  /** Restore task→anchor pairs (plus any durable one-shot wait-origin, pending
+   *  cancel, and natural-fire evidence) from the worker's durable store after a
    *  restart. Live entries established this process win over disk. */
   restoreScheduledTaskAnchors(
     restored: ReadonlyMap<string, string | undefined>,
     restoredAttempts?: ReadonlyMap<string, number | undefined>,
+    restoredState?: {
+      waitOrigins?: ReadonlyMap<string, { turnId: string; dispatchAttempt?: number }>;
+      pendingCancels?: ReadonlyMap<string, { turnId: string; dispatchAttempt?: number }>;
+      firedTaskIds?: ReadonlySet<string>;
+    },
   ): void {
+    for (const taskId of restoredState?.firedTaskIds ?? []) {
+      this.firedScheduledTaskIds.add(taskId);
+      this.closedOneShotScheduleOwners.delete(taskId);
+      this.retiredOneShotScheduleOwners.delete(taskId);
+      if (this.firedScheduledTaskIds.size > MAX_BUFFERED_UNMATCHED_EVENTS) {
+        this.firedScheduledTaskIds.delete(this.firedScheduledTaskIds.values().next().value!);
+      }
+    }
     for (const [taskId, anchor] of restored) {
       if (!this.scheduledTaskAnchors.has(taskId)) {
         this.scheduledTaskAnchors.set(taskId, anchor);
@@ -1036,6 +1107,37 @@ export class CodexBridgeQueue {
           this.scheduledTaskAnchorAttempts.set(taskId, restoredAttempts.get(taskId));
         }
       }
+    }
+    for (const [taskId, origin] of restoredState?.waitOrigins ?? []) {
+      if (this.firedScheduledTaskIds.has(taskId) || this.closedOneShotScheduleOwners.has(taskId)) continue;
+      this.closedOneShotScheduleOwners.set(taskId, {
+        taskId,
+        turnId: origin.turnId,
+        ...(origin.dispatchAttempt !== undefined ? { dispatchAttempt: origin.dispatchAttempt } : {}),
+        finalText: '',
+        terminalStatus: 'completed',
+        durableOriginProof: true,
+      });
+      if (this.closedOneShotScheduleOwners.size > MAX_BUFFERED_UNMATCHED_EVENTS) {
+        this.closedOneShotScheduleOwners.delete(this.closedOneShotScheduleOwners.keys().next().value!);
+      }
+    }
+    for (const [taskId, origin] of restoredState?.pendingCancels ?? []) {
+      if (this.firedScheduledTaskIds.has(taskId) || this.retiredOneShotScheduleOwners.has(taskId)) continue;
+      this.retiredOneShotScheduleOwners.set(taskId, {
+        taskId,
+        turnId: origin.turnId,
+        ...(origin.dispatchAttempt !== undefined ? { dispatchAttempt: origin.dispatchAttempt } : {}),
+        finalText: '',
+        terminalStatus: 'completed',
+        durableOriginProof: true,
+      });
+      if (this.retiredOneShotScheduleOwners.size > MAX_BUFFERED_UNMATCHED_EVENTS) {
+        this.retiredOneShotScheduleOwners.delete(this.retiredOneShotScheduleOwners.keys().next().value!);
+      }
+      this.scheduledTaskAnchors.delete(taskId);
+      this.scheduledTaskAnchorAttempts.delete(taskId);
+      this.deferredScheduledTaskAnchorRetirements.add(taskId);
     }
   }
 
@@ -1055,6 +1157,7 @@ export class CodexBridgeQueue {
   commitScheduledTaskAnchorRetirements(taskIds?: readonly string[]): void {
     for (const taskId of taskIds ?? [...this.deferredScheduledTaskAnchorRetirements]) {
       if (!this.deferredScheduledTaskAnchorRetirements.has(taskId)) continue;
+      if (this.retiredOneShotScheduleOwners.has(taskId)) continue;
       if (this.scheduledTaskAnchors.has(taskId)) {
         this.deferredScheduledTaskAnchorRetirements.delete(taskId);
         continue;
@@ -1087,6 +1190,9 @@ export class CodexBridgeQueue {
   takeRetiredOneShotScheduleOwner(taskId: string): CodexRetiredOneShotScheduleOwner | undefined {
     const owner = this.retiredOneShotScheduleOwners.get(taskId);
     this.retiredOneShotScheduleOwners.delete(taskId);
+    if (this.deferredScheduledTaskAnchorRetirements.has(taskId)) {
+      this.commitScheduledTaskAnchorRetirements([taskId]);
+    }
     return owner;
   }
 
@@ -2122,6 +2228,7 @@ export class CodexBridgeQueue {
       const alreadyFired = scheduledTurnNeedsRecovery || this.firedScheduledTaskIds.has(taskId);
       const owner = this.closedOneShotScheduleOwners.get(taskId);
       this.closedOneShotScheduleOwners.delete(taskId);
+      let queuedCancel = false;
       if (!alreadyFired && owner) {
         const hasRemainingSibling = [...this.closedOneShotScheduleOwners.values()].some(
           other => other.turnId === owner.turnId && other.dispatchAttempt === owner.dispatchAttempt,
@@ -2139,6 +2246,8 @@ export class CodexBridgeQueue {
           if (this.retiredOneShotScheduleOwners.size > MAX_BUFFERED_UNMATCHED_EVENTS) {
             this.retiredOneShotScheduleOwners.delete(this.retiredOneShotScheduleOwners.keys().next().value!);
           }
+          queuedCancel = true;
+          try { this.scheduledTaskPendingCancelObserver?.(owner); } catch { /* observer only */ }
         }
       }
       if (this.pendingUnownedOneShotCreations.length > 0) {
@@ -2153,11 +2262,12 @@ export class CodexBridgeQueue {
       }
       if (this.scheduledTaskAnchors.delete(taskId)) {
         this.scheduledTaskAnchorAttempts.delete(taskId);
-        if (scheduledTurnNeedsRecovery) {
-          // The live turn already carries its anchor, but a crash before the
-          // post-ingest open-fire checkpoint must still be able to restore it.
-          // Delete only the in-memory entry now; durable deletion is committed
-          // by checkpointAntigravityScheduledRecovery after its write succeeds.
+        if (scheduledTurnNeedsRecovery || queuedCancel) {
+          // Either the live turn still needs its anchor for crash recovery, or
+          // a pending one-shot cancellation still needs to survive a crash
+          // before `scheduled_wait_cancelled` IPC succeeds. Delete only the
+          // in-memory entry now; durable deletion commits after checkpoint or
+          // successful cancellation delivery.
           this.deferredScheduledTaskAnchorRetirements.add(taskId);
         } else {
           try { this.scheduledTaskRetiredObserver?.(taskId); } catch { /* observer only */ }
@@ -2196,12 +2306,7 @@ export class CodexBridgeQueue {
       const fireId = ev.scheduledFireId || ev.uuid;
       const taskId = ev.scheduledTaskId;
       if (taskId) {
-        this.retiredOneShotScheduleOwners.delete(taskId);
-        this.closedOneShotScheduleOwners.delete(taskId);
-        this.firedScheduledTaskIds.add(taskId);
-        if (this.firedScheduledTaskIds.size > MAX_BUFFERED_UNMATCHED_EVENTS) {
-          this.firedScheduledTaskIds.delete(this.firedScheduledTaskIds.values().next().value!);
-        }
+        this.markScheduledTaskFired(taskId);
       }
       const recoveryPath = ev.rolloutPath ?? rolloutLinePath(ev.uuid);
       const recoveryOffset = codexBridgeEventRolloutOffset(ev);
