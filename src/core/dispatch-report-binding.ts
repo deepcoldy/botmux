@@ -298,9 +298,14 @@ export function resolveVerifiedDispatchReportTarget(input: {
     return { ok: false, error: 'dispatch_target_unavailable' };
   }
   const rawEntry = (registry as Record<string, unknown>)[input.dispatchRoot];
-  if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)
-    || !Object.hasOwn(rawEntry, 'reportBinding')) {
+  if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
     return { ok: false, error: 'dispatch_target_unavailable' };
+  }
+  // An existing entry with a missing or inherited binding is an unproven
+  // binding, not a missing target: callers must not turn it into a 404
+  // missing-target fallback.
+  if (!Object.hasOwn(rawEntry, 'reportBinding')) {
+    return { ok: false, error: 'dispatch_binding_unproven' };
   }
   const binding = verifyDispatchReportBinding(
     input.secret,

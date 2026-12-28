@@ -542,7 +542,7 @@ describe('report-session-relay receiver isolation and prototype-chain hardening'
       selfLarkAppId: 'cli_source',
       registry,
       bindingSecret: BINDING_SECRET,
-    })).toEqual({ ok: false, status: 404, error: 'dispatch_target_unavailable' });
+    })).toEqual({ ok: false, status: 403, error: 'dispatch_binding_unproven' });
 
     expect(prepareAutomaticDispatchReport({
       registry,
@@ -552,6 +552,29 @@ describe('report-session-relay receiver isolation and prototype-chain hardening'
       sourceLarkAppId: 'cli_source',
       content: 'report',
     })).toBeUndefined();
+
+    const missingBindingDecision = authorizeReportSessionRelayRequest({
+      raw: {
+        sessionId: 'session-source',
+        dispatchRoot: 'om_dispatch',
+        content: 'report',
+        originCapability: CAPABILITY,
+        relayFallback: 'publish',
+        explicitDispatchRoot: true,
+      },
+      trustedHost: false,
+      session: makeSession(),
+      selfLarkAppId: 'cli_source',
+      registry: { om_dispatch: {} },
+      bindingSecret: BINDING_SECRET,
+    });
+    expect(missingBindingDecision).toEqual({ ok: false, status: 403, error: 'dispatch_binding_unproven' });
+    expect(!missingBindingDecision.ok
+      && missingBindingDecision.error === 'dispatch_target_unavailable'
+      && wantsReportRelayFallbackOnMissingTarget({
+        relayFallback: 'publish',
+        explicitDispatchRoot: true,
+      }, { dispatchKickoffBound: false })).toBe(false);
 
     expect(authorizeReportSessionRelayRequest({
       raw: {
