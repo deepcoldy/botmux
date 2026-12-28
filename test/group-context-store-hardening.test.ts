@@ -130,6 +130,23 @@ describe('软链防穿越、权限收紧与句柄治理', () => {
     expect(() => upsertGroupContextMessage(APP, msg({ messageId: 'om_1' }))).toThrow(/unsafe database path/i);
   });
 
+  it('拒绝指向 store 目录内部文件的软链（lstat 策略层独立于 realpath 包含检查）', () => {
+    const storeDir = join(dataDir, 'group-context');
+    mkdirSync(storeDir, { recursive: true, mode: 0o700 });
+    const inside = join(storeDir, 'inside.sqlite');
+    writeFileSync(inside, 'inside-content', 'utf8');
+    if (process.platform !== 'win32') chmodSync(inside, 0o644);
+
+    const dbPath = groupContextDbPath(APP);
+    symlinkSync(inside, dbPath);
+
+    expect(() => upsertGroupContextMessage(APP, msg({ messageId: 'om_in' }))).toThrow(/unsafe database path/i);
+    expect(readFileSync(inside, 'utf8')).toBe('inside-content');
+    if (process.platform !== 'win32') {
+      expect(statSync(inside).mode & 0o777).toBe(0o644);
+    }
+  });
+
   it('已存在宽松权限目录（0755）与库文件在打开时强制收紧为 0700 / 0600', () => {
     if (process.platform === 'win32') return;
     const storeDir = join(dataDir, 'group-context');
