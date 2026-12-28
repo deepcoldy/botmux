@@ -16,10 +16,9 @@
  * title records (`/rename` customTitle, auto-generated aiTitle). Parsers stop
  * early once metadata is in hand where possible.
  */
-import { promises as fs, constants as fsConstants, createReadStream } from 'node:fs';
-import { createInterface } from 'node:readline';
-import { basename, join } from 'node:path';
-import { assertOpenedInsideTree } from '../core/context-rewind.js';
+import { promises as fs, constants as fsConstants } from 'node:fs';
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { assertOpenedInsideTree, type OpenedTreeRootPin } from '../core/context-rewind.js';
 import type { ResumableSession } from '../adapters/cli/types.js';
 import { sessionRulesIn } from './codex-session-rules.js';
 import { isInternalCodexSessionMeta } from './codex-session-meta.js';
@@ -30,10 +29,86 @@ import { stripBotmuxDisplayBlocks, unwrapClaudePastedContent } from '../utils/pr
 const TITLE_MAX = 80;
 
 /** Forward/head cap for transcript metadata; Claude custom / AI titles use the
- *  separate bounded tail read below. Antigravity has its own higher cap. */
+ *  separate bounded tail read below. Antigravity streams its whole flat log
+ *  under line and entry bounds so tail entries and earlier origin markers stay visible. */
 const MAX_HEAD_LINES_PER_FILE = 5_000;
 /** Maximum bytes inspected from the end for the latest valid customTitle / aiTitle. */
 const CLAUDE_TITLE_TAIL_BYTES = 4 * 1024 * 1024;
+/** Maximum bytes buffered for a single JSONL line; oversized lines are skipped
+ *  until the next newline without aborting later valid lines. */
+const MAX_LINE_BYTES = 2 * 1024 * 1024;
+/** Maximum total bytes scanned during the head pass of a transcript file. */
+const MAX_HEAD_BYTES_PER_FILE = 32 * 1024 * 1024;
+/** Maximum lines scanned in Antigravity's flat history log and maximum
+ *  conversations retained in memory. */
+const MAX_ANTIGRAVITY_LINES = 1_000_000;
+const MAX_ANTIGRAVITY_CONVERSATIONS = 50_000;
+/** Upper bounds for discovery limit, directory scan volume, and I/O concurrency. */
+const MAX_DISCOVERY_LIMIT = 500;
+const MAX_SCANNED_FILES = 10_000;
+const MAX_SCANNED_ENTRIES = 50_000;
+const COLLECT_CONCURRENCY = 16;
+const CLAUDE_PARSE_CONCURRENCY = 8;
+const STREAM_HIGH_WATER_MARK = 64 * 1024;
+const SAFE_CLI_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const WINDOWS_ABS_PATH_RE = /^[a-zA-Z]:[\\/]/;
+
+function normalizeLimit(limit: number, maxCap = MAX_DISCOVERY_LIMIT): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit) || limit <= 0) return 0;
+  return Math.min(Math.floor(limit), maxCap);
+}
+
+function isSafeCliSessionId(id: string): boolean {
+  return SAFE_CLI_SESSION_ID_RE.test(id);
+}
+
+function normalizeSafeCwd(cwd: string): string | null {
+  if (!cwd || cwd.trim() !== cwd || CONTROL_CHAR_RE.test(cwd)) return null;
+  if (!(isAbsolute(cwd) || cwd.startsWith('/') || WINDOWS_ABS_PATH_RE.test(cwd))) return null;
+  const segments = cwd.split(/[\\/]+/);
+  if (segments.some((seg) => seg === '..')) return null;
+  return cwd;
+}
+
+function createConcurrencyLimiter(maxConcurrent: number): <T>(task: () => Promise<T>) => Promise<T> {
+  let active = 0;
+  const queue: Array<() => void> = [];
+  const next = () => {
+    const fn = queue.shift();
+    if (fn) fn();
+  };
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (active >= maxConcurrent) {
+      await new Promise<void>((resolve) => queue.push(resolve));
+    }
+    active++;
+    try {
+      return await task();
+    } finally {
+      active--;
+      next();
+    }
+  };
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  maxConcurrent: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(maxConcurrent, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await fn(items[idx]!, idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
 
 function asRecord(v: unknown): Record<string, unknown> | null {
   return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
@@ -49,36 +124,245 @@ function parseJsonRecord(raw: string): Record<string, unknown> | null {
   }
 }
 
-/** Stream a JSONL file line by line, invoking `onLine` for each parsed object.
- *  Return `true` from `onLine` to stop early (closes the stream). Reading
- *  COMPLETE lines — rather than a fixed byte prefix — is deliberate: a single
- *  oversized first record (e.g. a 200KiB user prompt) must still be parsed
- *  whole to recover its `cwd`, and an append-only log's freshest entries live
- *  at the tail. Swallows fs/parse errors (missing file, corrupt line) so a bad
- *  transcript degrades to "skipped", never throws. */
-async function forEachJsonLine(
+interface SafeOpenResult {
+  handle: Awaited<ReturnType<typeof fs.open>>;
+  size: number;
+}
+
+/** Open a transcript/history file without following leaf symlinks or blocking
+ *  on FIFOs/special files, verify it is a regular file, and when a writable
+ *  tree root is provided pin its canonical identity before opening the leaf.
+ *  The opened descriptor must remain strictly inside that pinned tree. Callers
+ *  MUST reuse the returned handle and close it in a `finally` block. */
+async function openSafeTranscriptFile(
   path: string,
-  onLine: (rec: Record<string, unknown>) => boolean | void,
-  maxLines = MAX_HEAD_LINES_PER_FILE,
-): Promise<void> {
-  const stream = createReadStream(path, { encoding: 'utf8' });
-  // A missing/unreadable file emits 'error' asynchronously; without a listener
-  // that becomes an unhandled error. Absorb it — the for-await below also
-  // rejects and is caught, but the listener guarantees no stray crash.
-  stream.on('error', () => { /* handled via try/catch */ });
-  const rl = createInterface({ input: stream, crlfDelay: Infinity });
-  let n = 0;
+  writableTreeRoot?: string,
+): Promise<SafeOpenResult | null> {
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
+  let rootHandle: Awaited<ReturnType<typeof fs.open>> | undefined;
   try {
-    for await (const raw of rl) {
-      const rec = parseJsonRecord(raw);
-      if (rec && onLine(rec) === true) break;
-      if (++n >= maxLines) break;
+    let openedPath = path;
+    let rootPin: OpenedTreeRootPin | undefined;
+    if (writableTreeRoot) {
+      rootHandle = await fs.open(
+        writableTreeRoot,
+        fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
+      );
+      const rootStat = await rootHandle.stat();
+      if (!rootStat.isDirectory()) return null;
+      // Capture the canonical path while the directory descriptor pins dev/ino.
+      // Later root replacement must not move the verification target with it.
+      const rootReal = await fs.realpath(writableTreeRoot);
+      const rootRelative = relative(resolve(writableTreeRoot), resolve(path));
+      if (!rootRelative || rootRelative === '..'
+        || rootRelative.startsWith(`..${sep}`) || isAbsolute(rootRelative)) return null;
+      openedPath = join(rootReal, rootRelative);
+      rootPin = { rootReal, dev: rootStat.dev, ino: rootStat.ino };
+    }
+    handle = await fs.open(openedPath, flags);
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      await handle.close().catch(() => {});
+      return null;
+    }
+    if (rootPin) {
+      assertOpenedInsideTree(handle.fd, openedPath, rootPin.rootReal, undefined, rootPin);
+    }
+    return { handle, size: stat.size };
+  } catch {
+    await handle?.close().catch(() => {});
+    return null;
+  } finally {
+    await rootHandle?.close().catch(() => {});
+  }
+}
+
+interface BoundedLineReadOptions {
+  start?: number;
+  end?: number;
+  skipFirstLine?: boolean;
+  maxLines?: number;
+  maxLineBytes?: number;
+  maxTotalBytes?: number;
+  fileSize?: number;
+}
+
+/** Stream complete lines from an already-validated file handle with hard caps
+ *  on single-line bytes and total bytes read. Oversized lines are discarded up
+ *  to the next newline without allocating unbounded memory or aborting later
+ *  valid lines. */
+async function forEachBoundedLine(
+  handle: Awaited<ReturnType<typeof fs.open>>,
+  onLine: (line: string) => boolean | void,
+  options: BoundedLineReadOptions = {},
+): Promise<void> {
+  const maxLines = options.maxLines ?? Number.POSITIVE_INFINITY;
+  const maxLineBytes = options.maxLineBytes ?? MAX_LINE_BYTES;
+  const maxTotalBytes = options.maxTotalBytes ?? Number.POSITIVE_INFINITY;
+  const start = options.start ?? 0;
+  const requestedEnd = options.end;
+  const cappedEnd = Number.isFinite(maxTotalBytes)
+    ? (requestedEnd !== undefined
+      ? Math.min(requestedEnd, start + maxTotalBytes - 1)
+      : start + maxTotalBytes - 1)
+    : requestedEnd;
+  if (cappedEnd !== undefined && cappedEnd < start) return;
+
+  const stream = handle.createReadStream({
+    start,
+    ...(cappedEnd !== undefined ? { end: cappedEnd } : {}),
+    autoClose: false,
+    highWaterMark: STREAM_HIGH_WATER_MARK,
+  });
+  stream.on('error', () => { /* handled via try/catch */ });
+
+  let chunks: Buffer[] = [];
+  let lineBytes = 0;
+  let skippingInitialLine = Boolean(options.skipFirstLine);
+  let dropping = skippingInitialLine;
+  let totalBytes = 0;
+  let linesRead = 0;
+  let stopped = false;
+  let hitTotalCap = false;
+
+  const emitLine = (buf: Buffer): boolean => {
+    const trimmed = buf.length > 0 && buf[buf.length - 1] === 0x0d
+      ? buf.subarray(0, buf.length - 1)
+      : buf;
+    return onLine(trimmed.toString('utf8')) === true;
+  };
+
+  try {
+    for await (const rawChunk of stream) {
+      let chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
+      if (totalBytes >= maxTotalBytes) {
+        hitTotalCap = true;
+        break;
+      }
+      if (totalBytes + chunk.length > maxTotalBytes) {
+        chunk = chunk.subarray(0, maxTotalBytes - totalBytes);
+        hitTotalCap = true;
+      }
+      totalBytes += chunk.length;
+
+      let offset = 0;
+      while (offset < chunk.length) {
+        const nl = chunk.indexOf(0x0a, offset);
+        if (nl === -1) {
+          if (!dropping) {
+            const segLen = chunk.length - offset;
+            if (lineBytes + segLen > maxLineBytes) {
+              dropping = true;
+              chunks = [];
+              lineBytes = 0;
+            } else {
+              const part = offset === 0 ? chunk : Buffer.from(chunk.subarray(offset));
+              chunks.push(part);
+              lineBytes += segLen;
+            }
+          }
+          break;
+        }
+        if (dropping) {
+          dropping = false;
+          chunks = [];
+          lineBytes = 0;
+          if (skippingInitialLine) {
+            skippingInitialLine = false;
+          } else if (++linesRead >= maxLines) {
+            stopped = true;
+            break;
+          }
+        } else {
+          const segLen = nl - offset;
+          if (lineBytes + segLen > maxLineBytes) {
+            chunks = [];
+            lineBytes = 0;
+            if (++linesRead >= maxLines) {
+              stopped = true;
+              break;
+            }
+          } else {
+            let lineBuf: Buffer;
+            if (chunks.length === 0) {
+              lineBuf = chunk.subarray(offset, nl);
+            } else {
+              chunks.push(chunk.subarray(offset, nl));
+              lineBuf = Buffer.concat(chunks, lineBytes + segLen);
+            }
+            chunks = [];
+            lineBytes = 0;
+            if (emitLine(lineBuf)) {
+              stopped = true;
+              break;
+            }
+            if (++linesRead >= maxLines) {
+              stopped = true;
+              break;
+            }
+          }
+        }
+        offset = nl + 1;
+      }
+      if (stopped || hitTotalCap) break;
+    }
+
+    const truncatedByCap = hitTotalCap
+      || (Number.isFinite(maxTotalBytes)
+        && options.fileSize !== undefined
+        && start + maxTotalBytes < options.fileSize
+        && totalBytes >= maxTotalBytes);
+    if (!stopped && !truncatedByCap && !dropping && chunks.length > 0 && linesRead < maxLines) {
+      const lineBuf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, lineBytes);
+      emitLine(lineBuf);
     }
   } catch {
     // missing file / read error — return what we have
   } finally {
-    rl.close();
     stream.destroy();
+  }
+}
+
+interface JsonLineReadOptions {
+  writableTreeRoot?: string;
+  maxLineBytes?: number;
+  maxTotalBytes?: number;
+}
+
+/** Stream a JSONL file line by line through a single validated file descriptor,
+ *  invoking `onLine` for each parsed object. Return `true` from `onLine` to
+ *  stop early. Enforces bounded line and total byte caps so malformed huge
+ *  lines or files cannot exhaust daemon memory. Swallows fs/parse errors so a
+ *  bad transcript degrades to "skipped", never throws. */
+async function forEachJsonLine(
+  path: string,
+  onLine: (rec: Record<string, unknown>) => boolean | void,
+  maxLines = MAX_HEAD_LINES_PER_FILE,
+  options: JsonLineReadOptions = {},
+): Promise<void> {
+  const opened = await openSafeTranscriptFile(path, options.writableTreeRoot);
+  if (!opened) return;
+  try {
+    if (opened.size <= 0) return;
+    await forEachBoundedLine(
+      opened.handle,
+      (raw) => {
+        const rec = parseJsonRecord(raw);
+        if (rec && onLine(rec) === true) return true;
+        return undefined;
+      },
+      {
+        start: 0,
+        end: opened.size - 1,
+        maxLines,
+        maxLineBytes: options.maxLineBytes ?? MAX_LINE_BYTES,
+        maxTotalBytes: options.maxTotalBytes ?? MAX_HEAD_BYTES_PER_FILE,
+        fileSize: opened.size,
+      },
+    );
+  } finally {
+    await opened.handle.close().catch(() => {});
   }
 }
 
@@ -300,31 +584,80 @@ async function collectRecentJsonl(
   limit: number,
   maxDepth = 4,
   excludeBasenames?: ReadonlySet<string>,
+  filterBasename?: (base: string) => boolean,
 ): Promise<FileEntry[]> {
-  const out: FileEntry[] = [];
-  async function walk(dir: string, depth: number): Promise<void> {
-    if (depth > maxDepth) return;
-    let dirents;
-    try {
-      dirents = await fs.readdir(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    await Promise.all(dirents.map(async (d) => {
-      const full = join(dir, d.name);
-      if (d.isDirectory()) {
-        await walk(full, depth + 1);
-      } else if (d.isFile() && d.name.endsWith('.jsonl')) {
-        if (excludeBasenames?.has(d.name.slice(0, -'.jsonl'.length))) return;
-        try {
-          const st = await fs.stat(full);
-          out.push({ path: full, mtimeMs: st.mtimeMs });
-        } catch { /* ignore */ }
-      }
-    }));
+  const safeLimit = normalizeLimit(limit, MAX_SCANNED_FILES);
+  if (safeLimit === 0) return [];
+  let rootStat;
+  try {
+    rootStat = await fs.lstat(root);
+  } catch {
+    return [];
   }
-  await walk(root, 0);
-  return out.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, limit);
+  if (!rootStat.isDirectory()) return [];
+
+  const out: FileEntry[] = [];
+  const dirQueue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
+  let scannedFiles = 0;
+  let scannedEntries = 0;
+  let activeDirs = 0;
+  const ioLimit = createConcurrencyLimiter(COLLECT_CONCURRENCY);
+
+  await new Promise<void>((resolveAll) => {
+    const schedule = () => {
+      if (dirQueue.length === 0 && activeDirs === 0) {
+        resolveAll();
+        return;
+      }
+      while (activeDirs < COLLECT_CONCURRENCY && dirQueue.length > 0) {
+        if (scannedFiles >= MAX_SCANNED_FILES || scannedEntries >= MAX_SCANNED_ENTRIES) {
+          dirQueue.length = 0;
+          if (activeDirs === 0) resolveAll();
+          return;
+        }
+        const item = dirQueue.pop()!;
+        activeDirs++;
+        void (async () => {
+          try {
+            let dirents;
+            try {
+              dirents = await ioLimit(() => fs.readdir(item.dir, { withFileTypes: true }));
+            } catch {
+              return;
+            }
+            const fileCandidates: string[] = [];
+            for (const d of dirents) {
+              if (scannedFiles >= MAX_SCANNED_FILES || scannedEntries >= MAX_SCANNED_ENTRIES) break;
+              scannedEntries++;
+              if (d.isSymbolicLink()) continue;
+              const full = join(item.dir, d.name);
+              if (d.isDirectory()) {
+                if (item.depth < maxDepth) dirQueue.push({ dir: full, depth: item.depth + 1 });
+              } else if (d.isFile() && d.name.endsWith('.jsonl')) {
+                const base = d.name.slice(0, -'.jsonl'.length);
+                if (excludeBasenames?.has(base)) continue;
+                if (filterBasename && !filterBasename(base)) continue;
+                scannedFiles++;
+                fileCandidates.push(full);
+              }
+            }
+            await mapWithConcurrency(fileCandidates, COLLECT_CONCURRENCY, async (full) => {
+              try {
+                const st = await ioLimit(() => fs.lstat(full));
+                if (st.isFile()) out.push({ path: full, mtimeMs: st.mtimeMs });
+              } catch { /* ignore */ }
+            });
+          } finally {
+            activeDirs--;
+            schedule();
+          }
+        })();
+      }
+    };
+    schedule();
+  });
+
+  return out.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, safeLimit);
 }
 
 // ─── Claude-family JSONL (claude-code, seed, relay, genius) ──────────────────
@@ -347,21 +680,16 @@ export async function findLatestClaudeTitles(
   scope: { writableTreeRoot?: string } = {},
 ): Promise<{ customTitle: string; aiTitle: string }> {
   const latest = { customTitle: '', aiTitle: '' };
-  let handle: Awaited<ReturnType<typeof fs.open>> | undefined;
-  let stream: ReturnType<typeof createReadStream> | undefined;
-  let rl: ReturnType<typeof createInterface> | undefined;
+  const opened = await openSafeTranscriptFile(path, scope.writableTreeRoot);
+  if (!opened) return latest;
   try {
-    handle = await fs.open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
-    const stat = await handle.stat();
-    if (!stat.isFile() || stat.size <= 0) return latest;
-    if (scope.writableTreeRoot) assertOpenedInsideTree(handle.fd, path, scope.writableTreeRoot);
-
-    const start = Math.max(0, stat.size - CLAUDE_TITLE_TAIL_BYTES);
+    if (opened.size <= 0) return latest;
+    const start = Math.max(0, opened.size - CLAUDE_TITLE_TAIL_BYTES);
     let skipFirstLine = false;
     if (start > 0) {
       const previous = Buffer.alloc(1);
       try {
-        const { bytesRead } = await handle.read(previous, 0, 1, start - 1);
+        const { bytesRead } = await opened.handle.read(previous, 0, 1, start - 1);
         // If the tail starts immediately after a newline, its first line is
         // complete. Otherwise it is the residual of a line cut by the byte cap.
         skipFirstLine = bytesRead !== 1 || previous[0] !== 0x0a;
@@ -371,38 +699,34 @@ export async function findLatestClaudeTitles(
         skipFirstLine = true;
       }
     }
-    stream = handle.createReadStream({
-      encoding: 'utf8',
-      start,
-      end: stat.size - 1,
-      autoClose: false,
-    });
-    rl = createInterface({ input: stream, crlfDelay: Infinity });
-    let first = true;
-    for await (const raw of rl) {
-      if (first && skipFirstLine) {
-        first = false;
-        continue;
-      }
-      first = false;
-      const rec = parseJsonRecord(raw);
-      if (!rec || rec.isSidechain === true) continue;
-      if (typeof rec.customTitle === 'string') {
-        const title = truncateTitle(rec.customTitle);
-        if (title) latest.customTitle = title;
-      }
-      if (rec.type === 'ai-title' && typeof rec.aiTitle === 'string') {
-        const title = truncateTitle(rec.aiTitle);
-        if (title) latest.aiTitle = title;
-      }
-    }
+    await forEachBoundedLine(
+      opened.handle,
+      (raw) => {
+        const rec = parseJsonRecord(raw);
+        if (!rec || rec.isSidechain === true) return;
+        if (typeof rec.customTitle === 'string') {
+          const title = truncateTitle(rec.customTitle);
+          if (title) latest.customTitle = title;
+        }
+        if (rec.type === 'ai-title' && typeof rec.aiTitle === 'string') {
+          const title = truncateTitle(rec.aiTitle);
+          if (title) latest.aiTitle = title;
+        }
+      },
+      {
+        start,
+        end: opened.size - 1,
+        skipFirstLine,
+        maxLineBytes: MAX_LINE_BYTES,
+        maxTotalBytes: CLAUDE_TITLE_TAIL_BYTES,
+        fileSize: opened.size,
+      },
+    );
   } catch {
     // Missing, unreadable, replaced, or concurrently rotated transcripts return
     // whatever was safely parsed from the authorized descriptor.
   } finally {
-    rl?.close();
-    stream?.destroy();
-    await handle?.close().catch(() => {});
+    await opened.handle.close().catch(() => {});
   }
   return latest;
 }
@@ -415,9 +739,13 @@ export async function findLatestClaudeTitles(
  *  bounded tail pass finds the latest valid custom and AI titles. Title
  *  priority: customTitle > aiTitle > the user's real first turn; a session
  *  with none of the three is dropped. */
-async function parseClaudeTranscript(path: string, mtimeMs: number): Promise<ResumableSession | null> {
+async function parseClaudeTranscript(
+  path: string,
+  mtimeMs: number,
+  writableTreeRoot?: string,
+): Promise<ResumableSession | null> {
   const cliSessionId = basename(path, '.jsonl');
-  if (!cliSessionId) return null;
+  if (!isSafeCliSessionId(cliSessionId)) return null;
   // Accumulate into an object (see parseRolloutTranscript) so the post-loop
   // guard narrows correctly despite closure mutation.
   const acc: { cwd: string | null; fallbackTitle: string; botmux: boolean } = {
@@ -425,22 +753,30 @@ async function parseClaudeTranscript(path: string, mtimeMs: number): Promise<Res
     fallbackTitle: '',
     botmux: false,
   };
-  await forEachJsonLine(path, (rec) => {
-    if (rec.isSidechain === true) return;
-    if (!acc.cwd && typeof rec.cwd === 'string') acc.cwd = rec.cwd;
-    // Origin and fallback title are both determined by the first meaningful
-    // user turn. Do not reclassify an external session if it is later resumed
-    // through botmux while we continue scanning for a rename.
-    if (!acc.fallbackTitle) {
-      const turn = claudeFirstUserTurn(rec);
-      if (turn?.botmux) { acc.botmux = true; return true; } // botmux-origin → drop
-      if (turn) acc.fallbackTitle = truncateTitle(turn.prompt);
-    }
-    return Boolean(acc.cwd && acc.fallbackTitle);
-  });
+  await forEachJsonLine(
+    path,
+    (rec) => {
+      if (rec.isSidechain === true) return;
+      if (!acc.cwd && typeof rec.cwd === 'string') {
+        const safeCwd = normalizeSafeCwd(rec.cwd);
+        if (safeCwd) acc.cwd = safeCwd;
+      }
+      // Origin and fallback title are both determined by the first meaningful
+      // user turn. Do not reclassify an external session if it is later resumed
+      // through botmux while we continue scanning for a rename.
+      if (!acc.fallbackTitle) {
+        const turn = claudeFirstUserTurn(rec);
+        if (turn?.botmux) { acc.botmux = true; return true; } // botmux-origin → drop
+        if (turn) acc.fallbackTitle = truncateTitle(turn.prompt);
+      }
+      return Boolean(acc.cwd && acc.fallbackTitle);
+    },
+    MAX_HEAD_LINES_PER_FILE,
+    { writableTreeRoot, maxTotalBytes: MAX_HEAD_BYTES_PER_FILE },
+  );
   // Drop botmux-origin sessions and those without a cwd before reading the tail.
   if (acc.botmux || !acc.cwd) return null;
-  const tail = await findLatestClaudeTitles(path);
+  const tail = await findLatestClaudeTitles(path, { writableTreeRoot });
   const title = tail.customTitle || tail.aiTitle || acc.fallbackTitle;
   // No native title and no real user prompt → command-only / aborted — not
   // worth importing.
@@ -513,12 +849,24 @@ export async function discoverClaudeFamilySessions(
   limit: number,
   exclude?: ReadonlySet<string>,
 ): Promise<ResumableSession[]> {
+  const safeLimit = normalizeLimit(limit);
+  if (safeLimit === 0) return [];
   const projectsRoot = join(dataDir, 'projects');
-  // The jsonl filename IS the session id, so excluded (live) sessions are
-  // dropped here — before any file is parsed — and never count against `limit`.
-  const files = await collectRecentJsonl(projectsRoot, limit * 3, 2, exclude);
-  const parsed = await Promise.all(files.map((f) => parseClaudeTranscript(f.path, f.mtimeMs)));
-  return parsed.filter((s): s is ResumableSession => s !== null).slice(0, limit);
+  // The jsonl filename IS the session id, so excluded (live) and malformed ids
+  // are dropped here — before any file is parsed — and never count against `limit`.
+  const files = await collectRecentJsonl(
+    projectsRoot,
+    Math.min(MAX_SCANNED_FILES, safeLimit * 3),
+    2,
+    exclude,
+    isSafeCliSessionId,
+  );
+  const parsed = await mapWithConcurrency(
+    files,
+    CLAUDE_PARSE_CONCURRENCY,
+    (f) => parseClaudeTranscript(f.path, f.mtimeMs, projectsRoot),
+  );
+  return parsed.filter((s): s is ResumableSession => s !== null).slice(0, safeLimit);
 }
 
 // ─── Codex / TRAE rollout (codex, traex) ─────────────────────────────────────
@@ -655,6 +1003,7 @@ async function parseRolloutTranscript(
   exclude?: ReadonlySet<string>,
   options: RolloutDiscoveryOptions = {},
   lookupMetadata: (id: string) => RolloutSessionMetadata | undefined = id => options.metadataById?.get(id),
+  writableTreeRoot?: string,
 ): Promise<RolloutParse> {
   const traex = options.dialect === 'traex';
   // Title source only: strip botmux-internal blocks appended after the user
@@ -692,6 +1041,9 @@ async function parseRolloutTranscript(
   };
   let excluded = false;
   let sawFirstTurn = false;
+  let sawSessionMetaId = false;
+  let sawSessionMetaCwd = false;
+  let invalidMeta = false;
   let nativeMetadata: RolloutSessionMetadata | undefined;
   const pathSessionId = options.sessionIdFromPath?.(path);
   // TraeX also runs botmux v3 goal workers, whose first input is botmux's own
@@ -740,20 +1092,30 @@ async function parseRolloutTranscript(
     const payload = asRecord(rec.payload);
     const turnId = typeof payload?.turn_id === 'string' && payload.turn_id ? payload.turn_id : undefined;
     if (rec.type === 'session_meta' && payload) {
-      if (typeof payload.id === 'string') {
-        acc.id = payload.id;
+      const isFirstMetaId = !sawSessionMetaId && typeof payload.id === 'string';
+      if (isFirstMetaId) {
+        sawSessionMetaId = true;
+        const metaId = payload.id as string;
+        if (!isSafeCliSessionId(metaId)) {
+          invalidMeta = true;
+          return true;
+        }
+        acc.id = metaId;
         // The resume id lives on the very first line; bail immediately on a
         // live session so excluded rollouts cost a single line read.
-        if (exclude?.has(payload.id)) { excluded = true; return true; }
+        if (exclude?.has(metaId)) { excluded = true; return true; }
         // Guardian / subagent helpers are not the user's task, whatever their
         // user records say — reject before trusting any metadata (same rule as
         // the pid lookup's rollout classification).
         if (traex && isInternalCodexSessionMeta(payload)) { acc.rejected = true; return true; }
-        nativeMetadata = lookupMetadata(payload.id);
+        nativeMetadata = lookupMetadata(metaId);
         if (nativeMetadata?.botmuxOrigin) { acc.botmux = true; return true; } // botmux-origin → drop
       }
-      if (typeof payload.cwd === 'string') acc.cwd = payload.cwd;
-      if (nativeMetadata?.firstUserMessage) {
+      if (!sawSessionMetaCwd && typeof payload.cwd === 'string') {
+        sawSessionMetaCwd = true;
+        acc.cwd = normalizeSafeCwd(payload.cwd);
+      }
+      if (isFirstMetaId && nativeMetadata?.firstUserMessage) {
         const stop = recordCanonicalUserText(nativeMetadata.firstUserMessage.trim());
         if (stop) return true;
       }
@@ -812,22 +1174,30 @@ async function parseRolloutTranscript(
       sawFirstTurn = Boolean(acc.id && acc.cwd && acc.weakTitle);
     }
     return Boolean(acc.id && acc.cwd && acc.title);
-  });
+  }, MAX_HEAD_LINES_PER_FILE, { writableTreeRoot, maxTotalBytes: MAX_HEAD_BYTES_PER_FILE });
+  if (invalidMeta) return { kind: 'skip' };
   const weakBotmux = acc.weakBotmux && !acc.title && !acc.fallbackTitle;
-  if (acc.id && (excluded || acc.botmux || acc.rejected || weakBotmux)) {
-    return { kind: 'rejected', cliSessionId: acc.id };
+  const rejectedId = acc.id ?? pathSessionId;
+  if (rejectedId && (excluded || acc.botmux || acc.rejected || weakBotmux)) {
+    return { kind: 'rejected', cliSessionId: rejectedId };
   }
   const inferredTitle = acc.title || acc.fallbackTitle || acc.weakTitle;
+  const resolvedCwd = typeof nativeMetadata?.cwd === 'string' && nativeMetadata.cwd.length > 0
+    ? normalizeSafeCwd(nativeMetadata.cwd)
+    : acc.cwd;
   // No real user turn → nothing was origin-checked (and nothing to resume): a
   // native title alone must not admit the session.
-  if (!acc.id || !acc.cwd || !inferredTitle) return { kind: 'skip' };
+  if (!acc.id || !isSafeCliSessionId(acc.id) || !resolvedCwd || !inferredTitle) return { kind: 'skip' };
+  const resolvedActivity = typeof nativeMetadata?.lastActivityAt === 'number' && Number.isFinite(nativeMetadata.lastActivityAt)
+    ? nativeMetadata.lastActivityAt
+    : mtimeMs;
   return {
     kind: 'session',
     session: {
       cliSessionId: acc.id,
-      cwd: nativeMetadata?.cwd || acc.cwd,
+      cwd: resolvedCwd,
       title: truncateTitle(nativeMetadata?.title ?? inferredTitle) || inferredTitle,
-      lastActivityAt: nativeMetadata?.lastActivityAt ?? mtimeMs,
+      lastActivityAt: resolvedActivity,
     },
   };
 }
@@ -860,7 +1230,9 @@ function orderTraexRolloutCandidates(
       return {
         ...file,
         ...(sessionId ? { sessionId } : {}),
-        activityMs: metadata?.lastActivityAt ?? file.mtimeMs,
+        activityMs: typeof metadata?.lastActivityAt === 'number' && Number.isFinite(metadata.lastActivityAt)
+          ? metadata.lastActivityAt
+          : file.mtimeMs,
         indexed: metadata?.rolloutPath === file.path,
         index,
       };
@@ -877,17 +1249,30 @@ export async function discoverRolloutSessions(
   exclude?: ReadonlySet<string>,
   options: RolloutDiscoveryOptions = {},
 ): Promise<ResumableSession[]> {
+  const safeLimit = normalizeLimit(limit);
+  if (safeLimit === 0) return [];
   // The resume id is inside the file (not the filename), so we can't pre-filter
-  // by name. Instead walk most-recent-first and parse until `limit` non-excluded
-  // sessions are collected — excluded ones cost only a first-line read, so a
-  // host with many live sessions doesn't starve the picker.
-  const files = await collectRecentJsonl(sessionsRoot, Number.MAX_SAFE_INTEGER, 5);
+  // by name. Instead walk most-recent-first within a bounded candidate cap and
+  // parse until `safeLimit` non-excluded sessions are collected — excluded ones
+  // cost only a first-line read, so a host with many live sessions doesn't
+  // starve the picker.
+  const candidateLimit = Math.min(
+    MAX_SCANNED_FILES,
+    Math.max(safeLimit * 20 + (exclude?.size ?? 0), 200),
+  );
+  const files = await collectRecentJsonl(sessionsRoot, candidateLimit, 5);
   const out: ResumableSession[] = [];
   if (options.dialect !== 'traex') {
+    const decided = new Set<string>();
     for (const f of files) {
-      if (out.length >= limit) break;
-      const parsed = await parseRolloutTranscript(f.path, f.mtimeMs, exclude, options);
-      if (parsed.kind === 'session') out.push(parsed.session);
+      if (out.length >= safeLimit) break;
+      const parsed = await parseRolloutTranscript(f.path, f.mtimeMs, exclude, options, undefined, sessionsRoot);
+      if (parsed.kind === 'rejected') {
+        decided.add(parsed.cliSessionId);
+      } else if (parsed.kind === 'session' && !decided.has(parsed.session.cliSessionId)) {
+        decided.add(parsed.session.cliSessionId);
+        out.push(parsed.session);
+      }
     }
     return out;
   }
@@ -895,7 +1280,7 @@ export async function discoverRolloutSessions(
   // conclusive segment (in the activity order above); sibling segments are
   // then skipped by filename id without being read, and a rejected id is never
   // resurrected by another segment. Parse count stays bounded exactly as for
-  // Codex — files are read until `limit` threads are collected.
+  // Codex — files are read until `safeLimit` threads are collected.
   const decided = new Set<string>();
   const candidates = orderTraexRolloutCandidates(files, options);
   // Prompt-derived metadata is loaded per id on demand and prefetched in
@@ -918,14 +1303,14 @@ export async function discoverRolloutSessions(
   };
   for (let i = 0; i < candidates.length; i++) {
     const f = candidates[i]!;
-    if (out.length >= limit) break;
+    if (out.length >= safeLimit) break;
     if (f.sessionId && decided.has(f.sessionId)) continue;
     // A live / excluded thread is rejected at its session_meta anyway; skip it
     // before it can trigger a prefetch (its own details are never loaded, so
     // every excluded candidate would otherwise start a fresh look-ahead).
     if (f.sessionId && exclude?.has(f.sessionId)) { decided.add(f.sessionId); continue; }
     if (f.sessionId && options.loadSessionDetails && !detailsLoaded.has(f.sessionId)) {
-      const want = limit - out.length + DETAILS_PREFETCH_MARGIN;
+      const want = safeLimit - out.length + DETAILS_PREFETCH_MARGIN;
       const batch = new Set<string>();
       for (let j = i; j < candidates.length && batch.size < want; j++) {
         const sid = candidates[j]!.sessionId;
@@ -933,7 +1318,7 @@ export async function discoverRolloutSessions(
       }
       loadDetails([...batch]);
     }
-    const parsed = await parseRolloutTranscript(f.path, f.mtimeMs, exclude, options, lookupMetadata);
+    const parsed = await parseRolloutTranscript(f.path, f.mtimeMs, exclude, options, lookupMetadata, sessionsRoot);
     if (parsed.kind === 'rejected') {
       decided.add(parsed.cliSessionId);
     } else if (parsed.kind === 'session' && !decided.has(parsed.session.cliSessionId)) {
@@ -948,48 +1333,86 @@ export async function discoverRolloutSessions(
 
 /** Antigravity appends one line per submit: `{display, timestamp, workspace,
  *  conversationId}`. This is an append-only log — the freshest conversations
- *  live at the TAIL — so we stream the WHOLE file (a flat submit log, not a
- *  per-session transcript, so it stays small) rather than a bounded prefix that
- *  would hide recent sessions once the file grows. Dedup by conversationId,
- *  keeping the latest timestamp; the first display seen for a conversation is
- *  its title. */
+ *  live at the TAIL — so stream the WHOLE file with bounded line size, line
+ *  count and retained conversations. A bounded byte prefix would hide recent
+ *  sessions, while a tail-only window could lose an earlier botmux-origin
+ *  marker. Dedup by conversationId, keeping the latest timestamp and cwd; the
+ *  first display seen for a conversation is its title. */
 export async function discoverAntigravitySessions(
   historyPath: string,
   limit: number,
   exclude?: ReadonlySet<string>,
 ): Promise<ResumableSession[]> {
+  const safeLimit = normalizeLimit(limit);
+  if (safeLimit === 0) return [];
   const byConversation = new Map<string, ResumableSession>();
   const botmuxConversations = new Set<string>(); // conversations with any botmux-injected submit
-  // Read the full log (high line cap, no byte prefix) so tail entries are seen.
-  await forEachJsonLine(historyPath, (rec) => {
-    const conversationId = rec.conversationId;
-    const workspace = rec.workspace;
-    if (typeof conversationId !== 'string' || !conversationId || typeof workspace !== 'string' || !workspace) return;
-    const ts = typeof rec.timestamp === 'number' ? rec.timestamp : 0;
-    const display = typeof rec.display === 'string' ? rec.display : '';
-    // A botmux-injected submit marks the whole conversation as botmux-origin.
-    if (isBotmuxInjected(display)) { botmuxConversations.add(conversationId); return; }
-    // Merge the latest activity timestamp for every record independently of
-    // the title candidate: a block-only early submit can clean to an empty
-    // title but still carries the newest timestamp that drives limit/sort.
-    let entry = byConversation.get(conversationId);
-    if (!entry) {
-      entry = { cliSessionId: conversationId, cwd: workspace, title: '', lastActivityAt: ts };
-      byConversation.set(conversationId, entry);
-    } else if (ts > entry.lastActivityAt) {
-      entry.lastActivityAt = ts;
-    }
-    // First display that leaves a usable title wins (the log's first submit is
-    // conventionally the title); an early block-only/empty submit is skipped so
-    // a later normal submit supplies the title.
-    if (!entry.title) {
-      const title = truncateTitle(stripBotmuxDisplayBlocks(display));
-      if (title) entry.title = title;
-    }
-  }, 1_000_000);
+  let botmuxTaintOverflow = false;
+  // Stream the whole log: per-line and entry caps bound memory without turning
+  // the read into a prefix that would hide tail entries or earlier origin markers.
+  await forEachJsonLine(
+    historyPath,
+    (rec) => {
+      const conversationId = rec.conversationId;
+      const workspace = rec.workspace;
+      if (typeof conversationId !== 'string' || !isSafeCliSessionId(conversationId)) return;
+      if (typeof workspace !== 'string') return;
+      const safeCwd = normalizeSafeCwd(workspace);
+      if (!safeCwd) return;
+      const ts = typeof rec.timestamp === 'number' && Number.isFinite(rec.timestamp) ? rec.timestamp : 0;
+      const display = typeof rec.display === 'string' ? rec.display : '';
+      // A botmux-injected submit marks the whole conversation as botmux-origin
+      // and immediately releases any previously buffered entry.
+      if (isBotmuxInjected(display)) {
+        byConversation.delete(conversationId);
+        if (botmuxConversations.has(conversationId)) {
+          botmuxConversations.delete(conversationId);
+        } else if (botmuxConversations.size >= MAX_ANTIGRAVITY_CONVERSATIONS) {
+          // Forgetting a tainted id would let a later ordinary submit resurrect
+          // the conversation as external. Exact provenance is no longer
+          // representable within the memory bound, so stop and fail closed.
+          botmuxTaintOverflow = true;
+          return true;
+        }
+        botmuxConversations.add(conversationId);
+        return;
+      }
+      if (botmuxConversations.has(conversationId) || exclude?.has(conversationId)) return;
+      // Merge the latest activity timestamp (and workspace) for every record
+      // independently of the title candidate: a block-only early submit can
+      // clean to an empty title but still carries the newest timestamp that
+      // drives limit/sort.
+      let entry = byConversation.get(conversationId);
+      if (!entry) {
+        if (byConversation.size >= MAX_ANTIGRAVITY_CONVERSATIONS) {
+          const oldest = byConversation.keys().next().value;
+          if (oldest !== undefined) byConversation.delete(oldest);
+        }
+        entry = { cliSessionId: conversationId, cwd: safeCwd, title: '', lastActivityAt: ts };
+        byConversation.set(conversationId, entry);
+      } else {
+        if (ts > entry.lastActivityAt) {
+          entry.lastActivityAt = ts;
+          entry.cwd = safeCwd;
+        }
+        byConversation.delete(conversationId);
+        byConversation.set(conversationId, entry);
+      }
+      // First display that leaves a usable title wins (the log's first submit is
+      // conventionally the title); an early block-only/empty submit is skipped so
+      // a later normal submit supplies the title.
+      if (!entry.title) {
+        const title = truncateTitle(stripBotmuxDisplayBlocks(display));
+        if (title) entry.title = title;
+      }
+    },
+    MAX_ANTIGRAVITY_LINES,
+    { maxTotalBytes: Number.POSITIVE_INFINITY },
+  );
+  if (botmuxTaintOverflow) return [];
   return [...byConversation.values()]
     .filter((s) => Boolean(s.title))
     .filter((s) => !exclude?.has(s.cliSessionId) && !botmuxConversations.has(s.cliSessionId))
     .sort((a, b) => b.lastActivityAt - a.lastActivityAt)
-    .slice(0, limit);
+    .slice(0, safeLimit);
 }
