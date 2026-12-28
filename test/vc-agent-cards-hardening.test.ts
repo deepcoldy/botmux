@@ -297,7 +297,7 @@ describe('VC Agent card hardening: secret redaction across all card builders', (
         retirementError: 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig12345678',
       }],
     });
-    const profileMd = allMarkdownText(JSON.parse(profileRaw));
+    const profileMd = unescapeMarkdown(allMarkdownText(JSON.parse(profileRaw)));
     expect(profileMd).toContain('[REDACTED]');
     expect(profileMd).not.toContain('t-g104abcdefghijklmno12345');
     expect(profileMd).not.toContain('eyJhbGciOiJIUzI1NiJ9');
@@ -312,7 +312,7 @@ describe('VC Agent card hardening: secret redaction across all card builders', (
       nonce: 'n1',
       error: truncatedPem,
     });
-    const md = allMarkdownText(JSON.parse(raw));
+    const md = unescapeMarkdown(allMarkdownText(JSON.parse(raw)));
     expect(md).toContain('[REDACTED]');
     expect(md).not.toContain('MHcCAQEEIPsecretkeymaterial1234567890');
     expect(md).not.toContain('BEGIN EC PRIVATE KEY');
@@ -420,13 +420,30 @@ describe('VC Agent card hardening: secret redaction across all card builders', (
     }
   });
 
-  it('does not re-process the redaction placeholder into a dangling bracket', () => {
+  it('escapes the redaction placeholder so it is plain text, not a link label', () => {
     const error = 'Authorization: Bearer eyJabcdefghijklmnopqrstuvwxyz1234567890';
     const raw = buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error });
     const md = allMarkdownText(JSON.parse(raw));
-    expect(md).toContain('Authorization: [REDACTED]');
+    expect(md).toContain('Authorization: \\[REDACTED\\]');
     expect(md).not.toContain('[REDACTED]\\]');
     expect(unescapeMarkdown(md)).not.toContain('[REDACTED]]');
+  });
+
+  it('prevents placeholder reference-definition injection into external links', () => {
+    const parser = new MarkdownIt();
+    const definition = '\n\n\n[REDACTED]: //evil.test\n\n[REDACTED]';
+    const cases = [
+      definition,
+      `Authorization: Bearer eyJabcdefghijklmnopqrstuvwxyz1234567890${definition}`,
+    ];
+    for (const error of cases) {
+      const raw = buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error });
+      const html = parser.render(allMarkdownText(JSON.parse(raw)));
+      expect(html, error).not.toContain('href="//evil.test"');
+      expect(html).not.toMatch(/<a\b/i);
+      // The escaped placeholder still renders as readable text.
+      expect(html).toContain('REDACTED');
+    }
   });
 
   it('redacts the whole multi-parameter Authorization header value', () => {

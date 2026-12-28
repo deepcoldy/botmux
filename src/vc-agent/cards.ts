@@ -231,16 +231,6 @@ function escapeMd(text: string | undefined, opts?: { singleLine?: boolean }): st
   return defangUrls(escapeMdLineBlocks(escaped));
 }
 
-function escapeMdPreservingRedacted(text: string, opts?: { singleLine?: boolean }): string {
-  if (!text.includes(REDACTED_PLACEHOLDER)) {
-    return escapeMd(text, opts);
-  }
-  return text
-    .split(REDACTED_PLACEHOLDER)
-    .map(part => escapeMd(part, opts))
-    .join(REDACTED_PLACEHOLDER);
-}
-
 function formatInlineCode(raw: unknown, maxLen?: number): string {
   let clean = stripUnsafeControls(asSafeString(raw), { singleLine: true });
   if (typeof maxLen === 'number') {
@@ -388,7 +378,7 @@ function formatCardError(raw: unknown, opts?: { singleLine?: boolean; maxLen?: n
   const clean = stripUnsafeControls(asSafeString(raw));
   const redacted = redactCardSecrets(clean);
   const bounded = truncateCardText(redacted, opts?.maxLen ?? MAX_ERROR_CHARS);
-  return escapeMdPreservingRedacted(bounded, { singleLine: opts?.singleLine });
+  return escapeMd(bounded, { singleLine: opts?.singleLine });
 }
 
 function hasValidBindingId(value: unknown): boolean {
@@ -1043,7 +1033,7 @@ function consumerProfileDetailMarkdown(
     return [
       `**${escapeMd(truncateCardText(consumerProfileLabel(profile), MAX_AGENT_LABEL_CHARS), { singleLine: true })}**（profile: ${formatInlineCode(profile.id, MAX_MEETING_ID_CHARS)}）`,
       `agent：${escapeMd(truncateCardText(consumerProfileAgentLabel(profile), MAX_AGENT_LABEL_CHARS), { singleLine: true })} · 角色：${formatInlineCode(profile.role, MAX_MEETING_ID_CHARS)} · 回复：${escapeMd(consumerProfileResponseModeLabel(profile))} · 群内形式：${escapeMd(consumerProfileListenerPlacementLabel(profile))} · 受管输出：${escapeMd(consumerProfileSinkLabel(profile))}`,
-      ...(activation ? [`状态：${escapeMdPreservingRedacted(activation, { singleLine: true })}`] : []),
+      ...(activation ? [`状态：${escapeMd(activation, { singleLine: true })}`] : []),
     ].join('\n');
   });
   if (omittedCount > 0) {
