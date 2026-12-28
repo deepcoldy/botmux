@@ -660,14 +660,15 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
   }
 
   let routerPromptMode: SuperAgentRouterPromptMode = 'append';
-  if (obj.routerPromptMode !== undefined) {
+  const rawRouterPromptMode = own(obj, 'routerPromptMode');
+  if (rawRouterPromptMode !== undefined) {
     if (
-      typeof obj.routerPromptMode !== 'string'
-      || !(SUPERAGENT_ROUTER_PROMPT_MODES as readonly string[]).includes(obj.routerPromptMode)
+      typeof rawRouterPromptMode !== 'string'
+      || !(SUPERAGENT_ROUTER_PROMPT_MODES as readonly string[]).includes(rawRouterPromptMode)
     ) {
       return { ok: false, reason: `routerPromptMode 必须是 ${SUPERAGENT_ROUTER_PROMPT_MODES.join(' | ')}` };
     }
-    routerPromptMode = obj.routerPromptMode as SuperAgentRouterPromptMode;
+    routerPromptMode = rawRouterPromptMode as SuperAgentRouterPromptMode;
   }
   if (routerPromptMode === 'replace' && !routerPrompt) {
     return { ok: false, reason: 'routerPromptMode=replace 时必须配置 routerPrompt' };
