@@ -13,6 +13,14 @@ export interface OncallCategory {
   question_type_stage_list?: string[];
 }
 export interface OncallChoices { regions: Record<string, OncallCategory[]> }
+
+/** Defensive filter for persisted choices that may have been corrupted or hand-edited. */
+export function isOncallCategory(value: unknown): value is OncallCategory {
+  return Boolean(value && typeof value === 'object'
+    && Number.isSafeInteger((value as OncallCategory).id)
+    && typeof (value as OncallCategory).name === 'string');
+}
+
 /** The choices API only returns routing keys. Use the display name from Oncall's region list. */
 export function oncallRegionLabel(region: string): string {
   return region === 'cn_all' ? 'CN/所有区域' : region;

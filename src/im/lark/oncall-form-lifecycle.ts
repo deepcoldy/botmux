@@ -4,7 +4,13 @@ import { config } from '../../config.js';
 import { publicReverseProxyBaseUrl } from '../../platform/binding.js';
 import { botmuxOncallFields, botmuxOncallFieldsStructureEqual, extractBotmuxOncallFormValues, serializeBotmuxOncallForm, type BotmuxFormFallbackInfo } from '../../services/oncall-custom-form.js';
 import { readOncallDeploymentEnv } from '../../services/oncall-deployment-config.js';
-import { OncallFormStore, type OncallFormDraft, type OncallNativeSubmissionAttempt } from '../../services/oncall-form-store.js';
+import {
+  MAX_NATIVE_SUBMISSION_ATTEMPTS,
+  normalizeNativeSubmissionAttempts,
+  OncallFormStore,
+  type OncallFormDraft,
+  type OncallNativeSubmissionAttempt,
+} from '../../services/oncall-form-store.js';
 import { createOncallGroup, OncallGroupApiError, oncallGroupTargetFingerprint, sameOncallGroupTarget } from '../../services/oncall-group-client.js';
 import {
   effectiveOncallPolicySnapshot,
@@ -13,7 +19,7 @@ import {
   type ResolvedOncallGroupPolicy,
 } from '../../services/oncall-group-policy.js';
 import { OncallGroupStore, sourceGroupChatId, type OncallGroupSource } from '../../services/oncall-group-store.js';
-import { createNativeOncallLink, readOncallChoices, readOncallWorkflow, validateOncallSelection } from '../../services/oncall-platform.js';
+import { createNativeOncallLink, isOncallCategory, readOncallChoices, readOncallWorkflow, validateOncallSelection } from '../../services/oncall-platform.js';
 import { hostOncallSidebar, isNativeOncallSelectionMarker, oncallSidebarSource } from '../../services/oncall-sidebar-link.js';
 import { logger } from '../../utils/logger.js';
 import type { CardActionData } from './card-handler.js';
@@ -39,7 +45,6 @@ import {
 } from './oncall-handoff.js';
 import { resolveOncallUsername } from './oncall-identity.js';
 
-const MAX_NATIVE_SUBMISSION_ATTEMPTS = 32;
 const MAX_SUBMIT_ERROR_LENGTH = 200;
 const PUBLISH_LOCK_WINDOW_MS = 55 * 60_000;
 const PUBLISH_FUTURE_SKEW_MS = 5 * 60_000;
@@ -64,7 +69,7 @@ function getRegionCategories(
   const regions = draft.choices?.regions;
   if (!regions || typeof regions !== 'object' || !Object.hasOwn(regions, region)) return undefined;
   const list = regions[region];
-  return Array.isArray(list) ? list : undefined;
+  return Array.isArray(list) ? list.filter(isOncallCategory) : undefined;
 }
 
 function parseNativeFormLink(nativeFormLink: string): { fullPageUrl: URL; sourceLocation: string } {
@@ -224,21 +229,7 @@ function recordNativeSubmissionAttempt(
   publicBase: string | null,
   fullPageUrl: URL,
 ): string {
-  const rawAttempts = draft.nativeSubmission?.attempts;
-  const attempts: OncallNativeSubmissionAttempt[] = Array.isArray(rawAttempts)
-    ? rawAttempts.filter(
-      (item): item is OncallNativeSubmissionAttempt => Boolean(
-        item
-        && typeof item === 'object'
-        && typeof item.sourceLocation === 'string'
-        && typeof item.username === 'string'
-        && typeof item.region === 'string'
-        && typeof item.policyFingerprint === 'string'
-        && typeof item.forwardMode === 'string'
-        && Number.isSafeInteger(item.typeId),
-      ),
-    )
-    : [];
+  const attempts: OncallNativeSubmissionAttempt[] = normalizeNativeSubmissionAttempts(draft.nativeSubmission?.attempts);
   const marker = fullPageUrl.searchParams.get('bm_form');
   const sameSelection = (item: OncallNativeSubmissionAttempt) => {
     if (item.sourceLocation === attempt.sourceLocation) return true;
@@ -566,6 +557,13 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
         clearFormSubmissionState(draft);
         delete draft.nativeSubmission;
         persist();
+        // A failed-result card may already have been published and cleared the
+        // close marker. Re-arm it for this explicit cancellation so the closed
+        // draft's afterAck actually replaces the still-interactive card.
+        if (request?.status === 'failed' && request.formClosePending === false
+          && request.attemptId && request.creation?.formId === draft.id) {
+          store.finish(source, { status: 'failed', formClosePending: true }, request.attemptId);
+        }
         return {
           toast: { type: 'info', content: draft.nativeEntry || draft.nativeFormLink ? '已收起本次入口，平台工单不受影响' : '已取消，尚未提交工单' },
           afterAck: () => refreshOncallFormCard(appId, draft.id, owner),

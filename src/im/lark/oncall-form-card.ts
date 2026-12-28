@@ -1,5 +1,5 @@
 import type { OncallFormDraft } from '../../services/oncall-form-store.js';
-import { oncallRegionLabel, type OncallCategory } from '../../services/oncall-platform.js';
+import { isOncallCategory, oncallRegionLabel, type OncallCategory } from '../../services/oncall-platform.js';
 import { ONCALL_FIELD_LIMIT, oncallFieldName, oncallOptionValue } from '../../services/oncall-custom-form.js';
 import { escapeLarkMd } from './dash-card-common.js';
 import { buildOncallGroupColumn } from './oncall-card-actions.js';
@@ -7,12 +7,16 @@ import { buildOncallGroupColumn } from './oncall-card-actions.js';
 // Leave room for the outbound callback stamp and request envelope, as other pickers do.
 export const ONCALL_FORM_CARD_MAX_BYTES = 80_000;
 
-function readRegionChoices(regions: unknown, region: string): { keys: string[]; categories: OncallCategory[] } {
-  if (!regions || typeof regions !== 'object' || Array.isArray(regions)) return { keys: [], categories: [] };
+function readRegionChoices(regions: unknown, region: unknown): { keys: string[]; categories: OncallCategory[]; activeRegion: string } {
+  if (!regions || typeof regions !== 'object' || Array.isArray(regions)) {
+    return { keys: [], categories: [], activeRegion: '' };
+  }
   const record = regions as Record<string, unknown>;
   const keys = Object.keys(record).filter(key => Array.isArray(record[key]));
-  const selected = record[region];
-  return { keys, categories: Array.isArray(selected) ? selected as OncallCategory[] : [] };
+  const activeRegion = typeof region === 'string' && keys.includes(region) ? region : '';
+  const selected = activeRegion ? record[activeRegion] : undefined;
+  const categories = Array.isArray(selected) ? selected.filter(isOncallCategory) : [];
+  return { keys, categories, activeRegion };
 }
 
 /**
@@ -69,6 +73,7 @@ export function buildOncallFormCard(draft: OncallFormDraft): string {
   });
   const regionChoices = readRegionChoices(draft.choices?.regions, draft.region);
   const categories = regionChoices.categories;
+  const activeRegion = regionChoices.activeRegion;
   if (regionChoices.keys.length > 100 || categories.length > 100) throw new Error('当前分类数量超出卡片展示范围，请选择原生侧栏');
   const plainText = (content: string) => ({ tag: 'plain_text', content });
   const cancelBehaviors = [{ type: 'callback', value: value('oncall_group_form_cancel') }];
@@ -172,10 +177,10 @@ export function buildOncallFormCard(draft: OncallFormDraft): string {
   const elements = [
       { tag: 'div', text: { tag: 'plain_text', content: privateIntake ? '请选择问题区域、分类和等级。' : draft.description || '使用当前问题的公开对话作为问题描述' } },
       { tag: 'column_set', flex_mode: 'none', horizontal_spacing: 'default', columns: [
-        select('region', '选择问题区域', regionChoices.keys.map(region => ({ value: region, label: oncallRegionLabel(region) })), draft.region),
+        select('region', '选择问题区域', regionChoices.keys.map(region => ({ value: region, label: oncallRegionLabel(region) })), activeRegion),
         categories.length
           ? select('category', '请选择问题分类', categories.map(category => ({ value: String(category.id), label: category.name })), draft.typeId ? String(draft.typeId) : undefined)
-          : { tag: 'div', text: { tag: 'plain_text', content: draft.region ? '此区域暂无分类，请重新选择' : '请先选择问题区域' } },
+          : { tag: 'div', text: { tag: 'plain_text', content: activeRegion ? '此区域暂无分类，请重新选择' : '请先选择问题区域' } },
         select('priority', '问题等级', [{ value: 'P2', label: 'P2 一般问题' },
           { value: 'P1', label: 'P1 阻塞离线业务／有潜在重大影响' }, { value: 'P0', label: 'P0 用户可感知／阻塞在线业务（谨慎选择）' }], draft.priority),
       ].map(element => ({ tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [element] })) },

@@ -80,6 +80,26 @@ async function closeRecoveredOncallForm(source: OncallGroupSource, owns: () => b
       throw new Error('恢复请求与分类表单不匹配');
     }
     if (current.status === 'failed' && !draft.closed) {
+      if (draft.submittingAttemptId !== current.attemptId) {
+        // The user moved to another selection while this attempt's close
+        // marker was pending. Publish that selection without injecting the
+        // stale attempt's error, then settle cleanup for this request.
+        try {
+          await writeOncallFormDraft(draft, persist, owns);
+          if (owns()) store.finish(source, { status: 'failed', formClosePending: false }, current.attemptId);
+        } catch (error) {
+          const policy = getBot(draft.appId).config.oncallGroup;
+          const groupChatId = sourceGroupChatId(draft.source);
+          const targetMismatch = Boolean(draft.targetFingerprint
+            && !sameOncallGroupTarget(loadRouteTarget(draft.appId, policy, groupChatId), draft.targetFingerprint));
+          if (!oncallCardUnchangeable(error) && classifiedCardPolicy(policy, draft) && !targetMismatch) throw error;
+          draft.closed = true;
+          clearFormSubmissionState(draft, { keepSubmitError: true });
+          persist();
+          await writeOncallFormDraft(draft, persist, owns);
+        }
+        return;
+      }
       draft.formVersion ??= draft.version;
       delete draft.submittingAttemptId;
       draft.submitError ??= '建群失败，请检查表单内容后重试或联系管理员';

@@ -10,6 +10,23 @@ import { nativeFormPolicyMatches, type OncallForwardMode, type OncallGroupPolicy
 import type { OncallCardField } from './oncall-custom-form.js';
 
 const FORM_LIFETIME_MS = 24 * 60 * 60_000;
+export const MAX_NATIVE_SUBMISSION_ATTEMPTS = 32;
+
+export function normalizeNativeSubmissionAttempts(value: unknown): OncallNativeSubmissionAttempt[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((item): item is OncallNativeSubmissionAttempt => Boolean(
+      item
+      && typeof item === 'object'
+      && typeof item.sourceLocation === 'string'
+      && typeof item.username === 'string'
+      && typeof item.region === 'string'
+      && typeof item.policyFingerprint === 'string'
+      && typeof item.forwardMode === 'string'
+      && Number.isSafeInteger(item.typeId),
+    ))
+    .slice(-MAX_NATIVE_SUBMISSION_ATTEMPTS);
+}
 
 export interface OncallNativeSubmissionAttempt extends NativeOncallResultQuery {
   preparedAtMs: number;
@@ -25,12 +42,23 @@ export interface OncallNativeSubmission {
 
 function normalizeNativeSubmission(draft: any): void {
   const submission = draft?.nativeSubmission;
-  if (!submission || Array.isArray(submission.attempts) || typeof submission.sourceLocation !== 'string') return;
-  const { completed, ...attempt } = submission;
-  // The first native-form implementation persisted one slot and took the route
-  // from the draft. Migrate that record without discarding its verified identity.
-  draft.nativeSubmission = { attempts: [{ ...attempt, typeId: draft.typeId, region: draft.region }],
-    ...(completed !== undefined ? { completed } : {}) };
+  if (!submission || typeof submission !== 'object') return;
+  if (!Array.isArray(submission.attempts)) {
+    if (typeof submission.sourceLocation !== 'string') {
+      submission.attempts = [];
+    } else {
+      const { completed, ...attempt } = submission;
+      // The first native-form implementation persisted one slot and took the route
+      // from the draft. Migrate that record without discarding its verified identity.
+      draft.nativeSubmission = { attempts: [{ ...attempt, typeId: draft.typeId, region: draft.region }],
+        ...(completed !== undefined ? { completed } : {}) };
+    }
+  }
+  const attempts = normalizeNativeSubmissionAttempts(draft.nativeSubmission.attempts);
+  if (attempts.length !== draft.nativeSubmission.attempts.length
+    || attempts.some((item, index) => item !== draft.nativeSubmission.attempts[index])) {
+    draft.nativeSubmission.attempts = attempts;
+  }
 }
 
 export interface OncallFormDraft {

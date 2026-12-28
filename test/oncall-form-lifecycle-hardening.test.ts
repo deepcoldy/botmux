@@ -75,6 +75,7 @@ vi.mock('../src/services/oncall-group-client.js', async (importOriginal) => {
 });
 
 import { handleOncallFormAction, openOncallForm } from '../src/im/lark/oncall-form-lifecycle.js';
+import { retryPendingOncallHandoffs } from '../src/im/lark/oncall-recovery.js';
 import { OncallFormStore, type OncallFormDraft } from '../src/services/oncall-form-store.js';
 import { OncallGroupApiError, oncallGroupTargetFingerprint } from '../src/services/oncall-group-client.js';
 import { OncallGroupStore, type OncallGroupSource } from '../src/services/oncall-group-store.js';
@@ -648,6 +649,25 @@ describe('native form link validation, hostedSourceLocation preservation, and at
     expect(current?.sidebarLink?.href).toBe(newHref);
     expect(finalDraft.nativeFormLink).toBe(newHref);
   });
+
+  it('caps oversized persisted attempts when the store reads a draft for recovery', () => {
+    const policyFingerprint = nativeFormPolicyFingerprint(mocks.bot.config.oncallGroup, 'oc_source')!;
+    const existing = openStoredDraft({ typeId: BASE_CATEGORY.id, oncallUsername: 'owner' });
+    const attempts = Array.from({ length: 33 }, (_, index) => ({
+      sourceLocation: `https://oncall.example.test/chat?bm_form=${existing.id}.${index.toString(16).padStart(24, '0')}`,
+      username: 'owner',
+      preparedAtMs: Date.now(),
+      policyFingerprint,
+      forwardMode: 'individual' as const,
+      typeId: BASE_CATEGORY.id,
+      region: 'cn',
+    }));
+    writeDraftToDisk({ ...existing, nativeSubmission: { attempts } } as any);
+
+    const pending = new OncallFormStore(dir).pendingNativeSubmissions(APP_ID);
+    const found = pending.find(draft => draft.id === existing.id);
+    expect(found?.nativeSubmission?.attempts).toHaveLength(32);
+  });
 });
 
 describe('concurrent failure monotonicity and submitError sanitization', () => {
@@ -753,6 +773,98 @@ describe('concurrent failure monotonicity and submitError sanitization', () => {
     await expect(submitResult.afterAck()).rejects.toThrow();
 
     expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(true);
+  });
+
+  it('retires the card when cancellation follows a published failure card with cleared marker', async () => {
+    mocks.bot.config.oncallGroup = {
+      enabled: true,
+      chatIds: ['oc_source'],
+      flowMode: 'classify',
+      formDisplay: 'thread_card',
+      customFormMode: 'botmux',
+      forwardMode: 'none',
+    };
+
+    const existing = openStoredDraft({
+      typeId: BASE_CATEGORY.id,
+      botmuxFields: [{ key: 'summary', label: '问题描述', type: 'input', required: true }],
+      formVersion: 0,
+    });
+    let rejectCreation!: (err: unknown) => void;
+    mocks.createOncallGroupOverride = () => new Promise((_resolve, reject) => {
+      rejectCreation = reject;
+    });
+
+    const submitResult = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_botmux_submit', existing, { formValue: { oncall_field_0: 'hello issue' } }),
+      APP_ID,
+    );
+    rejectCreation(new OncallGroupApiError(false, 422, 'http'));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await expect(submitResult.afterAck()).rejects.toThrow();
+    expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(false);
+
+    const cancelResult = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_cancel', readDraftFromDisk(APP_ID, existing.id)),
+      APP_ID,
+    );
+    expect(cancelResult.toast.type).toBe('info');
+    await cancelResult.afterAck!();
+
+    const closed = readDraftFromDisk(APP_ID, existing.id);
+    expect(closed.closed).toBe(true);
+    const lastCard = String(mocks.update.mock.calls.filter(call => call[1] === existing.messageId).at(-1)![2]);
+    expect(lastCard).not.toContain('选择问题区域');
+    expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(false);
+  });
+
+  it('does not inject the stale failure banner during recovery after the user changed selection', async () => {
+    mocks.bot.config.oncallGroup = {
+      enabled: true,
+      chatIds: ['oc_source'],
+      flowMode: 'classify',
+      formDisplay: 'thread_card',
+      customFormMode: 'botmux',
+      forwardMode: 'none',
+    };
+
+    const existing = openStoredDraft({
+      typeId: BASE_CATEGORY.id,
+      botmuxFields: [{ key: 'summary', label: '问题描述', type: 'input', required: true }],
+      formVersion: 0,
+    });
+    let rejectCreation!: (err: unknown) => void;
+    mocks.createOncallGroupOverride = () => new Promise((_resolve, reject) => {
+      rejectCreation = reject;
+    });
+
+    const submitResult = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_botmux_submit', existing, { formValue: { oncall_field_0: 'hello issue' } }),
+      APP_ID,
+    );
+    rejectCreation(new OncallGroupApiError(false, 422, 'http'));
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    const beforeSwitch = readDraftFromDisk(APP_ID, existing.id);
+    await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_category', beforeSwitch, { option: String(SECOND_CATEGORY.id) }),
+      APP_ID,
+    );
+    mocks.update.mockImplementation(async (_appId: string, messageId: string) => {
+      if (messageId === existing.messageId) throw new Error('patch failed');
+    });
+    await expect(submitResult.afterAck()).rejects.toThrow();
+    expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(true);
+
+    mocks.update.mockResolvedValue(undefined);
+    await retryPendingOncallHandoffs(APP_ID);
+
+    const recovered = readDraftFromDisk(APP_ID, existing.id);
+    expect(recovered.submitError).toBeUndefined();
+    const lastCard = String(mocks.update.mock.calls.filter(call => call[1] === existing.messageId).at(-1)![2]);
+    expect(lastCard).toContain(SECOND_CATEGORY.name);
+    expect(lastCard).not.toContain('建群失败，请检查表单内容');
+    expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(false);
   });
 
   it('sanitizes non-OncallGroupApiError into generic copy and strips control chars / bounds length on OncallGroupApiError', async () => {
@@ -1009,6 +1121,22 @@ describe('context binding fail-closed, prototype-key resilience, and publishStar
     );
     expect(corruptedPriority.toast.type).toBe('info');
     await expect(corruptedPriority.afterAck!()).resolves.toBeUndefined();
+
+    const invalidElements = readDraftFromDisk(APP_ID, existing.id) as any;
+    invalidElements.choices = {
+      regions: { cn: [null, { id: 34, name: 'valid-category' }, { id: '35', name: 'string-id' }] },
+    };
+    invalidElements.region = 'cn';
+    writeDraftToDisk(invalidElements);
+    const invalidPriority = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_priority', readDraftFromDisk(APP_ID, existing.id), { option: 'P1' }),
+      APP_ID,
+    );
+    expect(invalidPriority.toast.type).toBe('info');
+    await expect(invalidPriority.afterAck!()).resolves.toBeUndefined();
+    const invalidCard = String(mocks.update.mock.calls.filter(call => call[1] === existing.messageId).at(-1)![2]);
+    expect(invalidCard).toContain('valid-category');
+    expect(invalidCard).not.toContain('string-id');
   });
 
   it.each([
