@@ -1398,7 +1398,13 @@ describe('#2062 cross-replica terminal routing', () => {
       control: new TerminalControlManager({ secret: SECRET, audit: { append() {} } }),
     });
     await expect(get(port, '/s/dormant-local/')).resolves.toBe('200:local-daemon-proxy');
-    expect((await fetch(`http://127.0.0.1:${port}/s/unknown/`)).status).toBe(403);
+    const anonymousMissing = await fetch(`http://127.0.0.1:${port}/s/unknown/`);
+    expect(anonymousMissing.status).toBe(403);
+    expect(anonymousMissing.headers.get('content-type')).toContain('text/html');
+    expect(await anonymousMissing.text()).toContain('data-botmux-terminal-status="forbidden"');
+    const anonymousHead = await fetch(`http://127.0.0.1:${port}/s/unknown/`, { method: 'HEAD' });
+    expect(anonymousHead.status).toBe(403);
+    expect(await anonymousHead.text()).toBe('');
     signedIn = true;
     const missing = await fetch(`http://127.0.0.1:${port}/s/unknown/`);
     expect(missing.status).toBe(200);

@@ -155,15 +155,28 @@ function terminalRootPageNavigation(req: IncomingMessage, url: URL): boolean {
   return target !== null && (target.rest === '/' || target.rest.startsWith('/?'));
 }
 
-function terminalNotFoundPage(req: IncomingMessage, res: ServerResponse): void {
-  const body = terminalStatusHtml('not-found');
-  res.writeHead(200, {
+function terminalStatusPage(
+  req: IncomingMessage,
+  res: ServerResponse,
+  kind: 'not-found' | 'forbidden',
+  status: 200 | 403,
+): void {
+  const body = terminalStatusHtml(kind);
+  res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
     'referrer-policy': 'no-referrer',
     'content-length': Buffer.byteLength(body),
   });
   res.end(req.method === 'HEAD' ? undefined : body);
+}
+
+function terminalNotFoundPage(req: IncomingMessage, res: ServerResponse): void {
+  terminalStatusPage(req, res, 'not-found', 200);
+}
+
+function terminalForbiddenPage(req: IncomingMessage, res: ServerResponse): void {
+  terminalStatusPage(req, res, 'forbidden', 403);
 }
 
 function socketError(socket: Duplex, status: number, message: string): void {
@@ -370,8 +383,8 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
         terminalNotFoundPage(req, res);
       } else if (prepared && rootPage) {
         // Without a signed-in actor, "missing" and "not allowed" must remain
-        // indistinguishable; otherwise a 200/403 pair reveals session existence.
-        plainError(res, 403, 'terminal access denied');
+        // indistinguishable; render the same HTML status family as the daemon.
+        terminalForbiddenPage(req, res);
       } else {
         plainError(res, 404, 'session terminal not available');
       }
@@ -405,8 +418,10 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
       } else {
         if (prepared.actor && !prepared.actor.anonymous && terminalRootPageNavigation(req, url)) {
           terminalNotFoundPage(req, res);
+        } else if (terminalRootPageNavigation(req, url)) {
+          terminalForbiddenPage(req, res);
         } else {
-          plainError(res, terminalRootPageNavigation(req, url) ? 403 : 404, 'session terminal not available');
+          plainError(res, 404, 'session terminal not available');
         }
         return;
       }

@@ -133,8 +133,9 @@ describe('F1 — 休眠会话仍能从 dashboard 前门冷启终端', () => {
       webPort: null,
     }]);
 
-    await expect(frontDoor(aggregator, 'sess-persisted-active'))
-      .resolves.toBe('403:terminal access denied');
+    const response = await frontDoor(aggregator, 'sess-persisted-active');
+    expect(response.startsWith('403:')).toBe(true);
+    expect(response).toContain('data-botmux-terminal-status="forbidden"');
     expect(wakeCalls).toBe(0);
   });
 });
