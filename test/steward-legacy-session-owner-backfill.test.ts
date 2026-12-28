@@ -43,7 +43,7 @@ import {
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import { StewardHostService } from '../src/core/steward/service.js';
 import * as workerPool from '../src/core/worker-pool.js';
-import { runStewardCommand, type StewardCommandDeps } from '../src/cli/steward-command.js';
+import { hasLegacySessionOwnerRecoveryHint, runStewardCommand, type StewardCommandDeps } from '../src/cli/steward-command.js';
 
 const APP = 'cli_steward_legacy';
 const CHAT = 'oc_steward_legacy';
@@ -375,12 +375,12 @@ describe('legacy steward owner durable backfill and IPC recovery', () => {
 });
 
 describe('owner_identity_unavailable CLI diagnosis', () => {
-  function cliFixture() {
+  function cliFixture(details: Record<string, unknown> = {}) {
     let stdout = '';
     let stderr = '';
     const deps: StewardCommandDeps = {
       resolveSession: async () => ({ sessionId: 'sess_steward', ipcPort: 1234 }),
-      post: async () => Response.json({ ok: false, error: 'owner_identity_unavailable' }, { status: 403 }),
+      post: async () => Response.json({ ok: false, error: 'owner_identity_unavailable', ...details }, { status: 403 }),
       readFile: () => '',
       readStdin: async () => '',
       write: text => { stdout += text; },
@@ -389,16 +389,29 @@ describe('owner_identity_unavailable CLI diagnosis', () => {
     return { deps, stdout: () => stdout, stderr: () => stderr };
   }
 
-  it('keeps JSON unchanged and gives an actionable legacy-session hint in human mode', async () => {
-    const human = cliFixture();
-    expect(await runStewardCommand(['sessions'], human.deps)).toBe(1);
-    expect(human.stderr()).toContain('旧版创建的存量会话');
-    expect(human.stderr()).toContain('主人本人在管家群直接发一条消息');
-    expect(human.stderr()).toContain('不代表平台授权过期');
+  it('selects the legacy recovery hint only by the session-ownerless reason and preserves JSON details', async () => {
+    const ownerless = { error: 'owner_identity_unavailable', reason: 'session_owner_unavailable' };
+    expect(hasLegacySessionOwnerRecoveryHint(ownerless)).toBe(true);
+    expect(hasLegacySessionOwnerRecoveryHint({ error: 'owner_identity_unavailable' })).toBe(false);
+    expect(hasLegacySessionOwnerRecoveryHint({ error: 'owner_identity_unavailable', reason: 'current_owner_unavailable' })).toBe(false);
 
-    const json = cliFixture();
+    const human = cliFixture({ reason: 'session_owner_unavailable' });
+    const otherFailure = cliFixture();
+    expect(await runStewardCommand(['sessions'], human.deps)).toBe(1);
+    expect(await runStewardCommand(['sessions'], otherFailure.deps)).toBe(1);
+    // Behavior contract: the structured ownerless reason selects an additional
+    // recovery path; unrelated identity failures do not inherit that path.
+    expect(human.stderr()).not.toEqual(otherFailure.stderr());
+
+    const json = cliFixture({ reason: 'session_owner_unavailable' });
     expect(await runStewardCommand(['sessions', '--json'], json.deps)).toBe(1);
-    expect(JSON.parse(json.stdout())).toEqual({ ok: false, error: 'owner_identity_unavailable', status: 403 });
+    expect(JSON.parse(json.stdout())).toEqual({
+      ok: false, error: 'owner_identity_unavailable', reason: 'session_owner_unavailable', status: 403,
+    });
     expect(json.stderr()).toBe('');
+
+    const otherJson = cliFixture();
+    expect(await runStewardCommand(['sessions', '--json'], otherJson.deps)).toBe(1);
+    expect(JSON.parse(otherJson.stdout())).toEqual({ ok: false, error: 'owner_identity_unavailable', status: 403 });
   });
 });

@@ -54,13 +54,12 @@ export function directLarkHumanMessageSender(
   return { openId, ...(unionId ? { unionId } : {}) };
 }
 
-/** Pure ownership decision shared by the admission check and the durable CAS. */
-export function planLegacyStewardSessionOwnerBackfill(input: {
-  session: Pick<Session, 'chatId' | 'ownerOpenId' | 'ownerUnionId'>;
+function directOwnerEvidence(input: {
+  session: Pick<Session, 'chatId'>;
   chatId: string;
   sender: VerifiedDirectOwnerSender | undefined;
   authority: StewardOwnerAuthority;
-}): StewardOwnerBackfillPatch | undefined {
+}): { openId: string; unionId?: string } | undefined {
   const { session, chatId, sender, authority } = input;
   if (!sender || authority.steward?.enabled !== true
     || chatId !== authority.steward.chatId || session.chatId !== chatId) return undefined;
@@ -68,17 +67,52 @@ export function planLegacyStewardSessionOwnerBackfill(input: {
   if (!configuredOwner.openId || sender.openId !== configuredOwner.openId) return undefined;
   if (sender.unionId && configuredOwner.unionId && sender.unionId !== configuredOwner.unionId) return undefined;
   const unionId = sender.unionId ?? configuredOwner.unionId;
+  return { openId: configuredOwner.openId, ...(unionId ? { unionId } : {}) };
+}
+
+/** Pure ownership decision shared by the admission check and the durable CAS. */
+export function planLegacyStewardSessionOwnerBackfill(input: {
+  session: Pick<Session, 'chatId' | 'ownerOpenId' | 'ownerUnionId'>;
+  chatId: string;
+  sender: VerifiedDirectOwnerSender | undefined;
+  authority: StewardOwnerAuthority;
+}): StewardOwnerBackfillPatch | undefined {
+  const { session } = input;
+  const evidence = directOwnerEvidence(input);
+  if (!evidence) return undefined;
+  const { openId, unionId } = evidence;
 
   if (session.ownerOpenId) {
     // A persisted principal is authoritative. Only its missing union_id may be
     // completed; neither a different open_id nor an existing union_id changes.
-    if (session.ownerOpenId !== configuredOwner.openId || session.ownerUnionId || !unionId) return undefined;
+    if (session.ownerOpenId !== openId || session.ownerUnionId || !unionId) return undefined;
     return { ownerOpenId: session.ownerOpenId, ownerUnionId: unionId };
   }
   // A union-only row is already bound and must continue through the ordinary
   // mismatch fence rather than acquiring a potentially different open_id.
   if (session.ownerUnionId) return undefined;
-  return { ownerOpenId: sender.openId, ...(unionId ? { ownerUnionId: unionId } : {}) };
+  return { ownerOpenId: openId, ...(unionId ? { ownerUnionId: unionId } : {}) };
+}
+
+/**
+ * Validate an already-persisted owner against a fresh direct-owner event and
+ * current authority. This is the no-op/commit-outcome reconciliation path: a
+ * missing new patch does not prove that the live daemon snapshot is current.
+ */
+export function verifiedLegacyStewardSessionOwner(input: {
+  session: Pick<Session, 'chatId' | 'ownerOpenId' | 'ownerUnionId'>;
+  chatId: string;
+  sender: VerifiedDirectOwnerSender | undefined;
+  authority: StewardOwnerAuthority;
+}): StewardOwnerBackfillPatch | undefined {
+  const evidence = directOwnerEvidence(input);
+  const { session } = input;
+  if (!evidence || !session.ownerOpenId || session.ownerOpenId !== evidence.openId) return undefined;
+  if (session.ownerUnionId && evidence.unionId && session.ownerUnionId !== evidence.unionId) return undefined;
+  return {
+    ownerOpenId: session.ownerOpenId,
+    ...(session.ownerUnionId ? { ownerUnionId: session.ownerUnionId } : {}),
+  };
 }
 
 export type StewardOwnerSessionMutation = <T>(

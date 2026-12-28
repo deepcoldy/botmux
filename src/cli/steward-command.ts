@@ -220,6 +220,10 @@ function printHuman(body: Record<string, unknown>, write: (text: string) => void
   }
 }
 
+export function hasLegacySessionOwnerRecoveryHint(body: Record<string, unknown>): boolean {
+  return body.error === 'owner_identity_unavailable' && body.reason === 'session_owner_unavailable';
+}
+
 export async function runStewardCommand(argv: string[], deps: StewardCommandDeps): Promise<number> {
   const write = deps.write ?? (text => process.stdout.write(text));
   const writeError = deps.writeError ?? (text => process.stderr.write(text));
@@ -235,7 +239,7 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
   const emit = (body: Record<string, unknown>, error = false): void => {
     if (parsed.value.json) write(`${JSON.stringify(body, null, 2)}\n`);
     else if (error) {
-      const actionableHint = body.error === 'owner_identity_unavailable'
+      const actionableHint = hasLegacySessionOwnerRecoveryHint(body)
         ? '\n当前管家会话未记录主人身份（常见于旧版创建的存量会话）；由主人本人在管家群直接发一条消息，或开启新会话，即可自动补齐。这不代表平台授权过期。'
         : body.error === 'mention_identity_unavailable'
         ? '\n提及的 ou_ 无法换算为 union_id；请改用同租户 user_id 或同开发商 on_ union_id。'
@@ -269,6 +273,7 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
         ok: false,
         error: typeof result.error === 'string' ? result.error : `http_${response.status}`,
         status: response.status,
+        ...(typeof result.reason === 'string' ? { reason: result.reason } : {}),
         ...(typeof result.authorizeUrl === 'string' ? { authorizeUrl: result.authorizeUrl } : {}),
         // A malformed/empty HTTP body is not a daemon verdict. For an owner
         // send the provider may already have accepted the POST, so fail

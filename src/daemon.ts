@@ -88,6 +88,7 @@ import { stewardTaskBoardCardOn, stewardTaskHintsOn } from './core/decision-boar
 import {
   backfillLegacyStewardSessionOwnerFromVerifiedMessage,
   directLarkHumanMessageSender,
+  verifiedLegacyStewardSessionOwner,
 } from './core/steward/legacy-session-owner-backfill.js';
 import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
 import { onSessionTaskEvent } from './core/session-task-events.js';
@@ -31630,12 +31631,45 @@ function maybeBackfillLegacyStewardSessionOwner(args: {
   if (!ds || ds.larkAppId !== ctx.larkAppId) return;
   const readAuthority = () => {
     const bot = getBot(ctx.larkAppId).config;
-    const unionId = bot.ownerUnionId
-      ?? readBotAdminUnions(config.session.dataDir, ctx.larkAppId, bot.allowedUsers)?.owner;
+    const openId = getOwnerOpenId(ctx.larkAppId);
+    const sameOwnerUnion = (unionId: string | undefined): string | undefined => openId && unionId
+      && ownerUnionIdVerdict(ctx.larkAppId, openId, unionId) === 'match' ? unionId : undefined;
+    // Owner fallback may select a different allowlist principal after an
+    // explicit owner is removed or inconsistent. A leftover ownerUnionId is
+    // same-person evidence only when the app's own resolution proves the match.
+    const configuredUnion = sameOwnerUnion(bot.ownerUnionId);
+    // The snapshot fingerprint covers allowedUsers, not which explicit owner
+    // was current when it was published. It must pass the same current-openId
+    // check: a stale snapshot may still name the removed owner's union.
+    const snapshotUnion = sameOwnerUnion(
+      readBotAdminUnions(config.session.dataDir, ctx.larkAppId, bot.allowedUsers)?.owner,
+    );
+    // Both sources, when present, are tied to openId. Disagreement is not
+    // evidence that either union belongs to the sender, so fail closed here.
+    const unionId = configuredUnion && snapshotUnion && configuredUnion !== snapshotUnion
+      ? undefined : configuredUnion ?? snapshotUnion;
     return {
       steward: bot.steward,
-      configuredOwner: { openId: getOwnerOpenId(ctx.larkAppId), ...(unionId ? { unionId } : {}) },
+      configuredOwner: { openId, ...(unionId ? { unionId } : {}) },
     };
+  };
+  const reconcileCommittedOwner = (): boolean => {
+    const fresh = sessionStore.getSessionFresh(ds.session.sessionId);
+    if (!fresh || fresh.status !== 'active'
+      || (fresh.larkAppId !== undefined && fresh.larkAppId !== ctx.larkAppId)) return false;
+    const owner = verifiedLegacyStewardSessionOwner({
+      session: fresh, chatId: ds.chatId, sender, authority: readAuthority(),
+    });
+    if (!owner) return false;
+    const changed = ds.ownerOpenId !== owner.ownerOpenId
+      || ds.session.ownerOpenId !== owner.ownerOpenId
+      || ds.session.ownerUnionId !== owner.ownerUnionId;
+    // Converge from the durable row, not from whether this call happened to
+    // return a new patch. Existing workers remain frozen; later reforks use ds.
+    ds.session.ownerOpenId = owner.ownerOpenId;
+    ds.session.ownerUnionId = owner.ownerUnionId;
+    ds.ownerOpenId = owner.ownerOpenId;
+    return changed;
   };
   try {
     const patch = backfillLegacyStewardSessionOwnerFromVerifiedMessage({
@@ -31646,9 +31680,23 @@ function maybeBackfillLegacyStewardSessionOwner(args: {
       readAuthority,
       mutate: sessionStore.mutateOwnedSessionsAtomically,
     });
-    if (patch) logger.info(`[steward] backfilled legacy session owner from verified owner inbound: session=${ds.session.sessionId}`);
+    if (patch) {
+      ds.ownerOpenId = patch.ownerOpenId;
+      logger.info(`[steward] backfilled legacy session owner from verified owner inbound: session=${ds.session.sessionId}`);
+    } else if (reconcileCommittedOwner()) {
+      logger.info(`[steward] reconciled legacy session owner from durable row: session=${ds.session.sessionId}`);
+    }
   } catch (error) {
-    logger.warn(`[steward] legacy session owner backfill was not committed: session=${ds.session.sessionId} error=${error instanceof Error ? error.message : String(error)}`);
+    // A store can fail after committing. Treat the result as unknown and only
+    // converge when a fresh durable row still matches current direct evidence.
+    logger.warn(`[steward] legacy session owner backfill outcome was not confirmed: session=${ds.session.sessionId} error=${error instanceof Error ? error.message : String(error)}`);
+    try {
+      if (reconcileCommittedOwner()) {
+        logger.warn(`[steward] reconciled legacy session owner after unconfirmed backfill: session=${ds.session.sessionId}`);
+      }
+    } catch (reconcileError) {
+      logger.warn(`[steward] legacy session owner reconciliation failed: session=${ds.session.sessionId} error=${reconcileError instanceof Error ? reconcileError.message : String(reconcileError)}`);
+    }
   }
 }
 
