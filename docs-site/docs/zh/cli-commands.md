@@ -339,6 +339,7 @@ botmux autostart status   # 查看状态
 | 命令 | 说明 |
 |------|------|
 | `botmux session rename "<标题>"` | 改**当前会话**的标题，Dashboard 和 `/sessions` 列表立即更新。飞书群名、话题名不变。建议写成「类型｜具体事项」，最长 200 字 |
+| `botmux session rotate --handoff-file <文件>` | 为**当前话题会话**提交交接内容并发出确认卡。会话发起人或管理员点「换新会话」后，当前会话在本轮结束后关闭，话题里下一条消息开启新会话并载入交接内容。仅支持话题会话 |
 | `botmux chat rename <新群名> [--proactive]` | 改当前会话所在**飞书群**的群名（话题群里改的是整个群，所有成员可见）。`--proactive` 表示 AI 主动改名，10 分钟内只改一次 |
 | `botmux top-notice set <message_id>` | 把当前群里的一条消息设为群置顶。只能在群会话里用，或用 `--chat-id` 指定群 |
 | `botmux slash "/命令"` | 等 CLI 空闲后，向本会话的 CLI 注入一条原生斜杠命令（如 `/compact`），见下方说明 |

@@ -43,6 +43,7 @@ function evaluate(text: string, scope: Record<string, any>): any {
       // answer overlap probes do not exercise compact ownership; resolve it to
       // "no compact block" instead of calling an undefined global.
       if (key === 'compactBlocksNativeTurn') return () => false;
+      if (key === 'rememberBridgeTurnUsageSeq' || key === 'noteBridgeTurnCompleted') return () => {};
       return (globalThis as any)[key];
     },
     set: (target, key, value) => { target[key as string] = value; return true; },

@@ -272,7 +272,10 @@ export function startDurableReplicaPoolRuntime(
       ...(gcResumeControlKey ? { startAfterControlKey: gcResumeControlKey } : {}),
       isCancelled: () => stopped,
     }).then(result => {
-      if (result.skippedReason === undefined && result.abortedReason === undefined) {
+      // A lease-loss/cancellation abort still returns the last safely handled
+      // cursor; persist it so the next pass resumes instead of rescanning from
+      // the beginning. Only the "occupied" early return carries no cursor.
+      if (result.skippedReason === undefined) {
         gcResumeNodeKey = result.nextNodeStateKey;
         gcResumeControlKey = result.nextControlStateKey;
       }

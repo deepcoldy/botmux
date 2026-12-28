@@ -7168,7 +7168,7 @@ export async function handleCommand(
 
       case '/schedule': {
         const scheduleArgs = message.content.replace(/^\/schedule\s*/i, '');
-        const chatId = ds?.chatId!;
+        const chatId = (ds?.chatId ?? message.chatId)!;
         const scheduleKnownPeerBot = !!larkAppId
           && message.senderId !== getBot(larkAppId).botOpenId
           && isKnownPeerBot(config.session.dataDir, larkAppId, message.senderId);
@@ -7227,7 +7227,7 @@ export async function handleCommand(
       }
 
       case '/role': {
-        const chatId = ds?.chatId;
+        const chatId = ds?.chatId ?? message.chatId;
         if (!chatId || !larkAppId) {
           await sessionReply(rootId, t('role.no_chat', undefined, loc));
           break;
@@ -8564,7 +8564,7 @@ export async function handleCommand(
         const args = message.content.replace(/^\/oncall\s*/i, '').trim();
         const [sub, ...rest] = args.length > 0 ? args.split(/\s+/) : [];
         const appId = larkAppId ?? ds?.larkAppId;
-        const chatId = ds?.chatId;
+        const chatId = ds?.chatId ?? message.chatId;
 
         // Bot Memory's around-coordinator can make these writes throw
         // BotMemoryError (e.g. 409 lock_timeout, 500 state_write_failed) while

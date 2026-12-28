@@ -18,7 +18,7 @@ import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
-import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { buildReplyConsoleUrl, buildReplyTraceUrl } from './core/dashboard-url.js';
 import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-guard.js';
 /**
  * CLI entry point for botmux.
@@ -47,6 +47,7 @@ import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-g
  *   botmux top-notice set <message_id> — set one message as the current Lark chat top notice
  *   botmux delete <id>    — close a session by ID prefix
  *   botmux delete all     — close all active sessions
+ *   botmux session rotate --handoff-file <file> — ask a person to confirm switching this topic to a new session
  *   botmux autostart enable|disable|status — manage boot-time autostart (launchd / user systemd / Windows Task Scheduler)
  *   botmux whiteboard status|enable|disable|current|list|read|update|write — local project whiteboard
  *   botmux lark-openapi show|set|clear — brand-scoped OpenAPI origins with live transport reload
@@ -8432,7 +8433,7 @@ async function requestReplyCardCorrection(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -9038,6 +9039,51 @@ async function cmdChatManager(argv: string[]): Promise<void> {
   const body: any = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }));
   if (response.ok && body?.ok) console.log(JSON.stringify(body));
   else { console.error(JSON.stringify(body)); process.exitCode = 1; }
+}
+
+/** `botmux session rotate --handoff-file <文件>`：为**自己这张**会话登记交接内容并
+ *  发出确认卡。命令成功只代表卡片已送达；切换由卡片上的真人点击触发，见
+ *  docs/session-rotate.md。 */
+async function cmdSessionRotate(argv: string[]): Promise<void> {
+  const { readSessionRotateHandoff, SESSION_ROTATE_USAGE } = await import('./cli/session-rotate.js');
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(SESSION_ROTATE_USAGE);
+    return;
+  }
+  const input = readSessionRotateHandoff(argv);
+  if (!input.ok) {
+    console.error(`✗ ${input.error}\n${SESSION_ROTATE_USAGE}`);
+    process.exitCode = 2;
+    return;
+  }
+  const ctx = findAncestorSessionContext();
+  if (!ctx?.sessionId) {
+    console.error(JSON.stringify({ ok: false, error: 'missing_session_context' }));
+    process.exitCode = 1;
+    return;
+  }
+  let discoveredPort: number | undefined;
+  try { discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort; } catch { /* isolated */ }
+  const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
+  if (!ipcPort) {
+    console.error(JSON.stringify({ ok: false, error: 'daemon_offline' }));
+    process.exitCode = 1;
+    return;
+  }
+  let response: Response;
+  try { response = await postSessionCliIpc(ipcPort, ctx.sessionId, 'rotate', { handoff: input.handoff }); }
+  catch {
+    console.error(JSON.stringify({ ok: false, error: 'daemon_unreachable' }));
+    process.exitCode = 1;
+    return;
+  }
+  const body = await response.json().catch(() => ({})) as { ok?: boolean; error?: string };
+  if (!response.ok || !body.ok) {
+    console.error(JSON.stringify({ ok: false, error: body.error ?? `http_${response.status}` }));
+    process.exitCode = 1;
+    return;
+  }
+  console.log(JSON.stringify({ ...body, note: '确认卡已送达。请正常结束本轮，不要等待点击；确认后由 daemon 关闭本会话。' }));
 }
 
 const SESSION_RENAME_USAGE = '用法: botmux session rename "<标题>"（只改当前会话；会话自动识别，不接受 --session-id 等参数指定其他会话）';
@@ -9693,13 +9739,15 @@ async function readReplyCardRenderSnapshotForSend(
     }
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
+  const traceUrl = buildReplyTraceUrl(session.sessionId);
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
   const contextSharing = session.chatType === 'group'
     ? groupContextSharingStatus(larkAppId, session.chatId, resolveDataDir()) : undefined;
   return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
     resolveNamedSessionTitle(session)),
     ...(contextSharing ? { contextSharing } : {}),
-    ...(consoleUrl ? { consoleUrl } : {}) };
+    ...(consoleUrl ? { consoleUrl } : {}),
+    ...(traceUrl ? { traceUrl } : {}) };
 }
 
 /**
@@ -29275,6 +29323,10 @@ switch (command) {
     // other session subcommand stays in cli/session-command.ts.
     if (process.argv[3] === 'rename') {
       await cmdSessionRename(process.argv.slice(4));
+      break;
+    }
+    if (process.argv[3] === 'rotate') {
+      await cmdSessionRotate(process.argv.slice(4));
       break;
     }
     const { cmdSession } = await import('./cli/session-command.js');

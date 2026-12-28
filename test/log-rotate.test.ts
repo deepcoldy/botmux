@@ -2,7 +2,7 @@ import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, statSync, rmSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { rotateLogIfNeeded, openRotatedAppendLog, DEFAULT_LOG_MAX_BYTES } from '../src/utils/log-rotate.js';
+import { rotateLogIfNeeded, openRotatedAppendLog } from '../src/utils/log-rotate.js';
 
 let dir: string;
 beforeEach(() => {
@@ -50,10 +50,6 @@ describe('rotateLogIfNeeded', () => {
     const p = join(dir, 'never.log');
     expect(rotateLogIfNeeded(p)).toBe(false);
   });
-
-  it('default limit is a finite positive size', () => {
-    expect(DEFAULT_LOG_MAX_BYTES).toBeGreaterThan(0);
-  });
 });
 
 describe('openRotatedAppendLog', () => {
@@ -91,5 +87,16 @@ describe('openRotatedAppendLog', () => {
     try { writeFileSync(fd, '+new'); } finally { closeSync(fd); }
     expect(readFileSync(nested, 'utf-8')).toBe('old+new');
     expect(existsSync(`${nested}.1`)).toBe(false);
+  });
+
+  it('keeps a small log in place when the default limit is used (maxBytes omitted)', () => {
+    // fleet supervisor / wecom gateway call openRotatedAppendLog without a
+    // limit; a non-positive default would rotate every non-empty log on startup.
+    const p = join(dir, 'daemon-default.log');
+    writeFileSync(p, 'keep-me');
+    const fd = openRotatedAppendLog(p);
+    try { writeFileSync(fd, '-more'); } finally { closeSync(fd); }
+    expect(existsSync(`${p}.1`)).toBe(false);
+    expect(readFileSync(p, 'utf-8')).toBe('keep-me-more');
   });
 });

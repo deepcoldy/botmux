@@ -57,8 +57,10 @@ import {
   bindV3AttemptWorkerFence,
   closeV3ArmedFenceWithoutSpawn,
   closeV3AttemptWorkerFence,
+  persistV3AttemptBackendTarget,
   readV3AttemptWorkerFence,
   removeV3AttemptWorkerFence,
+  type V3ActiveAttemptWorkerFence,
 } from './worker-fence.js';
 import { registerV3EphemeralLarkIdentity, v3EphemeralRunInitiatorOpenId, type V3EphemeralLarkIdentityRegistration } from './ephemeral-lark-identity.js';
 
@@ -505,8 +507,9 @@ async function runNodeWithLogs(
     if (forwardWorkerError) forwardWorkerError(err);
     else deferredWorkerError ??= err;
   });
+  let activeWorkerFence: V3ActiveAttemptWorkerFence | undefined;
   try {
-    bindV3AttemptWorkerFence({
+    activeWorkerFence = bindV3AttemptWorkerFence({
       worker,
       attemptDir: req.attemptDir,
       armed: armedFence,
@@ -877,6 +880,10 @@ async function runNodeWithLogs(
     }
 
     const handleMessage = (event: WorkerEvent): void => {
+      // Outer close also closes contractStore. A delayed target must be fenced
+      // before ingest, not after it, or the closed-store read throws instead of
+      // leaving the already-settled attempt untouched.
+      if (event.type === 'persistent_backend_target' && (settled || outerCloseSeen)) return;
       if (controller && bootstrap && event.type !== 'worker_ipc_ready') {
         if (event.type === 'runtime_binding_started' || event.type === 'runtime_binding') {
           if (!controller.admitsRegistration(event.type, event.bindingId, event.sessionContract, bootstrap.worker)) return;
@@ -924,6 +931,54 @@ async function runNodeWithLogs(
       }
       if (pendingResult) return;
       switch (event.type) {
+        case 'persistent_backend_target': {
+          // The controller has already authenticated the current worker and
+          // generation. Also fence scheduler supersession and outer close: a
+          // delayed report must not mutate or advance a replacement attempt.
+          if (settled || outerCloseSeen) break;
+          let executionCurrent = true;
+          try {
+            executionCurrent = req.isExecutionCurrent?.() !== false;
+          } catch (error) {
+            // The authority check reads the locked workflow journal. A corrupt
+            // journal or I/O failure must fail only this attempt instead of
+            // escaping the IPC listener and taking down the shared daemon.
+            const message = `v3 worker backend target authority check failed: ${error instanceof Error ? error.message : String(error)}`;
+            stderr.writeLine(`[v3] WORKFLOW_BACKEND_TARGET_AUTHORITY_FAILED: ${message}`);
+            finish('fail', 'backend-target-authority-failed', {
+              detail: message,
+              error: { code: 'WORKFLOW_BACKEND_TARGET_AUTHORITY_FAILED', message },
+            });
+            break;
+          }
+          if (!executionCurrent) break;
+          try {
+            if (!event.target) throw new Error('worker supplied no persistent backend target');
+            if (!activeWorkerFence) throw new Error('worker fence is not active');
+            activeWorkerFence = persistV3AttemptBackendTarget({
+              attemptDir: req.attemptDir,
+              expected: activeWorkerFence,
+              target: event.target,
+            });
+          } catch (error) {
+            // Never ACK an unpersisted target: the worker must not start a
+            // backend before the daemon has a durable record of its target.
+            const message = `v3 worker backend target persistence failed: ${error instanceof Error ? error.message : String(error)}`;
+            stderr.writeLine(`[v3] WORKFLOW_BACKEND_TARGET_PERSIST_FAILED: ${message}`);
+            finish('fail', 'backend-target-persist-failed', {
+              detail: message,
+              error: { code: 'WORKFLOW_BACKEND_TARGET_PERSIST_FAILED', message },
+            });
+            break;
+          }
+          // persistId is absent only for compatibility with older workers that
+          // do not wait. New workers receive the exact correlation id, with the
+          // same broken-channel containment as the other control replies.
+          if (event.persistId) {
+            sendWorkerControlMessage(worker, { type: 'persistent_backend_target_ack', persistId: event.persistId });
+          }
+          break;
+        }
         case 'local_process_attestation':
         case 'managed_turn_origin':
         case 'managed_turn_origin_revoked':

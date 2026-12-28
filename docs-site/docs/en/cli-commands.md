@@ -333,6 +333,7 @@ When run inside a botmux session, these commands detect the current session and 
 | Command | Description |
 |------|------|
 | `botmux session rename "<title>"` | Rename the **current session**. Dashboard and the `/sessions` list update immediately. The Lark group name and topic name don't change. Suggested shape: "type \| subject", up to 200 characters |
+| `botmux session rotate --handoff-file <file>` | Submit a handoff for the **current topic session** and post a confirmation card. Once the session initiator or an admin confirms, the session closes after its turn ends and the next message in the topic opens a new session with the handoff loaded. Topic sessions only |
 | `botmux chat rename <new name> [--proactive]` | Rename the **Lark group** hosting the current session (in a topic group this renames the whole group, visible to all members). `--proactive` marks an AI-initiated rename, limited to once per 10 minutes |
 | `botmux top-notice set <message_id>` | Pin one message in the current group as the group top notice. Works only in group sessions, or pass `--chat-id` to pick the group |
 | `botmux slash "/command"` | Once the CLI is idle, inject one native slash command (such as `/compact`) into this session's CLI; see the notes below |

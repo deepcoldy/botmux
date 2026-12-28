@@ -23,6 +23,7 @@ import { prepareLarkToolEnv } from '../src/core/lark-tool-binding.js';
 import { sessionIdentityBinDir } from '../src/core/cli-identity.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
+import type { PersistentBackendTarget } from '../src/adapters/backend/types.js';
 
 // The default factory delegates to self-spawn's spawnWorker, which is the only
 // path that gets the compiled-binary case right. Mock node:child_process so we
@@ -298,6 +299,285 @@ describe('v3 ephemeral pool contract replies survive a broken IPC channel (#5515
   );
 });
 
+describe('v3 ephemeral pool persistent backend target handshake (#6675)', () => {
+  it('durably records the effective tmux target before ACK, then completes the goal orchestration', async () => {
+    const target = { backendType: 'tmux' as const, sessionName: 'bmx-v3-target', socketName: 'v3-private' };
+    // Match worker.ts ordering: this is emitted inside init, after the runtime
+    // reservation starts but BEFORE runtime_binding, CLI spawn, and ready.
+    const worker = new ScriptedWorker({ targetBeforeBinding: { target, persistId: 'persist-current' } });
+    const req = request();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', quiesceMs: 1,
+      cancelGraceMs: 10_000, resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+
+    expect(worker.targetAcks).toEqual([{ persistId: 'persist-current', callback: true }]);
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({
+      phase: 'active', persistentBackendTarget: target,
+    });
+    expect(statSync(join(req.attemptDir, '.worker-fence.json')).mode & 0o777).toBe(0o600);
+
+    worker.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+    worker.emitMessage({ type: 'prompt_ready' });
+    expect(worker.rawInputs).toHaveLength(1);
+    worker.emitMessage({ type: 'final_output', content: 'done', lastUuid: 'u', turnId: 't' });
+    await waitFor(() => worker.kills.includes('SIGTERM'));
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'ok' });
+  });
+
+  it('deduplicates persistence state on retries, accepts a current-worker update, and rejects an old generation', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', cancelGraceMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    const first: PersistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-current', socketName: 'one' };
+
+    worker.emitMessage({ type: 'persistent_backend_target', target: first, persistId: 'same-request' });
+    worker.emitMessage({ type: 'persistent_backend_target', target: first, persistId: 'same-request' });
+    expect(worker.targetAcks.map(ack => ack.persistId)).toEqual(['same-request', 'same-request']);
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({ persistentBackendTarget: first });
+    expect(worker.rawInputs).toEqual([]);
+
+    const updated: PersistentBackendTarget = { ...first, socketName: 'two', socketRoot: join(dir, 'tmux') };
+    worker.emitMessage({ type: 'persistent_backend_target', target: updated, persistId: 'updated-request' });
+    expect(worker.targetAcks.at(-1)?.persistId).toBe('updated-request');
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({ persistentBackendTarget: updated });
+
+    const currentScope = worker.contractScope!;
+    const staleScope = new WorkerSessionEventScope(currentScope.session, {
+      ...currentScope.worker,
+      generation: currentScope.worker.generation - 1,
+    });
+    const staleBinding = staleScope.beginRuntime();
+    staleScope.enterRuntime(staleBinding);
+    const staleContract = staleScope.envelope({ bindingId: staleBinding.bindingId });
+    worker.emit('message', {
+      type: 'persistent_backend_target', persistId: 'stale-request',
+      target: { backendType: 'tmux', sessionName: 'bmx-stale' },
+      sessionContract: {
+        ...staleContract,
+        // Same workerId, older generation, and a fresh sequence: rejection must
+        // be the generation fence rather than workerId or duplicate-event replay.
+        sequence: 10_000,
+        eventId: `${staleScope.worker.workerId}:10000`,
+      },
+    });
+    expect(worker.targetAcks).toHaveLength(3);
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({ persistentBackendTarget: updated });
+    expect(worker.rawInputs).toEqual([]);
+
+    worker.emitMessage({ type: 'claude_exit', code: 0, signal: null });
+    await waitFor(() => worker.kills.includes('SIGTERM'));
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'ok' });
+  });
+
+  it('does not persist or ACK when scheduler authority has moved to another attempt', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    const ac = new AbortController();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', cancelGraceMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode({
+      ...req,
+      cancelSignal: ac.signal,
+      isExecutionCurrent: () => {
+        ac.abort({ kind: 'attemptDrain', drainReason: 'obsoleteAttempt' });
+        return false;
+      },
+    });
+    await worker.waitForInit();
+    worker.emitMessage({
+      type: 'persistent_backend_target', persistId: 'obsolete-attempt',
+      target: { backendType: 'tmux', sessionName: 'bmx-obsolete' },
+    });
+
+    expect(worker.targetAcks).toEqual([]);
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)?.persistentBackendTarget).toBeUndefined();
+    expect(worker.rawInputs).toEqual([]);
+    await waitFor(() => worker.kills.includes('SIGINT'));
+    worker.emitExit(130);
+    await expect(running).resolves.toMatchObject({
+      status: 'cancelled', cancelReason: { kind: 'attemptDrain', drainReason: 'obsoleteAttempt' },
+    });
+  });
+
+  it('contains a throwing scheduler authority check and fails the attempt without ACK', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', cancelGraceMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode({
+      ...req,
+      isExecutionCurrent: () => {
+        throw new Error('v3 journal corrupted at line 1');
+      },
+    });
+    await worker.waitForInit();
+
+    expect(() => worker.emitMessage({
+      type: 'persistent_backend_target', persistId: 'journal-unavailable',
+      target: { backendType: 'tmux', sessionName: 'bmx-journal' },
+    })).not.toThrow();
+    expect(worker.targetAcks).toEqual([]);
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)?.persistentBackendTarget).toBeUndefined();
+    expect(worker.rawInputs).toEqual([]);
+    await waitFor(() => worker.kills.includes('SIGTERM'));
+    worker.emitExit(1);
+    await expect(running).resolves.toMatchObject({
+      status: 'fail',
+      error: { code: 'WORKFLOW_BACKEND_TARGET_AUTHORITY_FAILED' },
+    });
+    expect(readFileSync(join(req.attemptDir, 'stderr.log'), 'utf8'))
+      .toContain('WORKFLOW_BACKEND_TARGET_AUTHORITY_FAILED');
+  });
+
+  it('does not persist or ACK a late target after cancellation', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    const ac = new AbortController();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', cancelGraceMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode({ ...req, cancelSignal: ac.signal });
+    await worker.waitForInit();
+    const current: PersistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-before-cancel' };
+    worker.emitMessage({ type: 'persistent_backend_target', target: current, persistId: 'before-cancel' });
+    ac.abort('operator-cancel');
+    await waitFor(() => worker.kills.includes('SIGINT'));
+
+    worker.emitMessage({
+      type: 'persistent_backend_target', persistId: 'after-cancel',
+      target: { backendType: 'tmux', sessionName: 'bmx-after-cancel' },
+    });
+    expect(worker.targetAcks.map(ack => ack.persistId)).toEqual(['before-cancel']);
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({ persistentBackendTarget: current });
+
+    worker.emitExit(130);
+    await expect(running).resolves.toMatchObject({ status: 'cancelled', cancelReason: 'operator-cancel' });
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({
+      phase: 'closed', persistentBackendTarget: current,
+    });
+  });
+
+  it('does not let a delayed target overwrite an already-claimed outcome', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', cancelGraceMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    const current: PersistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-settled' };
+    worker.emitMessage({ type: 'persistent_backend_target', target: current, persistId: 'before-settled' });
+    worker.emitMessage({ type: 'claude_exit', code: 0, signal: null });
+    await waitFor(() => worker.kills.includes('SIGTERM'));
+
+    worker.emitMessage({
+      type: 'persistent_backend_target', persistId: 'after-settled',
+      target: { backendType: 'tmux', sessionName: 'bmx-late' },
+    });
+    expect(worker.targetAcks.map(ack => ack.persistId)).toEqual(['before-settled']);
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({ persistentBackendTarget: current });
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'ok' });
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({
+      phase: 'closed', persistentBackendTarget: current,
+    });
+  });
+
+  it('ignores a target delivered after outer close without reading the closed contract store', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', cancelGraceMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    const current: PersistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-before-close' };
+    worker.emitMessage({ type: 'persistent_backend_target', target: current, persistId: 'before-close' });
+    worker.emitMessage({ type: 'claude_exit', code: 0, signal: null });
+    await waitFor(() => worker.kills.includes('SIGTERM'));
+    worker.emitExit(0);
+    await expect(running).resolves.toMatchObject({ status: 'ok' });
+
+    expect(() => worker.emitMessage({
+      type: 'persistent_backend_target', persistId: 'after-outer-close',
+      target: { backendType: 'tmux', sessionName: 'bmx-after-close' },
+    })).not.toThrow();
+    expect(worker.targetAcks.map(ack => ack.persistId)).toEqual(['before-close']);
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({
+      phase: 'closed', persistentBackendTarget: current,
+    });
+  });
+
+  it('fails closed without ACK when the durable fence write is unsafe', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', cancelGraceMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    await worker.waitForInit();
+    const fencePath = join(req.attemptDir, '.worker-fence.json');
+    const outside = join(dir, 'outside-fence.json');
+    writeFileSync(outside, readFileSync(fencePath));
+    rmSync(fencePath);
+    symlinkSync(outside, fencePath);
+
+    expect(() => worker.emitMessage({
+      type: 'persistent_backend_target', persistId: 'must-not-ack',
+      target: { backendType: 'tmux', sessionName: 'bmx-not-durable' },
+    })).not.toThrow();
+    await waitFor(() => worker.kills.includes('SIGTERM'));
+    expect(worker.targetAcks).toEqual([]);
+    expect(readFileSync(outside, 'utf8')).not.toContain('bmx-not-durable');
+    worker.emitExit(1);
+    await expect(running).resolves.toMatchObject({
+      status: 'fail', error: { code: 'WORKFLOW_BACKEND_TARGET_PERSIST_FAILED' },
+    });
+    expect(readFileSync(join(req.attemptDir, 'stderr.log'), 'utf8'))
+      .toContain('WORKFLOW_BACKEND_TARGET_PERSIST_FAILED');
+  });
+
+  it.each(['sync-throw', 'async-epipe'] as const)('contains %s while acknowledging a worker that already exited', async (mode) => {
+    const worker = new ScriptedWorker({ targetAckFailure: mode });
+    const req = request();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    let exited = false;
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', cancelGraceMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode(req);
+    try {
+      await worker.waitForInit();
+      const target: PersistentBackendTarget = { backendType: 'tmux', sessionName: 'bmx-epipe' };
+      expect(() => worker.emitMessage({ type: 'persistent_backend_target', target, persistId: 'epipe-request' })).not.toThrow();
+      expect(readV3AttemptWorkerFence(req.attemptDir, req)).toMatchObject({ persistentBackendTarget: target });
+      await sleep(20);
+      expect(unhandled).toEqual([]);
+      worker.emitExit(1);
+      exited = true;
+      await expect(running).resolves.toMatchObject({ status: 'fail' });
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      if (!exited) {
+        worker.emitExit(1);
+        await running;
+      }
+    }
+  });
+});
 describe('v3WorkerBackendType', () => {
   it('follows a tmux daemon and uses hc for every other backend, never inheriting a remote one', () => {
     expect(v3WorkerBackendType('tmux')).toBe('tmux');
@@ -2567,6 +2847,11 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   private readonly initialRuntimeIdentity: RuntimeIdentity;
   /** Mimics ChildProcess.connected; tests can flip it to a closed channel. */
   connected = true;
+  /** When set, emit the target before runtime_binding and resume only on its ACK. */
+  private readonly targetBeforeBinding?: { target: PersistentBackendTarget; persistId: string };
+  private pendingTargetBinding?: ReturnType<WorkerSessionEventScope['beginRuntime']>;
+  /** When set, the target ACK fails like a worker that exited mid-write. */
+  private readonly targetAckFailure?: 'sync-throw' | 'async-epipe';
   /** When set, close IPC fails like a worker that exited mid-write. */
   private readonly closeSendFailure?: 'sync-throw' | 'async-epipe';
   closeRequests = 0;
@@ -2574,6 +2859,8 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   closeCallbacks = 0;
   /** When set, the contract reply IPC fails like a worker that exited mid-write. */
   private readonly contractReplyFailure?: { target: 'reserved' | 'assigned' | 'both'; mode: 'sync-throw' | 'async-epipe' };
+  /** Every persistent_backend_target_ack sent by the pool, with its error sink. */
+  targetAcks: Array<{ persistId: string; callback: boolean }> = [];
   /** Every runtime_contract_* reply sent by the pool, with whether it had an error sink. */
   contractReplies: Array<{ type: string; callback: boolean }> = [];
   init: any;
@@ -2585,12 +2872,16 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
   constructor(opts: {
     autoReadyAfterInit?: boolean;
     initialRuntimeIdentity?: RuntimeIdentity;
+    targetBeforeBinding?: { target: PersistentBackendTarget; persistId: string };
+    targetAckFailure?: 'sync-throw' | 'async-epipe';
     closeSendFailure?: 'sync-throw' | 'async-epipe';
     contractReplyFailure?: { target: 'reserved' | 'assigned' | 'both'; mode: 'sync-throw' | 'async-epipe' };
   } = {}) {
     super();
     this.autoReadyAfterInit = opts.autoReadyAfterInit ?? false;
     this.initialRuntimeIdentity = opts.initialRuntimeIdentity ?? { backend: 'tmux', physicalId: 'fake-worker', proof: 'opaque' };
+    this.targetBeforeBinding = opts.targetBeforeBinding;
+    this.targetAckFailure = opts.targetAckFailure;
     this.closeSendFailure = opts.closeSendFailure;
     this.contractReplyFailure = opts.contractReplyFailure;
   }
@@ -2609,6 +2900,22 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
       }
     }
     const replyType = (msg as any)?.type;
+    if (replyType === 'persistent_backend_target_ack') {
+      const persistId = (msg as any).persistId;
+      this.targetAcks.push({ persistId, callback: typeof callback === 'function' });
+      if (this.targetAckFailure === 'sync-throw') {
+        throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE', errno: -32, syscall: 'write' });
+      }
+      if (this.targetAckFailure === 'async-epipe') {
+        const epipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE', errno: -32, syscall: 'write' });
+        queueMicrotask(() => (typeof callback === 'function' ? callback(epipe) : Promise.reject(epipe)));
+      }
+      if (this.pendingTargetBinding && this.targetBeforeBinding?.persistId === persistId) {
+        const binding = this.pendingTargetBinding;
+        this.pendingTargetBinding = undefined;
+        this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: this.initialRuntimeIdentity });
+      }
+    }
     if (replyType === 'runtime_contract_reserved' || replyType === 'runtime_contract_assigned') {
       const kind = replyType === 'runtime_contract_reserved' ? 'reserved' : 'assigned';
       this.contractReplies.push({ type: replyType, callback: typeof callback === 'function' });
@@ -2629,7 +2936,12 @@ class ScriptedWorker extends EventEmitter implements WorkerHandle {
         const binding = this.contractScope.beginRuntime();
         this.contractScope.enterRuntime(binding);
         this.emitMessage({ type: 'runtime_binding_started', bindingId: binding.bindingId });
-        this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: this.initialRuntimeIdentity });
+        if (this.targetBeforeBinding) {
+          this.pendingTargetBinding = binding;
+          this.emitMessage({ type: 'persistent_backend_target', ...this.targetBeforeBinding });
+        } else {
+          this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: this.initialRuntimeIdentity });
+        }
       }
       this.initResolve?.();
       if (this.autoReadyAfterInit) {

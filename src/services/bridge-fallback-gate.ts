@@ -615,7 +615,7 @@ export function isFinalBridgeSendMarker(marker: Pick<BridgeSendMarker, 'response
  * legacy markers keep their historical credit; a final sent to another chat,
  * another topic, or an orchestrator does not prove the source turn was delivered. */
 export function finalBridgeSendMarkerCoversOwnThread(
-  turn: Pick<BridgeGateInput, 'sessionId' | 'chatId' | 'rootMessageId'>,
+  turn: Pick<BridgeGateInput, 'sessionId' | 'chatId' | 'rootMessageId'> & { turnId?: string },
   marker: BridgeSendMarker,
 ): boolean {
   return isFinalBridgeSendMarker(marker)
@@ -980,19 +980,30 @@ export function attributableSupersededFinalMarkers(
  * explicit final there already answered this turn. Legacy markers predate
  * routing metadata and retain their historical credit. */
 export function bridgeSendMarkerCoversOwnThread(
-  turn: Pick<BridgeGateInput, 'sessionId' | 'chatId' | 'rootMessageId'>,
+  turn: Pick<BridgeGateInput, 'sessionId' | 'chatId' | 'rootMessageId'> & { turnId?: string },
   marker: BridgeSendMarker,
 ): boolean {
   if (marker.deliveryKind === undefined) return true;
   if (turn.chatId && marker.targetChatId && marker.targetChatId !== turn.chatId) {
     return false;
   }
-  if (marker.deliveryKind !== 'current_session_send'
-    && turn.rootMessageId && marker.targetRootMessageId
-    && marker.targetRootMessageId !== turn.rootMessageId) {
+  const rootedTurn = !!turn.rootMessageId && turn.rootMessageId.startsWith('om_');
+  if (turn.rootMessageId && marker.targetRootMessageId
+    && marker.targetRootMessageId !== turn.rootMessageId
+    && (marker.deliveryKind !== 'current_session_send' || rootedTurn)) {
     return false;
   }
-  if (marker.deliveryKind === 'current_session_send') return true;
+  if (marker.deliveryKind === 'current_session_send') {
+    // A rooted topic turn (`om_*`) must not borrow a rootless or top-level
+    // `current_session_send` (e.g. a chat-scope plain send whose
+    // `targetRootMessageId` is omitted or `oc_*`); same-turn receipts
+    // (`marker.turnId === turn.turnId`) and legacy `deliveryKind === undefined`
+    // markers retain their historical credit.
+    if (rootedTurn && !marker.targetRootMessageId) {
+      return !!turn.turnId && marker.turnId === turn.turnId;
+    }
+    return true;
+  }
   // A relay into this exact source session is this conversation's answer even
   // when it has no independently-addressable Lark target.
   if (!marker.targetChatId && marker.targetSessionId
