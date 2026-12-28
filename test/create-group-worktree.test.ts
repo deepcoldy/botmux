@@ -406,6 +406,30 @@ exec /bin/git "$@"
     expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).not.toContain('prunable');
   });
 
+  it('settles deleting with a missing root only from exact stale admin evidence', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    const dataDir = join(tempRoot, 'data');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    const claim = join(tempRoot, '.repo-wt-rmdir-committed.botmux-rollback-test');
+    execFileSync('git', ['-C', repo, 'worktree', 'move', prepared.creation.path, claim]);
+    setBotmuxWorktreeRollback(dataDir, prepared.creation.path, {
+      claim, repo, branch: prepared.creation.branch, identity: prepared.identity, phase: 'deleting', updatedAt: Date.now(),
+    });
+    // Root rmdir committed, but the entries-removed durable write did not.
+    rmSync(claim, { recursive: true, force: false });
+    expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).toContain('prunable');
+
+    await expect(rollbackCreateGroupWorktree(prepared)).resolves.toEqual({ removed: true });
+    expect(findBotmuxWorktreeFor(dataDir, prepared.creation.path)).toBeUndefined();
+    expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).not.toContain('prunable');
+    await expect(rollbackCreateGroupWorktree(prepared)).resolves.toEqual({ removed: true });
+  });
+
   it('does not settle a deleting journal when the whole claim moved elsewhere', async () => {
     const repo = join(tempRoot, 'repo');
     execFileSync('git', ['init', '-b', 'master', repo]);
