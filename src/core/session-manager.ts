@@ -6454,12 +6454,17 @@ export function __resetTerminalMissingDirThrottleForTest(): void {
 type TerminalWakeDirectoryInspection =
   | { status: 'recoverable' }
   | { status: 'missing-working-dir'; dir: string }
+  | { status: 'unsupported' }
   | { status: 'unavailable' };
 
 function inspectTerminalWakeWorkingDir(ds: DaemonSession): TerminalWakeDirectoryInspection {
   // Mirror the production live-worker predicate used by the fork path
   // (`!killed && connected !== false`); a disconnected worker is not serving.
   if (ds.worker && !ds.worker.killed && ds.worker.connected !== false) return { status: 'recoverable' };
+  // ensureTerminalWorkerPort only re-attaches/forks backends with a persistent
+  // target. Remote-runner and other non-suspendable backends can have a live
+  // web terminal while running, but cannot be cold-woken through this route.
+  if (!getSessionPersistentBackendType(ds)) return { status: 'unsupported' };
   let dir: string | undefined;
   try {
     dir = getSessionWorkingDir(ds);
@@ -6482,7 +6487,7 @@ export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undef
 
 /** Rendering and explicit wake need a stronger contract than the legacy passive
  * probe: an unresolvable directory must not produce a button that cannot work. */
-export function terminalWakeRecoveryStatus(ds: DaemonSession): 'recoverable' | 'missing-working-dir' | 'unavailable' {
+export function terminalWakeRecoveryStatus(ds: DaemonSession): 'recoverable' | 'missing-working-dir' | 'unsupported' | 'unavailable' {
   return inspectTerminalWakeWorkingDir(ds).status;
 }
 

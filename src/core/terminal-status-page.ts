@@ -29,6 +29,25 @@ interface TerminalStatusCopy {
   detailKey?: string;
 }
 
+/** Choose the requester's language without consulting session/bot state.
+ * Unauthorized pages must not use the owning bot's locale as an existence
+ * side channel. Unknown languages fall back to the shipped Chinese default. */
+export function localeFromAcceptLanguage(
+  header: string | string[] | undefined,
+): Locale | undefined {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (!raw) return undefined;
+  const preferences = raw
+    .split(',')
+    .map(part => {
+      const [language, ...params] = part.split(';');
+      const quality = Number(params.find(param => param.trim().startsWith('q='))?.trim().slice(2) ?? '1');
+      return { language: language.trim().toLowerCase(), quality: Number.isFinite(quality) ? quality : 1 };
+    })
+    .sort((a, b) => b.quality - a.quality);
+  return preferences[0]?.language.startsWith('en') ? 'en' : undefined;
+}
+
 const STATUS_COPY: Record<TerminalStatusKind, TerminalStatusCopy> = {
   starting: {
     code: 'STARTING',

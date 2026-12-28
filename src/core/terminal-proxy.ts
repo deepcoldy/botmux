@@ -1,7 +1,12 @@
 import { createServer, connect as netConnect, type Server, type Socket } from 'node:net';
 import type { Locale } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
-import { terminalStatusHtml, type TerminalStatusKind, type TerminalSuspendedStatus } from './terminal-status-page.js';
+import {
+  terminalStatusHtml,
+  localeFromAcceptLanguage,
+  type TerminalStatusKind,
+  type TerminalSuspendedStatus,
+} from './terminal-status-page.js';
 import type { TerminalWakeDecision, TerminalWakeIntent, TerminalWakeRequest } from './terminal-wake-policy.js';
 
 /**
@@ -152,6 +157,7 @@ function writeStatusPage(
   method: string,
   rest: string,
   intent: TerminalWakeIntent,
+  documentNavigation: boolean,
   suspended?: TerminalSuspendedStatus,
 ): void {
   const canWake = page === 'wake-form' && (suspended?.recovery ?? 'recoverable') === 'recoverable';
@@ -159,10 +165,12 @@ function writeStatusPage(
   const body = terminalStatusHtml(kind, locale, canWake, canWake ? terminalRootFormAction(rest) : undefined, suspended);
   // A browser navigation must receive the HTML itself: some embedded WebViews
   // replace any 4xx/5xx navigation body with their native error page. Keep the
-  // strict wire error for WS upgrades, unauthorized pages and non-page requests.
-  // An authenticated wake POST that rechecks as non-recoverable is also a form
-  // navigation, so its fresh status page uses 200 rather than being discarded.
-  const browserPage = intent === 'page' || (intent === 'explicit-wake' && page === 'wake-form');
+  // strict wire error for WS upgrades, unauthorized pages, assets/API calls and
+  // non-page requests. An authenticated wake POST that rechecks as
+  // non-recoverable is also a form navigation, so its fresh status page uses 200
+  // rather than being discarded.
+  const browserPage = documentNavigation
+    || (intent === 'explicit-wake' && page === 'wake-form');
   const status = kind !== 'forbidden' && browserPage ? '200 OK' : statusLines[kind];
   const payload =
     `HTTP/1.1 ${status}\r\n` +
@@ -207,6 +215,42 @@ function requestHeaders(headerLines: string[]): Record<string, string | string[]
       : [...(Array.isArray(previous) ? previous : [previous]), value];
   }
   return headers;
+}
+
+/**
+ * Distinguish a terminal document navigation (root and nested extensionless
+ * pages used by WeCom/embedded shells) from assets/API calls. The path rules
+ * cover clients that send a wildcard Accept header; content-negotiation
+ * headers refine the remaining extensionless routes.
+ */
+function isTerminalDocumentRequest(
+  method: string,
+  rest: string,
+  headers: Record<string, string | string[]>,
+): boolean {
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  let pathname: string;
+  try {
+    pathname = new URL(rest, 'http://terminal.local').pathname;
+  } catch {
+    return false;
+  }
+  if (pathname === '/' || pathname.endsWith('/')) return true;
+  if (pathname.startsWith('/api/')) return false;
+  const lastSegment = pathname.slice(pathname.lastIndexOf('/') + 1);
+  if (/\.[a-z0-9]{1,8}$/i.test(lastSegment)) return false;
+
+  const fetchDest = headers['sec-fetch-dest'];
+  if (fetchDest !== undefined) {
+    const dest = Array.isArray(fetchDest) ? fetchDest[0] : fetchDest;
+    if (dest && dest !== 'document' && dest !== 'empty') return false;
+  }
+  const accept = headers.accept;
+  if (accept !== undefined) {
+    const value = Array.isArray(accept) ? accept[0] : accept;
+    if (value && !value.includes('text/html') && !value.includes('*/*')) return false;
+  }
+  return true;
 }
 
 function requestCapability(rest: string): { viewToken?: string; token?: string } {
@@ -341,12 +385,15 @@ export function startTerminalProxy(opts: TerminalProxyOptions): Promise<Terminal
       const isUpgrade = headerLines.some((l) => /^upgrade\s*:/i.test(l));
 
       const capability = requestCapability(parsed.rest);
+      const headers = requestHeaders(headerLines);
       const intent: TerminalWakeIntent = isUpgrade ? 'upgrade'
         : isTerminalWakePost(parsedLine.method, parsed) ? 'explicit-wake'
         : parsedLine.method === 'GET' || parsedLine.method === 'HEAD' ? 'page' : 'other';
+      const documentNavigation = !isUpgrade
+        && isTerminalDocumentRequest(parsedLine.method, parsed.rest, headers);
       resolvePortMaybeWake(
         parsed.sessionId, intent,
-        () => ({ capability, headers: requestHeaders(headerLines), intent }),
+        () => ({ capability, headers, intent }),
       ).then((route) => {
         if (route === 'redirect') {
           redirectAfterWake(client, parsed.rest);
@@ -375,9 +422,12 @@ export function startTerminalProxy(opts: TerminalProxyOptions): Promise<Terminal
           const suspended = route === 'suspended' && intent === 'page'
             ? { ...resolved, readOnly: true }
             : resolved;
+          const pageLocale = route === 'forbidden'
+            ? localeFromAcceptLanguage(headers['accept-language'])
+            : opts.resolveStatusPageLocale?.(parsed.sessionId);
           writeStatusPage(
-            client, route, opts.resolveStatusPageLocale?.(parsed.sessionId), parsedLine.method, parsed.rest,
-            intent, suspended,
+            client, route, pageLocale, parsedLine.method, parsed.rest,
+            intent, documentNavigation, suspended,
           );
           return;
         }

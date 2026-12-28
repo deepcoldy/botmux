@@ -536,7 +536,9 @@ describe('terminal proxy — authenticate before waking (#2004)', () => {
       authorizeStatusPage: () => false,
       authorizeWake: () => decision,
     });
-    const denied = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/`);
+    const denied = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/`, {
+      headers: { 'accept-language': 'en' },
+    });
     expect(denied.status).toBe(403);
     expect(await denied.text()).toContain('Terminal link expired');
 
@@ -710,5 +712,41 @@ describe('terminal proxy — suspended reason and recovery', () => {
     expect(html).toContain('data-recovery="missing-working-dir"');
     expect(html).not.toContain('<form');
     expect(wakes).toBe(1);
+  });
+
+  it.each(['/xterm.js', '/api/state'] as const)(
+    'keeps the strict error status for non-document GET %s',
+    async (path) => {
+      proxy = await startTerminalProxy({
+        port: 0, host: '127.0.0.1',
+        resolvePort: () => undefined,
+        ensureWorkerPort: async () => undefined,
+        resolveSessionState: () => 'unavailable',
+        authorizeWake: () => 'suspended',
+        resolveSuspendedStatus: () => ({ reason: 'idle_timeout', recovery: 'recoverable' }),
+      });
+      const response = await fetch(`http://127.0.0.1:${proxy.port}/s/s1${path}`);
+      expect(response.status).toBe(503);
+      expect(response.headers.get('content-type')).toContain('text/html');
+      expect(await response.text()).toContain('data-botmux-terminal-status="suspended"');
+
+      const head = await fetch(`http://127.0.0.1:${proxy.port}/s/s1${path}`, { method: 'HEAD' });
+      expect(head.status).toBe(503);
+      expect(await head.text()).toBe('');
+    },
+  );
+
+  it('keeps extensionless nested document navigations readable', async () => {
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      ensureWorkerPort: async () => undefined,
+      resolveSessionState: () => 'starting',
+      authorizeWake: () => 'wake-form',
+      resolveSuspendedStatus: () => ({ reason: 'idle_timeout', recovery: 'recoverable' }),
+    });
+    const response = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/nested/page?token=write`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('<form');
   });
 });

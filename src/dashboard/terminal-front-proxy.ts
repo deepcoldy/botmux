@@ -7,7 +7,7 @@ import {
 import type { Duplex } from 'node:stream';
 import { requestLiteralIp, requestLiteralLoopback } from '../core/loopback-target.js';
 import { isTerminalWakePost, parseTarget } from '../core/terminal-proxy.js';
-import { terminalStatusHtml } from '../core/terminal-status-page.js';
+import { terminalStatusHtml, localeFromAcceptLanguage } from '../core/terminal-status-page.js';
 import { TERMINAL_VIEW_FORWARD_HEADER, TERMINAL_WAKE_HEADER } from '../core/terminal-control-grant.js';
 import { TERMINAL_PLATFORM_READONLY_HINT_HEADER } from '../core/terminal-write-auth.js';
 import type {
@@ -161,11 +161,13 @@ function terminalStatusPage(
   kind: 'not-found' | 'forbidden',
   status: 200 | 403,
 ): void {
-  const body = terminalStatusHtml(kind);
+  const locale = localeFromAcceptLanguage(req.headers['accept-language']);
+  const body = terminalStatusHtml(kind, locale);
   res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
     'referrer-policy': 'no-referrer',
+    'connection': 'close',
     'content-length': Buffer.byteLength(body),
   });
   res.end(req.method === 'HEAD' ? undefined : body);

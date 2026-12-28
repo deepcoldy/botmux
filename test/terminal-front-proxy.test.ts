@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import { PassThrough, type Duplex } from 'node:stream';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -26,6 +26,7 @@ import {
   TERMINAL_CONTROL_HEADER,
   TERMINAL_VIEW_FORWARD_HEADER,
 } from '../src/dashboard/terminal-front-proxy.js';
+import { startTerminalProxy } from '../src/core/terminal-proxy.js';
 import {
   mintTerminalViewCapability,
   terminalViewCapabilityAuthSession,
@@ -1386,6 +1387,67 @@ describe('#2062 cross-replica terminal routing', () => {
     const response = await fetch(`http://127.0.0.1:${port}${path}`, { headers });
     return `${response.status}:${await response.text()}`;
   }
+
+  function rawGet(
+    port: number,
+    path: string,
+    headers: Record<string, string> = {},
+  ): Promise<{ status: number; headers: IncomingMessage['headers']; body: string }> {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', chunk => chunks.push(chunk as Buffer));
+        res.on('end', () => resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  it('anonymous root misses and daemon denials match body, locale and connection header', async () => {
+    const daemon = await startTerminalProxy({
+      port: 0,
+      host: '127.0.0.1',
+      resolvePort: () => undefined,
+      resolveSessionState: () => 'starting',
+      authorizeStatusPage: () => false,
+      // This must be ignored for unauthorized pages: bot locale is session state.
+      resolveStatusPageLocale: () => 'en',
+    });
+    let frontPort = 0;
+    try {
+      frontPort = await front({
+        resolvePort: id => id === 'known-session' ? daemon.port : undefined,
+        resolveActor: () => null,
+        control: {} as any,
+      });
+
+      for (const acceptLanguage of [undefined, 'en-US,en;q=0.9']) {
+        const headers = acceptLanguage ? { 'accept-language': acceptLanguage } : {};
+        const unknown = await rawGet(frontPort, '/s/unknown-session/', headers);
+        const known = await rawGet(frontPort, '/s/known-session/', headers);
+        expect(unknown.status).toBe(403);
+        expect(known.status).toBe(403);
+        expect(unknown.headers['content-type']).toBe(known.headers['content-type']);
+        expect(unknown.headers['connection']).toBe('close');
+        expect(known.headers['connection']).toBe('close');
+        expect(unknown.body).toBe(known.body);
+        expect(unknown.body).toContain('data-botmux-terminal-status="forbidden"');
+        if (acceptLanguage) expect(unknown.body).toContain('<html lang="en">');
+        else expect(unknown.body).toContain('<html lang="zh-CN">');
+      }
+    } finally {
+      await daemon.close();
+      // The front server is tracked by this describe's afterEach; give its
+      // keep-alive-free sockets a moment to close before teardown.
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  });
 
   it('single replica renders only a missing root document, while assets and non-navigation methods stay 404', async () => {
     const local = await serve('local-daemon-proxy');

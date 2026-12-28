@@ -121,6 +121,12 @@ describe('terminalWakeMissingWorkingDir — fresh recovery check', () => {
     // contract converts this ignorance into a non-actionable status.
     expect(terminalWakeMissingWorkingDir(ds)).toBeUndefined();
   });
+
+  it('marks a backend without a persistent target unsupported for cold wake', () => {
+    state.backendType = undefined;
+    const ds = makeDs();
+    expect(terminalWakeRecoveryStatus(ds)).toBe('unsupported');
+  });
 });
 
 describe('ensureTerminalWorkerPort — pane probe', () => {
