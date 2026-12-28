@@ -144,8 +144,8 @@ export class SessionHistoryCardCache {
   /** Last revision per message, retained independently of the payload entry.
    *  Metadata is bounded and fail-closed if its own LRU slot is reclaimed. */
   private readonly revisions = new Map<string, number>();
-  /** Intentional card writes/invalidations only. Resolved history backfills must
-   *  not look like a newer remote write to an in-flight callback retry. */
+  /** Intentional card writes/invalidations plus resolutions that prove a newer
+   *  remote messageUpdateTime. Routine history backfills never advance it. */
   private readonly writeRevisions = new Map<string, number>();
   /**
    * App/chat metadata of the most recently invalidated snapshot per message.
@@ -308,8 +308,8 @@ export class SessionHistoryCardCache {
     return revision;
   }
 
-  /** Monotonic intentional-write generation for card-action retry fencing.
-   *  Unlike peekRevision(), resolved-only history writes never advance it. */
+  /** Monotonic write generation for card-action retry fencing. A resolved read
+   *  advances it only when its messageUpdateTime proves a newer remote version. */
   peekWriteRevision(messageId: string): number {
     const known = this.writeRevisions.get(messageId);
     if (known !== undefined) {
@@ -375,6 +375,11 @@ export class SessionHistoryCardCache {
     }
 
     const previous = this.entries.get(messageId);
+    const resolvedRemoteAdvanced = mode === 'resolved'
+      && previous?.messageUpdateTime !== undefined
+      && meta?.messageUpdateTime !== undefined
+      && Number.isFinite(meta.messageUpdateTime)
+      && meta.messageUpdateTime > previous.messageUpdateTime;
     const mergedCardId = meta?.cardId ?? previous?.cardId;
     const mergedAppId = meta?.larkAppId ?? previous?.larkAppId;
     const mergedChatId = meta?.chatId ?? previous?.chatId;
@@ -397,7 +402,9 @@ export class SessionHistoryCardCache {
     };
     this.entries.set(messageId, stored);
     this.rememberRevision(messageId, stored.rev);
-    if (mode === 'action') this.rememberWriteRevision(messageId, ++this.writeRevisionCounter);
+    if (mode === 'action' || resolvedRemoteAdvanced) {
+      this.rememberWriteRevision(messageId, ++this.writeRevisionCounter);
+    }
     this.totalBytes += bytes;
     if (mergedCardId) {
       this.cardIdToMessageId.delete(mergedCardId);

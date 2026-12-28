@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import { peekCardSnapshotRevision, peekCardSnapshotWriteRevision, recordResolvedCardSnapshot } from '../src/dashboard/session-history-card-cache.js';
+import { peekCardSnapshotRevision, peekCardSnapshotWriteRevision, recordCardSnapshot, recordResolvedCardSnapshot } from '../src/dashboard/session-history-card-cache.js';
 
 function loadDispatcherSeams(): {
   shapeCardActionResult: (result: any) => any;
@@ -161,6 +161,36 @@ describe('card action deferred update routing', () => {
       await vi.advanceTimersByTimeAsync(20);
       expect(await pending).toBeUndefined();
       expect(seams.calls.token).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('still cancels the lock retry when resolved history observes a newer remote version', async () => {
+    const seams = loadDispatcherSeams();
+    seams.calls.token.mockRejectedValueOnce(new Error('msg: [card action is lock], code: 11310'));
+    const messageId = 'om_newer_remote_version_during_lock';
+    const data = { ...click, context: { open_message_id: messageId } };
+    recordCardSnapshot(messageId, JSON.stringify({
+      schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'v1' }] },
+    }), { messageUpdateTime: 100 });
+
+    vi.useFakeTimers();
+    try {
+      const pending = seams.patchTimedOutCardActionResult('app', data, {
+        deferredCard: { type: 'raw', data: { schema: '2.0', body: { elements: [] } } },
+      }).then(() => undefined as unknown, err => err as unknown);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seams.calls.token).toHaveBeenCalledTimes(1);
+
+      const expectedRevision = peekCardSnapshotRevision(messageId);
+      expect(recordResolvedCardSnapshot(messageId, JSON.stringify({
+        schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'v2' }] },
+      }), { messageUpdateTime: 200 }, expectedRevision)).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await pending).toBeInstanceOf(Error);
+      expect(seams.calls.token).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
     }
