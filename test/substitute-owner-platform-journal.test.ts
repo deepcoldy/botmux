@@ -1,0 +1,220 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { sendSubstituteOwnerFinal, type SubstituteOwnerFinalInput } from '../src/core/substitute-owner-reply.js';
+import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
+import { outputSnapshot } from '../src/services/universal-output-handoff.js';
+
+const EFFECT_OPTIONS = { idempotentProvider: 'lark-send-as-user' as const };
+const BASE = {
+  bot: { larkAppId: 'cli_target', larkAppSecret: 'unused', plugins: [], substituteMode: { replyAsOwner: true } },
+  global: { plugins: [], personalSubstitute: { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const } },
+  ownerPolicy: { personal: true as const, transport: 'platform' as const, personalOwner: { unionId: 'on_owner' } },
+  sessionId: 'session-platform',
+  chatId: 'oc_group',
+  target: { mode: 'plain' as const, chatId: 'oc_group' },
+  text: 'frozen answer',
+  clientRequestId: 'stable-platform-turn',
+};
+
+function grant() {
+  return {
+    ok: true as const,
+    value: {
+      tool: 'lark-cli' as const, unionId: 'on_owner', expiresAt: Date.now() + 60_000,
+      variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'user-token-fixture' },
+      grantedScopes: ['im:message.send_as_user'],
+    },
+  };
+}
+
+describe('platform owner idempotent journal recovery', () => {
+  const directories: string[] = [];
+  const journals: OutputDeliveryJournal[] = [];
+
+  function directory(): string {
+    const value = mkdtempSync(join(tmpdir(), 'botmux-owner-idempotent-journal-'));
+    directories.push(value);
+    return value;
+  }
+  function journal(dir: string): OutputDeliveryJournal {
+    const value = new OutputDeliveryJournal(dir, 'cli_target');
+    journals.push(value);
+    return value;
+  }
+  function record(db: OutputDeliveryJournal) {
+    const output = {
+      type: 'final_output' as const, sessionId: 'session-platform', turnId: 'om_turn',
+      lastUuid: 'owner-platform-uuid', content: 'frozen answer',
+    };
+    return db.accept(outputSnapshot('cli_target', output), {
+      kind: 'im', context: {} as any, chatId: 'oc_group', chatType: 'group',
+    });
+  }
+  function dispatch(post: ReturnType<typeof vi.fn>, patch: Partial<SubstituteOwnerFinalInput> = {}) {
+    const deps = { requestGrant: vi.fn(async () => grant()), post };
+    const run = (effectHooks: OutputProviderEffectHooks) => sendSubstituteOwnerFinal({
+      ...BASE, ...patch, platform: deps, effectHooks,
+    });
+    return { deps, run };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    for (const db of journals.splice(0)) {
+      try { db.close(); } catch { /* already closed by the test */ }
+    }
+    for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('resumes the same request after a lease handoff while rejecting the stale owner', async () => {
+    const dir = directory();
+    const first = journal(dir);
+    const saved = record(first);
+    expect(first.claim(saved.id, 'old-owner')).toBe(true);
+    const post = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'ECONNRESET' }))
+      .mockResolvedValue({ status: 200, json: { code: 0, data: { message_id: 'om_recovered' } } });
+    const sender = dispatch(post);
+    await expect(first.effect(saved.id, 'old-owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS))
+      .rejects.toMatchObject({ code: 'lark_send_network' });
+
+    // A replacement process claims the expired lease without waiting for the
+    // old process to close its SQLite handle.
+    const recovered = journal(dir);
+    expect(recovered.claim(saved.id, 'new-owner', Date.now() + 61_000)).toBe(true);
+    await expect(first.effect(saved.id, 'old-owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS))
+      .rejects.toThrow('output_effect_authority_changed');
+    expect(post).toHaveBeenCalledOnce();
+    await expect(recovered.effect(saved.id, 'new-owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS))
+      .resolves.toEqual({ messageId: 'om_recovered' });
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(post.mock.calls[1][1])).toBe(JSON.stringify(post.mock.calls[0][1]));
+    expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_recovered')).toBe(true);
+  });
+
+  it('adopts a receipt committed while the replacement is still preparing', async () => {
+    const dir = directory();
+    const first = journal(dir);
+    const saved = record(first);
+    expect(first.claim(saved.id, 'old-owner')).toBe(true);
+    let resolveOld!: (value: { status: number; json: unknown }) => void;
+    const post = vi.fn()
+      .mockImplementationOnce(() => new Promise<{ status: number; json: unknown }>(resolve => { resolveOld = resolve; }));
+    const oldDeps = { requestGrant: vi.fn(async () => grant()), post };
+    const oldRun = (effectHooks: OutputProviderEffectHooks) => sendSubstituteOwnerFinal({
+      ...BASE, platform: oldDeps, effectHooks,
+    });
+    const oldEffect = first.effect(saved.id, 'old-owner', 'substitute-owner-final', oldRun, () => {}, EFFECT_OPTIONS);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+
+    const recovered = journal(dir);
+    expect(recovered.claim(saved.id, 'new-owner', Date.now() + 61_000)).toBe(true);
+    let releaseGrant!: () => void;
+    const grantGate = new Promise<void>(resolve => { releaseGrant = resolve; });
+    const newDeps = {
+      requestGrant: vi.fn(async () => {
+        await grantGate;
+        return grant();
+      }),
+      post,
+    };
+    const newRun = (effectHooks: OutputProviderEffectHooks) => sendSubstituteOwnerFinal({
+      ...BASE, platform: newDeps, effectHooks,
+    });
+    const newEffect = recovered.effect(saved.id, 'new-owner', 'substitute-owner-final', newRun, () => {}, EFFECT_OPTIONS);
+    await vi.waitFor(() => expect(newDeps.requestGrant).toHaveBeenCalledOnce());
+
+    resolveOld({ status: 200, json: { code: 0, data: { message_id: 'om_committed' } } });
+    await expect(oldEffect).resolves.toEqual({ messageId: 'om_committed' });
+    releaseGrant();
+
+    await expect(newEffect).resolves.toEqual({ messageId: 'om_committed' });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_committed')).toBe(true);
+  });
+
+  it.each([
+    { label: 'body', patch: { text: 'changed answer' } },
+    { label: 'target', patch: { chatId: 'oc_other' } },
+    { label: 'uuid', patch: { clientRequestId: 'another-request' } },
+  ])('fails closed when a replay changes the $label', async ({ patch }) => {
+    const db = journal(directory());
+    const saved = record(db);
+    expect(db.claim(saved.id, 'owner')).toBe(true);
+    const post = vi.fn().mockRejectedValue(Object.assign(new Error('offline'), { code: 'ECONNRESET' }));
+    const first = dispatch(post);
+    await expect(db.effect(saved.id, 'owner', 'substitute-owner-final', first.run, () => {}, EFFECT_OPTIONS))
+      .rejects.toMatchObject({ code: 'lark_send_network' });
+    const changed = dispatch(post, patch);
+    await expect(db.effect(saved.id, 'owner', 'substitute-owner-final', changed.run, () => {}, EFFECT_OPTIONS))
+      .rejects.toThrow('output_effect_unknown');
+    expect(post).toHaveBeenCalledOnce();
+  });
+
+  it('requires an explicit channel opt-in even when the sender supplies a native identity', async () => {
+    const db = journal(directory());
+    const saved = record(db);
+    expect(db.claim(saved.id, 'owner')).toBe(true);
+    const post = vi.fn().mockResolvedValue({ status: 200, json: { code: 0, data: { message_id: 'om_unsafe' } } });
+    const sender = dispatch(post);
+    await expect(db.effect(saved.id, 'owner', 'substitute-owner-final', sender.run))
+      .rejects.toThrow('output_effect_unknown');
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it.each(['attempts', 'window'] as const)('bounds persisted retries by %s', async budget => {
+    vi.useFakeTimers();
+    const db = journal(directory());
+    const saved = record(db);
+    expect(db.claim(saved.id, 'owner', Date.now(), 120_000)).toBe(true);
+    const post = vi.fn().mockResolvedValue({ status: 503, json: { code: 503 } });
+    const sender = dispatch(post);
+    const invoke = () => db.effect(saved.id, 'owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS);
+    await expect(invoke()).rejects.toMatchObject({ code: 'lark_send_http_503' });
+    if (budget === 'attempts') {
+      await expect(invoke()).rejects.toMatchObject({ code: 'lark_send_http_503' });
+      await expect(invoke()).rejects.toMatchObject({ code: 'lark_send_http_503' });
+    } else {
+      await vi.advanceTimersByTimeAsync(61_000);
+    }
+    await expect(invoke()).rejects.toThrow('output_effect_retry_exhausted');
+    expect(post).toHaveBeenCalledTimes(budget === 'attempts' ? 3 : 1);
+    // Exhaustion is rejected before another grant or provider-side preparation.
+    expect(sender.deps.requestGrant).toHaveBeenCalledTimes(budget === 'attempts' ? 3 : 1);
+  });
+
+  it('does not let a late old-process response overwrite the recovered receipt', async () => {
+    const dir = directory();
+    const first = journal(dir);
+    const saved = record(first);
+    expect(first.claim(saved.id, 'old-owner')).toBe(true);
+    let resolveOld!: (value: { status: number; json: unknown }) => void;
+    let resolveNew!: (value: { status: number; json: unknown }) => void;
+    const post = vi.fn()
+      .mockImplementationOnce(() => new Promise<{ status: number; json: unknown }>(resolve => { resolveOld = resolve; }))
+      .mockImplementationOnce(() => new Promise<{ status: number; json: unknown }>(resolve => { resolveNew = resolve; }));
+    const sender = dispatch(post);
+    const oldEffect = first.effect(saved.id, 'old-owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+
+    const recovered = journal(dir);
+    expect(recovered.claim(saved.id, 'new-owner', Date.now() + 61_000)).toBe(true);
+    const newEffect = recovered.effect(saved.id, 'new-owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS);
+    // The replacement has rotated the persisted token and its POST is still in
+    // flight. Only this ordering distinguishes token fencing from the simpler
+    // already-delivered state fence.
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    const oldRejection = expect(oldEffect).rejects.toThrow('output_effect_receipt_conflict');
+    resolveOld({ status: 200, json: { code: 0, data: { message_id: 'om_old' } } });
+    await oldRejection;
+    resolveNew({ status: 200, json: { code: 0, data: { message_id: 'om_new' } } });
+    await expect(newEffect).resolves.toEqual({ messageId: 'om_new' });
+    await expect(recovered.effect(saved.id, 'new-owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS))
+      .resolves.toEqual({ messageId: 'om_new' });
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_new')).toBe(true);
+    expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_old')).toBe(false);
+  });
+});

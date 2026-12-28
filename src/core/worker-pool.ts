@@ -1,4 +1,6 @@
 import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../utils/codex-app-steerable.js';
+import { effectiveReadOnlyToolOptions } from './read-only-tool-options.js';
+import { frozenReadOnlyWorkerInitFields } from './bot-read-only-admission.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -209,8 +211,9 @@ import { modelPinMatchesCli, modelPinView, retainPinEffort, samePinModel, valida
 import { sessionPromptInjection, type PromptInjection } from './prompt-injection.js';
 import { SessionPromptInjectionUpdater } from './session-prompt-injection-update.js';
 import { zeroPromptInjectionUnsupportedReason } from './zero-prompt-support.js';
-import { inheritSessionLaunchConfiguration } from './session-launch-inheritance.js';
+import { inheritSessionLaunchConfiguration, sessionRuntimeAnchorForVisibleTarget } from './session-launch-inheritance.js';
 import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { fileSandboxOnlyMode } from '../adapters/cli/file-sandbox-mode.js';
 /**
  * Worker pool — manages forking, killing, and lifecycle of worker processes.
  * Extracted from daemon.ts for modularity.
@@ -295,6 +298,7 @@ import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isPersonalSubstituteTurn, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
+import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
@@ -479,9 +483,18 @@ import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
   cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
-import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
+import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, interruptSupersededTurnReplyCard, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
 import { computeLarkProgressRateLimitBackoffMs, isLarkRateLimitOrCooldownError } from '../im/lark/api-gate.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
+import {
+  codexAppSupersededHeadMatchesSuccessor,
+  frozenReplyContextForTurnOrigin,
+  frozenReplyTargetForTurnOrigin,
+  hasSupersededSameConversationFollowUpWithStores,
+  isSupersededFinalDeliveryEligible,
+  scopeCodexAppSteerPolicyForSession,
+  turnHasOwnDurableFinal,
+} from './superseded-turn-origin.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
@@ -538,7 +551,7 @@ import {
 } from './remote-final-redelivery-ack.js';
 import { normalizeReplyFooter, resolveReplyFooterPolicy, selectFooterUsageFields, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { measureReplyTiming, replyFooterPresentation, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
-import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
+import { buildDashboardUrl, buildReplyConsoleUrl, buildReplyTraceUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
 import {
   TraexModelLoadCache,
@@ -614,7 +627,7 @@ import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from '../im/lark
 import { resolveWorkflowEntryLink } from './workflow-entry-link.js';
 import { beginFinalOutputDelivery, onFinalOutputDeliverySettled, waitForTurnFinalOutputDeliveryDrain } from './final-output-delivery-drain.js';
 import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
-import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnBlocked, isTurnOutcomeExcluded, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
+import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnBlocked, isTurnOutcomeExcluded, latestTurnOutcomeStatus, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
 import { noteNextStepDirectSubmit } from './reply-card-turn-ownership.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
 import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
@@ -1323,6 +1336,7 @@ export function getDaemonReplyCardRenderSnapshot(
     durationMs: options.finalTiming?.durationMs, completed: options.finalTiming !== undefined, nowMs: Date.now(),
   }) : undefined;
   const consoleUrl = buildReplyConsoleUrl();
+  const traceUrl = buildReplyTraceUrl(ds.session.sessionId);
   const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId);
   if (options.replyModel) {
     usage.model = options.replyModel;
@@ -1335,7 +1349,7 @@ export function getDaemonReplyCardRenderSnapshot(
     footerSessionNameForTurn(ds, footerPrefs, options.footerTurnId ?? options.turnId)),
     ...footerContextSharingForTurn(ds, options.footerTurnId ?? options.turnId),
     ...(remoteReplyCardCanStop(ds) ? { remoteInterrupt: true } : {}),
-    ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
+    ...(consoleUrl ? { consoleUrl } : {}), ...(traceUrl ? { traceUrl } : {}), ...(timing ? { timing } : {}) };
 }
 
 function sessionModelPinView(ds: DaemonSession): ReturnType<typeof modelPinView> {
@@ -1758,6 +1772,7 @@ import {
   recoveryOutcomeI18nKey,
   RecoveryNoticeOutbox,
   addTurnNotice,
+  recoveryNoticeExpired,
   recoveryNoticeRetryDelayMs,
   recoveryNoticeSendNeverLanded,
   recoveryNoticeSendOutcomeUnknown,
@@ -1786,7 +1801,7 @@ import {
   type ReadonlyTaskContinuationDispatch,
   type ReadonlyTaskContinuationState,
 } from '../services/readonly-task-continuation.js';
-import { turnRetryOffer, shouldNotifyTurnFailure } from '../services/turn-failure-notice.js';
+import { isSupersededByNewerInputFailure, turnRetryOffer, shouldNotifyTurnFailure } from '../services/turn-failure-notice.js';
 import { isBotMentionEntry, knownBotOpenIdsFromCrossRef, type BotMentionEntry } from '../utils/bot-routing.js';
 import { emitSessionLifecycleHook, emitSessionStateTransitionHook } from '../services/session-lifecycle-hooks.js';
 import { offerSessionTagOnSpawn } from '../services/session-tag.js';
@@ -3185,10 +3200,10 @@ function guardRecoveredImOutput(ds: DaemonSession, control: OutputDeliveryContro
   return { ...control, owns: () => {
     try { check(); return control.owns(); } catch { return false; }
   },
-    effect: (key, dispatch) => control.effect(key, hooks => {
+    effect: (key, dispatch, options) => control.effect(key, hooks => {
       check();
       return dispatch({ ...hooks, beforeProviderEffect: () => { check(); hooks.beforeProviderEffect(); } });
-    }) };
+    }, options) };
 }
 
 function assertFrozenImDeliveryAllowed(ds: DaemonSession, sink: Extract<OutputSink, { kind: 'im' }>): void {
@@ -5119,6 +5134,7 @@ export function buildSessionTurnFailedCard(
     retryable?: boolean;
     providerRetryAt?: Date;
     repeatedFailures?: number;
+    hasSameConversationFollowUp?: boolean;
   },
 ): string {
   const botCfg = getBot(ds.larkAppId).config;
@@ -5128,6 +5144,9 @@ export function buildSessionTurnFailedCard(
     status: opts.status,
     ...(opts.errorCode !== undefined ? { errorCode: opts.errorCode } : {}),
     ...(opts.retryable !== undefined ? { retryable: opts.retryable } : {}),
+    ...(opts.hasSameConversationFollowUp !== undefined
+      ? { hasSameConversationFollowUp: opts.hasSameConversationFollowUp }
+      : {}),
   });
   // The worker read this turn back from the transcript: nothing but the error
   // answered it, so nothing ran — re-sending it as it was is safe, and the
@@ -5346,6 +5365,7 @@ const turnNoticeOutbox = new RecoveryNoticeOutbox<ReturnType<typeof setTimeout>,
   cancel: timer => clearTimeout(timer),
   log: (level, message) => logger[level](`[turn-notice] ${message}`),
   retryable: turnNoticeSendRetryable,
+  requirePreSendPersist: true,
 });
 
 function turnNoticeHost(ds: DaemonSession): RecoveryNoticeHost<TurnNoticeRecord> {
@@ -5356,18 +5376,55 @@ function turnNoticeHost(ds: DaemonSession): RecoveryNoticeHost<TurnNoticeRecord>
     update: (uuid, mutate) => {
       const record = find(uuid);
       if (!record) return undefined;
+      const beforeTurnNotices = structuredClone(ds.session.turnNotices);
+      const beforeLastFailureCard = ds.session.lastFailureCard ? { ...ds.session.lastFailureCard } : undefined;
+      const beforeDeliveredIds = ds.session.deliveredFailureCardTurnIds ? [...ds.session.deliveredFailureCardTurnIds] : undefined;
+      const beforeUncertainIds = ds.session.uncertainFailureCardTurnIds ? [...ds.session.uncertainFailureCardTurnIds] : undefined;
       mutate(record);
-      sessionStore.updateSession(ds.session);
-      return find(uuid);
+      if (record.kind === 'turn_failure' && record.turnId) {
+        if (record.delivery.state === 'delivered' && record.delivery.messageId) {
+          recordDeliveredFailureCard(ds, record.turnId, record.delivery.messageId);
+        } else if (record.delivery.state === 'abandoned' && record.delivery.uncertainSince !== undefined) {
+          recordUncertainAbandonedFailureCard(ds, record.turnId);
+        }
+      }
+      try {
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        ds.session.turnNotices = beforeTurnNotices;
+        if (beforeLastFailureCard === undefined) delete ds.session.lastFailureCard;
+        else ds.session.lastFailureCard = beforeLastFailureCard;
+        if (beforeDeliveredIds === undefined) delete ds.session.deliveredFailureCardTurnIds;
+        else ds.session.deliveredFailureCardTurnIds = beforeDeliveredIds;
+        if (beforeUncertainIds === undefined) delete ds.session.uncertainFailureCardTurnIds;
+        else ds.session.uncertainFailureCardTurnIds = beforeUncertainIds;
+        throw err;
+      }
+      const settled = find(uuid);
+      if (!settled || settled.delivery.state !== 'pending' || settled.delivery.uncertainSince === undefined) {
+        scheduleDeferredTurnNoticeDrain(ds);
+      }
+      return settled;
     },
-    send: record => requireCallbacks().sessionReply(
-      sessionAnchorId(ds),
-      record.content,
-      record.msgType,
-      ds.larkAppId,
-      record.turnId,
-      { uuid: record.delivery.uuid, sourceSessionId: ds.session.sessionId },
-    ),
+    send: record => {
+      const originReplyTarget = record.replyTarget
+        ?? (record.kind === 'turn_failure' ? frozenReplyTargetForTurnOrigin(ds, record.turnId) : undefined);
+      const originReplyContext = record.replyContext
+        ?? (record.kind === 'turn_failure' ? frozenReplyContextForTurnOrigin(ds, record.turnId) : undefined);
+      return requireCallbacks().sessionReply(
+        sessionAnchorId(ds),
+        record.content,
+        record.msgType,
+        ds.larkAppId,
+        record.turnId,
+        {
+          uuid: record.delivery.uuid,
+          sourceSessionId: ds.session.sessionId,
+          ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
+          ...(originReplyContext ? { replyContext: originReplyContext } : {}),
+        },
+      );
+    },
     canDeliver: () => ordinaryTurnRecoveryStillOwnsSession(ds),
   };
 }
@@ -5375,6 +5432,160 @@ function turnNoticeHost(ds: DaemonSession): RecoveryNoticeHost<TurnNoticeRecord>
 /** Re-arm notices still owed from before a daemon restart or worker respawn. */
 export function resumeTurnNotices(ds: DaemonSession): void {
   turnNoticeOutbox.resume(turnNoticeHost(ds));
+  scheduleDeferredTurnNoticeDrain(ds);
+}
+
+const MAX_DEFERRED_TURN_NOTICES = 32;
+const scheduledDeferredTurnNoticeDrains = new WeakSet<DaemonSession>();
+const deferredTurnNoticeRetryTimers = new WeakMap<DaemonSession, ReturnType<typeof setTimeout>>();
+
+function turnNoticeMatchesIdentity(
+  entry: TurnNoticeRecord,
+  uuid: string,
+  kind: TurnNoticeRecord['kind'],
+  turnId: string | undefined,
+): boolean {
+  return entry.delivery.uuid === uuid
+    || (kind === 'turn_failure' && turnId !== undefined
+      && entry.kind === 'turn_failure' && entry.turnId === turnId);
+}
+
+function isDeferredTurnNoticeAlreadyHandled(ds: DaemonSession, entry: TurnNoticeRecord): boolean {
+  if (entry.kind === 'turn_failure' && entry.turnId) {
+    if (ds.session.lastFailureCard?.turnId === entry.turnId) return true;
+    if (ds.session.deliveredFailureCardTurnIds?.includes(entry.turnId)) return true;
+    if (ds.session.uncertainFailureCardTurnIds?.includes(entry.turnId)) return true;
+  }
+  return ds.session.turnNotices?.some(
+    existing => turnNoticeBlocksNewSend(existing)
+      && turnNoticeMatchesIdentity(existing, entry.delivery.uuid, entry.kind, entry.turnId),
+  ) === true;
+}
+
+function enqueueDeferredTurnNotice(ds: DaemonSession, record: TurnNoticeRecord): void {
+  const now = Date.now();
+  const previousDeferred = ds.session.deferredTurnNotices;
+  const active = (previousDeferred ?? []).filter(entry => !recoveryNoticeExpired(entry, now));
+  if (active.some(entry => turnNoticeMatchesIdentity(entry, record.delivery.uuid, record.kind, record.turnId))) {
+    return;
+  }
+  if (active.length >= MAX_DEFERRED_TURN_NOTICES) {
+    throw new Error('turn_notice_backpressure');
+  }
+  ds.session.deferredTurnNotices = [...active, record];
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch (persistErr) {
+    if (previousDeferred === undefined) delete ds.session.deferredTurnNotices;
+    else ds.session.deferredTurnNotices = previousDeferred;
+    throw persistErr;
+  }
+}
+
+function scheduleDeferredTurnNoticeDrain(ds: DaemonSession, delayMs?: number): void {
+  if ((ds.session.deferredTurnNotices?.length ?? 0) === 0) return;
+  if (!ordinaryTurnRecoveryStillOwnsSession(ds)) return;
+  if (delayMs !== undefined && delayMs > 0) {
+    if (deferredTurnNoticeRetryTimers.has(ds)) return;
+    const timer = setTimeout(() => {
+      deferredTurnNoticeRetryTimers.delete(ds);
+      drainDeferredTurnNotices(ds);
+    }, delayMs);
+    timer.unref?.();
+    deferredTurnNoticeRetryTimers.set(ds, timer);
+    return;
+  }
+  if (scheduledDeferredTurnNoticeDrains.has(ds)) return;
+  scheduledDeferredTurnNoticeDrains.add(ds);
+  queueMicrotask(() => {
+    scheduledDeferredTurnNoticeDrains.delete(ds);
+    drainDeferredTurnNotices(ds);
+  });
+}
+
+function drainDeferredTurnNotices(ds: DaemonSession): void {
+  if (!ordinaryTurnRecoveryStillOwnsSession(ds)) return;
+  const existingTimer = deferredTurnNoticeRetryTimers.get(ds);
+  if (existingTimer !== undefined) {
+    clearTimeout(existingTimer);
+    deferredTurnNoticeRetryTimers.delete(ds);
+  }
+  while (ordinaryTurnRecoveryStillOwnsSession(ds)) {
+    const queue = ds.session.deferredTurnNotices;
+    if (!queue || queue.length === 0) break;
+    const next = queue[0]!;
+    const rest = queue.slice(1);
+    const now = Date.now();
+    if (recoveryNoticeExpired(next, now) || isDeferredTurnNoticeAlreadyHandled(ds, next)) {
+      const prevDeferred = ds.session.deferredTurnNotices;
+      if (rest.length > 0) ds.session.deferredTurnNotices = rest;
+      else delete ds.session.deferredTurnNotices;
+      try {
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        if (prevDeferred === undefined) delete ds.session.deferredTurnNotices;
+        else ds.session.deferredTurnNotices = prevDeferred;
+        logger.warn(`[${tag(ds)}] Failed to prune settled deferred ${next.kind} notice: `
+          + `${err instanceof Error ? err.message : String(err)}`);
+        scheduleDeferredTurnNoticeDrain(ds, recoveryNoticeRetryDelayMs(1));
+        break;
+      }
+      continue;
+    }
+
+    const attemptStartedAt = Date.now();
+    const promotedRecord: TurnNoticeRecord = {
+      ...next,
+      delivery: {
+        state: 'pending',
+        attempts: 0,
+        uuid: next.delivery.uuid,
+        uncertainSince: attemptStartedAt,
+        nextAttemptAt: attemptStartedAt + recoveryNoticeRetryDelayMs(1),
+      },
+    };
+    const prevTurnNotices = ds.session.turnNotices;
+    const prevDeferred = ds.session.deferredTurnNotices;
+    let nextTurnNotices: TurnNoticeRecord[];
+    try {
+      nextTurnNotices = addTurnNotice(prevTurnNotices, promotedRecord);
+    } catch (capacityErr) {
+      if (capacityErr instanceof Error && capacityErr.message === 'turn_notice_backpressure') {
+        break;
+      }
+      logger.warn(`[${tag(ds)}] Failed to promote deferred ${next.kind} notice: `
+        + `${capacityErr instanceof Error ? capacityErr.message : String(capacityErr)}`);
+      break;
+    }
+    ds.session.turnNotices = nextTurnNotices;
+    if (rest.length > 0) ds.session.deferredTurnNotices = rest;
+    else delete ds.session.deferredTurnNotices;
+    try {
+      sessionStore.updateSession(ds.session);
+    } catch (persistErr) {
+      ds.session.turnNotices = prevTurnNotices;
+      if (prevDeferred === undefined) delete ds.session.deferredTurnNotices;
+      else ds.session.deferredTurnNotices = prevDeferred;
+      logger.warn(`[${tag(ds)}] Failed to persist promoted deferred ${next.kind} notice: `
+        + `${persistErr instanceof Error ? persistErr.message : String(persistErr)}`);
+      scheduleDeferredTurnNoticeDrain(ds, recoveryNoticeRetryDelayMs(1));
+      break;
+    }
+
+    void executeDurableTurnNoticeSend(ds, {
+      kind: promotedRecord.kind,
+      turnId: promotedRecord.turnId,
+      msgType: promotedRecord.msgType,
+      content: promotedRecord.content,
+      uuid: promotedRecord.delivery.uuid,
+      attemptStartedAt,
+      originReplyTarget: promotedRecord.replyTarget,
+      originReplyContext: promotedRecord.replyContext,
+    }).catch(err => {
+      logger.warn(`[${tag(ds)}] Deferred ${promotedRecord.kind} notice failed: `
+        + `${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
 }
 
 function enqueueContinuationFailureNotice(
@@ -5427,21 +5638,299 @@ async function retireStructuredNoticeCard(
   }
 }
 
-/** Send a failure card / worker notice. When the send fails transiently (see
- *  turnNoticeSendRetryable) the notice is kept on the session and retried with
- *  the same uuid; any other failure is thrown as before. */
+function turnNoticeBlocksNewSend(entry: TurnNoticeRecord): boolean {
+  return entry.delivery.state === 'pending'
+    || entry.delivery.state === 'delivered'
+    || (entry.delivery.state === 'abandoned' && entry.delivery.uncertainSince !== undefined);
+}
+
+/** Send a failure card / worker notice. When `durablePreSend` is enabled, a
+ *  write-ahead `TurnNoticeRecord` (carrying stable `uuid`, frozen `replyTarget`
+ *  & `replyContext`, and `uncertainSince`) is persisted BEFORE dialing Feishu so
+ *  a crash or post-send receipt persistence failure cannot lose the in-flight
+ *  send or cause a duplicate after Feishu's dedupe window closes. When a send
+ *  fails transiently (see `turnNoticeSendRetryable`) the notice stays in the
+ *  outbox and retries with the same uuid; definite never-landed failures clear
+ *  `uncertainSince` so safe retries are never swallowed. */
 /** Resolves with the posted message's id; undefined when the post did not
  *  land now (the notice then waits in the session's retry outbox). */
+async function executeDurableTurnNoticeSend(
+  ds: DaemonSession,
+  params: {
+    kind: TurnNoticeRecord['kind'];
+    turnId?: string;
+    msgType: TurnNoticeRecord['msgType'];
+    content: string;
+    uuid: string;
+    attemptStartedAt: number;
+    originReplyTarget?: TurnNoticeRecord['replyTarget'];
+    originReplyContext?: TurnNoticeRecord['replyContext'];
+    owns?: () => boolean;
+    beforeWrite?: () => void;
+  },
+): Promise<string | undefined> {
+  const {
+    kind,
+    turnId,
+    msgType,
+    content,
+    uuid,
+    attemptStartedAt,
+    originReplyTarget,
+    originReplyContext,
+    owns,
+    beforeWrite,
+  } = params;
+  let shouldResumeOutbox = false;
+  let shouldDrainDeferred = false;
+  let deferredReceipt: { deliveredAt: number; messageId: string | undefined } | undefined;
+  try {
+    return await turnNoticeOutbox.runExclusive(ds.session.sessionId, uuid, async () => {
+      try {
+        const messageId = await requireCallbacks().sessionReply(
+          sessionAnchorId(ds),
+          content,
+          msgType,
+          ds.larkAppId,
+          turnId,
+          {
+            uuid,
+            sourceSessionId: ds.session.sessionId,
+            ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
+            ...(originReplyContext ? { replyContext: originReplyContext } : {}),
+            ...(beforeWrite ? { beforeWrite } : {}),
+          },
+        );
+        if (!ordinaryTurnRecoveryStillOwnsSession(ds)) return undefined;
+        const deliveredAt = Date.now();
+        const beforeReceiptNotices = structuredClone(ds.session.turnNotices);
+        const beforeLastFailureCard = ds.session.lastFailureCard ? { ...ds.session.lastFailureCard } : undefined;
+        const beforeDeliveredIds = ds.session.deliveredFailureCardTurnIds ? [...ds.session.deliveredFailureCardTurnIds] : undefined;
+        const record = ds.session.turnNotices?.find(entry => entry.delivery.uuid === uuid);
+        if (record) {
+          record.delivery.state = 'delivered';
+          record.delivery.attempts += 1;
+          record.delivery.deliveredAt = deliveredAt;
+          record.delivery.nextAttemptAt = undefined;
+          record.delivery.lastError = undefined;
+          delete record.delivery.uncertainSince;
+          if (messageId) record.delivery.messageId = messageId;
+        }
+        if (messageId && kind === 'turn_failure' && turnId) {
+          recordDeliveredFailureCard(ds, turnId, messageId);
+        }
+        try {
+          sessionStore.updateSession(ds.session);
+          shouldDrainDeferred = true;
+        } catch (receiptErr) {
+          // Restore the durable pre-send WAL row (`state: 'pending',
+          // uncertainSince: attemptStartedAt, uuid`) even if updateSession
+          // threw before persistRow (no store reload), so unsettled receipts
+          // stay protected from capacity eviction until deferDeliveredReceipt
+          // persists them to disk. While this process stays online, retry
+          // ONLY persisting the receipt we already received (never re-dial
+          // Feishu); if the process crashes first, restart uses the WAL row.
+          ds.session.turnNotices = beforeReceiptNotices;
+          if (beforeLastFailureCard === undefined) delete ds.session.lastFailureCard;
+          else ds.session.lastFailureCard = beforeLastFailureCard;
+          if (beforeDeliveredIds === undefined) delete ds.session.deliveredFailureCardTurnIds;
+          else ds.session.deliveredFailureCardTurnIds = beforeDeliveredIds;
+          deferredReceipt = { deliveredAt, messageId };
+          logger.warn(`[${tag(ds)}] Failed to persist ${kind} delivery receipt (${messageId ?? '-'}): `
+            + `${receiptErr instanceof Error ? receiptErr.message : String(receiptErr)}`);
+        }
+        return messageId;
+      } catch (err) {
+        if (!ordinaryTurnRecoveryStillOwnsSession(ds)) return undefined;
+        const neverLanded = recoveryNoticeSendNeverLanded(err)
+          || ((err as { code?: unknown } | null | undefined)?.code === 'TOPIC_SEND_CHECK_FAILED');
+        if (owns?.() === false) {
+          if (err instanceof Error && err.message === 'Turn notice no longer owns delivery') {
+            ds.session.turnNotices = (ds.session.turnNotices ?? []).filter(entry => entry.delivery.uuid !== uuid);
+            try { sessionStore.updateSession(ds.session); shouldDrainDeferred = true; } catch { /* ignore */ }
+          }
+          return undefined;
+        }
+        if (!turnNoticeSendRetryable(err)) {
+          const definiteNoLand = neverLanded || !recoveryNoticeSendOutcomeUnknown(err);
+          const beforeTerminalNotices = structuredClone(ds.session.turnNotices);
+          const beforeUncertainIds = ds.session.uncertainFailureCardTurnIds ? [...ds.session.uncertainFailureCardTurnIds] : undefined;
+          if (definiteNoLand) {
+            ds.session.turnNotices = (ds.session.turnNotices ?? []).filter(entry => entry.delivery.uuid !== uuid);
+          } else {
+            const record = ds.session.turnNotices?.find(entry => entry.delivery.uuid === uuid);
+            if (record) {
+              record.delivery.state = 'abandoned';
+              record.delivery.attempts += 1;
+              record.delivery.lastError = err instanceof Error ? err.message : String(err);
+            }
+            if (kind === 'turn_failure' && turnId) {
+              recordUncertainAbandonedFailureCard(ds, turnId);
+            }
+          }
+          try {
+            sessionStore.updateSession(ds.session);
+            shouldDrainDeferred = true;
+          } catch {
+            if (!definiteNoLand) {
+              ds.session.turnNotices = beforeTerminalNotices;
+              if (beforeUncertainIds === undefined) delete ds.session.uncertainFailureCardTurnIds;
+              else ds.session.uncertainFailureCardTurnIds = beforeUncertainIds;
+            }
+          }
+          throw err;
+        }
+        const failedAt = Date.now();
+        const delayMs = recoveryNoticeRetryDelayMs(1);
+        const lastError = err instanceof Error ? err.message : String(err);
+        const record = ds.session.turnNotices?.find(entry => entry.delivery.uuid === uuid);
+        if (record) {
+          record.delivery.state = 'pending';
+          record.delivery.attempts = 1;
+          record.delivery.nextAttemptAt = failedAt + delayMs;
+          record.delivery.lastError = lastError;
+          if (neverLanded) delete record.delivery.uncertainSince;
+          else record.delivery.uncertainSince = attemptStartedAt;
+        }
+        try {
+          sessionStore.updateSession(ds.session);
+          if (neverLanded) shouldDrainDeferred = true;
+        } catch (persistErr) {
+          logger.error(`[${tag(ds)}] Failed to persist owed ${kind} retry state: `
+            + `${persistErr instanceof Error ? persistErr.message : String(persistErr)}`);
+        }
+        logger.warn(`[${tag(ds)}] Failed to deliver ${kind} notice (${lastError}); `
+          + `retrying in ${Math.round(delayMs / 1000)}s`);
+        shouldResumeOutbox = true;
+        return undefined;
+      }
+    }, () => ordinaryTurnRecoveryStillOwnsSession(ds));
+  } finally {
+    if (deferredReceipt) {
+      turnNoticeOutbox.deferDeliveredReceipt(turnNoticeHost(ds), uuid, deferredReceipt);
+    } else if (shouldResumeOutbox) {
+      resumeTurnNotices(ds);
+    }
+    if (shouldDrainDeferred) {
+      scheduleDeferredTurnNoticeDrain(ds);
+    }
+  }
+}
+
 async function sendTurnNotice(
   ds: DaemonSession,
-  notice: Pick<TurnNoticeRecord, 'kind' | 'turnId' | 'msgType' | 'content'>,
+  notice: Pick<TurnNoticeRecord, 'kind' | 'turnId' | 'msgType' | 'content'> & {
+    uuid?: string;
+    durablePreSend?: boolean;
+  },
   owns?: () => boolean,
 ): Promise<string | undefined> {
   if (owns?.() === false) return undefined;
   const beforeWrite = owns ? () => {
     if (!owns()) throw new Error('Turn notice no longer owns delivery');
   } : undefined;
-  const uuid = randomUUID();
+  const uuid = notice.uuid ?? randomUUID();
+  const originReplyTarget = notice.kind === 'turn_failure'
+    ? frozenReplyTargetForTurnOrigin(ds, notice.turnId)
+    : undefined;
+  const originReplyContext = notice.kind === 'turn_failure'
+    ? frozenReplyContextForTurnOrigin(ds, notice.turnId)
+    : undefined;
+
+  if (notice.durablePreSend) {
+    const existing = ds.session.turnNotices?.find(
+      entry => turnNoticeBlocksNewSend(entry)
+        && turnNoticeMatchesIdentity(entry, uuid, notice.kind, notice.turnId),
+    );
+    if (existing) {
+      if (existing.delivery.state === 'pending') resumeTurnNotices(ds);
+      return undefined;
+    }
+    const existingDeferred = ds.session.deferredTurnNotices?.find(
+      entry => !recoveryNoticeExpired(entry, Date.now())
+        && turnNoticeMatchesIdentity(entry, uuid, notice.kind, notice.turnId),
+    );
+    if (existingDeferred) {
+      scheduleDeferredTurnNoticeDrain(ds);
+      return undefined;
+    }
+
+    const attemptStartedAt = Date.now();
+    const previousTurnNotices = ds.session.turnNotices;
+    const preSendRecord: TurnNoticeRecord = {
+      kind: notice.kind,
+      ...(notice.turnId !== undefined ? { turnId: notice.turnId } : {}),
+      ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
+      ...(originReplyContext ? { replyContext: originReplyContext } : {}),
+      msgType: notice.msgType,
+      content: notice.content,
+      createdAt: attemptStartedAt,
+      delivery: {
+        state: 'pending',
+        attempts: 0,
+        uuid,
+        uncertainSince: attemptStartedAt,
+        nextAttemptAt: attemptStartedAt + recoveryNoticeRetryDelayMs(1),
+      },
+    };
+    let nextList: TurnNoticeRecord[];
+    try {
+      nextList = addTurnNotice(previousTurnNotices, preSendRecord);
+    } catch (capacityErr) {
+      if (!(capacityErr instanceof Error) || capacityErr.message !== 'turn_notice_backpressure') {
+        throw capacityErr;
+      }
+      // Flush any synchronously-settleable pending receipts before deferring.
+      resumeTurnNotices(ds);
+      try {
+        nextList = addTurnNotice(ds.session.turnNotices, preSendRecord);
+      } catch (retryErr) {
+        if (!(retryErr instanceof Error) || retryErr.message !== 'turn_notice_backpressure') {
+          throw retryErr;
+        }
+        // Persist a bounded never-sent obligation without evicting unsettled
+        // WAL rows or dialing Feishu; drains automatically once any slot settles.
+        enqueueDeferredTurnNotice(ds, {
+          kind: notice.kind,
+          ...(notice.turnId !== undefined ? { turnId: notice.turnId } : {}),
+          ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
+          ...(originReplyContext ? { replyContext: originReplyContext } : {}),
+          msgType: notice.msgType,
+          content: notice.content,
+          createdAt: attemptStartedAt,
+          delivery: {
+            state: 'pending',
+            attempts: 0,
+            uuid,
+            nextAttemptAt: attemptStartedAt,
+          },
+        });
+        return undefined;
+      }
+    }
+    const preWriteTurnNotices = ds.session.turnNotices;
+    ds.session.turnNotices = nextList;
+    try {
+      sessionStore.updateSession(ds.session);
+    } catch (persistErr) {
+      ds.session.turnNotices = preWriteTurnNotices;
+      throw persistErr;
+    }
+
+    return executeDurableTurnNoticeSend(ds, {
+      kind: notice.kind,
+      turnId: notice.turnId,
+      msgType: notice.msgType,
+      content: notice.content,
+      uuid,
+      attemptStartedAt,
+      originReplyTarget,
+      originReplyContext,
+      owns,
+      beforeWrite,
+    });
+  }
+
   try {
     return await requireCallbacks().sessionReply(
       sessionAnchorId(ds),
@@ -5449,7 +5938,13 @@ async function sendTurnNotice(
       notice.msgType,
       ds.larkAppId,
       notice.turnId,
-      { uuid, sourceSessionId: ds.session.sessionId, ...(beforeWrite ? { beforeWrite } : {}) },
+      {
+        uuid,
+        sourceSessionId: ds.session.sessionId,
+        ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
+        ...(originReplyContext ? { replyContext: originReplyContext } : {}),
+        ...(beforeWrite ? { beforeWrite } : {}),
+      },
     );
   } catch (err) {
     if (owns?.() === false) return undefined;
@@ -5457,18 +5952,37 @@ async function sendTurnNotice(
     const now = Date.now();
     const delayMs = recoveryNoticeRetryDelayMs(1);
     const lastError = err instanceof Error ? err.message : String(err);
-    const list = addTurnNotice(ds.session.turnNotices, {
-      ...notice,
-      createdAt: now,
-      delivery: {
-        state: 'pending',
-        attempts: 1,
-        uuid,
-        nextAttemptAt: now + delayMs,
-        lastError,
-        ...(recoveryNoticeSendNeverLanded(err) ? {} : { uncertainSince: now }),
-      },
-    });
+    const neverLanded = recoveryNoticeSendNeverLanded(err)
+      || ((err as { code?: unknown } | null | undefined)?.code === 'TOPIC_SEND_CHECK_FAILED');
+    let list: TurnNoticeRecord[];
+    try {
+      list = addTurnNotice(ds.session.turnNotices, {
+        kind: notice.kind,
+        ...(notice.turnId !== undefined ? { turnId: notice.turnId } : {}),
+        ...(originReplyTarget ? { replyTarget: originReplyTarget } : {}),
+        ...(originReplyContext ? { replyContext: originReplyContext } : {}),
+        msgType: notice.msgType,
+        content: notice.content,
+        createdAt: now,
+        delivery: {
+          state: 'pending',
+          attempts: 1,
+          uuid,
+          nextAttemptAt: now + delayMs,
+          lastError,
+          ...(neverLanded ? {} : { uncertainSince: now }),
+        },
+      });
+    } catch (capacityErr) {
+      if (!neverLanded && notice.kind === 'turn_failure' && notice.turnId) {
+        recordUncertainAbandonedFailureCard(ds, notice.turnId);
+        try { sessionStore.updateSession(ds.session); } catch { /* ignore */ }
+      }
+      logger.error(`[${tag(ds)}] Failed to enqueue owed ${notice.kind} notice: `
+        + `${capacityErr instanceof Error ? capacityErr.message : String(capacityErr)}`);
+      resumeTurnNotices(ds);
+      return undefined;
+    }
     ds.session.turnNotices = list;
     try {
       sessionStore.updateSession(ds.session);
@@ -5497,6 +6011,89 @@ async function sendTurnNotice(
  * Remembers the card as the session's latest, so the next cut of this turn
  * continues the chain on it. Rejects when posting fails (callers own retries).
  */
+const DELIVERED_FAILURE_CARD_TURN_IDS_MAX = 64;
+
+function supersededLegacyFailureCardUuid(
+  larkAppId: string,
+  sessionId: string,
+  turnId: string,
+): string {
+  const digest = createHash('sha256')
+    .update(JSON.stringify(['botmux.superseded-legacy-failure-card.v1', larkAppId, sessionId, turnId]), 'utf8')
+    .digest('hex')
+    .slice(0, 32);
+  return `sf_${digest}`;
+}
+
+function recordDeliveredFailureCard(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  messageId: string | undefined,
+): void {
+  if (!turnId || !messageId) return;
+  ds.session.lastFailureCard = { turnId, messageId };
+  const existing = (ds.session.deliveredFailureCardTurnIds ?? []).filter(id => id !== turnId);
+  existing.push(turnId);
+  if (existing.length > DELIVERED_FAILURE_CARD_TURN_IDS_MAX) {
+    existing.splice(0, existing.length - DELIVERED_FAILURE_CARD_TURN_IDS_MAX);
+  }
+  ds.session.deliveredFailureCardTurnIds = existing;
+}
+
+function recordUncertainAbandonedFailureCard(
+  ds: DaemonSession,
+  turnId: string | undefined,
+): void {
+  if (!turnId) return;
+  const existing = (ds.session.uncertainFailureCardTurnIds ?? []).filter(id => id !== turnId);
+  existing.push(turnId);
+  if (existing.length > DELIVERED_FAILURE_CARD_TURN_IDS_MAX) {
+    existing.splice(0, existing.length - DELIVERED_FAILURE_CARD_TURN_IDS_MAX);
+  }
+  ds.session.uncertainFailureCardTurnIds = existing;
+}
+
+const supersededLegacyFailureClaims = new WeakMap<DaemonSession, Set<string>>();
+
+/** Synchronously claim one legacy failure-card send for an interrupted turn so
+ *  back-to-back `thinking_superseded` and `turn_input_superseded` (HOL drop)
+ *  arriving in the same IPC tick — or cross-process replays after multiple
+ *  interrupted turns or uncertain crash windows — never double-post. Failed
+ *  non-landed attempts release the claim so subsequent safe retries succeed. */
+function claimSupersededLegacyFailureCard(ds: DaemonSession, turnId: string): (() => void) | undefined {
+  if (ds.session.lastFailureCard?.turnId === turnId) return undefined;
+  if (ds.session.deliveredFailureCardTurnIds?.includes(turnId)) return undefined;
+  if (ds.session.uncertainFailureCardTurnIds?.includes(turnId)) return undefined;
+  if (ds.session.turnNotices?.some(
+    entry => entry.kind === 'turn_failure'
+      && entry.turnId === turnId
+      && turnNoticeBlocksNewSend(entry),
+  )) {
+    return undefined;
+  }
+  if (ds.session.deferredTurnNotices?.some(
+    entry => entry.kind === 'turn_failure'
+      && entry.turnId === turnId
+      && !recoveryNoticeExpired(entry, Date.now()),
+  )) {
+    scheduleDeferredTurnNoticeDrain(ds);
+    return undefined;
+  }
+  let claimed = supersededLegacyFailureClaims.get(ds);
+  if (!claimed) {
+    claimed = new Set();
+    supersededLegacyFailureClaims.set(ds, claimed);
+  }
+  if (claimed.has(turnId)) return undefined;
+  claimed.add(turnId);
+  while (claimed.size > 64) {
+    const oldest = claimed.values().next().value;
+    if (oldest === undefined) break;
+    claimed.delete(oldest);
+  }
+  return () => { claimed!.delete(turnId); };
+}
+
 function deliverTurnFailureCard(
   ds: DaemonSession,
   turnId: string,
@@ -5508,28 +6105,68 @@ function deliverTurnFailureCard(
   const repeated = chain?.turnId === turnId && failed?.turnId === turnId && failed.directFailure === true
     ? chain.failures + 1 : undefined;
   const remember = (messageId: string | undefined): void => {
+    const beforeChain = ds.session.failedTurnRewindChain ? { ...ds.session.failedTurnRewindChain } : undefined;
+    const beforeTurnNotices = structuredClone(ds.session.turnNotices);
+    const beforeLastFailureCard = ds.session.lastFailureCard ? { ...ds.session.lastFailureCard } : undefined;
+    const beforeDeliveredIds = ds.session.deliveredFailureCardTurnIds ? [...ds.session.deliveredFailureCardTurnIds] : undefined;
     const current = ds.session.failedTurnRewindChain;
+    let changed = false;
     if (current?.turnId === turnId) {
       // A turn that made progress before failing ends the chain: its next cut
       // (if any) starts a new count on a new card.
-      if (repeated === undefined) delete ds.session.failedTurnRewindChain;
-      else if (messageId) ds.session.failedTurnRewindChain = { ...current, cardMessageId: messageId };
+      if (repeated === undefined) {
+        delete ds.session.failedTurnRewindChain;
+        changed = true;
+      } else if (messageId) {
+        ds.session.failedTurnRewindChain = { ...current, cardMessageId: messageId };
+        changed = true;
+      }
     }
-    if (messageId) ds.session.lastFailureCard = { turnId, messageId };
+    const pendingNotice = messageId
+      ? ds.session.turnNotices?.find(
+          entry => entry.kind === 'turn_failure'
+            && entry.turnId === turnId
+            && entry.delivery.state === 'pending',
+        )
+      : undefined;
+    if (pendingNotice && messageId) {
+      pendingNotice.delivery.state = 'delivered';
+      pendingNotice.delivery.attempts += 1;
+      pendingNotice.delivery.deliveredAt = Date.now();
+      pendingNotice.delivery.nextAttemptAt = undefined;
+      pendingNotice.delivery.lastError = undefined;
+      delete pendingNotice.delivery.uncertainSince;
+      pendingNotice.delivery.messageId = messageId;
+      changed = true;
+    }
+    const alreadyRecorded = !!messageId
+      && ds.session.lastFailureCard?.turnId === turnId
+      && ds.session.lastFailureCard?.messageId === messageId
+      && ds.session.deliveredFailureCardTurnIds?.includes(turnId) === true;
+    if (messageId && !alreadyRecorded) {
+      recordDeliveredFailureCard(ds, turnId, messageId);
+      changed = true;
+    }
+    if (!changed) return;
     try {
       sessionStore.updateSession(ds.session);
     } catch (err) {
+      if (beforeChain === undefined) delete ds.session.failedTurnRewindChain;
+      else ds.session.failedTurnRewindChain = beforeChain;
+      ds.session.turnNotices = beforeTurnNotices;
+      if (beforeLastFailureCard === undefined) delete ds.session.lastFailureCard;
+      else ds.session.lastFailureCard = beforeLastFailureCard;
+      if (beforeDeliveredIds === undefined) delete ds.session.deliveredFailureCardTurnIds;
+      else ds.session.deliveredFailureCardTurnIds = beforeDeliveredIds;
       logger.warn(`[${tag(ds)}] Could not persist failure card ${messageId ?? '-'}: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
   const cardMessageId = repeated !== undefined ? chain?.cardMessageId : undefined;
   if (!cardMessageId) {
-    // The ordinary post: hand back the poster's own promise (callers and the
-    // notice outbox see exactly the timing they saw before) and record the
-    // card alongside.
-    const sent = post(build(repeated));
-    sent.then(remember, () => { /* the caller owns the failure */ });
-    return sent;
+    return post(build(repeated)).then(messageId => {
+      remember(messageId);
+      return messageId;
+    });
   }
   return (async () => {
     let messageId: string | undefined;
@@ -24749,6 +25386,10 @@ export async function transferSession(
   const ds = findActiveBySessionId(sessionId);
   if (!ds || ds.session.status !== 'active') return { ok: false, error: 'session_not_active' };
   const sourceSession = ds.session;
+  const readOnlyMarker = sourceSession.substituteReadOnly;
+  if (sourceSession.chatId !== targetChatId && readOnlyMarker?.source === 'im-user-bridge' && !readOnlyMarker.external) {
+    return { ok: false, error: 'cross_chat_bridge_trust_unproven' };
+  }
   const sourceLifecycleIdentity = JSON.stringify({
     sessionId: sourceSession.sessionId,
     cliId: sourceSession.cliId,
@@ -24773,7 +25414,7 @@ export async function transferSession(
   const targetAnchor = targetScope === 'chat' ? targetChatId : targetRootMessageId;
   if (targetAnchor === sourceAnchor) return { ok: false, error: 'same_anchor' };
   const sourceRuntimeKey = activeSessionKey(ds);
-  const targetKey = sessionKey(targetAnchor, ds.larkAppId);
+  const targetKey = sessionKey(sessionRuntimeAnchorForVisibleTarget(ds.session, targetAnchor), ds.larkAppId);
   const validateSourceIdentity = (): { ok: false; error: string } | undefined => {
     if (
       ds.session.status !== 'active'
@@ -25052,7 +25693,7 @@ export async function transferSession(
   // Relay changed that route, so retaining the old explicit anchor would leave
   // the live worker registered at the source while destination turns spawn a
   // second process. Principal-lane virtual anchors keep their existing rules.
-  if (ds.session.personalSubstituteSessionLane) {
+  if (ds.session.personalSubstituteSessionLane || ds.session.readOnlySessionLane) {
     ds.runtimeRoutingAnchor = storedRuntimeSessionAnchorId(ds.session);
   }
 
@@ -25281,6 +25922,9 @@ type ForkSessionOptions = {
   senderIsBot?: boolean;
   expectedSourceCliSessionId?: string;
   checkSourceMessage?: () => Promise<'source_withdrawn' | 'source_check_failed' | undefined>;
+  /** Re-run the invoking route's current Bot/owner admission under the fork
+   * commit lock. A stale unrestricted routing proof must not mint a child. */
+  revalidateReadOnly?: (source: DaemonSession) => string | undefined;
   /** Owner to stamp on the CHILD session. Defaults to the source's owner
    *  (the common case: forker === source owner, so this is a no-op).
    *  Set it when an admin forks someone else's session — otherwise the child
@@ -25342,6 +25986,8 @@ export async function forkSession(
   const revalidate = (): string | undefined => {
     if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active') return 'session_not_active';
     if (opts?.expectedSourceCliSessionId && ds.session.cliSessionId !== opts.expectedSourceCliSessionId) return 'source_changed';
+    const readOnlyError = opts?.revalidateReadOnly?.(ds);
+    if (readOnlyError) return readOnlyError;
     return isForkSourceBusy(ds) ? 'worker_busy' : undefined;
   };
   return forkFromSource(ds, targetChatId, targetRootMessageId, targetChatType, targetScope, opts, revalidate);
@@ -25397,7 +26043,7 @@ export async function forkClosedSession(
     if (latest.workspaceRetirement) return 'workspace_retired';
     if (latest.status !== 'closed') return 'not_closed';
     source.session = latest;
-    return undefined;
+    return opts?.revalidateReadOnly?.(source);
   };
   return forkFromSource(source, targetChatId, targetRootMessageId, targetChatType, targetScope, opts, revalidate);
 }
@@ -25440,7 +26086,7 @@ async function forkFromSource(
   const sourceAnchor = sessionAnchorId(ds);
   const targetAnchor = targetScope === 'chat' ? targetChatId : targetRootMessageId;
   if (targetAnchor === sourceAnchor) return { ok: false, error: 'same_anchor' };
-  const targetKey = sessionKey(targetAnchor, ds.larkAppId);
+  const targetKey = sessionKey(sessionRuntimeAnchorForVisibleTarget(ds.session, targetAnchor), ds.larkAppId);
   if (activeSessionsRegistry) {
     const scratchesToClose: string[] = [];
     for (const existing of activeSessionsRegistry.values()) {
@@ -25523,6 +26169,14 @@ async function forkFromSource(
       if (changed) return { ok: false, error: changed };
       if (ds.session.cliSessionId !== lockedCliSessionId) return { ok: false, error: 'source_changed' };
       if (ds.session.existingAppServerEndpoint !== sourceEndpoint) return { ok: false, error: 'source_changed' };
+    }
+
+    // Bridge provenance is scoped to its authenticated source chat. Cold launch
+    // deliberately trusts that evidence without a new Lark lookup, so it must
+    // never carry internal authority into a different chat's fork/resume.
+    const readOnlyMarker = ds.session.substituteReadOnly;
+    if (ds.session.chatId !== targetChatId && readOnlyMarker?.source === 'im-user-bridge' && !readOnlyMarker.external) {
+      return { ok: false, error: 'cross_chat_bridge_trust_unproven' };
     }
 
     // ── Mint the child session row (new botmux sessionId) ──
@@ -26692,6 +27346,7 @@ function readVerifiedFinalForCapacity(
           sessionId: ds.session.sessionId,
           chatId: ds.chatId,
           rootMessageId: ds.session.rootMessageId,
+          turnId,
         }, marker);
       if (!ownThread) return undefined;
     }
@@ -27748,6 +28403,18 @@ function sendWorkerInputUnmetered(
     effectiveTurnId,
   );
   const localImages = localImagesForSession(ds, effectiveCliId, normalized);
+  const codexAppSteerPolicy = effectiveTurnId
+    ? scopeCodexAppSteerPolicyForSession(ds, codexAppSteerFields(opts), {
+        turnId: effectiveTurnId,
+        deliverySink: codexAppDeliverySinkForTurn(ds, effectiveTurnId, opts.dispatchAttempt),
+        replyTarget: replyContext.target,
+        quoteTargetId: replyContext.quoteTargetId,
+        requesterOpenId: replyContext.requesterOpenId,
+        replyTargetSenderOpenId: replyContext.replyTargetSenderOpenId,
+        crossChatOrigin: replyContext.crossChatOrigin,
+        codexAppSubstituteKey: opts.codexAppSubstituteKey,
+      })
+    : codexAppSteerFields(opts);
   const codexAppDispatchId = acceptCodexAppDispatch(
     ds,
     {
@@ -27768,7 +28435,7 @@ function sendWorkerInputUnmetered(
         ? { replyTargetSenderIsBot: replyContext.replyTargetSenderIsBot }
         : {}),
       ...(replyContext.crossChatOrigin ? { crossChatOrigin: replyContext.crossChatOrigin } : {}),
-      ...codexAppSteerFields(opts),
+      ...codexAppSteerPolicy,
       ...(admittedLinkRefs.mode === 'disabled'
         ? {}
         : { linkRefMode: admittedLinkRefs.mode }),
@@ -27812,7 +28479,7 @@ function sendWorkerInputUnmetered(
     || (opts.dispatchAttempt === undefined && opts.trustedCaller?.source === 'schedule_creator');
   const activeTurnQueue = shouldQueueAfterActiveTurn(ds, {
     turnId: effectiveTurnId, dispatchAttempt: opts.dispatchAttempt,
-    codexAppSteerable: opts.codexAppSteerable, caller: opts.trustedCaller,
+    codexAppSteerable: codexAppSteerPolicy.codexAppSteerable, caller: opts.trustedCaller,
     ...(opts.foreignBotSender ? { foreignBotSender: true as const } : {}),
     ...(opts.botSteerRequested ? { botSteerRequested: true as const } : {}),
   });
@@ -27854,7 +28521,7 @@ function sendWorkerInputUnmetered(
     ...(opts.dispatchAttempt !== undefined ? { dispatchAttempt: opts.dispatchAttempt } : {}),
     ...(opts.durablePrimaryInbox ? { durablePrimaryInbox: true } : {}),
     ...(codexAppDispatchId ? { codexAppDispatchId } : {}),
-    ...codexAppSteerFields(opts),
+    ...codexAppSteerPolicy,
     ...(opts.activeTurnSteer ? { activeTurnSteer: true } : {}),
     ...(opts.steerSenderOpenId ? { steerSenderOpenId: opts.steerSenderOpenId } : {}),
     ...(opts.atMostOnce ? { atMostOnce: true } : {}),
@@ -29463,13 +30130,17 @@ export function resolveQuarantinedForkPlan(
  */
 export function freezeSessionSandboxDecision(
   ds: DaemonSession,
-  botCfg: Pick<BotConfig, 'sandbox' | 'readIsolation' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
+  botCfg: Pick<BotConfig, 'sandbox' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
   opts: { resume?: boolean } = {},
 ): void {
   if (ds.session.sandbox !== undefined) return;
   if (!opts.resume) {
     const resolved = botConfigSandboxMode(botCfg);
-    ds.session.sandbox = resolved === 'scratch' ? 'scratch' : resolved === 'oncall' ? true : false;
+    ds.session.sandbox = resolved === 'scratch' || resolved === 'readonly' ? resolved : resolved === 'oncall' ? true : false;
+    if (resolved === 'readonly') {
+      ds.session.readOnlyTools ??= effectiveReadOnlyToolOptions(botCfg.readOnlyTools);
+      ds.session.readOnlyExtensions ??= structuredClone(botCfg.readOnlyExtensions ?? []);
+    }
     ds.session.sandboxPaths = botCfg.sandboxPaths;
     ds.session.sandboxHidePaths = botCfg.sandboxHidePaths ?? [];
     ds.session.sandboxReadonlyPaths = botCfg.sandboxReadonlyPaths ?? [];
@@ -32110,7 +32781,7 @@ function forkWorkerPrepared(
     protectedMcpContainmentConfigured({
       platform: process.platform,
       backendType: resolvedBackendType,
-      sandboxMode: frozenSessionSandboxMode(ds.session.sandbox),
+      sandboxMode: fileSandboxOnlyMode(frozenSessionSandboxMode(ds.session.sandbox)),
       networkPolicy: ds.session.sandboxNetworkPolicy,
       protectedHttpEgressPolicy,
       adopt: false,
@@ -32579,7 +33250,7 @@ function forkWorkerPrepared(
     // wrap at spawn. Absent → the worker installs nothing and PATH is untouched.
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
     ...(bytedcliContainment ? { bytedcliContainment } : {}),
-    ...(ds.session.substituteReadOnly ? { substituteReadOnly: structuredClone(ds.session.substituteReadOnly) } : {}),
+    ...(frozenReadOnlyWorkerInitFields(ds.session) ?? {}),
     larkToolBinding: botCfg.larkToolBinding !== false,
     // Startup commands run on every fresh spawn (incl. resume) so session-only
     // settings like `/effort ultracode` are re-established. Adopt sessions are
@@ -35341,7 +36012,8 @@ function setupWorkerHandlers(
                 || supersededSink === 'http_wait')
               && entry.vcMeetingImTurnOrigin === undefined
               && ds.session.vcMeetingReceiver === undefined
-              && preview.ledger.length > 0;
+              && preview.ledger.length > 0
+              && codexAppSupersededHeadMatchesSuccessor(ds, entry, preview.ledger[0]);
             if (!supersededHeadOk) {
               logger.warn(
                 `[${t}] Rejected steer_superseded for non-steerable/special/last head `
@@ -36519,6 +37191,65 @@ function setupWorkerHandlers(
             executionAttempt === (msg.dispatchAttempt ?? null),
         });
         if (ownsLifecycleMutation()) cliNotices.finish(msg.turnId, msg.dispatchAttempt);
+        if (msg.reason === 'bridge_head_of_line_dropped'
+          && msg.dispatchAttempt === undefined
+          && msg.finalSendDelivered !== true
+          && ownsLifecycleMutation()
+          && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
+          const ownDelivered = isFinalTurnTerminalCarrier(ds.turnTerminalCarriers?.get(msg.turnId))
+            || turnHasOwnDurableFinal(ds, config.session.dataDir, msg.turnId, msg.dispatchAttempt);
+          const hasSameConvFollowUp = ownDelivered
+            || hasSupersededSameConversationFollowUpWithStores(ds, config.session.dataDir, msg.turnId, {
+              hasCompletedTurn: (id, attempt) => latestTurnOutcomeStatus(ds, id, attempt) === 'completed',
+              isSuccessorRejectedOrFailed: (id, attempt) => {
+                const status = latestTurnOutcomeStatus(ds, id, attempt);
+                return status !== undefined && status !== 'completed';
+              },
+            });
+          if (!hasSameConvFollowUp) {
+            finalizeCotMessage(ds, msg.turnId, 'ambiguous', msg.dispatchAttempt);
+            const holOriginReplyTarget = frozenReplyTargetForTurnOrigin(ds, msg.turnId);
+            if (replyCardModeFor(ds, msg.turnId) !== 'legacy') {
+              void interruptSupersededTurnReplyCard(
+                ds,
+                { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt },
+                (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, {
+                  uuid,
+                  beforeWrite,
+                  ...(holOriginReplyTarget ? { replyTarget: holOriginReplyTarget } : {}),
+                }),
+                ownsLifecycleMutation,
+              ).catch(error => logger.warn(`[${t}] reply-card interrupted HOL drop: ${error.message}`));
+            } else {
+              const releaseClaim = claimSupersededLegacyFailureCard(ds, msg.turnId);
+              if (releaseClaim) {
+                void deliverTurnFailureCard(
+                  ds,
+                  msg.turnId,
+                  repeatedFailures => buildSessionTurnFailedCard(ds, {
+                    status: 'ambiguous',
+                    errorCode: 'structured_turn_aborted',
+                    hasSameConversationFollowUp: false,
+                    ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
+                  }),
+                  content => sendTurnNotice(ds, {
+                    kind: 'turn_failure',
+                    turnId: fallbackTurnId(ds, msg.turnId),
+                    msgType: 'interactive',
+                    content,
+                    uuid: supersededLegacyFailureCardUuid(ds.larkAppId, ds.session.sessionId, msg.turnId),
+                    durablePreSend: true,
+                  }),
+                ).then(messageId => {
+                  if (!messageId) releaseClaim();
+                }).catch(error => {
+                  releaseClaim();
+                  logger.warn(`[${t}] HOL-drop failure card: ${error.message}`);
+                });
+              }
+            }
+          }
+        }
         logger.debug(
           `[${t}] Settled superseded input turn=${msg.turnId.substring(0, 12)} `
           + `attempt=${msg.dispatchAttempt ?? '-'} reason=${msg.reason}`,
@@ -39720,11 +40451,71 @@ function setupWorkerHandlers(
           dispatchAttempt: msg.dispatchAttempt,
           recordTombstone: true,
         });
-        handleCotThinkingSuperseded(ds, msg);
+        const ownFinalDelivered = isFinalTurnTerminalCarrier(ds.turnTerminalCarriers?.get(msg.turnId))
+          || turnHasOwnDurableFinal(ds, config.session.dataDir, msg.turnId, msg.dispatchAttempt);
+        const sameConversationFollowUp = ownFinalDelivered
+          || (msg.successorTurnId === undefined && msg.successorIsLocal !== true
+            && (ds.scope ?? ds.session?.scope) !== 'chat' && !privateReplyEnabled(ds.session)
+            && !ds.session.turnReplyContexts?.[msg.turnId]?.crossChatOrigin
+            && !ds.session.replyTargets?.[msg.turnId]?.crossChatOrigin)
+          || hasSupersededSameConversationFollowUpWithStores(ds, config.session.dataDir, msg.turnId, {
+            ...(msg.successorTurnId !== undefined ? { successorTurnId: msg.successorTurnId } : {}),
+            ...(msg.successorDispatchAttempt !== undefined ? { successorDispatchAttempt: msg.successorDispatchAttempt } : {}),
+            ...(msg.successorIsLocal ? { successorIsLocal: true } : {}),
+            successorObservedInTranscript: msg.successorTurnId !== undefined,
+            hasCompletedTurn: (id, attempt) => latestTurnOutcomeStatus(ds, id, attempt) === 'completed',
+            isSuccessorRejectedOrFailed: (id, attempt) => {
+              const status = latestTurnOutcomeStatus(ds, id, attempt);
+              return status !== undefined && status !== 'completed';
+            },
+          });
+        handleCotThinkingSuperseded(
+          ds,
+          msg,
+          sameConversationFollowUp ? undefined : { finishStatus: 'interrupted' },
+        );
         if (!managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) {
-          void supersedeTurnReplyCard(ds, msg,
-            (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite }),
-            ownsLifecycleMutation).catch(error => logger.warn(`[${t}] reply-card superseded: ${error.message}`));
+          if (sameConversationFollowUp) {
+            void supersedeTurnReplyCard(ds, msg,
+              (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite }),
+              ownsLifecycleMutation).catch(error => logger.warn(`[${t}] reply-card superseded: ${error.message}`));
+          } else if (replyCardModeFor(ds, msg.turnId) !== 'legacy') {
+            const supersededOriginReplyTarget = frozenReplyTargetForTurnOrigin(ds, msg.turnId);
+            void interruptSupersededTurnReplyCard(ds, msg,
+              (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, {
+                uuid,
+                beforeWrite,
+                ...(supersededOriginReplyTarget ? { replyTarget: supersededOriginReplyTarget } : {}),
+              }),
+              ownsLifecycleMutation).catch(error => logger.warn(`[${t}] reply-card interrupted supersede: ${error.message}`));
+          } else {
+            const releaseClaim = claimSupersededLegacyFailureCard(ds, msg.turnId);
+            if (releaseClaim) {
+              void deliverTurnFailureCard(
+                ds,
+                msg.turnId,
+                repeatedFailures => buildSessionTurnFailedCard(ds, {
+                  status: 'ambiguous',
+                  errorCode: 'structured_turn_aborted',
+                  hasSameConversationFollowUp: false,
+                  ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
+                }),
+                content => sendTurnNotice(ds, {
+                  kind: 'turn_failure',
+                  turnId: fallbackTurnId(ds, msg.turnId),
+                  msgType: 'interactive',
+                  content,
+                  uuid: supersededLegacyFailureCardUuid(ds.larkAppId, ds.session.sessionId, msg.turnId),
+                  durablePreSend: true,
+                }),
+              ).then(messageId => {
+                if (!messageId) releaseClaim();
+              }).catch(error => {
+                releaseClaim();
+                logger.warn(`[${t}] superseded failure card: ${error.message}`);
+              });
+            }
+          }
         }
         break;
       }
@@ -42596,6 +43387,7 @@ function setupWorkerHandlers(
         if (msg.responseKind === 'final' && msg.messageId) {
           const marker = {
             sentAtMs: 0,
+            turnId: msg.turnId,
             responseKind: msg.responseKind,
             ...(msg.deliveryKind ? { deliveryKind: msg.deliveryKind } : {}),
             ...(msg.targetChatId ? { targetChatId: msg.targetChatId } : {}),
@@ -42609,6 +43401,7 @@ function setupWorkerHandlers(
           const ownThread = (msg.deliveryKind === undefined || msg.deliveryKind === 'current_session_send')
             && finalBridgeSendMarkerCoversOwnThread({
               sessionId: ds.session.sessionId, chatId: ds.chatId, rootMessageId: ds.session.rootMessageId,
+              turnId: msg.turnId,
             }, marker);
           if (ownThread) {
             // Only a final message whose marker covers THIS session's thread is
@@ -43630,6 +44423,25 @@ function setupWorkerHandlers(
         const foldedAbsorbedMembersForRecovery = new Set<string>();
         const terminalAuxUiSuppressed = managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt);
         const terminalLegacyReplyCard = replyCardModeFor(ds, msg.turnId) === 'legacy';
+        const supersededCodeTerminal = isSupersededByNewerInputFailure({
+          status: msg.status,
+          ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
+        });
+        const supersededFollowUpActive = supersededCodeTerminal
+          ? (ownAnswered()
+            || msg.failureAfterFinalDelivered === true
+            || turnHasOwnDurableFinal(ds, config.session.dataDir, msg.turnId, msg.dispatchAttempt)
+            || hasSupersededSameConversationFollowUpWithStores(ds, config.session.dataDir, msg.turnId, {
+              errorCode: msg.errorCode,
+              ...(msg.supersededByTurnId ? { successorTurnId: msg.supersededByTurnId } : {}),
+              ...(msg.supersededByLocal ? { successorIsLocal: true } : {}),
+              hasCompletedTurn: (id, attempt) => latestTurnOutcomeStatus(ds, id, attempt) === 'completed',
+              isSuccessorRejectedOrFailed: (id, attempt) => {
+                const status = latestTurnOutcomeStatus(ds, id, attempt);
+                return status !== undefined && status !== 'completed';
+              },
+            }))
+          : undefined;
         let recoveryFoldedIntoHost = absorbedLinkEligible();
         if ((msg.status === 'failed' || msg.status === 'ambiguous')
           && (terminalAuxUiSuppressed || terminalLegacyReplyCard)) {
@@ -43639,7 +44451,14 @@ function setupWorkerHandlers(
         }
         if (!terminalAuxUiSuppressed && !terminalLegacyReplyCard) {
           if (ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
-          terminalReplyCardSend = (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, { uuid, beforeWrite });
+          const supersededOriginReplyTarget = supersededFollowUpActive === false
+            ? frozenReplyTargetForTurnOrigin(ds, msg.turnId)
+            : undefined;
+          terminalReplyCardSend = (body, type, uuid, beforeWrite) => scopedReply(body, type, msg.turnId, {
+            uuid,
+            beforeWrite,
+            ...(supersededOriginReplyTarget ? { replyTarget: supersededOriginReplyTarget } : {}),
+          });
           const replyCardSend = terminalReplyCardSend;
           const replyCardStore = new TurnReplyCardStore(config.session.dataDir);
           let ownReplyRecord: import('../services/turn-reply-card.js').TurnReplyCardRecord | undefined;
@@ -43696,10 +44515,15 @@ function setupWorkerHandlers(
           // retain the independent recovery path while the publisher reports
           // the display failure through its normal recovery protocol.
           recoveryFoldedIntoHost = !ownReplyRecordReadFailed && foldAbsorbedReplyCard;
-          const supersededFinalAllowed = msg.supersededFinalDelivered === true
-            && msg.status === 'completed'
-            && !requiresReplyUnansweredNow
-            && !ownReplyRecord?.finalCard;
+          const supersededFinalAllowed = isSupersededFinalDeliveryEligible(ds, {
+            turnId: msg.turnId,
+            supersededFinalDelivered: msg.supersededFinalDelivered,
+            supersededFinalSourceTurnId: msg.supersededFinalSourceTurnId,
+            status: msg.status,
+            hasOwnFinal: hasOwnUnifiedFinal,
+            requiresReplyUnanswered: requiresReplyUnansweredNow,
+            hasOwnFinalCard: !!ownReplyRecord?.finalCard,
+          });
           const retireUnshownSupersededFinal = !foldAbsorbedReplyCard
             && supersededFinalAllowed
             && !ownReplyRecord?.messageId
@@ -43712,9 +44536,12 @@ function setupWorkerHandlers(
           const baseCardTerminal = requiredDisplay.missing
             ? { ...msg, status: 'failed' as const }
             : cardTerminalForRequiredReply(msg, requiresReply, answered);
-          const cardTerminal = hostUnshownAbsorbedCount && hostUnshownAbsorbedCount > 0
-            ? { ...baseCardTerminal, unprocessedQueuedCount: hostUnshownAbsorbedCount }
+          const cardTerminalWithOrigin = supersededFollowUpActive !== undefined
+            ? { ...baseCardTerminal, hasSameConversationFollowUp: supersededFollowUpActive }
             : baseCardTerminal;
+          const cardTerminal = hostUnshownAbsorbedCount && hostUnshownAbsorbedCount > 0
+            ? { ...cardTerminalWithOrigin, unprocessedQueuedCount: hostUnshownAbsorbedCount }
+            : cardTerminalWithOrigin;
           if (foldAbsorbedReplyCard || retireUnshownSupersededFinal) {
             forgetDeferredUnifiedReply(ds, msg.turnId);
           }
@@ -44124,6 +44951,9 @@ function setupWorkerHandlers(
         const shouldPostFailureCard = shouldNotifyTurnFailure({
           status: msg.status,
           ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
+          ...(supersededFollowUpActive !== undefined
+            ? { hasSameConversationFollowUp: supersededFollowUpActive }
+            : {}),
         })
           && msg.failureAfterFinalDelivered !== true
           && !structuredFailedOwnsNotice
@@ -44140,7 +44970,11 @@ function setupWorkerHandlers(
             { cliName: storedSessionCliDisplayName(ds), errorCode: failureCode },
             loc,
           );
-          if (refusalReplay !== 'failed' || (!refusalReplayBehindNewerTurn && ds.session.status === 'active')) {
+          const supersededBehindActiveOtherTurn = supersededCodeTerminal
+            && ds.currentTurnId !== undefined
+            && ds.currentTurnId !== msg.turnId;
+          if (!supersededBehindActiveOtherTurn
+            && (refusalReplay !== 'failed' || (!refusalReplayBehindNewerTurn && ds.session.status === 'active'))) {
             ds.agentAttention = { kind: 'blocked', reason: warning, at: Date.now() };
             publishAttentionPatch(ds);
             emitSessionLifecycleHook(ds, 'session.requires_attention', {
@@ -44149,29 +44983,43 @@ function setupWorkerHandlers(
               turnId: msg.turnId,
             });
           }
-          try {
-            await deliverTurnFailureCard(
-              ds,
-              msg.turnId,
-              repeatedFailures => buildSessionTurnFailedCard(ds, {
-                status: msg.status === 'ambiguous' ? 'ambiguous' : 'failed',
-                ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
-                ...(msg.retryable !== undefined ? { retryable: msg.retryable } : {}),
-                ...(upcomingProviderRetryAt(msg.providerRetryAtMs) ? { providerRetryAt: upcomingProviderRetryAt(msg.providerRetryAtMs) } : {}),
-                ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
-              }),
-              content => sendTurnNotice(ds, {
-                kind: 'turn_failure',
-                turnId: fallbackTurnId(ds, msg.turnId),
-                msgType: 'interactive',
-                content,
-              }),
-            );
-          } catch (err) {
-            logger.error(
-              `[${t}] Failed to deliver turn failure card: `
-              + `${err instanceof Error ? err.message : String(err)}`,
-            );
+          const releaseSupersededClaim = supersededCodeTerminal
+            ? claimSupersededLegacyFailureCard(ds, msg.turnId)
+            : undefined;
+          if (!supersededCodeTerminal || releaseSupersededClaim) {
+            try {
+              const postedId = await deliverTurnFailureCard(
+                ds,
+                msg.turnId,
+                repeatedFailures => buildSessionTurnFailedCard(ds, {
+                  status: msg.status === 'ambiguous' ? 'ambiguous' : 'failed',
+                  ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
+                  ...(msg.retryable !== undefined ? { retryable: msg.retryable } : {}),
+                  ...(supersededFollowUpActive !== undefined
+                    ? { hasSameConversationFollowUp: supersededFollowUpActive }
+                    : {}),
+                  ...(upcomingProviderRetryAt(msg.providerRetryAtMs) ? { providerRetryAt: upcomingProviderRetryAt(msg.providerRetryAtMs) } : {}),
+                  ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
+                }),
+                content => sendTurnNotice(ds, {
+                  kind: 'turn_failure',
+                  turnId: fallbackTurnId(ds, msg.turnId),
+                  msgType: 'interactive',
+                  content,
+                  ...(supersededCodeTerminal ? {
+                    uuid: supersededLegacyFailureCardUuid(ds.larkAppId, ds.session.sessionId, msg.turnId),
+                    durablePreSend: true,
+                  } : {}),
+                }),
+              );
+              if (!postedId) releaseSupersededClaim?.();
+            } catch (err) {
+              releaseSupersededClaim?.();
+              logger.error(
+                `[${t}] Failed to deliver turn failure card: `
+                + `${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
           }
         }
         // HTTP settle-on-UNOBSERVED-boundary (headless residual-running):
@@ -44406,7 +45254,12 @@ function setupWorkerHandlers(
         if (!outcomeExcluded && !nonLarkFailureHandled && !ordinaryHttpTerminal && !refusalSwitched
           && !refusalReplayBehindNewerTurn) {
           let delivered = false;
-          void recordTurnOutcome(ds, msg, {
+          void recordTurnOutcome(
+            ds,
+            supersededFollowUpActive !== undefined
+              ? { ...msg, hasSameConversationFollowUp: supersededFollowUpActive }
+              : msg,
+            {
             recoveryHandled,
             onClassified: outcome => { delivered = outcome === 'delivered'; },
             isFinalDelivered: answered,
@@ -45865,7 +46718,8 @@ function setupWorkerHandlers(
           const existing = journal.read(snapshot.id);
           const frozen = journal.sink(msg.sessionId, msg.turnId);
           const requiredIm = frozen?.kind === 'im' && frozen.answerRequired ? frozen : undefined;
-          if (!existing && ds.initConfig?.finalOutputHandoff?.frozenImOnly && !requiredIm) throw new Error('output_im_origin_unproven');
+          const antigravityScheduled = effectiveCliId === 'antigravity' && msg.turnId.startsWith('scheduled-');
+          if (!existing && ds.initConfig?.finalOutputHandoff?.frozenImOnly && !requiredIm && !antigravityScheduled) throw new Error('output_im_origin_unproven');
           const record = journal.accept(snapshot, existing?.sink ?? requiredIm ?? freezeOutputSink(ds, msg));
           await runOutput(record);
         } catch (error) { logger.warn(`[${t}] Universal output not acknowledged: ${String(error)}`); }
@@ -46923,19 +47777,54 @@ function setupWorkerHandlers(
           requiresReplyUnanswered: historicalRequiresReplyUnanswered,
           sameDestination: historicalSameDest,
         });
+        const historicalSupersededCode = isSupersededByNewerInputFailure({
+          status: msg.status,
+          ...(msg.errorCode !== undefined ? { errorCode: msg.errorCode } : {}),
+        });
+        const historicalOwnFinal = !!historicalOwnRecord?.finalCard
+          || historicalOwnRecord?.externalFinal === true
+          || historicalOwnLedgerFinal
+          || msg.failureAfterFinalDelivered === true;
+        const historicalSupersededFollowUpActive = historicalSupersededCode
+          ? (historicalOwnFinal
+            || turnHasOwnDurableFinal(ds, config.session.dataDir, turnId, historicalDispatchAttempt)
+            || hasSupersededSameConversationFollowUpWithStores(ds, config.session.dataDir, turnId, {
+              errorCode: msg.errorCode,
+              historical: true,
+              ...(msg.supersededByTurnId ? { successorTurnId: msg.supersededByTurnId } : {}),
+              ...(msg.supersededByLocal ? { successorIsLocal: true } : {}),
+              hasCompletedTurn: (id, attempt) => latestTurnOutcomeStatus(ds, id, attempt) === 'completed',
+              isSuccessorRejectedOrFailed: (id, attempt) => {
+                const status = latestTurnOutcomeStatus(ds, id, attempt);
+                return status !== undefined && status !== 'completed';
+              },
+            }))
+          : undefined;
         const historicalSupersededAllowed = !historicalLegacy
           && !historicalFoldAbsorbed
-          && msg.supersededFinalDelivered === true
-          && msg.status === 'completed'
-          && !(historicalRequiresReply && !historicalOwnLedgerFinal)
-          && !historicalOwnRecord?.finalCard;
+          && isSupersededFinalDeliveryEligible(ds, {
+            turnId,
+            supersededFinalDelivered: msg.supersededFinalDelivered,
+            supersededFinalSourceTurnId: msg.supersededFinalSourceTurnId,
+            status: msg.status,
+            hasOwnFinal: historicalOwnFinal,
+            requiresReplyUnanswered: historicalRequiresReply && !historicalOwnLedgerFinal,
+            hasOwnFinalCard: !!historicalOwnRecord?.finalCard,
+          });
         const historicalRetireUnshownSuperseded = historicalSupersededAllowed
           && !historicalOwnRecord?.messageId
           && !historicalOwnRecord?.pendingCreate;
         const historicalMarkVisibleSuperseded = historicalSupersededAllowed
           && !historicalRetireUnshownSuperseded;
+        const historicalSupersededOriginReplyTarget = historicalSupersededFollowUpActive === false
+          ? frozenReplyTargetForTurnOrigin(ds, turnId)
+          : undefined;
         const historicalReplySend: Parameters<typeof settleTurnReplyCardTerminal>[2] =
-          (body, type, uuid, beforeWrite) => scopedReply(body, type, turnId, { uuid, beforeWrite });
+          (body, type, uuid, beforeWrite) => scopedReply(body, type, turnId, {
+            uuid,
+            beforeWrite,
+            ...(historicalSupersededOriginReplyTarget ? { replyTarget: historicalSupersededOriginReplyTarget } : {}),
+          });
         const historicalDisplay = requiredReplyDisplayDecision(ds, msg, journal, () =>
           !!readHistoricalOwnFinalId() || historicalSettledByHost);
         await settleHistoricalTurnDisplay(ds, msg, journal, historicalReplySend, ownsDisplay, true, historicalDisplay)
@@ -46967,14 +47856,50 @@ function setupWorkerHandlers(
             : historicalLegacy ? msg
               : cardTerminalForHistoricalReply(msg, historicalSink, () =>
                 readHistoricalOwnFinalId() ?? (historicalSettledByHost ? 'host-settled' : undefined));
-          const historicalCardTerminal = historicalHostUnshownCount > 0
-            ? { ...baseHistoricalCardTerminal, unprocessedQueuedCount: historicalHostUnshownCount }
+          const historicalCardTerminalWithOrigin = historicalSupersededFollowUpActive !== undefined
+            ? { ...baseHistoricalCardTerminal, hasSameConversationFollowUp: historicalSupersededFollowUpActive }
             : baseHistoricalCardTerminal;
+          const historicalCardTerminal = historicalHostUnshownCount > 0
+            ? { ...historicalCardTerminalWithOrigin, unprocessedQueuedCount: historicalHostUnshownCount }
+            : historicalCardTerminalWithOrigin;
           const historicalSettlement = historicalDisplay.pending
             ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true,
                 message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) }, historicalReplySend, ownsDisplay)
             : settleTurnReplyCardTerminal(ds, historicalCardTerminal, historicalReplySend, ownsDisplay);
           await historicalSettlement.catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
+          if (historicalLegacy
+            && historicalSupersededCode
+            && historicalSupersededFollowUpActive === false
+            && !historicalOwnFinal
+            && ownsDisplay()) {
+            const releaseClaim = claimSupersededLegacyFailureCard(ds, turnId);
+            if (releaseClaim) {
+              const historicalErrorCode = msg.errorCode;
+              await deliverTurnFailureCard(
+                ds,
+                turnId,
+                repeatedFailures => buildSessionTurnFailedCard(ds, {
+                  status: 'ambiguous',
+                  ...(historicalErrorCode !== undefined ? { errorCode: historicalErrorCode } : {}),
+                  hasSameConversationFollowUp: false,
+                  ...(repeatedFailures !== undefined ? { repeatedFailures } : {}),
+                }),
+                content => sendTurnNotice(ds, {
+                  kind: 'turn_failure',
+                  turnId: fallbackTurnId(ds, turnId),
+                  msgType: 'interactive',
+                  content,
+                  uuid: supersededLegacyFailureCardUuid(ds.larkAppId, ds.session.sessionId, turnId),
+                  durablePreSend: true,
+                }),
+              ).then(messageId => {
+                if (!messageId) releaseClaim();
+              }).catch(error => {
+                releaseClaim();
+                logger.warn(`[${t}] historical superseded failure card: ${error.message}`);
+              });
+            }
+          }
         }
       }
     }
@@ -47823,7 +48748,7 @@ async function sendSubstituteOwnerFailureNotice(
     .update(`substitute-owner-send:${ds.session.sessionId}:${msg.turnId}`)
     .digest('hex').slice(0, 47)}`;
   await reply(sessionAnchorId(ds),
-    tr('worker.substitute_owner_send_failed', { code }, localeForBot(ds.larkAppId)),
+    tr(substituteOwnerFailureNoticeKey(code), { code }, localeForBot(ds.larkAppId)),
     'text', ds.larkAppId, msg.replyTurnId ?? msg.turnId, {
       uuid: noticeUuid,
       responseKind: 'auxiliary',
@@ -50236,7 +51161,10 @@ function deliverFinalOutput(
         });
       const substituteOwnerDelivery = substituteOwnerTurn
         ? outputControl?.record.sink.kind === 'im'
-          ? await outputControl.effect('substitute-owner-final', hooks => sendOwner(hooks))
+          ? await outputControl.effect('substitute-owner-final', hooks => sendOwner(hooks),
+            ownerPolicy?.personal === true && (ownerPolicy.transport ?? 'plugin') === 'platform'
+              ? { idempotentProvider: 'lark-send-as-user' }
+              : undefined)
           : await sendOwner()
         : undefined;
       const durableDelivery = !substituteOwnerDelivery && durableBridgeFinalOutputHandler
@@ -50741,7 +51669,7 @@ function deliverFinalOutput(
       confirmLinkRefDraft();
       onComplete?.(true, messageId);
     } catch (err: any) {
-      if (err?.message === 'output_effect_unknown'
+      if ((err?.message === 'output_effect_unknown' || err?.message === 'output_effect_retry_exhausted')
         && substituteOwnerDeliveryDecision(ds, msg.replyTurnId ?? msg.turnId) !== 'not_requested') {
         err = new SubstituteOwnerSendError('delivery_uncertain');
       }
@@ -50893,42 +51821,43 @@ function deliverFinalOutput(
         return;
       }
       const next = attempt + 1;
-      if (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length) {
-        if (err instanceof SubstituteOwnerSendError) {
-          if (outputControl?.recordOwnerSendFailure) {
-            try {
-              if (!outputControl.recordOwnerSendFailure(err.code)) { onComplete?.(false); return; }
-            } catch {
-              logger.warn(`[${t}] Could not persist owner delivery failure; withholding notice`);
-              onComplete?.(false);
-              return;
-            }
-          }
-          const reason = 'substitute_owner_send_failed';
-          observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
-            resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
-          if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${err.code}`, msg.turnId)) publishAttentionPatch(ds);
-          emitSessionLifecycleHook(ds, 'session.requires_attention', {
-            reason, message: `Owner bridge send failed: ${err.code}`, turnId: msg.turnId,
-          });
+      if (err instanceof SubstituteOwnerSendError
+        && (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length || terminalSubstituteOwnerSendFailure(err.code))) {
+        if (outputControl?.recordOwnerSendFailure) {
           try {
-            await sendSubstituteOwnerFailureNotice(ds, msg, err.code, frozenReplyTarget, cb.sessionReply);
-            outputControl?.finishOwnerFailureNotice?.();
-          } catch (noticeError) {
-            // The durable owner failure is already recorded, but its only
-            // user-facing explanation is not. Keep the output recoverable so
-            // the next pump retries just this notice with the same UUID.
-            if (outputControl && !isPermanentSubstituteOwnerNoticeError(noticeError)) {
-              outputControl.ownerSendFailureNoticePending = true;
-            }
-            logger.warn(`[${t}] Owner-send failure notice failed: ${noticeError instanceof Error ? noticeError.message : String(noticeError)}`);
+            if (!outputControl.recordOwnerSendFailure(err.code)) { onComplete?.(false); return; }
+          } catch {
+            logger.warn(`[${t}] Could not persist owner delivery failure; withholding notice`);
+            onComplete?.(false);
+            return;
           }
-          // This callback reports provider success only. The outer journal
-          // settles after the auxiliary notice succeeds, or when its frozen
-          // target is permanently withdrawn; transient failures stay recoverable.
-          onComplete?.(false);
-          return;
         }
+        const reason = 'substitute_owner_send_failed';
+        observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
+          resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
+        if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${err.code}`, msg.turnId)) publishAttentionPatch(ds);
+        emitSessionLifecycleHook(ds, 'session.requires_attention', {
+          reason, message: `Owner bridge send failed: ${err.code}`, turnId: msg.turnId,
+        });
+        try {
+          await sendSubstituteOwnerFailureNotice(ds, msg, err.code, frozenReplyTarget, cb.sessionReply);
+          outputControl?.finishOwnerFailureNotice?.();
+        } catch (noticeError) {
+          // The durable owner failure is already recorded, but its only
+          // user-facing explanation is not. Keep the output recoverable so
+          // the next pump retries just this notice with the same UUID.
+          if (outputControl && !isPermanentSubstituteOwnerNoticeError(noticeError)) {
+            outputControl.ownerSendFailureNoticePending = true;
+          }
+          logger.warn(`[${t}] Owner-send failure notice failed: ${noticeError instanceof Error ? noticeError.message : String(noticeError)}`);
+        }
+        // This callback reports provider success only. The outer journal
+        // settles after the auxiliary notice succeeds, or when its frozen
+        // target is permanently withdrawn; transient failures stay recoverable.
+        onComplete?.(false);
+        return;
+      }
+      if (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length) {
         const partialMessages = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'delivery_unknown' },
           resultReceipt(partialMessages.length ? 'partial' : 'unknown', partialMessages, 'delivery_unknown'));
@@ -51065,10 +51994,17 @@ export function reserveWorkerGeneration(ds: DaemonSession): number {
  * a fresh CLI, which the sandbox wraps normally.
  */
 export function adoptSandboxBlocked(
-  botCfg: { sandbox?: boolean | 'off' | 'oncall' | 'scratch'; readIsolation?: boolean; apiOnly?: boolean },
-  session?: { sandbox?: boolean | 'off' | 'oncall' | 'scratch'; chatId?: string },
+  botCfg: { sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch'; readIsolation?: boolean; apiOnly?: boolean },
+  session?: {
+    sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch';
+    chatId?: string;
+    readOnlySessionLane?: import('./bot-read-only-admission.js').ReadOnlySessionLane;
+    substituteReadOnly?: unknown;
+  },
 ): boolean {
-  return sandboxBoolValue(botCfg.sandbox)
+  return session?.readOnlySessionLane === 'read-only'
+    || session?.substituteReadOnly != null
+    || sandboxBoolValue(botCfg.sandbox)
     || botCfg.readIsolation === true
     // A core-only (apiOnly) bot — or a session on a synthetic HTTP virtual chat —
     // must NOT adopt-observe a pre-existing external CLI: that CLI runs fully
@@ -51166,7 +52102,7 @@ function forkAdoptWorkerUnmetered(
   if (adoptSandboxBlocked(botCfg, ds.session) || protectedHttpEgressPolicies.length > 0) {
     logger.warn(protectedHttpEgressPolicies.length > 0
       ? `[${t}] protected HTTP egress policy: refusing to adopt existing CLI (cannot install frozen network boundary)`
-      : `[${t}] sandbox-enabled session: refusing to adopt existing CLI (would run unsandboxed)`);
+      : `[${t}] sandbox/read-only session: refusing to adopt existing CLI (cannot retrofit its launch-time restrictions)`);
     // Strip stale adopt state so the session doesn't linger as a worker=null
     // pseudo-adopt whose NEXT message
     // would still be routed as a bridge/adopt session. It cold-starts sandboxed

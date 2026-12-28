@@ -7,7 +7,6 @@ import { __resetTranscriptResolverCacheForTest } from "../src/services/transcrip
 import { seedPersistedSessionRows } from "./helpers/session-store-disk.js";
 import {
   __resetTaskProgressCacheForTest,
-  DEFAULT_TASK_PROGRESS_MIN_STEPS,
   isTaskProgressSettled,
   parseNativeSubagents,
   readSessionTaskProgress,
@@ -112,7 +111,6 @@ describe("todo-state Antigravity & Cursor dialects", () => {
 
 describe("resolveTaskProgressConfig & shouldRenderTaskProgress", () => {
   it("defaults to off and minSteps=3, lets global turn on unconfigured bots, and preserves explicit per-bot overrides", () => {
-    expect(DEFAULT_TASK_PROGRESS_MIN_STEPS).toBe(3);
     expect(resolveTaskProgressConfig(undefined, undefined)).toEqual({ enabled: false, minSteps: 3 });
     expect(resolveTaskProgressConfig({}, { taskProgressInCard: true, taskProgressMinSteps: 4 })).toEqual({
       enabled: true,

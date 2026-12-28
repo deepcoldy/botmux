@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { getBot } from '../bot-registry.js';
+import { getBot, type SubstituteTarget } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import {
   isPersonalSubstituteChatPaused,
@@ -17,6 +17,7 @@ import {
   type EffectivePersonalSubstituteMode,
   type EffectiveSubstituteMode,
   type PersonalSubstituteGateResult,
+  type PersonalSubstituteSenderIdentity,
 } from './personal-substitute-runtime.js';
 import { personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 import {
@@ -29,10 +30,13 @@ import {
 } from './plugins/im-user-bridge/gateway.js';
 import {
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+  PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_WAIT_SEC,
   truncateInboundTextForModel,
   type ImUserBridgeInboundIdentity,
+  type ImUserBridgeInboundMention,
   type ImUserBridgeInboundMessage,
   type ImUserBridgeInboundPollResponse,
+  type ImUserBridgeInboundSender,
 } from './plugins/im-user-bridge/protocol.js';
 import type { RoutingContext } from '../im/lark/event-dispatcher.js';
 import { buildWorkflowGrillPrompt } from '../im/lark/workflow-slash-command.js';
@@ -41,6 +45,151 @@ const DEDUP_TTL_MS = 10 * 60_000;
 const DEDUP_FALLBACK_BUCKET_MS = 60_000;
 const DEDUP_MAX_ENTRIES = 8_192;
 const PENDING_BATCH_DEFAULT_MAX_AGE_MS = 60_000;
+const MIN_RECONCILE_INTERVAL_MS = 10;
+const DEFAULT_RECONCILE_INTERVAL_MS = 1_000;
+const MIN_POLL_WAIT_SEC = 1;
+const DEFAULT_POLL_WAIT_SEC = 20;
+const LEADING_WS_RE = /\s+/uy;
+const MENTION_BOUNDARY_RE = /[\s/!！]/u;
+const SCOPE_OR_DISABLED_REASONS: ReadonlySet<PersonalSubstituteGateResult['reason']> = new Set([
+  'disabled',
+  'scene_disabled',
+  'chat_blocked',
+  'chat_not_allowed',
+  'signed_owner_message',
+]);
+
+function nonEmptyId(value: string | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function normalizeIdentity(identity: ImUserBridgeInboundIdentity): ImUserBridgeInboundIdentity {
+  const openId = nonEmptyId(identity.openId);
+  const userId = nonEmptyId(identity.userId);
+  const unionId = nonEmptyId(identity.unionId);
+  const name = nonEmptyId(identity.name);
+  return {
+    ...(openId ? { openId } : {}),
+    ...(userId ? { userId } : {}),
+    ...(unionId ? { unionId } : {}),
+    ...(name ? { name } : {}),
+  };
+}
+
+/** Return true when `identity` supplies at least one stable ID that is comparable
+ * with at least one configured human target, yet no human target matches it
+ * consistently. Missing/disjoint ID namespaces remain non-contradicting. */
+function hasContradictingTargetIds(
+  targets: readonly SubstituteTarget[],
+  identity: ImUserBridgeInboundIdentity,
+): boolean {
+  const openId = nonEmptyId(identity.openId);
+  const userId = nonEmptyId(identity.userId);
+  const unionId = nonEmptyId(identity.unionId);
+  if (!openId && !userId && !unionId) return false;
+
+  const humanTargets = targets.filter(target => !target.appId);
+  if (humanTargets.length === 0) return false;
+
+  const hasComparableField = humanTargets.some(target =>
+    (openId !== undefined && nonEmptyId(target.openId) !== undefined)
+    || (userId !== undefined && nonEmptyId(target.userId) !== undefined)
+    || (unionId !== undefined && nonEmptyId(target.unionId) !== undefined),
+  );
+  if (!hasComparableField) return false;
+
+  const matchesConsistentTarget = humanTargets.some(target => {
+    const targetOpenId = nonEmptyId(target.openId);
+    const targetUserId = nonEmptyId(target.userId);
+    const targetUnionId = nonEmptyId(target.unionId);
+    let matched = false;
+    if (openId !== undefined && targetOpenId !== undefined) {
+      if (openId !== targetOpenId) return false;
+      matched = true;
+    }
+    if (userId !== undefined && targetUserId !== undefined) {
+      if (userId !== targetUserId) return false;
+      matched = true;
+    }
+    if (unionId !== undefined && targetUnionId !== undefined) {
+      if (unionId !== targetUnionId) return false;
+      matched = true;
+    }
+    return matched;
+  });
+  return !matchesConsistentTarget;
+}
+
+function sanitizeInboundSenderForMode(
+  mode: EffectivePersonalSubstituteMode,
+  sender: ImUserBridgeInboundSender,
+): ImUserBridgeInboundSender {
+  const normalized = normalizeIdentity(sender);
+  const isUserSender = sender.senderType === undefined || sender.senderType === 'user';
+  const contradicts = hasContradictingTargetIds(mode.targets, normalized);
+  return {
+    ...normalized,
+    senderType: sender.senderType,
+    isSelf: sender.isSelf === true && isUserSender && !contradicts,
+  };
+}
+
+function isVerifiedOwnerSender(
+  mode: EffectivePersonalSubstituteMode,
+  sender: ImUserBridgeInboundSender,
+): boolean {
+  if (sender.senderType !== undefined && sender.senderType !== 'user') return false;
+  const normalized = normalizeIdentity(sender);
+  if (hasContradictingTargetIds(mode.targets, normalized)) return false;
+  const sanitized: PersonalSubstituteSenderIdentity = {
+    ...normalized,
+    senderType: sender.senderType,
+    isSelf: sender.isSelf === true,
+  };
+  return isPersonalSubstituteOwnerSender(mode, sanitized);
+}
+
+function isVerifiedTargetMention(
+  mode: EffectivePersonalSubstituteMode,
+  mention: ImUserBridgeInboundMention,
+): boolean {
+  const normalized = normalizeIdentity(mention);
+  if (hasContradictingTargetIds(mode.targets, normalized)) return false;
+  if (mention.isSelf === true) return true;
+  return mode.targets.some(target => personalSubstituteTargetMatchesSender(target, normalized));
+}
+
+function resolveLatestOwnerSpokeAt(larkAppId: string, chatIds: readonly string[]): number | undefined {
+  let latest: number | undefined;
+  for (const chatId of chatIds) {
+    const value = personalSubstituteOwnerSpokeAt(larkAppId, chatId);
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      latest = latest === undefined ? value : Math.max(latest, value);
+    }
+  }
+  return latest;
+}
+
+function serializePersonalSubstituteTargets(targets: readonly SubstituteTarget[] | undefined): string {
+  if (!targets || targets.length === 0) return '';
+  return targets
+    .map(target => [
+      nonEmptyId(target.appId) ?? '',
+      nonEmptyId(target.openId) ?? '',
+      nonEmptyId(target.userId) ?? '',
+      nonEmptyId(target.unionId) ?? '',
+    ].join('\x1f'))
+    .sort()
+    .join('\x1e');
+}
+
+function skipLeadingWhitespace(text: string, offset: number): number {
+  LEADING_WS_RE.lastIndex = offset;
+  const match = LEADING_WS_RE.exec(text);
+  return match ? offset + match[0].length : offset;
+}
 
 type DedupSource = 'bot-ws' | 'user-bridge';
 type DedupSettlement = 'delivered' | 'ignored';
@@ -73,8 +222,13 @@ export interface PersonalSubstituteMessageDedupClaim {
 export class PersonalSubstituteMessageDedupLedger {
   private readonly entries = new Map<string, DedupEntry>();
   private readonly pendingOwners = new Set<symbol>();
+  private readonly maxEntries: number;
 
-  constructor(private readonly maxEntries = DEDUP_MAX_ENTRIES) {}
+  constructor(maxEntries = DEDUP_MAX_ENTRIES) {
+    this.maxEntries = Number.isFinite(maxEntries) && maxEntries >= 1
+      ? Math.floor(maxEntries)
+      : DEDUP_MAX_ENTRIES;
+  }
 
   claim(input: DedupInput, now = Date.now()): boolean {
     const claim = this.claimWithLease(input, now);
@@ -128,45 +282,70 @@ export class PersonalSubstituteMessageDedupLedger {
     claimed: boolean;
     duplicatePending: boolean;
   } {
-    this.prune(now);
+    const effectiveNow = Number.isFinite(now) ? now : Date.now();
+    this.prune(effectiveNow);
+    const eventId = nonEmptyId(input.eventId);
+    const normalizedMessageIds = [...new Set(
+      (input.messageIds ?? [])
+        .map(id => nonEmptyId(id))
+        .filter((id): id is string => !!id),
+    )];
     const ids = [
-      ...[...new Set(input.messageIds?.filter((id): id is string => !!id) ?? [])]
-        .map(id => `id\0${id}`),
-      ...(input.eventId ? [`event\0${input.eventId}`] : []),
+      ...normalizedMessageIds.map(id => `id\0${input.larkAppId}\0${id}`),
+      ...(eventId ? [`event\0${input.larkAppId}\0${eventId}`] : []),
     ];
+    const effectiveCreatedAtMs = Number.isFinite(input.createdAtMs) ? input.createdAtMs : effectiveNow;
     const fingerprint = createHash('sha256')
       .update(input.chatId).update('\0').update(input.senderId).update('\0')
       .update(input.text.replace(/\s+/gu, ' ').trim().toLowerCase()).digest('hex');
-    const fallback = `fallback\0${input.larkAppId}\0${Math.floor(input.createdAtMs / DEDUP_FALLBACK_BUCKET_MS)}\0${fingerprint}`;
+    const fallback = `fallback\0${input.larkAppId}\0${Math.floor(effectiveCreatedAtMs / DEDUP_FALLBACK_BUCKET_MS)}\0${fingerprint}`;
     const sourceBit = input.source === 'bot-ws' ? 1 : 2;
     const isPending = (entry: DedupEntry) => entry.owner !== undefined && this.pendingOwners.has(entry.owner);
     const canOverride = (entry: DedupEntry) => overrideIgnored && entry.settlement === 'ignored' && !isPending(entry);
     for (const key of ids) {
       const existing = this.entries.get(key);
-      if (existing && existing.expiresAt > now && !canOverride(existing)) {
+      if (existing && existing.expiresAt > effectiveNow && !canOverride(existing)) {
+        const siblingExpiresAt = Math.max(existing.expiresAt, effectiveNow + DEDUP_TTL_MS);
+        existing.expiresAt = siblingExpiresAt;
+        for (const siblingKey of ids) {
+          if (siblingKey === key) continue;
+          const siblingExisting = this.entries.get(siblingKey);
+          if (!siblingExisting || siblingExisting.expiresAt <= effectiveNow || canOverride(siblingExisting)) {
+            this.set(siblingKey, {
+              expiresAt: siblingExpiresAt,
+              sources: 3,
+              owner: existing.owner,
+              ...(existing.settlement ? { settlement: existing.settlement } : {}),
+            });
+          }
+        }
         return { claimed: false, duplicatePending: isPending(existing) };
       }
     }
     const previousFallback = this.entries.get(fallback);
-    const distinctProviderEvent = !!(input.eventId && previousFallback?.eventId
-      && input.eventId !== previousFallback.eventId);
-    if (previousFallback && previousFallback.expiresAt > now && !canOverride(previousFallback)
+    const distinctProviderEvent = !!(eventId && previousFallback?.eventId
+      && eventId !== previousFallback.eventId);
+    if (previousFallback && previousFallback.expiresAt > effectiveNow && !canOverride(previousFallback)
         && (previousFallback.sources & sourceBit) === 0 && !distinctProviderEvent) {
       previousFallback.sources |= sourceBit;
-      previousFallback.expiresAt = now + DEDUP_TTL_MS;
-      previousFallback.eventId ??= input.eventId;
+      previousFallback.expiresAt = effectiveNow + DEDUP_TTL_MS;
+      previousFallback.eventId ??= eventId;
       for (const id of ids) this.set(id, {
-        expiresAt: now + DEDUP_TTL_MS, sources: 3, owner: previousFallback.owner,
+        expiresAt: effectiveNow + DEDUP_TTL_MS, sources: 3, owner: previousFallback.owner,
         ...(previousFallback.settlement ? { settlement: previousFallback.settlement } : {}),
       });
       return { claimed: false, duplicatePending: isPending(previousFallback) };
     }
-    const expiresAt = now + DEDUP_TTL_MS;
+    const expiresAt = effectiveNow + DEDUP_TTL_MS;
     for (const id of ids) this.set(id, { expiresAt, sources: 3, owner });
+    const inheritedEventId = eventId
+      ?? (previousFallback && previousFallback.expiresAt > effectiveNow && canOverride(previousFallback)
+        ? previousFallback.eventId
+        : undefined);
     this.set(fallback, {
       expiresAt,
-      sources: previousFallback?.sources ? previousFallback.sources | sourceBit : sourceBit,
-      ...(previousFallback?.eventId ?? input.eventId ? { eventId: previousFallback?.eventId ?? input.eventId } : {}),
+      sources: sourceBit,
+      ...(inheritedEventId ? { eventId: inheritedEventId } : {}),
       owner,
     });
     return { claimed: true, duplicatePending: false };
@@ -204,24 +383,53 @@ export function stripLeadingMentionNames(
   rawText: string,
   mentions: readonly ImUserBridgeInboundIdentity[],
 ): string {
-  let text = rawText.trimStart();
-  const names = [...new Set(mentions.map(mention => mention.name?.trim()).filter((name): name is string => !!name))]
-    .sort((a, b) => b.length - a.length);
-  let removed = true;
-  while (removed) {
-    removed = false;
-    for (const name of names) {
-      const token = `@${name}`;
-      if (!text.startsWith(token)) continue;
-      const rest = text.slice(token.length);
+  let offset = skipLeadingWhitespace(rawText, 0);
+  if (offset >= rawText.length || rawText.charCodeAt(offset) !== 64 /* '@' */) {
+    return offset === 0 ? rawText : rawText.slice(offset);
+  }
+  const uniqueNames = new Set<string>();
+  for (const mention of mentions) {
+    const name = mention.name?.trim();
+    if (name) uniqueNames.add(name);
+  }
+  if (uniqueNames.size === 0) {
+    return offset === 0 ? rawText : rawText.slice(offset);
+  }
+  const buckets = new Map<string, string[]>();
+  for (const name of uniqueNames) {
+    const first = name[0]!;
+    let bucket = buckets.get(first);
+    if (!bucket) {
+      bucket = [];
+      buckets.set(first, bucket);
+    }
+    bucket.push(name);
+  }
+  for (const bucket of buckets.values()) {
+    bucket.sort((a, b) => b.length - a.length);
+  }
+
+  const maxStrips = Math.max(mentions.length * 2, 64);
+  let strips = 0;
+  while (strips < maxStrips && offset < rawText.length && rawText.charCodeAt(offset) === 64 /* '@' */) {
+    const afterAt = offset + 1;
+    if (afterAt >= rawText.length) break;
+    const candidates = buckets.get(rawText[afterAt]!);
+    if (!candidates) break;
+    let matched = false;
+    for (const name of candidates) {
+      if (!rawText.startsWith(name, afterAt)) continue;
+      const nextOffset = afterAt + name.length;
       // A longer display name beginning with the same bytes is a different mention.
-      if (rest && !/^\s/u.test(rest) && !rest.startsWith('/') && !rest.startsWith('!')) continue;
-      text = rest.trimStart();
-      removed = true;
+      if (nextOffset < rawText.length && !MENTION_BOUNDARY_RE.test(rawText[nextOffset]!)) continue;
+      offset = skipLeadingWhitespace(rawText, nextOffset);
+      strips += 1;
+      matched = true;
       break;
     }
+    if (!matched) break;
   }
-  return text;
+  return offset === 0 ? rawText : rawText.slice(offset);
 }
 
 export interface PersonalSubstituteInboundAdmissionDeps {
@@ -237,7 +445,7 @@ export interface PersonalSubstituteInboundAdmissionDeps {
 }
 
 export type PersonalSubstituteInboundAdmission =
-  | { ok: false; reason: 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
+  | { ok: false; reason: 'invalid_identity' | 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
   | { ok: false; reason: PersonalSubstituteGateResult['reason']; gate: PersonalSubstituteGateResult }
   | {
       ok: true;
@@ -269,21 +477,33 @@ export function admitPersonalSubstituteInboundMessage(input: {
   const { message, mode, larkAppId } = input;
   const deps = input.deps ?? {};
   const now = deps.now?.() ?? Date.now();
-  const chatIds = [...new Set([message.openChatId, message.providerChatId, message.chatId]
+  const openChatId = nonEmptyId(message.openChatId);
+  const providerChatId = nonEmptyId(message.providerChatId);
+  const preferredChatId = nonEmptyId(message.chatId);
+  const resolvedChatId = openChatId ?? providerChatId ?? preferredChatId;
+  const openMessageId = nonEmptyId(message.openMessageId);
+  const providerMessageId = nonEmptyId(message.providerMessageId);
+  const resolvedMessageId = openMessageId ?? providerMessageId;
+  if (!resolvedChatId || !resolvedMessageId) {
+    return { ok: false, reason: 'invalid_identity' };
+  }
+
+  const chatIds = [...new Set([openChatId, providerChatId, preferredChatId]
     .filter((chatId): chatId is string => !!chatId))];
-  const messageIds = [...new Set([message.openMessageId, message.providerMessageId]
+  const messageIds = [...new Set([openMessageId, providerMessageId]
     .filter((messageId): messageId is string => !!messageId))];
-  const senderId = message.sender.openId ?? message.sender.userId ?? message.sender.unionId
-    ?? (message.sender.isSelf ? 'self' : message.sender.name ?? 'unknown');
+  const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
+  const senderId = sanitizedSender.openId ?? sanitizedSender.userId ?? sanitizedSender.unionId
+    ?? (sanitizedSender.isSelf ? 'self' : sanitizedSender.name ?? 'unknown');
   const stripped = stripLeadingMentionNames(message.text, message.mentions);
   const claim = (deps.dedup ?? personalSubstituteMessageDedup(larkAppId)).claimWithLease({
     larkAppId,
     source: 'user-bridge',
-    chatId: message.openChatId ?? message.providerChatId,
+    chatId: resolvedChatId,
     senderId,
     text: stripped,
     createdAtMs: message.createdAtMs,
-    eventId: message.eventId,
+    eventId: nonEmptyId(message.eventId),
     messageIds,
   }, now);
   if (!claim.claimed) {
@@ -292,41 +512,49 @@ export function admitPersonalSubstituteInboundMessage(input: {
   let handedOff = false;
 
   try {
-    const ownerSender = isPersonalSubstituteOwnerSender(mode, message.sender);
+    const ownerSender = isVerifiedOwnerSender(mode, message.sender);
     const knownOwnerEcho = deps.isKnownOwnerEcho
       ? deps.isKnownOwnerEcho(chatIds, messageIds)
       : defaultEcho(chatIds, messageIds, larkAppId);
-    const targetMentioned = message.mentions.some(mention => mention.isSelf === true
-      || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, mention)));
+    const targetMentioned = message.mentions.some(mention => isVerifiedTargetMention(mode, mention));
     const gate = evaluatePersonalSubstituteGate({
       mode,
       chatType: message.chatType,
-      chatId: message.openChatId ?? message.providerChatId,
+      chatId: resolvedChatId,
       chatIds,
-      sender: message.sender,
+      sender: sanitizedSender,
       text: stripped,
       keywordText: stripped,
       targetMentioned,
       manualPaused: deps.isPaused?.(chatIds) ?? chatIds.some(chatId => isPersonalSubstituteChatPaused(larkAppId, chatId)),
-      ownerSpokeAt: deps.ownerSpokeAt?.(chatIds)
-        ?? chatIds.map(chatId => personalSubstituteOwnerSpokeAt(larkAppId, chatId)).find(value => value !== undefined),
+      ownerSpokeAt: deps.ownerSpokeAt
+        ? deps.ownerSpokeAt(chatIds)
+        : resolveLatestOwnerSpokeAt(larkAppId, chatIds),
       now,
       knownOwnerEcho,
       hasAttachments: message.hasAttachments,
     });
-    if (ownerSender && gate.reason !== 'signed_owner_message') {
-      if (deps.noteOwnerSpoke) deps.noteOwnerSpoke(chatIds, message.createdAtMs);
-      else notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, message.createdAtMs, now);
+    const withinActiveScope = !SCOPE_OR_DISABLED_REASONS.has(gate.reason);
+    if (ownerSender && withinActiveScope) {
+      const spokeAt = Number.isFinite(message.createdAtMs) ? message.createdAtMs : now;
+      if (deps.noteOwnerSpoke) deps.noteOwnerSpoke(chatIds, spokeAt);
+      else notePersonalSubstituteOwnerSpokeAliases(larkAppId, chatIds, spokeAt, now);
     }
     if (gate.reason === 'signed_owner_message') return { ok: false, reason: gate.reason, gate };
+    if (!withinActiveScope) {
+      claim.complete('ignored');
+      return { ok: false, reason: gate.reason, gate };
+    }
 
     const normalizedCommand = stripped.trim().toLowerCase();
-    if (ownerSender && mode.personalSubstitute.pauseCommand && normalizedCommand === mode.personalSubstitute.pauseCommand) {
+    const pauseCommand = nonEmptyId(mode.personalSubstitute.pauseCommand)?.toLowerCase();
+    const resumeCommand = nonEmptyId(mode.personalSubstitute.resumeCommand)?.toLowerCase();
+    if (ownerSender && pauseCommand && normalizedCommand === pauseCommand) {
       if (deps.setPaused) deps.setPaused(chatIds, true);
       else for (const chatId of chatIds) setPersonalSubstituteChatPaused(larkAppId, chatId, true);
       return { ok: false, reason: 'paused', gate };
     }
-    if (ownerSender && mode.personalSubstitute.resumeCommand && normalizedCommand === mode.personalSubstitute.resumeCommand) {
+    if (ownerSender && resumeCommand && normalizedCommand === resumeCommand) {
       if (deps.setPaused) deps.setPaused(chatIds, false);
       else for (const chatId of chatIds) setPersonalSubstituteChatPaused(larkAppId, chatId, false);
       return { ok: false, reason: 'resumed', gate };
@@ -361,17 +589,18 @@ export function admitPersonalSubstituteInboundMessage(input: {
       return { ok: false, reason: 'external_blocked', gate };
     }
 
-    const replyMessageId = message.openMessageId ?? message.providerMessageId;
+    const rootMessageId = nonEmptyId(message.rootMessageId);
+    const parentMessageId = nonEmptyId(message.parentMessageId);
     const replyTarget = message.chatMode === 'topic'
       ? {
           mode: 'thread' as const,
-          rootMessageId: message.rootMessageId ?? message.parentMessageId ?? replyMessageId,
+          rootMessageId: rootMessageId ?? parentMessageId ?? resolvedMessageId,
         }
       : message.chatType === 'p2p' && mode.personalSubstitute.replyMode === 'thread'
         ? { mode: 'plain' as const }
         : mode.personalSubstitute.replyMode === 'thread'
-          ? { mode: 'thread' as const, rootMessageId: replyMessageId }
-          : { mode: 'quote' as const, rootMessageId: replyMessageId };
+          ? { mode: 'thread' as const, rootMessageId: resolvedMessageId }
+          : { mode: 'quote' as const, rootMessageId: resolvedMessageId };
     handedOff = true;
     return {
       ok: true,
@@ -379,9 +608,9 @@ export function admitPersonalSubstituteInboundMessage(input: {
       promptText: gate.promptText!,
       ...(gate.customPrompt ? { customPrompt: gate.customPrompt } : {}),
       readOnly: trust.readOnly,
-      chatId: message.openChatId ?? message.providerChatId,
+      chatId: resolvedChatId,
       replyTarget,
-      ...(message.sender.name ? { senderName: message.sender.name } : {}),
+      ...(sanitizedSender.name ? { senderName: sanitizedSender.name } : {}),
       releaseClaim: claim.release,
       completeClaim: claim.complete,
     };
@@ -396,37 +625,57 @@ export function admitPersonalSubstituteInboundMessage(input: {
 }
 
 export function personalSubstituteInboundLarkEvent(message: ImUserBridgeInboundMessage): any {
+  const openId = nonEmptyId(message.sender.openId);
+  const userId = nonEmptyId(message.sender.userId);
+  const unionId = nonEmptyId(message.sender.unionId);
+  const senderName = nonEmptyId(message.sender.name);
+  const eventId = nonEmptyId(message.eventId);
+  const messageId = nonEmptyId(message.openMessageId) ?? nonEmptyId(message.providerMessageId) ?? '';
+  const chatId = nonEmptyId(message.openChatId) ?? nonEmptyId(message.providerChatId) ?? nonEmptyId(message.chatId) ?? '';
+  const rootId = nonEmptyId(message.rootMessageId);
+  const parentId = nonEmptyId(message.parentMessageId);
+  const threadId = nonEmptyId(message.threadId);
+  const createdAtMs = Number.isFinite(message.createdAtMs) && message.createdAtMs >= 0
+    ? Math.trunc(message.createdAtMs)
+    : 0;
   return {
     schema: '2.0',
-    header: { event_id: message.eventId, event_type: 'im.message.receive_v1' },
+    header: { ...(eventId ? { event_id: eventId } : {}), event_type: 'im.message.receive_v1' },
     sender: {
       sender_id: {
-        ...(message.sender.openId ? { open_id: message.sender.openId } : {}),
-        ...(message.sender.userId ? { user_id: message.sender.userId } : {}),
-        ...(message.sender.unionId ? { union_id: message.sender.unionId } : {}),
+        ...(openId ? { open_id: openId } : {}),
+        ...(userId ? { user_id: userId } : {}),
+        ...(unionId ? { union_id: unionId } : {}),
       },
       sender_type: message.sender.senderType,
-      ...(message.sender.name ? { sender_name: message.sender.name } : {}),
+      ...(senderName ? { sender_name: senderName } : {}),
     },
     message: {
-      message_id: message.openMessageId ?? message.providerMessageId,
-      chat_id: message.openChatId ?? message.providerChatId,
+      message_id: messageId,
+      chat_id: chatId,
       chat_type: message.chatType,
       message_type: 'text',
       content: JSON.stringify({ text: message.text }),
-      create_time: String(message.createdAtMs),
-      ...(message.rootMessageId ? { root_id: message.rootMessageId } : {}),
-      ...(message.parentMessageId ? { parent_id: message.parentMessageId } : {}),
-      ...(message.threadId ? { thread_id: message.threadId } : {}),
-      mentions: message.mentions.map(mention => ({
-        ...(mention.key ? { key: mention.key } : {}),
-        ...(mention.name ? { name: mention.name } : {}),
-        id: {
-          ...(mention.openId ? { open_id: mention.openId } : {}),
-          ...(mention.userId ? { user_id: mention.userId } : {}),
-          ...(mention.unionId ? { union_id: mention.unionId } : {}),
-        },
-      })),
+      create_time: String(createdAtMs),
+      ...(rootId ? { root_id: rootId } : {}),
+      ...(parentId ? { parent_id: parentId } : {}),
+      ...(threadId ? { thread_id: threadId } : {}),
+      mentions: message.mentions.map(mention => {
+        const key = nonEmptyId(mention.key);
+        const name = nonEmptyId(mention.name);
+        const mOpenId = nonEmptyId(mention.openId);
+        const mUserId = nonEmptyId(mention.userId);
+        const mUnionId = nonEmptyId(mention.unionId);
+        return {
+          ...(key ? { key } : {}),
+          ...(name ? { name } : {}),
+          id: {
+            ...(mOpenId ? { open_id: mOpenId } : {}),
+            ...(mUserId ? { user_id: mUserId } : {}),
+            ...(mUnionId ? { union_id: mUnionId } : {}),
+          },
+        };
+      }),
     },
     __personalSubstituteInbound: true,
   };
@@ -461,24 +710,32 @@ export function buildPersonalBridgeWorkflowPrompt(
   return capPersonalBridgeExecutionText(ctx, buildWorkflowGrillPrompt(goal));
 }
 
+export interface PersonalSubstituteInboundDeliveryContext {
+  pluginId?: string;
+  self?: ImUserBridgeInboundIdentity;
+}
+
 /** Route one authenticated bridge message through the ordinary daemon ingress.
  * The claim is rolled back only when the route throws before its shared ingress
  * box records durable admission; post-admission UX failures must not requeue it. */
 export function createPersonalSubstituteInboundDelivery(
   options: PersonalSubstituteInboundDeliveryOptions,
-): (message: ImUserBridgeInboundMessage) => Promise<void> {
+): (message: ImUserBridgeInboundMessage, context?: PersonalSubstituteInboundDeliveryContext) => Promise<void> {
   const log = options.log ?? logger;
   const isDirectBotMention = options.admissionDeps?.isDirectBotMention ?? ((message: ImUserBridgeInboundMessage) => {
     try {
-      const botOpenId = getBot(options.larkAppId).botOpenId;
-      return !!botOpenId && message.mentions.some(mention => mention.openId === botOpenId);
+      const botOpenId = nonEmptyId(getBot(options.larkAppId).botOpenId);
+      return !!botOpenId && message.mentions.some(mention => nonEmptyId(mention.openId) === botOpenId);
     } catch {
       return false;
     }
   });
-  return async (message) => {
+  return async (message, context) => {
     const mode = options.resolveMode();
     if (!mode?.personalSubstitute || personalSubstituteTransport(mode.personalSubstitute) !== 'plugin') return;
+    if (context?.self && hasContradictingTargetIds(mode.targets, normalizeIdentity(context.self))) {
+      return;
+    }
     const admission = admitPersonalSubstituteInboundMessage({
       larkAppId: options.larkAppId,
       message,
@@ -490,32 +747,48 @@ export function createPersonalSubstituteInboundDelivery(
         throw new Error('personal substitute message is still being admitted by Bot WS');
       }
       if (admission.reason === 'paused' || admission.reason === 'resumed') {
-        log.info(`[personal-substitute:${options.larkAppId}] ${admission.reason} chat=${message.openChatId ?? message.providerChatId}`);
+        const logChatId = nonEmptyId(message.openChatId) ?? nonEmptyId(message.providerChatId) ?? nonEmptyId(message.chatId) ?? '';
+        log.info(`[personal-substitute:${options.larkAppId}] ${admission.reason} chat=${logChatId}`);
       }
       return;
     }
 
     let ctx: RoutingContext | undefined;
     try {
-      const target = mode.targets.find(item => !item.appId && (item.openId || item.userId || item.unionId));
-      if (!target) return;
-      const messageId = message.openMessageId ?? message.providerMessageId;
+      const target = mode.targets.find(
+        item => !item.appId && (nonEmptyId(item.openId) || nonEmptyId(item.userId) || nonEmptyId(item.unionId)),
+      );
+      if (!target) {
+        admission.completeClaim('ignored');
+        return;
+      }
+      const openMessageId = nonEmptyId(message.openMessageId);
+      const providerMessageId = nonEmptyId(message.providerMessageId);
+      const messageId = openMessageId ?? providerMessageId!;
       const chatId = admission.chatId;
+      const openChatId = nonEmptyId(message.openChatId);
+      const providerChatId = nonEmptyId(message.providerChatId) ?? chatId;
+      const preferredChatId = nonEmptyId(message.chatId) ?? chatId;
       const gateText = stripLeadingMentionNames(message.text, message.mentions);
       // Keep the full event through every daemon routing/classification pass.
       // Only the post-classification execution payload is capped by the daemon.
       const data = personalSubstituteInboundLarkEvent(message);
       const topic = message.chatMode === 'topic';
       const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
-      const anchor = topic ? admission.replyTarget.rootMessageId ?? messageId : chatId;
+      const anchor = topic ? nonEmptyId(admission.replyTarget.rootMessageId) ?? messageId : chatId;
       const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
       const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
+      const targetName = nonEmptyId(target.name);
+      const targetOpenId = nonEmptyId(target.openId);
+      const targetUserId = nonEmptyId(target.userId);
+      const targetUnionId = nonEmptyId(target.unionId);
+      const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
       const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
         target: {
-          ...(target.name ? { name: target.name } : {}),
-          ...(target.openId ? { openId: target.openId } : {}),
-          ...(target.userId ? { userId: target.userId } : {}),
-          ...(target.unionId ? { unionId: target.unionId } : {}),
+          ...(targetName ? { name: targetName } : {}),
+          ...(targetOpenId ? { openId: targetOpenId } : {}),
+          ...(targetUserId ? { userId: targetUserId } : {}),
+          ...(targetUnionId ? { unionId: targetUnionId } : {}),
         },
         disclosure: mode.disclosure ?? 'prefix',
         // Classification/dedup/signature above used the full original text;
@@ -530,14 +803,9 @@ export function createPersonalSubstituteInboundDelivery(
         sessionLane,
         personalEvidence: {
           chatType: message.chatType,
-          targetMentioned: message.mentions.some(mention => mention.isSelf === true
-            || mode.targets.some(candidate => !candidate.appId && (
-              (candidate.openId && candidate.openId === mention.openId)
-              || (candidate.userId && candidate.userId === mention.userId)
-              || (candidate.unionId && candidate.unionId === mention.unionId)
-            ))),
+          targetMentioned: message.mentions.some(mention => isVerifiedTargetMention(mode, mention)),
           messageId,
-          sender: message.sender,
+          sender: sanitizedSender,
           gateText,
           keywordText: gateText,
           ...(message.hasAttachments ? { hasAttachments: true } : {}),
@@ -545,19 +813,19 @@ export function createPersonalSubstituteInboundDelivery(
             external: message.isExternal,
             chatMode: message.chatMode,
             ...(message.chatName ? { chatName: message.chatName } : {}),
-            providerMessageId: message.providerMessageId,
-            ...(message.openMessageId ? { openMessageId: message.openMessageId } : {}),
-            providerChatId: message.providerChatId,
-            ...(message.openChatId ? { openChatId: message.openChatId } : {}),
-            chatId: message.chatId,
+            providerMessageId: providerMessageId ?? messageId,
+            ...(openMessageId ? { openMessageId } : {}),
+            providerChatId,
+            ...(openChatId ? { openChatId } : {}),
+            chatId: preferredChatId,
           },
         },
         ownerPolicy: {
           personal: true,
           transport: mode.personalSubstitute.transport ?? 'plugin',
           personalOwner: {
-            ...(target.openId ? { openId: target.openId } : {}),
-            ...(target.unionId ? { unionId: target.unionId } : {}),
+            ...(targetOpenId ? { openId: targetOpenId } : {}),
+            ...(targetUnionId ? { unionId: targetUnionId } : {}),
           },
           ...(mode.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
         },
@@ -613,6 +881,7 @@ export interface PersonalSubstituteInboundPollerOptions {
 
 interface PendingInboundBatch {
   readonly pluginId: string;
+  readonly targetKey: string;
   readonly self: ImUserBridgeInboundIdentity;
   readonly cursor: string;
   readonly capturedAtMs: number;
@@ -639,11 +908,16 @@ export class PersonalSubstituteInboundPoller {
   private readonly delay: (ms: number, signal: AbortSignal) => Promise<boolean>;
   private readonly now: () => number;
   private readonly pendingBatchMaxAgeMs: number;
+  private readonly reconcileIntervalMs: number;
+  private readonly waitSec: number;
+  private desiredRunning = false;
   private stopController?: AbortController;
   private iterationController?: AbortController;
   private running?: Promise<void>;
   private reconcileTimer?: ReturnType<typeof setInterval>;
   private configKey?: string;
+  private targetKey = '';
+  private enabledPluginIdsSnapshot: string[] = [];
   private generation = 0;
   private cursor = 'now';
   private pendingBatch?: PendingInboundBatch;
@@ -658,51 +932,97 @@ export class PersonalSubstituteInboundPoller {
       typeof rawMaxAge === 'number' && Number.isFinite(rawMaxAge) && rawMaxAge >= 0
         ? rawMaxAge
         : PENDING_BATCH_DEFAULT_MAX_AGE_MS;
+    const rawReconcileMs = options.reconcileIntervalMs;
+    this.reconcileIntervalMs =
+      typeof rawReconcileMs === 'number' && Number.isFinite(rawReconcileMs) && rawReconcileMs >= MIN_RECONCILE_INTERVAL_MS
+        ? Math.floor(rawReconcileMs)
+        : DEFAULT_RECONCILE_INTERVAL_MS;
+    const rawWaitSec = options.waitSec;
+    this.waitSec =
+      typeof rawWaitSec === 'number' && Number.isFinite(rawWaitSec) && rawWaitSec >= MIN_POLL_WAIT_SEC
+        ? Math.min(PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_WAIT_SEC, Math.floor(rawWaitSec))
+        : DEFAULT_POLL_WAIT_SEC;
   }
 
   start(): void {
+    this.desiredRunning = true;
     if (this.running) return;
+    this.launchLoop();
+  }
+
+  private launchLoop(): void {
     this.cursor = 'now';
     this.configKey = undefined;
+    this.targetKey = '';
+    this.enabledPluginIdsSnapshot = [];
     this.pendingBatch = undefined;
-    this.stopController = new AbortController();
-    this.reconcileTimer = setInterval(() => this.reconcile(), this.options.reconcileIntervalMs ?? 1_000);
-    this.reconcileTimer.unref?.();
-    this.running = this.run(this.stopController.signal).finally(() => {
-      this.running = undefined;
-      if (this.reconcileTimer) clearInterval(this.reconcileTimer);
-      this.reconcileTimer = undefined;
+    const stopController = new AbortController();
+    this.stopController = stopController;
+    const timer = setInterval(() => this.reconcile(), this.reconcileIntervalMs);
+    timer.unref?.();
+    this.reconcileTimer = timer;
+    const runPromise = this.run(stopController.signal).finally(() => {
+      clearInterval(timer);
+      if (this.reconcileTimer === timer) this.reconcileTimer = undefined;
+      if (this.stopController === stopController) this.stopController = undefined;
+      if (this.running === runPromise) {
+        this.running = undefined;
+        if (this.desiredRunning) {
+          this.launchLoop();
+        }
+      }
     });
+    this.running = runPromise;
   }
 
   async stop(): Promise<void> {
-    this.stopController?.abort();
+    this.desiredRunning = false;
+    const stopController = this.stopController;
+    const running = this.running;
+    stopController?.abort();
     this.iterationController?.abort();
-    if (this.reconcileTimer) clearInterval(this.reconcileTimer);
-    this.reconcileTimer = undefined;
-    await this.running;
-    this.pendingBatch = undefined;
+    if (this.reconcileTimer) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = undefined;
+    }
+    await running;
+    if (!this.desiredRunning && !this.running) {
+      this.pendingBatch = undefined;
+    }
   }
 
   reconcile(): void {
     let key = '';
+    let targetKey = '';
+    let enabledIds: string[] = [];
     try {
       const personal = this.options.readConfig();
       const active = isActivePersonalSubstitute(personal) && personal?.targetBotAppId === this.options.larkAppId
         && personalSubstituteTransport(personal) === 'plugin';
-      key = active
-        ? `${this.options.larkAppId}\0${[...new Set(this.options.enabledPluginIds())].sort().join('\0')}`
-        : '';
+      if (active) {
+        targetKey = serializePersonalSubstituteTargets(personal?.targets);
+        enabledIds = [...new Set(this.options.enabledPluginIds())].sort();
+        key = `${this.options.larkAppId}\0${targetKey}\0${enabledIds.join('\0')}`;
+      }
     } catch (error) {
       // Configuration read failures fail closed and abort the old epoch rather
       // than escaping a timer callback or continuing under stale authority.
       this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound reconcile failed error=${error instanceof Error ? error.message : String(error)}`);
     }
+    this.enabledPluginIdsSnapshot = enabledIds;
     if (key === this.configKey) return;
     this.configKey = key;
+    this.targetKey = targetKey;
     this.generation += 1;
     this.cursor = 'now';
     this.iterationController?.abort();
+  }
+
+  private isPendingBatchExpired(batch: PendingInboundBatch): boolean {
+    const nowMs = this.now();
+    if (!Number.isFinite(nowMs) || !Number.isFinite(batch.capturedAtMs)) return true;
+    const age = nowMs - batch.capturedAtMs;
+    return age < 0 || age > this.pendingBatchMaxAgeMs;
   }
 
   private async run(stopSignal: AbortSignal): Promise<void> {
@@ -715,7 +1035,7 @@ export class PersonalSubstituteInboundPoller {
         failureGeneration = this.generation;
       }
       if (!this.configKey) {
-        if (this.pendingBatch && this.now() - this.pendingBatch.capturedAtMs > this.pendingBatchMaxAgeMs) {
+        if (this.pendingBatch && this.isPendingBatchExpired(this.pendingBatch)) {
           this.pendingBatch = undefined;
         }
         await this.delay(1_000, stopSignal);
@@ -723,16 +1043,19 @@ export class PersonalSubstituteInboundPoller {
       }
       const iteration = new AbortController();
       const generation = this.generation;
+      const iterationTargetKey = this.targetKey;
+      const enabledIds = [...this.enabledPluginIdsSnapshot];
       const stale = () => iteration.signal.aborted || stopSignal.aborted || generation !== this.generation;
       this.iterationController = iteration;
       const onStop = () => iteration.abort();
       stopSignal.addEventListener('abort', onStop, { once: true });
       let activeBatch: PendingInboundBatch | undefined;
       try {
-        const snapshot = await this.gateway.probeStatus('lark', this.options.enabledPluginIds(), { signal: iteration.signal });
+        const snapshot = await this.gateway.probeStatus('lark', enabledIds, { signal: iteration.signal });
         if (stale()) continue;
         const ready = snapshot.bridges.filter(entry => entry.ready && entry.authenticated
-          && entry.capabilities.includes('send') && entry.capabilities.includes('inbound'));
+          && entry.capabilities.includes('send') && entry.capabilities.includes('inbound')
+          && enabledIds.includes(entry.pluginId));
         if (ready.length !== 1) {
           failures += 1;
           if (failures === 1 || failures % 10 === 0) {
@@ -743,9 +1066,15 @@ export class PersonalSubstituteInboundPoller {
         }
         const pluginId = ready[0].pluginId;
 
+        // Re-verify config and plugin enablement after probeStatus so a plugin
+        // disabled during the probe is never polled.
+        this.reconcile();
+        if (stale() || !this.enabledPluginIdsSnapshot.includes(pluginId)) continue;
+
         if (this.pendingBatch) {
-          const expired = this.now() - this.pendingBatch.capturedAtMs > this.pendingBatchMaxAgeMs;
-          if (expired || this.pendingBatch.pluginId !== pluginId) {
+          if (this.isPendingBatchExpired(this.pendingBatch)
+              || this.pendingBatch.pluginId !== pluginId
+              || this.pendingBatch.targetKey !== iterationTargetKey) {
             this.pendingBatch = undefined;
           } else {
             activeBatch = this.pendingBatch;
@@ -757,10 +1086,10 @@ export class PersonalSubstituteInboundPoller {
             platform: 'lark',
             sessionId: `personal-substitute:${this.options.larkAppId}`,
             since: this.cursor,
-            waitSec: this.options.waitSec ?? 20,
+            waitSec: this.waitSec,
             limit: 100,
           }, {
-            enabledPluginIds: this.options.enabledPluginIds(),
+            enabledPluginIds: enabledIds,
             bridgePluginId: pluginId,
             signal: iteration.signal,
           });
@@ -772,10 +1101,18 @@ export class PersonalSubstituteInboundPoller {
             continue;
           }
           const result: ImUserBridgeInboundPollResponse = outcome.result;
+          const nextCursor = nonEmptyId(result.cursor);
+          if (!nextCursor) {
+            failures += 1;
+            this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound poll returned empty cursor`);
+            await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
+            continue;
+          }
           activeBatch = {
             pluginId,
+            targetKey: iterationTargetKey,
             self: result.self,
-            cursor: result.cursor,
+            cursor: nextCursor,
             capturedAtMs: this.now(),
             messages: [...result.messages],
           };
@@ -790,8 +1127,8 @@ export class PersonalSubstituteInboundPoller {
         // If a config epoch switch interrupted delivery mid-batch, never deliver
         // further messages or commit the cursor inside the stale epoch. Carry the
         // batch (remaining tail, or an already-fully-delivered watermark cursor)
-        // into the new epoch, bounded by pendingBatchMaxAgeMs and the same
-        // pluginId, so it resumes instead of resetting to 'now' and skipping
+        // into the new epoch, bounded by pendingBatchMaxAgeMs, targetKey, and the
+        // same pluginId, so it resumes instead of resetting to 'now' and skipping
         // messages that arrived after the batch cursor.
         if (stale()) {
           if (!stopSignal.aborted && activeBatch) {
@@ -799,7 +1136,10 @@ export class PersonalSubstituteInboundPoller {
           }
           continue;
         }
-        this.cursor = activeBatch.cursor;
+        const commitCursor = nonEmptyId(activeBatch.cursor);
+        if (commitCursor) {
+          this.cursor = commitCursor;
+        }
         this.pendingBatch = undefined;
         failures = 0;
       } catch (error) {

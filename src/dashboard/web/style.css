@@ -13963,6 +13963,10 @@ dialog :where(input:not([type=checkbox], [type=radio]), select, textarea):not(:w
   border-color: var(--border-soft);
 }
 
+.insights-page .insights-filters[hidden] {
+  display: none;
+}
+
 .page > .filters input[type=search],
 .page > .filters input[type=text],
 .page > .filters select,
@@ -18985,6 +18989,30 @@ form.dashboard-toolbar > input[type="text"]:focus {
   color: var(--danger);
 }
 
+.connector-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--border));
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.connector-load-error .err {
+  color: inherit;
+}
+
+.connector-retry-button {
+  flex: none;
+}
+
 @media (max-width: 720px) {
   .connector-create-modal {
     width: calc(100vw - 24px);
@@ -22849,6 +22877,104 @@ main:has(.workflows-page .v3r-runs-section) .v3r-run-list {
 
   .insight-page-status {
     text-align: left;
+  }
+}
+
+/* Native multi-agent trajectory explorer. Keep layout in CSS so the mobile
+ * breakpoint can override it without inline-style !important rules. */
+.insights-page .trajectory-browse {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 64vh;
+}
+.insights-page .trajectory-session-list {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  width: 310px;
+  min-width: 250px;
+  box-sizing: border-box;
+  border-right: 1px solid var(--border, rgba(148, 163, 184, .22));
+}
+.insights-page .trajectory-session-items {
+  flex: 1;
+  min-height: 0;
+  max-height: 68vh;
+  overflow-y: auto;
+}
+.insights-page .trajectory-detail-pane {
+  flex: 1;
+  min-width: 0;
+  padding: 10px;
+  box-sizing: border-box;
+}
+.insights-page .trajectory-detail-grid {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  min-height: 520px;
+}
+.insights-page .trajectory-detail-messages {
+  flex: 1 1 560px;
+  min-width: 0;
+  max-height: 72vh;
+  padding: 12px 14px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+.insights-page .trajectory-detail-rail {
+  display: flex;
+  flex: 0 0 270px;
+  flex-direction: column;
+  gap: 12px;
+  width: 270px;
+  max-height: 72vh;
+  padding: 12px;
+  overflow-y: auto;
+  box-sizing: border-box;
+  border-left: 1px solid var(--border, rgba(148, 163, 184, .22));
+}
+.insights-page .trajectory-detail-title {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 900px) {
+  .insights-page .trajectory-browse {
+    flex: 0 0 auto;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .insights-page .trajectory-session-list {
+    width: 100%;
+    min-width: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--border, rgba(148, 163, 184, .22));
+  }
+  .insights-page .trajectory-session-items {
+    flex: 0 0 auto;
+    max-height: 300px;
+  }
+  .insights-page .trajectory-detail-pane {
+    flex: 0 0 auto;
+    width: 100%;
+    padding: 8px;
+  }
+  .insights-page .trajectory-detail-grid {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    min-height: 0;
+  }
+  .insights-page .trajectory-detail-messages {
+    flex: 1 1 auto;
+    max-height: 60vh;
+    padding: 10px;
+  }
+  .insights-page .trajectory-detail-rail {
+    flex: 1 1 auto;
+    width: 100%;
+    max-height: none;
+    border-top: 1px solid var(--border, rgba(148, 163, 184, .22));
+    border-left: 0;
   }
 }
 
@@ -36620,6 +36746,42 @@ a.card-menu-item {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+.bot-defaults-page .bd-readonly-tools {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+.bot-defaults-page .bd-readonly-tools .bd-section-note { margin: 0; }
+.bot-defaults-page .bd-readonly-tool-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 20px;
+}
+.bot-defaults-page .bd-readonly-tool-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 0;
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.bot-defaults-page .bd-readonly-tool-option input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.bot-defaults-page .bd-readonly-tool-option:has(input:disabled) {
+  cursor: not-allowed;
+  opacity: .6;
+}
+@media (max-width: 600px) {
+  .bot-defaults-page .bd-readonly-tool-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 .schedule-calendar-fields { display: grid; gap: 10px; min-width: 0; margin: 0; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); }

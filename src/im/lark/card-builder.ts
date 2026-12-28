@@ -54,7 +54,7 @@ import type { SubstituteCardControl } from './substitute-card-control.js';
 import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
 import { supportsTaskSummary } from '../../services/task-progress-activity.js';
-import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
+import { buildCurrentActivityElements, buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
 import { busyCloseNativeConfirm } from './close-busy-confirm.js';
@@ -1565,13 +1565,15 @@ function pushStreamBody(
     const note = (content: string) => ({
       tag: 'div', text: { tag: 'plain_text', content: sanitizeCardLocalProse(content, { locale }) },
     });
-    const summary = supported && !hasPlan && (notes.length > 1 || tool)
-      ? buildCodexSummaryElements(notes, locale === 'en', TASK_PROGRESS_STREAM_ELEMENT_ID, tool, paused) : [];
-    const foldAll = hasPlan || summary.length > 0 || (supported && paused);
-    if (summary.length) elements.push(...summary);
-    else if (!foldAll && notes.length) elements.push({ tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
+    const activity = supported && !hasPlan && tool
+      ? buildCurrentActivityElements(tool, locale === 'en', TASK_PROGRESS_STREAM_ELEMENT_ID) : [];
+    if (activity.length) elements.push(...activity);
+    const foldAll = hasPlan;
+    if (!foldAll && notes.length) elements.push(
+      { tag: 'markdown', content: locale === 'en' ? '**Latest progress**' : '**最新进展**' },
       note(notes[notes.length - 1]));
-    if (notes.length > (foldAll ? 0 : 1)) elements.push({
+    const folded = foldAll ? notes.slice() : notes.slice(0, -1);
+    if (folded.length) elements.push({
       tag: 'collapsible_panel', expanded: false,
       header: {
         title: { tag: 'plain_text', content: foldAll ? (locale === 'en' ? 'All updates' : '完整进展')
@@ -1579,7 +1581,7 @@ function pushStreamBody(
         icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' },
         icon_position: 'right', icon_expanded_angle: -180,
       },
-      elements: (foldAll ? notes.slice() : notes.slice(0, -1)).reverse().map(note),
+      elements: folded.reverse().map(note),
     });
   }
   if (usage?.taskProgress) {

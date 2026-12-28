@@ -655,4 +655,72 @@ describe('durable session facade', () => {
     expect(facade.ownsLease('session-live')).toBe(false);
     await facade.stop();
   });
+
+  it('evaluates a logical-session release condition after later queued writes commit', async () => {
+    const { store, records } = fakeStore();
+    const facade = createDurableSessionFacade({
+      store,
+      ownerId: 'facade-logical-release-order',
+      keepLeaseAlive: () => true,
+    });
+    const key = 'session-logical-release-order';
+    await facade.writeExact(key, { session: { sessionId: 'session-old' } });
+
+    const blockedRead = deferred<DurableSessionRecord | undefined>();
+    vi.mocked(store.readSession).mockImplementationOnce(() => blockedRead.promise);
+    const transition = facade.writeExact(key, { session: { sessionId: 'session-transition' } });
+    const observed: Array<[string | undefined, number | null | undefined]> = [];
+    const release = facade.releaseLease(key, (lastCommittedSessionId, observedRevision) => {
+      observed.push([lastCommittedSessionId, observedRevision]);
+      return (lastCommittedSessionId === undefined || lastCommittedSessionId === 'session-old')
+        && observedRevision === 2;
+    });
+    const successor = facade.writeExact(key, { session: { sessionId: 'session-successor' } });
+    blockedRead.resolve(records.get(key));
+
+    await expect(transition).resolves.toMatchObject({ kind: 'written' });
+    await expect(successor).resolves.toMatchObject({ kind: 'written' });
+    await expect(release).resolves.toBe(false);
+    expect(observed).toEqual([['session-successor', 3]]);
+    expect(facade.ownsLease(key)).toBe(true);
+    await facade.stop();
+  });
+
+  it('withholds release for an unknown write outcome without changing renewal policy', async () => {
+    vi.useFakeTimers();
+    try {
+      const { store } = fakeStore();
+      vi.mocked(store.renewSessionLease).mockImplementation(async input => ({
+        kind: 'applied',
+        lease: { ...input.lease, leaseUntil: input.lease.leaseUntil + input.leaseDurationMs },
+      }));
+      const facade = createDurableSessionFacade({
+        store,
+        ownerId: 'facade-unknown-write-outcome',
+        leaseDurationMs: 1_200,
+        keepLeaseAlive: value => (value as { active?: boolean }).active === true,
+      });
+      const key = 'session-unknown-write-outcome';
+      await facade.writeExact(key, { active: true, session: { sessionId: 'session-old' } });
+      const originalWrite = vi.mocked(store.writeSession).getMockImplementation()!;
+      vi.mocked(store.writeSession).mockImplementationOnce(async input => {
+        await originalWrite(input);
+        throw new Error('write outcome unknown after commit');
+      });
+      await expect(facade.writeExact(key, { active: true, session: { sessionId: 'session-successor' } }))
+        .rejects.toThrow('write outcome unknown after commit');
+      expect(facade.ownsLease(key)).toBe(true);
+      await expect(facade.releaseLease(key)).resolves.toBe(false);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(store.renewSessionLease).toHaveBeenCalledOnce();
+
+      await expect(facade.writeExact(key, { active: true, session: { sessionId: 'session-successor' } }))
+        .resolves.toMatchObject({ kind: 'written' });
+      await vi.advanceTimersByTimeAsync(400);
+      expect(store.renewSessionLease).toHaveBeenCalledTimes(2);
+      await facade.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

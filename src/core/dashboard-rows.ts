@@ -49,6 +49,7 @@ import type { ExecutionActivity } from './execution-activity.js';
 import { supportsSessionPrivateGuidance } from '../utils/duty-turn.js';
 import { isActiveTurnSilentSchedule } from './silent-schedule-turns.js';
 import { listPendingAsks } from './ask-broker.js';
+import type { PendingAsk } from './ask-types.js';
 import { isPermissionApprovalAsk } from './ask-hook/types.js';
 import { hasReportedCliInputBacklog } from './cli-input-backlog.js';
 import { composeSessionQueueState, type SessionQueueState } from './session-queue-state.js';
@@ -291,6 +292,53 @@ export function queuedActivationRowFields(
   };
 }
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+/** Re-validate Riff AIO Sandbox URLs at the row projection boundary.
+ *  Fail-closed: only http/https URLs without control chars or userinfo
+ *  credentials are allowed through. */
+export function safeRiffAccessUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  if (CONTROL_CHAR_RE.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  if (parsed.username !== '' || parsed.password !== '') return undefined;
+  if (!parsed.hostname) return undefined;
+  return trimmed;
+}
+
+function finiteTimestampMs(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function nonNegativeTimestampMs(value: unknown): number {
+  const ms = finiteTimestampMs(value);
+  return ms !== undefined && ms >= 0 ? ms : 0;
+}
+
+function clonePlainData<T>(value: T): T {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  try {
+    return structuredClone(value);
+  } catch {
+    if (Array.isArray(value)) {
+      return value.map(item => clonePlainData(item)) as unknown as T;
+    }
+    const copy: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      copy[key] = clonePlainData(entry);
+    }
+    return copy as T;
+  }
+}
+
 function composeSendRoutingFields(
   s: Session,
   runtimeCurrentReplyTarget?: Session['currentReplyTarget'],
@@ -308,16 +356,16 @@ function composeSendRoutingFields(
 > {
   const currentReplyTarget = runtimeCurrentReplyTarget ?? s.currentReplyTarget;
   return {
-    ...(s.replyTargets ? { replyTargets: s.replyTargets } : {}),
+    ...(s.replyTargets ? { replyTargets: clonePlainData(s.replyTargets) } : {}),
     ...(opts?.includeTurnReplyContexts !== false && s.turnReplyContexts
-      ? { turnReplyContexts: s.turnReplyContexts }
+      ? { turnReplyContexts: clonePlainData(s.turnReplyContexts) }
       : {}),
-    ...(currentReplyTarget ? { currentReplyTarget } : {}),
+    ...(currentReplyTarget ? { currentReplyTarget: clonePlainData(currentReplyTarget) } : {}),
     ...(s.quoteTargetId ? { quoteTargetId: s.quoteTargetId } : {}),
     ...(s.quoteTargetSenderOpenId ? { quoteTargetSenderOpenId: s.quoteTargetSenderOpenId } : {}),
     ...(s.quoteTargetSenderIsBot !== undefined ? { quoteTargetSenderIsBot: s.quoteTargetSenderIsBot } : {}),
     ...(s.lastCallerOpenId ? { lastCallerOpenId: s.lastCallerOpenId } : {}),
-    ...(s.codexAppDispatchLedger ? { codexAppDispatchLedger: s.codexAppDispatchLedger } : {}),
+    ...(s.codexAppDispatchLedger ? { codexAppDispatchLedger: clonePlainData(s.codexAppDispatchLedger) } : {}),
   };
 }
 
@@ -351,10 +399,25 @@ function sessionFeishuChatLink(session: Pick<Session, 'chatId' | 'headless'>, br
 }
 
 // Boot-local evidence, separate from durable quarantine, which reserves a route.
+export const MAX_FAILED_RESTORE_ROWS = 4096;
 const failedRestoreRows = new Set<string>();
 export function setDashboardRestoreFailure(sessionId: string, failed: boolean): void {
-  if (failed) failedRestoreRows.add(sessionId);
-  else failedRestoreRows.delete(sessionId);
+  if (typeof sessionId !== 'string') return;
+  const normalized = sessionId.trim();
+  if (!normalized) return;
+  if (failed) {
+    if (failedRestoreRows.has(normalized)) {
+      failedRestoreRows.delete(normalized);
+    }
+    failedRestoreRows.add(normalized);
+    while (failedRestoreRows.size > MAX_FAILED_RESTORE_ROWS) {
+      const oldest = failedRestoreRows.values().next().value;
+      if (oldest === undefined) break;
+      failedRestoreRows.delete(oldest);
+    }
+  } else {
+    failedRestoreRows.delete(normalized);
+  }
 }
 
 let cachedBotName = '';
@@ -362,7 +425,7 @@ export function setBotName(name: string): void { cachedBotName = name; }
 export function getBotName(): string { return cachedBotName; }
 
 function parseSessionTime(iso: string | undefined): number | undefined {
-  if (!iso) return undefined;
+  if (typeof iso !== 'string' || !iso) return undefined;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : undefined;
 }
@@ -383,20 +446,53 @@ interface SessionRowUsage {
 
 /** One transcript read (via the shared stat/incremental cache) feeds both the
  *  cumulative token totals and the context gauge — never two scans. */
-function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRowOptions): SessionRowUsage {
-  const cliId = s.cliId ?? 'unknown';
-  const { snapshot, contextObservation } = getSessionUsageWithContext({
-    cliId,
-    sessionId: s.sessionId,
-    cliSessionId: s.cliSessionId,
-    cwd: workingDir ?? s.workingDir,
-    larkAppId: s.larkAppId,
-    ...(cliId === 'traex' ? { traeHome: sessionTraexHome(s.sessionId, s.larkAppId, workingDir ?? s.workingDir) } : {}),
-    ...(opts?.fresh !== undefined ? { fresh: opts.fresh } : {}),
-  });
+function readSessionRowUsage(
+  s: Session,
+  workingDir?: string,
+  opts?: DashboardRowOptions,
+  ds?: DaemonSession,
+): SessionRowUsage {
   // A Remote Runner transcript lives behind the provider boundary; the
-  // daemon-host resolver would be reading the wrong filesystem.
-  if (s.backendType === 'remote-runner') return { tokenUsage: snapshot.tokens };
+  // daemon-host resolver would be reading the wrong filesystem. Short-circuit
+  // BEFORE touching any host transcript/home resolver so local host files can
+  // never leak into a remote-runner row.
+  if (s.backendType === 'remote-runner') return { tokenUsage: null };
+
+  const cliId = s.cliId ?? 'unknown';
+  const nativeSessionId = effectiveNativeSessionId(s, ds?.adoptedFrom);
+  const traeHome = cliId === 'traex'
+    ? traexHomeRowField({
+        cliId,
+        session: s,
+        cwd: workingDir ?? s.workingDir ?? s.adoptedFrom?.cwd ?? ds?.adoptedFrom?.cwd,
+        adopted: Boolean(ds?.adoptedFrom || s.adoptedFrom || ds?.initConfig?.adoptMode),
+        confirmedTraeHome: ds?.confirmedTraeHome,
+        spawnInit: ds?.initConfig,
+        allowSpawnInitFallback: ds
+          ? !ds.persistentReattachUnconfirmedTraeHome && !ds.inPlaceRestartTurnTerminalPending
+          : false,
+      }).traeHome
+    : undefined;
+
+  let usageResult: ReturnType<typeof getSessionUsageWithContext>;
+  try {
+    usageResult = getSessionUsageWithContext({
+      cliId,
+      sessionId: s.sessionId,
+      cliSessionId: nativeSessionId,
+      cwd: workingDir ?? s.workingDir,
+      larkAppId: s.larkAppId,
+      ...(traeHome !== undefined ? { traeHome } : {}),
+      ...(opts?.fresh !== undefined ? { fresh: opts.fresh } : {}),
+    });
+  } catch {
+    return { tokenUsage: null };
+  }
+
+  const snapshot = usageResult?.snapshot;
+  const contextObservation = usageResult?.contextObservation;
+  if (!snapshot) return { tokenUsage: null };
+
   let statuslineWindowTokens: number | undefined;
   if (cliId === 'claude-code') {
     // Claude's transcript only names the model, never its window; the window is
@@ -404,10 +500,20 @@ function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRo
     try { statuslineWindowTokens = readStatuslineSnapshot(config.session.dataDir, s.sessionId)?.contextWindowTokens; }
     catch { /* best-effort: the window is optional */ }
   }
-  const credits = sanitizeSessionUsageCredits(snapshot.credits);
-  const contextUsage = buildContextUsage({ snapshot, contextObservation, statuslineWindowTokens });
+  let credits: number | undefined;
+  try {
+    credits = sanitizeSessionUsageCredits(snapshot.credits);
+  } catch {
+    credits = undefined;
+  }
+  let contextUsage: ObserveContext | undefined;
+  try {
+    contextUsage = buildContextUsage({ snapshot, contextObservation, statuslineWindowTokens });
+  } catch {
+    contextUsage = undefined;
+  }
   return {
-    tokenUsage: snapshot.tokens,
+    tokenUsage: snapshot.tokens ?? null,
     ...(credits !== undefined ? { credits } : {}),
     ...(contextUsage ? { contextUsage } : {}),
   };
@@ -415,20 +521,38 @@ function readSessionRowUsage(s: Session, workingDir?: string, opts?: DashboardRo
 
 const observedTodos = new WeakMap<Session, SessionRow['openTodos']>();
 
-function sessionOpenTodos(s: Session, workingDir?: string, opts?: DashboardRowOptions): SessionRow['openTodos'] {
-  const remotePersisted = normalizeRemoteRunnerTurnTodos(s.openTodos);
-  if (remotePersisted) return remotePersisted;
-  if (opts?.includeTranscriptTodos === false) return observedTodos.get(s);
-  const todos = readSessionOpenTodos({
-    cliId: s.cliId ?? 'unknown',
-    sessionId: s.sessionId,
-    cliSessionId: s.cliSessionId,
-    cwd: workingDir ?? s.workingDir,
-    larkAppId: s.larkAppId,
-    fresh: opts?.fresh,
-  }) ?? undefined;
-  observedTodos.set(s, todos);
-  return todos;
+function sessionOpenTodos(
+  s: Session,
+  workingDir?: string,
+  opts?: DashboardRowOptions,
+  ds?: DaemonSession,
+): SessionRow['openTodos'] {
+  let remotePersisted: SessionRow['openTodos'];
+  try {
+    remotePersisted = normalizeRemoteRunnerTurnTodos(s.openTodos);
+  } catch {
+    remotePersisted = undefined;
+  }
+  if (remotePersisted) return clonePlainData(remotePersisted);
+  // Remote Runner transcripts live behind the provider boundary; never fall
+  // through to the daemon host transcript reader when persisted remote TODOs
+  // are absent.
+  if (s.backendType === 'remote-runner') return undefined;
+  if (opts?.includeTranscriptTodos === false) return clonePlainData(observedTodos.get(s));
+  try {
+    const todos = readSessionOpenTodos({
+      cliId: s.cliId ?? 'unknown',
+      sessionId: s.sessionId,
+      cliSessionId: effectiveNativeSessionId(s, ds?.adoptedFrom),
+      cwd: workingDir ?? s.workingDir,
+      larkAppId: s.larkAppId,
+      fresh: opts?.fresh,
+    }) ?? undefined;
+    observedTodos.set(s, todos);
+    return clonePlainData(todos);
+  } catch {
+    return clonePlainData(observedTodos.get(s));
+  }
 }
 
 function directChatDisplayName(s: Session, larkAppId?: string): string | undefined {
@@ -452,11 +576,15 @@ function directChatDisplayName(s: Session, larkAppId?: string): string | undefin
 function backendSessionNameForRow(s: Session): string | undefined {
   const backendType = s.backendType;
   if (s.adoptedFrom || !isSuspendableBackendType(backendType)) return undefined;
-  return resolvePersistentBackendTarget(
-    backendType,
-    s.sessionId,
-    s.persistentBackendTarget,
-  ).sessionName;
+  try {
+    return resolvePersistentBackendTarget(
+      backendType,
+      s.sessionId,
+      s.persistentBackendTarget,
+    ).sessionName;
+  } catch {
+    return undefined;
+  }
 }
 
 function closedResumabilityFields(s: Session): Pick<SessionRow, 'resumable' | 'resumeBlockedReason'> {
@@ -464,12 +592,25 @@ function closedResumabilityFields(s: Session): Pick<SessionRow, 'resumable' | 'r
   return blocked ? { resumable: false, resumeBlockedReason: blocked } : { resumable: true };
 }
 
+function sanitizeLegacyRuntimeName(cliPathOverride: string): string | undefined {
+  if (CONTROL_CHAR_RE.test(cliPathOverride)) return undefined;
+  const trimmedPath = cliPathOverride.trim();
+  if (!trimmedPath) return undefined;
+  const normalized = trimmedPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return undefined;
+  const legacyName = basename(normalized).trim();
+  if (!legacyName || legacyName === '.' || legacyName === '..' || CONTROL_CHAR_RE.test(legacyName)) {
+    return undefined;
+  }
+  return legacyName;
+}
+
 function sessionRuntimeFields(s: Session): Pick<SessionRow, 'runtimeId' | 'runtimeDisplayName'> {
   if (s.cliRuntime) {
     return { runtimeId: s.cliRuntime.id, runtimeDisplayName: s.cliRuntime.displayName };
   }
   if (s.cliPathOverride) {
-    const legacyName = basename(s.cliPathOverride.replace(/\\/g, '/'));
+    const legacyName = sanitizeLegacyRuntimeName(s.cliPathOverride);
     if (legacyName) return { runtimeId: legacyName, runtimeDisplayName: legacyName };
   }
   return {};
@@ -512,6 +653,10 @@ function traexHomeRowField(input: {
   allowSpawnInitFallback?: boolean;
 }): Pick<SessionRow, 'traeHome'> | Record<string, never> {
   if (input.cliId !== 'traex') return {};
+  // Remote Runner state lives behind the provider boundary. Its TraeX home
+  // must never be resolved on the daemon host or projected to the row, even
+  // though the usage/TODO readers short-circuit separately.
+  if (input.session.backendType === 'remote-runner') return {};
   try {
     // While an import is deferred (or its native-id receipt beat ready), the
     // confirmed home and adopt init still belong to the old external worker.
@@ -611,6 +756,28 @@ export interface DashboardRowOptions {
   /** Per-turn frozen reply contexts (up to 256 entries/session); needed by
    *  `GET /api/sessions/:id` (`botmux send`), omitted on bulk list snapshots. */
   includeTurnReplyContexts?: boolean;
+  /** Optional pre-fetched pending asks snapshot so bulk callers can avoid
+   *  calling `listPendingAsks()` once per active row (O(N×M) deep copies). */
+  pendingAsks?: readonly PendingAsk[];
+}
+
+function hasPendingPermissionAsk(
+  larkAppId: string,
+  sessionId: string,
+  pendingAsks?: readonly PendingAsk[],
+): boolean {
+  try {
+    const asks = pendingAsks ?? listPendingAsks();
+    if (!Array.isArray(asks)) return false;
+    return asks.some(ask =>
+      Boolean(ask)
+      && ask.larkAppId === larkAppId
+      && ask.sessionId === sessionId
+      && isPermissionApprovalAsk(ask),
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** A fleet snapshot may contain thousands of cold sessions. Read transcripts
@@ -628,14 +795,25 @@ function maybeSessionRowUsage(
   opts2?: { usePersistedSnapshot?: boolean },
   ds?: DaemonSession,
 ): SessionRowUsage {
-  if (opts2?.usePersistedSnapshot && s.tokenUsage !== undefined) return { tokenUsage: s.tokenUsage };
+  if (opts2?.usePersistedSnapshot && s.tokenUsage !== undefined) {
+    return { tokenUsage: clonePlainData(s.tokenUsage) };
+  }
   if (opts?.includeTokenUsage === false) return { tokenUsage: null };
-  const base = readSessionRowUsage(s, workingDir, opts);
+  const base = readSessionRowUsage(s, workingDir, opts, ds);
+  const nativeSessionId = effectiveNativeSessionId(s, ds?.adoptedFrom);
   if (ds?.qoderLiveUsage && (!s.cliId || s.cliId === 'qodercli')) {
-    return mergeQoderLiveUsageWithRowUsage(base, ds.qoderLiveUsage, s.cliSessionId);
+    try {
+      return mergeQoderLiveUsageWithRowUsage(base, ds.qoderLiveUsage, nativeSessionId);
+    } catch {
+      return base;
+    }
   }
   if (ds?.atomcodeLiveUsage && (!s.cliId || s.cliId === 'atomcode')) {
-    return mergeAtomcodeLiveUsageWithRowUsage(base, ds.atomcodeLiveUsage, s.cliSessionId);
+    try {
+      return mergeAtomcodeLiveUsageWithRowUsage(base, ds.atomcodeLiveUsage, nativeSessionId);
+    } catch {
+      return base;
+    }
   }
   return base;
 }
@@ -650,25 +828,43 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
   const topicId = sessionThreadId(ds.session);
   const executionActivity = sessionExecutionActivity(ds);
   const waiting = sessionWaiting(ds);
-  const lastMessageAt = sessionLastActivityAtMs(ds.session) || ds.lastMessageAt;
-  const lastActivityAt = Math.max(lastMessageAt || 0, executionActivity?.lastProgressAtMs ?? 0);
+  const sessionLastMessageAt = sessionLastActivityAtMs(ds.session);
+  const lastMessageAt = sessionLastMessageAt > 0
+    ? sessionLastMessageAt
+    : nonNegativeTimestampMs(ds.lastMessageAt);
+  const lastActivityAt = Math.max(
+    lastMessageAt,
+    nonNegativeTimestampMs(executionActivity?.lastProgressAtMs),
+  );
+  const sessionSpawnedAt = sessionCreatedAtMs(ds.session);
+  const spawnedAt = sessionSpawnedAt > 0
+    ? sessionSpawnedAt
+    : nonNegativeTimestampMs(ds.spawnedAt);
+  const busySinceAt = finiteTimestampMs(ds.busySinceAt);
+  const workerResident = !ds.session.queued && Boolean(ds.worker && !ds.worker.killed);
+  const workerPid = workerResident && Number.isSafeInteger(ds.worker?.pid) && (ds.worker?.pid as number) > 0
+    ? ds.worker!.pid
+    : undefined;
+  const isAdopted = ds.session.projectImportSource !== 'resume_import'
+    && Boolean(ds.adoptedFrom || ds.session.adoptedFrom);
   const status: SessionRow['status'] = ds.session.queued
     ? 'idle'
-    : (!ds.worker || ds.worker.killed
+    : (!workerResident
         ? 'dormant'
         : (ds.lastScreenStatus ?? (ds.workerReady === true ? 'working' : 'starting')));
   const activeTurnSilentSchedule = isActiveTurnSilentSchedule(ds, status);
   const queueState = composeSessionQueueState(ds);
+  const nativeSessionId = effectiveNativeSessionId(ds.session, ds.adoptedFrom);
   return {
     sessionId: ds.session.sessionId,
     larkAppId: ds.larkAppId,
     botName: cachedBotName,
     cliId: ds.session.cliId ?? 'unknown',
-    ...(ds.session.continuity ? { continuity: ds.session.continuity } : {}),
+    ...(ds.session.continuity ? { continuity: clonePlainData(ds.session.continuity) } : {}),
     ...(ds.session.dispatchLaunchSpec ? {
-      requestedLaunch: ds.session.dispatchLaunchSpec.requested,
+      requestedLaunch: clonePlainData(ds.session.dispatchLaunchSpec.requested),
       ...(ds.session.dispatchLaunchSpec.effectiveRuntime
-        ? { effectiveRuntime: ds.session.dispatchLaunchSpec.effectiveRuntime }
+        ? { effectiveRuntime: clonePlainData(ds.session.dispatchLaunchSpec.effectiveRuntime) }
         : {}),
     } : {}),
     cliInstanceId: ds.session.cliInstanceBinding?.instanceId ?? undefined,
@@ -676,12 +872,10 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     ...(ds.session.projectImportSource ? { projectImportSource: ds.session.projectImportSource } : {}),
     // For an adopted session the adopted target's native id is authoritative,
     // except while a managed resume-import supersedes it.
-    ...(effectiveNativeSessionId(ds.session, ds.adoptedFrom)
-      ? { cliSessionId: effectiveNativeSessionId(ds.session, ds.adoptedFrom) }
-      : {}),
+    ...(nativeSessionId ? { cliSessionId: nativeSessionId } : {}),
     creationSource: ds.session.creationSource,
     entryAgent: ds.session.entryAgentHit?.agent ?? ds.session.cliLaunchSnapshot?.entryAgent,
-    entryAgentHit: ds.session.entryAgentHit,
+    entryAgentHit: clonePlainData(ds.session.entryAgentHit),
     ...sessionRuntimeFields(ds.session),
     ...sessionDisplayPreview(ds.session, ds),
     ...qoderLiveMetadataFields(ds),
@@ -696,7 +890,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     // Long first turns — e.g. meeting agents fed a transcript delivery right at
     // spawn — previously sat in「启动中」for minutes; project them as working.
     status,
-    adopt: !!ds.adoptedFrom,
+    adopt: isAdopted,
     // traeHome resolution does synchronous env/config work; only the
     // per-session detail path (opts unset) needs it. Bulk list snapshots pass
     // includeTokenUsage:false and must not pay one config read per row.
@@ -716,7 +910,7 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
           allowSpawnInitFallback: !ds.persistentReattachUnconfirmedTraeHome && !ds.inPlaceRestartTurnTerminalPending,
         })
       : {}),
-    spawnedAt: sessionCreatedAtMs(ds.session) || ds.spawnedAt,
+    spawnedAt,
     lastMessageAt,
     ...sessionHistoryRevisionField(ds.session.sessionId),
     ...(lastActivityAt > 0 ? { lastActivityAt } : {}),
@@ -730,12 +924,12 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     lastInputFromBot: ds.session.quoteTargetSenderIsBot === true,
     scope: ds.session.scope,
     whiteboardId: ds.session.whiteboardId,
-    headless: ds.session.headless,
+    headless: clonePlainData(ds.session.headless),
     title: ds.session.title,
     titleUpdatedAt: ds.session.titleUpdatedAt,
     titleSource: ds.session.titleSource,
     backendType: ds.session.backendType,
-    privateGuidanceAllowed: !ds.adoptedFrom && privateGuidanceAllowed(ds.session),
+    privateGuidanceAllowed: !isAdopted && privateGuidanceAllowed(ds.session),
     backendSessionName: backendSessionNameForRow(ds.session),
     kanbanColumn: ds.session.kanbanColumn,
     kanbanColumnAt: ds.session.kanbanColumnAt,
@@ -747,11 +941,11 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     // without copying this field). Reading session.ownerOpenId works for
     // both fresh and restored sessions.
     ownerOpenId: ds.session.ownerOpenId,
-    webPort: ds.workerPort ?? null,
+    webPort: workerResident ? (ds.workerPort ?? null) : null,
     ...(hasNativeSessionWebLink(ds) ? { nativeSessionWeb: true as const } : {}),
     proxyPort: getTerminalAdvertisedPort() || undefined,
     previewTarget: safeSessionPreviewTarget(ds.session.previewTarget),
-    riffAccessUrl: ds.riffAccessUrl,
+    riffAccessUrl: safeRiffAccessUrl(ds.riffAccessUrl),
     cliVersion: ds.cliVersion,
     hasHistory: ds.hasHistory,
     feishuChatLink: sessionFeishuChatLink(ds.session, brand),
@@ -761,11 +955,10 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
     queued: !!ds.session.queued,
     ...(hasReportedCliInputBacklog(ds) ? { inputPending: true as const } : {}),
     ...(queueState ? { queueState } : {}),
-    executionCapacity: ds.session.executionCapacity,
+    executionCapacity: clonePlainData(ds.session.executionCapacity),
     ...queuedActivationRowFields(ds.session),
     tuiPromptActive: !!ds.tuiPromptCardId || ds.stuckWarningNonce !== undefined,
-    permissionPromptActive: listPendingAsks().some(ask =>
-      ask.larkAppId === ds.larkAppId && ask.sessionId === ds.session.sessionId && isPermissionApprovalAsk(ask)),
+    permissionPromptActive: hasPendingPermissionAsk(ds.larkAppId, ds.session.sessionId, opts?.pendingAsks),
     agentAttention: ds.agentAttention
       ? {
           kind: ds.agentAttention.kind,
@@ -774,15 +967,15 @@ export function composeRowFromActive(ds: DaemonSession, opts?: DashboardRowOptio
           ...(ds.agentAttention.source ? { source: ds.agentAttention.source } : {}),
         }
       : undefined,
-    ...(ds.session.lastTurn ? { lastTurn: ds.session.lastTurn } : {}),
-    ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: ds.session.turnDeliveryBlocks } : {}),
+    ...(ds.session.lastTurn ? { lastTurn: clonePlainData(ds.session.lastTurn) } : {}),
+    ...(ds.session.turnDeliveryBlocks ? { turnDeliveryBlocks: clonePlainData(ds.session.turnDeliveryBlocks) } : {}),
     ...(ds.backgroundTaskCount !== undefined ? { backgroundTaskCount: ds.backgroundTaskCount } : {}),
     ...(ds.backgroundOnly === true ? { backgroundOnly: true } : {}),
     ...(activeTurnSilentSchedule ? { activeTurnSilentSchedule: true } : {}),
-    ...(ds.busySinceAt !== undefined ? { busySinceAt: ds.busySinceAt } : {}),
+    ...(busySinceAt !== undefined ? { busySinceAt } : {}),
     ...maybeSessionRowUsage(ds.session, ds.workingDir, opts, undefined, ds),
-    openTodos: sessionOpenTodos(ds.session, ds.workingDir, opts),
-    ...(ds.worker?.pid !== undefined ? { workerPid: ds.worker.pid } : {}),
+    openTodos: sessionOpenTodos(ds.session, ds.workingDir, opts, ds),
+    ...(workerPid !== undefined ? { workerPid } : {}),
     ...(ds.adoptedFrom?.originalCliPid !== undefined ? { adoptCliPid: ds.adoptedFrom.originalCliPid } : {}),
     ...sandboxDriftField(ds.session),
     ...buildSessionMessagePreview(ds.session),
@@ -794,15 +987,17 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
   const brand = getBotBrand(s.larkAppId ?? '');
   const topicLink = sessionThreadLink(s, brand);
   const topicId = sessionThreadId(s);
+  const closedAtMs = parseSessionTime(s.closedAt);
+  const nativeSessionId = effectiveNativeSessionId(s);
   return {
     sessionId: s.sessionId,
     larkAppId: s.larkAppId ?? '',
     botName: cachedBotName,
     cliId: s.cliId ?? 'unknown',
     ...(s.dispatchLaunchSpec ? {
-      requestedLaunch: s.dispatchLaunchSpec.requested,
+      requestedLaunch: clonePlainData(s.dispatchLaunchSpec.requested),
       ...(s.dispatchLaunchSpec.effectiveRuntime
-        ? { effectiveRuntime: s.dispatchLaunchSpec.effectiveRuntime }
+        ? { effectiveRuntime: clonePlainData(s.dispatchLaunchSpec.effectiveRuntime) }
         : {}),
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
@@ -810,19 +1005,17 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     ...(s.projectImportSource ? { projectImportSource: s.projectImportSource } : {}),
     // Adopted target id wins over a stale pre-adopt managed cliSessionId,
     // except when a managed resume-import supersedes it.
-    ...(effectiveNativeSessionId(s)
-      ? { cliSessionId: effectiveNativeSessionId(s) }
-      : {}),
+    ...(nativeSessionId ? { cliSessionId: nativeSessionId } : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
-    entryAgentHit: s.entryAgentHit,
+    entryAgentHit: clonePlainData(s.entryAgentHit),
     ...sessionRuntimeFields(s),
     ...sessionDisplayPreview(s),
     ...modelPinField(s),
     status: 'closed',
     ...closedResumabilityFields(s),
-    ...(s.continuity ? { continuity: s.continuity } : {}),
-    adopt: !!s.adoptedFrom,
+    ...(s.continuity ? { continuity: clonePlainData(s.continuity) } : {}),
+    adopt: s.projectImportSource !== 'resume_import' && Boolean(s.adoptedFrom),
     ...(opts?.includeTokenUsage !== false
       ? traexHomeRowField({
           cliId: s.projectImportSource === 'resume_import'
@@ -833,9 +1026,9 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
         })
       : {}),
     spawnedAt: sessionCreatedAtMs(s),
-    lastMessageAt: s.closedAt ? (parseSessionTime(s.closedAt) ?? sessionLastActivityAtMs(s)) : sessionLastActivityAtMs(s),
+    lastMessageAt: closedAtMs ?? sessionLastActivityAtMs(s),
     ...sessionHistoryRevisionField(s.sessionId),
-    closedAt: s.closedAt ? Date.parse(s.closedAt) : undefined,
+    closedAt: closedAtMs,
     workingDir: s.workingDir,
     chatId: s.chatId,
     chatType: s.chatType,
@@ -844,7 +1037,7 @@ export function composeRowFromClosed(s: Session, opts?: DashboardRowOptions): Se
     lastInputFromBot: s.quoteTargetSenderIsBot === true,
     scope: s.scope,
     whiteboardId: s.whiteboardId,
-    headless: s.headless,
+    headless: clonePlainData(s.headless),
     title: s.title,
     titleUpdatedAt: s.titleUpdatedAt,
     titleSource: s.titleSource,
@@ -879,15 +1072,16 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
   const brand = getBotBrand(s.larkAppId ?? '');
   const topicLink = sessionThreadLink(s, brand);
   const topicId = sessionThreadId(s);
+  const nativeSessionId = effectiveNativeSessionId(s);
   return {
     sessionId: s.sessionId,
     larkAppId: s.larkAppId ?? '',
     botName: cachedBotName,
     cliId: s.cliId ?? 'unknown',
     ...(s.dispatchLaunchSpec ? {
-      requestedLaunch: s.dispatchLaunchSpec.requested,
+      requestedLaunch: clonePlainData(s.dispatchLaunchSpec.requested),
       ...(s.dispatchLaunchSpec.effectiveRuntime
-        ? { effectiveRuntime: s.dispatchLaunchSpec.effectiveRuntime }
+        ? { effectiveRuntime: clonePlainData(s.dispatchLaunchSpec.effectiveRuntime) }
         : {}),
     } : {}),
     cliInstanceId: s.cliInstanceBinding?.instanceId ?? undefined,
@@ -895,17 +1089,15 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...(s.projectImportSource ? { projectImportSource: s.projectImportSource } : {}),
     // Adopted target id wins over a stale pre-adopt managed cliSessionId,
     // except when a managed resume-import supersedes it.
-    ...(effectiveNativeSessionId(s)
-      ? { cliSessionId: effectiveNativeSessionId(s) }
-      : {}),
+    ...(nativeSessionId ? { cliSessionId: nativeSessionId } : {}),
     creationSource: s.creationSource,
     entryAgent: s.entryAgentHit?.agent ?? s.cliLaunchSnapshot?.entryAgent,
-    entryAgentHit: s.entryAgentHit,
+    entryAgentHit: clonePlainData(s.entryAgentHit),
     ...sessionRuntimeFields(s),
     ...sessionDisplayPreview(s),
     ...modelPinField(s),
     status: s.queued ? 'idle' : 'dormant',
-    adopt: !!s.adoptedFrom,
+    adopt: s.projectImportSource !== 'resume_import' && Boolean(s.adoptedFrom),
     ...(opts?.includeTokenUsage !== false
       ? traexHomeRowField({
           cliId: s.projectImportSource === 'resume_import'
@@ -926,7 +1118,7 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     lastInputFromBot: s.quoteTargetSenderIsBot === true,
     scope: s.scope,
     whiteboardId: s.whiteboardId,
-    headless: s.headless,
+    headless: clonePlainData(s.headless),
     title: s.title,
     titleUpdatedAt: s.titleUpdatedAt,
     titleSource: s.titleSource,
@@ -943,13 +1135,13 @@ export function composeRowFromPersistedActive(s: Session, opts?: DashboardRowOpt
     ...(topicLink ? { feishuThreadLink: topicLink } : {}),
     ...(topicId ? { threadId: topicId } : {}),
     queued: !!s.queued,
-    executionCapacity: s.executionCapacity,
+    executionCapacity: clonePlainData(s.executionCapacity),
     ...queuedActivationRowFields(s),
-    ...(s.lastTurn ? { lastTurn: s.lastTurn } : {}),
-    ...(s.turnDeliveryBlocks ? { turnDeliveryBlocks: s.turnDeliveryBlocks } : {}),
+    ...(s.lastTurn ? { lastTurn: clonePlainData(s.lastTurn) } : {}),
+    ...(s.turnDeliveryBlocks ? { turnDeliveryBlocks: clonePlainData(s.turnDeliveryBlocks) } : {}),
     hasHistory: !!(s.cliId || s.lastCliInput || s.backendType || s.adoptedFrom),
     quarantined: !!s.restoreQuarantinedAt,
-    ...(failedRestoreRows.has(s.sessionId) ? { restoreFailed: true as const } : {}),
+    ...(failedRestoreRows.has(s.sessionId.trim()) ? { restoreFailed: true as const } : {}),
     ...sandboxDriftField(s),
     ...maybeSessionRowUsage(s, undefined, opts),
     ...buildSessionMessagePreview(s),

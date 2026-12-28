@@ -18,7 +18,7 @@ import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
-import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { buildReplyConsoleUrl, buildReplyTraceUrl } from './core/dashboard-url.js';
 import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-guard.js';
 /**
  * CLI entry point for botmux.
@@ -47,6 +47,7 @@ import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-g
  *   botmux top-notice set <message_id> — set one message as the current Lark chat top notice
  *   botmux delete <id>    — close a session by ID prefix
  *   botmux delete all     — close all active sessions
+ *   botmux session rotate --handoff-file <file> — ask a person to confirm switching this topic to a new session
  *   botmux autostart enable|disable|status — manage boot-time autostart (launchd / user systemd / Windows Task Scheduler)
  *   botmux whiteboard status|enable|disable|current|list|read|update|write — local project whiteboard
  *   botmux lark-openapi show|set|clear — brand-scoped OpenAPI origins with live transport reload
@@ -3975,6 +3976,9 @@ async function startConfiguredFleet(
         const wecomPart = wecomCount > 0 ? `, ${wecomCount} 个企业微信连接` : '';
         console.log(`\n✅ fleet 已在运行 (supervisor pid ${result.supervisorPid}, ${result.botCount} 个机器人${wecomPart})`);
       } else {
+        // A detached ChildProcess reports ENOENT/EACCES asynchronously. Do not
+        // set the success marker or reach the final ✅ output until spawn wins.
+        await result.spawnSettled;
         startedSupervisor = true;
       }
     }, { maxWaitMs: 5_000 });
@@ -4253,7 +4257,7 @@ async function cmdStop(): Promise<void> {
         }
         if (result.action === 'timeout') {
           throw new Error(
-            `[stop] supervisor (pid ${result.supervisorPid}) 未在超时时间内退出；已发送 SIGKILL，`
+            `[stop] supervisor (pid ${result.supervisorPid}) 未确认退出；已中止操作，`
             + `请用 \`botmux status\` 复核 fleet 状态。`,
           );
         }
@@ -4285,11 +4289,11 @@ async function cmdStop(): Promise<void> {
         return;
       }
       if (result.action === 'timeout') {
-        // SIGKILL sent but exit unconfirmed: the supervisor may still be
-        // alive, so drop the stop intent before surfacing the failure.
+        // Exit is unconfirmed and a signal may not even have been delivered:
+        // the supervisor may still be alive, so drop the stop intent and fail.
         clearWatchdogStopped(CONFIG_DIR);
         throw new Error(
-          `[stop] supervisor (pid ${result.supervisorPid}) 未在超时时间内退出；已发送 SIGKILL，`
+          `[stop] supervisor (pid ${result.supervisorPid}) 未确认退出；已中止操作，`
           + `请用 \`botmux status\` 复核 fleet 状态。`,
         );
       }
@@ -4420,9 +4424,12 @@ async function cmdRestart(): Promise<void> {
         });
         if (r.stop.action === 'timeout') {
           throw new Error(
-            `[restart] 旧 supervisor (pid ${r.stop.supervisorPid}) 未在超时时间内退出；已 SIGKILL 后仍存活，中止重启。`,
+            `[restart] 旧 supervisor (pid ${r.stop.supervisorPid}) 未确认退出；已中止重启，请用 \`botmux status\` 复核。`,
           );
         }
+        // Surface asynchronous spawn errors before health-gating or committing
+        // the restart breadcrumb; no supervisor means the restart failed.
+        await r.start.spawnSettled;
         // Health-gate on every supervised member (bot daemons + dashboard), so a
         // restart that leaves the dashboard down is reported unhealthy, not "ok".
         const members = fleetHealthMembers();
@@ -5848,7 +5855,8 @@ async function startFirstUseDashboard(): Promise<void> {
       await migrateLegacyWecomGateways({ onlyWithoutLiveSupervisor: true });
       const { startFleetViaSupervisor } = await import('./core/fleet-runtime.js');
       // No bot yet: same loopback default as the zero-bot `start --allow-empty`.
-      startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1', loginShellPath: loginShellPath ?? null });
+      const result = startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1', loginShellPath: loginShellPath ?? null });
+      await result.spawnSettled;
     }, { maxWaitMs: 5_000 });
   }, { maxWaitMs: 5_000 });
 }
@@ -8425,7 +8433,7 @@ async function requestReplyCardCorrection(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'rotate' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -9033,6 +9041,51 @@ async function cmdChatManager(argv: string[]): Promise<void> {
   else { console.error(JSON.stringify(body)); process.exitCode = 1; }
 }
 
+/** `botmux session rotate --handoff-file <文件>`：为**自己这张**会话登记交接内容并
+ *  发出确认卡。命令成功只代表卡片已送达；切换由卡片上的真人点击触发，见
+ *  docs/session-rotate.md。 */
+async function cmdSessionRotate(argv: string[]): Promise<void> {
+  const { readSessionRotateHandoff, SESSION_ROTATE_USAGE } = await import('./cli/session-rotate.js');
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(SESSION_ROTATE_USAGE);
+    return;
+  }
+  const input = readSessionRotateHandoff(argv);
+  if (!input.ok) {
+    console.error(`✗ ${input.error}\n${SESSION_ROTATE_USAGE}`);
+    process.exitCode = 2;
+    return;
+  }
+  const ctx = findAncestorSessionContext();
+  if (!ctx?.sessionId) {
+    console.error(JSON.stringify({ ok: false, error: 'missing_session_context' }));
+    process.exitCode = 1;
+    return;
+  }
+  let discoveredPort: number | undefined;
+  try { discoveredPort = findDaemon(resolveSessionLarkAppIdFallback(ctx.sessionId))?.ipcPort; } catch { /* isolated */ }
+  const ipcPort = resolveDaemonIpcPort(discoveredPort, process.env.BOTMUX_DAEMON_IPC_PORT);
+  if (!ipcPort) {
+    console.error(JSON.stringify({ ok: false, error: 'daemon_offline' }));
+    process.exitCode = 1;
+    return;
+  }
+  let response: Response;
+  try { response = await postSessionCliIpc(ipcPort, ctx.sessionId, 'rotate', { handoff: input.handoff }); }
+  catch {
+    console.error(JSON.stringify({ ok: false, error: 'daemon_unreachable' }));
+    process.exitCode = 1;
+    return;
+  }
+  const body = await response.json().catch(() => ({})) as { ok?: boolean; error?: string };
+  if (!response.ok || !body.ok) {
+    console.error(JSON.stringify({ ok: false, error: body.error ?? `http_${response.status}` }));
+    process.exitCode = 1;
+    return;
+  }
+  console.log(JSON.stringify({ ...body, note: '确认卡已送达。请正常结束本轮，不要等待点击；确认后由 daemon 关闭本会话。' }));
+}
+
 const SESSION_RENAME_USAGE = '用法: botmux session rename "<标题>"（只改当前会话；会话自动识别，不接受 --session-id 等参数指定其他会话）';
 
 /** `botmux session rename "<标题>"`：agent 在会话内更新 botmux canonical 标题。
@@ -9226,9 +9279,8 @@ async function cmdBoard(argv: string[]): Promise<void> {
   console.log(json ? JSON.stringify(result, null, 2) : formatBoardResult(action, result));
 }
 
-async function cmdSteward(argv: string[]): Promise<void> {
-  const { runStewardCommand } = await import('./cli/steward-command.js');
-  process.exitCode = await runStewardCommand(argv, {
+function createStewardCommandDeps() {
+  return {
     resolveSession: async () => {
       const sessionId = findAncestorSessionId();
       if (!sessionId) throw new Error('missing_session_context');
@@ -9239,10 +9291,16 @@ async function cmdSteward(argv: string[]): Promise<void> {
       if (!ipcPort) throw new Error('daemon_offline');
       return { sessionId: session.sessionId, ipcPort };
     },
-    post: (ipcPort, sessionId, body, signal) => postSessionCliIpc(ipcPort, sessionId, 'steward', body, signal),
-    readFile: path => readFileSync(path, 'utf8'),
+    post: (ipcPort: number, sessionId: string, body: Record<string, unknown>, signal: AbortSignal) =>
+      postSessionCliIpc(ipcPort, sessionId, 'steward', body, signal),
+    readFile: (path: string) => readFileSync(path, 'utf8'),
     readStdin,
-  });
+  };
+}
+
+async function cmdSteward(argv: string[]): Promise<void> {
+  const { runStewardCommand } = await import('./cli/steward-command.js');
+  process.exitCode = await runStewardCommand(argv, createStewardCommandDeps());
 }
 
 async function cmdSuperAgent(argv: string[]): Promise<void> {
@@ -9686,13 +9744,15 @@ async function readReplyCardRenderSnapshotForSend(
     }
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
+  const traceUrl = buildReplyTraceUrl(session.sessionId);
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
   const contextSharing = session.chatType === 'group'
     ? groupContextSharingStatus(larkAppId, session.chatId, resolveDataDir()) : undefined;
   return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
     resolveNamedSessionTitle(session)),
     ...(contextSharing ? { contextSharing } : {}),
-    ...(consoleUrl ? { consoleUrl } : {}) };
+    ...(consoleUrl ? { consoleUrl } : {}),
+    ...(traceUrl ? { traceUrl } : {}) };
 }
 
 /**
@@ -23912,9 +23972,15 @@ botmux create-group — 用一组机器人新建飞书群
 用法:
   botmux create-group --bot <name|larkAppId> [--bot ...] [--name "群名"]
                       [--chat-mode group|topic]
-                      [--working-dir <path>]
-                      [--kickoff-bot <open_id|larkAppId> --kickoff-prompt "文本"]
+                      [--working-dir <path> | --worktree <repoPath>
+                        [--worktree-branch <name>] [--worktree-base <ref>]]
+                      [--kickoff-bot <name|open_id|larkAppId>
+                        (--kickoff-prompt "文本" | --kickoff-prompt-file <path|->)
+                        [--kickoff-as-owner]]
                       [--json-status]
+
+原生派单（建任务群 + 隔离 worktree + 长任务正文 + 单 Bot 群 owner 唤醒）:
+  botmux create-group --bot <名> --name "<任务>" --worktree <仓库> --kickoff-prompt-file <文件> --kickoff-as-owner --json-status
 
 参数:
   --bot <ref>     至少一个，可多次。ref 推荐用 bot 显示名（同 botmux send 的 @<name>）或完整 larkAppId；
@@ -23930,14 +23996,34 @@ botmux create-group — 用一组机器人新建飞书群
                  topic = 话题群（每条顶层消息自成一个话题）；group = 普通群（默认）。
                  不传则不带 chat_mode，沿用飞书默认普通群。
   --working-dir <path>
-                 可选；创建成功后，把新群为所有成功入群的 bot 绑定到该目录（等价于逐个 /oncall bind），
+                 可选；创建成功后，把新群为所有成功入群的本机 bot 绑定到该目录（等价于逐个 /oncall bind），
                  下次在群里开新话题时直接使用该目录，跳过仓库选择卡片。也可写作 --cwd / --dir。
-  --kickoff-bot <open_id|larkAppId>  可选；建群成功后由 creator @ 该 bot 并发送 --kickoff-prompt，
-                 支持传 botOpenId（ou_...）或 larkAppId（cli_...），触发该 bot 自动开始工作（如 PR review）。
-                 需配合 --kickoff-prompt 使用。该 bot 必须已在 --bot 列表中（即已是群成员）。
-  --kickoff-prompt "文本"  可选；与 --kickoff-bot 配合使用，@ bot 后发送的 prompt 文本。
-  --json-status    可选；在 chatId 后追加一行结构化完成状态。默认 stdout 无论完整成功或
-                   部分失败都保持历史兼容，只输出单行 chatId；显式 kickoff 未发出时以非零退出表示。
+  --worktree <repoPath>
+                 可选；从既有 Git 仓库新建隔离 worktree，登记到 Botmux 的 worktree 清理账本，
+                 并只给 kickoff 目标（未 kickoff 时为 creator）绑定新目录。与 --working-dir/--cwd/--dir 互斥。
+                 默认从远端默认分支创建；--worktree-base <ref> 指定新分支基点，--worktree-branch <name>
+                 指定分支。省略分支名时按群名/任务正文生成安全 wt/... 名称，纯中文等无 ASCII slug 时加时间戳。
+                 chat.create 失败且尚未产生 chatId 时自动清理干净的新 worktree；chatId 一旦产生就保留，
+                 错误和 --json-status 都会给出 worktreePath / worktreeBranch / chatId，禁止盲目重建。
+  --kickoff-bot <name|open_id|larkAppId>
+                 可选；目标必须在 --bot 列表中。显示名 / cliId 的解析规则与 --bot 一致，
+                 也支持 botOpenId（ou_...）或 larkAppId（cli_...）。只有一个本机 Bot 且有 kickoff 正文时可省略。
+                 默认由 creator @ 目标发送；creator 自发会被飞书忽略，单 Bot 任务群须加 --kickoff-as-owner。
+  --kickoff-prompt "文本"  可选；kickoff 正文，与 --kickoff-prompt-file 互斥。
+  --kickoff-prompt-file <path|->
+                 从 UTF-8 文件读取长任务正文；- 表示 stdin。空正文、非 UTF-8 或超过 128 KiB 会在建群前报错。
+  --kickoff-as-owner
+                 在支持 send-as-owner 的管家会话中，以 owner 身份发送 kickoff；预检返回认证 session owner 的
+                 union_id，并在任何副作用前转换成 creator 视角 open_id。该 owner 入群并成功受让群主后才发送。
+                 回读确认单 Bot 时不带多余 @，多 Bot 或成员数不确定时使用目标 app 自身 /bot/v3/info 的实时
+                 显示名结构化 @（缓存只作提示；发送前名字变化会停止）。建群前预检 im:message.send_as_user 与
+                 Bot @ 所需的 im:chat.members:read；不可用就直接失败，不创建群或 worktree，也绝不悄悄降级成
+                 creator 自发。发送使用 chatId 绑定的幂等键。
+  --json-status    可选；在 chatId 后追加一行结构化完成状态。使用 --worktree 时新增
+                   worktreePath / worktreeBranch / worktreeBound / worktreeBindingError；不使用时字段保持缺省。
+                   目标绑定失败不会发送 kickoff，success=false 且非零退出；已有 chatId 必须复用，禁止重建。
+                   默认 stdout 无论完整成功或部分失败都保持历史兼容，只输出单行 chatId；显式 kickoff 未发出时
+                   以非零退出表示。
 
 建群后 @ 群主提醒（本机全局开关，默认开）:
   botmux create-group owner-notice [status|on|off]
@@ -23957,7 +24043,7 @@ botmux create-group — 用一组机器人新建飞书群
   用途：把「同团队、已 opt-in」的**别人机器上的** agent（用 bots list --scope team 发现到的 appId）
   和它们各自的 owner 一起拉进一个平台代建的聚焦新群，全程 machine-auth。
   正因为发起人在别人 bot 进群前 @不到它，这条只认 appId、不依赖任何飞书 @，天然绕开视角问题。
-  --agent 至少一个、可多次、按 appId 去重。团队模式忽略 --bot/--chat-mode/--kickoff/--working-dir
+  --agent 至少一个、可多次、按 appId 去重。团队模式忽略 --bot/--chat-mode/--kickoff/--working-dir/--worktree
   （那些是本机建群用的）。
   未传 --team：本机唯一团队则自动用它，多个要求显式指定。
   （往**已存在**的团队群补人是独立命令：botmux bots invite --chat <chatId> --team X --agent ...）
@@ -23966,10 +24052,12 @@ botmux create-group — 用一组机器人新建飞书群
   - 第一个解析到的 bot 作为 creator（决定建群身份 + 初始群主 + open_id app scope）。
   - 邀请用户 / 转让群主 / @通知 对象都从 creator 的 resolvedAllowedUsers 取首个 open_id（email 自动转换；
     转不出来或为空则跳过对应步骤，stderr warning）。@通知 受上面的 owner-notice 开关控制。
-  - 不依赖 botmux 会话，任何环境都能跑。
+  - 普通建群与 creator kickoff 不依赖 botmux 会话，任何有飞书传输身份的环境都能跑；
+    --kickoff-as-owner 则必须在支持该能力的当前管家会话中运行。
   - --working-dir 会先校验路径存在且是目录；绑定失败不会重复建群，会在 stderr 给出逐 bot 结果。
-  - --kickoff-bot/--kickoff-prompt：creator 建群后 @ 指定 bot 并发 prompt；该 bot 收到 @ 会自动起会话。
-    注意：creator 不能 @ 自己（自消息被忽略），故 --kickoff-bot 应选 creator 之外的 bot。
+  - --worktree 会先校验仓库、分支名和 base，再建隔离目录；建群前失败自动回滚，已产生 chatId 后保留。
+  - --kickoff-bot + 正文：creator 建群后 @ 指定 bot 并发 prompt；该 bot 收到 @ 会自动起会话。
+    creator 自消息会被忽略，因此 creator 就是目标时必须显式加 --kickoff-as-owner；未加会在建群前清晰报错。
 
 输出协议（skill 友好）:
   - chat.create 成功拿到 chatId 后立即向 stdout 写单行 chatId，不等待后续 bot 邀请、grant、
@@ -24046,10 +24134,26 @@ botmux create-group — 用一组机器人新建飞书群
     name,
     chatMode: chatModeArg,
     workingDir: workingDirArg,
+    worktree: worktreeArg,
+    worktreeBranch,
+    worktreeBase,
     kickoffBot,
-    kickoffPrompt,
+    kickoffPrompt: kickoffPromptArg,
+    kickoffPromptFile,
+    kickoffAsOwner,
     jsonStatus,
   } = parsedArgs;
+
+  const { readCreateGroupKickoffPrompt } = await import('./cli/create-group-prompt.js');
+  const promptInput = readCreateGroupKickoffPrompt({
+    prompt: kickoffPromptArg,
+    promptFile: kickoffPromptFile,
+  });
+  if (!promptInput.ok) {
+    console.error(promptInput.error);
+    process.exit(1);
+  }
+  const kickoffPrompt = promptInput.prompt;
 
   let bindWorkingDir: string | undefined;
   let bindWorkingDirResolved: string | undefined;
@@ -24159,15 +24263,27 @@ botmux create-group — 用一组机器人新建飞书群
     kickoffBot,
     kickoffPrompt,
     resolved.larkAppIds,
-    botInfoEntries.map(b => ({ larkAppId: b.larkAppId, botOpenId: b.botOpenId })),
+    botInfoEntries.map(b => ({
+      larkAppId: b.larkAppId, botOpenId: b.botOpenId, botName: b.botName, cliId: b.cliId,
+    })),
     botConfigs.map(c => c.larkAppId),
+    { allowCreator: kickoffAsOwner, botConfigs },
   );
   if (!kickoff.ok) {
     console.error(kickoff.error);
     process.exit(1);
   }
+  for (const warning of kickoff.ambiguousWarnings ?? []) console.error(`⚠️  --kickoff-bot ${warning}`);
 
-  // Register bots so getBotClient works inside service
+  let ownerKickoffTargetName = kickoff.targetLarkAppId
+    ? botInfoEntries.find(b => b.larkAppId === kickoff.targetLarkAppId)?.botName?.trim() || undefined
+    : undefined;
+  if (kickoffAsOwner && kickoff.targetLarkAppId && !ownerKickoffTargetName) {
+    console.error('--kickoff-as-owner 需要目标 Bot 的准确显示名，用于成员数不确定时的安全 @ 与完整授权预检；请先启动该 Bot daemon 刷新 bots-info.json。');
+    process.exit(1);
+  }
+
+  // Register bots before any live target-profile lookup or group service call.
   const fullConfigs = loadBotConfigs();
   const needed = new Set(resolved.larkAppIds);
   try {
@@ -24177,25 +24293,122 @@ botmux create-group — 用一组机器人新建飞书群
     process.exit(1);
   }
 
-  // Derive user_open_id from creator's allowedUsers (creator app scope only).
-  // resolveAllowedUsers converts emails → open_ids via creator's Lark client.
-  const creatorCfg = fullConfigs.find(c => c.larkAppId === creatorLarkAppId);
-  const allowedRaw = creatorCfg?.allowedUsers ?? [];
-  const { resolveAllowedUsers } = await import('./im/lark/client.js');
-  let creatorAllowedOpenIds: string[] = [];
-  try {
-    creatorAllowedOpenIds = await resolveAllowedUsers(creatorLarkAppId, allowedRaw);
-  } catch (err: any) {
-    console.error(`⚠️  解析 creator allowedUsers 失败: ${err?.message ?? err}（继续创建空群）`);
+  if (kickoffAsOwner && kickoff.targetLarkAppId) {
+    try {
+      const { fetchCreateGroupOwnerTargetName } = await import('./cli/create-group-owner-kickoff.js');
+      const { fetchBotProfileFromLark } = await import('./im/lark/event-dispatcher.js');
+      ownerKickoffTargetName = await fetchCreateGroupOwnerTargetName(kickoff.targetLarkAppId, {
+        fetchProfile: fetchBotProfileFromLark,
+      });
+    } catch {
+      console.error('--kickoff-as-owner 无法通过目标 Bot 自身凭证取得实时显示名，未创建群或 worktree；请检查该 Bot 的 /bot/v3/info 可用性。');
+      process.exit(1);
+    }
   }
-  const targetOpenId = creatorAllowedOpenIds[0];
-  if (!targetOpenId) {
-    console.error('⚠️  creator bot 的 allowedUsers 没有可用 open_id — 将创建仅含 bot 的群（跳过邀请/转让/@通知）。');
+
+  let ownerKickoffOwnerUnionId: string | undefined;
+  let ownerKickoffOwnerOpenId: string | undefined;
+  if (kickoffAsOwner && kickoff.targetLarkAppId && kickoff.prompt) {
+    const { preflightCreateGroupOwnerKickoff } = await import('./cli/create-group-owner-kickoff.js');
+    const { STEWARD_IPC_TIMEOUT_MS } = await import('./cli/steward-command.js');
+    const stewardDeps = createStewardCommandDeps();
+    const preflight = await preflightCreateGroupOwnerKickoff({
+      prompt: kickoff.prompt,
+      // Validate the maximum real payload whenever the display name is known;
+      // a single-Bot send later omits this mention.
+      targetBotName: ownerKickoffTargetName,
+    }, {
+      post: async body => {
+        const session = await stewardDeps.resolveSession();
+        return stewardDeps.post(
+          session.ipcPort, session.sessionId, body, AbortSignal.timeout(STEWARD_IPC_TIMEOUT_MS),
+        );
+      },
+    });
+    if (!preflight.ok) {
+      console.error(preflight.error);
+      process.exit(1);
+    }
+    ownerKickoffOwnerUnionId = preflight.ownerUnionId;
+  }
+
+  // Legacy creator-owned groups keep the first allowedUsers invite. The owner
+  // delegated path instead invites the authenticated Steward owner by union_id;
+  // copying either app's open_id across apps is forbidden.
+  const creatorCfg = fullConfigs.find(c => c.larkAppId === creatorLarkAppId);
+  let targetOpenId: string | undefined;
+  if (!kickoffAsOwner) {
+    const allowedRaw = creatorCfg?.allowedUsers ?? [];
+    const { resolveAllowedUsers } = await import('./im/lark/client.js');
+    let creatorAllowedOpenIds: string[] = [];
+    try {
+      creatorAllowedOpenIds = await resolveAllowedUsers(creatorLarkAppId, allowedRaw);
+    } catch (err: any) {
+      console.error(`⚠️  解析 creator allowedUsers 失败: ${err?.message ?? err}（继续创建空群）`);
+    }
+    targetOpenId = creatorAllowedOpenIds[0];
+    if (!targetOpenId) {
+      console.error('⚠️  creator bot 的 allowedUsers 没有可用 open_id — 将创建仅含 bot 的群（跳过邀请/转让/@通知）。');
+    }
+  } else {
+    // Resolve the authenticated owner in the creator app's scope BEFORE any
+    // worktree/chat side effect. Empty, malformed and transient failures all
+    // fail closed; an ownerless group cannot later satisfy send-as-user.
+    try {
+      const { resolveAllowedUsersWithMap } = await import('./im/lark/client.js');
+      const unionId = ownerKickoffOwnerUnionId ?? '';
+      if (!/^on_[A-Za-z0-9_-]{1,125}$/.test(unionId)) throw new Error('owner_union_id_required');
+      const resolvedOwner = await resolveAllowedUsersWithMap(creatorLarkAppId, [unionId]);
+      const openId = resolvedOwner.map.get(unionId) ?? '';
+      if (!/^ou_[A-Za-z0-9_-]{1,160}$/.test(openId)) throw new Error('owner_open_id_unresolved');
+      ownerKickoffOwnerOpenId = openId;
+    } catch {
+      console.error('--kickoff-as-owner 无法把管家 session owner 的 union_id 转换为 creator 应用视角的 open_id，未创建群或 worktree；请检查 creator 的通讯录可见范围与授权。');
+      process.exit(1);
+    }
+  }
+
+  let preparedWorktree: import('./cli/create-group-worktree.js').PreparedCreateGroupWorktree | undefined;
+  if (worktreeArg !== undefined) {
+    const { prepareCreateGroupWorktree } = await import('./cli/create-group-worktree.js');
+    try {
+      preparedWorktree = await prepareCreateGroupWorktree({
+        repoPath: worktreeArg,
+        branch: worktreeBranch,
+        baseRef: worktreeBase,
+        name,
+        prompt: kickoff.prompt,
+        larkAppId: kickoff.targetLarkAppId ?? creatorLarkAppId,
+      });
+      bindWorkingDir = preparedWorktree.creation.path;
+      bindWorkingDirResolved = preparedWorktree.creation.path;
+      console.error(`✅ 已创建隔离 worktree：${preparedWorktree.creation.path}（${preparedWorktree.creation.branch}，base ${preparedWorktree.creation.baseRef}）`);
+    } catch (err: any) {
+      console.error(err?.message ?? String(err));
+      process.exit(1);
+    }
   }
 
   const { createGroupWithBots } = await import('./services/group-creator.js');
   let result;
   let createdChatId: string | undefined;
+  const readCurrentWorktreeBindingError = (chatId: string): string | null => {
+    if (!preparedWorktree) return null;
+    const target = kickoff.targetLarkAppId ?? creatorLarkAppId;
+    try {
+      // Read the shared file again. This process's registered BotConfig and
+      // CreateGroupResult are both stale after a human/peer unbind.
+      const current = loadBotConfigs().find(cfg => cfg.larkAppId === target);
+      const binding = current?.oncallChats?.find(row => row.chatId === chatId);
+      if (!binding) return `${target}: binding_missing`;
+      if (resolve(binding.workingDir) !== resolve(preparedWorktree.creation.path)) {
+        return `${target}: binding_changed`;
+      }
+      return null;
+    } catch (error) {
+      return `${target}: binding_unreadable (${error instanceof Error ? error.message : String(error)})`;
+    }
+  };
   try {
     result = await createGroupWithBots({
       creatorLarkAppId,
@@ -24203,12 +24416,21 @@ botmux create-group — 用一组机器人新建飞书群
       remoteLarkAppIds: remoteBots.map(b => b.larkAppId),
       name: name?.trim() || undefined,
       chatMode: resolvedChatMode.chatMode,
-      userOpenIds: targetOpenId ? [targetOpenId] : [],
-      transferOwnerTo: targetOpenId,
-      notifyOwnerOpenId: targetOpenId,
+      userOpenIds: kickoffAsOwner
+        ? (ownerKickoffOwnerOpenId ? [ownerKickoffOwnerOpenId] : [])
+        : (targetOpenId ? [targetOpenId] : []),
+      transferOwnerTo: kickoffAsOwner ? ownerKickoffOwnerOpenId : targetOpenId,
+      transferOwnerUnionId: kickoffAsOwner ? ownerKickoffOwnerUnionId : undefined,
+      notifyOwnerOpenId: kickoffAsOwner ? ownerKickoffOwnerOpenId : targetOpenId,
       bindWorkingDir,
-      kickoffBotLarkAppId: kickoff.targetLarkAppId,
-      kickoffPrompt: kickoff.prompt,
+      bindWorkingDirLarkAppIds: preparedWorktree
+        ? [kickoff.targetLarkAppId ?? creatorLarkAppId]
+        : undefined,
+      kickoffBotLarkAppId: kickoffAsOwner ? undefined : kickoff.targetLarkAppId,
+      kickoffPrompt: kickoffAsOwner ? undefined : kickoff.prompt,
+      beforeKickoffSend: preparedWorktree ? () => createdChatId
+        ? readCurrentWorktreeBindingError(createdChatId)
+        : `${kickoff.targetLarkAppId ?? creatorLarkAppId}: chat_id_missing` : undefined,
       // Best-effort: rejected invitees are already reported as invalidBotIds,
       // and a failed grant is reported as collaborationError — neither skips
       // owner transfer, notify or kickoff. Pairs whose receiver already lets the
@@ -24221,6 +24443,9 @@ botmux create-group — 用一组机器人新建飞书群
           (receiver, subject) => !trustsSameOwnerSiblingApp(dataDir, receiver, subject));
       },
       onChatCreated: (chatId) => {
+        if (typeof chatId !== 'string' || !chatId.trim()) {
+          throw new Error('chat.create 未返回有效 chatId');
+        }
         createdChatId = chatId;
         // This is the create side-effect commit point. Flush it before any
         // follow-up invite/grant/transfer work so wrappers can recover the
@@ -24229,8 +24454,12 @@ botmux create-group — 用一组机器人新建飞书群
       },
     });
   } catch (err: any) {
+    const originalError = err?.message ?? String(err);
     if (createdChatId) {
-      console.error(`⚠️  群 ${createdChatId} 已创建，但后续初始化失败: ${err?.message ?? err}；请勿重建，先检查并复用该群。`);
+      const worktreeNote = preparedWorktree
+        ? `；worktree 已保留并登记：${preparedWorktree.creation.path}（${preparedWorktree.creation.branch}），chatId=${createdChatId}`
+        : '';
+      console.error(`⚠️  群 ${createdChatId} 已创建，但后续初始化失败: ${originalError}；请勿重建，先检查并复用该群${worktreeNote}。`);
       if (jsonStatus) {
         writeFileSync(1, `${JSON.stringify({
           success: false,
@@ -24240,11 +24469,25 @@ botmux create-group — 用一组机器人新建飞书群
           shareLinkError: null,
           collaborationReady: false,
           kickoffAccepted: false,
-          error: err?.message ?? String(err),
+          error: originalError,
+          ...(preparedWorktree ? {
+            worktreePath: preparedWorktree.creation.path,
+            worktreeBranch: preparedWorktree.creation.branch,
+            worktreeBound: false,
+            worktreeBindingError: originalError,
+          } : {}),
         })}\n`);
       }
     } else {
-      console.error(`建群失败: ${err?.message ?? err}`);
+      let rollbackNote = '';
+      if (preparedWorktree) {
+        const { rollbackCreateGroupWorktree } = await import('./cli/create-group-worktree.js');
+        const rollback = await rollbackCreateGroupWorktree(preparedWorktree);
+        rollbackNote = rollback.error
+          ? `；worktree 回滚未完成: ${rollback.error}`
+          : rollback.removed ? `；已清理新建 worktree: ${preparedWorktree.creation.path}` : '';
+      }
+      console.error(`建群失败: ${originalError}${rollbackNote}`);
     }
     process.exit(1);
   }
@@ -24255,7 +24498,99 @@ botmux create-group — 用一组机器人新建飞书群
   if (joinedRemote.length > 0) console.error(`✅ 已拉入其他机器上的 bot：${joinedRemote.map(b => b.botName).join('、')}`);
   const collaborationReady = !result.collaborationError;
   const kickoffRequested = !!kickoff.targetLarkAppId && !!kickoff.prompt;
+  let worktreeBindingError = preparedWorktree
+    ? (result.worktreeBindingError !== undefined
+      ? result.worktreeBindingError
+      : `${kickoff.targetLarkAppId ?? creatorLarkAppId}: binding_missing`)
+    : null;
 
+  if (kickoffAsOwner && kickoffRequested && kickoff.targetLarkAppId && kickoff.prompt) {
+    if (worktreeBindingError) {
+      result.kickoffError = `worktree_binding_failed: ${worktreeBindingError}`;
+    } else if (invalidBots.has(kickoff.targetLarkAppId)) {
+      result.kickoffError = 'invitee_rejected';
+    } else if (!result.ownerTransferredTo || result.transferError) {
+      // A successful owner transfer is also the membership proof required by
+      // send-as-user. Never attempt a known-unusable late owner send.
+      result.kickoffError = `owner_membership_unconfirmed: ${result.transferError ?? 'owner_transfer_not_confirmed'}`;
+    } else {
+      // Only a confirmed one-bot readback may omit @. Accepted-but-unseen or
+      // unknown-outcome invites/stewards make the safe fallback a bot mention.
+      const joinedStewardCount = result.stewardJoins?.filter(steward => steward.ok).length ?? 0;
+      const knownMultiBot = joinedBotAppIds.length + joinedRemote.length + joinedStewardCount > 1;
+      let observedBotCount: number | undefined;
+      if (!knownMultiBot) {
+        try {
+          const { getChatBotCount } = await import('./services/groups-store.js');
+          observedBotCount = await getChatBotCount(creatorLarkAppId, result.chatId);
+        } catch { observedBotCount = undefined; }
+        if (observedBotCount !== 1) {
+          console.error('ℹ️  新群 Bot 数量回读不确定或不等于 1，owner kickoff 将保守使用结构化 @。');
+        }
+      }
+      const multiBotChat = knownMultiBot || observedBotCount !== 1;
+      let mentionName: string | undefined;
+      if (multiBotChat) {
+        try {
+          const { fetchCreateGroupOwnerTargetName } = await import('./cli/create-group-owner-kickoff.js');
+          const { fetchBotProfileFromLark } = await import('./im/lark/event-dispatcher.js');
+          const liveName = await fetchCreateGroupOwnerTargetName(kickoff.targetLarkAppId, {
+            fetchProfile: fetchBotProfileFromLark,
+          });
+          if (liveName !== ownerKickoffTargetName) {
+            result.kickoffError = 'kickoff_bot_display_name_changed_during_create';
+          } else {
+            mentionName = liveName;
+          }
+        } catch {
+          result.kickoffError = 'kickoff_bot_display_name_unavailable';
+        }
+      }
+      if (multiBotChat && !mentionName) {
+        result.kickoffError ??= 'kickoff_bot_display_name_unavailable';
+      } else {
+        const lateBindingError = readCurrentWorktreeBindingError(result.chatId);
+        if (lateBindingError) {
+          worktreeBindingError = lateBindingError;
+          result.kickoffError = `worktree_binding_failed: ${lateBindingError}`;
+        } else {
+          const { sendCreateGroupOwnerKickoff } = await import('./cli/create-group-owner-kickoff.js');
+          const { runStewardCommand } = await import('./cli/steward-command.js');
+          const sent = await sendCreateGroupOwnerKickoff({
+            chatId: result.chatId,
+            prompt: kickoff.prompt,
+            targetBotName: mentionName,
+            expectedBinding: preparedWorktree ? {
+              larkAppId: kickoff.targetLarkAppId,
+              workingDir: preparedWorktree.creation.path,
+            } : undefined,
+          }, {
+            run: async argv => {
+              let stdout = '';
+              const code = await runStewardCommand(argv, {
+                ...createStewardCommandDeps(),
+                write: text => { stdout += text; },
+                writeError: () => { /* JSON captures the sanitized failure above. */ },
+              });
+              return { code, stdout };
+            },
+          });
+          if (sent.ok) {
+            result.kickoffMessageId = sent.messageId;
+            result.kickoffError = null;
+            if (sent.replayed) console.error(`ℹ️  owner kickoff 命中幂等重放（${sent.clientRequestId}）`);
+          } else {
+            result.kickoffMessageId = null;
+            result.kickoffError = sent.error;
+          }
+        }
+      }
+    }
+  }
+
+  // Refresh before human output as well as JSON; a stale "bound 1/1" line must
+  // not contradict a later unbind.
+  worktreeBindingError ??= readCurrentWorktreeBindingError(result.chatId);
   // Human-readable summary + warnings → stderr.
   const link = chatAppLink(result.chatId, botBrand(creatorCfg));
   console.error(`✅ 群已创建：${link}`);
@@ -24300,11 +24635,16 @@ botmux create-group — 用一组机器人新建飞书群
   if (bindWorkingDir) {
     const ok = result.oncallBindings.filter(b => b.ok).length;
     const failed = result.oncallBindings.filter(b => !b.ok);
-    console.error(`✅ oncall 绑定目录：${bindWorkingDir} → ${bindWorkingDirResolved}（成功 ${ok}/${result.oncallBindings.length}）`);
+    console.error(worktreeBindingError
+      ? `⚠️  oncall 绑定当前不可用: ${worktreeBindingError}（建群时成功 ${ok}/${result.oncallBindings.length}）`
+      : `✅ oncall 绑定目录：${bindWorkingDir} → ${bindWorkingDirResolved}（成功 ${ok}/${result.oncallBindings.length}）`);
     for (const b of failed) {
       console.error(`⚠️  ${b.larkAppId} 绑定失败: ${b.error ?? 'unknown'}`);
     }
   }
+  // A send may have crossed the wire before a human unbind. Never print a
+  // success snapshot that contradicts the binding visible at completion time.
+  worktreeBindingError ??= readCurrentWorktreeBindingError(result.chatId);
   const completion = createGroupCompletionStatus({
     chatId: result.chatId,
     shareLink: result.shareLink,
@@ -24313,6 +24653,12 @@ botmux create-group — 用一组机器人新建飞书群
     kickoffRequested,
     kickoffMessageId: result.kickoffMessageId,
     kickoffError: result.kickoffError,
+    worktree: preparedWorktree ? {
+      path: preparedWorktree.creation.path,
+      branch: preparedWorktree.creation.branch,
+      bound: !worktreeBindingError,
+      bindingError: worktreeBindingError,
+    } : undefined,
   });
   if (shouldWriteCreateGroupCompletionStatus(completion, jsonStatus)) {
     console.log(JSON.stringify(completion));
@@ -29061,6 +29407,11 @@ switch (command) {
   case 'hook': {
     // `botmux hook <cliId>` — hook 客户端，stdin 读 payload，stdout 写 directive
     const cliId = process.argv[3] ?? '';
+    if (cliId === 'bot-readonly-guard') {
+      // Hidden: default-deny Bot read-only-tools PreToolUse plugin guard.
+      const { runBotReadOnlyGuardHook } = await import('./skills/bot-read-only-guard.js');
+      runBotReadOnlyGuardHook(process.argv[4] === '1', process.argv[5] === '1');
+    }
     if (cliId === 'substitute-read-only-guard') {
       // Hidden: process-scoped PreToolUse local-path guard for AI substitutes.
       const { runSubstituteReadOnlyGuardHook } = await import('./skills/substitute-read-only-guard.js');
@@ -29263,6 +29614,10 @@ switch (command) {
     // other session subcommand stays in cli/session-command.ts.
     if (process.argv[3] === 'rename') {
       await cmdSessionRename(process.argv.slice(4));
+      break;
+    }
+    if (process.argv[3] === 'rotate') {
+      await cmdSessionRotate(process.argv.slice(4));
       break;
     }
     const { cmdSession } = await import('./cli/session-command.js');

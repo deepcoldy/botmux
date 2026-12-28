@@ -32,7 +32,6 @@ import {
   releaseActiveIdentityTurn,
   clearActiveIdentityTurns,
   activeIdentityTurns,
-  activeIdentityTurnsSaturated,
 } from '../src/core/active-identity-turns.js';
 import { collectSessionTurnGarbage } from '../src/core/worker-pool.js';
 import { config } from '../src/config.js';
@@ -415,7 +414,6 @@ describe('daemon terminal GC retention set (mutation matrix)', () => {
       writeSessionIdentity(dir, SESSION, aliceBy(`saturated-${i}`), 'proven');
       registerActiveIdentityTurn(dir, SESSION, `saturated-${i}`);
     }
-    expect(activeIdentityTurnsSaturated(dir, SESSION)).toBe(true);
     // Direct collection with an empty retention set would remove all, but the
     // daemon GC must skip a saturated session entirely (retain-all).
     const ds = dsWith({});

@@ -115,6 +115,8 @@ import { listOnlineDaemons } from '../../utils/daemon-discovery.js';
 import { fetchDaemonIpc } from '../../core/daemon-ipc-auth.js';
 import { recordObservedBots, listObservedBots } from '../../services/observed-bots-store.js';
 import type { V3GateCardHandlerDeps } from './v3-gate-card-handler.js';
+import { SESSION_ROTATE_CANCEL_ACTION, SESSION_ROTATE_CONFIRM_ACTION, type createSessionRotation } from '../../core/session-rotate.js';
+import { buildSessionRotateCard } from './session-rotate-card.js';
 import type { V3BlockedCardHandlerDeps } from './v3-blocked-card-handler.js';
 import type { V3LoopGrantCardHandlerDeps } from './v3-loop-grant-card-handler.js';
 import type { V3RevisitGrantCardHandlerDeps } from './v3-revisit-grant-card-handler.js';
@@ -277,6 +279,8 @@ export interface CardHandlerDeps {
   /** 定时任务身份认领卡的「认领 / 改为我认领 / 重新执行」。authority 记录与调度器由
    *  daemon 单点持有；操作人身份与 canOperate 在 core/schedule-identity-claim 里校验。 */
   scheduleIdentityClaimCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
+  /** 「在本话题换新会话」确认卡：只记录点击结果并推进关闭，不唤醒会话。 */
+  sessionRotation?: Pick<ReturnType<typeof createSessionRotation>, 'click' | 'advance'>;
   /** Provider-neutral external actor authorization cards. */
   externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
@@ -5821,6 +5825,29 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           post: card => sessionReply(rootId, card, 'interactive'),
         }),
       }, { allowUnconfirmedActivationReplay: true });
+    }
+
+    if (actionType === SESSION_ROTATE_CONFIRM_ACTION || actionType === SESSION_ROTATE_CANCEL_ACTION) {
+      const loc = localeForBot(ds?.larkAppId ?? larkAppId);
+      if (!ds || !operatorOpenId || !deps.sessionRotation) {
+        return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, loc) } };
+      }
+      const rotation = ds.session.rotation;
+      const result = deps.sessionRotation.click(ds, value?.rotation_id, operatorOpenId,
+        actionType === SESSION_ROTATE_CONFIRM_ACTION ? 'confirm' : 'cancel');
+      if ((result !== 'confirmed' && result !== 'cancelled') || !rotation) {
+        return { toast: { type: 'warning', content: t(`card.session_rotate.${result}`, undefined, loc) } };
+      }
+      logger.info(`[${tag(ds)}] session rotation ${result} by ${operatorOpenId}`);
+      const { sessionRotation } = deps;
+      const sessionId = ds.session.sessionId;
+      return {
+        card: { type: 'raw' as const, data: JSON.parse(buildSessionRotateCard({
+          rootId: sessionAnchorId(ds), sessionId, rotation, phase: result,
+        }, loc)) },
+        // Closing can outlast the card ACK window; the daemon sweep also retries it.
+        ...(result === 'confirmed' ? { afterAck: () => sessionRotation.advance(sessionId) } : {}),
+      };
     }
 
     if (actionType === 'close') {
