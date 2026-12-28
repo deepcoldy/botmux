@@ -1891,7 +1891,12 @@ export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapsh
           );
 
           const at = attemptByIdempotencyKey.get(idempotencyKey);
-          if (at && !isTerminalAttemptStatus(at.status)) {
+          // `replayed` means the journal already contains the terminal event;
+          // it is metadata about that terminal, not a state transition.
+          if (
+            at &&
+            (!isTerminalAttemptStatus(at.status) || decision === 'replayed')
+          ) {
             at.latestReconcileResult = {
               decision,
               capability,

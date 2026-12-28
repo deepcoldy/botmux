@@ -421,6 +421,50 @@ describe('replay hardening — attempt state machine and split-brain prevention'
     expect(act.attempts[0]!.error).toBeUndefined();
     expect(snap.outputs.get('a1')?.outputHash).toBe(SHA_A);
   });
+
+  it('records a replayed reconcile result as metadata on an already terminal attempt', () => {
+    const events = [
+      makeRunCreated(),
+      makeEvent(2, 'attemptCreated', {
+        nodeId: 'n1',
+        activityId: 'a1',
+        attemptId: 'at1',
+        attemptNumber: 1,
+        inputRef: makeOutputRef(SHA_A),
+      }),
+      makeEvent(3, 'effectAttempted', {
+        activityId: 'a1',
+        attemptId: 'at1',
+        idempotencyKey: 'idem-1',
+        inputHash: SHA_A,
+        idempotencyTtlMs: 60_000,
+        provider: 'feishu-im',
+      }),
+      makeEvent(4, 'activitySucceeded', {
+        activityId: 'a1',
+        attemptId: 'at1',
+        outputRef: makeOutputRef(SHA_A),
+      }),
+      makeEvent(5, 'reconcileResult', {
+        activityId: 'a1',
+        idempotencyKey: 'idem-1',
+        capability: 'none',
+        decision: 'replayed',
+        evidence: { source: 'existing-terminal' },
+      }),
+    ];
+
+    const snap = replay(events);
+    const at = snap.activities.get('a1')!.attempts[0]!;
+    expect(at.status).toBe('succeeded');
+    expect(at.output?.outputHash).toBe(SHA_A);
+    expect(at.latestReconcileResult).toMatchObject({
+      decision: 'replayed',
+      capability: 'none',
+      eventId: `${RUN_ID}-5`,
+      evidence: { source: 'existing-terminal' },
+    });
+  });
 });
 
 describe('replay hardening — terminal monotonicity, loop closeout, and cancel invariants', () => {
