@@ -450,39 +450,62 @@ export function settleScheduledSend(
   // is pending, not unknown, until it finishes or the wait expires. A confirmed
   // protected primary receipt is already a real external effect and wins even
   // when an older ordinary send is still settling or expired.
-  const readReceipt = () => {
-    const receipt = ledger.read(key);
-    return receipt && inFlight.ignoreReceipt?.(receipt) ? undefined : receipt;
+  // A torn/unsafe/unverifiable ledger record must settle as explicit unknown
+  // accounting rather than throw out of reconciliation (which would leave the
+  // run without a bookable outcome). ENOENT simply means no receipt yet.
+  // A torn/unsafe/unverifiable ledger record must settle as explicit unknown
+  // accounting rather than throw out of reconciliation (which would leave the
+  // run without a bookable outcome). An ENOENT race (record unlinked between
+  // existence check and read) simply means no receipt yet, not a failure.
+  const readReceipt = (): { receipt?: TurnSendLedgerRecord; failure?: ScheduledSendSettlement } => {
+    let receipt: TurnSendLedgerRecord | undefined;
+    try {
+      receipt = ledger.read(key);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return {};
+      return { failure: unknown('scheduled send ledger record could not be verified') };
+    }
+    // Apply the caller's ignore predicate outside the read boundary so a
+    // callback exception is not misattributed to an unverifiable ledger.
+    if (receipt && inFlight.ignoreReceipt?.(receipt)) receipt = undefined;
+    return { receipt };
   };
   const readPrivateReceipt = () => settlePrivateResultDelivery(
     dataDir, key, ledger, run.resultDelivery, unknown, inFlight.treatPartialAsUnknown,
   );
   const whileDelivering = (): ScheduledSendSettlement => {
-    const receipt = readReceipt();
-    if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
+    const ordinary = readReceipt();
+    if (ordinary.receipt?.final) return { state: 'delivered', messageId: ordinary.receipt.final.messageId };
     const privateReceipt = readPrivateReceipt();
     if (privateReceipt?.state === 'delivered') return privateReceipt;
     const protectedFinal = readProtectedFinal();
     if (protectedFinal.completed?.length) return protectedDelivered({ ...protectedFinal, completed: protectedFinal.completed });
-    return inFlight.expired
-      ? privateReceipt ?? unknown('scheduled final delivery was still in flight when settlement stopped waiting')
-      : { state: 'in_flight' };
+    // A still-running daemon owns the outcome until it expires; an unreadable
+    // ordinary record is reported only on expiry, never as a premature failure.
+    if (inFlight.expired) {
+      return privateReceipt
+        ?? ordinary.failure
+        ?? unknown('scheduled final delivery was still in flight when settlement stopped waiting');
+    }
+    return { state: 'in_flight' };
   };
   const settle = (): ScheduledSendSettlement => {
-    const receipt = readReceipt();
-    if (receipt?.final) return { state: 'delivered', messageId: receipt.final.messageId };
+    const ordinary = readReceipt();
+    if (ordinary.receipt?.final) return { state: 'delivered', messageId: ordinary.receipt.final.messageId };
     const privateReceipt = readPrivateReceipt();
     if (privateReceipt) return privateReceipt;
     // Protected host delivery has its own receipt store and deliberately writes
     // neither the ordinary final ledger nor a ScheduleSendAttempt sidecar. A
-    // confirmed primary receipt outranks older ordinary failures/publication;
-    // uncertainty must likewise outrank a definite rejection from another arm.
-    // Object-only deliveries have no primary message receipt and remain silent.
+    // confirmed primary receipt outranks older ordinary failures/publication
+    // (including an unreadable ordinary record); uncertainty must likewise
+    // outrank a definite rejection from another arm. Object-only deliveries have
+    // no primary message receipt and remain silent.
     const protectedFinal = readProtectedFinal();
     if (protectedFinal.completed?.length) return protectedDelivered({ ...protectedFinal, completed: protectedFinal.completed });
     if (protectedFinal.uncertain) {
       return unknown('scheduled protected result delivery remains uncertain');
     }
+    if (ordinary.failure) return ordinary.failure;
     const failure = readFailure(dataDir, session, turnId);
     if (failure) {
       const stillUnknown = failure.unknown && (failure.protectedHandoff === true
@@ -494,7 +517,7 @@ export function settleScheduledSend(
     // leaves a fenced publication or in-flight chunk marker without a final receipt
     // or failure sidecar: the message MAY have been delivered, so it must be
     // accounted as unknown — never silently dropped. A later receipt reconciles it.
-    if (receipt?.publication || receipt?.nonIdempotentSequence?.inFlightStep !== undefined) {
+    if (ordinary.receipt?.publication || ordinary.receipt?.nonIdempotentSequence?.inFlightStep !== undefined) {
       return unknown('scheduled final delivery ended with an unconfirmed provider publication');
     }
     return { state: 'silent' };
