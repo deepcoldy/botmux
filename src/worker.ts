@@ -776,7 +776,7 @@ import {
   isStructuredBridgeLifecycleBlockingCli,
 } from './services/structured-bridge-clis.js';
 import { hasAppRunnerOscControlChannel, hasStructuredBridgeTurnTerminal } from './services/turn-terminal-capability.js';
-import { baselineCursorTranscript, confirmCursorAllocatedTranscript, cursorChatIdFromTranscriptPath, drainCursorTranscript, findCursorChatBySessionMarker, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid, recoverCursorAllocatedFollowUps, type CursorAllocatedTranscript, type CursorDrainResult } from './services/cursor-transcript.js';
+import { baselineCursorTranscript, confirmCursorAllocatedTranscript, cursorChatIdFromTranscriptPath, findCursorChatBySessionMarker, findCursorChatIdByPid, findCursorTranscriptByChatId, findCursorTranscriptByPid, recoverCursorAllocatedFollowUps, scanCursorAdoptPreambleEvents, type CursorAllocatedTranscript, type CursorDrainResult } from './services/cursor-transcript.js';
 import { prepareCursorHcLaunch } from './services/cursor-hc-launch.js';
 import { startCursorCot, stopAllCursorCot, stopCursorCot, type CursorCotEntry } from './services/cursor-cot.js';
 import { startAntigravityCot, stopAntigravityCot, stopAllAntigravityCot } from './services/antigravity-cot.js';
@@ -28979,12 +28979,11 @@ function cursorBridgeAttach(path: string, mode: CursorAttachMode = 'baseline-exi
   if (mode === 'baseline-existing' && existsSync(path)) {
     try {
       // cursorBridgeAttach is only reached from adopt branches (the
-      // botmux-spawned Cursor path uses codexBridgeAttach). This full-history
-      // preamble therefore runs under the adopt sentinel contract: pass
-      // adoptMode so rule 1 does not delete post-sentinel content that the
-      // adopt delivery path preserves verbatim.
-      const full = drainCursorTranscript(path, 0, { adoptMode: true });
-      maybeEmitCodexAdoptPreamble(full.events);
+      // botmux-spawned Cursor path uses codexBridgeAttach). Scan all history in
+      // bounded batches under the adopt sentinel contract, folding each batch
+      // so a long transcript cannot either truncate the preamble or accumulate
+      // every historical event.
+      maybeEmitCodexAdoptPreamble(scanCursorAdoptPreambleEvents(path));
     } catch (err: any) {
       log(`Cursor bridge preamble drain failed: ${err.message}`);
     }
