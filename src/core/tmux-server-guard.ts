@@ -74,7 +74,7 @@
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, isAbsolute } from 'node:path';
 import {
   tmuxEnv,
   tmuxVersionAtLeast,
@@ -82,21 +82,40 @@ import {
   type TmuxVersion,
 } from '../setup/ensure-tmux.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
-import { isValidTmuxSocketName } from '../adapters/backend/tmux-socket.js';
+import {
+  isValidTmuxSocketName,
+  tmuxSocketArgs as tmuxSocketArgsForBackend,
+} from '../adapters/backend/tmux-socket.js';
 import { darwinReadProcessStartIdentity } from '../utils/darwin-libproc.js';
 
 /**
- * Strict validation for tmux `-L <socket-name>` labels.
+ * Strict validation for tmux `-L <socket-name>` labels and absolute `-S` paths.
  *
  * Allows `undefined` or `""` (meaning tmux's default socket name `'default'`).
- * Any non-empty label must satisfy the shared socket-name contract: a plain,
+ * Any non-empty value must satisfy the shared socket-name contract: a plain,
  * bounded single path segment (no separators, whitespace, `.` or `..`). A
  * leading `-` is valid: execFile passes the label as the argument consumed by
- * `-L`, not as another option. Throws `RangeError` on invalid input.
+ * `-L`, not as another option. An absolute value instead denotes a full `-S`
+ * socket path; it must not contain whitespace/control/NUL, a `..` segment, or
+ * a trailing `/`. Throws `RangeError` on invalid input.
  */
 export function validateTmuxSocketName(socketName?: string): string | undefined {
   if (socketName === undefined || socketName === '') return undefined;
-  if (typeof socketName !== 'string' || !isValidTmuxSocketName(socketName)) {
+  if (typeof socketName !== 'string') {
+    throw new RangeError(`Invalid tmux socket name: ${JSON.stringify(socketName)}`);
+  }
+  if (isAbsolute(socketName)) {
+    if (
+      socketName.length > 1
+      && !socketName.endsWith('/')
+      && !/[\s\x00-\x1f\x7f]/.test(socketName)
+      && !socketName.split('/').includes('..')
+    ) {
+      return socketName;
+    }
+    throw new RangeError(`Invalid absolute tmux socket path: ${JSON.stringify(socketName)}`);
+  }
+  if (!isValidTmuxSocketName(socketName)) {
     throw new RangeError(`Invalid tmux socket name: ${JSON.stringify(socketName)}`);
   }
   return socketName;
@@ -320,11 +339,6 @@ export function parseDarwinStartIdentityMicros(identity: string | undefined): nu
   return Number.isSafeInteger(micros) && micros >= 0 ? micros : null;
 }
 
-function tmuxSocketArgs(socketName?: string): string[] {
-  const validated = validateTmuxSocketName(socketName);
-  return validated ? ['-L', validated] : [];
-}
-
 /** `/proc/net/unix` Flags bit marking a LISTENING (accept-on) unix socket.
  *  The Flags column is hexadecimal: 00010000 == (1 << 16) == __SO_ACCEPTON. */
 const UNIX_LISTEN_FLAGS = 0x00010000;
@@ -406,7 +420,8 @@ export interface TmuxServerGuardSeam {
 }
 
 /** Filesystem pathname of a tmux server socket (undefined name = default).
- *  The root is resolved the way tmux itself resolves it (see
+ *  An absolute socketName is a full -S path and is returned verbatim; a -L
+ *  label is resolved under the root tmux itself resolves (see
  *  {@link resolveTmuxSocketRoot}): relative $TMUX_TMPDIR values resolve
  *  against `cwd` — pass the SAME cwd the tmux client will run with, or the
  *  gate inspects a different root than the spawn. */
@@ -415,6 +430,7 @@ export function tmuxSocketPath(env: NodeJS.ProcessEnv, uid: number, socketName?:
     throw new RangeError(`Invalid tmux socket uid: ${String(uid)}`);
   }
   const validatedName = validateTmuxSocketName(socketName);
+  if (validatedName !== undefined && isAbsolute(validatedName)) return validatedName;
   return tmuxSocketPathIn(resolveTmuxSocketRoot(env, cwd), uid, validatedName);
 }
 
@@ -490,7 +506,7 @@ export function probeTmuxOwner(
   try {
     const out = execFileSync(
       'tmux',
-      [...tmuxSocketArgs(validatedName), 'display-message', '-p', '#{pid}'],
+      [...tmuxSocketArgsForBackend(validatedName), 'display-message', '-p', '#{pid}'],
       // The probe must resolve a relative $TMUX_TMPDIR exactly like the
       // new-session it gates: same env AND same cwd.
       { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', env: tmuxEnv(env), timeout: GUARD_OWNER_PROBE_TIMEOUT_MS, cwd },

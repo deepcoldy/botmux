@@ -57,9 +57,36 @@ describe('socket name & uid validation (path traversal / option injection)', () 
     })).toEqual({ mode: 'spawn', noFork: false });
   });
 
+  it('uses an absolute socket path verbatim with -S semantics throughout the gate', () => {
+    const socketPath = '/tmp/pr6665-absolute/socket';
+    expect(validateTmuxSocketName(socketPath)).toBe(socketPath);
+    expect(tmuxSocketPath({ TMUX_TMPDIR: '/ignored' }, 501, socketPath)).toBe(socketPath);
+
+    const censusPaths: string[] = [];
+    expect(resolveBootDirective(socketPath, {
+      uid: 0,
+      env: { TMUX_TMPDIR: '/ignored' },
+      platform: 'linux',
+      owner: { kind: 'no-server' },
+      listeningServerPids: (path) => {
+        censusPaths.push(path);
+        return [];
+      },
+      filePresent: false,
+      supportsNoFork: true,
+    })).toEqual({ mode: 'spawn', noFork: false });
+    expect(censusPaths).toEqual([socketPath]);
+  });
+
   it.each([
     '../tmux-0/default',
     '../../etc/passwd',
+    '/',
+    '/tmp/',
+    '/tmp/../socket',
+    '/tmp/socket path',
+    '/tmp/socket\npath',
+    '/tmp/socket\0path',
     'a/b',
     'a\\b',
     'botmux\0evil',
