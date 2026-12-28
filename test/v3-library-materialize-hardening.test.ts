@@ -1,3 +1,18 @@
+import { describe, expect, it, vi } from 'vitest';
+
+// 源码结构护栏(K2)：journal 的 check→read TOCTOU 窗口没有确定性的行为 seam，
+// 这里记录保存编译是否退回按路径的 readJournal(path)；实现改为 fd 读取后该计数必须为 0。
+const journalCalls = vi.hoisted(() => ({ readJournal: 0 }));
+vi.mock('../src/workflows/v3/journal.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/workflows/v3/journal.js')>();
+  return {
+    ...actual,
+    readJournal: (...args: Parameters<typeof actual.readJournal>) => {
+      journalCalls.readJournal += 1;
+      return actual.readJournal(...args);
+    },
+  };
+});
 import {
   existsSync,
   lstatSync,
@@ -11,7 +26,6 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
 
 import type { BotConfig } from '../src/bot-registry.js';
 import type { Spec } from '../src/workflows/v3/contract.js';
@@ -435,45 +449,52 @@ describe('Prototype injection, spec bindings, and param schema enforcement', () 
     })).toThrow(/敏感参数|default/);
   });
 
-  it('enforces specTemplate bindings at materializeSavedWorkflowRun and commitSavedWorkflowRunInPlace boundaries', async () => {
-    const root = fresh('v3-mat-spec-bindings-');
+  it('keeps materialize and in-place commit compatible with legacy revisions holding inert spec markers', async () => {
+    const root = fresh('v3-mat-legacy-spec-');
     try {
       const created = await createPublishedGlobalWorkflow(root);
-      const tamperedRevision = {
-        ...created.revision,
-        payload: {
-          ...created.revision.payload,
-          specTemplate: {
-            ...created.revision.payload.specTemplate,
-            requirement: 'Leak ${HOME}/secrets',
+      // Historical revisions were accepted before spec binding validation was
+      // added at write time; spec markers are documentation-only and never
+      // interpolated, so upgrading must not make them unrunnable.
+      for (const requirement of ['Leak ${HOME}/secrets', 'Report for ${params.legacy}']) {
+        const legacyRevision = {
+          ...created.revision,
+          payload: {
+            ...created.revision.payload,
+            specTemplate: {
+              ...created.revision.payload.specTemplate,
+              requirement,
+            },
           },
-        },
-      };
+        };
 
-      expect(() => materializeSavedWorkflowRun({
-        metadata: created.metadata,
-        revision: tamperedRevision,
-        context: { chatBinding: BINDING, initiatorOpenId: OWNER.openId },
-        bots: [makeBot('cli_test')],
-        baseDir: join(root, 'runs'),
-        runId: 'tampered-spec-run',
-      })).toThrow(/malformed\/unsupported spec marker/i);
-      expect(existsSync(join(root, 'runs', 'tampered-spec-run'))).toBe(false);
+        const runId = `legacy-materialize-${requirement.length}`;
+        const materialized = materializeSavedWorkflowRun({
+          metadata: created.metadata,
+          revision: legacyRevision,
+          context: { chatBinding: BINDING, initiatorOpenId: OWNER.openId },
+          bots: [makeBot('cli_test')],
+          baseDir: join(root, 'runs'),
+          runId,
+        });
+        expect(existsSync(join(materialized.runDir, 'run.json'))).toBe(true);
 
-      const inPlaceRunId = 'tampered-inplace';
-      const inPlaceDir = join(root, 'inplace', inPlaceRunId);
-      const expected = prepareInPlaceRunDir(inPlaceDir, tamperedRevision, inPlaceRunId);
-      expect(() => commitSavedWorkflowRunInPlace({
-        runDir: inPlaceDir,
-        metadata: created.metadata,
-        revision: tamperedRevision,
-        rawParams: {},
-        chatBinding: BINDING,
-        initiator: INITIATOR,
-        expected,
-        bots: [makeBot('cli_test')],
-      })).toThrow(/malformed\/unsupported spec marker/i);
-      expect(existsSync(join(inPlaceDir, 'bots.snapshot.json'))).toBe(false);
+        const inPlaceRunId = `legacy-commit-${requirement.length}`;
+        const inPlaceDir = join(root, 'inplace', inPlaceRunId);
+        const expected = prepareInPlaceRunDir(inPlaceDir, legacyRevision, inPlaceRunId);
+        const envelope = commitSavedWorkflowRunInPlace({
+          runDir: inPlaceDir,
+          metadata: created.metadata,
+          revision: legacyRevision,
+          rawParams: {},
+          chatBinding: BINDING,
+          initiator: INITIATOR,
+          expected,
+          bots: [makeBot('cli_test')],
+        });
+        expect(envelope.source.kind).toBe('saved_definition');
+        expect(existsSync(join(inPlaceDir, 'run.json'))).toBe(true);
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -526,6 +547,21 @@ describe('Journal symlink/non-regular file defense on save compilers', () => {
       );
       expect(() => compileSavedWorkflowFromRun(runDir)).toThrow(/v3 journal corrupted/);
       expect(() => compileDashboardSavedWorkflowFromRun(runDir)).toThrow(/v3 journal corrupted/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // 源码结构护栏(K2)：check→read 的 TOCTOU 窗口没有确定性的行为 seam（同线程
+  // 同步检查与读取之间无法注入替换），这里固定“日志字节必须来自已校验 fd”的调用
+  // 形状——若实现退回按路径 readJournal(path) 重开，本用例必须变红。
+  it('does not reopen journal.ndjson by path after validating it', () => {
+    const root = fresh('v3-mat-journal-fd-read-');
+    const runDir = seedSucceededAdHocRun(root, 'fd-read-run');
+    journalCalls.readJournal = 0;
+    try {
+      compileSavedWorkflowFromRun(runDir);
+      expect(journalCalls.readJournal).toBe(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

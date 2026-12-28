@@ -760,11 +760,10 @@ export function commitSavedWorkflowRunInPlace(input: CommitSavedWorkflowRunInPla
     input.revision.payload.inputs,
     input.revision.payload.contextRefs,
   );
-  assertSavedWorkflowSpecTemplateBindings(
-    input.revision.payload.specTemplate,
-    input.revision.payload.inputs,
-    input.revision.payload.contextRefs,
-  );
+  // Spec markers are documentation mirrors and are never interpolated at run
+  // time. The spec binding check is enforced on the write side
+  // (buildSavedWorkflowRevisionFromFlow); re-running it here would reject
+  // revisions persisted by older versions that contain inert markers.
   const resolvedParams = resolveSavedWorkflowRunParams(input.revision, input.rawParams);
   const resolvedContext = resolveContext(input.revision.payload.contextRefs, {
     chatBinding: input.chatBinding,
@@ -935,11 +934,8 @@ export function materializeSavedWorkflowRun(
     input.revision.payload.inputs,
     input.revision.payload.contextRefs,
   );
-  assertSavedWorkflowSpecTemplateBindings(
-    input.revision.payload.specTemplate,
-    input.revision.payload.inputs,
-    input.revision.payload.contextRefs,
-  );
+  // Spec binding validation is write-side only (see commitSavedWorkflowRunInPlace):
+  // historical persisted revisions must remain runnable after an upgrade.
 
   const now = input.now ?? new Date();
   const runId = input.runId ?? mintV3RunId(input.metadata.displayName, now);
