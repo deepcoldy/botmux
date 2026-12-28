@@ -57,10 +57,6 @@ function readPiSettings(lookup: PiModelLookup | string = {}): {
   }
 }
 
-export function readPiDefaultProvider(lookup: PiModelLookup | string = {}): string | undefined {
-  return readPiSettings(lookup).provider;
-}
-
 /**
  * Outcome of qualifying a BotConfig.model for pi:
  * - none: no model configured (no --model flag)

@@ -138,26 +138,40 @@ function normalize(raw: unknown): Store {
     for (const [appId, requests] of Object.entries(record.ownerOutbox as Record<string, unknown>)) {
       if (!appId || !requests || typeof requests !== 'object' || Array.isArray(requests)) invalid();
       for (const [clientRequestId, value] of Object.entries(requests as Record<string, unknown>)) {
-        if (!clientRequestId || !value || typeof value !== 'object' || Array.isArray(value)) invalid();
+        // Echo evidence is best-effort and TTL-bounded: one unusable entry
+        // (empty key/chat ids, wrong shape) must not make pause/spoke state
+        // unreadable for the whole process. Drop just that entry on read.
+        if (!clientRequestId || !value || typeof value !== 'object' || Array.isArray(value)) continue;
         const entry = value as Record<string, unknown>;
         if (!Array.isArray(entry.chatIds) || entry.chatIds.length === 0
           || entry.chatIds.some(chatId => typeof chatId !== 'string' || !chatId.trim())
           || (entry.msgType !== 'text' && entry.msgType !== 'post')
           || typeof entry.contentKey !== 'string'
-          || typeof entry.createdAt !== 'number' || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0) invalid();
+          || typeof entry.createdAt !== 'number' || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0) {
+          continue;
+        }
         const chatIds = [...new Set<string>((entry.chatIds as string[]).map(chatId => chatId.trim()))];
         let owner: OwnerOutboundEntry['owner'];
         if (entry.owner !== undefined) {
-          if (!entry.owner || typeof entry.owner !== 'object' || Array.isArray(entry.owner)) invalid();
+          if (!entry.owner || typeof entry.owner !== 'object' || Array.isArray(entry.owner)) continue;
           const source = entry.owner as Record<string, unknown>;
           if ((source.openId !== undefined && typeof source.openId !== 'string')
-            || (source.unionId !== undefined && typeof source.unionId !== 'string')) invalid();
+            || (source.unionId !== undefined && typeof source.unionId !== 'string')) continue;
           owner = {
             ...(typeof source.openId === 'string' ? { openId: source.openId } : {}),
             ...(typeof source.unionId === 'string' ? { unionId: source.unionId } : {}),
           };
         }
-        const mentionAliases = normalizeMentionAliases(entry.mentionAliases);
+        let mentionAliases: Record<string, string[]> | undefined;
+        try {
+          mentionAliases = normalizeMentionAliases(entry.mentionAliases);
+        } catch {
+          // A malformed alias map can never be used for identity matching.
+          // Drop the whole entry rather than stripping aliases and keeping an
+          // entry whose mention identity is unverifiable; the throw must not
+          // abort normalization of the remaining paused/outbox state.
+          continue;
+        }
         (ownerOutbox[appId] ??= {})[clientRequestId] = {
           chatIds, msgType: entry.msgType as 'text' | 'post', contentKey: entry.contentKey as string,
           ...(owner ? { owner } : {}), ...(mentionAliases ? { mentionAliases } : {}),
@@ -563,6 +577,16 @@ export function notePersonalSubstituteOwnerOutbound(
   now = Date.now(),
   mentionAliases?: Record<string, readonly string[]>,
 ): void {
+  // An entry with an empty key or no routable chat can never be matched later,
+  // and normalize() rejects such records — writing one would poison the whole
+  // store on the next cold read. Drop the evidence instead.
+  if (!larkAppId || !clientRequestId || !clientRequestId.trim()) return;
+  const normalizedChatIds = [...new Set(
+    (chatIds ?? [])
+      .filter((chatId): chatId is string => typeof chatId === 'string' && chatId.trim().length > 0)
+      .map(chatId => chatId.trim()),
+  )];
+  if (normalizedChatIds.length === 0) return;
   const contentKey = ownerOutboundContentKey(msgType, content);
   const normalizedAliases = normalizeMentionAliases(mentionAliases);
   mutate(store => {
@@ -571,7 +595,7 @@ export function notePersonalSubstituteOwnerOutbound(
     // order without adding another persisted sequence counter.
     delete outbox[clientRequestId];
     outbox[clientRequestId] = {
-      chatIds: [...new Set(chatIds.filter(Boolean))], msgType, contentKey,
+      chatIds: normalizedChatIds, msgType, contentKey,
       ...(owner ? { owner } : {}), ...(normalizedAliases ? { mentionAliases: normalizedAliases } : {}),
       createdAt: now,
     };

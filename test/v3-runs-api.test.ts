@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
+import { appendFileSync, createReadStream, mkdtempSync, rmSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Writable } from 'node:stream';
@@ -203,6 +203,69 @@ describe('v3-runs-api', () => {
       expect(m.status).toBe(200);
       expect(m.headers['x-botmux-log-bytes']).toBe(String('hello pty bytes\n'.length));
       expect(m.body()).toContain('hello pty bytes');
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it('GET pty-log 校验后路径被替换仍只流式输出已固定 inode', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-api-'));
+    try {
+      const runDir = buildRun(base, 'r-260602-0907');
+      const ptyDir = join(runDir, 'research/attempts/001');
+      mkdirSync(ptyDir, { recursive: true });
+      const logPath = join(ptyDir, 'pty.log');
+      const outsidePath = join(base, 'outside-secret.txt');
+      writeFileSync(logPath, 'SAFE_BYTES');
+      writeFileSync(outsidePath, 'OUTSIDE_SECRET_BYTES');
+      let streamedFd: number | undefined;
+      const deps = apiDeps(base);
+      deps.createReadStream = ((path: string, options: { fd?: number; start?: number; autoClose?: boolean }) => {
+        if (path === logPath) {
+          streamedFd = options.fd;
+          unlinkSync(logPath);
+          symlinkSync(outsidePath, logPath);
+        }
+        return createReadStream(path, options);
+      }) as typeof createReadStream;
+
+      const p = '/api/v3/runs/r-260602-0907/nodes/research/pty-log';
+      const m = mockRes();
+      await handleV3RunsApi(get(p).req, m.res, get(p).url, deps, /*authed*/ true);
+      await m.done;
+      expect(m.status).toBe(200);
+      expect(typeof streamedFd).toBe('number');
+      expect(m.body()).toBe('SAFE_BYTES');
+      expect(m.body()).not.toContain('OUTSIDE_SECRET_BYTES');
+    } finally { rmSync(base, { recursive: true, force: true }); }
+  });
+
+  it('GET pty-log fstat 后追加内容也不能突破 4 MiB 响应上限', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-api-'));
+    try {
+      const runDir = buildRun(base, 'r-260602-0907');
+      const ptyDir = join(runDir, 'research/attempts/001');
+      mkdirSync(ptyDir, { recursive: true });
+      const logPath = join(ptyDir, 'pty.log');
+      const cap = 4 * 1024 * 1024;
+      writeFileSync(logPath, Buffer.alloc(cap, 'a'));
+      const deps = apiDeps(base);
+      let appended = false;
+      deps.createReadStream = ((path: string, options: { fd?: number; start?: number; end?: number; autoClose?: boolean }) => {
+        if (path === logPath && !appended) {
+          appended = true;
+          appendFileSync(logPath, Buffer.alloc(1024 * 1024, 'b'));
+        }
+        return createReadStream(path, options);
+      }) as typeof createReadStream;
+
+      const p = '/api/v3/runs/r-260602-0907/nodes/research/pty-log';
+      const m = mockRes();
+      await handleV3RunsApi(get(p).req, m.res, get(p).url, deps, true);
+      await m.done;
+      expect(appended).toBe(true);
+      expect(m.status).toBe(200);
+      expect(m.headers['x-botmux-served-bytes']).toBe(String(cap));
+      expect(m.body()).toHaveLength(cap);
+      expect(m.body()).not.toContain('b');
     } finally { rmSync(base, { recursive: true, force: true }); }
   });
 

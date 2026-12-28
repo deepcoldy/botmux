@@ -3,7 +3,16 @@ import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/s
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
 import { getWorkerPoolSourceFile, loadWorkerPoolFunction } from './worker-pool-function-harness.js';
-import { readHistoricalSink } from '../../src/core/turn-reply-card.js';
+import { readHistoricalSink, interruptSupersededTurnReplyCard } from '../../src/core/turn-reply-card.js';
+import { isSupersededByNewerInputFailure } from '../../src/services/turn-failure-notice.js';
+import {
+  codexAppSupersededHeadMatchesSuccessor,
+  frozenReplyTargetForTurnOrigin,
+  hasSupersededSameConversationFollowUpWithStores,
+  isSupersededFinalDeliveryEligible,
+  turnHasOwnDurableFinal,
+} from '../../src/core/superseded-turn-origin.js';
+import { hasCompletedTurn, latestTurnOutcomeStatus } from '../../src/core/turn-outcome.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
@@ -24,6 +33,21 @@ import { sessionAnchorId } from '../../src/core/types.js';
 import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
+import { getBotBrand } from '../../src/bot-registry.js';
+
+/**
+ * Partial `vi.mock('../src/bot-registry.js')` factories omit getBotBrand;
+ * accessing the missing ESM mock export throws even under `typeof`, so read
+ * it inside try/catch and fall back to the default Feishu brand.
+ */
+function resolveHarnessBotBrand(): (larkAppId: string | undefined) => string {
+  try {
+    if (typeof getBotBrand === 'function') return getBotBrand;
+  } catch {
+    // Missing mock export — inert default keeps sliced clauses executable.
+  }
+  return () => 'feishu';
+}
 import {
   confirmDeliveryAdmission,
   deliveryAttemptCurrent,
@@ -59,6 +83,12 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
   if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
+  // Card/reply builders resolve the sending bot's Lark/Feishu platform brand via
+  // getBotBrand (sidebar AppLink host). Sliced clauses cannot see the module
+  // import; use the test mock when present and a feishu default otherwise.
+  if (!('getBotBrand' in scope)) {
+    scope.getBotBrand = resolveHarnessBotBrand();
+  }
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
@@ -161,6 +191,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('recordLateGuidanceFinal' in scope)) scope.recordLateGuidanceFinal = recordLateGuidanceFinal;
   if (!('recordLateGuidanceFailure' in scope)) scope.recordLateGuidanceFailure = recordLateGuidanceFailure;
   if (!('rejectDutyWaiter' in scope)) scope.rejectDutyWaiter = loadWorkerPoolFunction('rejectDutyWaiter', scope);
+  if (!('SCHEDULED_WAIT_TURNS_MAX' in scope)) scope.SCHEDULED_WAIT_TURNS_MAX = 64;
+  if (!('recordScheduledWaitTurn' in scope)) scope.recordScheduledWaitTurn = loadWorkerPoolFunction('recordScheduledWaitTurn', scope);
+  if (!('getScheduledWaitTurn' in scope)) scope.getScheduledWaitTurn = loadWorkerPoolFunction('getScheduledWaitTurn', scope);
+  if (!('hasAnyScheduledWaitTurns' in scope)) scope.hasAnyScheduledWaitTurns = loadWorkerPoolFunction('hasAnyScheduledWaitTurns', scope);
+  if (!('deleteScheduledWaitTurn' in scope)) scope.deleteScheduledWaitTurn = loadWorkerPoolFunction('deleteScheduledWaitTurn', scope);
   if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
   if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);
@@ -226,6 +261,45 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // worker-pool handler in recall-frozen-cards.
   if (!('discardPublicCommentaryText' in scope)) {
     scope.discardPublicCommentaryText = () => false;
+  }
+  if (!('isSupersededByNewerInputFailure' in scope)) {
+    scope.isSupersededByNewerInputFailure = isSupersededByNewerInputFailure;
+  }
+  if (!('isSupersededFinalDeliveryEligible' in scope)) {
+    scope.isSupersededFinalDeliveryEligible = isSupersededFinalDeliveryEligible;
+  }
+  if (!('hasSupersededSameConversationFollowUpWithStores' in scope)) {
+    scope.hasSupersededSameConversationFollowUpWithStores = hasSupersededSameConversationFollowUpWithStores;
+  }
+  if (!('turnHasOwnDurableFinal' in scope)) {
+    scope.turnHasOwnDurableFinal = turnHasOwnDurableFinal;
+  }
+  if (!('codexAppSupersededHeadMatchesSuccessor' in scope)) {
+    scope.codexAppSupersededHeadMatchesSuccessor = codexAppSupersededHeadMatchesSuccessor;
+  }
+  if (!('frozenReplyTargetForTurnOrigin' in scope)) {
+    scope.frozenReplyTargetForTurnOrigin = frozenReplyTargetForTurnOrigin;
+  }
+  if (!('claimSupersededLegacyFailureCard' in scope)) {
+    scope.claimSupersededLegacyFailureCard = (_ds: unknown, _turnId: string) => () => {};
+  }
+  if (!('interruptSupersededTurnReplyCard' in scope)) {
+    scope.interruptSupersededTurnReplyCard = interruptSupersededTurnReplyCard;
+  }
+  if (!('hasCompletedTurn' in scope)) {
+    scope.hasCompletedTurn = hasCompletedTurn;
+  }
+  if (!('latestTurnOutcomeStatus' in scope)) {
+    scope.latestTurnOutcomeStatus = latestTurnOutcomeStatus;
+  }
+  // The turn_terminal / unstarted-expiry clauses release an unanswered
+  // bot-round admitted turn through worker-pool's module-local helper. Sliced
+  // clauses run under a raw `with(scope)` and cannot see module-local
+  // declarations; reply-card fixtures do not enable bot-round SQLite tracking,
+  // so an inert no-op keeps terminal settlement executable (the real release
+  // path is covered end-to-end by test/bot-round-turn-terminal-release.test.ts).
+  if (!('releaseBotRoundAdmittedTurn' in scope)) {
+    scope.releaseBotRoundAdmittedTurn = () => {};
   }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];

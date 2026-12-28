@@ -738,6 +738,22 @@ describe('readCardStreamUsageSnapshot', () => {
       expect(afterFailedRow.traeHome).toBe(oldHome);
       expect(readCardStreamUsageSnapshot(afterFailedRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(960);
 
+      // The failed replacement leaves the OLD CLI alive. Once its real
+      // prompt_ready arrives, a native /clear is an episode on that ready CLI,
+      // not a replacement pre-ready receipt: keep reading its confirmed A home.
+      const clearedSid = randomUUID();
+      writeTraexRollout(oldHome, clearedSid, { inputTokens: 900, cachedInputTokens: 300, outputTokens: 60 });
+      writeTraexRollout(newHome, clearedSid, { inputTokens: 1, cachedInputTokens: 0, outputTokens: 1 });
+      worker.emit('message', { type: 'prompt_ready' });
+      await Promise.resolve();
+      expect(ds.cliReady).toBe(true);
+      worker.emit('message', { type: 'cli_session_id', cliSessionId: clearedSid });
+      await Promise.resolve();
+      expect(ds.confirmedTraeHome).toBe(oldHome);
+      const afterNativeClearRow = composeRowFromActive(ds);
+      expect(afterNativeClearRow.traeHome).toBe(oldHome);
+      expect(readCardStreamUsageSnapshot(afterNativeClearRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(960);
+
       // A subsequent restart that succeeds updates the confirmed running home.
       const req2 = requestSessionRestart(ds, {
         source: 'user_command',
@@ -756,6 +772,53 @@ describe('readCardStreamUsageSnapshot', () => {
       const afterSuccessRow = composeRowFromActive(ds);
       expect(afterSuccessRow.traeHome).toBe(newHome);
       expect(readCardStreamUsageSnapshot(afterSuccessRow as unknown as Parameters<typeof readCardStreamUsageSnapshot>[0], larkAppId)?.totalTokens).toBe(2);
+    });
+
+    it('drops the predecessor home when a replacement native id arrives before ready', async () => {
+      const oldHome = join(root, 'r6-pre-ready-old');
+      const newHome = join(root, 'r6-pre-ready-new');
+      mkdirSync(oldHome, { recursive: true });
+      mkdirSync(newHome, { recursive: true });
+      const larkAppId = 'cli_card_stream_r6_pre_ready';
+      registerBot({
+        larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+        env: { TRAE_HOME: newHome },
+      });
+      initSessionStore(larkAppId, { owner: true });
+      initWorkerPool({
+        sessionReply: async () => 'om_reply', getSessionWorkingDir: () => root,
+        getActiveCount: () => 1, closeSession: () => {},
+      });
+      const session = createSession('oc_r6_pre_ready', 'om_r6_pre_ready', 'r6-pre-ready', 'group', 'thread');
+      session.larkAppId = larkAppId;
+      session.cliId = 'traex';
+      session.cliSessionId = 'native-a';
+      session.workingDir = root;
+      session.workerGeneration = 1;
+      updateSession(session);
+      const worker = Object.assign(new EventEmitter(), {
+        pid: 5109, killed: false, connected: true, send: vi.fn(() => true), kill: vi.fn(),
+      }) as unknown as ChildProcess;
+      const ds = {
+        session, larkAppId, chatId: session.chatId, chatType: 'group', scope: 'thread',
+        workingDir: root, worker, workerGeneration: 1, workerReady: true, cliReady: false,
+        workerPort: null, workerToken: null, hasHistory: true, lastScreenStatus: 'idle',
+        spawnedAt: 1, lastMessageAt: 2, confirmedTraeHome: oldHome,
+        initConfig: { type: 'init', cliId: 'traex', env: { TRAE_HOME: newHome }, workingDir: root },
+      } as unknown as DaemonSession;
+      __testOnly_setupWorkerHandlers(ds, worker, { ready: true, failureNotified: false }, 1);
+      expect(composeRowFromActive(ds).traeHome).toBe(oldHome);
+
+      worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-b' });
+      await Promise.resolve();
+      expect(session.cliSessionId).toBe('native-b');
+      expect(ds.confirmedTraeHome).toBeUndefined();
+      expect(composeRowFromActive(ds).traeHome).toBe(newHome);
+
+      worker.emit('message', { type: 'ready', port: 0, token: 'tok-pre-ready', traeHome: newHome });
+      await Promise.resolve();
+      expect(ds.confirmedTraeHome).toBe(newHome);
+      expect(composeRowFromActive(ds).traeHome).toBe(newHome);
     });
 
     it('preserves the surviving home on persistent reattach instead of trusting the new initConfig (R6 P2-1)', () => {

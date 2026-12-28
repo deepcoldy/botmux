@@ -65,9 +65,9 @@
  *
  * Pure I/O. Attribution belongs in CodexBridgeQueue.
  */
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   codexTaskFailureCode,
   isCursorInputMarker,
@@ -85,12 +85,95 @@ import { CursorFooterRunTracker, isCursorStatusFooterObject as isStatusFooterObj
 
 
 const CHAT_ID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const EXACT_CHAT_ID_RE = new RegExp(`^${CHAT_ID_RE}$`, 'i');
 const ALLOCATED_CHAT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const CURSOR_OPENING_ROW_MAX_BYTES = 512 * 1024;
 const CURSOR_STORE_DB_PATH_RE = new RegExp(`/\\.cursor/chats/[^/]+/(${CHAT_ID_RE})/store\\.db(-wal|-shm)?$`, 'i');
 const CURSOR_TRANSCRIPT_PATH_RE = new RegExp(`/agent-transcripts/(${CHAT_ID_RE})/\\1\\.jsonl$`, 'i');
 const SESSION_ID_LINE_RE = new RegExp(`^<session_id>(${CHAT_ID_RE})<\/session_id>$`, 'i');
 const MARKER_HEAD_BYTES = 256 * 1024;
+const SAFE_OPEN_FLAGS = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
+
+/** Streaming chunk size for incremental transcript drains. */
+export const CURSOR_DRAIN_CHUNK_BYTES = 64 * 1024;
+/** Default upper bound on bytes scanned per drainCursorTranscript call. */
+export const CURSOR_MAX_DRAIN_BYTES = 4 * 1024 * 1024;
+/** Maximum byte length of a single JSONL line eligible for JSON parsing. */
+export const CURSOR_MAX_LINE_BYTES = 2 * 1024 * 1024;
+/** Maximum UTF-8 byte length exposed in CursorDrainResult.pendingTail. */
+export const CURSOR_MAX_PENDING_TAIL_BYTES = 64 * 1024;
+/** Maximum cached opening-user marker entries before LRU eviction. */
+export const MARKER_HEAD_CACHE_MAX_ENTRIES = 512;
+
+function isValidByteOffset(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function resolvePositiveLimit(override: number | undefined, fallback: number): number {
+  return typeof override === 'number' && Number.isSafeInteger(override) && override > 0
+    ? override
+    : fallback;
+}
+
+function isWithinDirectory(rootReal: string, candidateReal: string): boolean {
+  const rel = relative(rootReal, candidateReal);
+  return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.startsWith('../') && !isAbsolute(rel);
+}
+
+/** Read up to `maxBytes` starting at `startOffset`, looping across short reads
+ *  until either `maxBytes` have been read or the kernel reports EOF (0 bytes). */
+export function readExactUpTo(
+  fd: number,
+  startOffset: number,
+  maxBytes: number,
+  readFn: typeof readSync = readSync,
+): { data: Buffer; eof: boolean } {
+  if (!isValidByteOffset(startOffset) || !Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
+    return { data: Buffer.alloc(0), eof: false };
+  }
+  const buf = Buffer.alloc(maxBytes);
+  let total = 0;
+  while (total < maxBytes) {
+    const n = readFn(fd, buf, total, maxBytes - total, startOffset + total);
+    if (n <= 0) {
+      return { data: buf.subarray(0, total), eof: true };
+    }
+    total += n;
+  }
+  return { data: buf, eof: false };
+}
+
+/** Open `path` read-only without blocking (O_NONBLOCK) and without following a
+ *  final-component symlink (O_NOFOLLOW), verifying via fstat on the opened fd
+ *  that it is a regular file (and matches `identity` when pinned). Returns null
+ *  (fd closed) for non-regular files (FIFO / directory / device) or identity
+ *  mismatches; open errors (including ENOENT / ELOOP) propagate to callers. */
+function openSafeRegularFile(
+  path: string,
+  identity?: CursorTranscriptIdentity,
+): { fd: number; stat: Stats } | null {
+  if (identity && identity.path !== path) return null;
+  if (constants.O_NOFOLLOW === undefined) {
+    if (lstatSync(path).isSymbolicLink()) {
+      const err = new Error(`Refusing to follow symlink: ${path}`) as NodeJS.ErrnoException;
+      err.code = 'ELOOP';
+      throw err;
+    }
+  }
+  const fd = openSync(path, SAFE_OPEN_FLAGS);
+  let stat: Stats;
+  try {
+    stat = fstatSync(fd);
+  } catch (err) {
+    closeSync(fd);
+    throw err;
+  }
+  if (!stat.isFile() || (identity && (stat.dev !== identity.device || stat.ino !== identity.inode))) {
+    closeSync(fd);
+    return null;
+  }
+  return { fd, stat };
+}
 
 /** Default `~/.cursor/projects` root. Overridable by callers (tests) so the
  *  scan doesn't depend on a real home directory. */
@@ -122,12 +205,13 @@ export function confirmCursorAllocatedTranscript(input: {
     const root = realpathSync(input.projectsRoot ?? cursorProjectsRoot());
     const path = join(root, slug, 'agent-transcripts', input.chatId, `${input.chatId}.jsonl`);
     if (!slug || realpathSync(path) !== path) return undefined;
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const opened = openSafeRegularFile(path);
+    if (!opened) return undefined;
+    const { fd, stat } = opened;
     try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile()) return undefined;
-      const buffer = Buffer.alloc(Math.min(stat.size, CURSOR_OPENING_ROW_MAX_BYTES));
-      const data = buffer.subarray(0, readSync(fd, buffer, 0, buffer.length, 0));
+      const maxBytes = Math.min(stat.size, CURSOR_OPENING_ROW_MAX_BYTES);
+      if (maxBytes === 0) return undefined;
+      const { data } = readExactUpTo(fd, 0, maxBytes);
       const newline = data.indexOf(0x0a);
       if (newline < 0) return undefined;
       const first = eventFromLine(path, 0, parseJsonBytes(data.subarray(0, newline)), Date.now());
@@ -185,12 +269,35 @@ export function findCursorTranscriptByChatId(
   chatId: string,
   projectsRoot: string = cursorProjectsRoot(),
 ): string | undefined {
-  if (!chatId || !existsSync(projectsRoot)) return undefined;
+  if (!chatId || !EXACT_CHAT_ID_RE.test(chatId)) return undefined;
+  let rootReal: string;
+  try { rootReal = realpathSync(projectsRoot); } catch { return undefined; }
   let slugs: string[];
   try { slugs = readdirSync(projectsRoot); } catch { return undefined; }
   for (const slug of slugs) {
-    const candidate = join(projectsRoot, slug, 'agent-transcripts', chatId, `${chatId}.jsonl`);
-    if (existsSync(candidate)) return candidate;
+    const slugPath = join(projectsRoot, slug);
+    const transcriptsDir = join(slugPath, 'agent-transcripts');
+    const chatDir = join(transcriptsDir, chatId);
+    try {
+      const slugStat = lstatSync(slugPath);
+      if (!slugStat.isDirectory() || slugStat.isSymbolicLink()) continue;
+      const tdStat = lstatSync(transcriptsDir);
+      if (!tdStat.isDirectory() || tdStat.isSymbolicLink()) continue;
+      const cdStat = lstatSync(chatDir);
+      if (!cdStat.isDirectory() || cdStat.isSymbolicLink()) continue;
+    } catch {
+      continue;
+    }
+    const candidate = join(chatDir, `${chatId}.jsonl`);
+    try {
+      const opened = openSafeRegularFile(candidate);
+      if (!opened) continue;
+      closeSync(opened.fd);
+      if (!isWithinDirectory(rootReal, realpathSync(candidate))) continue;
+      return candidate;
+    } catch {
+      continue;
+    }
   }
   return undefined;
 }
@@ -244,14 +351,47 @@ interface CursorOpeningUserRead {
   opening: CursorOpeningUserIdentity | undefined;
 }
 
-/** Only successful reads are cached. The identity comes from the OPENED file,
- * not a prior path stat, so replacement cannot inherit the old marker even when
- * size and mtime are preserved. */
-const markerHeadCache = new Map<string, {
+interface MarkerHeadCacheEntry {
   identity: CursorFileIdentity;
   opening: CursorOpeningUserIdentity | undefined;
   readAtMs: number;
-}>();
+}
+
+/** Only successful reads are cached. The identity comes from the OPENED file,
+ * not a prior path stat, so replacement cannot inherit the old marker even when
+ * size and mtime are preserved. Bounded LRU prevents unbounded growth in
+ * long-lived processes. */
+const markerHeadCache = new Map<string, MarkerHeadCacheEntry>();
+
+function setMarkerHeadCacheEntry(path: string, entry: MarkerHeadCacheEntry): void {
+  if (markerHeadCache.has(path)) {
+    markerHeadCache.delete(path);
+  } else if (markerHeadCache.size >= MARKER_HEAD_CACHE_MAX_ENTRIES) {
+    const oldestKey = markerHeadCache.keys().next().value;
+    if (oldestKey !== undefined) markerHeadCache.delete(oldestKey);
+  }
+  markerHeadCache.set(path, entry);
+}
+
+/** Evict a single cached transcript opening-marker entry (when `path` is
+ *  provided) or clear the entire cache (when omitted). */
+export function resetCursorTranscriptCache(path?: string): void {
+  if (path === undefined) {
+    markerHeadCache.clear();
+  } else {
+    markerHeadCache.delete(path);
+  }
+}
+
+/** Inspect current marker-head cache size (test helper). */
+export function __cursorTranscriptCacheSizeForTest(): number {
+  return markerHeadCache.size;
+}
+
+/** Inspect whether a path is currently cached in markerHeadCache (test helper). */
+export function __hasCursorTranscriptCacheEntryForTest(path: string): boolean {
+  return markerHeadCache.has(path);
+}
 
 /** Some filesystems expose coarse ctime. Do not reuse a just-read entry inside
  * that timestamp tick: an immediate same-size rewrite must be observed. Normal
@@ -285,26 +425,48 @@ function parseCursorOpeningUserIdentity(head: string): CursorOpeningUserIdentity
   return undefined;
 }
 
-function readCursorOpeningUserIdentity(path: string): CursorOpeningUserRead | undefined {
-  let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); } catch { return undefined; }
+function readCursorOpeningUserIdentity(path: string, boundaryReal?: string): CursorOpeningUserRead | undefined {
+  let opened: { fd: number; stat: Stats } | null;
   try {
-    const st = fstatSync(fd);
-    if (!st.isFile()) return undefined;
+    opened = openSafeRegularFile(path);
+  } catch {
+    markerHeadCache.delete(path);
+    return undefined;
+  }
+  if (!opened) {
+    markerHeadCache.delete(path);
+    return undefined;
+  }
+  const { fd, stat: st } = opened;
+  try {
+    if (boundaryReal !== undefined) {
+      if (!isWithinDirectory(boundaryReal, realpathSync(path))) {
+        markerHeadCache.delete(path);
+        return undefined;
+      }
+    }
     const identity: CursorFileIdentity = {
       dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs,
     };
     const cached = markerHeadCache.get(path);
     if (cached && sameCursorFileIdentity(cached.identity, identity)
       && Date.now() - cached.readAtMs >= MARKER_CACHE_COARSE_STAT_GRACE_MS) {
+      // Refresh LRU position on hit.
+      markerHeadCache.delete(path);
+      markerHeadCache.set(path, cached);
       return { identity, opening: cached.opening };
     }
-    const buf = Buffer.alloc(MARKER_HEAD_BYTES);
-    const n = readSync(fd, buf, 0, buf.length, 0);
-    const opening = parseCursorOpeningUserIdentity(buf.subarray(0, n).toString('utf8'));
-    markerHeadCache.set(path, { identity, opening, readAtMs: Date.now() });
+    if (st.size === 0) {
+      setMarkerHeadCacheEntry(path, { identity, opening: undefined, readAtMs: Date.now() });
+      return { identity, opening: undefined };
+    }
+    const maxBytes = Math.min(st.size, MARKER_HEAD_BYTES);
+    const { data } = readExactUpTo(fd, 0, maxBytes);
+    const opening = parseCursorOpeningUserIdentity(data.toString('utf8'));
+    setMarkerHeadCacheEntry(path, { identity, opening, readAtMs: Date.now() });
     return { identity, opening };
   } catch {
+    markerHeadCache.delete(path);
     return undefined;
   } finally {
     try { closeSync(fd); } catch { /* already closed */ }
@@ -327,19 +489,39 @@ export function findCursorChatBySessionMarker(
   projectsRoot: string = cursorProjectsRoot(),
   options: CursorSessionMarkerOptions,
 ): { chatId: string; path: string } | undefined {
-  if (!new RegExp(`^${CHAT_ID_RE}$`, 'i').test(sessionId)
+  if (!EXACT_CHAT_ID_RE.test(sessionId)
     || !isCursorInputMarker(options?.spawnMarker)) return undefined;
-  const dir = join(projectsRoot, cursorProjectSlug(cwd), 'agent-transcripts');
-  if (!existsSync(dir)) return undefined;
+  const slugDir = join(projectsRoot, cursorProjectSlug(cwd));
+  const dir = join(slugDir, 'agent-transcripts');
+  let dirReal: string;
+  try {
+    const slugStat = lstatSync(slugDir);
+    if (!slugStat.isDirectory() || slugStat.isSymbolicLink()) return undefined;
+    const dirStat = lstatSync(dir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return undefined;
+    dirReal = realpathSync(dir);
+  } catch {
+    return undefined;
+  }
   let names: string[];
   try { names = readdirSync(dir); } catch { return undefined; }
   const wanted = sessionId.toLowerCase();
-  const chatName = new RegExp(`^${CHAT_ID_RE}$`, 'i');
   let found: { chatId: string; path: string } | undefined;
   for (const name of names) {
-    if (!chatName.test(name)) continue;
-    const path = join(dir, name, `${name}.jsonl`);
-    const opening = readCursorOpeningUserIdentity(path)?.opening;
+    if (!EXACT_CHAT_ID_RE.test(name)) continue;
+    const chatDir = join(dir, name);
+    const path = join(chatDir, `${name}.jsonl`);
+    try {
+      const chatDirStat = lstatSync(chatDir);
+      if (!chatDirStat.isDirectory() || chatDirStat.isSymbolicLink()) {
+        markerHeadCache.delete(path);
+        continue;
+      }
+    } catch {
+      markerHeadCache.delete(path);
+      continue;
+    }
+    const opening = readCursorOpeningUserIdentity(path, dirReal)?.opening;
     if (opening?.sessionId !== wanted || opening.spawnMarker !== options.spawnMarker) continue;
     if (found) return undefined;
     found = { chatId: name, path };
@@ -735,22 +917,47 @@ function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolea
   };
 }
 
-/** Open `path` read-only without ever blocking, and only if it is a regular
- *  file. O_NONBLOCK keeps a transcript path that is (or was swapped to) a FIFO
- *  from hanging the worker in open(2) waiting for a writer — the bridge attach
- *  and drain run synchronously on the worker's event loop. The type check uses
- *  the OPENED fd, so there is no stat→open replacement window. Returns null
- *  (fd closed) for a FIFO / directory / device; open errors propagate. */
-function openRegularFile(path: string, identity?: CursorTranscriptIdentity): { fd: number; size: number } | null {
-  if (identity && identity.path !== path) return null;
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (identity ? constants.O_NOFOLLOW : 0));
-  let st;
-  try { st = fstatSync(fd); } catch (err) { closeSync(fd); throw err; }
-  if (!st.isFile() || (identity && (st.dev !== identity.device || st.ino !== identity.inode))) {
-    closeSync(fd);
-    return null;
+function trimTrailingIncompleteUtf8(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let i = buf.length - 1;
+  let cont = 0;
+  while (i >= 0 && cont < 3 && (buf[i] & 0xc0) === 0x80) {
+    cont++;
+    i--;
   }
-  return { fd, size: st.size };
+  if (i < 0) return buf;
+  const lead = buf[i];
+  let expected = 1;
+  if ((lead & 0x80) === 0) expected = 1;
+  else if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  else return buf;
+  return buf.length - i < expected ? buf.subarray(0, i) : buf;
+}
+
+function decodeBoundedPendingTail(buf: Buffer, maxBytes: number): string {
+  const slice = buf.length > maxBytes ? trimTrailingIncompleteUtf8(buf.subarray(0, maxBytes)) : buf;
+  let text = slice.toString('utf8');
+  while (Buffer.byteLength(text, 'utf8') > maxBytes && text.length > 0) {
+    text = text.slice(0, -1);
+  }
+  return text;
+}
+
+function captureBoundedPrefix(chunks: readonly Buffer[], extra: Buffer, maxBytes: number): Buffer {
+  const parts: Buffer[] = [];
+  let remaining = maxBytes;
+  for (const chunk of chunks) {
+    if (remaining <= 0) break;
+    const take = Math.min(chunk.length, remaining);
+    parts.push(chunk.subarray(0, take));
+    remaining -= take;
+  }
+  if (remaining > 0 && extra.length > 0) {
+    parts.push(Buffer.from(extra.subarray(0, Math.min(extra.length, remaining))));
+  }
+  return parts.length === 1 ? Buffer.from(parts[0]) : Buffer.concat(parts);
 }
 
 /** Increment-read the transcript from `fromOffset`. Same byte-offset contract
@@ -763,65 +970,207 @@ function openRegularFile(path: string, identity?: CursorTranscriptIdentity): { f
  *  cost is re-reading the ~40-300 byte footer on each poll; it re-parses to
  *  zero events, or to the same failed final under the same uuid, so nothing
  *  duplicates. A message line after the footer ends the run, so the frontier
- *  still only moves forward. */
+ *  still only moves forward.
+ *
+ *  Reads are bounded and chunked so large increments or oversized lines cannot
+ *  trigger unbounded heap/Buffer allocations, livelock at a single long line,
+ *  or prematurely consume a non-EOF truncated tail as a complete JSON record. */
 export function drainCursorTranscript(
   path: string,
   fromOffset: number,
-  opts: { adoptMode?: boolean; identity?: CursorTranscriptIdentity; recovery?: boolean } = {},
+  opts: {
+    adoptMode?: boolean;
+    identity?: CursorTranscriptIdentity;
+    recovery?: boolean;
+    maxDrainBytes?: number;
+    maxLineBytes?: number;
+    maxPendingTailBytes?: number;
+  } = {},
 ): CursorDrainResult {
+  if (!isValidByteOffset(fromOffset)) {
+    return { events: [], newOffset: 0, pendingTail: '' };
+  }
   // Adopt sessions preserve the sentinel as ordinary content (see
   // stripCursorReasoningLeak); the adapter spec and the adopt attach preamble
   // pass adoptMode=true. Spawned sessions default to the sentinel contract.
   const adoptMode = opts.adoptMode === true;
-  // Missing / unreadable / not a regular file: keep the offset. Shrunk below
-  // it: hold — Cursor's mirror can briefly disappear or shrink while it
+  // Missing / unreadable / symlink / non-regular file: keep the offset. Shrunk
+  // below it: hold — Cursor's mirror can briefly disappear or shrink while it
   // rewrites, and replaying the full history would pollute attribution state
   // and can wedge a live turn behind old events. Wait for the mirror to grow
   // past the last consumed byte instead. (Because the offset is parked at the
   // footer start, the footer truncation itself lands on size === offset: an
   // idle tick.)
   const unchanged: CursorDrainResult = { events: [], newOffset: fromOffset, pendingTail: '' };
-  let file: { fd: number; size: number } | null;
-  try { file = openRegularFile(path, opts.identity); } catch { return unchanged; }
+  let file: { fd: number; stat: Stats } | null;
+  try { file = openSafeRegularFile(path, opts.identity); } catch { return unchanged; }
   if (!file) return unchanged;
-  let data: Buffer;
+
+  const events: CodexBridgeEvent[] = [];
+  const footerRun = new CursorFooterRunTracker();
+  let footerRunEndedTurn = false;
+  let completeEnd = fromOffset;
+  let lineStart = fromOffset;
+  let lineChunks: Buffer[] = [];
+  let lineBytes = 0;
+  let lineOversized = false;
+  let oversizedTailPreview: Buffer | undefined;
+  let reachedEof = false;
+
+  const maxDrainBytes = resolvePositiveLimit(opts.maxDrainBytes, CURSOR_MAX_DRAIN_BYTES);
+  const maxLineBytes = resolvePositiveLimit(opts.maxLineBytes, CURSOR_MAX_LINE_BYTES);
+  const maxPendingTailBytes = resolvePositiveLimit(opts.maxPendingTailBytes, CURSOR_MAX_PENDING_TAIL_BYTES);
+
+  const processCompleteLine = (startOffset: number, lineBuf: Buffer | null): void => {
+    if (lineBuf === null) {
+      footerRun.observeParsed(startOffset, PARSE_FAILED);
+      footerRunEndedTurn = false;
+      return;
+    }
+    if (lineBuf.length === 0) return;
+    const obj = parseJsonBytes(lineBuf);
+    footerRun.observeParsed(startOffset, obj);
+    if (obj !== PARSE_FAILED) {
+      // No per-event timestamp in Cursor's JSONL — stamp with the drain
+      // wall-clock. Combined with byte-offset baselining at attach, this
+      // keeps the CodexBridgeQueue freshness gates happy without a real
+      // timestamp.
+      const ev = isStatusFooterObject(obj)
+        ? (footerRunEndedTurn ? undefined : failedTurnFromFooter(path, footerRun.start!, obj, events))
+        : eventFromLine(path, startOffset, obj, Date.now(), adoptMode);
+      if (ev) events.push(ev);
+    }
+    footerRunEndedTurn = footerRun.start !== undefined && (footerRunEndedTurn || isTurnEndedFooter(obj));
+  };
+
+  const appendLineSegment = (seg: Buffer): void => {
+    if (seg.length === 0) return;
+    if (lineOversized) {
+      lineBytes += seg.length;
+      return;
+    }
+    if (lineBytes + seg.length > maxLineBytes) {
+      oversizedTailPreview = captureBoundedPrefix(lineChunks, seg, maxPendingTailBytes);
+      lineChunks = [];
+      lineBytes += seg.length;
+      lineOversized = true;
+      return;
+    }
+    lineChunks.push(Buffer.from(seg));
+    lineBytes += seg.length;
+  };
+
+  const finishLine = (finalSeg: Buffer): void => {
+    const totalBytes = lineBytes + finalSeg.length;
+    if (totalBytes > 0) {
+      if (lineOversized || totalBytes > maxLineBytes) {
+        processCompleteLine(lineStart, null);
+      } else if (lineChunks.length === 0) {
+        processCompleteLine(lineStart, finalSeg);
+      } else {
+        if (finalSeg.length > 0) lineChunks.push(Buffer.from(finalSeg));
+        const fullLine = lineChunks.length === 1 ? lineChunks[0] : Buffer.concat(lineChunks, totalBytes);
+        processCompleteLine(lineStart, fullLine);
+      }
+    }
+    completeEnd = lineStart + totalBytes + 1;
+    lineStart = completeEnd;
+    lineChunks = [];
+    lineBytes = 0;
+    lineOversized = false;
+    oversizedTailPreview = undefined;
+  };
+
   try {
-    if (file.size <= fromOffset) return unchanged;
-    if (opts.recovery && file.size - fromOffset > CURSOR_OPENING_ROW_MAX_BYTES) return unchanged;
-    // A short read (the mirror shrank after fstat) yields only the bytes that
-    // exist. Read errors propagate.
-    const buf = Buffer.alloc(file.size - fromOffset);
-    data = buf.subarray(0, readSync(file.fd, buf, 0, buf.length, fromOffset));
+    const fileSize = file.stat.size;
+    if (fileSize <= fromOffset) return unchanged;
+    if (opts.recovery && fileSize - fromOffset > CURSOR_OPENING_ROW_MAX_BYTES) return unchanged;
+
+    const windowLimit = fromOffset + Math.min(fileSize - fromOffset, maxDrainBytes);
+    const chunkBuf = Buffer.allocUnsafe(Math.min(CURSOR_DRAIN_CHUNK_BYTES, Math.max(1, fileSize - fromOffset)));
+    let readPos = fromOffset;
+
+    // Phase 1: Bounded chunked scan up to windowLimit (or EOF). Read errors
+    // propagate; short reads advance readPos and continue until budget or EOF.
+    while (readPos < windowLimit) {
+      const toRead = Math.min(chunkBuf.length, windowLimit - readPos);
+      const n = readSync(file.fd, chunkBuf, 0, toRead, readPos);
+      if (n <= 0) {
+        reachedEof = true;
+        break;
+      }
+      readPos += n;
+      const view = chunkBuf.subarray(0, n);
+      let segStart = 0;
+      for (let nl = view.indexOf(0x0a); nl >= 0; nl = view.indexOf(0x0a, segStart)) {
+        finishLine(view.subarray(segStart, nl));
+        segStart = nl + 1;
+      }
+      if (segStart < n) {
+        appendLineSegment(view.subarray(segStart, n));
+      }
+    }
+
+    if (readPos >= fileSize) {
+      reachedEof = true;
+    }
+
+    // Phase 2: If the bounded window made zero net forward progress (e.g. a
+    // single oversized line crossing windowLimit), scan ONLY until that line's
+    // '\n' or EOF in O(1) memory so the cursor cannot livelock.
+    if (!reachedEof && (footerRun.start ?? completeEnd) === fromOffset) {
+      while (readPos < fileSize) {
+        const toRead = Math.min(chunkBuf.length, fileSize - readPos);
+        const n = readSync(file.fd, chunkBuf, 0, toRead, readPos);
+        if (n <= 0) {
+          reachedEof = true;
+          break;
+        }
+        readPos += n;
+        const view = chunkBuf.subarray(0, n);
+        const nl = view.indexOf(0x0a);
+        if (nl >= 0) {
+          finishLine(view.subarray(0, nl));
+          if (completeEnd >= fileSize) reachedEof = true;
+          break;
+        }
+        appendLineSegment(view);
+      }
+      if (readPos >= fileSize && lineBytes > 0) {
+        reachedEof = true;
+      }
+    }
   } finally {
     closeSync(file.fd);
   }
-  // Line offsets keep synthetic uuids stable across re-drains (message lines
-  // are append-only; only the footer moves).
-  const scan = scanCursorWindow(path, data, fromOffset, true, adoptMode);
-  const { events } = scan;
-  let footerRunStart = scan.footerRunStart;
-  let newOffset = scan.completeEnd;
+
+  let footerRunStart = footerRun.start;
+  let newOffset = completeEnd;
   let pendingTail = '';
 
   // Cursor frequently leaves the final JSON object at EOF without a trailing
-  // newline until the next turn mutates the mirror. A complete message tail
-  // is consumed now, a complete footer tail joins the footer run, and an
-  // unparseable tail is still being written: it stays pending (never
-  // committed), so it does not end the run either.
-  if (scan.tail.length > 0) {
-    const obj = parseJsonBytes(scan.tail);
-    if (obj === PARSE_FAILED) {
-      pendingTail = scan.tail.toString('utf8');
-    } else if (isStatusFooterObject(obj)) {
-      footerRunStart ??= scan.completeEnd;
-      const ev = scan.footerRunEndedTurn ? undefined : failedTurnFromFooter(path, footerRunStart, obj, events);
-      if (ev) events.push(ev);
+  // newline until the next turn mutates the mirror. Only inspect a trailing
+  // line without '\n' when we actually reached EOF — never when the drain was
+  // capped mid-file by maxDrainBytes.
+  if (reachedEof && lineBytes > 0) {
+    if (lineOversized) {
+      pendingTail = decodeBoundedPendingTail(oversizedTailPreview ?? Buffer.alloc(0), maxPendingTailBytes);
     } else {
-      const ev = eventFromLine(path, scan.completeEnd, obj, Date.now(), adoptMode);
-      if (!opts.recovery || ev?.kind === 'assistant_final') {
-        footerRunStart = undefined;
+      const tailBuf = lineChunks.length === 1 ? lineChunks[0] : Buffer.concat(lineChunks, lineBytes);
+      const obj = parseJsonBytes(tailBuf);
+      if (obj === PARSE_FAILED) {
+        pendingTail = decodeBoundedPendingTail(tailBuf, maxPendingTailBytes);
+      } else if (isStatusFooterObject(obj)) {
+        footerRunStart ??= completeEnd;
+        const ev = footerRunEndedTurn ? undefined : failedTurnFromFooter(path, footerRunStart, obj, events);
         if (ev) events.push(ev);
-        newOffset = fromOffset + data.length;
+      } else {
+        const ev = eventFromLine(path, completeEnd, obj, Date.now(), adoptMode);
+        if (!opts.recovery || ev?.kind === 'assistant_final') {
+          footerRunStart = undefined;
+          if (ev) events.push(ev);
+          newOffset = completeEnd + lineBytes;
+        }
       }
     }
   }
@@ -830,6 +1179,34 @@ export function drainCursorTranscript(
     pendingTail = '';
   }
   return { events, newOffset, pendingTail };
+}
+
+/**
+ * Scan the whole transcript for the `/adopt` preamble without retaining its
+ * full event history. Ordinary drains stay bounded to one window; this adapter
+ * folds every window before moving to the next and keeps only the latest
+ * displayable completed turn. The returned zero or two events preserve
+ * extractLastCodexTurn's pairing semantics, including skipping an unanswered
+ * tail or an empty failed final after an earlier usable answer.
+ */
+export function scanCursorAdoptPreambleEvents(path: string): CodexBridgeEvent[] {
+  let offset = 0;
+  let latestUser: CodexBridgeEvent | undefined;
+  let latestTurn: { user: CodexBridgeEvent; assistant: CodexBridgeEvent } | undefined;
+  while (true) {
+    const batch = drainCursorTranscript(path, offset, { adoptMode: true });
+    for (const event of batch.events) {
+      if (event.kind === 'user') {
+        latestUser = event;
+      } else if (event.kind === 'assistant_final' && latestUser
+        && (event.text || event.terminalStatus !== 'failed')) {
+        latestTurn = { user: latestUser, assistant: event };
+      }
+    }
+    if (batch.newOffset === offset) break;
+    offset = batch.newOffset;
+  }
+  return latestTurn ? [latestTurn.user, latestTurn.assistant] : [];
 }
 
 export function recoverCursorAllocatedFollowUps(
@@ -842,7 +1219,10 @@ export function recoverCursorAllocatedFollowUps(
   wasRetired: (text: string) => boolean,
   cursor?: { offset: number; collecting: boolean },
 ): { offset: number; snapshot: CursorDrainResult } | undefined {
+  if (!isValidByteOffset(identity?.openingEnd)) return undefined;
+  if (cursor !== undefined && !isValidByteOffset(cursor.offset)) return undefined;
   const offsetAtMark = pending[0]?.offsetAtMark;
+  if (offsetAtMark !== undefined && !isValidByteOffset(offsetAtMark)) return undefined;
   if (!cursor?.collecting && offsetAtMark === undefined) return undefined;
   const start = Math.max(identity.openingEnd, cursor?.offset ?? 0, cursor?.collecting ? 0 : offsetAtMark ?? 0);
   const result = drainCursorTranscript(identity.path, start, { identity, recovery: true });
@@ -864,7 +1244,13 @@ export function recoverCursorAllocatedFollowUps(
       continue;
     }
     if (event.kind !== 'user') continue;
-    const userOffset = Number(event.uuid.slice(identity.path.length + 1));
+    const rawUserOffset = event.uuid.slice(identity.path.length + 1);
+    const userOffset = /^\d+$/.test(rawUserOffset) ? Number(rawUserOffset) : NaN;
+    if (!isValidByteOffset(userOffset)) {
+      blockedAt = unfinishedUserOffset;
+      if (blockedAt === undefined) return undefined;
+      break;
+    }
     const owner = pending[next];
     if (wasRetired(event.text)) {
       if (collecting || events.length > 0 || pending.some(mark => mark.matches(event.text))) {
@@ -873,7 +1259,7 @@ export function recoverCursorAllocatedFollowUps(
       }
       continue;
     }
-    if (!owner || owner.offsetAtMark === undefined || userOffset < owner.offsetAtMark || collecting
+    if (!owner || !isValidByteOffset(owner.offsetAtMark) || userOffset < owner.offsetAtMark || collecting
       || userOffset === owner.ambiguousTailOffset || !owner.matches(event.text)
       || pending.some((mark, ordinal) => ordinal !== next && mark.matches(event.text))) {
       blockedAt = unfinishedUserOffset ?? userOffset;
@@ -923,17 +1309,17 @@ const BASELINE_PROBE_BYTES = 64 * 1024;
  *  blocking and reported as empty. Returns undefined when the file is
  *  missing/unreadable so the caller keeps its existing degrade path. */
 export function baselineCursorTranscript(path: string, opts: { skipTail?: boolean; identity?: CursorTranscriptIdentity } = {}): (JsonlCursor & { ambiguousTailOffset?: number }) | undefined {
-  let file: { fd: number; size: number } | null;
-  try { file = openRegularFile(path, opts.identity); } catch { return undefined; }
+  let file: { fd: number; stat: Stats } | null;
+  try { file = openSafeRegularFile(path, opts.identity); } catch { return undefined; }
   // FIFO / directory / device: no transcript content — the same answer the
   // stat-size baselines give for it (size 0), without blocking in open(2).
   if (!file) return opts.identity ? undefined : { newOffset: 0, pendingTail: '' };
-  const { fd, size } = file;
+  const { fd, stat } = file;
+  const size = stat.size;
   try {
     if (size === 0) return { newOffset: 0, pendingTail: '' };
     const probeStart = Math.max(0, size - BASELINE_PROBE_BYTES);
-    const buf = Buffer.alloc(size - probeStart);
-    const data = buf.subarray(0, readSync(fd, buf, 0, buf.length, probeStart));
+    const { data } = readExactUpTo(fd, probeStart, size - probeStart);
     const readEnd = probeStart + data.length;
     // A probe that starts mid-file begins with the back half of some line;
     // drop it rather than guess whether it is a line start.

@@ -72,6 +72,31 @@ describe('personal bridge admission without a Bot in chat', () => {
     expect(event.message.chat_id).toBe('oc_group');
   });
 
+  it('isolates tiered questions by root, rejects relay and unverified input, and binds approvals to the authenticated owner', async () => {
+    const deliver = vi.fn(async () => {});
+    const decide = vi.fn(async () => true);
+    const inbound = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode({ tieredAccessEnabled: true }),
+      ownsSession: () => false, handleNewTopic: deliver, handleThreadReply: deliver, handleGuestDecision: decide,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false, isPaused: () => false },
+    });
+    const sender = { senderType: 'user', isSelf: false, openId: 'ou_guest' };
+    const dm = message({ sender, chatMode: 'direct', chatType: 'p2p', text: '/botmux one', mentions: [] });
+    await inbound({ ...dm, forwarded: true });
+    await inbound({ ...dm, isExternal: true });
+    await inbound({ ...dm, sender: { ...sender, openId: undefined } });
+    await inbound(dm);
+    await inbound({ ...dm, providerMessageId: '80002', openMessageId: 'om_next', eventId: 'evt2', text: '/botmux two' });
+    expect(deliver.mock.calls.map((call: any[]) => call[1].anchor)).toEqual(['om_trigger', 'om_next']);
+    const reply = message({ sender, text: '/ok', mentions: [], rootMessageId: 'om_topic' });
+    await inbound(reply);
+    expect(decide).not.toHaveBeenCalled();
+    await inbound({ ...reply, sender: { ...sender, isSelf: true, openId: 'ou_owner' } });
+    expect(decide).toHaveBeenCalledWith(undefined, expect.objectContaining({ openId: 'ou_owner', rootId: 'om_topic' }));
+    await inbound({ ...reply, text: '/cancel' });
+    expect(decide).toHaveBeenLastCalledWith(undefined, expect.objectContaining({ openId: 'ou_guest', decision: 'cancel' }));
+  });
+
   it('keeps external chats silent by default and forces cropped read-only when enabled', () => {
     const external = message({ isExternal: true });
     expect(admit(external)).toMatchObject({ ok: false, reason: 'external_blocked' });

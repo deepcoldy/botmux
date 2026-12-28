@@ -495,6 +495,32 @@ describe('dashboard grant defaults', () => {
     expect(root.findByProps({ 'data-action': 'toggle-grant-request-owner-dm' }).props.checked).toBe(true);
   });
 
+  it('saves the blocked-DM reply on blur, clears it when emptied and restores it when the save fails', async () => {
+    const requests: any[] = [];
+    let ok = true;
+    (globalThis as any).fetch = vi.fn(async (_url: string, init?: any) => {
+      const body = JSON.parse(init?.body ?? '{}');
+      requests.push(body);
+      return { ok, status: ok ? 200 : 500, json: async () => (ok ? { ok: true, ...body } : { ok: false, error: 'boom' }) } as any;
+    });
+    const { root, patchBot } = renderGrantSection({ p2pDeniedReply: '旧文案' });
+    const input = () => root.findByProps({ 'data-input': 'p2pDeniedReply' });
+    const edit = async (value: string) => {
+      await flushAction(() => input().props.onChange({ currentTarget: { value } }));
+      await flushAction(() => input().props.onBlur());
+    };
+    expect(input().props.value).toBe('旧文案');
+    await edit(' 旧文案 ');
+    expect(requests).toEqual([]);
+    await edit(' 去群里找我 ');
+    await edit('');
+    expect(requests).toEqual([{ p2pDeniedReply: '去群里找我' }, { p2pDeniedReply: null }]);
+    expect(patchBot).toHaveBeenLastCalledWith('app_grant', expect.objectContaining({ p2pDeniedReply: null }));
+    ok = false;
+    await edit('存不上');
+    expect(input().props.value).toBe('旧文案');
+  });
+
   it('shows the same-owner bot trust toggle on by default and saves turning it off', async () => {
     const requests: Array<{ url: string; body: any }> = [];
     (globalThis as any).fetch = vi.fn(async (url: string, init?: any) => {

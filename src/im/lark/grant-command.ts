@@ -7,7 +7,7 @@
 import { getOwnerOpenId, getBotOpenId, getBot } from '../../bot-registry.js';
 import { config } from '../../config.js';
 import { isBotAdmin } from './grant-owner.js';
-import { isBotMentioned, extractMessageTextForRouting, isKnownPeerBot, evaluateTalk } from './event-dispatcher.js';
+import { isBotMentioned, extractMessageTextForRouting, isKnownPeerBot, evaluateTalk, evaluateBotTalk } from './event-dispatcher.js';
 import { stripLeadingMentions } from './message-parser.js';
 import { buildGrantCard } from './card-builder.js';
 import {
@@ -598,8 +598,12 @@ export async function tryHandleGrantCommand(
         if (!claimGrantCommand(larkAppId, messageId)) return true;
         // 多目标批次被较新的单目标卡覆盖时仍不自动拆卡，但必须点名仍未授权、也没有新卡的目标。
         const uncoveredNames = cardTargets
-          .filter(target => !evaluateTalk(larkAppId, chatId, target.openId).allowed
-            && throttleReason(larkAppId, chatId, target.openId) === null)
+          .filter(target => {
+            const allowed = target.identity === 'bot'
+              ? evaluateBotTalk(larkAppId, chatId, target.openId).allowed
+              : evaluateTalk(larkAppId, chatId, target.openId, undefined, undefined, 'group').allowed;
+            return !allowed && throttleReason(larkAppId, chatId, target.openId) === null;
+          })
           .map(target => target.name ?? target.openId);
         if (uncoveredNames.length > 0) {
           await replyMessage(larkAppId, messageId, t('cmd.grant.superseded_unfinished', {

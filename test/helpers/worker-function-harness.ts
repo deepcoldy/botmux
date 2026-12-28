@@ -42,6 +42,10 @@ import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.j
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
 import { revalidateRestoredTaskContinuation } from '../../src/core/task-continuation-caller.js';
 import { isUnsentInputReplayable, removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
+import {
+  classifyRawSessionRotationCommand,
+  resolveRotationSupersededMeta,
+} from '../../src/services/rotation-command-origin.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, watch as fsWatch } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -105,6 +109,7 @@ import {
   resolveAntigravityFoldedSuccessorFinalDelivery,
   shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
+  shouldSuppressAntigravityOneShotScheduleFallback,
 } from '../../src/services/antigravity-background-reply.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../../src/core/inject-queue-policy.js';
 import { inputForcesSerialTurn, resolveInitEffectivePrompt } from '../../src/utils/pending-input-queue.js';
@@ -787,6 +792,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'sessionInputBlocksDeliveryNow') return () => false;
     if (key === 'recordStructuredInput') return () => {};
     if (key === 'updateSessionTurnNativeAnchor') return () => {};
+    if (key === 'classifyRawSessionRotationCommand') return classifyRawSessionRotationCommand;
+    if (key === 'resolveRotationSupersededMeta') return resolveRotationSupersededMeta;
     if (key === 'claudeEffortObserver') {
       if (!dependencies.has(key)) dependencies.set(key, new ClaudeEffortObserver());
       return dependencies.get(key);
@@ -1011,6 +1018,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'resolveAntigravityFoldedSuccessorFinalDelivery') return resolveAntigravityFoldedSuccessorFinalDelivery;
     if (key === 'shouldDeferAntigravityPreservedFinal') return shouldDeferAntigravityPreservedFinal;
     if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
+    if (key === 'shouldSuppressAntigravityOneShotScheduleFallback') return shouldSuppressAntigravityOneShotScheduleFallback;
     if (key === 'findCompletedAntigravityTurnIdsPaired') return findCompletedAntigravityTurnIdsPaired;
     if (key === 'antigravityTurnFailedWithoutOutput') return antigravityTurnFailedWithoutOutput;
     if (key === 'antigravityTurnAnsweredInTranscript') return antigravityTurnAnsweredInTranscript;

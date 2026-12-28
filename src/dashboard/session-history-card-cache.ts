@@ -140,9 +140,13 @@ export class SessionHistoryCardCache {
   private readonly cardIdToMessageId = new Map<string, string>();
   private totalBytes = 0;
   private revisionCounter = 0;
+  private writeRevisionCounter = 0;
   /** Last revision per message, retained independently of the payload entry.
    *  Metadata is bounded and fail-closed if its own LRU slot is reclaimed. */
   private readonly revisions = new Map<string, number>();
+  /** Intentional card writes/invalidations plus resolutions that prove a newer
+   *  remote messageUpdateTime. Routine history backfills never advance it. */
+  private readonly writeRevisions = new Map<string, number>();
   /**
    * App/chat metadata of the most recently invalidated snapshot per message.
    * Captured before the payload is dropped so the card-invalidate observation
@@ -209,6 +213,7 @@ export class SessionHistoryCardCache {
     }
     this.removePayload(messageId);
     this.rememberRevision(messageId, ++this.revisionCounter);
+    this.rememberWriteRevision(messageId, ++this.writeRevisionCounter);
   }
 
   private evictIfNeeded(): void {
@@ -242,6 +247,17 @@ export class SessionHistoryCardCache {
       const oldest = this.revisions.keys().next().value;
       if (oldest === undefined) break;
       this.revisions.delete(oldest);
+    }
+  }
+
+  private rememberWriteRevision(messageId: string, revision: number): void {
+    this.writeRevisions.delete(messageId);
+    this.writeRevisions.set(messageId, revision);
+    const cap = this.maxEntries * 2;
+    while (this.writeRevisions.size > cap) {
+      const oldest = this.writeRevisions.keys().next().value;
+      if (oldest === undefined) break;
+      this.writeRevisions.delete(oldest);
     }
   }
 
@@ -289,6 +305,19 @@ export class SessionHistoryCardCache {
     // first generation remains 0 for compatibility with the existing protocol.
     const revision = this.revisionCounter++;
     this.rememberRevision(messageId, revision);
+    return revision;
+  }
+
+  /** Monotonic write generation for card-action retry fencing. A resolved read
+   *  advances it only when its messageUpdateTime proves a newer remote version. */
+  peekWriteRevision(messageId: string): number {
+    const known = this.writeRevisions.get(messageId);
+    if (known !== undefined) {
+      this.rememberWriteRevision(messageId, known);
+      return known;
+    }
+    const revision = this.writeRevisionCounter++;
+    this.rememberWriteRevision(messageId, revision);
     return revision;
   }
 
@@ -346,6 +375,11 @@ export class SessionHistoryCardCache {
     }
 
     const previous = this.entries.get(messageId);
+    const resolvedRemoteAdvanced = mode === 'resolved'
+      && previous?.messageUpdateTime !== undefined
+      && meta?.messageUpdateTime !== undefined
+      && Number.isFinite(meta.messageUpdateTime)
+      && meta.messageUpdateTime > previous.messageUpdateTime;
     const mergedCardId = meta?.cardId ?? previous?.cardId;
     const mergedAppId = meta?.larkAppId ?? previous?.larkAppId;
     const mergedChatId = meta?.chatId ?? previous?.chatId;
@@ -368,6 +402,9 @@ export class SessionHistoryCardCache {
     };
     this.entries.set(messageId, stored);
     this.rememberRevision(messageId, stored.rev);
+    if (mode === 'action' || resolvedRemoteAdvanced) {
+      this.rememberWriteRevision(messageId, ++this.writeRevisionCounter);
+    }
     this.totalBytes += bytes;
     if (mergedCardId) {
       this.cardIdToMessageId.delete(mergedCardId);
@@ -437,6 +474,7 @@ export class SessionHistoryCardCache {
     this.entries.clear();
     this.cardIdToMessageId.clear();
     this.revisions.clear();
+    this.writeRevisions.clear();
     this.invalidationMeta.clear();
     this.totalBytes = 0;
   }
@@ -455,10 +493,10 @@ export class SessionHistoryCardCache {
     const resolvedId = this.resolveMessageId(cardId, messageId);
     if (!resolvedId) return false;
     const entry = this.getEntry(resolvedId);
-    if (!entry) return false;
-    if (!mutator(entry.card)) {
-      // Element mutation missed in local tree — drop the now-divergent snapshot so
-      // history falls back to live message.get instead of serving stale card content.
+    if (!entry || !mutator(entry.card)) {
+      // The card changed but the local tree cannot show how (never cached, or the
+      // element is missing). Drop any divergent snapshot so history falls back to
+      // live message.get, and move the revision so in-flight readers notice.
       this.invalidate(resolvedId);
       return false;
     }
@@ -609,6 +647,14 @@ export function recordCardSnapshot(
 export function peekCardSnapshotRevision(messageId: string): number {
   try {
     return sessionHistoryCardCache.peekRevision(messageId);
+  } catch {
+    return 0;
+  }
+}
+
+export function peekCardSnapshotWriteRevision(messageId: string): number {
+  try {
+    return sessionHistoryCardCache.peekWriteRevision(messageId);
   } catch {
     return 0;
   }

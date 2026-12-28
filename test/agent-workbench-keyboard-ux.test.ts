@@ -7,7 +7,6 @@ import {
 } from '../src/dashboard/web/agent-workbench-view.js';
 import {
   TERMINAL_FOLLOW_DEBOUNCE_MS,
-  WORKBENCH_MAIN_MIN_WIDTH,
   clampRailWidthForViewport,
   classifySearchInputKey,
   computeResizedRailWidth,
@@ -635,7 +634,6 @@ describe('搜索快捷键闭环与防抢焦', () => {
 
 describe('窄屏侧栏宽度视口钳制且不覆盖宽屏存储偏好', () => {
   it('按 Math.min(railWidth, Math.max(WORKBENCH_RAIL_MIN, viewportWidth - 360)) 精确计算', () => {
-    expect(WORKBENCH_MAIN_MIN_WIDTH).toBe(360);
     expect(maxRailWidthForViewport(1440)).toBe(WORKBENCH_RAIL_MAX);
     expect(maxRailWidthForViewport(700)).toBe(340);
     expect(maxRailWidthForViewport(640)).toBe(280);

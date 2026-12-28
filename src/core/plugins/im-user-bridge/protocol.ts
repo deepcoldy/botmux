@@ -540,6 +540,8 @@ export interface ImUserBridgeInboundMention extends ImUserBridgeInboundIdentity 
 }
 
 export interface ImUserBridgeInboundMessage {
+  /** True for a relay/forward, irrespective of its rendered body. */
+  forwarded?: boolean;
   /** Stable provider event identity. When an Open Lark event id is available,
    * use the same value as Bot WS header.event_id for cross-transport dedup. */
   eventId: string;
@@ -988,6 +990,7 @@ export function parseImUserBridgeInboundMessage(
   if ((record.chatType !== 'group' && record.chatType !== 'p2p')
       || (record.chatMode !== 'group' && record.chatMode !== 'topic' && record.chatMode !== 'direct')
       || (record.chatType === 'p2p' ? record.chatMode !== 'direct' : record.chatMode === 'direct')) invalid();
+  if (record.forwarded !== undefined && typeof record.forwarded !== 'boolean') invalid();
   if (typeof record.isExternal !== 'boolean' || typeof record.hasAttachments !== 'boolean') invalid();
   if (typeof record.createdAtMs !== 'number' || !Number.isSafeInteger(record.createdAtMs) || record.createdAtMs <= 0) invalid();
   const rawText = record.text;
@@ -1032,6 +1035,7 @@ export function parseImUserBridgeInboundMessage(
     chatMode: record.chatMode as 'group' | 'topic' | 'direct',
     ...(chatName ? { chatName } : {}),
     isExternal: record.isExternal as boolean,
+    ...(record.forwarded === true ? { forwarded: true } : {}),
     ...(record.rootMessageId !== undefined ? { rootMessageId: record.rootMessageId as string } : {}),
     ...(record.parentMessageId !== undefined ? { parentMessageId: record.parentMessageId as string } : {}),
     ...(threadId ? { threadId } : {}),

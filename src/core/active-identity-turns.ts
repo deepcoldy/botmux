@@ -33,12 +33,6 @@ function sessionKey(dataDir: string, sessionId: string): string {
   return JSON.stringify([canonical, sessionId]);
 }
 
-/** Whether GC must skip a session entirely because its accept ledger is
- *  saturated (fail toward retention of its queued material). */
-export function activeIdentityTurnsSaturated(dataDir: string, sessionId: string): boolean {
-  return saturatedSessions.has(sessionKey(dataDir, sessionId));
-}
-
 /** Mark a published turn as still alive (queued, preparing, or executing). */
 export function registerActiveIdentityTurn(dataDir: string, sessionId: string, turnId: string): void {
   const key = sessionKey(dataDir, sessionId);
