@@ -41,7 +41,7 @@ import {
   writeWorkflowDraft,
   type WorkflowDraftRecord,
 } from '../src/workflows/v3/draft-store.js';
-import type { GrillState, GrillStatus } from '../src/workflows/v3/grill-state.js';
+import { readGrillState, type GrillState, type GrillStatus } from '../src/workflows/v3/grill-state.js';
 
 function sha256Of(content: string | Buffer): `sha256:${string}` {
   return `sha256:${createHash('sha256').update(content).digest('hex')}`;
@@ -457,7 +457,7 @@ describe('超大草稿隔离与字典原型键/数量上限防护', () => {
     expect(read?.clarify.turns[0]?.text).toHaveLength(30_000);
   });
 
-  it('Schema 拒绝超过上限的 modelCalls / nodeBots 与 __proto__ / constructor / prototype 键', () => {
+  it('modelCalls 保留数量/保留键限制，节点字典则安全保留 201 项与合法保留键', () => {
     const tooManyModelCalls: Record<string, { okAt: string }> = {};
     for (let i = 0; i <= WORKFLOW_DRAFT_MAX_MODEL_CALL_BOTS; i++) {
       tooManyModelCalls[`cli_bot_${i}`] = { okAt: '2026-11-06T01:00:00.000Z' };
@@ -468,30 +468,47 @@ describe('超大草稿隔离与字典原型键/数量上限防护', () => {
     delete tooManyModelCalls[`cli_bot_${WORKFLOW_DRAFT_MAX_MODEL_CALL_BOTS}`];
     expect(WorkflowDraftRecordSchema.safeParse(makeDraft({ modelCalls: tooManyModelCalls })).success).toBe(true);
 
-    // nodeBots 超过上限被拒绝
-    const tooManyNodeBots: Record<string, { larkAppId: string; at: string }> = {};
+    // 节点数不再被一个 DAG 本身没有的独立计数上限截断；总字节上限仍在。
+    const manyNodeBots: Record<string, { larkAppId: string; at: string }> = {};
     for (let i = 0; i <= WORKFLOW_DRAFT_MAX_RECORD_ENTRIES; i++) {
-      tooManyNodeBots[`node_${i}`] = { larkAppId: 'cli_a', at: '2026-11-06T01:00:00.000Z' };
+      manyNodeBots[`node_${i}`] = { larkAppId: 'cli_a', at: '2026-11-06T01:00:00.000Z' };
     }
-    expect(WorkflowDraftRecordSchema.safeParse(makeDraft({ nodeBots: tooManyNodeBots })).success).toBe(false);
+    const manyParsed = WorkflowDraftRecordSchema.safeParse(makeDraft({ nodeBots: manyNodeBots }));
+    expect(manyParsed.success).toBe(true);
+    expect(Object.keys(manyParsed.success ? manyParsed.data.nodeBots ?? {} : {})).toHaveLength(WORKFLOW_DRAFT_MAX_RECORD_ENTRIES + 1);
 
-    // 从 JSON 反序列化出的 "__proto__"、"constructor"、"prototype" 键一律被拒绝
-    for (const badKey of ['__proto__', 'constructor', 'prototype']) {
+    // 原始键值对数组不是字典；不能被 entries 预处理反向洗成合法记录。
+    expect(WorkflowDraftRecordSchema.safeParse(makeDraft({
+      nodeBots: [['node_0', { larkAppId: 'cli_a', at: '2026-11-06T01:00:00.000Z' }]],
+    } as any)).success).toBe(false);
+    expect(WorkflowDraftRecordSchema.safeParse(makeDraft({
+      modelCalls: [['cli_bot_0', { okAt: '2026-11-06T01:00:00.000Z' }]],
+    } as any)).success).toBe(false);
+
+    // 非节点字典继续拒绝保留键。节点字典从 JSON 保真恢复这些合法 ID，
+    // 且使用 null prototype，动态读不会落到 Object.prototype。
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
       const jsonWithBadModelCall = JSON.parse(
         JSON.stringify(makeDraft()).replace(
           /\}$/,
-          `,"modelCalls":{"${badKey}":{"okAt":"2026-11-06T01:00:00.000Z"}}}`,
+          `,"modelCalls":{"${key}":{"okAt":"2026-11-06T01:00:00.000Z"}}}`,
         ),
       );
       expect(WorkflowDraftRecordSchema.safeParse(jsonWithBadModelCall).success).toBe(false);
 
-      const jsonWithBadNodeBot = JSON.parse(
+      const jsonWithNodeBot = JSON.parse(
         JSON.stringify(makeDraft()).replace(
           /\}$/,
-          `,"nodeBots":{"${badKey}":{"larkAppId":"cli_a","at":"2026-11-06T01:00:00.000Z"}}}`,
+          `,"nodeBots":{"${key}":{"larkAppId":"cli_a","at":"2026-11-06T01:00:00.000Z"}}}`,
         ),
       );
-      expect(WorkflowDraftRecordSchema.safeParse(jsonWithBadNodeBot).success).toBe(false);
+      const parsed = WorkflowDraftRecordSchema.safeParse(jsonWithNodeBot);
+      expect(parsed.success).toBe(true);
+      if (parsed.success) {
+        expect(Object.hasOwn(parsed.data.nodeBots ?? {}, key)).toBe(true);
+        expect(Object.getPrototypeOf(parsed.data.nodeBots)).toBeNull();
+        expect(parsed.data.nodeBots?.[key]?.larkAppId).toBe('cli_a');
+      }
     }
   });
 });
@@ -530,6 +547,37 @@ describe('损坏 grill.state.json 隔离与 recentModelFailures runId 绑定', (
       { status: 'constructor' as GrillStatus },
       makeDraft(),
     )).toThrow();
+  });
+
+  it('兼容列出既有的大 grill.state.json，不因 2 MiB 上限隐藏旧草稿', () => {
+    const { runDir, draft } = seedDraftDir(baseDir, 'draft-legacy-large-grill-12345678', { goal: '旧草稿仍可见' });
+    const grill = makeGrill(runDir, {
+      runId: draft.runId,
+      problems: [`legacy:${'x'.repeat(2 * 1024 * 1024 + 10)}`],
+    });
+    writeFileSync(join(runDir, 'grill.state.json'), JSON.stringify(grill));
+
+    expect(readGrillState(runDir)?.status).toBe('grilling');
+    expect(summarizeWorkflowDraft(runDir)).toMatchObject({
+      runId: grill.runId,
+      goal: '旧草稿仍可见',
+      phase: 'clarifying',
+    });
+    expect(listWorkflowDrafts(baseDir).map((draft) => draft.runId)).toEqual([grill.runId]);
+  });
+
+  it('旧 grill 兼容读取仍有绝对上限，超大 problems 与尾随空白均被隔离', () => {
+    const { runDir, draft } = seedDraftDir(baseDir, 'draft-legacy-grill-ceiling-12345678');
+    const grill = makeGrill(runDir, { runId: draft.runId });
+    const legacyInputs = [
+      JSON.stringify({ ...grill, problems: ['x'.repeat(17 * 1024 * 1024)] }),
+      `${JSON.stringify(grill)}${' '.repeat(17 * 1024 * 1024)}`,
+    ];
+    for (const content of legacyInputs) {
+      writeFileSync(join(runDir, 'grill.state.json'), content);
+      expect(summarizeWorkflowDraft(runDir)).toBeUndefined();
+      expect(listWorkflowDrafts(baseDir)).toEqual([]);
+    }
   });
 
   it('recentModelFailures 忽略目录名与 draft.runId 不匹配的错放草稿', () => {

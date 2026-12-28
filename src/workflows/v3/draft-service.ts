@@ -603,6 +603,11 @@ interface MutateOpts {
   keepUpdatedAt?: boolean;
   /** 换编排 Bot itself: not refused by a pending handoff. */
   handoffOp?: boolean;
+  /** Hold the host lock across the callback, draft commit and any rollback.
+   *  Used when the callback writes DAG / host-owned files. Lock order: draft → host. */
+  hostMutation?: boolean;
+  /** Runs after loadLocked / owner checks, before the host fast-fail attempt. */
+  hostPrecheck?: (ctx: { runDir: string; draft: WorkflowDraftRecord; grill: GrillState; healed: boolean }) => void;
 }
 
 interface ArchitectTask {
@@ -967,6 +972,13 @@ export class WorkflowDraftService {
     return runDir;
   }
 
+  /** Both sides of a draft state read must belong to this exact local draft. */
+  private assertDraftRunIdentity(runId: string, draft: WorkflowDraftRecord, grill: GrillState): void {
+    if (draft.runId !== runId || grill.runId !== runId || grill.chatBinding) {
+      throw err('unknown_draft', `没有这个草稿：${runId}`);
+    }
+  }
+
   /** Load inside the draft lock and check ownership/initiator/state. */
   private loadLocked(
     runId: string,
@@ -979,10 +991,10 @@ export class WorkflowDraftService {
     }
     const draft = readWorkflowDraft(runDir);
     const grill = readGrillState(runDir);
-    if (!draft || !grill || (draft.deletedAt && !opts.allowDeleted)
-      || draft.runId !== runId || grill.runId !== runId || grill.chatBinding) {
+    if (!draft || !grill || (draft.deletedAt && !opts.allowDeleted)) {
       throw err('unknown_draft', `没有这个草稿：${runId}`);
     }
+    this.assertDraftRunIdentity(runId, draft, grill);
     if (draft.orchestratorAppId !== this.deps.appId) {
       throw err('bot_mismatch', `草稿 ${runId} 属于另一个编排 Bot`, { orchestratorAppId: draft.orchestratorAppId });
     }
@@ -1028,7 +1040,13 @@ export class WorkflowDraftService {
     runId: string,
     initiator: WorkflowDraftInitiator | undefined,
     opts: MutateOpts,
-    fn: (ctx: { runDir: string; draft: WorkflowDraftRecord; grill: GrillState; healed: boolean }) => { changed: boolean; result: T },
+    fn: (ctx: {
+      runDir: string;
+      draft: WorkflowDraftRecord;
+      grill: GrillState;
+      healed: boolean;
+      onRollback: (rollback: () => void) => void;
+    }) => { changed: boolean; result: T },
   ): T {
     const runDir = this.runDirOf(runId, { launched: opts.launched });
     try {
@@ -1036,13 +1054,52 @@ export class WorkflowDraftService {
         const { draft, grill } = this.loadLocked(runId, runDir, initiator, opts);
         const refreshed = this.refreshClarifyInPlace(draft);
         const healed = this.healStaleArchitect(runId, draft, grill);
-        const out = fn({ runDir, draft, grill, healed });
-        // Self-healing (a dead reservation dropped, a lost Architect outcome)
-        // is not activity: it leaves the staleness clock alone (§4.6). A
-        // reply landing, or the operation's own change, is activity.
-        const active = (out.changed && !opts.keepUpdatedAt) || refreshed === 'activity';
-        if (out.changed || refreshed || healed) this.persist(runDir, draft, { keepUpdatedAt: !active });
-        return out.result;
+        const execute = (currentGrill: GrillState): T => {
+          let rollback: (() => void) | undefined;
+          try {
+            const out = fn({
+              runDir,
+              draft,
+              grill: currentGrill,
+              healed,
+              onRollback: (handler) => { rollback = handler; },
+            });
+            // Self-healing (a dead reservation dropped, a lost Architect outcome)
+            // is not activity: it leaves the staleness clock alone (§4.6). A
+            // reply landing, or the operation's own change, is activity.
+            const active = (out.changed && !opts.keepUpdatedAt) || refreshed === 'activity';
+            if (out.changed || refreshed || healed) this.persist(runDir, draft, { keepUpdatedAt: !active });
+            return out.result;
+          } catch (error) {
+            if (rollback) {
+              try {
+                rollback();
+              } catch (rollbackError) {
+                throw new AggregateError([error, rollbackError], '操作失败，且 DAG 回滚失败');
+              }
+            }
+            throw error;
+          }
+        };
+        // Owner and state refusal must not wait behind an Architect's host lock.
+        opts.hostPrecheck?.({ runDir, draft, grill, healed });
+        if (!opts.hostMutation) return execute(grill);
+        try {
+          return withHostMutationLockSync(runDir, () => {
+            // A host-side writer may have changed phase between the precheck and
+            // lock acquisition. Re-read under the lock; fn repeats its guards.
+            const lockedGrill = readGrillState(runDir);
+            if (!lockedGrill) throw err('state_conflict', 'grill.state.json 不存在');
+            this.assertDraftRunIdentity(runId, draft, lockedGrill);
+            return execute(lockedGrill);
+          }, { maxWaitMs: 0 });
+        } catch (error) {
+          if (error instanceof HostGuardError) {
+            const current = readGrillState(runDir);
+            if (current) opts.hostPrecheck?.({ runDir, draft, grill: current, healed });
+          }
+          throw error;
+        }
       });
     } catch (error) {
       throw this.mapError(error);
@@ -1815,7 +1872,7 @@ export class WorkflowDraftService {
       // orchestrating bot for now and is marked (§5.3: 复制后换 Bot) — the
       // copy is not refused for who executes it, only for its structure.
       const configured = new Set(bots.map((candidate) => candidate.larkAppId));
-      const needsBot: NonNullable<WorkflowDraftCopy['needsBot']> = {};
+      const needsBot = Object.create(null) as NonNullable<WorkflowDraftCopy['needsBot']>;
       const placeholders = (nodes: V3Node[], prefix = ''): V3Node[] => nodes.map((node) => {
         const nodeId = prefix ? `${prefix}.${node.id}` : node.id;
         const next: V3Node = { ...node };
@@ -1840,7 +1897,7 @@ export class WorkflowDraftService {
       // cannot run a node there (offline, excluded) is kept and marked.
       for (const { nodeId, node } of goalNodeBots(dag.nodes)) {
         const appId = node.bot ?? this.deps.appId;
-        if (needsBot[nodeId] || roster.bots.some((candidate) => candidate.larkAppId === appId)) continue;
+        if (Object.hasOwn(needsBot, nodeId) || roster.bots.some((candidate) => candidate.larkAppId === appId)) continue;
         const excluded = roster.excluded.find((entry) => entry.larkAppId === appId);
         needsBot[nodeId] = { larkAppId: appId, why: clip(excluded?.why ?? '不在可用 Bot 名单里', 500) };
       }
@@ -1914,7 +1971,7 @@ export class WorkflowDraftService {
   private outstandingCopyBots(draft: WorkflowDraftRecord, roster: V3BotRoster): Array<{ nodeId: string; larkAppId: string; why: string }> {
     const out: Array<{ nodeId: string; larkAppId: string; why: string }> = [];
     for (const [nodeId, entry] of Object.entries(draft.copy?.needsBot ?? {})) {
-      if (draft.nodeBots?.[nodeId]) continue;
+      if (draft.nodeBots && Object.hasOwn(draft.nodeBots, nodeId)) continue;
       if (!entry.placeholder && roster.bots.some((candidate) => candidate.larkAppId === entry.larkAppId)) continue;
       out.push({ nodeId, larkAppId: entry.larkAppId, why: entry.why });
     }
@@ -2968,7 +3025,7 @@ export class WorkflowDraftService {
         ...(excluded ? { why: excluded.why } : {}),
       });
     }
-    const stale = this.mutate(runId, initiator, { baseVersion: input.baseVersion }, ({ draft, grill, runDir }) => {
+    const checkSwappable = (draft: WorkflowDraftRecord, grill: GrillState): void => {
       this.assertNotArchitecting(runId, draft, grill);
       this.assertStatus(grill, ['dag_ready'], '换执行 Bot');
       // A swapped bot makes a template run an ad-hoc one (复制后启动, §5.3):
@@ -2976,41 +3033,57 @@ export class WorkflowDraftService {
       if (draft.template?.hasInputs) {
         throw err('template_run', '这个模板带参数，不能直接换执行 Bot；请先「复制为新工作流」再改');
       }
-      const dagPath = grill.dagPath;
+    };
+    const stale = this.mutate(
+      runId,
+      initiator,
+      {
+        baseVersion: input.baseVersion,
+        hostMutation: true,
+        hostPrecheck: ({ draft, grill }) => checkSwappable(draft, grill),
+      },
+      ({ draft, grill, runDir, onRollback }) => {
+        checkSwappable(draft, grill);
+        const dagPath = grill.dagPath;
       if (!dagPath) throw err('state_conflict', '还没有流程图');
-      withHostMutationLockSync(runDir, () => {
-        if (existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) throw err('state_conflict', 'run 已开始，流程定义不可再改');
-        const before = readFileSync(dagPath, 'utf-8');
-        const raw = JSON.parse(before) as Record<string, unknown>;
-        const node = findGoalNode(raw, nodeId);
-        if (!node) throw err('unknown_node', `没有这个任务节点：${nodeId}`);
-        const previous = (typeof node.bot === 'string' ? node.bot : undefined) ?? this.deps.appId;
-        node.bot = larkAppId;
-        atomicWriteFileSync(dagPath, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
-        let problems: string[];
-        try {
-          const dag = this.loadDag(dagPath) as V3Dag;
-          // A copy may still have other nodes waiting for a new bot: they do
-          // not block this swap (「确认流程」 waits for them instead).
-          problems = draft.copy ? [] : v3RosterSelectorProblems(dag, roster);
-          freezeDagBotSnapshots(dag, bots, { defaultSelector: this.deps.appId });
-        } catch (error) {
-          problems = (error as { problems?: string[] }).problems ?? [errorText(error)];
-        }
-        if (problems.length > 0) {
-          atomicWriteFileSync(dagPath, before, { mode: 0o600 });
-          throw err('dag_invalid', '换完的流程没有通过校验', { problems });
-        }
-        const earlier = draft.nodeBots?.[nodeId]?.previousLarkAppId ?? previous;
-        draft.nodeBots = {
-          ...(draft.nodeBots ?? {}),
-          [nodeId]: {
-            larkAppId,
-            ...(earlier !== larkAppId ? { previousLarkAppId: earlier } : {}),
-            at: this.now().toISOString(),
-          },
-        };
+      if (existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) throw err('state_conflict', 'run 已开始，流程定义不可再改');
+      const before = readFileSync(dagPath, 'utf-8');
+      const raw = JSON.parse(before) as Record<string, unknown>;
+      const node = findGoalNode(raw, nodeId);
+      if (!node) throw err('unknown_node', `没有这个任务节点：${nodeId}`);
+      const previous = (typeof node.bot === 'string' ? node.bot : undefined) ?? this.deps.appId;
+      onRollback(() => {
+        atomicWriteFileSync(dagPath, before, { mode: 0o600 });
       });
+      node.bot = larkAppId;
+      atomicWriteFileSync(dagPath, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
+      let problems: string[];
+      try {
+        const dag = this.loadDag(dagPath) as V3Dag;
+        // A copy may still have other nodes waiting for a new bot: they do
+        // not block this swap (「确认流程」 waits for them instead).
+        problems = draft.copy ? [] : v3RosterSelectorProblems(dag, roster);
+        freezeDagBotSnapshots(dag, bots, { defaultSelector: this.deps.appId });
+      } catch (error) {
+        problems = (error as { problems?: string[] }).problems ?? [errorText(error)];
+      }
+      if (problems.length > 0) {
+        throw err('dag_invalid', '换完的流程没有通过校验', { problems });
+      }
+      const priorOverride = draft.nodeBots && Object.hasOwn(draft.nodeBots, nodeId)
+        ? draft.nodeBots[nodeId]
+        : undefined;
+      const earlier = priorOverride?.previousLarkAppId ?? previous;
+      const overrides = Object.assign(
+        Object.create(null),
+        draft.nodeBots ?? {},
+      ) as NonNullable<WorkflowDraftRecord['nodeBots']>;
+      overrides[nodeId] = {
+        larkAppId,
+        ...(earlier !== larkAppId ? { previousLarkAppId: earlier } : {}),
+        at: this.now().toISOString(),
+      };
+      draft.nodeBots = overrides;
       this.flowChanged(draft, { nodeBots: false });
       // §4.5 第 6 步: a bot swapped out of a launched group keeps no grant
       // there. The revoke runs outside the lock, so it holds the launch
@@ -4848,7 +4921,7 @@ export class WorkflowDraftService {
           outstanding = new Set(this.outstandingCopyBots(draft, roster).map((item) => item.nodeId));
         } catch { outstanding = undefined; }
         needsBot = Object.entries(draft.copy.needsBot).map(([nodeId, entry]) => ({
-          nodeId, ...entry, resolved: outstanding ? !outstanding.has(nodeId) : !!draft.nodeBots?.[nodeId],
+          nodeId, ...entry, resolved: outstanding ? !outstanding.has(nodeId) : !!draft.nodeBots && Object.hasOwn(draft.nodeBots, nodeId),
         }));
       }
       copyView = {

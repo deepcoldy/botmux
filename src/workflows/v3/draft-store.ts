@@ -81,6 +81,8 @@ export const WORKFLOW_DRAFT_MAX_RECORD_ENTRIES = 200;
 
 const SPEC_TITLE_MAX_BYTES = 2 * 1024 * 1024;
 const GRILL_STATE_MAX_BYTES = 2 * 1024 * 1024;
+/** Bounded compatibility window for grill files written before the normal cap. */
+const LEGACY_GRILL_STATE_MAX_BYTES = 16 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
 
 const SHA256_RE = /^sha256:[0-9a-f]{64}$/;
@@ -97,28 +99,37 @@ function parseIsoMs(value: string | undefined): number | undefined {
 function safeRecord<K extends z.ZodString, V extends z.ZodType>(
   keySchema: K,
   valueSchema: V,
-  maxEntries: number,
+  maxEntries?: number,
+  allowPrototypeKeys = false,
 ) {
-  const checkedKey = keySchema.refine(
+  const checkedKey = allowPrototypeKeys ? keySchema : keySchema.refine(
     (key) => !FORBIDDEN_RECORD_KEYS.has(key),
     '禁止使用原型链保留键名',
   );
-  const recordSchema = z.record(checkedKey, valueSchema).refine(
-    (obj) => Object.keys(obj).length <= maxEntries,
-    `条目数不能超过 ${maxEntries}`,
-  );
-  return z.unknown().superRefine((val, ctx) => {
-    if (!val || typeof val !== 'object' || Array.isArray(val)) return;
-    const keys = Object.getOwnPropertyNames(val);
-    for (const key of keys) {
-      if (FORBIDDEN_RECORD_KEYS.has(key)) {
-        ctx.addIssue({ code: 'custom', message: `禁止使用保留键名: ${key}`, path: [key] });
-      }
+  const entriesSchema = z.array(z.tuple([checkedKey, valueSchema]));
+  const boundedEntries = maxEntries === undefined
+    ? entriesSchema
+    : entriesSchema.max(maxEntries, `条目数不能超过 ${maxEntries}`);
+  // z.record accepts but silently drops an own "__proto__" key. Parse entries
+  // instead, then rebuild a null-prototype object so legal DAG ids survive
+  // without dynamic reads ever seeing inherited Object.prototype properties.
+  return z.preprocess((val) => {
+    // The next stage validates entry arrays; a caller-supplied array is not a
+    // dictionary and must not be confused with that internal representation.
+    if (Array.isArray(val)) return undefined;
+    if (!val || typeof val !== 'object') return val;
+    const record = val as Record<string, unknown>;
+    return Object.getOwnPropertyNames(record).map((key) => [key, record[key]]);
+  }, boundedEntries).transform((entries) => {
+    const out = Object.create(null) as Record<z.infer<K>, z.infer<V>>;
+    for (const [rawKey, value] of entries) {
+      // The tuple's key schema is a ZodString; generic optional metadata in
+      // Zod's type cannot express that refinement, so narrow after parsing.
+      const key = rawKey as string;
+      Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
     }
-    if (keys.length > maxEntries) {
-      ctx.addIssue({ code: 'custom', message: `条目数不能超过 ${maxEntries}` });
-    }
-  }).pipe(recordSchema);
+    return out;
+  });
 }
 
 const iso = z.string().min(1).max(64).refine(
@@ -318,7 +329,7 @@ const copySchema = z.object({
     why: z.string().min(1).max(500),
     /** The bot was not in bots.json: the node is on the orchestrating bot. */
     placeholder: z.literal(true).optional(),
-  }).strict(), WORKFLOW_DRAFT_MAX_RECORD_ENTRIES).optional(),
+  }).strict(), undefined, true).optional(),
   /** Parameters kept from a template (§6: 参数保留为参数); 存为模板 declares
    *  them again, 拉群开始 refuses a flow that still has their markers. */
   inputs: safeRecord(
@@ -575,7 +586,10 @@ export const WorkflowDraftRecordSchema = z.object({
   nodeBots: safeRecord(
     z.string().min(1).max(512),
     nodeOverrideSchema,
-    WORKFLOW_DRAFT_MAX_RECORD_ENTRIES,
+    // Node-keyed maps share the draft's byte ceiling; an independent entry
+    // ceiling would reject a DAG that validateDag itself still accepts.
+    undefined,
+    true,
   ).optional(),
   specConfirmation: specConfirmationSchema.optional(),
   flowConfirmation: flowConfirmationSchema.optional(),
@@ -1020,7 +1034,21 @@ function isValidGrillState(grill: unknown): grill is GrillState {
 }
 
 function readSafeGrillState(runDir: string): GrillState | undefined {
-  const buf = readRegularFileBounded(join(runDir, 'grill.state.json'), GRILL_STATE_MAX_BYTES, runDir);
+  const filePath = join(runDir, 'grill.state.json');
+  let buf = readRegularFileBounded(filePath, GRILL_STATE_MAX_BYTES, runDir);
+  if (!buf) {
+    // Grill states written before the normal bound may contain a large problems
+    // list. Keep a bounded 16 MiB compatibility window instead of hiding those
+    // drafts; larger valid or corrupt files remain isolated without full reads.
+    // Both passes retain nofollow / realpath / inode checks. New writes bound
+    // problems in writeGrillState before reaching the disk.
+    try {
+      const st = lstatSync(filePath);
+      if (st.isFile() && !st.isSymbolicLink() && st.size > GRILL_STATE_MAX_BYTES) {
+        buf = readRegularFileBounded(filePath, LEGACY_GRILL_STATE_MAX_BYTES, runDir);
+      }
+    } catch { /* missing or unreadable: isolated below */ }
+  }
   if (!buf) return undefined;
   try {
     const parsed = JSON.parse(buf.toString('utf-8')) as unknown;
