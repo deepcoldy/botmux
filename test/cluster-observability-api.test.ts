@@ -210,11 +210,19 @@ describe('cluster observability and readiness HTTP API', () => {
 
   it('redacts schedule-claims store errors before warning logs and returns a generic error', async () => {
     const warnings: string[] = [];
+    const skLive = 'sk_live_51ABCDEFGHIJKLMN0123456789';
+    const jsonSecret = 'api_json_secret_123456';
+    const digestResponse = 'api_digest_response_123456';
+    const digestNonce = 'api_digest_nonce_123456';
+    const digestCnonce = 'api_digest_cnonce_123456';
     const store = {
       listAuxiliaryStates: async () => {
         throw new Error(
           'dial postgres://admin:secretpw@db.internal:5432/db\r\n'
-          + 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456',
+          + `Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456 ${skLive} `
+          + `{"token":"a\\"${jsonSecret}"} `
+          + `Authorization: Digest username="u", response="${digestResponse}", `
+          + `nonce="${digestNonce}", cnonce="${digestCnonce}"`,
         );
       },
     } as unknown as DurableCoordinationStore;
@@ -244,8 +252,14 @@ describe('cluster observability and readiness HTTP API', () => {
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).not.toContain('secretpw');
     expect(warnings[0]).not.toContain('abcdefghijklmnopqrstuvwxyz123456');
+    expect(warnings[0]).not.toContain(skLive);
+    expect(warnings[0]).not.toContain(jsonSecret);
+    expect(warnings[0]).not.toContain(digestResponse);
+    expect(warnings[0]).not.toContain(digestNonce);
+    expect(warnings[0]).not.toContain(digestCnonce);
     expect(warnings[0]).not.toMatch(/[\r\n]/);
     expect(warnings[0]).toContain('[REDACTED]');
+    expect(warnings[0].length).toBeLessThanOrEqual(280);
   });
 
   it('never resolves the lazy versionTag thunk for paths outside /api/cluster/*', async () => {

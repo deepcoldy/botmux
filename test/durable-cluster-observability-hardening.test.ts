@@ -349,6 +349,41 @@ describe('durable-cluster-observability hardening', () => {
       expect(longOut.endsWith('...')).toBe(true);
     });
 
+    it('redacts underscore token prefixes, escaped JSON quotes, Digest parameters, and long userinfo', () => {
+      const skLive = 'sk_live_51ABCDEFGHIJKLMN0123456789';
+      const skTest = 'sk_test_51ABCDEFGHIJKLMN0123456789';
+      const jsonSecret = 'escaped_json_secret_123456';
+      const digestResponse = 'digest-response-secret-123456';
+      const digestNonce = 'digest-nonce-secret-123456';
+      const digestCnonce = 'digest-cnonce-secret-123456';
+
+      const cases = [
+        `provider rejected ${skLive}`,
+        `provider rejected ${skTest}`,
+        `{"token":"a\\"${jsonSecret}"}`,
+        `Authorization: Digest username="alice", response="${digestResponse}", nonce="${digestNonce}", cnonce="${digestCnonce}"`,
+        `Authorization: Digest response="${digestResponse}"; nonce="${digestNonce}"; cnonce="${digestCnonce}"`,
+      ];
+      for (const input of cases) {
+        const out = redactObservabilityDiagnostic(input, 2_000);
+        expect(out).not.toContain(skLive);
+        expect(out).not.toContain(skTest);
+        expect(out).not.toContain(jsonSecret);
+        expect(out).not.toContain(digestResponse);
+        expect(out).not.toContain(digestNonce);
+        expect(out).not.toContain(digestCnonce);
+        expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f-\x9f]/);
+        expect(out).toContain('[REDACTED]');
+      }
+
+      const longPassword = 'p'.repeat(600);
+      const longUserinfo = `postgres://user:${longPassword}@db.internal:5432/db`;
+      const longOut = redactObservabilityDiagnostic(longUserinfo, 800);
+      expect(longOut).not.toContain('p'.repeat(100));
+      expect(longOut).toContain('postgres://[REDACTED]@db.internal:5432/db');
+      expect(longOut.length).toBeLessThanOrEqual(800);
+    });
+
     it('redacts readiness probe and replica quarantine warnings before invoking onWarn', async () => {
       const probeWarns: string[] = [];
       const probe = createReplicaReadinessProbe({
@@ -405,6 +440,46 @@ describe('durable-cluster-observability hardening', () => {
         expect(warn.length).toBeLessThanOrEqual(240);
       }
       await store.close();
+    });
+
+    it('redacts underscore keys, escaped JSON strings, Digest parameters, and long userinfo at the readiness sink', async () => {
+      const skLive = 'sk_live_51ABCDEFGHIJKLMN0123456789';
+      const jsonSecret = 'readiness_json_secret_123456';
+      const digestResponse = 'readiness_digest_response_123456';
+      const digestNonce = 'readiness_digest_nonce_123456';
+      const digestCnonce = 'readiness_digest_cnonce_123456';
+      const longPassword = 'p'.repeat(600);
+      const warnings: string[] = [];
+      const probe = createReplicaReadinessProbe({
+        coordinationMode: 'primary',
+        replicaId: 'pod-redact',
+        isShuttingDown: () => false,
+        cacheTtlMs: 0,
+        onWarn: message => warnings.push(message),
+        store: {
+          readAuxiliaryState: async () => {
+            throw new Error(
+              `provider rejected ${skLive} {"token":"a\\"${jsonSecret}"} `
+              + `Authorization: Digest username="alice", response="${digestResponse}", `
+              + `nonce="${digestNonce}", cnonce="${digestCnonce}" `
+              + `postgres://user:${longPassword}@db.internal:5432/db`,
+            );
+          },
+        },
+      });
+
+      await expect(probe.check()).resolves.toMatchObject({ status: 'unavailable' });
+      expect(warnings).toHaveLength(1);
+      const warning = warnings[0]!;
+      expect(warning).not.toContain(skLive);
+      expect(warning).not.toContain(jsonSecret);
+      expect(warning).not.toContain(digestResponse);
+      expect(warning).not.toContain(digestNonce);
+      expect(warning).not.toContain(digestCnonce);
+      expect(warning).not.toContain('p'.repeat(100));
+      expect(warning).not.toMatch(/[\r\n\x00-\x1f\x7f-\x9f]/);
+      expect(warning).toContain('[REDACTED]');
+      expect(warning.length).toBeLessThanOrEqual(240);
     });
 
     it('tightens sanitizeSectionError to strict error codes and blocks sensitive or punctuated strings', async () => {
