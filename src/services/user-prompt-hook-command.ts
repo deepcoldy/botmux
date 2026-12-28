@@ -62,15 +62,16 @@ export async function runUserPromptHook(): Promise<void> {
       if (isClaudeNativeWakeHook(p, process.env[CLAUDE_NATIVE_WAKE_MARKER])) {
         const { extractNativeWakeNotificationMeta } = await import('../core/background-turn-authority.js');
         const meta = extractNativeWakeNotificationMeta(prompt);
+        // Structural validity is checked before status filtering: a recognized
+        // native wake that is mixed/malformed or has an unanchored block must
+        // be blocked regardless of its status (e.g. status=running outer block
+        // or an ID-less completed envelope). Leaving ids unset would fall
+        // through to the ordinary prompt path and fail open.
+        if (!meta.structureValid) {
+          process.stderr.write('Botmux rejected a malformed background task notification (mixed, unanchored, or ambiguous envelope).\n');
+          process.exit(2);
+        }
         if ((meta.status === 'completed' || meta.status === 'failed') && meta.taskIds.length > 0) {
-          // A recognized terminal wake whose envelope is malformed/mixed or
-          // contains an unanchored block must be blocked before model execution.
-          // Leaving nativeWakeTaskIds unset would fall through to the ordinary
-          // prompt path and fail open, so exit 2 explicitly here.
-          if (!meta.structureValid) {
-            process.stderr.write('Botmux rejected a malformed background task notification (mixed, unanchored, or ambiguous envelope).\n');
-            process.exit(2);
-          }
           nativeWakeTaskIds = meta.taskIds;
         }
       }

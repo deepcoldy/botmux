@@ -506,6 +506,22 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
         prompt: '<task-notification><task-id>fixture-task</task-id><status>completed</status></task-notification>\n'
           + '<task-notification><status>completed</status><result>orphan</result></task-notification>',
       },
+      {
+        name: 'id-less completed envelope',
+        status: 2,
+        prompt: '<task-notification><status>completed</status></task-notification>',
+      },
+      {
+        name: 'running outer with malformed nested envelope',
+        status: 2,
+        prompt: '<task-notification><task-id>fixture-task</task-id><status>running</status><result>\n'
+          + '<task-notification><task-id>foreign</task-id><status>completed</status><result>x</result></task-notification>',
+      },
+      {
+        name: 'valid non-terminal running envelope',
+        status: 0,
+        prompt: '<task-notification><task-id>fixture-task</task-id><status>running</status></task-notification>',
+      },
     ];
     const server = createServer((req, res) => {
       req.resume();
