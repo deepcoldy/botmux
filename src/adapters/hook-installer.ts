@@ -17,6 +17,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  unlinkSync,
 } from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
@@ -1082,7 +1083,11 @@ function installClaudeSettings(
         let previousState: InheritedClaudeEnvState | null = null;
         const stateRead = readFileNoFollowSync(inheritedStatePath);
         if (stateRead.kind === 'symlink') {
-          logger.warn(`[hook] ${inheritedStatePath} 为符号链接，拒绝读取目标并将原子替换`);
+          // The ownership record is needed to propagate deleted shared keys.
+          // Abort before mutating settings or replacing this link: writing a new
+          // record here would lose the previous key set and leave stale env.
+          logger.warn(`[hook] ${inheritedStatePath} 为符号链接，中止本次 Claude env/hook 写入`);
+          return;
         } else if (stateRead.kind === 'file') {
           try {
             const parsedState = JSON.parse(stateRead.content.replace(/^\uFEFF/, '')) as unknown;
@@ -1973,10 +1978,7 @@ function syncGroupedBoardSyncHooks(configPath: string, cliId: string, enabled: b
   if (!enabled) {
     if (grok) {
       try {
-        if (lstatSync(expanded).isSymbolicLink()) {
-          logger.warn(`[hook] ${expanded} 为符号链接，跳过 grok board-sync hook 清理`);
-          return;
-        }
+        lstatSync(expanded);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
         throw err;
@@ -1992,7 +1994,11 @@ function syncGroupedBoardSyncHooks(configPath: string, cliId: string, enabled: b
       const readRes = readFileNoFollowSync(expanded);
       if (readRes.kind === 'symlink') {
         if (!enabled) {
-          logger.warn(`[hook] ${expanded} 为符号链接，跳过 grok board-sync hook 清理`);
+          // Remove only the botmux-owned link. unlink on a symlink never
+          // touches the target, so a user dotfiles/redirect target stays intact
+          // while Grok can no longer follow a stale managed hook through it.
+          unlinkSync(expanded);
+          logger.info(`[hook] Removed Grok board-sync hook symlink → ${expanded}`);
           return;
         }
         logger.warn(`[hook] ${expanded} 为符号链接，拒绝读取目标并将原子替换`);

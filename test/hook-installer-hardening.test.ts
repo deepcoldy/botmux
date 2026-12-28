@@ -94,7 +94,7 @@ async function holdCrossProcessLockAndMutate(
 describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () => {
   const hookCommand = '/usr/bin/node /opt/botmux/dist/cli.js hook claude-code';
 
-  it('replaces symlinked isolated Claude settings and inherited-env state without reading, overwriting, or chmodding targets', () => {
+  it('replaces symlinked isolated Claude settings and creates owner-only inherited state', () => {
     const sharedSettings = join(rootDir, 'global-claude', 'settings.json');
     mkdirSync(dirname(sharedSettings), { recursive: true });
     writeFileSync(sharedSettings, JSON.stringify({
@@ -109,17 +109,11 @@ describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () =>
     writeFileSync(victimSettings, victimSettingsBody, { mode: 0o644 });
     chmodSync(victimSettings, 0o644);
 
-    const victimState = join(rootDir, 'victim-state.json');
-    const victimStateBody = JSON.stringify({ version: 1, keys: ['PER_BOT_ONLY'] });
-    writeFileSync(victimState, victimStateBody, { mode: 0o644 });
-    chmodSync(victimState, 0o644);
-
     const botDir = join(rootDir, 'bot-home', 'claude');
     mkdirSync(botDir, { recursive: true });
     const botSettings = join(botDir, 'settings.json');
     const botState = `${botSettings}.botmux-inherited-env.json`;
     symlinkSync(victimSettings, botSettings);
-    symlinkSync(victimState, botState);
 
     installHook('claude-code', {
       configPath: botSettings,
@@ -127,14 +121,14 @@ describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () =>
       inheritClaudeEnvFrom: sharedSettings,
     }, hookCommand);
 
-    // Symlink leaves were atomically replaced with owner-only regular files.
+    // The settings symlink was atomically replaced; state is created as a regular file.
     expect(lstatSync(botSettings).isSymbolicLink()).toBe(false);
     expect(lstatSync(botState).isSymbolicLink()).toBe(false);
     expect(statSync(botSettings).mode & 0o777).toBe(0o600);
     expect(statSync(botState).mode & 0o777).toBe(0o600);
     expect(statSync(botDir).mode & 0o777).toBe(0o700);
 
-    // Neither victim file was read into bot settings nor modified/chmodded.
+    // The settings target was not read into bot settings or modified/chmodded.
     const writtenSettings = JSON.parse(readFileSync(botSettings, 'utf8'));
     expect(writtenSettings.victimKey).toBeUndefined();
     expect(writtenSettings.env).toEqual({
@@ -143,8 +137,6 @@ describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () =>
     });
     expect(readFileSync(victimSettings, 'utf8')).toBe(victimSettingsBody);
     expect(statSync(victimSettings).mode & 0o777).toBe(0o644);
-    expect(readFileSync(victimState, 'utf8')).toBe(victimStateBody);
-    expect(statSync(victimState).mode & 0o777).toBe(0o644);
   });
 
   it('replaces a symlink whose target already has identical content without chmodding the target', () => {
@@ -162,20 +154,15 @@ describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () =>
     // Isolated parent directory was created owner-only (0700).
     expect(statSync(dirname(referenceSettings)).mode & 0o777).toBe(0o700);
     const exactContent = readFileSync(referenceSettings, 'utf8');
-    const exactStateContent = readFileSync(`${referenceSettings}.botmux-inherited-env.json`, 'utf8');
 
-    // Point a new bot's settings + state symlinks at 0644 victims holding identical content.
+    // Point a new bot's settings symlink at a 0644 victim holding identical content.
     const victimSettings = join(rootDir, 'identical-victim-settings.json');
-    const victimState = join(rootDir, 'identical-victim-state.json');
     writeFileSync(victimSettings, exactContent);
     chmodSync(victimSettings, 0o644);
-    writeFileSync(victimState, exactStateContent);
-    chmodSync(victimState, 0o644);
 
     const botSettings = join(rootDir, 'bot2', 'claude', 'settings.json');
     mkdirSync(dirname(botSettings), { recursive: true });
     symlinkSync(victimSettings, botSettings);
-    symlinkSync(victimState, `${botSettings}.botmux-inherited-env.json`);
 
     installHook('claude-code', {
       configPath: botSettings,
@@ -184,12 +171,10 @@ describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () =>
     }, hookCommand);
 
     expect(lstatSync(botSettings).isSymbolicLink()).toBe(false);
-    expect(lstatSync(`${botSettings}.botmux-inherited-env.json`).isSymbolicLink()).toBe(false);
     expect(statSync(botSettings).mode & 0o777).toBe(0o600);
     expect(statSync(`${botSettings}.botmux-inherited-env.json`).mode & 0o777).toBe(0o600);
-    // Victim files kept their original 0644 mode.
+    // The victim settings file kept its original 0644 mode.
     expect(statSync(victimSettings).mode & 0o777).toBe(0o644);
-    expect(statSync(victimState).mode & 0o777).toBe(0o644);
   });
 
   it('tightens permissions on an existing identical regular isolated settings file via fchmod', () => {
@@ -247,6 +232,42 @@ describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () =>
     expect(statSync(victimSettings).mode & 0o777).toBe(0o644);
     expect(statSync(botSettings).ino).not.toBe(victimIno);
     expect(statSync(botSettings).mode & 0o777).toBe(0o600);
+  });
+
+  it('aborts env reconciliation when inherited-env state is a symlink', () => {
+    const sharedSettings = join(rootDir, 'global-claude', 'settings.json');
+    mkdirSync(dirname(sharedSettings), { recursive: true });
+    writeFileSync(sharedSettings, JSON.stringify({
+      env: { OLD_TOKEN: 'old', SHARED_GONE: 'gone', KEEP: 'keep' },
+    }));
+
+    const settingsPath = join(rootDir, 'state-symlink', 'claude', 'settings.json');
+    installHook('claude-code', {
+      configPath: settingsPath,
+      format: 'claude-settings',
+      inheritClaudeEnvFrom: sharedSettings,
+    }, hookCommand);
+    const settingsBefore = readFileSync(settingsPath, 'utf8');
+    const statePath = `${settingsPath}.botmux-inherited-env.json`;
+
+    const victimState = join(rootDir, 'victim-state.json');
+    const victimStateBody = JSON.stringify({ version: 1, keys: ['OLD_TOKEN', 'SHARED_GONE'] });
+    writeFileSync(victimState, victimStateBody);
+    rmSync(statePath);
+    symlinkSync(victimState, statePath);
+
+    // Shared source removes the old keys; a valid state would reconcile them.
+    writeFileSync(sharedSettings, JSON.stringify({ env: { NEW_TOKEN: 'new', KEEP: 'keep' } }));
+    installHook('claude-code', {
+      configPath: settingsPath,
+      format: 'claude-settings',
+      inheritClaudeEnvFrom: sharedSettings,
+    }, hookCommand);
+
+    // Fail closed before replacing settings or the ownership record.
+    expect(readFileSync(settingsPath, 'utf8')).toBe(settingsBefore);
+    expect(lstatSync(statePath).isSymbolicLink()).toBe(true);
+    expect(readFileSync(victimState, 'utf8')).toBe(victimStateBody);
   });
 
   it('preserves global dotfiles symlink semantics for non-isolated Claude settings', () => {
@@ -310,11 +331,13 @@ describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () =>
     expect(grokBoardDoc.hooks.PostToolUse).toHaveLength(1);
     expect(grokBoardDoc.hooks.Stop).toHaveLength(1);
 
-    // Disable Grok board-sync when the path is swapped back to a symlink: never follow or delete target.
+    // Disable Grok board-sync when the path is a symlink: remove only the
+    // botmux-owned link so Grok cannot follow stale hooks, without touching target.
     rmSync(grokBoardPath);
     const disableVictim = makeVictim('grok-disable', '{"victim":"keep"}');
     symlinkSync(disableVictim, grokBoardPath);
     syncStewardBoardSyncHooks(() => []);
+    expect(existsSync(grokBoardPath)).toBe(false);
     expect(existsSync(disableVictim)).toBe(true);
     expect(readFileSync(disableVictim, 'utf8')).toBe('{"victim":"keep"}');
 
