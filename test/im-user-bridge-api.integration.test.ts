@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { connect as connectNet, type Socket } from 'node:net';
 import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { Session } from '../src/types.js';
@@ -136,6 +137,75 @@ async function awaitWithin<T>(promise: Promise<T>, timeoutMs: number, label: str
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+async function waitForServerConnections(server: Server, expected: number): Promise<void> {
+  const deadline = Date.now() + 1_500;
+  let count = -1;
+  while (Date.now() < deadline) {
+    count = await new Promise<number>((resolve, reject) => {
+      server.getConnections((error, current) => error ? reject(error) : resolve(current));
+    });
+    if (count === expected) return;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw new Error(`server connection count remained ${count}, expected ${expected}`);
+}
+
+interface RawHttpResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  socket: Socket;
+}
+
+/** Sends a deliberately incomplete keep-alive request and resolves only when the server closes the socket. */
+function sendKeepAliveRawRequest(
+  port: number,
+  path: string,
+  headers: Record<string, string>,
+  partialBody: string,
+  contentLength = 200,
+): Promise<RawHttpResponse> {
+  return new Promise<RawHttpResponse>((resolve, reject) => {
+    const socket = connectNet(port, '127.0.0.1');
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const headerEnd = raw.indexOf('\r\n\r\n');
+      if (headerEnd < 0) {
+        reject(new Error('response ended before HTTP headers'));
+        return;
+      }
+      const headerLines = raw.slice(0, headerEnd).split('\r\n');
+      const status = Number(headerLines[0]?.split(' ')[1] ?? 0);
+      const responseHeaders: Record<string, string> = {};
+      for (const line of headerLines.slice(1)) {
+        const colon = line.indexOf(':');
+        if (colon > 0) {
+          responseHeaders[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+        }
+      }
+      resolve({ status, headers: responseHeaders, body: raw.slice(headerEnd + 4), socket });
+    };
+    socket.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    socket.on('close', finish);
+    socket.on('error', reject);
+    const requestHeaders = {
+      host: `127.0.0.1:${port}`,
+      'content-type': 'application/json',
+      'content-length': String(contentLength),
+      connection: 'keep-alive',
+      ...headers,
+    };
+    const requestHead = `POST ${path} HTTP/1.1\r\n`
+      + Object.entries(requestHeaders).map(([name, value]) => `${name}: ${value}`).join('\r\n')
+      + '\r\n\r\n';
+    socket.write(requestHead + partialBody);
+  });
 }
 
 /** Resolves when the given abort signal fires; resolves immediately if already aborted. */
@@ -1554,6 +1624,7 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
 
     let mode: 'stalled_body' | 'late_resolve_after_abort' | 'oversized_stream' = 'stalled_body';
     let cancelledStreams = 0;
+    let cancelledLateBodies = 0;
 
     const dashServer = createServer(async (req, res) => {
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
@@ -1583,7 +1654,16 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
             // Deliberately ignores init.signal until after abort fires, then resolves
             // with a Response — reproduces the old silent `return true` connection hang.
             await waitForSignalAbort(init.signal ?? undefined);
-            return new Response(JSON.stringify({ ok: true }), {
+            const lateBody = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('{"ok":true}'));
+                // Never closes: the late response must still be cancelled after abort.
+              },
+              cancel() {
+                cancelledLateBodies += 1;
+              },
+            });
+            return new Response(lateBody, {
               status: 200,
               headers: { 'content-type': 'application/json' },
             });
@@ -1650,6 +1730,7 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
       expect(resp.status, route.path).toBe(504);
       expect(resp.json, route.path).toMatchObject({ ok: false, error: 'daemon_timeout', code: 'daemon_timeout' });
     }
+    expect(cancelledLateBodies).toBeGreaterThanOrEqual(routes.length);
 
     // 3. Oversized daemon proxy response body fails closed with 502 daemon_response_too_large.
     mode = 'oversized_stream';
@@ -1802,40 +1883,24 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     servers.push(ipcServer);
     const ipcPort = await listen(ipcServer);
 
-    // 1. Slow client sends partial body and stalls: handleSendAsUserRequest must time out with 504 instead of hanging.
+    // 1. Slow client sends partial body and stalls: handler times out with 504 and closes the keep-alive socket.
     useCustomReadBody = false;
     const stalledResp = await awaitWithin(
-      new Promise<{ status: number; json: any }>((resolve, reject) => {
-        const req = httpRequest({
-          host: '127.0.0.1',
-          port: ipcPort,
-          method: 'POST',
-          path: '/api/sessions/sess-slow-body/send-as-user',
-          headers: {
-            'content-type': 'application/json',
-            'content-length': '200',
-          },
-          agent: false,
-        }, (res) => {
-          const chunks: Buffer[] = [];
-          res.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-          res.on('end', () => {
-            const text = Buffer.concat(chunks).toString('utf8');
-            resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : null });
-          });
-          res.on('error', reject);
-        });
-        req.on('error', () => { /* socket may close after server sends 504 */ });
-        req.write('{"text":"stalled');
-        // Deliberately never call req.end() before deadline fires.
-      }),
+      sendKeepAliveRawRequest(
+        ipcPort,
+        '/api/sessions/sess-slow-body/send-as-user',
+        {},
+        '{"text":"stalled',
+      ),
       1_500,
-      'stalled body 504 timeout',
+      'stalled body 504 timeout and keep-alive close',
     );
     expect(stalledResp.status).toBe(504);
-    expect(stalledResp.json.code).toBe('plugin_im_user_bridge_timeout');
+    expect(stalledResp.headers.connection).toBe('close');
+    expect(JSON.parse(stalledResp.body).code).toBe('plugin_im_user_bridge_timeout');
     expect(findSessionHits).toBe(0);
     expect(sendSpy).not.toHaveBeenCalled();
+    await waitForServerConnections(ipcServer, 0);
 
     // 2. Body read consumes the entire sendDeadlineMs budget on the logical clock:
     //    post-body re-arming sees 0 remaining ms and immediately aborts with 504 (never giving a fresh full deadline).
@@ -1889,41 +1954,47 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     adminHeaders.origin = `http://127.0.0.1:${dashPort}`;
 
     const stalledBodyResp = await awaitWithin(
-      new Promise<{ status: number; json: any }>((resolve, reject) => {
-        const req = httpRequest({
-          host: '127.0.0.1',
-          port: dashPort,
-          method: 'POST',
-          path: '/api/im-user-bridge/members',
-          headers: {
-            ...adminHeaders,
-            'content-type': 'application/json',
-            'content-length': '200',
-          },
-          agent: false,
-        }, (res) => {
-          const chunks: Buffer[] = [];
-          res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-          res.on('end', () => {
-            const text = Buffer.concat(chunks).toString('utf8');
-            resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : null });
-          });
-          res.on('error', reject);
-        });
-        req.on('error', () => { /* request may be destroyed after the response */ });
-        req.write('{"sessionId":"sess-1"');
-      }),
+      sendKeepAliveRawRequest(
+        dashPort,
+        '/api/im-user-bridge/members',
+        adminHeaders,
+        '{"sessionId":"sess-1"',
+      ),
       1_500,
-      'Dashboard request-body timeout',
+      'Dashboard request-body timeout and keep-alive close',
     );
     expect(stalledBodyResp.status).toBe(408);
-    expect(stalledBodyResp.json).toMatchObject({ ok: false, code: 'request_timeout' });
+    expect(stalledBodyResp.headers.connection).toBe('close');
+    expect(JSON.parse(stalledBodyResp.body)).toMatchObject({ ok: false, code: 'request_timeout' });
     expect(proxyHits).toBe(0);
+    await waitForServerConnections(dashServer, 0);
+
+    const tooLargeBodyResp = await awaitWithin(
+      sendKeepAliveRawRequest(
+        dashPort,
+        '/api/im-user-bridge/members',
+        adminHeaders,
+        '',
+        1024 * 1024,
+      ),
+      1_500,
+      'oversized request-body close',
+    );
+    expect(tooLargeBodyResp.status).toBe(413);
+    expect(tooLargeBodyResp.headers.connection).toBe('close');
+    expect(JSON.parse(tooLargeBodyResp.body)).toMatchObject({ code: 'body_too_large' });
+    expect(proxyHits).toBe(0);
+    await waitForServerConnections(dashServer, 0);
 
     let disconnectResponse: ServerResponse | undefined;
-    let disconnectHandlerDone: Promise<void> | undefined;
+    let disconnectHandlerDone: Promise<boolean> | undefined;
+    let disconnectBodyReceived!: () => void;
+    const disconnectBodyReceivedPromise = new Promise<void>(resolve => {
+      disconnectBodyReceived = resolve;
+    });
     const disconnectServer = createServer((req, res) => {
       disconnectResponse = res;
+      req.once('data', () => disconnectBodyReceived());
       const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
       disconnectHandlerDone = handleDashboardImUserBridgeHttp(req, res, url, {
         identity: ADMIN_IDENTITY,
@@ -1931,7 +2002,7 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
         ownerOf: () => 'cli_demo_app',
         proxyTimeoutMs: 5_000,
         proxyToDaemon: async () => new Response('{}', { status: 200 }),
-      }).then(() => undefined, () => undefined);
+      });
     });
     servers.push(disconnectServer);
     const disconnectPort = await listen(disconnectServer);
@@ -1953,11 +2024,12 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     });
     disconnectReq.on('error', () => { /* client-side disconnect is expected */ });
     disconnectReq.write('{"sessionId":"sess-1"');
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await awaitWithin(disconnectBodyReceivedPromise, 1_500, 'server received disconnect body');
     disconnectReq.destroy();
 
-    await awaitWithin(disconnectHandlerDone ?? Promise.resolve(), 1_500, 'disconnect body handler');
+    await awaitWithin(disconnectHandlerDone ?? Promise.resolve(true), 1_500, 'disconnect body handler');
     expect(disconnectResponse?.headersSent).toBe(false);
     expect(disconnectResponse?.writableEnded).toBe(false);
+    await waitForServerConnections(disconnectServer, 0);
   });
 });

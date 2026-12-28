@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, request as httpRequest, type Server } from 'node:http';
+import { connect as connectNet, type Socket } from 'node:net';
 import { once } from 'node:events';
 import type { Session } from '../src/types.js';
 import type {
@@ -81,6 +82,50 @@ function httpJson(port: number, opts: {
     });
     req.on('error', reject);
     req.end(rawBody);
+  });
+}
+
+function sendKeepAliveRawRequest(
+  port: number,
+  path: string,
+  partialBody: string,
+  contentLength = 128,
+): Promise<{ status: number; headers: Record<string, string>; body: string; socket: Socket }> {
+  return new Promise((resolve, reject) => {
+    const socket = connectNet(port, '127.0.0.1');
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const headerEnd = raw.indexOf('\r\n\r\n');
+      if (headerEnd < 0) {
+        reject(new Error('response ended before HTTP headers'));
+        return;
+      }
+      const headerLines = raw.slice(0, headerEnd).split('\r\n');
+      const status = Number(headerLines[0]?.split(' ')[1] ?? 0);
+      const headers: Record<string, string> = {};
+      for (const line of headerLines.slice(1)) {
+        const colon = line.indexOf(':');
+        if (colon > 0) headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+      }
+      resolve({ status, headers, body: raw.slice(headerEnd + 4), socket });
+    };
+    socket.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+    socket.on('close', finish);
+    socket.on('error', reject);
+    const request = [
+      `POST ${path} HTTP/1.1`,
+      `Host: 127.0.0.1:${port}`,
+      'Content-Type: application/json',
+      `Content-Length: ${contentLength}`,
+      'Connection: keep-alive',
+      '',
+      '',
+    ].join('\r\n');
+    socket.write(request + partialBody);
   });
 }
 
@@ -426,29 +471,19 @@ describe('imUserBridge v0.2 Dashboard and daemon API behavior', () => {
     deps.reactDeadlineMs = 60;
     const daemonPort = await startDaemonApi(deps);
 
-    const stalledBodyResp = await new Promise<{ status: number; json: any }>((resolve, reject) => {
-      const req = httpRequest({
-        host: '127.0.0.1',
-        port: daemonPort,
-        method: 'POST',
-        path: '/api/sessions/sess-v02/react-as-user',
-        headers: { 'content-type': 'application/json', 'content-length': '128' },
-        agent: false,
-      }, (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-        res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8');
-          resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : null });
-        });
-        res.on('error', reject);
-      });
-      req.on('error', () => { /* expected if server closes socket after 504 */ });
-      req.write('{"messageId":"om_1"');
-    });
+    const stalledBodyResp = await sendKeepAliveRawRequest(
+      daemonPort,
+      '/api/sessions/sess-v02/react-as-user',
+      '{"messageId":"om_1"',
+    );
     expect(stalledBodyResp.status).toBe(504);
-    expect(stalledBodyResp.json).toMatchObject({ ok: false, code: 'plugin_im_user_bridge_timeout' });
+    expect(stalledBodyResp.headers.connection).toBe('close');
+    expect(JSON.parse(stalledBodyResp.body)).toMatchObject({
+      ok: false,
+      code: 'plugin_im_user_bridge_timeout',
+    });
     expect(react).not.toHaveBeenCalled();
+    if (!stalledBodyResp.socket.destroyed) await once(stalledBodyResp.socket, 'close');
 
     const csrfTokens = new ControlCsrfTokens();
     const csrf = csrfTokens.mint(ADMIN_IDENTITY.authSessionId);

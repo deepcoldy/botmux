@@ -223,8 +223,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function writeJson(res: ServerResponse, status: number, body: unknown): void {
+function writeJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  options: { closeConnection?: boolean } = {},
+): void {
   if (res.destroyed || res.headersSent || res.writableEnded) return;
+  if (options.closeConnection) {
+    res.setHeader('connection', 'close');
+  }
   const payload = Buffer.from(JSON.stringify(body), 'utf8');
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -1432,14 +1440,14 @@ export async function handleSendAsUserRequest(
           code: 'plugin_im_user_bridge_timeout',
           error: 'plugin_im_user_bridge_timeout',
           message: '发送超时，已中止本次请求',
-        });
+        }, { closeConnection: true });
         return;
       }
       if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
-        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' }, { closeConnection: true });
         return;
       }
-      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' }, { closeConnection: true });
       return;
     }
 
@@ -1736,14 +1744,14 @@ export async function handleReactAsUserRequest(
           code: 'plugin_im_user_bridge_timeout',
           error: 'plugin_im_user_bridge_timeout',
           message: '表情回应超时，已中止本次请求',
-        });
+        }, { closeConnection: true });
         return;
       }
       if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
-        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' }, { closeConnection: true });
         return;
       }
-      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' }, { closeConnection: true });
       return;
     }
     const parsedInput = parseReactAsUserClientBody(rawBody);
@@ -1912,13 +1920,13 @@ export async function handleImUserBridgeMembersRequest(
           code: 'plugin_im_user_bridge_timeout',
           error: 'plugin_im_user_bridge_timeout',
           message: '成员查询超时',
-        });
+        }, { closeConnection: true });
         return;
       }
       if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
-        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' }, { closeConnection: true });
       } else {
-        writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+        writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' }, { closeConnection: true });
       }
       return;
     }
@@ -2254,14 +2262,14 @@ async function readDashboardJsonBodyWithSize(
         code: 'request_timeout',
         error: 'request_timeout',
         message: '读取请求体超时',
-      });
+      }, { closeConnection: true });
       return { ok: false };
     }
     if (error instanceof BodyTooLargeError) {
-      writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+      writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' }, { closeConnection: true });
       return { ok: false };
     }
-    writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+    writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' }, { closeConnection: true });
     return { ok: false };
   } finally {
     clearTimeout(timer);
