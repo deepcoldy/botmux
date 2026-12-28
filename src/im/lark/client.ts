@@ -2625,16 +2625,21 @@ export async function updateMessage(
   }, maxRateLimitRetries !== undefined ? { maxRateLimitRetries } : undefined);
 }
 
+/** What every card going out as a click's result passes through, whichever way it travels. */
+export function prepareClickedCard(larkAppId: string, card: Record<string, unknown>): Record<string, unknown> {
+  let cardJson = JSON.stringify(card);
+  cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
+  return JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
+}
+
 export async function updateInteractiveCardByToken(
   larkAppId: string,
   token: string,
   card: Record<string, unknown>,
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateInteractiveCardByToken');
-  let cardJson = JSON.stringify(card);
-  cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
-  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
-  const stampedCard = JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
+  const stampedCard = prepareClickedCard(larkAppId, card);
   // A callback token permits at most two delayed updates: one initial request
   // plus one retry. The generic gate default (three retries) can exhaust it.
   return executeWithLarkGate(larkAppId, 'updateInteractiveCardByToken', async () => {

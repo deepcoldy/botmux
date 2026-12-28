@@ -24,6 +24,7 @@ import type { InboxClaim } from '../src/services/durable-coordination.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
 import { OncallPrivateIntakeStore } from '../src/services/oncall-private-intake.js';
 import { serializeByAnchor } from '../src/utils/anchor-serializer.js';
+import { MemoryCardActionProvenanceStore, setCardActionProvenanceStoreForTest, stageCardResponseRebind } from '../src/core/plugins/card-action-provenance.js';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { buildReplyCardFooter, buildCanonicalFinalReplyCard, REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/md-card.js';
 import { listTeamBots } from '../src/services/team-bots-store.js';
@@ -240,6 +241,7 @@ const mockUpdateMessage = vi.fn(async (_larkAppId: string, _messageId: string, _
 const mockUpdateInteractiveCardByToken = vi.fn(async (
   _larkAppId: string, _token: string, _card: Record<string, unknown>,
 ) => {});
+const mockPrepareClickedCard = vi.fn((_larkAppId: string, card: Record<string, unknown>) => ({ ...card, prepared: true }));
 const mockListChatMessages = vi.fn(async () => [] as any[]);
 const mockListChatMessagesUntil = vi.fn(async () => [] as any[]);
 const mockListThreadMessages = vi.fn(async () => [] as any[]);
@@ -279,6 +281,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   replyMessage: (...args: any[]) => mockReplyMessage(...args),
   updateMessage: (...args: any[]) => mockUpdateMessage(...args),
   updateInteractiveCardByToken: (...args: any[]) => mockUpdateInteractiveCardByToken(...args),
+  prepareClickedCard: (...args: any[]) => mockPrepareClickedCard(...args),
   getMessageDetail: (...args: any[]) => mockGetMessageDetail(...args),
   resolveMessageSenderUnionId: mockResolveMessageSenderUnionId,
   resolveUnionIdFromOpenId: (...args: any[]) => mockResolveUnionIdFromOpenId(...args),
@@ -18207,6 +18210,144 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       'text',
     );
     expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  describe('new card in the click ACK', () => {
+    const v2 = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'clicked' }] } };
+    const click = (id: string, extra: Record<string, unknown> = {}) => capturedHandlers['card.action.trigger']({
+      token: `token-${id}`,
+      action: { value: { action: 'custom_in_ack' } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: id },
+      ...extra,
+    });
+
+    it('answers a Card 2.0 result with the prepared card and sends no second update', async () => {
+      handlers.handleCardAction.mockResolvedValue({
+        toast: { type: 'success', content: 'ok' }, card: { type: 'raw', data: v2 },
+      } as any);
+
+      expect(await click('om_in_ack')).toEqual({
+        toast: { type: 'success', content: 'ok' }, card: { type: 'raw', data: { ...v2, prepared: true } },
+      });
+      await new Promise(resolve => setTimeout(resolve, 5));
+      expect(mockUpdateInteractiveCardByToken).not.toHaveBeenCalled();
+      expect(mockUpdateMessage).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, Record<string, unknown>, Record<string, unknown>?]>([
+      ['a handler that asked for a later update', { card: undefined, deferredCard: { type: 'raw', data: v2 } }],
+      ['work after the ACK that writes the card again', { afterAck: () => {} }],
+      ['a caller waiting for the update to be confirmed', { afterCardPatch: () => {} }],
+      ['a shared Card 1.0', { card: { type: 'raw', data: { config: { update_multi: true }, elements: [] } } }],
+      ['a template card', { card: { type: 'template', data: { template_id: 'tpl' } } }],
+      ['the callback shape without context', {}, { context: undefined, message_id: 'om_flat' }],
+    ])('still updates after the ACK for %s', async (name, result, event) => {
+      handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2 }, ...result } as any);
+
+      expect(await click(`om_after_${name.length}`, event)).toEqual({});
+      await vi.waitFor(() => expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledTimes(1));
+    });
+
+    it.each<[string, string | undefined, boolean]>([
+      ['nobody', undefined, true],
+      ['the answering plugin', 'plugin-b', true],
+      ['another plugin', 'plugin-a', false],
+    ])('for a plugin answer on a card owned by %s', async (_name, owner, inAck) => {
+      const messageId = `om_owned_${owner}`;
+      const store = new MemoryCardActionProvenanceStore();
+      setCardActionProvenanceStoreForTest(store);
+      try {
+        if (owner) store.record({ messageId, larkAppId: MY_APP_ID, pluginId: owner, source: 'cli-send' });
+        const provenanceRebindToken = stageCardResponseRebind({ messageId, larkAppId: MY_APP_ID, pluginId: 'plugin-b' });
+        handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2, provenanceRebindToken } } as any);
+
+        expect(await click(messageId)).toEqual(inAck ? { card: { type: 'raw', data: { ...v2, prepared: true } } } : {});
+        // Another plugin keeps the card until Lark confirms the update.
+        expect(store.get(messageId)?.pluginId).toBe(inAck ? 'plugin-b' : 'plugin-a');
+        await vi.waitFor(() => expect(store.get(messageId)?.pluginId).toBe('plugin-b'));
+        expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledTimes(inAck ? 0 : 1);
+      } finally {
+        setCardActionProvenanceStoreForTest(undefined);
+      }
+    });
+
+    it('leaves a card that cannot be prepared to the later update', async () => {
+      mockPrepareClickedCard.mockImplementationOnce(() => { throw new Error('bad card'); });
+      handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2 } } as any);
+
+      expect(await click('om_unprepared')).toEqual({});
+      await vi.waitFor(() => expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledWith(MY_APP_ID, 'token-om_unprepared', v2));
+    });
+
+    it('updates by token when the handler outlives the ACK', async () => {
+      let release!: () => void;
+      handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+        release = () => resolve({ card: { type: 'raw', data: v2 } });
+      }) as any);
+
+      vi.useFakeTimers();
+      try {
+        const call = click('om_slow');
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(await call).toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+        release();
+        await vi.runAllTimersAsync();
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledTimes(1);
+      expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledWith(MY_APP_ID, 'token-om_slow', v2);
+    });
+
+    it.each([[1_500, true], [1_501, false]])('after %i ms of handling, card in the ACK: %s', async (ms, inAck) => {
+      handlers.handleCardAction.mockImplementation((() => new Promise(resolve => {
+        setTimeout(() => resolve({ card: { type: 'raw', data: v2 } }), ms);
+      })) as any);
+
+      vi.useFakeTimers();
+      try {
+        const call = click(`om_took_${ms}`);
+        await vi.advanceTimersByTimeAsync(ms);
+        expect(await call).toEqual(inAck ? { card: { type: 'raw', data: { ...v2, prepared: true } } } : {});
+        await vi.runAllTimersAsync();
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledTimes(inAck ? 0 : 1);
+    });
+
+    it('sends only the toast and the card', async () => {
+      handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2 }, internalNote: 'x' } as any);
+      expect(await click('om_extra')).toEqual({ card: { type: 'raw', data: { ...v2, prepared: true } } });
+    });
+
+    it.each([
+      ['queues behind', { card: { type: 'raw', data: { ...v2, newer: true } } }, 2],
+      ['drops the locked retry of', { ...v2, newer: true }, 1],
+    ])('a second click %s the update of the first', async (_name, second, updates) => {
+      const id = `om_two_clicks_${updates}`;
+      handlers.handleCardAction
+        .mockResolvedValueOnce({ deferredCard: { type: 'raw', data: v2 } } as any)
+        .mockResolvedValueOnce(second as any);
+      mockUpdateInteractiveCardByToken.mockRejectedValueOnce(new Error('msg: [card action is lock], code: 11310'));
+
+      vi.useFakeTimers();
+      try {
+        await click(id, { token: 'first' });
+        await vi.advanceTimersByTimeAsync(500);
+        // A bare card body always travels in the ACK; { card } waits its turn.
+        const answer = await click(id, { token: 'second' });
+        expect(answer).toEqual(updates === 1 ? { card: { type: 'raw', data: second } } : {});
+        await vi.runAllTimersAsync();
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledTimes(updates);
+      if (updates === 2) {
+        expect(mockUpdateInteractiveCardByToken).toHaveBeenLastCalledWith(MY_APP_ID, 'second', { ...v2, newer: true });
+      }
+    });
   });
 
   it.each([

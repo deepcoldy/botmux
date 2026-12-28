@@ -544,6 +544,8 @@ export interface StagedCardRebind {
   larkAppId: string;
   toPluginId: string;
   previousPluginId?: string;
+  /** Another plugin owns the card now, or that could not be read. */
+  takesOver: boolean;
   stagedAtMs: number;
 }
 
@@ -562,8 +564,10 @@ export function stageCardResponseRebind(input: {
     .digest('hex')
     .slice(0, 24)}`;
   let previousPluginId: string | undefined;
+  let takesOver = true;
   try {
     previousPluginId = getCardActionProvenanceStore().get(messageId)?.pluginId;
+    takesOver = previousPluginId !== undefined && previousPluginId !== pluginId;
   } catch (err) {
     logger.warn(`[card-provenance] read previous owner for staged rebind failed: ${(err as Error)?.message ?? String(err)}`);
   }
@@ -573,12 +577,21 @@ export function stageCardResponseRebind(input: {
     larkAppId: input.larkAppId ?? '',
     toPluginId: pluginId,
     ...(previousPluginId ? { previousPluginId } : {}),
+    takesOver,
     stagedAtMs: Date.now(),
   });
   return token;
 }
 
-/** Commit a staged rebind after the real Lark card update succeeded. */
+/** Whether committing would take the card away from another plugin. Only then does the
+ *  commit have to wait for Lark to confirm the update: until it does, that plugin's
+ *  card is still the visible one and its clicks must keep reaching it. */
+export function stagedCardRebindTakesOver(token: string): boolean {
+  return stagedCardRebinds.get(token)?.takesOver ?? true;
+}
+
+/** Commit a staged rebind after the real Lark card update succeeded, or once the
+ *  card is on its way in the click's ACK when it takes over from nobody. */
 export function commitStagedCardRebind(token: string | undefined): void {
   if (!token) return;
   const staged = stagedCardRebinds.get(token);

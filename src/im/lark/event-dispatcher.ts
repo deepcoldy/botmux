@@ -38,7 +38,7 @@ import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admissio
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, findCurrentChatUserMembers, findChatUserMember, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
+import { getChatInfo, findCurrentChatUserMembers, findChatUserMember, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, prepareClickedCard, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import { threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
@@ -70,7 +70,7 @@ import { extractPostListenerText, resolvePostBody, stripBotMentions, stripLeadin
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords, substituteKeywordText } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
-import { commitStagedCardRebind, rollbackStagedCardRebind } from '../../core/plugins/card-action-provenance.js';
+import { commitStagedCardRebind, rollbackStagedCardRebind, stagedCardRebindTakesOver } from '../../core/plugins/card-action-provenance.js';
 import { recordSubstituteRoute, type SubstituteRouteReason } from '../../services/substitute-route-audit.js';
 import { emitHookEvent, runGroupJoinCommand } from '../../services/hook-runner.js';
 import { isTraeLoginCallbackEvent } from '../../services/trae-login-message.js';
@@ -1871,6 +1871,7 @@ const CARD_ACTION_TIMEOUT = Symbol('card-action-timeout');
 const cardActionInFlight = new Set<string>();
 /** The newest update still under way for a clicked card, by app and message. */
 const latestCardUpdates = new Map<string, symbol>();
+const CARD_IN_ACK_MAX_MS = 1_500;
 const CARD_ACTION_LOCK_RETRY_MS = 1_000;
 
 function cardActionMessageId(data: any): string | undefined {
@@ -1959,6 +1960,37 @@ function cardActionKey(larkAppId: string, data: any): string {
     // in-flight dedupe key that drops the second click.
     bundleId: value?.bundleId,
   })}`;
+}
+
+/** Put the new card in the click's own ACK when it can go there. Lark then swaps the
+ *  card in one step; an update sent after the ACK is a second request, refused while
+ *  the click still holds the card locked. Left to that later update: a handler slow
+ *  enough that the ACK may miss Lark's 3 s limit, a card with an earlier click's update
+ *  still on its way (it would land on top of this one), results that
+ *  write the card again after the ACK or need the update confirmed (a plugin replacing
+ *  another plugin's card does), cards other than Card 2.0 (their audience needs working
+ *  out), and the older callback shape without `context`. A handler that must stay out
+ *  of the ACK returns `deferredCard`. */
+function cardInAck(larkAppId: string, data: any, result: any, elapsedMs: number): any | undefined {
+  const card = result?.card;
+  if (card?.type !== 'raw' || card.data?.schema !== '2.0') return undefined;
+  if (result.deferredCard || typeof result.afterAck === 'function' || typeof result.afterCardPatch === 'function') return undefined;
+  const messageId = data?.context?.open_message_id;
+  if (!messageId || elapsedMs > CARD_IN_ACK_MAX_MS || latestCardUpdates.has(`${larkAppId}:${messageId}`)) return undefined;
+  const { provenanceRebindToken: rebindToken, ...envelope } = card;
+  if (rebindToken !== undefined && stagedCardRebindTakesOver(rebindToken)) return undefined;
+  try {
+    const answer = {
+      ...(result.toast ? { toast: result.toast } : {}),
+      card: { ...envelope, data: prepareClickedCard(larkAppId, card.data) },
+    };
+    commitStagedCardRebind(rebindToken);
+    return answer;
+  } catch (err) {
+    // The click itself succeeded; the later update tries again and reports what is wrong.
+    logger.debug(`[card-action] new card left out of the ACK: ${err}`);
+    return undefined;
+  }
 }
 
 function shapeCardActionResult(result: any): any {
@@ -2165,6 +2197,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
   let timedOut = false;
   let deferredCardUpdateScheduled = false;
   let afterAckScheduled = false;
+  const startedAt = Date.now();
   let rawWork: Promise<any>;
   try {
     rawWork = Promise.resolve(handlers.handleCardAction(data, larkAppId));
@@ -2172,8 +2205,10 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
     rawWork = Promise.reject(err);
   }
   const work = rawWork
-    .then(shapeCardActionResult)
+    .then(result => (timedOut ? undefined : cardInAck(larkAppId, data, result, Date.now() - startedAt)) ?? shapeCardActionResult(result))
     .then(result => {
+      // An earlier click's retry must not put its older card back over the one in this ACK.
+      if (result?.card) latestCardUpdates.delete(`${larkAppId}:${cardActionMessageId(data)}`);
       if (!result?.deferredCard && typeof result?.afterAck !== 'function' && typeof result?.afterCardPatch !== 'function') return result;
       // ACK the callback before patching. If we await message.patch here, Lark
       // applies the callback completion after the API patch and can restore the
