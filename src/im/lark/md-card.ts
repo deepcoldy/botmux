@@ -1609,7 +1609,12 @@ function stripLeadingColumns(line: string, columns: number): string {
       index++;
     } else if (ch === '\t') {
       const next = (Math.floor(column / 4) + 1) * 4;
-      if (next > columns) break;
+      if (next > columns) {
+        // The target column lies inside this tab. Keep the residual columns
+        // as spaces instead of leaving the whole tab, which would undo the
+        // dedent for the rest of the line.
+        return ' '.repeat(next - columns) + line.slice(index + 1);
+      }
       column = next;
       index++;
     } else {
@@ -1639,6 +1644,31 @@ function dedentMarkdownFragment(text: string): string {
   return lines
     .map(line => (line.trim() === '' ? line : stripLeadingColumns(line, columns)))
     .join('\n');
+}
+
+const LIST_MARKER_PREFIX = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+
+/** Return a list marker that shares a line with a block (for example a table).
+ *  The block token map only covers its own lines, so the marker must be
+ *  emitted separately to keep ordered-list numbering in the card. */
+function leadingListMarker(line: string): string | null {
+  const match = LIST_MARKER_PREFIX.exec(line);
+  if (!match) return null;
+  const marker = dedentMarkdownFragment(match[0]).trim();
+  return marker || null;
+}
+
+/** Remove a list marker prefix from the first line of a lifted quote. Quotes
+ *  that start on the same line as their list marker otherwise re-enter the
+ *  same list/quote node after dedenting and recurse without shrinking. */
+function stripListMarkerBeforeQuote(source: string): string {
+  const firstLineEnd = source.indexOf('\n');
+  const firstLine = firstLineEnd === -1 ? source : source.slice(0, firstLineEnd);
+  if (!LIST_MARKER_PREFIX.test(firstLine)) return source;
+  const quoteStart = firstLine.indexOf('>');
+  if (quoteStart < 0) return source;
+  const rest = firstLineEnd === -1 ? '' : source.slice(firstLineEnd + 1);
+  return firstLine.slice(quoteStart) + (rest ? `\n${rest}` : '');
 }
 
 /**
@@ -2128,8 +2158,10 @@ function buildMarkdownElements(
           flushBuf();
           // Strip the list-item indent so the quote starts at column 0; the
           // recursive build also lifts fences/tables nested in the quote.
-          const quoteSource = dedentMarkdownFragment(
-            sliceLines(lines, [code.map[0], code.map[1]]),
+          const quoteSource = stripListMarkerBeforeQuote(
+            dedentMarkdownFragment(
+              sliceLines(lines, [code.map[0], code.map[1]]),
+            ),
           );
           if (quoteSource.trim()) {
             elements.push(...buildMarkdownElements(quoteSource, layoutBudget, { liftedQuote: true }));
@@ -2140,14 +2172,19 @@ function buildMarkdownElements(
         }
         if (liftNestedBlocks && code.type === 'table_open' && code.map) {
           const tableEnd = findMatchingClose(tokens, nested);
-          pushSourceSlice(startLine, code.map[0]);
-          flushBuf();
           const tableElement = buildTableFromTokens(tokens.slice(nested, tableEnd + 1));
+          pushSourceSlice(startLine, code.map[0]);
           if (tableElement) {
+            const tableFirstLine = lines[code.map[0]] ?? '';
+            const listMarker = leadingListMarker(tableFirstLine);
+            if (listMarker) buf.push(listMarker);
+            flushBuf();
             elements.push(tableElement);
           } else {
             // Never drop table content when the token stream cannot yield a
-            // native widget: emit the dedented source as prose.
+            // native widget: flush surrounding prose first, then emit the
+            // dedented source (including its list marker) as prose.
+            flushBuf();
             const fallback = dedentMarkdownFragment(
               sliceLines(lines, [code.map[0], code.map[1]]),
             );

@@ -537,6 +537,50 @@ describe('buildCardBodyElements', () => {
       expect(indentedCodeBlocks(out)).toHaveLength(0);
     });
 
+    it.each([
+      ['bullet', '- > Quote on the marker line\n- next'],
+      ['ordered', '1. > Quote on the marker line\n2. next'],
+      ['nested', '- Outer\n  - > Quote on the marker line\n  - next'],
+    ])('lifts a quote that shares its list marker (%s)', (_label, input) => {
+      const out = buildCardBodyElements(input);
+      const contents = markdownContents(out);
+
+      expect(contents.filter(content => content === '> Quote on the marker line'))
+        .toHaveLength(1);
+      expect(contents.join('\n')).toContain('next');
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('keeps a nested list when a tab crosses the dedent boundary', () => {
+      const input = '- Outer\n  > Quote\n  - B\n\t  - C';
+      const out = buildCardBodyElements(input);
+      const suffix = markdownContents(out)
+        .find(content => content.includes('- B') && content.includes('- C'));
+
+      expect(suffix).toBe('- B\n    - C');
+      expect(parser.parse(suffix!, {}).some(token => token.type === 'bullet_list_open'))
+        .toBe(true);
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('preserves ordered markers for tables sharing the marker line', () => {
+      const input = [
+        '1. | A |',
+        '   | - |',
+        '   | x |',
+        '2. | B |',
+        '   | - |',
+        '   | y |',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+
+      expect(out.map(element => element.tag))
+        .toEqual(['markdown', 'table', 'markdown', 'table']);
+      expect(markdownContents(out)).toEqual(['1.', '2.']);
+      expect(out.filter(element => element.tag === 'table')
+        .map(element => element.rows)).toEqual([[{ c0: 'x' }], [{ c0: 'y' }]]);
+    });
+
     it('lifts a native table nested inside a list item', () => {
       const input = [
         '- Item A',
