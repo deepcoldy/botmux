@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import { peekCardSnapshotRevision } from '../src/dashboard/session-history-card-cache.js';
+import { peekCardSnapshotRevision, peekCardSnapshotWriteRevision, recordResolvedCardSnapshot } from '../src/dashboard/session-history-card-cache.js';
 
 function loadDispatcherSeams(): {
   shapeCardActionResult: (result: any) => any;
@@ -55,6 +55,7 @@ function loadDispatcherSeams(): {
     latestCardUpdates: new Map(),
     CARD_ACTION_LOCK_RETRY_MS: 20,
     peekCardSnapshotRevision,
+    peekCardSnapshotWriteRevision,
     commitStagedCardRebind: calls.commitRebind,
     rollbackStagedCardRebind: calls.rollbackRebind,
   };
@@ -125,6 +126,35 @@ describe('card action deferred update routing', () => {
     expect(seams.calls.token.mock.calls).toEqual([['app', 'callback-token', card], ['app', 'callback-token', card]]);
     expect((seams.calls as any).commitRebind).toHaveBeenCalledWith('prb_lock');
     expect((seams.calls as any).rollbackRebind).not.toHaveBeenCalled();
+  });
+
+  it('does not cancel the lock retry for a resolved-only Dashboard history backfill', async () => {
+    const seams = loadDispatcherSeams();
+    seams.calls.token.mockRejectedValueOnce(new Error('msg: [card action is lock], code: 11310'));
+    const messageId = 'om_history_backfill_during_lock';
+    const data = { ...click, context: { open_message_id: messageId } };
+    const card = { schema: '2.0', body: { elements: [] } };
+
+    vi.useFakeTimers();
+    try {
+      const pending = seams.patchTimedOutCardActionResult('app', data, {
+        deferredCard: { type: 'raw', data: card },
+      }).then(() => undefined as unknown, err => err as unknown);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seams.calls.token).toHaveBeenCalledTimes(1);
+
+      const expectedRevision = peekCardSnapshotRevision(messageId);
+      expect(recordResolvedCardSnapshot(messageId, JSON.stringify({
+        schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'history' }] },
+      }), { messageUpdateTime: 100 }, expectedRevision)).toBe(true);
+      expect(peekCardSnapshotRevision(messageId)).not.toBe(expectedRevision);
+
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await pending).toBeUndefined();
+      expect(seams.calls.token).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('gives up after the second lock refusal, and never retries another 11310', async () => {

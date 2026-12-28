@@ -140,9 +140,13 @@ export class SessionHistoryCardCache {
   private readonly cardIdToMessageId = new Map<string, string>();
   private totalBytes = 0;
   private revisionCounter = 0;
+  private writeRevisionCounter = 0;
   /** Last revision per message, retained independently of the payload entry.
    *  Metadata is bounded and fail-closed if its own LRU slot is reclaimed. */
   private readonly revisions = new Map<string, number>();
+  /** Intentional card writes/invalidations only. Resolved history backfills must
+   *  not look like a newer remote write to an in-flight callback retry. */
+  private readonly writeRevisions = new Map<string, number>();
   /**
    * App/chat metadata of the most recently invalidated snapshot per message.
    * Captured before the payload is dropped so the card-invalidate observation
@@ -209,6 +213,7 @@ export class SessionHistoryCardCache {
     }
     this.removePayload(messageId);
     this.rememberRevision(messageId, ++this.revisionCounter);
+    this.rememberWriteRevision(messageId, ++this.writeRevisionCounter);
   }
 
   private evictIfNeeded(): void {
@@ -242,6 +247,17 @@ export class SessionHistoryCardCache {
       const oldest = this.revisions.keys().next().value;
       if (oldest === undefined) break;
       this.revisions.delete(oldest);
+    }
+  }
+
+  private rememberWriteRevision(messageId: string, revision: number): void {
+    this.writeRevisions.delete(messageId);
+    this.writeRevisions.set(messageId, revision);
+    const cap = this.maxEntries * 2;
+    while (this.writeRevisions.size > cap) {
+      const oldest = this.writeRevisions.keys().next().value;
+      if (oldest === undefined) break;
+      this.writeRevisions.delete(oldest);
     }
   }
 
@@ -289,6 +305,19 @@ export class SessionHistoryCardCache {
     // first generation remains 0 for compatibility with the existing protocol.
     const revision = this.revisionCounter++;
     this.rememberRevision(messageId, revision);
+    return revision;
+  }
+
+  /** Monotonic intentional-write generation for card-action retry fencing.
+   *  Unlike peekRevision(), resolved-only history writes never advance it. */
+  peekWriteRevision(messageId: string): number {
+    const known = this.writeRevisions.get(messageId);
+    if (known !== undefined) {
+      this.rememberWriteRevision(messageId, known);
+      return known;
+    }
+    const revision = this.writeRevisionCounter++;
+    this.rememberWriteRevision(messageId, revision);
     return revision;
   }
 
@@ -368,6 +397,7 @@ export class SessionHistoryCardCache {
     };
     this.entries.set(messageId, stored);
     this.rememberRevision(messageId, stored.rev);
+    if (mode === 'action') this.rememberWriteRevision(messageId, ++this.writeRevisionCounter);
     this.totalBytes += bytes;
     if (mergedCardId) {
       this.cardIdToMessageId.delete(mergedCardId);
@@ -437,6 +467,7 @@ export class SessionHistoryCardCache {
     this.entries.clear();
     this.cardIdToMessageId.clear();
     this.revisions.clear();
+    this.writeRevisions.clear();
     this.invalidationMeta.clear();
     this.totalBytes = 0;
   }
@@ -609,6 +640,14 @@ export function recordCardSnapshot(
 export function peekCardSnapshotRevision(messageId: string): number {
   try {
     return sessionHistoryCardCache.peekRevision(messageId);
+  } catch {
+    return 0;
+  }
+}
+
+export function peekCardSnapshotWriteRevision(messageId: string): number {
+  try {
+    return sessionHistoryCardCache.peekWriteRevision(messageId);
   } catch {
     return 0;
   }

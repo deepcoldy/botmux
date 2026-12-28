@@ -249,7 +249,7 @@ import {
 } from '../../services/bot-loop-breaker.js';
 import { resolveBotLoopBreaker } from '../../core/bot-loop-breaker-config.js';
 import { readGlobalConfig } from '../../global-config.js';
-import { peekCardSnapshotRevision } from '../../dashboard/session-history-card-cache.js';
+import { peekCardSnapshotWriteRevision } from '../../dashboard/session-history-card-cache.js';
 import { observeSessionHistoryLive } from '../../dashboard/session-history-live-bridge.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
@@ -2024,7 +2024,7 @@ function serializeRawCardForPatch(cardData: any): string | undefined {
 async function updateClickedCardByToken(larkAppId: string, data: any, token: string, card: Record<string, unknown>): Promise<void> {
   const messageId = cardActionMessageId(data);
   const key = `${larkAppId}:${messageId ?? token}`;
-  const revision = messageId && peekCardSnapshotRevision(messageId);
+  const revision = messageId && peekCardSnapshotWriteRevision(messageId);
   const attempt = Symbol(key);
   latestCardUpdates.set(key, attempt);
   try {
@@ -2034,7 +2034,7 @@ async function updateClickedCardByToken(larkAppId: string, data: any, token: str
     if (!cardActionPatchErrorDetail(err).includes('card action is lock')) throw err;
     await new Promise(resolve => setTimeout(resolve, CARD_ACTION_LOCK_RETRY_MS));
     if (latestCardUpdates.get(key) !== attempt) throw err;
-    if (messageId && peekCardSnapshotRevision(messageId) !== revision) throw err;
+    if (messageId && peekCardSnapshotWriteRevision(messageId) !== revision) throw err;
     await updateInteractiveCardByToken(larkAppId, token, card);
   } finally {
     if (latestCardUpdates.get(key) === attempt) latestCardUpdates.delete(key);
