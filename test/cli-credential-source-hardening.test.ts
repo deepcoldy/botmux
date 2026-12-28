@@ -204,7 +204,7 @@ describe('symlink and intermediate directory confinement', () => {
       willReattachPersistent: false,
       sourceDir,
       sourceFiles: { '.credentials.json': VALID_CRED },
-      state: { sourceIdentity: 'null', hasPrimaryApiKey: false, commit: () => {} },
+      state: { sourceIdentity: 'null', hasPrimaryApiKey: false, verifyStateDir: () => {}, commit: () => {} },
       claudeDataDir,
       provisionLock: join(botDir, 'locks', 'bot.provision'),
       sandboxRequested: false,
@@ -238,7 +238,7 @@ describe('symlink and intermediate directory confinement', () => {
       willReattachPersistent: false,
       sourceDir,
       sourceFiles: { '.credentials.json': VALID_CRED },
-      state: { sourceIdentity: 'null', hasPrimaryApiKey: false, commit: () => {} },
+      state: { sourceIdentity: 'null', hasPrimaryApiKey: false, verifyStateDir: () => {}, commit: () => {} },
       claudeDataDir: linkedClaudeDir,
       provisionLock: join(botDir, 'locks', 'bot.provision'),
       sandboxRequested: false,
@@ -254,6 +254,50 @@ describe('symlink and intermediate directory confinement', () => {
     })).toThrow(/not a real directory/);
 
     expect(securityCalls).toEqual([]);
+  });
+
+  it('does not publish credentials when the state directory is swapped before cold provision', () => {
+    const sourceDir = makeTempDir();
+    mkdirSync(join(sourceDir, 'claude'));
+    writeFileSync(join(sourceDir, 'claude', '.credentials.json'), VALID_CRED);
+    writeFileSync(join(sourceDir, 'claude', '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'b@b' } }));
+
+    const botRoot = makeTempDir();
+    const claudeDir = join(botRoot, 'claude');
+    mkdirSync(claudeDir);
+    const statePath = join(claudeDir, '.claude.json');
+    writeFileSync(statePath, JSON.stringify({ projects: { '/safe': {} } }));
+
+    const state = planClaudeAccountStateReconciliation(statePath, sourceDir);
+
+    // Replace the state/credential directory with a different real directory
+    // after preflight planning but before the full cold provision.
+    const replacementDir = join(botRoot, 'claude-replacement');
+    mkdirSync(replacementDir);
+    renameSync(claudeDir, join(botRoot, 'claude-original'));
+    renameSync(replacementDir, claudeDir);
+
+    const securityCalls: string[][] = [];
+    expect(() => provisionClaudeCredentialSourceForColdSpawn({
+      willReattachPersistent: false,
+      sourceDir,
+      sourceFiles: { '.credentials.json': VALID_CRED },
+      state,
+      claudeDataDir: claudeDir,
+      provisionLock: join(botRoot, 'locks', 'bot.provision'),
+      sandboxRequested: false,
+      larkAppId: 'cli_test',
+      log: () => {},
+      keychain: {
+        platform: 'darwin',
+        run: (args) => { securityCalls.push(args); return { status: 44 }; },
+      },
+    })).toThrow(/changed during reconciliation/);
+
+    // The identity check runs before keychain purge and credential writes.
+    expect(securityCalls).toEqual([]);
+    expect(readdirSync(claudeDir)).toEqual([]);
+    expect(existsSync(join(claudeDir, '.credentials.json'))).toBe(false);
   });
 });
 
@@ -533,20 +577,26 @@ describe('keychain purge boundaries: account validation, iteration cap, budget, 
     expect(res).toMatchObject({ kind: 'failed', service: SERVICE, unreachable: false, preserved: {} });
   });
 
-  it('bounds the deletion loop at the cap plus one absence confirmation under a frozen clock', () => {
+  it('bounds the deletion loop at the cap and confirms with a read-only find', () => {
     let deleteCount = 0;
+    let findCount = 0;
     const res = purgeClaudeKeychainCredential(DIR, {
       platform: 'darwin',
       account: 'alice',
       now: () => 0,
       run: (args) => {
-        if (args[0] === 'find-generic-password') return { status: 0, stdout: ITEM };
+        if (args[0] === 'find-generic-password') {
+          findCount++;
+          // First find is the preflight read; the post-cap find still finds items.
+          return { status: findCount === 1 ? 0 : 0, stdout: ITEM };
+        }
         deleteCount++;
-        return { status: 0 }; // duplicates still remain; the confirmation call also finds one
+        return { status: 0 }; // more duplicates remain
       },
     });
-    // 64 cap deletions + one confirmation probe; the loop must not spin forever.
-    expect(deleteCount).toBe(65);
+    // Exactly 64 mutating deletes; the cap confirmation must be a non-mutating find.
+    expect(deleteCount).toBe(64);
+    expect(findCount).toBe(2);
     expect(res).toMatchObject({
       kind: 'failed',
       service: SERVICE,
@@ -558,17 +608,24 @@ describe('keychain purge boundaries: account validation, iteration cap, budget, 
 
   it('reports deleted when exactly the cap number of keychain items were removed', () => {
     let deleteCount = 0;
+    let findCount = 0;
     const res = purgeClaudeKeychainCredential(DIR, {
       platform: 'darwin',
       account: 'alice',
       now: () => 0,
       run: (args) => {
-        if (args[0] === 'find-generic-password') return { status: 0, stdout: ITEM };
+        if (args[0] === 'find-generic-password') {
+          findCount++;
+          // Preflight read finds the item; post-cap absence check finds none.
+          return findCount === 1 ? { status: 0, stdout: ITEM } : { status: 44 };
+        }
         deleteCount++;
-        return { status: deleteCount >= 65 ? 44 : 0 }; // 64th delete removes the last item; confirm is 44
+        return { status: 0 }; // exactly 64 items, all deleted
       },
     });
-    expect(deleteCount).toBe(65);
+    // No 65th delete is issued: confirmation is read-only.
+    expect(deleteCount).toBe(64);
+    expect(findCount).toBe(2);
     expect(res).toEqual({
       kind: 'deleted',
       service: SERVICE,
@@ -636,7 +693,7 @@ describe('atomic write mode hardening and cold-provision filename validation', (
         willReattachPersistent: false,
         sourceDir,
         sourceFiles: { [badKey]: VALID_CRED },
-        state: { sourceIdentity: 'null', hasPrimaryApiKey: false, commit: () => {} },
+        state: { sourceIdentity: 'null', hasPrimaryApiKey: false, verifyStateDir: () => {}, commit: () => {} },
         claudeDataDir,
         provisionLock: join(root, 'locks', 'bot.provision'),
         sandboxRequested: false,
@@ -686,7 +743,7 @@ describe('atomic write mode hardening and cold-provision filename validation', (
     chmodSync(occupiedDir, 0o700);
   });
 
-  it('refuses publish when the parent directory inode is replaced after the temp file is closed', () => {
+  it('refuses publish and removes a temp renamed into the replacement directory', () => {
     const root = makeTempDir();
     const parent = join(root, 'claude');
     mkdirSync(parent);
@@ -694,16 +751,15 @@ describe('atomic write mode hardening and cold-provision filename validation', (
     const parentMoved = join(root, 'claude-original');
 
     let swapped = false;
-    expect(() => writeFileAtomic0600(dst, 'secret', {
+    expect(() => writeFileAtomic0600(dst, 'secret-token', {
       afterTempClosed: () => {
         const tmpName = readdirSync(parent).find((n) => n.includes('.tmp-'));
         expect(tmpName).toBeTruthy();
-        // Move the original directory (carrying the temp file) aside, replace
-        // the path with a fresh real directory, then move the temp file into it
-        // so a missing rename target would not mask a removed identity check.
+        // Move the original directory aside, replace the path with a fresh real
+        // directory, then move the temp in and rename it to an arbitrary name.
         renameSync(parent, parentMoved);
         mkdirSync(parent);
-        renameSync(join(parentMoved, tmpName!), join(parent, tmpName!));
+        renameSync(join(parentMoved, tmpName!), join(parent, 'renamed-secret'));
         swapped = true;
       },
     })).toThrow(/changed during atomic write/);
@@ -712,10 +768,30 @@ describe('atomic write mode hardening and cold-provision filename validation', (
     // The credential must not be published into the replacement directory.
     expect(existsSync(dst)).toBe(false);
     expect(readdirSync(parent)).not.toContain('.credentials.json');
-    // The secret-bearing temp file must be removed from the replacement
-    // directory instead of being left behind after the refused publish.
-    expect(readdirSync(parent).filter((n) => n.includes('.tmp-'))).toEqual([]);
+    // The secret-bearing temp is removed even after being renamed.
     expect(readdirSync(parent)).toEqual([]);
+  });
+
+  it('removes a temp left in the directory inode moved aside by the swap', () => {
+    const root = makeTempDir();
+    const parent = join(root, 'claude');
+    mkdirSync(parent);
+    const dst = join(parent, '.credentials.json');
+    const parentMoved = join(root, 'claude-original');
+
+    expect(() => writeFileAtomic0600(dst, 'secret-token', {
+      afterTempClosed: () => {
+        // Do not carry the temp into the replacement directory; rename the
+        // whole parent aside and create a fresh directory at the path.
+        renameSync(parent, parentMoved);
+        mkdirSync(parent);
+      },
+    })).toThrow(/changed during atomic write/);
+
+    expect(existsSync(dst)).toBe(false);
+    expect(readdirSync(parent)).toEqual([]);
+    // The held directory fd cleanup reaches the temp in the moved-aside dir.
+    expect(readdirSync(parentMoved)).toEqual([]);
   });
 
   it('does not unlink a foreign file when the swapped parent holds a replaced temp inode', () => {

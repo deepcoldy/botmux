@@ -48,8 +48,8 @@ import { performance } from 'node:perf_hooks';
 import { stripRefreshToken } from '../core/assistant-mode.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
-  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync,
-  writeFileSync, type Stats,
+  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync,
+  renameSync, rmSync, writeFileSync, type Stats,
 } from 'node:fs';
 
 const MAX_CREDENTIAL_FILE_BYTES = 2 * 1024 * 1024;
@@ -406,6 +406,9 @@ export interface ClaudeAccountStateReconciliation {
   readonly sourceIdentity: string;
   /** Whether the actual state carried an API-key login at preflight time. */
   readonly hasPrimaryApiKey: boolean;
+  /** Fail before any credential/keychain mutation if the state directory was
+   *  replaced after planning. */
+  verifyStateDir(): void;
   /** Merge the preflight source identity into the LATEST per-bot state. The
    * source is never reread, so a purge cannot mix account B credentials with
    * account C state (or fail because source state changed mid-purge). */
@@ -474,16 +477,21 @@ export function planClaudeAccountStateReconciliation(statePath: string, sourceDi
   };
   applySourceIdentity(data);
   const body = `${JSON.stringify(data, null, 2)}\n`;
+  const assertStateDirUnchanged = (currentStateDir: Stats): void => {
+    if (stateDirIdentity
+      && (stateDirIdentity.dev !== currentStateDir.dev
+        || stateDirIdentity.ino !== currentStateDir.ino)) {
+      throw new Error(`refusing to write credentials: ${stateDir} changed during reconciliation`);
+    }
+  };
   return {
     sourceIdentity: JSON.stringify(srcAccount ?? null),
     hasPrimaryApiKey,
+    verifyStateDir: () => {
+      assertStateDirUnchanged(assertRealDirectory(stateDir, 'write credentials'));
+    },
     commit: () => {
-      const currentStateDir = assertRealDirectory(stateDir, 'write credentials');
-      if (stateDirIdentity
-        && (stateDirIdentity.dev !== currentStateDir.dev
-          || stateDirIdentity.ino !== currentStateDir.ino)) {
-        throw new Error(`refusing to write credentials: ${stateDir} changed during reconciliation`);
-      }
+      assertStateDirUnchanged(assertRealDirectory(stateDir, 'write credentials'));
       let latestBody = body;
       try {
         const latest = parseJsonObject(readRegularFileNoFollow(statePath, MAX_CLAUDE_STATE_FILE_BYTES));
@@ -631,11 +639,18 @@ export function writeFileAtomic0600(
 ): void {
   const parent = dirname(path);
   const before = assertRealDirectory(parent);
-  const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
-  // O_EXCL creation with 0600 (umask can only narrow it): always private.
-  const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  const tempStat = fstatSync(fd);
+  // Pin the original directory inode so cleanup still reaches the temp file
+  // after the directory is renamed aside or replaced by a symlink.
+  const parentFd = openSync(
+    parent,
+    constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_DIRECTORY ?? 0),
+  );
+  let tempStat: Stats | undefined;
   try {
+    const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+    // O_EXCL creation with 0600 (umask can only narrow it): always private.
+    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    tempStat = fstatSync(fd);
     try {
       writeFileSync(fd, body); // loops until the whole buffer is written
       fchmodSync(fd, 0o600);
@@ -651,43 +666,61 @@ export function writeFileAtomic0600(
     }
     renameSync(tmp, path);
   } catch (e) {
-    try {
-      const current = assertRealDirectory(parent);
-      if (before.dev === current.dev && before.ino === current.ino) {
-        rmSync(tmp, { force: true });
-      } else {
-        // The parent was replaced by a different real directory. The rename was
-        // refused, but our secret-bearing temp file may have been carried into
-        // that directory; remove it only if the random-name path still resolves
-        // to the exact temp inode we created (never through a symlink/foreign file).
-        unlinkOwnTempFile(tmp, tempStat);
+    if (tempStat) {
+      // Clean the temp by inode regardless of a swap or rename: first the
+      // original directory inode via the held fd (covers a renamed-aside dir),
+      // then the path-named directory when it is still a real directory (covers
+      // a temp moved/renamed into the replacement directory). Symlinked parents
+      // are never traversed by path; the fd scan still covers the original inode.
+      cleanupTempByInode(fdDirectoryPaths(parentFd), tempStat);
+      try {
+        assertRealDirectory(parent);
+        cleanupTempByInode([parent], tempStat);
+      } catch {
+        // Parent is a symlink/missing: do not unlink through that path.
       }
-    } catch {
-      // Best-effort cleanup only while the parent path is a real directory;
-      // never mask the original error or unlink through a swapped symlink.
     }
     throw e;
+  } finally {
+    closeSync(parentFd);
   }
 }
 
-/** Remove the temp file only when `tmp` is still a regular file (O_NOFOLLOW)
- *  with the same dev/inode created by this call. Missing or replaced paths are
- *  left untouched. */
-function unlinkOwnTempFile(tmp: string, tempStat: Stats): void {
-  let fd: number;
-  try {
-    fd = openSync(tmp, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    return; // absent, a symlink, or otherwise unreadable: nothing safe to unlink
+/** Directory paths that still reference the opened parent inode even after it
+ *  is renamed: /proc/self/fd on Linux, /dev/fd on macOS (best effort). */
+function fdDirectoryPaths(parentFd: number): string[] {
+  return [`/proc/self/fd/${parentFd}`, `/dev/fd/${parentFd}`];
+}
+
+/** Delete regular files under `dirPaths` whose dev/inode matches the temp
+ *  created by this call, under any current name. Never follows symlinks and
+ *  never touches a different inode. */
+function cleanupTempByInode(dirPaths: string[], tempStat: Stats): void {
+  for (const dirPath of dirPaths) {
+    let names: string[];
+    try {
+      names = readdirSync(dirPath);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      const candidate = join(dirPath, name);
+      let st: Stats;
+      try {
+        st = lstatSync(candidate);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      if (st.dev === tempStat.dev && st.ino === tempStat.ino) {
+        try {
+          rmSync(candidate, { force: true });
+        } catch {
+          // Best effort; never mask the original write error.
+        }
+      }
+    }
   }
-  let ours = false;
-  try {
-    const st = fstatSync(fd);
-    ours = st.dev === tempStat.dev && st.ino === tempStat.ino;
-  } finally {
-    closeSync(fd);
-  }
-  if (ours) rmSync(tmp, { force: true });
 }
 
 /** Throw unless `dir` itself is a real directory, not a symlink. The per-bot
@@ -827,18 +860,19 @@ export function purgeClaudeKeychainCredential(
     if (r.status === 0) {
       count++;
       if (count < MAX_KEYCHAIN_DELETIONS) continue;
-      // Exactly the cap may be the last item(s). One bounded confirmation call
-      // distinguishes "all gone" (44) from "more duplicates remain" (0) so a
-      // fully-cleared keychain is not rejected as though cleanup failed.
-      const confirmLeft = deadline - now();
-      if (confirmLeft <= 0) {
+      // Exactly the cap may be the last item(s). Use a non-mutating read to
+      // distinguish "all gone" (44) from "more duplicates remain" (0); a
+      // further delete could remove the last item while still reporting the
+      // cap failure and would mutate state during the confirmation.
+      const checkLeft = deadline - now();
+      if (checkLeft <= 0) {
         return { kind: 'failed', service, detail: `timed out after ${count} deletion(s)`, unreachable: false, preserved };
       }
-      const confirm = run(['delete-generic-password', '-s', service], confirmLeft);
-      if (confirm.status === SECURITY_ITEM_NOT_FOUND) {
+      const check = run(['find-generic-password', '-s', service, '-w'], checkLeft);
+      if (check.status === SECURITY_ITEM_NOT_FOUND) {
         return { kind: 'deleted', service, count, preserved };
       }
-      if (confirm.status === 0) {
+      if (check.status === 0) {
         return {
           kind: 'failed',
           service,
@@ -847,7 +881,7 @@ export function purgeClaudeKeychainCredential(
           preserved,
         };
       }
-      return { kind: 'failed', service, detail: detail(confirm), unreachable: false, preserved };
+      return { kind: 'failed', service, detail: detail(check), unreachable: false, preserved };
     }
     if (r.status === SECURITY_ITEM_NOT_FOUND && count) return { kind: 'deleted', service, count, preserved };
     return { kind: 'failed', service, detail: detail(r), unreachable: false, preserved };
@@ -1012,6 +1046,10 @@ export function provisionClaudeCredentialSourceForColdSpawn(
   if (opts.willReattachPersistent) return;
   mkdirSync(dirname(opts.provisionLock), { recursive: true, mode: 0o700 });
   withFileLockSync(opts.provisionLock, () => {
+    // Verify the per-bot state directory still has the identity captured at
+    // preflight BEFORE any keychain purge or credential file publication: a
+    // swapped real directory must not receive the copied credentials.
+    opts.state.verifyStateDir();
     const allowedFiles = new Set(CREDENTIAL_SOURCE_LAYOUTS.claude.files);
     const claudeDirResolved = resolve(opts.claudeDataDir);
     const sourceEntries = Object.entries(opts.sourceFiles);
