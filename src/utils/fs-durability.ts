@@ -58,6 +58,19 @@ export function fsyncDirectorySyncPortable(directoryPath: string): void {
   }
 }
 
+/** Strict directory-entry durability for a fail-closed acknowledgement gate.
+ * Unlike the portable best-effort variant, unsupported operation errors are
+ * failures. Windows retains the existing no-POSIX-directory-handle policy. */
+export function fsyncDirectorySyncStrict(directoryPath: string): void {
+  if (process.platform === 'win32') return;
+  const fd = openSync(directoryPath, 'r');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Strictly fsync one regular file. Symlinks/devices are never accepted. */
 export function fsyncRegularFileSync(filePath: string): void {
   const pathStat = lstatSync(filePath);
