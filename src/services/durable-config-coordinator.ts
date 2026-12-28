@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, realpath } from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
+import { open, readFile, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type {
@@ -10,6 +11,7 @@ import type {
   SessionLease,
 } from './durable-coordination.js';
 import { canonicalJson } from '../utils/canonical-input-hash.js';
+import { runWithDurableConfigPathBinding } from '../utils/durable-config-path.js';
 
 const RECORD_TYPE = 'botmux.config.cas';
 const LEGACY_RECORD_VERSION = 1;
@@ -37,6 +39,15 @@ export class DurableConfigBusyError extends Error {
 
   constructor() {
     super('durable_config_busy');
+  }
+}
+
+/** Healthy in-flight reads filled the admission cap; no read has timed out. */
+export class DurableConfigReadCapacityError extends Error {
+  readonly code = 'durable_config_read_capacity';
+
+  constructor() {
+    super('durable_config_read_capacity');
   }
 }
 
@@ -125,7 +136,8 @@ export interface DurableConfigCoordinator {
   run<T>(input: {
     scope: DurableConfigScope;
     path: string;
-    mutation: () => Promise<T>;
+    /** Receives the canonical path whose parent identity was verified in-lease. */
+    mutation: (boundPath: string) => Promise<T>;
     actor?: ConfigActor;
   }): Promise<T>;
   /** Since when timed-out reads have filled their cap and inspections fail
@@ -164,6 +176,7 @@ async function configPathIdentity(
 ): Promise<{
   pathSha256: string;
   lexicalPathSha256: string;
+  canonicalPath: string;
 }> {
   const normalizedPath = resolve(path);
   // Canonicalize only the parent directory. The group-context document may
@@ -175,6 +188,7 @@ async function configPathIdentity(
   return {
     pathSha256: sha256(Buffer.from(canonicalPath, 'utf8')),
     lexicalPathSha256: sha256(Buffer.from(normalizedPath, 'utf8')),
+    canonicalPath,
   };
 }
 
@@ -201,26 +215,91 @@ function parseConfigBytes(scope: DurableConfigScope, bytes: Buffer): unknown {
   return parsed;
 }
 
-async function snapshot(
-  scope: DurableConfigScope,
-  path: string,
-  readBytes: (target: string) => Promise<Buffer> = readFile,
-): Promise<{
-  sha256: string;
-  parsed: unknown;
-}> {
-  let bytes: Buffer;
+type ConfigSnapshot = { sha256: string; parsed: unknown };
+type ReadConfigBytes = (target: string, handle?: FileHandle) => Promise<Buffer>;
+
+function defaultConfigBytes(scope: DurableConfigScope): Buffer {
+  return Buffer.from(scope === 'bots'
+    ? '[]\n'
+    : scope === 'group-context'
+      ? '{"schemaVersion":1,"configs":{}}\n'
+      : '{}\n', 'utf8');
+}
+
+function configSnapshot(scope: DurableConfigScope, bytes: Buffer): ConfigSnapshot {
+  return { sha256: sha256(bytes), parsed: parseConfigBytes(scope, bytes) };
+}
+
+interface StableFileIdentity {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+function stableFileIdentity(value: BigIntStats): StableFileIdentity {
+  return {
+    dev: value.dev,
+    ino: value.ino,
+    size: value.size,
+    mtimeNs: value.mtimeNs,
+    ctimeNs: value.ctimeNs,
+  };
+}
+
+function sameFileIdentity(left: StableFileIdentity | undefined, right: StableFileIdentity | undefined): boolean {
+  if (!left || !right) return left === right;
+  return left.dev === right.dev
+    && left.ino === right.ino
+    && left.size === right.size
+    && left.mtimeNs === right.mtimeNs
+    && left.ctimeNs === right.ctimeNs;
+}
+
+async function statFileIdentity(path: string): Promise<StableFileIdentity | undefined> {
   try {
-    bytes = await readBytes(path);
+    return stableFileIdentity(await stat(path, { bigint: true }));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+async function snapshotBoundToCanonicalPath(input: {
+  scope: DurableConfigScope;
+  path: string;
+  canonicalPath: string;
+  openFile: (path: string) => Promise<FileHandle>;
+  readBytes: ReadConfigBytes;
+  mismatchError: string;
+}): Promise<ConfigSnapshot> {
+  const { scope, path, canonicalPath, openFile, readBytes, mismatchError } = input;
+  const before = await statFileIdentity(canonicalPath);
+  let handle: FileHandle;
+  try {
+    handle = await openFile(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    bytes = Buffer.from(scope === 'bots'
-      ? '[]\n'
-      : scope === 'group-context'
-        ? '{"schemaVersion":1,"configs":{}}\n'
-        : '{}\n', 'utf8');
+    const after = await statFileIdentity(canonicalPath);
+    if (before !== undefined || after !== undefined) throw new Error(mismatchError);
+    return configSnapshot(scope, defaultConfigBytes(scope));
   }
-  return { sha256: sha256(bytes), parsed: parseConfigBytes(scope, bytes) };
+  try {
+    // Read from the opened fd, not by pathname. Comparing only realpath strings
+    // misses A→B→A alias swaps; requiring the pre-read canonical target, the
+    // opened inode, and the post-read canonical target to agree closes that
+    // ambiguity, including same-inode replacement with changed metadata.
+    const opened = stableFileIdentity(await handle.stat({ bigint: true }));
+    const bytes = await readBytes(path, handle);
+    const after = await statFileIdentity(canonicalPath);
+    if (!sameFileIdentity(before, opened) || !sameFileIdentity(opened, after)) {
+      throw new Error(mismatchError);
+    }
+    return configSnapshot(scope, bytes);
+  } finally {
+    await handle.close();
+  }
 }
 
 function configMap(scope: DurableConfigScope, value: unknown): Map<string, unknown> {
@@ -263,9 +342,14 @@ function configMap(scope: DurableConfigScope, value: unknown): Map<string, unkno
 
 function sanitizeAuditPath(path: string): string {
   if (!path) return EMPTY_CHANGED_PATH_PLACEHOLDER;
-  if (path.length <= MAX_CHANGED_PATH_LENGTH) return path;
-  const suffix = `#${sha256(Buffer.from(path, 'utf8')).slice(0, 16)}`;
-  return `${path.slice(0, MAX_CHANGED_PATH_LENGTH - suffix.length)}${suffix}`;
+  // Empty and truncated keys use namespaces that no literal key can produce.
+  // Escape only reserved leading characters so ordinary audit paths stay stable.
+  const literal = path.startsWith('=') || path.startsWith('#') || path.startsWith('<')
+    ? `=${path}`
+    : path;
+  if (literal.length <= MAX_CHANGED_PATH_LENGTH) return literal;
+  const suffix = `:${path.length}:${sha256(Buffer.from(JSON.stringify(path), 'utf8'))}`;
+  return `#${path.slice(0, MAX_CHANGED_PATH_LENGTH - 1 - suffix.length)}${suffix}`;
 }
 
 function changedPaths(scope: DurableConfigScope, before: unknown, after: unknown): string[] {
@@ -474,8 +558,9 @@ export function createDurableConfigCoordinator(input: {
   inspectReadTimeoutMs?: number;
   /** Optional filesystem hooks for deterministic testing of I/O races and hangs. */
   fs?: {
-    readFile?: (path: string) => Promise<Buffer>;
+    readFile?: ReadConfigBytes;
     realpath?: (path: string) => Promise<string>;
+    open?: (path: string) => Promise<FileHandle>;
   };
 }): DurableConfigCoordinator {
   const ownerId = boundedString(input.ownerId, 'ownerId');
@@ -487,7 +572,9 @@ export function createDurableConfigCoordinator(input: {
       || inspectReadTimeoutMs > MAX_INSPECT_READ_TIMEOUT_MS) {
     throw new Error('durable config inspectReadTimeoutMs is invalid');
   }
-  const readBytes = input.fs?.readFile ?? readFile;
+  const readBytes: ReadConfigBytes = input.fs?.readFile
+    ?? (async (target, handle) => handle ? handle.readFile() : readFile(target));
+  const openFile = input.fs?.open ?? (async (target: string) => open(target, 'r'));
   const resolveRealpath = input.fs?.realpath ?? realpath;
   const localTails = new Map<DurableConfigScope, Promise<void>>();
   // In-flight inspect reads (both still within their timeout and timed-out but
@@ -511,9 +598,11 @@ export function createDurableConfigCoordinator(input: {
     return Math.max(timestamp, minTimestamp);
   }
 
+  const stuckReadCapReached = (): boolean => stuckInspectReadTotal >= MAX_STUCK_INSPECT_READS
+    || [...stuckInspectReads.values()].some(count => count >= MAX_STUCK_INSPECT_READS_PER_PATH);
+
   const noteStall = (): void => {
-    const full = stuckInspectReadTotal >= MAX_STUCK_INSPECT_READS
-      || [...stuckInspectReads.values()].some(count => count >= MAX_STUCK_INSPECT_READS_PER_PATH);
+    const full = stuckReadCapReached();
     if (!full) {
       readStalledSince = undefined;
     } else if (readStalledSince === undefined) {
@@ -530,11 +619,18 @@ export function createDurableConfigCoordinator(input: {
     path: string,
     mismatchError = 'durable_config_path_mismatch',
   ): Promise<{
-    identity: { pathSha256: string; lexicalPathSha256: string };
+    identity: { pathSha256: string; lexicalPathSha256: string; canonicalPath: string };
     file: { sha256: string; parsed: unknown };
   }> {
     const beforeIdentity = await configPathIdentity(path, resolveRealpath);
-    const file = await snapshot(scope, path, readBytes);
+    const file = await snapshotBoundToCanonicalPath({
+      scope,
+      path,
+      canonicalPath: beforeIdentity.canonicalPath,
+      openFile,
+      readBytes,
+      mismatchError,
+    });
     const afterIdentity = await configPathIdentity(path, resolveRealpath);
     if (beforeIdentity.pathSha256 !== afterIdentity.pathSha256) {
       throw new Error(mismatchError);
@@ -546,7 +642,8 @@ export function createDurableConfigCoordinator(input: {
     const readKey = resolve(path);
     if ((activeInspectReads.get(readKey) ?? 0) >= MAX_STUCK_INSPECT_READS_PER_PATH
         || activeInspectReadTotal >= MAX_STUCK_INSPECT_READS) {
-      throw new Error('durable_config_read_still_pending');
+      if (stuckReadCapReached()) throw new Error('durable_config_read_still_pending');
+      throw new DurableConfigReadCapacityError();
     }
     incrementCounter(activeInspectReads, readKey);
     activeInspectReadTotal += 1;
@@ -628,11 +725,10 @@ export function createDurableConfigCoordinator(input: {
   return {
     readStalledSince: () => readStalledSince,
     async inspect({ scope, path }): Promise<DurableConfigInspection> {
-      const { pathSha256 } = await boundedInspectRead(path, () => configPathIdentity(path, resolveRealpath));
-      const file = await boundedInspectRead(path, () => snapshot(scope, path, readBytes));
+      const { identity, file } = await boundedInspectRead(path, () => snapshotWithStablePath(scope, path));
       const record = await input.store.readAuxiliaryState(stateKey(scope));
       const current = record ? parseRecord(record, scope) : undefined;
-      return inspection(scope, file.sha256, record, current, pathSha256);
+      return inspection(scope, file.sha256, record, current, identity.pathSha256);
     },
 
     async readCommitted({ scope }): Promise<DurableConfigCommitted> {
@@ -842,19 +938,47 @@ export function createDurableConfigCoordinator(input: {
           let postCommitFailure: string | undefined;
           let postCommitError: unknown;
           try {
-            const postCommitPathBefore = await configPathIdentity(path, resolveRealpath);
-            const postCommitFile = await snapshot(scope, path, readBytes);
-            const postCommitPathAfter = await configPathIdentity(path, resolveRealpath);
-            postCommitFileSha256 = postCommitFile.sha256;
-            if (postCommitPathBefore.pathSha256 !== pathSha256
-                || postCommitPathAfter.pathSha256 !== pathSha256) {
+            const postCommit = await snapshotWithStablePath(
+              scope,
+              path,
+              'durable_config_rebind_current_path_sha_mismatch',
+            );
+            postCommitFileSha256 = postCommit.file.sha256;
+            if (postCommit.identity.pathSha256 !== pathSha256) {
               postCommitFailure = 'durable_config_rebind_current_path_sha_mismatch';
-            } else if (postCommitFile.sha256 !== file.sha256) {
+            } else if (postCommit.file.sha256 !== file.sha256) {
               postCommitFailure = 'durable_config_rebind_content_drift';
             }
           } catch (error) {
-            postCommitFailure = 'durable_config_rebind_post_commit_verification_failed';
-            postCommitError = error;
+            if ((error as Error).message === 'durable_config_rebind_current_path_sha_mismatch') {
+              try {
+                // A same-inode content write also changes stable metadata. Read
+                // the current state once to distinguish that from a real path
+                // switch so rollback records failed_changed with the right hash.
+                const current = await snapshotWithStablePath(
+                  scope,
+                  path,
+                  'durable_config_rebind_current_path_sha_mismatch',
+                );
+                postCommitFileSha256 = current.file.sha256;
+                if (current.identity.pathSha256 !== pathSha256) {
+                  postCommitFailure = 'durable_config_rebind_current_path_sha_mismatch';
+                } else if (current.file.sha256 !== file.sha256) {
+                  postCommitFailure = 'durable_config_rebind_content_drift';
+                } else {
+                  postCommitFailure = 'durable_config_rebind_current_path_sha_mismatch';
+                }
+              } catch (classificationError) {
+                postCommitFailure = 'durable_config_rebind_post_commit_verification_failed';
+                postCommitError = new AggregateError(
+                  [error, classificationError],
+                  'durable_config_rebind_verification_and_classification_failed',
+                );
+              }
+            } else {
+              postCommitFailure = 'durable_config_rebind_post_commit_verification_failed';
+              postCommitError = error;
+            }
           }
           if (postCommitFailure) {
             const rollbackOperationId = randomUUID();
@@ -909,9 +1033,10 @@ export function createDurableConfigCoordinator(input: {
     async run<T>({ scope, path, mutation, actor }: {
       scope: DurableConfigScope;
       path: string;
-      mutation: () => Promise<T>;
+      mutation: (boundPath: string) => Promise<T>;
       actor?: ConfigActor;
     }): Promise<T> {
+      if (mutation.length < 1) throw new Error('durable_config_mutation_path_required');
       const previous = localTails.get(scope) ?? Promise.resolve();
       let releaseLocal!: () => void;
       const localGate = new Promise<void>(resolve => { releaseLocal = resolve; });
@@ -937,9 +1062,10 @@ export function createDurableConfigCoordinator(input: {
         const lease = acquired.lease;
         try {
           const {
-            identity: { pathSha256, lexicalPathSha256 },
+            identity: initialIdentity,
             file: before,
           } = await snapshotWithStablePath(scope, path);
+          const { pathSha256, lexicalPathSha256 } = initialIdentity;
           let record = await input.store.readAuxiliaryState(key);
           let current = record ? parseRecord(record, scope) : undefined;
 
@@ -1032,7 +1158,11 @@ export function createDurableConfigCoordinator(input: {
           let result: T;
           let failure: unknown;
           try {
-            result = await mutation();
+            result = await runWithDurableConfigPathBinding(
+              path,
+              initialIdentity.canonicalPath,
+              () => mutation(initialIdentity.canonicalPath),
+            );
           } catch (error) {
             failure = error;
             result = undefined as T;

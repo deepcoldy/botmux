@@ -34,6 +34,7 @@ export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
  * a future client that adds a setting we don't know about doesn't lose it.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { ProjectScanOptions } from './services/project-scanner.js';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
@@ -46,6 +47,7 @@ import { normalizePluginIdList } from './core/plugins/ids.js';
 import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { assertDurableConfigMutationAllowed } from './services/durable-config-mutation.js';
 import { withFileLockSync } from './utils/file-lock.js';
+import { resolveDurableConfigMutationPath } from './utils/durable-config-path.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
@@ -1403,9 +1405,9 @@ export function globalConfigPath(): string {
   const configured = process.env.BOTMUX_GLOBAL_CONFIG_FILE?.trim();
   if (configured) {
     if (!isAbsolute(configured)) throw new Error('BOTMUX_GLOBAL_CONFIG_FILE must be absolute');
-    return configured;
+    return resolveDurableConfigMutationPath(configured);
   }
-  return join(homedir(), '.botmux', 'config.json');
+  return resolveDurableConfigMutationPath(join(homedir(), '.botmux', 'config.json'));
 }
 
 /** Fail-fast raw readability probe for callers about to run a derived side
@@ -1659,15 +1661,19 @@ export function parseGlobalConfigFromText(jsonText: string): {
 export async function readGlobalConfigDocument(path: string = globalConfigPath()): Promise<{
   raw: Record<string, unknown>;
   config: GlobalConfig;
+  fileSha256: string;
 }> {
-  let text: string;
+  let bytes: Buffer;
   try {
-    text = await readFile(path, 'utf-8');
+    bytes = await readFile(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    text = '{}\n';
+    bytes = Buffer.from('{}\n', 'utf8');
   }
-  return parseGlobalConfigFromText(text);
+  return {
+    ...parseGlobalConfigFromText(bytes.toString('utf8')),
+    fileSha256: createHash('sha256').update(bytes).digest('hex'),
+  };
 }
 
 /** Typed view of the global config. Validates `lang` and executionConcurrency.

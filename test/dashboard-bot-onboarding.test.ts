@@ -97,14 +97,14 @@ const immediateCriticalScopePolling = {
 function installPrimaryBotsMutation(path: string, calls: string[]) {
   vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
   setDurableConfigCoordinator({
-    run: async input => input.mutation(),
+    run: async input => input.mutation(input.path),
   });
   return async <T>(mutation: () => T | Promise<T>): Promise<T> => {
     calls.push(path);
     return runDurableConfigMutation({
       scope: 'bots',
       path,
-      mutation: async () => mutation(),
+      mutation: async _boundPath => mutation(),
     });
   };
 }
