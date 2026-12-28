@@ -643,7 +643,7 @@ import { mergeQoderStartupAuthority, resolveEffectiveQoderPermissionMode } from 
 import { createTurnResultRuntime, setTurnResultRuntime } from './turn-result-runtime.js';
 import { PersistentTurnResultStore } from '../services/persistent-turn-result-store.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
-import { turnResultEnabled, turnResultBinding, turnResultSessionEligible, observeTurnResultTerminal, observeTurnResultDelivery } from './turn-result-session.js';
+import { turnResultEnabled, turnResultBinding, scheduledTurnResultBinding, turnResultSessionEligible, observeTurnResultTerminal, observeTurnResultDelivery } from './turn-result-session.js';
 
 /** A random id minted once per daemon process (this lifetime). Stamped onto
  *  isolated persistent panes so a suspend→resume reattach (same id) is
@@ -37130,6 +37130,18 @@ function setupWorkerHandlers(
         // a later terminal GC once no live structure names it (and always on
         // teardown); a small retention lag beats a fail-closed 77 window.
         collectSessionTurnGarbage(ds);
+        break;
+      }
+      case 'scheduled_wait_cancelled': {
+        if (msg.sessionId !== ds.session.sessionId || !ownsLifecycleMutation()) break;
+        const dispatchAttempt = msg.dispatchAttempt ?? ds.scheduledWaitTurns?.get(msg.turnId);
+        const binding = scheduledTurnResultBinding(ds, msg.turnId, dispatchAttempt);
+        observeTurnResultDelivery(binding,
+          { status: 'unavailable', reason: 'scheduled_wait_cancelled' },
+          { channel: 'im', status: 'suppressed', platform: 'lark', chatId: ds.chatId,
+            messages: [], reason: 'scheduled_wait_cancelled' });
+        ds.scheduledWaitTurns?.delete(msg.turnId);
+        await finishTurnReactions(ds, { turnId: msg.turnId, delivered: false, owns: ownsLifecycleMutation });
         break;
       }
       case 'turn_input_superseded': {

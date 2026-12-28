@@ -82,6 +82,22 @@ export function createTurnResultRuntime(deps: TurnResultRuntimeDeps) {
       }
       return lookup;
     },
+    /** Resolve an already-bound originating attempt for a scheduled continuation.
+     *  Missing exact metadata declines settlement instead of minting a result. */
+    binding(botId: string, sessionId: string, turnId: string, dispatchAttempt?: number): TurnResultBinding | undefined {
+      if (closed || !deps.enabled(botId)) {
+        deps.store.clearBot(botId);
+        return undefined;
+      }
+      const ref = { botId, sessionId, turnId, ...(dispatchAttempt === undefined ? {} : { dispatchAttempt }) };
+      const binding = deps.store.readBinding(ref);
+      if (!binding) return undefined;
+      if (!deps.eligible(binding)) {
+        deps.store.forget(ref);
+        return undefined;
+      }
+      return deps.owns(binding) ? binding : undefined;
+    },
     readContract(botId: string, sessionId: string, turnId: string, dispatchAttempt?: number) {
       if (closed || !deps.enabled(botId)) return undefined;
       return deps.store instanceof PersistentTurnResultStore ? deps.store.readContract({ botId, sessionId, turnId, dispatchAttempt }) : undefined;

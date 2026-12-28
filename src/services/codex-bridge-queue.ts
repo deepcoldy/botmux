@@ -120,6 +120,14 @@ export interface CodexTurnStartEvidence {
   exactUserInputMatch: boolean;
 }
 
+export interface CodexRetiredOneShotScheduleOwner {
+  taskId: string;
+  turnId: string;
+  dispatchAttempt?: number;
+  finalText: string;
+  terminalStatus?: 'completed' | 'failed' | 'ambiguous';
+}
+
 export interface CodexPendingTurn {
   turnId: string;
   dispatchAttempt?: number;
@@ -266,6 +274,8 @@ export interface CodexPendingTurn {
   /** Originating Lark turnId captured when the scheduled task was created, so
    *  future fires route back to that topic even after newer turns or restarts. */
   replyAnchorTurnId?: string;
+  /** Exact originating attempt used by durable result/reaction settlement. */
+  replyAnchorDispatchAttempt?: number;
   /** Previous local/scheduled turn id for zero-prompt reply context inheritance. */
   replyContextTurnId?: string;
   /** For local turns: the user's typed text, surfaced alongside the
@@ -496,6 +506,10 @@ export class CodexBridgeQueue {
     sourceTurnId?: string;
     sourceSessionId?: string;
   }> = [];
+  /** Closed owners survive drainEmittable so a later kill can settle the exact
+   *  original IM attempt. They are consumed only after worker terminal emission. */
+  private closedOneShotScheduleOwners = new Map<string, CodexRetiredOneShotScheduleOwner>();
+  private retiredOneShotScheduleOwners = new Map<string, CodexRetiredOneShotScheduleOwner>();
   private readonly ambiguousSoftNewlineInputs = new WeakSet<NonNullable<CodexBridgeEvent['softNewlineInput']>>();
   /** Drop conflict observed at least once while this input was being ingested.
    * Unlike an ambiguous verdict, this does NOT suppress a later raw-exact retry.
@@ -1040,6 +1054,18 @@ export class CodexBridgeQueue {
       .map(([taskId, turnId]) => ({ taskId, turnId: turnId ?? null }));
   }
 
+  /** Closed one-shot owners retired without a scheduled fire. The worker peeks
+   *  after the original terminal is public, then takes each candidate exactly once. */
+  peekRetiredOneShotScheduleOwners(): readonly CodexRetiredOneShotScheduleOwner[] {
+    return [...this.retiredOneShotScheduleOwners.values()];
+  }
+
+  takeRetiredOneShotScheduleOwner(taskId: string): CodexRetiredOneShotScheduleOwner | undefined {
+    const owner = this.retiredOneShotScheduleOwners.get(taskId);
+    this.retiredOneShotScheduleOwners.delete(taskId);
+    return owner;
+  }
+
   /** Toggle adopt-mode local-turn synthesis. `lowerBoundMs` (typically
    *  Date.now() at adopt-time) protects against a fresh-empty attach
    *  feeding historical user_messages back as "live" local turns. */
@@ -1236,6 +1262,9 @@ export class CodexBridgeQueue {
     const dropped = this.queue.splice(0);
     if (this.collecting && dropped.includes(this.collecting)) this.collecting = null;
     this.bufferedUnmatched = [];
+    this.pendingUnownedOneShotCreations = [];
+    this.closedOneShotScheduleOwners.clear();
+    this.retiredOneShotScheduleOwners.clear();
     this.codexRolloutHandoff = undefined;
     this.recentlyDroppedInputs.length = 0;
     this.droppedUnattachedTurns.length = 0;
@@ -1892,6 +1921,23 @@ export class CodexBridgeQueue {
     }
   }
 
+  private rememberClosedOneShotScheduleOwners(turn: CodexPendingTurn): void {
+    const taskIds = turn.createdOneShotScheduleTaskIds;
+    if (!taskIds?.length || (turn.isLocal && !turn.isScheduled)) return;
+    if (turn.isScheduled && !turn.replyAnchorTurnId) return;
+    const turnId = turn.isScheduled ? turn.replyAnchorTurnId! : turn.turnId;
+    const dispatchAttempt = turn.isScheduled ? turn.replyAnchorDispatchAttempt : turn.dispatchAttempt;
+    for (const taskId of taskIds) {
+      this.closedOneShotScheduleOwners.set(taskId, {
+        taskId, turnId, dispatchAttempt,
+        finalText: turn.finalText ?? '', terminalStatus: turn.terminalStatus,
+      });
+      if (this.closedOneShotScheduleOwners.size > MAX_BUFFERED_UNMATCHED_EVENTS) {
+        this.closedOneShotScheduleOwners.delete(this.closedOneShotScheduleOwners.keys().next().value!);
+      }
+    }
+  }
+
   private claimPendingOneShotCreations(turn: CodexPendingTurn, ev: CodexBridgeEvent): void {
     if (this.pendingUnownedOneShotCreations.length === 0 || turn.finalText !== undefined) return;
     const minTs = (turn.markTimeMs ?? turn.transcriptStartTimeMs ?? ev.timestampMs) - UNMATCHED_REPLAY_WINDOW_MS;
@@ -2029,6 +2075,18 @@ export class CodexBridgeQueue {
     if (ev.kind === 'scheduled_task_retired') {
       const taskId = ev.scheduledTaskId;
       if (!taskId) return;
+      const scheduledTurnNeedsRecovery = this.queue.some(turn =>
+        turn.isScheduled === true && turn.scheduledTaskId === taskId);
+      if (!scheduledTurnNeedsRecovery) {
+        const owner = this.closedOneShotScheduleOwners.get(taskId);
+        if (owner) {
+          this.retiredOneShotScheduleOwners.set(taskId, owner);
+          if (this.retiredOneShotScheduleOwners.size > MAX_BUFFERED_UNMATCHED_EVENTS) {
+            this.retiredOneShotScheduleOwners.delete(this.retiredOneShotScheduleOwners.keys().next().value!);
+          }
+        }
+      }
+      this.closedOneShotScheduleOwners.delete(taskId);
       if (this.pendingUnownedOneShotCreations.length > 0) {
         this.pendingUnownedOneShotCreations = this.pendingUnownedOneShotCreations.filter(
           entry => entry.taskId !== taskId,
@@ -2040,8 +2098,6 @@ export class CodexBridgeQueue {
         turn.createdOneShotScheduleTaskIds = remaining.length > 0 ? remaining : undefined;
       }
       if (this.scheduledTaskAnchors.delete(taskId)) {
-        const scheduledTurnNeedsRecovery = this.queue.some(turn =>
-          turn.isScheduled === true && turn.scheduledTaskId === taskId);
         if (scheduledTurnNeedsRecovery) {
           // The live turn already carries its anchor, but a crash before the
           // post-ingest open-fire checkpoint must still be able to restore it.
@@ -2084,6 +2140,7 @@ export class CodexBridgeQueue {
       }
       const fireId = ev.scheduledFireId || ev.uuid;
       const taskId = ev.scheduledTaskId;
+      if (taskId) this.retiredOneShotScheduleOwners.delete(taskId);
       const recoveryPath = ev.rolloutPath ?? rolloutLinePath(ev.uuid);
       const recoveryOffset = codexBridgeEventRolloutOffset(ev);
       const anchor = taskId && this.scheduledTaskAnchors.has(taskId)
@@ -2503,6 +2560,7 @@ export class CodexBridgeQueue {
         target.terminalErrorCode = ev.terminalErrorCode;
         target.terminalRetryable = ev.terminalRetryable;
         target.terminalErrorSummary = ev.terminalErrorSummary;
+        this.rememberClosedOneShotScheduleOwners(target);
         this.rememberClosedNativeTurn(target);
         this.lastClosedAssistantFinalTimeMs = ev.timestampMs;
         if (this.collecting === target) this.collecting = null;

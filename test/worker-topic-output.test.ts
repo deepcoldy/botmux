@@ -1840,4 +1840,43 @@ describe('explicit reply evidence at the real worker handler', () => {
       },
     });
   });
+
+  it('closes an existing scheduled wait as unavailable without minting a result when its one-shot is cancelled', async () => {
+    sessionStore.init(APP);
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_hand' }];
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: new TurnResultStore(), enabled: () => true, eligible: () => true, owns: () => true,
+    }));
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    ds.workerGeneration = 1;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed', dispatchAttempt: 2, outputDisposition: 'scheduled_wait',
+    });
+    await waitFor(() => ds.scheduledWaitTurns?.get('om_turn_old') === 2);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2)).toEqual({ status: 'not_ready' });
+    expect(ds.pendingAckReactions).toHaveLength(1);
+
+    worker.emit('message', {
+      type: 'scheduled_wait_cancelled', sessionId: ds.session.sessionId, turnId: 'om_turn_old', dispatchAttempt: 2,
+    });
+    await waitFor(() => getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2).status === 'ready');
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2)).toMatchObject({
+      status: 'ready',
+      result: {
+        execution: { status: 'completed' },
+        output: { status: 'unavailable', reason: 'scheduled_wait_cancelled' },
+      },
+    });
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toEqual({ status: 'not_found' });
+    expect(ds.scheduledWaitTurns?.has('om_turn_old')).toBe(false);
+    expect(ds.pendingAckReactions).toEqual([]);
+  });
 });

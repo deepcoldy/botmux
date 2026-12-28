@@ -116,6 +116,9 @@ function createEmitHarness(opts: {
   scope.removePersistedScheduledTaskAnchor = loadWorkerFunction('removePersistedScheduledTaskAnchor', scope);
   scope.syncCronTaskAnchorsToDaemon = loadWorkerFunction('syncCronTaskAnchorsToDaemon', scope);
   scope.restoreScheduledTaskAnchorsOnce = loadWorkerFunction('restoreScheduledTaskAnchorsOnce', scope);
+  scope.emittedOneShotScheduleOriginTerminals = new Set<string>();
+  scope.oneShotScheduleOriginKey = loadWorkerFunction('oneShotScheduleOriginKey', scope);
+  scope.flushRetiredOneShotScheduleOwners = loadWorkerFunction('flushRetiredOneShotScheduleOwners', scope);
   scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
   queue.setScheduledTaskAnchorObserver(
     (taskId, anchor) => {
@@ -1176,6 +1179,112 @@ describe('Antigravity native scheduled turn forwarding', () => {
     expect(isAntigravityOneShotScheduleWaitPlaceholder('已设置 45 秒提醒，到点会把 CI 结论发给你。')).toBe(false);
     expect(isAntigravityOneShotScheduleWaitPlaceholder('CI failed with 2 errors (45s timer scheduled).')).toBe(false);
     expect(isAntigravityOneShotScheduleWaitPlaceholder('需要你确认是否继续合并？（45s timer scheduled）')).toBe(false);
+  });
+
+  it('delivers an English success conclusion instead of treating its timer suffix as wait-only narration', () => {
+    const finalText = 'Waiting for deployment; all 12 checks passed and the release is healthy (45s timer scheduled).';
+    expect(isAntigravityOneShotScheduleWaitPlaceholder(finalText)).toBe(false);
+    expect(isAntigravityOneShotScheduleWaitPlaceholder('Waiting for deployment, all 12 checks succeeded (45s timer scheduled).')).toBe(false);
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true });
+    h.queue.mark('om_english_conclusion', 'Deploy when ready', 1_000);
+    h.queue.ingest([
+      { uuid: 'english-conclusion-user', timestampMs: 1_001, kind: 'user', text: 'Deploy when ready' },
+      { uuid: 'english-conclusion-create', timestampMs: 1_002, kind: 'scheduled_task_created', text: '',
+        scheduledTaskId: 'cid/task-english-conclusion', scheduledOneShot: true },
+      { uuid: 'english-conclusion-final', timestampMs: 1_003, kind: 'assistant_final', text: finalText },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(m => m.type === 'final_output')).toMatchObject([{
+      turnId: 'om_english_conclusion', content: finalText,
+    }]);
+    expect(h.emittedTerminals[0]?.[4]).not.toBe('scheduled_wait');
+  });
+
+  it('uses logical steps and reversed native timestamps to keep an early creation with its real owner instead of a later independent turn', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-time-reverse-'));
+    dirs.push(dir);
+    const taskId = 'cid/task-time-reverse';
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.queue.mark('om_time_reverse_b', 'B request', 1_000, 1);
+    h.queue.ingest([
+      { uuid: 'time-reverse-create', timestampMs: 11_000, logicalStep: 4, kind: 'scheduled_task_created', text: '',
+        scheduledTaskId: taskId, scheduledOneShot: true },
+    ]);
+    h.queue.ingest([
+      { uuid: 'time-reverse-user-b', timestampMs: 9_000, logicalStep: 2, kind: 'user', text: 'B request' },
+      { uuid: 'time-reverse-final-b', timestampMs: 12_000, logicalStep: 5, kind: 'assistant_final',
+        text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    expect(h.queue.peek()[0]?.createdOneShotScheduleTaskIds).toEqual([taskId]);
+    expect(readScheduledTaskAnchors(join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json')).get(taskId))
+      .toBe('om_time_reverse_b');
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(m => m.type === 'final_output')).toEqual([]);
+
+    h.queue.mark('om_time_reverse_c', 'C request', 13_000, 1);
+    h.queue.ingest([
+      { uuid: 'time-reverse-user-c', timestampMs: 13_000, logicalStep: 6, kind: 'user', text: 'C request' },
+      { uuid: 'time-reverse-final-c', timestampMs: 14_000, logicalStep: 7, kind: 'assistant_final', text: 'C 的真实结论。' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(m => m.type === 'final_output')).toMatchObject([{
+      turnId: 'om_time_reverse_c', content: 'C 的真实结论。',
+    }]);
+
+    h.queue.ingest([
+      { uuid: 'time-reverse-wake', timestampMs: 15_000, logicalStep: 8, kind: 'scheduled_turn_start', text: '',
+        scheduledTaskId: taskId, scheduledFireId: `${taskId}@step-8` },
+      { uuid: 'time-reverse-retire', timestampMs: 15_100, logicalStep: 9, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+      { uuid: 'time-reverse-answer', timestampMs: 15_200, logicalStep: 10, kind: 'assistant_final', text: 'B 的 CI 结论。' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(m => m.type === 'final_output' && m.turnId === `scheduled-${taskId}@step-8`)).toMatchObject([{
+      replyTurnId: 'om_time_reverse_b', content: 'B 的 CI 结论。',
+    }]);
+    expect(h.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
+  });
+
+  it('emits cancellation for a retired scheduled wait without a fire, but not for natural wakeups or substantive finals', () => {
+    for (const mode of ['kill', 'natural-wake', 'substantive'] as const) {
+      const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+        frozenImReplyTurn: () => true });
+      const taskId = `cid/task-cancel-${mode}`;
+      h.queue.mark('om_cancel_origin', '盯 CI', 1_000, 2);
+      h.queue.ingest([
+        { uuid: `cancel-user-${mode}`, timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+        { uuid: `cancel-create-${mode}`, timestampMs: 1_002, kind: 'scheduled_task_created', text: '',
+          scheduledTaskId: taskId, scheduledOneShot: true },
+        { uuid: `cancel-final-${mode}`, timestampMs: 1_003, kind: 'assistant_final',
+          text: mode === 'substantive' ? '已设置提醒并给出完整结论。' : 'Waiting for CI (45s timer scheduled).' },
+      ]);
+      h.scope.emitReadyCodexTurns();
+      expect(h.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
+
+      if (mode === 'natural-wake') {
+        h.queue.ingest([
+          { uuid: 'cancel-wake-open', timestampMs: 1_004, kind: 'scheduled_turn_start', text: '',
+            scheduledTaskId: taskId, scheduledFireId: `${taskId}@step-4` },
+          { uuid: 'cancel-wake-retire', timestampMs: 1_005, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+          { uuid: 'cancel-wake-answer', timestampMs: 1_006, kind: 'assistant_final', text: '定时唤醒后的真实结论。' },
+        ]);
+      } else {
+        h.queue.ingest([
+          { uuid: `cancel-retire-${mode}`, timestampMs: 1_004, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+        ]);
+      }
+      h.scope.emitReadyCodexTurns();
+      const cancellations = h.sent.filter(m => m.type === 'scheduled_wait_cancelled');
+      if (mode === 'kill') {
+        expect(cancellations).toMatchObject([{ turnId: 'om_cancel_origin', dispatchAttempt: 2 }]);
+      } else {
+        expect(cancellations).toEqual([]);
+      }
+      if (mode === 'natural-wake') {
+        expect(h.sent.filter(m => m.type === 'final_output')).toMatchObject([{ content: '定时唤醒后的真实结论。' }]);
+      }
+    }
   });
 
   it('buffers a one-shot creation that lands one transcript poll before USER_INPUT and attaches it when the owner arrives (P2 cross-poll)', () => {

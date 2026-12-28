@@ -777,9 +777,11 @@ const ONE_SHOT_WAIT_PLACEHOLDER_MAX_CHARS = 240;
  *  timer-yield narration. */
 const ONE_SHOT_WAIT_FAIL_OPEN = new RegExp([
   '[?？]',
+  '[;；]',
   '\\b(?:fail(?:ed|s|ure)?|error(?:s|ed)?|blocked|denied|rejected|exception|unable|cannot|can\'t)\\b',
+  '\\b(?:passed|healthy|succeeded|successful|success|completed|green|done)\\b',
   '\\b(?:remind|notify|alert)\\s+you\\b|\\blet\\s+you\\s+know\\b',
-  '失败|报错|出错|异常|阻塞|被拒|拒绝|无法|需要你|请你|请确认|请授权|提醒|发给你|通知你|告诉你|已为你|已帮你',
+  '失败|报错|出错|异常|阻塞|被拒|拒绝|无法|需要你|请你|请确认|请授权|提醒|发给你|通知你|告诉你|已为你|已帮你|结果如下|结论|全部通过|已成功',
 ].join('|'), 'i');
 const ONE_SHOT_WAIT_EN_VERB = /\b(?:waiting\s+for|awaiting|checking|polling|monitoring|standing\s+by|sleeping|paused\s+for)\b/i;
 const ONE_SHOT_WAIT_EN_CUE = /\b(?:timer|schedule[d]?|task-\d+|wakeup|wake-up|checks?|complete|finish|build|pipeline|ci|deploy(?:ment)?s?|\d+\s*(?:s|sec|seconds?|m|min|minutes?|h))\b/i;

@@ -56,6 +56,14 @@ export function turnResultBinding(
   };
 }
 
+export function scheduledTurnResultBinding(
+  session: DaemonSession,
+  turnId: string,
+  dispatchAttempt?: number,
+): TurnResultBinding | undefined {
+  return getTurnResultRuntime()?.binding(session.larkAppId, session.session.sessionId, turnId, dispatchAttempt);
+}
+
 export function observeTurnResultTerminal(
   session: DaemonSession,
   terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }>,

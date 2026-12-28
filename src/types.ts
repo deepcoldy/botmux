@@ -3823,6 +3823,10 @@ export type WorkerToDaemonBase =
      *  this supersession so an already-answered turn is not stuck on needs_you. */
     finalSendDelivered?: boolean;
   }
+  /** A one-shot wait was retired before any scheduled fire opened. Settles only
+   *  the exact originating IM attempt: remove its acknowledgement without DONE
+   *  and close its existing TurnResult as unavailable, never mint a new result. */
+  | { type: 'scheduled_wait_cancelled'; sessionId: string; turnId: string; dispatchAttempt?: number }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
