@@ -298,7 +298,12 @@ export interface SubstituteOwnerTurnPolicy {
   /** Authenticated owner identity frozen for a platform credential grant. */
   personalOwner?: { openId?: string; unionId?: string };
   /** Provider/open chat aliases persisted for owner-echo evidence. */
-  personalBridge?: { providerChatId: string; openChatId?: string };
+  personalBridge?: {
+    providerChatId: string;
+    openChatId?: string;
+    /** Frozen at admission. Never reinterpret a delayed DM as a group reply. */
+    source?: { chatType: 'group' | 'p2p'; messageId: string; rootMessageId?: string; ownerSelfChat?: true; internal?: true };
+  };
 }
 
 /** Structured form of {@link Session.replyTargetsPrunedThrough}. */
@@ -2279,9 +2284,13 @@ export interface PersonalSubstituteTurnEvidence {
   bridge?: {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
+    ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];
+    forwarded?: boolean;
+    leadingMention?: boolean;
     chatName?: string;
     providerMessageId: string;
     openMessageId?: string;
+    rootMessageId?: string;
     providerChatId: string;
     openChatId?: string;
     /** Preferred routing alias, retained when openChatId is absent. */

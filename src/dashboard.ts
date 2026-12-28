@@ -306,7 +306,7 @@ import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, effectivePersonalSubstituteTriggerPrefixes } from './core/personal-substitute-config.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
 import { supportsGuestLaunch } from './core/guest-governance/capabilities.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
@@ -2776,12 +2776,15 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     },
     personalSubstitute: {
       ...personalSubstitute,
+      // Only outbound has a wire default. Missing inbound preserves legacy WS.
+      transport: personalSubstituteTransport(personalSubstitute),
       revision: personalSubstituteRevision(personalSubstitute),
       enabled: personalSubstitute?.enabled === true,
       targetBotAppId: personalSubstitute?.targetBotAppId ?? null,
       enableGroup: personalSubstitute?.enableGroup !== false,
       enableDm: personalSubstitute?.enableDm !== false,
       chatScope: personalSubstitute?.chatScope ?? 'all',
+      dmScope: personalSubstitute?.dmScope ?? 'inherit',
       allowExternal: personalSubstitute?.allowExternal === true,
       replyMode: personalSubstitute?.replyMode ?? 'quote',
       topicGroups: personalSubstitute?.topicGroups !== false,

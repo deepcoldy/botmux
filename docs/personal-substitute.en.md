@@ -4,7 +4,15 @@ Personal substitute makes owner-identity replies a machine-wide capability: **at
 
 ## Setup
 
-Open Dashboard **Global Settings → AI Twin**, select the target Bot and delivery method, then configure the triggers. For plugin delivery, check that an `im-user-bridge` is ready, authenticated and allowed to send. You can save a disabled draft while setting up delivery.
+Open **Global Settings → Personal substitute** in the Dashboard. Choose a target Bot, an outbound channel and an inbound source, then configure the triggers. The default plugin route needs one authenticated, ready `imUserBridge` with both `send` and `inbound`. You can save a disabled draft while setting up the bridge.
+
+### Receive through a plugin and reply through the platform
+
+1. Enable one authenticated plugin with `inbound` for the target Bot. Add the group and person-to-person chat IDs to both allowlists.
+2. Set `transport` to `platform`, bind the owner and check the platform's `send_as_user` authorization. Set `inboundTransport` to `plugin` and enable the desired scenes. The plugin receives substitute messages even in groups that include the Bot. Direct Bot mentions and Bot DMs keep their ordinary routes.
+3. The `auto` option checks group and DM support separately. The official platform reader is still unavailable, so this mode requires exactly one ready inbound plugin. Select `plugin` to pin the reader again. An explicit `platform` inbound setting pauses substitute intake.
+
+Following the outbound channel removes `inboundTransport` and restores legacy behavior. Platform sends use Bot WebSocket intake in groups the Bot has joined. Plugin sends require the same bridge to receive and send. Changing the reader preserves the outbound channel. A failed platform grant or send stops delivery.
 
 Equivalent `~/.botmux/config.json` example:
 
@@ -45,7 +53,7 @@ Cleanup or online reload failures identify the affected Bots and can be retried.
 `personalSubstitute.tieredAccessEnabled` defaults to `false`. Omitting it preserves existing sessions and the `readOnlyTools` preference. Enable **Separate owner and guest access** in AI Twin to let colleagues run ordinary queries and ask you to approve sensitive actions.
 
 1. Choose a standalone local CLI, an explicit model and a trusted working directory. Bind exactly one human owner with an `openId` issued by the selected Bot's app. Display names, forwarded messages, quotes and message text cannot prove identity.
-2. For `transport: "platform"`, supply the same owner's `unionId`. This group-only transport requires a bound platform that supports sending as the owner and valid authorization from that owner. The Dashboard checks readiness when saving. Tiered delivery checks identity and authorization again before sending and stops if verification fails.
+2. For `transport: "platform"`, supply the same owner's `unionId`. With no inbound override, only groups are supported. The transport requires a bound platform that supports sending as the owner and valid authorization from that owner. The Dashboard checks readiness when saving. Tiered delivery checks identity and authorization again before sending and stops if verification fails.
 3. Open **View guest access by agent** and review the selected CLI's limits. The Dashboard asks for confirmation when enabling tiered access, switching the active Bot under this policy or restoring broader tool access. Cancel to discard the save. Turning off tiered access restores your previous read-only preference.
 
 In a verified internal chat, the bound owner uses a separate owner session. Each question from another verified user starts a fresh guest session. The guard permits recognized ordinary reads and pauses sensitive reads, writes and unclear actions that reach it. After replying with shareable findings, Botmux sends one private approval card to the owner for all pending actions. Questions starting with `/discuss` allow discussion and ordinary reads only, without approval requests.
@@ -78,13 +86,13 @@ Modules run with daemon privileges. Administrators should load them only from tr
 ## Scenes and chat scope
 
 - `enableGroup`: regular and topic groups; default `true`.
-- `enableDm`: direct messages; default `false`. When off, the Bot keeps its existing DM behavior. Personal DM turns require this explicit opt-in.
+- `enableDm` controls person-to-person DMs and defaults to `true`. It requires an available DM reader. The Bot handles its own DMs separately.
 - `chatScope`: `all` (default), `allowlist`, or `blocklist`.
 - `chats`: IDs used by `allowlist`.
 - `excludedChats`: hard deny-list. It always wins over the allowlist and cannot be overridden by `/substitute on`, a custom resume command, or duty mode.
 - `topicGroups`: include topic groups; default `true`.
 - `topicActiveSessionTrigger`: allow personal triggers in an active topic session; default `true`.
-- `replyMode`: `thread` (default) or `quote`.
+- `replyMode` accepts `thread` or `quote` and defaults to `quote`.
 - `disableControlCard`: suppress the existing substitute control card.
 
 ## Trigger rules

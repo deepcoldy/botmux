@@ -11118,6 +11118,126 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
+  it.each([['plugin', 'allowlist'], ['auto', 'allowlist'], ['plugin', 'all'], ['auto', 'all']])(
+    'reserves plugin questions before WS can resume an active Bot thread via %s in %s', async (inboundTransport, chatScope) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_colleague'], regularGroupMentionMode: 'topic', cliId: 'codex-app' });
+    const chatId = 'oc_owner_commands';
+    const rootId = 'om_active_bot_thread';
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      tieredAccessEnabled: true, requireMention: true, transport: 'platform', inboundTransport,
+      triggerPrefixes: ['ask'], chatScope, chats: chatScope === 'all' ? ['oc_self'] : [chatId],
+      ...(chatScope === 'all' ? { dmScope: 'owner_self_only', enableDm: true, allowExternal: false } : {}),
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    handlers.isSessionOwner.mockImplementation(anchor => anchor === rootId);
+    const send = async (id: string, text: string, thread = true, mentions?: TestMention[], senderOpenId = USER_OPEN_ID) => {
+      const event = makeUserMessageEvent({
+        senderOpenId, messageId: id, chatId, rootId: thread ? rootId : undefined,
+        content: JSON.stringify({ text }), mentions,
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      return event;
+    };
+    for (const thread of [false, true]) {
+      const messageId = thread ? 'om_owner_in_thread' : 'om_owner_top';
+      await send(messageId, 'AsK 查一下测试状态', thread);
+      const lease = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease({
+        larkAppId: MY_APP_ID, source: 'user-bridge', chatId, senderId: USER_OPEN_ID,
+        text: 'AsK 查一下测试状态', createdAtMs: Date.now(), messageIds: [messageId],
+      });
+      expect(lease).toMatchObject({ claimed: true, duplicatePending: false });
+      lease.complete();
+      if (chatScope === 'all') {
+        const guestId = messageId + '_guest';
+        await send(guestId, '@_owner ask 查询', thread,
+          [{ key: '@_owner', name: 'Owner', id: { open_id: USER_OPEN_ID } }], 'ou_colleague');
+        const guestLease = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease({
+          larkAppId: MY_APP_ID, source: 'user-bridge', chatId, senderId: 'ou_colleague',
+          text: 'ask 查询', createdAtMs: Date.now(), messageIds: [guestId],
+        });
+        expect(guestLease).toMatchObject({ claimed: true, duplicatePending: false });
+        guestLease.complete();
+      }
+    }
+    personalRuntimeFixture.echo = true;
+    await send('om_provider_receipt', '无签名的回执');
+    personalRuntimeFixture.echo = false;
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    const normal = await send('om_continue', '好的，继续处理');
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(normal, expect.objectContaining({ anchor: rootId }));
+    const bot = await send('om_direct_bot', '@_bot_a ask 查一下', true,
+      [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }]);
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(bot, expect.objectContaining({ anchor: rootId }));
+    expect(handlers.handleThreadReply).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['plugin', 'auto', 'platform'])('personalSubstitute WS yields before a shared claim with explicit inbound=%s', async inboundTransport => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'always', p2pMode: 'group' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      tieredAccessEnabled: true, transport: 'platform', inboundTransport, triggerPrefixes: ['ask'],
+      chatScope: 'all', dmScope: 'owner_self_only', allowExternal: false, chats: ['oc_self'],
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const handleGuestDecision = vi.fn(async () => true);
+    Object.assign(handlers, { handleGuestDecision });
+    const send = async (event: any) => {
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_shared', chatId: 'oc_shared',
+      content: JSON.stringify({ text: '@_sub ask answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await send(event);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    const claim = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease({
+      larkAppId: MY_APP_ID, source: 'user-bridge', chatId: event.message.chat_id, senderId: USER_OPEN_ID,
+      text: 'ask answer', createdAtMs: Date.now(), messageIds: [event.message.message_id],
+    });
+    expect(claim).toMatchObject({ claimed: true, duplicatePending: false });
+    claim.complete();
+    const approval = makeUserMessageEvent({ senderOpenId: 'ou_sub', rootId: 'om_shared', chatId: 'oc_shared',
+      messageId: 'om_accept', content: JSON.stringify({ text: '/ok' }) });
+    Object.assign(approval.message, { create_time: String(Date.now()) });
+    await send(approval);
+    expect(handleGuestDecision).toHaveBeenCalledWith(undefined, expect.objectContaining({ decision: 'approve', rootId: 'om_shared' }));
+    const ordinary = makeUserMessageEvent({ senderOpenId: 'ou_sub', messageId: 'om_ordinary',
+      content: JSON.stringify({ text: '@_bot_a /help' }),
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }] });
+    await send(ordinary);
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(ordinary, expect.objectContaining({ substituteTrigger: undefined }));
+    const dm = makeUserMessageEvent({ senderOpenId: 'ou_sub', chatType: 'p2p', messageId: 'om_owner_dm',
+      content: JSON.stringify({ text: 'ask hello bot' }) });
+    await send(dm);
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(dm, expect.objectContaining({ substituteTrigger: undefined }));
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it.each(['allowlist', 'all'])('keeps both plain and prefixed owner-to-Bot WS DMs out of the self-chat route with %s', async chatScope => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'chat' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }], tieredAccessEnabled: true,
+      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'], enableDm: true,
+      chatScope, chats: ['oc_self', 'oc_bot_dm'], ...(chatScope === 'all' ? { dmScope: 'owner_self_only' } : {}),
+    };
+    for (const [index, text] of ['普通私聊', 'ask 请只回复「测试成功」'].entries()) {
+      const dm = makeUserMessageEvent({ senderOpenId: USER_OPEN_ID, chatType: 'p2p', chatId: 'oc_bot_dm',
+        messageId: 'om_bot_dm_' + index, content: JSON.stringify({ text }) });
+      await capturedHandlers['im.message.receive_v1'](dm);
+      await flushEventWork();
+      expect(handlers.handleNewTopic).toHaveBeenCalledWith(dm, expect.objectContaining({ substituteTrigger: undefined }));
+      expect(handlers.handleNewTopic.mock.calls[index][1].personalBridgeInbound).toBeUndefined();
+    }
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(2);
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
   it('personalSubstitute: WS pending claim blocks bridge until a pre-admission failure releases it', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {

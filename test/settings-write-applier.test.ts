@@ -1723,6 +1723,40 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
 });
 
 describe('applySettingsWrite — personalSubstitute', () => {
+  it('persists independent DM policies and rejects malformed edits instead of silently opening DMs', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
+      inboundTransport: 'plugin' as const, chatScope: 'all' as const, enableDm: true, chats: ['oc_self'],
+      dmScope: 'owner_self_only' as const, targets: [{ unionId: 'on_owner', openId: 'ou_owner' }] };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const write = (dmScope: unknown) => applySettingsWrite({ personalSubstitute: { dmScope } }, deps);
+    for (const invalid of ['all', '', null, true]) {
+      expect(await write(invalid)).toMatchObject({ ok: false, error: 'invalid_personalSubstitute_dmScope' });
+    }
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    for (const dmScope of ['allowlist', 'inherit', 'owner_self_only']) {
+      expect((await write(dmScope)).ok).toBe(true);
+      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, dmScope });
+    }
+  });
+
+  it('validates, persists and clears independent inbound selection without losing outbound, DM or scope', async () => {
+    const original = {
+      enabled: true, transport: 'platform' as const, targetBotAppId: 'cli_target', enableDm: true,
+      chatScope: 'allowlist' as const, chats: ['oc_dm', 'oc_group'], targets: [{ unionId: 'on_owner' }],
+    };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const write = (inboundTransport: unknown) => applySettingsWrite({ personalSubstitute: { inboundTransport } }, deps);
+    expect(await write('invalid')).toMatchObject({ ok: false, error: 'invalid_personalSubstitute_inboundTransport' });
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    for (const inboundTransport of ['plugin', 'auto', 'platform']) {
+      expect((await write(inboundTransport)).ok).toBe(true);
+      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, inboundTransport });
+    }
+    const reset = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: { ...original, inboundTransport: 'plugin' } }) });
+    expect((await applySettingsWrite({ personalSubstitute: { inboundTransport: null } }, reset)).ok).toBe(true);
+    expect(composedLockedBlock(reset, 'personalSubstitute')).toEqual(original);
+  });
+
   it('requires fresh consent on enabling tiered access and changing its single target', async () => {
     for (const current of [{ enabled: true }, { enabled: true, targetBotAppId: 'cli_other', tieredAccessEnabled: true }]) {
       const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: current }) });

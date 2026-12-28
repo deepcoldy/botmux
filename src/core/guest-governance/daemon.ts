@@ -62,7 +62,7 @@ function createService(appId: string, bindings: GuestBindings) {
   const workflow = new GuestWorkflow({
     ledger, current, native: true, sentinel: bindings.guard,
     publicHistory: async (origin, signal) => {
-      if (origin.chatType !== 'group') return [];
+      if (origin.chatType !== 'group' || origin.delivery?.ownerPolicy.personalBridge) return [];
       await checkAudience(origin);
       signal.throwIfAborted();
       return contextFor(appId, origin.chatId, origin.rootId, origin.quoteId);
@@ -77,7 +77,8 @@ function createService(appId: string, bindings: GuestBindings) {
         await checkAudience(origin);
         context.signal.throwIfAborted();
         if (context.approvalId && ledger.read(context.approvalId)?.state !== 'executing') throw new Error('guest_grant_revoked');
-        if (action.tool === 'history' && origin.chatType === 'group' && /^om_[\w-]+$/.test(action.target)
+        if (action.tool === 'history' && !origin.delivery?.ownerPolicy.personalBridge
+            && origin.chatType === 'group' && /^om_[\w-]+$/.test(action.target)
             && !history.some(m => m.id === action.target)) {
           const detail = await getMessageDetail(appId, action.target);
           const messages = publicMessages(origin.chatId, detail.items).filter(m => m.id === action.target
@@ -173,6 +174,9 @@ export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: 
   const senderId = data.sender?.sender_id?.open_id;
   const evidence = trigger?.personalEvidence;
   if (trigger) {
+    if (chatType === 'p2p' && mode.personalSubstitute.dmScope === 'owner_self_only'
+        && (!ctx.personalBridgeInbound || !senderId || senderId !== boundOwner(mode.targets)
+          || evidence?.bridge?.ownerSelfChat?.chatId !== chatId || evidence.bridge.ownerSelfChat.peerOpenId !== senderId)) return true;
     if (!evidence || !trigger.personalSubstitute || evidence.messageId !== messageId || evidence.chatType !== chatType
         || evidence.sender.openId !== senderId || evidence.sender.senderType !== data.sender?.sender_type
         || !['text', 'post'].includes(data.message.message_type)
@@ -191,7 +195,7 @@ export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: 
   if (!trigger && role !== 'discuss') return true;
   const quote = data.message.parent_id;
   const rootId = data.message.root_id || ctx.recoveredThreadRootId || quote || messageId;
-  const messages = chatType === 'group' ? await contextFor(appId, chatId, rootId, quote) : [];
+  const messages = chatType === 'group' && !evidence?.bridge ? await contextFor(appId, chatId, rootId, quote) : [];
   const { workflow, ledger, snapshot } = await service(appId);
   if (JSON.stringify(mode) !== JSON.stringify(resolveEffectiveSubstituteMode(appId))) return true;
   const target = chatType === 'p2p' ? { mode: 'plain' as const, chatId }

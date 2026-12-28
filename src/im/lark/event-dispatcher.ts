@@ -153,11 +153,14 @@ import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { topicDecision } from '../../core/guest-governance/ingress.js';
+import { personalSubstituteInboundRoute, usesAllInternalGroups } from '../../core/personal-substitute-inbound-source.js';
+import { boundOwner } from '../../core/guest-governance/identity.js';
 import { tryHandlePersonalSubstituteCommand } from './personal-substitute-command.js';
 import {
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
+  matchUnifiedOwnerGroupQuestion,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
   matchesOwnerCommand,
@@ -10277,6 +10280,22 @@ export function createLarkEventDispatcherRuntime(
           if (await handlers.handleGuestDecision(reply.id, reply.input) || !owner) return;
         }
       }
+      // Active Bot threads can resume before normal substitute classification.
+      // Reserve plugin questions before thread continuation or any WS lease.
+      if (chatType === 'group' && sender?.sender_type === 'user'
+          && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)) {
+        const mode = resolveEffectiveSubstituteMode(larkAppId);
+        const personal = mode?.personalSubstitute;
+        if (personal?.transport === 'platform' && personal.enableGroup !== false && isSubstituteAllowedChat(mode, chatId)) {
+          const ownerQuestion = matchUnifiedOwnerGroupQuestion(mode, chatId, {
+            senderType: sender.sender_type, openId: sender.sender_id?.open_id,
+          }, extractMessageTextForRouting(message) ?? '');
+          const owner = usesAllInternalGroups(personal) && mode && boundOwner(mode.targets);
+          const mentionedQuestion = owner && resolveSubstituteMention(mode, message)?.observedMention?.openId === owner
+            && matchPersonalSubstitutePrefix(personalGateText(message), personal.triggerPrefixes)?.text;
+          if ((ownerQuestion || mentionedQuestion) && !messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId)) return;
+        }
+      }
       const visibleThreadReply = larkThreadReply(message);
       if (visibleThreadReply) {
         rememberVisibleThreadMessage(larkAppId, visibleThreadReply.rootMessageId, messageId);
@@ -11679,6 +11698,9 @@ export function createLarkEventDispatcherRuntime(
       const substituteCfg = resolveEffectiveSubstituteMode(larkAppId);
       if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
           && substituteCfg?.personalSubstitute?.transport === 'platform'
+          && substituteCfg.personalSubstitute.inboundTransport === undefined
+          && substituteCfg.personalSubstitute.dmScope !== 'owner_self_only'
+          && (substituteCfg.personalSubstitute.dmScope !== 'allowlist' || substituteCfg.personalSubstitute.chats?.includes(chatId))
           && substituteCfg.personalSubstitute.enableDm !== false) {
         const platformP2pText = stripLeadingMentions(
           (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
@@ -11840,10 +11862,16 @@ export function createLarkEventDispatcherRuntime(
       // request here has only the synthetic human target. Keep direct @Bot on
       // its ordinary identity route; @Bot + @target remains an intentional
       // substitute hand-off. Clear before creating the personal dedup claim.
-      if (explicitlyMentionedThisBot && personalMentionlessUnprefixedCandidate && !substituteCfg?.personalSubstitute?.tieredAccessEnabled) {
+      const personal = substituteCfg?.personalSubstitute;
+      const unified = personal?.transport === 'platform' && personalSubstituteInboundRoute(personal, 'group') === 'plugin';
+      if (explicitlyMentionedThisBot && !substituteMention && (unified
+          || (personalMentionlessUnprefixedCandidate && !personal?.tieredAccessEnabled))) {
         substituteTrigger = undefined;
-        personalOrdinaryRouteNeedsDedup = true;
+        personalOrdinaryRouteNeedsDedup = !unified;
       }
+      // Yield before the shared lease. Holding a WS claim even briefly can
+      // stall the bridge batch behind this group message, including later DMs.
+      if (substituteTrigger?.personalSubstitute && (unified || personal?.inboundTransport === 'platform')) return;
       if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence) {
         const evidence = substituteTrigger.personalEvidence;
         const claim = personalSubstituteMessageDedup(larkAppId).claimWithLease({

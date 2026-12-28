@@ -288,7 +288,7 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
       capabilities.push(capability);
     }
   }
-  if (!seenCapabilities.has('status') || !seenCapabilities.has('send')) {
+  if (!seenCapabilities.has('status') || !(seenCapabilities.has('send') || seenCapabilities.has('inbound'))) {
     throw new Error('plugin_im_user_bridge_required_capabilities_missing');
   }
 
@@ -300,11 +300,12 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
     allowTrailingSlash: false,
     errorCode: 'invalid_plugin_im_user_bridge_endpoint',
   });
-  const send = validateStrictPluginHttpPath(raw.endpoints.send, {
-    allowRoot: false,
-    allowTrailingSlash: false,
-    errorCode: 'invalid_plugin_im_user_bridge_endpoint',
-  });
+  const send = seenCapabilities.has('send') || raw.endpoints.send !== undefined
+    ? validateStrictPluginHttpPath(raw.endpoints.send, {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      errorCode: 'invalid_plugin_im_user_bridge_endpoint',
+    }) : undefined;
 
   let react: string | undefined;
   if (seenCapabilities.has('react')) {
@@ -344,7 +345,7 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
 
   const endpoints: PluginImUserBridgeEndpoints = {
     status,
-    send,
+    ...(send !== undefined ? { send } : {}),
     ...(react !== undefined ? { react } : {}),
     ...(inboundPoll !== undefined ? { inboundPoll } : {}),
   };
@@ -553,6 +554,8 @@ export interface ImUserBridgeInboundMessage {
   openChatId?: string;
   chatType: 'group' | 'p2p';
   chatMode: 'group' | 'topic' | 'direct';
+  /** Present only for an explicitly opted-in, provider-verified self DM. */
+  ownerSelfChat?: { chatId: string; peerOpenId: string };
   chatName?: string;
   isExternal: boolean;
   rootMessageId?: string;
@@ -823,6 +826,9 @@ export function parseImUserBridgeStatusResponse(
 
   const declaredSet = new Set(declaredCapabilities);
   let capabilities: PluginImUserBridgeCapability[] | undefined;
+  if (raw.capabilities !== undefined && !Array.isArray(raw.capabilities)) {
+    throw new Error('invalid_plugin_im_user_bridge_capabilities');
+  }
   if (Array.isArray(raw.capabilities)) {
     const filtered: PluginImUserBridgeCapability[] = [];
     for (const item of raw.capabilities) {
@@ -830,6 +836,9 @@ export function parseImUserBridgeStatusResponse(
         const cap = item as PluginImUserBridgeCapability;
         if (!filtered.includes(cap)) filtered.push(cap);
       }
+    }
+    if (!filtered.includes('status') || !(filtered.includes('send') || filtered.includes('inbound'))) {
+      throw new Error('plugin_im_user_bridge_required_capabilities_missing');
     }
     capabilities = filtered;
   }
@@ -1006,6 +1015,16 @@ export function parseImUserBridgeInboundMessage(
   const senderIdentity = parseInboundIdentity(senderRecord, secretsToRedact);
   const senderType = strictProtocolText(senderRecord.senderType, 32);
   if (!senderIdentity || !senderType) invalid();
+  let ownerSelfChat: ImUserBridgeInboundMessage['ownerSelfChat'];
+  if (record.ownerSelfChat !== undefined) {
+    const peer = record.ownerSelfChat;
+    if (!isPlainObject(peer) || record.chatType !== 'p2p' || !chatId?.startsWith('oc_')
+        || peer.chatId !== chatId || typeof peer.peerOpenId !== 'string'
+        || !/^ou_[\w-]{1,125}$/.test(peer.peerOpenId) || peer.peerOpenId !== senderIdentity?.openId) {
+      return invalid();
+    }
+    ownerSelfChat = { chatId, peerOpenId: peer.peerOpenId };
+  }
   if (!Array.isArray(record.mentions) || record.mentions.length > PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS) invalid();
   const rawMentions = record.mentions as unknown[];
   const mentions = rawMentions.map(entry => {
@@ -1033,6 +1052,7 @@ export function parseImUserBridgeInboundMessage(
     ...(record.openChatId !== undefined ? { openChatId: record.openChatId as string } : {}),
     chatType: record.chatType as 'group' | 'p2p',
     chatMode: record.chatMode as 'group' | 'topic' | 'direct',
+    ...(ownerSelfChat ? { ownerSelfChat } : {}),
     ...(chatName ? { chatName } : {}),
     isExternal: record.isExternal as boolean,
     ...(record.forwarded === true ? { forwarded: true } : {}),

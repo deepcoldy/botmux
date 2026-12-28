@@ -1621,6 +1621,7 @@ import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-se
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { decideGuestTask, handleTieredTurn, startGuestGovernance } from './core/guest-governance/daemon.js';
 import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
+import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
 import { personalSubstituteSessionLaneForReadOnly, personalSubstituteSessionLaneMatches } from './core/personal-substitute-session-lane.js';
 import {
   botReadOnlySessionLaneMatches,
@@ -5598,6 +5599,7 @@ async function prepareSubstituteModeAdmission(
   chatId: string,
   trigger: NonNullable<RoutingContext['substituteTrigger']>,
   effectiveBot = getBot(larkAppId).config,
+  personalBridgeInbound?: true,
 ): Promise<string | undefined> {
   const bot = effectiveBot;
   // Freeze the ingress source before any await or trigger mutation. A legacy
@@ -5609,6 +5611,7 @@ async function prepareSubstituteModeAdmission(
     if (personalSource && !trigger.personalEvidence) return 'personal_policy_changed';
     if (personalSource && mode?.personalSubstitute && trigger.personalEvidence) {
       const evidence = trigger.personalEvidence;
+      if (evidence.bridge?.ownerSelfChat && personalBridgeInbound !== true) return 'personal_inbound_changed';
       const evidenceChatIds = evidence.bridge
         ? [...new Set([evidence.bridge.openChatId, evidence.bridge.providerChatId, evidence.bridge.chatId, chatId].filter((id): id is string => !!id))]
         : [chatId];
@@ -5621,6 +5624,11 @@ async function prepareSubstituteModeAdmission(
       if ((trigger.ownerPolicy?.transport ?? 'plugin') !== (mode.personalSubstitute.transport ?? 'plugin')) {
         return 'personal_transport_changed';
       }
+      const route = personalSubstituteInboundRoute(mode.personalSubstitute, evidence.chatType);
+      if (route === 'unavailable' || (evidence.bridge ? route !== 'plugin'
+        : mode.personalSubstitute.transport === 'platform' && route !== 'bot-ws')) {
+        return 'personal_inbound_changed';
+      }
       if (mode.personalSubstitute.transport === 'platform'
           && (trigger.target.appId || (!trigger.target.openId && !trigger.target.unionId))) {
         return 'personal_owner_identity_required';
@@ -5630,6 +5638,7 @@ async function prepareSubstituteModeAdmission(
         chatType: evidence.chatType,
         chatId,
         chatIds: evidenceChatIds,
+        bridge: evidence.bridge,
         sender: evidence.sender,
         text: evidence.gateText,
         targetMentioned: evidence.targetMentioned,
@@ -5702,6 +5711,16 @@ async function prepareSubstituteModeAdmission(
       personalBridge: {
         providerChatId: trigger.personalEvidence.bridge.providerChatId,
         ...(trigger.personalEvidence.bridge.openChatId ? { openChatId: trigger.personalEvidence.bridge.openChatId } : {}),
+        ...(mode?.personalSubstitute?.transport === 'platform' || mode?.personalSubstitute?.dmScope === 'allowlist'
+          || mode?.personalSubstitute?.dmScope === 'owner_self_only' ? {
+          source: {
+            chatType: trigger.personalEvidence.chatType,
+            messageId: trigger.personalEvidence.messageId,
+            rootMessageId: trigger.personalEvidence.bridge.rootMessageId,
+            ...(trigger.personalEvidence.bridge.external === false ? { internal: true as const } : {}),
+            ...(trigger.personalEvidence.bridge.ownerSelfChat ? { ownerSelfChat: true as const } : {}),
+          },
+        } : {}),
       },
     } : {}),
   } : undefined;
@@ -5710,7 +5729,8 @@ async function prepareSubstituteModeAdmission(
       && isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender);
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender });
     if (!admission.allow) return 'external_chat_disabled';
-    const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, mode.personalSubstitute.tieredAccessEnabled);
+    const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly,
+      mode.personalSubstitute.tieredAccessEnabled || !!trigger.personalEvidence?.bridge?.ownerSelfChat);
     // Routing selected a process slot before the async trust/policy revalidation.
     // Never overwrite that evidence with a different privilege level: a config or
     // trust flip keeps this delivery silent instead of entering the wrong process.
@@ -33622,7 +33642,8 @@ async function admitTieredTurn(data: any, ctx: RoutingContext, next: () => Promi
   const sender = data.sender?.sender_id?.open_id;
   let handled;
   try {
-    handled = await handleTieredTurn(data, ctx, prepareSubstituteModeAdmission,
+    handled = await handleTieredTurn(data, ctx,
+      (appId, chatId, trigger) => prepareSubstituteModeAdmission(appId, chatId, trigger, undefined, ctx.personalBridgeInbound),
       !!sender && (sender === getBot(ctx.larkAppId).botOpenId || isKnownPeerBot(config.session.dataDir, ctx.larkAppId, sender)));
   } catch {
     logger.warn('[guest] isolated turn unavailable, interactive fallback refused');
@@ -34294,7 +34315,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 最终在无仓库分支空启 CLI。
   const topicStartConfirmEnabled = botCfg.topicStartConfirm === true;
   if (substituteTrigger) {
-    const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg);
+    const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg, ctx.personalBridgeInbound);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
   const botReadOnlyRejection = validateBotReadOnlyAdmission(ctx, undefined, substituteTrigger);
@@ -37761,7 +37782,7 @@ async function handleThreadReplyAdmittedInner(
   // `ds` is then const so TypeScript keeps its narrowing in later closures.
   let dsPre = workflowGate ? workflowGate.session.current : activeSessions.get(runtimeSessionKey);
   if (substituteTrigger) {
-    const rejection = await prepareSubstituteModeAdmission(larkAppId, ctxChatId, substituteTrigger)
+    const rejection = await prepareSubstituteModeAdmission(larkAppId, ctxChatId, substituteTrigger, undefined, ctx.personalBridgeInbound)
       ?? (dsPre ? validateExistingSubstituteSession(dsPre, substituteTrigger) : undefined);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }

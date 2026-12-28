@@ -30,11 +30,46 @@ export interface PersonalSubstituteDutyMode {
 /** Machine-wide owner-identity substitute policy. Missing fields deliberately
  * stay missing on disk; runtime defaults live in personal-substitute-runtime. */
 export type PersonalSubstituteTransport = 'plugin' | 'platform';
+export type PersonalSubstituteInboundTransport = PersonalSubstituteTransport | 'auto';
+export type PersonalSubstituteDmScope = 'inherit' | 'owner_self_only' | 'allowlist';
+
+export function isPersonalSubstituteDmScope(value: unknown): value is PersonalSubstituteDmScope {
+  return value === 'inherit' || value === 'owner_self_only' || value === 'allowlist';
+}
+
+/** Shared by admission, queued work and the final send. A self DM always
+ * needs an exact allowlisted ID in addition to authenticated peer evidence. */
+export function personalSubstituteScopeRejection(
+  config: PersonalSubstituteGlobalConfig, chatType: 'p2p' | 'group',
+  chatId: string, aliases: readonly string[], ownerSelfChat = false,
+): 'chat_blocked' | 'chat_not_allowed' | undefined {
+  const matches = (ids?: string[]) => ids?.some(id => id === chatId || aliases.includes(id));
+  if (matches(config.excludedChats)) return 'chat_blocked';
+  if (chatType === 'p2p') {
+    if (config.dmScope === 'owner_self_only' && !ownerSelfChat) return 'chat_not_allowed';
+    if (config.dmScope === 'allowlist' || config.dmScope === 'owner_self_only') {
+      return config.chats?.includes(chatId) ? undefined : 'chat_not_allowed';
+    }
+    if (ownerSelfChat && (config.chatScope !== 'allowlist' || !config.chats?.includes(chatId))) return 'chat_not_allowed';
+  }
+  return config.chatScope === 'allowlist' && !matches(config.chats) ? 'chat_not_allowed' : undefined;
+}
 
 export function personalSubstituteTransport(
   config: Pick<PersonalSubstituteGlobalConfig, 'transport'> | undefined,
 ): PersonalSubstituteTransport {
   return config?.transport ?? 'plugin';
+}
+
+export function isPersonalSubstituteInboundTransport(value: unknown): value is PersonalSubstituteInboundTransport {
+  return value === 'plugin' || value === 'platform' || value === 'auto';
+}
+
+/** Keep absence on disk: legacy platform uses Bot WS, explicit platform requires user reads. */
+export function personalSubstituteInboundTransport(
+  config: Pick<PersonalSubstituteGlobalConfig, 'transport' | 'inboundTransport'> | undefined,
+): PersonalSubstituteInboundTransport {
+  return config?.inboundTransport ?? personalSubstituteTransport(config);
 }
 
 export interface PersonalSubstituteHours {
@@ -63,12 +98,15 @@ export function validPersonalSubstituteHours(value: unknown): value is PersonalS
 
 export interface PersonalSubstituteGlobalConfig {
   enabled: boolean;
-  /** Owner-message transport. Missing is the legacy plugin bridge. */
+  /** Owner-message outbound transport. Missing is the legacy plugin bridge. */
   transport?: PersonalSubstituteTransport;
+  inboundTransport?: PersonalSubstituteInboundTransport;
   targetBotAppId?: string;
   enableGroup?: boolean;
   enableDm?: boolean;
   chatScope?: 'all' | 'allowlist' | 'blocklist';
+  /** Omission retains the shared legacy chat scope. */
+  dmScope?: PersonalSubstituteDmScope;
   chats?: string[];
   /** Exempts groups only from the daily time window, never from scope or mention checks. */
   alwaysOnChats?: string[];
@@ -104,7 +142,7 @@ export interface PersonalSubstituteGlobalConfig {
 }
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
-  'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats', 'alwaysOnChats',
+  'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'dmScope', 'chats', 'alwaysOnChats',
   'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
   'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
@@ -190,6 +228,8 @@ export function normalizePersonalSubstituteConfig(
   read('enabled', typeof input.enabled === 'boolean' ? input.enabled : undefined, value => { out.enabled = value; });
   read<'plugin' | 'platform'>('transport', input.transport === 'plugin' || input.transport === 'platform'
     ? input.transport : undefined, value => { out.transport = value; });
+  read('inboundTransport', isPersonalSubstituteInboundTransport(input.inboundTransport)
+    ? input.inboundTransport : undefined, value => { out.inboundTransport = value; });
   if (!('enabled' in input) && !strict) out.enabled = false;
   read('targetBotAppId', typeof input.targetBotAppId === 'string' && /^cli_[a-z0-9]+$/.test(input.targetBotAppId.trim())
     ? input.targetBotAppId.trim() : undefined, value => { out.targetBotAppId = value; });
@@ -201,8 +241,12 @@ export function normalizePersonalSubstituteConfig(
   ] as const) {
     read(key, typeof input[key] === 'boolean' ? input[key] as boolean : undefined, value => { out[key] = value; });
   }
-  read<'all' | 'allowlist' | 'blocklist'>('chatScope', input.chatScope === 'all' || input.chatScope === 'allowlist' || input.chatScope === 'blocklist'
-    ? input.chatScope : undefined, value => { out.chatScope = value; });
+  // Normalize input aliases at the boundary so every gate and plugin sees the same scope.
+  const chatScope = input.chatScope === 'whitelist' ? 'allowlist' : input.chatScope;
+  const dmScope = input.dmScope === 'follow_chat_scope' ? 'inherit' : input.dmScope;
+  read<'all' | 'allowlist' | 'blocklist'>('chatScope', chatScope === 'all' || chatScope === 'allowlist' || chatScope === 'blocklist'
+    ? chatScope : undefined, value => { out.chatScope = value; });
+  read('dmScope', isPersonalSubstituteDmScope(dmScope) ? dmScope : undefined, value => { out.dmScope = value; });
   read<'thread' | 'quote'>('replyMode', input.replyMode === 'thread' || input.replyMode === 'quote' ? input.replyMode : undefined,
     value => { out.replyMode = value; });
   for (const key of ['chats', 'alwaysOnChats', 'ownerCommandChats', 'excludedChats', 'keywords'] as const) {

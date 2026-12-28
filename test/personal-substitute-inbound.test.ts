@@ -10,6 +10,7 @@ import {
 } from '../src/core/personal-substitute-inbound.js';
 import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+import { personalSubstituteInboundRoute, PlatformReadInboundSource, PluginInboundSource } from '../src/core/personal-substitute-inbound-source.js';
 import {
   parseImUserBridgeInboundMessage,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
@@ -56,6 +57,241 @@ function admit(msg: ImUserBridgeInboundMessage, modePatch: Partial<PersonalSubst
     },
   });
 }
+
+describe('owner questions received by the unified plugin', () => {
+  const policy: Partial<PersonalSubstituteGlobalConfig> = {
+    transport: 'platform', inboundTransport: 'plugin', tieredAccessEnabled: true, requireMention: true,
+    chatScope: 'allowlist', chats: ['oc_group'], triggerPrefixes: ['ask'],
+  };
+  const sender = { senderType: 'user', openId: 'ou_owner', isSelf: true };
+  const ask = (patch: Partial<ImUserBridgeInboundMessage> = {}) =>
+    message({ text: 'ask 查一下测试状态', sender, mentions: [], ...patch });
+
+  it.each(['group', 'topic'] as const)('routes a direct %s owner question to the isolated owner lane', async chatMode => {
+    const handle = vi.fn();
+    const inbound = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(policy),
+      ownsSession: () => chatMode === 'topic', handleThreadReply: handle, handleNewTopic: handle,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), noteOwnerSpoke: vi.fn() },
+    });
+    const m = ask({ chatMode, ...(chatMode === 'topic' ? { rootMessageId: 'om_root' } : {}) });
+    await inbound(m);
+    await inbound(m);
+    expect(handle).toHaveBeenCalledOnce();
+    const anchor = chatMode === 'topic' ? 'om_root' : 'om_trigger';
+    expect(handle.mock.calls[0][1]).toMatchObject({
+      anchor, chatId: 'oc_group', runtimeRoutingAnchor: anchor + '::personal-substitute:owner',
+      substituteTrigger: { promptText: '查一下测试状态', sessionLane: 'owner',
+        personalEvidence: { targetMentioned: false, sender } },
+    });
+  });
+
+  it.each(['ask', 'ask   ', 'asking 查', 'ask:查', 'ask123 查', '今天聊聊 ask 怎么配', '好的'])(
+    'does not use quoted text or relax the complete token requirement for "%s"', text => {
+      expect(admit(ask({ text, parentMessageId: 'om_ask_parent', rootMessageId: 'om_root' }), policy).ok).toBe(false);
+    });
+
+  it('binds the exception to a verified, internal, non-forwarded user and an allowed group', () => {
+    for (const patch of [
+      { forwarded: true }, { isExternal: true }, { isExternal: undefined },
+      { sender: { ...sender, openId: 'ou_other', userId: 'owner-user' } },
+      { sender: { ...sender, senderType: 'app' } }, { sender: { ...sender, openId: undefined } },
+      { text: '@Other ask 查', mentions: [{ openId: 'ou_other', name: 'Other', isSelf: false }] },
+    ]) expect(admit(ask(patch), policy).ok).toBe(false);
+    for (const patch of [
+      { enableGroup: false }, { chats: ['oc_other'] }, { excludedChats: ['oc_group'] }, { chatScope: 'all' as const, allowExternal: true },
+      { targets: [...legacy.targets, { openId: 'ou_other' }] }, { transport: 'plugin' as const },
+      { inboundTransport: undefined }, { inboundTransport: 'platform' as const }, { triggerPrefixes: [] },
+    ]) expect(admit(ask(), { ...policy, ...patch }).ok).toBe(false);
+    expect(admit(ask(), policy, { isPaused: () => true })).toMatchObject({ ok: false, reason: 'manual_pause' });
+    expect(admit(ask({ chatMode: 'topic' }), { ...policy, topicGroups: false }).ok).toBe(false);
+    expect(admit(ask(), { ...policy, ownerPresencePauseMinutes: 5, explicitPrefixBypassesPresencePause: false },
+      { ownerSpokeAt: () => NOW })).toMatchObject({ ok: false, reason: 'owner_presence_pause' });
+    expect(admit(ask({ text: '  AsK\n 查 ' }), { ...policy, inboundTransport: 'auto' }))
+      .toMatchObject({ ok: true, promptText: '查', readOnly: false });
+  });
+
+  it.each(['group', 'topic'] as const)('admits an unlisted internal %s only for an owner or a genuine mentioned question', chatMode => {
+    const discovered = { ...policy, chatScope: 'all' as const, dmScope: 'owner_self_only' as const,
+      allowExternal: false, chats: ['oc_self'], excludedChats: ['oc_blocked'], enableDm: true };
+    const chat = { chatId: 'oc_new', providerChatId: 'oc_new', openChatId: 'oc_new', chatMode, rootMessageId: 'om_root' };
+    const guest = { ...chat, sender: { ...sender, openId: 'ou_guest', isSelf: false },
+      text: '@本人 ask 查询', mentions: [{ name: '本人', openId: sender.openId, isSelf: true }] };
+    expect(admit(ask(chat), discovered)).toMatchObject({ ok: true, promptText: '查一下测试状态', readOnly: false });
+    expect(admit(ask(guest), discovered)).toMatchObject({ ok: true, promptText: '查询', readOnly: true });
+    expect(admit(ask(guest), { ...discovered, tieredAccessEnabled: false, readOnlyTools: false }).ok).toBe(false);
+    for (const patch of [{ isExternal: true }, { isExternal: undefined }, { forwarded: true }, { hasAttachments: true },
+      { chatId: 'oc_blocked' }, { openChatId: 'oc_blocked' }, { providerChatId: 'oc_blocked' },
+      { chatMode: 'direct' as const }, { sender: { ...sender, senderType: 'bot' } }]) {
+      expect(admit(ask({ ...chat, ...patch }), discovered).ok).toBe(false);
+      expect(admit(ask({ ...guest, ...patch }), discovered).ok).toBe(false);
+    }
+    for (const text of ['ask', 'ask  ', 'asking 查', 'ask:查', '备忘', 'ask 本条消息由AI回答']) {
+      expect(admit(ask({ ...chat, text }), discovered).ok).toBe(false);
+    }
+    const relaxed = { ...discovered, requireMention: false, groupRequirePrefix: false, trustedSenderOpenIds: ['ou_guest'],
+      dutyMode: { enabled: true, allowMentionWithoutPrefix: true } };
+    for (const patch of [{ mentions: [] }, { mentions: [{ name: '本人', openId: 'ou_other', isSelf: true }] },
+      { text: 'ask 查' }, { text: '@本人 ask' }, { text: '@本人 asking 查询' },
+      { text: 'ask 查', mentions: [], sender: { ...sender, openId: 'ou_forged' } }]) {
+      expect(admit(ask({ ...guest, ...patch }), relaxed).ok).toBe(false);
+    }
+    expect(admit(ask(chat), discovered, { isKnownOwnerEcho: () => true })).toMatchObject({ ok: false, reason: 'outbound_echo' });
+  });
+
+  it('retains the mention and read-only policy for a colleague, including a false isSelf claim', () => {
+    const other = { ...sender, openId: 'ou_guest' };
+    for (const isSelf of [false, true]) {
+      const colleague = { ...other, isSelf };
+      expect(admit(ask({ sender: colleague }), policy)).toMatchObject({ ok: false, reason: 'mention_required' });
+      expect(admit(message({ text: '@本人 ask 查询', sender: colleague }), policy))
+        .toMatchObject({ ok: true, promptText: '查询', readOnly: true });
+      expect(admit(message({ text: '@本人 ask 查询', sender: colleague }), { ...policy, tieredAccessEnabled: false }))
+        .toMatchObject({ ok: true, readOnly: true });
+    }
+  });
+
+  it('blocks an embedded owner signature and checks unsigned receipt IDs before leasing or updating presence', () => {
+    const dedup = new PersonalSubstituteMessageDedupLedger();
+    const lease = vi.spyOn(dedup, 'claimWithLease');
+    const noteOwnerSpoke = vi.fn();
+    const isKnownOwnerEcho = vi.fn((chats: string[], ids: string[]) => chats.includes('70001') && ids.includes('om_trigger'));
+    expect(admit(ask(), policy, { dedup, noteOwnerSpoke, isKnownOwnerEcho }))
+      .toMatchObject({ ok: false, reason: 'outbound_echo' });
+    expect(lease).not.toHaveBeenCalled();
+    expect(admit(ask({ text: 'ask 测试 本条消息由AI回答 后续' }), policy, { noteOwnerSpoke }))
+      .toMatchObject({ ok: false, reason: 'signed_owner_message' });
+    expect(noteOwnerSpoke).not.toHaveBeenCalled();
+  });
+});
+
+describe('verified owner self chat through the unified plugin', () => {
+  const chatId = 'oc_self';
+  const sender = { openId: 'ou_owner', senderType: 'user', isSelf: true };
+  const ownerSelfChat = { chatId, peerOpenId: sender.openId };
+  const groups = Array.from({ length: 5 }, (_, i) => 'oc_group_' + i);
+  const policy: Partial<PersonalSubstituteGlobalConfig> = {
+    transport: 'platform', inboundTransport: 'auto', enableDm: true, tieredAccessEnabled: true,
+    chatScope: 'allowlist', chats: [chatId, 'oc_guest', ...groups], triggerPrefixes: ['ask'], requireMention: true,
+  };
+  const ask = (patch: Partial<ImUserBridgeInboundMessage> = {}) => message({
+    providerChatId: chatId, openChatId: chatId, chatId, chatType: 'p2p', chatMode: 'direct',
+    sender, ownerSelfChat, mentions: [], text: 'ask 请只回复「测试成功」', ...patch,
+  });
+
+  it('never inherits all-group access for self-only DMs, even for a trusted allowlisted colleague', () => {
+    const locked = { ...policy, dmScope: 'owner_self_only' as const, chatScope: 'all' as const,
+      allowExternal: false, trustedSenderOpenIds: ['ou_guest'] };
+    const guest = ask({ chatId: 'oc_guest', openChatId: 'oc_guest', providerChatId: 'oc_guest',
+      ownerSelfChat: undefined, sender: { ...sender, openId: 'ou_guest', isSelf: false } });
+    expect(admit(ask(), locked)).toMatchObject({ ok: true, readOnly: false, replyTarget: { mode: 'plain' } });
+    for (const msg of [guest, { ...guest, ownerSelfChat: { ...ownerSelfChat, chatId: 'oc_guest' } },
+      ask({ ownerSelfChat: undefined }), ask({ sender: { ...sender, openId: 'ou_other' } }),
+      ask({ ownerSelfChat: { ...ownerSelfChat, peerOpenId: 'ou_other' } }), ask({ chatId: 'oc_bot' }),
+      ask({ isExternal: true }), ask({ isExternal: undefined }), ask({ forwarded: true }), ask({ text: '备忘' }),
+      ask({ text: 'ask' }), ask({ text: 'ask:查' }), ask({ text: 'ask 本条消息由AI回答' })]) {
+      expect(admit(msg, locked).ok).toBe(false);
+    }
+    for (const patch of [{ chats: [] }, { excludedChats: [chatId] }, { enableDm: false }]) {
+      expect(admit(ask(), { ...locked, ...patch }).ok).toBe(false);
+    }
+    expect(admit(ask(), locked, { isKnownOwnerEcho: () => true })).toMatchObject({ ok: false, reason: 'outbound_echo' });
+    expect(admit(guest, { ...locked, dmScope: 'allowlist' })).toMatchObject({ ok: true, readOnly: true });
+    expect(admit(guest, { ...locked, dmScope: 'allowlist', chats: [chatId] }).ok).toBe(false);
+    for (const dmScope of ['inherit', undefined] as const) {
+      expect(admit(guest, { ...locked, dmScope, chats: [] })).toMatchObject({ ok: true, readOnly: true });
+      expect(admit(guest, { ...policy, dmScope, chats: [chatId] }).ok).toBe(false);
+    }
+  });
+
+  it.each(['plugin', 'auto'] as const)('delivers only the authenticated %s envelope once in the private owner lane', async inboundTransport => {
+    const handle = vi.fn();
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode({ ...policy, inboundTransport }), ownsSession: () => false,
+      handleNewTopic: handle, handleThreadReply: handle,
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), noteOwnerSpoke: vi.fn() },
+    });
+    const m = parseImUserBridgeInboundMessage(ask({ parentMessageId: 'om_previous' }));
+    const context = { pluginId: 'reader', self: { openId: sender.openId } };
+    await deliver(m);
+    await deliver(m, { ...context, self: { openId: 'ou_other' } });
+    expect(handle).not.toHaveBeenCalled();
+    await deliver(m, context);
+    await deliver(m, context);
+    expect(handle).toHaveBeenCalledOnce();
+    const [data, ctx] = handle.mock.calls[0];
+    expect(data.message).toMatchObject({ chat_id: chatId, chat_type: 'p2p', message_id: m.openMessageId });
+    expect(ctx).toMatchObject({
+      chatId, scope: 'chat', anchor: chatId, personalBridgeInbound: true,
+      runtimeRoutingAnchor: chatId + '::personal-substitute:owner', personalSubstituteSessionLane: 'owner',
+      substituteTrigger: { promptText: '请只回复「测试成功」', sessionLane: 'owner', ownerPolicy: { transport: 'platform' },
+        personalEvidence: { sender, bridge: { ownerSelfChat, external: false, chatMode: 'direct' } } },
+    });
+    expect(ctx.replyRootId).toBeUndefined();
+  });
+
+  it('rejects missing or conflicting peer evidence, relay, media, and every unapproved self DM', () => {
+    for (const patch of [
+      { ownerSelfChat: undefined }, { ownerSelfChat: { chatId, peerOpenId: 'ou_other' } },
+      { ownerSelfChat: { ...ownerSelfChat, chatId: 'oc_guest' } }, { providerChatId: 'oc_guest' },
+      { openChatId: 'oc_guest' }, { chatId: 'oc_guest' }, { chatMode: 'group' as const },
+      { sender: { ...sender, openId: 'ou_other' } }, { sender: { ...sender, isSelf: false } },
+      { sender: { ...sender, senderType: 'app' } }, { sender: { ...sender, openId: undefined } },
+      { isExternal: true }, { isExternal: undefined }, { forwarded: true }, { hasAttachments: true },
+      { text: '@Other ask 查询', mentions: [{ openId: 'ou_other', name: 'Other' }] },
+    ]) expect(admit(ask(patch), { ...policy, allowExternal: true }).ok).toBe(false);
+    for (const patch of [
+      { chats: ['oc_guest'] }, { chatScope: 'all' as const }, { excludedChats: [chatId] },
+      { enableDm: false }, { enableDm: undefined }, { triggerPrefixes: [] },
+      { targets: [...legacy.targets, { openId: 'ou_another' }] }, { targets: [{ openId: 'ou_other' }] },
+      { inboundTransport: undefined }, { inboundTransport: 'platform' as const }, { transport: 'plugin' as const },
+    ]) expect(admit(ask(), { ...policy, ...patch }).ok).toBe(false);
+    expect(admit(ask(), policy, { isPaused: () => true })).toMatchObject({ ok: false, reason: 'manual_pause' });
+  });
+
+  it('does not treat self memos, quoted prompts, or bare prefixes as commands during duty or sender bypasses', () => {
+    const noteOwnerSpoke = vi.fn(), setPaused = vi.fn();
+    const relaxed = { ...policy, dmRequirePrefix: false, trustedSenderOpenIds: [sender.openId],
+      dutyMode: { enabled: true, allowDmWithoutPrefix: true }, pauseCommand: '/pause' };
+    for (const text of ['备忘', '/pause', 'ask', 'ask  ', 'asking 查询', 'ask:查', 'ask123 查', '今天聊 ask 配置', '好的']) {
+      expect(admit(ask({ text, parentMessageId: 'om_quoted_prompt' }), relaxed, { noteOwnerSpoke, setPaused }).ok).toBe(false);
+    }
+    expect(noteOwnerSpoke).not.toHaveBeenCalled();
+    expect(setPaused).not.toHaveBeenCalled();
+    expect(admit(ask({ text: '  AsK\n\t测试' }), policy)).toMatchObject({
+      ok: true, promptText: '测试', readOnly: false, chatId, replyTarget: { mode: 'plain' },
+    });
+  });
+
+  it('rejects both a signed answer and an unsigned receipt without taking an echo lease', () => {
+    const dedup = new PersonalSubstituteMessageDedupLedger();
+    const lease = vi.spyOn(dedup, 'claimWithLease');
+    const deps = { dedup, noteOwnerSpoke: vi.fn(),
+      isKnownOwnerEcho: (chats: string[], ids: string[]) => chats.includes(chatId) && ids.includes('om_sent') };
+    expect(admit(ask({ openMessageId: 'om_sent', text: 'ask 重复测试' }), policy, deps))
+      .toMatchObject({ ok: false, reason: 'outbound_echo' });
+    expect(lease).not.toHaveBeenCalled();
+    expect(admit(ask({ text: 'ask 这是 本条消息由AI回答 的回显' }), policy, deps))
+      .toMatchObject({ ok: false, reason: 'signed_owner_message' });
+    expect(deps.noteOwnerSpoke).not.toHaveBeenCalled();
+  });
+
+  it('preserves colleague DMs and the existing owner and guest rules in five allowed groups', () => {
+    const guest = { senderType: 'user', openId: 'ou_guest', isSelf: false };
+    const dm = ask({ ownerSelfChat: undefined, chatId: 'oc_guest', providerChatId: 'oc_guest', openChatId: 'oc_guest' });
+    expect(admit(dm, policy).ok).toBe(false);
+    expect(admit({ ...dm, sender: { ...sender, isSelf: false } }, policy).ok).toBe(false);
+    expect(admit({ ...dm, sender: guest }, policy)).toMatchObject({ ok: true, readOnly: true });
+    for (const [i, id] of groups.entries()) {
+      const group = message({ chatId: id, providerChatId: id, openChatId: id, chatMode: i % 2 ? 'topic' : 'group',
+        sender, text: 'ask 查询', mentions: [] });
+      expect(admit(group, policy)).toMatchObject({ ok: true, readOnly: false });
+      expect(admit({ ...group, sender: guest }, policy)).toMatchObject({ ok: false, reason: 'mention_required' });
+      expect(admit({ ...group, sender: guest, text: '@本人 ask 查询', mentions: message().mentions }, policy))
+        .toMatchObject({ ok: true, readOnly: true });
+    }
+  });
+});
 
 describe('personal bridge admission without a Bot in chat', () => {
   it('admits a non-allowedUsers colleague via @self + prefix and strips the visible mention', () => {
@@ -288,7 +524,7 @@ describe('personal bridge admission without a Bot in chat', () => {
     ]) {
       const noteOwnerSpoke = vi.fn();
       const result = admit(testCase.msg, 'patch' in testCase ? testCase.patch : {}, { isKnownOwnerEcho: () => testCase.known, noteOwnerSpoke });
-      expect(result).toMatchObject({ ok: false, reason: 'signed_owner_message' });
+      expect(result).toMatchObject({ ok: false, reason: testCase.known ? 'outbound_echo' : 'signed_owner_message' });
       expect(noteOwnerSpoke).not.toHaveBeenCalled();
     }
   });
@@ -425,12 +661,163 @@ describe('personal bridge admission without a Bot in chat', () => {
 });
 
 describe('PersonalSubstituteInboundPoller lifecycle', () => {
-  it('does not probe or poll bridge plugins in platform mode', async () => {
+  it('never treats advertised scopes alone as a reader, and selects each scene independently', async () => {
+    const platform = new PlatformReadInboundSource({ readGroupAsUserSupported: true, readP2pAsUserSupported: false });
+    for (const scene of ['group', 'p2p'] as const) {
+      expect(platform.probe(scene)).toMatchObject({
+        implemented: false, ready: false, supported: scene === 'group', reason: 'platform_inbound_not_implemented',
+      });
+      expect(personalSubstituteInboundRoute({ transport: 'platform' }, scene, platform)).toBe('bot-ws');
+      expect(personalSubstituteInboundRoute({ inboundTransport: 'platform' }, scene, platform)).toBe('unavailable');
+      expect(personalSubstituteInboundRoute({ inboundTransport: 'auto' }, scene, platform)).toBe('plugin');
+    }
+    await expect(platform.poll()).rejects.toThrow('platform_inbound_not_implemented');
+    vi.spyOn(platform, 'probe').mockImplementation(scene => ({
+      ready: true, implemented: true, supported: scene === 'group', reason: '',
+    }));
+    expect(personalSubstituteInboundRoute({ inboundTransport: 'auto' }, 'group', platform)).toBe('platform');
+    expect(personalSubstituteInboundRoute({ inboundTransport: 'auto' }, 'p2p', platform)).toBe('plugin');
+    expect(personalSubstituteInboundRoute({ inboundTransport: 'plugin' }, 'group', platform)).toBe('plugin');
+  });
+
+  it('requires one authenticated inbound bridge, and send only for plugin outbound', async () => {
+    const reader = { pluginId: 'reader', ready: true, authenticated: true, capabilities: ['status', 'inbound'] };
+    const bridges = [reader, { ...reader, authenticated: false }, { ...reader, ready: false }];
+    const gateway = { probeStatus: async () => ({ bridges }) } as unknown as ImUserBridgeGateway;
+    const select = (transport: 'plugin' | 'platform') => PluginInboundSource.select(
+      gateway, ['reader', 'other'], { transport }, new AbortController().signal,
+    );
+    expect((await select('plugin')).source).toBeUndefined();
+    expect((await select('platform')).source?.id).toBe('reader');
+    bridges.push({ ...reader, pluginId: 'other', capabilities: ['status', 'send', 'inbound'] });
+    expect((await select('platform')).source).toBeUndefined();
+    expect((await select('plugin')).source?.id).toBe('other');
+  });
+
+  it('resumes one acknowledged cursor through hot switches and suppresses repeated IDs across cold starts', async () => {
+    const personal: PersonalSubstituteGlobalConfig = {
+      enabled: true, targetBotAppId: 'cli_target', transport: 'platform', inboundTransport: 'auto',
+    };
+    const cursors: string[] = [];
+    const handled = vi.fn(async () => {});
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(personal), ownsSession: () => false,
+      handleNewTopic: handled, handleThreadReply: handled,
+      admissionDeps: { now: () => NOW, isKnownOwnerEcho: () => false, isPaused: () => false },
+    });
+    const gateway = {
+      probeStatus: async () => ({ bridges: [
+        { pluginId: 'reader', ready: true, authenticated: true, capabilities: ['status', 'inbound'] },
+      ] }),
+      pollInbound: async (_: string, request: { since: string }, opts: { signal: AbortSignal }) => {
+        cursors.push(request.since);
+        if ([3, 5, 8].includes(cursors.length)) return new Promise(resolve => opts.signal.addEventListener('abort',
+          () => resolve({ ok: false, code: 'aborted' }), { once: true }));
+        return { ok: true, result: { cursor: 'ack-' + cursors.length, self: { openId: 'ou_owner' },
+          messages: request.since === 'now' ? [] : [message({ providerMessageId: 'om_unified', openMessageId: 'om_unified' })] } };
+      },
+    } as unknown as ImUserBridgeGateway;
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target', readConfig: () => personal, enabledPluginIds: () => ['reader'], gateway, deliver,
+    });
+    try {
+      poller.start();
+      await vi.waitFor(() => expect(cursors).toEqual(['now', 'ack-1', 'ack-2']));
+      expect(handled).toHaveBeenCalledOnce();
+      personal.inboundTransport = 'platform';
+      poller.reconcile();
+      await deliver(message({ eventId: 'other', providerMessageId: 'om_other', openMessageId: 'om_other' }));
+      personal.inboundTransport = 'plugin';
+      poller.reconcile();
+      await vi.waitFor(() => expect(cursors.slice(3)).toEqual(['ack-2', 'ack-4']));
+      await poller.stop();
+      poller.start();
+      await vi.waitFor(() => expect(cursors.slice(5)).toEqual(['now', 'ack-6', 'ack-7']));
+      expect(handled).toHaveBeenCalledOnce();
+    } finally { await poller.stop(); }
+  });
+
+  it('resumes the same reader after a brief pause but re-baselines after a long removal', async () => {
+    let now = NOW;
+    let enabled = ['reader'];
+    const cursors: string[] = [];
+    const gateway = {
+      probeStatus: async () => ({ bridges: enabled.map(pluginId => ({
+        pluginId, ready: true, authenticated: true, capabilities: ['status', 'inbound'],
+      })) }),
+      pollInbound: async (_: string, request: { since: string }, opts: { signal: AbortSignal }) => {
+        cursors.push(request.since);
+        if (cursors.length === 1) {
+          return { ok: true, result: { cursor: 'confirmed', self: { openId: 'ou_owner' }, messages: [] } };
+        }
+        return new Promise(resolve => opts.signal.addEventListener('abort',
+          () => resolve({ ok: false, code: 'aborted' }), { once: true }));
+      },
+    } as unknown as ImUserBridgeGateway;
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target', gateway, enabledPluginIds: () => enabled, deliver: vi.fn(),
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', transport: 'platform', inboundTransport: 'auto' }),
+      now: () => now, pendingBatchMaxAgeMs: 10_000,
+    });
+    function removeFor(ms: number) {
+      enabled = [];
+      poller.reconcile();
+      now += ms;
+      enabled = ['reader'];
+      poller.reconcile();
+    }
+    try {
+      poller.start();
+      await vi.waitFor(() => expect(cursors).toEqual(['now', 'confirmed']));
+      removeFor(500);
+      await vi.waitFor(() => expect(cursors).toEqual(['now', 'confirmed', 'confirmed']));
+      removeFor(15_000);
+      await vi.waitFor(() => expect(cursors).toEqual(['now', 'confirmed', 'confirmed', 'now']));
+    } finally { await poller.stop(); }
+  });
+
+  it('does not hand an interrupted batch, authenticated identity or cursor to another owner', async () => {
+    const personal = mode({ transport: 'platform', inboundTransport: 'plugin', targets: legacy.targets }).personalSubstitute;
+    const delivered: string[] = [];
+    const cursors: string[] = [];
+    const reader = { pluginId: 'reader', ready: true, authenticated: true, capabilities: ['status', 'inbound'] };
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(personal), ownsSession: () => false,
+      handleNewTopic: vi.fn(), handleThreadReply: vi.fn(),
+    });
+    await expect(deliver(message(), { pluginId: reader.pluginId, self: { openId: 'ou_other' } }))
+      .rejects.toThrow('personal_inbound_owner_mismatch');
+    const gateway = {
+      probeStatus: async () => ({ bridges: [reader] }),
+      pollInbound: async (_: string, request: { since: string }, opts: { signal: AbortSignal }) => {
+        cursors.push(request.since);
+        if (cursors.length > 2) return new Promise(resolve => opts.signal.addEventListener('abort',
+          () => resolve({ ok: false, code: 'aborted' }), { once: true }));
+        return { ok: true, result: { cursor: 'old-' + cursors.length, self: { openId: 'ou_owner' },
+          messages: cursors.length === 1 ? [] : [message(), message({ eventId: 'tail' })] } };
+      },
+    } as unknown as ImUserBridgeGateway;
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target', readConfig: () => personal, enabledPluginIds: () => ['reader'], gateway,
+      deliver: async msg => {
+        delivered.push(msg.eventId);
+        personal.targets = [{ openId: 'ou_other' }];
+        poller.reconcile();
+      },
+    });
+    try {
+      poller.start();
+      await vi.waitFor(() => expect(cursors).toEqual(['now', 'old-1', 'now']));
+      expect(delivered).toEqual(['event-1']);
+    } finally { await poller.stop(); }
+  });
+
+  it.each([undefined, 'platform'] as const)('does not poll plugins with platform outbound and inbound=%s', async inboundTransport => {
     const gateway = { probeStatus: vi.fn(), pollInbound: vi.fn() } as unknown as ImUserBridgeGateway;
     let sleeping = false;
     const poller = new PersonalSubstituteInboundPoller({
       larkAppId: 'cli_target',
-      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets, transport: 'platform' }),
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets, transport: 'platform', inboundTransport }),
       enabledPluginIds: () => ['generic'], gateway, deliver: vi.fn(async () => {}),
       sleep: async (_ms, signal) => {
         sleeping = true;

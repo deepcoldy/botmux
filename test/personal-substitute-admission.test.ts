@@ -13,6 +13,7 @@ import {
 import type { SubstituteTrigger } from '../src/types.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
+import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
 
 // 源码函数执行探针：daemon 尚无独立准入模块；AST 只用于提取并执行真实函数，
 // 断言的是准入结果和 trigger 变异，不是实现文本。
@@ -53,6 +54,7 @@ async function admit(
   options: {
     paused?: () => boolean;
     chatId?: string;
+    personalBridgeInbound?: true;
     trust?: () => Promise<import('../src/core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy>;
   } = {},
 ) {
@@ -60,6 +62,7 @@ async function admit(
   const scope: Record<string, unknown> = {
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
     personalSubstituteTargetIsCurrent,
+    personalSubstituteInboundRoute,
     isPersonalSubstituteOwnerSender,
     evaluatePersonalSubstituteGate: gate,
     isPersonalSubstituteOwnerMessage: () => false,
@@ -80,9 +83,10 @@ async function admit(
     set: (target, key, value) => { target[key as string] = value; return true; },
   });
   const prepare = new Function('scope', `with (scope) { ${admissionSource()}; return prepareSubstituteModeAdmission; }`)(proxy) as (
-    appId: string, chatId: string, value: SubstituteTrigger, bot: any,
+    appId: string, chatId: string, value: SubstituteTrigger, bot: any, personalBridgeInbound?: true,
   ) => Promise<string | undefined>;
-  const rejection = await prepare('cli_a', options.chatId ?? 'oc_chat', trigger, { cliId: 'claude-code', sandbox: false });
+  const rejection = await prepare('cli_a', options.chatId ?? 'oc_chat', trigger,
+    { cliId: 'claude-code', sandbox: false }, options.personalBridgeInbound);
   return { rejection, trigger, gate };
 }
 
@@ -241,6 +245,72 @@ describe('personal substitute admission source freeze', () => {
     const changedTrust = await admit(owner, mode(true, { readOnlyTools: true }));
     expect(changedTrust.rejection).toBe('personal_policy_changed');
     expect(changedTrust.trigger.readOnly).toBeUndefined();
+  });
+
+  it('revalidates bound owner, authored text and allowlist when admitting a bridge owner question', async () => {
+    const makeTrigger = () => {
+      const trigger = personalTrigger({ senderType: 'user', openId: 'ou_owner_a', isSelf: true });
+      trigger.ownerPolicy = { personal: true, transport: 'platform' };
+      trigger.sessionLane = 'owner';
+      trigger.personalEvidence = {
+        ...trigger.personalEvidence!, gateText: 'ask answer', targetMentioned: false,
+        bridge: { external: false, chatMode: 'topic', providerChatId: 'oc_chat', providerMessageId: 'om_source',
+          rootMessageId: 'om_original' },
+      };
+      return trigger;
+    };
+    const settings: Partial<PersonalSubstituteGlobalConfig> = {
+      transport: 'platform', inboundTransport: 'auto', triggerPrefixes: ['ask'], tieredAccessEnabled: true,
+      chatScope: 'allowlist', chats: ['oc_chat'], ownerPresencePauseMinutes: 10,
+    };
+    const accepted = await admit(makeTrigger(), mode(true, settings));
+    expect(accepted.rejection).toBeUndefined();
+    expect(accepted.trigger).toMatchObject({ sessionLane: 'owner', ownerPolicy: {
+      transport: 'platform', personalBridge: { source: { messageId: 'om_source', rootMessageId: 'om_original' } },
+    } });
+    for (const evidence of [{ forwarded: true }, { external: true }, { leadingMention: true }]) {
+      const bad = makeTrigger();
+      Object.assign(bad.personalEvidence!.bridge!, evidence);
+      expect((await admit(bad, mode(true, settings))).rejection).toBe('personal_gate_mention_required');
+    }
+    for (const edit of [{ targets: [{ openId: 'ou_changed' }] }, { chats: ['oc_other'] }, { triggerPrefixes: ['other'] }]) {
+      let calls = 0;
+      const changed = await admit(makeTrigger(), () => mode(true, ++calls === 1 ? settings : { ...settings, ...edit }));
+      expect(changed.rejection).toBeDefined();
+    }
+  });
+
+  it('revalidates a self DM only in bridge context and freezes the originating conversation', async () => {
+    const makeTrigger = () => {
+      const trigger = personalTrigger({ senderType: 'user', openId: 'ou_owner_a', isSelf: true });
+      trigger.ownerPolicy = { personal: true, transport: 'platform' };
+      trigger.sessionLane = 'owner';
+      trigger.personalEvidence = {
+        ...trigger.personalEvidence!, chatType: 'p2p', gateText: 'ask answer', targetMentioned: false,
+        bridge: { external: false, chatMode: 'direct', providerChatId: 'oc_chat', providerMessageId: 'om_source',
+          ownerSelfChat: { chatId: 'oc_chat', peerOpenId: 'ou_owner_a' } },
+      };
+      return trigger;
+    };
+    const settings: Partial<PersonalSubstituteGlobalConfig> = {
+      transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'], tieredAccessEnabled: true,
+      chatScope: 'allowlist', chats: ['oc_chat', 'oc_colleague'], enableDm: true,
+    };
+    const opts = { personalBridgeInbound: true as const };
+    expect((await admit(makeTrigger(), mode(true, settings))).rejection).toBe('personal_inbound_changed');
+    expect((await admit(makeTrigger(), mode(true, settings), { ...opts, chatId: 'oc_colleague' })).rejection).toBeDefined();
+    const accepted = await admit(makeTrigger(), mode(true, settings), opts);
+    expect(accepted.rejection).toBeUndefined();
+    expect(accepted.trigger).toMatchObject({ sessionLane: 'owner', ownerPolicy: { transport: 'platform', personalBridge: {
+      providerChatId: 'oc_chat', source: { chatType: 'p2p', messageId: 'om_source', ownerSelfChat: true },
+    } } });
+    for (const edit of [{ enableDm: false }, { chats: ['oc_colleague'] }, { triggerPrefixes: ['other'] },
+      { targets: [{ openId: 'ou_changed' }] }]) {
+      let calls = 0;
+      const changed = await admit(makeTrigger(), () => mode(true, ++calls === 1 ? settings : { ...settings, ...edit }), opts);
+      expect(changed.rejection).toBeDefined();
+      expect(changed.trigger.replyAsOwner).not.toBe(true);
+    }
   });
 
   it('uses bridge trust without a Bot chat lookup and freezes provider/open aliases', async () => {

@@ -48,6 +48,19 @@ export async function sendSubstituteOwnerPlatform(
   input: SubstituteOwnerPlatformSendInput,
   overrides: Partial<SubstituteOwnerPlatformSendDeps> = {},
 ): Promise<SubstituteOwnerPlatformSendOutcome> {
+  const bridge = input.ownerPolicy.personalBridge;
+  const source = bridge?.source;
+  if (source) {
+    const target = input.target;
+    const sameMessage = target.mode === 'plain'
+      ? target.chatId === input.chatId && source.chatType === 'p2p'
+      : /^om_[\w-]+$/.test(target.rootMessageId) && (target.rootMessageId === source.messageId
+        || (target.mode === 'thread' && target.rootMessageId === source.rootMessageId));
+    if (!sameMessage || !/^om_[\w-]+$/.test(source.messageId) || !/^oc_[\w-]+$/.test(input.chatId)
+        || input.chatId !== (bridge.openChatId ?? bridge.providerChatId)) {
+      return { ok: false, code: 'reply_target_mismatch', providerAttempted: false };
+    }
+  }
   return sendOwnerTextViaPlatform({
     bot: input.bot,
     owner: input.ownerPolicy.personalOwner,

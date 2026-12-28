@@ -31,9 +31,10 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 | --- | --- | --- | --- |
 | `schemaVersion` | `1` | 是 | 固定为数字 `1` |
 | `platforms` | `string[]` | 是 | 非空数组，最多 16 项；每项必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$`（小写、无首尾空白），扫描时按首次出现顺序去重 |
-| `capabilities` | `string[]` | 是 | 枚举子集 `["status", "send", "react"]`，**必须同时包含 `"status"` 与 `"send"`** |
+| `capabilities` | `string[]` | 是 | 必须含 `status`，且至少包含 `send`、`inbound` 之一，另可声明 `react` |
 | `endpoints.status` | `string` | 是 | 严格 HTTP 路径（见下） |
-| `endpoints.send` | `string` | 是 | 严格 HTTP 路径（见下） |
+| `endpoints.send` | `string` | 声明 `send` 时必填 | 严格 HTTP 路径（见下） |
+| `endpoints.inboundPoll` | `string` | 声明 `inbound` 时必填 | 严格 HTTP 路径。纯收件桥只声明 `["status","inbound"]`，不会参与发送候选选择。 |
 | `endpoints.react` | `string` | 当 `capabilities` 含 `"react"` 时必填 | 严格 HTTP 路径（见下）；即使未声明 `react` 能力，只要出现该字段也必须合法 |
 
 **严格 HTTP 路径规则（`validateStrictPluginHttpPath`）**：
@@ -62,7 +63,7 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
    - 插件**必须**在所有 `imUserBridge` 端点上使用常量时间比较（如 `crypto.timingSafeEqual`）同时校验 `Authorization` 与 `X-Botmux-Plugin-Id`，校验失败返回 `401`。
    - 插件服务应仅监听 `127.0.0.1`（或 `::1`）。
 3. **保留回调路径拦截**：
-   - `imUserBridge.endpoints.{status,send,react}` 全部纳入 `collectReservedPluginCallbackEndpoints`（与 `/botmux/*`、`cardActions.endpoint`、`commands.endpoint` 同级）。
+   - `imUserBridge.endpoints.{status,send,react,inboundPoll}` 全部纳入 `collectReservedPluginCallbackEndpoints`（与 `/botmux/*`、`cardActions.endpoint`、`commands.endpoint` 同级）。
    - 禁止在同插件的 `webhooks` 路由中暴露或覆盖这些端点（安装扫描与运行时双层拒绝）。
    - Dashboard 插件服务代理 `/api/plugins/<pluginId>/service/*` 会直接以 `403 plugin_internal_endpoint_forbidden` 拦截对这些端点及其大小写/百分号编码/子路径变体的浏览器访问，浏览器无法绕过宿主网关直调插件发送接口。
 4. **防重定向与敏感信息脱敏**：

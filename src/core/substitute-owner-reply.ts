@@ -10,14 +10,14 @@ import {
 import { logger } from '../utils/logger.js';
 import type { OutputProviderEffectHooks, OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from './personal-substitute-config.js';
-import { notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, personalSubstituteScopeRejection, personalSubstituteTransport } from './personal-substitute-config.js';
+import { isPersonalSubstituteChatPaused, notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from '../services/substitute-chat-toggle-store.js';
 import {
   sendSubstituteOwnerPlatform,
   type SubstituteOwnerPlatformSendDeps,
 } from './substitute-owner-platform-send.js';
-import { personalSubstituteTransport } from './personal-substitute-config.js';
+import { personalSubstituteInboundRoute, usesAllInternalGroups } from './personal-substitute-inbound-source.js';
 import { boundOwner } from './guest-governance/identity.js';
 import { ownerSendReady, probeLarkCapabilities } from '../platform/lark-capabilities-client.js';
 
@@ -101,6 +101,10 @@ function assertOwnerSendEnabled(
   global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>,
 ): void {
   const personal = global.personalSubstitute;
+  if (input.ownerPolicy?.personalBridge?.source?.ownerSelfChat
+      && (!input.ownerPolicy.personal || input.ownerPolicy.transport !== 'platform')) {
+    throw new SubstituteOwnerSendError('transport_changed');
+  }
   if (input.ownerPolicy?.personal === true) {
     if (personal?.enabled !== true || !personal.targetBotAppId
         || personal.targetBotAppId !== input.bot.larkAppId) {
@@ -114,7 +118,18 @@ function assertOwnerSendEnabled(
     if (personalSubstituteTransport(personal) !== (input.ownerPolicy.transport ?? 'plugin')) {
       throw new SubstituteOwnerSendError('transport_changed');
     }
-    // Platform sends are group-only. A grant can outlive a chat policy edit.
+    // A grant can outlive a scene, ingress or chat policy edit.
+    const bridge = input.ownerPolicy.personalBridge;
+    const source = bridge?.source;
+    const chatIds = [...new Set([input.chatId, bridge?.providerChatId, bridge?.openChatId]
+      .filter((id): id is string => !!id))];
+    const separateDm = personal.dmScope === 'owner_self_only' || personal.dmScope === 'allowlist';
+    if (bridge && separateDm && !source) throw new SubstituteOwnerSendError('inbound_changed');
+    if ((input.ownerPolicy.transport === 'platform' || (bridge && separateDm))
+        && (personalSubstituteScopeRejection(personal, source?.chatType ?? 'group', input.chatId, chatIds, source?.ownerSelfChat === true)
+          || (source?.chatType === 'group' && usesAllInternalGroups(personal) && source.internal !== true))) {
+      throw new SubstituteOwnerSendError('not_enabled');
+    }
     if (input.ownerPolicy.transport === 'platform') {
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
       if (personal.tieredAccessEnabled || input.global.personalSubstitute?.tieredAccessEnabled) {
@@ -125,20 +140,37 @@ function assertOwnerSendEnabled(
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
         }
       }
-      const bridge = input.ownerPolicy.personalBridge;
-      const chatIds = new Set([input.chatId, bridge?.providerChatId, bridge?.openChatId]
-        .filter((id): id is string => typeof id === 'string' && id.length > 0));
-      const matches = (configured: readonly string[] | undefined) =>
-        configured?.some(chatId => chatIds.has(chatId)) === true;
+      const route = personalSubstituteInboundRoute(personal, source?.chatType ?? 'group');
+      if (source ? route !== 'plugin' : route !== 'bot-ws') {
+        throw new SubstituteOwnerSendError('inbound_changed');
+      }
+      if (source) {
+        const owner = input.ownerPolicy.personalOwner;
+        if (!owner?.unionId || !targets.some(t => !t.appId && t.unionId === owner.unionId
+            && (!owner.openId || t.openId === owner.openId))) {
+          throw new SubstituteOwnerSendError('owner_identity_unavailable');
+        }
+        if (source.ownerSelfChat) {
+          if (!owner.openId || boundOwner(targets) !== owner.openId) throw new SubstituteOwnerSendError('owner_identity_unavailable');
+          if (personal.enableDm !== true) throw new SubstituteOwnerSendError('not_enabled');
+          if (source.chatType !== 'p2p' || input.target.mode !== 'plain' || input.target.chatId !== input.chatId
+              || bridge.providerChatId !== input.chatId || (bridge.openChatId && bridge.openChatId !== input.chatId)) {
+            throw new SubstituteOwnerSendError('reply_target_mismatch');
+          }
+        }
+      }
+      if (source?.chatType === 'p2p' ? personal.enableDm === false : personal.enableGroup === false) {
+        throw new SubstituteOwnerSendError('not_enabled');
+      }
       for (const chatId of chatIds) {
-        if (personal.enableGroup === false || !isSubstituteEnabledForChat(input.bot.larkAppId, chatId)
-            || matches(personal.excludedChats)
-            || (personal.chatScope === 'allowlist' && !matches(personal.chats))) {
+        if (!isSubstituteEnabledForChat(input.bot.larkAppId, chatId)
+            || (source && isPersonalSubstituteChatPaused(input.bot.larkAppId, chatId))) {
           throw new SubstituteOwnerSendError('not_enabled');
         }
       }
       if (input.ownerPolicy.ownerCommand) {
-        if ((!personal.tieredAccessEnabled && personal.readOnlyTools === false) || personal.ownerCommandEnabled === false || !matches(personal.ownerCommandChats)
+        if ((!personal.tieredAccessEnabled && personal.readOnlyTools === false) || personal.ownerCommandEnabled === false
+            || !personal.ownerCommandChats?.some(id => chatIds.includes(id))
             || personal.ignoreMentionsBetweenTargets === true
             || targets.length !== 1 || !targets[0].openId || targets[0].appId
             || personal.ignoredSenderOpenIds?.includes(targets[0].openId)
@@ -148,6 +180,9 @@ function assertOwnerSendEnabled(
       }
     }
   } else {
+    if (personal?.enabled && personal.transport === 'platform' && personal.inboundTransport !== undefined) {
+      throw new SubstituteOwnerSendError('turn_policy_unavailable');
+    }
     if (input.bot.substituteMode?.replyAsOwner !== true) throw new SubstituteOwnerSendError('not_enabled');
     if (personal?.enabled === true && personal.targetBotAppId
         && input.bot.larkAppId !== personal.targetBotAppId) {
@@ -186,7 +221,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
   };
 
   let delivered: { messageId: string; pluginId?: string };
-  let messageIds: string[];
+  let openMessageId: string | undefined;
   if (input.ownerPolicy?.personal === true && (input.ownerPolicy.transport ?? 'plugin') === 'platform') {
     let outcome: Awaited<ReturnType<typeof sendSubstituteOwnerPlatform>>;
     try {
@@ -238,7 +273,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
       throw new SubstituteOwnerSendError(outcome.code);
     }
     delivered = { messageId: outcome.messageId };
-    messageIds = [outcome.messageId];
+    openMessageId = outcome.openMessageId;
     logger.info(`[substitute] platform owner send succeeded chat=${input.chatId} session=${input.sessionId} message=${outcome.messageId}`);
   } else {
     const gateway = input.gateway ?? createImUserBridgeGateway();
@@ -253,23 +288,20 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
       throw new SubstituteOwnerSendError(outcome.code, outcome.pluginId);
     }
     delivered = { messageId: outcome.result.messageId, pluginId: outcome.pluginId };
-    messageIds = [...new Set([outcome.result.messageId, outcome.result.openMessageId]
-      .filter((messageId): messageId is string => !!messageId))];
+    openMessageId = outcome.result.openMessageId;
     logger.info(`[substitute] owner send succeeded plugin=${outcome.pluginId} chat=${input.chatId} session=${input.sessionId} message=${outcome.result.messageId}`);
   }
-  if (input.ownerPolicy?.personal === true) {
-    try {
-      const chatIds = [...new Set([
-        input.chatId,
-        input.ownerPolicy.personalBridge?.providerChatId,
-        input.ownerPolicy.personalBridge?.openChatId,
-      ].filter((chatId): chatId is string => !!chatId))];
-      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds, Date.now(), input.clientRequestId);
-    } catch (error) {
-      // The provider has already accepted the message; never turn a bookkeeping
-      // failure into an ambiguous retry that could duplicate the owner answer.
-      logger.warn(`[personal-substitute] failed to persist echo evidence chat=${input.chatId} message=${delivered.messageId}: ${error instanceof Error ? error.message : String(error)}`);
-    }
+  // A legacy plugin reply can echo after a switch to personal mode. Record
+  // every accepted owner receipt, but only settle the originating personal outbox.
+  try {
+    const bridge = input.ownerPolicy?.personalBridge;
+    const chatIds = [input.chatId, bridge?.providerChatId, bridge?.openChatId].filter((id): id is string => !!id);
+    const messageIds = openMessageId ? [delivered.messageId, openMessageId] : [delivered.messageId];
+    notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds, Date.now(),
+      input.ownerPolicy?.personal ? input.clientRequestId : undefined);
+  } catch (error) {
+    // The provider has already accepted the message. Never retry on bookkeeping failure.
+    logger.warn(`[personal-substitute] failed to persist echo evidence chat=${input.chatId} message=${delivered.messageId}: ${error instanceof Error ? error.message : String(error)}`);
   }
   return delivered;
 }

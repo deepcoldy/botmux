@@ -1111,6 +1111,10 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     const { record, contribution } = selection.candidate;
     const pluginId = record.id;
 
+    if (!contribution.endpoints.send || !contribution.capabilities.includes('send')) {
+      return { ok: false, status: 400, code: 'plugin_im_user_bridge_send_unsupported', message: '桥接插件不支持发送', pluginId };
+    }
+
     // Attachments, explicit quote/reply, and v0.3 composer fields depend on
     // runtime feature advertisement; plain text sends keep the original
     // no-probe fast path. A simple editor marker alone preserves baseline text

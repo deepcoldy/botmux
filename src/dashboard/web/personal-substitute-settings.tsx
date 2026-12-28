@@ -14,12 +14,15 @@ import {
   PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES,
   PERSONAL_SUBSTITUTE_PREFIX_MAX,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
+  isPersonalSubstituteInboundTransport,
+  isPersonalSubstituteDmScope,
   parsePersonalSubstitutePrefixText,
   validatePersonalSubstituteCommandConflicts,
   validPersonalSubstituteHours,
   validatePersonalSubstitutePrefixText,
   type PersonalSubstituteGlobalConfig,
 } from '../../core/personal-substitute-config.js';
+import { personalSubstituteInboundRoute } from '../../core/personal-substitute-inbound-source.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../../core/owner-send-signature.js';
 import type { LarkCapabilitiesProbe } from '../../platform/lark-capabilities-client.js';
 import { botDefaultsHref } from './bot-defaults.js';
@@ -45,8 +48,9 @@ export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
   PersonalSubstituteGlobalConfig,
-  'targetBotAppId' | 'dutyMode' | 'activeHours'
+  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'inboundTransport'
 >> & {
+  inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'];
   activeHours?: PersonalSubstituteGlobalConfig['activeHours'];
   revision?: string;
   targetBotAppId: string | null;
@@ -177,6 +181,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
   return {
     enabled: source.enabled === true,
     transport: source.transport === 'platform' ? 'platform' : 'plugin',
+    ...(isPersonalSubstituteInboundTransport(source.inboundTransport) ? { inboundTransport: source.inboundTransport } : {}),
     targetBotAppId: typeof source.targetBotAppId === 'string' && source.targetBotAppId.trim()
       ? source.targetBotAppId.trim()
       : null,
@@ -184,6 +189,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     ...(validPersonalSubstituteHours(source.activeHours) ? { activeHours: source.activeHours } : {}),
     enableDm: source.enableDm !== false,
     chatScope: source.chatScope === 'allowlist' || source.chatScope === 'blocklist' ? source.chatScope : 'all',
+    dmScope: isPersonalSubstituteDmScope(source.dmScope) ? source.dmScope : 'inherit',
     chats: stringList(source.chats),
     alwaysOnChats: stringList(source.alwaysOnChats),
     revision: typeof source.revision === 'string' ? source.revision : undefined,
@@ -274,11 +280,13 @@ export function personalSubstituteConfigForSave(
   return {
     enabled: value.enabled,
     transport: value.transport,
+    ...(value.inboundTransport ? { inboundTransport: value.inboundTransport } : {}),
     targetBotAppId: value.targetBotAppId,
     enableGroup: value.enableGroup,
     ...(value.activeHours && { activeHours: activeHoursForSave(value.activeHours) }),
     enableDm: value.enableDm,
     chatScope: value.chatScope,
+    dmScope: value.dmScope,
     chats: normalizedList(value.chats),
     alwaysOnChats: normalizedList(value.alwaysOnChats),
     ownerCommandChats: normalizedList(value.ownerCommandChats),
@@ -450,7 +458,10 @@ export function PersonalSubstituteSettingsEditor(props: {
   value: PersonalSubstituteSettingsValue;
   disabled: boolean;
   saving: boolean;
-  onSave(config: PersonalSubstituteSaveConfig & { revision?: string }): Promise<void> | void;
+  onSave(config: Omit<PersonalSubstituteSaveConfig, 'inboundTransport'> & {
+    inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'] | null;
+    revision?: string;
+  }): Promise<void> | void;
   /** Applies the authoritative settings document returned by migration. */
   onMigrationComplete?(settings: unknown): void;
 }) {
@@ -536,9 +547,12 @@ export function PersonalSubstituteSettingsEditor(props: {
     return [row.key, row.autoOwnerSource, target?.openId ?? '', target?.unionId ?? '', row.resolving === true];
   }));
 
+  const pluginInbound = personalSubstituteInboundRoute(draft, 'group') === 'plugin'
+    || personalSubstituteInboundRoute(draft, 'p2p') === 'plugin';
+  const independentInbound = draft.transport === 'platform' && pluginInbound;
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
-    if (!targetBotAppId || draft.transport !== 'plugin') {
+    if (!targetBotAppId || (draft.transport !== 'plugin' && !pluginInbound)) {
       setBridge({ kind: 'idle', count: 0, inboundCount: 0, bridges: [] });
       return;
     }
@@ -564,13 +578,13 @@ export function PersonalSubstituteSettingsEditor(props: {
               ...(typeof item.detail === 'string' ? { detail: item.detail } : {}),
               ...(item.user && typeof item.user === 'object' && typeof item.user.name === 'string' ? { user: { name: item.user.name } } : {}),
             }] : []);
-        const sendBridges = rawBridges.filter(item =>
-          item.ready === true && item.authenticated === true && item.capabilities?.includes('send') === true,
-        );
+        const ready = rawBridges.filter(item => item.ready === true && item.authenticated === true && Array.isArray(item.capabilities));
+        const sendBridges = ready.filter(item => item.capabilities?.includes('send'));
         const count = sendBridges.length;
-        const inboundCount = sendBridges.filter(item => item.capabilities?.includes('inbound') === true).length;
+        const inboundCount = (independentInbound ? ready : sendBridges).filter(item => item.capabilities?.includes('inbound')).length;
         setBridge({
-          kind: count === 0 ? 'unavailable' : inboundCount === 0 ? 'degraded' : 'ready',
+          kind: independentInbound ? (inboundCount === 1 ? 'ready' : 'unavailable')
+            : count === 0 ? 'unavailable' : pluginInbound && inboundCount !== 1 ? 'degraded' : 'ready',
           count,
           inboundCount,
           bridges,
@@ -580,7 +594,7 @@ export function PersonalSubstituteSettingsEditor(props: {
       }
     })();
     return () => controller.abort();
-  }, [draft.targetBotAppId, draft.transport]);
+  }, [draft.targetBotAppId, draft.transport, pluginInbound, independentInbound]);
 
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
@@ -808,7 +822,9 @@ export function PersonalSubstituteSettingsEditor(props: {
       ? 'settings.personalSubstituteChatScopeAllowlist'
       : draft.chatScope === 'blocklist'
         ? 'settings.personalSubstituteChatScopeBlocklist'
-        : 'settings.personalSubstituteChatScopeAllShort'),
+        : draft.dmScope === 'inherit' ? 'settings.personalSubstituteChatScopeAllShort' : 'settings.personalSubstituteAllGroups'),
+    ...(draft.dmScope === 'inherit' ? [] : [tr(draft.dmScope === 'owner_self_only'
+      ? 'settings.personalSubstituteDmSelf' : 'settings.personalSubstituteDmAllowlist')]),
     tr(draft.requireMention && groupPrefixEffective
       ? 'settings.personalSubstituteAdvancedMentionPrefix'
       : draft.requireMention
@@ -1209,8 +1225,24 @@ export function PersonalSubstituteSettingsEditor(props: {
               </label>
             </div>
           </div>
-          {draft.targetBotAppId ? (
-            draft.transport === 'platform' ? (
+          <label className="personal-substitute-field">
+            <FieldTitle>{tr('settings.personalSubstituteInbound')}</FieldTitle>
+            <select data-testid="personal-substitute-inbound" aria-label={tr('settings.personalSubstituteInbound')}
+              disabled={controlsDisabled} value={draft.inboundTransport ?? ''}
+              onChange={event => {
+                const value = event.currentTarget.value;
+                patch({ inboundTransport: isPersonalSubstituteInboundTransport(value) ? value : undefined });
+              }}>
+              <option value="">{tr('settings.personalSubstituteInboundFollow')}</option>
+              <option value="plugin">{tr('settings.personalSubstituteInboundPlugin')}</option>
+              <option value="auto">{tr('settings.personalSubstituteInboundAuto')}</option>
+              <option value="platform" disabled>{tr('settings.personalSubstituteInboundPlatform')}</option>
+            </select>
+            <span className="settings-help" data-testid="personal-substitute-read-status">
+              {tr('settings.personalSubstituteInboundPending')}
+            </span>
+          </label>
+          {draft.targetBotAppId && draft.transport === 'platform' && (
               <div
                 className="personal-substitute-platform-status"
                 data-testid="personal-substitute-platform"
@@ -1227,7 +1259,7 @@ export function PersonalSubstituteSettingsEditor(props: {
                 role="status"
               >
                 <strong>{tr('settings.personalSubstituteTransportPlatform')}</strong>
-                <p className="settings-help">{tr('settings.personalSubstitutePlatformCoverage')}</p>
+                {!draft.inboundTransport && <p className="settings-help">{tr('settings.personalSubstitutePlatformCoverage')}</p>}
                 <p className="hint-warn-inline" data-testid="personal-substitute-platform-long-text-warning">
                   {tr('settings.personalSubstitutePlatformLongTextWarning')}
                 </p>
@@ -1337,7 +1369,7 @@ export function PersonalSubstituteSettingsEditor(props: {
                     ) : null}
                   </div>
                 )}
-                {selectedBot && draft.enableGroup ? (
+                {selectedBot && draft.enableGroup && !draft.inboundTransport ? (
                   <div className={`personal-substitute-owner-follow ${selectedBot.ownerGroupFollow.enabled ? 'is-ready' : 'is-unavailable'}`}
                     data-testid="personal-substitute-owner-follow" data-enabled={selectedBot.ownerGroupFollow.enabled}>
                     <strong>{tr('settings.personalSubstituteFollowTitle')}</strong>
@@ -1353,7 +1385,8 @@ export function PersonalSubstituteSettingsEditor(props: {
                   </div>
                 ) : null}
               </div>
-            ) : (
+          )}
+          {draft.targetBotAppId && (draft.transport === 'plugin' || pluginInbound) && (
               <div
                 className={`personal-substitute-bridge-status is-${bridge.kind}`}
                 data-testid="personal-substitute-bridge"
@@ -1362,28 +1395,28 @@ export function PersonalSubstituteSettingsEditor(props: {
                 data-bridge-inbound-count={bridge.inboundCount}
                 role="status"
               >
-                <p className="settings-help">{tr('settings.personalSubstitutePluginCoverage')}</p>
+                {pluginInbound && <p className="settings-help">{tr('settings.personalSubstitutePluginCoverage')}</p>}
                 {bridge.kind === 'checking' ? (
                   <p>{tr('settings.personalSubstituteBridgeChecking')}</p>
                 ) : (
                   <div className="personal-substitute-bridge-channels">
-                    <div className={`personal-substitute-bridge-channel ${bridge.count > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="send">
+                    {!independentInbound && <div className={`personal-substitute-bridge-channel ${bridge.count > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="send">
                       <strong>{tr('settings.personalSubstituteBridgeSendLabel')}</strong>
                       <span>
                         {bridge.count > 0
                           ? tr('settings.personalSubstituteBridgeSendReady', { count: bridge.count })
                           : tr('settings.personalSubstituteBridgeSendUnavailable')}
                       </span>
-                    </div>
-                    <div className={`personal-substitute-bridge-channel ${bridge.inboundCount > 0 ? 'is-ready' : 'is-unavailable'}`} data-channel="inbound">
+                    </div>}
+                    {pluginInbound && <div className={`personal-substitute-bridge-channel ${bridge.inboundCount === 1 ? 'is-ready' : 'is-unavailable'}`} data-channel="inbound">
                       <strong>{tr('settings.personalSubstituteBridgeInboundLabel')}</strong>
                       <span>
-                        {bridge.inboundCount > 0
+                        {bridge.inboundCount === 1
                           ? tr('settings.personalSubstituteBridgeInboundReady', { count: bridge.inboundCount })
                           : tr('settings.personalSubstituteBridgeInboundUnavailable')}
                       </span>
-                    </div>
-                    {bridge.kind === 'degraded' ? (
+                    </div>}
+                    {bridge.kind === 'degraded' && bridge.inboundCount === 0 ? (
                       <p className="personal-substitute-bridge-inbound-warning" data-testid="personal-substitute-bridge-inbound-warning">
                         {tr('settings.personalSubstituteBridgeInboundDegraded')}
                       </p>
@@ -1408,14 +1441,14 @@ export function PersonalSubstituteSettingsEditor(props: {
                     ))}
                   </ul>
                 ) : null}
-                {bridge.kind !== 'checking' && bridge.inboundCount === 0 ? (
+                {pluginInbound && bridge.kind !== 'checking' && bridge.inboundCount === 0 ? (
                   <p className="settings-help">
                     {tr('settings.personalSubstitutePluginInstallHelp')} <a href="#/plugins">{tr('settings.personalSubstitutePluginOpen')}</a>
                   </p>
                 ) : null}
               </div>
-            )
-          ) : (
+          )}
+          {!draft.targetBotAppId && (
             <p className="settings-help">{tr('settings.personalSubstituteTargetIdleHelp')}</p>
           )}
 
@@ -1594,10 +1627,23 @@ export function PersonalSubstituteSettingsEditor(props: {
                 const nextValue = event.currentTarget.value as PersonalSubstituteSettingsValue['chatScope'];
                 patch({ chatScope: nextValue });
               }}>
-                <option value="all">{tr('settings.personalSubstituteChatScopeAll')}</option>
+                <option value="all">{tr(draft.dmScope === 'inherit' ? 'settings.personalSubstituteChatScopeAll' : 'settings.personalSubstituteAllGroups')}</option>
                 <option value="allowlist">{tr('settings.personalSubstituteChatScopeAllowlist')}</option>
                 <option value="blocklist">{tr('settings.personalSubstituteChatScopeBlocklist')}</option>
               </select>
+            </div>
+            <div className="settings-field-row">
+              <FieldTitle>{tr('settings.personalSubstituteDmScope')}</FieldTitle>
+              <select aria-label={tr('settings.personalSubstituteDmScope')} data-testid="personal-substitute-dm-scope"
+                value={draft.dmScope} disabled={controlsDisabled} onChange={event => {
+                  const value = event.currentTarget.value;
+                  if (isPersonalSubstituteDmScope(value)) patch({ dmScope: value });
+                }}>
+                <option value="inherit">{tr('settings.personalSubstituteDmInherit')}</option>
+                <option value="owner_self_only">{tr('settings.personalSubstituteDmSelf')}</option>
+                <option value="allowlist">{tr('settings.personalSubstituteDmAllowlist')}</option>
+              </select>
+              <p className="settings-help">{tr('settings.personalSubstituteDmScopeHelp')}</p>
             </div>
             <div className="settings-field-row">
               <FieldTitle>{tr('settings.personalSubstituteReplyMode')}</FieldTitle>
@@ -1901,7 +1947,11 @@ export function PersonalSubstituteSettingsEditor(props: {
               if (expansion && !window.confirm(candidate.tieredAccessEnabled
                 ? [profile?.label, capability, tr('settings.guestCapability.risk'), tr('settings.guestCapability.confirm')].join('\n')
                 : tr('settings.personalSubstituteConfirmExpansion'))) return;
-              void props.onSave({ ...candidate, revision: base.revision, ...(expansion ? { confirmAccessExpansion: true } : {}) });
+              void props.onSave({
+                ...candidate, revision: base.revision,
+                ...(base.inboundTransport && !candidate.inboundTransport ? { inboundTransport: null } : {}),
+                ...(expansion ? { confirmAccessExpansion: true } : {}),
+              });
             }
           }}
         >

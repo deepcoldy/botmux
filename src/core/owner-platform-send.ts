@@ -79,7 +79,7 @@ export interface OwnerPlatformSendDeps {
 }
 
 export type OwnerPlatformSendOutcome =
-  | { ok: true; messageId: string }
+  | { ok: true; messageId: string; openMessageId?: string }
   | { ok: false; code: string; providerAttempted: boolean; authorizeUrl?: string };
 
 /** Feishu bounds uuid to 50 bytes. Hashing also removes arbitrary caller text. */
@@ -797,7 +797,10 @@ async function sendOwnerTextViaPlatformInner(
   const data = rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)
     ? rec.data as Record<string, unknown>
     : {};
-  return typeof data.message_id === 'string' && data.message_id.length > 0
-    ? { ok: true, messageId: data.message_id }
-    : providerFailure('lark_invalid_response');
+  if (typeof data.message_id !== 'string' || !data.message_id) return providerFailure('lark_invalid_response');
+  const openMessageId = data.open_message_id;
+  return {
+    ok: true, messageId: data.message_id,
+    ...(typeof openMessageId === 'string' && /^om_[\w-]{1,251}$/.test(openMessageId) ? { openMessageId } : {}),
+  };
 }
