@@ -106,6 +106,7 @@ import {
   startIpcServer,
   type IpcServerHandle,
 } from '../src/core/dashboard-ipc-server.js';
+import { messageAckRegistry } from '../src/core/steward/message-ack.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 
@@ -392,4 +393,25 @@ describe('legacy steward owner repair through real daemon admission', () => {
     const report = await runRealWorker(ds.ownerOpenId);
     expect(report).toEqual({ owner: OWNER, legacyOwner: OWNER });
   }, 40_000);
+
+  it('records a buffered queued_activation_ack receipt when a follower is parked behind activation', async () => {
+    const ds = seedLegacySession();
+    ds.initialStartPending = true;
+    (ds.session as any).queuedActivationInput = { turnId: 'om_previous_opening' };
+    updateSession(ds.session);
+    messageAckRegistry.clear();
+
+    const { data, ctx } = ownerEvent(OWNER_UNION);
+    await handleThreadReply(data, ctx);
+
+    const view = messageAckRegistry.get(data.message.message_id);
+    expect(view).toMatchObject({
+      status: 'buffered',
+      reason: 'queued_activation_ack',
+      botAppId: APP,
+      chatId: CHAT,
+      sessionId: ds.session.sessionId,
+    });
+    expect(view?.stage).toBeUndefined();
+  });
 });

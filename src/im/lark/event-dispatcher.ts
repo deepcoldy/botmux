@@ -174,6 +174,7 @@ import {
   legacyEvidenceMayBeIncomplete,
   markListenerPreflightPending, markListenerPreflightRejected, releaseMessageClaim, _resetCacheForTest as _resetSeenMessagesForTest,
 } from '../../services/seen-message-store.js';
+import { messageAckRegistry } from '../../core/steward/message-ack.js';
 import {
   acquireReverifySlot,
   contentHasMentionPlaceholder,
@@ -12911,7 +12912,20 @@ export function createLarkEventDispatcherRuntime(
             data,
           };
         }).then(result => {
-          if ((result as { kind?: unknown } | undefined)?.kind === 'duplicate') markHostedIngressDuplicate();
+          if ((result as { kind?: unknown } | undefined)?.kind === 'duplicate') {
+            markHostedIngressDuplicate();
+            if (messageIdForKey) {
+              try {
+                messageAckRegistry.record({
+                  messageId: messageIdForKey,
+                  status: 'ignored',
+                  reason: 'duplicate_delivery',
+                  botAppId: larkAppId,
+                  chatId: typeof rawMessage?.chat_id === 'string' ? rawMessage.chat_id : undefined,
+                });
+              } catch { /* observational only */ }
+            }
+          }
         });
       }
       let seedRoutingGate: { ready: Promise<void>; complete: () => void } | undefined;
@@ -12950,6 +12964,19 @@ export function createLarkEventDispatcherRuntime(
         'message event',
         claim,
       );
+      if (!scheduled && messageIdForKey) {
+        // 重复投递在 claim 层被静默吞掉：记一条 ignored 回执供管家观测；
+        // 已有 buffered/consumed 记录时环形缓存的状态优先级会拒绝降级。
+        try {
+          messageAckRegistry.record({
+            messageId: messageIdForKey,
+            status: 'ignored',
+            reason: 'duplicate_delivery',
+            botAppId: larkAppId,
+            chatId: typeof rawMessage?.chat_id === 'string' ? rawMessage.chat_id : undefined,
+          });
+        } catch { /* observational only */ }
+      }
       const rawSenderType = data?.sender?.sender_type;
       const rawMsgType = rawMessage?.message_type ?? rawMessage?.msg_type;
       const mayHoldSeed = rawMessage?.chat_type !== 'p2p'
