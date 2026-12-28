@@ -1410,6 +1410,14 @@ export interface Session {
    */
   cronTaskReplyAnchors?: Record<string, { turnId: string | null; createdAtMs: number }>;
   /**
+   * Originating IM turns currently yielded on an Antigravity one-shot
+   * `schedule(DurationSeconds)` timer (`outputDisposition: 'scheduled_wait'`).
+   * Persisted so a daemon restart keeps the exact origin `(turnId, dispatchAttempt)`
+   * binding when the anchored `scheduled-*` wakeup, explicit final, or
+   * cancellation arrives in a later generation. Bounded to 64 entries.
+   */
+  scheduledWaitTurns?: Record<string, { dispatchAttempt?: number; updatedAtMs: number }>;
+  /**
    * Durable receiver acknowledgement keyed by the exact inbound Lark
    * message_id. A receipt is written only after the worker has committed that
    * turn to its CLI input queue (or an adopt backend accepted the write).
@@ -3836,6 +3844,10 @@ export type WorkerToDaemonBase =
      *  this supersession so an already-answered turn is not stuck on needs_you. */
     finalSendDelivered?: boolean;
   }
+  /** A one-shot wait was retired before any scheduled fire opened. Settles only
+   *  the exact originating IM attempt: remove its acknowledgement without DONE
+   *  and close its existing TurnResult as unavailable, never mint a new result. */
+  | { type: 'scheduled_wait_cancelled'; sessionId: string; turnId: string; dispatchAttempt?: number }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
@@ -4479,7 +4491,7 @@ export type WorkerToDaemonBase =
        *  RPC-hydration timeout path, which emits `completed` with no
        *  final_output after fs-lag and must NOT be read as silence or as a dead
        *  turn (that would mask a real, still-arriving answer). */
-      outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+      outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait';
       /** Wall-clock epoch ms at which the CLI turn actually reached its native
        *  terminal. Absent when the emitter cannot vouch for a real instant, in
        *  which case the recorder falls back to its own write time (which is NOT

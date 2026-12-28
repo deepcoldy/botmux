@@ -12,6 +12,7 @@ import {
   resolveAntigravityFoldedSuccessorFinalDelivery,
   shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
+  shouldSuppressAntigravityOneShotScheduleFallback,
 } from './services/antigravity-background-reply.js';
 import { antigravityBackgroundDeliveryPath } from './services/antigravity-background-delivery.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
@@ -502,6 +503,11 @@ import {
 } from './services/bridge-turn-journal.js';
 import {
   deleteScheduledTaskAnchor,
+  markScheduledTaskFired,
+  markScheduledTaskPendingCancel,
+  markScheduledTaskWaitOriginEmitted,
+  readScheduledTaskAnchorAttempts,
+  readScheduledTaskAnchorState,
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
 } from './services/bridge-scheduled-anchors.js';
@@ -3176,7 +3182,8 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'steer_progress' || msg.type === 'queued_activation_submitted'
     || msg.type === 'turn_input_superseded' || msg.type === 'turn_native_anchor'
     || msg.type === 'antigravity_eligibility_recovery'
-    || msg.type === 'antigravity_eligibility_recovery_cancel') {
+    || msg.type === 'antigravity_eligibility_recovery_cancel'
+    || msg.type === 'scheduled_wait_cancelled') {
     delete context.scope.execution;
     delete context.scope.runtime;
     delete context.scope.operationId;
@@ -20296,13 +20303,19 @@ codexBridgeQueue.setTurnStartObserver((turn, evidence) => {
   observeAuthoritativeStructuredTurnStart(turn, evidence);
 });
 codexBridgeQueue.setScheduledTaskAnchorObserver(
-  (taskId, anchor) => {
-    persistScheduledTaskAnchor(taskId, anchor);
+  (taskId, anchor, dispatchAttempt) => {
+    persistScheduledTaskAnchor(taskId, anchor, dispatchAttempt);
+    syncCronTaskAnchorsToDaemon();
+  },
+  (taskId, expected) => {
+    removePersistedScheduledTaskAnchor(taskId, expected);
     syncCronTaskAnchorsToDaemon();
   },
   (taskId) => {
-    removePersistedScheduledTaskAnchor(taskId);
-    syncCronTaskAnchorsToDaemon();
+    persistScheduledTaskFired(taskId);
+  },
+  (owner) => {
+    persistScheduledTaskPendingCancel(owner);
   },
 );
 // Codex mid-turn replies: whenever the model says something to a Lark turn and
@@ -21072,21 +21085,113 @@ function scheduledTaskAnchorsFilePath(): string | undefined {
   return join(process.env.SESSION_DATA_DIR, 'turn-marks', `${sessionId}.cron-anchors.json`);
 }
 
-function persistScheduledTaskAnchor(taskId: string, anchor: string | undefined): void {
+function currentScheduledAnchorWriterGeneration(): number | undefined {
+  return typeof workerSessionEventScope !== 'undefined'
+    ? workerSessionEventScope?.worker?.generation
+    : undefined;
+}
+
+function persistScheduledTaskAnchor(
+  taskId: string,
+  anchor: string | undefined,
+  dispatchAttempt?: number,
+): void {
   const path = scheduledTaskAnchorsFilePath();
   if (!path) return;
   try {
-    upsertScheduledTaskAnchor(path, taskId, anchor);
+    upsertScheduledTaskAnchor(
+      path,
+      taskId,
+      anchor,
+      Date.now(),
+      dispatchAttempt,
+      typeof currentScheduledAnchorWriterGeneration === 'function' ? currentScheduledAnchorWriterGeneration() : undefined,
+    );
   } catch (err: any) {
     log(`Scheduled task anchor persist failed (${err.message}) for task ${taskId.substring(0, 8)}`);
   }
 }
 
-function removePersistedScheduledTaskAnchor(taskId: string): void {
+function persistScheduledTaskWaitOrigin(
+  taskId: string,
+  turnId: string,
+  dispatchAttempt?: number,
+): void {
+  if (lastInitConfig?.cliId !== 'antigravity') return;
+  const path = scheduledTaskAnchorsFilePath();
+  if (!path || !taskId || !turnId) return;
+  const applied = markScheduledTaskWaitOriginEmitted(
+    path, taskId, { turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) },
+    Date.now(), currentScheduledAnchorWriterGeneration(),
+  );
+  if (applied) return;
+  const state = readScheduledTaskAnchorState(path);
+  const origin = state.waitOrigins.get(taskId) ?? state.pendingCancels.get(taskId);
+  if (state.firedTaskIds.has(taskId)
+    || (origin?.turnId === turnId && origin.dispatchAttempt === dispatchAttempt)) return;
+  throw new Error(`scheduled_wait_origin_persist_failed:${taskId}`);
+}
+
+function persistScheduledTaskFired(taskId: string): void {
+  if (lastInitConfig?.cliId !== 'antigravity') return;
+  const path = scheduledTaskAnchorsFilePath();
+  if (!path || !taskId) return;
+  const applied = markScheduledTaskFired(path, taskId, Date.now(), currentScheduledAnchorWriterGeneration());
+  if (applied || readScheduledTaskAnchorState(path).firedTaskIds.has(taskId)) return;
+  throw new Error(`scheduled_fire_persist_failed:${taskId}`);
+}
+
+function scheduledTaskFiredDurably(taskId: string): boolean {
+  if (lastInitConfig?.cliId !== 'antigravity') return false;
+  const path = scheduledTaskAnchorsFilePath();
+  if (!path) return false;
+  // A different worker may have persisted fire after this worker closed its
+  // owner. Durable natural-fire evidence must win over in-memory cancellation.
+  return readScheduledTaskAnchorState(path).firedTaskIds.has(taskId);
+}
+
+function persistScheduledTaskPendingCancel(owner: {
+  taskId: string;
+  turnId: string;
+  dispatchAttempt?: number;
+  durableOriginProof?: true;
+  fromScheduledContinuation?: true;
+}): void {
+  if (lastInitConfig?.cliId !== 'antigravity') return;
+  const path = scheduledTaskAnchorsFilePath();
+  if (!path || !owner.taskId || !owner.turnId) return;
+  const proven = owner.durableOriginProof === true
+    || (typeof oneShotScheduleOriginProofKey === 'function'
+      && oneShotScheduleOriginProofKey(owner, owner.fromScheduledContinuation === true) !== undefined);
+  if (!proven) return;
+  const applied = markScheduledTaskPendingCancel(
+    path,
+    owner.taskId,
+    { turnId: owner.turnId, ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}) },
+    Date.now(),
+    currentScheduledAnchorWriterGeneration(),
+  );
+  if (applied) return;
+  const state = readScheduledTaskAnchorState(path);
+  const pending = state.pendingCancels.get(owner.taskId);
+  if (state.firedTaskIds.has(owner.taskId)
+    || (pending?.turnId === owner.turnId && pending.dispatchAttempt === owner.dispatchAttempt)) return;
+  throw new Error(`scheduled_pending_cancel_persist_failed:${owner.taskId}`);
+}
+
+function removePersistedScheduledTaskAnchor(
+  taskId: string,
+  expected?: { turnId: string; dispatchAttempt?: number },
+): void {
   const path = scheduledTaskAnchorsFilePath();
   if (!path) return;
   try {
-    deleteScheduledTaskAnchor(path, taskId);
+    deleteScheduledTaskAnchor(
+      path,
+      taskId,
+      typeof currentScheduledAnchorWriterGeneration === 'function' ? currentScheduledAnchorWriterGeneration() : undefined,
+      expected,
+    );
   } catch (err: any) {
     log(`Scheduled task anchor delete failed (${err.message}) for task ${taskId.substring(0, 8)}`);
   }
@@ -21107,7 +21212,13 @@ function antigravityScheduledEntriesForAttach(rolloutPath: string): ReturnType<t
   const path = antigravityScheduledRecoveryFilePath();
   if (!path) return [];
   try {
-    return antigravityScheduledRecoveryEntries(readAntigravityScheduledRecovery(path), rolloutPath);
+    const entries = antigravityScheduledRecoveryEntries(readAntigravityScheduledRecovery(path), rolloutPath);
+    for (const entry of entries) {
+      if (entry.scheduledFire?.taskId) {
+        codexBridgeQueue.markScheduledTaskFired(entry.scheduledFire.taskId);
+      }
+    }
+    return entries;
   } catch (error) {
     log(`Antigravity scheduled recovery sidecar unreadable: ${String(error)}`);
     send({
@@ -21145,6 +21256,8 @@ function checkpointAntigravityScheduledRecovery(): void {
             fireId,
             ...(turn.scheduledTaskId ? { taskId: turn.scheduledTaskId } : {}),
             ...(turn.replyAnchorTurnId ? { replyAnchorTurnId: turn.replyAnchorTurnId } : {}),
+            ...(turn.replyAnchorDispatchAttempt !== undefined
+              ? { replyAnchorDispatchAttempt: turn.replyAnchorDispatchAttempt } : {}),
             ...(turn.replyContextTurnId ? { replyContextTurnId: turn.replyContextTurnId } : {}),
           },
           markTimeMs: turn.markTimeMs ?? frontier.markTimeMs,
@@ -21250,6 +21363,10 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
       ...(pendingDaemonHints ? { pendingDaemonHints } : {}),
     };
     log(`Antigravity daemon reconciliation restored ${reconciled.state.activeDaemonTaskIds?.length ?? 0} live daemon(s)`);
+    if (typeof flushRetiredOneShotScheduleOwners === 'function'
+      && codexBridgeQueue.peekRetiredOneShotScheduleOwners().length > 0) {
+      flushRetiredOneShotScheduleOwners();
+    }
   } catch (error) {
     log(`Antigravity daemon reconciliation failed: ${String(error)}`);
     // Unanchored sessions may never have had a cron; keep the failure in logs.
@@ -21291,15 +21408,23 @@ function restoreScheduledTaskAnchorsOnce(target?: 'claude' | 'structured'): void
   scheduledAnchorsRestored = true;
   const path = scheduledTaskAnchorsFilePath();
   if (!path) return;
-  const restored = readScheduledTaskAnchors(path);
-  if (restored.size > 0) {
+  const state = typeof readScheduledTaskAnchorState === 'function'
+    ? readScheduledTaskAnchorState(path)
+    : {
+        anchors: readScheduledTaskAnchors(path),
+        attempts: typeof readScheduledTaskAnchorAttempts === 'function' ? readScheduledTaskAnchorAttempts(path) : undefined,
+        waitOrigins: undefined,
+        pendingCancels: undefined,
+        firedTaskIds: undefined,
+      };
+  if (state.anchors.size > 0 || (state.pendingCancels?.size ?? 0) > 0 || (state.firedTaskIds?.size ?? 0) > 0) {
     const resolvedTarget = target ?? (lastInitConfig?.cliId === 'claude' ? 'claude' : 'structured');
     if (resolvedTarget === 'claude') {
-      bridgeQueue.restoreScheduledTaskAnchors(restored);
+      bridgeQueue.restoreScheduledTaskAnchors(state.anchors);
     } else {
-      codexBridgeQueue.restoreScheduledTaskAnchors(restored);
+      codexBridgeQueue.restoreScheduledTaskAnchors(state.anchors, state.attempts, state);
     }
-    log(`Bridge restored ${restored.size} scheduled task anchor(s) from disk`);
+    log(`Bridge restored ${state.anchors.size} scheduled task anchor(s) from disk`);
   }
   // Re-assert the pins on the daemon even when the file is empty: a fresh
   // worker's empty authoritative snapshot must not leave stale pins behind.
@@ -30469,6 +30594,9 @@ function codexBridgeIngest(opts: {
   ) {
     return false;
   }
+  const previousBridgeOffset = codexBridgeOffset;
+  const previousBridgePendingTail = codexBridgePendingTail;
+  const previousStructuredDriverState = structuredBridgeDriverState;
   const result = structuredBridgeIngestPath(codexBridgeRolloutPath, codexBridgeOffset, {
     flushOmpTrailingFinal: opts.flushOmpTrailingFinal,
     flushAntigravityTrailingFinal: opts.flushAntigravityTrailingFinal,
@@ -30511,7 +30639,17 @@ function codexBridgeIngest(opts: {
   if (backend instanceof OrcaBackend) {
     backend.appendWebHistory(renderOrcaTranscriptHistory(result.events));
   }
-  const rolloutPredecessorSettled = codexBridgeQueue.ingest(result.events);
+  let rolloutPredecessorSettled: boolean;
+  try {
+    rolloutPredecessorSettled = codexBridgeQueue.ingest(result.events);
+  } catch (error) {
+    if (structuredBridgeIs('antigravity')) {
+      codexBridgeOffset = previousBridgeOffset;
+      codexBridgePendingTail = previousBridgePendingTail;
+      structuredBridgeDriverState = previousStructuredDriverState;
+    }
+    throw error;
+  }
   if (structuredBridgeIs('antigravity') && typeof syncAntigravityBaselineTurnDaemons === 'function') {
     syncAntigravityBaselineTurnDaemons();
   }
@@ -32645,7 +32783,103 @@ function drainReliableTerminalBeforeInterrupt(): void {
 /** Restored structured turns waiting for the host's historical observer grant. */
 const restoredObserverGrantWait = new RestoredObserverGrantWait();
 
+/** Original one-shot terminals already public in this worker lifetime. A retired
+ *  candidate may cancel only after this proof; otherwise a later scheduled_wait
+ *  terminal could reopen the very result/reaction that cancellation just closed. */
+const emittedOneShotScheduleOriginTerminals = new Set<string>();
+function oneShotScheduleOriginKey(turnId: string, dispatchAttempt?: number): string {
+  return `${turnId}\0${dispatchAttempt ?? ''}`;
+}
+function oneShotScheduleOriginProofKey(
+  candidate: { turnId: string; dispatchAttempt?: number; durableOriginProof?: true },
+  allowUnprovenNumeric = false,
+): string | undefined {
+  const exact = oneShotScheduleOriginKey(candidate.turnId, candidate.dispatchAttempt);
+  if (candidate.dispatchAttempt !== undefined) {
+    // A chained scheduled turn or a durably proved post-restart wait carries
+    // the exact originating attempt. It may settle after a worker restart
+    // without this process's in-memory proof; never substitute a different
+    // attempt's unique proof for an exact miss.
+    if (emittedOneShotScheduleOriginTerminals.has(exact)) return exact;
+    // An attemptless replay is positive ambiguity evidence. Without an exact
+    // numeric terminal from this generation, do not let the durable attempt
+    // bypass that legacy origin's own settlement.
+    if (allowUnprovenNumeric
+      && !emittedOneShotScheduleOriginTerminals.has(oneShotScheduleOriginKey(candidate.turnId))) return exact;
+    return undefined;
+  }
+  const prefix = `${candidate.turnId}\0`;
+  const matches = [...emittedOneShotScheduleOriginTerminals].filter(key => key.startsWith(prefix));
+  if (candidate.durableOriginProof === true) {
+    // Durable attemptless identity is exact. A sole numeric in-memory proof is
+    // conflicting evidence, never a replacement for the persisted identity.
+    return matches.some(key => key !== exact) ? undefined : exact;
+  }
+  if (matches.length > 0) {
+    // Only a unique proof may supply an omitted attempt. Mixed attemptless and
+    // numeric proofs must never be resolved by first-match order.
+    return matches.length === 1 ? matches[0]! : undefined;
+  }
+  return undefined;
+}
+function oneShotScheduleOriginAttemptFromProofKey(key: string): number | undefined {
+  const separator = key.lastIndexOf('\0');
+  if (separator < 0) return undefined;
+  const raw = key.slice(separator + 1);
+  return raw === '' ? undefined : Number(raw);
+}
+function flushRetiredOneShotScheduleOwners(): void {
+  if (!sessionId || lastInitConfig?.cliId !== 'antigravity') return;
+  for (const candidate of codexBridgeQueue.peekRetiredOneShotScheduleOwners()) {
+    if (typeof scheduledTaskFiredDurably === 'function' && scheduledTaskFiredDurably(candidate.taskId)) {
+      codexBridgeQueue.markScheduledTaskFired(candidate.taskId);
+      continue;
+    }
+    const allowCrossRestartProof = candidate.fromScheduledContinuation === true
+      || candidate.durableOriginProof === true;
+    const key = oneShotScheduleOriginProofKey(candidate, allowCrossRestartProof);
+    if (!key) continue;
+    const originStillQueued = codexBridgeQueue.peek().some(turn =>
+      !turn.isScheduled
+      && turn.turnId === candidate.turnId
+      // Any same-turn attemptless origin can conflict with the candidate's
+      // numeric proof. Hold cancellation until that origin's terminal is public,
+      // regardless of whether this candidate came from a chained/restored path.
+      && (turn.dispatchAttempt === undefined || candidate.dispatchAttempt === undefined
+        || turn.dispatchAttempt === candidate.dispatchAttempt));
+    if (originStillQueued) continue;
+    if (!allowCrossRestartProof && !emittedOneShotScheduleOriginTerminals.has(key)) continue;
+    const shouldCancel = shouldSuppressAntigravityOneShotScheduleFallback({
+      cliId: lastInitConfig.cliId,
+      adoptMode: lastInitConfig.adoptMode,
+      zeroPrompt: lastInitConfig.promptInjection === 'none',
+      apiOnly: lastInitConfig.apiOnly,
+      replyDelivery: replyDeliveryMode(),
+      followUpReply: foldReplyEnabled(),
+      fallbackKind: 'final',
+      terminalStatus: candidate.terminalStatus,
+      createdOneShotScheduleTaskIds: [candidate.taskId],
+      finalText: candidate.finalText,
+    });
+    if (!shouldCancel) {
+      codexBridgeQueue.takeRetiredOneShotScheduleOwner(candidate.taskId);
+      emittedOneShotScheduleOriginTerminals.delete(key);
+      continue;
+    }
+    try {
+      send({ type: 'scheduled_wait_cancelled', sessionId,
+        turnId: candidate.turnId, dispatchAttempt: oneShotScheduleOriginAttemptFromProofKey(key) });
+      codexBridgeQueue.takeRetiredOneShotScheduleOwner(candidate.taskId);
+      emittedOneShotScheduleOriginTerminals.delete(key);
+    } catch { /* Keep the candidate and terminal proof for the next drain tick. */ }
+  }
+  while (emittedOneShotScheduleOriginTerminals.size > 256) {
+    emittedOneShotScheduleOriginTerminals.delete(emittedOneShotScheduleOriginTerminals.values().next().value!);
+  }
+}
+
 function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
+  if (typeof flushRetiredOneShotScheduleOwners === 'function') flushRetiredOneShotScheduleOwners();
   const emittedSupersededTurnIds = new Set<string>();
   const emitSupersededCodexTurn = (
     member: { turnId?: string; dispatchAttempt?: number },
@@ -32771,6 +33005,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   // that flag to settle completed-with-empty; a bare `completed` terminal (e.g.
   // the RPC-hydration timeout path) must never be read as silence.
   const nothingToSendTurns = new Set<(typeof ready)[number]>();
+  const oneShotScheduleWaitTurns = new Set<(typeof ready)[number]>();
   const sharedAppServerBridge = isExistingAppServerSharedBridge();
   // Only a STARTED pending turn can bound the last ready turn's send window.
   // An unstarted turn hasn't been dequeued yet (its user event hasn't landed),
@@ -32852,11 +33087,33 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const fallbackKind = structuredFallbackKind(
       gateInput, nextBoundaryMs, markers, adoptMode, structuredBridgeIs('codex'), replyDeliveryMode(),
     );
+    const antigravityFollowUpReply = typeof foldReplyEnabled === 'function'
+      ? foldReplyEnabled()
+      : lastInitConfig?.followUpReply === true;
+    const antigravityOneShotScheduleWait = typeof shouldSuppressAntigravityOneShotScheduleFallback === 'function'
+      && shouldSuppressAntigravityOneShotScheduleFallback({
+        cliId: lastInitConfig?.cliId,
+        adoptMode,
+        zeroPrompt: lastInitConfig?.promptInjection === 'none',
+        apiOnly: lastInitConfig?.apiOnly === true,
+        replyDelivery: replyDeliveryMode(),
+        followUpReply: antigravityFollowUpReply,
+        fallbackKind,
+        terminalStatus: removalAbort ? 'failed' : turn.terminalStatus,
+        createdOneShotScheduleTaskIds: turn.createdOneShotScheduleTaskIds,
+        finalText: turn.finalText,
+      });
+    if (antigravityOneShotScheduleWait) oneShotScheduleWaitTurns.add(turn);
     const requiresReply = !turn.isLocal && frozenImReplyTurn(turn.turnId);
     // For an admitted human reply, only the host's exact final ledger can
     // suppress publication. Transcript/send-marker heuristics also see progress.
+    // Exception: an Antigravity explicit-send turn (`followUpReply` off) that
+    // yields into an active one-shot `schedule(DurationSeconds)` timer is still
+    // waiting on its scheduled continuation rather than delivering a final reply.
     const durableAnswer = requiresReply && fallbackKind === 'final'
-      && (turn.terminalStatus ?? 'completed') === 'completed' && !isBridgeNothingToSendFinal(turn.finalText);
+      && (turn.terminalStatus ?? 'completed') === 'completed'
+      && !isBridgeNothingToSendFinal(turn.finalText)
+      && !antigravityOneShotScheduleWait;
     if ((turn.finalText ?? '').trim().length === 0) {
       const attributableMarkers = attributableBridgeReplyMarkers(
         gateInput,
@@ -32993,9 +33250,9 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       const deferredPreservedFinals = [...(antigravityBackgroundReplyPreview?.peekDeferredPreservedFinals?.(turn) ?? [])];
       if (deferredPreservedFinals.length > 0) {
         const deliveryMode = replyDeliveryMode();
-        const fallbackSuppressed = !durableAnswer && shouldSuppressStructuredFallback(
+        const fallbackSuppressed = !durableAnswer && (antigravityOneShotScheduleWait || shouldSuppressStructuredFallback(
           fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, deliveryMode, deliveredFinalFailureNoticeSuppressed(),
-        );
+        ));
         const candidateFinalPostContent = content
           && foldedHostFinalMarkers.length === 0
           && !(fallbackKind === 'empty_completed' && requiresReply)
@@ -33030,6 +33287,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
             turnFinalText: turn.finalText,
             foldedHostFinalDelivered: foldedHostFinalMarkers.length > 0,
             supersededFinalDelivered: supersededFinalMarkers.length > 0,
+            oneShotScheduleWait: antigravityOneShotScheduleWait,
             markers,
             nextBoundaryMs,
             adoptMode,
@@ -33136,23 +33394,29 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         }
       }
     }
-    if (!content || foldedHostFinalMarkers.length > 0 || shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
+    const suppressFallback = antigravityOneShotScheduleWait
+      || (!!content && foldedHostFinalMarkers.length === 0 && shouldSuppressStructuredFallback(
+        fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(),
+        typeof deliveredFinalFailureNoticeSuppressed === 'function' && deliveredFinalFailureNoticeSuppressed(),
+      ));
+    if (!content || foldedHostFinalMarkers.length > 0 || suppressFallback) {
       noteBridgeTurnCompleted(turn, turnOutcome);
     }
     if (!content || foldedHostFinalMarkers.length > 0 || (fallbackKind === 'empty_completed' && requiresReply)) continue;
-    if (!durableAnswer && shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
-      log(`Structured bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (gate)`
-        + (fallbackKind === 'failed' ? `; execution remains failed (${turn.terminalErrorCode ?? 'worker_turn_failed'})` : ''));
+    if (!durableAnswer && suppressFallback) {
+      log(antigravityOneShotScheduleWait
+        ? `Antigravity one-shot schedule wait fallback suppressed for turn ${turn.turnId.substring(0, 8)} (send mode, followUpReply off)`
+        : `Structured bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (gate)`
+          + (fallbackKind === 'failed' ? `; execution remains failed (${turn.terminalErrorCode ?? 'worker_turn_failed'})` : ''));
       // Distinguish DELIBERATE SILENCE (nothing-to-send sentinel, no visible
       // prose, no send) from other suppression reasons (already `botmux send`-ed
-      // this turn, local-typed). Antigravity's extended wrapped/fenced pure
+      // this turn, local-typed, or an explicit-send turn yielding into an active
+      // one-shot schedule wait). Antigravity's extended wrapped/fenced pure
       // sentinels carry the same evidence as the shared bare-line protocol.
-      // Only the former is positive evidence that the model
-      // chose to produce no output — the terminal below carries it so a durable/
-      // async caller can settle completed-with-empty. "Already sent" is NOT
-      // silence: its content went out via final_output/botmux send and the async
-      // result is captured there, so it must not be stamped.
-      if (isDeliberateSilentTurn()) {
+      // Only genuine silence stamps `nothing_to_send` on the terminal; a one-shot
+      // wait turn stamps `scheduled_wait` instead so the daemon neither posts
+      // `worker.required_reply_missing` nor labels the turn "no reply needed".
+      if (isDeliberateSilentTurn() && !antigravityOneShotScheduleWait) {
         nothingToSendTurns.add(turn);
       }
       continue;
@@ -33274,7 +33538,20 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   for (let i = 0; i < ready.length; i++) {
     terminalIndex = i;
     const turn = ready[i]!;
-    if (turn.isScheduled) continue;
+    if (turn.isScheduled) {
+      // A chained scheduled-* turn that yielded into a new one-shot timer
+      // inherits an already-published origin terminal; persist durable
+      // wait-origin proof for the new task so a restart before fire/cancel
+      // still settles the originating attempt.
+      if (oneShotScheduleWaitTurns.has(turn)
+        && turn.replyAnchorTurnId
+        && typeof persistScheduledTaskWaitOrigin === 'function') {
+        for (const taskId of turn.createdOneShotScheduleTaskIds ?? []) {
+          persistScheduledTaskWaitOrigin(taskId, turn.replyAnchorTurnId, turn.replyAnchorDispatchAttempt);
+        }
+      }
+      continue;
+    }
     releaseInputDeliveryQuarantineForStructuredTerminal(
       turn.turnId,
       turn.dispatchAttempt,
@@ -33414,6 +33691,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       continue;
     }
     const outputDisposition = nothingToSendTurns.has(turn) ? 'nothing_to_send'
+      : oneShotScheduleWaitTurns.has(turn) ? 'scheduled_wait'
       : !turn.isLocal && !turn.finalText?.trim() && frozenImReplyTurn(turn.turnId) ? 'empty_answer'
       : undefined;
     const supersededFinalSourceTurnId = supersededFinalSourceByTurn.get(turn);
@@ -33469,6 +33747,25 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         outputDisposition,
       );
     }
+    // Record terminal publication proof strictly AFTER emitTurnTerminal
+    // succeeds so a failed terminal IPC never lets a queued cancellation
+    // overtake the originating scheduled_wait terminal on the next tick, and
+    // persist durable wait-origin proof for direct-timer worker restarts.
+    // Record every published one-shot owner terminal so substantive/failed
+    // finals also reach no-cancel cleanup. Durable wait-origin proof remains
+    // restricted to scheduled_wait and is never inferred from substantive text.
+    if ((turn.createdOneShotScheduleTaskIds?.length ?? 0) > 0) {
+      if (typeof emittedOneShotScheduleOriginTerminals !== 'undefined') {
+        emittedOneShotScheduleOriginTerminals.add(
+          oneShotScheduleOriginKey(turn.turnId, turn.dispatchAttempt),
+        );
+      }
+      if (outputDisposition === 'scheduled_wait' && typeof persistScheduledTaskWaitOrigin === 'function') {
+        for (const taskId of turn.createdOneShotScheduleTaskIds ?? []) {
+          persistScheduledTaskWaitOrigin(taskId, turn.turnId, turn.dispatchAttempt);
+        }
+      }
+    }
     // The emit-time notice override already consumed this exact attempt's
     // receipt; delete only the identity-matching entry so a delayed terminal
     // for an older attempt cannot remove a newer attempt's receipt.
@@ -33486,6 +33783,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
   retireStructuredTurnAttribution(
     ready.filter(turn => !turn.isScheduled).flatMap(turn => [...(turn.supersededTurns ?? []), turn]),
   );
+  if (typeof flushRetiredOneShotScheduleOwners === 'function') flushRetiredOneShotScheduleOwners();
 }
 
 function stopCodexBridge(): void {
@@ -33531,6 +33829,9 @@ function stopCodexBridge(): void {
   openCodeBridgeOffset = -1;
   structuredMissingFinalWatchdog?.observe(undefined);
   codexBridgeQueue.clearPending();
+  if (typeof emittedOneShotScheduleOriginTerminals !== 'undefined') {
+    emittedOneShotScheduleOriginTerminals.clear();
+  }
   codexBridgeQueue.setLocalTurns(false);
   if (typeof antigravityBackgroundReplyPreview !== 'undefined') {
     antigravityBackgroundReplyPreview?.clearAllDeferredPreservedFinals?.();
@@ -67497,7 +67798,7 @@ function emitTurnTerminal(
   status: TurnTerminalStatus,
   errorCode?: string,
   dispatchAttempt?: number,
-  outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered',
+  outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait',
   retryable?: boolean,
   /** Backend-supplied completion instant (codex-app's runner timestamps its own
    *  finals). Clamped to now by the clock; absent means "use this instant". */

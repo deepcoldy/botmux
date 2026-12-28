@@ -332,6 +332,7 @@ export function replyTargetPinnedTurnIds(
   },
 ): Set<string> {
   const pinned = cronPinnedTurnIds(ds.session.cronTaskReplyAnchors);
+  for (const turnId of Object.keys(ds.session.scheduledWaitTurns ?? {})) pinned.add(turnId);
   for (const turnId of ds.backgroundTaskPinnedTurnIds ?? []) pinned.add(turnId);
   if (ds.managedTurnOrigin?.turnId) pinned.add(ds.managedTurnOrigin.turnId);
   return pinned;
