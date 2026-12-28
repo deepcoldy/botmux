@@ -309,6 +309,32 @@ function addCandidateCore(candidate: Candidate, birth: ProcessBirth, fresh = fal
   else (candidate.otherCores ??= []).push(birth);
 }
 
+function addFreshCandidateCore(
+  candidate: Candidate,
+  fresh: ProcessBirth,
+  runtime: FleetProcessIdentityRuntime,
+): void {
+  // A legacy macOS lstart and its lstart-utc-v1 rendering use different keys
+  // for the same process. Canonicalize an exact old identity before deduping;
+  // an unverifiable or mismatched generation stays as a separate obligation.
+  for (const existing of candidateCores(candidate)) {
+    if (existing.pid !== fresh.pid || inspect(existing, runtime).status !== 'exact') continue;
+    const processStart = runtime.readIdentity(existing.pid);
+    if (!processStart) continue;
+    const pidNamespace = runtime.readPidNamespace(existing.pid);
+    const normalized = {
+      pid: existing.pid,
+      processStart,
+      ...(pidNamespace ? { pidNamespace } : {}),
+    };
+    if (birthKey(normalized) !== birthKey(fresh)) continue;
+    const remaining = candidateCores(candidate).filter(core => core !== existing);
+    candidate.core = remaining[0];
+    candidate.otherCores = remaining.slice(1);
+  }
+  addCandidateCore(candidate, fresh, true);
+}
+
 type SafeDirCheck =
   | { ok: true }
   | { ok: false; kind: 'enoent' | 'symlink' | 'not_dir' | 'invalid_path' | 'error'; code?: string; message: string };
@@ -1030,7 +1056,7 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
     const identification = identifyCore(candidate, deps);
     for (const birth of candidate.job.journaledCores ?? []) addCandidateCore(candidate, birth);
     if (identification.status === 'verified') {
-      addCandidateCore(candidate, identification.core, true);
+      addFreshCandidateCore(candidate, identification.core, deps.runtime);
     } else if (identification.status === 'untrusted') {
       candidate.coreBlocked = true;
     }
@@ -1051,9 +1077,10 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
       // Withhold signals when the recovery evidence cannot be persisted:
       //  - the job is deterministically too large to journal on any re-run
       //    (oversized required fields), or
-      //  - this run holds blocked-core evidence that would otherwise be lost.
+      //  - this run holds blocked-core evidence that would otherwise be lost, or
+      //  - several identities were merged but the complete set was not persisted.
       const tooLarge = (err as Error).message === JOURNAL_TOO_LARGE_MESSAGE;
-      if (tooLarge || candidate.coreBlocked || candidate.job.journalBlocked) {
+      if (tooLarge || candidate.coreBlocked || candidate.job.journalBlocked || candidateCores(candidate).length > 1) {
         candidate.journalWriteFailed = true;
         summary.remaining.push(candidate.connection.configId);
       }
@@ -1084,7 +1111,7 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
     }
     const verdict = identifyOrphanCore(candidate, deps);
     if (verdict.kind === 'orphan') {
-      addCandidateCore(candidate, verdict.core, true);
+      addFreshCandidateCore(candidate, verdict.core, deps.runtime);
       if (candidate.job.journaledLive) {
         candidate.keepStopped = candidate.job.journaledKeptStopped;
       } else {

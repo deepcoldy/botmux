@@ -261,6 +261,25 @@ describe('isGone: macOS legacy lstart compatibility, fail-closed probes, and pid
     expect(summary.migrated).toEqual([conn.configId]);
   });
 
+  it('deduplicates legacy and normalized macOS identities for the same journaled core', async () => {
+    const f = fixtureWithLegacyMacOsGateway();
+    const legacyCore = f.fixture.world.procs.get(101)!.start;
+    Object.assign(f.fixture.world.procs.get(101)!, { onTerm: 'ignore' });
+    writeJob(f.fixture, f.conn.configId, {
+      pid: 100,
+      processStart: f.fixture.world.procs.get(100)!.start,
+      migration: {
+        startedAt: '2026-11-10T08:01:00.000Z',
+        core: { pid: 101, processStart: legacyCore },
+      },
+    });
+
+    await migrateLegacyDashboardGateways(makeDeps(f.fixture));
+
+    expect(f.fixture.world.signals.filter(s => s.pid === 101).map(s => s.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(existsSync(f.job)).toBe(false);
+  });
+
   it('fails closed when readIdentity transiently returns undefined for a live process and never drops its job', async () => {
     const f = makeFixture();
     const conn = addConnection(f, 'a');
@@ -1562,6 +1581,48 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     expect(existsSync(jobPath)).toBe(false);
     expect(fourth.migrated).toEqual([conn.configId]);
     expect(fourth.remaining).toEqual([]);
+  });
+
+  it('withholds every signal when a multi-core journal update fails transiently', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'multi-core-transient-journal-failure');
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit', exitDelayMs: 100 });
+    f.world.spawn(101, { start: 'c101', ppid: 1, onTerm: 'exit', exitDelayMs: 100 });
+    f.world.spawn(102, { start: 'c102', ppid: 100, onTerm: 'ignore', unkillable: true });
+    writeCoreDescriptor(conn.stateDir, 'local_multi-core-transient-journal-failure', {
+      pid: 102,
+      processStartIdentity: 'c102',
+      ipcPort: 18080,
+    });
+    const jobPath = writeJob(f, conn.configId, {
+      pid: 100,
+      processStart: 'g100',
+      migration: {
+        startedAt: '2026-11-10T08:01:00.000Z',
+        core: { pid: 101, processStart: 'c101' },
+      },
+    });
+    let now = () => Number.NaN;
+    const run = () => migrateLegacyDashboardGateways(makeDeps(f, { now: () => now() }));
+
+    expect((await run()).remaining).toEqual([conn.configId]);
+    expect(f.world.signals).toEqual([]);
+    expect(f.world.procs.get(100)!.alive).toBe(true);
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(f.world.procs.get(102)!.alive).toBe(true);
+
+    expect((await run()).remaining).toEqual([conn.configId]);
+    expect(f.world.signals).toEqual([]);
+    expect(existsSync(jobPath)).toBe(true);
+
+    now = () => 0;
+    Object.assign(f.world.procs.get(102)!, { onTerm: 'exit', unkillable: false, exitDelayMs: 100 });
+    const recovered = await run();
+    expect(f.world.procs.get(100)!.alive).toBe(false);
+    expect(f.world.procs.get(101)!.alive).toBe(false);
+    expect(f.world.procs.get(102)!.alive).toBe(false);
+    expect(existsSync(jobPath)).toBe(false);
+    expect(recovered.migrated).toEqual([conn.configId]);
   });
 
   it('readParentPid rejects non-decimal outputs for both Linux /proc and POSIX ps', () => {
