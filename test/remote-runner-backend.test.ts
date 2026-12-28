@@ -39,6 +39,17 @@ function once<T>(subscribe: (cb: (value: T) => void) => void): Promise<T> {
   return new Promise(resolveValue => subscribe(resolveValue));
 }
 
+/** After provider exit, public operations must settle in the same microtask
+ * checkpoint rather than remaining pending on an abandoned startup request. */
+function settleAfterExit<T>(operation: Promise<T>): Promise<T> {
+  return Promise.race([
+    operation,
+    new Promise<never>((_resolve, reject) => {
+      setImmediate(() => reject(new Error('remote operation did not settle after provider exit')));
+    }),
+  ]);
+}
+
 afterEach(() => {
   for (const backend of children.splice(0)) backend.kill();
 });
@@ -594,7 +605,9 @@ describe('RemoteRunnerBackend', () => {
       agentThreadId: 'reference-thread:old',
     };
     const backend = createBackend(initialState);
-    const ready = once<void>(cb => backend.onReady(cb));
+    const transitions: string[] = [];
+    backend.onBackendState(state => transitions.push(`state:${state.generation}`));
+    backend.onScreenResync(() => transitions.push(`screen:${backend.getBackendState()?.generation}`));
     backend.spawn(process.execPath, [referenceRunner], {
       cwd: process.cwd(),
       cols: 120,
@@ -602,13 +615,14 @@ describe('RemoteRunnerBackend', () => {
       env: { ...process.env } as Record<string, string>,
       remoteResumeMode: 'rebuild',
     });
-    await ready;
+    await backend.waitUntilReady();
 
     expect(backend.getBackendState()).toMatchObject({
       generation: 8,
       remoteSessionId: 'reference:session-1:generation-8',
       agentThreadId: 'reference-thread:old',
     });
+    expect(transitions).toEqual(['state:7', 'state:8', 'screen:8']);
   });
 
   it('fails closed when a rebuild provider reports the cancelled generation as ready', async () => {
@@ -630,7 +644,43 @@ describe('RemoteRunnerBackend', () => {
     });
 
     await exited;
+    await expect(settleAfterExit(backend.waitUntilReady())).rejects.toThrow(/rebuild did not advance/);
+    await expect(settleAfterExit(backend.submitTurn({
+      turnId: 'turn-after-stale-rebuild',
+      content: 'must stay fenced',
+    }))).resolves.toMatchObject({ submitted: false, submissionDisposition: 'untouched' });
+    await expect(settleAfterExit(backend.destroySession())).resolves.toMatchObject({
+      ok: false,
+      recovery: 'uncertain',
+      admission: 'fenced',
+    });
     expect(backend.getBackendState()).toEqual(initialState);
+  });
+
+  it('settles a rebuild startup failure when state publication throws', async () => {
+    const backend = createBackend({
+      version: 1,
+      provider: 'reference',
+      generation: 7,
+      remoteSessionId: 'reference:cancelled',
+    });
+    const exited = once<void>(cb => backend.onExit(() => cb()));
+    const snapshots: string[] = [];
+    backend.onBackendState(state => {
+      if (state.generation === 8) throw new Error('simulated state publication failure');
+    });
+    backend.onScreenResync(snapshot => snapshots.push(snapshot));
+    backend.spawn(process.execPath, [referenceRunner], {
+      cwd: process.cwd(),
+      cols: 120,
+      rows: 40,
+      env: { ...process.env } as Record<string, string>,
+      remoteResumeMode: 'rebuild',
+    });
+
+    await exited;
+    await expect(settleAfterExit(backend.waitUntilReady())).rejects.toThrow(/state publication failure/);
+    expect(snapshots).toEqual([]);
   });
 
   it('confirms provider cancellation before reporting a successful close', async () => {

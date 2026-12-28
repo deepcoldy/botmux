@@ -440,10 +440,10 @@ describe('the words on the draft page', () => {
     };
     const moved = {
       ...base, phase: 'awaiting_architect' as const, orchestratorAppId: 'cli_new', architect,
-      handoffs: [{ fromAppId: 'cli_main', toAppId: 'cli_new', at: '2026-11-07T05:30:00.000Z' }],
+      handoffs: [{ fromAppId: 'cli_main', toAppId: 'cli_new', at: '2026-11-07T05:30:00.000Z', architectAttempt: 1 }],
     } as Parameters<typeof draftFailureOf>[0];
     expect(draftFailureOf(moved)).toBeUndefined();
-    const ranAgain = { ...moved, architect: { ...architect, startedAt: '2026-11-07T05:31:00.000Z', finishedAt: '2026-11-07T05:32:00.000Z' } };
+    const ranAgain = { ...moved, architect: { ...architect, attempt: 2, startedAt: '2026-11-07T05:31:00.000Z', finishedAt: '2026-11-07T05:32:00.000Z' } };
     expect(draftFailureOf(ranAgain)).toMatchObject({ larkAppId: 'cli_new', step: 'architect', code: 'provider_rate_limited' });
     // Without a switch an older draft's failed run is shown as before.
     expect(draftFailureOf({ ...moved, handoffs: undefined })).toMatchObject({ step: 'architect', legacy: true });

@@ -409,6 +409,13 @@ export function isLocalOrScheduledBridgeTurnId(turnId: string | undefined): bool
     || turnId.startsWith('scheduled-');
 }
 
+export interface CodexCotSupersededContext {
+  successorTurnId?: string;
+  successorDispatchAttempt?: number;
+  successorIsLocal?: boolean;
+  attachedToSuccessor?: boolean;
+}
+
 export class CodexBridgeQueue {
   private seen = new Set<string>();
   private seenNativeUserMessages = new Map<string, true>();
@@ -449,7 +456,7 @@ export class CodexBridgeQueue {
   /** A steer can retire a collecting turn without producing its terminal or
    * any CoT on the successor. Let the UI close that exact abandoned timeline;
    * this notification is not evidence that the work completed. */
-  private cotSupersededObserver?: (turn: CodexPendingTurn) => void;
+  private cotSupersededObserver?: (turn: CodexPendingTurn, meta?: CodexCotSupersededContext) => void;
   /** Read-only observer for each 'cot' record attributed to a started turn —
    * what the model writes and calls in the middle of its work (see
    * CodexMidTurnReplyCollector). Never affects attribution. */
@@ -857,7 +864,14 @@ export class CodexBridgeQueue {
       successor.steeredMidTurn = true;
       this.queue.splice(this.queue.indexOf(previous), 1);
       if (this.collecting === previous) this.collecting = null;
-      try { this.cotSupersededObserver?.(previous); } catch { /* cosmetic only */ }
+      try {
+        this.cotSupersededObserver?.(previous, {
+          successorTurnId: successor.turnId,
+          successorDispatchAttempt: successor.dispatchAttempt,
+          successorIsLocal: successor.isLocal === true || successor.isScheduled === true,
+          attachedToSuccessor: true,
+        });
+      } catch { /* cosmetic only */ }
     }
     return superseded.length;
   }
@@ -1700,7 +1714,7 @@ export class CodexBridgeQueue {
     this.cotObserver = fn;
   }
 
-  setCotSupersededObserver(fn: (turn: CodexPendingTurn) => void): void {
+  setCotSupersededObserver(fn: (turn: CodexPendingTurn, meta?: CodexCotSupersededContext) => void): void {
     this.cotSupersededObserver = fn;
   }
 
@@ -1986,7 +2000,12 @@ export class CodexBridgeQueue {
           if (idx >= 0) this.queue.splice(idx, 1);
           this.collecting = null;
           if (idx >= 0) {
-            try { this.cotSupersededObserver?.(superseded); } catch { /* cosmetic only */ }
+            try {
+              this.cotSupersededObserver?.(superseded, {
+                successorIsLocal: true,
+                attachedToSuccessor: false,
+              });
+            } catch { /* cosmetic only */ }
           }
         }
       }
@@ -2277,7 +2296,19 @@ export class CodexBridgeQueue {
         this.collecting = null;
         if (idx >= 0) {
           if (!attachedToSuccessor) this.recordDroppedUnattachedTurn(superseded);
-          try { this.cotSupersededObserver?.(superseded); } catch { /* cosmetic only */ }
+          try {
+            this.cotSupersededObserver?.(superseded, willStartNext
+              ? {
+                  successorTurnId: next!.turnId,
+                  successorDispatchAttempt: next!.dispatchAttempt,
+                  successorIsLocal: next!.isLocal === true || next!.isScheduled === true,
+                  attachedToSuccessor,
+                }
+              : {
+                  successorIsLocal: true,
+                  attachedToSuccessor: false,
+                });
+          } catch { /* cosmetic only */ }
         }
       }
 

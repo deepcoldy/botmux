@@ -3,7 +3,16 @@ import { scheduledSessionRun, settleScheduledSessionRun } from '../../src/core/s
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { clearWebhookToolCredential, forgetWebhookGitPreDispatchProcesses } from '../../src/core/webhook-tool-credential.js';
 import { getWorkerPoolSourceFile, loadWorkerPoolFunction } from './worker-pool-function-harness.js';
-import { readHistoricalSink } from '../../src/core/turn-reply-card.js';
+import { readHistoricalSink, interruptSupersededTurnReplyCard } from '../../src/core/turn-reply-card.js';
+import { isSupersededByNewerInputFailure } from '../../src/services/turn-failure-notice.js';
+import {
+  codexAppSupersededHeadMatchesSuccessor,
+  frozenReplyTargetForTurnOrigin,
+  hasSupersededSameConversationFollowUpWithStores,
+  isSupersededFinalDeliveryEligible,
+  turnHasOwnDurableFinal,
+} from '../../src/core/superseded-turn-origin.js';
+import { hasCompletedTurn, latestTurnOutcomeStatus } from '../../src/core/turn-outcome.js';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { recordLateGuidanceFailure, recordLateGuidanceFinal } from '../../src/services/private-guidance.js';
 import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from '../../src/core/task-progress-display.js';
@@ -226,6 +235,36 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // worker-pool handler in recall-frozen-cards.
   if (!('discardPublicCommentaryText' in scope)) {
     scope.discardPublicCommentaryText = () => false;
+  }
+  if (!('isSupersededByNewerInputFailure' in scope)) {
+    scope.isSupersededByNewerInputFailure = isSupersededByNewerInputFailure;
+  }
+  if (!('isSupersededFinalDeliveryEligible' in scope)) {
+    scope.isSupersededFinalDeliveryEligible = isSupersededFinalDeliveryEligible;
+  }
+  if (!('hasSupersededSameConversationFollowUpWithStores' in scope)) {
+    scope.hasSupersededSameConversationFollowUpWithStores = hasSupersededSameConversationFollowUpWithStores;
+  }
+  if (!('turnHasOwnDurableFinal' in scope)) {
+    scope.turnHasOwnDurableFinal = turnHasOwnDurableFinal;
+  }
+  if (!('codexAppSupersededHeadMatchesSuccessor' in scope)) {
+    scope.codexAppSupersededHeadMatchesSuccessor = codexAppSupersededHeadMatchesSuccessor;
+  }
+  if (!('frozenReplyTargetForTurnOrigin' in scope)) {
+    scope.frozenReplyTargetForTurnOrigin = frozenReplyTargetForTurnOrigin;
+  }
+  if (!('claimSupersededLegacyFailureCard' in scope)) {
+    scope.claimSupersededLegacyFailureCard = (_ds: unknown, _turnId: string) => () => {};
+  }
+  if (!('interruptSupersededTurnReplyCard' in scope)) {
+    scope.interruptSupersededTurnReplyCard = interruptSupersededTurnReplyCard;
+  }
+  if (!('hasCompletedTurn' in scope)) {
+    scope.hasCompletedTurn = hasCompletedTurn;
+  }
+  if (!('latestTurnOutcomeStatus' in scope)) {
+    scope.latestTurnOutcomeStatus = latestTurnOutcomeStatus;
   }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];

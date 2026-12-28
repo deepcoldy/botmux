@@ -4,6 +4,10 @@
  * decision and the dashboard writer.
  *
  *   off     — no local file isolation
+ *   readonly — host-mediated read-only tools plus CLI write denial; unlike the
+ *             two file-sandbox modes below it does NOT wrap the process in
+ *             bwrap/Seatbelt. Owner turns are admitted on a separate,
+ *             unrestricted session lane.
  *   oncall  — deny-by-default FsPolicy whitelist (confidentiality; the 2026-07
  *             model, see docs/file-sandbox.md)
  *   scratch — full-root COW overlay, throwaway (integrity/recoverability;
@@ -14,7 +18,7 @@
  * re-interpret the raw value.
  */
 
-export type SandboxMode = 'off' | 'oncall' | 'scratch';
+export type SandboxMode = 'off' | 'readonly' | 'oncall' | 'scratch';
 
 export const SCRATCH_STORAGE_VALUES = ['tmpfs', 'disk'] as const;
 export type ScratchStorageValue = (typeof SCRATCH_STORAGE_VALUES)[number];
@@ -25,8 +29,8 @@ export type ScratchStorageValue = (typeof SCRATCH_STORAGE_VALUES)[number];
 export function normalizeSandboxMode(raw: unknown): SandboxMode {
   if (raw === undefined || raw === null || raw === false) return 'off';
   if (raw === true) return 'oncall';
-  if (raw === 'off' || raw === 'oncall' || raw === 'scratch') return raw;
-  throw new Error(`invalid sandbox mode: ${JSON.stringify(raw)} (expected true/false or "off"|"oncall"|"scratch")`);
+  if (raw === 'off' || raw === 'readonly' || raw === 'oncall' || raw === 'scratch') return raw;
+  throw new Error(`invalid sandbox mode: ${JSON.stringify(raw)} (expected true/false or "off"|"readonly"|"oncall"|"scratch")`);
 }
 
 /** Read a session's FROZEN sandbox decision (`Session.sandbox`: true / "oncall" /
@@ -60,11 +64,14 @@ export function sessionCardSandboxMode(
   engaged?: boolean,
   envValue: string | undefined = process.env.BOTMUX_SANDBOX,
 ): SandboxMode {
-  if (engaged === false) return 'off';
   const recorded = frozenSessionSandboxMode(frozen);
+  if (engaged === false && recorded !== 'readonly') return 'off';
   let forced: SandboxMode = 'off';
   try { forced = envSandboxMode(envValue); } catch { /* worker refuses to start; show what was frozen */ }
   if (forced !== 'off') return forced;
+  // readonly is a tool policy, so a truthful "no OS sandbox engaged" worker
+  // report must not erase the frozen display mode.
+  if (recorded === 'readonly') return 'readonly';
   if (recorded !== 'off') return recorded;
   // Engaged without a frozen or env mode: legacy readIsolation applied at spawn.
   return engaged === true ? 'oncall' : 'off';
@@ -90,10 +97,20 @@ export function sessionSandboxDrift(
   return session === current ? undefined : { session, current };
 }
 
-/** Whether the mode wraps the CLI in ANY local file sandbox. */
+/** Whether the mode wraps the CLI in a local bwrap/Seatbelt file sandbox.
+ * readonly is a tool-permission mode and must never enter that spawn branch. */
 export function sandboxIsActive(mode: SandboxMode): boolean {
-  return mode !== 'off';
+  return mode === 'oncall' || mode === 'scratch';
 }
+
+/** Whether non-owner turns need the managed read-only tool policy. */
+export function readOnlyToolsModeActive(mode: SandboxMode): boolean {
+  return mode === 'readonly';
+}
+
+/** Narrow the public four-mode config to the three values accepted by the OS
+ * file-sandbox stack. readonly intentionally maps to off there and nowhere else. */
+export { fileSandboxOnlyMode } from './file-sandbox-mode.js';
 
 /** Whether a raw boolean-style `sandbox === true` check (legacy call sites that
  *  mean "ANY sandbox engaged") holds for the mode. */
@@ -181,7 +198,7 @@ export function resolveSpawnNetworkShape(input: {
   sandboxNetwork?: boolean;
   sandboxNetworkPolicy?: unknown;
 }): SpawnNetworkShape {
-  if (input.mode === 'off') {
+  if (input.mode === 'off' || input.mode === 'readonly') {
     return { sandboxEngaged: false, netEnabled: false, loopbackShared: true };
   }
   // networkPolicySupportError rejects a policy everywhere except oncall/pty;

@@ -3,6 +3,7 @@ import { t } from './ui.js';
 
 function sandboxModeName(mode: unknown): string {
   if (mode === 'oncall') return t('botDefaults.sandboxModeOncall');
+  if (mode === 'readonly') return t('botDefaults.sandboxModeReadonly');
   if (mode === 'scratch') return t('botDefaults.sandboxModeScratch');
   return t('botDefaults.sandboxModeOff');
 }

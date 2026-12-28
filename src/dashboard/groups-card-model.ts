@@ -48,6 +48,71 @@ export interface GroupsBotInput {
   botName: string;
 }
 
+export interface GroupsMatrix {
+  chats: ReadonlyArray<GroupsChatInput>;
+  bots: ReadonlyArray<GroupsBotInput>;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function hasOwn(obj: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length > 0;
+}
+
+function isOptionalString(v: unknown): boolean {
+  return v === undefined || v === null || typeof v === 'string';
+}
+
+/**
+ * Validate the `/__daemon/groups-matrix` payload before projection.
+ *
+ * The endpoint is internal and HMAC-gated, but a malformed or error-shaped
+ * body must fail closed instead of reaching the row builders and throwing on
+ * null chats/members. Unknown extra fields are preserved.
+ */
+export function parseGroupsMatrix(body: unknown): GroupsMatrix | undefined {
+  if (!isRecord(body)) return undefined;
+  if (hasOwn(body, 'error') && Boolean(body.error)) return undefined;
+  if (hasOwn(body, 'ok') && body.ok !== true) return undefined;
+  if (!Array.isArray(body.chats) || !Array.isArray(body.bots)) return undefined;
+
+  const bots: GroupsBotInput[] = [];
+  for (const rawBot of body.bots) {
+    if (!isRecord(rawBot) || !isNonEmptyString(rawBot.larkAppId)) return undefined;
+    if (typeof rawBot.botName !== 'string') return undefined;
+    bots.push(rawBot as unknown as GroupsBotInput);
+  }
+
+  const chats: GroupsChatInput[] = [];
+  for (const rawChat of body.chats) {
+    if (!isRecord(rawChat) || !isNonEmptyString(rawChat.chatId)) return undefined;
+    if (!isOptionalString(rawChat.name) || !isOptionalString(rawChat.ownerId)) return undefined;
+    if (!Array.isArray(rawChat.memberBots)) return undefined;
+    for (const rawMember of rawChat.memberBots) {
+      if (!isRecord(rawMember) || !isNonEmptyString(rawMember.larkAppId)) return undefined;
+      if (!isOptionalString(rawMember.botName)) return undefined;
+      if (rawMember.oncallChat !== undefined && rawMember.oncallChat !== null) {
+        const oncall = rawMember.oncallChat;
+        // 与 normalizeOncallChats 一致：字段必须是字符串；空串是合法的已绑定状态。
+        if (!isRecord(oncall)
+          || typeof oncall.chatId !== 'string'
+          || typeof oncall.workingDir !== 'string') {
+          return undefined;
+        }
+      }
+    }
+    chats.push(rawChat as unknown as GroupsChatInput);
+  }
+
+  return { chats, bots };
+}
+
 export interface GroupsFilter {
   query?: string;
   /** When true, keep only chats where at least one configured bot is NOT in chat. */

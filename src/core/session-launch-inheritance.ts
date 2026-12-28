@@ -1,4 +1,19 @@
 import type { Session } from '../types.js';
+import { botReadOnlySessionRoutingAnchor } from './bot-read-only-admission.js';
+import { personalSubstituteSessionRoutingAnchor } from './personal-substitute-session-lane.js';
+
+/** Resolve the target occupancy/lock/registration key from the source session's
+ * recorded privilege lane, never from a bare visible Lark anchor. */
+export function sessionRuntimeAnchorForVisibleTarget(
+  source: Pick<Session, 'readOnlySessionLane' | 'personalSubstituteSessionLane'>,
+  visibleAnchor: string,
+): string {
+  if (source.readOnlySessionLane) return botReadOnlySessionRoutingAnchor(visibleAnchor, source.readOnlySessionLane);
+  if (source.personalSubstituteSessionLane) {
+    return personalSubstituteSessionRoutingAnchor(visibleAnchor, source.personalSubstituteSessionLane);
+  }
+  return visibleAnchor;
+}
 
 /** Fork and clean recovery must carry the same recorded launch decisions.
  * Native conversation/pane IDs, routing and caller authority are not launch
@@ -17,6 +32,8 @@ export function inheritSessionLaunchConfiguration(source: Session, target: Sessi
     'sandbox', 'sandboxPaths', 'sandboxScratch', 'sandboxHidePaths',
     'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
     'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools', 'autoWorktreeFallbackDir',
+    // Generic Bot readonly launch authority and the exact frozen tool manifest.
+    'readOnlySessionLane', 'readOnlyTools', 'readOnlyExtensions', 'substituteReadOnly', 'substituteTranscriptDelivery',
     // 个人助理模式的归属是启动决定的一部分（cwd / CLI 数据目录 / 沙盒子树都跟着它）。
     'assistantOwnerOpenId',
   ] as const satisfies readonly (keyof Session)[];

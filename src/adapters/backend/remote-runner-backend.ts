@@ -156,6 +156,7 @@ export class RemoteRunnerBackend implements SessionBackend {
   private terminalCols: number | null = null;
   private terminalRows: number | null = null;
   private activeTurnId: string | null = null;
+  private activeTurnInstanceId = 0;
   private activeTurnDispatchAttempt: number | undefined = undefined;
   private activeTurnHostContext: RemoteRunnerTurnHostContext = {};
   private activeTurnAccepted = false;
@@ -175,10 +176,14 @@ export class RemoteRunnerBackend implements SessionBackend {
   private ready = false;
   private killed = false;
   private closing = false;
+  private closeInFlight: Promise<SessionDestroyResult> | null = null;
   private closePrepared = false;
   private closeOutcomeUncertain = false;
   private shutdownDetaching = false;
   private shutdownDetachRemoteFencePossible = false;
+  private shutdownDetachPrepared = false;
+  private shutdownDetachEpoch = 0;
+  private cancelShutdownDrain: (() => void) | null = null;
   private activeTurnRequestId: string | null = null;
   private exitEmitted = false;
   private startupPromise: Promise<void> | null = null;
@@ -196,10 +201,10 @@ export class RemoteRunnerBackend implements SessionBackend {
     dispatchAttempt: number | undefined;
     messageId: string;
   } | null = null;
-  private readonly outboundResultWrites = new Map<string, number>();
+  private readonly outboundResultWrites = new Map<number, number>();
   private readonly sessionToolOperations = new Map<string, SessionToolOperation>();
   private sessionToolOperationCount = 0;
-  private readonly hostResultWrites = new Map<string, number>();
+  private readonly hostResultWrites = new Map<number, number>();
   private dataCb: ((data: string) => void) | null = null;
   private screenResyncCb: ((snapshot: string) => void) | null = null;
   private exitCb: ((code: number | null, signal: string | null) => void) | null = null;
@@ -282,6 +287,7 @@ export class RemoteRunnerBackend implements SessionBackend {
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     child.stderr.on('data', chunk => {
+      if (this.killed) return;
       const text = String(chunk);
       this.stderrBytes = Math.min(
         MAX_REMOTE_RUNNER_LINE_BYTES,
@@ -304,7 +310,7 @@ export class RemoteRunnerBackend implements SessionBackend {
       this.stderrForwarder = null;
       this.child = null;
       this.ready = false;
-      const expected = this.killed || this.closePrepared || this.shutdownDetaching;
+      const expected = this.killed || this.closePrepared || this.shutdownDetachPrepared;
       if (!expected && this.activeTurnId) {
         this.emitTurnFailure({
           turnId: this.activeTurnId,
@@ -313,7 +319,12 @@ export class RemoteRunnerBackend implements SessionBackend {
           status: 'ambiguous',
           retryable: false,
         });
+      } else if (this.activeTurnId) {
+        this.finishActiveTurn();
       }
+      const cancelDrain = this.cancelShutdownDrain;
+      this.cancelShutdownDrain = null;
+      cancelDrain?.();
       this.rejectPending(new Error('remote runner provider exited'));
       this.emitExit(code, signal);
     });
@@ -348,13 +359,13 @@ export class RemoteRunnerBackend implements SessionBackend {
    * hello; the worker reports it to the daemon when the provider is ready. */
   activeTurnControls(): { steer: boolean; interrupt: boolean } {
     return {
-      steer: this.ready && this.providerCapabilities.has('turn_steer'),
-      interrupt: this.ready && this.providerCapabilities.has('terminal_input'),
+      steer: !this.killed && this.ready && this.providerCapabilities.has('turn_steer'),
+      interrupt: !this.killed && this.ready && this.providerCapabilities.has('terminal_input'),
     };
   }
 
   write(data: string): boolean {
-    if (!this.ready || !this.child || !this.providerCapabilities.has('terminal_input')) return false;
+    if (this.killed || !this.ready || !this.child || !this.providerCapabilities.has('terminal_input')) return false;
     if (!data || Buffer.byteLength(data, 'utf8') > MAX_REMOTE_RUNNER_LINE_BYTES) return false;
     const generation = this.state?.generation;
     if (generation === undefined) return false;
@@ -507,7 +518,15 @@ export class RemoteRunnerBackend implements SessionBackend {
     // request after a caller-side timeout — can still apply to the wrong turn.
     // Steers are different: they explicitly target the already-active turn.
     if (!input.activeTurnSteer) await this.waitForTurnStopFences();
-    if (!this.child || this.killed || this.closing || this.shutdownDetaching || !this.ready) {
+    if (!this.child
+        || this.killed
+        || this.closing
+        || this.closePrepared
+        || this.closeOutcomeUncertain
+        || this.shutdownDetaching
+        || this.shutdownDetachRemoteFencePossible
+        || this.shutdownDetachPrepared
+        || !this.ready) {
       return {
         submitted: false,
         submissionDisposition: 'untouched',
@@ -538,6 +557,8 @@ export class RemoteRunnerBackend implements SessionBackend {
         failureReason: error instanceof Error ? error.message : String(error),
       };
     }
+    this.activeTurnInstanceId++;
+    const capturedInstanceId = this.activeTurnInstanceId;
     this.activeTurnId = input.turnId;
     this.activeTurnDispatchAttempt = input.dispatchAttempt;
     this.activeTurnSubmittedAtMs = submittedAtMs;
@@ -572,7 +593,9 @@ export class RemoteRunnerBackend implements SessionBackend {
         // Let submitTurn resolve first so the worker records the accepted
         // delivery before the terminal callback closes the same logical turn.
         setImmediate(() => {
-          if (!this.killed && this.activeTurnId === failure.turnId) {
+          if (!this.killed
+              && this.activeTurnInstanceId === capturedInstanceId
+              && this.activeTurnId === failure.turnId) {
             this.emitTurnFailure(failure);
           }
         });
@@ -675,7 +698,7 @@ export class RemoteRunnerBackend implements SessionBackend {
   }
 
   resize(cols: number, rows: number): void {
-    if (!this.ready || !this.child || !this.providerCapabilities.has('terminal_resize')) return;
+    if (this.killed || !this.ready || !this.child || !this.providerCapabilities.has('terminal_resize')) return;
     if (!Number.isSafeInteger(cols) || cols < 1 || cols > 1000
         || !Number.isSafeInteger(rows) || rows < 1 || rows > 1000) return;
     const generation = this.state?.generation;
@@ -722,7 +745,7 @@ export class RemoteRunnerBackend implements SessionBackend {
     this.flushPendingFinals();
   }
   async acknowledgeFinal(turnId: string): Promise<boolean> {
-    if (!this.ready || !this.child || !this.providerCapabilities.has('final_ack')) return false;
+    if (this.killed || !this.ready || !this.child || !this.providerCapabilities.has('final_ack')) return false;
     try {
       await this.request(
         remoteRunnerCommand('final_ack', { requestId: this.requestId('final-ack'), turnId }),
@@ -736,11 +759,15 @@ export class RemoteRunnerBackend implements SessionBackend {
   }
   private flushPendingFinals(): void {
     const cb = this.pendingFinalCb;
-    if (!cb || this.undeliveredPendingFinals.length === 0) return;
+    if (this.killed || !cb || this.undeliveredPendingFinals.length === 0) return;
     const finals = this.undeliveredPendingFinals;
     this.undeliveredPendingFinals = [];
     queueMicrotask(() => {
-      for (const final of finals) cb(final);
+      if (this.killed || this.pendingFinalCb !== cb) return;
+      for (const final of finals) {
+        if (this.killed) break;
+        cb(final);
+      }
     });
   }
   setRecoveredTurnHostContext(
@@ -748,21 +775,25 @@ export class RemoteRunnerBackend implements SessionBackend {
     context: RemoteRunnerTurnHostContext,
     beforeReplay?: () => void,
   ): boolean {
-    if (!this.recoveredTurnHostContextPending
+    if (this.killed
+      || !this.recoveredTurnHostContextPending
       || this.recoveredTurn?.turnId !== turnId
       || this.activeTurnId !== turnId) return false;
     this.activeTurnHostContext = structuredClone(context);
     this.recoveredTurnHostContextPending = false;
     beforeReplay?.();
+    if (this.killed || this.activeTurnId !== turnId) return false;
     // Cumulative display snapshots share one slot outside the bounded business
     // queue. Publish the latest one before a deferred final can settle the turn.
     if (this.publicProcessEntries.length) {
       this.turnCotCb?.(turnId, this.publicProcessEntries, this.activeTurnDispatchAttempt);
+      if (this.killed || this.activeTurnId !== turnId) return true;
     }
     const deferred = this.deferredRecoveredEvents.splice(0);
     for (const event of deferred) {
-      if (!this.activeTurnId) break;
+      if (this.killed || !this.activeTurnId) break;
       this.handleEvent(event);
+      if (this.killed) break;
     }
     return true;
   }
@@ -777,7 +808,11 @@ export class RemoteRunnerBackend implements SessionBackend {
   ): void { this.sessionToolCb = cb; }
   onReady(cb: () => void): void {
     this.readyCb = cb;
-    if (this.ready) queueMicrotask(cb);
+    if (this.ready && !this.killed) {
+      queueMicrotask(() => {
+        if (!this.killed && this.ready && this.readyCb === cb) cb();
+      });
+    }
   }
   async waitUntilReady(): Promise<void> {
     if (!this.startupPromise) throw new Error('remote runner has not spawned');
@@ -841,30 +876,56 @@ export class RemoteRunnerBackend implements SessionBackend {
 
   kill(): void {
     if (this.killed) return;
-    this.killed = true;
-    this.ready = false;
-    this.child?.kill('SIGTERM');
+    this.teardownProcessAndState('remote runner backend killed');
   }
 
   async destroySession(): Promise<SessionDestroyResult> {
     if (this.closePrepared) return { ok: true };
+    if (this.shutdownDetaching || this.shutdownDetachRemoteFencePossible || this.shutdownDetachPrepared) {
+      return {
+        ok: false,
+        error: 'shutdown_detach_in_progress',
+        recovery: 'retryable',
+        admission: 'fenced',
+      };
+    }
+    // The worker's restart teardown and an explicit close IPC can overlap. Share
+    // one cancel request and outcome so the second caller cannot observe a
+    // retryable failure and roll admission back while the first cancel is still
+    // outstanding.
+    if (this.closeInFlight) return this.closeInFlight;
     this.closing = true;
+    const close = this.performDestroySession();
+    this.closeInFlight = close;
+    try {
+      return await close;
+    } finally {
+      this.closeInFlight = null;
+    }
+  }
+
+  private async performDestroySession(): Promise<SessionDestroyResult> {
     try {
       if (!this.startupPromise) throw new Error('remote runner has not spawned');
       await this.startupPromise;
+      if (this.killed || !this.child) throw new Error('remote runner provider is unavailable');
       const event = await this.request(
         remoteRunnerCommand('cancel', { requestId: this.requestId('cancel') }),
         candidate => candidate.type === 'status' && candidate.status === 'closed',
         this.operationTimeoutMs,
       );
       if (event.type !== 'status' || event.status !== 'closed') throw new Error('provider did not confirm close');
-      if (event.state) this.applyState(event.state);
+      if (event.state && !this.applyState(event.state)) {
+        throw new Error('provider returned invalid state while closing');
+      }
+      if (this.killed) throw new Error('remote runner backend is closed');
       this.closePrepared = true;
       return { ok: true };
     } catch (error) {
       if (error instanceof RemoteRunnerRequestError
           && error.event.status === 'failed'
-          && error.event.retryable) {
+          && error.event.retryable
+          && !this.closeOutcomeUncertain) {
         this.closing = false;
         return {
           ok: false,
@@ -884,7 +945,14 @@ export class RemoteRunnerBackend implements SessionBackend {
   }
 
   async abortDestroySession(): Promise<SessionAbortDestroyResult> {
-    if (this.closePrepared || this.closeOutcomeUncertain || !this.child) {
+    if (this.killed
+        || this.closeInFlight
+        || this.closePrepared
+        || this.closeOutcomeUncertain
+        || this.shutdownDetaching
+        || this.shutdownDetachRemoteFencePossible
+        || this.shutdownDetachPrepared
+        || !this.child) {
       return { admissionRestored: false, reason: 'remote runner close outcome is not reversible' };
     }
     this.closing = false;
@@ -905,24 +973,86 @@ export class RemoteRunnerBackend implements SessionBackend {
     drainTimeoutMs?: number,
     operationTimeoutMs?: number,
   ): Promise<SessionShutdownDetachResult> {
+    let detachTimeoutMs: number;
+    try {
+      detachTimeoutMs = this.shutdownOperationTimeoutMs(operationTimeoutMs);
+    } catch (error) {
+      return {
+        ok: false,
+        taskId: null,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (this.killed) {
+      return { ok: false, taskId: null, error: 'provider process is unavailable' };
+    }
+    if (this.closing || this.closeInFlight || this.closePrepared || this.closeOutcomeUncertain) {
+      return { ok: false, taskId: null, error: 'remote runner close is in progress' };
+    }
+    if (this.shutdownDetachPrepared) {
+      return { ok: true, taskId: null };
+    }
+    const epoch = ++this.shutdownDetachEpoch;
+    const prevCancelDrain = this.cancelShutdownDrain;
+    this.cancelShutdownDrain = null;
+    prevCancelDrain?.();
     this.shutdownDetaching = true;
+    const isStillCurrent = (): boolean => (
+      epoch === this.shutdownDetachEpoch
+      && this.shutdownDetaching
+      && !this.killed
+      && !!this.child
+    );
     try {
       if (!this.startupPromise) throw new Error('remote runner has not spawned');
       await this.startupPromise;
+      if (!isStillCurrent()) {
+        if (!this.killed && (epoch !== this.shutdownDetachEpoch || !this.shutdownDetaching)) {
+          return { ok: false, taskId: null, error: 'shutdown_detach_aborted' };
+        }
+        throw new Error('provider process is unavailable');
+      }
       if (!this.providerCapabilities.has('detach')
           || !this.providerCapabilities.has('reattach')) {
-        this.shutdownDetaching = false;
+        if (epoch === this.shutdownDetachEpoch) {
+          this.shutdownDetaching = false;
+        }
         return {
           ok: false,
           taskId: null,
           error: 'remote runner does not support transactional detach',
         };
       }
-      await this.withTimeout(
-        this.turnSettled,
-        drainTimeoutMs ?? this.operationTimeoutMs,
-        'active turn did not settle before detach',
-      );
+      let cancelDrain: (() => void) | null = null;
+      const drainCancelled = new Promise<never>((_resolve, reject) => {
+        cancelDrain = (): void => {
+          if (this.cancelShutdownDrain === cancelDrain) this.cancelShutdownDrain = null;
+          reject(new Error(
+            !this.killed && (epoch !== this.shutdownDetachEpoch || !this.shutdownDetaching)
+              ? 'shutdown_detach_aborted'
+              : 'provider process is unavailable',
+          ));
+        };
+        this.cancelShutdownDrain = cancelDrain;
+      });
+      drainCancelled.catch(() => undefined);
+      try {
+        await this.withTimeout(
+          Promise.race([this.turnSettled, drainCancelled]),
+          drainTimeoutMs ?? this.operationTimeoutMs,
+          'active turn did not settle before detach',
+        );
+      } finally {
+        if (this.cancelShutdownDrain === cancelDrain) {
+          this.cancelShutdownDrain = null;
+        }
+      }
+      if (!isStillCurrent()) {
+        if (!this.killed && (epoch !== this.shutdownDetachEpoch || !this.shutdownDetaching)) {
+          return { ok: false, taskId: null, error: 'shutdown_detach_aborted' };
+        }
+        throw new Error('provider process is unavailable');
+      }
       // From this point a transport failure cannot prove whether the provider
       // installed its detach fence. abortShutdownDetach must positively
       // reattach before local admission can be restored.
@@ -930,15 +1060,37 @@ export class RemoteRunnerBackend implements SessionBackend {
       const event = await this.request(
         remoteRunnerCommand('detach', { requestId: this.requestId('detach') }),
         candidate => candidate.type === 'status' && candidate.status === 'detached',
-        this.shutdownOperationTimeoutMs(operationTimeoutMs),
+        detachTimeoutMs,
       );
+      if (!isStillCurrent()) {
+        if (!this.killed && (epoch !== this.shutdownDetachEpoch || !this.shutdownDetaching)) {
+          return { ok: false, taskId: null, error: 'shutdown_detach_aborted' };
+        }
+        throw new Error('provider process is unavailable');
+      }
       if (event.type !== 'status' || event.status !== 'detached') throw new Error('provider did not confirm detach');
-      if (event.state) this.applyState(event.state);
+      if (event.state && !this.applyState(event.state)) {
+        throw new Error('provider returned invalid state while detaching');
+      }
+      if (!isStillCurrent()) {
+        if (!this.killed && (epoch !== this.shutdownDetachEpoch || !this.shutdownDetaching)) {
+          return { ok: false, taskId: null, error: 'shutdown_detach_aborted' };
+        }
+        throw new Error('provider process is unavailable');
+      }
+      this.shutdownDetachPrepared = true;
       // The generic shutdown coordinator's taskId field is legacy Riff/Mojo
       // lineage.  Remote Runner lineage travels only through backendState, so
       // never alias agentThreadId into Session.riffParentTaskId.
       return { ok: true, taskId: null };
     } catch (error) {
+      if (!this.shutdownDetachRemoteFencePossible && epoch === this.shutdownDetachEpoch) {
+        this.shutdownDetaching = false;
+      }
+      if (!this.killed && (epoch !== this.shutdownDetachEpoch
+          || (error instanceof Error && error.message === 'shutdown_detach_aborted'))) {
+        return { ok: false, taskId: null, error: 'shutdown_detach_aborted' };
+      }
       return {
         ok: false,
         taskId: null,
@@ -948,10 +1100,15 @@ export class RemoteRunnerBackend implements SessionBackend {
   }
 
   async abortShutdownDetach(operationTimeoutMs?: number): Promise<SessionShutdownDetachResult> {
-    if (!this.child || this.killed) {
+    const epoch = ++this.shutdownDetachEpoch;
+    const cancelDrain = this.cancelShutdownDrain;
+    this.cancelShutdownDrain = null;
+    cancelDrain?.();
+    if (!this.child || this.killed || this.closing || this.closePrepared || this.closeOutcomeUncertain) {
       return { ok: false, taskId: null, error: 'provider process is unavailable' };
     }
     if (!this.shutdownDetachRemoteFencePossible) {
+      this.shutdownDetachPrepared = false;
       this.shutdownDetaching = false;
       return { ok: true, taskId: null };
     }
@@ -967,6 +1124,15 @@ export class RemoteRunnerBackend implements SessionBackend {
       if (event.state && !this.applyState(event.state)) {
         throw new Error('provider returned invalid state while reattaching');
       }
+      if (!this.child
+          || this.killed
+          || this.closing
+          || this.closePrepared
+          || this.closeOutcomeUncertain
+          || epoch !== this.shutdownDetachEpoch) {
+        return { ok: false, taskId: null, error: 'provider process is unavailable' };
+      }
+      this.shutdownDetachPrepared = false;
       this.shutdownDetachRemoteFencePossible = false;
       this.shutdownDetaching = false;
       return { ok: true, taskId: null };
@@ -982,6 +1148,7 @@ export class RemoteRunnerBackend implements SessionBackend {
   commitShutdownDetach(): void { this.kill(); }
 
   private async initialize(opts: SpawnOpts): Promise<void> {
+    if (this.killed) return;
     const helloId = this.requestId('hello');
     const hello = await this.request(
       remoteRunnerCommand('hello', {
@@ -994,6 +1161,7 @@ export class RemoteRunnerBackend implements SessionBackend {
       event => event.type === 'hello',
       this.handshakeTimeoutMs,
     );
+    if (this.killed) return;
     if (hello.type !== 'hello') throw new Error('remote runner hello response is invalid');
     if (this.config.expectedProvider && hello.provider !== this.config.expectedProvider) {
       throw new Error(`remote runner provider ${hello.provider} does not match ${this.config.expectedProvider}`);
@@ -1032,12 +1200,8 @@ export class RemoteRunnerBackend implements SessionBackend {
       event => event.type === 'ready',
       this.handshakeTimeoutMs,
     );
+    if (this.killed) return;
     if (ready.type !== 'ready') throw new Error('remote runner did not become ready');
-    if (opts.remoteResumeMode === 'rebuild'
-        && this.state
-        && ready.state.generation <= this.state.generation) {
-      throw new Error('remote runner rebuild did not advance the backend generation');
-    }
     const orphanVerdict = opts.remoteResumeMode === 'orphan-reconcile'
         && this.providerCapabilities.has('orphan_reconciliation_verdict')
       ? ready.orphanReconciliation
@@ -1052,6 +1216,7 @@ export class RemoteRunnerBackend implements SessionBackend {
         throw new Error('remote runner orphan verdict changed the backend lineage');
       }
       this.orphanVerdictCb?.(orphanVerdict);
+      if (this.killed) return;
     } else if (opts.remoteResumeMode === 'orphan-reconcile'
         && this.state
         && (ready.state.provider !== this.state.provider
@@ -1059,7 +1224,12 @@ export class RemoteRunnerBackend implements SessionBackend {
           || !!ready.state.remoteSessionId)) {
       throw new Error('remote runner orphan reconciliation did not prove a missing remote generation');
     }
-    if (!this.applyState(ready.state, true)) throw new Error('remote runner ready state is invalid');
+    // Rebuild resume state was validated and applied in handleEvent before its
+    // same-chunk terminal events could be observed. Other start/resume modes
+    // retain the existing initialize-time state transition.
+    if ((command.type !== 'resume' || command.resumeMode !== 'rebuild')
+        && !this.applyState(ready.state, true)) throw new Error('remote runner ready state is invalid');
+    if (this.killed) return;
     this.ready = true;
     if (ready.pendingFinals) {
       if (!this.providerCapabilities.has('final_ack')) {
@@ -1072,12 +1242,14 @@ export class RemoteRunnerBackend implements SessionBackend {
   }
 
   private consumeStdout(chunk: string): void {
+    if (this.killed) return;
     this.stdoutBuffer += chunk;
     if (Buffer.byteLength(this.stdoutBuffer, 'utf8') > MAX_REMOTE_RUNNER_LINE_BYTES) {
       this.failProtocol('remote runner emitted an oversized or unterminated event');
       return;
     }
     for (;;) {
+      if (this.killed) return;
       const newline = this.stdoutBuffer.indexOf('\n');
       if (newline < 0) break;
       const line = this.stdoutBuffer.slice(0, newline);
@@ -1093,10 +1265,12 @@ export class RemoteRunnerBackend implements SessionBackend {
         return;
       }
       this.handleEvent(event);
+      if (this.killed) return;
     }
   }
 
   private handleEvent(event: RemoteRunnerEvent): void {
+    if (this.killed) return;
     if (this.recoveredTurnHostContextPending
       && 'turnId' in event
       && event.turnId === this.activeTurnId
@@ -1254,7 +1428,7 @@ export class RemoteRunnerBackend implements SessionBackend {
     }
     if (event.type === 'final') {
       if (!this.acceptAcknowledgedTurn(event.turnId)) return;
-      if ((this.hostResultWrites.get(event.turnId) ?? 0) > 0) {
+      if ((this.hostResultWrites.get(this.activeTurnInstanceId) ?? 0) > 0) {
         this.failProtocol('remote runner emitted final before a host operation result was returned');
         return;
       }
@@ -1359,6 +1533,10 @@ export class RemoteRunnerBackend implements SessionBackend {
       this.failProtocol(`remote runner emitted unexpected ${event.type} response`);
       return;
     }
+    if (event.type === 'ready' && event.pendingFinals && !this.providerCapabilities.has('final_ack')) {
+      this.failProtocol('remote runner offered pending finals without advertising final_ack');
+      return;
+    }
     if (event.type === 'ready' && event.recoveredTurn) {
       // Adopt the recovered turn before resolving the resume request. A provider
       // may emit ready and a terminal event in one stdout chunk; promise
@@ -1380,6 +1558,7 @@ export class RemoteRunnerBackend implements SessionBackend {
         this.failProtocol('remote runner reported recovery while another turn is active');
         return;
       }
+      this.activeTurnInstanceId++;
       this.activeTurnId = event.recoveredTurn.turnId;
       this.activeTurnDispatchAttempt = event.recoveredTurn.dispatchAttempt;
       this.activeTurnSubmittedAtMs = null;
@@ -1389,15 +1568,32 @@ export class RemoteRunnerBackend implements SessionBackend {
       this.activeTurnAccepted = true;
       this.finalOutboundDelivered = null;
       this.outboundResultWrites.clear();
+      this.hostResultWrites.clear();
       this.turnSettled = new Promise<void>(resolve => { this.settleTurn = resolve; });
       this.recoveredTurn = event.recoveredTurn;
       this.turnRecoveredCb?.(event.recoveredTurn);
+      if (this.killed) return;
       this.activeTurnAcceptedCb?.();
+      if (this.killed) return;
       this.wakeActiveTurnEdgeWaiters();
     }
-    if (event.type === 'ready' && event.pendingFinals && !this.providerCapabilities.has('final_ack')) {
-      this.failProtocol('remote runner offered pending finals without advertising final_ack');
-      return;
+    if (event.type === 'ready' && pending.command.type === 'resume'
+        && pending.command.resumeMode === 'rebuild') {
+      if (this.state && event.state.generation <= this.state.generation) {
+        this.failProtocol('remote runner rebuild did not advance the backend generation');
+        return;
+      }
+      // A provider may write the first screen for the rebuilt generation in
+      // the same stdout chunk as ready. Promise continuations cannot apply the
+      // state in initialize() until that whole chunk has been consumed, so make
+      // the new generation durable before resolving the resume request. Keep
+      // the request queued until every failure branch has settled it.
+      try {
+        if (!this.applyState(event.state, true)) return;
+      } catch (error) {
+        this.failProtocol(error instanceof Error ? error.message : String(error));
+        return;
+      }
     }
     clearTimeout(pending.timer);
     this.pendingRequests.delete(id);
@@ -1511,24 +1707,31 @@ export class RemoteRunnerBackend implements SessionBackend {
       this.outboundOperations.set(message.operationId, { fingerprint, result });
     }
 
+    const capturedInstanceId = this.activeTurnInstanceId;
     const submittedDispatchAttempt = this.activeTurnDispatchAttempt;
     this.outboundResultWrites.set(
-      message.turnId,
-      (this.outboundResultWrites.get(message.turnId) ?? 0) + 1,
+      capturedInstanceId,
+      (this.outboundResultWrites.get(capturedInstanceId) ?? 0) + 1,
     );
     this.hostResultWrites.set(
-      message.turnId,
-      (this.hostResultWrites.get(message.turnId) ?? 0) + 1,
+      capturedInstanceId,
+      (this.hostResultWrites.get(capturedInstanceId) ?? 0) + 1,
     );
+    let outboundSettled = false;
     const settlePendingOutbound = (): void => {
-      const pendingOutbound = this.outboundResultWrites.get(message.turnId);
+      if (outboundSettled) return;
+      outboundSettled = true;
+      if (this.activeTurnInstanceId !== capturedInstanceId) return;
+      const pendingOutbound = this.outboundResultWrites.get(capturedInstanceId);
       if (pendingOutbound === undefined) return;
-      if (pendingOutbound <= 1) this.outboundResultWrites.delete(message.turnId);
-      else this.outboundResultWrites.set(message.turnId, pendingOutbound - 1);
+      if (pendingOutbound <= 1) this.outboundResultWrites.delete(capturedInstanceId);
+      else this.outboundResultWrites.set(capturedInstanceId, pendingOutbound - 1);
     };
     void result.then(async (settled) => {
       settlePendingOutbound();
-      if (this.activeTurnId !== message.turnId
+      if (this.killed
+          || this.activeTurnInstanceId !== capturedInstanceId
+          || this.activeTurnId !== message.turnId
           || this.state?.generation !== message.generation
           || this.activeTurnDispatchAttempt !== submittedDispatchAttempt) return;
       if (message.responseKind === 'final' && settled.outcome === 'delivered') {
@@ -1550,16 +1753,19 @@ export class RemoteRunnerBackend implements SessionBackend {
       }));
     }).catch(error => {
       settlePendingOutbound();
-      if (this.activeTurnId === message.turnId) {
+      if (!this.killed
+          && this.activeTurnInstanceId === capturedInstanceId
+          && this.activeTurnId === message.turnId) {
         this.failProtocol(
           `remote runner outbound message result could not be returned: ${error instanceof Error ? error.message : error}`,
         );
       }
     }).finally(() => {
-      const pending = this.hostResultWrites.get(message.turnId);
+      if (this.activeTurnInstanceId !== capturedInstanceId) return;
+      const pending = this.hostResultWrites.get(capturedInstanceId);
       if (pending === undefined) return;
-      if (pending <= 1) this.hostResultWrites.delete(message.turnId);
-      else this.hostResultWrites.set(message.turnId, pending - 1);
+      if (pending <= 1) this.hostResultWrites.delete(capturedInstanceId);
+      else this.hostResultWrites.set(capturedInstanceId, pending - 1);
     });
   }
 
@@ -1645,13 +1851,18 @@ export class RemoteRunnerBackend implements SessionBackend {
       this.sessionToolOperations.set(operation.operationId, { fingerprint, result });
     }
 
+    const capturedInstanceId = this.activeTurnInstanceId;
+    const submittedDispatchAttempt = this.activeTurnDispatchAttempt;
     this.hostResultWrites.set(
-      operation.turnId,
-      (this.hostResultWrites.get(operation.turnId) ?? 0) + 1,
+      capturedInstanceId,
+      (this.hostResultWrites.get(capturedInstanceId) ?? 0) + 1,
     );
     void result.then(async (settled) => {
-      if (this.activeTurnId !== operation.turnId
-          || this.state?.generation !== operation.generation) return;
+      if (this.killed
+          || this.activeTurnInstanceId !== capturedInstanceId
+          || this.activeTurnId !== operation.turnId
+          || this.state?.generation !== operation.generation
+          || this.activeTurnDispatchAttempt !== submittedDispatchAttempt) return;
       await this.send(remoteRunnerCommand('session_tool_result', {
         requestId: this.requestId('session-tool-result'),
         operationId: operation.operationId,
@@ -1660,16 +1871,19 @@ export class RemoteRunnerBackend implements SessionBackend {
         result: settled,
       }));
     }).catch(error => {
-      if (this.activeTurnId === operation.turnId) {
+      if (!this.killed
+          && this.activeTurnInstanceId === capturedInstanceId
+          && this.activeTurnId === operation.turnId) {
         this.failProtocol(
           `remote runner session tool result could not be returned: ${error instanceof Error ? error.message : error}`,
         );
       }
     }).finally(() => {
-      const pending = this.hostResultWrites.get(operation.turnId);
+      if (this.activeTurnInstanceId !== capturedInstanceId) return;
+      const pending = this.hostResultWrites.get(capturedInstanceId);
       if (pending === undefined) return;
-      if (pending <= 1) this.hostResultWrites.delete(operation.turnId);
-      else this.hostResultWrites.set(operation.turnId, pending - 1);
+      if (pending <= 1) this.hostResultWrites.delete(capturedInstanceId);
+      else this.hostResultWrites.set(capturedInstanceId, pending - 1);
     });
   }
 
@@ -1681,7 +1895,7 @@ export class RemoteRunnerBackend implements SessionBackend {
         || this.state?.generation === undefined
         || delivered.generation !== this.state.generation
         || delivered.dispatchAttempt !== this.activeTurnDispatchAttempt
-        || (this.outboundResultWrites.get(turnId) ?? 0) > 0) {
+        || (this.outboundResultWrites.get(this.activeTurnInstanceId) ?? 0) > 0) {
       return null;
     }
     return { messageId: delivered.messageId };
@@ -1707,7 +1921,7 @@ export class RemoteRunnerBackend implements SessionBackend {
   }
 
   private finishActiveTurn(): void {
-    const turnId = this.activeTurnId;
+    this.activeTurnInstanceId++;
     this.publicProcessEntries = [];
     this.activeTurnId = null;
     this.activeTurnDispatchAttempt = undefined;
@@ -1723,10 +1937,8 @@ export class RemoteRunnerBackend implements SessionBackend {
     this.finalOutboundDelivered = null;
     this.sessionToolOperations.clear();
     this.sessionToolOperationCount = 0;
-    if (turnId) {
-      this.hostResultWrites.delete(turnId);
-      this.outboundResultWrites.delete(turnId);
-    }
+    this.hostResultWrites.clear();
+    this.outboundResultWrites.clear();
     const settle = this.settleTurn;
     this.settleTurn = null;
     settle?.();
@@ -1842,7 +2054,7 @@ export class RemoteRunnerBackend implements SessionBackend {
 
   private send(command: RemoteRunnerCommand): Promise<void> {
     const child = this.child;
-    if (!child || child.stdin.destroyed || !child.stdin.writable) {
+    if (this.killed || !child || child.stdin.destroyed || !child.stdin.writable) {
       return Promise.reject(new Error('remote runner provider stdin is unavailable'));
     }
     return new Promise((resolve, reject) => {
@@ -1869,22 +2081,48 @@ export class RemoteRunnerBackend implements SessionBackend {
     this.pendingRequests.clear();
   }
 
+  private teardownProcessAndState(reason: string): void {
+    this.killed = true;
+    this.ready = false;
+    this.shutdownDetachEpoch++;
+    const cancelDrain = this.cancelShutdownDrain;
+    this.cancelShutdownDrain = null;
+    cancelDrain?.();
+    this.finishActiveTurn();
+    this.rejectPending(new Error(reason));
+    this.stdoutBuffer = '';
+    this.undeliveredPendingFinals = [];
+    this.stderrForwarder?.flush();
+    this.stderrForwarder = null;
+    const child = this.child;
+    if (child) {
+      child.stdout.removeAllListeners('data');
+      child.stderr.removeAllListeners('data');
+      if (!child.stdin.destroyed) {
+        child.stdin.destroy();
+      }
+      child.kill('SIGTERM');
+    }
+  }
+
   private failProtocol(reason: string): void {
     if (this.killed) return;
-    logger.error(`[remote-runner] ${reason}; stderr_bytes=${this.stderrBytes}`);
-    if (this.activeTurnId) {
-      this.emitTurnFailure({
-        turnId: this.activeTurnId,
-        code: 'remote_runner_protocol_error',
-        message: reason,
-        status: 'ambiguous',
-        retryable: false,
-      });
-    }
-    this.rejectPending(new Error(reason));
-    this.ready = false;
     this.killed = true;
-    this.child?.kill('SIGTERM');
+    this.ready = false;
+    logger.error(`[remote-runner] ${reason}; stderr_bytes=${this.stderrBytes}`);
+    try {
+      if (this.activeTurnId) {
+        this.emitTurnFailure({
+          turnId: this.activeTurnId,
+          code: 'remote_runner_protocol_error',
+          message: reason,
+          status: 'ambiguous',
+          retryable: false,
+        });
+      }
+    } finally {
+      this.teardownProcessAndState(reason);
+    }
   }
 
   private emitExit(code: number | null, signal: string | null): void {

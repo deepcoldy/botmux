@@ -250,6 +250,41 @@ export function resolveTraexAutoModelSettings(
   return { ...(entry ? entry[1] : legacy) };
 }
 
+/** Minimal capability shape shared by the Dashboard editor and the save check. */
+export interface TraexContextVariantCapability {
+  contextVariants?: ReadonlyArray<{ id: string }>;
+}
+
+/**
+ * Whether a TraeX model's live catalog supports explicitly selecting a backend
+ * context variant in an Auto pool row.
+ *
+ * The rule is shared by the Dashboard dropdown and `PUT /api/bot-agent` so the
+ * UI can never offer a tier the save rejects (or vice versa):
+ *
+ * - No capability entry (catalog probe failed / model unknown): fail open, the
+ *   same lag tolerance as the rest of the save path; the live worker preflight
+ *   remains the final authority.
+ * - The catalog explicitly lists `contextVariants`: only the declared ids are
+ *   allowed, so a model advertising both windows keeps the existing strict
+ *   behavior.
+ * - The catalog lists no variants at all (typical for custom provider models
+ *   such as an Ark endpoint that only reports `context_window`): `standard`
+ *   is the baseline backend variant and is selectable explicitly; `max` is
+ *   unsupported until the catalog declares a max window/variant.
+ */
+export function traexContextVariantSupported(
+  capability: TraexContextVariantCapability | null | undefined,
+  variant: 'standard' | 'max',
+): boolean {
+  if (!capability) return true;
+  const declared = capability.contextVariants ?? [];
+  if (declared.length > 0) {
+    return declared.some(entry => entry.id === variant);
+  }
+  return variant === 'standard';
+}
+
 export function traexAutoModelPreflightEnabled(config: TraexAutoModelConfig): boolean {
   return config.trigger !== 'quota' && config.preflightLoadCheck === true;
 }

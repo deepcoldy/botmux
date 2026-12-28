@@ -252,22 +252,26 @@ function rememberRecentState(ds: DaemonSession, state: CotState): void {
  * done 只表示旧时间线的展示结束，不证明旧任务执行成功；steer 会把工作合入新回合。
  * 若上一轮曾经推送失败（disabled），走显式 complete 让它停止转圈。
  */
-function settleSupersededState(ds: DaemonSession, state: CotState): void {
+function settleSupersededState(
+  ds: DaemonSession,
+  state: CotState,
+  finishStatus: 'done' | 'interrupted' = 'done',
+): void {
   if (state.settled) return;
   if (state.disabled) {
     if (state.cotId) {
-      state.finishStatus = state.recovery ? 'done' : 'interrupted';
+      state.finishStatus = finishStatus === 'interrupted' ? 'interrupted' : (state.recovery ? 'done' : 'interrupted');
       recordCotOrphanMarker(ds, state);
       state.settled = true;
-      void completeAndClear(ds, state, state.recovery ? 'done' : 'error');
+      void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
     }
     return;
   }
   if (!state.finishStatus) {
-    state.finishStatus = 'done';
+    state.finishStatus = finishStatus;
     state.pausedForRestore = false;
     recordCotOrphanMarker(ds, state);
-    logger.info(`[cot] superseded by a newer turn, finishing cot=${state.cotId ?? '(creating)'} turn=${state.turnId.substring(0, 24)} as done`);
+    logger.info(`[cot] superseded by a newer turn, finishing cot=${state.cotId ?? '(creating)'} turn=${state.turnId.substring(0, 24)} as ${finishStatus}`);
     void pump(ds, state);
   }
 }
@@ -2167,8 +2171,10 @@ export function hasCotMessageForTurn(ds: DaemonSession, binding: { turnId: strin
 export function handleCotThinkingSuperseded(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'thinking_superseded' }>,
+  opts?: { finishStatus?: 'done' | 'interrupted' },
 ): boolean {
   if (msg.sessionId !== ds.session.sessionId) return false;
+  const finishStatus = opts?.finishStatus ?? 'done';
   const key = turnKeyOf(msg);
   retireKey(ds, key);
   const details = appDetails.get(ds);
@@ -2179,9 +2185,9 @@ export function handleCotThinkingSuperseded(
   let state = states.get(ds);
   if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
   if (!state || state.turnKey !== key) return false;
-  state.mergedIntoNewerTurn = true;
+  if (finishStatus === 'done') state.mergedIntoNewerTurn = true;
   // Still close a created bubble if /cot was turned off after its last update.
-  settleSupersededState(ds, state);
+  settleSupersededState(ds, state, finishStatus);
   return true;
 }
 

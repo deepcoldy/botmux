@@ -475,7 +475,13 @@ describe('createRepoWorktree concurrency', () => {
       expect(git(firstResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
       expect(git(secondResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
     }
-    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
+    const attempts = readFileSync(fetchLog, 'utf8').trim().split('\n');
+    // Under load the first recovery retry can also observe the placeholder before
+    // release lands. The recovery deadline and separate multi-HEAD test bound it;
+    // this case proves the strict fetch eventually uses the correct ref, not a
+    // particular number of network attempts.
+    expect(attempts.length).toBeGreaterThanOrEqual(2);
+    expect(attempts.every(branch => branch === 'master')).toBe(true);
   }, HEAD_RACE_OUTER_MS);
 
   it('recovers after the in-flight add fails without deadlocking its reservation cleanup', async () => {

@@ -29,6 +29,7 @@ export const REPLY_FOOTER_EXTRA_MAX_CHARS = 128;
 export const REPLY_FOOTER_TEMPLATE_PLACEHOLDERS = [
   'brand',
   'console',
+  'trace',
   'model',
   'usage',
   'context',

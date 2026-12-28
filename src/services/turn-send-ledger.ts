@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { atomicCreateFileSync, atomicWriteFileSync } from '../utils/atomic-write.js';
 import { FileLockTimeoutError, acquireFileLockSync, withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
@@ -168,7 +168,20 @@ export function turnSendLedgerSessionDir(dataDir: string, sessionId: string): st
 function normalizeSentAtMs(value: number | undefined): number | undefined {
   if (value === undefined || !Number.isFinite(value)) return undefined;
   const truncated = Math.trunc(value);
-  return Number.isSafeInteger(truncated) && truncated > 0 ? truncated : undefined;
+  return isOrderableMs(truncated) ? truncated : undefined;
+}
+
+/**
+ * A persisted millisecond clock that is a positive safe integer and leaves
+ * room for `+1` (event ordering computes `max(now, previous + 1, observed + 1)`).
+ * Values at `Number.MAX_SAFE_INTEGER` cannot produce a safe successor and are
+ * corrupt rather than real timestamps (wall clock is ~1.8e12).
+ */
+function isOrderableMs(value: unknown): value is number {
+  return typeof value === 'number'
+    && Number.isSafeInteger(value)
+    && value > 0
+    && value < Number.MAX_SAFE_INTEGER;
 }
 
 export class TurnSendLedger {
@@ -240,9 +253,30 @@ export class TurnSendLedger {
    * matching CLI builds fence explicit finals even if launcher env is scrubbed. */
   enableHandoffFence(key: TurnSendLedgerKey, originalImReply = false): void {
     this.ensureSessionDirectory(key);
-    if (!originalImReply && this.handoffFenced(key)) return;
-    atomicWriteFileSync(this.handoffFencePath(key), originalImReply ? 'v1-im\n' : 'v1\n',
-      { mode: 0o600, durable: true, followTargetSymlink: false });
+    const path = this.handoffFencePath(key);
+    if (originalImReply) {
+      // Strong authority first (old downgrade writers cannot remove it), then
+      // the legacy content for older readers. Both are atomic idempotent writes.
+      atomicWriteFileSync(this.originalImReplyFencePath(key), 'v1-im\n',
+        { mode: 0o600, durable: true, followTargetSymlink: false });
+      atomicWriteFileSync(path, 'v1-im\n',
+        { mode: 0o600, durable: true, followTargetSymlink: false });
+      return;
+    }
+    // An existing v1-im legacy marker or strong sidecar is authoritative; never
+    // create a contradictory v1 main file beside it or downgrade content.
+    if (this.requiresOriginalImReply(key)) return;
+    // Downgrade-safe create: publish v1 only when no marker exists. The
+    // create-only hard link is kernel-enforced, so concurrent callers never
+    // overwrite an existing marker without a blocking cross-process lock
+    // (which would stall this daemon/worker event loop for its max wait).
+    const created = atomicCreateFileSync(path, 'v1\n',
+      { mode: 0o600, durable: true });
+    if (!created) {
+      // An existing v1 marker is preserved; validate it fails closed on a
+      // symlink or non-regular file.
+      this.handoffFenced(key);
+    }
   }
 
   /** Sample receipts at a publication boundary. A live sender keeps the turn:
@@ -296,14 +330,59 @@ export class TurnSendLedger {
 
   private scheduleResultReservationPaths(): string[] {
     const paths: string[] = [];
-    for (const name of readdirSync(this.directory).sort()) {
+    let entries: string[];
+    try { entries = readdirSync(this.directory).sort(); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return paths;
+      throw error;
+    }
+    for (const name of entries) {
       if (!TURN_SEND_LEDGER_SESSION_RE.test(name)) continue;
       const sessionDirectory = join(this.directory, name);
-      const stat = lstatSync(sessionDirectory);
+      let stat;
+      try { stat = lstatSync(sessionDirectory); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
       if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
-      for (const file of readdirSync(sessionDirectory)
+      let files: string[];
+      try { files = readdirSync(sessionDirectory); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      for (const file of files
         .filter(entry => SCHEDULE_RESULT_RESERVATION_RE.test(entry)).sort()) {
         paths.push(join(sessionDirectory, file));
+      }
+    }
+    return paths;
+  }
+
+  /** Record files that may belong to one session: its session directory plus
+   *  the legacy flat root. Concurrent directory/file removal is tolerated. */
+  private recordPathsForSession(sessionId: string): string[] {
+    const paths: string[] = [];
+    const sessionDirectory = this.sessionDirectory(sessionId);
+    for (const directory of [this.directory, sessionDirectory]) {
+      let stat;
+      try { stat = lstatSync(directory); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error('Unsafe turn-send ledger directory');
+      }
+      let files: string[];
+      try { files = readdirSync(directory); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      for (const file of files.filter(entry => TURN_SEND_LEDGER_RECORD_RE.test(entry)).sort()) {
+        paths.push(join(directory, file));
       }
     }
     return paths;
@@ -318,27 +397,53 @@ export class TurnSendLedger {
     const path = this.scheduleResultEventReservationPath(key);
     return withFileLock(path, async () => {
       let reserved = 0;
-      if (existsSync(path)) {
-        const stat = lstatSync(path);
+      let stat;
+      try { stat = lstatSync(path); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      if (stat) {
         if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe scheduled-result event reservation');
-        const value = JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown; lastEventMs?: unknown };
-        if (value.version !== 1 || !Number.isSafeInteger(value.lastEventMs) || (value.lastEventMs as number) <= 0) {
+        const value = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+        if (
+          !value || typeof value !== 'object' || Array.isArray(value)
+          || (value as { version?: unknown }).version !== 1
+          || !isOrderableMs((value as { lastEventMs?: unknown }).lastEventMs)
+        ) {
           throw new Error('Invalid scheduled-result event reservation');
         }
-        reserved = value.lastEventMs as number;
+        reserved = (value as { lastEventMs: number }).lastEventMs;
       }
       let observed = 0;
+      const observeTimestamp = (candidate: number | undefined): void => {
+        const normalized = normalizeSentAtMs(candidate);
+        if (normalized !== undefined) observed = Math.max(observed, normalized);
+      };
       const prefix = key.turnId.slice(0, -':serialization'.length);
-      for (const recordPath of this.recordPaths()) {
-        const record = this.readPath(recordPath);
+      for (const recordPath of this.recordPathsForSession(key.sessionId)) {
+        const record = this.readPathIfPresent(recordPath);
+        if (!record) continue;
+        if (record.larkAppId !== key.larkAppId || record.sessionId !== key.sessionId) continue;
         if (!record.turnId.startsWith(`${prefix}:`)) continue;
-        if (record.final) observed = Math.max(observed, record.final.deliveredAtMs);
-        if (record.scheduleResultRejected) observed = Math.max(observed, record.scheduleResultRejected.rejectedAtMs);
+        if (record.final) observeTimestamp(record.final.deliveredAtMs);
+        if (record.scheduleResultRejected) observeTimestamp(record.scheduleResultRejected.rejectedAtMs);
         if (record.publication) {
-          observed = Math.max(observed, record.publication.scheduleResultEventAtMs ?? record.publication.startedAtMs);
+          observeTimestamp(record.publication.scheduleResultEventAtMs ?? record.publication.startedAtMs);
         }
       }
-      const eventAtMs = Math.max(Date.now(), reserved + 1, observed + 1);
+      let eventAtMs = Math.max(Date.now(), reserved + 1, observed + 1);
+      if (!isOrderableMs(eventAtMs)) {
+        // The persisted counter is saturated/corrupt (real wall-clock events
+        // are far below MAX_SAFE_INTEGER). Discard the impossible reserved
+        // value and rebuild from wall clock + valid observed records so we
+        // never persist an unorderable timestamp that would make the final
+        // record unreadable.
+        reserved = 0;
+        eventAtMs = Math.max(Date.now(), observed + 1);
+        if (!isOrderableMs(eventAtMs)) {
+          throw new Error('Invalid scheduled-result event reservation');
+        }
+      }
       atomicWriteFileSync(path, JSON.stringify({ version: 1, lastEventMs: eventAtMs }), {
         mode: 0o600, durable: true, followTargetSymlink: false,
       });
@@ -347,11 +452,30 @@ export class TurnSendLedger {
   }
 
   requiresOriginalImReply(key: TurnSendLedgerKey): boolean {
-    return this.handoffFenced(key) && readFileSync(this.handoffFencePath(key), 'utf8') === 'v1-im\n';
+    // Strong sidecar survives an old-version writer downgrading the legacy file.
+    if (this.fencePathIsSafeFile(this.originalImReplyFencePath(key))) return true;
+    if (!this.handoffFenced(key)) return false;
+    try {
+      return readFileSync(this.handoffFencePath(key), 'utf8') === 'v1-im\n';
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
   }
 
   private handoffFencePath(key: TurnSendLedgerKey): string {
     return join(this.sessionDirectory(key.sessionId), `.final-handoff-${this.id(key)}`);
+  }
+
+  /**
+   * Strong original-IM-reply authority that versions before the create-only
+   * protocol never write or remove. A downgrade-capable old writer can replace
+   * the legacy fence content (`v1-im` -> `v1`) during a rolling upgrade, but
+   * cannot touch this sibling; new-version readers treat its presence as
+   * authoritative. Removed together with the record at prune time.
+   */
+  private originalImReplyFencePath(key: TurnSendLedgerKey): string {
+    return `${this.handoffFencePath(key)}.im`;
   }
 
   private retainedFinalPath(key: TurnSendLedgerKey): string {
@@ -374,9 +498,19 @@ export class TurnSendLedger {
   }
 
   handoffFenced(key: TurnSendLedgerKey): boolean {
-    const path = this.handoffFencePath(key);
-    if (!existsSync(path)) return false;
-    const stat = lstatSync(path);
+    // The strong .im sidecar is itself a fence even when the legacy main file
+    // is missing (crash window or old-version prune).
+    return this.fencePathIsSafeFile(this.handoffFencePath(key))
+      || this.fencePathIsSafeFile(this.originalImReplyFencePath(key));
+  }
+
+  private fencePathIsSafeFile(path: string): boolean {
+    let stat;
+    try { stat = lstatSync(path); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe final handoff fence');
     return true;
   }
@@ -402,42 +536,39 @@ export class TurnSendLedger {
   }
 
   private validateRecord(record: TurnSendLedgerRecord, expectedId: string): TurnSendLedgerRecord {
-    if (record.version !== 1 || this.id(record) !== expectedId) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)
+      || record.version !== 1 || this.id(record) !== expectedId) {
       throw new Error('Invalid turn-send ledger record');
     }
     if (record.final && (!record.final.fingerprint || !record.final.messageId
-      || !Number.isFinite(record.final.deliveredAtMs)
-      || (record.final.restoredAtMs !== undefined
-        && (!Number.isSafeInteger(record.final.restoredAtMs) || record.final.restoredAtMs <= 0))
-      || (record.final.sentAtMs !== undefined
-        && (!Number.isSafeInteger(record.final.sentAtMs) || record.final.sentAtMs <= 0)))) {
+      || !isOrderableMs(record.final.deliveredAtMs)
+      || (record.final.restoredAtMs !== undefined && !isOrderableMs(record.final.restoredAtMs))
+      || (record.final.sentAtMs !== undefined && !isOrderableMs(record.final.sentAtMs)))) {
       throw new Error('Invalid turn-send final record');
     }
     const sequence = record.nonIdempotentSequence;
     if (record.publication && (!/^[a-f0-9]{64}$/.test(record.publication.fingerprint)
       || typeof record.publication.providerUuid !== 'string'
       || !/^[A-Za-z0-9_-]{1,50}$/.test(record.publication.providerUuid)
-      || !Number.isFinite(record.publication.startedAtMs)
+      || !isOrderableMs(record.publication.startedAtMs)
       || (record.publication.standaloneCard !== undefined
         && (typeof record.publication.standaloneCard?.content !== 'string'
           || !record.publication.standaloneCard.content
           || typeof record.publication.standaloneCard.uuid !== 'string'
           || !/^[A-Za-z0-9_-]{1,50}$/.test(record.publication.standaloneCard.uuid)))
       || (record.publication.scheduleResultEventAtMs !== undefined
-        && (!Number.isSafeInteger(record.publication.scheduleResultEventAtMs)
-          || record.publication.scheduleResultEventAtMs <= 0)))) {
+        && !isOrderableMs(record.publication.scheduleResultEventAtMs)))) {
       throw new Error('Invalid turn-send publication record');
     }
-    if (record.scheduleResultRejected && (!Number.isSafeInteger(record.scheduleResultRejected.rejectedAtMs)
-      || record.scheduleResultRejected.rejectedAtMs <= 0 || record.final || sequence)) {
+    if (record.scheduleResultRejected && (!isOrderableMs(record.scheduleResultRejected.rejectedAtMs)
+      || record.final || sequence)) {
       throw new Error('Invalid scheduled-result rejection record');
     }
     if (sequence && (
       !sequence.fingerprint
       || !sequence.target
       || !Number.isSafeInteger(sequence.stepCount)
-      || (sequence.sentAtMs !== undefined
-        && (!Number.isSafeInteger(sequence.sentAtMs) || sequence.sentAtMs <= 0))
+      || (sequence.sentAtMs !== undefined && !isOrderableMs(sequence.sentAtMs))
       || sequence.stepCount <= 0
       || !Number.isSafeInteger(sequence.completedSteps)
       || sequence.completedSteps < 0
@@ -493,7 +624,16 @@ export class TurnSendLedger {
 
   read(key: TurnSendLedgerKey): TurnSendLedgerRecord | undefined {
     const path = this.existingPath(key);
-    return path ? this.readPath(path) : undefined;
+    if (!path) return undefined;
+    try {
+      return this.readPath(path);
+    } catch (error) {
+      // A concurrent prune/delete between existence check and read means the
+      // record is gone; treat it as absent rather than surface a spurious
+      // verification failure (invalid/symlink records still throw).
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
   }
 
   readFinalForAttempt(key: TurnSendLedgerKey): TurnSendLedgerRecord['final'] {
@@ -543,16 +683,33 @@ export class TurnSendLedger {
   /** Every record file: legacy flat ones plus one level of session directories. */
   private recordPaths(): string[] {
     const paths: string[] = [];
-    for (const name of readdirSync(this.directory).sort()) {
+    let entries: string[];
+    try { entries = readdirSync(this.directory).sort(); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return paths;
+      throw error;
+    }
+    for (const name of entries) {
       const path = join(this.directory, name);
       if (TURN_SEND_LEDGER_RECORD_RE.test(name)) {
         paths.push(path);
         continue;
       }
       if (!TURN_SEND_LEDGER_SESSION_RE.test(name)) continue;
-      const stat = lstatSync(path);
+      let stat;
+      try { stat = lstatSync(path); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
       if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
-      for (const file of readdirSync(path).filter(entry => TURN_SEND_LEDGER_RECORD_RE.test(entry)).sort()) {
+      let files: string[];
+      try { files = readdirSync(path); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw error;
+      }
+      for (const file of files.filter(entry => TURN_SEND_LEDGER_RECORD_RE.test(entry)).sort()) {
         paths.push(join(path, file));
       }
     }
@@ -667,7 +824,12 @@ export class TurnSendLedger {
     for (const path of paths) {
       if (rejectedPaths.has(path)) continue;
       try {
-        await withFileLock(path, async () => {
+        const snapshot = this.readPathIfPresent(path);
+        if (!snapshot) continue;
+        if (snapshot.scheduleResultRejected && !snapshot.final && !snapshot.publication) continue;
+        const lockPath = this.recordPath(snapshot);
+        if (lockPath !== path) this.ensureSessionDirectory(snapshot);
+        await withFileLock(lockPath, async () => {
           const record = this.readPathIfPresent(path);
           if (!record) return;
           if (record.scheduleResultRejected && !record.final && !record.publication) return;
@@ -686,8 +848,11 @@ export class TurnSendLedger {
               return;
             }
             unlinkSync(path);
-            rmSync(this.handoffFencePath(record), { force: true });
-            rmSync(this.scheduleFailurePath(record), { force: true });
+            if (lockPath === path || !existsSync(lockPath)) {
+              rmSync(this.handoffFencePath(record), { force: true });
+              rmSync(this.originalImReplyFencePath(record), { force: true });
+              rmSync(this.scheduleFailurePath(record), { force: true });
+            }
             removed++;
           } else {
             retained++;
@@ -709,6 +874,8 @@ export class TurnSendLedger {
         const targetPrefix = snapshot.turnId.slice(0, separator);
         const serializationKey = { larkAppId: snapshot.larkAppId, sessionId: snapshot.sessionId,
           turnId: `${targetPrefix}:serialization` };
+        const lockPath = this.recordPath(snapshot);
+        if (lockPath !== path) this.ensureSessionDirectory(snapshot);
         await withFileLock(this.recordPath(serializationKey), async () => {
           const record = this.readPathIfPresent(path);
           if (!record) return;
@@ -731,14 +898,17 @@ export class TurnSendLedger {
             retained++;
             return;
           }
-          await withFileLock(path, async () => {
+          await withFileLock(lockPath, async () => {
             const current = this.readPathIfPresent(path);
             if (!current) return;
             if (current.final || current.publication || current.nonIdempotentSequence
               || current.scheduleResultRejected?.rejectedAtMs !== rejected.rejectedAtMs) return;
             unlinkSync(path);
-            rmSync(this.handoffFencePath(current), { force: true });
-            rmSync(this.scheduleFailurePath(current), { force: true });
+            if (lockPath === path || !existsSync(lockPath)) {
+              rmSync(this.handoffFencePath(current), { force: true });
+              rmSync(this.originalImReplyFencePath(current), { force: true });
+              rmSync(this.scheduleFailurePath(current), { force: true });
+            }
             removed++;
           }, { maxWaitMs: 0 });
         }, { maxWaitMs: 0 });
@@ -767,15 +937,50 @@ export class TurnSendLedger {
       if (liveReservationPaths.has(path)) continue;
       try {
         await withFileLock(path, async () => {
-          if (!existsSync(path) || liveReservationPaths.has(path)) return;
-          const stat = lstatSync(path);
+          let stat;
+          try { stat = lstatSync(path); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+            throw error;
+          }
           if (!stat.isFile() || stat.isSymbolicLink()) {
             throw new Error('Unsafe scheduled-result event reservation');
           }
-          // A new reservation atomically refreshes mtime while holding this same
-          // lock. Recent files stay even when their publication record has not
-          // appeared yet; an old file can safely rebuild from current records.
+          // Re-verify under the reservation lock that no live target record
+          // appeared in this session (or the legacy flat root) after the pre-scan.
+          const sessionId = basename(dirname(path));
+          for (const recordPath of this.recordPathsForSession(sessionId)) {
+            const record = this.readPathIfPresent(recordPath);
+            if (!record) continue;
+            if (this.scheduleResultReservationPathForRecord(record) === path) return;
+          }
+          // A new reservation atomically refreshes both mtime and lastEventMs
+          // while holding this same lock. Retain unless both are past cutoff.
           if (stat.mtimeMs > cutoffMs) return;
+          let raw: string;
+          try { raw = readFileSync(path, 'utf8'); }
+          catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+            throw error;
+          }
+          let validEventMs: number | undefined;
+          try {
+            const parsed = JSON.parse(raw) as unknown;
+            // Mirror reserveScheduleResultEventAtMs's schema exactly: an
+            // invalid/unsafe/un-incrementable lastEventMs must not outrun the
+            // mtime gate, or an expired orphan could be retained forever while
+            // reserve rejects it (including the MAX_SAFE_INTEGER upper bound).
+            if (
+              parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              && (parsed as { version?: unknown }).version === 1
+              && isOrderableMs((parsed as { lastEventMs?: unknown }).lastEventMs)
+            ) {
+              validEventMs = (parsed as { lastEventMs: number }).lastEventMs;
+            }
+          } catch {
+            // Corrupt JSON in an expired orphan falls back to mtime cleanup.
+          }
+          if (validEventMs !== undefined && validEventMs > cutoffMs) return;
           unlinkSync(path);
         }, { maxWaitMs: 0 });
       } catch (error) {
@@ -797,19 +1002,36 @@ export class TurnSendLedger {
   }> {
     if (!Number.isFinite(nowMs)) throw new Error('Invalid turn-send ledger prune time');
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    if (lstatSync(this.directory).isSymbolicLink()) throw new Error('Unsafe turn-send ledger directory');
+    const dirStat = lstatSync(this.directory);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) throw new Error('Unsafe turn-send ledger directory');
     const markerPath = join(this.directory, TURN_SEND_LEDGER_PRUNE_MARKER);
     const readLastRun = (): number | undefined => {
-      if (!existsSync(markerPath)) return undefined;
-      const stat = lstatSync(markerPath);
+      let stat;
+      try { stat = lstatSync(markerPath); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
+      }
       if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('Unsafe turn-send ledger prune marker');
-      const parsed = JSON.parse(readFileSync(markerPath, 'utf8')) as { lastRunMs?: unknown };
-      return typeof parsed.lastRunMs === 'number' && Number.isFinite(parsed.lastRunMs)
-        ? parsed.lastRunMs
-        : undefined;
+      let raw: string;
+      try { raw = readFileSync(markerPath, 'utf8'); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        throw error;
+      }
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+        const lastRunMs = (parsed as { lastRunMs?: unknown }).lastRunMs;
+        return typeof lastRunMs === 'number' && Number.isFinite(lastRunMs)
+          ? lastRunMs
+          : undefined;
+      } catch {
+        return undefined;
+      }
     };
     const due = (lastRunMs: number | undefined): boolean =>
-      lastRunMs === undefined || nowMs - lastRunMs >= TURN_SEND_LEDGER_PRUNE_INTERVAL_MS;
+      lastRunMs === undefined || lastRunMs > nowMs || nowMs - lastRunMs >= TURN_SEND_LEDGER_PRUNE_INTERVAL_MS;
     if (!due(readLastRun())) return { ran: false, removed: 0, retained: 0 };
     try {
       return await withFileLock(markerPath, async () => {
@@ -907,7 +1129,9 @@ export class TurnSendLedger {
         return {
           messageId: record.final.messageId,
           replayed: true,
-          ...(record.final.sentAtMs !== undefined ? { sentAtMs: record.final.sentAtMs } : {}),
+          ...(record.final.sentAtMs !== undefined && record.final.sentAtMsDerived !== true
+            ? { sentAtMs: record.final.sentAtMs }
+            : {}),
         };
       }
       if (record.publication && record.publication.fingerprint !== fingerprint) {
@@ -920,6 +1144,7 @@ export class TurnSendLedger {
       if (sentAtMs === undefined) throw new Error('Cannot restore a final receipt without its original receipt time');
       const deliveredAtMs = normalizeSentAtMs(receipt.deliveredAtMs) ?? sentAtMs;
       record.final = { fingerprint, messageId: receipt.messageId, deliveredAtMs, sentAtMs, restoredAtMs: Date.now() };
+      delete record.scheduleResultRejected;
       delete record.publication;
       this.write(key, record);
       return { messageId: receipt.messageId, replayed: false, sentAtMs };
@@ -934,7 +1159,7 @@ export class TurnSendLedger {
     options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput; scheduleResultEventAtMs?: number } = {},
   ): Promise<TurnSendLedgerResult> {
     if (options.scheduleResultEventAtMs !== undefined
-      && (!Number.isSafeInteger(options.scheduleResultEventAtMs) || options.scheduleResultEventAtMs <= 0)) {
+      && !isOrderableMs(options.scheduleResultEventAtMs)) {
       throw new Error('Invalid scheduled-result publication event time');
     }
     this.ensureSessionDirectory(key);
@@ -1086,6 +1311,9 @@ export class TurnSendLedger {
         }
       }
       options.beforeDispatch?.();
+      // handoffFenced includes the strong .im sidecar, so a crash/old-prune
+      // state with only the sidecar still checkpoints publication and remains
+      // recoverable after a lost provider response.
       if (kind === 'final' && (publication || options.fenced || this.handoffFenced(key))) {
         if (!providerUuid || !/^[A-Za-z0-9_-]{1,50}$/.test(providerUuid)) throw new Error('Invalid final provider UUID');
         record.publication ??= { fingerprint, providerUuid, startedAtMs: Date.now(),
@@ -1204,22 +1432,30 @@ export class TurnSendLedger {
     this.ensureSessionDirectory(key);
     return withFileLock(this.recordPath(key), async () => {
       const record = this.read(key) ?? { ...key, version: 1 as const };
+      if ((record.final || record.publication || record.nonIdempotentSequence)
+        && record.dispatchAttempt !== key.dispatchAttempt && this.requiresOriginalImReply(key)) {
+        // The logical turn still owns only one provider effect. A receipt (or
+        // partial/uncertain send) from an older execution cannot settle a new attempt.
+        throw new FinalPublicationUnknownError();
+      }
       if (!record.final && record.publication) throw new Error('本轮已有结果未知的 final 投递，请先核对 turn-send-ledger');
       const fingerprint = this.fingerprint(renderedContent);
       const legacyFingerprint = options.legacyRenderedContent !== undefined
         ? this.fingerprint(options.legacyRenderedContent)
         : undefined;
-      const fingerprintMatches = (stored: string): boolean =>
-        stored === fingerprint
-        || (legacyFingerprint !== undefined && stored === legacyFingerprint);
       if (record.final) {
-        if (!fingerprintMatches(record.final.fingerprint)) {
+        const currentMatch = record.final.fingerprint === fingerprint;
+        const legacyMatch = !currentMatch
+          && legacyFingerprint !== undefined
+          && record.final.fingerprint === legacyFingerprint;
+        if (!currentMatch && !legacyMatch) {
           throw new Error('本轮 final 已投递，但本次请求的目标、提及或附件与已投递请求不同；如需补充消息，请使用 --response-kind auxiliary');
         }
         return {
           messageId: record.final.messageId,
           replayed: true,
           ...(record.final.sentAtMs !== undefined && record.final.sentAtMsDerived !== true ? { sentAtMs: record.final.sentAtMs } : {}),
+          ...(legacyMatch ? { matchedLegacy: true as const } : {}),
         };
       }
 
@@ -1230,15 +1466,20 @@ export class TurnSendLedger {
         completedSteps: 0,
         sentAtMs: Date.now(),
       };
-      if (!fingerprintMatches(sequence.fingerprint)
+      const sequenceMatchesCurrent = sequence.fingerprint === fingerprint;
+      const sequenceMatchesLegacy = !sequenceMatchesCurrent
+        && legacyFingerprint !== undefined
+        && sequence.fingerprint === legacyFingerprint;
+      if ((!sequenceMatchesCurrent && !sequenceMatchesLegacy)
         || sequence.target !== messageId
         || sequence.stepCount !== stepCount) {
         throw new Error('本轮已开始另一组文档评论分块；请勿更换正文、目标或分块方式。先运行 botmux turn-send-ledger inspect 查看状态');
       }
-      record.nonIdempotentSequence = sequence;
       if (sequence.inFlightStep !== undefined) {
         throw new Error(`第 ${sequence.inFlightStep + 1} 个投递分块的结果未知；请先运行 botmux turn-send-ledger inspect，再核对并使用 resolve 恢复`);
       }
+      delete record.scheduleResultRejected;
+      record.nonIdempotentSequence = sequence;
 
       for (let index = sequence.completedSteps; index < stepCount; index++) {
         let providerRequestInFlight = false;
@@ -1270,8 +1511,11 @@ export class TurnSendLedger {
 
       const normalizedSentAtMs = normalizeSentAtMs(options.sentAtMs ?? sequence.sentAtMs);
       const marker = typeof options.marker === 'function' ? options.marker() : options.marker;
+      const finalFingerprint = sequenceMatchesLegacy && legacyFingerprint !== undefined
+        ? legacyFingerprint
+        : fingerprint;
       record.final = {
-        fingerprint,
+        fingerprint: finalFingerprint,
         messageId,
         deliveredAtMs: Date.now(),
         ...(normalizedSentAtMs !== undefined ? { sentAtMs: normalizedSentAtMs } : {}),
@@ -1280,6 +1524,7 @@ export class TurnSendLedger {
           : {}),
         ...(marker ? { marker: snapshotTurnSendLedgerMarker(marker) } : {}),
       };
+      delete record.scheduleResultRejected;
       this.write(key, record);
       return {
         messageId,
@@ -1287,6 +1532,7 @@ export class TurnSendLedger {
         ...(options.sentAtMs !== undefined && normalizedSentAtMs !== undefined
           ? { sentAtMs: normalizedSentAtMs }
           : {}),
+        ...(sequenceMatchesLegacy ? { matchedLegacy: true as const } : {}),
       };
     }, { maxWaitMs: 60_000 });
   }
