@@ -67,6 +67,41 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     }
   });
 
+  it('工单序号到达 JS 安全整数上限时显式耗尽，不生成无法寻址的 T-2^53', () => {
+    const { dir, store } = createTempStore();
+    const dbPath = superAgentDbPath(dir);
+    const seed = openDatabaseSyncOrThrow(dbPath);
+    try {
+      seed
+        .prepare(
+          `INSERT INTO sa_ticket_seq (router_app_id, next_seq) VALUES (?, ?)
+           ON CONFLICT(router_app_id) DO UPDATE SET next_seq = excluded.next_seq`,
+        )
+        .run('cli_router_a', Number.MAX_SAFE_INTEGER - 1);
+    } finally {
+      seed.close();
+    }
+
+    // 最后一个安全序号 MAX_SAFE_INTEGER-1 仍可正常建单，计数器推进到 MAX_SAFE_INTEGER。
+    const last = store.createTicket({ routerAppId: 'cli_router_a', title: '最后一个安全序号', originChatId: 'oc_dm_a', now: 1000 });
+    expect(last.ticketId).toBe(`T-${Number.MAX_SAFE_INTEGER - 1}`);
+
+    // 再建单会读到 MAX_SAFE_INTEGER：显式失败，而不是写出 T-9007199254740992 并让计数器停转。
+    expect(() => store.createTicket({ routerAppId: 'cli_router_a', title: '越界', originChatId: 'oc_dm_a', now: 2000 }))
+      .toThrow(/exhausted/);
+
+    // 失败不得推进计数器，也不得留下无法经 normalizeTicketId 寻址的工单。
+    const reopened = new SuperAgentStore(dbPath);
+    try {
+      expect(reopened.getTicket('cli_router_a', `T-${Number.MAX_SAFE_INTEGER}`)).toBeUndefined();
+      expect(reopened.listTickets('cli_router_a', { limit: 10 }).map(t => t.ticketId))
+        .toEqual([`T-${Number.MAX_SAFE_INTEGER - 1}`]);
+    } finally {
+      reopened.close();
+      store.close();
+    }
+  });
+
   it('支持 N:M 订阅、退订与关单自动退出活跃直通集合', () => {
     const { store } = createTempStore();
     try {
