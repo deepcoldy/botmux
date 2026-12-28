@@ -241,6 +241,8 @@ export interface RecoverApprovedBotRoundHeldMessagesInput {
   isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
   isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
   isPairResetAuthorized?: (reset: PairHumanResetRecord) => boolean;
+  /** Optional hook notified when an approved held row is durably admitted (e.g. `enqueued_primary`). */
+  onAdmitted?: (meta: ApprovedHeldMessageMeta, outcome: BotRoundReplayOutcome) => void;
   /** Internal flag set by the online retry scheduler to avoid resetting its backoff counter. */
   suppressOnlineRetrySchedule?: boolean;
 }
@@ -362,6 +364,7 @@ export async function recoverApprovedBotRoundHeldMessages(
         recordSettledBucket(outcome.reason === 'enqueued_primary' && !staleAfterCallback);
         if (acked && !staleAfterCallback) {
           replayed += 1;
+          input.onAdmitted?.(item.meta, outcome);
         }
       } else if (outcome.kind === 'invalidated' || staleAfterCallback) {
         store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
@@ -649,6 +652,7 @@ export async function runOnlineBotRoundRecoveryPass(
       else notificationsFailed += 1;
     }
 
+    const enqueuedPrimaryBuckets = new Set<string>();
     const rec = await recoverApprovedBotRoundHeldMessages({
       appId: input.appId,
       dataDir: input.dataDir,
@@ -661,12 +665,26 @@ export async function runOnlineBotRoundRecoveryPass(
       isTurnActive: input.isTurnActive,
       isOwnerAlive: input.isOwnerAlive,
       isPairResetAuthorized: checkPairReset,
+      onAdmitted: (meta, outcome) => {
+        if (outcome.reason === 'enqueued_primary') {
+          enqueuedPrimaryBuckets.add(`${meta.chatId}\0${meta.topicKey}\0${meta.peerKey}`);
+        }
+      },
       suppressOnlineRetrySchedule: true,
     });
 
     let replayed = rec.replayed;
+    let botCfgForPass: ReturnType<typeof getBot>['config'] | undefined;
+    try {
+      botCfgForPass = getBot(input.appId).config;
+    } catch { /* standalone unit test without bot registry */ }
     const buckets = store.listDeferredAndOverflowBuckets(input.appId);
     for (const b of buckets) {
+      const bKey = `${b.chatId}\0${b.topicKey}\0${b.peerKey}`;
+      if (enqueuedPrimaryBuckets.has(bKey)) {
+        const mode = botCfgForPass ? resolveGroupChatPolicy(botCfgForPass, b.chatId).botRounds.effective.mode : 'confirm';
+        if (mode !== 'unlimited') continue;
+      }
       const drained = await drainDeferredBotRoundInFlight({
         appId: input.appId,
         dataDir: input.dataDir,

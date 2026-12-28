@@ -2756,4 +2756,166 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
     expect(store.countConfirmOverflowMessages(appA, chatId, rootLower, appB)).toBe(2);
     expect(store.countConfirmOverflowMessages(appB, chatId, rootLower, appA)).toBe(2);
   });
+
+  it('Review 6528000622 Item 2 (E2E durable-primary): retries transiently failed Continue enqueuePrimary online with zero new traffic, delivers strictly once, preserves overflow, and respects revocation, human reset, and runtime close', async () => {
+    vi.useFakeTimers();
+    try {
+      const appId = 'cli_e2e_6528_pri';
+      const chatId = 'oc_e2e_6528_pri';
+      const peer = 'cli_peer_pri';
+      const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+      setupBot(appId, {
+        allowedUsers: ['ou_admin_pri'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: p1 },
+      });
+      const store = getBotRoundGuardStore(tempDir);
+      const makeEv = (rootId: string, mid: string, senderOpenId = 'ou_peer_pri') => ({
+        sender: { sender_type: 'app', sender_id: { open_id: senderOpenId }, app_id: peer },
+        message: { message_id: mid, chat_id: chatId, chat_type: 'group', root_id: rootId, content: `{"text":"${mid}"}` },
+      });
+
+      const enqueuedEvents: Array<{ eventId: string; msgId: string }> = [];
+      let failAttemptsRemaining = 2; // 1st fails with false (click), 2nd throws (+2s), 3rd succeeds (+4s)!
+      const handlersObj: any = {
+        onMessage: async () => {},
+        onCardAction: async () => undefined,
+      };
+      const rt = createLarkEventDispatcherRuntime(appId, 'sec', handlersObj, 'feishu', undefined, {
+        enqueuePrimary: async (entry: { eventId: string; data: any }) => {
+          if (failAttemptsRemaining > 0) {
+            failAttemptsRemaining -= 1;
+            if (failAttemptsRemaining === 0) throw new Error('simulated_primary_inbox_busy');
+            return false;
+          }
+          enqueuedEvents.push({ eventId: entry.eventId, msgId: entry.data?.message?.message_id });
+          return true;
+        },
+      });
+      const cardDeps = {
+        activeSessions: new Map(),
+        sessionReply: vi.fn(async () => 'om_x'),
+        lastRepoScan: new Map(),
+        resumeBotRoundMessage: handlersObj.resumeBotRoundMessage,
+      } as unknown as CardHandlerDeps;
+
+      try {
+        // 1) Transient primary enqueue failure on Continue (+1) with [M1, M2] held:
+        //    recovers online with zero new traffic, enqueues M1 strictly once with deterministic eventId,
+        //    preserves M2 in confirm_overflow (no premature Card #2!), and cleans up timers.
+        const rootOk = 'om_pri_t_ok';
+        const now0 = Date.now();
+        store.evaluateInboundBotTrigger({ appId, chatId, rootId: rootOk, peerKey: peer, peerAppId: peer, messageId: 'om_p_r1', policy: p1, now: now0 });
+        store.recordEffectiveReply({ appId, triggerMessageId: 'om_p_r1', replyMessageId: 'om_p_rep1', now: now0 + 1 });
+        const cOk = store.evaluateInboundBotTrigger({ appId, chatId, rootId: rootOk, peerKey: peer, peerAppId: peer, messageId: 'om_p_m1', policy: p1, payload: makeEv(rootOk, 'om_p_m1'), now: now0 + 2 });
+        if (cOk.decision !== 'confirm_new') throw new Error('expected confirm_new');
+        store.attachPendingCardMessageId(appId, chatId, rootOk, peer, cOk.nonce, 'om_card_pri_ok');
+        store.evaluateInboundBotTrigger({ appId, chatId, rootId: rootOk, peerKey: peer, peerAppId: peer, messageId: 'om_p_m2', policy: p1, payload: makeEv(rootOk, 'om_p_m2'), now: now0 + 3 });
+
+        await handleCardAction({
+          operator: { open_id: 'ou_admin_pri', union_id: 'on_admin_pri' },
+          context: { open_chat_id: chatId, open_message_id: 'om_card_pri_ok' },
+          open_message_id: 'om_card_pri_ok',
+          action: { value: { action: BOT_ROUND_CONTINUE_ACTION, app_id: appId, chat_id: chatId, topic_key: rootOk, peer_key: peer, nonce: cOk.nonce } },
+        }, cardDeps, appId);
+
+        expect(enqueuedEvents).toHaveLength(0);
+        expect(store.countHeldMessages(appId, cOk.nonce)).toBe(1);
+        expect(store.countConfirmOverflowMessages(appId, chatId, rootOk, peer)).toBe(1);
+        expect(getBotRoundOnlineRetryPendingCountForTest(appId, tempDir)).toBe(1);
+
+        // Retry #1 (+2s): throws -> retained for next backoff
+        await vi.advanceTimersByTimeAsync(BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS);
+        expect(enqueuedEvents).toHaveLength(0);
+        expect(store.countHeldMessages(appId, cOk.nonce)).toBe(1);
+        expect(getBotRoundOnlineRetryPendingCountForTest(appId, tempDir)).toBe(1);
+
+        // Retry #2 (+4s): succeeds strictly once! M1 ACKed, M2 stays in confirm_overflow (no premature Card #2!), timer cleared!
+        const repliesBefore = sentReplies.length;
+        await vi.advanceTimersByTimeAsync(computeBotRoundOnlineRetryDelayMs(1));
+        expect(enqueuedEvents).toEqual([{
+          eventId: `im.message.receive_v1:bot-round-resume:${appId}:om_p_m1`,
+          msgId: 'om_p_m1',
+        }]);
+        expect(store.countHeldMessages(appId, cOk.nonce)).toBe(0);
+        expect(store.countConfirmOverflowMessages(appId, chatId, rootOk, peer)).toBe(1);
+        expect(sentReplies).toHaveLength(repliesBefore); // no premature Card #2 before primary inbox consumes M1!
+        expect(getBotRoundOnlineRetryPendingCountForTest(appId, tempDir)).toBe(0);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(enqueuedEvents).toHaveLength(1);
+
+        // 2) Human reset BEFORE primary retry fires -> drops stale row with ZERO enqueuePrimary calls!
+        const rootReset = 'om_pri_t_reset';
+        const now1 = Date.now();
+        store.evaluateInboundBotTrigger({ appId, chatId, rootId: rootReset, peerKey: peer, peerAppId: peer, messageId: 'om_pr_r1', policy: p1, now: now1 });
+        store.recordEffectiveReply({ appId, triggerMessageId: 'om_pr_r1', replyMessageId: 'om_pr_rep1', now: now1 + 1 });
+        const cReset = store.evaluateInboundBotTrigger({ appId, chatId, rootId: rootReset, peerKey: peer, peerAppId: peer, messageId: 'om_pr_m1', policy: p1, payload: makeEv(rootReset, 'om_pr_m1'), now: now1 + 2 });
+        if (cReset.decision !== 'confirm_new') throw new Error('expected confirm_new');
+        store.attachPendingCardMessageId(appId, chatId, rootReset, peer, cReset.nonce, 'om_card_pri_reset');
+        failAttemptsRemaining = 1;
+        await handleCardAction({
+          operator: { open_id: 'ou_admin_pri', union_id: 'on_admin_pri' },
+          context: { open_chat_id: chatId, open_message_id: 'om_card_pri_reset' },
+          open_message_id: 'om_card_pri_reset',
+          action: { value: { action: BOT_ROUND_CONTINUE_ACTION, app_id: appId, chat_id: chatId, topic_key: rootReset, peer_key: peer, nonce: cReset.nonce } },
+        }, cardDeps, appId);
+        expect(getBotRoundOnlineRetryPendingCountForTest(appId, tempDir)).toBe(1);
+        // Authorized human speaks in topic BEFORE +2s retry fires!
+        store.resetTopicOnHumanMessage({ appId, chatId, rootId: rootReset, humanUnionId: 'on_admin_pri', now: Date.now() + 50 });
+        await vi.advanceTimersByTimeAsync(BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS);
+        expect(enqueuedEvents).toHaveLength(1); // ZERO new enqueues!
+        expect(store.countHeldMessages(appId, cReset.nonce)).toBe(0);
+        expect(getBotRoundOnlineRetryPendingCountForTest(appId, tempDir)).toBe(0);
+
+        // 3) Sender revocation/blocklist BEFORE primary retry fires -> drops row with ZERO enqueuePrimary calls!
+        const rootRev = 'om_pri_t_rev';
+        const now2 = Date.now();
+        store.evaluateInboundBotTrigger({ appId, chatId, rootId: rootRev, peerKey: peer, peerAppId: peer, messageId: 'om_pv_r1', policy: p1, now: now2 });
+        store.recordEffectiveReply({ appId, triggerMessageId: 'om_pv_r1', replyMessageId: 'om_pv_rep1', now: now2 + 1 });
+        const cRev = store.evaluateInboundBotTrigger({ appId, chatId, rootId: rootRev, peerKey: peer, peerAppId: peer, messageId: 'om_pv_m1', policy: p1, payload: makeEv(rootRev, 'om_pv_m1', 'ou_peer_pri_blk'), now: now2 + 2 });
+        if (cRev.decision !== 'confirm_new') throw new Error('expected confirm_new');
+        store.attachPendingCardMessageId(appId, chatId, rootRev, peer, cRev.nonce, 'om_card_pri_rev');
+        failAttemptsRemaining = 1;
+        await handleCardAction({
+          operator: { open_id: 'ou_admin_pri', union_id: 'on_admin_pri' },
+          context: { open_chat_id: chatId, open_message_id: 'om_card_pri_rev' },
+          open_message_id: 'om_card_pri_rev',
+          action: { value: { action: BOT_ROUND_CONTINUE_ACTION, app_id: appId, chat_id: chatId, topic_key: rootRev, peer_key: peer, nonce: cRev.nonce } },
+        }, cardDeps, appId);
+        // Block sender BEFORE +2s retry fires!
+        getBot(appId).config.blockedUsers = ['ou_peer_pri_blk'];
+        getBot(appId).resolvedBlockedUsers = ['ou_peer_pri_blk'];
+        await vi.advanceTimersByTimeAsync(BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS);
+        expect(enqueuedEvents).toHaveLength(1); // ZERO new enqueues!
+        expect(store.countHeldMessages(appId, cRev.nonce)).toBe(0);
+        getBot(appId).config.blockedUsers = [];
+        getBot(appId).resolvedBlockedUsers = [];
+
+        // 4) Runtime close() BEFORE primary retry fires -> immediately cancels timer, ZERO enqueues after close!
+        const rootClose = 'om_pri_t_close';
+        const now3 = Date.now();
+        store.evaluateInboundBotTrigger({ appId, chatId, rootId: rootClose, peerKey: peer, peerAppId: peer, messageId: 'om_pc_r1', policy: p1, now: now3 });
+        store.recordEffectiveReply({ appId, triggerMessageId: 'om_pc_r1', replyMessageId: 'om_pc_rep1', now: now3 + 1 });
+        const cClose = store.evaluateInboundBotTrigger({ appId, chatId, rootId: rootClose, peerKey: peer, peerAppId: peer, messageId: 'om_pc_m1', policy: p1, payload: makeEv(rootClose, 'om_pc_m1'), now: now3 + 2 });
+        if (cClose.decision !== 'confirm_new') throw new Error('expected confirm_new');
+        store.attachPendingCardMessageId(appId, chatId, rootClose, peer, cClose.nonce, 'om_card_pri_close');
+        failAttemptsRemaining = 1;
+        await handleCardAction({
+          operator: { open_id: 'ou_admin_pri', union_id: 'on_admin_pri' },
+          context: { open_chat_id: chatId, open_message_id: 'om_card_pri_close' },
+          open_message_id: 'om_card_pri_close',
+          action: { value: { action: BOT_ROUND_CONTINUE_ACTION, app_id: appId, chat_id: chatId, topic_key: rootClose, peer_key: peer, nonce: cClose.nonce } },
+        }, cardDeps, appId);
+        expect(getBotRoundOnlineRetryPendingCountForTest(appId, tempDir)).toBe(1);
+        rt.close();
+        expect(getBotRoundOnlineRetryPendingCountForTest(appId, tempDir)).toBe(0);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(enqueuedEvents).toHaveLength(1);
+      } finally {
+        rt.close();
+        stopBotRoundOnlineRecovery(appId, tempDir);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

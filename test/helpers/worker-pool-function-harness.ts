@@ -35,7 +35,7 @@ import { runtimeStartRefusal } from '../../src/services/runtime-reservation.js';
 import { cotMessageFinishStatus } from '../../src/im/lark/cot-message.js';
 import { resetStartingCardHealth } from '../../src/core/starting-card-health.js';
 import { isStructuredNoticeProtocolMessage } from '../../src/services/structured-notice-protocol.js';
-import { hasProvenHandoffActor } from '../../src/services/final-output-handoff-store.js';
+import { hasProvenHandoffActor, resolveFinalOutputHandoffActor } from '../../src/services/final-output-handoff-store.js';
 import { nativeFinalPublicationContent } from '../../src/services/output-delivery-journal.js';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
 import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
@@ -191,6 +191,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'collectBotRoundActiveTurnIds') return collectBotRoundActiveTurnIds;
   if (key === 'botRoundTopicKey') return botRoundTopicKey;
   if (key === 'hasProvenHandoffActor') return hasProvenHandoffActor;
+  if (key === 'resolveFinalOutputHandoffActor') return resolveFinalOutputHandoffActor;
   // Do NOT statically import `evaluateBotTalk` (or `bot-round-recovery.ts`) from
   // `event-dispatcher.ts` here: that pulls `worker-pool.ts` and `verify-permissions.ts`
   // into every sliced test file and breaks partial `vi.mock()` suites. Callers that

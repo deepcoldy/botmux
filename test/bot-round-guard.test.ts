@@ -30,6 +30,7 @@ import {
   probeBotRoundTurnLiveness,
   recoverApprovedBotRoundHeldMessages,
   recoverPendingBotRoundStateOnStartup,
+  scheduleBotRoundOnlineRecovery,
   stopBotRoundOnlineRecovery,
   type BotRoundSessionProbeTarget,
 } from '../src/im/lark/bot-round-recovery.js';
@@ -3148,5 +3149,192 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
     expect(claimedLowered).toHaveLength(1);
     expect(claimedLowered[0]).toMatchObject({ kind: 'confirm_card', continueStep: 4 });
     expect(store.inspectBucket(appA, chat, rootRec, appB)?.pendingMaxRounds).toBe(4);
+  });
+
+  it('Review 6528000622 Item 1 (store & restart): preserves unmigrated rows in exact FIFO when merging 4 overflow + 2 deferred into a 5-slot card, never auto-approves, and delivers all 6 once across Continue & restart', () => {
+    const t0 = 44_000_000;
+    const appId = 'cli_r6528_i1';
+    const chat = 'oc_r6528_i1';
+    const root = 'om_r6528_i1_t1';
+    const peer = 'cli_peer_i1';
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+
+    // Complete round 1
+    store.evaluateInboundBotTrigger({ appId, chatId: chat, rootId: root, peerKey: peer, messageId: 'om_r1', policy: p1, now: t0 });
+    store.recordEffectiveReply({ appId, triggerMessageId: 'om_r1', replyMessageId: 'om_rep1', now: t0 + 1 });
+
+    // Hold 5 messages [H1..H5] on Card #1
+    const c1 = store.evaluateInboundBotTrigger({ appId, chatId: chat, rootId: root, peerKey: peer, messageId: 'om_h1', policy: p1, payload: { id: 'h1' }, now: t0 + 10 });
+    if (c1.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId(appId, chat, root, peer, c1.nonce, 'om_card_i1_1');
+    for (const [idx, mid] of ['om_h2', 'om_h3', 'om_h4', 'om_h5'].entries()) {
+      store.evaluateInboundBotTrigger({ appId, chatId: chat, rootId: root, peerKey: peer, messageId: mid, policy: p1, payload: { id: mid }, now: t0 + 11 + idx });
+    }
+
+    // 1) Continue (+1): approves H1; preserves [H2, H3, H4, H5] in confirm_overflow (4 rows)
+    const rCont1 = store.resolveConfirmAction({
+      appId, chatId: chat, topicKey: root, peerKey: peer, nonce: c1.nonce,
+      action: 'continue', cardMessageId: 'om_card_i1_1', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1, now: t0 + 20,
+    });
+    expect(rCont1).toMatchObject({ ok: true, localHeldCount: 1, localOverflowCount: 4 });
+
+    // 2) H1 admitted + ACKed, then released without reply -> live L2 occupies slot, [D1, D2] enter defer_in_flight
+    const leased1 = store.leaseApprovedHeldMessages(appId, c1.nonce, { now: t0 + 21 });
+    expect(leased1.map(r => r.messageId)).toEqual(['om_h1']);
+    store.evaluateInboundBotTrigger({ appId, chatId: chat, rootId: root, peerKey: peer, messageId: 'om_h1', policy: p1, now: t0 + 22 });
+    store.ackApprovedHeldMessage(appId, leased1[0]!.nonce, leased1[0]!.messageId, leased1[0]!.claimToken);
+    store.releaseAdmittedTurn({ appId, triggerMessageId: 'om_h1', now: t0 + 25 });
+
+    expect(store.evaluateInboundBotTrigger({ appId, chatId: chat, rootId: root, peerKey: peer, messageId: 'om_live_2', policy: p1, now: t0 + 30 }).decision).toBe('allow');
+    expect(store.evaluateInboundBotTrigger({ appId, chatId: chat, rootId: root, peerKey: peer, messageId: 'om_deferred_1', policy: p1, payload: { id: 'd1' }, now: t0 + 31 }).decision).toBe('defer_in_flight');
+    expect(store.evaluateInboundBotTrigger({ appId, chatId: chat, rootId: root, peerKey: peer, messageId: 'om_deferred_2', policy: p1, payload: { id: 'd2' }, now: t0 + 32 }).decision).toBe('defer_in_flight');
+    expect(store.countConfirmOverflowMessages(appId, chat, root, peer)).toBe(4);
+
+    // 3) Live L2 completes -> promoteDeferredInFlight merges into 5-slot Card #2 ([H2..H5, D1]) AND retains D2 unapproved in confirm_overflow!
+    store.recordEffectiveReply({ appId, triggerMessageId: 'om_live_2', replyMessageId: 'om_live_rep2', now: t0 + 40 });
+    const card2 = store.promoteDeferredInFlight({ appId, chatId: chat, topicKey: root, peerKey: peer, policy: p1, now: t0 + 41 });
+    expect(card2).toMatchObject({ kind: 'confirm_card', targetMessageId: 'om_h2', heldCount: 5 });
+    if (card2.kind !== 'confirm_card') return;
+    store.attachPendingCardMessageId(appId, chat, root, peer, card2.nonce, 'om_card_i1_2');
+    expect(store.countHeldMessages(appId, card2.nonce)).toBe(5);
+    expect(store.countConfirmOverflowMessages(appId, chat, root, peer)).toBe(1);
+    // Zero auto-approval!
+    expect(store.leaseApprovedHeldMessages(appId, undefined, { now: t0 + 42 })).toEqual([]);
+
+    // 4) Simulate full daemon restart while Card #2 (5 rows) + D2 (overflow) are persisted: re-promote MUST NOT drop D2!
+    store.close();
+    store = BotRoundGuardStore.open(tmpDir);
+    expect(store.promoteDeferredInFlight({ appId, chatId: chat, topicKey: root, peerKey: peer, policy: p1, now: t0 + 50 })).toEqual({ kind: 'held' });
+    expect(store.countHeldMessages(appId, card2.nonce)).toBe(5);
+    expect(store.countConfirmOverflowMessages(appId, chat, root, peer)).toBe(1);
+
+    // 5) Continue (+1) on Card #2 -> approves ONLY H2; moves [H3, H4, H5, D1] to confirm_overflow AHEAD of D2 (5 overflow total, zero loss, exact FIFO)!
+    const rCont2 = store.resolveConfirmAction({
+      appId, chatId: chat, topicKey: root, peerKey: peer, nonce: card2.nonce,
+      action: 'continue', cardMessageId: 'om_card_i1_2', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1, now: t0 + 60,
+    });
+    expect(rCont2).toMatchObject({ ok: true, localHeldCount: 1, localOverflowCount: 4 });
+    expect(store.countConfirmOverflowMessages(appId, chat, root, peer)).toBe(5);
+    const leasedH2 = store.leaseApprovedHeldMessages(appId, card2.nonce, { now: t0 + 61 });
+    expect(leasedH2.map(r => r.messageId)).toEqual(['om_h2']);
+    store.evaluateInboundBotTrigger({ appId, chatId: chat, rootId: root, peerKey: peer, messageId: 'om_h2', policy: p1, now: t0 + 62 });
+    store.ackApprovedHeldMessage(appId, leasedH2[0]!.nonce, leasedH2[0]!.messageId, leasedH2[0]!.claimToken);
+    // Even if H2 releases without reply (under-budget!), D2 MUST NOT auto-approve -> Card #3 surfaces for [H3, H4, H5, D1, D2]!
+    store.releaseAdmittedTurn({ appId, triggerMessageId: 'om_h2', now: t0 + 65 });
+    expect(store.leaseApprovedHeldMessages(appId, undefined, { now: t0 + 66 })).toEqual([]);
+
+    // 6) Subsequent Confirm Cards drain H3, H4, H5, D1, D2 strictly ONCE each in exact FIFO order!
+    const expectedOrder = ['om_h3', 'om_h4', 'om_h5', 'om_deferred_1', 'om_deferred_2'];
+    const deliveredOrder: string[] = [];
+    let tick = t0 + 70;
+    for (let stepIdx = 0; stepIdx < expectedOrder.length; stepIdx++) {
+      const nextCard = store.promoteDeferredInFlight({ appId, chatId: chat, topicKey: root, peerKey: peer, policy: p1, now: tick++ });
+      expect(nextCard.kind).toBe('confirm_card');
+      if (nextCard.kind !== 'confirm_card') break;
+      expect(nextCard.targetMessageId).toBe(expectedOrder[stepIdx]);
+      expect(nextCard.heldCount).toBe(expectedOrder.length - stepIdx);
+      const cardId = `om_card_i1_seq_${stepIdx}`;
+      store.attachPendingCardMessageId(appId, chat, root, peer, nextCard.nonce, cardId);
+      const res = store.resolveConfirmAction({
+        appId, chatId: chat, topicKey: root, peerKey: peer, nonce: nextCard.nonce,
+        action: 'continue', cardMessageId: cardId, currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1, now: tick++,
+      });
+      expect(res).toMatchObject({ ok: true, localHeldCount: 1 });
+      const leased = store.leaseApprovedHeldMessages(appId, nextCard.nonce, { now: tick++ });
+      expect(leased).toHaveLength(1);
+      deliveredOrder.push(leased[0]!.messageId);
+      store.evaluateInboundBotTrigger({ appId, chatId: chat, rootId: root, peerKey: peer, messageId: leased[0]!.messageId, policy: p1, now: tick++ });
+      store.ackApprovedHeldMessage(appId, leased[0]!.nonce, leased[0]!.messageId, leased[0]!.claimToken);
+      store.recordEffectiveReply({ appId, triggerMessageId: leased[0]!.messageId, replyMessageId: `om_rep_seq_${stepIdx}`, now: tick++ });
+    }
+    expect(deliveredOrder).toEqual(expectedOrder);
+    expect(store.countConfirmOverflowMessages(appId, chat, root, peer)).toBe(0);
+    expect(store.promoteDeferredInFlight({ appId, chatId: chat, topicKey: root, peerKey: peer, policy: p1, now: tick++ })).toEqual({ kind: 'none' });
+  });
+
+  it('Review 6528000622 Item 3 (retry scheduler): arms a fresh bounded generation for genuine external requests coalesced during the final attempt while preventing self-reentrant infinite renewal and honoring stop()', async () => {
+    vi.useFakeTimers();
+    try {
+      const appExt = 'cli_r6528_s3_ext';
+      const appSelf = 'cli_r6528_s3_self';
+      const appStop = 'cli_r6528_s3_stop';
+
+      // 1) Genuine external new request arriving DURING final retry attempt (#2 of 2) -> starts fresh bounded generation, succeeds once without duplicate!
+      let extCalls = 0;
+      let releaseExtFinal!: () => void;
+      scheduleBotRoundOnlineRecovery({
+        appId: appExt, dataDir: tmpDir, maxAttempts: 2, baseDelayMs: 100, maxDelayMs: 1000,
+        runTick: async () => {
+          extCalls += 1;
+          if (extCalls === 2) {
+            await new Promise<void>(resolve => { releaseExtFinal = resolve; });
+            return { anyFailed: true, pendingRemaining: true, replayed: 0, failed: 1, notificationsSent: 0 };
+          }
+          if (extCalls === 3) {
+            return { anyFailed: false, pendingRemaining: false, replayed: 1, failed: 0, notificationsSent: 0 };
+          }
+          return { anyFailed: true, pendingRemaining: true, replayed: 0, failed: 1, notificationsSent: 0 };
+        },
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(extCalls).toBe(1);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(extCalls).toBe(2);
+      // External new request coalesced while attempt #2 is awaiting I/O
+      expect(scheduleBotRoundOnlineRecovery({ appId: appExt, dataDir: tmpDir, maxAttempts: 2, baseDelayMs: 100, maxDelayMs: 1000 })).toBe(true);
+      releaseExtFinal();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(getBotRoundOnlineRetryPendingCountForTest(appExt, tmpDir)).toBe(1);
+      // New generation fires at baseDelayMs=100ms, succeeds strictly once, and cleans up!
+      await vi.advanceTimersByTimeAsync(100);
+      expect(extCalls).toBe(3);
+      expect(getBotRoundOnlineRetryPendingCountForTest(appExt, tmpDir)).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(extCalls).toBe(3);
+
+      // 2) Self-reentrant schedule call from INSIDE the running final tick MUST NOT renew indefinitely (bounded at maxAttempts=2)!
+      let selfCalls = 0;
+      scheduleBotRoundOnlineRecovery({
+        appId: appSelf, dataDir: tmpDir, maxAttempts: 2, baseDelayMs: 100, maxDelayMs: 1000,
+        runTick: async () => {
+          selfCalls += 1;
+          // Persistent failure calling scheduleBotRoundOnlineRecovery re-entrantly inside its own tick
+          scheduleBotRoundOnlineRecovery({ appId: appSelf, dataDir: tmpDir, maxAttempts: 2, baseDelayMs: 100, maxDelayMs: 1000 });
+          return { anyFailed: true, pendingRemaining: true, replayed: 0, failed: 1, notificationsSent: 0 };
+        },
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(selfCalls).toBe(1);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(selfCalls).toBe(2);
+      expect(getBotRoundOnlineRetryPendingCountForTest(appSelf, tmpDir)).toBe(0);
+      await vi.advanceTimersByTimeAsync(10 * 60 * 60 * 1000);
+      expect(selfCalls).toBe(2);
+
+      // 3) Explicit stopBotRoundOnlineRecovery during final attempt cancels any coalesced reschedule immediately!
+      let stopCalls = 0;
+      let releaseStopFinal!: () => void;
+      scheduleBotRoundOnlineRecovery({
+        appId: appStop, dataDir: tmpDir, maxAttempts: 2, baseDelayMs: 100, maxDelayMs: 1000,
+        runTick: async () => {
+          stopCalls += 1;
+          if (stopCalls === 2) {
+            await new Promise<void>(resolve => { releaseStopFinal = resolve; });
+          }
+          return { anyFailed: true, pendingRemaining: true, replayed: 0, failed: 1, notificationsSent: 0 };
+        },
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(stopCalls).toBe(2);
+      scheduleBotRoundOnlineRecovery({ appId: appStop, dataDir: tmpDir });
+      stopBotRoundOnlineRecovery(appStop, tmpDir);
+      releaseStopFinal();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(stopCalls).toBe(2);
+      expect(getBotRoundOnlineRetryPendingCountForTest(appStop, tmpDir)).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

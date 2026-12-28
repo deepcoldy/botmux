@@ -76,6 +76,7 @@ import {
   evaluateApprovedBotRoundReplayRow,
   isBotRoundHumanAuthorizedOnReceiver,
   recoverApprovedBotRoundHeldMessages,
+  runOnlineBotRoundRecoveryPass,
   scheduleBotRoundOnlineRecovery,
 } from './bot-round-recovery.js';
 import type { CoHostedPeerPolicy } from '../../services/bot-round-guard.js';
@@ -3266,9 +3267,33 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         });
       },
       onLocalReplayRetryNeeded: () => {
+        const localReplayFn = deps.resumeBotRoundMessage
+          ? (payload: unknown, meta: { larkAppId: string; messageId: string }) => deps.resumeBotRoundMessage!(payload, meta)
+          : deps.replayGrantedMessage
+            ? (payload: unknown): BotRoundReplayOutcome => {
+                deps.replayGrantedMessage!(payload, larkAppId);
+                return { kind: 'admitted', reason: 'legacy_replay_granted' };
+              }
+            : undefined;
         scheduleBotRoundOnlineRecovery({
           appId: larkAppId,
           dataDir: config.session.dataDir,
+          ...(localReplayFn
+            ? {
+                runTick: opts => runOnlineBotRoundRecoveryPass({
+                  appId: opts.appId,
+                  dataDir: opts.dataDir,
+                  isReady: () => true,
+                  replayMessageEvent: localReplayFn,
+                  reply: opts.reply,
+                  now: opts.now,
+                  ownerId: opts.ownerId,
+                  isTurnActive: opts.isTurnActive,
+                  isOwnerAlive: opts.isOwnerAlive,
+                  isPairResetAuthorized: opts.isPairResetAuthorized,
+                }),
+              }
+            : {}),
         });
       },
       notifyPeerReplay: async (peerAppId, nonce) => {

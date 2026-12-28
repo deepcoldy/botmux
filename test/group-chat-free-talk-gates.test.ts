@@ -29,6 +29,7 @@ import {
   evaluateTalk,
   grantCommandRestriction,
   humanCanRunDaemonCommand,
+  isKnownPeerBot,
 } from '../src/im/lark/event-dispatcher.js';
 import { initSessionGroups, registerSessionGroup, removeSessionGroup } from '../src/services/session-groups-store.js';
 import { evaluatePrivateOncallAccess } from '../src/services/oncall-private-access.js';
@@ -39,7 +40,7 @@ import {
   setFinalOutputOriginRecorder,
 } from '../src/core/reply-target.js';
 import { parseEventMessage } from '../src/im/lark/message-parser.js';
-import { FinalOutputHandoffStore } from '../src/services/final-output-handoff-store.js';
+import { FinalOutputHandoffStore, resolveFinalOutputHandoffActor } from '../src/services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost } from '../src/services/final-output-handoff-host.js';
 import { finalOutputSnapshot, validateFinalOutputSnapshot, type FinalOutputOffer } from '../src/services/final-output-handoff.js';
 import { OutputDeliveryTerminalError } from '../src/services/output-delivery-coordinator.js';
@@ -935,6 +936,158 @@ describe('group free-talk permission gates, precedence & security boundaries', (
     } finally {
       journal.close();
       try { activeStore.close(); } catch { /* ignore */ }
+    }
+  });
+
+  it('Review 6528000622 Item 4 (legacy handoff actor identity): fails closed when legacy actorIsBot is missing without trusted provenance, and re-authorizes under exact recovered human, bot, app-id-only, revoked, or conflicting identities', async () => {
+    const appId = 'cli_g_legacy_ho';
+    const chatId = 'oc_grp_legacy_ho';
+    registerConfiguredBot({
+      larkAppId: appId,
+      allowedUsers: ['ou_admin_leg'],
+      groupChatPolicy: { humans: 'open', bots: 'restricted' },
+    });
+    getBot(appId).botOpenId = 'ou_self_leg';
+
+    const store = new FinalOutputHandoffStore(tempDir, appId);
+    const activeById = new Map<string, DaemonSession>();
+    const hostsMap = new Map<string, FinalOutputHandoffHost>();
+    const deliverSpy = vi.fn(async () => ({ messageId: 'om_delivered_leg' }));
+    const knownPeers = new Set<string>(['ou_known_peer_bot']);
+
+    const buildHost = loadWorkerPoolFunction<(id: string) => FinalOutputHandoffHost>('finalOutputHandoffHost', {
+      config: { session: { dataDir: tempDir } },
+      finalOutputHandoffHosts: hostsMap,
+      FinalOutputHandoffStore: class { constructor() { return store; } },
+      FinalOutputHandoffHost: class extends FinalOutputHandoffHost {
+        constructor(s: FinalOutputHandoffStore, deps: any) {
+          super(s, { ...deps, deliver: deliverSpy });
+        }
+      },
+      findActiveBySessionId: (sid: string) => activeById.get(sid),
+      sessionStore: { getSession: () => undefined },
+      TurnSendLedger,
+      readBridgeTurnJournal: () => [],
+      publishAttentionPatch: () => {},
+      raiseDaemonAttention: () => false,
+      FINAL_HANDOFF_WAIT_REASON: 'wait',
+      FINAL_HANDOFF_DELIVERY_REASON: 'delivery',
+      logger: { warn: () => {} },
+      evaluateBotTalk,
+      canTalk,
+      isKnownPeerBot: (_dir: string, _app: string, oid?: string) => Boolean(oid && knownPeers.has(oid)),
+      getBot,
+      isSessionTransferring: () => false,
+    });
+    const host = buildHost(appId);
+
+    const makeSess = (sessionId: string, chatType: 'group' | 'p2p' = 'group', turnReplyContexts: Record<string, any> = {}): DaemonSession => {
+      const ds = {
+        larkAppId: appId,
+        chatId,
+        chatType,
+        scope: 'chat',
+        worker: { send: vi.fn() },
+        session: { sessionId, status: 'active', turnReplyContexts, replyTargets: {} },
+      } as unknown as DaemonSession;
+      activeById.set(sessionId, ds);
+      return ds;
+    };
+
+    try {
+      // 1) Legacy pre-upgrade record with ONLY actorOpenId (actorIsBot missing) and NO trusted provenance under humans=open, bots=restricted:
+      //    MUST fail closed ('cancelled'), NEVER default to human free-talk!
+      makeSess('sess_leg_unknown');
+      const snapUnknown = finalOutputSnapshot(appId, { sessionId: 'sess_leg_unknown', turnId: 'om_leg_unk', lastUuid: 'u1', content: 'legacy bot' });
+      store.accept(snapUnknown, { mode: 'plain', chatId }, 'ou_ext_bot_leg', Date.now(), { chatId, chatType: 'group' });
+      expect(resolveFinalOutputHandoffActor({ record: store.read(snapUnknown.intentId)! })).toEqual({ kind: 'unproven', reason: 'missing_legacy_actor_type' });
+      await host.pump();
+      expect(deliverSpy).not.toHaveBeenCalled();
+      expect(store.read(snapUnknown.intentId)?.state).toBe('cancelled');
+
+      // 2) Legacy record with exact-turn trusted turnReplyContexts proving human (requesterIsBot: false):
+      //    allowed while authorized, cancelled when blocked/revoked!
+      makeSess('sess_leg_human', 'group', {
+        om_leg_hum_ok: { target: { mode: 'plain', chatId }, requesterOpenId: 'ou_hum_ok', requesterIsBot: false },
+        om_leg_hum_blk: { target: { mode: 'plain', chatId }, requesterOpenId: 'ou_hum_blk', requesterIsBot: false },
+      });
+      const snapHumOk = finalOutputSnapshot(appId, { sessionId: 'sess_leg_human', turnId: 'om_leg_hum_ok', lastUuid: 'u2', content: 'human ok' });
+      store.accept(snapHumOk, { mode: 'plain', chatId }, 'ou_hum_ok', Date.now(), { chatId, chatType: 'group' });
+      await host.pump();
+      expect(deliverSpy).toHaveBeenCalledTimes(1);
+      expect(store.read(snapHumOk.intentId)?.state).toBe('delivered');
+
+      getBot(appId).config.blockedUsers = ['ou_hum_blk'];
+      getBot(appId).resolvedBlockedUsers = ['ou_hum_blk'];
+      const snapHumBlk = finalOutputSnapshot(appId, { sessionId: 'sess_leg_human', turnId: 'om_leg_hum_blk', lastUuid: 'u3', content: 'human blocked' });
+      store.accept(snapHumBlk, { mode: 'plain', chatId }, 'ou_hum_blk', Date.now(), { chatId, chatType: 'group' });
+      await host.pump();
+      expect(deliverSpy).toHaveBeenCalledTimes(1);
+      expect(store.read(snapHumBlk.intentId)?.state).toBe('cancelled');
+      getBot(appId).config.blockedUsers = [];
+      getBot(appId).resolvedBlockedUsers = [];
+
+      // 3) Legacy record with exact-turn trusted provenance proving bot (requesterIsBot: true) under humans=open, bots=restricted -> 'cancelled';
+      //    switching to bots=open -> 'ready' & delivered!
+      makeSess('sess_leg_bot', 'group', {
+        om_leg_bot_1: { target: { mode: 'plain', chatId }, requesterOpenId: 'ou_ext_bot_2', requesterIsBot: true, requesterAppId: 'cli_ext_bot_2' },
+        om_leg_bot_2: { target: { mode: 'plain', chatId }, requesterOpenId: 'ou_ext_bot_2', requesterIsBot: true, requesterAppId: 'cli_ext_bot_2' },
+      });
+      const snapBotRestr = finalOutputSnapshot(appId, { sessionId: 'sess_leg_bot', turnId: 'om_leg_bot_1', lastUuid: 'u4', content: 'bot restricted' });
+      store.accept(snapBotRestr, { mode: 'plain', chatId }, 'ou_ext_bot_2', Date.now(), { chatId, chatType: 'group' });
+      await host.pump();
+      expect(deliverSpy).toHaveBeenCalledTimes(1);
+      expect(store.read(snapBotRestr.intentId)?.state).toBe('cancelled');
+
+      getBot(appId).config.groupChatPolicy = { humans: 'restricted', bots: 'open' };
+      const snapBotOpen = finalOutputSnapshot(appId, { sessionId: 'sess_leg_bot', turnId: 'om_leg_bot_2', lastUuid: 'u5', content: 'bot open' });
+      store.accept(snapBotOpen, { mode: 'plain', chatId }, 'ou_ext_bot_2', Date.now(), { chatId, chatType: 'group' });
+      await host.pump();
+      expect(deliverSpy).toHaveBeenCalledTimes(2);
+      expect(store.read(snapBotOpen.intentId)?.state).toBe('delivered');
+
+      // 4) Known peer bot legacy record (no turnContext/origin) in p2p -> fails closed ('cancelled') even though bots='open'!
+      makeSess('sess_leg_peer_p2p', 'p2p');
+      const snapPeerP2p = finalOutputSnapshot(appId, { sessionId: 'sess_leg_peer_p2p', turnId: 'om_leg_p2p', lastUuid: 'u6', content: 'peer p2p' });
+      store.accept(snapPeerP2p, { mode: 'plain', chatId }, 'ou_known_peer_bot', Date.now(), { chatId, chatType: 'p2p' });
+      await host.pump();
+      expect(deliverSpy).toHaveBeenCalledTimes(2);
+      expect(store.read(snapPeerP2p.intentId)?.state).toBe('cancelled');
+
+      // 5) App-id-only bot record: delivered under bots='open', cancelled after tightening to bots='restricted'
+      makeSess('sess_leg_apponly', 'group');
+      const snapAppOk = finalOutputSnapshot(appId, { sessionId: 'sess_leg_apponly', turnId: 'om_leg_ao_1', lastUuid: 'u7', content: 'app ok' });
+      store.accept(snapAppOk, { mode: 'plain', chatId }, undefined, Date.now(), { chatId, chatType: 'group', actorIsBot: true, actorAppId: 'cli_ao_ext' });
+      await host.pump();
+      expect(deliverSpy).toHaveBeenCalledTimes(3);
+      expect(store.read(snapAppOk.intentId)?.state).toBe('delivered');
+
+      getBot(appId).config.groupChatPolicy = { humans: 'open', bots: 'restricted' };
+      const snapAppTight = finalOutputSnapshot(appId, { sessionId: 'sess_leg_apponly', turnId: 'om_leg_ao_2', lastUuid: 'u8', content: 'app tightened' });
+      store.accept(snapAppTight, { mode: 'plain', chatId }, undefined, Date.now(), { chatId, chatType: 'group', actorIsBot: true, actorAppId: 'cli_ao_ext' });
+      await host.pump();
+      expect(deliverSpy).toHaveBeenCalledTimes(3);
+      expect(store.read(snapAppTight.intentId)?.state).toBe('cancelled');
+
+      // 6) Pure unit checks for cross-actor mismatch, conflicting provenance, and missing identity -> all fail closed!
+      expect(resolveFinalOutputHandoffActor({
+        record: { actorOpenId: 'ou_ext_bot_leg' },
+        origin: { actorOpenId: 'ou_other_human', actorIsBot: false },
+      })).toEqual({ kind: 'unproven', reason: 'missing_legacy_actor_type' });
+      expect(resolveFinalOutputHandoffActor({
+        record: { actorOpenId: 'ou_conflict' },
+        origin: { actorOpenId: 'ou_conflict', actorIsBot: false },
+        turnContext: { requesterOpenId: 'ou_conflict', requesterIsBot: true },
+      })).toEqual({ kind: 'unproven', reason: 'conflicting_actor_type' });
+      expect(resolveFinalOutputHandoffActor({
+        record: { actorOpenId: 'ou_known_peer_bot', actorIsBot: false },
+        knownBotOpenId: true,
+      })).toEqual({ kind: 'unproven', reason: 'conflicting_actor_type' });
+      expect(resolveFinalOutputHandoffActor({
+        record: {},
+      })).toEqual({ kind: 'unproven', reason: 'missing_actor_identity' });
+    } finally {
+      store.close();
     }
   });
 });

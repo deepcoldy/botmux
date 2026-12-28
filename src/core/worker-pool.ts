@@ -122,7 +122,7 @@ import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome }
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { lookupTurnNativeTurnId, rememberTurnNativeTurnId } from './turn-native-anchor.js';
-import { canTalk, evaluateBotTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
+import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
@@ -620,7 +620,7 @@ import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
 import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnBlocked, isTurnOutcomeExcluded, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
 import { noteNextStepDirectSubmit } from './reply-card-turn-ownership.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
-import { FinalOutputHandoffStore, hasProvenHandoffActor, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
+import { FinalOutputHandoffStore, hasProvenHandoffActor, resolveFinalOutputHandoffActor, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
 import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
@@ -3005,12 +3005,29 @@ function finalOutputHandoffHost(appId: string): FinalOutputHandoffHost {
       if (!ds) return sessionStore.getSession(record.output.sessionId)?.status === 'closed' ? 'cancelled' : 'wait';
       const chatId = record.chatId ?? ds.chatId;
       const chatType = record.chatType ?? ds.chatType;
-      const talkAllowed = record.actorIsBot === true
+      const origin = typeof store.readOrigin === 'function' && record.output.turnId
+        ? store.readOrigin(record.output.sessionId, record.output.turnId)
+        : undefined;
+      const turnContext = record.output.turnId
+        ? ds.session.turnReplyContexts?.[record.output.turnId]
+        : undefined;
+      const selfBotOpenId = getBot(appId).botOpenId;
+      const knownBotOpenId = typeof record.actorOpenId === 'string' && record.actorOpenId.startsWith('ou_')
+        ? (record.actorOpenId === selfBotOpenId
+            || (typeof isKnownPeerBot === 'function' && isKnownPeerBot(config.session.dataDir, appId, record.actorOpenId)))
+        : false;
+      const resolvedActor = resolveFinalOutputHandoffActor({
+        record,
+        origin,
+        turnContext,
+        knownBotOpenId,
+      });
+      const talkAllowed = resolvedActor.kind === 'bot'
         ? (chatType !== 'p2p'
-            && hasProvenHandoffActor(record.actorOpenId, { actorIsBot: true, actorAppId: record.actorAppId })
-            && evaluateBotTalk(appId, chatId, record.actorOpenId, record.actorUnionId, record.actorAppId).allowed)
-        : (typeof record.actorOpenId === 'string' && record.actorOpenId.startsWith('ou_')
-            && canTalk(appId, chatId, record.actorOpenId, undefined, undefined, chatType));
+            && evaluateBotTalk(appId, chatId, resolvedActor.actorOpenId, resolvedActor.actorUnionId, resolvedActor.actorAppId).allowed)
+        : resolvedActor.kind === 'human'
+          ? canTalk(appId, chatId, resolvedActor.actorOpenId, undefined, undefined, chatType)
+          : false;
       if (ds.larkAppId !== appId || ds.session.status === 'closed' || getBot(appId).config.apiOnly || !talkAllowed) return 'cancelled';
       return isSessionTransferring(ds) ? 'wait' : 'ready';
     },
@@ -3450,8 +3467,8 @@ function acceptFinalOutputOffer(ds: DaemonSession, offer: FinalOutputOffer): voi
         ? turnCtx.requesterIsBot
         : (!turnCtx?.requesterOpenId && turnCtx?.requesterIsBot !== undefined
             ? turnCtx.requesterIsBot
-            : (!hasFrozenRequesterInCtx && Boolean(actor) && turnCtx?.replyTargetSenderOpenId === actor && turnCtx?.replyTargetSenderIsBot === true
-                ? true
+            : (!hasFrozenRequesterInCtx && Boolean(actor) && turnCtx?.replyTargetSenderOpenId === actor && typeof turnCtx?.replyTargetSenderIsBot === 'boolean'
+                ? turnCtx.replyTargetSenderIsBot
                 : undefined)));
   const actorAppId = origin
     ? origin.actorAppId

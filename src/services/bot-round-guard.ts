@@ -1726,13 +1726,14 @@ export class BotRoundGuardStore {
     topicKey: string,
     peerKey: string,
     messageIds: string[],
+    bucket: BotRoundBucketSnapshot,
+    now: number,
   ): number {
     if (messageIds.length === 0) return 0;
     const overflowNonce = confirmOverflowNonce(topicKey, peerKey);
     const countRow = this.stmt(
-      'SELECT COUNT(*) AS cnt, COALESCE(MAX(seq), 0) AS max_seq FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND approved = 0',
-    ).get(appId, overflowNonce) as { cnt?: unknown; max_seq?: unknown } | undefined;
-    let count = Number(countRow?.cnt ?? 0);
+      'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND approved = 0',
+    ).get(appId, overflowNonce) as { max_seq?: unknown } | undefined;
     let maxSeq = Number(countRow?.max_seq ?? 0);
     let moved = 0;
 
@@ -1743,12 +1744,17 @@ export class BotRoundGuardStore {
         WHERE app_id = ? AND nonce = ? AND message_id = ? AND approved = 0
       `).get(appId, sourceNonce, msgId) as Record<string, unknown> | undefined;
       if (!row) continue;
+      const heldAt = Number(row.held_at) || 0;
+      const heldSeq = Number(row.held_seq) || 0;
+      const expired = now - heldAt >= BOT_ROUND_PENDING_TTL_MS || isBeforeHumanReset(heldSeq, heldAt, bucket);
       const dup = Boolean(this.stmt(
         'SELECT 1 FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?',
       ).get(appId, overflowNonce, msgId));
-      if (!dup && count < BOT_ROUND_MAX_HELD_MESSAGES && typeof row.payload_json === 'string') {
+      // Never silently drop already-persisted card overflow rows during internal
+      // migration: delete from sourceNonce ONLY after confirmed INSERT into
+      // overflowNonce, verified duplicate, or deterministic expiry/corruption.
+      if (!expired && !dup && typeof row.payload_json === 'string') {
         maxSeq += 1;
-        count += 1;
         moved += 1;
         this.stmt(`
           INSERT INTO bot_round_held_messages (
@@ -1757,13 +1763,16 @@ export class BotRoundGuardStore {
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirm_overflow', ?, ?, 0)
         `).run(
           appId, overflowNonce, msgId, maxSeq, chatId, topicKey, peerKey,
-          row.payload_json, Number(row.held_at) || 0, Number(row.held_seq) || 0,
+          row.payload_json, heldAt, heldSeq,
           Number(row.reply_in_thread) !== 0 ? 1 : 0,
           row.peer_name ?? null,
         );
+        this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ? AND approved = 0')
+          .run(appId, sourceNonce, msgId);
+      } else if (expired || dup || typeof row.payload_json !== 'string') {
+        this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ? AND approved = 0')
+          .run(appId, sourceNonce, msgId);
       }
-      this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ? AND approved = 0')
-        .run(appId, sourceNonce, msgId);
     }
     return moved;
   }
@@ -1783,7 +1792,7 @@ export class BotRoundGuardStore {
       SELECT message_id, payload_json, held_at, held_seq, reply_in_thread, peer_name
       FROM bot_round_held_messages
       WHERE app_id = ? AND nonce = ? AND approved = 0 AND wait_kind = ?
-      ORDER BY seq ASC
+      ORDER BY held_seq ASC, held_at ASC, seq ASC
     `).all(appId, sourceNonce, waitKind) as Array<Record<string, unknown>>;
     if (rows.length === 0) return { moved: 0 };
 
@@ -1796,16 +1805,28 @@ export class BotRoundGuardStore {
     let firstMessageId: string | undefined;
     let firstReplyInThread: boolean | undefined;
     let firstPeerName: string | undefined;
+    const overflowNonce = confirmOverflowNonce(topicKey, peerKey);
+    let overflowMaxSeq: number | null = null;
 
     for (const row of rows) {
       const msgId = String(row.message_id ?? '');
       const heldAt = Number(row.held_at) || 0;
       const heldSeq = Number(row.held_seq) || 0;
       const expired = now - heldAt >= BOT_ROUND_PENDING_TTL_MS || isBeforeHumanReset(heldSeq, heldAt, bucket);
+      const alreadyActive = Boolean(this.stmt(
+        "SELECT 1 FROM bot_round_admitted_turns WHERE app_id = ? AND trigger_message_id = ? AND state IN ('in_flight', 'completed')",
+      ).get(appId, msgId)) || Boolean(this.stmt(
+        'SELECT 1 FROM bot_round_completed_turns WHERE app_id = ? AND trigger_message_id = ?',
+      ).get(appId, msgId));
       const dup = Boolean(this.stmt(
         'SELECT 1 FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?',
       ).get(appId, targetNonce, msgId));
-      if (!expired && !dup && count < BOT_ROUND_MAX_HELD_MESSAGES && typeof row.payload_json === 'string') {
+      if (expired || alreadyActive || dup || typeof row.payload_json !== 'string') {
+        this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?')
+          .run(appId, sourceNonce, msgId);
+        continue;
+      }
+      if (count < BOT_ROUND_MAX_HELD_MESSAGES) {
         maxSeq += 1;
         count += 1;
         moved += 1;
@@ -1825,9 +1846,44 @@ export class BotRoundGuardStore {
           Number(row.reply_in_thread) !== 0 ? 1 : 0,
           row.peer_name ?? null,
         );
+        this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?')
+          .run(appId, sourceNonce, msgId);
+        continue;
       }
-      this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?')
-        .run(appId, sourceNonce, msgId);
+      // Target confirm card is full (5 rows): NEVER silently delete unmigrated
+      // valid rows!
+      //  - `confirm_overflow` rows stay untouched in `overflowNonce` in FIFO order.
+      //  - `in_flight` rows that encountered a full confirm card are demoted to
+      //    `confirm_overflow` (preserving original `held_seq`/`held_at`) so they
+      //    wait behind older overflow rows and can NEVER be auto-approved without
+      //    explicit human confirmation.
+      if (waitKind === 'in_flight') {
+        const dupInOverflow = Boolean(this.stmt(
+          'SELECT 1 FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?',
+        ).get(appId, overflowNonce, msgId));
+        if (!dupInOverflow) {
+          if (overflowMaxSeq === null) {
+            const ovRow = this.stmt(
+              'SELECT COALESCE(MAX(seq), 0) AS max_seq FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND approved = 0',
+            ).get(appId, overflowNonce) as { max_seq?: unknown } | undefined;
+            overflowMaxSeq = Number(ovRow?.max_seq ?? 0);
+          }
+          overflowMaxSeq += 1;
+          this.stmt(`
+            INSERT INTO bot_round_held_messages (
+              app_id, nonce, message_id, seq, chat_id, topic_key, peer_key, payload_json,
+              held_at, held_seq, wait_kind, reply_in_thread, peer_name, approved
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'confirm_overflow', ?, ?, 0)
+          `).run(
+            appId, overflowNonce, msgId, overflowMaxSeq, chatId, topicKey, peerKey,
+            row.payload_json, heldAt, heldSeq,
+            Number(row.reply_in_thread) !== 0 ? 1 : 0,
+            row.peer_name ?? null,
+          );
+        }
+        this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?')
+          .run(appId, sourceNonce, msgId);
+      }
     }
     return { moved, firstMessageId, firstReplyInThread, firstPeerName };
   }
@@ -3169,7 +3225,7 @@ export class BotRoundGuardStore {
           SELECT message_id, payload_json, held_at, held_seq, reply_in_thread, peer_name
           FROM bot_round_held_messages
           WHERE app_id = ? AND nonce = ? AND approved = 0 AND wait_kind = ?
-          ORDER BY seq ASC
+          ORDER BY held_seq ASC, held_at ASC, seq ASC
         `).all(appId, sourceNonce, waitKind) as Array<Record<string, unknown>>;
         const out: QueuedRow[] = [];
         for (const row of rawRows) {
@@ -3209,10 +3265,12 @@ export class BotRoundGuardStore {
         return { kind: 'none' };
       }
 
-      const promoteInFlightForReplay = (rowsToPromote: QueuedRow[]): PromoteDeferredInFlightResult => {
+      const promoteQueuedForReplay = (
+        items: Array<{ sourceNonce: string; row: QueuedRow }>,
+      ): PromoteDeferredInFlightResult => {
         const replayNonce = `in_flight_replay:${randomUUID()}`;
         let seq = 0;
-        for (const r of rowsToPromote) {
+        for (const { sourceNonce, row: r } of items) {
           seq += 1;
           this.stmt(`
             INSERT INTO bot_round_held_messages (
@@ -3225,10 +3283,12 @@ export class BotRoundGuardStore {
             r.heldAt, r.heldSeq, r.replyInThread ? 1 : 0, r.peerName ?? null, now,
           );
           this.stmt('DELETE FROM bot_round_held_messages WHERE app_id = ? AND nonce = ? AND message_id = ?')
-            .run(appId, deferredNonce, r.messageId);
+            .run(appId, sourceNonce, r.messageId);
         }
-        return { kind: 'replay', nonce: replayNonce, count: rowsToPromote.length };
+        return { kind: 'replay', nonce: replayNonce, count: items.length };
       };
+      const promoteInFlightForReplay = (rowsToPromote: QueuedRow[]): PromoteDeferredInFlightResult =>
+        promoteQueuedForReplay(rowsToPromote.map(row => ({ sourceNonce: deferredNonce, row })));
 
       const emitConfirmCardForQueued = (
         effectiveBudget: number,
@@ -3296,7 +3356,11 @@ export class BotRoundGuardStore {
       }
 
       if (bucket.exemptUntilHuman) {
-        if (validInFlight.length > 0) return promoteInFlightForReplay(validInFlight);
+        const exemptItems = [
+          ...validOverflow.map(row => ({ sourceNonce: overflowNonce, row })),
+          ...validInFlight.map(row => ({ sourceNonce: deferredNonce, row })),
+        ];
+        if (exemptItems.length > 0) return promoteQueuedForReplay(exemptItems);
         return { kind: 'none' };
       }
 
@@ -3305,9 +3369,11 @@ export class BotRoundGuardStore {
       const hasApprovedForBucket = this.hasApprovedHeldRowsForBucket(appId, chatId, topicKey, peerKey, now);
       let promoteUnderBudgetOverflowToPause = false;
       if (bucket.completedRounds + inFlight < effectiveBudget) {
-        // Only `in_flight` burst rows can take free budget slots; `confirm_overflow`
-        // rows MUST NEVER auto-replay without explicit human confirmation!
-        if (validInFlight.length > 0) {
+        // Only `in_flight` burst rows can take free budget slots, and ONLY when
+        // no older unapproved `confirm_overflow` rows or open confirm card sit
+        // ahead of them; `confirm_overflow` rows MUST NEVER auto-replay without
+        // explicit human confirmation!
+        if (validInFlight.length > 0 && validOverflow.length === 0 && bucket.pendingNonce === null) {
           const slots = Math.max(1, effectiveBudget - (bucket.completedRounds + inFlight));
           return promoteInFlightForReplay(validInFlight.slice(0, slots));
         }
@@ -3838,7 +3904,7 @@ export class BotRoundGuardStore {
         const localIds = this.stmt(`
           SELECT message_id FROM bot_round_held_messages
           WHERE app_id = ? AND nonce = ? AND approved = 0
-          ORDER BY seq ASC
+          ORDER BY held_seq ASC, held_at ASC, seq ASC
         `).all(appId, input.nonce) as Array<{ message_id?: unknown }>;
         const orderedIds = localIds.map(r => String(r.message_id ?? '')).filter(Boolean);
         const cap = input.action === 'continue' ? effectiveContinueStep : BOT_ROUND_MAX_HELD_MESSAGES;
@@ -3848,23 +3914,25 @@ export class BotRoundGuardStore {
         // Preserve excess unapproved rows in exact FIFO order instead of deleting them!
         if (overflowLocalIds.length > 0) {
           localOverflowCount = this.moveRowsToConfirmOverflow(
-            appId, input.nonce, chatId, input.topicKey, peerKey, overflowLocalIds,
+            appId, input.nonce, chatId, input.topicKey, peerKey, overflowLocalIds, bucket, now,
           );
         }
         if (keepLocalIds.length > 0) {
-          this.stmt(`
-            UPDATE bot_round_held_messages
-            SET approved = 1,
-                approved_at = ?,
-                approved_by_union_id = ?,
-                approved_action = ?,
-                is_local_approval = 1,
-                wait_kind = 'confirm',
-                claim_token = NULL,
-                claimed_at = NULL,
-                claim_owner = NULL
-            WHERE app_id = ? AND nonce = ? AND approved = 0
-          `).run(now, approvedByUnionId, input.action, appId, input.nonce);
+          for (const keepId of keepLocalIds) {
+            this.stmt(`
+              UPDATE bot_round_held_messages
+              SET approved = 1,
+                  approved_at = ?,
+                  approved_by_union_id = ?,
+                  approved_action = ?,
+                  is_local_approval = 1,
+                  wait_kind = 'confirm',
+                  claim_token = NULL,
+                  claimed_at = NULL,
+                  claim_owner = NULL
+              WHERE app_id = ? AND nonce = ? AND message_id = ? AND approved = 0
+            `).run(now, approvedByUnionId, input.action, appId, input.nonce, keepId);
+          }
           localHeldCount = keepLocalIds.length;
         }
       }
@@ -3947,7 +4015,7 @@ export class BotRoundGuardStore {
               const pIds = this.stmt(`
                 SELECT message_id FROM bot_round_held_messages
                 WHERE app_id = ? AND nonce = ? AND approved = 0
-                ORDER BY seq ASC
+                ORDER BY held_seq ASC, held_at ASC, seq ASC
               `).all(peerAppId, peerNonce) as Array<{ message_id?: unknown }>;
               const orderedPeerIds = pIds.map(r => String(r.message_id ?? '')).filter(Boolean);
               const peerCap = input.action === 'continue' ? Math.max(1, peerStep) : BOT_ROUND_MAX_HELD_MESSAGES;
@@ -3955,26 +4023,28 @@ export class BotRoundGuardStore {
               const overflowPeerIds = orderedPeerIds.slice(peerCap);
               if (overflowPeerIds.length > 0) {
                 this.moveRowsToConfirmOverflow(
-                  peerAppId, peerNonce, chatId, input.topicKey, peerBucket.peerKey, overflowPeerIds,
+                  peerAppId, peerNonce, chatId, input.topicKey, peerBucket.peerKey, overflowPeerIds, peerBucket, now,
                 );
               }
               if (keepIds.length > 0) {
-                this.stmt(`
-                  UPDATE bot_round_held_messages
-                  SET approved = 1,
-                      approved_at = ?,
-                      approved_by_union_id = ?,
-                      approved_action = ?,
-                      peer_prior_budget = ?,
-                      peer_prior_policy_max_rounds = ?,
-                      peer_prior_exempt = ?,
-                      is_local_approval = 0,
-                      wait_kind = 'confirm',
-                      claim_token = NULL,
-                      claimed_at = NULL,
-                      claim_owner = NULL
-                  WHERE app_id = ? AND nonce = ? AND approved = 0
-                `).run(now, approvedByUnionId, input.action, priorBudget, priorPolicyMaxRounds, priorExempt, peerAppId, peerNonce);
+                for (const keepPeerId of keepIds) {
+                  this.stmt(`
+                    UPDATE bot_round_held_messages
+                    SET approved = 1,
+                        approved_at = ?,
+                        approved_by_union_id = ?,
+                        approved_action = ?,
+                        peer_prior_budget = ?,
+                        peer_prior_policy_max_rounds = ?,
+                        peer_prior_exempt = ?,
+                        is_local_approval = 0,
+                        wait_kind = 'confirm',
+                        claim_token = NULL,
+                        claimed_at = NULL,
+                        claim_owner = NULL
+                    WHERE app_id = ? AND nonce = ? AND message_id = ? AND approved = 0
+                  `).run(now, approvedByUnionId, input.action, priorBudget, priorPolicyMaxRounds, priorExempt, peerAppId, peerNonce, keepPeerId);
+                }
                 peerReplayTargets.push({ appId: peerAppId, nonce: peerNonce });
               }
             }

@@ -7,6 +7,7 @@
  * so both `event-dispatcher.ts` standalone admission paths and `bot-round-recovery.ts`
  * / `daemon.ts` share one coalesced, bounded, shutdown-safe retry scheduler.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { getBot } from '../../bot-registry.js';
@@ -184,6 +185,7 @@ interface SchedulerEntry {
 
 const registeredTargetsByKey = new Map<string, BotRoundOnlineRecoveryTarget>();
 const schedulersByKey = new Map<string, SchedulerEntry>();
+const activeTickStorage = new AsyncLocalStorage<{ key: string; active: boolean }>();
 let nextGeneration = 1;
 
 function schedulerKey(appId: string, dataDir: string): string {
@@ -410,6 +412,7 @@ async function executeRetryTick(entry: SchedulerEntry, expectedGen: number): Pro
     failed: 0,
     notificationsSent: 0,
   };
+  const tickToken = { key: entry.key, active: true };
   try {
     if (!isReady()) {
       result = { anyFailed: true, pendingRemaining: true, replayed: 0, failed: 1, notificationsSent: 0 };
@@ -417,7 +420,7 @@ async function executeRetryTick(entry: SchedulerEntry, expectedGen: number): Pro
       result = { anyFailed: false, pendingRemaining: false, replayed: 0, failed: 0, notificationsSent: 0 };
     } else {
       const runner = entry.adHocRunner ?? target?.runTick ?? runDefaultOutboundRecoveryTick;
-      result = await runner({
+      result = await activeTickStorage.run(tickToken, () => runner({
         appId: entry.appId,
         dataDir: entry.dataDir,
         now: entry.nowFn(),
@@ -426,12 +429,13 @@ async function executeRetryTick(entry: SchedulerEntry, expectedGen: number): Pro
         isOwnerAlive: entry.isOwnerAlive ?? target?.isOwnerAlive,
         isTurnActive: entry.isTurnActive ?? target?.isTurnActive,
         isPairResetAuthorized: entry.isPairResetAuthorized ?? target?.isPairResetAuthorized,
-      });
+      }));
     }
   } catch (err) {
     logger.warn(`[bot-round:${entry.appId}] online retry tick threw: ${err}`);
     result = { anyFailed: true, pendingRemaining: true, replayed: 0, failed: 1, notificationsSent: 0 };
   } finally {
+    tickToken.active = false;
     entry.running = false;
   }
 
@@ -443,6 +447,17 @@ async function executeRetryTick(entry: SchedulerEntry, expectedGen: number): Pro
     // Advance bounded backoff count on failure/remaining pending work (never busy-loop!).
     entry.attempts += 1;
     if (entry.attempts >= entry.maxAttempts) {
+      if (entry.rescheduleRequested) {
+        // A genuine external new recovery request arrived while this final attempt
+        // was in flight and coalesced onto this entry: start a fresh bounded
+        // backoff generation for that new request (self-reentrant calls during
+        // the tick never set `rescheduleRequested`, preventing infinite renewal).
+        entry.rescheduleRequested = false;
+        entry.generation = nextGeneration++;
+        entry.attempts = 0;
+        armTimer(entry);
+        return;
+      }
       logger.warn(
         `[bot-round:${entry.appId}] online recovery reached max retries (${entry.maxAttempts}); `
         + `durable pending state retained for future recovery`,
@@ -456,6 +471,7 @@ async function executeRetryTick(entry: SchedulerEntry, expectedGen: number): Pro
 
   if (entry.rescheduleRequested) {
     entry.rescheduleRequested = false;
+    entry.generation = nextGeneration++;
     entry.attempts = 0;
     armTimer(entry);
     return;
@@ -484,8 +500,18 @@ export function scheduleBotRoundOnlineRecovery(input: ScheduleBotRoundOnlineReco
     if (input.isOwnerAlive !== undefined) existing.isOwnerAlive = input.isOwnerAlive;
     if (input.isTurnActive !== undefined) existing.isTurnActive = input.isTurnActive;
     if (input.isPairResetAuthorized !== undefined) existing.isPairResetAuthorized = input.isPairResetAuthorized;
+    if (input.baseDelayMs !== undefined) existing.baseDelayMs = input.baseDelayMs;
+    if (input.maxDelayMs !== undefined) existing.maxDelayMs = input.maxDelayMs;
+    if (input.maxAttempts !== undefined) existing.maxAttempts = Math.max(1, input.maxAttempts);
+    const activeToken = activeTickStorage.getStore();
+    const isSelfReentrant = Boolean(activeToken && activeToken.active && activeToken.key === key);
     if (existing.running) {
-      existing.rescheduleRequested = true;
+      // Distinguish genuine external new requests arriving during an in-flight
+      // tick from self-reentrant calls made by the currently running tick itself,
+      // preventing persistent failures from endlessly renewing their own window.
+      if (!isSelfReentrant) {
+        existing.rescheduleRequested = true;
+      }
     } else if (existing.timer === null) {
       existing.attempts = 0;
       armTimer(existing);

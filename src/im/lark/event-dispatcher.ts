@@ -13228,23 +13228,25 @@ export function createLarkEventDispatcherRuntime(
   }
   handlers.resumeBotRoundMessage = resumeBotRoundMessage;
 
-  if (!runtimeOptions.enqueuePrimary) {
-    registerBotRoundStandaloneRuntime({
-      appId: larkAppId,
+  // Register the passive online recovery target for BOTH standalone and
+  // durable-primary runtimes (arms ZERO timers until a retry is actually
+  // scheduled, e.g. standalone send failure or durable-primary Continue replay
+  // enqueue failure; `close()` cleanly unregisters and cancels any active timer).
+  registerBotRoundStandaloneRuntime({
+    appId: larkAppId,
+    dataDir: config.session.dataDir,
+    isReady: () => !botRoundRuntimeClosed,
+    replayMessageEvent: resumeBotRoundMessage,
+    isTurnActive: handlers.isBotRoundTurnActive
+      ? id => handlers.isBotRoundTurnActive!(larkAppId, id)
+      : undefined,
+    isPairResetAuthorized: reset => isBotRoundHumanAuthorizedOnReceiver({
+      appId: reset.targetAppId,
+      chatId: reset.chatId,
+      humanUnionId: reset.humanUnionId,
       dataDir: config.session.dataDir,
-      isReady: () => !botRoundRuntimeClosed,
-      replayMessageEvent: resumeBotRoundMessage,
-      isTurnActive: handlers.isBotRoundTurnActive
-        ? id => handlers.isBotRoundTurnActive!(larkAppId, id)
-        : undefined,
-      isPairResetAuthorized: reset => isBotRoundHumanAuthorizedOnReceiver({
-        appId: reset.targetAppId,
-        chatId: reset.chatId,
-        humanUnionId: reset.humanUnionId,
-        dataDir: config.session.dataDir,
-      }),
-    });
-  }
+    }),
+  });
 
   // 群成员可能在应用通讯录可见范围外（41050）。只从本条消息取真人发送者身份，
   // 不使用编辑操作者或话题根的身份；消息接口未返回 union_id 时沿用通讯录查询。

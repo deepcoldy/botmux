@@ -23,6 +23,163 @@ export function hasProvenHandoffActor(
     && /^cli_[a-zA-Z0-9_-]+$/.test(channel.actorAppId);
 }
 
+const VALID_BOT_APP_ID_RE = /^cli_[a-zA-Z0-9_-]+$/;
+
+export type ResolvedHandoffActor =
+  | {
+      kind: 'bot';
+      actorOpenId?: string;
+      actorAppId?: string;
+      actorUnionId?: string;
+    }
+  | {
+      kind: 'human';
+      actorOpenId: string;
+    }
+  | {
+      kind: 'unproven';
+      reason:
+        | 'missing_actor_identity'
+        | 'missing_legacy_actor_type'
+        | 'invalid_bot_identity'
+        | 'invalid_human_identity'
+        | 'conflicting_actor_type';
+    };
+
+/**
+ * Resolve the authoritative actor type (`bot` vs `human`) for a persisted
+ * final-output handoff record BEFORE live delivery re-authorization.
+ *
+ * Security invariant: legacy pre-upgrade records that persisted ONLY
+ * `actorOpenId` without `actorIsBot` MUST NEVER default to `human` (which
+ * would allow a bot handoff to bypass `bots: 'restricted'` when `humans: 'open'`).
+ * Actor type may be recovered ONLY from exact-turn trusted provenance matching
+ * the same `actorOpenId` (persisted `final_output_origins`, frozen
+ * `turnReplyContexts[turnId]`, or receiver-scoped trusted bot identity); any
+ * missing or conflicting provenance fails closed (`kind: 'unproven'`).
+ */
+export function resolveFinalOutputHandoffActor(input: {
+  record: Pick<StoredFinalOutput, 'actorOpenId' | 'actorIsBot' | 'actorAppId' | 'actorUnionId'>;
+  origin?: {
+    actorOpenId?: string;
+    actorIsBot?: boolean;
+    actorAppId?: string;
+    actorUnionId?: string;
+  };
+  turnContext?: {
+    requesterOpenId?: string;
+    requesterIsBot?: boolean;
+    requesterAppId?: string;
+    requesterUnionId?: string;
+    replyTargetSenderOpenId?: string;
+    replyTargetSenderIsBot?: boolean;
+  };
+  knownBotOpenId?: boolean;
+}): ResolvedHandoffActor {
+  const { record, origin, turnContext } = input;
+  const openId = typeof record.actorOpenId === 'string' && record.actorOpenId.startsWith('ou_')
+    ? record.actorOpenId
+    : undefined;
+  const recordAppId = typeof record.actorAppId === 'string' && VALID_BOT_APP_ID_RE.test(record.actorAppId)
+    ? record.actorAppId
+    : undefined;
+  const knownBot = input.knownBotOpenId === true;
+
+  if (record.actorIsBot === true) {
+    if (!hasProvenHandoffActor(record.actorOpenId, { actorIsBot: true, actorAppId: record.actorAppId })) {
+      return { kind: 'unproven', reason: 'invalid_bot_identity' };
+    }
+    return {
+      kind: 'bot',
+      ...(openId ? { actorOpenId: openId } : {}),
+      ...(recordAppId ? { actorAppId: recordAppId } : {}),
+      ...(record.actorUnionId ? { actorUnionId: record.actorUnionId } : {}),
+    };
+  }
+
+  if (record.actorIsBot === false) {
+    if (!openId) {
+      return { kind: 'unproven', reason: 'invalid_human_identity' };
+    }
+    if (knownBot) {
+      return { kind: 'unproven', reason: 'conflicting_actor_type' };
+    }
+    return { kind: 'human', actorOpenId: openId };
+  }
+
+  // Legacy record (`actorIsBot === undefined`): require valid `ou_` openId first.
+  if (!openId) {
+    return { kind: 'unproven', reason: 'missing_actor_identity' };
+  }
+
+  // Gather exact-actor trusted provenance without cross-actor borrowing.
+  let originIsBot: boolean | undefined;
+  let originAppId: string | undefined;
+  let originUnionId: string | undefined;
+  if (origin && origin.actorOpenId === openId && typeof origin.actorIsBot === 'boolean') {
+    originIsBot = origin.actorIsBot;
+    if (origin.actorIsBot && typeof origin.actorAppId === 'string' && VALID_BOT_APP_ID_RE.test(origin.actorAppId)) {
+      originAppId = origin.actorAppId;
+    }
+    if (origin.actorIsBot && origin.actorUnionId) {
+      originUnionId = origin.actorUnionId;
+    }
+  }
+
+  let turnIsBot: boolean | undefined;
+  let turnAppId: string | undefined;
+  let turnUnionId: string | undefined;
+  if (turnContext) {
+    const hasExplicitRequester = Boolean(
+      turnContext.requesterOpenId
+      || turnContext.requesterAppId
+      || turnContext.requesterIsBot !== undefined,
+    );
+    if (turnContext.requesterOpenId === openId && typeof turnContext.requesterIsBot === 'boolean') {
+      turnIsBot = turnContext.requesterIsBot;
+      if (turnContext.requesterIsBot && typeof turnContext.requesterAppId === 'string' && VALID_BOT_APP_ID_RE.test(turnContext.requesterAppId)) {
+        turnAppId = turnContext.requesterAppId;
+      }
+      if (turnContext.requesterIsBot && turnContext.requesterUnionId) {
+        turnUnionId = turnContext.requesterUnionId;
+      }
+    } else if (
+      !hasExplicitRequester
+      && turnContext.replyTargetSenderOpenId === openId
+      && typeof turnContext.replyTargetSenderIsBot === 'boolean'
+    ) {
+      turnIsBot = turnContext.replyTargetSenderIsBot;
+    }
+  }
+
+  // Reject any contradiction between trusted sources (fail closed).
+  if (originIsBot !== undefined && turnIsBot !== undefined && originIsBot !== turnIsBot) {
+    return { kind: 'unproven', reason: 'conflicting_actor_type' };
+  }
+  const recoveredIsBot = originIsBot ?? turnIsBot;
+  const botEvidence = knownBot || recordAppId !== undefined;
+
+  if (recoveredIsBot === false) {
+    if (botEvidence) {
+      return { kind: 'unproven', reason: 'conflicting_actor_type' };
+    }
+    return { kind: 'human', actorOpenId: openId };
+  }
+
+  if (recoveredIsBot === true || botEvidence) {
+    const resolvedAppId = recordAppId ?? originAppId ?? turnAppId;
+    const resolvedUnionId = record.actorUnionId ?? originUnionId ?? turnUnionId;
+    return {
+      kind: 'bot',
+      actorOpenId: openId,
+      ...(resolvedAppId ? { actorAppId: resolvedAppId } : {}),
+      ...(resolvedUnionId ? { actorUnionId: resolvedUnionId } : {}),
+    };
+  }
+
+  return { kind: 'unproven', reason: 'missing_legacy_actor_type' };
+}
+
 export interface StoredFinalOutput extends FinalOutputSnapshot {
   appId: string;
   state: FinalHandoffState;
