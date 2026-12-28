@@ -18796,8 +18796,10 @@ async function reconcileVcMeetingListenerChatProvisioningOnce(
   const unknownIds = new Set<string>();
   if (missingUserIds.length > 0) {
     const added = await addUsersToChatByOpenId(larkAppId, chatId, missingUserIds);
-    for (const id of added.invalidUserIds) rejectedIds.add(id);
     for (const id of added.unknownUserIds ?? []) unknownIds.add(id);
+    for (const id of added.invalidUserIds) {
+      if (!unknownIds.has(id)) rejectedIds.add(id);
+    }
   }
   if (unknownIds.size > 0) {
     throw new Error(`listener group invite outcome unknown (${[...unknownIds].join(', ')})`);

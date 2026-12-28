@@ -825,8 +825,14 @@ async function addUsersToChatById(proxyLarkAppId: string, chatId: string, userId
       const code = e?.response?.data?.code ?? e?.code;
       const outcome = classifyThrownAddOutcome(e);
       logger.warn(`[groups] addUsersByUnionId threw: code=${code} outcome=${outcome} ${e?.message ?? e} (proxy=${proxyLarkAppId})`);
-      if (outcome === 'rejected') invalidUserIds.push(id);
-      else unknownUserIds.push(id);
+      if (outcome === 'rejected') {
+        invalidUserIds.push(id);
+      } else {
+        // Preserve the legacy contract that every failed/unknown id appears in
+        // invalidUserIds; unknownUserIds is the finer-grained subset.
+        invalidUserIds.push(id);
+        unknownUserIds.push(id);
+      }
     }
   }
   return { invalidUserIds, unknownUserIds };
