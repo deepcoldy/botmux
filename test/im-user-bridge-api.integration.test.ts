@@ -1851,4 +1851,113 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     expect(findSessionHits).toBe(0);
     expect(sendSpy).not.toHaveBeenCalled();
   });
+
+  it('bounds stalled Dashboard request-body reads and stops without responding after client disconnect', async () => {
+    const csrfTokens = new ControlCsrfTokens();
+    const validCsrf = csrfTokens.mint(ADMIN_IDENTITY.authSessionId);
+    const adminHeaders = {
+      host: '',
+      origin: '',
+      'sec-fetch-site': 'same-origin',
+      [CONTROL_CSRF_HEADER]: validCsrf,
+    };
+    let proxyHits = 0;
+
+    const dashServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+      const handled = await handleDashboardImUserBridgeHttp(req, res, url, {
+        identity: ADMIN_IDENTITY,
+        csrfTokens,
+        ownerOf: () => 'cli_demo_app',
+        proxyTimeoutMs: 60,
+        proxyToDaemon: async () => {
+          proxyHits += 1;
+          return new Response('{"ok":true}', {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    servers.push(dashServer);
+    const dashPort = await listen(dashServer);
+    adminHeaders.host = `127.0.0.1:${dashPort}`;
+    adminHeaders.origin = `http://127.0.0.1:${dashPort}`;
+
+    const stalledBodyResp = await awaitWithin(
+      new Promise<{ status: number; json: any }>((resolve, reject) => {
+        const req = httpRequest({
+          host: '127.0.0.1',
+          port: dashPort,
+          method: 'POST',
+          path: '/api/im-user-bridge/members',
+          headers: {
+            ...adminHeaders,
+            'content-type': 'application/json',
+            'content-length': '200',
+          },
+          agent: false,
+        }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : null });
+          });
+          res.on('error', reject);
+        });
+        req.on('error', () => { /* request may be destroyed after the response */ });
+        req.write('{"sessionId":"sess-1"');
+      }),
+      1_500,
+      'Dashboard request-body timeout',
+    );
+    expect(stalledBodyResp.status).toBe(408);
+    expect(stalledBodyResp.json).toMatchObject({ ok: false, code: 'request_timeout' });
+    expect(proxyHits).toBe(0);
+
+    let disconnectResponse: ServerResponse | undefined;
+    let disconnectHandlerDone: Promise<void> | undefined;
+    const disconnectServer = createServer((req, res) => {
+      disconnectResponse = res;
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+      disconnectHandlerDone = handleDashboardImUserBridgeHttp(req, res, url, {
+        identity: ADMIN_IDENTITY,
+        csrfTokens,
+        ownerOf: () => 'cli_demo_app',
+        proxyTimeoutMs: 5_000,
+        proxyToDaemon: async () => new Response('{}', { status: 200 }),
+      }).then(() => undefined, () => undefined);
+    });
+    servers.push(disconnectServer);
+    const disconnectPort = await listen(disconnectServer);
+
+    const disconnectReq = httpRequest({
+      host: '127.0.0.1',
+      port: disconnectPort,
+      method: 'POST',
+      path: '/api/im-user-bridge/members',
+      headers: {
+        host: `127.0.0.1:${disconnectPort}`,
+        origin: `http://127.0.0.1:${disconnectPort}`,
+        'sec-fetch-site': 'same-origin',
+        [CONTROL_CSRF_HEADER]: validCsrf,
+        'content-type': 'application/json',
+        'content-length': '200',
+      },
+      agent: false,
+    });
+    disconnectReq.on('error', () => { /* client-side disconnect is expected */ });
+    disconnectReq.write('{"sessionId":"sess-1"');
+    await new Promise(resolve => setTimeout(resolve, 50));
+    disconnectReq.destroy();
+
+    await awaitWithin(disconnectHandlerDone ?? Promise.resolve(), 1_500, 'disconnect body handler');
+    expect(disconnectResponse?.headersSent).toBe(false);
+    expect(disconnectResponse?.writableEnded).toBe(false);
+  });
 });
