@@ -8,9 +8,12 @@ import { createHash } from 'node:crypto';
 import {
   allocateArchitectAttempt,
   buildArchitectGoal,
+  renderArchitectGoal,
   runArchitect,
 } from '../src/workflows/v3/architect.js';
 import {
+  ASK_HUMAN_ERROR_CODE,
+  GOAL_ASK_FILE,
   GOAL_ENV,
   SPEC_SCHEMA_VERSION,
   type BotSnapshot,
@@ -293,9 +296,25 @@ describe('runArchitect', () => {
       // manifest schemaVersion 恒为 1；dag.json 的 DAG schema 才是 2。
       expect(goalFile).toContain('"schemaVersion": 2');
       expect(req.node.goal).toBe(goalFile);
+      // Architect 宿主没有 ask.json 提问卡与答案注入链路，不能把 DAG 节点的
+      // human-ask 协议带进来，否则 worker 提问后只会退回 spec_approved 并在
+      // 下一轮重复提问。
+      expect(goalFile).not.toContain('## Asking a human');
+      expect(goalFile).not.toContain(GOAL_ASK_FILE);
+      expect(goalFile).not.toContain(ASK_HUMAN_ERROR_CODE);
+      expect(goalFile).not.toContain('human-ask escape hatch');
+      expect(goalFile).toContain('record assumptions and open questions');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('renderArchitectGoal omits the human-ask rail while keeping the manifest contract', () => {
+    const goal = renderArchitectGoal(buildArchitectGoal('/r/spec.md', '/r/spec.json'));
+    expect(goal).toContain('"mime"');
+    expect(goal).not.toContain('## Asking a human');
+    expect(goal).not.toContain(GOAL_ASK_FILE);
+    expect(goal).not.toContain(ASK_HUMAN_ERROR_CODE);
   });
 
   it('the manifest shape the goal mandates validates, while missing mime is rejected', async () => {

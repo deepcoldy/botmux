@@ -296,6 +296,21 @@ export function allocateArchitectAttempt(runDir: string): ArchitectAttempt {
   }
 }
 
+/**
+ * Render the Architect goal through the shared manifest contract, but without
+ * the runtime human-ask escape hatch. The Architect host stage has no ask.json
+ * card and no answer-injection re-run (a failed ask only retreats to
+ * spec_approved with the question recorded as a previous problem), so offering
+ * that protocol here would let the worker pause on an answer that never arrives
+ * and re-ask on every attempt. Unresolved decisions belong in
+ * architect-notes.md for the Gate-2 human review.
+ */
+export function renderArchitectGoal(rawGoal: string): string {
+  return renderGoalFile(rawGoal, undefined, undefined, undefined, false, undefined, {
+    humanAsk: false,
+  });
+}
+
 export async function runArchitect(input: RunArchitectInput): Promise<RunArchitectResult> {
   const { attemptId, attemptDir } = input.attempt;
   const outputDir = join(attemptDir, 'work');
@@ -308,8 +323,10 @@ export async function runArchitect(input: RunArchitectInput): Promise<RunArchite
   // Render through the shared goal-file contract so the Architect worker gets
   // the same complete manifest template (schemaVersion/status/files[].mime/…)
   // as ordinary v3 goal nodes — a hand-rolled goal here omitted the required
-  // `mime` field and produced manifests rejected by manifest.ts.
-  const goal = renderGoalFile(architectGoal);
+  // `mime` field and produced manifests rejected by manifest.ts. The human-ask
+  // section is omitted: this host has no answer injection (see
+  // renderArchitectGoal).
+  const goal = renderArchitectGoal(architectGoal);
   const inputs = {
     inputs: [
       { from: 'grill', name: 'spec.json', path: input.specJsonPath, kind: 'json' },
