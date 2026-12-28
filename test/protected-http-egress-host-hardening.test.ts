@@ -1,7 +1,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { chmodSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { request as httpRequest, Server as HttpServer } from 'node:http';
 import { createConnection, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -423,6 +423,101 @@ describe('protected HTTP egress host security hardening', () => {
       expect(response.status).toBe(502);
       expect(upstreamStream.destroyed).toBe(true);
     });
+
+    it('rejects a real 101 Switching Protocols upgrade from a loopback upstream', async () => {
+      const upstream = createNetServer(socket => {
+        socket.once('data', () => {
+          socket.write([
+            'HTTP/1.1 101 Switching Protocols',
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            '',
+            '',
+          ].join('\r\n'));
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        upstream.once('error', reject);
+        upstream.listen(0, '127.0.0.1', resolve);
+      });
+      const upstreamPort = (upstream.address() as { port: number }).port;
+      cleanups.push(() => new Promise<void>(resolve => upstream.close(() => resolve())));
+
+      const { host, auth } = await startHost({
+        loopbackServices: [{
+          id: 'upgrade-api',
+          listenPort: upstreamPort,
+          upstreamPort,
+          method: 'GET',
+          path: '/up',
+          forwardHeaders: [],
+        }],
+      });
+
+      const response = await unixHttpRequest(host.socketPath, 'GET', '/up', {
+        'x-botmux-egress-auth': auth,
+        'x-botmux-loopback-service': 'upgrade-api',
+      });
+      expect(response.status).toBe(502);
+    });
+
+    it('rejects an HTTPS client upgrade event without waiting for a response callback', async () => {
+      let upgradeSocket: EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+      httpsMockState.handler = () => {
+        const req = new EventEmitter() as EventEmitter & {
+          end: (body?: Buffer) => void;
+          destroy: (error?: Error) => void;
+        };
+        req.destroy = error => {
+          if (error) req.emit('error', error);
+        };
+        req.end = () => {
+          const response = new Readable({ read() {} }) as Readable & {
+            statusCode?: number;
+            headers: Record<string, string>;
+          };
+          response.statusCode = 101;
+          response.headers = {};
+          upgradeSocket = new EventEmitter() as EventEmitter & { destroy: ReturnType<typeof vi.fn> };
+          upgradeSocket.destroy = vi.fn();
+          req.emit('upgrade', response, upgradeSocket, Buffer.alloc(0));
+        };
+        return req;
+      };
+
+      const { host, auth } = await startHost({
+        forward: undefined,
+        frozenAddresses: [['203.0.113.10']],
+      });
+      const response = await unixHttpRequest(host.socketPath, 'GET', '/v1/items/list', routingHeaders(auth));
+      expect(response.status).toBe(502);
+      expect(upgradeSocket!.destroy).toHaveBeenCalled();
+    });
+
+    it.each(['x-http-method', 'x-original-method'])(
+      'rejects %s when explicitly declared as a loopback forward header',
+      async headerName => {
+        await expect(startSessionProtectedHttpEgressHost({
+          socketDir: makeSocketDir(),
+          policy,
+          policyDigest: protectedHttpEgressPolicyDigest(policy),
+          frozenAddresses: [['203.0.113.10']],
+          forwardLoopbackService: async () => ({
+            status: 200,
+            headers: {},
+            body: Buffer.from('ok'),
+          }),
+          loopbackServices: [{
+            id: 'override-api',
+            listenPort: 17954,
+            upstreamPort: 17954,
+            method: 'POST',
+            path: '/api/override',
+            forwardHeaders: [headerName],
+          }],
+        })).rejects.toThrow('invalid_protected_loopback_service');
+      },
+    );
   });
 
   describe('streaming response Content-Length pre-check, writeHead error cleanup, and client disconnect', () => {
@@ -757,6 +852,70 @@ describe('protected HTTP egress host security hardening', () => {
       const result = await unixHttpRequest(activeHost.socketPath, 'GET', '/v1/items/list', routingHeaders(activeAuth));
       expect(result.status).toBe(200);
       expect(result.body.toString('utf8')).toBe('from-active');
+    });
+
+    it.skipIf(process.platform === 'win32')('restores predecessor auth when socket publish rename fails', async () => {
+      const { host: activeHost, socketDir, auth: activeAuth } = await startHost({
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-active') }),
+      });
+      const authPath = protectedHttpEgressAuthTokenPath(activeHost.socketPath);
+      fsMockHooks.onBeforeRename = (_oldPath, newPath) => {
+        if (newPath === activeHost.socketPath) throw new Error('EIO socket rename');
+      };
+
+      await expect(startSessionProtectedHttpEgressHost({
+        socketDir,
+        policy,
+        policyDigest: protectedHttpEgressPolicyDigest(policy),
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-failed') }),
+      })).rejects.toThrow('EIO socket rename');
+
+      expect(activeHost.isLive()).toBe(true);
+      expect(readFileSync(authPath, 'utf8').trim()).toBe(activeAuth);
+      const result = await unixHttpRequest(activeHost.socketPath, 'GET', '/v1/items/list', routingHeaders(activeAuth));
+      expect(result.status).toBe(200);
+      expect(result.body.toString('utf8')).toBe('from-active');
+    });
+
+    it.skipIf(process.platform === 'win32')('does not roll back auth when a concurrent successor published it', async () => {
+      const { host: activeHost, socketDir } = await startHost({
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-active') }),
+      });
+      const authPath = protectedHttpEgressAuthTokenPath(activeHost.socketPath);
+      fsMockHooks.onBeforeRename = (_oldPath, newPath) => {
+        if (newPath === activeHost.socketPath) {
+          writeFileSync(authPath, 'concurrent-successor-token\n', { mode: 0o600 });
+          throw new Error('EIO socket rename');
+        }
+      };
+
+      await expect(startSessionProtectedHttpEgressHost({
+        socketDir,
+        policy,
+        policyDigest: protectedHttpEgressPolicyDigest(policy),
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-failed') }),
+      })).rejects.toThrow('EIO socket rename');
+
+      expect(activeHost.isLive()).toBe(true);
+      expect(readFileSync(authPath, 'utf8')).toBe('concurrent-successor-token\n');
+    });
+
+    it.skipIf(process.platform === 'win32')('removes the new auth file when first-generation socket publish fails', async () => {
+      const socketDir = makeSocketDir('egress-first-rename-');
+      const socketPath = join(socketDir, 'e.sock');
+      const authPath = protectedHttpEgressAuthTokenPath(socketPath);
+      fsMockHooks.onBeforeRename = (_oldPath, newPath) => {
+        if (newPath === socketPath) throw new Error('EIO socket rename');
+      };
+
+      await expect(startSessionProtectedHttpEgressHost({
+        socketDir,
+        policy,
+        policyDigest: protectedHttpEgressPolicyDigest(policy),
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-failed') }),
+      })).rejects.toThrow('EIO socket rename');
+
+      expect(existsSync(authPath)).toBe(false);
     });
 
     it.skipIf(process.platform === 'win32')('enforces 0600 permissions on both auth temp file and listen socket before renameSync publishes them', async () => {

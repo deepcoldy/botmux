@@ -202,6 +202,7 @@ function normalizeLoopbackServices(raw: readonly ProtectedLoopbackService[] | un
       const header = rawHeader.toLowerCase();
       if (!HTTP_TOKEN.test(header.toUpperCase()) || header !== rawHeader
         || HOP_BY_HOP_HEADERS.has(header) || ROUTING_HEADERS.has(header)
+        || ROUTING_OVERRIDE_HEADERS.some(name => name === header)
         || header === 'content-length' || isProxyHeader(header) || seenHeaders.has(header)) {
         throw new Error('invalid_protected_loopback_service');
       }
@@ -595,20 +596,50 @@ function logPath(path: string): string {
   return path.split('?', 1)[0];
 }
 
-function rotateEgressAuthToken(socketPath: string): string {
-  const token = randomBytes(32).toString('base64url');
-  const finalPath = protectedHttpEgressAuthTokenPath(socketPath);
-  ensurePrivateGatewayDir(dirname(finalPath));
+function readEgressAuthTokenFile(finalPath: string): string | undefined {
+  try {
+    return readFileSync(finalPath, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+function publishEgressAuthToken(finalPath: string, content: string): void {
   const tmpPath = `${finalPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   try {
-    writeFileSync(tmpPath, `${token}\n`, { mode: 0o600, flag: 'wx' });
+    writeFileSync(tmpPath, content, { mode: 0o600, flag: 'wx' });
     chmodSync(tmpPath, 0o600);
     renameSync(tmpPath, finalPath);
   } catch (error) {
     rmSync(tmpPath, { force: true });
     throw error;
   }
-  return token;
+}
+
+function rotateEgressAuthToken(socketPath: string): { token: string; previous: string | undefined } {
+  const token = randomBytes(32).toString('base64url');
+  const finalPath = protectedHttpEgressAuthTokenPath(socketPath);
+  ensurePrivateGatewayDir(dirname(finalPath));
+  const previous = readEgressAuthTokenFile(finalPath);
+  publishEgressAuthToken(finalPath, `${token}\n`);
+  return { token, previous };
+}
+
+/** Restore the predecessor token only when this generation still owns the file. */
+function restoreEgressAuthToken(
+  socketPath: string,
+  token: string,
+  previous: string | undefined,
+): void {
+  const finalPath = protectedHttpEgressAuthTokenPath(socketPath);
+  const current = readEgressAuthTokenFile(finalPath);
+  if (current !== `${token}\n`) return;
+  if (previous === undefined) {
+    rmSync(finalPath, { force: true });
+    return;
+  }
+  publishEgressAuthToken(finalPath, previous);
 }
 
 /** A late close must not remove authentication already rotated by a successor. */
@@ -698,6 +729,21 @@ function defaultForwarder(
           headers: response.headers,
           body: response,
         });
+      });
+      upstream.once('upgrade', (response, socket) => {
+        upstreamResponse = response;
+        const error = new Error('protected_http_egress_upgrade_rejected');
+        if (settled) {
+          response.destroy();
+          socket.destroy();
+          return;
+        }
+        settled = true;
+        cleanupSignal();
+        response.destroy();
+        socket.destroy();
+        upstream.destroy(error);
+        reject(error);
       });
       const onAbort = () => {
         const error = new Error('protected_http_egress_aborted');
@@ -795,6 +841,21 @@ function defaultLoopbackForwarder(
         headers: response.headers,
         body: response,
       });
+    });
+    upstream.once('upgrade', (response, socket) => {
+      upstreamResponse = response;
+      const error = new Error('protected_loopback_service_upgrade_rejected');
+      if (settled) {
+        response.destroy();
+        socket.destroy();
+        return;
+      }
+      settled = true;
+      cleanupSignal();
+      response.destroy();
+      socket.destroy();
+      upstream.destroy(error);
+      reject(error);
     });
     const onAbort = () => {
       const error = new Error('protected_loopback_service_aborted');
@@ -1014,6 +1075,7 @@ export async function startSessionProtectedHttpEgressHost(
   }
   ensurePrivateGatewayDir(socketDir);
   let authToken: string | undefined;
+  let previousAuthToken: string | undefined;
   const forward = opts.forward ?? defaultForwarder(frozenAddresses!);
   const loopbackServicesById = new Map(loopbackServices.map(service => [service.id, service]));
   const forwardLoopbackService = opts.forwardLoopbackService
@@ -1369,14 +1431,30 @@ export async function startSessionProtectedHttpEgressHost(
     };
     const onListening = () => {
       server.off('error', onInitialError);
+      let rotatedToken: string | undefined;
       try {
         const stat = lstatSync(listenPath);
         chmodSync(listenPath, 0o600);
-        authToken = rotateEgressAuthToken(socketPath);
+        const rotated = rotateEgressAuthToken(socketPath);
+        authToken = rotated.token;
+        previousAuthToken = rotated.previous;
+        rotatedToken = rotated.token;
         renameSync(listenPath, socketPath);
         ownedSocket = { dev: stat.dev, ino: stat.ino };
         resolve();
-      } catch (error) { reject(error); }
+      } catch (error) {
+        if (rotatedToken !== undefined) {
+          try {
+            restoreEgressAuthToken(socketPath, rotatedToken, previousAuthToken);
+          } catch (restoreError) {
+            reportError(restoreError);
+          }
+          // The failed generation must not delete or overwrite the restored
+          // token during cleanupPaths().
+          authToken = undefined;
+        }
+        reject(error);
+      }
     };
     server.once('error', onInitialError);
     server.once('listening', onListening);
