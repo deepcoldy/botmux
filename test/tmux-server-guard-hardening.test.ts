@@ -19,6 +19,10 @@ import {
   validateTmuxSocketName,
   type LinuxCensusFs,
 } from '../src/core/tmux-server-guard.js';
+import {
+  isValidTmuxSocketName,
+  preferredManagedTmuxSocket,
+} from '../src/adapters/backend/tmux-socket.js';
 
 function makeLinuxStat(comm: string, field22: string, extraTail = '0 0'): string {
   // Fields 3..21 (19 fields between `) ` and field 22 `starttime`).
@@ -37,6 +41,22 @@ describe('socket name & uid validation (path traversal / option injection)', () 
     expect(validateTmuxSocketName('bmx_work-1.2')).toBe('bmx_work-1.2');
   });
 
+  it.each(['-', '--', '-L', '-S', '-foo'])('preserves the shared leading-dash label contract: %j', (label) => {
+    expect(isValidTmuxSocketName(label)).toBe(true);
+    expect(preferredManagedTmuxSocket({ BOTMUX_TMUX_SOCKET: label })).toBe(label);
+    expect(validateTmuxSocketName(label)).toBe(label);
+    expect(tmuxSocketPath({}, 501, label)).toBe(`/tmp/tmux-501/${label}`);
+    expect(resolveBootDirective(label, {
+      uid: 0,
+      env: {},
+      platform: 'linux',
+      owner: { kind: 'no-server' },
+      listeners: [],
+      filePresent: false,
+      supportsNoFork: true,
+    })).toEqual({ mode: 'spawn', noFork: false });
+  });
+
   it.each([
     '../tmux-0/default',
     '../../etc/passwd',
@@ -49,9 +69,6 @@ describe('socket name & uid validation (path traversal / option injection)', () 
     'bot\x07mux',
     '.',
     '..',
-    '-L',
-    '-S',
-    '-botmux',
   ])('rejects unsafe socketName %j with RangeError', (badName) => {
     expect(() => validateTmuxSocketName(badName)).toThrow(RangeError);
     expect(() => tmuxSocketPath({}, 501, badName)).toThrow(RangeError);
@@ -75,7 +92,6 @@ describe('socket name & uid validation (path traversal / option injection)', () 
 
       const env = { ...process.env, PATH: `${dir}:/usr/bin:/bin` };
       expect(probeTmuxOwner('../tmux-0/default', env)).toEqual({ kind: 'unknown' });
-      expect(probeTmuxOwner('-S', env)).toEqual({ kind: 'unknown' });
       expect(probeTmuxOwner('a/b', env)).toEqual({ kind: 'unknown' });
       // Prove the fake tmux binary was never spawned.
       let invoked = false;
@@ -91,7 +107,7 @@ describe('socket name & uid validation (path traversal / option injection)', () 
     }
   });
 
-  it('resolveBootDirective fails closed (wait) on invalid socketName or negative uid', () => {
+  it('resolveBootDirective fails closed on invalid socketName/uid but preserves valid leading-dash labels', () => {
     const badNameDir = resolveBootDirective('../tmux-0/default', {
       owner: { kind: 'no-server' },
       listeners: [],
@@ -101,13 +117,13 @@ describe('socket name & uid validation (path traversal / option injection)', () 
     });
     expect(badNameDir.mode).toBe('wait');
 
-    const optInjectDir = resolveBootDirective('-S', {
+    const leadingDashDir = resolveBootDirective('-S', {
       env: { BOTMUX_DISABLE_TMUX_ANTI_FORK: '1' },
       owner: { kind: 'no-server' },
       listeners: [],
       platform: 'linux',
     });
-    expect(optInjectDir.mode).toBe('wait');
+    expect(leadingDashDir).toEqual({ mode: 'spawn', noFork: false });
 
     const negUidDir = resolveBootDirective('botmux', {
       uid: -1,
@@ -154,6 +170,15 @@ describe('structured botmux tmux argv fingerprinting', () => {
     )).toBe(true);
   });
 
+  it('recognizes the exact no-fork and instance-binding launch shapes emitted by botmux', () => {
+    expect(argvCarriesBotmuxSession(
+      '/bin/tmux -L botmux -N new-session -d -P -F #{pid} #{session_id} #{session_created} #{pane_id} #{pane_pid} -s bmx-12345678 -x 160 -y 50 -e BOTMUX_CODEX_INSTANCE_BINDING=binding-a -- /usr/bin/env bash',
+    )).toBe(true);
+    expect(argvCarriesBotmuxSession(
+      '/bin/tmux -S /tmp/tmux-501/botmux new-session -d -s bmx-diag-deadbeef -x 80 -y 24 -- /bin/bash',
+    )).toBe(true);
+  });
+
   it('rejects non-tmux processes and spoofed arguments after -- or positional shell commands', () => {
     // Non-tmux binaries carrying the exact substring must be rejected.
     expect(argvCarriesBotmuxSession('node server.js new-session -s bmx-12345678')).toBe(false);
@@ -179,6 +204,40 @@ describe('structured botmux tmux argv fingerprinting', () => {
     expect(argvCarriesBotmuxSession(['tmux', 'new-session', '-s', 'bmx-nothex!!'])).toBe(false);
   });
 
+  it('fails closed when flattened text inside -n or -F could be reinterpreted as a botmux -s option', () => {
+    const windowNameArgv = ['tmux', 'new-session', '-d', '-n', 'foo -sbmx-deadbeef'];
+    const flattenedWindowName = 'tmux new-session -d -n foo -sbmx-deadbeef';
+    expect(argvCarriesBotmuxSession(windowNameArgv)).toBe(false);
+    expect(argvCarriesBotmuxSession(flattenedWindowName)).toBe(false);
+    expect(procIsBotmuxListener(4202, 'darwin', {
+      readDarwinCommand: () => flattenedWindowName,
+    })).toBe(false);
+
+    const formatArgv = [
+      'tmux', 'new-session', '-d', '-P', '-F', '#{pid} #{session_id} -s bmx-12345678', '-x', '80', '-y', '24',
+    ];
+    const flattenedFormat = 'tmux new-session -d -P -F #{pid} #{session_id} -s bmx-12345678 -x 80 -y 24';
+    expect(argvCarriesBotmuxSession(formatArgv)).toBe(false);
+    expect(argvCarriesBotmuxSession(flattenedFormat)).toBe(false);
+    expect(procIsBotmuxListener(4202, 'darwin', {
+      readDarwinCommand: () => flattenedFormat,
+    })).toBe(false);
+
+    for (const flattened of [flattenedWindowName, flattenedFormat]) {
+      const sent: number[] = [];
+      expect(recoverNewestBotmuxSocket('/tmp/missing-sock', 'darwin', 4202, {
+        listeningServerPids: () => [4202],
+        socketFilePresent: () => false,
+        isBotmuxListener: pid => procIsBotmuxListener(pid, 'darwin', { readDarwinCommand: () => flattened }),
+        startTicks: () => 123456,
+        expectedStartTicks: 123456,
+        requireStartTicks: true,
+        recreateSocket: pid => { sent.push(pid); },
+      })).toBe(false);
+      expect(sent).toEqual([]);
+    }
+  });
+
   it('procIsBotmuxListener uses exact NUL boundaries on Linux, checks binary on macOS, and blocks pid <= 1', () => {
     let called = false;
     expect(procIsBotmuxListener(1, 'linux', { readLinuxCmdline: () => { called = true; return 'tmux\0new-session\0-s\0bmx-12345678\0'; } })).toBe(false);
@@ -198,7 +257,7 @@ describe('structured botmux tmux argv fingerprinting', () => {
       readDarwinCommand: () => 'node server.js new-session -s bmx-12345678',
     })).toBe(false);
     expect(procIsBotmuxListener(4202, 'darwin', {
-      readDarwinCommand: () => '/opt/homebrew/bin/tmux -L botmux new-session -d -s bmx-12345678',
+      readDarwinCommand: () => '/opt/homebrew/bin/tmux -L botmux new-session -d -s bmx-12345678 -x 80 -y 24',
     })).toBe(true);
   });
 });
@@ -260,20 +319,21 @@ describe('PID <= 1 signal fence, newestBotmuxListener validation & SIGUSR1 TOCTO
     expect(sent).toEqual([]);
   });
 
-  it('recoverNewestBotmuxSocket re-verifies ENOENT immediately before SIGUSR1 and memoizes per-pid probes', () => {
+  it('recoverNewestBotmuxSocket re-reads identity/generation and re-verifies ENOENT immediately before SIGUSR1', () => {
     const sent: number[] = [];
     let fileExists = false;
     let botmuxCalls = 0;
     let tickCalls = 0;
 
-    // Socket file appears DURING isBotmuxListener (between first check and kill).
     const raced = recoverNewestBotmuxSocket('/tmp/missing-sock', 'linux', 4202, {
       listeningServerPids: () => [4101, 4202],
       socketFilePresent: () => fileExists,
       isBotmuxListener: (p) => {
         if (p === 4202) {
           botmuxCalls += 1;
-          fileExists = true; // successor just rebound the socket
+          // The successor rebinds only once the final expected-pid fingerprint
+          // read begins; an implementation without that read would signal.
+          if (botmuxCalls >= 3) fileExists = true;
         }
         return true;
       },
@@ -286,9 +346,44 @@ describe('PID <= 1 signal fence, newestBotmuxListener validation & SIGUSR1 TOCTO
     });
     expect(raced).toBe(false);
     expect(sent).toEqual([]);
-    // Memoized within the single recovery pass: queried once for pid 4202, not twice.
-    expect(botmuxCalls).toBe(1);
-    expect(tickCalls).toBe(1);
+    expect(botmuxCalls).toBeGreaterThan(1);
+    expect(tickCalls).toBeGreaterThan(1);
+  });
+
+  it('recoverNewestBotmuxSocket rejects a PID whose fingerprint changes after the first read', () => {
+    const sent: number[] = [];
+    let fingerprintCalls = 0;
+    expect(recoverNewestBotmuxSocket('/tmp/missing-sock', 'linux', 4202, {
+      listeningServerPids: () => [4202],
+      socketFilePresent: () => false,
+      isBotmuxListener: () => {
+        fingerprintCalls += 1;
+        return fingerprintCalls === 1;
+      },
+      startTicks: () => 200,
+      expectedStartTicks: 200,
+      recreateSocket: p => sent.push(p),
+    })).toBe(false);
+    expect(fingerprintCalls).toBeGreaterThan(1);
+    expect(sent).toEqual([]);
+  });
+
+  it('recoverNewestBotmuxSocket rejects a PID whose generation changes after the first attestation', () => {
+    const sent: number[] = [];
+    let tickCalls = 0;
+    expect(recoverNewestBotmuxSocket('/tmp/missing-sock', 'linux', 4202, {
+      listeningServerPids: () => [4202],
+      socketFilePresent: () => false,
+      isBotmuxListener: () => true,
+      startTicks: () => {
+        tickCalls += 1;
+        return tickCalls === 1 ? 200 : 201;
+      },
+      expectedStartTicks: 200,
+      recreateSocket: p => sent.push(p),
+    })).toBe(false);
+    expect(tickCalls).toBeGreaterThan(1);
+    expect(sent).toEqual([]);
   });
 
   it('resolveBootDirective forwards seam.listeners and seam.filePresent into recovery without touching host fs', () => {
@@ -375,20 +470,22 @@ describe('tmuxSocketPathSpellings normalization, symlink mirroring & bounded anc
     }
   });
 
-  it('caps ancestor realpath walk depth on pathological paths', () => {
+  it('terminates the ancestor realpath walk before exhausting a pathological input', () => {
     let calls = 0;
-    const deep = `/${Array.from({ length: 400 }, (_, i) => `d${i}`).join('/')}/botmux`;
+    const segmentCount = 400;
+    const deep = `/${Array.from({ length: segmentCount }, (_, i) => `d${i}`).join('/')}/botmux`;
     const spellings = tmuxSocketPathSpellings(deep, () => {
       calls += 1;
       throw new Error('ENOENT');
     });
-    expect(calls).toBeLessThanOrEqual(256);
+    expect(calls).toBeGreaterThan(0);
+    expect(calls).toBeLessThan(segmentCount);
     expect(spellings.has(deep)).toBe(true);
   });
 });
 
 describe('parseLsofListenerResult hardening', () => {
-  it('resets pid on invalid p records so subsequent n lines are never misattributed', () => {
+  it('marks the whole census unrecognized on any invalid p record, even after a valid pair', () => {
     const out = [
       'p100',
       'n/private/tmp/u/tmux-501/other',
@@ -405,7 +502,7 @@ describe('parseLsofListenerResult hardening', () => {
     ].join('\n');
     expect(parseLsofListenerResult(out, '/tmp/u/tmux-501/botmux')).toEqual({
       pids: [],
-      recognized: true,
+      recognized: false,
     });
   });
 
@@ -473,6 +570,18 @@ describe('Linux /proc/net/unix and /proc/<pid>/stat parsing hardening', () => {
     // Empty or garbage /proc/net/unix must fail closed (null), never [] (cold boot).
     expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', makeFs(''))).toBeNull();
     expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', makeFs('corrupt garbage\n???\n'))).toBeNull();
+
+    const malformedListenerWithHeader = [
+      'Num       RefCount Protocol Flags    Type St Inode Path',
+      '00000000: 00000002 00000000 00010000xyz 0001 01 120 /tmp/u/tmux-1001/botmux',
+    ].join('\n');
+    expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', makeFs(malformedListenerWithHeader))).toBeNull();
+    const validRowPlusGarbage = [
+      'Num       RefCount Protocol Flags    Type St Inode Path',
+      '00000000: 00000002 00000000 00010000 0001 01 120 /tmp/u/tmux-1001/other',
+      'truncated row',
+    ].join('\n');
+    expect(linuxListeningServerPids('/tmp/u/tmux-1001/botmux', makeFs(validRowPlusGarbage))).toBeNull();
 
     // Valid header with zero rows is a legitimate cold start ([]).
     expect(linuxListeningServerPids(

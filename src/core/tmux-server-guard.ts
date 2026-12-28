@@ -82,27 +82,21 @@ import {
   type TmuxVersion,
 } from '../setup/ensure-tmux.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
+import { isValidTmuxSocketName } from '../adapters/backend/tmux-socket.js';
 import { darwinReadProcessStartIdentity } from '../utils/darwin-libproc.js';
 
 /**
  * Strict validation for tmux `-L <socket-name>` labels.
  *
  * Allows `undefined` or `""` (meaning tmux's default socket name `'default'`).
- * Any non-empty label must be a single, safe path segment: no path separators,
- * NUL bytes, whitespace/control characters, `.` / `..`, or leading `-` (which
- * could be mistaken for a CLI option). Throws `RangeError` on invalid input.
+ * Any non-empty label must satisfy the shared socket-name contract: a plain,
+ * bounded single path segment (no separators, whitespace, `.` or `..`). A
+ * leading `-` is valid: execFile passes the label as the argument consumed by
+ * `-L`, not as another option. Throws `RangeError` on invalid input.
  */
 export function validateTmuxSocketName(socketName?: string): string | undefined {
   if (socketName === undefined || socketName === '') return undefined;
-  if (typeof socketName !== 'string') {
-    throw new RangeError('Invalid tmux socket name: expected a string');
-  }
-  if (
-    socketName === '.'
-    || socketName === '..'
-    || socketName.startsWith('-')
-    || /[/\\\s\x00-\x1f\x7f]/.test(socketName)
-  ) {
+  if (typeof socketName !== 'string' || !isValidTmuxSocketName(socketName)) {
     throw new RangeError(`Invalid tmux socket name: ${JSON.stringify(socketName)}`);
   }
   return socketName;
@@ -113,7 +107,10 @@ const TMUX_GLOBAL_NO_ARG_FLAGS = new Set(['2', '8', 'C', 'D', 'h', 'l', 'N', 'q'
 const TMUX_GLOBAL_ARG_FLAGS = new Set(['c', 'f', 'L', 'S', 'T']);
 const NEW_SESSION_NO_ARG_FLAGS = new Set(['A', 'd', 'D', 'E', 'P', 'X']);
 const NEW_SESSION_ARG_FLAGS = new Set(['c', 'e', 'f', 'F', 'n', 's', 't', 'x', 'y']);
-const TMUX_FORMAT_TOKEN_RE = /^#\{[A-Za-z0-9_:,.-]+\}$/;
+const FLATTENED_GLOBAL_NO_ARG_FLAGS = new Set(['-2', '-8', '-N', '-u', '-U']);
+const FLATTENED_SESSION_IDENTITY_TOKENS = [
+  '#{pid}', '#{session_id}', '#{session_created}', '#{pane_id}', '#{pane_pid}',
+] as const;
 
 /** Split Linux `/proc/<pid>/cmdline` NUL-delimited bytes into exact argv elements. */
 export function parseLinuxCmdlineArgv(raw: string): string[] {
@@ -122,7 +119,7 @@ export function parseLinuxCmdlineArgv(raw: string): string[] {
   return trimmed.split('\0');
 }
 
-function parseTmuxNewSessionArgv(argv: readonly string[], flattened: boolean): boolean {
+function parseTmuxNewSessionArgv(argv: readonly string[]): boolean {
   if (argv.length < 2) return false;
   if (basename(argv[0] ?? '') !== 'tmux') return false;
 
@@ -161,7 +158,6 @@ function parseTmuxNewSessionArgv(argv: readonly string[], flattened: boolean): b
   while (i < argv.length) {
     const tok = argv[i]!;
     if (tok === '--' || !tok.startsWith('-') || tok === '-') break;
-    let parsedFormatFlag = false;
     for (let j = 1; j < tok.length; j += 1) {
       const ch = tok[j]!;
       if (NEW_SESSION_NO_ARG_FLAGS.has(ch)) continue;
@@ -175,24 +171,72 @@ function parseTmuxNewSessionArgv(argv: readonly string[], flattened: boolean): b
           value = argv[i]!;
         }
         if (ch === 's') sessionName = value;
-        if (ch === 'F') parsedFormatFlag = true;
         break;
       }
       return false;
     }
     i += 1;
-    // macOS `ps -o command=` flattens argv with spaces without quoting, which
-    // splits botmux's `-F "#{pid} #{session_id} ..."` format string into
-    // consecutive `#{...}` tokens. Consume only pure tmux format tokens here so
-    // real botmux servers stay recognized while shell commands still stop scanning.
-    if (flattened && parsedFormatFlag) {
-      while (i < argv.length && TMUX_FORMAT_TOKEN_RE.test(argv[i]!)) {
-        i += 1;
-      }
-    }
   }
 
   return sessionName !== null && BOTMUX_SESSION_NAME_RE.test(sessionName);
+}
+
+/**
+ * macOS `ps -o command=` has already lost the original argv boundaries. Do NOT
+ * run the generic option parser over its whitespace tokens: text inside `-n`,
+ * `-F`, or another argument could otherwise be reinterpreted as attached
+ * options. Instead accept only the canonical detached launch prefix botmux
+ * itself emits (including its one exact identity format). Every botmux boot
+ * site uses `-d … -s … -x … -y …`; unknown or ambiguous shapes fail closed.
+ * Linux uses exact NUL-delimited argv and the generic parser above instead.
+ */
+function parseFlattenedBotmuxTmuxArgv(argv: readonly string[]): boolean {
+  if (argv.length < 2 || basename(argv[0] ?? '') !== 'tmux') return false;
+  let i = 1;
+  while (i < argv.length && argv[i] !== 'new-session' && argv[i] !== 'new') {
+    const tok = argv[i]!;
+    if (FLATTENED_GLOBAL_NO_ARG_FLAGS.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if ((tok === '-L' || tok === '-S') && i + 1 < argv.length) {
+      const value = argv[i + 1]!;
+      if (tok === '-L' && !isValidTmuxSocketName(value)) return false;
+      if (tok === '-S' && !value.startsWith('/')) return false;
+      i += 2;
+      continue;
+    }
+    return false;
+  }
+  const subcommand = argv[i];
+  if (subcommand !== 'new-session' && subcommand !== 'new') return false;
+  i += 1;
+
+  if (argv[i] !== '-d') return false;
+  i += 1;
+  if (argv[i] === '-P') {
+    i += 1;
+    if (argv[i] !== '-F') return false;
+    i += 1;
+    for (const token of FLATTENED_SESSION_IDENTITY_TOKENS) {
+      if (argv[i] !== token) return false;
+      i += 1;
+    }
+  }
+  if (argv[i] !== '-s') return false;
+  i += 1;
+  const sessionName = argv[i];
+  if (!sessionName || !BOTMUX_SESSION_NAME_RE.test(sessionName)) return false;
+  i += 1;
+  if (argv[i] !== '-x' || !/^[1-9]\d*$/.test(argv[i + 1] ?? '')) return false;
+  i += 2;
+  if (argv[i] !== '-y' || !/^[1-9]\d*$/.test(argv[i + 1] ?? '')) return false;
+  i += 2;
+  if (argv[i] === '-e') {
+    if (!/^BOTMUX_CODEX_INSTANCE_BINDING=\S+$/.test(argv[i + 1] ?? '')) return false;
+    i += 2;
+  }
+  return i === argv.length || argv[i] === '--' || argv[i] === ';';
 }
 
 /**
@@ -205,11 +249,11 @@ function parseTmuxNewSessionArgv(argv: readonly string[], flattened: boolean): b
  */
 export function argvCarriesBotmuxSession(cmd: string | readonly string[]): boolean {
   if (typeof cmd !== 'string') {
-    return parseTmuxNewSessionArgv(cmd, false);
+    return parseTmuxNewSessionArgv(cmd);
   }
   const trimmed = cmd.trim();
   if (!trimmed) return false;
-  return parseTmuxNewSessionArgv(trimmed.split(/\s+/), true);
+  return parseFlattenedBotmuxTmuxArgv(trimmed.split(/\s+/));
 }
 
 function systemPsBin(): string | undefined {
@@ -468,16 +512,25 @@ export interface UnixListenerRow { inode: string; path: string; listening: boole
 
 const PROC_NET_UNIX_ROW_RE = /^\s*\S+\s+\S+\s+\S+\s+([0-9a-fA-F]+)\s+(\S+)\s+(\S+)\s+([1-9]\d*)(?:\s+(.*))?$/;
 
-/** Parse /proc/net/unix. Columns: Num RefCount Protocol Flags Type St Inode Path. */
-export function parseProcNetUnix(text: string): UnixListenerRow[] {
+interface ProcNetUnixParseResult {
+  rows: UnixListenerRow[];
+  /** Any non-empty row the parser could not understand makes the census incomplete. */
+  malformed: boolean;
+}
+
+function parseProcNetUnixResult(text: string): ProcNetUnixParseResult {
   const rows: UnixListenerRow[] = [];
+  let malformed = false;
   const lines = text.split('\n');
   const firstLine = (lines[0] ?? '').replace(/\r$/, '');
   for (const rawLine of lines.slice(/^\s*Num\b/.test(firstLine) ? 1 : 0)) {
     const cleaned = rawLine.replace(/\r$/, '').trimEnd();
     if (!cleaned) continue;
     const match = PROC_NET_UNIX_ROW_RE.exec(cleaned);
-    if (!match) continue;
+    if (!match) {
+      malformed = true;
+      continue;
+    }
     const flagsHex = match[1]!;
     const type = match[2]!;
     const state = match[3]!;
@@ -485,10 +538,18 @@ export function parseProcNetUnix(text: string): UnixListenerRow[] {
     const path = match[5] ?? '';
     if (type !== '0001') continue;
     const flags = parseInt(flagsHex, 16);
-    if (!Number.isSafeInteger(flags)) continue;
+    if (!Number.isSafeInteger(flags)) {
+      malformed = true;
+      continue;
+    }
     rows.push({ inode, path, listening: state === '01' && (flags & UNIX_LISTEN_FLAGS) === UNIX_LISTEN_FLAGS });
   }
-  return rows;
+  return { rows, malformed };
+}
+
+/** Parse /proc/net/unix. Columns: Num RefCount Protocol Flags Type St Inode Path. */
+export function parseProcNetUnix(text: string): UnixListenerRow[] {
+  return parseProcNetUnixResult(text).rows;
 }
 
 /**
@@ -522,10 +583,12 @@ export function linuxListeningServerPids(
   try { table = fs.readFileSync('/proc/net/unix', 'utf8'); } catch { return null; }
   const firstLine = (table.split('\n', 1)[0] ?? '').replace(/\r$/, '');
   const hasHeader = /^\s*Num\b/.test(firstLine);
-  const rows = parseProcNetUnix(table);
-  // Fail closed if /proc/net/unix is empty or unrecognizable: never treat a
-  // corrupt/truncated table read as "zero listeners".
-  if (!hasHeader && rows.length === 0) return null;
+  const parsed = parseProcNetUnixResult(table);
+  const { rows } = parsed;
+  // Fail closed if /proc/net/unix is empty, has any malformed non-empty row,
+  // or is otherwise unrecognizable: never turn an incomplete table read into
+  // "zero listeners" merely because its header survived.
+  if (parsed.malformed || (!hasHeader && rows.length === 0)) return null;
   const listeningInodes = new Set<string>();
   for (const row of rows) {
     if (row.listening && spellings.has(row.path)) listeningInodes.add(row.inode);
@@ -580,9 +643,10 @@ export interface LsofListenerResult {
   pids: number[];
   /**
    * True when the output had at least one recognizable lsof -F process/name
-   * record (`p<pid>` + `n…`). FALSE means the dialect produced no parseable
-   * structure at all (unknown/older/newer lsof, garbage) — the caller must
-   * treat that census as UNREADABLE (null) and wait, not as "zero listeners".
+   * record (`p<pid>` + `n…`) and no malformed process record. FALSE means the
+   * dialect produced no parseable structure at all OR the census is incomplete
+   * (unknown/older/newer lsof, garbage, invalid/truncated records) — the caller
+   * must treat that census as UNREADABLE (null) and wait, not as "zero listeners".
    * A parseable run that simply has no socket at THIS path still yields
    * recognized=true with an empty pid list (a valid cold/residual-file read).
    */
@@ -608,6 +672,7 @@ export function parseLsofListenerResult(stdout: string, socketPath: string): Lso
   const pids = new Set<number>();
   let pid: number | null = null;
   let recognized = false;
+  let malformed = false;
   for (const rawLine of stdout.split('\n')) {
     const line = rawLine.replace(/\r$/, '');
     if (line.startsWith('p')) {
@@ -616,9 +681,14 @@ export function parseLsofListenerResult(stdout: string, socketPath: string): Lso
         const n = Number(pidText);
         pid = Number.isSafeInteger(n) && n > 0 ? n : null;
       } else {
-        // Invalid `p` record MUST clear the previous pid so subsequent `n`
-        // records cannot be misattributed to an unrelated prior process.
         pid = null;
+      }
+      if (pid === null) {
+        // One malformed process record makes the whole census incomplete. An
+        // earlier valid pair proves the dialect, not that the remaining output
+        // is complete; returning a recognized empty list here would cold-boot
+        // beside the unparseable listener.
+        malformed = true;
       }
     } else if (line.startsWith('n') && pid !== null) {
       // Only a paired `p<pid>` + `n…` record confirms a recognizable lsof -F
@@ -630,6 +700,7 @@ export function parseLsofListenerResult(stdout: string, socketPath: string): Lso
       if (!name.startsWith('->') && spellings.has(name)) pids.add(pid);
     }
   }
+  if (malformed) return { pids: [], recognized: false };
   return { pids: [...pids], recognized };
 }
 
@@ -889,22 +960,12 @@ export function recoverNewestBotmuxSocket(
   if (!Number.isSafeInteger(expectedPid) || expectedPid <= 1) return false;
 
   const census = seam.listeningServerPids ?? listeningServersOnPath;
-  const rawIsBotmuxListener = seam.isBotmuxListener ?? ((pid: number) => procIsBotmuxListener(pid, platform));
-  const rawStartTicks = seam.startTicks ?? ((pid: number) => procStartTicks(pid, platform));
-  const botmuxCache = new Map<number, boolean>();
-  const ticksCache = new Map<number, number | null>();
-  const isBotmuxListener = (pid: number): boolean => {
-    if (botmuxCache.has(pid)) return botmuxCache.get(pid)!;
-    const result = rawIsBotmuxListener(pid);
-    botmuxCache.set(pid, result);
-    return result;
-  };
-  const startTicks = (pid: number): number | null => {
-    if (ticksCache.has(pid)) return ticksCache.get(pid)!;
-    const result = rawStartTicks(pid);
-    ticksCache.set(pid, result);
-    return result;
-  };
+  // Identity reads are deliberately NOT memoized across selection phases. The
+  // final selection and signal must observe a fresh fingerprint/generation: a
+  // cached "botmux" result could otherwise pair a reused PID with its previous
+  // process identity after the original server exits.
+  const isBotmuxListener = seam.isBotmuxListener ?? ((pid: number) => procIsBotmuxListener(pid, platform));
+  const startTicks = seam.startTicks ?? ((pid: number) => procStartTicks(pid, platform));
   const recreate = seam.recreateSocket ?? ((pid) => { process.kill(pid, 'SIGUSR1'); });
   const filePresentNow = seam.socketFilePresent
     ?? (() => {
@@ -918,6 +979,7 @@ export function recoverNewestBotmuxSocket(
 
   const chosenTicks = startTicks(expectedPid);
   const validChosenTicks = chosenTicks !== null && Number.isSafeInteger(chosenTicks) && chosenTicks >= 0;
+  const requiresGenerationProof = seam.requireStartTicks === true || seam.expectedStartTicks !== undefined;
   if (seam.requireStartTicks && !validChosenTicks) return false;
   if (seam.expectedStartTicks !== undefined) {
     if (
@@ -934,6 +996,12 @@ export function recoverNewestBotmuxSocket(
   if (newestBotmuxListener(fresh, isBotmuxListener, startTicks, {
     requireUnique: platform === 'darwin',
   }) !== expectedPid) return false;
+
+  // Re-read the expected process after all candidate scans, immediately before
+  // the final path check and signal. The first proof is not a final proof: the
+  // original server may have exited and its PID may have been reused meanwhile.
+  if (!isBotmuxListener(expectedPid)) return false;
+  if (requiresGenerationProof && startTicks(expectedPid) !== chosenTicks) return false;
 
   // Narrow the TOCTOU window: re-verify ENOENT immediately before sending
   // SIGUSR1, after potentially slow fingerprint / start-time probes complete.
