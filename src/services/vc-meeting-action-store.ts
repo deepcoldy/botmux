@@ -17,6 +17,7 @@ import {
   openSync,
   readFileSync,
   readdirSync,
+  renameSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -242,6 +243,20 @@ function meetingFileName(scope: VcMeetingActionScope): string {
   return `${safeFilePrefix(scope.listenerAppId)}__${safeFilePrefix(scope.meetingId)}__${scopeDigest(scope)}.json`;
 }
 
+// Ledger files released in v3.86.0–v3.95.0 used this non-injective, unbounded
+// naming scheme. Keep read/migration compatibility until at least v3.98.0.
+function legacySafeFileToken(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9._-]/g, (ch) => `%${ch.charCodeAt(0).toString(16)}`);
+}
+
+function legacyMeetingFileName(scope: VcMeetingActionScope): string {
+  return `${legacySafeFileToken(scope.listenerAppId)}__${legacySafeFileToken(scope.meetingId)}.json`;
+}
+
+function meetingFileNameMatchesScope(fileName: string, scope: VcMeetingActionScope): boolean {
+  return fileName === meetingFileName(scope) || fileName === legacyMeetingFileName(scope);
+}
+
 function createNullProtoActions(
   source?: Record<string, VcMeetingActionRecord>,
 ): Record<string, VcMeetingActionRecord> {
@@ -444,7 +459,7 @@ function assertRegularTargetIfExists(fp: string): void {
   }
 }
 
-function readRegularFileUtf8(fp: string): string | undefined {
+function readRegularFileUtf8(fp: string, nameTooLongAsMissing = false): string | undefined {
   const flags = constants.O_RDONLY
     | (process.platform === 'win32'
       ? 0
@@ -453,7 +468,10 @@ function readRegularFileUtf8(fp: string): string | undefined {
   try {
     fd = openSync(fp, flags);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    const code = (err as NodeJS.ErrnoException).code;
+    // A legacy name that cannot be represented by this filesystem cannot hold
+    // a released ledger either; do not reintroduce ENAMETOOLONG for new scopes.
+    if (code === 'ENOENT' || (nameTooLongAsMissing && code === 'ENAMETOOLONG')) return undefined;
     throw new Error(
       `vc meeting action ledger is unreadable at ${fp}: ${err instanceof Error ? err.message : String(err)}`,
     );
@@ -513,7 +531,7 @@ function parseAndValidateState(
       scope.listenerAppId !== expectedScope.listenerAppId
       || scope.meetingId !== expectedScope.meetingId
     ))
-    || basename(fp) !== meetingFileName(scope)
+    || !meetingFileNameMatchesScope(basename(fp), scope)
   ) {
     throw new Error(`vc meeting action ledger binding/schema mismatch at ${fp}`);
   }
@@ -534,13 +552,47 @@ function parseAndValidateState(
   };
 }
 
-function readStateFile(dataDir: string, scope: VcMeetingActionScope): VcMeetingActionStateFile | undefined {
+/**
+ * Read the current ledger, falling back to its released pre-digest filename.
+ * `migrateLegacy` requires the caller to hold the current file's per-scope lock.
+ */
+function readStateFile(
+  dataDir: string,
+  scope: VcMeetingActionScope,
+  migrateLegacy = false,
+): VcMeetingActionStateFile | undefined {
   const dir = assertSafeLedgerDir(dataDir, false);
   if (!dir) return undefined;
   const fp = join(dir, meetingFileName(scope));
   const rawText = readRegularFileUtf8(fp);
-  if (rawText === undefined) return undefined;
-  return parseAndValidateState(rawText, fp, scope);
+  if (rawText !== undefined) return parseAndValidateState(rawText, fp, scope);
+
+  const legacyFp = join(dir, legacyMeetingFileName(scope));
+  if (legacyFp === fp) return undefined;
+  const legacyRawText = readRegularFileUtf8(legacyFp, true);
+  if (legacyRawText === undefined) {
+    // A locked writer may have completed the rename after our current-path
+    // miss. Re-check the destination before reporting the action as absent.
+    const currentRawText = readRegularFileUtf8(fp);
+    return currentRawText === undefined ? undefined : parseAndValidateState(currentRawText, fp, scope);
+  }
+  const legacyState = parseAndValidateState(legacyRawText, legacyFp, scope);
+  if (!migrateLegacy) return legacyState;
+
+  // Rename preserves the durable record bytes and inode. Keep the legacy file
+  // untouched when a current file exists; read above already gives it priority.
+  assertRegularTargetIfExists(legacyFp);
+  try {
+    renameSync(legacyFp, fp);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    // Another migrator may have completed between our read and rename. Never
+    // manufacture an empty ledger or overwrite that winner with stale state.
+    const currentRawText = readRegularFileUtf8(fp);
+    if (currentRawText === undefined) throw err;
+    return parseAndValidateState(currentRawText, fp, scope);
+  }
+  return legacyState;
 }
 
 function newStateFile(scope: VcMeetingActionScope, now: number): VcMeetingActionStateFile {
@@ -584,7 +636,7 @@ function mutateState<T>(
   if (!dir) return fn(undefined).result;
   const fp = join(dir, meetingFileName(scope));
   return withFileLockSync(fp, () => {
-    let state = readStateFile(dataDir, scope);
+    let state = readStateFile(dataDir, scope, true);
     if (!state && createIfMissing) state = newStateFile(scope, now);
     const { result, write } = fn(state);
     if (write) writeStateFile(dataDir, fp, write, now);
@@ -1116,27 +1168,41 @@ export function listVcMeetingActions(
     .map(cloneRecord);
 }
 
-/** Enumerate durable meeting scopes so daemon boot can reconcile every ledger. */
-export function listVcMeetingActionScopes(dataDir: string): VcMeetingActionScope[] {
-  const dir = assertSafeLedgerDir(dataDir, false);
-  if (!dir) return [];
-  const scopes: VcMeetingActionScope[] = [];
+function scanVcMeetingActionScopes(dir: string, retryLegacyRename: boolean): VcMeetingActionScope[] {
+  const byScope = new Map<string, VcMeetingActionScope>();
   for (const name of readdirSync(dir).filter((entry) => entry.endsWith('.json')).sort()) {
     const fp = join(dir, name);
     const rawText = readRegularFileUtf8(fp);
     if (rawText === undefined) {
+      if (retryLegacyRename) {
+        const rescanned = scanVcMeetingActionScopes(dir, false);
+        // A concurrent legacy→current rename removes a name from the previous
+        // readdir. Accept only when the replacement explains that disappearance;
+        // an unrelated deletion remains a visible fail-closed scan error.
+        if (rescanned.some((scope) =>
+          meetingFileName(scope) !== name && legacyMeetingFileName(scope) === name
+        )) return rescanned;
+      }
       throw new Error(`vc meeting action ledger is unreadable at ${fp}: file disappeared during scan`);
     }
     // Single-read parse + full validation proves filename, schema, and every record bind to scope.
     const state = parseAndValidateState(rawText, fp);
-    scopes.push({
+    const scope = {
       listenerAppId: state.listenerAppId,
       meetingId: state.meetingId,
-    });
+    };
+    const key = canonicalJson(scope);
+    byScope.set(key, scope);
   }
-  return scopes.sort(
+  return [...byScope.values()].sort(
     (a, b) => a.listenerAppId.localeCompare(b.listenerAppId) || a.meetingId.localeCompare(b.meetingId),
   );
+}
+
+/** Enumerate durable meeting scopes so daemon boot can reconcile every ledger. */
+export function listVcMeetingActionScopes(dataDir: string): VcMeetingActionScope[] {
+  const dir = assertSafeLedgerDir(dataDir, false);
+  return dir ? scanVcMeetingActionScopes(dir, true) : [];
 }
 
 /**

@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
+  copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -13,6 +15,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   approveAndClaimVcMeetingAction,
@@ -33,6 +36,7 @@ import {
   type VcMeetingActionRef,
   type VcMeetingActionScope,
 } from '../src/services/vc-meeting-action-store.js';
+import { nodeTsRunnerPrefix } from './helpers/ts-runner.js';
 
 const LISTENER = 'cli_listener';
 const MEETING = 'meeting-1';
@@ -74,6 +78,26 @@ function singleLedgerFile(dataDir: string): string {
   const files = readdirSync(actionDir).filter((name) => name.endsWith('.json'));
   expect(files).toHaveLength(1);
   return join(actionDir, files[0]!);
+}
+
+// External on-disk format used by released v3.86.0–v3.95.0 ledgers. Keep this
+// fixture independent from the current digest-based naming implementation.
+function legacyLedgerFileName(scope: VcMeetingActionScope): string {
+  const token = (raw: string) => raw.replace(
+    /[^A-Za-z0-9._-]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16)}`,
+  );
+  return `${token(scope.listenerAppId)}__${token(scope.meetingId)}.json`;
+}
+
+function moveSingleLedgerToLegacyName(
+  dataDir: string,
+  scope: VcMeetingActionScope,
+): { currentFp: string; legacyFp: string } {
+  const currentFp = singleLedgerFile(dataDir);
+  const legacyFp = join(dataDir, 'vc-meeting-actions', legacyLedgerFileName(scope));
+  renameSync(currentFp, legacyFp);
+  return { currentFp, legacyFp };
 }
 
 describe('vc meeting action store hardening', () => {
@@ -264,6 +288,99 @@ describe('vc meeting action store hardening', () => {
       renameSync(fp, join(dir, 'vc-meeting-actions', 'renamed_tampered.json'));
       expect(() => listVcMeetingActionScopes(dir)).toThrow(/binding\/schema mismatch/);
     });
+  });
+
+  describe('released legacy ledger filename compatibility', () => {
+    it('reads, lists, migrates, and repeatedly reconciles a legacy ledger without rewriting its bytes', () => {
+      const scope: VcMeetingActionScope = { listenerAppId: LISTENER, meetingId: MEETING };
+      const requested = expectRecord(beginVcMeetingAction(dir, action(), 100));
+      const attempting = expectRecord(beginVcMeetingAction(dir, action({
+        source: { kind: 'delivery', key: 'legacy-attempting', deliverySeq: 10 },
+      }), 110));
+      expect(claimVcMeetingActionAttempt(dir, ref(attempting), 120)).toMatchObject({ kind: 'claimed' });
+      const { currentFp, legacyFp } = moveSingleLedgerToLegacyName(dir, scope);
+      const legacyBytes = readFileSync(legacyFp);
+      const legacyStat = statSync(legacyFp);
+
+      // Read-only callers accept the old name but leave migration to a locked writer.
+      expect(findVcMeetingAction(dir, scope, requested.actionId)).toMatchObject({ status: 'requested' });
+      expect(findVcMeetingAction(dir, scope, attempting.actionId)).toMatchObject({ status: 'attempting' });
+      expect(listVcMeetingActions(dir, scope)).toHaveLength(2);
+      expect(listVcMeetingActionScopes(dir)).toEqual([scope]);
+      expect(existsSync(currentFp)).toBe(false);
+      expect(readFileSync(legacyFp)).toEqual(legacyBytes);
+
+      const firstBoot = reconcileVcMeetingActionsOnBoot(dir, scope, 200);
+      expect(firstBoot.providerAttempts.map((item) => item.actionId)).toEqual([attempting.actionId]);
+      expect(firstBoot.approvalCards).toEqual([]);
+      expect(firstBoot.terminalizedUnknown).toEqual([]);
+      expect(firstBoot.terminalizedExpired).toEqual([]);
+      expect(existsSync(legacyFp)).toBe(false);
+      expect(readFileSync(currentFp)).toEqual(legacyBytes);
+      if (isPosix) {
+        // A real rename preserves identity; an atomic-write rewrite would not.
+        expect(statSync(currentFp).dev).toBe(legacyStat.dev);
+        expect(statSync(currentFp).ino).toBe(legacyStat.ino);
+      }
+
+      const secondBoot = reconcileVcMeetingActionsOnBoot(dir, scope, 300);
+      expect(secondBoot.providerAttempts.map((item) => item.actionId)).toEqual([attempting.actionId]);
+      expect(secondBoot.terminalizedUnknown).toEqual([]);
+      expect(secondBoot.terminalizedExpired).toEqual([]);
+      expect(readFileSync(currentFp)).toEqual(legacyBytes);
+      expect(beginVcMeetingAction(dir, action(), 400)).toMatchObject({
+        kind: 'existing',
+        record: { actionId: requested.actionId },
+      });
+      expect(listVcMeetingActions(dir, scope)).toHaveLength(2);
+    });
+
+    it('deduplicates coexisting legacy/current names and reconciles only the current state', () => {
+      const scope: VcMeetingActionScope = { listenerAppId: LISTENER, meetingId: MEETING };
+      const record = expectRecord(beginVcMeetingAction(dir, action(), 100));
+      expect(claimVcMeetingActionAttempt(dir, ref(record), 110)).toMatchObject({ kind: 'claimed' });
+      const currentFp = singleLedgerFile(dir);
+      const legacyFp = join(dir, 'vc-meeting-actions', legacyLedgerFileName(scope));
+      copyFileSync(currentFp, legacyFp);
+
+      // The stale legacy copy still says attempting; current state is terminal.
+      expect(finishVcMeetingAction(dir, ref(record), { status: 'succeeded' }, 120)).toMatchObject({
+        kind: 'updated',
+      });
+      expect(listVcMeetingActionScopes(dir)).toEqual([scope]);
+      const recovered = reconcileVcMeetingActionsOnBoot(dir, scope, 200);
+      expect(recovered.providerAttempts).toEqual([]);
+      expect(recovered.approvalCards).toEqual([]);
+      expect(recovered.terminalizedUnknown).toEqual([]);
+      expect(recovered.terminalizedExpired).toEqual([]);
+      expect(findVcMeetingAction(dir, scope, record.actionId)).toMatchObject({ status: 'succeeded' });
+      expect(existsSync(legacyFp)).toBe(true);
+    });
+
+    it('validates legacy file content against the requested scope despite historical name collisions', () => {
+      const scopeA: VcMeetingActionScope = { listenerAppId: 'app_', meetingId: 'm1' };
+      const scopeB: VcMeetingActionScope = { listenerAppId: 'app', meetingId: '_m1' };
+      expect(legacyLedgerFileName(scopeA)).toBe(legacyLedgerFileName(scopeB));
+      const record = expectRecord(beginVcMeetingAction(dir, action({ ...scopeA }), 100));
+      moveSingleLedgerToLegacyName(dir, scopeA);
+
+      expect(findVcMeetingAction(dir, scopeA, record.actionId)).toMatchObject({ actionId: record.actionId });
+      expect(() => findVcMeetingAction(dir, scopeB, record.actionId)).toThrow(/binding\/schema mismatch/);
+      expect(listVcMeetingActionScopes(dir)).toEqual([scopeA]);
+    });
+
+    it.each(['read-recheck', 'scan-retry', 'migrate-enoent'] as const)(
+      'recovers when a concurrent legacy rename interleaves at %s',
+      (mode) => {
+        const { command, prefixArgs } = nodeTsRunnerPrefix();
+        const fixture = fileURLToPath(new URL('./fixtures/vc-meeting-action-legacy-race.ts', import.meta.url));
+        const stdout = execFileSync(command, [...prefixArgs, fixture, mode], {
+          encoding: 'utf8',
+          timeout: 20_000,
+        });
+        expect(JSON.parse(stdout)).toEqual({ mode, recovered: true });
+      },
+    );
   });
 
   describe('prototype-chain key confusion protection', () => {
