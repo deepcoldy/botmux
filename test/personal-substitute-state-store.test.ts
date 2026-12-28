@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,7 +20,7 @@ import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const OUTBOUND_SENDER = { sender_type: 'user', sender_id: { open_id: 'ou_owner' } };
-function outboundEvent(content: string, createTime: string | null = String(NOW), chatId = 'oc_1', mentions?: unknown[]) {
+function outboundEvent(content: string, createTime: string | null = String(NOW), chatId = 'oc_1', mentions?: any[]) {
   return {
     message_type: 'post', chat_id: chatId, content,
     ...(createTime === null ? {} : { create_time: createTime }),
@@ -326,5 +326,105 @@ describe('personal substitute per-chat state store', () => {
     setPersonalSubstituteChatPaused('cli_a', 'oc_1', true);
     writeFileSync(join(dir, 'personal-substitute-state.json'), '{broken');
     expect(isPersonalSubstituteChatPaused('cli_a', 'oc_1')).toBe(true);
+  });
+
+  it('ignores outbound evidence with an empty request id or no routable chat', () => {
+    const content = outboundPost('guarded');
+    notePersonalSubstituteOwnerOutbound('cli_a', '', 'text', JSON.stringify({ text: 'guarded' }), ['oc_1']);
+    notePersonalSubstituteOwnerOutbound('cli_a', 'req-no-chat', 'post', content, []);
+    notePersonalSubstituteOwnerOutbound('cli_a', 'req-blank-chat', 'post', content, ['   ']);
+    // The writer no-ops before mutation: no store file (and hence no poison) is created.
+    expect(existsSync(join(dir, 'personal-substitute-state.json'))).toBe(false);
+    expect(isPersonalSubstituteOwnerOutboundEcho(
+      'cli_a', outboundEvent(content), OUTBOUND_SENDER,
+    )).toBe(false);
+    expect(() => isPersonalSubstituteChatPaused('cli_a', 'oc_1')).not.toThrow();
+  });
+
+  it('cold read drops a malformed outbox entry without invalidating the whole store', () => {
+    // Write the poisoned file directly: any in-process read before the child
+    // would populate lastValid and mask normalize() behavior.
+    writeFileSync(join(dir, 'personal-substitute-state.json'), JSON.stringify({
+      paused: { cli_a: ['oc_1'] },
+      ownerOutbox: {
+        cli_a: {
+          'bad-empty-chats': {
+            chatIds: [], msgType: 'text', contentKey: '"never"', createdAt: NOW,
+          },
+          'good-text': {
+            chatIds: ['oc_1'], msgType: 'text', contentKey: JSON.stringify('heal'),
+            createdAt: NOW, owner: { openId: 'ou_owner' },
+          },
+        },
+      },
+    }));
+
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import { isPersonalSubstituteChatPaused, isPersonalSubstituteOwnerOutboundEcho } from './src/services/personal-substitute-state-store.js';
+      const paused = isPersonalSubstituteChatPaused('cli_a', 'oc_1');
+      const echo = isPersonalSubstituteOwnerOutboundEcho('cli_a', {
+        msg_type: 'text', chat_id: 'oc_1',
+        content: JSON.stringify({ text: 'heal' }), create_time: String(${NOW}),
+      }, { sender_type: 'user', sender_id: { open_id: 'ou_owner' } });
+      console.log(JSON.stringify({ paused, echo }));
+    `, { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: dir }, encoding: 'utf8' });
+
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim())).toEqual({ paused: true, echo: true });
+  });
+
+  it('cold read drops an entry with malformed mention aliases while keeping paused and valid entries', () => {
+    // Direct file write: no in-process read may populate lastValid before the child.
+    const textKey = (text: string) => JSON.stringify(text);
+    writeFileSync(join(dir, 'personal-substitute-state.json'), JSON.stringify({
+      paused: { cli_a: ['oc_1'] },
+      ownerOutbox: {
+        cli_a: {
+          'bad-null-aliases': {
+            chatIds: ['oc_bad_null'], msgType: 'text', contentKey: textKey('null-alias'),
+            createdAt: NOW, owner: { openId: 'ou_owner' }, mentionAliases: null,
+          },
+          'bad-array-aliases': {
+            chatIds: ['oc_bad_arr'], msgType: 'text', contentKey: textKey('array-alias'),
+            createdAt: NOW, owner: { openId: 'ou_owner' }, mentionAliases: [],
+          },
+          'bad-value-aliases': {
+            chatIds: ['oc_bad_val'], msgType: 'text', contentKey: textKey('value-alias'),
+            createdAt: NOW, owner: { openId: 'ou_owner' },
+            mentionAliases: { ou_x: 'not-an-array' },
+          },
+          'good-text': {
+            chatIds: ['oc_1'], msgType: 'text', contentKey: textKey('heal'),
+            createdAt: NOW, owner: { openId: 'ou_owner' },
+          },
+        },
+      },
+    }));
+
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import { isPersonalSubstituteChatPaused, isPersonalSubstituteOwnerOutboundEcho } from './src/services/personal-substitute-state-store.js';
+      const sender = { sender_type: 'user', sender_id: { open_id: 'ou_owner' } };
+      const echo = (chatId, text) => isPersonalSubstituteOwnerOutboundEcho('cli_a', {
+        msg_type: 'text', chat_id: chatId,
+        content: JSON.stringify({ text }), create_time: String(${NOW}),
+      }, sender);
+      const result = {
+        paused: isPersonalSubstituteChatPaused('cli_a', 'oc_1'),
+        nullAliasEcho: echo('oc_bad_null', 'null-alias'),
+        arrayAliasEcho: echo('oc_bad_arr', 'array-alias'),
+        valueAliasEcho: echo('oc_bad_val', 'value-alias'),
+        goodEcho: echo('oc_1', 'heal'),
+      };
+      console.log(JSON.stringify(result));
+    `, { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: dir }, encoding: 'utf8' });
+
+    expect(child.status, child.stderr).toBe(0);
+    expect(JSON.parse(child.stdout.trim())).toEqual({
+      paused: true,
+      nullAliasEcho: false,
+      arrayAliasEcho: false,
+      valueAliasEcho: false,
+      goodEcho: true,
+    });
   });
 });
