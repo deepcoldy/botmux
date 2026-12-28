@@ -531,7 +531,9 @@ import {
   claimOwnerlessProjectSource,
   getProjectAttachmentSource,
   localClaimOwnerlessProjectSource,
+  localConsumeOwnerlessProjectSourceClaim,
   localProjectAttachmentSource,
+  localRollbackOwnerlessProjectSourceClaim,
   projectHumanCallerKey,
   projectSessionOwnerKey,
   projectWorkstreamAttachments,
@@ -550,6 +552,7 @@ import { readProjectAttachmentRecord } from '../services/project-workstream-atta
 import { deriveImportWorkstreamTitle } from '../im/lark/project-import-card.js';
 import {
   configureProjectImportCardHostHooks,
+  isProjectImportClaimAuthorityValid,
   publishOrRefreshProjectImportCard,
   refreshProjectImportCardOnRename,
   refreshProjectImportCardsForChat,
@@ -6235,6 +6238,32 @@ ipcRoute('POST', '/api/project-workstream/source', async (req, res) => {
     : jsonRes(res, 404, { ok: false, error: 'source_session_unavailable' });
 });
 
+/** A source-owning peer revalidates a card click on the coordinator immediately
+ * before committing an ownerless claim. The opaque snapshot never grants new
+ * authority: it must exactly match the coordinator's freshly rebuilt state. */
+ipcRoute('POST', '/api/project-workstream/claim-authority', async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<Record<string, unknown>>(req, 8192).catch(() => undefined);
+  if (!body || body.claimantLarkAppId !== cachedLarkAppId
+    || typeof body.sourceLarkAppId !== 'string' || typeof body.sourceSessionId !== 'string'
+    || typeof body.chatId !== 'string' || typeof body.rootMessageId !== 'string'
+    || typeof body.claimantUnionId !== 'string' || typeof body.claimantOpenId !== 'string'
+    || typeof body.claimAuthoritySnapshot !== 'string' || body.via !== 'topic_card_confirm'
+    || (body.expectedRouteRevision !== undefined && (!Number.isSafeInteger(body.expectedRouteRevision) || Number(body.expectedRouteRevision) < 1))) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_workstream_claim_authority' });
+  }
+  const valid = isProjectImportClaimAuthorityValid({
+    dataDir: config.session.dataDir,
+    coordinatorAppId: body.claimantLarkAppId,
+    chatId: body.chatId,
+    sourceLarkAppId: body.sourceLarkAppId,
+    operatorOpenId: body.claimantOpenId,
+    operatorUnionId: body.claimantUnionId,
+    claimAuthoritySnapshot: body.claimAuthoritySnapshot,
+  });
+  return jsonRes(res, 200, { ok: true, valid });
+});
+
 ipcRoute('POST', '/api/project-workstream/claim-source', async (req, res) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   const body = await readJsonBody<Record<string, unknown>>(req, 8192).catch(() => undefined);
@@ -6243,12 +6272,51 @@ ipcRoute('POST', '/api/project-workstream/claim-source', async (req, res) => {
     || typeof body.claimantUnionId !== 'string' || typeof body.claimantLarkAppId !== 'string'
     || typeof body.claimantOpenId !== 'string'
     || (body.via !== 'human_turn_attach' && body.via !== 'topic_card_confirm')
+    || (body.claimAuthoritySnapshot !== undefined && (typeof body.claimAuthoritySnapshot !== 'string'
+      || !body.claimAuthoritySnapshot || body.claimAuthoritySnapshot.length > 4096))
+    || (body.claimId !== undefined && (typeof body.claimId !== 'string' || !/^[a-f0-9-]{36}$/u.test(body.claimId)))
     || (body.expectedRouteRevision !== undefined && (!Number.isSafeInteger(body.expectedRouteRevision) || Number(body.expectedRouteRevision) < 1))) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_workstream_source' });
   }
   const result = await localClaimOwnerlessProjectSource(body as unknown as ClaimOwnerlessProjectSourceInput);
   if (!result) return jsonRes(res, 404, { ok: false, error: 'source_session_unavailable' });
   return jsonRes(res, result.ok ? 200 : isProjectWorkstreamForbiddenError(result.error) ? 403 : 400, result);
+});
+
+ipcRoute('POST', '/api/project-workstream/rollback-claim', async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<Record<string, unknown>>(req, 8192).catch(() => undefined);
+  if (!body || body.sourceLarkAppId !== cachedLarkAppId || typeof body.sourceSessionId !== 'string'
+    || typeof body.chatId !== 'string' || typeof body.rootMessageId !== 'string'
+    || typeof body.claimantUnionId !== 'string' || typeof body.claimantLarkAppId !== 'string'
+    || typeof body.claimantOpenId !== 'string' || body.via !== 'topic_card_confirm'
+    || typeof body.claimId !== 'string' || !/^[a-f0-9-]{36}$/u.test(body.claimId)
+    || (body.expectedRouteRevision !== undefined && (!Number.isSafeInteger(body.expectedRouteRevision) || Number(body.expectedRouteRevision) < 1))) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_workstream_source' });
+  }
+  const result = await localRollbackOwnerlessProjectSourceClaim(
+    body as unknown as ClaimOwnerlessProjectSourceInput & { claimId: string },
+  );
+  if (!result) return jsonRes(res, 404, { ok: false, error: 'source_session_unavailable' });
+  return jsonRes(res, result.ok ? 200 : 409, result);
+});
+
+ipcRoute('POST', '/api/project-workstream/consume-claim', async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<Record<string, unknown>>(req, 8192).catch(() => undefined);
+  if (!body || body.sourceLarkAppId !== cachedLarkAppId || typeof body.sourceSessionId !== 'string'
+    || typeof body.chatId !== 'string' || typeof body.rootMessageId !== 'string'
+    || typeof body.claimantUnionId !== 'string' || typeof body.claimantLarkAppId !== 'string'
+    || typeof body.claimantOpenId !== 'string' || body.via !== 'topic_card_confirm'
+    || typeof body.claimId !== 'string' || !/^[a-f0-9-]{36}$/u.test(body.claimId)
+    || (body.expectedRouteRevision !== undefined && (!Number.isSafeInteger(body.expectedRouteRevision) || Number(body.expectedRouteRevision) < 1))) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_workstream_source' });
+  }
+  const result = await localConsumeOwnerlessProjectSourceClaim(
+    body as unknown as ClaimOwnerlessProjectSourceInput & { claimId: string },
+  );
+  if (!result) return jsonRes(res, 404, { ok: false, error: 'source_session_unavailable' });
+  return jsonRes(res, result.ok ? 200 : 409, result);
 });
 
 ipcRoute('POST', '/api/sessions/:sessionId/project-workstream', async (req, res, params) => {
@@ -10092,7 +10160,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/project', async (req, res, params) =>
       await refreshProjectImportCardsForChat({
         coordinatorAppId: ds.larkAppId,
         chatId: ds.chatId,
-      }).catch(() => undefined);
+      }, undefined, { drain: true }).catch(() => undefined);
     }
     return jsonRes(res, 200, { ok: true, project });
   } catch (error) {

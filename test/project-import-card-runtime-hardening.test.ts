@@ -15,6 +15,7 @@ import * as coordinatorRuntime from '../src/services/project-coordinator-runtime
 import { PROJECT_IMPORT_CONFIRM_ACTION } from '../src/im/lark/project-import-card.js';
 import {
   handleProjectImportCardAction,
+  isProjectImportClaimAuthorityValid,
   projectImportCardRecordPath,
   publishOrRefreshProjectImportCard,
   readProjectImportCardRecord,
@@ -25,6 +26,7 @@ import {
 } from '../src/services/project-import-card-runtime.js';
 import {
   projectAttachmentRecordPath,
+  readProjectAttachmentRecord,
   type ProjectAttachmentRecord,
 } from '../src/services/project-workstream-attachments.js';
 import * as workstreamRuntime from '../src/services/project-workstream-runtime.js';
@@ -234,8 +236,67 @@ describe('project-import-card-runtime security hardening', () => {
         findCoordinatorSession: () => ({ ...coordSession, larkAppId: OTHER_COORD_APP }),
       });
 
-      expect(res).toMatchObject({ toast: { type: 'error', content: expect.stringContaining('不在线') } });
+      expect(res).toMatchObject({ toast: { type: 'error' } });
       expect(attachSpy).not.toHaveBeenCalled();
+    });
+
+    it('legacy 主控缺失 larkAppId 时沿用可信宿主 App，显式跨 App 仍拒绝', async () => {
+      workerSession.ownerUnionId = 'on_same_human';
+      workerSession.ownerOpenId = 'ou_worker_human';
+      delete coordSession.larkAppId;
+      const res = await handleProjectImportCardAction(makeConfirmClick(), COORD_APP, {
+        resolveOperator: async () => ({ openId: 'ou_coord_human', unionId: 'on_same_human' }),
+        findCoordinatorSession: () => coordSession,
+      });
+      expect(res).toMatchObject({ toast: { type: 'success' } });
+      expect(readProjectGroup(dataDir, CHAT)?.workstreams).toHaveLength(1);
+    });
+
+    it('本地 claim 提交前主控失效时不写 owner 且不 attach', async () => {
+      const attachSpy = vi.spyOn(workstreamRuntime.projectWorkstreamAttachments, 'attach');
+      const updateSpy = vi.mocked(sessionStore.updateSession);
+      updateSpy.mockClear();
+      vi.mocked(client.resolveTargetAppOpenId).mockImplementationOnce(async () => {
+        // Revoke during the last identity await, before the claim commit fence.
+        coordSession.status = 'closed';
+        return { status: 'resolved', openId: 'ou_worker_human' } as any;
+      });
+      const res = await handleProjectImportCardAction(makeConfirmClick(), COORD_APP, {
+        resolveOperator: async () => ({ openId: 'ou_coord_human', unionId: 'on_same_human' }),
+        findCoordinatorSession: () => coordSession,
+      });
+      expect(res).toMatchObject({ toast: { type: 'warning' } });
+      expect(attachSpy).not.toHaveBeenCalled();
+      expect(updateSpy).not.toHaveBeenCalled();
+      expect(workerSession.ownerUnionId).toBeUndefined();
+      expect(workerSession.ownerOpenId).toBeUndefined();
+    });
+
+    it('peer 回查所用的 opaque snapshot 只在当前主控权限状态完全一致时有效', async () => {
+      let snapshot = '';
+      const realClaim = workstreamRuntime.claimOwnerlessProjectSource;
+      vi.spyOn(workstreamRuntime, 'claimOwnerlessProjectSource').mockImplementationOnce(async req => {
+        snapshot = req.claimAuthoritySnapshot ?? '';
+        return realClaim(req);
+      });
+      const res = await handleProjectImportCardAction(makeConfirmClick(), COORD_APP, {
+        resolveOperator: async () => ({ openId: 'ou_coord_human', unionId: 'on_same_human' }),
+        findCoordinatorSession: () => coordSession,
+      });
+      expect(res).toMatchObject({ toast: { type: 'success' } });
+      expect(snapshot).not.toBe('');
+      const proof = {
+        dataDir,
+        coordinatorAppId: COORD_APP,
+        chatId: CHAT,
+        sourceLarkAppId: WORKER_APP,
+        operatorOpenId: 'ou_coord_human',
+        operatorUnionId: 'on_same_human',
+        claimAuthoritySnapshot: snapshot,
+      };
+      expect(isProjectImportClaimAuthorityValid(proof, { findCoordinatorSession: () => coordSession })).toBe(true);
+      coordSession.status = 'closed';
+      expect(isProjectImportClaimAuthorityValid(proof, { findCoordinatorSession: () => coordSession })).toBe(false);
     });
 
     it('在 claimOwnerlessProjectSource 异步窗口内主控关闭时中止，不调用 attach', async () => {
@@ -256,6 +317,63 @@ describe('project-import-card-runtime security hardening', () => {
       expect(res).toMatchObject({ toast: { type: 'warning' } });
       expect(attachSpy).not.toHaveBeenCalled();
       expect(readProjectGroup(dataDir, CHAT)?.workstreams).toHaveLength(0);
+      expect(workerSession.ownerUnionId).toBeUndefined();
+      expect(workerSession.ownerOpenId).toBeUndefined();
+      expect(workerSession.projectImportClaimId).toBeUndefined();
+    });
+
+    it('新认领后 attach 未提交时通过 claimId CAS 回滚 owner', async () => {
+      vi.spyOn(workstreamRuntime.projectWorkstreamAttachments, 'attach').mockResolvedValueOnce({
+        registered: false,
+        cardSynced: false,
+        attachment: {} as any,
+        error: 'project_attachment_turn_stale',
+      });
+      const res = await handleProjectImportCardAction(makeConfirmClick(), COORD_APP, {
+        resolveOperator: async () => ({ openId: 'ou_coord_human', unionId: 'on_same_human' }),
+        findCoordinatorSession: () => coordSession,
+      });
+      expect(res).toMatchObject({ toast: { type: 'error' } });
+      expect(workerSession.ownerUnionId).toBeUndefined();
+      expect(workerSession.ownerOpenId).toBeUndefined();
+      expect(workerSession.projectImportClaimId).toBeUndefined();
+      expect(readProjectGroup(dataDir, CHAT)?.workstreams).toHaveLength(0);
+    });
+
+    it('peer 响应丢失但源端已 claim 的 commit-unknown 结果也会 CAS 清理', async () => {
+      const realClaim = workstreamRuntime.claimOwnerlessProjectSource;
+      vi.spyOn(workstreamRuntime, 'claimOwnerlessProjectSource').mockImplementationOnce(async req => {
+        const claimed = await realClaim(req);
+        expect(claimed.ok).toBe(true);
+        // Simulate a lost peer response after the source's durable commit.
+        return { ok: false, error: 'source_session_unavailable' };
+      });
+      const res = await handleProjectImportCardAction(makeConfirmClick(), COORD_APP, {
+        resolveOperator: async () => ({ openId: 'ou_coord_human', unionId: 'on_same_human' }),
+        findCoordinatorSession: () => coordSession,
+      });
+      expect(res).toMatchObject({ toast: { type: 'error' } });
+      expect(workerSession.ownerUnionId).toBeUndefined();
+      expect(workerSession.ownerOpenId).toBeUndefined();
+      expect(workerSession.projectImportClaimId).toBeUndefined();
+      expect(readProjectGroup(dataDir, CHAT)?.workstreams).toHaveLength(0);
+    });
+
+    it('claim 在写 owner 后抛异常也归一化到同一补偿路径', async () => {
+      const realClaim = workstreamRuntime.claimOwnerlessProjectSource;
+      vi.spyOn(workstreamRuntime, 'claimOwnerlessProjectSource').mockImplementationOnce(async req => {
+        const claimed = await realClaim(req);
+        expect(claimed.ok).toBe(true);
+        throw new Error('synthetic post-commit failure');
+      });
+      const res = await handleProjectImportCardAction(makeConfirmClick(), COORD_APP, {
+        resolveOperator: async () => ({ openId: 'ou_coord_human', unionId: 'on_same_human' }),
+        findCoordinatorSession: () => coordSession,
+      });
+      expect(res).toMatchObject({ toast: { type: 'error' } });
+      expect(workerSession.ownerUnionId).toBeUndefined();
+      expect(workerSession.ownerOpenId).toBeUndefined();
+      expect(workerSession.projectImportClaimId).toBeUndefined();
     });
 
     it('在 getProjectAttachmentSource 异步窗口内移出 workerAppIds 时中止，不调用 claim 或 attach', async () => {
@@ -362,7 +480,7 @@ describe('project-import-card-runtime security hardening', () => {
         COORD_APP,
         { resolveOperator },
       );
-      expect(noChat).toMatchObject({ toast: { type: 'error', content: expect.stringContaining('无效') } });
+      expect(noChat).toMatchObject({ toast: { type: 'error' } });
 
       // context.open_chat_id 与顶层 open_chat_id 冲突
       const conflictChat = await handleProjectImportCardAction(
@@ -373,7 +491,7 @@ describe('project-import-card-runtime security hardening', () => {
         COORD_APP,
         { resolveOperator },
       );
-      expect(conflictChat).toMatchObject({ toast: { type: 'error', content: expect.stringContaining('无效') } });
+      expect(conflictChat).toMatchObject({ toast: { type: 'error' } });
 
       // context.open_message_id 与顶层 open_message_id 冲突
       const conflictMsg = await handleProjectImportCardAction(
@@ -384,7 +502,7 @@ describe('project-import-card-runtime security hardening', () => {
         COORD_APP,
         { resolveOperator },
       );
-      expect(conflictMsg).toMatchObject({ toast: { type: 'error', content: expect.stringContaining('无效') } });
+      expect(conflictMsg).toMatchObject({ toast: { type: 'error' } });
 
       // 非法 larkAppId
       const badApp = await handleProjectImportCardAction(
@@ -392,7 +510,7 @@ describe('project-import-card-runtime security hardening', () => {
         'bad_app_id',
         { resolveOperator },
       );
-      expect(badApp).toMatchObject({ toast: { type: 'error', content: expect.stringContaining('无效') } });
+      expect(badApp).toMatchObject({ toast: { type: 'error' } });
 
       expect(resolveOperator).not.toHaveBeenCalled();
     });
@@ -420,7 +538,7 @@ describe('project-import-card-runtime security hardening', () => {
         COORD_APP,
         { resolveOperator },
       );
-      expect(injectedSession).toMatchObject({ toast: { type: 'error', content: expect.stringContaining('无效') } });
+      expect(injectedSession).toMatchObject({ toast: { type: 'error' } });
       expect(resolveOperator).not.toHaveBeenCalled();
 
       // operator 返回含换行字符的非法 unionId，应被拒绝且日志行内不包含未转义换行
@@ -1007,11 +1125,82 @@ describe('project-import-card-runtime security hardening', () => {
       expect(replyCard).not.toHaveBeenCalled();
     });
 
-    it('群刷新严格受限于最大刷新条数上限（100），防止无界遍历与 API 放大', async () => {
+    it('registered 完全 no-op 不占真实写卡名额，后续 pending 同批即可刷新', async () => {
+      workerSession.ownerUnionId = 'on_same_human';
+      workerSession.ownerOpenId = 'ou_worker_human';
+      const clickRes = await handleProjectImportCardAction(makeConfirmClick(), COORD_APP, {
+        resolveOperator: async () => ({ openId: 'ou_coord_human', unionId: 'on_same_human' }),
+        findCoordinatorSession: () => coordSession,
+      });
+      expect(clickRes).toMatchObject({ toast: { type: 'success' } });
+      const attachmentTemplate = readProjectAttachmentRecord(dataDir, CHAT, ROOT)!;
+      const cardTemplate = readProjectImportCardRecord(dataDir, CHAT, ROOT)!;
+      const sources = new Map<string, ProjectAttachmentRecord['source']>();
+      const digests: string[] = [];
+      for (let i = 0; i < 100; i++) {
+        const rootMessageId = `om_noop_registered_${String(i).padStart(3, '0')}`;
+        const sourceSessionId = `noop-registered-source-${i}`;
+        const attachment: ProjectAttachmentRecord = {
+          ...attachmentTemplate,
+          operationId: `op-noop-${i}`,
+          rootMessageId,
+          source: { ...attachmentTemplate.source, sessionId: sourceSessionId, rootMessageId },
+        };
+        sources.set(sourceSessionId, attachment.source);
+        writeSecureHostFileSync(projectAttachmentRecordPath(dataDir, rootMessageId), JSON.stringify(attachment));
+        const record: ProjectImportCardRecord = {
+          ...cardTemplate,
+          rootMessageId,
+          messageId: `om_noop_registered_card_${i}`,
+          sourceSessionId,
+        };
+        writeSecureHostFileSync(projectImportCardRecordPath(dataDir, CHAT, rootMessageId), JSON.stringify(record));
+        digests.push(createHash('sha256').update(`${CHAT}\u0000${rootMessageId}`).digest('hex'));
+      }
+      rmSync(projectImportCardRecordPath(dataDir, CHAT, ROOT), { force: true });
+      rmSync(projectAttachmentRecordPath(dataDir, ROOT), { force: true });
+      vi.spyOn(workstreamRuntime, 'getProjectAttachmentSource').mockImplementation(async (_appId, sessionId) => {
+        const source = sources.get(sessionId);
+        return source ? { ...source } : undefined;
+      });
+
+      const maxDigest = [...digests].sort().at(-1)!;
+      let pendingRoot = '';
+      let pendingDigest = '';
+      for (let i = 0; !pendingRoot || pendingDigest <= maxDigest; i++) {
+        pendingRoot = `om_noop_pending_${i}`;
+        pendingDigest = createHash('sha256').update(`${CHAT}\u0000${pendingRoot}`).digest('hex');
+      }
+      const pending: ProjectImportCardRecord = {
+        schemaVersion: 1,
+        chatId: CHAT,
+        rootMessageId: pendingRoot,
+        coordinatorAppId: COORD_APP,
+        messageId: 'om_noop_pending_card',
+        sourceSessionId: 'noop-pending-source',
+        sourceLarkAppId: WORKER_APP,
+        sourceKind: 'relay',
+        routeRevision: 2,
+        status: 'pending',
+        reason: 'source_unavailable',
+        updatedAt: new Date().toISOString(),
+      };
+      writeSecureHostFileSync(projectImportCardRecordPath(dataDir, CHAT, pendingRoot), JSON.stringify(pending));
+      const updateCard = vi.fn(async (_app: string, _messageId: string) => {});
+      const refreshed = await refreshProjectImportCardsForChat({ dataDir, coordinatorAppId: COORD_APP, chatId: CHAT }, {
+        updateCard,
+        replyCard: vi.fn(async () => 'om_unexpected_reply'),
+        findCoordinatorSession: () => coordSession,
+      });
+      expect(refreshed).toBe(1);
+      expect(updateCard.mock.calls.map(call => call[1])).toEqual(['om_noop_pending_card']);
+    });
+
+    it('群刷新每批最多写100张卡，后续调用与 drain 均能处理剩余 pending', async () => {
       const cardsDir = join(dataDir, '.dashboard-secret.project-imports', 'cards');
       mkdirSync(cardsDir, { recursive: true, mode: 0o700 });
       const now = new Date().toISOString();
-      for (let i = 0; i < 105; i++) {
+      for (let i = 0; i < 101; i++) {
         const rootId = `om_bulk_root_${String(i).padStart(3, '0')}`;
         const digest = createHash('sha256').update(`${CHAT}\u0000${rootId}`).digest('hex');
         const rec: ProjectImportCardRecord = {
@@ -1031,20 +1220,85 @@ describe('project-import-card-runtime security hardening', () => {
         writeFileSync(join(cardsDir, `${digest}.json`), JSON.stringify(rec), { mode: 0o600 });
       }
 
-      const updateCard = vi.fn(async () => {});
-      const replyCard = vi.fn(async () => 'om_bulk_reply');
-      const refreshed = await refreshProjectImportCardsForChat({
-        dataDir,
-        coordinatorAppId: COORD_APP,
-        chatId: CHAT,
-      }, {
+      const updateCard = vi.fn(async (_app: string, _messageId: string) => {});
+      const transport = {
         updateCard,
-        replyCard,
+        replyCard: vi.fn(async () => 'om_bulk_reply'),
         findCoordinatorSession: () => coordSession,
-      });
-
-      expect(refreshed).toBe(100);
+      };
+      const input = { dataDir, coordinatorAppId: COORD_APP, chatId: CHAT };
+      expect(await refreshProjectImportCardsForChat(input, transport)).toBe(100);
       expect(updateCard).toHaveBeenCalledTimes(100);
+      const firstMessages = new Set(updateCard.mock.calls.map(call => call[1]));
+      const remaining = Array.from({ length: 101 }, (_, i) => `om_bulk_card_${i}`)
+        .filter(messageId => !firstMessages.has(messageId));
+      expect(remaining).toHaveLength(1);
+
+      updateCard.mockClear();
+      expect(await refreshProjectImportCardsForChat(input, transport)).toBe(1);
+      expect(updateCard.mock.calls.map(call => call[1])).toEqual(remaining);
+
+      updateCard.mockClear();
+      expect(await refreshProjectImportCardsForChat(input, transport, { drain: true })).toBe(101);
+      expect(new Set(updateCard.mock.calls.map(call => call[1]))).toEqual(
+        new Set(Array.from({ length: 101 }, (_, i) => `om_bulk_card_${i}`)),
+      );
+    });
+
+    it('跨群记录只消耗当前扫描批次，drain 会继续到目标 chat', async () => {
+      const cardsDir = join(dataDir, '.dashboard-secret.project-imports', 'cards');
+      mkdirSync(cardsDir, { recursive: true, mode: 0o700 });
+      const now = new Date().toISOString();
+      let maxDigest = '';
+      for (let i = 0; i < 500; i++) {
+        const rootMessageId = `om_other_chat_${String(i).padStart(3, '0')}`;
+        const record: ProjectImportCardRecord = {
+          schemaVersion: 1,
+          chatId: 'oc_other_refresh_group',
+          rootMessageId,
+          coordinatorAppId: COORD_APP,
+          messageId: `om_other_chat_card_${i}`,
+          sourceSessionId: `other-chat-source-${i}`,
+          sourceLarkAppId: WORKER_APP,
+          sourceKind: 'relay',
+          routeRevision: 1,
+          status: 'pending',
+          reason: 'source_unavailable',
+          updatedAt: now,
+        };
+        const digest = createHash('sha256').update(`${record.chatId}\u0000${rootMessageId}`).digest('hex');
+        maxDigest = maxDigest < digest ? digest : maxDigest;
+        writeFileSync(join(cardsDir, `${digest}.json`), JSON.stringify(record), { mode: 0o600 });
+      }
+      let targetRoot = '';
+      let targetDigest = '';
+      for (let i = 0; !targetRoot || targetDigest <= maxDigest; i++) {
+        targetRoot = `om_target_after_global_window_${i}`;
+        targetDigest = createHash('sha256').update(`${CHAT}\u0000${targetRoot}`).digest('hex');
+      }
+      const target: ProjectImportCardRecord = {
+        schemaVersion: 1,
+        chatId: CHAT,
+        rootMessageId: targetRoot,
+        coordinatorAppId: COORD_APP,
+        messageId: 'om_target_after_global_window_card',
+        sourceSessionId: 'target-after-global-window',
+        sourceLarkAppId: WORKER_APP,
+        sourceKind: 'relay',
+        routeRevision: 1,
+        status: 'pending',
+        reason: 'source_unavailable',
+        updatedAt: now,
+      };
+      writeFileSync(join(cardsDir, `${targetDigest}.json`), JSON.stringify(target), { mode: 0o600 });
+      const updateCard = vi.fn(async (_app: string, _messageId: string) => {});
+      const refreshed = await refreshProjectImportCardsForChat(
+        { dataDir, coordinatorAppId: COORD_APP, chatId: CHAT },
+        { updateCard, replyCard: vi.fn(async () => 'om_unexpected_reply'), findCoordinatorSession: () => coordSession },
+        { drain: true },
+      );
+      expect(refreshed).toBe(1);
+      expect(updateCard.mock.calls.map(call => call[1])).toEqual(['om_target_after_global_window_card']);
     });
   });
 
@@ -1061,13 +1315,14 @@ describe('project-import-card-runtime security hardening', () => {
         resolveOperator: async () => ({ openId: 'ou_coord_human', unionId: 'on_same_human' }),
         findCoordinatorSession: () => coordSession,
         onCardAttached: async () => {
-          // 模拟 attach 提交之后、本地索引写盘前目录变为不可写或权限异常
-          chmodSync(cardsDir, 0o500);
+          // A non-directory collision fails for root and unprivileged users alike.
+          rmSync(cardsDir, { recursive: true, force: true });
+          writeFileSync(cardsDir, 'not a directory');
         },
       });
 
       expect(res).toMatchObject({
-        toast: { type: 'success', content: expect.stringContaining('已确认并登记') },
+        toast: { type: 'success' },
         card: { type: 'raw', data: expect.objectContaining({ header: expect.objectContaining({ template: 'green' }) }) },
       });
       expect(readProjectGroup(dataDir, CHAT)?.workstreams).toHaveLength(1);

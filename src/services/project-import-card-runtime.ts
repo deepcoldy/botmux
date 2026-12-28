@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { config } from '../config.js';
@@ -26,11 +26,13 @@ import {
 import {
   canHumanOperateBot,
   claimOwnerlessProjectSource,
+  consumeOwnerlessProjectSourceClaim,
   getProjectAttachmentSource,
   markHostCardCallbackActor,
   projectSessionOwnerKey,
   projectWorkstreamAttachments,
   resolveSourceBotDisplayName,
+  rollbackOwnerlessProjectSourceClaim,
 } from './project-workstream-runtime.js';
 import * as sessionStore from './session-store.js';
 import { logger } from '../utils/logger.js';
@@ -138,7 +140,9 @@ function isValidCoordinatorSession(
     && session.status === 'active'
     && session.scope === 'chat'
     && session.chatId === expectedChatId
-    && session.larkAppId === expectedAppId
+    // Legacy owned rows may predate the persisted app field. The host lookup is
+    // already app-scoped; an explicitly different app remains a hard mismatch.
+    && (session.larkAppId === undefined || session.larkAppId === expectedAppId)
     && !session.vcMeetingReceiver;
 }
 
@@ -334,6 +338,8 @@ function evaluateCardStatus(input: {
 
 export interface PublishProjectImportCardResult {
   cardPosted: boolean;
+  /** True only when Feishu accepted an update or a new post; false for a no-op. */
+  cardChanged: boolean;
   messageId: string;
   status: 'pending' | 'registered';
   reason?: ProjectImportUnattachedReason;
@@ -437,6 +443,7 @@ export async function publishOrRefreshProjectImportCard(
         : existing.reason === evaluated.reason && existing.proposedTitle === proposedTitle)) {
       return {
         cardPosted: false,
+        cardChanged: false,
         messageId: existing.messageId,
         status: evaluated.status,
         ...(evaluated.status === 'pending' ? { reason: evaluated.reason } : {}),
@@ -518,6 +525,7 @@ export async function publishOrRefreshProjectImportCard(
     );
     return {
       cardPosted,
+      cardChanged: true,
       messageId,
       status: evaluated.status,
       ...(evaluated.status === 'pending' ? { reason: evaluated.reason } : {}),
@@ -764,26 +772,55 @@ export async function refreshProjectImportCardOnRename(
   });
 }
 
-/**
- * Refresh any pending topic import cards in `chatId` (for example right after
- * `botmux project init` initializes a previously uninitialized project group).
- */
-export async function refreshProjectImportCardsForChat(
-  input: {
-    dataDir?: string;
-    coordinatorAppId: string;
-    chatId: string;
-  },
-  transportOverride?: Partial<ProjectImportCardTransport>,
-): Promise<number> {
-  if (!CHAT_ID_RE.test(input.chatId) || !APP_ID_RE.test(input.coordinatorAppId)) {
-    return 0;
+interface ProjectImportChatRefreshInput {
+  dataDir?: string;
+  coordinatorAppId: string;
+  chatId: string;
+}
+
+interface ProjectImportChatRefreshBatch {
+  refreshed: number;
+  hasMore: boolean;
+}
+
+// Filenames are opaque digests, so chat filtering requires reading each record.
+// A last-scanned cursor preserves the global scan bound without letting other
+// chats (or a stable prefix of no-op cards) permanently starve the remainder.
+const chatRefreshCursors = new Map<string, string>();
+const MAX_CHAT_REFRESH_CURSORS = 1024;
+
+function rememberChatRefreshCursor(key: string, cursor: string): void {
+  chatRefreshCursors.delete(key);
+  chatRefreshCursors.set(key, cursor);
+  while (chatRefreshCursors.size > MAX_CHAT_REFRESH_CURSORS) {
+    const oldest = chatRefreshCursors.keys().next().value;
+    if (oldest === undefined) break;
+    chatRefreshCursors.delete(oldest);
   }
-  const dataDir = input.dataDir ?? config.session.dataDir;
+}
+
+function upperBoundSorted(values: readonly string[], cursor: string): number {
+  let low = 0;
+  let high = values.length;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    if (values[mid] <= cursor) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+async function refreshProjectImportCardsForChatBatch(
+  input: Required<ProjectImportChatRefreshInput>,
+  transportOverride?: Partial<ProjectImportCardTransport>,
+): Promise<ProjectImportChatRefreshBatch> {
+  const { dataDir, coordinatorAppId, chatId } = input;
   const importsDir = join(dataDir, '.dashboard-secret.project-imports');
   const dir = join(importsDir, 'cards');
+  const cursorKey = `${resolve(dataDir)}\u0000${coordinatorAppId}\u0000${chatId}`;
   if (!isSafeCardDirectory(importsDir) || !isSafeCardDirectory(dir)) {
-    return 0;
+    chatRefreshCursors.delete(cursorKey);
+    return { refreshed: 0, hasMore: false };
   }
   let names: string[];
   try {
@@ -791,12 +828,20 @@ export async function refreshProjectImportCardsForChat(
       .filter(name => /^[a-f0-9]{64}\.json$/u.test(name))
       .sort();
   } catch {
-    return 0;
+    chatRefreshCursors.delete(cursorKey);
+    return { refreshed: 0, hasMore: false };
   }
-  const scanLimit = Math.min(names.length, MAX_CHAT_CARD_SCAN_FILES);
+
+  const previousCursor = chatRefreshCursors.get(cursorKey);
+  const start = previousCursor === undefined ? 0 : upperBoundSorted(names, previousCursor);
+  let index = start;
+  let scanned = 0;
   let refreshed = 0;
-  for (let i = 0; i < scanLimit && refreshed < MAX_CHAT_CARD_REFRESHES; i++) {
-    const name = names[i];
+  let lastScanned: string | undefined;
+  while (index < names.length && scanned < MAX_CHAT_CARD_SCAN_FILES && refreshed < MAX_CHAT_CARD_REFRESHES) {
+    const name = names[index++];
+    lastScanned = name;
+    scanned++;
     let parsed: ProjectImportCardRecord | undefined;
     try {
       const raw = readSecureHostFileSync(join(dir, name), CARD_RECORD_MAX_BYTES);
@@ -807,12 +852,12 @@ export async function refreshProjectImportCardsForChat(
     if (!parsed) continue;
     const expectedName = `${projectImportCardRecordDigest(parsed.chatId, parsed.rootMessageId)}.json`;
     if (name !== expectedName) continue;
-    if (parsed.chatId !== input.chatId || parsed.coordinatorAppId !== input.coordinatorAppId) continue;
+    if (parsed.chatId !== chatId || parsed.coordinatorAppId !== coordinatorAppId) continue;
     try {
-      await publishOrRefreshProjectImportCard({
+      const result = await publishOrRefreshProjectImportCard({
         dataDir,
-        coordinatorAppId: input.coordinatorAppId,
-        chatId: input.chatId,
+        coordinatorAppId,
+        chatId,
         rootMessageId: parsed.rootMessageId,
         sourceSessionId: parsed.sourceSessionId,
         sourceLarkAppId: parsed.sourceLarkAppId,
@@ -822,21 +867,122 @@ export async function refreshProjectImportCardsForChat(
         proposedPurpose: parsed.proposedPurpose,
         forceRefresh: parsed.status === 'pending',
       }, transportOverride);
-      refreshed++;
+      if (result.cardChanged) refreshed++;
     } catch (error) {
       logger.warn(
-        `[project-import-card] chat refresh failed chat=${sanitizeLogValue(input.chatId)} root=${sanitizeLogValue(parsed.rootMessageId)}: `
+        `[project-import-card] chat refresh failed chat=${sanitizeLogValue(chatId)} root=${sanitizeLogValue(parsed.rootMessageId)}: `
         + `${sanitizeLogValue(error instanceof Error ? error.message : String(error))}`,
       );
     }
   }
-  return refreshed;
+
+  const hasMore = index < names.length;
+  if (hasMore && lastScanned) rememberChatRefreshCursor(cursorKey, lastScanned);
+  else chatRefreshCursors.delete(cursorKey);
+  return { refreshed, hasMore };
+}
+
+/**
+ * Refresh topic import cards in `chatId` in bounded batches. A later call resumes
+ * after the previous batch; `drain` lets project initialization finish all
+ * remaining batches without turning one batch into an unbounded synchronous scan.
+ */
+export async function refreshProjectImportCardsForChat(
+  input: ProjectImportChatRefreshInput,
+  transportOverride?: Partial<ProjectImportCardTransport>,
+  options: { drain?: boolean } = {},
+): Promise<number> {
+  if (!CHAT_ID_RE.test(input.chatId) || !APP_ID_RE.test(input.coordinatorAppId)) {
+    return 0;
+  }
+  const resolvedInput: Required<ProjectImportChatRefreshInput> = {
+    dataDir: input.dataDir ?? config.session.dataDir,
+    coordinatorAppId: input.coordinatorAppId,
+    chatId: input.chatId,
+  };
+  let total = 0;
+  while (true) {
+    const batch = await refreshProjectImportCardsForChatBatch(resolvedInput, transportOverride);
+    total += batch.refreshed;
+    if (!options.drain || !batch.hasMore) return total;
+    await new Promise<void>(resolveWait => { setTimeout(resolveWait, 0); });
+  }
 }
 
 function isKnownBotClicker(dataDir: string, appId: string, openId: string, unionId: string): boolean {
   if (isTeamBot(dataDir, unionId) || isPlatformTeamBot(dataDir, unionId)) return true;
   const cached = getIdentity(appId, openId);
   return cached?.type === 'bot' || cached?.type === 'app';
+}
+
+function buildProjectImportAuthoritySnapshot(
+  dataDir: string,
+  larkAppId: string,
+  chatId: string,
+  sourceLarkAppId: string,
+  findCoordinatorSession: ProjectImportCardTransport['findCoordinatorSession'],
+): string {
+  try {
+    const latestMode = readGroupCollaborationMode(dataDir, chatId);
+    const latestProject = readProjectGroup(dataDir, chatId);
+    if (latestMode?.mode !== 'project'
+      || latestMode.coordinatorAppId !== larkAppId
+      || !(latestMode.workerAppIds ?? []).includes(sourceLarkAppId)
+      || !latestProject
+      || latestProject.larkAppId !== larkAppId) {
+      return '';
+    }
+    const latestSession = findCoordinatorSession(latestProject.coordinatorSessionId);
+    if (!isValidCoordinatorSession(latestSession, larkAppId, chatId)) return '';
+    return JSON.stringify([
+      latestProject.coordinatorSessionId,
+      latestProject.createdAt,
+      latestSession.sessionId,
+      latestSession.larkAppId,
+      latestSession.chatId,
+      latestSession.scope,
+      latestSession.status,
+      latestSession.ownerOpenId ?? null,
+      latestSession.ownerUnionId ?? null,
+      !!latestSession.vcMeetingReceiver,
+    ]);
+  } catch {
+    return '';
+  }
+}
+
+/** Validate the opaque card-authority snapshot on the coordinator daemon. The
+ * source-owning peer calls this immediately before its durable owner commit. */
+export function isProjectImportClaimAuthorityValid(input: {
+  dataDir?: string;
+  coordinatorAppId: string;
+  chatId: string;
+  sourceLarkAppId: string;
+  operatorOpenId: string;
+  operatorUnionId: string;
+  claimAuthoritySnapshot: string;
+}, transportOverride?: Partial<ProjectImportCardTransport>): boolean {
+  const dataDir = input.dataDir ?? config.session.dataDir;
+  if (!APP_ID_RE.test(input.coordinatorAppId)
+    || !CHAT_ID_RE.test(input.chatId)
+    || !APP_ID_RE.test(input.sourceLarkAppId)
+    || !OPEN_ID_RE.test(input.operatorOpenId)
+    || !UNION_ID_RE.test(input.operatorUnionId)
+    || !input.claimAuthoritySnapshot
+    || input.claimAuthoritySnapshot.length > 4096
+    || isKnownBotClicker(dataDir, input.coordinatorAppId, input.operatorOpenId, input.operatorUnionId)
+    || !canHumanOperateBot(input.coordinatorAppId, input.operatorOpenId)) {
+    return false;
+  }
+  const transport = { ...defaultTransport(), ...transportOverride };
+  const current = buildProjectImportAuthoritySnapshot(
+    dataDir,
+    input.coordinatorAppId,
+    input.chatId,
+    input.sourceLarkAppId,
+    transport.findCoordinatorSession,
+  );
+  return !!current && current === input.claimAuthoritySnapshot;
 }
 
 /**
@@ -952,37 +1098,13 @@ export async function handleProjectImportCardAction(
       return { toast: { type: 'error', content: '当前项目主控会话不在线，请先在群里 @主控 唤醒后再试' } };
     }
 
-    const buildAuthoritySnapshot = (): string => {
-      try {
-        const latestMode = readGroupCollaborationMode(dataDir, chatId);
-        const latestProject = readProjectGroup(dataDir, chatId);
-        if (latestMode?.mode !== 'project'
-          || latestMode.coordinatorAppId !== larkAppId
-          || !(latestMode.workerAppIds ?? []).includes(sourceLarkAppId)
-          || !latestProject
-          || latestProject.larkAppId !== larkAppId) {
-          return '';
-        }
-        const latestSession = transport.findCoordinatorSession(latestProject.coordinatorSessionId);
-        if (!isValidCoordinatorSession(latestSession, larkAppId, chatId)) {
-          return '';
-        }
-        return JSON.stringify([
-          latestProject.coordinatorSessionId,
-          latestProject.createdAt,
-          latestSession.sessionId,
-          latestSession.larkAppId,
-          latestSession.chatId,
-          latestSession.scope,
-          latestSession.status,
-          latestSession.ownerOpenId ?? null,
-          latestSession.ownerUnionId ?? null,
-          !!latestSession.vcMeetingReceiver,
-        ]);
-      } catch {
-        return '';
-      }
-    };
+    const buildAuthoritySnapshot = (): string => buildProjectImportAuthoritySnapshot(
+      dataDir,
+      larkAppId,
+      chatId,
+      sourceLarkAppId,
+      transport.findCoordinatorSession,
+    );
     const admittedAuthoritySnapshot = buildAuthoritySnapshot();
     const isAuthorityStillValid = (): boolean => !!admittedAuthoritySnapshot
       && !isKnownBotClicker(dataDir, larkAppId, openId, unionId)
@@ -1066,11 +1188,55 @@ export async function handleProjectImportCardAction(
       };
     }
 
+    let newClaimId: string | undefined;
+    const claimSettlementInput = (claimId: string) => ({
+      sourceLarkAppId,
+      sourceSessionId,
+      chatId,
+      rootMessageId,
+      expectedRouteRevision: expectedRouteRev,
+      claimantUnionId: unionId,
+      claimantLarkAppId: larkAppId,
+      claimantOpenId: openId,
+      via: 'topic_card_confirm' as const,
+      claimId,
+    });
+    const compensateNewClaim = async (allowAbsent = false): Promise<void> => {
+      if (!newClaimId) return;
+      const rollback = await rollbackOwnerlessProjectSourceClaim(claimSettlementInput(newClaimId))
+        .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
+      if (!rollback.ok && !(allowAbsent && rollback.error === 'source_claim_cas_conflict')) {
+        logger.warn(
+          `[project-import-card] claim rollback failed chat=${sanitizeLogValue(chatId)} `
+          + `root=${sanitizeLogValue(rootMessageId)} source_session=${sanitizeLogValue(sourceSessionId)}: `
+          + sanitizeLogValue(rollback.error),
+        );
+      }
+    };
+    const consumeNewClaim = async (): Promise<void> => {
+      if (!newClaimId) return;
+      const consumed = await consumeOwnerlessProjectSourceClaim(claimSettlementInput(newClaimId))
+        .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
+      if (consumed.ok) {
+        newClaimId = undefined;
+        return;
+      }
+      logger.warn(
+        `[project-import-card] claim token consumption failed chat=${sanitizeLogValue(chatId)} `
+        + `root=${sanitizeLogValue(rootMessageId)} source_session=${sanitizeLogValue(sourceSessionId)}: `
+        + sanitizeLogValue(consumed.error),
+      );
+    };
+
     if (!source.ownerKey) {
       if (!isAuthorityStillValid()) {
         audit('denied_authority_changed');
         return { toast: { type: 'warning', content: '项目权限或主控会话状态已变更，请刷新后重试' } };
       }
+      const claimId = randomUUID();
+      // A peer timeout is commit-unknown: the claimId lets us safely clean up
+      // even when the source wrote its owner but the success response was lost.
+      newClaimId = claimId;
       const claimResult = await claimOwnerlessProjectSource({
         sourceLarkAppId,
         sourceSessionId,
@@ -1081,8 +1247,19 @@ export async function handleProjectImportCardAction(
         claimantLarkAppId: larkAppId,
         claimantOpenId: openId,
         via: 'topic_card_confirm',
-      });
+        claimAuthoritySnapshot: admittedAuthoritySnapshot,
+        authorizationStillValid: isAuthorityStillValid,
+        claimId,
+      }).catch((error: unknown) => ({
+        ok: false as const,
+        error: error instanceof Error ? error.message : String(error),
+      }));
       if (!claimResult.ok) {
+        await compensateNewClaim(true);
+        if (!isAuthorityStillValid()) {
+          audit('denied_authority_changed');
+          return { toast: { type: 'warning', content: '项目权限或主控会话状态已变更，请刷新后重试' } };
+        }
         audit(`claim_failed_${claimResult.error}`);
         const hint = projectWorkstreamErrorHint(claimResult.error);
         return {
@@ -1090,9 +1267,11 @@ export async function handleProjectImportCardAction(
         };
       }
       source = claimResult.source;
+      if (claimResult.alreadyClaimed) newClaimId = undefined;
     }
 
     if (source.ownerKey !== coordinatorOwnerKey) {
+      await compensateNewClaim();
       audit('denied_source_owner_mismatch');
       const mismatchCard = buildProjectImportCard({
         state: 'pending',
@@ -1117,6 +1296,7 @@ export async function handleProjectImportCardAction(
     }
 
     if (!isAuthorityStillValid()) {
+      await compensateNewClaim();
       audit('denied_authority_changed');
       return { toast: { type: 'warning', content: '项目权限或主控会话状态已变更，请刷新后重试' } };
     }
@@ -1155,6 +1335,7 @@ export async function handleProjectImportCardAction(
         ...(needsRevisionCas ? { expectedRevision: existingAttachment.revision } : {}),
       });
       if (!attachResult.registered) {
+        await compensateNewClaim();
         const errorCode = attachResult.error ?? 'unknown';
         audit(`attach_unregistered_${errorCode}`);
         return {
@@ -1165,6 +1346,7 @@ export async function handleProjectImportCardAction(
         };
       }
     } catch (error) {
+      await compensateNewClaim();
       const detail = error instanceof Error ? error.message : String(error);
       audit(`attach_error_${detail}`);
       return {
@@ -1175,6 +1357,9 @@ export async function handleProjectImportCardAction(
       };
     }
 
+    // A successful attach consumes the one-shot token while retaining owner.
+    // If consumption itself fails, the matching attachment still blocks rollback.
+    await consumeNewClaim();
     await transport.onCardAttached?.(chatId, coordSession.sessionId).catch(() => undefined);
 
     const settledCard = buildProjectImportCard({

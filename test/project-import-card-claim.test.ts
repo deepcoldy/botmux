@@ -211,6 +211,7 @@ describe('project import card & ownerless session claim', () => {
     });
     expect(published).toEqual({
       cardPosted: true,
+      cardChanged: true,
       messageId: 'om_topic_import_card',
       status: 'pending',
       reason: 'source_owner_unknown',
@@ -249,6 +250,7 @@ describe('project import card & ownerless session claim', () => {
     expect(workerSession.ownerOpenId).toBe('ou_worker_human');
     expect(workerDs.ownerOpenId).toBe('ou_worker_human');
     expect(sessionStore.updateSession).toHaveBeenCalledWith(workerSession);
+    expect(workerSession.projectImportClaimId).toBeUndefined();
 
     // Pinned project card & persistent project group updated
     const project = readProjectGroup(dataDir, CHAT);
