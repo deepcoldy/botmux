@@ -25,10 +25,11 @@ import {
   markExecutionCapacitySpawn, failExecutionCapacityStart, deferExecutionCapacityStart, observeExecutionCapacityInput,
   settleExecutionCapacityTurnWithOutcome, observeExecutionCapacityFinalDelivery,
   rollbackExecutionCapacityPreparedInput, reconcileExecutionCapacityWorkerExit, reconcileExecutionCapacityStaleSlots,
-  rollbackExecutionCapacityUnspawnedStart,
+  rollbackExecutionCapacityUnspawnedStart, discardTransientUnspawnedExecutionCapacityRetry,
   observeExecutionCapacityScreen, reconcileExecutionCapacity,
   releaseExecutionCapacityAfterTeardown, releaseExecutionCapacityAfterSuspend, seedExistingExecutionCapacity, cancelWaitingExecutionCapacity,
   claimExecutionCapacityQueueNotice, finishExecutionCapacityQueueNotice, executionCapacityTrustedCaller, type CapacityRequest,
+  TRANSIENT_WORKER_SPAWN_RETRY_REASON,
   executionCapacityRecoveryReceipt, refreshExecutionCapacityCloseReceipt, beginExecutionCapacityRecovery, bindExecutionCapacityWorker, assertExecutionCapacityDispatch, type ExecutionCapacityRecoveryReceipt,
 } from '../services/execution-capacity.js';
 import { guidanceQueueSnapshot, isHistoryInput } from '../utils/duty-steering.js';
@@ -280,6 +281,7 @@ import { bindSessionWorkingDir, canFollowBotDirectory, resolveColdDefault, resol
 import { botConfigUsesAutoWorktree } from './working-dir-range.js';
 import { MissingWorkingDirError } from './working-dir-recovery.js';
 import { spawnWorker, isStandaloneBinary, preloadImportSpecifier, WORKER_ENTRY_SUBCOMMAND } from './self-spawn.js';
+import { markTransientWorkerSpawnError, withTransientWorkerSpawnRetry, type TransientWorkerSpawnRetryOptions } from './worker-spawn-retry.js';
 import {
   resolveSessionLaunchModel,
   resolveSessionLaunchModelChoice,
@@ -19203,6 +19205,40 @@ export function __testOnly_setWorkerSpawner(spawner?: typeof spawnWorker): void 
   workerSpawnerImpl = spawner;
 }
 
+export async function withWorkerSpawnRetry<T>(
+  ds: DaemonSession,
+  operation: (attempt: number) => T,
+  options: Omit<TransientWorkerSpawnRetryOptions, 'label' | 'onExhausted' | 'onAborted'> & { label?: string } = {},
+): Promise<T> {
+  const sessionId = ds.session.sessionId;
+  const settleUnstartedCapacityRequest = (error: unknown, code: string, outcome: 'aborted' | 'exhausted', attempts?: number): void => {
+    if (!ds.session.executionCapacity) return;
+    try {
+      discardTransientUnspawnedExecutionCapacityRetry({
+        botId: ds.larkAppId,
+        sessionId,
+        bootId: DAEMON_BOOT_ID,
+        reason: `transient_worker_spawn_${outcome}:${code}`
+          + (attempts === undefined ? '' : `: ${attempts} attempts`),
+      });
+    } catch (cleanupError) {
+      // The durable same-boot transient fence remains in place. Never trade a
+      // cleanup error for a later background execution of this exact request.
+      throw new AggregateError(
+        [error, cleanupError],
+        `Worker spawn failed and the unstarted capacity request could not be settled for ${sessionId}`,
+      );
+    }
+  };
+  return withTransientWorkerSpawnRetry(operation, {
+    ...options,
+    label: options.label ?? tag(ds),
+    shouldRetry: () => (options.shouldRetry?.() ?? true) && (!ds.worker || ds.worker.killed),
+    onExhausted: ({ error, code, attempts }) => settleUnstartedCapacityRequest(error, code, 'exhausted', attempts),
+    onAborted: ({ error, code }) => settleUnstartedCapacityRequest(error, code, 'aborted'),
+  });
+}
+
 const primarySuspendInFlight = new WeakMap<DaemonSession, Promise<boolean>>();
 const primarySuspendApplying = new WeakSet<DaemonSession>();
 // All automatic reclaim policies share this per-bot view of newly scheduled
@@ -30514,6 +30550,17 @@ export function forkWorker(
       logger.warn(`[${tag(ds)}] Failed to settle resume import without callback: ${String(error)}`);
     }
   };
+  const restoreOptionsAfterSyncFailure = (): void => {
+    // forkWorker normally installs a private admission observer on the caller's
+    // object to preserve its existing out-flag contract. A synchronous terminal
+    // failure has no later callback left to serve, and an async spawn retry must
+    // see the same original callback shape as the first attempt.
+    if (!hasAdmissionCallback) {
+      if (observingOnAdmission) opts.onAdmission = observingOnAdmission;
+      else delete opts.onAdmission;
+    }
+    if (preserveResumeImportSettlement) opts.preserveResumeImportSettlement = true;
+  };
   if (!opts.executionCapacityReceipt) {
     try {
       const result = forkWorkerAdmitted(ds, promptInput, resumeOrTurnId, opts);
@@ -30521,6 +30568,7 @@ export function forkWorker(
       return result;
     } catch (error) {
       settleWithoutCallback(false);
+      restoreOptionsAfterSyncFailure();
       throw error;
     }
   }
@@ -30551,6 +30599,7 @@ export function forkWorker(
     executionCapacityWaiterOptions.delete(executionCapacityWaiterKey(ds, receipt.requestId));
     failStart(`capacity_start_failed: ${String(error)}`);
     settleWithoutCallback(false);
+    restoreOptionsAfterSyncFailure();
     throw error;
   }
 }
@@ -33009,6 +33058,7 @@ function forkWorkerPrepared(
     } as NodeJS.ProcessEnv,
   });
   } catch (error) {
+    const transientSpawnCode = markTransientWorkerSpawnError(error);
     if (opts.executionCapacityReceipt) {
       rollbackExecutionCapacityUnspawnedStart({
         botId: ds.larkAppId,
@@ -33016,7 +33066,9 @@ function forkWorkerPrepared(
         token: opts.executionCapacityReceipt.token,
         ownerEpoch: opts.executionCapacityReceipt.ownerEpoch,
         bootId: DAEMON_BOOT_ID,
-        reason: `worker_spawn_failed: ${String(error)}`,
+        reason: transientSpawnCode
+          ? `${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:${transientSpawnCode}: ${String(error)}`
+          : `worker_spawn_failed: ${String(error)}`,
       });
     }
     throw error;
@@ -52188,7 +52240,7 @@ function forkAdoptWorkerUnmetered(
     executionCapacityReceipt.token, workerGeneration, executionCapacityReceipt.ownerEpoch);
   let worker: ChildProcess;
   try {
-    worker = spawnWorker({
+    worker = (workerSpawnerImpl ?? spawnWorker)({
     distDir: join(__dirname, '..'),
     cwd: adoptCwd,
     execArgv: workerForkExecArgv(),
@@ -52205,6 +52257,7 @@ function forkAdoptWorkerUnmetered(
     } as NodeJS.ProcessEnv,
   });
   } catch (error) {
+    const transientSpawnCode = markTransientWorkerSpawnError(error);
     if (executionCapacityReceipt) {
       rollbackExecutionCapacityUnspawnedStart({
         botId: ds.larkAppId,
@@ -52212,7 +52265,9 @@ function forkAdoptWorkerUnmetered(
         token: executionCapacityReceipt.token,
         ownerEpoch: executionCapacityReceipt.ownerEpoch,
         bootId: DAEMON_BOOT_ID,
-        reason: `adopt_spawn_failed: ${String(error)}`,
+        reason: transientSpawnCode
+          ? `${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:${transientSpawnCode}: ${String(error)}`
+          : `adopt_spawn_failed: ${String(error)}`,
       });
     }
     throw error;

@@ -56,7 +56,7 @@ import {
 import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
-import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
+import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -452,7 +452,7 @@ async function resumeRestoredPendingRepoSetup(
   ensureSessionWhiteboard(ds);
   if (setup.rawInput) {
     rememberLastCliInput(ds, setup.rawInput, setup.rawInput, setup.turnId);
-    forkWorker(ds, '', { resume: false, turnId: setup.turnId });
+    await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: false, turnId: setup.turnId }));
   } else {
     const bot = getBot(ds.larkAppId);
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
@@ -497,7 +497,7 @@ async function resumeRestoredPendingRepoSetup(
         bot.botOpenId,
       ));
     }
-    forkWorker(ds, input, { resume: false, turnId: setup.turnId });
+    await retrySessionWorkerSpawn(ds, () => forkWorker(ds, input, { resume: false, turnId: setup.turnId }));
   }
   logger.info(`[${ds.session.sessionId.substring(0, 8)}] Resumed durable pending repo opening without selectable projects`);
 }
@@ -4808,6 +4808,16 @@ export function shouldAutoForkOnRestore(backendType: BackendType): boolean {
 const RECOVERY_FORK_BATCH_SIZE = config.daemon?.recoveryForkBatchSize ?? 5;
 const RECOVERY_FORK_DELAY_MS = config.daemon?.recoveryForkDelayMs ?? 250;
 
+function retrySessionWorkerSpawn<T>(
+  ds: DaemonSession,
+  operation: (attempt: number) => T,
+  stillOwned: () => boolean = () => ds.session.status === 'active',
+): Promise<T> {
+  return withWorkerSpawnRetry(ds, operation, {
+    shouldRetry: () => stillOwned() && ds.session.status === 'active',
+  });
+}
+
 /**
  * Re-fork the given restored sessions to re-attach their surviving panes, but
  * staggered to avoid a thundering-herd CPU/IO spike when many sessions survive a
@@ -4820,7 +4830,7 @@ const RECOVERY_FORK_DELAY_MS = config.daemon?.recoveryForkDelayMs ?? 250;
  */
 export async function staggeredRecoveryFork(
   sessions: readonly DaemonSession[],
-  fork: (ds: DaemonSession) => void,
+  fork: (ds: DaemonSession) => void | Promise<void>,
   batchSize: number = RECOVERY_FORK_BATCH_SIZE,
   delayMs: number = RECOVERY_FORK_DELAY_MS,
   stillOwned: (ds: DaemonSession) => boolean = ds => ds.session.status === 'active',
@@ -4831,7 +4841,7 @@ export async function staggeredRecoveryFork(
     // exact object while we sleep. Never resurrect a closed or orphaned ds.
     if (ds.worker || ds.session.status !== 'active' || !stillOwned(ds)) continue;
     try {
-      fork(ds);
+      await fork(ds);
     } catch (err) {
       // One malformed/stale pane or synchronous init-IPC failure must not
       // abort recovery for every later durable owner. forkWorker compensates
@@ -5552,7 +5562,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         }
         restoredByThisInvocation.push(ds);
         announceSessionRow(ds, bulkDashboardRowOptions);
-        forkAdoptWorker(ds, { restoredFromMetadata: true });
+        await retrySessionWorkerSpawn(ds, () => forkAdoptWorker(ds, { restoredFromMetadata: true }));
         logger.info(`[${session.sessionId.substring(0, 8)}] Restored adopt session (target: ${adoptTargetLabel(adopted)}, scope: ${scope})`);
         continue;
       }
@@ -6303,7 +6313,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // only, no new turn — same as the old per-session eager fork.
   await staggeredRecoveryFork(
     toReattach,
-    (ds) => {
+    async (ds) => {
       // A quarantined tail-only owner (restore promotion failed transiently) is
       // handled by the CENTRAL guard inside forkWorker: this blank fork retries
       // the old head's promotion first and, if it still fails, refuses to fork
@@ -6320,7 +6330,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
           const caller = restorePreparedCodexAppWorker(ds, owner, liveBackendReattach.has(ds), caller =>
             canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType));
           if (caller) {
-            forkWorker(ds, '', { resume: true, trustedCaller: caller }, { memoryNoticeAudience: 'owner-only' });
+            await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, trustedCaller: caller }, { memoryNoticeAudience: 'owner-only' }), () => stillOwnsRestoreRegistration(ds));
             return;
           }
         } catch (error) {
@@ -6339,9 +6349,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
             dispatchAttempt: ds.session.queuedActivationDispatchAttempt,
           }
         : true;
-      if (liveBackendReattach.has(ds)) forkWorker(ds, prompt, resume, {
+      if (liveBackendReattach.has(ds)) await retrySessionWorkerSpawn(ds, () => forkWorker(ds, prompt, resume, {
         reattachLiveBackend: true, memoryNoticeAudience: 'owner-only',
-      });
+      }), () => stillOwnsRestoreRegistration(ds));
       else {
         const candidate = deploymentContinuationCandidate(ds.session);
         if (candidate && !recoverExactNonCodex) {
@@ -6362,13 +6372,13 @@ async function restoreActiveSessionsBeforeCapacityReady(
             }
           };
           try {
-            forkWorker(ds, '', { resume: true, onIpcDispatchAttempted: () => { ipcAttempted = true; } }, {
+            await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, onIpcDispatchAttempted: () => { ipcAttempted = true; } }, {
               deploymentContinuation: claimed,
               memoryNoticeAudience: 'owner-only',
               onAdmission: admission => { if (admission === 'rejected') releaseUndispatchedClaim(); },
-            });
+            }), () => stillOwnsRestoreRegistration(ds));
           } catch (error) { releaseUndispatchedClaim(); throw error; }
-        } else forkWorker(ds, prompt, resume, { memoryNoticeAudience: 'owner-only' });
+        } else await retrySessionWorkerSpawn(ds, () => forkWorker(ds, prompt, resume, { memoryNoticeAudience: 'owner-only' }), () => stillOwnsRestoreRegistration(ds));
       }
     },
     RECOVERY_FORK_BATCH_SIZE,
@@ -6563,7 +6573,7 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
       // Carry the hold through deferred admission retries. The worker-pool arms it
       // at the actual attach, which may happen after the original fork returned.
       const forkOptions = terminalWakeHold ? { terminalWakeHold } : { reattachLiveBackend: true };
-      if (!forkWorker(ds, '', true, forkOptions)) {
+      if (!await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', true, forkOptions))) {
         logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
         return undefined;
       }
@@ -6796,7 +6806,7 @@ export async function takeOverDurableActiveRemoteSession(
     let started = false;
     try {
       const resumeMode = options?.remoteResumeMode ?? 'reattach';
-      started = forkWorker(ds, '', { resume: true }, {
+      started = await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true }, {
         remoteResumeMode: resumeMode,
         ...(options?.failureBudget ? {
           onPreReadyExit: () => options.failureBudget!.budget.recordFailure(options.failureBudget!.sessionKey),
@@ -6804,7 +6814,7 @@ export async function takeOverDurableActiveRemoteSession(
         } : {}),
         deferDuringDeviceIsolation: false,
         onAdmission: value => { admission = value; },
-      });
+      }), () => activeSessions.get(key) === ds);
     } catch (error) {
       logger.warn(
         `[${expectedSessionId.substring(0, 8)}] Active canonical takeover worker failed to start: `
@@ -7138,12 +7148,12 @@ export async function resumeSession(
     };
     let started = false;
     try {
-      started = forkWorker(ds, '', { resume: true, remoteResumeMode: 'rebuild' }, {
+      started = await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, remoteResumeMode: 'rebuild' }, {
         deferDuringDeviceIsolation: false,
         onAdmission: value => { admission = value; },
         onPreReadyExit: () => { rollbackUnstartedRemoteResume(); },
         onRemoteBackendStartupExit: reconcileStartedRemoteResumeExit,
-      });
+      }), () => activeSessions.get(key) === ds);
     } catch (error) {
       logger.warn(
         `Remote resume ${sessionId.substring(0, 8)} failed to start: `

@@ -11,6 +11,10 @@ import { mutateExecutionCapacity, readExecutionCapacityState, readExecutionCapac
 import { claudePtyTerminalProofMatches, type ClaudePtyTerminalProof } from './claude-pty-capacity-recovery.js';
 
 export type ExecutionCapacityPhase = 'reserved' | 'executing' | 'waiting_for_capacity' | 'idle' | 'reconciliation_required' | 'cancelled' | 'rejected';
+/** Set only by the synchronous worker-spawn catch after proving no child was
+ * returned. A same-boot retry of that exact prepared head may reserve it again
+ * instead of mistaking it for a user duplicate. */
+export const TRANSIENT_WORKER_SPAWN_RETRY_REASON = 'transient_worker_spawn_retryable';
 export interface ExecutionCapacityProjection {
   phase: ExecutionCapacityPhase;
   initiator: string;
@@ -467,6 +471,19 @@ export function admitExecutionCapacity(args: {
     if (record && record.initiator !== initiator) return { kind: 'rejected', reason: 'creator_identity_changed' };
     if (record && !record.token) record.scheduled = scheduled;
     const previous = record && [...record.pending, ...record.inFlight, ...record.history].find(request => request.id === args.request.id);
+    const transientUnspawnedRetry = !!record && !!previous
+      && record.bootId === args.bootId
+      && record.phase === 'waiting_for_capacity'
+      && record.token === undefined
+      && record.spawnAttempted !== true
+      && record.workerPid === undefined
+      && record.workerProcStart === undefined
+      && !record.recoveryFence
+      && record.inFlight.length === 0
+      && record.pending[0] === previous
+      && previous.state === 'prepared'
+      && previous.outcome === undefined
+      && record.reason?.startsWith(`${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:`) === true;
     // Request identity is immutable in every state. Check content before the
     // held/queued duplicate fast path so edited input is never silently dropped.
     const payloadMatches = previous
@@ -475,14 +492,14 @@ export function admitExecutionCapacity(args: {
           : JSON.stringify(previous.payload) === JSON.stringify(args.request.payload))
       : true;
     if (previous && !payloadMatches) return { kind: 'rejected', reason: 'input_id_conflict' };
-    if (previous && (previous.outcome !== 'not_started' || held(record!))) return { kind: 'duplicate' };
+    if (previous && !transientUnspawnedRetry && (previous.outcome !== 'not_started' || held(record!))) return { kind: 'duplicate' };
     const admittedAt = finiteTimestamp(args.request.admittedAt, Date.now());
     const input: CapacityRequest = previous ? { ...structuredClone(previous), state: 'prepared', outcome: undefined,
       generation: undefined, admittedAt } : { ...structuredClone(args.request), admittedAt };
     input.trustedCaller = structuredClone(executionCapacityTrustedCaller(input));
     if (record?.phase === 'reconciliation_required') return { kind: 'rejected', reason: 'submission_requires_reconciliation' };
     if (Buffer.byteLength(JSON.stringify(args.request), 'utf8') > args.policy.maxInputBytes) return { kind: 'rejected', reason: 'input_too_large' };
-    if (record && record.pending.length + record.inFlight.length >= args.policy.maxInputsPerSession) return { kind: 'rejected', reason: 'session_input_queue_full' };
+    if (record && record.pending.length + record.inFlight.length - (transientUnspawnedRetry ? 1 : 0) >= args.policy.maxInputsPerSession) return { kind: 'rejected', reason: 'session_input_queue_full' };
     if (args.policy.enabled && !record?.token && (perCreatorLimit(args.policy, creator, scheduled) === 0 || args.policy.totalPerBot === 0)) return { kind: 'rejected', reason: 'execution_disabled_by_limit' };
     if (!record) {
       record = { sessionId: args.sessionId, subject: args.subject, creatorOpenId: creator, creatorBirth: birth, scheduled, initiator, phase: 'idle',
@@ -518,8 +535,9 @@ export function admitExecutionCapacity(args: {
     const anyWaiting = Object.values(state.records).some(other => other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0);
     // A same-session arrival cannot bypass its own durable head while a slot
     // becomes available. Only the shared dequeuer may reserve that head.
-    if (record.pending.length === 0 && !sameCreatorWaiting && !anyWaiting && !args.forceQueue
+    if (record.pending.length === (transientUnspawnedRetry ? 1 : 0) && !sameCreatorWaiting && !anyWaiting && !args.forceQueue
       && (!args.policy.enabled || room(state, initiator, creator, args.policy, scheduled))) {
+      if (transientUnspawnedRetry) record.pending.shift();
       if (previous) record.history = record.history.filter(candidate => candidate !== previous);
       const result = reserve(state, record, structuredClone(input), args.bootId);
       publish(rows, record);
@@ -550,6 +568,7 @@ export function admitExecutionCapacity(args: {
       record.queueNotice = { requestId: input.id, position: 1 + aheadCount,
         queuedAt: input.admittedAt, uuid: randomUUID(), state: 'pending' };
     }
+    if (transientUnspawnedRetry) record.pending.shift();
     if (previous) record.history = record.history.filter(candidate => candidate !== previous);
     record.phase = 'waiting_for_capacity';
     record.pending.push(structuredClone(input));
@@ -640,6 +659,12 @@ export function dequeueExecutionCapacity(args: {
     }
     const waiters = Object.values(state.records).filter(record => record.phase === 'waiting_for_capacity'
       && record.pending.length
+      // Same-boot transient heads belong exclusively to their explicit bounded
+      // retry. This durable fence also covers abort/final-settlement failures:
+      // releasing an in-memory ticket must never make the old input executable.
+      // A new boot may recover it through the ordinary startup reconciliation.
+      && !(record.bootId === args.bootId
+        && record.reason?.startsWith(`${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:`) === true)
       // A held lease with outstanding inFlight work can only be replaced after
       // its exact receipt settles; legacy corrupted records are handled by the
       // expiry/recovery paths instead of rotating the lease here.
@@ -794,6 +819,44 @@ export function rollbackExecutionCapacityUnspawnedStart(args: {
     record.pending.unshift(...record.inFlight);
     record.inFlight = [];
     releaseForegroundSlot(record, args.reason, { phase: 'waiting_for_capacity' });
+    publish(rows, record);
+    return true;
+  });
+}
+
+/** Settle only the head whose bounded synchronous-spawn retry was exhausted.
+ * Leaving it pending would let a later capacity drain execute work after the
+ * original ingress told the user that delivery failed. Other queued followers
+ * stay in order and remain eligible for the normal drain. */
+export function discardTransientUnspawnedExecutionCapacityRetry(args: {
+  botId: string;
+  sessionId: string;
+  bootId: string;
+  reason: string;
+}): boolean {
+  return mutateExecutionCapacity(args.botId, (state, rows) => {
+    const record = state.records[args.sessionId];
+    const head = record?.pending[0];
+    if (!record || !head
+      || record.bootId !== args.bootId
+      || record.phase !== 'waiting_for_capacity'
+      || record.token !== undefined
+      || record.spawnAttempted === true
+      || record.workerPid !== undefined
+      || record.workerProcStart !== undefined
+      || record.recoveryFence
+      || record.inFlight.length !== 0
+      || head.state !== 'prepared'
+      || head.outcome !== undefined
+      || record.reason?.startsWith(`${TRANSIENT_WORKER_SPAWN_RETRY_REASON}:`) !== true) return false;
+    record.pending.shift();
+    appendExecutionCapacityHistory(record, [{ ...head, outcome: 'not_started' }]);
+    record.phase = record.pending.length ? 'waiting_for_capacity' : 'idle';
+    record.reason = args.reason;
+    record.retryNotBefore = undefined;
+    record.queuedAt = record.pending[0]?.admittedAt;
+    record.warmContinuation = undefined;
+    suppressPendingQueueNotice(record);
     publish(rows, record);
     return true;
   });
