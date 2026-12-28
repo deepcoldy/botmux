@@ -1878,6 +1878,8 @@ const latestCardResultGenerations = new Map<string, number>();
 const CARD_RESULT_GENERATION_LIMIT = 1_024;
 let cardActionClickGeneration = 0;
 const CARD_ACK_REBIND = Symbol('card-ack-rebind');
+const CARD_ACK_REBIND_MAX_ATTEMPTS = 3;
+const CARD_ACK_REBIND_RETRY_MS = 100;
 const CARD_IN_ACK_MAX_MS = 1_500;
 const CARD_ACTION_LOCK_RETRY_MS = 1_000;
 
@@ -2017,6 +2019,22 @@ function cardInAck(larkAppId: string, data: any, result: any, elapsedMs: number)
     // The click itself succeeded; the later update tries again and reports what is wrong.
     logger.debug(`[card-action] new card left out of the ACK: ${err}`);
     return undefined;
+  }
+}
+
+function commitCardAckRebind(token: string, attempt = 1): void {
+  try {
+    commitStagedCardRebind(token);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    if (attempt < CARD_ACK_REBIND_MAX_ATTEMPTS) {
+      setTimeout(() => commitCardAckRebind(token, attempt + 1), CARD_ACK_REBIND_RETRY_MS * attempt);
+      return;
+    }
+    // The ACK is already on its way; never issue a second card update here.
+    // Drop the otherwise-unrecoverable in-memory stage and make the final loss visible.
+    rollbackStagedCardRebind(token);
+    logger.error(`[card-action] ACK card rebind persistence failed permanently: ${detail}`);
   }
 }
 
@@ -2366,13 +2384,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
   if (ackRebindToken) {
     // DatabaseSync can wait on another process's write lock. Run only after this
     // callback's promise has resolved so persistence cannot consume Lark's ACK budget.
-    setTimeout(() => {
-      try {
-        commitStagedCardRebind(ackRebindToken);
-      } catch (err) {
-        logger.warn(`[card-action] failed to commit ACK card rebind: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }, 0);
+    setTimeout(() => commitCardAckRebind(ackRebindToken), 0);
   }
   return result;
 }

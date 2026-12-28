@@ -42,7 +42,7 @@ let dispatcher: (data: any, appId: string, handlers: any) => Promise<any>;
 // 非文本断言：执行真实 dispatcher ACK 函数，隔离整个事件模块启动；不检查源码措辞或位置。
 function loadAckDispatcher(): typeof dispatcher {
   const parsed = ts.createSourceFile('event-dispatcher.ts', readFileSync(join(process.cwd(), 'src/im/lark/event-dispatcher.ts'), 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const names = ['handleCardActionAckSafe', 'cardInAck', 'shapeCardActionResult', 'patchTimedOutCardActionResult', 'deliverTimedOutCardToastFallback', 'serializeRawCardForPatch', 'cardActionMessageId', 'cardActionResultSuperseded', 'claimCardActionResultGeneration', 'cardActionToken', 'cardActionOperatorOpenId', 'delayedUpdateCardFromRaw', 'cardActionPatchErrorDetail', 'cardActionAckBudgetMs'];
+  const names = ['handleCardActionAckSafe', 'cardInAck', 'commitCardAckRebind', 'shapeCardActionResult', 'patchTimedOutCardActionResult', 'deliverTimedOutCardToastFallback', 'serializeRawCardForPatch', 'cardActionMessageId', 'cardActionResultSuperseded', 'claimCardActionResultGeneration', 'cardActionToken', 'cardActionOperatorOpenId', 'delayedUpdateCardFromRaw', 'cardActionPatchErrorDetail', 'cardActionAckBudgetMs'];
   const printer = ts.createPrinter();
   const declarations = names.map(name => {
     const declaration = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name);
@@ -65,6 +65,8 @@ function loadAckDispatcher(): typeof dispatcher {
     CARD_RESULT_GENERATION_LIMIT: 1_024,
     cardActionClickGeneration: 0,
     CARD_ACK_REBIND: Symbol('card-ack-rebind'),
+    CARD_ACK_REBIND_MAX_ATTEMPTS: 3,
+    CARD_ACK_REBIND_RETRY_MS: 100,
     CARD_ACTION_TIMEOUT: Symbol('timeout'),
     eventIdForKey: () => undefined,
     cardActionKey: () => 'synthetic-click',

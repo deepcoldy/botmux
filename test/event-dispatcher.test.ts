@@ -18278,16 +18278,45 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       const store = new MemoryCardActionProvenanceStore();
       setCardActionProvenanceStoreForTest(store);
       const record = vi.spyOn(store, 'record').mockImplementation(() => { throw new Error('provenance write blocked'); });
+      vi.useFakeTimers();
       try {
         const provenanceRebindToken = stageCardResponseRebind({ messageId, larkAppId: MY_APP_ID, pluginId: 'plugin-b' });
         handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2, provenanceRebindToken } } as any);
 
         const answer = await click(messageId);
-        await new Promise(resolve => setTimeout(resolve, 5));
+        await vi.runAllTimersAsync();
         expect(answer).toEqual({ card: { type: 'raw', data: { ...v2, prepared: true } } });
-        expect(record).toHaveBeenCalledOnce();
+        expect(record.mock.calls.length).toBeGreaterThan(1);
+        expect(vi.getTimerCount()).toBe(0);
+        expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('provenance write blocked'));
         expect(mockUpdateInteractiveCardByToken).not.toHaveBeenCalled();
       } finally {
+        vi.useRealTimers();
+        record.mockRestore();
+        setCardActionProvenanceStoreForTest(undefined);
+      }
+    });
+
+    it('recovers a transient post-ACK provenance write failure without another card update', async () => {
+      const messageId = 'om_ack_rebind_transient_failure';
+      const store = new MemoryCardActionProvenanceStore();
+      setCardActionProvenanceStoreForTest(store);
+      const originalRecord = store.record.bind(store);
+      const record = vi.spyOn(store, 'record')
+        .mockImplementationOnce(() => { throw new Error('transient SQLITE_BUSY'); })
+        .mockImplementation(originalRecord);
+      vi.useFakeTimers();
+      try {
+        const provenanceRebindToken = stageCardResponseRebind({ messageId, larkAppId: MY_APP_ID, pluginId: 'plugin-b' });
+        handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2, provenanceRebindToken } } as any);
+
+        expect(await click(messageId)).toEqual({ card: { type: 'raw', data: { ...v2, prepared: true } } });
+        await vi.runAllTimersAsync();
+        expect(record.mock.calls.length).toBeGreaterThan(1);
+        expect(store.get(messageId)?.pluginId).toBe('plugin-b');
+        expect(mockUpdateInteractiveCardByToken).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
         record.mockRestore();
         setCardActionProvenanceStoreForTest(undefined);
       }
