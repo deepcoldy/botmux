@@ -557,7 +557,8 @@ it('keeps an ambiguous receipt without sending a duplicate after the remote UUID
     f.advanceTime(61 * 60_000);
     resumed = f.create();
     await resumed.tick();
-    await new Promise<void>(resolve => setImmediate(resolve));
+    // tick() does not wait for delivery: give a wrong resend time to show up.
+    await new Promise<void>(resolve => setTimeout(resolve, 200));
     expect(f.resultAttempts).toHaveLength(1);
     expect(f.store.read().resultNotices).toHaveLength(1);
     expect(resumed.status(owner).resultDelivery).toEqual({ blocked: 0, retired: 0, unconfirmed: 1 });
