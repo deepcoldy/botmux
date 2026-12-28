@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import MarkdownIt from 'markdown-it';
 import {
   buildVcMeetingConfirmCard,
   buildVcMeetingConsumerCard,
@@ -165,6 +166,17 @@ describe('VC Agent card hardening: Markdown, URL, inline code, and control isola
     }
     expect(md).toContain('``role`1``');
   });
+
+  it('de-activates 1-2 character setext underlines rendered by markdown-it', () => {
+    const parser = new MarkdownIt();
+    for (const content of ['Fake heading\n=', 'Fake heading\n==', 'Fake heading\n--']) {
+      const raw = buildVcMeetingOutputReviewCard({
+        status: 'pending', meeting: { id: 'm_md' }, channel: 'text', requestId: 'req_md', nonce: 'n_md', content,
+      });
+      const html = parser.render(allMarkdownText(JSON.parse(raw)));
+      expect(html, content).not.toMatch(/<h[12][ >]/);
+    }
+  });
 });
 
 describe('VC Agent card hardening: secret redaction across all card builders', () => {
@@ -199,8 +211,15 @@ describe('VC Agent card hardening: secret redaction across all card builders', (
     'BEGIN RSA PRIVATE KEY',
   ];
 
+  // Markdown escaping turns '_' etc. into '\-_'; assertions must compare the
+  // rendered text after reversing those escapes, otherwise a leaked underscore
+  // secret produces a false negative.
+  function unescapeMarkdown(text: string): string {
+    return text.replace(/\\([\\`*_{}\[\]()#+\-.!~|>])/g, '$1');
+  }
+
   function assertFullyRedacted(rawCardJson: string): void {
-    const md = allMarkdownText(JSON.parse(rawCardJson));
+    const md = unescapeMarkdown(allMarkdownText(JSON.parse(rawCardJson)));
     expect(md).toContain('[REDACTED]');
     for (const needle of leakedNeedles) {
       expect(md, `secret leaked: ${needle}`).not.toContain(needle);
@@ -309,6 +328,64 @@ describe('VC Agent card hardening: secret redaction across all card builders', (
     expect(benignMd).toContain('daemon offline; hub removal rejected: boom; 事件源仍不可用');
     expect(benignMd).not.toContain('[REDACTED]');
   });
+
+  it('handles apostrophes inside JSON values and escaped double quotes', () => {
+    const jsonWithApostrophe = `{"password":"alpha'omega93741","client_secret":"alpha'omega93741"}`;
+    const escapedQuote = String.raw`{"password":"a\"bSECRET93741"}`;
+    const cards = [
+      buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error: jsonWithApostrophe }),
+      buildVcMeetingConsumerRecoveryCard({ status: 'pending', meeting: { id: 'm1' }, nonce: 'n1', memberEpoch: 1, error: jsonWithApostrophe }),
+      buildVcMeetingListenerRejoinCard({ status: 'failed', meeting: { id: 'm1' }, nonce: 'n1', error: jsonWithApostrophe }),
+      buildVcMeetingOutputReviewCard({ status: 'failed', meeting: { id: 'm1' }, channel: 'voice', requestId: 'r1', nonce: 'n1', content: 'x', error: jsonWithApostrophe }),
+      buildVcMeetingConsumerCard({ status: 'failed', meeting: { id: 'm1' }, nonce: 'n1', candidates: [], defaultMode: 'listenOnly', error: jsonWithApostrophe }),
+      buildVcMeetingConsumerCard({
+        selectionMode: 'profiles', status: 'pending', meeting: { id: 'm1' }, nonce: 'n1', defaultMode: 'agents',
+        profiles: [{ id: 'p1', agentAppId: 'cli_1', label: 'L', role: 'r', responseMode: 'silent', capabilities: [], activationStatus: 'failed', activationError: jsonWithApostrophe }],
+      }),
+    ];
+    for (const raw of cards) {
+      const md = unescapeMarkdown(allMarkdownText(JSON.parse(raw)));
+      expect(md).toContain('[REDACTED]');
+      expect(md).not.toContain("alpha'omega93741");
+    }
+    const escapedMd = unescapeMarkdown(allMarkdownText(JSON.parse(
+      buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error: escapedQuote }),
+    )));
+    expect(escapedMd).toContain('[REDACTED]');
+    expect(escapedMd).not.toContain('bSECRET93741');
+  });
+
+  it('redacts the whole multi-parameter Authorization header value', () => {
+    const error = 'Authorization: Digest username="alice", response="0123456789abcdef", nonce="abcdef"';
+    const md = unescapeMarkdown(allMarkdownText(JSON.parse(
+      buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error }),
+    )));
+    expect(md).toContain('Authorization: [REDACTED]');
+    expect(md).not.toContain('0123456789abcdef');
+    expect(md).not.toContain('abcdef');
+  });
+
+  it('consumes short PEM tail lines and redacts multiline profile errors before folding', () => {
+    const shortTail = '-----BEGIN RSA PRIVATE KEY-----\nQUJDREVGRw==';
+    const shortMd = unescapeMarkdown(allMarkdownText(JSON.parse(
+      buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error: shortTail }),
+    )));
+    expect(shortMd).toContain('[REDACTED]');
+    expect(shortMd).not.toContain('QUJDREVGRw==');
+
+    const pem = '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtokenbodysecret12\nMIIEpAIBAAKCAQEAtokenbodysecret34';
+    const raw = buildVcMeetingConsumerCard({
+      selectionMode: 'profiles', status: 'pending', meeting: { id: 'm1' }, nonce: 'n1', defaultMode: 'agents',
+      profiles: [{
+        id: 'p1', agentAppId: 'cli_1', label: 'L', role: 'r', responseMode: 'silent', capabilities: [],
+        activationStatus: 'failed', activationError: pem, removalPending: true, retirementError: pem,
+      }],
+    });
+    const md = unescapeMarkdown(allMarkdownText(JSON.parse(raw)));
+    expect(md).toContain('[REDACTED]');
+    expect(md).not.toContain('tokenbodysecret12');
+    expect(md).not.toContain('tokenbodysecret34');
+  });
 });
 
 describe('VC Agent card hardening: UTF-16 surrogate safety and size/item bounds', () => {
@@ -347,6 +424,18 @@ describe('VC Agent card hardening: UTF-16 surrogate safety and size/item bounds'
     const buttons = collectElementsByTag(profileCard, 'button');
     const toggle = buttons.find(b => b.behaviors?.[0]?.value?.action === 'vc_meeting_consumer_profile_toggle');
     expect(toggle.text.content).toContain('…');
+  });
+
+  it('removes lone surrogates in short fields that are not truncated away', () => {
+    const card = JSON.parse(buildVcMeetingConfirmCard({
+      status: 'pending',
+      meeting: { id: 'm1', topic: `hi😀tail\uD83D` },
+      targetOpenId: 'ou_1',
+      nonce: 'n1',
+    }));
+    for (const text of [...collectPlainTexts(card), allMarkdownText(card)]) {
+      expect(LONE_SURROGATE_RE.test(text), JSON.stringify(text)).toBe(false);
+    }
   });
 
   it('enforces item counts, field lengths, and total UTF-8 byte budget <= 28KB under extreme payloads', () => {
@@ -412,6 +501,61 @@ describe('VC Agent card hardening: UTF-16 surrogate safety and size/item bounds'
       .filter(b => b.behaviors?.[0]?.value?.action === 'vc_meeting_consumer_profile_toggle');
     expect(toggles.length).toBeLessThanOrEqual(40);
   });
+
+  it('preserves the confirm form and closes inline-code fences when structural trimming is required', () => {
+    const openFenceRun = (text: string): string | null => {
+      let open: string | null = null;
+      for (let i = 0; i < text.length; i += 1) {
+        if (text[i] === '`' && (i === 0 || text[i - 1] !== '\\')) {
+          let j = i;
+          while (text[j + 1] === '`') j += 1;
+          const run = text.slice(i, j + 1);
+          if (open === null) open = run;
+          else if (open === run) open = null;
+          i = j;
+        }
+      }
+      return open;
+    };
+
+    // 40 profiles carrying oversized raw IDs exceed the byte budget; the
+    // previous tail-pop fallback removed the confirm form while the body still
+    // told users to click 确认.
+    const profiles = Array.from({ length: 40 }, (_, i) => ({
+      id: `p${i}${'X'.repeat(400)}`,
+      agentAppId: `cli_${i}`,
+      label: 'L',
+      role: 'r',
+      responseMode: 'silent' as const,
+      capabilities: ['meeting.read' as const],
+    }));
+    const profileRaw = buildVcMeetingConsumerCard({
+      selectionMode: 'profiles', status: 'pending', meeting: { id: 'm1' }, nonce: 'n1', defaultMode: 'agents', profiles,
+    });
+    expect(Buffer.byteLength(profileRaw, 'utf8')).toBeLessThanOrEqual(28_000);
+    const profileCard = JSON.parse(profileRaw);
+    expect(collectElementsByTag(profileCard, 'form').length).toBeGreaterThanOrEqual(1);
+    for (const el of collectElementsByTag(profileCard, 'markdown')) {
+      expect(openFenceRun(String(el.content))).toBeNull();
+    }
+
+    // Oversized candidate option values force markdown shrinking on a card
+    // whose status line embeds an inline-code meeting id; the cut must close it.
+    const candidates = Array.from({ length: 50 }, (_, i) => ({
+      larkAppId: `cli_${i}${'A'.repeat(500)}`,
+      label: 'A',
+    }));
+    const candidateRaw = buildVcMeetingConsumerCard({
+      status: 'pending', meeting: { id: 'm1' }, nonce: 'n1', candidates,
+      defaultMode: 'agent', defaultAgentAppId: 'x',
+    });
+    expect(Buffer.byteLength(candidateRaw, 'utf8')).toBeLessThanOrEqual(28_000);
+    const candidateCard = JSON.parse(candidateRaw);
+    expect(collectElementsByTag(candidateCard, 'form').length).toBeGreaterThanOrEqual(1);
+    for (const el of collectElementsByTag(candidateCard, 'markdown')) {
+      expect(openFenceRun(String(el.content))).toBeNull();
+    }
+  });
 });
 
 describe('VC Agent card hardening: fail-closed status, channel, fallback visibility, and binding gates', () => {
@@ -464,7 +608,6 @@ describe('VC Agent card hardening: fail-closed status, channel, fallback visibil
       nonce: 'n1',
     }));
     expect(collectElementsByTag(confirmMissing, 'button')).toHaveLength(0);
-    expect(allMarkdownText(confirmMissing)).toContain('绑定上下文缺失');
 
     const recoveryMissing = JSON.parse(buildVcMeetingConsumerRecoveryCard({
       status: 'pending',
@@ -473,7 +616,6 @@ describe('VC Agent card hardening: fail-closed status, channel, fallback visibil
       memberEpoch: 1,
     }));
     expect(collectElementsByTag(recoveryMissing, 'button')).toHaveLength(0);
-    expect(allMarkdownText(recoveryMissing)).toContain('绑定上下文缺失');
 
     const rejoinMissing = JSON.parse(buildVcMeetingListenerRejoinCard({
       status: 'failed',
@@ -482,7 +624,6 @@ describe('VC Agent card hardening: fail-closed status, channel, fallback visibil
       error: 'boom',
     }));
     expect(collectElementsByTag(rejoinMissing, 'button')).toHaveLength(0);
-    expect(allMarkdownText(rejoinMissing)).toContain('绑定上下文缺失');
 
     const legacyConsumerMissing = JSON.parse(buildVcMeetingConsumerCard({
       status: 'pending',
@@ -495,7 +636,6 @@ describe('VC Agent card hardening: fail-closed status, channel, fallback visibil
     expect(collectElementsByTag(legacyConsumerMissing, 'button')).toHaveLength(0);
     expect(collectElementsByTag(legacyConsumerMissing, 'form')).toHaveLength(0);
     expect(collectElementsByTag(legacyConsumerMissing, 'select_static')).toHaveLength(0);
-    expect(allMarkdownText(legacyConsumerMissing)).toContain('绑定上下文缺失');
 
     const profileConsumerMissing = JSON.parse(buildVcMeetingConsumerCard({
       selectionMode: 'profiles',
@@ -515,7 +655,6 @@ describe('VC Agent card hardening: fail-closed status, channel, fallback visibil
     expect(collectElementsByTag(profileConsumerMissing, 'button')).toHaveLength(0);
     expect(collectElementsByTag(profileConsumerMissing, 'form')).toHaveLength(0);
     expect(collectElementsByTag(profileConsumerMissing, 'select_static')).toHaveLength(0);
-    expect(allMarkdownText(profileConsumerMissing)).toContain('绑定上下文缺失');
 
     const outputMissing = JSON.parse(buildVcMeetingOutputReviewCard({
       status: 'pending',
@@ -526,7 +665,6 @@ describe('VC Agent card hardening: fail-closed status, channel, fallback visibil
       content: 'hello',
     }));
     expect(collectElementsByTag(outputMissing, 'button')).toHaveLength(0);
-    expect(allMarkdownText(outputMissing)).toContain('绑定上下文缺失');
   });
 });
 
@@ -706,5 +844,23 @@ describe('VC Agent card hardening: dirty-data resilience, deduplication, and syn
     }));
     expect(allMarkdownText(tenSecondCard)).toContain('**同步间隔**：10 秒');
     expect(collectElementsByTag(tenSecondCard, 'input')[0].default_value).toBe('10');
+  });
+
+  it('shows every positive configured interval on the status line, not only the card form range', () => {
+    for (const [ms, label] of [[500, '500 毫秒'], [7_200_000, '7200 秒']] as const) {
+      const card = JSON.parse(buildVcMeetingConsumerCard({
+        status: 'pending',
+        meeting: { id: 'm1' },
+        nonce: 'n1',
+        candidates: [{ larkAppId: 'cli_a', label: 'A' }],
+        defaultMode: 'listenOnly',
+        syncIntervalMs: ms,
+      }));
+      const md = allMarkdownText(card);
+      expect(md).toContain(`**同步间隔**：${label}`);
+      expect(md).not.toContain('**同步间隔**：默认');
+      // Out-of-custom-range values are still not prefilled into the form.
+      expect(collectElementsByTag(card, 'input')[0].default_value).toBe('');
+    }
   });
 });

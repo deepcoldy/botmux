@@ -181,7 +181,11 @@ function escapeMdLineBlocks(text: string): string {
     .map((line) => line
       // ATX heading at line start
       .replace(/^([ \t]{0,3})(#{1,6})(?=\s|$)/, '$1\\$2')
-      // Thematic break / setext underline (---, ===, - - -)
+      // Setext underline: a line made solely of '=' or '-' (1+ chars), which
+      // markdown-it treats as an H1/H2 underline. Must run before the
+      // thematic-break rule because a 1-2 char underline is not a thematic break.
+      .replace(/^([ \t]{0,3})([-=]+)[ \t]*$/, '$1\\$2')
+      // Thematic break / spaced setext underline (---, - - -)
       .replace(/^([ \t]{0,3})([-=])(?=[ \t]*(?:\2[ \t]*){2,}$)/, '$1\\$2')
       // Unordered list markers (- / +) at line start (does not touch mid-word hyphens)
       .replace(/^([ \t]{0,3})([-+])(?=[ \t]+|$)/, '$1\\$2')
@@ -279,13 +283,16 @@ function redactPemPrivateKeys(text: string): string {
       cursor = endIdx + endMarker.length;
       continue;
     }
-    // Truncated PEM without END marker: consume contiguous base64/whitespace body lines.
+    // Truncated PEM without END marker: consume contiguous base64/whitespace
+    // body lines. The final body line (or a truncated one) may be shorter than
+    // 16 chars, so accept any non-empty base64-alphabet line; fail closed
+    // rather than leave key material after the placeholder.
     let scan = headerEnd + 5;
     while (scan < text.length) {
       const nl = text.indexOf('\n', scan);
       const lineEnd = nl === -1 ? text.length : nl;
       const line = text.slice(scan, lineEnd).trim();
-      if (line.length > 0 && !/^[A-Za-z0-9+/=]{16,}$/.test(line)) {
+      if (line.length > 0 && !/^[A-Za-z0-9+/=]+$/.test(line)) {
         break;
       }
       scan = nl === -1 ? text.length : nl + 1;
@@ -300,9 +307,11 @@ function redactCardSecrets(text: string): string {
   let out = redactPemPrivateKeys(text);
   // HTTP Cookie / Set-Cookie headers
   out = out.replace(/\b((?:set-)?cookie)\s*:\s*[^\r\n]+/gi, `$1: ${REDACTED_PLACEHOLDER}`);
-  // Authorization / Proxy-Authorization / X-Api-Key headers
+  // Authorization / Proxy-Authorization / X-Api-Key headers. Header values can
+  // carry several parameters (e.g. Digest username=..., response=...); redact
+  // the whole value up to end of line instead of only the first token.
   out = out.replace(
-    /\b((?:proxy-)?authorization|x-api-key)\s*:\s*(?:(?:bearer|basic|token|digest)\s+)?[^\s,;'"`<>]+/gi,
+    /\b((?:proxy-)?authorization|x-api-key)\s*:\s*[^\r\n]*/gi,
     `$1: ${REDACTED_PLACEHOLDER}`,
   );
   // Standalone Bearer / Basic credentials
@@ -317,14 +326,21 @@ function redactCardSecrets(text: string): string {
     /([?&](?:access_token|refresh_token|id_token|token|secret|app_secret|client_secret|api_key|apikey|password|passwd|pwd|sig|signature|auth|credential|session_key)=)[^&\s#'"<>)]+/gi,
     `$1${REDACTED_PLACEHOLDER}`,
   );
-  // JSON-shaped sensitive fields
+  // JSON-shaped sensitive fields. The value body is delimiter-aware: an
+  // apostrophe inside a double-quoted value (or vice versa) must not break the
+  // match, and backslash-escaped quotes are consumed as one escape sequence.
   out = out.replace(
-    /((["'])(?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|cookie|authorization)\2\s*:\s*(["']))[^"'\r\n]+(\3)/gi,
-    `$1${REDACTED_PLACEHOLDER}$4`,
+    /((["'])(?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|cookie|authorization|appSecret|clientSecret|accessToken|refreshToken|idToken|tenantAccessToken|userAccessToken|apiKey|secretKey|sessionKey|privateKey)\2\s*:\s*(["']))(?:\\.|(?!\3)[^\r\n])*\3/gi,
+    `$1${REDACTED_PLACEHOLDER}$3`,
   );
-  // Key-value sensitive fields (k=v / k: v)
+  // Quoted key-value sensitive fields (k="v" / k='v')
   out = out.replace(
-    /\b((?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key)\s*[=:]\s*)[^\s,;'"`<>)\]}]+/gi,
+    /\b((?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|appSecret|clientSecret|accessToken|refreshToken|apiKey|secretKey|sessionKey|privateKey)\s*[=:]\s*)(["'])(?:\\.|(?!\2)[^\r\n])*\2/gi,
+    `$1${REDACTED_PLACEHOLDER}`,
+  );
+  // Unquoted key-value sensitive fields (k=v / k: v)
+  out = out.replace(
+    /\b((?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|appSecret|clientSecret|accessToken|refreshToken|apiKey|secretKey|sessionKey|privateKey)\s*[=:]\s*)[^\s,;'"`<>)\]}]+/gi,
     `$1${REDACTED_PLACEHOLDER}`,
   );
   // Feishu tenant/user access tokens (t-... / u-...)
@@ -410,51 +426,126 @@ function collectMarkdownElements(
   if (obj.body && typeof obj.body === 'object') collectMarkdownElements(obj.body, out, nextCollapsible);
 }
 
+const BUDGET_TRUNCATE_SUFFIX = '\n…（内容过长，已截断）';
+const OPTION_OMISSION_NOTE = '\n…（可选项过多，部分选项已省略）';
+const BUDGET_FALLBACK_NOTICE = '卡片内容过长，已省略详细内容；请在会议中重新触发该卡片后再操作。';
+const CRITICAL_ELEMENT_TAGS = new Set(['form', 'action']);
+const OPTION_ELEMENT_TAGS = new Set(['column_set', 'select_static', 'collapsible_panel', 'button']);
+
+/** Return the run length of an unclosed inline-code fence in markdown, ignoring escaped backticks. */
+function unclosedFenceRun(text: string): string | null {
+  let open: string | null = null;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '`' && (i === 0 || text[i - 1] !== '\\')) {
+      let j = i;
+      while (text[j + 1] === '`') j += 1;
+      const run = text.slice(i, j + 1);
+      if (open === null) open = run;
+      else if (open === run) open = null;
+      i = j;
+    }
+  }
+  return open;
+}
+
+/** Truncate markdown without leaving an unclosed inline-code span or a split surrogate pair. */
+function truncateMarkdownSafe(content: string, maxLen: number): string {
+  const cut = truncateCardText(content, maxLen);
+  const fence = unclosedFenceRun(cut);
+  return `${cut}${fence ?? ''}${BUDGET_TRUNCATE_SUFFIX}`;
+}
+
+function topLevelElements(card: Record<string, unknown>): Record<string, unknown>[] | null {
+  if (card.body && typeof card.body === 'object' && Array.isArray((card.body as Record<string, unknown>).elements)) {
+    return (card.body as Record<string, unknown>).elements as Record<string, unknown>[];
+  }
+  if (Array.isArray(card.elements)) {
+    return card.elements as Record<string, unknown>[];
+  }
+  return null;
+}
+
 function serializeCardWithBudget(card: Record<string, unknown>, maxBytes = MAX_CARD_JSON_BYTES): string {
   let json = JSON.stringify(card);
   if (Buffer.byteLength(json, 'utf8') <= maxBytes) return json;
+
+  const overBytes = () => Buffer.byteLength(json, 'utf8') - maxBytes;
 
   const mdNodes: Array<{ el: Record<string, unknown>; priority: number }> = [];
   collectMarkdownElements(card, mdNodes);
   // Shrink collapsible panel details first (priority 0), then main body markdown (priority 1).
   mdNodes.sort((a, b) => a.priority - b.priority || (b.el.content as string).length - (a.el.content as string).length);
 
-  const suffix = '\n…（内容过长，已截断）';
   for (const { el } of mdNodes) {
-    let overBytes = Buffer.byteLength(json, 'utf8') - maxBytes;
-    if (overBytes <= 0) break;
+    if (overBytes() <= 0) break;
     const current = el.content as string;
     const minKeep = 64;
     if (current.length <= minKeep) continue;
     // Conservatively shrink in UTF-16 code units until byte budget fits or hits floor.
-    let targetLen = Math.max(minKeep, current.length - overBytes - suffix.length);
+    let targetLen = Math.max(minKeep, current.length - overBytes() - BUDGET_TRUNCATE_SUFFIX.length);
     for (let attempt = 0; attempt < 6; attempt++) {
-      el.content = `${truncateCardText(current, targetLen)}${suffix}`;
+      el.content = truncateMarkdownSafe(current, targetLen);
       json = JSON.stringify(card);
-      overBytes = Buffer.byteLength(json, 'utf8') - maxBytes;
-      if (overBytes <= 0 || targetLen <= minKeep) break;
+      if (overBytes() <= 0 || targetLen <= minKeep) break;
       targetLen = Math.max(minKeep, Math.floor(targetLen * 0.6));
     }
   }
 
-  // If still over budget (e.g. oversized structural elements), trim non-critical trailing body elements.
-  if (Buffer.byteLength(json, 'utf8') > maxBytes) {
-    const bodyElements = (card.body && typeof card.body === 'object'
-      ? (card.body as Record<string, unknown>).elements
-      : card.elements) as unknown;
-    if (Array.isArray(bodyElements)) {
-      while (bodyElements.length > 1 && Buffer.byteLength(json, 'utf8') > maxBytes) {
-        bodyElements.pop();
-        json = JSON.stringify(card);
-      }
-      if (Buffer.byteLength(json, 'utf8') > maxBytes && bodyElements[0] && typeof bodyElements[0] === 'object') {
-        const first = bodyElements[0] as Record<string, unknown>;
-        if (first.tag === 'markdown' && typeof first.content === 'string') {
-          first.content = `${truncateCardText(first.content, 512)}${suffix}`;
-          json = JSON.stringify(card);
+  // Structural overflow: drop optional option/detail elements rather than the
+  // confirmation form or the action button group. Popping from the tail used to
+  // remove the confirm form first, leaving a card that promised confirmation
+  // with no way to submit.
+  const elements = topLevelElements(card);
+  if (elements && overBytes() > 0) {
+    let removedOption = false;
+    while (elements.length > 1 && overBytes() > 0) {
+      let idx = -1;
+      for (let i = elements.length - 1; i >= 1; i--) {
+        const el = elements[i];
+        if (el && typeof el === 'object' && !CRITICAL_ELEMENT_TAGS.has(String(el.tag))) {
+          idx = i;
+          break;
         }
       }
+      if (idx === -1) break;
+      const removed = elements.splice(idx, 1)[0];
+      if (OPTION_ELEMENT_TAGS.has(String(removed?.tag))) removedOption = true;
+      json = JSON.stringify(card);
     }
+    if (removedOption) {
+      const primary = elements.find(el => el.tag === 'markdown' && typeof el.content === 'string');
+      if (primary && typeof primary.content === 'string' && !primary.content.includes('部分选项已省略')) {
+        primary.content = `${primary.content}${OPTION_OMISSION_NOTE}`;
+        json = JSON.stringify(card);
+      }
+    }
+  }
+
+  // Last-resort content bound for the primary markdown (fence-safe).
+  if (overBytes() > 0) {
+    const primary = elements?.find(el => el && el.tag === 'markdown' && typeof el.content === 'string')
+      ?? mdNodes.find(node => node.priority === 1)?.el;
+    if (primary && typeof primary.content === 'string') {
+      primary.content = truncateMarkdownSafe(primary.content, 512);
+      json = JSON.stringify(card);
+    }
+  }
+
+  // Even the fixed chrome / binding values cannot fit: deliver an explicit
+  // no-action notice instead of an oversized card Feishu would reject.
+  if (overBytes() > 0) {
+    const notice = { tag: 'markdown', content: BUDGET_FALLBACK_NOTICE };
+    const fallback: Record<string, unknown> = {
+      config: card.config ?? { wide_screen_mode: true },
+      header: card.header,
+    };
+    if (card.schema) fallback.schema = card.schema;
+    if (card.body && typeof card.body === 'object') {
+      fallback.body = { direction: 'vertical', elements: [notice] };
+    } else {
+      fallback.elements = [notice];
+    }
+    json = JSON.stringify(fallback);
   }
 
   return json;
@@ -821,17 +912,24 @@ function consumerProfileSinkLabel(profile: VcMeetingConsumerProfileCardItem): st
   return labels.length > 0 ? labels.join('、') : '无';
 }
 
+function sanitizeProfileError(raw: unknown): string {
+  // Redact on the original multiline text first: folding newlines before
+  // redaction would merge a PEM body into one line and break line-based
+  // detection. Then collapse controls/newlines and bound the length.
+  const redacted = redactCardSecrets(asSafeString(raw));
+  const folded = stripUnsafeControls(redacted, { singleLine: true }).trim();
+  return folded ? truncateCardText(folded, MAX_ERROR_CHARS) : '';
+}
+
 function consumerProfileActivationLabel(profile: VcMeetingConsumerProfileCardItem): string | undefined {
   if (profile.activationStatus === 'activating') return '启用中';
   if (profile.activationStatus === 'active') return '已启用';
   if (profile.activationStatus === 'failed') {
-    const activationRaw = stripUnsafeControls(asSafeString(profile.activationError), { singleLine: true }).trim();
-    const activation = activationRaw ? truncateCardText(redactCardSecrets(activationRaw), MAX_ERROR_CHARS) : '';
+    const activation = sanitizeProfileError(profile.activationError);
     if (profile.removalPending) {
       // The retirement failure is why the entry stays non-deliverable; keep the
       // original activation cause in the same line so neither is truncated away.
-      const retirementRaw = stripUnsafeControls(asSafeString(profile.retirementError), { singleLine: true }).trim();
-      const retirement = retirementRaw ? truncateCardText(redactCardSecrets(retirementRaw), MAX_ERROR_CHARS) : '';
+      const retirement = sanitizeProfileError(profile.retirementError);
       const head = retirement ? `停用退役未完成：${retirement}` : '停用退役未完成';
       return activation ? `${head}；原启用原因：${activation}` : head;
     }
@@ -1050,10 +1148,14 @@ function normalizeSyncIntervalMs(ms: unknown): number | undefined {
 }
 
 function consumerSyncIntervalLabel(ms: unknown): string {
-  const normalized = normalizeSyncIntervalMs(ms);
-  if (normalized === undefined) return '默认';
-  const seconds = Math.round(normalized / 1000);
-  return `${seconds} 秒`;
+  // Display must cover every positive value the config/runtime accepts
+  // (bots.json only requires a positive integer); narrower preset/custom
+  // ranges apply to selection and form prefill, not to the current value label.
+  // Cards historically express seconds; keep that unit for >=1s and only use
+  // milliseconds for sub-second config values.
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '默认';
+  if (ms < 1_000) return `${ms} 毫秒`;
+  return `${Math.round(ms / 1_000)} 秒`;
 }
 
 const CONSUMER_SYNC_INTERVAL_INPUT_NAME = 'vc_meeting_custom_interval_seconds';
@@ -1083,7 +1185,17 @@ function consumerStatusBody(
   const lines = baseLines(ctx.meeting);
   const errorText = formatCardError(input.error);
   const stagedIntervalMs = normalizeSyncIntervalMs(input.stagedIntervalMs);
-  const effectiveIntervalMs = stagedIntervalMs ?? normalizeSyncIntervalMs(input.syncIntervalMs);
+  const stagedPresent = input.stagedIntervalMs !== undefined;
+  // A pending staged value is server-validated and stays within the narrow
+  // preset/custom range; an invalid staged value renders as 默认. The committed
+  // syncIntervalMs comes from bots.json (any positive integer) and is shown as-is.
+  const displayIntervalMs = stagedPresent
+    ? stagedIntervalMs
+    : (typeof input.syncIntervalMs === 'number'
+      && Number.isFinite(input.syncIntervalMs)
+      && input.syncIntervalMs > 0
+      ? input.syncIntervalMs
+      : undefined);
   if (input.status === 'pending') {
     if (isProfileConsumerCard(input)) {
       const hasExplicitStaged = Array.isArray(input.stagedSelectedProfileIds);
@@ -1101,7 +1213,7 @@ function consumerStatusBody(
           '',
           ...lines,
           `**默认**：${escapeMd(truncateCardText(consumerProfileDefaultLabel(input, ctx.profiles), MAX_CONTENT_CHARS), { singleLine: true })}`,
-          `**同步间隔**：${escapeMd(consumerSyncIntervalLabel(effectiveIntervalMs))}${stagedIntervalMs !== undefined ? '（待确认）' : ''}`,
+          `**同步间隔**：${escapeMd(consumerSyncIntervalLabel(displayIntervalMs))}${stagedIntervalMs !== undefined ? '（待确认）' : ''}`,
           ...(stagedNames !== undefined
             ? [`**当前选择**：${escapeMd(truncateCardText(stagedNames.length > 0 ? stagedNames.join('、') : '只监听消息（空 profile 集合）', MAX_CONTENT_CHARS), { singleLine: true })}（待确认）`]
             : currentNames.length > 0
@@ -1129,7 +1241,7 @@ function consumerStatusBody(
         '',
         ...lines,
         `**默认**：${escapeMd(truncateCardText(defaultLabel, MAX_AGENT_LABEL_CHARS), { singleLine: true })}`,
-        `**同步间隔**：${escapeMd(consumerSyncIntervalLabel(effectiveIntervalMs))}${stagedIntervalMs !== undefined ? '（待确认）' : ''}`,
+        `**同步间隔**：${escapeMd(consumerSyncIntervalLabel(displayIntervalMs))}${stagedIntervalMs !== undefined ? '（待确认）' : ''}`,
         '**自定义间隔**：可填写 10-3600 秒，点击"确认"时会覆盖预设。',
         ...(stagedModeLabel ? [`**当前选择**：${escapeMd(truncateCardText(stagedModeLabel, MAX_AGENT_LABEL_CHARS), { singleLine: true })}（待确认）`] : []),
         ...(ctx.omittedCandidatesCount > 0 ? [`… 其余 ${ctx.omittedCandidatesCount} 个候选 agent 已省略`] : []),
