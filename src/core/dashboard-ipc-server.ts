@@ -1069,6 +1069,7 @@ import { normalizeNativeSubagentRuntimePolicy } from '../services/native-subagen
 import {
   normalizeTraexAutoModelConfig,
   strongestTraexPreflightReasoningEffort,
+  traexContextVariantSupported,
   TRAEX_AUTO_MODEL_ID,
 } from '../services/traex-auto-model.js';
 import { detectModelCapabilitiesViaExec } from '../adapters/cli/model-catalog-json.js';
@@ -19031,7 +19032,8 @@ ipcRoute('PUT', '/api/bot-agent', requireBoundBot(async (req, res) => {
         for (const [modelId, settings] of settingsEntries) {
           const capability = catalog?.find(item => item.slug.toLowerCase() === modelId.toLowerCase());
           const variant = capability?.contextVariants?.find(item => item.id === settings.modelBackendVariant);
-          if (settings.modelBackendVariant && capability && !variant) {
+          if (settings.modelBackendVariant && capability
+            && !traexContextVariantSupported(capability, settings.modelBackendVariant)) {
             return { write: false, result: { error: 'invalid_traex_auto_model',
               message: `${modelId} 不支持所选上下文档位 ${settings.modelBackendVariant}` } };
           }

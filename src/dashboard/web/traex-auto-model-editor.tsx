@@ -3,6 +3,7 @@ import { InfoTip } from './dashboard-components.js';
 import { isCodexReasoningEffort, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
 import {
   strongestTraexPreflightReasoningEffort,
+  traexContextVariantSupported,
   type TraexAutoModelSettings,
 } from '../../services/traex-auto-model.js';
 import type { ModelCapabilities } from './bot-defaults.js';
@@ -119,13 +120,23 @@ export function TraexAutoModelEditor(props: {
               ?? reasoningEffortsForCliModel('traex', model)).filter(isCodexReasoningEffort);
             const forcedEffort = strongestTraexPreflightModelSettings(model, capability).reasoningEffort;
             const efforts = props.preflightLoadCheck && forcedEffort ? [forcedEffort] : advertisedEfforts;
+            const declaredVariants = capability?.contextVariants ?? [];
             const contextOptions = [
               { value: '', label: capability?.contextWindow
                 ? `${tr('botDefaults.autoModelDefault')} · ${capacityLabel(capability.contextWindow)}`
                 : tr('botDefaults.autoModelDefault') },
-              ...(capability?.contextVariants ?? []).map(entry => ({
+              ...declaredVariants.map(entry => ({
                 value: entry.id, label: `${entry.id === 'max' ? 'Max' : 'Standard'} · ${capacityLabel(entry.contextWindow)}`,
               })),
+              // Catalogs that report only a base context window (common for
+              // custom provider endpoints) expose no explicit variant rows,
+              // but `standard` is still the baseline backend variant and is
+              // selectable, matching the fixed-model dropdown. `max` is never
+              // invented here; the save check rejects it without a declaration.
+              ...(capability && declaredVariants.length === 0
+                && traexContextVariantSupported(capability, 'standard')
+                ? [{ value: 'standard' as const, label: 'Standard' }]
+                : []),
             ];
             if (settings.modelBackendVariant && !contextOptions.some(entry => entry.value === settings.modelBackendVariant)) {
               contextOptions.push({ value: settings.modelBackendVariant, label: settings.modelBackendVariant === 'max' ? 'Max' : 'Standard' });

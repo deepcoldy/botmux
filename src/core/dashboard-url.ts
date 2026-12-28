@@ -237,6 +237,15 @@ export function buildReplyConsoleUrl(): string | undefined {
   return base ? `${base.replace(/\/+$/, '')}/` : undefined;
 }
 
+/** Permanent reply cards may link to the SSO Data Insights trajectory view
+ *  for this exact session without exporting a dashboard token. */
+export function buildReplyTraceUrl(sessionId: string): string | undefined {
+  const base = platformCentralBaseUrl();
+  const sid = typeof sessionId === 'string' ? sessionId.trim() : '';
+  if (!base || !sid || /[\s()[\]<>"'`\\/?#]/.test(sid)) return undefined;
+  return `${base.replace(/\/+$/, '')}/#/insights?tab=sessions&sess=${encodeURIComponent(sid)}&detail=trajectory`;
+}
+
 /** The central-platform terminal surface (`t-<machineId>...`) only, or null. */
 function platformCentralTerminalBaseUrl(): string | null {
   return isRemoteAccessEnabled() ? platformTerminalBaseUrl() : null;
