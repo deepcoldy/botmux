@@ -18361,6 +18361,51 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       }
     });
 
+    it.each(['token', 'message.patch'])('keeps the old ACK provenance retry when a newer deferred %s update fails', async updateKind => {
+      const messageId = `om_ack_rebind_new_${updateKind}_failure`;
+      const store = new MemoryCardActionProvenanceStore();
+      setCardActionProvenanceStoreForTest(store);
+      const originalRecord = store.record.bind(store);
+      const record = vi.spyOn(store, 'record')
+        .mockImplementationOnce(() => { throw new Error('transient SQLITE_BUSY'); })
+        .mockImplementation(originalRecord);
+      vi.useFakeTimers();
+      try {
+        const oldRebind = stageCardResponseRebind({ messageId, larkAppId: MY_APP_ID, pluginId: 'plugin-a' });
+        const newRebind = stageCardResponseRebind({ messageId, larkAppId: MY_APP_ID, pluginId: 'plugin-b' });
+        handlers.handleCardAction
+          .mockResolvedValueOnce({ card: { type: 'raw', data: { ...v2, generation: 'visible-a' }, provenanceRebindToken: oldRebind } } as any)
+          .mockResolvedValueOnce({ deferredCard: { type: 'raw', data: { ...v2, generation: 'failed-b' }, provenanceRebindToken: newRebind } } as any);
+        if (updateKind === 'token') {
+          mockUpdateInteractiveCardByToken.mockRejectedValueOnce(new Error('new token update failed'));
+        } else {
+          mockUpdateMessage.mockRejectedValueOnce(new Error('new message.patch failed'));
+        }
+
+        expect(await click(messageId, {
+          token: 'tok-old-a', action: { value: { action: 'old_ack_rebind' } },
+        })).toEqual({ card: { type: 'raw', data: { ...v2, generation: 'visible-a', prepared: true } } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(record).toHaveBeenCalledOnce();
+
+        expect(await click(messageId, {
+          token: updateKind === 'token' ? 'tok-new-b' : undefined,
+          action: { value: { action: 'new_failed_deferred' } },
+        })).toEqual({});
+        await vi.advanceTimersByTimeAsync(0);
+        expect(store.get(messageId)).toBeUndefined();
+
+        // B never became visible, so A remains the card that needs durable routing.
+        await vi.runAllTimersAsync();
+        expect(store.get(messageId)?.pluginId).toBe('plugin-a');
+        expect(record).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+        record.mockRestore();
+        setCardActionProvenanceStoreForTest(undefined);
+      }
+    });
+
     it('leaves a card that cannot be prepared to the later update', async () => {
       mockPrepareClickedCard.mockImplementationOnce(() => { throw new Error('bad card'); });
       handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2 } } as any);

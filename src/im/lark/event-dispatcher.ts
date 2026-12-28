@@ -1876,6 +1876,9 @@ const latestCardUpdates = new Map<string, { id: symbol; clickGeneration: number 
 /** Latest card-producing click per message, retained after its request settles. */
 const latestCardResultGenerations = new Map<string, number>();
 let latestCardResultGenerationFloor = 0;
+/** Only direct-ACK or successfully patched cards advance the applied generation. */
+const latestAppliedCardGenerations = new Map<string, number>();
+let latestAppliedCardGenerationFloor = 0;
 const CARD_RESULT_GENERATION_LIMIT = 1_024;
 let cardActionClickGeneration = 0;
 const CARD_ACK_REBIND = Symbol('card-ack-rebind');
@@ -1888,26 +1891,32 @@ function cardActionMessageId(data: any): string | undefined {
   return data?.context?.open_message_id ?? data?.open_message_id ?? data?.message_id;
 }
 
-function cardActionResultSuperseded(larkAppId: string, data: any, clickGeneration: number): boolean {
+function cardActionResultSuperseded(larkAppId: string, data: any, clickGeneration: number, applied = false): boolean {
   const messageId = cardActionMessageId(data);
   if (!messageId) return false;
-  const latest = latestCardResultGenerations.get(`${larkAppId}:${messageId}`) ?? 0;
-  return latest > clickGeneration || latestCardResultGenerationFloor > clickGeneration;
+  const generations = applied ? latestAppliedCardGenerations : latestCardResultGenerations;
+  const floor = applied ? latestAppliedCardGenerationFloor : latestCardResultGenerationFloor;
+  const latest = generations.get(`${larkAppId}:${messageId}`) ?? 0;
+  return latest > clickGeneration || floor > clickGeneration;
 }
 
-function claimCardActionResultGeneration(larkAppId: string, data: any, clickGeneration: number): void {
+function claimCardActionResultGeneration(larkAppId: string, data: any, clickGeneration: number, applied = false): void {
   const messageId = cardActionMessageId(data);
-  if (!messageId || clickGeneration < latestCardResultGenerationFloor) return;
+  let floor = applied ? latestAppliedCardGenerationFloor : latestCardResultGenerationFloor;
+  if (!messageId || clickGeneration < floor) return;
+  const generations = applied ? latestAppliedCardGenerations : latestCardResultGenerations;
   const key = `${larkAppId}:${messageId}`;
-  if ((latestCardResultGenerations.get(key) ?? 0) > clickGeneration) return;
-  latestCardResultGenerations.delete(key);
-  latestCardResultGenerations.set(key, clickGeneration);
-  while (latestCardResultGenerations.size > CARD_RESULT_GENERATION_LIMIT) {
-    const oldest = latestCardResultGenerations.keys().next().value;
+  if ((generations.get(key) ?? 0) > clickGeneration) return;
+  generations.delete(key);
+  generations.set(key, clickGeneration);
+  while (generations.size > CARD_RESULT_GENERATION_LIMIT) {
+    const oldest = generations.keys().next().value;
     if (oldest === undefined) break;
-    latestCardResultGenerationFloor = Math.max(latestCardResultGenerationFloor, latestCardResultGenerations.get(oldest) ?? 0);
-    latestCardResultGenerations.delete(oldest);
+    floor = Math.max(floor, generations.get(oldest) ?? 0);
+    generations.delete(oldest);
   }
+  if (applied) latestAppliedCardGenerationFloor = floor;
+  else latestCardResultGenerationFloor = floor;
 }
 
 function cardActionAckBudgetMs(larkAppId: string): number {
@@ -2026,7 +2035,7 @@ function cardInAck(larkAppId: string, data: any, result: any, elapsedMs: number)
 }
 
 function commitCardAckRebind(larkAppId: string, data: any, clickGeneration: number, token: string, attempt = 1): void {
-  if (cardActionResultSuperseded(larkAppId, data, clickGeneration)) {
+  if (cardActionResultSuperseded(larkAppId, data, clickGeneration, true)) {
     rollbackStagedCardRebind(token);
     return;
   }
@@ -2197,6 +2206,7 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
   // The card update is confirmed applied. Commit the rebind durably; if the
   // provenance write fails, commitStagedCardRebind retains the stage and
   // throws — do NOT roll back (the visible card is already the new content).
+  claimCardActionResultGeneration(larkAppId, data, clickGeneration, true);
   commitStagedCardRebind(rebindToken);
 
   async function patchMessageCard(): Promise<void> {
@@ -2387,6 +2397,8 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
   // A late result after the timeout must leave a newer click's marker intact.
   if (result?.card) {
     claimCardActionResultGeneration(larkAppId, data, clickGeneration);
+    // Direct ACK has no remote confirmation; this is its intentional applied boundary.
+    claimCardActionResultGeneration(larkAppId, data, clickGeneration, true);
     const updateKey = `${larkAppId}:${cardActionMessageId(data)}`;
     const inFlight = latestCardUpdates.get(updateKey);
     if (!inFlight || inFlight.clickGeneration <= clickGeneration) latestCardUpdates.delete(updateKey);
@@ -2407,6 +2419,8 @@ export function __resetEventClaimsForTest(): void {
   latestCardUpdates.clear();
   latestCardResultGenerations.clear();
   latestCardResultGenerationFloor = 0;
+  latestAppliedCardGenerations.clear();
+  latestAppliedCardGenerationFloor = 0;
   cardActionClickGeneration = 0;
   // The message path now dedupes via the persistent seen-message store; clear its
   // in-memory cache too so cases reusing the same message_id don't suppress each other.

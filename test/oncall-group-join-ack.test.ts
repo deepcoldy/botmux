@@ -63,6 +63,8 @@ function loadAckDispatcher(): typeof dispatcher {
     latestCardUpdates: new Map(),
     latestCardResultGenerations: new Map(),
     latestCardResultGenerationFloor: 0,
+    latestAppliedCardGenerations: new Map(),
+    latestAppliedCardGenerationFloor: 0,
     CARD_RESULT_GENERATION_LIMIT: 1_024,
     cardActionClickGeneration: 0,
     CARD_ACK_REBIND: Symbol('card-ack-rebind'),

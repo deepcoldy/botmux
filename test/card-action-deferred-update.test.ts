@@ -60,6 +60,8 @@ function loadDispatcherSeams(options: { generationLimit?: number } = {}): {
     latestCardUpdates: new Map(),
     latestCardResultGenerations: new Map(),
     latestCardResultGenerationFloor: 0,
+    latestAppliedCardGenerations: new Map(),
+    latestAppliedCardGenerationFloor: 0,
     CARD_RESULT_GENERATION_LIMIT: options.generationLimit ?? 1_024,
     CARD_ACK_REBIND: Symbol('card-ack-rebind'),
     CARD_ACTION_LOCK_RETRY_MS: 20,
