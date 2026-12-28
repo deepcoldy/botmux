@@ -480,6 +480,63 @@ describe('buildCardBodyElements', () => {
       expect(indentedCodeBlocks(out)).toHaveLength(0);
     });
 
+    it('dedents a sibling marker following an intervening paragraph', () => {
+      const input = [
+        '- Outer',
+        '    - A',
+        '        > Quote A.',
+        '',
+        '        Paragraph after quote A.',
+        '',
+        '    - B',
+        '        > Quote B.',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+      const contents = markdownContents(out);
+
+      expect(contents).toContain('Paragraph after quote A.\n\n- B');
+      expect(contents.filter(content => content === '> Quote A.')).toHaveLength(1);
+      expect(contents.filter(content => content === '> Quote B.')).toHaveLength(1);
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('trims quote-only separator lines at lifted quote boundaries', () => {
+      const input = [
+        '- Item A',
+        '  >',
+        '  > Actual quote.',
+        '  >',
+        '- Item B',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+      const contents = markdownContents(out);
+
+      expect(contents.filter(content => content.includes('Actual quote.')))
+        .toEqual(['> Actual quote.']);
+      expect(contents).not.toContain('>');
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('expands tab indentation when dedenting lifted fragments', () => {
+      const input = [
+        '- Outer',
+        '\t- A',
+        '\t  > Quote A.',
+        '',
+        '\t  Paragraph after quote A.',
+        '',
+        '\t- B',
+        '\t  > Quote B.',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+      const contents = markdownContents(out);
+
+      expect(contents).toContain('Paragraph after quote A.\n\n- B');
+      expect(contents.filter(content => content === '> Quote A.')).toHaveLength(1);
+      expect(contents.filter(content => content === '> Quote B.')).toHaveLength(1);
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
     it('lifts a native table nested inside a list item', () => {
       const input = [
         '- Item A',
