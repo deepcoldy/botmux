@@ -170,6 +170,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('recordLateGuidanceFinal' in scope)) scope.recordLateGuidanceFinal = recordLateGuidanceFinal;
   if (!('recordLateGuidanceFailure' in scope)) scope.recordLateGuidanceFailure = recordLateGuidanceFailure;
   if (!('rejectDutyWaiter' in scope)) scope.rejectDutyWaiter = loadWorkerPoolFunction('rejectDutyWaiter', scope);
+  if (!('SCHEDULED_WAIT_TURNS_MAX' in scope)) scope.SCHEDULED_WAIT_TURNS_MAX = 64;
+  if (!('recordScheduledWaitTurn' in scope)) scope.recordScheduledWaitTurn = loadWorkerPoolFunction('recordScheduledWaitTurn', scope);
+  if (!('getScheduledWaitTurn' in scope)) scope.getScheduledWaitTurn = loadWorkerPoolFunction('getScheduledWaitTurn', scope);
+  if (!('hasAnyScheduledWaitTurns' in scope)) scope.hasAnyScheduledWaitTurns = loadWorkerPoolFunction('hasAnyScheduledWaitTurns', scope);
+  if (!('deleteScheduledWaitTurn' in scope)) scope.deleteScheduledWaitTurn = loadWorkerPoolFunction('deleteScheduledWaitTurn', scope);
   if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
   if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);

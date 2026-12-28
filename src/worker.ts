@@ -33215,9 +33215,10 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       }
     }
     const suppressFallback = antigravityOneShotScheduleWait
-      || shouldSuppressStructuredFallback(
-        fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed(),
-      );
+      || (!!content && foldedHostFinalMarkers.length === 0 && shouldSuppressStructuredFallback(
+        fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(),
+        typeof deliveredFinalFailureNoticeSuppressed === 'function' && deliveredFinalFailureNoticeSuppressed(),
+      ));
     if (!content || foldedHostFinalMarkers.length > 0 || suppressFallback) {
       noteBridgeTurnCompleted(turn, turnOutcome);
     }
@@ -33625,7 +33626,9 @@ function stopCodexBridge(): void {
   openCodeBridgeOffset = -1;
   structuredMissingFinalWatchdog?.observe(undefined);
   codexBridgeQueue.clearPending();
-  emittedOneShotScheduleOriginTerminals.clear();
+  if (typeof emittedOneShotScheduleOriginTerminals !== 'undefined') {
+    emittedOneShotScheduleOriginTerminals.clear();
+  }
   codexBridgeQueue.setLocalTurns(false);
   if (typeof antigravityBackgroundReplyPreview !== 'undefined') {
     antigravityBackgroundReplyPreview?.clearAllDeferredPreservedFinals?.();
