@@ -465,6 +465,48 @@ describe('replay hardening — attempt state machine and split-brain prevention'
       evidence: { source: 'existing-terminal' },
     });
   });
+
+  it('rejects a reconcileResult whose idempotency key belongs to another activity', () => {
+    const events = [
+      makeRunCreated(),
+      makeEvent(2, 'attemptCreated', {
+        nodeId: 'n1',
+        activityId: 'a1',
+        attemptId: 'at1',
+        attemptNumber: 1,
+        inputRef: makeOutputRef(SHA_A),
+      }),
+      makeEvent(3, 'effectAttempted', {
+        activityId: 'a1',
+        attemptId: 'at1',
+        idempotencyKey: 'shared-key',
+        inputHash: SHA_A,
+        idempotencyTtlMs: 60_000,
+        provider: 'feishu-im',
+      }),
+      makeEvent(4, 'activitySucceeded', {
+        activityId: 'a1',
+        attemptId: 'at1',
+        outputRef: makeOutputRef(SHA_A),
+      }),
+      makeEvent(5, 'attemptCreated', {
+        nodeId: 'n2',
+        activityId: 'a2',
+        attemptId: 'at2',
+        attemptNumber: 1,
+        inputRef: makeOutputRef(SHA_A),
+      }),
+      makeEvent(6, 'reconcileResult', {
+        activityId: 'a2',
+        idempotencyKey: 'shared-key',
+        capability: 'none',
+        decision: 'replayed',
+        evidence: { intendedFor: 'a2' },
+      }),
+    ];
+
+    expect(() => replay(events)).toThrow(/does not own attempt 'at1'/);
+  });
 });
 
 describe('replay hardening — terminal monotonicity, loop closeout, and cancel invariants', () => {

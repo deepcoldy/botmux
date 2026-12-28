@@ -1867,6 +1867,11 @@ export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapsh
       }
       case 'reconcileResult': {
         if (!isSpilled) {
+          const activityId = requireNonEmptyString(
+            rawPayload.activityId,
+            'reconcileResult.activityId',
+            eventId,
+          );
           const idempotencyKey = requireNonEmptyString(
             rawPayload.idempotencyKey,
             'reconcileResult.idempotencyKey',
@@ -1891,6 +1896,14 @@ export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapsh
           );
 
           const at = attemptByIdempotencyKey.get(idempotencyKey);
+          if (at) {
+            const ownedAttempt = attemptsByActivity.get(activityId)?.get(at.attemptId);
+            if (ownedAttempt !== at) {
+              throw new Error(
+                `replay: reconcileResult activityId '${activityId}' does not own attempt '${at.attemptId}' at ${eventId}`,
+              );
+            }
+          }
           // `replayed` means the journal already contains the terminal event;
           // it is metadata about that terminal, not a state transition.
           if (
