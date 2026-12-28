@@ -2155,6 +2155,9 @@ function buildMarkdownElements(
         if (liftNestedQuotes && code.type === 'blockquote_open' && code.map) {
           const quoteEnd = findMatchingClose(tokens, nested);
           pushSourceSlice(startLine, code.map[0]);
+          const quoteFirstLine = lines[code.map[0]] ?? '';
+          const listMarker = leadingListMarker(quoteFirstLine);
+          if (listMarker) buf.push(listMarker);
           flushBuf();
           // Strip the list-item indent so the quote starts at column 0; the
           // recursive build also lifts fences/tables nested in the quote.

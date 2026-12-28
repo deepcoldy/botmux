@@ -551,6 +551,19 @@ describe('buildCardBodyElements', () => {
       expect(indentedCodeBlocks(out)).toHaveLength(0);
     });
 
+    it('preserves ordered markers for quote-only list items', () => {
+      const input = '1. > Quote A\n\n2. > Quote B';
+      const out = buildCardBodyElements(input);
+
+      expect(markdownContents(out)).toEqual([
+        '1.',
+        '> Quote A',
+        '2.',
+        '> Quote B',
+      ]);
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
     it('keeps a nested list when a tab crosses the dedent boundary', () => {
       const input = '- Outer\n  > Quote\n  - B\n\t  - C';
       const out = buildCardBodyElements(input);
