@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   SUPERAGENT_LIMITS,
+  normalizeCardMarkdown,
   type SuperAgentConfig,
   type SuperAgentRoutingEvent,
   type SuperAgentTicket,
@@ -887,21 +888,29 @@ describe('fitMarkdownToCardWire 预算校验与有界二分收敛', () => {
     expect(fitted).toContain('a'.repeat(252));
   });
 
-  it('极小预算下单调截断只返回达标正文（不依赖围栏闭合行为）', () => {
-    for (const [content, maxBytes] of [
-      ['a\n```a\n\n"', 141],
-      ['\\```\n- ', 139],
-    ] as const) {
-      const renderCard = (body: string) => JSON.stringify({ content: body });
-      const wire = (body: string) => turnReplyCardRequestBytes(renderCard(body), 'oc_test');
-      const fitted = fitMarkdownToCardWire({ content, renderCard, chatId: 'oc_test', maxBytes });
-      // 卡片骨架本身未超预算时，至少返回固定省略号后缀且请求体达标。
-      if (wire('') <= maxBytes) {
-        expect(fitted.length).toBeGreaterThan(0);
-        expect(wire(fitted)).toBeLessThanOrEqual(maxBytes);
-      } else {
-        expect(fitted).toBe('');
-      }
+  it('归一化完整候选达标时直接返回，不能被固定后缀二分跳过（139B 回归）', () => {
+    // 原始内容行尾空格使 raw 为 140B；归一化去掉尾部空白后完整正文 6 码元/139B 达标。
+    // 若进入 [1,length-1] 二分，会在 cap=3 处留下 3 码元省略号后缀并错过 cap=6。
+    const content = '\\```\n- ';
+    const renderCard = (body: string) => JSON.stringify({ content: body });
+    const wire = (body: string) => turnReplyCardRequestBytes(renderCard(body), 'oc_global');
+    const fitted = fitMarkdownToCardWire({ content, renderCard, chatId: 'oc_global', maxBytes: 139 });
+
+    expect(wire(fitted)).toBeLessThanOrEqual(139);
+    expect(fitted).toBe(normalizeCardMarkdown(content));
+    expect(fitted.length).toBe(6);
+  });
+
+  it('其余极小预算下单调截断只返回达标正文（不依赖围栏闭合行为）', () => {
+    const content = 'a\n```a\n\n"';
+    const renderCard = (body: string) => JSON.stringify({ content: body });
+    const wire = (body: string) => turnReplyCardRequestBytes(renderCard(body), 'oc_test');
+    const fitted = fitMarkdownToCardWire({ content, renderCard, chatId: 'oc_test', maxBytes: 141 });
+    if (wire('') <= 141) {
+      expect(fitted.length).toBeGreaterThan(0);
+      expect(wire(fitted)).toBeLessThanOrEqual(141);
+    } else {
+      expect(fitted).toBe('');
     }
   });
 });

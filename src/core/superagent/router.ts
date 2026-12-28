@@ -923,8 +923,15 @@ export function fitMarkdownToCardWire(input: {
   if (wireBytes('') > maxBytes) return '';
 
   const normalized = normalizeCardMarkdown(input.content);
+
+  // cap === length 时单调截断原语会去掉固定后缀、返回完整正文，形成字节下降的断点；
+  // 因此先单独预检归一化完整候选，达标即直接返回。
+  if (normalized.length > 0 && wireBytes(normalized) <= maxBytes) return normalized;
+
+  // 其余候选 cap 恒小于 length，单调截断始终追加固定后缀，字节随 cap 单调不减，
+  // 可安全二分 [1, length-1]，不会跳过合法区间。
   let lo = 1;
-  let hi = normalized.length;
+  let hi = normalized.length - 1;
   let bestFit = '';
   while (lo <= hi) {
     const mid = lo + Math.floor((hi - lo) / 2);
