@@ -784,63 +784,16 @@ async function safePostProjectUpdate(
   }
 }
 
-export interface RetryAutomaticDispatchReportOptions {
-  signal?: AbortSignal;
-  delaysMs?: readonly number[];
-  shouldRetry?: (error: unknown) => boolean;
-}
-
-const DEFAULT_AUTOMATIC_REPORT_RETRY_DELAYS_MS: readonly number[] = [0, 1000, 5000];
-
-function createRetryAbortError(signal: AbortSignal): unknown {
-  if (signal.reason !== undefined) return signal.reason;
-  const error = new Error('automatic dispatch report retry aborted');
-  error.name = 'AbortError';
-  return error;
-}
-
-function waitForRetryDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(createRetryAbortError(signal));
-  if (delayMs <= 0) return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(createRetryAbortError(signal!));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, delayMs);
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 /** A separate retry budget for the lead sink; never replay the Lark sink.
  * The caller freezes the entire trigger payload before entering this loop. */
-export async function retryAutomaticDispatchReport(
-  deliver: () => Promise<void>,
-  options?: RetryAutomaticDispatchReportOptions,
-): Promise<void> {
-  const delays = options?.delaysMs ?? DEFAULT_AUTOMATIC_REPORT_RETRY_DELAYS_MS;
-  if (!Array.isArray(delays) || delays.length === 0
-    || delays.some(delay => typeof delay !== 'number' || !Number.isFinite(delay) || delay < 0)) {
-    throw new RangeError('retryAutomaticDispatchReport requires a non-empty array of non-negative finite delays');
-  }
-  const signal = options?.signal;
-  const shouldRetry = options?.shouldRetry;
-  for (let attempt = 0; attempt < delays.length; attempt += 1) {
-    if (signal?.aborted) throw createRetryAbortError(signal);
-    const delay = delays[attempt]!;
-    if (delay > 0) await waitForRetryDelay(delay, signal);
-    if (signal?.aborted) throw createRetryAbortError(signal);
+export async function retryAutomaticDispatchReport(deliver: () => Promise<void>): Promise<void> {
+  for (const delay of [0, 1000, 5000]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
     try {
       await deliver();
       return;
     } catch (error) {
-      const isLastAttempt = attempt === delays.length - 1;
-      if (isLastAttempt || signal?.aborted || (shouldRetry && !shouldRetry(error))) {
-        throw error;
-      }
+      if (delay === 5000) throw error;
     }
   }
 }

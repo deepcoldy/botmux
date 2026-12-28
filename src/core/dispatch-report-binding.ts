@@ -290,8 +290,16 @@ export function resolveVerifiedDispatchReportTarget(input: {
 }):
   | { ok: true; binding: DispatchReportBindingPayload }
   | { ok: false; error: 'dispatch_target_unavailable' | 'dispatch_binding_unproven' | 'dispatch_attachment_inactive' } {
-  const rawEntry = input.registry[input.dispatchRoot];
-  if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+  // Registry entries and bindings are host-persisted JSON. Require own
+  // properties so a prototype chain key cannot supply a signed binding.
+  const registry = input.registry as unknown;
+  if (!registry || typeof registry !== 'object' || Array.isArray(registry)
+    || !Object.hasOwn(registry, input.dispatchRoot)) {
+    return { ok: false, error: 'dispatch_target_unavailable' };
+  }
+  const rawEntry = (registry as Record<string, unknown>)[input.dispatchRoot];
+  if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)
+    || !Object.hasOwn(rawEntry, 'reportBinding')) {
     return { ok: false, error: 'dispatch_target_unavailable' };
   }
   const binding = verifyDispatchReportBinding(

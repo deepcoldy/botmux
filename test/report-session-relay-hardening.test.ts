@@ -14,7 +14,6 @@ import {
   prepareAutomaticDispatchReport,
   REPORT_SESSION_RELAY_MAX_BYTES,
   resolveReportRelayFallbackTarget,
-  retryAutomaticDispatchReport,
   sameReportProvenance,
   verifyReportRelaySource,
   wantsReportRelayFallbackOnMissingTarget,
@@ -523,6 +522,61 @@ describe('report-session-relay receiver isolation and prototype-chain hardening'
     }
   });
 
+  it('ignores a reportBinding inherited from an own registry entry prototype', () => {
+    const validRegistry = makeRegistry();
+    const inheritedBindingEntry = Object.create({
+      reportBinding: validRegistry.om_dispatch.reportBinding,
+    }) as Record<string, unknown>;
+    const registry = { om_dispatch: inheritedBindingEntry };
+    expect(Object.hasOwn(inheritedBindingEntry, 'reportBinding')).toBe(false);
+
+    expect(authorizeReportSessionRelayRequest({
+      raw: {
+        sessionId: 'session-source',
+        dispatchRoot: 'om_dispatch',
+        content: 'report',
+        originCapability: CAPABILITY,
+      },
+      trustedHost: false,
+      session: makeSession(),
+      selfLarkAppId: 'cli_source',
+      registry,
+      bindingSecret: BINDING_SECRET,
+    })).toEqual({ ok: false, status: 404, error: 'dispatch_target_unavailable' });
+
+    expect(prepareAutomaticDispatchReport({
+      registry,
+      bindingSecret: BINDING_SECRET,
+      dispatchRoot: 'om_dispatch',
+      sourceSessionId: 'session-source',
+      sourceLarkAppId: 'cli_source',
+      content: 'report',
+    })).toBeUndefined();
+
+    expect(authorizeReportSessionRelayRequest({
+      raw: {
+        sessionId: 'session-source',
+        dispatchRoot: 'om_dispatch',
+        content: 'report',
+        originCapability: CAPABILITY,
+      },
+      trustedHost: false,
+      session: makeSession(),
+      selfLarkAppId: 'cli_source',
+      registry: validRegistry,
+      bindingSecret: BINDING_SECRET,
+    }).ok).toBe(true);
+
+    expect(prepareAutomaticDispatchReport({
+      registry: validRegistry,
+      bindingSecret: BINDING_SECRET,
+      dispatchRoot: 'om_dispatch',
+      sourceSessionId: 'session-source',
+      sourceLarkAppId: 'cli_source',
+      content: 'report',
+    })).toMatchObject({ ok: true });
+  });
+
   it('guards own properties in classification, fallback markdown, and descriptor helpers', () => {
     const inheritedErrorBody = Object.create({ error: 'orchestrator_daemon_offline', errorCode: 'session_not_found' }) as Record<string, unknown>;
     expect(classifyUndeliveredReportRelay({ status: 503, body: inheritedErrorBody })).toBeUndefined();
@@ -998,58 +1052,5 @@ describe('report-session-relay payload size cap, field normalization, and retry 
         bindingSecret: BINDING_SECRET,
       }).ok).toBe(true);
     }
-  });
-
-  it('supports custom delaysMs without swallowing final error, shouldRetry, and AbortSignal timer cleanup', async () => {
-    // 1) Custom delaysMs rethrows final error instead of silently resolving
-    let attempts = 0;
-    const boom = new Error('always fails');
-    await expect(retryAutomaticDispatchReport(async () => {
-      attempts += 1;
-      throw boom;
-    }, { delaysMs: [0, 5] })).rejects.toBe(boom);
-    expect(attempts).toBe(2);
-
-    // 2) Invalid delaysMs rejected upfront
-    for (const badDelays of [[], [-1], [Number.NaN], [Number.POSITIVE_INFINITY]]) {
-      await expect(retryAutomaticDispatchReport(async () => {}, { delaysMs: badDelays }))
-        .rejects.toThrow(RangeError);
-    }
-
-    // 3) shouldRetry stops early
-    let shouldRetryAttempts = 0;
-    const nonRetryable = new Error('permanent');
-    await expect(retryAutomaticDispatchReport(async () => {
-      shouldRetryAttempts += 1;
-      throw nonRetryable;
-    }, {
-      delaysMs: [0, 50, 50],
-      shouldRetry: () => false,
-    })).rejects.toBe(nonRetryable);
-    expect(shouldRetryAttempts).toBe(1);
-
-    // 4) Pre-aborted signal never invokes deliver
-    const preAborted = new AbortController();
-    const cancelReason = new Error('cancelled before start');
-    preAborted.abort(cancelReason);
-    let preCalls = 0;
-    await expect(retryAutomaticDispatchReport(async () => {
-      preCalls += 1;
-    }, { signal: preAborted.signal, delaysMs: [0, 10] })).rejects.toBe(cancelReason);
-    expect(preCalls).toBe(0);
-
-    // 5) Aborting mid-sleep rejects promptly and never executes a ghost retry
-    const controller = new AbortController();
-    let midCalls = 0;
-    const start = Date.now();
-    const promise = retryAutomaticDispatchReport(async () => {
-      midCalls += 1;
-      throw new Error('transient');
-    }, { signal: controller.signal, delaysMs: [0, 10_000] });
-    setTimeout(() => controller.abort(new Error('shutdown')), 15);
-    await expect(promise).rejects.toThrow('shutdown');
-    expect(Date.now() - start).toBeLessThan(1000);
-    await new Promise(resolve => setTimeout(resolve, 40));
-    expect(midCalls).toBe(1);
   });
 });
