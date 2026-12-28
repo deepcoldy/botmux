@@ -88,4 +88,15 @@ describe('openRotatedAppendLog', () => {
     expect(readFileSync(nested, 'utf-8')).toBe('old+new');
     expect(existsSync(`${nested}.1`)).toBe(false);
   });
+
+  it('keeps a small log in place when the default limit is used (maxBytes omitted)', () => {
+    // fleet supervisor / wecom gateway call openRotatedAppendLog without a
+    // limit; a non-positive default would rotate every non-empty log on startup.
+    const p = join(dir, 'daemon-default.log');
+    writeFileSync(p, 'keep-me');
+    const fd = openRotatedAppendLog(p);
+    try { writeFileSync(fd, '-more'); } finally { closeSync(fd); }
+    expect(existsSync(`${p}.1`)).toBe(false);
+    expect(readFileSync(p, 'utf-8')).toBe('keep-me-more');
+  });
 });
