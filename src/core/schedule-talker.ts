@@ -111,6 +111,19 @@ export function talkerScheduleScopeError(
   return undefined;
 }
 
+/**
+ * A task requested by the turn that hands a card answer back. The click stands
+ * in for a message typed at that spot, so the task must stay at that spot: the
+ * card's topic, or the chat's top level when the card is not in a topic.
+ */
+export function askAnswerScheduleScopeAllowed(
+  task: Parameters<typeof talkerScheduleScopeError>[0],
+  card: { chatId: string; rootMessageId: string | undefined },
+): boolean {
+  return !talkerScheduleScopeError(task, card)
+    && task.executionPosition === (card.rootMessageId ? 'topic' : 'top-level');
+}
+
 /** Talker tasks a person still holds on this bot: active or paused rows.
  *  Completed one-shots and revoked rows no longer count, so finished tasks do
  *  not permanently exhaust the quota. */

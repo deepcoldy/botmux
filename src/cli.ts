@@ -12309,9 +12309,9 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
           throw error;
         }
         if (response) {
-          const body = await response.json() as { ok?: boolean; task?: any; error?: string; detail?: string };
+          const body = await response.json() as { ok?: boolean; task?: any; error?: string; detail?: string; cardRootMessageId?: string };
           if (!response.ok || body.ok !== true || !body.task) {
-            const daemonMessage = scheduleIpcErrorMessage(body.error);
+            const daemonMessage = scheduleIpcErrorMessage(body.error, body.cardRootMessageId);
             // A live owning daemon can make a more specific, authority-backed
             // decision than the CLI's preliminary creator probe. Preserve the
             // probe error only for unrecognized / legacy daemon responses; in

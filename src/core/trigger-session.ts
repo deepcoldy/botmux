@@ -83,6 +83,8 @@ import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.j
 import { cliLaunchAcceptsReasoningEffort } from '../services/codex-reasoning-effort.js';
 import { allowsTaskModelOverride } from './launch-model-capability.js';
 import { selectEntryAgent } from './entry-agent.js';
+import { rememberAskAnswerTurn } from './ask-answer-turn.js';
+import type { AskCardClick } from './ask-broker.js';
 import { resolveEntryAgent } from './resolve-entry-agent.js';
 import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
@@ -149,6 +151,9 @@ export interface TriggerSessionInternalOptions {
    * checks and write-ahead hook. False denies access, a failed lookup defers. */
   recheckBeforeDispatch?: () => Promise<boolean>;
   stableTurnId?: string;
+  /** The verified card click this turn hands back (daemon ask continuation
+   *  only), kept per turn for schedule creation. */
+  cardClick?: AskCardClick;
   /** Trusted dashboard listener execution; never accepted from the public trigger API. */
   messageListenerRun?: import('./message-listener-silence.js').SilentMessageListenerRun;
   messageListenerExecution?: import('../services/message-listener-identity.js').MessageListenerExecution;
@@ -1431,6 +1436,9 @@ async function dispatchSessionTurn(
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
   const headlessOrigin = deps.headlessOrigin;
   rememberTriggerTurn(triggerId, req.source.type);
+  if (internal?.cardClick && req.target.sessionId) {
+    rememberAskAnswerTurn(triggerId, { larkAppId: deps.larkAppId, sessionId: req.target.sessionId, ...internal.cardClick });
+  }
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
   if (isHumanReplyCardTriggerRequest(req, triggerId, {
     verifiedUserWebhook: deps.verifiedUserWebhook,

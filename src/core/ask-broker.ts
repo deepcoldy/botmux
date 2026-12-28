@@ -194,6 +194,23 @@ const answerActors = new WeakMap<AskResult, AskAnswerActor>();
 /** In-process attribution, deliberately absent from the public AskResult JSON. */
 export function askAnswerActorFor(result: AskResult): AskAnswerActor | undefined { return answerActors.get(result); }
 
+/** Who clicked a card, and the topic that card sits in (undefined: the chat's top level). */
+export interface AskCardClick { openId: string; rootMessageId: string | undefined }
+/** Results settled by a card click that passed the nonce and talk gates. Lark only
+ *  delivers card actions of real people, so the answerer is a person here; every other
+ *  answer path (text, document, Desktop, gateway) leaves its result out, and so does a
+ *  group card stored before topics were recorded, whose place is unknown. In process only, like
+ *  answerActors. */
+const cardClicks = new WeakMap<AskResult, AskCardClick>();
+export function askCardClickFor(result: AskResult): AskCardClick | undefined { return cardClicks.get(result); }
+function cardClickAnswer(ask: InternalPending, result: AskResult & { kind: 'answered' }): AskResult {
+  if (!ask.legacyUnscopedChatText) {
+    cardClicks.set(result, { openId: result.by, rootMessageId: normalizeCardRoot(ask.cardRootMessageId, ask.chatId)
+      ?? normalizeCardRoot(ask.rootMessageId ?? undefined, ask.chatId) });
+  }
+  return result;
+}
+
 export interface AskAnswerActor {
   senderType?: 'user' | 'bot';
   /** Feishu-stamped bot sender (sender_type ∈ app|bot, or a cross-ref sibling). */
@@ -1051,13 +1068,14 @@ function submitAskWith(
     return 'needs_empty_confirm';
   }
 
-  settle(args.askId, {
+  const result: AskResult & { kind: 'answered' } = {
     kind: 'answered',
     answers,
     by: args.by,
     comment: null,
     timedOut: false,
-  });
+  };
+  settle(args.askId, authority === TALK_AUTHORITY ? cardClickAnswer(ask, result) : result);
   return 'accepted';
 }
 
@@ -1089,7 +1107,8 @@ function submitAskFormWith(
   if (!ask || !hasAskForm(ask.questions)) return 'stale';
   const values = parseAskFormValues(ask.questions, args.values);
   if (!values) return 'invalid_form';
-  settle(args.askId, { kind: 'answered', ...values, by: args.by, comment: null, timedOut: false });
+  const result: AskResult & { kind: 'answered' } = { kind: 'answered', ...values, by: args.by, comment: null, timedOut: false };
+  settle(args.askId, authority === TALK_AUTHORITY ? cardClickAnswer(ask, result) : result);
   return 'accepted';
 }
 
@@ -1145,11 +1164,11 @@ export function applyAskForm(args: {
       saveDraft();
       return 'needs_empty_confirm';
     }
-    settle(args.askId, {
+    settle(args.askId, cardClickAnswer(ask, {
       kind: 'answered', answers,
       ...(custom.some(Boolean) ? { customAnswers: custom } : {}),
       by: args.by, comment: null, timedOut: false,
-    });
+    }));
     return 'accepted';
   }
   // One durable projection holds both the option state and text drafts.
@@ -1212,12 +1231,12 @@ export function submitAskChoices(args: {
     ask.selections = nextSelections;
     return 'needs_empty_confirm';
   }
-  settle(args.askId, {
+  settle(args.askId, cardClickAnswer(ask, {
     kind: 'answered',
     answers: selections,
     ...splitAskTexts(selections, custom),
     by: args.by, comment: null, timedOut: false,
-  });
+  }));
   return 'accepted';
 }
 
