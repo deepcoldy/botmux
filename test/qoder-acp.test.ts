@@ -249,6 +249,11 @@ rl.on('line', (line) => {
         },
       });
     }
+    if (scenario === 'crash-after-session-new') {
+      send({ id, result: buildSessionEnvelope(sess) });
+      process.stderr.write('fatal: crashed right after session/new\\n');
+      process.exit(1);
+    }
     send({ id, result: buildSessionEnvelope(sess) });
     if (scenario === 'live-notifications-post-open') {
       send({
@@ -298,6 +303,11 @@ rl.on('line', (line) => {
       }
       // Without a bounded fail-closed queue the RPC would succeed; the test
       // therefore distinguishes the guard deterministically instead of timing out.
+      if (scenario === 'crash-after-session-new') {
+        send({ id, result: buildSessionEnvelope(sess) });
+        process.stderr.write('fatal: crashed right after session/new\\n');
+        process.exit(1);
+      }
       send({ id, result: buildSessionEnvelope(sess) });
       return;
     }
@@ -380,6 +390,11 @@ rl.on('line', (line) => {
           update: { sessionUpdate: 'usage_update', percentUsed: 77 },
         },
       });
+      if (scenario === 'crash-after-session-new') {
+        send({ id, result: buildSessionEnvelope(sess) });
+        process.stderr.write('fatal: crashed right after session/new\\n');
+        process.exit(1);
+      }
       send({ id, result: buildSessionEnvelope(sess) });
       return;
     }
@@ -416,6 +431,11 @@ rl.on('line', (line) => {
         { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'replayed history turn' } },
       ];
       for (const update of updates) send({ method: 'session/update', params: { sessionId: sess.id, update } });
+      if (scenario === 'crash-after-session-new') {
+        send({ id, result: buildSessionEnvelope(sess) });
+        process.stderr.write('fatal: crashed right after session/new\\n');
+        process.exit(1);
+      }
       send({ id, result: buildSessionEnvelope(sess) });
       return;
     }
@@ -429,6 +449,11 @@ rl.on('line', (line) => {
         },
       },
     });
+    if (scenario === 'crash-after-session-new') {
+      send({ id, result: buildSessionEnvelope(sess) });
+      process.stderr.write('fatal: crashed right after session/new\\n');
+      process.exit(1);
+    }
     send({ id, result: buildSessionEnvelope(sess) });
     return;
   }
@@ -684,6 +709,13 @@ rl.on('line', (line) => {
     if (firstText === 'crash-mid-turn') {
       process.stderr.write('boom: unexpected crash\\n');
       process.exit(1);
+    }
+
+    if (firstText === 'stuck-with-stderr') {
+      process.stderr.write('fatal: stdout pipe closed while stuck\\n');
+      // Stay alive indefinitely without replying to session/prompt.
+      setTimeout(() => {}, 30_000);
+      return;
     }
 
     if (firstText === 'slow-cancel' || firstText === 'hang-cancel') {
@@ -3212,4 +3244,274 @@ describe('QoderAcpSession live session/update notifications', () => {
       await session.close(true);
     }
   }, 30_000);
+});
+
+describe('QoderAcpSession stdout half-open EOF, stream errors, and handshake tail races', () => {
+  const isPidAlive = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  it('fails an in-flight untimed prompt promptly on stdout half-open EOF (end and close) while child stays alive, preserves stderr diagnostics, and reaps the stuck child', async () => {
+    for (const mode of ['end', 'close'] as const) {
+      const f = createFixture();
+      let stderrSeen = '';
+      const session = new QoderAcpSession({
+        executable: f.bin,
+        cwd: f.root,
+        env: f.env,
+        idleTimeoutMs: 60_000,
+        onStderr: chunk => { stderrSeen += chunk; },
+      });
+
+      try {
+        await session.open();
+        const firstPid = f.readLog().find(e => e.type === 'spawn')?.pid as number;
+        expect(typeof firstPid).toBe('number');
+        expect(isPidAlive(firstPid)).toBe(true);
+
+        const pendingTurn = session.runTurn({ content: 'stuck-with-stderr' });
+        await waitFor(() => stderrSeen.includes('stdout pipe closed while stuck'), 3_000);
+
+        const activeConn = (session as any).connection;
+        expect(activeConn).toBeDefined();
+        // Child has NOT exited when stdout hits half-open EOF/close.
+        expect(activeConn.child.exitCode).toBeNull();
+        expect(isPidAlive(firstPid)).toBe(true);
+
+        const startedAt = Date.now();
+        if (mode === 'end') {
+          activeConn.child.stdout.push(null);
+        } else {
+          activeConn.child.stdout.destroy();
+        }
+
+        await expect(pendingTurn, mode).rejects.toThrow(
+          /qoder_acp_process_exited.*stdout pipe closed while stuck/,
+        );
+        expect(Date.now() - startedAt, mode).toBeLessThan(3_000);
+        expect(session.isConnected(), mode).toBe(false);
+        await waitFor(() => !isPidAlive(firstPid), 3_000);
+
+        // Transparent reconnect spawns a healthy replacement child and completes the next turn.
+        const recovered = await session.runTurn({ content: `recovered-after-${mode}` });
+        expect(recovered.stopReason, mode).toBe('end_turn');
+        expect(recovered.content, mode).toContain(`echo:recovered-after-${mode}`);
+        expect(f.readLog().filter(e => e.type === 'spawn'), mode).toHaveLength(2);
+      } finally {
+        await session.close(false);
+      }
+    }
+  }, 20_000);
+
+  it('settles an active prompt immediately on stdout stream error and ignores stdout errors once closing', async () => {
+    const f = createFixture();
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      await session.open();
+      const firstPid = f.readLog().find(e => e.type === 'spawn')?.pid as number;
+      const pendingTurn = session.runTurn({ content: 'slow-cancel' });
+      await waitFor(() => f.readLog().some(e => e.type === 'in' && e.message?.method === 'session/prompt'));
+
+      const activeConn = (session as any).connection;
+      expect(activeConn).toBeDefined();
+      const startedAt = Date.now();
+      activeConn.child.stdout.emit('error', new Error('EIO: simulated stdout pipe error'));
+
+      await expect(pendingTurn).rejects.toThrow(/qoder_acp_transport_closed/);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(session.isConnected()).toBe(false);
+      await waitFor(() => !isPidAlive(firstPid), 3_000);
+
+      // Reconnect cleanly, then verify stdout error during close is ignored without crashing.
+      await session.open();
+      const secondConn = (session as any).connection;
+      expect(secondConn).toBeDefined();
+      const closing = session.close(true);
+      secondConn.child.stdout.emit('error', new Error('EBADF: closed pipe during teardown'));
+      await expect(closing).resolves.toBeUndefined();
+      expect(session.isConnected()).toBe(false);
+    } finally {
+      await session.close(false);
+    }
+  }, 15_000);
+
+  it('rejects half-open connections from isAlive/isReusable immediately on readableEnded or destroyed stdout and replaces them on the next turn', async () => {
+    for (const mode of ['readableEnded', 'destroyed'] as const) {
+      const f = createFixture();
+      const session = new QoderAcpSession({
+        executable: f.bin,
+        cwd: f.root,
+        env: f.env,
+        idleTimeoutMs: 60_000,
+      });
+
+      try {
+        const turn1 = await session.runTurn({ content: `warm-turn-${mode}` });
+        expect(turn1.stopReason).toBe('end_turn');
+        const firstPid = f.readLog().find(e => e.type === 'spawn')?.pid as number;
+        const firstConn = (session as any).connection;
+        expect(firstConn.isAlive(), mode).toBe(true);
+        expect(firstConn.isReusable(), mode).toBe(true);
+
+        if (mode === 'readableEnded') {
+          // Verify inside the stdout 'end' handler (readableEnded=true, destroyed=false,
+          // and before the 50ms exit drain sets connection.failure).
+          let aliveAtEnd = true;
+          let reusableAtEnd = true;
+          let connectedAtEnd = true;
+          let failureAtEnd: unknown = 'unset';
+          let writeThrewTransportClosed = false;
+          let sawEnd = false;
+          firstConn.child.stdout.once('end', () => {
+            sawEnd = true;
+            aliveAtEnd = firstConn.isAlive();
+            reusableAtEnd = firstConn.isReusable();
+            connectedAtEnd = session.isConnected();
+            failureAtEnd = firstConn.failure;
+            try {
+              (firstConn as any).write({ jsonrpc: '2.0', id: 9999, method: 'probe' });
+            } catch (error) {
+              writeThrewTransportClosed = /qoder_acp_transport_closed/.test(
+                error instanceof Error ? error.message : String(error),
+              );
+            }
+          });
+          firstConn.child.stdout.push(null);
+          await waitFor(() => sawEnd, 3_000);
+          expect(failureAtEnd, mode).toBeUndefined();
+          expect(writeThrewTransportClosed, mode).toBe(true);
+          expect(aliveAtEnd, mode).toBe(false);
+          expect(reusableAtEnd, mode).toBe(false);
+          expect(connectedAtEnd, mode).toBe(false);
+        } else {
+          // destroy() marks stdout.destroyed=true synchronously before 'close' fires or drain finishes.
+          firstConn.child.stdout.destroy();
+          expect(firstConn.child.stdout.destroyed, mode).toBe(true);
+          expect(firstConn.failure, mode).toBeUndefined();
+          expect(firstConn.isAlive(), mode).toBe(false);
+          expect(firstConn.isReusable(), mode).toBe(false);
+          expect(session.isConnected(), mode).toBe(false);
+        }
+
+        // Next turn must NOT reuse the half-open connection; it must spawn a fresh child and reap the old one.
+        const turn2 = await session.runTurn({ content: `fresh-after-${mode}` });
+        expect(turn2.stopReason, mode).toBe('end_turn');
+        expect(turn2.content, mode).toContain(`echo:fresh-after-${mode}`);
+        expect(f.readLog().filter(e => e.type === 'spawn'), mode).toHaveLength(2);
+        await waitFor(() => !isPidAlive(firstPid), 3_000);
+      } finally {
+        await session.close(false);
+      }
+    }
+  }, 20_000);
+
+  it('closes and does not leak connection or child when AbortSignal fires during handshake tail callbacks or microtask gap', async () => {
+    for (const timing of ['onSession', 'onStateChange-sync', 'onStateChange-microtask'] as const) {
+      const f = createFixture();
+      const controller = new AbortController();
+      let armed = true;
+      const session = new QoderAcpSession({
+        executable: f.bin,
+        cwd: f.root,
+        env: f.env,
+        idleTimeoutMs: 60_000,
+        onSession: () => {
+          if (armed && timing === 'onSession') {
+            armed = false;
+            controller.abort();
+          }
+        },
+        onStateChange: () => {
+          if (!armed) return;
+          if (timing === 'onStateChange-sync') {
+            armed = false;
+            controller.abort();
+          } else if (timing === 'onStateChange-microtask') {
+            armed = false;
+            queueMicrotask(() => controller.abort());
+          }
+        },
+      });
+
+      try {
+        await expect(session.open(controller.signal), timing).rejects.toThrow('qoder_acp_aborted');
+        expect(session.isConnected(), timing).toBe(false);
+        expect((session as any).connection, timing).toBeUndefined();
+        const spawnedPids = f.readLog().filter(e => e.type === 'spawn').map(e => e.pid as number);
+        expect(spawnedPids.length, timing).toBe(1);
+        await waitFor(() => !isPidAlive(spawnedPids[0]!), 3_000);
+
+        // Session remains usable for a subsequent clean open + turn.
+        const turn = await session.runTurn({ content: `after-${timing}` });
+        expect(turn.stopReason).toBe('end_turn');
+        expect(turn.content).toContain(`echo:after-${timing}`);
+      } finally {
+        await session.close(false);
+      }
+    }
+  }, 20_000);
+
+  it('never leaves a dead connection registered when the child crashes immediately after session/new', async () => {
+    const f = createFixture({ QODER_TEST_SCENARIO: 'crash-after-session-new' });
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+    });
+
+    try {
+      const outcome = await session.open().then(
+        () => ({ ok: true as const }),
+        error => ({ ok: false as const, message: error instanceof Error ? error.message : String(error) }),
+      );
+      const spawnedPid = f.readLog().find(e => e.type === 'spawn')?.pid as number;
+      expect(typeof spawnedPid).toBe('number');
+      if (outcome.ok) {
+        await waitFor(() => !session.isConnected() && (session as any).connection === undefined, 3_000);
+      } else {
+        expect(outcome.message).toMatch(/qoder_acp_(process_exited|transport_closed|closed)/);
+        expect(session.isConnected()).toBe(false);
+        expect((session as any).connection).toBeUndefined();
+      }
+      await waitFor(() => !isPidAlive(spawnedPid), 3_000);
+    } finally {
+      await session.close(false);
+    }
+  }, 15_000);
+
+  it('closes cleanly without leaking child processes when session.close() races handshake tail', async () => {
+    const f = createFixture();
+    let closePromise: Promise<void> | undefined;
+    const session = new QoderAcpSession({
+      executable: f.bin,
+      cwd: f.root,
+      env: f.env,
+      idleTimeoutMs: 60_000,
+      onStateChange: () => {
+        if (!closePromise) {
+          closePromise = session.close(false);
+        }
+      },
+    });
+
+    await expect(session.open()).rejects.toThrow(/qoder_acp_(aborted|closed)/);
+    await expect(closePromise).resolves.toBeUndefined();
+    expect(session.isConnected()).toBe(false);
+    expect((session as any).connection).toBeUndefined();
+    const spawnedPids = f.readLog().filter(e => e.type === 'spawn').map(e => e.pid as number);
+    expect(spawnedPids).toHaveLength(1);
+    await waitFor(() => !isPidAlive(spawnedPids[0]!), 3_000);
+  }, 15_000);
 });

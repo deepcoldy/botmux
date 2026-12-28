@@ -910,7 +910,7 @@ import {
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, cliKeepsExactResumeAcrossRestarts, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
-import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
+import { classifyPiInstallUpdatedNotice, parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
 import { resolveCodexUpgradeCommand } from './services/codex-upgrade-target.js';
@@ -1218,7 +1218,7 @@ import { parseObserveTailLines } from './services/observe-terminal-tail.js';
 import { processStuckWarningTuiKeys, shouldRearmStuckDetector } from './utils/stuck-key-guard.js';
 import { sendTuiKeySequence, submitTuiTextInput } from './utils/tui-input-delivery.js';
 import { snapshotToPng, snapshotToText, shouldCaptureScreen, isScreenSelfDriven, type TransientSnapshot } from './utils/transient-snapshot.js';
-import { chooseWebTerminalSeed } from './utils/web-terminal-seed.js';
+import { chooseWebTerminalSeed, wrapFullHistorySeed } from './utils/web-terminal-seed.js';
 import {
   mergeHerdrWebSnapshot,
   renderHerdrWebHistory,
@@ -2588,7 +2588,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         && config.bypassCodexHookTrust
         && (cfg.cliId === 'codex'
           ? rpcAdapter.supportsInvisiblePromptHook === true
-          : probeTraexHookTrustSupport(cliBin).status !== 'unsupported'),
+          : probeTraexHookTrustSupport(cliBin, { cwd: cfg.workingDir }).status !== 'unsupported'),
       appServerConfig: cfg.cliId === 'traex'
         ? [traexNativeSubagentHookConfig(nativeSubagentRuntimeHookCommand())]
         : undefined,
@@ -20264,7 +20264,7 @@ function publishAntigravityBackgroundReply(
     return true;
   }
   if (!recoverExpiredPreservedFinal) return false;
-  const visibleText = bridgePostText(candidate.text, adoptMode);
+  const visibleText = antigravityBackgroundReplyPreview.postText(candidate.text, adoptMode);
   return suppressedByFinalSend()
     || antigravityBackgroundReplyPreview.hasAcknowledgedText?.(turn, visibleText, Date.now(), deliveryScope) === true
     || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, visibleText, deliveryScope) === true;
@@ -32583,6 +32583,16 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // `/adopt`, including both the App prompt and its final reply.
     const adoptMode = terminalAdoptMode
       || (sharedAppServerBridge && turn.isLocal === true && !turn.isScheduled && !zeroPromptTerminalSync());
+    const visibleBridgeText = (text: string): string =>
+      lastInitConfig?.cliId === 'antigravity' && typeof antigravityBackgroundReplyPreview !== 'undefined'
+        ? antigravityBackgroundReplyPreview.postText(text, adoptMode)
+        : bridgePostText(text, adoptMode);
+    const isDeliberateSilentTurn = (): boolean => !adoptMode && (
+      isBridgeNothingToSendFinal(turn.finalText)
+      || (lastInitConfig?.cliId === 'antigravity'
+        && typeof antigravityBackgroundReplyPreview !== 'undefined'
+        && antigravityBackgroundReplyPreview.isPureSilent(turn.finalText ?? ''))
+    );
     const replyRuntime = adoptMode && turn.replyModel
       ? { replyModel: turn.replyModel, ...(turn.replyReasoningEffort ? { replyReasoningEffort: turn.replyReasoningEffort } : {}) }
       : {};
@@ -32764,7 +32774,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
           && foldedHostFinalMarkers.length === 0
           && !(fallbackKind === 'empty_completed' && requiresReply)
           && !fallbackSuppressed
-          ? bridgePostText(content, adoptMode)
+          ? visibleBridgeText(content)
           : '';
         const willEmitFinalPostContent = (adoptMode ? content.length > 0 : candidateFinalPostContent.trim().length > 0)
           ? candidateFinalPostContent
@@ -32804,7 +32814,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
             antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
             continue;
           }
-          const deferredVisibleText = bridgePostText(deferredCandidate.text, adoptMode);
+          const deferredVisibleText = visibleBridgeText(deferredCandidate.text);
           if (!deferredVisibleText.trim()) {
             // Sentinel/citation-only preservation has no user-visible body to
             // recover. Retire it independently of whether a batch is formed.
@@ -32820,7 +32830,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         }
         const deliverDeferredCandidates = (candidates: readonly CodexBridgeEvent[]) => {
           for (const deferredCandidate of candidates) {
-            const deferredVisibleText = bridgePostText(deferredCandidate.text, adoptMode);
+            const deferredVisibleText = visibleBridgeText(deferredCandidate.text);
             const preview = antigravityBackgroundReplyPreview.take(turn, deferredCandidate, {
               sessionId,
               ...deliveryScope,
@@ -32851,7 +32861,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
           // Do not re-post an individually acknowledged/handoff candidate as part
           // of a combined carrier while recovering an interrupted settlement.
           const unacknowledged = deferredCandidatesToDeliver.filter(deferredCandidate => {
-            const visible = bridgePostText(deferredCandidate.text, adoptMode);
+            const visible = visibleBridgeText(deferredCandidate.text);
             const settled = antigravityBackgroundReplyPreview.hasAcknowledgedText?.(
               turn, visible, Date.now(), deliveryScope,
             ) || antigravityBackgroundReplyPreview.hasFinalHandoffText?.(turn, visible, deliveryScope);
@@ -32870,7 +32880,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
               antigravityBackgroundReplyPreview.clearDeferredPreservedFinal?.(turn, deferredCandidate.uuid);
             }
           } else {
-            const batchVisibleText = bridgePostText(batch.text, adoptMode);
+            const batchVisibleText = visibleBridgeText(batch.text);
             const preview = antigravityBackgroundReplyPreview.take(turn, batch, {
               sessionId,
               ...deliveryScope,
@@ -32907,14 +32917,16 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     if (!durableAnswer && shouldSuppressStructuredFallback(fallbackKind, gateInput, nextBoundaryMs, markers, adoptMode, replyDeliveryMode(), deliveredFinalFailureNoticeSuppressed())) {
       log(`Structured bridge fallback suppressed for turn ${turn.turnId.substring(0, 8)} (gate)`
         + (fallbackKind === 'failed' ? `; execution remains failed (${turn.terminalErrorCode ?? 'worker_turn_failed'})` : ''));
-      // Distinguish DELIBERATE SILENCE (bare nothing-to-send sentinel, no prose,
-      // no send) from other suppression reasons (already `botmux send`-ed this
-      // turn, local-typed). Only the former is positive evidence that the model
+      // Distinguish DELIBERATE SILENCE (nothing-to-send sentinel, no visible
+      // prose, no send) from other suppression reasons (already `botmux send`-ed
+      // this turn, local-typed). Antigravity's extended wrapped/fenced pure
+      // sentinels carry the same evidence as the shared bare-line protocol.
+      // Only the former is positive evidence that the model
       // chose to produce no output — the terminal below carries it so a durable/
       // async caller can settle completed-with-empty. "Already sent" is NOT
       // silence: its content went out via final_output/botmux send and the async
       // result is captured there, so it must not be stamped.
-      if (!adoptMode && isBridgeNothingToSendFinal(turn.finalText)) {
+      if (isDeliberateSilentTurn()) {
         nothingToSendTurns.add(turn);
       }
       continue;
@@ -32926,8 +32938,13 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // and skip if not). ADOPT must NEVER touch the text — the adopted CLI is
     // botmux-unaware and may output that literal string as content; the gate
     // already refuses to interpret the sentinel under adoptMode.
-    const postContent = bridgePostText(content, adoptMode);
-    if (!adoptMode && postContent.trim().length === 0) continue;
+    const postContent = visibleBridgeText(content);
+    if (!adoptMode && postContent.trim().length === 0) {
+      // Extended pure sentinels can reach this later exit when the shared gate
+      // did not suppress them; preserve the same positive silent-terminal proof.
+      if (isDeliberateSilentTurn()) nothingToSendTurns.add(turn);
+      continue;
+    }
     // Antigravity wakeup preservation may already have delivered this exact
     // answer as an acknowledged background progress card. When the post-wakeup
     // planner step restates the same conclusion verbatim it lands as a new
@@ -40950,17 +40967,20 @@ function maybeReportPiInstallChange(data: string): void {
   const notice = parsePiInstallUpdatedNotice(piInstallChangeScanTail);
   if (!notice) return;
   piInstallChangeScanTail = '';
-  const installedVersion = cliAdapter?.resolvedBin ? readPiInstallVersion(cliAdapter.resolvedBin) : undefined;
-  if (installedVersion === notice.runningVersion) {
+  const installedVersion = cliAdapter?.resolvedBin
+    ? readPiInstallVersion(cliAdapter.resolvedBin, { cwd: lastInitConfig?.workingDir })
+    : undefined;
+  const decision = classifyPiInstallUpdatedNotice(cliAdapter?.resolvedBin ?? '', installedVersion, notice);
+  if (decision.action === 'ignore') {
     log(`Pi update warning names ${notice.runningVersion} as running, which is what is installed — not this process; ignoring`);
     return;
   }
   piInstallChangeReported = true;
-  log(`Pi was updated under this process (running ${notice.runningVersion}, installed ${installedVersion ?? notice.installedVersion})`);
+  log(`Pi was updated under this process (running ${notice.runningVersion}, installed ${decision.installedVersion})`);
   send({
     type: 'cli_install_changed',
     runningVersion: notice.runningVersion,
-    installedVersion: installedVersion ?? notice.installedVersion,
+    installedVersion: decision.installedVersion,
   });
 }
 
@@ -52486,6 +52506,7 @@ async function spawnCliBody(
   let effectiveCliPathOverride = cfg.cliPathOverride;
   const createAdapter = () => createCliAdapterSync(effectiveCliId, effectiveCliPathOverride, {
     configDir: cfg.cliConfigDir, antigravityTransport: agyTransport, doubaoTransport: dbTransport,
+    inspection: { cwd: cfg.workingDir, env: { ...process.env, ...harnessEnv } },
   });
   cliAdapter = createAdapter();
   let waitedForMissingCli = false;
@@ -63786,7 +63807,14 @@ function startWebServer(host: string, preferredPort?: number): Promise<number> {
             ? scrollback
             : chooseWebTerminalSeed({
               canCapture: isPipeMode && isObserveBackend(backend),
-              capture: () => (backend as ObserveBackend).captureCurrentScreen(),
+              capture: () => {
+                const frame = (backend as ObserveBackend).captureCurrentScreen();
+                // tmux pipe and hc mirrors capture the complete normal history.
+                // Replace it on reconnect instead of appending the same screen.
+                const fullHistoryCapture = backend instanceof TmuxPipeBackend
+                  || backend instanceof HcBackend;
+                return fullHistoryCapture ? wrapFullHistorySeed(frame) : frame;
+              },
               scrollback,
               onError: log,
             });
@@ -63958,6 +63986,8 @@ body{display:flex;flex-direction:column;height:100vh;height:100dvh}
 #toolbar.idle{opacity:.82}
 @media(prefers-reduced-motion:reduce){#toolbar,#toolbar.collapsed{transition:opacity .12s linear}}
 #terminal{flex:1;min-width:0;min-height:0;width:100%;height:100%}
+/* xterm recycles rows and owns the scroll position across reflow. */
+#terminal,#terminal .xterm-viewport{overflow-anchor:none}
 #terminal .xterm{height:100%}
 /* Fixed remote grids need canvas scrolling in addition to xterm history.
    Reserve the same 15px scrollbar allowance as FitAddon beside the last column. */
@@ -64572,46 +64602,134 @@ window.addEventListener('message',function(_ev){
     // and re-fit their font instead, since the line height changes the grid height.
     if(!fixedSize)fit.fit();
     else _wbApplyAutoFontSize();
+    _settleBottom();
   }catch(_e){}
 });
-// xterm parses writes asynchronously.  On a brand-new page the first tmux /
-// zellij frame (or relay history seed) can therefore finish after the browser
-// has initialised the viewport scrollbar, leaving that viewport at scrollTop=0
-// even though the buffer already contains newer rows.  Follow only the initial
-// write burst and explicitly settle at the bottom.  Any deliberate user scroll
-// cancels this so loading a busy session never fights the reader.
-var _initialFollow=true,_initialFollowT=0;
-function _cancelInitialFollow(){
-  if(!_initialFollow)return;
-  _initialFollow=false;clearTimeout(_initialFollowT);
+// Keep reader intent across writes, grid changes and reconnects. A reflow or
+// reset can move either scrollbar without a gesture, even by a whole screen.
+var _followHost=document.getElementById('terminal');
+var _viewport=term.element.querySelector('.xterm-viewport');
+var _following=true,_gridFollowing=true,_followFrame=0,_dragging=false,_restoringHistory=false,_userScrollPending=false;
+var _bracketedPasteMode=!!(term.modes&&term.modes.bracketedPasteMode),_modeScanTail='';
+function _trackBracketedPasteMode(data){
+  // Track incoming mode changes immediately: a snapshot can be queued behind
+  // a large backlog, while xterm applies those modes only when it parses them.
+  var combined=_modeScanTail+data;
+  var re=/\\x1bc|\\x1b\\[!p|\\x1b\\[\\?([0-9;]*)[hl]/g,m,lastEnd=0;
+  while((m=re.exec(combined))){
+    lastEnd=m.index+m[0].length;
+    if(m[0]==='\x1bc'||m[0]==='\x1b[!p'){
+      _bracketedPasteMode=false;
+    }else if(m[1].split(';').some(function(p){return Number(p)===2004;})){
+      _bracketedPasteMode=m[0].charAt(m[0].length-1)==='h';
+    }
+  }
+  // Keep an unfinished CSI prefix, including a split ESC[ before the private '?'.
+  var lastEsc=combined.lastIndexOf('\x1b');
+  var suffix=lastEsc>=lastEnd?combined.slice(lastEsc):'';
+  _modeScanTail=/^\\x1b(?:\\[(?:!|\\?[0-9;]*)?)?$/.test(suffix)&&suffix.length<=256?suffix:'';
 }
-function _settleInitialBottom(){
-  if(!_initialFollow)return;
-  try{term.scrollToBottom();_followFixedGridBottom()}catch(_e){}
-  clearTimeout(_initialFollowT);
-  _initialFollowT=setTimeout(function(){
-    if(!_initialFollow)return;
-    try{term.scrollToBottom();_followFixedGridBottom()}catch(_e){}
-    _initialFollow=false;
-  },500);
+function _historyRow(value){
+  return Number.isSafeInteger(value)&&value>=0?value:0;
 }
-var _initialViewport=term.element&&term.element.querySelector('.xterm-viewport');
-var _initialTerminalRoot=document.getElementById('terminal');
-if(_initialTerminalRoot){
-  // Listen above xterm's own root: its wheel handler can stop propagation at
-  // the target, while this ancestor still sees capture-phase user intent.
-  _initialTerminalRoot.addEventListener('wheel',_cancelInitialFollow,{capture:true,passive:true});
-  _initialTerminalRoot.addEventListener('touchstart',_cancelInitialFollow,{capture:true,passive:true});
+// A hidden terminal may have no measurable cell even after syncScrollArea.
+function _invalidRowHeight(){
+  var viewport=term._core&&term._core.viewport;
+  return viewport&&!(Number.isFinite(viewport._currentRowHeight)&&viewport._currentRowHeight>0);
 }
-if(_initialViewport){
-  _initialViewport.addEventListener('pointerdown',function(e){
-    // A pointer press on the native scrollbar targets the viewport itself;
-    // presses on terminal cells target the screen/canvas and keep following.
-    if(e.target===_initialViewport)_cancelInitialFollow();
-  },{capture:true});
+_followHost.addEventListener('scroll',function(e){
+  if(e.target===_viewport&&_invalidRowHeight())e.stopImmediatePropagation();
+},true);
+function _atEnd(el){
+  return !el||el.scrollHeight-el.clientHeight-el.scrollTop<=1;
 }
+function _settleBottom(){
+  if(_followFrame)return;
+  _followFrame=requestAnimationFrame(function(){
+    _followFrame=0;
+    if(_restoringHistory)return;
+    if(_following&&term.buffer.active.type!=='alternate'){
+      term.scrollToBottom();
+      // xterm 5 can already report baseY while its native viewport still lags.
+      if(!_atEnd(_viewport))_viewport.scrollTop=_viewport.scrollHeight;
+    }
+    if(_gridFollowing)_followFixedGridBottom();
+  });
+}
+// A remote TUI consumes alternate-screen gestures. Only the outer fixed
+// canvas can scroll locally there, so leave normal history intent alone.
+function _termHasSelection(){
+  try{
+    if(typeof term.hasSelection==='function')return !!term.hasSelection();
+    return !!term.getSelection();
+  }catch(_e){return false;}
+}
+function _recheckReaderIntent(normal){
+  // xterm's scroll event schedules its native viewport sync in another frame.
+  // Recheck one frame later so a wheel round-trip back to the bottom resumes.
+  requestAnimationFrame(function(){
+    requestAnimationFrame(function(){
+      if(_dragging||_restoringHistory||_termHasSelection())return;
+      _gridFollowing=!fixedSize||_atEnd(_followHost);
+      var b=term.buffer.active;
+      if(normal&&b.type!=='alternate'&&b.viewportY===b.baseY&&_atEnd(_viewport)){
+        _following=true;
+        _userScrollPending=false;
+      }
+    });
+  });
+}
+function _readerScroll(){
+  if(_restoringHistory||_invalidRowHeight())return;
+  var normal=term.buffer.active.type!=='alternate';
+  if(normal)_following=false;
+  _gridFollowing=false;
+  _userScrollPending=true;
+  _recheckReaderIntent(normal);
+}
+if(typeof term.onScroll==='function'){
+  term.onScroll(function(){
+    // Native wheel scrolling updates the buffer after the event that scheduled
+    // our first check. Reconcile once xterm has synced its viewport.
+    if(_userScrollPending&&!_restoringHistory)_recheckReaderIntent(term.buffer.active.type!=='alternate');
+  });
+}
+if(typeof term.onSelectionChange==='function'){
+  term.onSelectionChange(function(){
+    if(_restoringHistory)return;
+    if(_termHasSelection()){
+      // SelectionService auto-scrolls while dragging past a terminal edge and
+      // does not emit wheel/touch/key events. Keep the reader's history anchor.
+      _following=false;
+      _gridFollowing=false;
+      _userScrollPending=false;
+    }else{
+      _recheckReaderIntent(term.buffer.active.type!=='alternate');
+    }
+  });
+}
+_followHost.addEventListener('wheel',function(e){
+  if(!e.ctrlKey&&e.deltaY)_readerScroll();
+},{capture:true,passive:true});
+_followHost.addEventListener('touchmove',function(e){
+  // The fixed-grid handler below updates this anchor after capture.
+  if(!_fixedTouch||e.touches.length!==1)return;
+  var t=e.touches[0],dy=t.clientY-_fixedTouch.y;
+  if(dy&&Math.abs(dy)>=Math.abs(t.clientX-_fixedTouch.x))_readerScroll();
+},{capture:true,passive:true});
+_followHost.addEventListener('pointerdown',function(e){
+  if(e.pointerType!=='touch'&&(e.target===_viewport||e.target===_followHost)){
+    _dragging=true;_readerScroll();
+  }
+},{capture:true});
+function _endReaderDrag(){
+  if(_dragging){_dragging=false;_readerScroll();}
+}
+window.addEventListener('pointerup',_endReaderDrag,true);
+window.addEventListener('pointercancel',_endReaderDrag,true);
+window.addEventListener('blur',_endReaderDrag);
 window.addEventListener('keydown',function(e){
-  if(e.key==='PageUp'||e.key==='PageDown'||e.key==='Home'||e.key==='End')_cancelInitialFollow();
+  if(e.key==='PageUp'||e.key==='PageDown'||e.key==='Home'||e.key==='End')_readerScroll();
 },{capture:true});
 // ── OSC 52 clipboard ──
 // 剪贴板与轻提示（终端的 OSC 52 请求和触屏复制面板共用）。两条路都试：execCommand 在 http 页面和各家内嵌 WebView 里最通用，但 iOS 要求临时输入框只读（不弹
@@ -64936,6 +65054,7 @@ function onViewportResize(){
     try{_wbApplyAutoFontSize()}catch(e){}
     if(!fixedSize){try{fit.fit()}catch(e){}}
     sendResize();
+    _settleBottom();
   },250);
 }
 window.addEventListener('resize',onViewportResize);
@@ -64979,7 +65098,7 @@ if(typeof ResizeObserver!=='undefined'){
   // (status-line update bleeds into the line below). Always re-assert size.
   // 连接建立 = 启动期结束：摘掉启动专用 error 监听，之后页面（ResizeObserver 等）
   // 的良性报错不许再把健康状态刷红；状态词由这里唯一写成 connected。
-  ws.onopen=function(){clearTimeout(openTimer);window.removeEventListener('error',_wbBootstrapError,true);el.textContent='connected';el.className='ok';_lastC=_lastR=0;sendResize();_wbConnectionStatus()};
+  ws.onopen=function(){clearTimeout(openTimer);window.removeEventListener('error',_wbBootstrapError,true);el.textContent='connected';el.className='ok';_lastC=_lastR=0;sendResize();_settleBottom();_wbConnectionStatus()};
   ws.onmessage=function(e){
     // 带外控制帧只可能是**本连接的第一帧**，而且必须整帧精确匹配（见页面顶部
     // _wbDecodeWriteFrame 那段注释）。首帧一旦消费掉，这条连接上之后的每一个字节
@@ -64997,13 +65116,47 @@ if(typeof ResizeObserver!=='undefined'){
     // rows were prepended; otherwise preserve their current position/follow.
     var _hh=data.match(/^\x1b\]1989;history;([0-9]+)\x07/);
     if(_hh){
-      var _ha=+_hh[1],_hb=term.buffer.active,_hy=_hb.viewportY,_hBottom=_hy===_hb.baseY;
-      data=data.slice(_hh[0].length);_cancelInitialFollow();term.reset();term.clear();
-      data='\\x1b[2J\\x1b[H'+data;
-      term.write(data,function(){
-        if(_ha>0)term.scrollToLine(_hy+_ha);
-        else if(_hBottom)term.scrollToBottom();
-        else term.scrollToLine(_hy);
+      var _ha=_historyRow(+_hh[1]),_hy;
+      _userScrollPending=false;
+      // The DOM may already be at the bottom while an async follow recheck is
+      // still queued. Reconcile before this replacement snapshot.
+      if(_ha===0&&term.buffer.active.type!=='alternate'
+        &&term.buffer.active.viewportY===term.buffer.active.baseY&&_atEnd(_viewport)){
+        _following=true;
+      }
+      data=data.slice(_hh[0].length);
+      // A tmux external resize can also rebase a live alternate screen.
+      // Its capture already clears that screen. Reset would erase normal history.
+      if(data.startsWith('\\x1b[?1049h')){
+        _trackBracketedPasteMode(data);
+        term.write(data,_settleBottom);
+        return;
+      }
+      // RIS discards any incomplete escape sequence left from the old stream.
+      _modeScanTail='';
+      _trackBracketedPasteMode(data);
+      // Queue the anchor read behind all earlier writes.
+      term.write('',function(){
+        _hy=_historyRow(term.buffer.normal.viewportY);
+        _restoringHistory=true;
+        if(_ha>0)_following=false;
+      });
+      // RIS gives a full presentation baseline (buffer mode, attributes,
+      // charset and selection). Restore the mode tracked from queued input.
+      try{
+        if(term.hasSelection&&term.hasSelection())term.clearSelection();
+      }catch(_e){}
+      var restoreSeq=_bracketedPasteMode?'\x1b[?2004h':'';
+      var resetData='\\x18\\x1bc'+data+restoreSeq;
+      if(restoreSeq)_trackBracketedPasteMode(restoreSeq);
+      term.write(resetData,function(){
+        if(!_following)term.scrollToLine(Math.min(_historyRow(term.buffer.normal.baseY),_hy+_ha));
+        // xterm can retain a stale row height until the next paint. Use the
+        // same synchronous refresh as resize before native scroll runs.
+        var viewport=term._core&&term._core.viewport;
+        if(viewport)viewport.syncScrollArea(true);
+        _restoringHistory=false;
+        _settleBottom();
       });
       return;
     }
@@ -65043,11 +65196,14 @@ if(typeof ResizeObserver!=='undefined'){
     // botmux OSC 1989: 移动端输入模式呈现同步（buffer 缓冲 / live 实时）。
     // 纯显示/交互态控制帧，不改变服务端权限门禁。使用服务端共享正则编译实例。
     var _mim=data.match(_wbMimRegex);
-    if(_mim){data=data.replace(_mim[0],'');if(_wbSetMobileInputMode){try{_wbSetMobileInputMode(_mim[1]);}catch(ex){}}if(!data)return;}
+    if(_mim){data=data.replace(_mim[0],'');if(_wbSetMobileInputMode){try{_wbSetMobileInputMode(_mim[1]);}catch(ex){}}}
     // Intercept OSC 52 clipboard sequence from tmux (set-clipboard on)
     var m=data.match(/\\x1b\\]52;[^;]*;([A-Za-z0-9+/=]+)(?:\\x07|\\x1b\\\\)/);
     if(m){try{_clipBuf=new TextDecoder().decode(Uint8Array.from(atob(m[1]),function(c){return c.charCodeAt(0)}));if(_clipBuf)_wbCopyFromTerminal(_clipBuf)}catch(ex){}}
-    term.write(data,_settleInitialBottom);
+    if(data){
+      _trackBracketedPasteMode(data);
+      term.write(data,_settleBottom);
+    }else if(_hf||_ho||_sf||_fs)_settleBottom();
   };
   ws.onclose=function(ev){
     ws_=null;el.textContent='disconnected';el.className='err';_wbHideBytes();
@@ -65833,12 +65989,26 @@ if(isTouch&&hasToken){(function(){
   document.getElementById('terminal').addEventListener('click',function(){hideKeyboard();},{passive:true});
   // keep the bar above the software keyboard using visualViewport when available
   if(window.visualViewport){
-    var vkT=0;
-    window.visualViewport.addEventListener('resize',function(){clearTimeout(vkT);vkT=setTimeout(function(){
-      var vv=window.visualViewport;var inset=Math.max(0,window.innerHeight-vv.height-vv.offsetTop);
-      document.documentElement.style.setProperty('--keyboard-inset',inset+'px');
-      noteKeyboardInset(inset);
-      onViewportResize();_wbSheetTypingSync();},120);});
+    var vkT=0,lastInset=-1;
+    function syncKeyboardInset(){
+      clearTimeout(vkT);
+      vkT=setTimeout(function(){
+        var vv=window.visualViewport;
+        // Pinch zoom also shrinks the visual viewport. Keep the last keyboard
+        // inset until normal scale returns or the full height is visible again.
+        var zoomed=vv.scale&&Math.abs(vv.scale-1)>0.01;
+        if(zoomed&&vv.height*vv.scale<window.innerHeight-1)return;
+        var inset=zoomed?0:Math.max(0,Math.round(window.innerHeight-vv.height-vv.offsetTop));
+        if(inset===lastInset)return;
+        lastInset=inset;
+        document.documentElement.style.setProperty('--keyboard-inset',inset+'px');
+        noteKeyboardInset(inset);
+        onViewportResize();_wbSheetTypingSync();
+      },120);
+    }
+    window.visualViewport.addEventListener('resize',syncKeyboardInset);
+    window.visualViewport.addEventListener('scroll',syncKeyboardInset);
+    syncKeyboardInset();
   }
 })();}
 

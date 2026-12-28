@@ -33,7 +33,7 @@
  */
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
@@ -43,7 +43,7 @@ import { logger } from '../utils/logger.js';
 import { isUsableOpenId } from '../utils/open-id.js';
 import { scrubSessionTurnMarkerEnv } from '../utils/child-env.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
-import { cliAuthEpochAllows, readCliAuthEpoch, stampCliAuthEpoch } from './cli-auth-epoch.js';
+import { cliAuthEpochAllows, readCliAuthEpoch, stampCliAuthEpoch, withCliAuthEpochLock } from './cli-auth-epoch.js';
 import { maskCredentialShapes } from '../core/stuck-page-catalog.js';
 
 /** Root under which each authorized person gets their own bytedcli HOME. */
@@ -56,6 +56,14 @@ import { BYTEDCLI_HOME_ROOT, MEEGO_ENV_CREDENTIALS } from './bytedcli-home.js';
 const BYTEDCLI_TIMEOUT_MS = 30_000;
 /** Appended to stderr when {@link BYTEDCLI_TIMEOUT_MS} kills a run. */
 const TIMEOUT_MARKER = '[bytedcli-auth] timed out';
+/** Appended to stderr when a child exceeds buffered output limits. */
+const OUTPUT_LIMIT_MARKER = '[bytedcli-auth] output limit exceeded';
+/** Appended to stderr when a target HOME is a symlink or non-directory. */
+const UNSAFE_HOME_MARKER = '[bytedcli-auth] unsafe home directory';
+const BYTEDCLI_STDOUT_MAX_BYTES = 2 * 1024 * 1024;
+const BYTEDCLI_STDERR_MAX_BYTES = 256 * 1024;
+const BYTEDCLI_CONTROL_MAX_BYTES = 64 * 1024;
+const CHALLENGE_MAX_BYTES = 16 * 1024;
 
 /** ByteCloud gives a device-code challenge about an hour; expire ours a little
  *  sooner so we never hand back a token that is about to be refused. */
@@ -104,7 +112,12 @@ interface LoginObservation {
 
 async function readLoginState(openId: string, signal?: AbortSignal): Promise<LoginObservation> {
   const home = bytedcliHomeFor(openId);
-  if (!existsSync(home)) return { authenticated: false };
+  try {
+    const stat = lstatSync(home);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return { authenticated: false };
+  } catch {
+    return { authenticated: false };
+  }
   // A HOME rewritten after revoke has no matching stamp. Do not ask the CLI —
   // its own session files are not authority once the epoch has moved.
   if (!cliAuthEpochAllows(openId, home)) return { authenticated: false };
@@ -239,6 +252,7 @@ export async function describeBytedcliAuth(openId: string, signal?: AbortSignal)
  */
 export function clearBytedcliAuth(openId: string): void {
   beginnings.delete(openId);
+  completing.delete(openId);
   authEpochs.set(openId, authEpoch(openId) + 1);
   minting.delete(openId);
   renewing.delete(openId);
@@ -318,6 +332,30 @@ async function runAsUser(openId: string, args: string[], signal?: AbortSignal): 
   return await runBytedcliInHome(bytedcliHomeFor(openId), args, {}, signal);
 }
 
+/**
+ * Ensure a per-person HOME exists as a real private directory (never a symlink)
+ * with POSIX permissions tightened to 0o700.
+ */
+function ensurePrivateHome(home: string): boolean {
+  try {
+    let stat: ReturnType<typeof lstatSync> | undefined;
+    try { stat = lstatSync(home); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    }
+    if (stat) {
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    } else {
+      mkdirSync(home, { recursive: true, mode: 0o700 });
+      stat = lstatSync(home);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    }
+    if (process.platform !== 'win32') chmodSync(home, 0o700);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** {@link runAsUser} for any per-person HOME (the Meego store uses its own). */
 export async function runBytedcliInHome(
   home: string,
@@ -326,7 +364,7 @@ export async function runBytedcliInHome(
   signal?: AbortSignal,
 ): Promise<BytedcliResult> {
   if (signal?.aborted) return { ok: false, stdout: '', stderr: '' };
-  mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (!ensurePrivateHome(home)) return { ok: false, stdout: '', stderr: UNSAFE_HOME_MARKER };
   const env = { ...process.env };
   scrubSessionTurnMarkerEnv(env);
   for (const key of [
@@ -347,21 +385,33 @@ export async function runBytedcliInHome(
     }) as ChildProcessWithoutNullStreams;
     const control = child.stdio?.[3] as Readable | undefined;
     const release = child.stdio?.[4] as Writable | undefined;
+    control?.on('error', () => { /* supervisor may exit before control drains */ });
+    release?.on('error', () => { /* supervisor may exit before release.end() */ });
     let stdout = '';
     let stderr = '';
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let controlBytes = 0;
     let settled = false;
     let timedOut = false;
+    let overflowed = false;
     let realExitCode: number | null | undefined;
     let stdoutEnded = false;
     let stderrEnded = false;
     let controlText = '';
+    const destroyStreams = () => {
+      (child.stdout as { destroy?: () => void } | undefined)?.destroy?.();
+      (child.stderr as { destroy?: () => void } | undefined)?.destroy?.();
+      control?.destroy?.();
+      release?.destroy?.();
+    };
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
-      if (!timedOut && signal?.aborted !== true && realExitCode !== undefined) {
-        release?.end();
+      if (!timedOut && !overflowed && signal?.aborted !== true && realExitCode !== undefined) {
+        try { release?.end(); } catch { /* supervisor already exited */ }
         // The real CLI and all of its output are done. Stop only the supervisor
         // so the parent has no lingering child handle; do not kill other members
         // of the group during a normal successful completion.
@@ -369,14 +419,21 @@ export async function runBytedcliInHome(
       }
       resolve({ ok, stdout, stderr });
     };
+    const failOverflow = (streamName: string) => {
+      if (overflowed || settled) return;
+      overflowed = true;
+      killOwnGroup(child);
+      stderr = `${stderr}\n${OUTPUT_LIMIT_MARKER} (${streamName})`.slice(-BYTEDCLI_STDERR_MAX_BYTES);
+      destroyStreams();
+      finish(false);
+    };
     const finishRealExit = () => {
       if (realExitCode === undefined || !stdoutEnded || !stderrEnded) return;
-      finish(!timedOut && realExitCode === 0);
+      finish(!timedOut && !overflowed && realExitCode === 0);
     };
     const abort = () => {
       killOwnGroup(child);
-      child.stdout.destroy(); child.stderr.destroy();
-      control?.destroy(); release?.destroy();
+      destroyStreams();
       finish(false);
     };
     const timer = setTimeout(() => {
@@ -385,26 +442,59 @@ export async function runBytedcliInHome(
       stderr += `\n${TIMEOUT_MARKER}`;
       // A descendant can retain the pipes after the real CLI exits; the
       // supervisor still owns the group and lets us end it without waiting.
-      child.stdout.destroy(); child.stderr.destroy();
-      control?.destroy(); release?.destroy();
+      destroyStreams();
       finish(false);
     }, BYTEDCLI_TIMEOUT_MS);
-    child.stdout.on('data', d => { stdout += String(d); });
-    child.stderr.on('data', d => { stderr += String(d); });
+    child.stdout.on('data', d => {
+      if (settled || overflowed) return;
+      const chunk = String(d);
+      const chunkBytes = Buffer.byteLength(chunk);
+      if (stdoutBytes + chunkBytes > BYTEDCLI_STDOUT_MAX_BYTES) {
+        failOverflow('stdout');
+        return;
+      }
+      stdoutBytes += chunkBytes;
+      stdout += chunk;
+    });
+    child.stderr.on('data', d => {
+      if (settled || overflowed) return;
+      const chunk = String(d);
+      const chunkBytes = Buffer.byteLength(chunk);
+      if (stderrBytes + chunkBytes > BYTEDCLI_STDERR_MAX_BYTES) {
+        failOverflow('stderr');
+        return;
+      }
+      stderrBytes += chunkBytes;
+      stderr += chunk;
+    });
     child.stdout.once('end', () => { stdoutEnded = true; finishRealExit(); });
     child.stderr.once('end', () => { stderrEnded = true; finishRealExit(); });
     control?.on('data', chunk => {
-      controlText += String(chunk);
+      if (settled || overflowed) return;
+      const text = String(chunk);
+      controlBytes += Buffer.byteLength(text);
+      if (controlBytes > BYTEDCLI_CONTROL_MAX_BYTES) {
+        failOverflow('control');
+        return;
+      }
+      controlText += text;
       for (;;) {
         const newline = controlText.indexOf('\n');
         if (newline < 0) break;
         const line = controlText.slice(0, newline);
         controlText = controlText.slice(newline + 1);
+        controlBytes = Buffer.byteLength(controlText);
         try {
           const report = JSON.parse(line) as { code?: unknown; message?: unknown };
           if (typeof report.code !== 'number') continue;
           realExitCode = report.code;
-          if (typeof report.message === 'string' && report.message) stderr += `\n${report.message}`;
+          if (typeof report.message === 'string' && report.message) {
+            const msg = `\n${report.message}`;
+            if (stderrBytes + Buffer.byteLength(msg) <= BYTEDCLI_STDERR_MAX_BYTES) {
+              stderr += msg;
+              stderrBytes += Buffer.byteLength(msg);
+            }
+          }
           finishRealExit();
         } catch { /* supervisor control is not provider output */ }
       }
@@ -412,10 +502,18 @@ export async function runBytedcliInHome(
     // A missing supervisor binary lands here, not on a non-zero exit.
     child.on('error', err => { stderr += `\n${err.message}`; finish(false); });
     child.on('close', code => {
+      const missingRealExit = realExitCode === undefined && !!control;
+      if (missingRealExit) {
+        // The supervisor exited without reporting the real CLI's exit code;
+        // clean up any orphaned process-group members and close pipes.
+        killOwnGroup(child);
+        destroyStreams();
+      }
       // close includes closed stdio, so it is safe to finish even when a custom
       // stream wrapper never emits a separate `end` event (notably Bun AOT).
+      // With a control channel, only the real CLI's report defines success.
       const actual = realExitCode ?? code;
-      finish(!timedOut && actual === 0);
+      finish(!timedOut && !overflowed && !missingRealExit && actual === 0);
     });
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
@@ -463,6 +561,46 @@ const PROVIDER_DETAIL_MAX = 200;
 const PROVIDER_TEXT_SCAN_MAX = 2_000;
 const HIDDEN_TEXT = '‹hidden›';
 
+const SENSITIVE_KV_KEY = '(?:user_?|device_?)?code|ticket|challenge(?:_?token)?|(?:complete|access|refresh|id|session|resume|auth|api|bearer)_?token|client_?secret|api_?key|authorization|cookie';
+const SENSITIVE_KV_RE = new RegExp(
+  `(["'\`]?)\\b(${SENSITIVE_KV_KEY})\\b\\1(\\s*[:=]\\s*)(?:"([^"\\r\\n]*)"|'([^'\\r\\n]*)'|\`([^\`\\r\\n]*)\`|((?:(?:Bearer|Basic|Token)\\s+)?[^\\s,;'"\`{}\\]\\)]+))`,
+  'gi',
+);
+const SAFE_PROVIDER_ERROR_CODES = new Set([
+  'AUTH_REQUIRED',
+  'BYTECLOUD_AUTH_RUNTIME_ERROR',
+  'BYTECLOUD_AUTH_LOGIN_PENDING',
+  'BYTECLOUD_AUTH_LOGIN_EXPIRED',
+  'BYTECLOUD_AUTH_LOGIN_DENIED',
+  'BYTECLOUD_AUTH_LOGIN_INVALID_TICKET',
+  'BYTECLOUD_AUTH_LOGIN_CHALLENGE_INVALID',
+]);
+
+const JSON_ESCAPE_RE = /\\+(?:u[0-9a-f]{4}|["'\\/bfnrt])/gi;
+
+/** Decode standard JSON string escapes, including multiply encoded layers. */
+function decodeNestedJsonEscapes(text: string): string {
+  let out = text;
+  // Every replacement shortens the input, so this bound always reaches a fixed
+  // point for provider text already capped at PROVIDER_TEXT_SCAN_MAX bytes.
+  for (let rounds = 0; rounds < PROVIDER_TEXT_SCAN_MAX; rounds++) {
+    let changed = false;
+    const next = out.replace(JSON_ESCAPE_RE, match => {
+      changed = true;
+      const escape = match.replace(/^\\+/, '');
+      if (escape[0]?.toLowerCase() === 'u') {
+        const code = Number.parseInt(escape.slice(1), 16);
+        return code < 0x20 || code === 0x7f ? ' ' : String.fromCharCode(code);
+      }
+      if ('nrtbf'.includes(escape)) return ' ';
+      return escape;
+    });
+    if (!changed || next === out) return out;
+    out = next;
+  }
+  return HIDDEN_TEXT;
+}
+
 /**
  * Provider text made safe to show in a chat. The reply can land in a group,
  * so a device-code link, a resume token or a JWT must not survive; the chat's
@@ -470,25 +608,34 @@ const HIDDEN_TEXT = '‹hidden›';
  * strings. Links keep only their host, which is what a network error needs.
  */
 function redactProviderText(text: string): string {
-  const out = maskCredentialShapes(text.slice(0, PROVIDER_TEXT_SCAN_MAX)
+  const out = maskCredentialShapes(decodeNestedJsonEscapes(text.slice(0, PROVIDER_TEXT_SCAN_MAX))
+    // Also tolerate non-JSON quote escapes in otherwise JSON-shaped diagnostics.
+    .replace(/\\+(?=["'`])/g, '')
     .replace(/\bhttps?:\/\/[^\s'"`<>()]+/gi, url => {
       try { return `${new URL(url).origin}/…`; } catch { return HIDDEN_TEXT; }
     })
-    // A link without a scheme keeps its path but not its query.
-    .replace(/(\b[\w-]+(?:\.[\w-]+)+\/[^\s?'"`]*)\?[^\s'"`]+/g, '$1?…'))
+    .replace(/\bfile:\/\/[^\s'"`<>()]+/gi, '‹path›')
+    // A link without a scheme keeps its path but not its query or fragment.
+    .replace(/(\b[\w-]+(?:\.[\w-]+)+\/[^\s?#"'`]*)([?#])[^\s"'`]+/g, '$1$2…'))
     // Before the XXXX-XXXX rule below, which would split a UUID.
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, HIDDEN_TEXT)
-    // Device-code values: `user_code=…`, `code: …`, and the XXXX-XXXX shape.
-    .replace(/\b((?:user_?|device_?)?code|ticket|challenge(?:_?token)?)(\s*[:=]\s*)[^\s,;'"`]+/gi, `$1$2${HIDDEN_TEXT}`)
+    // Quoted/JSON and unquoted sensitive key-value pairs; preserve only known
+    // provider error codes under bare `code`, never an arbitrary uppercase shape.
+    .replace(SENSITIVE_KV_RE, (match, quote: string, key: string, sep: string, dq?: string, sq?: string, bq?: string, bare?: string) => {
+      const value = dq ?? sq ?? bq ?? bare ?? '';
+      if (key.toLowerCase() === 'code' && SAFE_PROVIDER_ERROR_CODES.has(value)) return match;
+      const valQuote = dq !== undefined ? '"' : sq !== undefined ? "'" : bq !== undefined ? '`' : '';
+      return `${quote}${key}${quote}${sep}${valQuote}${HIDDEN_TEXT}${valQuote}`;
+    })
     .replace(/\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/g, HIDDEN_TEXT)
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, HIDDEN_TEXT)
     .replace(/(?<![\w+])(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\w)/g, HIDDEN_TEXT)
     .replace(/(?<!\w)\+?\d{11,}(?!\w)/g, HIDDEN_TEXT)
     .replace(/\b[0-9a-f]{16,}\b/gi, HIDDEN_TEXT)
-    // Opaque base64url-ish tokens; error codes (upper case, no digit) stay.
-    .replace(/\b(?=[\w-]*\d)(?=[\w-]*[a-z])[\w-]{24,}\b/g, HIDDEN_TEXT)
-    // Local paths name this machine's layout and the person's open_id.
-    .replace(/(?<![\w.:/~])\/(?:[^\s'"`:/]+\/)+[^\s'"`:/]*/g, '‹path›')
+    // Opaque base64url-ish tokens (upper or lower + digits); pure-letter error codes stay.
+    .replace(/\b(?=[\w-]*\d)(?=[\w-]*[A-Za-z])[\w-]{24,}\b/g, HIDDEN_TEXT)
+    // Local paths (absolute and ~/...) name this machine's layout and the person's open_id.
+    .replace(/(?<![\w.:/~])(?:~\/(?:[^\s'"`:/]+\/)*[^\s'"`:/]*|\/(?:[^\s'"`:/]+\/)+[^\s'"`:/]*)/g, '‹path›')
     .replace(/\s+/g, ' ')
     .trim();
   return out.length > PROVIDER_DETAIL_MAX ? `${out.slice(0, PROVIDER_DETAIL_MAX - 1)}…` : out;
@@ -514,6 +661,8 @@ function bytedcliFailureDetail(result: BytedcliResult): string {
   const fromEvent = codeAndMessage(event?.data as Record<string, unknown> | undefined);
   if (fromEvent) return redactProviderText(fromEvent);
   if (result.stderr.includes(TIMEOUT_MARKER)) return `bytedcli timed out after ${BYTEDCLI_TIMEOUT_MS / 1000}s`;
+  if (result.stderr.includes(OUTPUT_LIMIT_MARKER)) return 'bytedcli output exceeded the allowed size limit';
+  if (result.stderr.includes(UNSAFE_HOME_MARKER)) return 'bytedcli home directory is unsafe';
   // A result that is neither a link nor a login says what it was instead.
   const data = envelope?.data as Record<string, unknown> | undefined;
   const said = [text(data?.login_status), text(data?.message)].filter(Boolean).join(', ');
@@ -549,10 +698,24 @@ function challengePath(openId: string): string {
  *  earlier so a token we hand back is not rejected the moment it is used. */
 function pendingBytedcliLogin(openId: string): BytedcliLoginChallenge | null {
   try {
-    const raw = JSON.parse(readFileSync(challengePath(openId), 'utf8')) as
-      { token?: unknown; authUrl?: unknown; createdAt?: unknown };
+    const home = bytedcliHomeFor(openId);
+    const homeStat = lstatSync(home);
+    if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) return null;
+    if (!cliAuthEpochAllows(openId, home)) return null;
+    const path = challengePath(openId);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > CHALLENGE_MAX_BYTES) return null;
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as
+      { token?: unknown; authUrl?: unknown; createdAt?: unknown; durableEpoch?: unknown };
     if (typeof raw.token !== 'string' || !raw.token || typeof raw.createdAt !== 'number'
       || !Number.isFinite(raw.createdAt) || raw.createdAt > Date.now()) return null;
+    const durableEpoch = readCliAuthEpoch(openId);
+    if (raw.durableEpoch === undefined) {
+      // Only epoch-zero legacy files may omit the binding. Once revocation has
+      // advanced, a challenge without its own epoch is not authoritative.
+      if (durableEpoch !== 0) return null;
+    } else if (typeof raw.durableEpoch !== 'number' || !Number.isInteger(raw.durableEpoch)
+      || raw.durableEpoch !== durableEpoch) return null;
     if (Date.now() - raw.createdAt > CHALLENGE_TTL_MS) return null;
     return {
       completeToken: raw.token,
@@ -565,12 +728,17 @@ export function pendingBytedcliChallenge(openId: string): string | null {
   return pendingBytedcliLogin(openId)?.completeToken ?? null;
 }
 
-function saveChallenge(openId: string, token: string, authUrl: string): boolean {
+function saveChallenge(openId: string, token: string, authUrl: string, durableEpoch: number): boolean {
   try {
+    const home = bytedcliHomeFor(openId);
+    if (!ensurePrivateHome(home)) {
+      logger.warn('[bytedcli-auth] could not persist the login challenge');
+      return false;
+    }
     atomicWriteFileSync(
       challengePath(openId),
-      JSON.stringify({ token, authUrl, createdAt: Date.now() }),
-      { mode: 0o600 },
+      JSON.stringify({ token, authUrl, createdAt: Date.now(), durableEpoch }),
+      { mode: 0o600, followTargetSymlink: false },
     );
     return true;
   } catch {
@@ -580,8 +748,18 @@ function saveChallenge(openId: string, token: string, authUrl: string): boolean 
   }
 }
 
-function clearChallenge(openId: string): void {
-  try { rmSync(challengePath(openId), { force: true }); } catch { /* already gone */ }
+/** Clear only the challenge this operation observed; never unlink a replacement. */
+function clearChallenge(openId: string, expectedToken: string | null, expectedDurableEpoch: number, allowMissing = false): boolean {
+  try {
+    return withCliAuthEpochLock(openId, currentDurableEpoch => {
+      if (currentDurableEpoch !== expectedDurableEpoch) return false;
+      const pending = pendingBytedcliChallenge(openId);
+      if (pending === null) return allowMissing;
+      if (pending !== expectedToken) return false;
+      rmSync(challengePath(openId), { force: true });
+      return true;
+    });
+  } catch { return false; }
 }
 
 export interface BytedcliLoginChallenge {
@@ -620,11 +798,19 @@ export async function startBytedcliLogin(openId: string): Promise<BytedcliLoginS
   const epoch = authEpoch(openId);
   const durableEpoch = readCliAuthEpoch(openId);
   const existing = beginnings.get(openId);
-  if (existing?.epoch === epoch && existing.durableEpoch === durableEpoch) return existing.work;
+  if (existing?.epoch === epoch && existing.durableEpoch === durableEpoch) {
+    const result = await existing.work;
+    return credentialEpochCurrent(openId, epoch, durableEpoch)
+      ? result : { state: 'failed', detail: RETIRED_DETAIL };
+  }
   const work = serializedCredentialWork(openId, () => credentialEpochCurrent(openId, epoch, durableEpoch)
     ? beginLogin(openId, epoch, durableEpoch) : Promise.resolve({ state: 'failed' as const, detail: RETIRED_DETAIL }));
   beginnings.set(openId, { epoch, durableEpoch, work });
-  try { return await work; } finally {
+  try {
+    const result = await work;
+    return credentialEpochCurrent(openId, epoch, durableEpoch)
+      ? result : { state: 'failed', detail: RETIRED_DETAIL };
+  } finally {
     if (beginnings.get(openId)?.work === work) beginnings.delete(openId);
     if (credentialWork.get(openId) === work) credentialWork.delete(openId);
   }
@@ -702,18 +888,33 @@ async function beginLogin(openId: string, epoch: number, durableEpoch: number): 
       return { state: 'failed', detail: 'bytedcli reported an existing login that the personal status check does not confirm.' };
     }
     // A leftover challenge would only send `done` and the next turn after a
-    // login that has already landed.
-    clearChallenge(openId);
+    // login that has already landed. Never delete a concurrently published replacement.
+    clearChallenge(openId, pending?.completeToken ?? null, durableEpoch, true);
     return { state: 'authorized' };
   }
-  stampCliAuthEpoch(openId, home);
-  if (!saveChallenge(openId, answer.completeToken, answer.authUrl)) {
+  let saved = false;
+  try {
+    saved = withCliAuthEpochLock(openId, currentDurableEpoch => {
+      // Serialize against cooperating daemons' revocation. Persist only the
+      // epoch captured by this login, even if an old writer does not take the lock.
+      if (currentDurableEpoch !== durableEpoch || epoch !== authEpoch(openId)) return false;
+      stampCliAuthEpoch(openId, home);
+      return saveChallenge(openId, answer.completeToken, answer.authUrl, durableEpoch);
+    });
+  } catch {
+    logger.warn('[bytedcli-auth] could not persist the login challenge');
+  }
+  if (!saved) {
     return { state: 'failed', detail: 'Could not save the login challenge.' };
   }
   return { state: 'challenge', challenge: { authUrl: answer.authUrl, completeToken: answer.completeToken } };
 }
 
 export type BytedcliLoginState = 'authorized' | 'pending' | 'failed' | 'unavailable';
+type BytedcliLoginCompletion = { state: BytedcliLoginState; detail?: string };
+const completing = new Map<string, {
+  epoch: number; durableEpoch: number; completeToken: string; work: Promise<BytedcliLoginCompletion>;
+}>();
 
 /**
  * Try to finish a started login.
@@ -727,35 +928,65 @@ export async function completeBytedcliLogin(
 ): Promise<{ state: BytedcliLoginState; detail?: string }> {
   const epoch = authEpoch(openId);
   const durableEpoch = readCliAuthEpoch(openId);
+  const existing = completing.get(openId);
+  if (existing?.epoch === epoch && existing.durableEpoch === durableEpoch && existing.completeToken === completeToken) {
+    const result = await existing.work;
+    return credentialEpochCurrent(openId, epoch, durableEpoch)
+      ? result : { state: 'failed', detail: RETIRED_DETAIL };
+  }
   const work = serializedCredentialWork(openId, () => completeLogin(openId, completeToken, epoch, durableEpoch));
-  try { return await work; } finally {
+  completing.set(openId, { epoch, durableEpoch, completeToken, work });
+  try {
+    const result = await work;
+    return credentialEpochCurrent(openId, epoch, durableEpoch)
+      ? result : { state: 'failed', detail: RETIRED_DETAIL };
+  } finally {
+    if (completing.get(openId)?.work === work) completing.delete(openId);
     if (credentialWork.get(openId) === work) credentialWork.delete(openId);
   }
 }
 
 async function completeLogin(openId: string, completeToken: string, epoch: number, durableEpoch: number): Promise<{ state: BytedcliLoginState; detail?: string }> {
-  const current = () => credentialEpochCurrent(openId, epoch, durableEpoch)
-    && (!pendingBytedcliChallenge(openId) || pendingBytedcliChallenge(openId) === completeToken);
+  const home = bytedcliHomeFor(openId);
+  const homeAllowed = () => {
+    if (!existsSync(home)) return durableEpoch === 0;
+    try {
+      const stat = lstatSync(home);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+    return cliAuthEpochAllows(openId, home);
+  };
+  const current = (allowCleared = false) => {
+    if (!credentialEpochCurrent(openId, epoch, durableEpoch) || !homeAllowed()) return false;
+    const pending = pendingBytedcliChallenge(openId);
+    // Before start, a missing challenge is only the epoch-zero legacy path.
+    // After this operation matched the live token and the provider accepted it,
+    // absence can instead be another daemon's successful completion of that token.
+    return pending === completeToken || (pending === null && (durableEpoch === 0 || allowCleared));
+  };
   const retired = () => ({ state: 'failed' as const, detail: RETIRED_DETAIL });
   if (!current()) return retired();
   const { ok, stdout } = await runAsUser(
     openId,
     ['auth', 'login', '--complete', completeToken, '--json'],
   );
-  if (!current()) return retired();
   const env = parseEnvelope(stdout);
   const data = env?.data as Record<string, unknown> | undefined;
   const state = data?.login_status ?? data?.status;
   const error = env?.error as Record<string, unknown> | undefined;
   const errorCode = typeof error?.code === 'string' ? error.code : '';
+  const succeeded = ok && env?.status === 'success' && (state === 'success' || state === 'ok');
+  if (!current(succeeded)) return retired();
   if ((ok && env?.status === 'success' && state === 'pending')
     || errorCode === 'BYTECLOUD_AUTH_LOGIN_PENDING') return { state: 'pending' };
-  if (ok && env?.status === 'success' && (state === 'success' || state === 'ok')) {
+  if (succeeded) {
     // Completion is not authority until the isolated provider can use the login.
     try {
       if ((await readLoginState(openId)).authenticated) {
-        if (!current()) return retired();
-        clearChallenge(openId);
+        if (!current(true)) return retired();
+        if (!clearChallenge(openId, completeToken, durableEpoch, true)) return retired();
         return { state: 'authorized' };
       }
     } catch { /* Preserve the challenge until the provider can verify it. */ }
@@ -766,7 +997,7 @@ async function completeLogin(openId: string, completeToken: string, epoch: numbe
       'BYTECLOUD_AUTH_LOGIN_INVALID_TICKET', 'BYTECLOUD_AUTH_LOGIN_CHALLENGE_INVALID'].includes(errorCode);
   // Network errors, timeouts and unknown output do not invalidate a challenge.
   if (!current()) return retired();
-  if (terminal) clearChallenge(openId);
+  if (terminal && !clearChallenge(openId, completeToken, durableEpoch)) return retired();
   return { state: terminal ? 'failed' : 'unavailable', detail: terminal
     ? 'Login challenge expired or was rejected.'
     : 'Authorization service unavailable; the existing login challenge was retained. Retry later without reauthorizing.' };
@@ -817,7 +1048,7 @@ export type BytedcliRegionalJwts = Partial<Record<BytedcliRegion, string>>;
  * (which is also the only thing that can clear that state). So regardless of
  * the poll outcome, fall through and let the HOME / JWT read be the authority.
  */
-const minting = new Map<string, Promise<BytedcliJwts | null>>();
+const minting = new Map<string, { epoch: number; durableEpoch: number; work: Promise<BytedcliJwts | null> }>();
 const authEpochs = new Map<string, number>();
 // Epoch invalidation must not release the HOME's operation lock while an old
 // provider child can still write its SDK cache.
@@ -843,7 +1074,7 @@ function credentialEpochCurrent(openId: string, epoch: number, durableEpoch: num
  * stretches the window in which a turn's identity is not yet published. Reuse
  * needs this turn's default mint to have just confirmed the login is live.
  */
-const regionalJwtCache = new Map<string, { jwt: string; expiresAtMs: number; durableEpoch: number; fingerprint?: string }>();
+const regionalJwtCache = new Map<string, { jwt: string; expiresAtMs: number; epoch: number; durableEpoch: number; fingerprint: string }>();
 const REGIONAL_JWT_REUSE_MARGIN_MS = 30 * 60_000;
 
 /**
@@ -865,9 +1096,12 @@ async function regionalCloudJwt(
   const key = `${openId}\0${region}`;
   const cached = regionalJwtCache.get(key);
   // The login it was minted under must still be the one in force: a re-login
-  // as another account in the same HOME moves no epoch.
-  if (!forceRefresh && cached && cached.durableEpoch === durableEpoch && cached.fingerprint === fingerprint
-    && cached.expiresAtMs - Date.now() > REGIONAL_JWT_REUSE_MARGIN_MS) return cached.jwt;
+  // as another account in the same HOME moves no epoch. Absent fingerprint
+  // means the provider named no account — never reuse across turns then.
+  if (!forceRefresh && fingerprint && cached && cached.epoch === epoch && cached.durableEpoch === durableEpoch
+    && cached.fingerprint === fingerprint && cached.expiresAtMs - Date.now() > REGIONAL_JWT_REUSE_MARGIN_MS) {
+    return cached.jwt;
+  }
   regionalJwtCache.delete(key);
   const miss = regionalMissCache.get(key);
   if (!forceRefresh && fingerprint && miss && miss.fingerprint === fingerprint && miss.epoch === epoch
@@ -891,8 +1125,8 @@ async function regionalCloudJwt(
     }
     return null;
   }
-  if (typeof claims.exp === 'number') {
-    regionalJwtCache.set(key, { jwt, expiresAtMs: claims.exp * 1_000, durableEpoch, ...(fingerprint ? { fingerprint } : {}) });
+  if (fingerprint && typeof claims.exp === 'number' && Number.isFinite(claims.exp)) {
+    regionalJwtCache.set(key, { jwt, expiresAtMs: claims.exp * 1_000, epoch, durableEpoch, fingerprint });
   }
   return jwt;
 }
@@ -943,18 +1177,21 @@ export async function mintBytedcliJwts(openId: string): Promise<BytedcliJwts | n
   const epoch = authEpoch(openId);
   const durableEpoch = readCliAuthEpoch(openId);
   const existing = minting.get(openId);
-  if (existing) return existing;
+  if (existing?.epoch === epoch && existing.durableEpoch === durableEpoch) {
+    const result = await existing.work;
+    return credentialEpochCurrent(openId, epoch, durableEpoch) ? result : null;
+  }
   const work = serializedCredentialWork(openId, async () =>
     credentialEpochCurrent(openId, epoch, durableEpoch) ? await mintJwts(openId, epoch, durableEpoch) : null);
-  minting.set(openId, work);
+  minting.set(openId, { epoch, durableEpoch, work });
   try { const result = await work; return credentialEpochCurrent(openId, epoch, durableEpoch) ? result : null; }
   finally {
-    if (minting.get(openId) === work) minting.delete(openId);
+    if (minting.get(openId)?.work === work) minting.delete(openId);
     if (credentialWork.get(openId) === work) credentialWork.delete(openId);
   }
 }
 
-const renewing = new Map<string, Promise<BytedcliJwts | null>>();
+const renewing = new Map<string, { epoch: number; durableEpoch: number; work: Promise<BytedcliJwts | null> }>();
 
 /**
  * Force-refresh one person's ByteCloud JWTs for a turn that outlives them.
@@ -968,22 +1205,26 @@ export async function renewBytedcliJwts(openId: string): Promise<BytedcliJwts | 
   const epoch = authEpoch(openId);
   const durableEpoch = readCliAuthEpoch(openId);
   const existing = renewing.get(openId);
-  if (existing) return existing;
+  if (existing?.epoch === epoch && existing.durableEpoch === durableEpoch) {
+    const result = await existing.work;
+    return credentialEpochCurrent(openId, epoch, durableEpoch) ? result : null;
+  }
   const work = serializedCredentialWork(openId, async () =>
     credentialEpochCurrent(openId, epoch, durableEpoch) ? await renewJwts(openId, epoch, durableEpoch) : null);
-  renewing.set(openId, work);
+  renewing.set(openId, { epoch, durableEpoch, work });
   try { const result = await work; return credentialEpochCurrent(openId, epoch, durableEpoch) ? result : null; }
   finally {
-    if (renewing.get(openId) === work) renewing.delete(openId);
+    if (renewing.get(openId)?.work === work) renewing.delete(openId);
     if (credentialWork.get(openId) === work) credentialWork.delete(openId);
   }
 }
 
 async function renewJwts(openId: string, epoch: number, durableEpoch: number): Promise<BytedcliJwts | null> {
-  // A forced refresh replaces the tokens a later turn would otherwise reuse.
-  turnJwtCache.delete(openId);
+  // A forced refresh replaces all tokens (default, code, and regional) a later
+  // turn would otherwise reuse.
+  forgetCachedJwts(openId);
   const login = await readLoginState(openId);
-  if (!login.authenticated || epoch !== authEpoch(openId)) return null;
+  if (!login.authenticated || !credentialEpochCurrent(openId, epoch, durableEpoch)) return null;
   const cloud = await runAsUser(openId, ['auth', 'get-bytecloud-jwt-token', '--force-refresh']);
   if (!credentialEpochCurrent(openId, epoch, durableEpoch)) return null;
   const cloudJwt = cloud.ok ? cloud.stdout.trim() : '';
@@ -998,7 +1239,7 @@ async function renewJwts(openId: string, epoch: number, durableEpoch: number): P
     if (!credentialEpochCurrent(openId, epoch, durableEpoch)) return null;
     if (jwt) regionalCloudJwts[region] = jwt;
   }
-  if (!cliAuthEpochAllows(openId, bytedcliHomeFor(openId))) return null;
+  if (!credentialEpochCurrent(openId, epoch, durableEpoch) || !cliAuthEpochAllows(openId, bytedcliHomeFor(openId))) return null;
   return {
     cloudJwt,
     ...(codeJwt && !/\s/.test(codeJwt) ? { codeJwt } : {}),

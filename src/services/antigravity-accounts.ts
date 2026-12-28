@@ -20,9 +20,13 @@
  */
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   unlinkSync,
 } from 'node:fs';
@@ -174,6 +178,8 @@ export interface ParsedAntigravityTokenFile {
   expiryMs?: number;
   /** Field was present but was not a valid date (distinct from absent). */
   expiryInvalid?: boolean;
+  /** Whether the JSON envelope carries agy 1.5.30's `unified: true` discriminator. */
+  unified?: boolean;
   refreshToken: string;
   accessToken: string;
 }
@@ -265,35 +271,164 @@ export function maskAntigravityEmail(email: string | undefined): string | undefi
   return `${local.slice(0, 2)}***${local.slice(-1)}@${domain}`;
 }
 
-function ensurePrivateDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') {
-    try { chmodSync(dir, 0o700); } catch { /* best-effort */ }
+const MAX_VAULT_FILE_BYTES = 1024 * 1024;
+
+type ReadRegularFileNoFollowResult =
+  | { ok: true; content: string }
+  | {
+      ok: false;
+      reason: 'missing' | 'symlink' | 'not_regular_file' | 'too_large' | 'unreadable';
+      error?: unknown;
+    };
+
+/**
+ * Safely read a UTF-8 regular file without following leaf symlinks, without
+ * blocking on FIFOs/devices, and with a strict byte-size cap.
+ *
+ * POSIX uses openSync(O_RDONLY | O_NOFOLLOW | O_NONBLOCK) + fstatSync(fd) +
+ * readFileSync(fd, 'utf8') to avoid lstat->open TOCTOU races. Windows falls
+ * back to lstatSync + openSync + fstatSync.
+ */
+function readRegularFileNoFollowUtf8(
+  path: string,
+  maxBytes: number = MAX_VAULT_FILE_BYTES,
+): ReadRegularFileNoFollowResult {
+  if (process.platform === 'win32') {
+    let lst;
+    try {
+      lst = lstatSync(path);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return { ok: false, reason: 'missing', error: err };
+      }
+      return { ok: false, reason: 'unreadable', error: err };
+    }
+    if (lst.isSymbolicLink()) return { ok: false, reason: 'symlink' };
+    if (!lst.isFile()) return { ok: false, reason: 'not_regular_file' };
+    if (lst.size > maxBytes) return { ok: false, reason: 'too_large' };
   }
+
+  const flags = process.platform === 'win32'
+    ? constants.O_RDONLY
+    : constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, flags);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') return { ok: false, reason: 'missing', error: err };
+    if (code === 'ELOOP' || code === 'EMLINK') return { ok: false, reason: 'symlink', error: err };
+    if (code === 'EISDIR' || code === 'ENXIO' || code === 'EOPNOTSUPP') {
+      return { ok: false, reason: 'not_regular_file', error: err };
+    }
+    return { ok: false, reason: 'unreadable', error: err };
+  }
+
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { ok: false, reason: 'not_regular_file' };
+    if (st.size > maxBytes) return { ok: false, reason: 'too_large' };
+    const content = readFileSync(fd, 'utf8');
+    if (Buffer.byteLength(content, 'utf8') > maxBytes) {
+      return { ok: false, reason: 'too_large' };
+    }
+    return { ok: true, content };
+  } catch (err) {
+    return { ok: false, reason: 'unreadable', error: err };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function statePathIsAbsent(statePath: string): boolean {
+  try {
+    lstatSync(statePath);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'ENOENT';
+  }
+}
+
+function ensurePrivateDir(dir: string, opts: { strictVaultDir?: boolean } = {}): void {
+  const strict = opts.strictVaultDir !== false;
+  if (!strict) {
+    let existing;
+    try {
+      existing = lstatSync(dir);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      existing = lstatSync(dir);
+    }
+    // Never chmod through a symlinked live credential directory (e.g. a user
+    // dotfiles symlink): chmod follows symlinks and would mutate external dirs.
+    if (existing.isSymbolicLink() || !existing.isDirectory()) return;
+    if (process.platform !== 'win32') {
+      try { chmodSync(dir, 0o700); } catch { /* best-effort for external live parent */ }
+    }
+    return;
+  }
+
+  let pre;
+  try {
+    pre = lstatSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+  }
+  if (pre) {
+    if (pre.isSymbolicLink()) {
+      throw new Error(`Antigravity vault directory "${basename(dir)}" is a symlink; refusing to use`);
+    }
+    if (!pre.isDirectory()) {
+      throw new Error(`Antigravity vault directory "${basename(dir)}" is not a directory`);
+    }
+  } else {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
+
+  const created = lstatSync(dir);
+  if (created.isSymbolicLink()) {
+    throw new Error(`Antigravity vault directory "${basename(dir)}" is a symlink; refusing to use`);
+  }
+  if (!created.isDirectory()) {
+    throw new Error(`Antigravity vault directory "${basename(dir)}" is not a directory`);
+  }
+
+  if (process.platform !== 'win32') {
+    chmodSync(dir, 0o700);
+    const after = lstatSync(dir);
+    if (after.isSymbolicLink()) {
+      throw new Error(`Antigravity vault directory "${basename(dir)}" is a symlink; refusing to use`);
+    }
+    if (!after.isDirectory()) {
+      throw new Error(`Antigravity vault directory "${basename(dir)}" is not a directory`);
+    }
+    if ((after.mode & 0o077) !== 0) {
+      throw new Error(
+        `Antigravity vault directory "${basename(dir)}" has insecure mode 0o${(after.mode & 0o777).toString(8)}; expected 0o700`,
+      );
+    }
+  }
+}
+
+function ensureVaultSubdir(paths: ResolvedPaths, subdir: string): void {
+  ensurePrivateDir(paths.vaultDir, { strictVaultDir: true });
+  ensurePrivateDir(subdir, { strictVaultDir: true });
 }
 
 /**
  * Parse and structurally validate an Antigravity OAuth token file.
- * Refuses symlinks and non-regular files. Never exposes raw token strings in errors.
+ * Refuses symlinks, non-regular files, and oversized files. Never exposes raw
+ * token strings in errors.
  */
 function readValidatedTokenFile(path: string): { ok: true; token: ParsedTokenFile } | { ok: false; reason: string } {
-  let st;
-  try {
-    st = lstatSync(path);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return { ok: false, reason: 'missing' };
-    return { ok: false, reason: 'unreadable' };
+  const res = readRegularFileNoFollowUtf8(path, MAX_VAULT_FILE_BYTES);
+  if (!res.ok) {
+    if (res.reason === 'symlink') return { ok: false, reason: 'not_regular_file' };
+    return { ok: false, reason: res.reason };
   }
-  if (st.isSymbolicLink() || !st.isFile()) {
-    return { ok: false, reason: 'not_regular_file' };
-  }
-  let rawJson: string;
-  try {
-    rawJson = readFileSync(path, 'utf8');
-  } catch {
-    return { ok: false, reason: 'unreadable' };
-  }
-  return parseAntigravityTokenRaw(rawJson);
+  return parseAntigravityTokenRaw(res.content);
 }
 
 /**
@@ -342,6 +477,7 @@ export function parseAntigravityTokenRaw(rawJson: string): { ok: true; token: Pa
       expiryInvalid = true;
     }
   }
+  const unified = typeof obj.unified === 'boolean' ? obj.unified : undefined;
   return {
     ok: true,
     token: {
@@ -351,6 +487,7 @@ export function parseAntigravityTokenRaw(rawJson: string): { ok: true; token: Pa
       authMethod,
       expiryMs,
       ...(expiryInvalid ? { expiryInvalid: true } : {}),
+      ...(unified !== undefined ? { unified } : {}),
       refreshToken,
       accessToken,
     },
@@ -390,10 +527,23 @@ function defaultState(): AntigravityAccountStateV1 {
 }
 
 function readStateUnlocked(statePath: string): AntigravityAccountStateV1 | undefined {
-  if (!existsSync(statePath)) return undefined;
+  const file = readRegularFileNoFollowUtf8(statePath, MAX_VAULT_FILE_BYTES);
+  if (!file.ok) {
+    if (file.reason === 'missing') return undefined;
+    if (file.reason === 'symlink') {
+      throw new Error('Antigravity 账号托管状态文件是软链接，拒绝读取（state.json symlink）');
+    }
+    if (file.reason === 'not_regular_file') {
+      throw new Error('Antigravity 账号托管状态文件不是普通文件（state.json not_regular_file）');
+    }
+    if (file.reason === 'too_large') {
+      throw new Error('Antigravity 账号托管状态文件体积超出上限（state.json too_large）');
+    }
+    throw new Error('Antigravity 账号托管状态文件无法读取（state.json unreadable）');
+  }
   let raw: unknown;
   try {
-    raw = JSON.parse(readFileSync(statePath, 'utf8'));
+    raw = JSON.parse(file.content);
   } catch {
     throw new Error('Antigravity 账号托管状态文件已损坏（state.json 无法解析）');
   }
@@ -442,9 +592,16 @@ function readStateUnlocked(statePath: string): AntigravityAccountStateV1 | undef
 }
 
 function writeStateLocked(paths: ResolvedPaths, state: AntigravityAccountStateV1): void {
+  const serialized = JSON.stringify(state, null, 2) + '\n';
+  // The reader enforces the same byte cap. Pretty-printing (2-space indent)
+  // can expand a compact-but-accepted state past the cap; reject BEFORE
+  // replacing the file so a failed write never leaves state.json unreadable.
+  if (Buffer.byteLength(serialized, 'utf8') > MAX_VAULT_FILE_BYTES) {
+    throw new Error('Antigravity 账号托管状态文件体积超出上限（state.json too_large），未写入新状态');
+  }
   ensurePrivateDir(paths.vaultDir);
   try {
-    atomicWriteFileSync(paths.statePath, JSON.stringify(state, null, 2) + '\n', {
+    atomicWriteFileSync(paths.statePath, serialized, {
       mode: 0o600,
       durable: true,
       followTargetSymlink: false,
@@ -478,7 +635,7 @@ function ensureUnifiedSessionFlagLocked(paths: ResolvedPaths): void {
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
   }
-  ensurePrivateDir(dirname(paths.unifiedSessionFlagPath));
+  ensurePrivateDir(dirname(paths.unifiedSessionFlagPath), { strictVaultDir: false });
   atomicWriteFileSync(paths.unifiedSessionFlagPath, '', {
     mode: 0o600,
     durable: true,
@@ -506,24 +663,33 @@ function normalizeLiveTokenForSlot(paths: ResolvedPaths, rawJson: string): strin
   return rawJson;
 }
 
-function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): string {
-  const diskRaw = normalizeLiveTokenForSlot(paths, rawJson);
-  ensurePrivateDir(dirname(paths.liveTokenPath));
-  // Never follow a leaf symlink at the live token path.
+function assertLiveTokenTargetRegularOrMissing(targetPath: string): void {
+  let st;
   try {
-    const st = lstatSync(paths.liveTokenPath);
-    if (st.isSymbolicLink()) {
-      throw new Error('live antigravity oauth token is a symlink; refusing to overwrite through symlink');
-    }
+    st = lstatSync(targetPath);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw err;
   }
+  if (st.isSymbolicLink()) {
+    throw new Error('live antigravity oauth token is a symlink; refusing to overwrite through symlink');
+  }
+  if (!st.isFile()) {
+    throw new Error('live antigravity oauth token is not a regular file');
+  }
+}
+
+function commitLiveTokenBytesLocked(paths: ResolvedPaths, content: string): string {
+  ensurePrivateDir(dirname(paths.liveTokenPath), { strictVaultDir: false });
+  // Never follow or replace a symlink or non-regular file at the live token path.
+  assertLiveTokenTargetRegularOrMissing(paths.liveTokenPath);
   let committed = false;
   try {
-    atomicWriteFileSync(paths.liveTokenPath, diskRaw, {
+    atomicWriteFileSync(paths.liveTokenPath, content, {
       mode: 0o600,
       durable: true,
       followTargetSymlink: false,
+      preRename: assertLiveTokenTargetRegularOrMissing,
     });
     committed = true;
   } catch (err) {
@@ -531,25 +697,46 @@ function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): string {
     // Continue only when read-your-writes proves the exact intended content;
     // otherwise keep the failure and never overwrite a racing credential.
     try {
-      if (readLiveTokenRawForRollback(paths) === diskRaw) committed = true;
+      if (readLiveTokenRawForRollback(paths) === content) committed = true;
     } catch { /* preserve the original write failure */ }
     if (!committed) throw err;
   }
-  if (committed) {
-    // The token is the authoritative committed credential. The selector flag
-    // is a best-effort publication marker: on the flag-selected path it already
-    // exists (no-op), and a failure here must not turn a durable token commit
-    // into a failed transaction that skips the state commit. The next reconcile
-    // retries the repair and the worker's force-file env covers the spawn.
-    try {
-      ensureUnifiedSessionFlagLocked(paths);
-    } catch { /* selector marker repair is retried by reconcile */ }
+  return content;
+}
+
+function writeLiveTokenLocked(paths: ResolvedPaths, rawJson: string): string {
+  const diskRaw = normalizeLiveTokenForSlot(paths, rawJson);
+  // The unified-slot stamp (and JSON re-serialization) can grow the bytes past
+  // the source/vault cap. Re-check the normalized payload BEFORE touching disk
+  // so a written live file is never immediately unreadable by the same
+  // no-follow, size-bounded reader that reconcile/inspect use.
+  if (Buffer.byteLength(diskRaw, 'utf8') > MAX_VAULT_FILE_BYTES) {
+    throw new Error('live antigravity oauth token exceeds maximum allowed size after slot normalization');
   }
-  return diskRaw;
+  const committed = commitLiveTokenBytesLocked(paths, diskRaw);
+  // The token is the authoritative committed credential. The selector flag
+  // is a best-effort publication marker: on the flag-selected path it already
+  // exists (no-op), and a failure here must not turn a durable token commit
+  // into a failed transaction that skips the state commit. The next reconcile
+  // retries the repair and the worker's force-file env covers the spawn.
+  try {
+    ensureUnifiedSessionFlagLocked(paths);
+  } catch { /* selector marker repair is retried by reconcile */ }
+  return committed;
+}
+
+/** Restore the exact bytes read before a transaction, WITHOUT re-running slot
+ * normalization (the stamp could push a cap-sized previous file over the read
+ * limit and make rollback itself fail, leaving live/state split-brain). */
+function restoreLiveTokenRawLocked(paths: ResolvedPaths, previousRaw: string): void {
+  if (Buffer.byteLength(previousRaw, 'utf8') > MAX_VAULT_FILE_BYTES) {
+    throw new Error('live antigravity oauth token exceeds maximum allowed size during rollback');
+  }
+  commitLiveTokenBytesLocked(paths, previousRaw);
 }
 
 function writeVaultTokenLocked(paths: ResolvedPaths, id: string, rawJson: string): void {
-  ensurePrivateDir(paths.tokensDir);
+  ensureVaultSubdir(paths, paths.tokensDir);
   try {
     atomicWriteFileSync(tokenPathFor(paths, id), rawJson, {
       mode: 0o600,
@@ -565,31 +752,32 @@ function writeVaultTokenLocked(paths: ResolvedPaths, id: string, rawJson: string
 }
 
 function readVaultTokenRawForRollback(paths: ResolvedPaths, id: string): string | undefined {
-  const path = tokenPathFor(paths, id);
-  let st;
-  try { st = lstatSync(path); } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
-    throw err;
-  }
-  if (st.isSymbolicLink() || !st.isFile()) {
+  const res = readRegularFileNoFollowUtf8(tokenPathFor(paths, id), MAX_VAULT_FILE_BYTES);
+  if (res.ok) return res.content;
+  if (res.reason === 'missing') return undefined;
+  if (res.reason === 'symlink' || res.reason === 'not_regular_file') {
     throw new Error(`vault token for account "${id}" is not a regular file`);
   }
-  return readFileSync(path, 'utf8');
+  if (res.reason === 'too_large') {
+    throw new Error(`vault token for account "${id}" exceeds maximum allowed size`);
+  }
+  throw (res.error instanceof Error ? res.error : new Error(`unable to read vault token for account "${id}"`));
 }
 
 function readLiveTokenRawForRollback(paths: ResolvedPaths): string | undefined {
-  let st;
-  try { st = lstatSync(paths.liveTokenPath); } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
-    throw err;
-  }
-  if (st.isSymbolicLink()) {
+  const res = readRegularFileNoFollowUtf8(paths.liveTokenPath, MAX_VAULT_FILE_BYTES);
+  if (res.ok) return res.content;
+  if (res.reason === 'missing') return undefined;
+  if (res.reason === 'symlink') {
     throw new Error('live antigravity oauth token is a symlink; refusing to overwrite through symlink');
   }
-  if (!st.isFile()) {
+  if (res.reason === 'not_regular_file') {
     throw new Error('live antigravity oauth token is not a regular file');
   }
-  return readFileSync(paths.liveTokenPath, 'utf8');
+  if (res.reason === 'too_large') {
+    throw new Error('live antigravity oauth token exceeds maximum allowed size');
+  }
+  throw (res.error instanceof Error ? res.error : new Error('unable to read live antigravity oauth token'));
 }
 
 function rollbackLiveTokenIfUnchanged(
@@ -600,7 +788,7 @@ function rollbackLiveTokenIfUnchanged(
   const currentRaw = readLiveTokenRawForRollback(paths);
   if (currentRaw !== writtenRaw) return;
   if (previousRaw === undefined) unlinkSync(paths.liveTokenPath);
-  else writeLiveTokenLocked(paths, previousRaw);
+  else restoreLiveTokenRawLocked(paths, previousRaw);
 }
 
 /** Commit the live credential and state as one recoverable transaction. If the
@@ -656,8 +844,13 @@ function sameAntigravityTokenIdentity(live: ParsedTokenFile, target: ParsedToken
  * credentials at least as fresh as the vault target (catching re-logins of the
  * same email or stale overwrites with an older same-email token).
  */
-function liveMatchesTargetToken(live: ParsedTokenFile | undefined, target: ParsedTokenFile): boolean {
+function liveMatchesTargetToken(
+  live: ParsedTokenFile | undefined,
+  target: ParsedTokenFile,
+  liveSlot: ResolvedPaths['liveSlot'] = 'legacy',
+): boolean {
   if (!live) return false;
+  if (liveSlot === 'unified' && live.unified !== true) return false;
   if (!sameAntigravityTokenIdentity(live, target)) return false;
   if (isTokenFresher(target, live)) return false;
   if (target.refreshToken && live.refreshToken !== target.refreshToken) return false;
@@ -884,7 +1077,7 @@ export function inspectAntigravityAccounts(
   const liveTokenMatchesActive = Boolean(
     activeTokenRes?.ok
     && live.ok
-    && liveMatchesTargetToken(live.token, activeTokenRes.token),
+    && liveMatchesTargetToken(live.token, activeTokenRes.token, paths.liveSlot),
   );
   const enabledCount = accounts.filter(a => a.enabled && a.hasValidToken).length;
   const availableCount = accounts.filter(a => a.enabled && a.hasValidToken && !a.inCooldown).length;
@@ -946,6 +1139,29 @@ export function saveAntigravityAccount(
     const state = readStateUnlocked(paths.statePath) ?? defaultState();
     const existingById = state.accounts.find(a => a.id === id);
 
+    // When importing from an independent source, sync back any refreshed live
+    // token BEFORE uniqueness and --force checks so an email-less account that
+    // gained an email on refresh cannot be duplicated or overwritten without
+    // --force.
+    const synced = sourcePath !== paths.liveTokenPath
+      ? syncLiveTokenBackLocked(paths, state)
+      : undefined;
+    const persistSyncedMetadataBestEffort = (): void => {
+      if (!synced?.syncedBackId) return;
+      try {
+        writeStateLocked(paths, state);
+      } catch {
+        /* preserve the validation error */
+      }
+    };
+
+    const existingVaultToken = existingById
+      ? readValidatedTokenFile(tokenPathFor(paths, existingById.id))
+      : undefined;
+    const existingEmail = existingById?.email
+      ?? (existingVaultToken?.ok ? existingVaultToken.token.email : undefined);
+    const existingNormalizedEmail = normalizeAntigravityEmail(existingEmail);
+
     // Always enforce email uniqueness across distinct aliases: two aliases for
     // the same Google account would break rotation and email-based sync-back.
     if (parsed.token.normalizedEmail) {
@@ -958,20 +1174,23 @@ export function saveAntigravityAccount(
         return vault.ok && vault.token.normalizedEmail === parsed.token.normalizedEmail;
       });
       if (duplicate) {
+        persistSyncedMetadataBestEffort();
         throw new Error(
           `该邮箱（${parsed.token.email}）已托管在账号 "${duplicate.id}" 下。`
           + `若要更新它请运行 save ${duplicate.id}；若要登录新账号请运行 login ${id}。`,
         );
       }
-      if (!opts.force && existingById && existingById.email && normalizeAntigravityEmail(existingById.email) !== parsed.token.normalizedEmail) {
+      if (!opts.force && existingById && existingEmail && existingNormalizedEmail !== parsed.token.normalizedEmail) {
+        persistSyncedMetadataBestEffort();
         throw new Error(
-          `账号 "${id}" 当前绑定的是 ${existingById.email}，与新凭据邮箱（${parsed.token.email}）不同；`
+          `账号 "${id}" 当前绑定的是 ${existingEmail}，与新凭据邮箱（${parsed.token.email}）不同；`
           + '若确认覆盖请加 --force，或换用新别名。',
         );
       }
-    } else if (!opts.force && existingById && existingById.email) {
+    } else if (!opts.force && existingById && existingEmail) {
+      persistSyncedMetadataBestEffort();
       throw new Error(
-        `账号 "${id}" 当前绑定的是 ${existingById.email}，新凭据缺少邮箱字段；若确认覆盖请加 --force。`,
+        `账号 "${id}" 当前绑定的是 ${existingEmail}，新凭据缺少邮箱字段；若确认覆盖请加 --force。`,
       );
     }
 
@@ -990,8 +1209,7 @@ export function saveAntigravityAccount(
       // independent refresh and is not rolled back; only THIS save's writes are.
       if (shouldActivate && sourcePath !== paths.liveTokenPath) {
         previousLiveRaw = readLiveTokenRawForRollback(paths);
-        const synced = syncLiveTokenBackLocked(paths, state);
-        backupUnmanagedLiveTokenLocked(paths, state, synced.liveToken, synced.matchedId);
+        backupUnmanagedLiveTokenLocked(paths, state, synced?.liveToken, synced?.matchedId);
         writtenLiveRaw = writeLiveTokenLocked(paths, parsed.token.rawJson);
       }
 
@@ -1003,7 +1221,7 @@ export function saveAntigravityAccount(
       let updated = false;
       if (existingById) {
         updated = true;
-        const identityChanged = normalizeAntigravityEmail(existingById.email) !== parsed.token.normalizedEmail;
+        const identityChanged = existingNormalizedEmail !== parsed.token.normalizedEmail;
         if (identityChanged) {
           delete existingById.cooldownUntilMs;
           delete existingById.cooldownReason;
@@ -1053,7 +1271,7 @@ function recoveryPathFor(paths: ResolvedPaths, id: string): string {
  * state parsing or any live/vault mutation, so a failure can never strand the
  * only copy of a newly logged-in credential in a temporary directory. */
 function preserveIndependentSourceSnapshotLocked(paths: ResolvedPaths, id: string, rawJson: string): void {
-  ensurePrivateDir(join(paths.vaultDir, 'recovery'));
+  ensureVaultSubdir(paths, join(paths.vaultDir, 'recovery'));
   const path = recoveryPathFor(paths, id);
   try {
     atomicWriteFileSync(path, rawJson, {
@@ -1062,10 +1280,8 @@ function preserveIndependentSourceSnapshotLocked(paths: ResolvedPaths, id: strin
       followTargetSymlink: false,
     });
   } catch (err) {
-    try {
-      const st = lstatSync(path);
-      if (st.isFile() && !st.isSymbolicLink() && readFileSync(path, 'utf8') === rawJson) return;
-    } catch { /* preserve the original recovery write failure */ }
+    const verify = readRegularFileNoFollowUtf8(path, MAX_VAULT_FILE_BYTES);
+    if (verify.ok && verify.content === rawJson) return;
     throw err;
   }
 }
@@ -1362,119 +1578,164 @@ export function reconcileActiveAntigravityToken(
   opts: AntigravityAccountStoreOptions = {},
 ): ReconcileAntigravityTokenResult {
   const paths = resolvePaths(opts);
-  if (!existsSync(paths.statePath)) return { managed: false };
+  if (statePathIsAbsent(paths.statePath)) return { managed: false };
   const nowMs = (opts.now ?? Date.now)();
 
-  return withVaultLock(paths, () => {
-    const state = readStateUnlocked(paths.statePath);
-    if (!state || state.accounts.length === 0) return { managed: false };
+  try {
+    return withVaultLock(paths, () => {
+      const state = readStateUnlocked(paths.statePath);
+      if (!state || state.accounts.length === 0) return { managed: false };
 
-    let stateDirty = false;
-    for (const acc of state.accounts) {
-      if (clearExpiredCooldown(acc, nowMs)) stateDirty = true;
-    }
-
-    const synced = syncLiveTokenBackLocked(paths, state);
-    if (synced.syncedBackId) stateDirty = true;
-
-    let active = state.activeId ? state.accounts.find(a => a.id === state.activeId) : undefined;
-    let advancedFrom: string | undefined;
-
-    // A disabled active account must NEVER be silently restored or booted,
-    // regardless of autoRotate. Move to an enabled healthy account first, then
-    // any enabled valid account (even in cooldown); fail cleanly if none exist.
-    if (active && !active.enabled) {
-      const disabledId = active.id;
-      const replacement =
-        pickNextHealthyAccount(paths, state, disabledId, nowMs)
-        ?? pickNextHealthyAccount(paths, state, disabledId, nowMs, { includeCooldown: true });
-      if (!replacement) {
-        state.activeId = null;
-        writeStateLocked(paths, state);
-        return { managed: true, error: 'no_enabled_account' };
+      let metadataDirty = false;
+      for (const acc of state.accounts) {
+        if (clearExpiredCooldown(acc, nowMs)) metadataDirty = true;
       }
-      advancedFrom = disabledId;
-      active = replacement;
-      state.activeId = replacement.id;
-      replacement.lastUsedAt = new Date(nowMs).toISOString();
-      stateDirty = true;
-    }
 
-    const activeUsable = active ? isAccountHealthy(paths, active, nowMs) : false;
-    if (!activeUsable && state.autoRotate) {
-      const healthy = pickNextHealthyAccount(paths, state, active?.id, nowMs);
-      if (healthy) {
-        if (active && healthy.id !== active.id) advancedFrom ??= active.id;
-        active = healthy;
-        state.activeId = healthy.id;
-        healthy.lastUsedAt = new Date(nowMs).toISOString();
+      const synced = syncLiveTokenBackLocked(paths, state);
+      if (synced.syncedBackId) metadataDirty = true;
+
+      const persistedActiveId = state.activeId;
+      const previousLastUsedAt = new Map<string, string | undefined>(
+        state.accounts.map(a => [a.id, a.lastUsedAt]),
+      );
+      const rollbackActiveSelectionInMemory = (): void => {
+        state.activeId = persistedActiveId;
+        for (const acc of state.accounts) {
+          const prev = previousLastUsedAt.get(acc.id);
+          if (prev === undefined) delete acc.lastUsedAt;
+          else acc.lastUsedAt = prev;
+        }
+      };
+
+      let stateDirty = metadataDirty;
+      let active = state.activeId ? state.accounts.find(a => a.id === state.activeId) : undefined;
+      let advancedFrom: string | undefined;
+
+      // A disabled active account must NEVER be silently restored or booted,
+      // regardless of autoRotate. Move to an enabled healthy account first, then
+      // any enabled valid account (even in cooldown); fail cleanly if none exist.
+      if (active && !active.enabled) {
+        const disabledId = active.id;
+        const replacement =
+          pickNextHealthyAccount(paths, state, disabledId, nowMs)
+          ?? pickNextHealthyAccount(paths, state, disabledId, nowMs, { includeCooldown: true });
+        if (!replacement) {
+          state.activeId = null;
+          writeStateLocked(paths, state);
+          return {
+            managed: true,
+            ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
+            error: 'no_enabled_account',
+          };
+        }
+        advancedFrom = disabledId;
+        active = replacement;
+        state.activeId = replacement.id;
+        replacement.lastUsedAt = new Date(nowMs).toISOString();
         stateDirty = true;
       }
-    }
 
-    if (!active) {
-      // Fall back to any enabled valid account even if all are in cooldown.
-      const fallback = pickNextHealthyAccount(paths, state, null, nowMs, { includeCooldown: true });
-      if (!fallback) {
-        if (stateDirty) writeStateLocked(paths, state);
-        return { managed: true, error: 'no_enabled_account' };
+      const activeUsable = active ? isAccountHealthy(paths, active, nowMs) : false;
+      if (!activeUsable && state.autoRotate) {
+        const healthy = pickNextHealthyAccount(paths, state, active?.id, nowMs);
+        if (healthy) {
+          if (active && healthy.id !== active.id) advancedFrom ??= active.id;
+          active = healthy;
+          state.activeId = healthy.id;
+          healthy.lastUsedAt = new Date(nowMs).toISOString();
+          stateDirty = true;
+        }
       }
-      active = fallback;
-      state.activeId = fallback.id;
-      stateDirty = true;
-    }
 
-    const activeToken = readValidatedTokenFile(tokenPathFor(paths, active.id));
-    if (activeToken.ok && accountIdentityConflicts(active, activeToken.token)) {
-      return {
-        managed: true,
-        activeId: active.id,
-        email: active.email,
-        error: 'active_account_identity_conflict',
-      };
-    }
-    if (!activeToken.ok || !tokenCanAuthenticateAt(activeToken.token, nowMs)) {
-      if (stateDirty) writeStateLocked(paths, state);
-      return {
-        managed: true,
-        activeId: active.id,
-        email: active.email,
-        error: activeToken.ok ? 'active_token_expired' : `active_token_${activeToken.reason}`,
-      };
-    }
+      if (!active) {
+        // Fall back to any enabled valid account even if all are in cooldown.
+        const fallback = pickNextHealthyAccount(paths, state, null, nowMs, { includeCooldown: true });
+        if (!fallback) {
+          if (metadataDirty) writeStateLocked(paths, state);
+          return {
+            managed: true,
+            ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
+            error: 'no_enabled_account',
+          };
+        }
+        active = fallback;
+        state.activeId = fallback.id;
+        stateDirty = true;
+      }
 
-    const liveMatches = liveMatchesTargetToken(synced.liveToken, activeToken.token);
-    let restored = false;
-    if (!liveMatches) {
-      try {
-        backupUnmanagedLiveTokenLocked(paths, state, synced.liveToken, synced.matchedId);
-        writeLiveThenStateLocked(paths, state, activeToken.token.rawJson);
-        restored = true;
-      } catch (err) {
+      const activeToken = readValidatedTokenFile(tokenPathFor(paths, active.id));
+      if (activeToken.ok && accountIdentityConflicts(active, activeToken.token)) {
+        rollbackActiveSelectionInMemory();
+        if (metadataDirty) writeStateLocked(paths, state);
         return {
           managed: true,
           activeId: active.id,
-          email: active.email ?? activeToken.token.email,
-          error: err instanceof Error ? err.message : String(err),
+          email: active.email,
+          ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
+          error: 'active_account_identity_conflict',
         };
       }
-    } else if (stateDirty) {
-      writeStateLocked(paths, state);
-    }
+      if (!activeToken.ok || !tokenCanAuthenticateAt(activeToken.token, nowMs)) {
+        rollbackActiveSelectionInMemory();
+        if (metadataDirty) writeStateLocked(paths, state);
+        return {
+          managed: true,
+          activeId: active.id,
+          email: active.email,
+          ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
+          error: activeToken.ok ? 'active_token_expired' : `active_token_${activeToken.reason}`,
+        };
+      }
 
-    const allInCooldown = !state.accounts.some(a => isAccountHealthy(paths, a, nowMs));
-    const earliestRecoveryMs = allInCooldown ? earliestRecoveryAcrossEnabled(paths, state, nowMs) : undefined;
+      const liveMatches = liveMatchesTargetToken(synced.liveToken, activeToken.token, paths.liveSlot);
+      let restored = false;
+      if (!liveMatches) {
+        try {
+          backupUnmanagedLiveTokenLocked(paths, state, synced.liveToken, synced.matchedId);
+          writeLiveThenStateLocked(paths, state, activeToken.token.rawJson);
+          restored = true;
+        } catch (err) {
+          rollbackActiveSelectionInMemory();
+          if (metadataDirty) {
+            try { writeStateLocked(paths, state); } catch { /* preserve original failure */ }
+          }
+          const persistedActive = persistedActiveId
+            ? state.accounts.find(a => a.id === persistedActiveId)
+            : undefined;
+          return {
+            managed: true,
+            ...(persistedActiveId ? { activeId: persistedActiveId } : {}),
+            ...(persistedActive?.email ? { email: persistedActive.email } : {}),
+            ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      } else {
+        if (stateDirty) writeStateLocked(paths, state);
+        try {
+          ensureUnifiedSessionFlagLocked(paths);
+        } catch { /* selector marker repair is best-effort */ }
+      }
+
+      const allInCooldown = !state.accounts.some(a => isAccountHealthy(paths, a, nowMs));
+      const earliestRecoveryMs = allInCooldown ? earliestRecoveryAcrossEnabled(paths, state, nowMs) : undefined;
+      return {
+        managed: true,
+        activeId: active.id,
+        email: active.email ?? activeToken.token.email,
+        ...(restored ? { restored: true } : {}),
+        ...(advancedFrom ? { advancedFrom } : {}),
+        ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
+        ...(allInCooldown ? { allInCooldown: true } : {}),
+        ...(earliestRecoveryMs !== undefined ? { earliestRecoveryMs } : {}),
+      };
+    });
+  } catch (err) {
     return {
       managed: true,
-      activeId: active.id,
-      email: active.email ?? activeToken.token.email,
-      ...(restored ? { restored: true } : {}),
-      ...(advancedFrom ? { advancedFrom } : {}),
-      ...(synced.syncedBackId ? { syncedBackId: synced.syncedBackId } : {}),
-      ...(allInCooldown ? { allInCooldown: true } : {}),
-      ...(earliestRecoveryMs !== undefined ? { earliestRecoveryMs } : {}),
+      error: err instanceof Error ? err.message : String(err),
     };
-  });
+  }
 }
 
 function sanitizeCooldownUntilMs(raw: number | undefined, nowMs: number): number {
@@ -1498,7 +1759,7 @@ export function rotateAntigravityAccountOnQuotaLimit(
   opts: AntigravityAccountStoreOptions = {},
 ): QuotaRotateAntigravityResult {
   const paths = resolvePaths(opts);
-  if (!existsSync(paths.statePath)) return { outcome: 'disabled' };
+  if (statePathIsAbsent(paths.statePath)) return { outcome: 'disabled' };
   const nowMs = (opts.now ?? Date.now)();
 
   try {
@@ -1536,7 +1797,7 @@ export function rotateAntigravityAccountOnQuotaLimit(
         if (freshActive && isAccountHealthy(paths, freshActive, nowMs, { excludeIds })) {
           const activeTok = readValidatedTokenFile(tokenPathFor(paths, freshActive.id));
           if (activeTok.ok) {
-            if (!liveMatchesTargetToken(synced.liveToken, activeTok.token)) {
+            if (!liveMatchesTargetToken(synced.liveToken, activeTok.token, paths.liveSlot)) {
               try {
                 backupUnmanagedLiveTokenLocked(paths, state, synced.liveToken, synced.matchedId);
                 writeLiveThenStateLocked(paths, state, activeTok.token.rawJson);
@@ -1546,6 +1807,10 @@ export function rotateAntigravityAccountOnQuotaLimit(
                   error: err instanceof Error ? err.message : String(err),
                 };
               }
+            } else {
+              try {
+                ensureUnifiedSessionFlagLocked(paths);
+              } catch { /* selector marker repair is best-effort */ }
             }
             return {
               outcome: 'already_rotated',
@@ -1584,7 +1849,7 @@ export function rotateAntigravityAccountOnQuotaLimit(
         if (currentActive && isAccountHealthy(paths, currentActive, nowMs, { excludeIds })) {
           const activeTok = readValidatedTokenFile(tokenPathFor(paths, currentActive.id));
           if (activeTok.ok) {
-            const liveMatches = liveMatchesTargetToken(synced.liveToken, activeTok.token);
+            const liveMatches = liveMatchesTargetToken(synced.liveToken, activeTok.token, paths.liveSlot);
             if (!liveMatches) {
               try {
                 backupUnmanagedLiveTokenLocked(paths, state, synced.liveToken, synced.matchedId);
@@ -1598,6 +1863,9 @@ export function rotateAntigravityAccountOnQuotaLimit(
               }
             } else {
               writeStateLocked(paths, state);
+              try {
+                ensureUnifiedSessionFlagLocked(paths);
+              } catch { /* selector marker repair is best-effort */ }
             }
             return {
               outcome: 'already_rotated',
