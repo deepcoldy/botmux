@@ -355,6 +355,43 @@ describe('VC Agent card hardening: secret redaction across all card builders', (
     expect(escapedMd).not.toContain('bSECRET93741');
   });
 
+  it('recognizes keys after embedded control characters and id_token variants', () => {
+    const cases: Array<[string, string]> = [
+      ['pass\u200Eword=secretvalue123456', 'secretvalue123456'],
+      ['{"pass\u200Eword":"jsonsecret93741"}', 'jsonsecret93741'],
+      ['{"id_token":"opaque93741"}', 'opaque93741'],
+      ['id_token=opaque93741', 'opaque93741'],
+      ['idToken=opaque93741', 'opaque93741'],
+      ['-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtokensecret123\u200Eline\nMIIEpAIBAAKCAQEAtokensecret456', 'tokensecret123'],
+      ['-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtokensecret456', 'tokensecret456'],
+    ];
+    for (const [error, secret] of cases) {
+      const cards = [
+        buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error }),
+        buildVcMeetingConsumerCard({
+          selectionMode: 'profiles', status: 'pending', meeting: { id: 'm1' }, nonce: 'n1', defaultMode: 'agents',
+          profiles: [{ id: 'p1', agentAppId: 'cli_1', label: 'L', role: 'r', responseMode: 'silent', capabilities: [], activationStatus: 'failed', activationError: error }],
+        }),
+      ];
+      for (const raw of cards) {
+        const md = unescapeMarkdown(allMarkdownText(JSON.parse(raw)));
+        expect(md, `secret leaked: ${secret} in ${error.slice(0, 24)}`).not.toContain(secret);
+      }
+    }
+  });
+
+  it('matches unterminated JSON values in linear time', () => {
+    const error = '{"password":"' + '\\'.repeat(80) + 'tailsecret';
+    const start = Date.now();
+    const raw = buildVcMeetingConfirmCard({
+      status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error,
+    });
+    // Exponential backtracking on overlapping escape/char branches times out at
+    // far fewer backslashes; the linear pattern must return promptly.
+    expect(Date.now() - start).toBeLessThan(2_000);
+    expect(() => JSON.parse(raw)).not.toThrow();
+  }, 10_000);
+
   it('redacts the whole multi-parameter Authorization header value', () => {
     const error = 'Authorization: Digest username="alice", response="0123456789abcdef", nonce="abcdef"';
     const md = unescapeMarkdown(allMarkdownText(JSON.parse(
@@ -862,5 +899,19 @@ describe('VC Agent card hardening: dirty-data resilience, deduplication, and syn
       // Out-of-custom-range values are still not prefilled into the form.
       expect(collectElementsByTag(card, 'input')[0].default_value).toBe('');
     }
+  });
+
+  it('does not prefill the committed interval when the staged value is invalid', () => {
+    const card = JSON.parse(buildVcMeetingConsumerCard({
+      status: 'pending',
+      meeting: { id: 'm1' },
+      nonce: 'n1',
+      candidates: [{ larkAppId: 'cli_a', label: 'A' }],
+      defaultMode: 'listenOnly',
+      stagedIntervalMs: 0,
+      syncIntervalMs: 45_000,
+    }));
+    expect(allMarkdownText(card)).toContain('**同步间隔**：默认');
+    expect(collectElementsByTag(card, 'input')[0].default_value).toBe('');
   });
 });

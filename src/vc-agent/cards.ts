@@ -130,6 +130,19 @@ const PRESET_SYNC_INTERVAL_MS = new Set([15_000, 30_000, 60_000, 90_000]);
 const REDACTED_PLACEHOLDER = '[REDACTED]';
 const MISSING_BINDING_NOTICE = '**提示**：绑定上下文缺失，已隐藏操作按钮。';
 
+// Shared credential field names for the JSON and quoted key-value regexes.
+// Covers snake_case (Feishu/SDK logs) and camelCase; the linear bare key-value
+// regex below lists the same names explicitly.
+const SENSITIVE_KEY_ALTERNATION = [
+  'app_secret', 'client_secret', 'access_token', 'refresh_token', 'id_token',
+  'tenant_access_token', 'user_access_token', 'api_key', 'apikey', 'secret_key',
+  'secret', 'token', 'password', 'passwd', 'private_key', 'cookie',
+  'authorization', 'session_key',
+  'appSecret', 'clientSecret', 'accessToken', 'refreshToken', 'idToken',
+  'tenantAccessToken', 'userAccessToken', 'apiKey', 'secretKey', 'sessionKey',
+  'privateKey',
+].join('|');
+
 function asSafeString(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
@@ -326,23 +339,24 @@ function redactCardSecrets(text: string): string {
     /([?&](?:access_token|refresh_token|id_token|token|secret|app_secret|client_secret|api_key|apikey|password|passwd|pwd|sig|signature|auth|credential|session_key)=)[^&\s#'"<>)]+/gi,
     `$1${REDACTED_PLACEHOLDER}`,
   );
-  // JSON-shaped sensitive fields. The value body is delimiter-aware: an
-  // apostrophe inside a double-quoted value (or vice versa) must not break the
-  // match, and backslash-escaped quotes are consumed as one escape sequence.
-  out = out.replace(
-    /((["'])(?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|cookie|authorization|appSecret|clientSecret|accessToken|refreshToken|idToken|tenantAccessToken|userAccessToken|apiKey|secretKey|sessionKey|privateKey)\2\s*:\s*(["']))(?:\\.|(?!\3)[^\r\n])*\3/gi,
-    `$1${REDACTED_PLACEHOLDER}$3`,
+  // JSON-shaped sensitive fields. Delimiter-aware and linear: the escape
+  // branch starts with a backslash while the ordinary-char branch excludes
+  // backslash, so the alternatives never overlap (avoids exponential
+  // backtracking on an unterminated value full of backslashes).
+  const jsonSensitiveRe = new RegExp(
+    String.raw`((["'])(?:${SENSITIVE_KEY_ALTERNATION})\2\s*:\s*(["']))(?:\\.|(?!\3)[^\\\r\n])*\3`,
+    'gi',
   );
-  // Quoted key-value sensitive fields (k="v" / k='v')
-  out = out.replace(
-    /\b((?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|appSecret|clientSecret|accessToken|refreshToken|apiKey|secretKey|sessionKey|privateKey)\s*[=:]\s*)(["'])(?:\\.|(?!\2)[^\r\n])*\2/gi,
-    `$1${REDACTED_PLACEHOLDER}`,
+  out = out.replace(jsonSensitiveRe, `$1${REDACTED_PLACEHOLDER}$3`);
+  // Quoted key-value sensitive fields (k="v" / k='v'), same linear structure.
+  const quotedKvRe = new RegExp(
+    String.raw`\b((?:${SENSITIVE_KEY_ALTERNATION})\s*[=:]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n])*\2`,
+    'gi',
   );
-  // Unquoted key-value sensitive fields (k=v / k: v)
-  out = out.replace(
-    /\b((?:app_secret|client_secret|access_token|refresh_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|appSecret|clientSecret|accessToken|refreshToken|apiKey|secretKey|sessionKey|privateKey)\s*[=:]\s*)[^\s,;'"`<>)\]}]+/gi,
-    `$1${REDACTED_PLACEHOLDER}`,
-  );
+  out = out.replace(quotedKvRe, `$1${REDACTED_PLACEHOLDER}`);
+  // Bare key=value / key:value fields. Keep in sync with SENSITIVE_KEY_ALTERNATION.
+  const bareKvRe = /\b((?:app_secret|client_secret|access_token|refresh_token|id_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|cookie|authorization|session_key|appSecret|clientSecret|accessToken|refreshToken|idToken|tenantAccessToken|userAccessToken|apiKey|secretKey|sessionKey|privateKey)\s*[=:]\s*)[^\s,;'"`<>)\]}]+/gi;
+  out = out.replace(bareKvRe, `$1${REDACTED_PLACEHOLDER}`);
   // Feishu tenant/user access tokens (t-... / u-...)
   out = out.replace(/\b(?:t|u)-[A-Za-z0-9._-]{16,}\b/g, REDACTED_PLACEHOLDER);
   // Common API keys & JWTs
@@ -354,7 +368,10 @@ function redactCardSecrets(text: string): string {
 }
 
 function formatCardError(raw: unknown, opts?: { singleLine?: boolean; maxLen?: number }): string {
-  const clean = stripUnsafeControls(asSafeString(raw), { singleLine: opts?.singleLine });
+  // Strip control characters while preserving newlines before redaction:
+  // a BiDi control inside a key name (e.g. pass\u200Eword) must be removed so
+  // the field is recognized, while newlines keep multiline PEM bodies scannable.
+  const clean = stripUnsafeControls(asSafeString(raw));
   const redacted = redactCardSecrets(clean);
   const bounded = truncateCardText(redacted, opts?.maxLen ?? MAX_ERROR_CHARS);
   return escapeMdPreservingRedacted(bounded, { singleLine: opts?.singleLine });
@@ -913,10 +930,11 @@ function consumerProfileSinkLabel(profile: VcMeetingConsumerProfileCardItem): st
 }
 
 function sanitizeProfileError(raw: unknown): string {
-  // Redact on the original multiline text first: folding newlines before
-  // redaction would merge a PEM body into one line and break line-based
-  // detection. Then collapse controls/newlines and bound the length.
-  const redacted = redactCardSecrets(asSafeString(raw));
+  // Remove controls first (newlines preserved) so control chars embedded in
+  // key names are gone and multiline PEM bodies remain line-scannable; redact
+  // on that clean multiline text, then fold newlines for the one-line label.
+  const clean = stripUnsafeControls(asSafeString(raw));
+  const redacted = redactCardSecrets(clean);
   const folded = stripUnsafeControls(redacted, { singleLine: true }).trim();
   return folded ? truncateCardText(folded, MAX_ERROR_CHARS) : '';
 }
@@ -1172,6 +1190,14 @@ function consumerSyncIntervalCustomDefault(ms: unknown): string {
   return String(Math.round(normalized / 1000));
 }
 
+function consumerIntervalCustomDefault(input: VcMeetingConsumerCardInput): string {
+  // An explicitly supplied but invalid staged value must not fall back to the
+  // committed interval: the status line renders that invalid staged state as
+  // 默认, and prefill would make an untouched submit apply the old value.
+  const raw = input.stagedIntervalMs !== undefined ? input.stagedIntervalMs : input.syncIntervalMs;
+  return consumerSyncIntervalCustomDefault(raw);
+}
+
 function consumerStatusBody(
   input: VcMeetingConsumerCardInput,
   ctx: {
@@ -1380,7 +1406,7 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
               name: CONSUMER_SYNC_INTERVAL_INPUT_NAME,
               label: { tag: 'plain_text', content: '自定义同步间隔（秒）' },
               placeholder: { tag: 'plain_text', content: '例如 45，范围 10-3600' },
-              default_value: consumerSyncIntervalCustomDefault(effectiveIntervalMs),
+              default_value: consumerIntervalCustomDefault(input),
             },
             {
               tag: 'button',
@@ -1461,7 +1487,7 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
               name: CONSUMER_SYNC_INTERVAL_INPUT_NAME,
               label: { tag: 'plain_text', content: '自定义同步间隔（秒）' },
               placeholder: { tag: 'plain_text', content: '例如 45，范围 10-3600' },
-              default_value: consumerSyncIntervalCustomDefault(effectiveIntervalMs),
+              default_value: consumerIntervalCustomDefault(input),
             },
             {
               tag: 'button',
