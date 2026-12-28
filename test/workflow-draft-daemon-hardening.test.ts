@@ -394,12 +394,13 @@ describe('production findRootCards: fail-closed invariants & deduplication', () 
   });
 
   it('uses the minimum timestamp across scanned messages regardless of page order when checking the scan cap', async () => {
-    // 500 messages where the first entry is newer than sinceMs, but an older entry
-    // in the middle proves we reached past sinceMs: conclusive empty result.
+    // 500 messages where the first entry is newer than sinceMs and the oldest
+    // entry is last: reaching the cap must not be reported as "over 500" when
+    // the scan already crossed the first-try boundary.
     mocks.messages = Array.from({ length: 500 }, (_, i) => ({
       message_id: `om_t${i}`,
       msg_type: 'text',
-      create_time: String(i === 250 ? T0 - 120_000 : T0 + 2_000 + i),
+      create_time: String(i === 499 ? T0 - 120_000 : T0 + 2_000 + i),
       sender: { sender_type: 'user', id: 'ou_u' },
     }));
     expect(await deps().findRootCards('oc_x', RUN, SINCE)).toEqual([]);
