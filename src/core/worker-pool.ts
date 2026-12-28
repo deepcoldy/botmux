@@ -43577,6 +43577,7 @@ function setupWorkerHandlers(
               render: (markdown, imageKeys) => buildCanonicalFinalReplyCard({
                 markdown: repairReplyMarkdown(markdown), imageKeys,
                 presentation: auxiliaryReplyPresentation(ds, msg.turnId),
+                larkBrand: getBotBrand(ds.larkAppId),
                 recipientOpenId: msg.callerOpenId && !finalReplyFooterRecipientIsBot(ds, msg, msg.callerOpenId)
                   ? msg.callerOpenId : undefined,
                 brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
@@ -46789,6 +46790,7 @@ function setupWorkerHandlers(
           question: msg.question,
           answer: repairReplyMarkdown(btwAnswer),
           presentation: auxiliaryReplyPresentation(ds, turnId),
+          larkBrand: getBotBrand(ds.larkAppId),
           recipientOpenId,
           brand: codexSide ? '' : renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
           locale: loc,
@@ -46926,6 +46928,7 @@ function setupWorkerHandlers(
           ? buildCanonicalFinalReplyCard({
               markdown: repairReplyMarkdown(answer),
               presentation,
+              larkBrand: getBotBrand(ds.larkAppId),
               brand: '',
               locale: loc,
               workingDir: ds.workingDir,
@@ -46935,6 +46938,7 @@ function setupWorkerHandlers(
               title: tr(msg.source === 'thinking' ? 'card.absorbed_reply_thinking' : 'card.absorbed_reply', undefined, loc),
               assistantText: repairReplyMarkdown(answer),
               presentation,
+              larkBrand: getBotBrand(ds.larkAppId),
               assistantLabel: sessionCliDisplayName(ds, botCfg),
               recipientOpenId: daemonCardFooterRecipientOpenId(ds),
               brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
@@ -47069,6 +47073,7 @@ function setupWorkerHandlers(
           assistantLabel: sessionCliDisplayName(ds, botCfg),
           recipientOpenId,
           brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
+          larkBrand: getBotBrand(ds.larkAppId),
           locale: localeForBot(ds.larkAppId),
           workingDir: ds.workingDir,
           localHomeLinkMode: daemonCardLocalHomeLinkMode(ds),
@@ -48485,7 +48490,7 @@ async function deliverAntigravityBackgroundCarriers(
     const answer = text.length > ABSORBED_REPLY_MAX_CHARS
       ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
     const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
-      presentation: auxiliaryReplyPresentation(ds, identity.turnId, !final),
+      presentation: auxiliaryReplyPresentation(ds, identity.turnId, !final), larkBrand: getBotBrand(ds.larkAppId),
       workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
     state.snapshot = { sessionId, card };
   }
@@ -50855,6 +50860,7 @@ function deliverFinalOutput(
             assistantLabel: storedSessionCliDisplayName(ds),
             recipientOpenId: cardRecipientOpenId,
             brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
+            larkBrand: getBotBrand(ds.larkAppId),
             locale: localeForBot(ds.larkAppId),
             workingDir: ds.workingDir,
             localHomeLinkMode,
@@ -50872,6 +50878,7 @@ function deliverFinalOutput(
             ...(feedback ? { feedback } : {}),
             recipientOpenId: cardRecipientOpenId,
             brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
+            larkBrand: getBotBrand(ds.larkAppId),
             locale: localeForBot(ds.larkAppId),
             workingDir: ds.workingDir,
             localHomeLinkMode,
