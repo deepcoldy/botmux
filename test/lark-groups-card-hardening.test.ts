@@ -329,18 +329,12 @@ describe('groups-card 回调路径穿越与非法工作目录阻断', () => {
   });
 
   it.each([
-    '../../etc',
-    'relative/path',
-    '.',
-    '/repo/../../etc/passwd',
-    '/repo/..',
-    '/repo\\..\\etc',
-    '~/../etc',
-    'C:\\repo\\..\\secret',
     '/repo\u0000/dir',
     '/repo\n/dir',
     '\n/repo',
-  ])('oncall_bind 拒绝非法或含路径穿越的 working_dir (%j)，0 次 POST 请求', async (badDir) => {
+    '/repo\r\n/dir',
+    '/repo\u0007/dir',
+  ])('oncall_bind 拒绝含控制字符的 working_dir (%j)，0 次 POST 请求', async (badDir) => {
     const deps = makeDeps(async () => ({
       status: 200,
       body: {
@@ -370,8 +364,18 @@ describe('groups-card 回调路径穿越与非法工作目录阻断', () => {
     expect(r.toast?.content).toContain('invalid_working_dir');
   });
 
-  it.each(['/repo/app', '~/projects/demo', 'C:\\Users\\dev\\repo', 'D:/work/app'])(
-    'oncall_bind 放行合法绝对工作目录 (%j)',
+  it.each([
+    '/repo/app',
+    '~',
+    '~/projects/demo',
+    'relative/path',
+    '.',
+    '/repo/../etc/passwd',
+    '../../etc',
+    'C:\\Users\\dev\\repo',
+    'D:/work/app',
+  ])(
+    'oncall_bind 透传 daemon 可校验的合法路径形态 (%j)',
     async (goodDir) => {
       const deps = makeDeps(async (req: any) => {
         if (req.method === 'GET') {
@@ -544,6 +548,36 @@ describe('groups-card 写/读响应严格校验与异常容错', () => {
     expect(r.card).toBeUndefined();
     expect(r.toast?.type).toBe('error');
     expect(r.toast?.content).toContain(expectedReason);
+  });
+
+  it('role_open 对 content:null（尚未配置 Role）打开空编辑器', async () => {
+    const deps = makeDeps(async (req: any) => {
+      if (req.path === '/__daemon/groups-matrix') {
+        return {
+          status: 200,
+          body: { chats: [chat({ chatId: 'oc_r', memberBots: [member({ inChat: true })] })], bots: [SELF_BOT] },
+          raw: '',
+        };
+      }
+      return { status: 200, body: { chatId: 'oc_r', content: null, hasRole: false }, raw: '' };
+    });
+
+    const r = await handleGroupsCardAction(
+      makeAction({
+        action: GROUPS_ACTION_ROLE_OPEN,
+        invoker_open_id: INVOKER,
+        chat_id: 'oc_r',
+        app_id: LARK_APP_ID,
+      }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.toast).toBeUndefined();
+    expect(r.card?.type).toBe('raw');
+    const form = (r.card?.data as any).elements.find((e: any) => e?.tag === 'form' && e?.name === 'groups_role_form');
+    const roleInput = form?.elements.find((e: any) => e?.name === 'role');
+    expect(roleInput?.default_value).toBe('');
   });
 
   it.each([null, undefined, 'raw-err'])('请求抛出非 Error 值 (%j) 不触发二次崩溃', async (thrown) => {
@@ -767,7 +801,7 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
     for (const p of detailPages) expect(p).toBe('1');
   });
 
-  it('project_worker_app_ids 去重、过滤非法段并限制上限为 50 个', async () => {
+  it('project_worker_app_ids 去重、过滤非法段并按写入接口上限保留 64 个', async () => {
     const group = chat({ chatId: 'oc_cap', name: 'cap-room' });
     const duplicatedAndOversized = [
       '..',
@@ -801,8 +835,8 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
     const workerField = values.find(v => typeof v.project_worker_app_ids === 'string')?.project_worker_app_ids as string;
     expect(workerField).toBeDefined();
     const parsedWorkers = workerField.split(',');
-    expect(parsedWorkers.length).toBe(50);
-    expect(new Set(parsedWorkers).size).toBe(50);
+    expect(parsedWorkers.length).toBe(64);
+    expect(new Set(parsedWorkers).size).toBe(64);
     expect(parsedWorkers).not.toContain('..');
     expect(parsedWorkers).not.toContain('cli_bad/id');
     expect(parsedWorkers).not.toContain('cli_bad?q=1');

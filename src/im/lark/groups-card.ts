@@ -49,7 +49,8 @@ export const GROUPS_ACTION_ROLE_DELETE = 'dash_groups_role_delete' as const;
 export const GROUPS_ACTION_PROJECT_ROLES = 'dash_groups_project_roles' as const;
 
 const MAX_PAGE_SIZE = 100;
-const MAX_PROJECT_WORKERS = 50;
+// 与 dashboard 项目群写入接口的 workerAppIds 上限保持一致。
+const MAX_PROJECT_WORKERS = 64;
 
 function hasOwn(obj: object, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -85,10 +86,10 @@ function isSafePathSegment(id: string): boolean {
 
 function isSafeWorkingDir(dir: string): boolean {
   if (typeof dir !== 'string' || dir.length === 0) return false;
-  if (/[\u0000-\u001f\u007f]/.test(dir)) return false;
-  const isAbsolute = dir.startsWith('/') || dir.startsWith('~/') || /^[A-Za-z]:[\\/]/.test(dir);
-  if (!isAbsolute) return false;
-  return !dir.split(/[\\/]/).includes('..');
+  // workingDir 位于 JSON body，由 daemon 的 validateWorkingDir 按既有信任模型
+  // 校验存在性；相对路径、~ 和 .. 都可能是用户显式选择的合法路径，不能在卡片层
+  // 另加一套更严的路径语法。这里只拦截会破坏表单/日志文本的控制字符。
+  return !/[\u0000-\u001f\u007f]/.test(dir);
 }
 
 function parseStrictPositiveInt(raw: string | undefined): number | undefined {
@@ -1256,11 +1257,12 @@ export async function handleGroupsCardAction(
       || (hasOwn(r.body, 'error') && Boolean(r.body.error))
       || (hasOwn(r.body, 'ok') && r.body.ok !== true)
       || !hasOwn(r.body, 'content')
-      || typeof r.body.content !== 'string'
+      || (r.body.content !== null && typeof r.body.content !== 'string')
     ) {
       return errorToast('card.dashboard.groups.action_failed', { reason: actionFailureReason(r.body, r.status) }, locale);
     }
-    const roleContent = r.body.content;
+    // 未配置 Role 时 daemon 返回 content: null；与旧卡片一致按空编辑器处理。
+    const roleContent = r.body.content ?? '';
     return cardResult(buildGroupsRoleCard(chat, member, roleContent, { ...navOptsBase, page }));
   } else if (action === GROUPS_ACTION_ROLE_SAVE) {
     if (member.status !== 'in') {
