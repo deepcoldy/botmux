@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -26,6 +27,7 @@ import {
   isBotmuxHookCommand,
   syncStewardBoardSyncHooks,
 } from '../src/adapters/hook-installer.js';
+import { installCodexNotifierHook } from '../src/features/codex-notifier/hook-installer.js';
 
 const IS_POSIX = process.platform !== 'win32';
 
@@ -130,6 +132,7 @@ describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () =>
     expect(lstatSync(botState).isSymbolicLink()).toBe(false);
     expect(statSync(botSettings).mode & 0o777).toBe(0o600);
     expect(statSync(botState).mode & 0o777).toBe(0o600);
+    expect(statSync(botDir).mode & 0o777).toBe(0o700);
 
     // Neither victim file was read into bot settings nor modified/chmodded.
     const writtenSettings = JSON.parse(readFileSync(botSettings, 'utf8'));
@@ -211,6 +214,39 @@ describe.skipIf(!IS_POSIX)('symlink overwrite and chmod escape hardening', () =>
     }, hookCommand);
     expect(statSync(botSettings).mode & 0o777).toBe(0o600);
     expect(statSync(botSettings).ino).toBe(inoBefore);
+  });
+
+  it('replaces a hard-linked identical isolated settings file instead of chmodding the shared inode', () => {
+    const sharedSettings = join(rootDir, 'global-claude', 'settings.json');
+    mkdirSync(dirname(sharedSettings), { recursive: true });
+    writeFileSync(sharedSettings, JSON.stringify({ env: { TOKEN: 'v1' } }));
+
+    const referenceSettings = join(rootDir, 'reference', 'claude', 'settings.json');
+    installHook('claude-code', {
+      configPath: referenceSettings,
+      format: 'claude-settings',
+      inheritClaudeEnvFrom: sharedSettings,
+    }, hookCommand);
+    const exactContent = readFileSync(referenceSettings, 'utf8');
+
+    const victimSettings = join(rootDir, 'hardlink-victim.json');
+    writeFileSync(victimSettings, exactContent);
+    chmodSync(victimSettings, 0o644);
+    const botSettings = join(rootDir, 'bot-hardlink', 'claude', 'settings.json');
+    mkdirSync(dirname(botSettings), { recursive: true });
+    linkSync(victimSettings, botSettings);
+    const victimIno = statSync(victimSettings).ino;
+
+    installHook('claude-code', {
+      configPath: botSettings,
+      format: 'claude-settings',
+      inheritClaudeEnvFrom: sharedSettings,
+    }, hookCommand);
+
+    expect(statSync(victimSettings).ino).toBe(victimIno);
+    expect(statSync(victimSettings).mode & 0o777).toBe(0o644);
+    expect(statSync(botSettings).ino).not.toBe(victimIno);
+    expect(statSync(botSettings).mode & 0o777).toBe(0o600);
   });
 
   it('preserves global dotfiles symlink semantics for non-isolated Claude settings', () => {
@@ -336,6 +372,25 @@ describe('corruption protection, entry-level filtering, and Trae cleanup', () =>
     expect(parsed.hooks.PreToolUse).toHaveLength(1);
   });
 
+  it('isolated Claude settings malformed JSON is preserved', () => {
+    const sharedSettings = join(rootDir, 'global-claude', 'settings.json');
+    mkdirSync(dirname(sharedSettings), { recursive: true });
+    writeFileSync(sharedSettings, JSON.stringify({ env: { TOKEN: 'shared' } }));
+
+    const configPath = join(rootDir, 'bot-claude', 'settings.json');
+    mkdirSync(dirname(configPath), { recursive: true });
+    const raw = '{ invalid isolated json';
+    writeFileSync(configPath, raw, 'utf8');
+
+    installHook('claude-code', {
+      configPath,
+      format: 'claude-settings',
+      inheritClaudeEnvFrom: sharedSettings,
+    }, hookCommand);
+
+    expect(readFileSync(configPath, 'utf8')).toBe(raw);
+  });
+
   it('filters Botmux entries at entry level across all Claude hook events and tolerates malformed groups', () => {
     const configPath = join(rootDir, '.claude', 'settings.json');
     mkdirSync(dirname(configPath), { recursive: true });
@@ -457,7 +512,7 @@ describe('corruption protection, entry-level filtering, and Trae cleanup', () =>
     expect(after.hooks.PermissionRequest).toEqual([]);
   });
 
-  it('serializes installClaudeSettings, installCodexHooks, installZcodeHooks, and cleanupTraexAskHooks on the shared file lock', async () => {
+  it('serializes Claude, Codex, ZCode, Trae, and Codex notifier hook writers on the shared file lock', async () => {
     // 1. Claude settings
     const claudePath = join(rootDir, 'lock-claude', 'settings.json');
     mkdirSync(dirname(claudePath), { recursive: true });
@@ -512,6 +567,23 @@ describe('corruption protection, entry-level filtering, and Trae cleanup', () =>
     const cleaned = JSON.parse(readFileSync(traePath, 'utf8'));
     expect(cleaned.fromPeer).toBe('trae');
     expect(cleaned.hooks.PreToolUse).toBeUndefined();
+
+    // 5. Codex notifier writer shares the same hooks.json lock.
+    const notifierPath = join(rootDir, 'lock-codex-notifier', 'hooks.json');
+    mkdirSync(dirname(notifierPath), { recursive: true });
+    writeFileSync(notifierPath, JSON.stringify({ initial: true }));
+    done = await holdCrossProcessLockAndMutate(notifierPath, JSON.stringify({ initial: true, fromPeer: 'notifier' }));
+    t0 = Date.now();
+    const notifierCommand = '/opt/botmux/bin/botmux codex-watch-hook';
+    installCodexNotifierHook({ path: notifierPath, command: notifierCommand });
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(80);
+    await done();
+    const notifierDoc = JSON.parse(readFileSync(notifierPath, 'utf8'));
+    expect(notifierDoc.fromPeer).toBe('notifier');
+    for (const eventName of ['UserPromptSubmit', 'Stop']) {
+      const commands = notifierDoc.hooks[eventName].flatMap((group: any) => group.hooks.map((hook: any) => hook.command));
+      expect(commands).toContain(notifierCommand);
+    }
   });
 });
 
@@ -545,6 +617,8 @@ describe('hook command builder and matcher hardening', () => {
       "'/opt/botmux/bin/botmux'\rsession-ready",
       "'/opt/botmux/bin/botmux'\0 session-ready",
       "BOTMUX_CODEX_HOOKS_FILE=/tmp/a;evil '/opt/botmux/bin/botmux' user-prompt-hook",
+      "BOTMUX_CODEX_HOOKS_FILE=$(id) '/opt/botmux/bin/botmux' user-prompt-hook",
+      "evil; '/usr/bin/node' '/opt/botmux/dist/cli.js' session-ready",
       "LD_PRELOAD=/tmp/evil.so '/opt/botmux/bin/botmux' session-ready",
       "echo '/opt/botmux/bin/botmux' session-ready",
       "'/opt/botmux/bin/botmux session-ready",
@@ -632,7 +706,7 @@ describe('hook command builder and matcher hardening', () => {
     }
   });
 
-  it('antigravityHookCommand and codexHookCommand reject NUL bytes and guard leading-dash exec targets', () => {
+  it('antigravityHookCommand and codexHookCommand reject NUL bytes and execute leading-dash targets', () => {
     expect(() => antigravityHookCommand({ cmd: '/bin/sh\0', args: ['hook', 'antigravity'] })).toThrow(/NUL/);
     expect(() => antigravityHookCommand({ cmd: '/bin/sh', args: ['hook\0', 'antigravity'] })).toThrow(/NUL/);
     expect(() => codexHookCommand('/tmp/a\0b/hooks.json', '/opt/botmux/bin/botmux user-prompt-hook')).toThrow(/NUL/);
@@ -643,9 +717,10 @@ describe('hook command builder and matcher hardening', () => {
     expect(normal).toContain('; then exec ');
     expect(normal).not.toContain('exec --');
 
-    // Leading-dash cmd uses `exec --` so POSIX sh does not parse cmd as an exec option.
+    // Leading-dash cmd stays a plain `exec`; dash does not support `exec --`.
     const dashed = antigravityHookCommand({ cmd: '-leading-dash', args: ['hook', 'antigravity'] });
-    expect(dashed).toContain('; then exec -- ');
+    expect(dashed).toContain('; then exec -leading-dash ');
+    expect(dashed).not.toContain('exec --');
 
     if (IS_POSIX) {
       // Real shell execution test with a leading-dash executable in a temp cwd.

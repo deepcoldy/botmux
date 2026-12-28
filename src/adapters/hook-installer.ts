@@ -182,8 +182,14 @@ function writeIfChanged(
               if (fst.isFile()) {
                 const existing = readFileSync(fd, 'utf-8');
                 if (existing === content) {
-                  if (mode !== undefined) fchmodSync(fd, mode);
-                  return false;
+                  // fchmod changes the shared inode; replace a hard-linked leaf
+                  // instead so another directory entry keeps its permissions.
+                  if (mode !== undefined && fst.nlink > 1) {
+                    // Fall through to the atomic replacement below.
+                  } else {
+                    if (mode !== undefined) fchmodSync(fd, mode);
+                    return false;
+                  }
                 }
               }
             } finally {
@@ -1010,7 +1016,13 @@ function installClaudeSettings(
   reconcileBoardSync = false,
 ): void {
   const isolated = Boolean(inheritClaudeEnvFrom);
-  mkdirSync(dirname(configPath), { recursive: true, ...(isolated ? { mode: 0o700 } : {}) });
+  const settingsDir = dirname(configPath);
+  mkdirSync(settingsDir, { recursive: true, ...(isolated ? { mode: 0o700 } : {}) });
+  // mkdir mode is ignored for an existing directory; the worker pre-creates it.
+  const settingsDirStat = lstatSync(settingsDir);
+  if (isolated && settingsDirStat.isDirectory() && !settingsDirStat.isSymbolicLink()) {
+    chmodSync(settingsDir, 0o700);
+  }
   withFileLockSync(configPath, () => {
     let settings: ClaudeSettings = {};
     if (isolated) {
@@ -1838,9 +1850,10 @@ export function antigravityHookCommand(parts: { cmd: string; args: string[] }, b
   const checks = [...(boardSync ? ['[ -n "${BOTMUX_LARK_APP_ID:-}" ]'] : []), `[ -x ${shellQuote(parts.cmd)} ]`,
     ...parts.args.filter(arg => arg.startsWith('/')).map(arg => `[ -f ${shellQuote(arg)} ]`)];
   const run = [parts.cmd, ...parts.args].map(arg => /^[A-Za-z0-9_-]+$/.test(arg) ? arg : shellQuote(arg)).join(' ');
-  const execPrefix = parts.cmd.startsWith('-') ? 'exec --' : 'exec';
+  // Do not emit `exec --`: dash's exec builtin treats `--` as a literal command
+  // name. Production callers always pass an absolute resolved executable path.
   const fallback = boardSync ? `; printf '{}\\n'` : '';
-  return `if ${checks.join(' && ')}; then ${execPrefix} ${run}; fi; cat >/dev/null 2>&1 || :${fallback}`;
+  return `if ${checks.join(' && ')}; then exec ${run}; fi; cat >/dev/null 2>&1 || :${fallback}`;
 }
 
 /** Fail-open board-sync hook shell command for any supported CLI. */
