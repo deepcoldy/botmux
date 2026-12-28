@@ -17,6 +17,7 @@ import {
   resolveReportPlacement,
   resolveReportRecipientForSession,
   stripDispatchCompletionProtocol,
+  MAX_DISPATCH_INPUT_RECEIPTS,
   type DispatchAcceptanceSession,
 } from '../src/core/dispatch.js';
 
@@ -81,6 +82,8 @@ describe('mention open_id and repo prime injection guards', () => {
     "ou_a'quote",
     'ou_a<tag>',
     'ou_a&amp;',
+    'all',
+    'on_union_id',
     '   ',
     '',
     `ou_${'a'.repeat(126)}`,
@@ -246,6 +249,41 @@ describe('prototype key isolation and duplicate botName fail-closed', () => {
     });
     expect(exactDup).toEqual({ mentions: [], unresolved: ['Same'] });
   });
+
+  it.each([
+    ['s', 'ſ', '@s'],
+    ['σ', 'ς', '@σ'],
+    ['μ', 'µ', '@μ'],
+  ])('fails closed for Unicode case-fold equivalents %s/%s', (left, right, text) => {
+    const result = resolveProseBotMentions({
+      text: `${text} check`,
+      botEntries: [
+        { larkAppId: 'cli_self', botName: 'Lead', cliId: 'pi' },
+        { larkAppId: 'cli_a', botName: left, cliId: 'codex' },
+        { larkAppId: 'cli_b', botName: right, cliId: 'claude' },
+      ],
+      crossRef: { [left]: 'ou_a', [right]: 'ou_b' },
+      selfAppId: 'cli_self',
+      convoBotAppIds: new Set(),
+    });
+    expect(result.mentions).toEqual([]);
+    expect(result.unresolved.length).toBeGreaterThan(0);
+
+    const active = activeConversationBotOpenIds({
+      sessions: [
+        { status: 'active', scope: 'thread', chatId: 'oc_1', rootMessageId: 'om_root', larkAppId: 'cli_a' },
+        { status: 'active', scope: 'thread', chatId: 'oc_1', rootMessageId: 'om_root', larkAppId: 'cli_b' },
+      ],
+      targetChatId: 'oc_1',
+      outboundRootMessageId: 'om_root',
+      botEntries: [
+        { larkAppId: 'cli_a', botName: left },
+        { larkAppId: 'cli_b', botName: right },
+      ],
+      crossRef: { [left]: 'ou_a', [right]: 'ou_b' },
+    });
+    expect(active).toEqual(new Set());
+  });
 });
 
 describe('acceptedDispatchBotAppIds fail-closed hardening', () => {
@@ -352,9 +390,9 @@ describe('acceptedDispatchBotAppIds fail-closed hardening', () => {
 describe('recordDispatchInputCommit burst retention, monotonicity & key safety', () => {
   const burstIso = '2026-07-14T09:00:01.000Z';
 
-  it('retains the 65th same-millisecond receipt under burst load for dispatchInputReceipts', () => {
+  it('retains the receipt beyond capacity under burst load for dispatchInputReceipts', () => {
     const existingReceipts: NonNullable<DispatchAcceptanceSession['dispatchInputReceipts']> = {};
-    for (let i = 1; i <= 64; i++) {
+    for (let i = 1; i <= MAX_DISPATCH_INPUT_RECEIPTS; i++) {
       existingReceipts[`om_burst_${i}`] = {
         rootMessageId: 'om_seed',
         committedAt: burstIso,
@@ -371,9 +409,9 @@ describe('recordDispatchInputCommit burst retention, monotonicity & key safety',
       dispatchInputReceipts: existingReceipts,
     };
 
-    expect(recordDispatchInputCommit(session, 'om_burst_65', 7, burstIso)).toBe(true);
-    expect(Object.keys(session.dispatchInputReceipts ?? {})).toHaveLength(64);
-    expect(session.dispatchInputReceipts?.om_burst_65).toEqual({
+    expect(recordDispatchInputCommit(session, 'om_burst_new', 7, burstIso)).toBe(true);
+    expect(Object.keys(session.dispatchInputReceipts ?? {})).toHaveLength(MAX_DISPATCH_INPUT_RECEIPTS);
+    expect(session.dispatchInputReceipts?.om_burst_new).toEqual({
       rootMessageId: 'om_seed',
       committedAt: burstIso,
       workerGeneration: 7,
@@ -383,15 +421,15 @@ describe('recordDispatchInputCommit burst retention, monotonicity & key safety',
       targetAppIds: ['cli_worker'],
       chatId: 'oc_target',
       threadRootId: 'om_seed',
-      turnId: 'om_burst_65',
+      turnId: 'om_burst_new',
       notBeforeMs: Date.parse(burstIso),
       isWorkerAlive: (pid) => pid === 9001,
     })).toEqual(['cli_worker']);
   });
 
-  it('retains the 65th same-millisecond receipt under burst load for superAgentInputReceipts', () => {
+  it('retains the receipt beyond capacity under burst load for superAgentInputReceipts', () => {
     const existingReceipts: NonNullable<DispatchAcceptanceSession['superAgentInputReceipts']> = {};
-    for (let i = 1; i <= 64; i++) {
+    for (let i = 1; i <= MAX_DISPATCH_INPUT_RECEIPTS; i++) {
       existingReceipts[`sa-burst-${i}`] = {
         committedAt: burstIso,
         workerGeneration: 3,
@@ -404,9 +442,9 @@ describe('recordDispatchInputCommit burst retention, monotonicity & key safety',
       superAgentInputReceipts: existingReceipts,
     };
 
-    expect(recordDispatchInputCommit(session, 'sa-burst-65', 3, burstIso)).toBe(true);
-    expect(Object.keys(session.superAgentInputReceipts ?? {})).toHaveLength(64);
-    expect(session.superAgentInputReceipts?.['sa-burst-65']).toEqual({
+    expect(recordDispatchInputCommit(session, 'sa-burst-new', 3, burstIso)).toBe(true);
+    expect(Object.keys(session.superAgentInputReceipts ?? {})).toHaveLength(MAX_DISPATCH_INPUT_RECEIPTS);
+    expect(session.superAgentInputReceipts?.['sa-burst-new']).toEqual({
       committedAt: burstIso,
       workerGeneration: 3,
     });
@@ -414,7 +452,7 @@ describe('recordDispatchInputCommit burst retention, monotonicity & key safety',
 
   it('orders valid timestamps ahead of corrupted timestamps without NaN comparator drift', () => {
     const corrupted: NonNullable<DispatchAcceptanceSession['dispatchInputReceipts']> = {};
-    for (let i = 1; i <= 64; i++) {
+    for (let i = 1; i <= MAX_DISPATCH_INPUT_RECEIPTS; i++) {
       corrupted[`om_corrupt_${i}`] = {
         rootMessageId: 'om_seed',
         committedAt: i % 2 === 0 ? 'invalid-date' : '',
@@ -430,7 +468,7 @@ describe('recordDispatchInputCommit burst retention, monotonicity & key safety',
     expect(session.dispatchInputReceipts?.om_valid_new?.committedAt).toBe(burstIso);
 
     const saCorrupted: NonNullable<DispatchAcceptanceSession['superAgentInputReceipts']> = {};
-    for (let i = 1; i <= 64; i++) {
+    for (let i = 1; i <= MAX_DISPATCH_INPUT_RECEIPTS; i++) {
       saCorrupted[`sa-bad-${i}`] = {
         committedAt: 'not-a-timestamp',
         workerGeneration: 2,
@@ -446,37 +484,52 @@ describe('recordDispatchInputCommit burst retention, monotonicity & key safety',
     expect(saSession.superAgentInputReceipts?.['sa-good-new']?.committedAt).toBe(burstIso);
   });
 
-  it('enforces monotonicity on committedAt and same-ms dispatchAttempt and validates dispatchAttempt', () => {
+  it('orders receipts by dispatchAttempt before wall clock and never clears an attempt', () => {
     const session: DispatchAcceptanceSession = {
       rootMessageId: 'om_seed',
       workerGeneration: 5,
     };
-    expect(recordDispatchInputCommit(session, 'om_mono', 5, '2026-07-14T09:00:10.000Z', 2)).toBe(true);
-    // Older timestamp is rejected without overwriting the newer receipt
-    expect(recordDispatchInputCommit(session, 'om_mono', 5, '2026-07-14T09:00:05.000Z', 9)).toBe(false);
-    expect(session.dispatchInputReceipts?.om_mono?.committedAt).toBe('2026-07-14T09:00:10.000Z');
-    // Same millisecond with lower attempt is rejected
-    expect(recordDispatchInputCommit(session, 'om_mono', 5, '2026-07-14T09:00:10.000Z', 1)).toBe(false);
-    expect(session.dispatchInputReceipts?.om_mono?.dispatchAttempt).toBe(2);
-    // Same millisecond with higher attempt succeeds
-    expect(recordDispatchInputCommit(session, 'om_mono', 5, '2026-07-14T09:00:10.000Z', 3)).toBe(true);
-    expect(session.dispatchInputReceipts?.om_mono?.dispatchAttempt).toBe(3);
+    const at = (second: number) => `2026-07-14T09:00:${String(second).padStart(2, '0')}.000Z`;
 
-    // Invalid dispatchAttempt values are rejected
+    expect(recordDispatchInputCommit(session, 'om_mono', 5, at(10), 2)).toBe(true);
+    // A late ACK can have a newer receive timestamp but a lower attempt.
+    expect(recordDispatchInputCommit(session, 'om_mono', 5, at(11), 1)).toBe(false);
+    expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(10), dispatchAttempt: 2 });
+    // An attemptless duplicate must not erase the proven attempt.
+    expect(recordDispatchInputCommit(session, 'om_mono', 5, at(11))).toBe(false);
+    expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(10), dispatchAttempt: 2 });
+    // A higher attempt is authoritative even when the clock moved backwards.
+    expect(recordDispatchInputCommit(session, 'om_mono', 5, at(5), 3)).toBe(true);
+    expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(5), dispatchAttempt: 3 });
+    expect(recordDispatchInputCommit(session, 'om_mono', 5, at(11), 2)).toBe(false);
+    expect(recordDispatchInputCommit(session, 'om_mono', 5, at(11))).toBe(false);
+    expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(5), dispatchAttempt: 3 });
+    // Equal attempt still follows timestamp monotonicity.
+    expect(recordDispatchInputCommit(session, 'om_mono', 5, at(4), 3)).toBe(false);
+    expect(recordDispatchInputCommit(session, 'om_mono', 5, at(12), 3)).toBe(true);
+    expect(session.dispatchInputReceipts?.om_mono).toMatchObject({ committedAt: at(12), dispatchAttempt: 3 });
+
+    // An attemptless receipt can be upgraded by a later explicit attempt.
+    expect(recordDispatchInputCommit(session, 'om_upgrade', 5, at(10))).toBe(true);
+    expect(recordDispatchInputCommit(session, 'om_upgrade', 5, at(5), 2)).toBe(true);
+    expect(session.dispatchInputReceipts?.om_upgrade).toMatchObject({ committedAt: at(5), dispatchAttempt: 2 });
+
+    // Invalid dispatchAttempt values are rejected.
     for (const badAttempt of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(recordDispatchInputCommit(session, 'om_other', 5, '2026-07-14T09:00:11.000Z', badAttempt)).toBe(false);
+      expect(recordDispatchInputCommit(session, 'om_other', 5, at(11), badAttempt)).toBe(false);
     }
 
-    // Same monotonicity rules apply to superAgentInputReceipts
     const saSession: DispatchAcceptanceSession = {
       sessionId: 'sess-sa-3',
       scope: 'chat',
       workerGeneration: 5,
     };
-    expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, '2026-07-14T09:00:10.000Z', 2)).toBe(true);
-    expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, '2026-07-14T09:00:09.000Z', 3)).toBe(false);
-    expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, '2026-07-14T09:00:10.000Z', 1)).toBe(false);
-    expect(saSession.superAgentInputReceipts?.['sa-mono']?.dispatchAttempt).toBe(2);
+    expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, at(10), 2)).toBe(true);
+    expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, at(11), 1)).toBe(false);
+    expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, at(11))).toBe(false);
+    expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, at(5), 3)).toBe(true);
+    expect(recordDispatchInputCommit(saSession, 'sa-mono', 5, at(11), 2)).toBe(false);
+    expect(saSession.superAgentInputReceipts?.['sa-mono']).toMatchObject({ committedAt: at(5), dispatchAttempt: 3 });
   });
 
   it('rejects prototype-reserved turnIds, inherited replyTargets, and blank rootMessageId', () => {
@@ -594,7 +647,12 @@ describe('defensive routing, protocol strip, recipient & failure-log sanitizatio
       500,
     );
     expect(sanitized).toBe('dispatch delivery failed: bad FAKE LOG! (line1 line2)');
-    expect(sanitized).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
+    expect(sanitized).not.toMatch(/[\r\n\x00-\x1f\x7f\x80-\x9f]/);
+
+    const c1 = dispatchDeliveryFailure({ error: 'bad\u0085FAKE\u009fLOG', detail: 'x\u0085y' }, 500);
+    expect(c1).not.toMatch(/[\x80-\x9f]/);
+    expect(c1).toContain('badFAKELOG');
+    expect(c1).toContain('(xy)');
 
     const longCode = 'e'.repeat(200);
     const longDetail = 'd'.repeat(400);

@@ -87,13 +87,15 @@ const VALID_DISPATCH_RESULT_DELIVERIES = new Set<DispatchResultDelivery>([
   'publish-and-relay',
   'reply',
 ]);
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const INVALID_MENTION_OPEN_ID_RE = /[\s\x00-\x1f\x7f"'<>&]/;
-const INVALID_REPO_PATH_RE = /[\x00-\x1f\x7f\u0085\u2028\u2029<>]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f\x80-\x9f]/;
+const INVALID_MENTION_OPEN_ID_RE = /[\s\x00-\x1f\x7f\x80-\x9f"'<>&]/;
+const VALID_MENTION_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,128}$/;
+const INVALID_REPO_PATH_RE = /[\x00-\x1f\x7f\x80-\x9f\u2028\u2029<>]/;
 const MAX_MENTION_OPEN_ID_LENGTH = 128;
+export const MAX_DISPATCH_INPUT_RECEIPTS = 64;
 const PROTOTYPE_RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ANSI_ESCAPE_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
-const NON_WHITESPACE_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const NON_WHITESPACE_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]/g;
 
 function assertValidDispatchResultDelivery(delivery: unknown): DispatchResultDelivery {
   if (typeof delivery !== 'string' || !VALID_DISPATCH_RESULT_DELIVERIES.has(delivery as DispatchResultDelivery)) {
@@ -107,7 +109,12 @@ function assertValidMentionOpenId(raw: unknown, label: string): string {
     throw new Error(`invalid ${label}`);
   }
   const openId = raw.trim();
-  if (!openId || openId.length > MAX_MENTION_OPEN_ID_LENGTH || INVALID_MENTION_OPEN_ID_RE.test(openId)) {
+  if (
+    !openId
+    || openId.length > MAX_MENTION_OPEN_ID_LENGTH
+    || INVALID_MENTION_OPEN_ID_RE.test(openId)
+    || !VALID_MENTION_OPEN_ID_RE.test(openId)
+  ) {
     throw new Error(`invalid ${label}`);
   }
   return openId;
@@ -115,6 +122,23 @@ function assertValidMentionOpenId(raw: unknown, label: string): string {
 
 function isPrototypeReservedKey(key: string): boolean {
   return PROTOTYPE_RESERVED_KEYS.has(key);
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Whether two display names are equivalent under the same case-fold matching
+ *  used by the prose mention scanner (`i` flag). NFKC/toLowerCase alone miss
+ *  pairs such as s/ſ, σ/ς and µ/μ. */
+function isSameMentionName(left: string, right: string): boolean {
+  if (left === right) return true;
+  try {
+    return new RegExp(`^${escapeRegExp(left)}$`, 'iu').test(right)
+      || new RegExp(`^${escapeRegExp(right)}$`, 'iu').test(left);
+  } catch {
+    return false;
+  }
 }
 
 function readOwnNonEmptyString(record: unknown, key: string): string | undefined {
@@ -135,7 +159,7 @@ function readOwnValidMentionOpenId(record: unknown, key: string): string | undef
   }
 }
 
-function neutralizeAtTags(value: string): string {
+export function neutralizeDispatchAtTags(value: string): string {
   return value
     .replace(/<at(?=\s|>)/gi, '＜at')
     .replace(/<\/at\s*>/gi, match => `＜${match.slice(1, -1)}＞`);
@@ -348,7 +372,7 @@ export function buildDispatchMessages(input: {
   brief: string;
   bots: DispatchBot[];
 }): DispatchMessages {
-  const title = neutralizeAtTags(input.title.trim());
+  const title = neutralizeDispatchAtTags(input.title.trim());
   if (!title) throw new Error('dispatch requires a title');
   if (input.bots.length === 0) throw new Error('dispatch requires at least one bot');
 
@@ -597,13 +621,14 @@ export function activeConversationBotOpenIds(input: {
     : {};
   for (const entry of entries) {
     if (!entry.botName || !activeAppIds.has(entry.larkAppId)) continue;
+    const botName = entry.botName;
     // crossRef is keyed by display name. When several apps share that name,
     // the value cannot prove which app it represents; fail closed and retain
     // the old-topic hint instead of silencing it for the wrong bot.
     const sameNameEntries = entries.filter(candidate =>
-      candidate.botName?.toLowerCase() === entry.botName!.toLowerCase());
+      candidate.botName && isSameMentionName(candidate.botName, botName));
     if (sameNameEntries.length !== 1) continue;
-    const openId = readOwnValidMentionOpenId(crossRef, entry.botName);
+    const openId = readOwnValidMentionOpenId(crossRef, botName);
     if (openId) openIds.add(openId);
   }
   return openIds;
@@ -795,27 +820,29 @@ export interface DispatchAcceptanceSession {
   }>;
 }
 
-const MAX_DISPATCH_INPUT_RECEIPTS = 64;
-
-function isOlderOrLowerAttemptReceipt(
+function shouldRejectReceiptUpdate(
   existing: { committedAt?: string; dispatchAttempt?: number } | undefined,
   committedAtMs: number,
   dispatchAttempt?: number,
 ): boolean {
   if (!existing || typeof existing !== 'object') return false;
+  const existingAttempt = Number.isSafeInteger(existing.dispatchAttempt)
+    ? existing.dispatchAttempt
+    : undefined;
+  if (existingAttempt !== undefined) {
+    // Attempt is the transport's total-order signal. A late ACK can carry a
+    // newer receive timestamp, and an attemptless duplicate must not erase a
+    // proven attempt. A higher attempt may arrive after clock rollback.
+    if (dispatchAttempt === undefined || dispatchAttempt < existingAttempt) return true;
+    if (dispatchAttempt > existingAttempt) return false;
+  } else if (dispatchAttempt !== undefined) {
+    // Upgrade an earlier attemptless observation to a proven attempt.
+    return false;
+  }
+
   const existingMs = typeof existing.committedAt === 'string' ? Date.parse(existing.committedAt) : Number.NaN;
   if (!Number.isFinite(existingMs)) return false;
-  if (existingMs > committedAtMs) return true;
-  if (
-    existingMs === committedAtMs
-    && dispatchAttempt !== undefined
-    && typeof existing.dispatchAttempt === 'number'
-    && Number.isSafeInteger(existing.dispatchAttempt)
-    && existing.dispatchAttempt > dispatchAttempt
-  ) {
-    return true;
-  }
-  return false;
+  return existingMs > committedAtMs;
 }
 
 function compareReceiptEntries<T extends { committedAt?: string }>(
@@ -902,7 +929,7 @@ export function recordDispatchInputCommit(
       : undefined;
     if (
       existingSuperAgent?.workerGeneration === workerGeneration
-      && isOlderOrLowerAttemptReceipt(existingSuperAgent, committedAtMs, dispatchAttempt)
+      && shouldRejectReceiptUpdate(existingSuperAgent, committedAtMs, dispatchAttempt)
     ) {
       return false;
     }
@@ -926,7 +953,7 @@ export function recordDispatchInputCommit(
   if (
     existingReceipt?.workerGeneration === workerGeneration
     && existingReceipt?.rootMessageId === rootMessageId
-    && isOlderOrLowerAttemptReceipt(existingReceipt, committedAtMs, dispatchAttempt)
+    && shouldRejectReceiptUpdate(existingReceipt, committedAtMs, dispatchAttempt)
   ) {
     return false;
   }
@@ -1126,17 +1153,6 @@ export function resolveProseBotMentions(input: {
   const sortedEntries = [...validEntries].sort(
     (a, b) => (b.botName?.length ?? 0) - (a.botName?.length ?? 0),
   );
-  const appIdsByLowerName = new Map<string, Set<string>>();
-  validEntries.forEach((entry, index) => {
-    if (!entry.botName) return;
-    const key = entry.botName.toLowerCase();
-    let appIds = appIdsByLowerName.get(key);
-    if (!appIds) {
-      appIds = new Set<string>();
-      appIdsByLowerName.set(key, appIds);
-    }
-    appIds.add(entry.larkAppId ? `app:${entry.larkAppId}` : `anon:${index}`);
-  });
   const selfAliases = new Set(
     validEntries
       .filter(entry => entry.larkAppId === input.selfAppId)
@@ -1144,6 +1160,35 @@ export function resolveProseBotMentions(input: {
       .filter((name): name is string => !!name)
       .map(name => name.toLowerCase()),
   );
+  const patternCache = new Map<string, RegExp>();
+  const mentionPattern = (name: string): RegExp => {
+    let pattern = patternCache.get(name);
+    if (!pattern) {
+      pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![\\p{L}\\p{N}_])`, 'iu');
+      patternCache.set(name, pattern);
+    }
+    return pattern;
+  };
+  // Compare the actual matched token against every eligible alias. A plain
+  // toLowerCase() grouping misses Unicode case-fold equivalents (s/ſ, σ/ς,
+  // µ/μ) that the /iu scanner can match; this keeps ambiguity fail-closed.
+  const matchingAppIdsForToken = (token: string): Set<string> => {
+    const appIds = new Set<string>();
+    validEntries.forEach((candidate, index) => {
+      const aliases = eligibleAutoMentionAliases({
+        botName: candidate.botName ?? undefined,
+        cliId: candidate.cliId ?? undefined,
+        larkAppId: candidate.larkAppId ?? undefined,
+        selfAliases,
+        convoBotAppIds: input.convoBotAppIds,
+      });
+      if (candidate.larkAppId === input.selfAppId && candidate.botName) aliases.push(candidate.botName);
+      if (aliases.some(alias => mentionPattern(alias).test(token))) {
+        appIds.add(candidate.larkAppId ? `app:${candidate.larkAppId}` : `anon:${index}`);
+      }
+    });
+    return appIds;
+  };
   const mentioned = new Set(input.alreadyMentioned);
   const mentions: Array<Required<OutgoingMention>> = [];
   const unresolved: string[] = [];
@@ -1158,10 +1203,9 @@ export function resolveProseBotMentions(input: {
       convoBotAppIds: input.convoBotAppIds,
     });
     for (const name of names) {
-      const escName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`(?<![A-Za-z0-9_])@${escName}(?![\\p{L}\\p{N}_])`, 'iu');
-      if (!re.test(textForBotScan)) continue;
-      const isAmbiguousName = (appIdsByLowerName.get(entry.botName.toLowerCase())?.size ?? 0) > 1;
+      const match = mentionPattern(name).exec(textForBotScan);
+      if (!match) continue;
+      const isAmbiguousName = matchingAppIdsForToken(match[0]).size > 1;
       const senderScopedId = isAmbiguousName
         ? undefined
         : readOwnValidMentionOpenId(input.crossRef, entry.botName);
