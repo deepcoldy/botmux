@@ -18300,6 +18300,40 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledWith(MY_APP_ID, 'token-om_slow', v2);
     });
 
+    it('keeps a newer click lock retry when an earlier timed-out handler returns a bare card', async () => {
+      const id = 'om_late_bare_versus_retry';
+      let releaseOld!: () => void;
+      handlers.handleCardAction
+        .mockImplementationOnce(() => new Promise(resolve => {
+          releaseOld = () => resolve({ ...v2, generation: 'old' });
+        }) as any)
+        .mockResolvedValueOnce({ deferredCard: { type: 'raw', data: { ...v2, generation: 'new' } } } as any);
+      mockUpdateInteractiveCardByToken.mockRejectedValueOnce(new Error('msg: [card action is lock], code: 11310'));
+
+      vi.useFakeTimers();
+      try {
+        const oldCall = click(id, {
+          token: 'tok1', action: { value: { action: 'old_slow_bare' } },
+        });
+        await vi.advanceTimersByTimeAsync(3_000);
+        expect(await oldCall).toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+        expect(await click(id, {
+          token: 'tok2', action: { value: { action: 'new_locked_card' } },
+        })).toEqual({});
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mockUpdateInteractiveCardByToken.mock.calls.map(([, token]) => token)).toEqual(['tok2']);
+
+        releaseOld();
+        await vi.runAllTimersAsync();
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // The late old card neither enters its old ACK nor displaces tok2's retry.
+      expect(mockUpdateInteractiveCardByToken.mock.calls.map(([, token]) => token)).toEqual(['tok2', 'tok2']);
+    });
+
     it.each([[1_500, true], [1_501, false]])('after %i ms of handling, card in the ACK: %s', async (ms, inAck) => {
       handlers.handleCardAction.mockImplementation((() => new Promise(resolve => {
         setTimeout(() => resolve({ card: { type: 'raw', data: v2 } }), ms);

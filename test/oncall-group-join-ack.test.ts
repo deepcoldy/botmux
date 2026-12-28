@@ -61,6 +61,7 @@ function loadAckDispatcher(): typeof dispatcher {
     markHostedIngressDuplicate: () => {},
     cardActionInFlight: new Set<string>(),
     latestCardUpdates: new Map(),
+    cardActionClickGeneration: 0,
     CARD_ACTION_TIMEOUT: Symbol('timeout'),
     eventIdForKey: () => undefined,
     cardActionKey: () => 'synthetic-click',

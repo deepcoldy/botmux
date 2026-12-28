@@ -1869,8 +1869,10 @@ export function rawMessageIngressAnchor(larkAppId: string, message: any): string
 // `/botconfig` update takes effect without reconnecting the dispatcher.
 const CARD_ACTION_TIMEOUT = Symbol('card-action-timeout');
 const cardActionInFlight = new Set<string>();
-/** The newest update still under way for a clicked card, by app and message. */
-const latestCardUpdates = new Map<string, symbol>();
+/** The newest update still under way for a clicked card, by app and message.
+ *  Click order prevents a late timeout fallback from displacing a newer retry. */
+const latestCardUpdates = new Map<string, { id: symbol; clickGeneration: number }>();
+let cardActionClickGeneration = 0;
 const CARD_IN_ACK_MAX_MS = 1_500;
 const CARD_ACTION_LOCK_RETRY_MS = 1_000;
 
@@ -2021,23 +2023,33 @@ function serializeRawCardForPatch(cardData: any): string | undefined {
  *  bot's goes through the platform first), so wait a moment and use the token's
  *  second and last update, unless something newer has reached the card meanwhile:
  *  a later click, or a background write (which moves the snapshot revision). */
-async function updateClickedCardByToken(larkAppId: string, data: any, token: string, card: Record<string, unknown>): Promise<void> {
+async function updateClickedCardByToken(
+  larkAppId: string,
+  data: any,
+  token: string,
+  card: Record<string, unknown>,
+  clickGeneration = 0,
+): Promise<void> {
   const messageId = cardActionMessageId(data);
   const key = `${larkAppId}:${messageId ?? token}`;
   const revision = messageId && peekCardSnapshotWriteRevision(messageId);
+  const existing = latestCardUpdates.get(key);
+  if (existing && existing.clickGeneration > clickGeneration) {
+    throw new Error('card action update superseded by a newer click');
+  }
   const attempt = Symbol(key);
-  latestCardUpdates.set(key, attempt);
+  latestCardUpdates.set(key, { id: attempt, clickGeneration });
   try {
     await updateInteractiveCardByToken(larkAppId, token, card);
   } catch (err) {
     // 11310 also covers invalid cards; only the lock clears by itself.
     if (!cardActionPatchErrorDetail(err).includes('card action is lock')) throw err;
     await new Promise(resolve => setTimeout(resolve, CARD_ACTION_LOCK_RETRY_MS));
-    if (latestCardUpdates.get(key) !== attempt) throw err;
+    if (latestCardUpdates.get(key)?.id !== attempt) throw err;
     if (messageId && peekCardSnapshotWriteRevision(messageId) !== revision) throw err;
     await updateInteractiveCardByToken(larkAppId, token, card);
   } finally {
-    if (latestCardUpdates.get(key) === attempt) latestCardUpdates.delete(key);
+    if (latestCardUpdates.get(key)?.id === attempt) latestCardUpdates.delete(key);
   }
 }
 
@@ -2093,7 +2105,7 @@ function delayedUpdateCardFromRaw(raw: any, operatorOpenId?: string): Record<str
   return card as Record<string, unknown>;
 }
 
-async function patchTimedOutCardActionResult(larkAppId: string, data: any, shapedResult: any): Promise<void> {
+async function patchTimedOutCardActionResult(larkAppId: string, data: any, shapedResult: any, clickGeneration = 0): Promise<void> {
   const messageId = cardActionMessageId(data);
   const card = shapedResult?.card ?? shapedResult?.deferredCard;
   if (!card) return;
@@ -2111,7 +2123,7 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
     if (token) {
       const delayedCard = delayedUpdateCardFromRaw(raw, cardActionOperatorOpenId(data));
       if (delayedCard) {
-        await updateClickedCardByToken(larkAppId, data, token, delayedCard);
+        await updateClickedCardByToken(larkAppId, data, token, delayedCard, clickGeneration);
       } else {
         await patchMessageCard();
       }
@@ -2194,6 +2206,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
 
   const ackTimeoutMs = cardActionAckBudgetMs(larkAppId);
   cardActionInFlight.add(key);
+  const clickGeneration = ++cardActionClickGeneration;
   let timedOut = false;
   let deferredCardUpdateScheduled = false;
   let afterAckScheduled = false;
@@ -2207,8 +2220,6 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
   const work = rawWork
     .then(result => (timedOut ? undefined : cardInAck(larkAppId, data, result, Date.now() - startedAt)) ?? shapeCardActionResult(result))
     .then(result => {
-      // An earlier click's retry must not put its older card back over the one in this ACK.
-      if (result?.card) latestCardUpdates.delete(`${larkAppId}:${cardActionMessageId(data)}`);
       if (!result?.deferredCard && typeof result?.afterAck !== 'function' && typeof result?.afterCardPatch !== 'function') return result;
       // ACK the callback before patching. If we await message.patch here, Lark
       // applies the callback completion after the API patch and can restore the
@@ -2223,7 +2234,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
           let cardPatchApplied = false;
           if (result.deferredCard) {
             try {
-              await patchTimedOutCardActionResult(larkAppId, data, result);
+              await patchTimedOutCardActionResult(larkAppId, data, result, clickGeneration);
               cardPatchApplied = true;
             } catch (err) {
               logger.warn(`Failed to patch deferred card action result: ${cardActionPatchErrorDetail(err)}`);
@@ -2286,7 +2297,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
       logger.warn('[card-action] slow handler resolved to a toast-only result after ACK; not shown to user');
       return;
     }
-    return patchTimedOutCardActionResult(larkAppId, data, result)
+    return patchTimedOutCardActionResult(larkAppId, data, result, clickGeneration)
       .catch(err => logger.warn(`Failed to patch timed-out card action result: ${err}`));
   }).finally(() => {
     cardActionInFlight.delete(key);
@@ -2302,6 +2313,13 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
     );
     return { toast: { type: 'info', content: t('toast.action_received_bg', undefined, localeForBot(larkAppId)) } };
   }
+  // Only a card that actually wins this callback's ACK retires an older retry.
+  // A late result after the timeout must leave a newer click's marker intact.
+  if (result?.card) {
+    const updateKey = `${larkAppId}:${cardActionMessageId(data)}`;
+    const inFlight = latestCardUpdates.get(updateKey);
+    if (!inFlight || inFlight.clickGeneration <= clickGeneration) latestCardUpdates.delete(updateKey);
+  }
   return result;
 }
 
@@ -2310,6 +2328,7 @@ export function __resetEventClaimsForTest(): void {
   eventClaims.clear();
   cardActionInFlight.clear();
   latestCardUpdates.clear();
+  cardActionClickGeneration = 0;
   // The message path now dedupes via the persistent seen-message store; clear its
   // in-memory cache too so cases reusing the same message_id don't suppress each other.
   _resetSeenMessagesForTest();
