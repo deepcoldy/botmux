@@ -123,7 +123,7 @@ import { existingImDeliveryOutput, recoverEmptyImReply, type ImRecoveryOutcome }
 import { readImDeliveryRecoveryOrigin } from '../services/im-delivery-recovery-evidence.js';
 import { enqueueTurnTerminal } from '../services/turn-completion-events.js';
 import { lookupTurnNativeTurnId, rememberTurnNativeTurnId } from './turn-native-anchor.js';
-import { canTalk, evaluateTalk } from '../im/lark/event-dispatcher.js';
+import { canTalk, evaluateBotTalk, evaluateTalk, isKnownPeerBot } from '../im/lark/event-dispatcher.js';
 import { cancelDeploymentContinuation, deploymentActivationConsumed, deploymentContinuationClaimCurrent } from '../services/deployment-continuation.js';
 import { deploymentContinuationAuthority } from './deployment-continuation-authority.js';
 import { CliProgressNotifier, cliProgressNoticeCard } from '../services/cli-progress-notice.js';
@@ -644,7 +644,7 @@ import { BUSY_RUNTIME_STATUSES } from './session-task-status.js';
 import { hasCompletedTurn, holdLastTurnThroughExcludedTerminal, isTurnBlocked, isTurnOutcomeExcluded, latestTurnOutcomeStatus, noteExplicitTaskReceipt, noteFinalOutputReceipt, noteLateFinalReply, recordTurnOutcome, recordUnstartedTurnExpiry } from './turn-outcome.js';
 import { noteNextStepDirectSubmit } from './reply-card-turn-ownership.js';
 import { validateFinalOutputSnapshot, type FinalOutputOffer } from '../services/final-output-handoff.js';
-import { FinalOutputHandoffStore, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
+import { FinalOutputHandoffStore, hasProvenHandoffActor, resolveFinalOutputHandoffActor, type StoredFinalOutput } from '../services/final-output-handoff-store.js';
 import { FinalOutputHandoffHost, FinalOutputRejectedError, type FinalOutputDeliveryControl } from '../services/final-output-handoff-host.js';
 import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
@@ -652,6 +652,12 @@ import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
 import { hasOutputDeliveryJournal, nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
+import {
+  botRoundTopicKey,
+  recordBotRoundEffectiveReplyIfTracked,
+  releaseBotRoundAdmittedTurnIfTracked,
+} from '../services/bot-round-guard.js';
+import { collectBotRoundActiveTurnIds } from '../im/lark/bot-round-recovery.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
 import { mergeQoderStartupAuthority, resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
@@ -659,6 +665,122 @@ import { createTurnResultRuntime, getTurnResultRuntime, setTurnResultRuntime } f
 import { PersistentTurnResultStore } from '../services/persistent-turn-result-store.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
 import { turnResultEnabled, turnResultBinding, scheduledTurnResultBinding, turnResultSessionEligible, observeTurnResultTerminal, observeTurnResultDelivery } from './turn-result-session.js';
+
+type BotRoundBucketDrainHandler = (input: {
+  appId: string;
+  chatId: string;
+  topicKey: string;
+  peerKey: string;
+}) => void;
+
+let botRoundBucketDrainHandler: BotRoundBucketDrainHandler | undefined;
+
+export function setBotRoundBucketDrainHandler(fn: BotRoundBucketDrainHandler | undefined): void {
+  botRoundBucketDrainHandler = fn;
+}
+
+/**
+ * Record an effective final reply for unattended bot-to-bot round governance.
+ * Only turns previously admitted as bot triggers in `bot_round_admitted_turns`
+ * increment `completed_rounds`, and each `triggerMessageId` is counted at most
+ * once (idempotent across duplicate deliveries and retries).
+ */
+function recordBotRoundEffectiveReply(
+  ds: DaemonSession,
+  turnId: string | undefined,
+  replyMessageId: string | undefined,
+): void {
+  if (!turnId || !replyMessageId) return;
+  const triggerId = ds.session?.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
+  try {
+    let res = recordBotRoundEffectiveReplyIfTracked(config.session.dataDir, {
+      appId: ds.larkAppId,
+      triggerMessageId: triggerId,
+      replyMessageId,
+    });
+    if (!res.recorded && res.reason === 'not_tracked' && triggerId !== turnId) {
+      res = recordBotRoundEffectiveReplyIfTracked(config.session.dataDir, {
+        appId: ds.larkAppId,
+        triggerMessageId: turnId,
+        replyMessageId,
+      });
+    }
+    if (res.hasDeferredInFlight && res.chatId && res.topicKey && res.peerKey) {
+      botRoundBucketDrainHandler?.({
+        appId: ds.larkAppId,
+        chatId: res.chatId,
+        topicKey: res.topicKey,
+        peerKey: res.peerKey,
+      });
+    }
+  } catch (err) {
+    logger.warn(`[bot-round:${ds.larkAppId}] recordEffectiveReply failed: ${err}`);
+  }
+}
+
+/**
+ * Release an admitted in-flight bot-round slot when a turn terminates without
+ * producing an effective final reply (failed, empty, cancelled, or rejected),
+ * without incrementing `completed_rounds` or inflating `budget_rounds`.
+ */
+function releaseBotRoundAdmittedTurn(
+  ds: DaemonSession,
+  turnId: string | undefined,
+): void {
+  if (!turnId) return;
+  const triggerId = ds.session?.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
+  const scopedChatId = ds.chatId || undefined;
+  const scopedTopicKey = ds.scope === 'thread' && ds.chatId && ds.session?.rootMessageId
+    ? botRoundTopicKey(ds.chatId, ds.session.rootMessageId)
+    : undefined;
+  try {
+    let res = releaseBotRoundAdmittedTurnIfTracked(config.session.dataDir, {
+      appId: ds.larkAppId,
+      triggerMessageId: triggerId,
+      ...(scopedChatId ? { chatId: scopedChatId } : {}),
+      ...(scopedTopicKey ? { topicKey: scopedTopicKey } : {}),
+    });
+    if (!res.released && triggerId !== turnId) {
+      res = releaseBotRoundAdmittedTurnIfTracked(config.session.dataDir, {
+        appId: ds.larkAppId,
+        triggerMessageId: turnId,
+        ...(scopedChatId ? { chatId: scopedChatId } : {}),
+        ...(scopedTopicKey ? { topicKey: scopedTopicKey } : {}),
+      });
+    }
+    if (res.hasDeferredInFlight && res.chatId && res.topicKey && res.peerKey) {
+      botRoundBucketDrainHandler?.({
+        appId: ds.larkAppId,
+        chatId: res.chatId,
+        topicKey: res.topicKey,
+        peerKey: res.peerKey,
+      });
+    }
+  } catch (err) {
+    logger.warn(`[bot-round:${ds.larkAppId}] releaseAdmittedTurn failed: ${err}`);
+  }
+}
+
+/**
+ * Release every deduplicated active bot-round turn ID captured from a session
+ * ONLY after its close has been durably confirmed. Deduplicates across both
+ * raw runtime turn IDs and their `turnReplyContexts[id].sourceMessageId` so
+ * each tracked trigger is released strictly once within `(ds.larkAppId, ds.chatId, topicKey)`.
+ */
+function releaseClosedSessionBotRoundTurns(
+  ds: DaemonSession,
+  capturedTurnIds: readonly string[],
+): void {
+  if (ds.session?.status !== 'closed' || capturedTurnIds.length === 0) return;
+  const seenTriggers = new Set<string>();
+  for (const turnId of capturedTurnIds) {
+    if (!turnId) continue;
+    const triggerId = ds.session?.turnReplyContexts?.[turnId]?.sourceMessageId ?? turnId;
+    if (seenTriggers.has(triggerId)) continue;
+    seenTriggers.add(triggerId);
+    releaseBotRoundAdmittedTurn(ds, turnId);
+  }
+}
 
 /** A random id minted once per daemon process (this lifetime). Stamped onto
  *  isolated persistent panes so a suspend→resume reattach (same id) is
@@ -2706,7 +2828,15 @@ export function initWorkerPool(cb: WorkerPoolCallbacks): void {
   callbacks = cb;
   refreshExecutionCapacityQueueTimer();
   setFinalOutputOriginRecorder((ds, turnId, context, opts) => {
-    if (!context.requesterOpenId || !finalOutputHandoffAdmitNew(ds)) return;
+    const hasProvenOriginActor = hasProvenHandoffActor(context.requesterOpenId, {
+      actorIsBot: context.requesterIsBot,
+      actorAppId: context.requesterAppId,
+    });
+    const hasFrozenRequester = Boolean(
+      context.requesterOpenId
+      || context.requesterIsBot !== undefined,
+    );
+    if (!hasFrozenRequester || !finalOutputHandoffAdmitNew(ds)) return;
     const global = globalFinalOutputHandoffEnabled();
     const ordinaryIm = !ds.pendingWaitPromises?.has(turnId) && !ds.asyncTriggerResults?.has(turnId)
       && !resolveDocCommentTarget(ds, turnId) && !ds.session.vcMeetingReceiver && !isMeetingDrivenTurn(ds, turnId);
@@ -2725,7 +2855,22 @@ export function initWorkerPool(cb: WorkerPoolCallbacks): void {
             && sessionCliId(ds, getBot(ds.larkAppId).config) === 'codex' ? { recoverEmptyReply: true } : {}) });
     }
     new TurnSendLedger(config.session.dataDir).enableHandoffFence({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId }, answerRequired);
-    if (global && turnId.startsWith('om_')) finalOutputHandoffHost(ds.larkAppId).store.rememberOrigin(ds.session.sessionId, turnId, context.target, context.requesterOpenId, Date.now(), { chatId: ds.chatId, chatType: ds.chatType });
+    if (global && turnId.startsWith('om_') && (context.requesterOpenId || hasProvenOriginActor)) {
+      finalOutputHandoffHost(ds.larkAppId).store.rememberOrigin(
+        ds.session.sessionId,
+        turnId,
+        context.target,
+        context.requesterOpenId,
+        Date.now(),
+        {
+          chatId: ds.chatId,
+          chatType: ds.chatType,
+          ...(context.requesterIsBot !== undefined ? { actorIsBot: context.requesterIsBot } : {}),
+          ...(context.requesterIsBot === true && context.requesterAppId ? { actorAppId: context.requesterAppId } : {}),
+          ...(context.requesterIsBot === true && context.requesterUnionId ? { actorUnionId: context.requesterUnionId } : {}),
+        },
+      );
+    }
   });
   setTurnResultRuntime(createTurnResultRuntime({
     store: new PersistentTurnResultStore(config.session.dataDir),
@@ -2894,8 +3039,32 @@ function finalOutputHandoffHost(appId: string): FinalOutputHandoffHost {
     available: record => {
       const ds = findActiveBySessionId(record.output.sessionId);
       if (!ds) return sessionStore.getSession(record.output.sessionId)?.status === 'closed' ? 'cancelled' : 'wait';
-      if (ds.larkAppId !== appId || ds.session.status === 'closed' || getBot(appId).config.apiOnly
-        || !canTalk(appId, record.chatId ?? ds.chatId, record.actorOpenId, undefined, undefined, record.chatType ?? ds.chatType)) return 'cancelled';
+      const chatId = record.chatId ?? ds.chatId;
+      const chatType = record.chatType ?? ds.chatType;
+      const origin = typeof store.readOrigin === 'function' && record.output.turnId
+        ? store.readOrigin(record.output.sessionId, record.output.turnId)
+        : undefined;
+      const turnContext = record.output.turnId
+        ? ds.session.turnReplyContexts?.[record.output.turnId]
+        : undefined;
+      const selfBotOpenId = getBot(appId).botOpenId;
+      const knownBotOpenId = typeof record.actorOpenId === 'string' && record.actorOpenId.startsWith('ou_')
+        ? (record.actorOpenId === selfBotOpenId
+            || (typeof isKnownPeerBot === 'function' && isKnownPeerBot(config.session.dataDir, appId, record.actorOpenId)))
+        : false;
+      const resolvedActor = resolveFinalOutputHandoffActor({
+        record,
+        origin,
+        turnContext,
+        knownBotOpenId,
+      });
+      const talkAllowed = resolvedActor.kind === 'bot'
+        ? (chatType !== 'p2p'
+            && evaluateBotTalk(appId, chatId, resolvedActor.actorOpenId, resolvedActor.actorUnionId, resolvedActor.actorAppId).allowed)
+        : resolvedActor.kind === 'human'
+          ? canTalk(appId, chatId, resolvedActor.actorOpenId, undefined, undefined, chatType)
+          : false;
+      if (ds.larkAppId !== appId || ds.session.status === 'closed' || getBot(appId).config.apiOnly || !talkAllowed) return 'cancelled';
       return isSessionTransferring(ds) ? 'wait' : 'ready';
     },
     deliver: (record, control) => {
@@ -3075,6 +3244,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
             && !settled.output.turnFailed && !settled.output.emptyCompletedNotice) {
             const { turnId, dispatchAttempt, content } = settled.output;
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, settled.receipt.messageId);
+            recordBotRoundEffectiveReply(ds, turnId, settled.receipt.messageId);
             noteFinalOutputReceipt(ds, turnId,
               { text: settled.receipt.owner === REUSED_IM_FINAL_RECEIPT ? undefined : content },
               { exactAttempt: { dispatchAttempt } });
@@ -3084,6 +3254,8 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
             // Missing background state is not proof of background-zero, so do
             // not settle that half or invent a completed CoT on this path.
             settleRequiredReplyCotMessage(ds, turnId, dispatchAttempt);
+          } else if (settled.output.turnFailed || settled.output.emptyCompletedNotice) {
+            releaseBotRoundAdmittedTurn(ds, settled.output.turnId);
           }
         } catch (error) {
           // Delivery is already settled. UI reconciliation must never retain
@@ -3098,6 +3270,7 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
       },
       rejected: record => {
         if (record.reason === INTERNAL_BRIDGE_FINAL_REJECTION) removeProducerCopy(record);
+        releaseBotRoundAdmittedTurn(ds, record.output.turnId);
       },
       error: (error, terminal) => {
         if (terminal && sink.recoverEmptyReply) void reconcileImDeliveryTerminals(journal, session.sessionId, output.turnId, ds);
@@ -3234,9 +3407,39 @@ function assertFrozenImDeliveryAllowed(ds: DaemonSession, sink: Extract<OutputSi
   if (ds.chatId !== sink.chatId || ds.chatType !== sink.chatType || privateReplyEnabled(ds.session) !== !!sink.privateReply) {
     throw new OutputDeliveryTerminalError('output_original_channel_changed');
   }
-  const actor = sink.context.requesterOpenId ?? sink.context.replyTargetSenderOpenId;
-  if (!actor) return;
-  const talk = evaluateTalk(ds.larkAppId, sink.chatId, actor, undefined, undefined, sink.chatType);
+  const hasRequester = Boolean(
+    sink.context.requesterOpenId
+    || sink.context.requesterAppId
+    || sink.context.requesterIsBot !== undefined,
+  );
+  const actorOpenId = hasRequester ? sink.context.requesterOpenId : sink.context.replyTargetSenderOpenId;
+  const actorAppId = hasRequester ? sink.context.requesterAppId : undefined;
+  const actorUnionId = hasRequester ? sink.context.requesterUnionId : undefined;
+  // Never borrow replyTargetSenderIsBot when an explicit requester identity is frozen
+  // (prevents a human quoting a bot from borrowing `bots: 'open'` or vice versa,
+  // and prevents an incomplete bot from borrowing a quoted human).
+  const actorIsBot = hasRequester
+    ? sink.context.requesterIsBot === true
+    : sink.context.replyTargetSenderIsBot === true;
+  if (!actorOpenId && !actorAppId) {
+    if (sink.context.requesterIsBot === true) {
+      throw new Error('output_permission_pending');
+    }
+    return;
+  }
+  if (actorIsBot) {
+    if (sink.chatType === 'p2p') {
+      throw new Error('output_permission_pending');
+    }
+    const talk = evaluateBotTalk(ds.larkAppId, sink.chatId, actorOpenId, actorUnionId, actorAppId);
+    if (talk.allowed) return;
+    if (talk.reason === 'blocked') throw new OutputDeliveryTerminalError('output_permission_revoked');
+    throw new Error('output_permission_pending');
+  }
+  if (!actorOpenId) {
+    throw new Error('output_permission_pending');
+  }
+  const talk = evaluateTalk(ds.larkAppId, sink.chatId, actorOpenId, undefined, undefined, sink.chatType);
   if (talk.allowed) return;
   if (talk.reason === 'blocked') throw new OutputDeliveryTerminalError('output_permission_revoked');
   throw new Error('output_permission_pending');
@@ -3274,15 +3477,54 @@ function acceptFinalOutputOffer(ds: DaemonSession, offer: FinalOutputOffer): voi
   const host = finalOutputHandoffHost(ds.larkAppId);
   const existing = host.store.read(snapshot.intentId);
   const origin = existing ?? host.store.readOrigin(ds.session.sessionId, snapshot.output.turnId);
-  const frozen = origin ? { target: origin.target, requesterOpenId: origin.actorOpenId } : ds.session.turnReplyContexts?.[snapshot.output.turnId];
-  const actor = frozen?.requesterOpenId ?? ds.session.replyTargets?.[snapshot.output.turnId]?.senderOpenId;
-  if (!frozen || !actor) throw new Error('final_output_handoff_origin_unproven');
+  const turnCtx = ds.session.turnReplyContexts?.[snapshot.output.turnId];
+  const frozen = origin
+    ? {
+        target: origin.target,
+        requesterOpenId: origin.actorOpenId,
+        requesterIsBot: origin.actorIsBot,
+        requesterAppId: origin.actorAppId,
+        requesterUnionId: origin.actorUnionId,
+      }
+    : turnCtx;
+  const hasFrozenRequesterInCtx = Boolean(
+    turnCtx?.requesterOpenId
+    || turnCtx?.requesterAppId
+    || turnCtx?.requesterIsBot !== undefined,
+  );
+  const actor = frozen?.requesterOpenId
+    ?? (!origin && !hasFrozenRequesterInCtx
+      ? ds.session.replyTargets?.[snapshot.output.turnId]?.senderOpenId
+      : undefined);
+  // Preserve frozen bot identity ONLY for the exact same actor (never mix flags across actors).
+  const actorIsBot = origin
+    ? origin.actorIsBot
+    : (turnCtx?.requesterOpenId && turnCtx.requesterOpenId === actor
+        ? turnCtx.requesterIsBot
+        : (!turnCtx?.requesterOpenId && turnCtx?.requesterIsBot !== undefined
+            ? turnCtx.requesterIsBot
+            : (!hasFrozenRequesterInCtx && Boolean(actor) && turnCtx?.replyTargetSenderOpenId === actor && typeof turnCtx?.replyTargetSenderIsBot === 'boolean'
+                ? turnCtx.replyTargetSenderIsBot
+                : undefined)));
+  const actorAppId = origin
+    ? origin.actorAppId
+    : (turnCtx?.requesterIsBot === true && (!actor || turnCtx?.requesterOpenId === actor) ? turnCtx.requesterAppId : undefined);
+  const actorUnionId = origin
+    ? origin.actorUnionId
+    : (turnCtx?.requesterIsBot === true && (!actor || turnCtx?.requesterOpenId === actor) ? turnCtx.requesterUnionId : undefined);
+  if (!frozen || !hasProvenHandoffActor(actor, { actorIsBot, actorAppId })) throw new Error('final_output_handoff_origin_unproven');
   if (ds.initConfig?.finalOutputHandoff?.admitNew !== true && !existing
     && !readBridgeTurnJournal(join(config.session.dataDir, 'turn-marks', `${ds.session.sessionId}.json`))
       .some(entry => entry.pendingFinal?.intentId === snapshot.intentId && entry.pendingFinal.fingerprint === snapshot.fingerprint)) {
     throw new Error('final_output_handoff_not_admitted');
   }
-  host.store.accept(snapshot, frozen.target, actor, Date.now(), { chatId: origin?.chatId ?? ds.chatId, chatType: origin?.chatType ?? ds.chatType });
+  host.store.accept(snapshot, frozen.target, actor, Date.now(), {
+    chatId: origin?.chatId ?? ds.chatId,
+    chatType: origin?.chatType ?? ds.chatType,
+    ...(actorIsBot !== undefined ? { actorIsBot } : {}),
+    ...(actorIsBot === true && actorAppId ? { actorAppId } : {}),
+    ...(actorIsBot === true && actorUnionId ? { actorUnionId } : {}),
+  });
   // The row is already committed, so the worker may now retire its journal.
   ds.worker?.send({ type: 'final_output_accepted', intentId: snapshot.intentId, fingerprint: snapshot.fingerprint, token: offer.token } as DaemonToWorker);
   void host.run(snapshot.intentId).catch(error => logger.warn(`[final-handoff] recovery deferred: ${String(error)}`));
@@ -21578,6 +21820,11 @@ async function closeSessionBody(
   if (isOwnedRiffClose) riffWorkerGoneSince.delete(sessionId);
 
   if (ds) {
+    // Capture ALL probe-tracked runtime turn IDs (including managedTurnOrigin,
+    // remoteFollowUpQueued, replyCardRunningTurnId, and pendingWaitPromises)
+    // AFTER durable close has committed and BEFORE killWorker / rejectDutyWaiter
+    // clear those runtime fields!
+    const closeBotRoundTurnIds = collectBotRoundActiveTurnIds(ds);
     ds.preparingInteractiveTurn = undefined;
     disposeOrdinaryTurnRecovery(ds.session);
     disposeReadonlyTaskContinuation(ds.session);
@@ -21607,6 +21854,7 @@ async function closeSessionBody(
     // those continuations from re-forking the closed session after its await.
     ds.session.status = 'closed';
     ds.session.closedAt ??= new Date().toISOString();
+    releaseClosedSessionBotRoundTurns(ds, closeBotRoundTurnIds);
     const joinTurnId = ds.groupJoinStatusCard?.turnId ?? ds.session.pendingGroupJoinStatusCard?.turnId;
     if (joinTurnId) void settleGroupJoinStatus(ds, joinTurnId, 'incomplete');
     for (const turnId of ds.pendingWaitPromises?.keys() ?? []) {
@@ -36673,6 +36921,7 @@ function setupWorkerHandlers(
           const { turnId, content } = record.output;
           if (record.receipt?.messageId) {
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, turnId, record.receipt.messageId);
+            recordBotRoundEffectiveReply(ds, turnId, record.receipt.messageId);
           }
           noteFinalOutputReceipt(ds, turnId, { text: reusedImFinal ? undefined : content },
             { exactAttempt: { dispatchAttempt: record.output.dispatchAttempt } });
@@ -36681,6 +36930,8 @@ function setupWorkerHandlers(
           if (cotSettled || hasCompletedTurn(ds, turnId, record.output.dispatchAttempt)) {
             void finishTurnReactions(ds, { turnId, delivered: true, owns: authority });
           }
+        } else if (authority() && (record.output.turnFailed || record.output.emptyCompletedNotice)) {
+          releaseBotRoundAdmittedTurn(ds, record.output.turnId);
         }
         if (authority()) { try {
           if (record.output.codexAppSettlement && record.receipt?.owner === 'codex_app_dispatch_persisted') worker.send({ type: 'codex_app_dispatch_persisted', requestId: record.output.codexAppSettlement.requestId, ok: true });
@@ -37426,6 +37677,7 @@ function setupWorkerHandlers(
           && msg.finalSendDelivered !== true
           && ownsLifecycleMutation()) {
           recordUnstartedTurnExpiry(ds, { turnId: msg.turnId, diagnostic: msg.preStartDiagnostic });
+          releaseBotRoundAdmittedTurn(ds, msg.turnId);
         }
         // Terminal-like attempt-less supersession needs an EXACT tombstone for
         // late starts, not the legacy null wildcard that also fences numeric
@@ -43665,6 +43917,7 @@ function setupWorkerHandlers(
             // flip the audit row to answered with a foreign message id.
             if (ownsLifecycleMutation() && msg.messageId && msg.responseKind === 'final') {
               recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, msg.messageId);
+              recordBotRoundEffectiveReply(ds, msg.turnId, msg.messageId);
             }
             const verifiedFinal = readVerifiedFinalForCapacity(ds, msg.turnId, msg.dispatchAttempt);
             if (verifiedFinal) {
@@ -45541,6 +45794,13 @@ function setupWorkerHandlers(
         if (!outcomeExcluded && !nonLarkFailureHandled && !ordinaryHttpTerminal && !refusalSwitched
           && !refusalReplayBehindNewerTurn) {
           let delivered = false;
+          if (!answered() && (
+            msg.status === 'failed'
+            || msg.status === 'cancelled'
+            || (msg.status === 'completed' && msg.outputDisposition === 'nothing_to_send')
+          )) {
+            releaseBotRoundAdmittedTurn(ds, msg.turnId);
+          }
           void recordTurnOutcome(
             ds,
             supersededFollowUpActive !== undefined
@@ -47311,6 +47571,7 @@ function setupWorkerHandlers(
           if (ownsLifecycleMutation() && msg.turnReply && typeof result.value === 'string' && result.value) {
             recordTurnTerminalCarrier(ds, msg.turnId, { messageId: result.value, kind: 'non_patchable', responseKind: 'final' });
             recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, result.value);
+            recordBotRoundEffectiveReply(ds, msg.turnId, result.value);
             noteFinalOutputReceipt(ds, msg.turnId, { text: msg.answer });
           }
           // IPC arrival is not delivery. Only the successful POST lets the
@@ -51870,6 +52131,9 @@ function deliverFinalOutput(
       }
       if (messageId && !managedReceiver && !handoff?.suppressed && !msg.turnFailed && !msg.emptyCompletedNotice) {
         recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, messageId);
+        recordBotRoundEffectiveReply(ds, msg.turnId, messageId);
+      } else if (!managedReceiver && (msg.turnFailed || msg.emptyCompletedNotice)) {
+        releaseBotRoundAdmittedTurn(ds, msg.turnId);
       }
       if (!isStillOwned()) {
         // The provider already returned its stable message id. Ownership loss

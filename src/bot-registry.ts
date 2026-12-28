@@ -10,6 +10,12 @@ import {
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
+import {
+  normalizeChatGroupChatPolicyMap,
+  normalizeGroupChatPolicyConfig,
+  type GroupChatPolicyConfig,
+  type GroupChatPolicyOverride,
+} from './core/group-chat-policy.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
@@ -2419,6 +2425,10 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   chatMentionModes?: { [chatId: string]: GroupMentionMode };
   /** Per-chat override of `soloGroupMentionBypass`; explicit true/false wins over the bot default. */
   chatSoloGroupMentionBypass?: { [chatId: string]: boolean };
+  /** Per-bot default Feishu group free-talk (humans/bots) and bot-to-bot round governance. */
+  groupChatPolicy?: GroupChatPolicyConfig;
+  /** Per-chat override of `groupChatPolicy` (`chat_id` → override); wins over bot default. */
+  chatGroupChatPolicies?: { [chatId: string]: GroupChatPolicyOverride };
   /**
    * Per-chat per-user grants: chat_id → 被授权的 open_id 列表。仅放行 canTalk，不给管理命令权。
    * 本字段及 globalGrants / quotaState / grantExpiryState / dispatchLaunchQuotaReceipts 是授权状态：
@@ -5536,6 +5546,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       if (Object.keys(out).length > 0) chatSoloGroupMentionBypass = out;
     }
 
+    const groupChatPolicy = normalizeGroupChatPolicyConfig(entry.groupChatPolicy);
+    const chatGroupChatPolicies = normalizeChatGroupChatPolicyMap(entry.chatGroupChatPolicies);
+
     // 授权状态五字段（chatGrants / globalGrants / quotaState / grantExpiryState /
     // dispatchLaunchQuotaReceipts）：daemon 用 SQLite 后端时启动即把它们并入授权库并从 bots.json
     // 删掉（见 grant-state-store.ts）；这里的解析服务于 primary 多副本模式与迁移前的首次加载。
@@ -6150,6 +6163,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       chatReplyModes,
       chatMentionModes,
       chatSoloGroupMentionBypass,
+      groupChatPolicy,
+      chatGroupChatPolicies,
       chatGrants,
       globalGrants,
       // 只落显式 true（undefined = 关），与 restrictGrantCommands 同款，保持 bots.json 干净。

@@ -292,6 +292,15 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('latestTurnOutcomeStatus' in scope)) {
     scope.latestTurnOutcomeStatus = latestTurnOutcomeStatus;
   }
+  // The turn_terminal / unstarted-expiry clauses release an unanswered
+  // bot-round admitted turn through worker-pool's module-local helper. Sliced
+  // clauses run under a raw `with(scope)` and cannot see module-local
+  // declarations; reply-card fixtures do not enable bot-round SQLite tracking,
+  // so an inert no-op keeps terminal settlement executable (the real release
+  // path is covered end-to-end by test/bot-round-turn-terminal-release.test.ts).
+  if (!('releaseBotRoundAdmittedTurn' in scope)) {
+    scope.releaseBotRoundAdmittedTurn = () => {};
+  }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];
   function visit(node: ts.Node) {
