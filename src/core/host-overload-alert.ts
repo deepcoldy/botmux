@@ -24,6 +24,11 @@
  *    under the exit line and back repeatedly within a short window.
  */
 
+import {
+  TURN_REPLY_CARD_MAX_BYTES,
+  turnReplyCardRequestBytes,
+} from '../im/lark/turn-reply-card-size.js';
+
 export interface OverloadThresholds {
   /** Logical CPU count used to normalise load average (os.cpus().length). */
   cpuCount: number;
@@ -84,19 +89,27 @@ export function parseOverloadEnvFloat(
 }
 
 const MIN_POSITIVE_THRESHOLD = 1e-6;
-const MAX_ENTER_LOAD_RATIO = 1e6;
 const MAX_CPU_COUNT = 1_000_000;
 const HYSTERESIS_MARGIN = 0.95; // exit = 95% of enter when derived or misconfigured
 
-/** Validity predicates for the two enter dimensions — exported so tests + the
- *  config/applier layers can share the exact same rule (single source of truth).
- *  The lower bound (>= 1e-6) rejects subnormal tiny positives whose 95% exit
- *  clamp rounds back to enter; the upper bound keeps cpuCount * enterLoadRatio
- *  finite across any valid host CPU count. */
+/** Load threshold product; clamps overflow so a huge operator ratio can never
+ *  poison comparisons with Infinity (the dimension simply never trips). */
+function loadBar(cpuCount: number, ratio: number): number {
+  const product = cpuCount * ratio;
+  return Number.isFinite(product) ? product : Number.MAX_VALUE;
+}
+
+/** Validity predicates for the two enter dimensions — exported so the config
+ *  normalizer, settings-write applier and Dashboard input share the exact same
+ *  rule (single source of truth). The released config range is any finite
+ *  positive load ratio / mem fraction in (0,1]; the strict exit<enter invariant
+ *  for degenerate values (e.g. subnormal `5e-324`) is handled by
+ *  {@link deriveStrictExit} rather than rejecting the saved value, so config
+ *  that worked before keeps working (G5). */
 export const isValidEnterLoadRatio = (n: number): boolean =>
-  Number.isFinite(n) && n >= MIN_POSITIVE_THRESHOLD && n <= MAX_ENTER_LOAD_RATIO;
+  Number.isFinite(n) && n > 0;
 export const isValidEnterMemUsedFrac = (n: number): boolean =>
-  Number.isFinite(n) && n >= MIN_POSITIVE_THRESHOLD && n <= 1;
+  Number.isFinite(n) && n > 0 && n <= 1;
 
 function deriveStrictExit(enter: number): number {
   const derived = enter * HYSTERESIS_MARGIN;
@@ -339,12 +352,24 @@ function validMemoryPsi(psi: unknown): MemoryPsi | undefined {
   return { someAvg60, fullAvg60 };
 }
 
+function memAvailableBytes(reading: HostReading): number | undefined {
+  if (reading.memAvailableBytes !== undefined && Number.isFinite(reading.memAvailableBytes)) {
+    return reading.memAvailableBytes;
+  }
+  return Number.isFinite(reading.memFreeBytes) ? reading.memFreeBytes : undefined;
+}
+
+/** A memory sample is usable only when total and an available/free byte count
+ *  are finite and positive. Invalid samples are "unknown", not 0% used. */
+function memReadingValid(reading: HostReading): boolean {
+  return Number.isFinite(reading.memTotalBytes)
+    && reading.memTotalBytes > 0
+    && memAvailableBytes(reading) !== undefined;
+}
+
 function memUsedFrac(reading: HostReading): number {
-  if (!Number.isFinite(reading.memTotalBytes) || reading.memTotalBytes <= 0) return 0;
-  const avail = reading.memAvailableBytes !== undefined && Number.isFinite(reading.memAvailableBytes)
-    ? reading.memAvailableBytes
-    : (Number.isFinite(reading.memFreeBytes) ? reading.memFreeBytes : undefined);
-  if (avail === undefined) return 0;
+  if (!memReadingValid(reading)) return 0;
+  const avail = memAvailableBytes(reading)!;
   const used = reading.memTotalBytes - avail;
   if (!Number.isFinite(used)) return 0;
   return Math.max(0, Math.min(1, used / reading.memTotalBytes));
@@ -429,7 +454,7 @@ function normalizeThresholdsForEval(t: OverloadThresholds): OverloadThresholds {
  */
 function enterReasons(reading: HostReading, t: OverloadThresholds, memoryOverloaded: boolean): OverloadReason[] {
   const reasons: OverloadReason[] = [];
-  if (t.cpuCount > 0 && Number.isFinite(reading.load15) && reading.load15 > t.cpuCount * t.enterLoadRatio) {
+  if (t.cpuCount > 0 && Number.isFinite(reading.load15) && reading.load15 > loadBar(t.cpuCount, t.enterLoadRatio)) {
     reasons.push('load');
   }
   if (memoryOverloaded) reasons.push('memory');
@@ -459,20 +484,27 @@ interface RecoveryFlags {
  * hysteresis that prevents flapping.
  */
 function recoveryFlags(reading: HostReading, t: OverloadThresholds, psi: MemoryPsi | undefined): RecoveryFlags {
+  // A dimension whose reading is present but non-finite is UNKNOWN, not cleared:
+  // one corrupt sample must not emit a false recovery edge (which would reset
+  // the reclaim strikes / arm the cooldown and suppress the next real episode).
+  // A dimension the caller did not supply at all (`undefined`) is skipped.
+  const loadValid = Number.isFinite(reading.load15);
   const loadOk = t.cpuCount <= 0
-    || !Number.isFinite(reading.load15)
-    || reading.load15 <= t.cpuCount * t.exitLoadRatio;
+    || (loadValid && reading.load15 <= loadBar(t.cpuCount, t.exitLoadRatio));
   const stallsCleared = psi !== undefined
     && psi.someAvg60 <= MEMORY_PSI_EXIT.someAvg60
     && psi.fullAvg60 <= MEMORY_PSI_EXIT.fullAvg60;
-  const memOk = memUsedFrac(reading) <= t.exitMemUsedFrac || stallsCleared;
+  const memOk = (memReadingValid(reading) && memUsedFrac(reading) <= t.exitMemUsedFrac) || stallsCleared;
   const swap = swapUsedFrac(reading);
-  const swapOk = t.enterSwapUsedFrac <= 0 || swap === undefined || swap <= t.exitSwapUsedFrac;
+  const swapPresent = reading.swapTotalBytes !== undefined || reading.swapUsedBytes !== undefined;
+  const swapOk = t.enterSwapUsedFrac <= 0
+    || (!swapPresent && swap === undefined)
+    || (swap !== undefined && swap <= t.exitSwapUsedFrac);
   const cpuOk = t.enterCpuPct === undefined
     || reading.cpuPct === undefined
-    || !Number.isFinite(reading.cpuPct)
-    || t.exitCpuPct === undefined
-    || reading.cpuPct <= t.exitCpuPct;
+    || (Number.isFinite(reading.cpuPct)
+      && t.exitCpuPct !== undefined
+      && reading.cpuPct <= t.exitCpuPct);
   return { loadOk, memOk, swapOk, cpuOk, allOk: loadOk && memOk && swapOk && cpuOk };
 }
 
@@ -706,16 +738,16 @@ const REASON_LABEL: Record<OverloadReason, string> = Object.freeze(
 
 const MAX_CARD_BROWSERS = 12;
 /**
- * Whole-card UTF-8 byte budget. Feishu rejects card messages past ~30 KB (see
- * `TURN_REPLY_CARD_MAX_BYTES` in im/lark/turn-reply-card-size.ts), and the same
- * serialized `st` is repeated inside every live button value — so the budget is
- * measured on the full card, not on one state string, and counts bytes rather
- * than code units (CJK labels expand ~3x). 28 KB leaves room for the request
- * envelope and the failure-card note.
+ * Representative receive id for the request-size ruler: same `oc_` + 32 hex
+ * length class as the real DM `ou_` owner id. The ruler includes callback
+ * marker stamping, the JSON-in-JSON `content` escaping and the request envelope,
+ * i.e. the same wire payload Feishu limits to 30 KB (see
+ * `TURN_REPLY_CARD_MAX_BYTES` in im/lark/turn-reply-card-size.ts). The same
+ * serialized `st` is repeated inside every live button, so measuring only the
+ * raw card JSON under-counts badly for multibyte labels.
  */
-const MAX_CARD_JSON_BYTES = 28_000;
+const BUDGET_PROBE_RECEIVE_ID = `oc_${'0'.repeat(32)}`;
 const MAX_NONCE_LEN = 64;
-const MAX_BUNDLE_ID_LEN = 96;
 const MAX_BROWSER_LABEL_LEN = 40;
 const MAX_HOST_LABEL_LEN = 80;
 const MAX_DETAIL_LEN = 500;
@@ -735,6 +767,18 @@ function truncateText(input: string, maxLen: number): string {
 function sanitizePlainText(input: unknown, maxLen: number): string {
   if (typeof input !== 'string') return '';
   return truncateText(stripControlChars(input), maxLen);
+}
+
+/**
+ * Callback identity (bundleId): strip control characters but NEVER truncate —
+ * the card handler matches the button value against the live configured id by
+ * exact equality, so rewriting it (or collapsing two long ids to one prefix)
+ * would produce a button that can never pass the config-drift check. The
+ * whole-card byte budget drops rows that cannot fit instead.
+ */
+function sanitizeIdentity(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  return stripControlChars(input);
 }
 
 function sanitizeLarkMdInline(input: unknown, maxLen: number): string {
@@ -906,7 +950,7 @@ function normalizeCardStateForSerialization(st: OverloadCardState): {
     for (const item of raw.browsers) {
       if (browsers.length >= MAX_CARD_BROWSERS) break;
       if (!item || typeof item !== 'object') continue;
-      const bundleId = sanitizePlainText((item as Partial<OverloadCardBrowser>).bundleId, MAX_BUNDLE_ID_LEN);
+      const bundleId = sanitizeIdentity((item as Partial<OverloadCardBrowser>).bundleId);
       if (!bundleId || seenBundleIds.has(bundleId)) continue;
       seenBundleIds.add(bundleId);
       const label = sanitizePlainText((item as Partial<OverloadCardBrowser>).label, MAX_BROWSER_LABEL_LEN) || bundleId;
@@ -919,7 +963,7 @@ function normalizeCardStateForSerialization(st: OverloadCardState): {
   const rawRestarted = new Set<string>();
   if (Array.isArray(raw.restartedBrowsers)) {
     for (const id of raw.restartedBrowsers) {
-      const cleanId = sanitizePlainText(id, MAX_BUNDLE_ID_LEN);
+      const cleanId = sanitizeIdentity(id);
       if (cleanId && seenBundleIds.has(cleanId)) rawRestarted.add(cleanId);
     }
   }
@@ -1100,8 +1144,9 @@ function buildOverloadAlertCardObject(
   };
 
   let card = assemble();
+  let requestBytes = turnReplyCardRequestBytes(JSON.stringify(card), BUDGET_PROBE_RECEIVE_ID);
   while (
-    Buffer.byteLength(JSON.stringify(card), 'utf8') > MAX_CARD_JSON_BYTES
+    requestBytes > TURN_REPLY_CARD_MAX_BYTES
     && (bounded.browsers?.length ?? 0) > 0
   ) {
     const browsers = bounded.browsers!;
@@ -1113,6 +1158,7 @@ function buildOverloadAlertCardObject(
     bounded = renormalized.state;
     serializedState = renormalized.serializedState;
     card = assemble();
+    requestBytes = turnReplyCardRequestBytes(JSON.stringify(card), BUDGET_PROBE_RECEIVE_ID);
   }
   return card;
 }

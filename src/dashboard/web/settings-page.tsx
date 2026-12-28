@@ -4,6 +4,7 @@ import { DropdownMenu, FieldTitle, LoadingState, ToggleRow as BaseToggleRow, dro
 import { VcConsumerProfilesGate } from './vc-consumer-profiles-section.js';
 import { useStoreSelector, useT } from './react-hooks.js';
 import { DEFAULT_SESSION_TITLE_MODE, isSessionTitleMode, SESSION_TITLE_MODES, type SessionTitleMode } from '../../core/session-title-mode.js';
+import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from '../../core/host-overload-alert.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
@@ -2776,13 +2777,15 @@ export function HostOverloadAlertSettingsEditor(props: {
 
   const commitLoad = () => {
     const n = Number(loadDraft);
-    if (Number.isFinite(n) && n > 0 && n !== props.value.enterLoadRatio) void props.onSave({ enterLoadRatio: n });
+    if (isValidEnterLoadRatio(n) && n !== props.value.enterLoadRatio) void props.onSave({ enterLoadRatio: n });
     else setLoadDraft(String(props.value.enterLoadRatio));
   };
   const commitMem = () => {
     const pct = Number(memDraft);
-    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && pct !== storedMemPct) {
-      void props.onSave({ enterMemUsedFrac: memPctToFrac(memDraft) });
+    const frac = memPctToFrac(memDraft);
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && isValidEnterMemUsedFrac(frac)
+      && pct !== storedMemPct) {
+      void props.onSave({ enterMemUsedFrac: frac });
     } else {
       setMemDraft(String(storedMemPct));
     }

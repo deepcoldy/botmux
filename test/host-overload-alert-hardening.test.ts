@@ -22,6 +22,12 @@ import {
   type OverloadState,
   type OverloadThresholds,
 } from '../src/core/host-overload-alert.js';
+import {
+  TURN_REPLY_CARD_MAX_BYTES,
+  turnReplyCardRequestBytes,
+} from '../src/im/lark/turn-reply-card-size.js';
+import { evaluateHostPressure } from '../src/core/host-pressure-reclaim.js';
+import { normalizeGlobalConfig } from '../src/global-config.js';
 
 const GB = 1024 * 1024 * 1024;
 
@@ -132,27 +138,22 @@ describe('evaluateOverload — wall-clock rollback and non-finite timestamp resi
 });
 
 describe('evaluateOverload — corrupted NaN/Infinity readings and malformed PSI', () => {
-  it('recovers cleanly instead of deadlocking when memTotalBytes is NaN/Infinity', () => {
-    const overloaded: OverloadState = { overloaded: true, lastEnteredAlertAt: 1_000 };
-    const r1 = evaluateOverload(
-      overloaded,
-      { load15: 1, memTotalBytes: Number.NaN, memFreeBytes: 1 },
-      thresholds(),
-      2_000,
-    );
-    expect(r1.nextState.overloaded).toBe(false);
-    expect(r1.action?.kind).toBe('recovered');
-    expect(r1.action?.metrics.memUsedFrac).toBe(0);
+  it('holds the overloaded episode on invalid memory bytes instead of a false recovery, then recovers on valid data', () => {
+    const overloaded: OverloadState = { overloaded: true, lastEnteredAlertAt: 1_000, enterAnnounced: true };
+    const badMem: HostReading = { load15: 1, memTotalBytes: Number.NaN, memFreeBytes: 1 };
+    const r1 = evaluateOverload(overloaded, badMem, thresholds(), 2_000);
+    expect(r1.nextState.overloaded).toBe(true);
+    expect(r1.action).toBeUndefined();
+    expect(r1.nextState.lastEnteredAlertAt).toBe(1_000);
 
-    const r2 = evaluateOverload(
-      overloaded,
-      { load15: 1, memTotalBytes: Number.POSITIVE_INFINITY, memFreeBytes: 1 },
-      thresholds(),
-      3_000,
-    );
-    expect(r2.nextState.overloaded).toBe(false);
-    expect(r2.action?.kind).toBe('recovered');
-    expect(r2.action?.metrics.memUsedFrac).toBe(0);
+    const r2 = evaluateOverload(overloaded, { ...badMem, memTotalBytes: Number.POSITIVE_INFINITY }, thresholds(), 3_000);
+    expect(r2.nextState.overloaded).toBe(true);
+    expect(r2.action).toBeUndefined();
+
+    // The unknown sample must not permanently deadlock: a valid healthy read recovers.
+    const recovered = evaluateOverload(r1.nextState, healthy({ load15: 1 }), thresholds(), 4_000);
+    expect(recovered.nextState.overloaded).toBe(false);
+    expect(recovered.action?.kind).toBe('recovered');
   });
 
   it('falls back to finite memFreeBytes when memAvailableBytes is NaN', () => {
@@ -168,7 +169,7 @@ describe('evaluateOverload — corrupted NaN/Infinity readings and malformed PSI
     expect(res.action?.metrics.memUsedFrac).toBeCloseTo(15 / 16, 6);
   });
 
-  it('degrades non-finite load15, swap, and cpuPct without false alarms or recovery deadlocks', () => {
+  it('treats non-finite load15/swap/cpuPct as unknown (hold, no false enter or recovery edge)', () => {
     const badReading: HostReading = {
       load15: Number.NaN,
       memTotalBytes: 16 * GB,
@@ -184,15 +185,18 @@ describe('evaluateOverload — corrupted NaN/Infinity readings and malformed PSI
     expect(stayHealthy.nextState.overloaded).toBe(false);
     expect(stayHealthy.action).toBeUndefined();
 
-    // Overloaded state recovers cleanly and emits finite normalized metrics.
-    const overloaded: OverloadState = { overloaded: true, lastEnteredAlertAt: 1_000 };
-    const recovered = evaluateOverload(overloaded, badReading, t, 2_000);
+    // Overloaded state HOLDS on the corrupt sample instead of emitting a false
+    // recovered edge (which would reset reclaim strikes and arm the cooldown).
+    const overloaded: OverloadState = { overloaded: true, lastEnteredAlertAt: 1_000, enterAnnounced: true };
+    const held = evaluateOverload(overloaded, badReading, t, 2_000);
+    expect(held.nextState.overloaded).toBe(true);
+    expect(held.action).toBeUndefined();
+    expect(held.nextState.lastEnteredAlertAt).toBe(1_000);
+
+    // A valid healthy sample still clears the episode.
+    const recovered = evaluateOverload(held.nextState, healthy({ load15: 1 }), t, 3_000);
     expect(recovered.nextState.overloaded).toBe(false);
     expect(recovered.action?.kind).toBe('recovered');
-    expect(recovered.action?.metrics.load15).toBe(0);
-    expect(recovered.action?.metrics.loadPerCpu).toBe(0);
-    expect(recovered.action?.metrics.swapUsedFrac).toBeUndefined();
-    expect(recovered.action?.metrics.cpuPct).toBeUndefined();
   });
 
   it('ignores malformed PSI objects (NaN/Infinity/negative) without setting hadMemoryPsi latch', () => {
@@ -227,10 +231,21 @@ describe('evaluateOverload — corrupted NaN/Infinity readings and malformed PSI
 });
 
 describe('threshold validation and strict hysteresis invariants', () => {
-  it('rejects non-finite cpuCount, huge enterLoadRatio, and subnormal tiny enter values', () => {
-    expect(isValidEnterLoadRatio(5e-324)).toBe(false);
-    expect(isValidEnterLoadRatio(1e308)).toBe(false);
-    expect(isValidEnterMemUsedFrac(5e-324)).toBe(false);
+  it('keeps the released positive-finite range (config layer consistency) and derives strict exits for degenerate values', () => {
+    // The released config/Dashboard range was any finite positive ratio /
+    // mem fraction in (0,1]; tightening it would silently make saved values
+    // fall back to defaults, so the runtime shares that exact range.
+    expect(isValidEnterLoadRatio(1e-7)).toBe(true);
+    expect(isValidEnterLoadRatio(10_000_000)).toBe(true);
+    expect(isValidEnterLoadRatio(5e-324)).toBe(true);
+    expect(isValidEnterLoadRatio(1e308)).toBe(true);
+    expect(isValidEnterLoadRatio(0)).toBe(false);
+    expect(isValidEnterLoadRatio(-1)).toBe(false);
+    expect(isValidEnterLoadRatio(Number.NaN)).toBe(false);
+    expect(isValidEnterMemUsedFrac(1e-7)).toBe(true);
+    expect(isValidEnterMemUsedFrac(5e-324)).toBe(true);
+    expect(isValidEnterMemUsedFrac(0)).toBe(false);
+    expect(isValidEnterMemUsedFrac(1.01)).toBe(false);
 
     const t = computeOverloadThresholds({
       cpuCount: Number.POSITIVE_INFINITY,
@@ -241,17 +256,25 @@ describe('threshold validation and strict hysteresis invariants', () => {
     });
     expect(Number.isFinite(t.cpuCount)).toBe(true);
     expect(t.cpuCount).toBe(1);
-    expect(t.enterLoadRatio).toBe(DEFAULT_OVERLOAD_THRESHOLDS.enterLoadRatio);
-    expect(t.enterMemUsedFrac).toBe(DEFAULT_OVERLOAD_THRESHOLDS.enterMemUsedFrac);
+    expect(t.enterLoadRatio).toBe(5e-324);
+    expect(t.enterMemUsedFrac).toBe(5e-324);
+    // 0.95 * subnormal rounds back to enter, so deriveStrictExit falls back to 0.
+    expect(t.exitLoadRatio).toBe(0);
+    expect(t.exitMemUsedFrac).toBe(0);
     expect(t.exitLoadRatio).toBeLessThan(t.enterLoadRatio);
     expect(t.exitMemUsedFrac).toBeLessThan(t.enterMemUsedFrac);
 
+    // Huge ratios never poison comparisons with Infinity: the state machine
+    // clamps the load bar to MAX_VALUE and a finite host load simply never trips.
     const tOverflow = computeOverloadThresholds({
       cpuCount: 1e12,
       env: { enterLoadRatio: '1e308' },
     });
-    expect(Number.isFinite(tOverflow.cpuCount * tOverflow.enterLoadRatio)).toBe(true);
+    expect(tOverflow.enterLoadRatio).toBe(1e308);
     expect(tOverflow.exitLoadRatio).toBeLessThan(tOverflow.enterLoadRatio);
+    const overflowRead: HostReading = { load15: 1e6, memTotalBytes: 16 * GB, memFreeBytes: 12 * GB };
+    const noTrip = evaluateOverload(INITIAL_OVERLOAD_STATE, overflowRead, tOverflow, 1_000);
+    expect(noTrip.nextState.overloaded).toBe(false);
   });
 
   it('derives strict exitCpuPct when direct callers pass enterCpuPct without exitCpuPct', () => {
@@ -307,7 +330,10 @@ describe('overload card bounding, deduplication, and payload budget', () => {
     metrics: { load15: 6.9, loadPerCpu: 0.57, cpuCount: 12, memUsedFrac: 0.99 },
   };
 
-  it('caps browser buttons and keeps total card JSON well under Feishu 30 KB limit for 80 browsers', () => {
+  const requestBytes = (json: string) =>
+    turnReplyCardRequestBytes(json, `oc_${'0'.repeat(32)}`);
+
+  it('caps browser buttons and keeps the REQUEST-level payload within Feishu 30 KB for 80 browsers', () => {
     const many: OverloadCardBrowser[] = Array.from({ length: 80 }, (_, i) => ({
       bundleId: `com.browser.app${i}`,
       label: `Browser${i}`,
@@ -315,7 +341,7 @@ describe('overload card bounding, deduplication, and payload budget', () => {
     }));
     const st = initialOverloadCardState(sampleAction, { stopped: 3, idle: 4 }, 'nonce-80', many);
     const json = buildOverloadAlertCard(st);
-    expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(28_000);
+    expect(requestBytes(json)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
 
     const card = JSON.parse(json);
     const btns = card.elements.flatMap((e: any) => (e.tag === 'action' ? e.actions : []));
@@ -330,9 +356,9 @@ describe('overload card bounding, deduplication, and payload budget', () => {
     expect(parsedState.browsers.length).toBe(restartBtns.length);
   });
 
-  it('bounds the WHOLE card by UTF-8 bytes when labels are multibyte and many rows survive', () => {
-    // 12 rows with 40 CJK chars each inflate UTF-8 bytes ~3x; a char-count state
-    // budget alone leaves the repeated per-button `st` copies over Feishu's 30 KB.
+  it('bounds the whole REQUEST payload by bytes when labels are multibyte and many rows survive', () => {
+    // 12 rows with 40 CJK chars each inflate UTF-8 bytes ~3x; a raw-card or
+    // character-count budget alone misses marker/escaping/envelope overhead.
     const cjkLabel = '中'.repeat(40);
     const many: OverloadCardBrowser[] = Array.from({ length: 80 }, (_, i) => ({
       bundleId: `com.${'a'.repeat(30)}.${i}`,
@@ -341,7 +367,7 @@ describe('overload card bounding, deduplication, and payload budget', () => {
     }));
     const st = initialOverloadCardState(sampleAction, { stopped: 3, idle: 4 }, 'nonce-80-cjk', many);
     const json = buildOverloadAlertCard(st, '主'.repeat(80));
-    expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(28_000);
+    expect(requestBytes(json)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
 
     const card = JSON.parse(json);
     const btns = card.elements.flatMap((e: any) => (e.tag === 'action' ? e.actions : []));
@@ -355,7 +381,59 @@ describe('overload card bounding, deduplication, and payload budget', () => {
 
     // The failure card appends an extra note; it must stay within budget too.
     const failJson = buildOverloadBrowserFailureCard(st, cjkLabel, '失败'.repeat(200), '主'.repeat(80));
-    expect(Buffer.byteLength(failJson, 'utf8')).toBeLessThan(28_000);
+    expect(requestBytes(failJson)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it('uses the request-level ruler for the 12-row CJK counterexample (24-char ids, 16-char labels)', () => {
+    // Exact shape from the independent review: raw card can sit under a naive
+    // 28 KB cap while the real create request exceeds the 30 KB wire budget.
+    const browsers: OverloadCardBrowser[] = Array.from({ length: 12 }, (_, i) => ({
+      bundleId: (`com.example.app${i}` + 'x'.repeat(24)).slice(0, 24),
+      label: '中'.repeat(16),
+      memMB: 2048,
+    }));
+    const st = initialOverloadCardState(sampleAction, { stopped: 3, idle: 4 }, 'nonce-req', browsers);
+    const json = buildOverloadAlertCard(st);
+    expect(requestBytes(json)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const card = JSON.parse(json);
+    const btns = card.elements.flatMap((e: any) => (e.tag === 'action' ? e.actions : []));
+    const restartBtns = btns.filter((b: any) => b.value?.action === OVERLOAD_ACTION_RESTART_BROWSER);
+    expect(restartBtns.length).toBeGreaterThan(0);
+    const cleanBtn = btns.find((b: any) => b.value?.action === OVERLOAD_ACTION_CLEAN_STOPPED);
+    const parsed = JSON.parse(cleanBtn.value.st);
+    expect(parsed.browsers.length).toBe(restartBtns.length);
+
+    const failJson = buildOverloadBrowserFailureCard(st, '中'.repeat(16), '重启失败'.repeat(40));
+    expect(requestBytes(failJson)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+  });
+
+  it('preserves long bundleId identity instead of truncating/merging callback targets', () => {
+    const prefix = 'com.example.long.bundle.identifier.' + 'x'.repeat(80);
+    const id1 = `${prefix}AAA`;
+    const id2 = `${prefix}BBB`;
+    expect(id1.length).toBeGreaterThan(96);
+    expect(id2.length).toBeGreaterThan(96);
+    const browsers: OverloadCardBrowser[] = [
+      { bundleId: id1, label: 'First', memMB: 100 },
+      { bundleId: id2, label: 'Second', memMB: 100 },
+    ];
+    const st = initialOverloadCardState(sampleAction, { stopped: 1, idle: 1 }, 'nonce-long', browsers);
+    const json = buildOverloadAlertCard(st);
+    const card = JSON.parse(json);
+    const btns = card.elements.flatMap((e: any) => (e.tag === 'action' ? e.actions : []));
+    const restartBtns = btns.filter((b: any) => b.value?.action === OVERLOAD_ACTION_RESTART_BROWSER);
+    expect(restartBtns).toHaveLength(2);
+    const buttonIds = restartBtns.map((b: any) => b.value.bundleId);
+    expect(buttonIds).toEqual([id1, id2]);
+
+    // Exact-match the way card-handler config-drift validation does.
+    const embedded = JSON.parse(restartBtns[0].value.st);
+    for (const btn of restartBtns) {
+      const target = embedded.browsers.find((b: OverloadCardBrowser) => b.bundleId === btn.value.bundleId);
+      expect(target).toBeDefined();
+      expect(target?.bundleId).toBe(btn.value.bundleId);
+    }
+    expect(requestBytes(json)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
   });
 
   it('deduplicates browsers by bundleId and trims worst-case max-length entries within budget', () => {
@@ -372,7 +450,7 @@ describe('overload card bounding, deduplication, and payload budget', () => {
     st.restartedBrowsers = ['com.dup.Browser', 'com.dup.Browser', 'com.nonexistent.App'];
 
     const json = buildOverloadAlertCard(st, 'h'.repeat(300));
-    expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(28_000);
+    expect(requestBytes(json)).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
 
     const card = JSON.parse(json);
     const btns = card.elements.flatMap((e: any) => (e.tag === 'action' ? e.actions : []));
@@ -501,5 +579,82 @@ describe('isOverloadAlertTarget — fail-closed blank/empty and nullish self han
     expect(isOverloadAlertTarget({ enabled: true, targetBotAppId: 'cli_a' }, null as any)).toBe(false);
     expect(isOverloadAlertTarget({ enabled: true, targetBotAppId: 'cli_a' }, undefined as any)).toBe(false);
     expect(isOverloadAlertTarget({ enabled: true, targetBotAppId: 'cli_a' }, { larkAppId: undefined as any })).toBe(false);
+  });
+});
+
+describe('host-pressure reclaim — corrupt CPU sample must not fake recovery or reset strikes/cooldown', () => {
+  const GB = 1024 * 1024 * 1024;
+  const thresholdsForCpu = computeOverloadThresholds({ cpuCount: 10 });
+  const hpConfig = {
+    enabled: true,
+    afterSamples: 3,
+    cooldownMinutes: 10,
+    maxSuspendsPerPass: 16,
+    enterCpuPercent: 85,
+    exitCpuPercent: 70,
+  };
+  const cpuReading = (cpuPct: number) => ({
+    load15: 1,
+    memTotalBytes: 16 * GB,
+    memFreeBytes: 12 * GB,
+    cpuPct,
+  });
+
+  it('holds the episode on NaN cpuPct and keeps strikes/cooldown intact, then reclaims on real CPU', () => {
+    let state: any = {
+      overloadState: INITIAL_OVERLOAD_STATE,
+      strikes: 0,
+      cooldownUntil: 0,
+    };
+    let r = evaluateHostPressure(state, cpuReading(95) as any, hpConfig as any, 1_000, thresholdsForCpu);
+    expect(r.overloaded).toBe(true);
+    expect(r.strikes).toBe(1);
+    state = r.state;
+
+    // Corrupt sample: no recovery edge, strikes not reset, no cooldown armed.
+    r = evaluateHostPressure(state, cpuReading(Number.NaN) as any, hpConfig as any, 2_000, thresholdsForCpu);
+    expect(r.overloaded).toBe(true);
+    expect(r.strikes).toBe(2);
+    expect(r.state.cooldownUntil).toBe(0);
+    expect(r.state.overloadState.overloaded).toBe(true);
+    state = r.state;
+
+    // Three consecutive real overloaded samples after the corruption reclaim.
+    r = evaluateHostPressure(state, cpuReading(95) as any, hpConfig as any, 3_000, thresholdsForCpu);
+    expect(r.strikes).toBe(3);
+    expect(r.shouldReclaim).toBe(true);
+
+    // A genuinely healthy sample still ends the episode and arms the cooldown.
+    const recovered = evaluateHostPressure(
+      { ...r.state, strikes: 4 },
+      cpuReading(10) as any,
+      hpConfig as any,
+      4_000,
+      thresholdsForCpu,
+    );
+    expect(recovered.overloaded).toBe(false);
+    expect(recovered.strikes).toBe(0);
+    expect(recovered.state.cooldownUntil).toBe(4_000 + 10 * 60_000);
+  });
+});
+
+describe('threshold config/runtime single source of truth', () => {
+  it('normalizes and keeps exactly the enter values the daemon resolver accepts', () => {
+    const cases: Array<[string, number, 'enterLoadRatio' | 'enterMemUsedFrac']> = [
+      ['enterLoadRatio', 1e-7, 'enterLoadRatio'],
+      ['enterLoadRatio', 10_000_000, 'enterLoadRatio'],
+      ['enterMemUsedFrac', 1e-7, 'enterMemUsedFrac'],
+    ];
+    for (const [key, value, resolverKey] of cases) {
+      const cfg = normalizeGlobalConfig({ hostOverloadAlert: { enabled: true, [key]: value } });
+      const saved = (cfg as any).hostOverloadAlert?.[key];
+      expect(saved).toBe(value);
+      const resolved = computeOverloadThresholds({
+        cpuCount: 10,
+        configEnterLoadRatio: (cfg as any).hostOverloadAlert?.enterLoadRatio,
+        configEnterMemUsedFrac: (cfg as any).hostOverloadAlert?.enterMemUsedFrac,
+      });
+      expect(resolved[resolverKey]).toBe(value);
+    }
   });
 });
