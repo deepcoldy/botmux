@@ -515,6 +515,21 @@ describe('Journal symlink/non-regular file defense on save compilers', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('reads the journal through the verified fd and keeps corruption errors distinct from file-type errors', () => {
+    const root = fresh('v3-mat-journal-corrupt-');
+    try {
+      const runDir = seedSucceededAdHocRun(root, 'corrupt-run', { skipJournal: true });
+      writeFileSync(
+        join(runDir, 'journal.ndjson'),
+        `${JSON.stringify({ type: 'runStarted', runId: 'corrupt-run' })}\n{not json}\n`,
+      );
+      expect(() => compileSavedWorkflowFromRun(runDir)).toThrow(/v3 journal corrupted/);
+      expect(() => compileDashboardSavedWorkflowFromRun(runDir)).toThrow(/v3 journal corrupted/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Runtime-revised run botSnapshots validation', () => {

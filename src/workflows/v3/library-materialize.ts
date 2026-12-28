@@ -37,7 +37,7 @@ import {
   parseFrozenBotSnapshots,
   serializeFrozenBotSnapshots,
 } from './bot-resolve.js';
-import { readJournal } from './journal.js';
+import { parseJournalText, readJournal } from './journal.js';
 import { loadEffectiveV3Dag, snapshotForSelector, v3ApprovedBotScope } from './dag-revision.js';
 import { materialize } from './state.js';
 import { validateSpec } from './spec.js';
@@ -220,41 +220,19 @@ function readRegularFileNoFollow(filePath: string, label = basename(filePath)): 
 }
 
 function readRegularJournalForSave(journalPath: string): ReturnType<typeof readJournal> {
-  let stat;
+  // Read from the same validated fd: reopening by path after the lstat/open
+  // checks would reopen the check→read TOCTOU window (symlink/FIFO swap).
+  let bytes: Buffer;
   try {
-    stat = lstatSync(journalPath);
+    bytes = readRegularFileNoFollow(journalPath, 'journal.ndjson');
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.startsWith('journal.ndjson is missing or unreadable:')) {
       throw new Error('cannot save workflow: source run has not started');
     }
-    throw err;
+    throw new Error(`cannot save workflow: ${message}`);
   }
-  if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new Error('cannot save workflow: journal.ndjson must be a regular file');
-  }
-  let fd: number | undefined;
-  try {
-    fd = openSync(
-      journalPath,
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
-    );
-    const st = fstatSync(fd);
-    if (!st.isFile() || st.dev !== stat.dev || st.ino !== stat.ino) {
-      throw new Error('cannot save workflow: journal.ndjson must be a regular file');
-    }
-  } catch (err) {
-    if (err instanceof Error && err.message === 'cannot save workflow: journal.ndjson must be a regular file') {
-      throw err;
-    }
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT') throw new Error('cannot save workflow: source run has not started');
-    throw new Error(`cannot save workflow: journal.ndjson must be a regular file (${code ?? String(err)})`);
-  } finally {
-    if (fd !== undefined) {
-      try { closeSync(fd); } catch { /* best effort */ }
-    }
-  }
-  return readJournal(journalPath);
+  return parseJournalText(bytes.toString('utf-8'), journalPath, true);
 }
 
 function cloneNodes(nodes: V3Node[]): V3Node[] {
