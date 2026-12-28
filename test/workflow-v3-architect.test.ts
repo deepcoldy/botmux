@@ -16,7 +16,9 @@ import {
   type BotSnapshot,
   type Manifest,
   type RunNode,
+  type RunNodeRequest,
 } from '../src/workflows/v3/contract.js';
+import { validateManifest } from '../src/workflows/v3/manifest.js';
 import { createEphemeralPool } from '../src/workflows/v3/ephemeral-pool.js';
 import { hostApproveSpec, hostArchitect, hostNew, hostSpecFinalize, type ArchitectDeps } from '../src/workflows/v3/host.js';
 import { DagValidationError } from '../src/workflows/v3/dag.js';
@@ -102,6 +104,20 @@ describe('buildArchitectGoal', () => {
     expect(goal).toContain('"output": "<stable-output-key>"');
     expect(goal).toContain('Do not emit legacy `select.name` or `select.path`');
     expect(goal).toContain('artifact contract table');
+  });
+
+  it('显式要求两个产物的非空 mime，并区分 manifest 与 DAG 的 schemaVersion', () => {
+    const goal = buildArchitectGoal('/r/spec.md', '/r/spec.json');
+    // 根因：旧提示只说把 manifest 写到某个路径，没提 files[].mime 必填，
+    // 模型漏掉 mime 后整条 manifest 被拒、ok 状态又因 0 个有效文件失败。
+    expect(goal).toMatch(/non-empty `mime`/i);
+    expect(goal).toContain('application/json');
+    expect(goal).toContain('text/markdown');
+    expect(goal).toContain('"kind": "json"');
+    expect(goal).toContain('"kind": "markdown"');
+    // manifest 契约版本是 1；dag.json 的 DAG schema 才是 2，避免模型照抄。
+    expect(goal).toContain('The manifest `schemaVersion` is `1`');
+    expect(goal).toContain('"schemaVersion": 2');
   });
 });
 
@@ -209,6 +225,105 @@ describe('runArchitect', () => {
       expect(res.status).toBe('fail');
       expect(res.dagPath).toBeUndefined();
       expect(res.problems?.join('\n')).toMatch(/must stay inside outputDir|does not exist|bytes mismatch/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** Run the real architect runner over a fake worker and capture the
+   *  request plus the two products the worker writes. */
+  async function runCapturingGoal() {
+    const dir = mkdtempSync(join(tmpdir(), 'v3-architect-contract-'));
+    const specPath = join(dir, 'spec.md');
+    const specJsonPath = join(dir, 'spec.json');
+    writeFileSync(specPath, '# Spec');
+    writeFileSync(specJsonPath, '{}');
+    const attempt = allocateArchitectAttempt(dir);
+    let req: RunNodeRequest | undefined;
+    const products: Manifest['files'] = [];
+    const runNode: RunNode = async (request) => {
+      req = request;
+      products.push(
+        writeProduct(request.outputDir, 'dag.json', JSON.stringify({ schemaVersion: 2, runId: 'x', nodes: [] })),
+        writeProduct(request.outputDir, 'architect-notes.md', '# Notes'),
+      );
+      writeManifest(request, {
+        schemaVersion: 1,
+        status: 'ok',
+        summary: 'architect ok',
+        files: products,
+      });
+      return { status: 'ok', manifestPath: request.env[GOAL_ENV.MANIFEST_PATH]! };
+    };
+    const result = await runArchitect({
+      runId: 'r1',
+      runDir: dir,
+      attempt,
+      specPath,
+      specJsonPath,
+      botSnapshot: BOT,
+      runNode,
+    });
+    return { dir, attempt, req: req!, products, result };
+  }
+
+  it('renders the complete manifest contract into goal.txt and req.node.goal', async () => {
+    const { dir, attempt, req, result } = await runCapturingGoal();
+    try {
+      expect(result.status).toBe('ok');
+      const goalFile = readFileSync(join(attempt.attemptDir, 'goal.txt'), 'utf8');
+      // 与 manifest.ts 校验项一一对应的必填字段，以及两个产物的具体 mime。
+      for (const fragment of [
+        '"schemaVersion": 1',
+        '"status": "ok" | "fail"',
+        '"files"',
+        '"name"',
+        '"path"',
+        '"kind"',
+        '"bytes"',
+        '"sha256"',
+        '"mime"',
+        'application/json',
+        'text/markdown',
+        '"kind": "json"',
+        '"kind": "markdown"',
+      ]) {
+        expect(goalFile, fragment).toContain(fragment);
+      }
+      // manifest schemaVersion 恒为 1；dag.json 的 DAG schema 才是 2。
+      expect(goalFile).toContain('"schemaVersion": 2');
+      expect(req.node.goal).toBe(goalFile);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('the manifest shape the goal mandates validates, while missing mime is rejected', async () => {
+    const { dir, req, products } = await runCapturingGoal();
+    try {
+      const accepted = await validateManifest(
+        { schemaVersion: 1, status: 'ok', summary: 'ok', files: products },
+        req.outputDir,
+      );
+      expect(accepted.status).toBe('ok');
+      expect(accepted.files.map((file) => [file.path, file.mime])).toEqual([
+        ['dag.json', 'application/json'],
+        ['architect-notes.md', 'text/markdown'],
+      ]);
+
+      // 回归：旧提示未要求 mime，模型写出的这种 manifest 必须被严格拒绝，
+      // 同时还会连带报 status "ok" requires at least one file。
+      const withoutMime = products.map(({ name, path, kind, bytes, sha256 }) => ({
+        name,
+        path,
+        kind,
+        bytes,
+        sha256,
+      }));
+      await expect(validateManifest(
+        { schemaVersion: 1, status: 'ok', summary: 'bad', files: withoutMime },
+        req.outputDir,
+      )).rejects.toThrow(/files\[0\]\.mime must be a non-empty string/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
