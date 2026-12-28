@@ -53,7 +53,7 @@ export interface OwnerPlatformSendInput {
   target: OwnerPlatformSendTarget;
   /** Unsigned body, or an already-signed body for an idempotent upstream caller. */
   text: string;
-  personalPost?: { chatIds?: readonly string[] };
+  personalPost?: { chatIds?: readonly string[]; journaled?: boolean };
   /** Configured signature; non-empty values switch to a rich-post quote block. */
   ownerSendSignature?: string;
   /** Explicit mentions. Human open_id values are converted first; bot names are
@@ -721,6 +721,12 @@ async function sendOwnerTextViaPlatformInner(
   if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
   // Human ID mapping and bot pagination can all yield while live authority or
   // request cancellation changes. This is the final synchronous pre-POST fence.
+  if (Date.now() >= deadlineAt) {
+    return { ok: false, code: 'steward_send_timeout', providerAttempted: false };
+  }
+  if (input.signal?.aborted) {
+    return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
+  }
   const requestIdentity: OutputProviderRequestIdentity = {
     provider: 'lark-send-as-user',
     providerUuid: uuid,
@@ -733,12 +739,6 @@ async function sendOwnerTextViaPlatformInner(
     // outcome. Preserve them so the worker can fail closed as delivery_uncertain.
     if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
     return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false };
-  }
-  if (Date.now() >= deadlineAt) {
-    return { ok: false, code: 'steward_send_timeout', providerAttempted: false };
-  }
-  if (input.signal?.aborted) {
-    return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
   }
   if (input.personalPost) {
     try {
@@ -782,7 +782,7 @@ async function sendOwnerTextViaPlatformInner(
     return providerFailure('lark_send_network');
   }
   // A provider response body can contain unrelated sensitive data; only status,
-  // a whitelisted transient business code and the structured message id cross
+  // a validated numeric business code and the structured message id cross
   // this boundary. Check the business code before HTTP status so legacy
   // frequency-control responses carried as HTTP 400 remain retryable.
   const rec = response.json && typeof response.json === 'object' && !Array.isArray(response.json)
@@ -793,11 +793,17 @@ async function sendOwnerTextViaPlatformInner(
     return providerFailure(`lark_send_transient_${businessCode}`);
   }
   if (response.status < 200 || response.status >= 300) return providerFailure(`lark_send_http_${response.status}`);
-  if (rec.code !== 0) return providerFailure('lark_send_rejected');
+  if (rec.code !== 0) {
+    // Only the non-replaying bridge journal retains a numeric rejection code.
+    // Other callers depend on the exact terminal error class.
+    const code = typeof rec.code === 'number' || typeof rec.code === 'string' ? String(rec.code) : '';
+    return providerFailure(input.personalPost?.journaled && /^-?\d{1,12}$/.test(code)
+      ? 'lark_send_rejected_' + code : 'lark_send_rejected');
+  }
   const data = rec.data && typeof rec.data === 'object' && !Array.isArray(rec.data)
     ? rec.data as Record<string, unknown>
     : {};
-  if (typeof data.message_id !== 'string' || !data.message_id) return providerFailure('lark_invalid_response');
+  if (typeof data.message_id !== 'string' || !data.message_id.trim()) return providerFailure('lark_invalid_response');
   const openMessageId = data.open_message_id;
   return {
     ok: true, messageId: data.message_id,

@@ -1,11 +1,13 @@
 import type { LarkCapabilitiesProbe } from '../platform/lark-capabilities-client.js';
 import {
+  effectivePersonalSubstituteTriggerPrefixes,
   personalSubstituteInboundTransport,
   personalSubstituteTransport,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 import type { ImUserBridgeGateway } from './plugins/im-user-bridge/gateway.js';
 import type {
+  ImUserBridgeEffectivePolicy,
   ImUserBridgeInboundMessage,
   ImUserBridgeInboundPollRequest,
   ImUserBridgeInboundPollResponse,
@@ -26,24 +28,39 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
     readonly id: string,
     private readonly gateway: ImUserBridgeGateway,
     private readonly enabledPluginIds: readonly string[],
+    private readonly effectivePolicy?: ImUserBridgeEffectivePolicy,
   ) {}
 
-  static async select(gateway: ImUserBridgeGateway, enabled: readonly string[], config: Selection, signal: AbortSignal) {
+  static async select(gateway: ImUserBridgeGateway, enabled: readonly string[], config: PersonalSubstituteGlobalConfig, signal: AbortSignal) {
     const snapshot = await gateway.probeStatus('lark', enabled, { signal });
     const requireSend = personalSubstituteTransport(config) === 'plugin';
     const ready = snapshot.bridges.filter(entry => enabled.includes(entry.pluginId) && entry.ready && entry.authenticated
       && entry.capabilities.includes('inbound') && (!requireSend || entry.capabilities.includes('send')));
     if (ready.length !== 1) return { count: ready.length };
-    return { count: 1, source: new PluginInboundSource(ready[0].pluginId, gateway, enabled) };
+    return { count: 1, source: new PluginInboundSource(ready[0].pluginId, gateway, enabled,
+      ready[0].policy ? inboundPolicy(config) : undefined) };
   }
 
   async poll(request: ImUserBridgeInboundPollRequest, signal: AbortSignal) {
-    const outcome = await this.gateway.pollInbound('lark', request, {
+    const outcome = await this.gateway.pollInbound('lark', this.effectivePolicy ? { ...request, effectivePolicy: this.effectivePolicy } : request, {
       enabledPluginIds: this.enabledPluginIds, bridgePluginId: this.id, signal,
     });
     if (!outcome.ok) throw new Error(outcome.code);
     return outcome.result;
   }
+}
+
+export function inboundPolicy(config: Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId'>): ImUserBridgeEffectivePolicy {
+  const openIds = (ids: string[] = []) => ids.filter(id => /^oc_[\w-]{1,251}$/.test(id));
+  const groupScope = config.chatScope === 'allowlist' ? 'allowlist' : 'all_internal';
+  return {
+    version: 1,
+    groupScope: config.enableGroup === false ? 'disabled' : groupScope,
+    dmScope: config.enableDm === false ? 'disabled'
+      : (!config.dmScope || config.dmScope === 'inherit') && groupScope === 'allowlist' ? 'allowlist' : config.dmScope ?? 'inherit',
+    allowChatIds: openIds(config.chats), excludeChatIds: openIds(config.excludedChats),
+    triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(config),
+  };
 }
 
 export class PlatformReadInboundSource implements PersonalSubstituteInboundSource {

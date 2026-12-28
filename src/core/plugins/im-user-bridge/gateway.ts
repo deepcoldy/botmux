@@ -90,6 +90,7 @@ export interface ImUserBridgeProbeEntry {
   authenticated: boolean;
   capabilities: PluginImUserBridgeCapability[];
   features?: ImUserBridgeFeatures;
+  policy?: import('./protocol.js').ImUserBridgeInboundPolicy;
   /** Confirmed `#/plugins/...` route only when the plugin declares a dashboard entry. */
   dashboardRoute?: string;
   reason?: string | null;
@@ -123,7 +124,7 @@ export type ImUserBridgeSendOutcome =
     };
 
 export type ImUserBridgeReactOutcome =
-  | { ok: true; status: 200; pluginId: string }
+  | { ok: true; status: 200; pluginId: string; reactionId?: string }
   | { ok: false; status: number; code: string; message: string; pluginId?: string; candidates?: string[] };
 
 export interface ImUserBridgeOperationOptions {
@@ -630,6 +631,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         authenticated: status.authenticated,
         capabilities: status.capabilities ?? declaredCaps,
         ...(status.features ? { features: status.features } : {}),
+        ...(status.policy ? { policy: status.policy } : {}),
         ...(status.reason !== undefined ? { reason: status.reason } : {}),
         ...(status.detail ? { detail: status.detail } : {}),
         ...(status.user ? { user: status.user } : {}),
@@ -1589,6 +1591,8 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       bridgePluginId?: string;
       signal?: AbortSignal;
       timeoutMs?: number;
+      /** Distinguish cancellation during status probing from an ambiguous POST. */
+      onDispatch?: () => void;
     },
   ): Promise<ImUserBridgeReactOutcome> => {
     const budgetMs = normalizeDeadlineBudgetMs(
@@ -1657,7 +1661,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         pluginId,
       };
     }
-    if (payload.action === 'remove') {
+    if (payload.action === 'remove' || payload.turnKey !== undefined) {
       if (reactProbe.features?.react !== true) {
         return {
           ok: false,
@@ -1689,9 +1693,11 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     }
 
     // v1 already means "add" when action is absent. Keep that exact wire shape
-    // for legacy plugins; only the new remove operation needs the added field.
+    // for Dashboard callers. Turn-bound writes require explicit add/remove support.
     const { action, ...payloadWithoutAction } = payload;
-    const serialized = JSON.stringify(action === 'remove' ? payload : payloadWithoutAction);
+    const serialized = JSON.stringify(payload.turnKey !== undefined
+      ? { ...payload, action: action ?? 'add' }
+      : action === 'remove' ? payload : payloadWithoutAction);
     const bodyBytes = Buffer.byteLength(serialized);
     if (bodyBytes > requestMaxBytes) {
       return {
@@ -1717,6 +1723,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
     const { controller, cleanup } = createLinkedDeadlineController(reactBudgetMs, opts.signal);
     const secrets = [target.token];
     try {
+      opts.onDispatch?.();
       const response = await request(`http://127.0.0.1:${target.port}${reactEndpoint}`, {
         method: 'POST',
         headers: {
@@ -1793,8 +1800,8 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         };
       }
 
-      parseImUserBridgeReactResponse(parsedJson);
-      return { ok: true, status: 200, pluginId };
+      const result = parseImUserBridgeReactResponse(parsedJson, secrets);
+      return { ...result, status: 200, pluginId };
     } catch (error) {
       const code = (controller.signal.aborted || opts.signal?.aborted)
         ? 'plugin_im_user_bridge_timeout'

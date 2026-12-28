@@ -74,6 +74,7 @@ import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
 import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
 import {
+  missingSelfChat,
   normalizePersonalSubstituteConfig,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
@@ -420,6 +421,8 @@ export type ApplySettingsWriteError =
   | `personalSubstitute_${string}`
   | 'invalid_personalSubstitute'
   | 'invalid_personalSubstitute_dmScope'
+  | 'invalid_personalSubstitute_dmReplyMode'
+  | 'personalSubstitute_self_chat_required'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
   | 'invalid_codexNotifier_notifyWhen'
@@ -1146,6 +1149,7 @@ export async function applySettingsWrite(
       return { ok: false, error: reason as ApplySettingsWriteError };
     }
     const revalidate: BlockValidation<PersonalSubstituteGlobalConfig> = async next => {
+      if (missingSelfChat(next)) return { ok: false, error: 'personalSubstitute_self_chat_required' };
       if (next.targetBotAppId && deps.validatePersonalSubstituteTarget) {
         const validation = await deps.validatePersonalSubstituteTarget(next.targetBotAppId, next);
         if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };

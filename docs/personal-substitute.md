@@ -87,12 +87,16 @@
 
 - `enableGroup`：普通群与话题群，默认 `true`。
 - `enableDm` 控制真人私聊，默认 `true`，需要可用的真人私聊收件源。Bot 自身的私聊独立处理。
-- `chatScope`：`all`（默认）、`allowlist` 或 `blocklist`。
+- `chatScope` 可选 `all`（默认）、`allowlist` 或 `blocklist`。配置文件也接受 `whitelist`，读取时归一化为 `allowlist`。
+- `dmScope` 省略或设为 `inherit` 时沿用群范围。配置文件也接受 `follow_chat_scope`。设为 `allowlist` 可单独限制私聊。
+- `owner_self_only` 要求开启私聊时在 `chats` 填写本人的自聊会话 ID，并由插件核验登录本人、发送者和会话对端三者一致。只凭本人发言无法触发。本人自聊仍须使用有效前缀，无需 @自己。
+- `all_internal_human` 允许已核验的本人自聊和内部同事主动发来的问题，需要插件收件、平台发送及完整前缀。主人发给同事的消息不会触发。即使群聊未开启主客分权，同事私聊也走独立访客流程。普通只读查询可直接回答，敏感读取、写入等先向主人的 Bot 私聊发送审批卡。私聊文字 `/ok` 无效。
 - `chats`：`allowlist` 使用的会话 ID 列表。
 - `excludedChats`：硬黑名单，**永远优先于白名单**，也不能被单群 `/substitute on`、自定义恢复口令或值守模式绕过。
 - `topicGroups`：是否覆盖话题群，默认 `true`。
 - `topicActiveSessionTrigger`：已有活跃话题会话时是否仍允许个人替身触发，默认 `true`。
 - `replyMode` 可选 `thread` 或 `quote`，默认 `quote`。
+- `dmReplyMode` 单独控制私聊，可选直接发送（`plain`）、引用原消息（`quote`）或发起话题（`thread`）。省略时保留旧行为。已有真实话题沿用话题根，普通引用不会据此升级为话题。
 - `disableControlCard`：是否关闭既有替身控制卡。
 
 ## 触发规则
@@ -104,6 +108,10 @@
 ```
 
 交给模型的正文为 `这个问题怎么回答？`，不包含 `/ai`。前缀按完整首 token 匹配，`/ai` 不会匹配 `/aix` 或 `/ai-pause`。剥离只发生在模型输入车道；`/ai /stop` 不会变成管理命令。
+
+插件收件并由平台回复时，在范围内的内部群里，绑定本人可以直接发送 `/ai 问题`。Bot WS 为这类请求让路，显式 @Bot 仍按 Bot 消息处理。开放所有内部群时，其他成员须 @本人并带完整前缀。插件提供的会话范围只会进一步收窄核心策略，详见[桥接协议](plugin-im-user-bridge.md)。
+
+平台代发在发出请求前按来源消息和投递阶段记账。重放成功投递时复用已存回执。超时、断连、服务端错误或进程中断导致结果不明时，先核对原会话，系统不会自动二发或更换通道。可选的用户状态表情只撤回本轮持有回执的 `OnIt`，确认终稿送达后才标记 `DONE`。
 
 - `requireMention`：群聊是否必须 @本人，默认 `true`。设为 `false` 后可由前缀单独触发。
 - `triggerPrefixes`：默认 `['/ai', '!ai']`；Dashboard 支持逗号或空格分隔。不得与内置管理命令、`/substitute`、暂停/恢复口令冲突。**显式保存为空数组 `[]` 表示不要求触发前缀**：此时 `groupRequirePrefix` / `dmRequirePrefix` 暂不生效（偏好仍保留，重新填入前缀后自动恢复），群聊的 `requireMention`、白/黑名单、发送人过滤、关键词与在场暂停等门禁依旧生效；配置中完全省略该字段时沿用默认前缀。

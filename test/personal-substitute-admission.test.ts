@@ -11,7 +11,8 @@ import {
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
-import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+import { planPersonalReply, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
+import { tieredForScene, type PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
 
@@ -61,6 +62,7 @@ async function admit(
   const gate = vi.fn(evaluatePersonalSubstituteGate);
   const scope: Record<string, unknown> = {
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
+    tieredForScene, planPersonalReply, samePersonalTarget,
     personalSubstituteTargetIsCurrent,
     personalSubstituteInboundRoute,
     isPersonalSubstituteOwnerSender,

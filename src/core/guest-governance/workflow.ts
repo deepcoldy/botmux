@@ -22,7 +22,7 @@ export interface GuestServices {
    * The original requester or model cannot supply another thread id. */
   publicHistory?: (origin: TaskOrigin, signal: AbortSignal) => Promise<PublicMessage[]>;
   /** All three sends use provider idempotency keys. */
-  answer: (origin: TaskOrigin, text: string, key: string) => Promise<void>;
+  answer: (origin: TaskOrigin, text: string, key: string, final: boolean) => Promise<void>;
   ask: (approval: Approval) => Promise<{ card: string; dm: string }>;
   uncertain: (approval: Approval) => Promise<void>;
   timeoutMs?: number;
@@ -80,7 +80,11 @@ export class GuestWorkflow {
       return;
     }
     if (latest?.state === 'draft') {
-      await answer(origin, row.conclusion, id);
+      // A sensitive DM stays private until the owner approves. Skip the
+      // preliminary public conclusion while retaining the durable card step.
+      if (!row.drafts.length || origin.chatType !== 'p2p' || !origin.delivery?.ownerPolicy.personalBridge) {
+        await answer(origin, row.conclusion, id, row.drafts.length === 0);
+      }
       if (!ledger.answered(id, row.drafts.length > 0)) return;
     }
     this.assertCurrent(origin);

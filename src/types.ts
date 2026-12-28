@@ -302,7 +302,18 @@ export interface SubstituteOwnerTurnPolicy {
     providerChatId: string;
     openChatId?: string;
     /** Frozen at admission. Never reinterpret a delayed DM as a group reply. */
-    source?: { chatType: 'group' | 'p2p'; messageId: string; rootMessageId?: string; ownerSelfChat?: true; internal?: true };
+    source?: {
+      chatType: 'group' | 'p2p'; messageId: string; rootMessageId?: string; ownerSelfChat?: true; internal?: true;
+      chatId?: string;
+      chatMode?: 'group' | 'topic' | 'direct';
+      parentMessageId?: string;
+      threadId?: string;
+      senderOpenId?: string;
+      p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
+      replyTarget?: FrozenSessionReplyTarget;
+      /** Exact bridge that authenticated a status-eligible original question. */
+      reactionPluginId?: string;
+    };
   };
 }
 
@@ -2284,7 +2295,12 @@ export interface PersonalSubstituteTurnEvidence {
   bridge?: {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
+    reactionPluginId?: string;
     ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];
+    p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
+    threadId?: string;
+    parentMessageId?: string;
+    replyPlan?: import('./core/personal-substitute-reply-plan.js').PersonalReplyPlan;
     forwarded?: boolean;
     leadingMention?: boolean;
     chatName?: string;

@@ -9,6 +9,7 @@ import {
   type PersonalSubstituteGlobalConfig,
 } from '../global-config.js';
 import {
+  missingSelfChat,
   normalizePersonalSubstituteConfig,
 } from '../core/personal-substitute-config.js';
 import { checkPersonalSubstituteRevision } from '../core/personal-substitute-revision.js';
@@ -122,6 +123,7 @@ export async function migratePersonalSubstitute(
     ...((candidate.targets === undefined || candidate.targets.length === 0)
       ? { targets: structuredClone(target.substituteMode?.targets ?? []) } : {}),
   }, { strict: true })!;
+  if (missingSelfChat(normalized)) throw new Error('personalSubstitute_self_chat_required');
   const validation = validatePersonalSubstituteTargetBot(target, normalized);
   if (!validation.ok) throw new Error(validation.error);
   if (deps.validatePlatform && normalized.transport === 'platform') {

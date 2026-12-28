@@ -16,13 +16,15 @@ import {
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
   isPersonalSubstituteInboundTransport,
   isPersonalSubstituteDmScope,
+  isPersonalSubstituteDmReplyMode,
+  missingSelfChat,
   parsePersonalSubstitutePrefixText,
   validatePersonalSubstituteCommandConflicts,
   validPersonalSubstituteHours,
   validatePersonalSubstitutePrefixText,
   type PersonalSubstituteGlobalConfig,
 } from '../../core/personal-substitute-config.js';
-import { personalSubstituteInboundRoute } from '../../core/personal-substitute-inbound-source.js';
+import { inboundPolicy, personalSubstituteInboundRoute } from '../../core/personal-substitute-inbound-source.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../../core/owner-send-signature.js';
 import type { LarkCapabilitiesProbe } from '../../platform/lark-capabilities-client.js';
 import { botDefaultsHref } from './bot-defaults.js';
@@ -48,8 +50,9 @@ export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
   PersonalSubstituteGlobalConfig,
-  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'inboundTransport'
+  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'inboundTransport' | 'dmReplyMode'
 >> & {
+  dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'];
   inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'];
   activeHours?: PersonalSubstituteGlobalConfig['activeHours'];
   revision?: string;
@@ -71,6 +74,7 @@ export type PersonalSubstituteBridgeStatusEntry = {
   ready: boolean;
   authenticated: boolean;
   capabilities: string[];
+  policy?: import('../../core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundPolicy;
   dashboardRoute?: string;
   reason?: string;
   detail?: string;
@@ -200,6 +204,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     excludedChats: stringList(source.excludedChats),
     allowExternal: source.allowExternal === true,
     targets: parseTargets(source.targets),
+    ...(isPersonalSubstituteDmReplyMode(source.dmReplyMode) ? { dmReplyMode: source.dmReplyMode } : {}),
     replyMode: source.replyMode === 'thread' ? 'thread' : 'quote',
     topicGroups: source.topicGroups !== false,
     topicActiveSessionTrigger: source.topicActiveSessionTrigger !== false,
@@ -296,6 +301,7 @@ export function personalSubstituteConfigForSave(
     allowExternal: value.allowExternal,
     targets: normalizedTargets(value.targets),
     replyMode: value.replyMode,
+    ...(value.dmReplyMode ? { dmReplyMode: value.dmReplyMode } : {}),
     topicGroups: value.topicGroups,
     topicActiveSessionTrigger: value.topicActiveSessionTrigger,
     disableControlCard: value.disableControlCard,
@@ -459,7 +465,8 @@ export function PersonalSubstituteSettingsEditor(props: {
   disabled: boolean;
   saving: boolean;
   onSave(config: Omit<PersonalSubstituteSaveConfig, 'inboundTransport'> & {
-    inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'] | null;
+    dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'];
+  inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'] | null;
     revision?: string;
   }): Promise<void> | void;
   /** Applies the authoritative settings document returned by migration. */
@@ -547,6 +554,33 @@ export function PersonalSubstituteSettingsEditor(props: {
     return [row.key, row.autoOwnerSource, target?.openId ?? '', target?.unionId ?? '', row.resolving === true];
   }));
 
+  const requested = inboundPolicy(draft);
+  const policySummary = (p: NonNullable<PersonalSubstituteBridgeStatusEntry['policy']>) => {
+    const prefixes = requested.triggerPrefixes.filter(prefix => !p.triggerPrefixes.length || p.triggerPrefixes.includes(prefix));
+    const group = requested.groupScope === 'all_internal' ? p.groupScope : requested.groupScope;
+    let dm = requested.dmScope;
+    if (dm === 'all_internal_human' || dm === 'inherit') {
+      dm = dm === 'inherit' && p.dmScope === 'all_internal_human' ? 'disabled' : p.dmScope;
+    }
+    if (p.dmScope === 'owner_self_only' && dm !== 'disabled') dm = 'owner_self_only';
+    if (dm === 'owner_self_only' && (!p.hasSelfChat || requested.dmScope === 'inherit')) dm = 'disabled';
+    const noMatch = p.triggerPrefixes.length > 0 && !prefixes.length;
+    return tr('settings.personalSubstitutePluginPolicy', {
+      core: [requested.groupScope, requested.dmScope].join(' / '),
+      plugin: [p.groupScope, p.dmScope].join(' / '), count: p.excludedCount,
+      effective: noMatch ? 'disabled' : [group, dm].join(' / '), prefixes: prefixes.join(', ') || '—',
+    });
+  };
+  const policyWarning = (plugin: PersonalSubstituteBridgeStatusEntry) => {
+    const p = plugin.policy;
+    if (!plugin.capabilities.includes('inbound')) return false;
+    if (!p) return requested.dmScope === 'all_internal_human';
+    return (requested.dmScope === 'all_internal_human' && p.dmScope !== requested.dmScope)
+      || (requested.dmScope === 'owner_self_only' && !p.hasSelfChat)
+      || (requested.groupScope === 'all_internal' && p.groupScope !== requested.groupScope)
+      || (p.triggerPrefixes.length > 0 && (!requested.triggerPrefixes.length
+        || requested.triggerPrefixes.some(prefix => !p.triggerPrefixes.includes(prefix))));
+  };
   const pluginInbound = personalSubstituteInboundRoute(draft, 'group') === 'plugin'
     || personalSubstituteInboundRoute(draft, 'p2p') === 'plugin';
   const independentInbound = draft.transport === 'platform' && pluginInbound;
@@ -573,6 +607,7 @@ export function PersonalSubstituteSettingsEditor(props: {
               ready: item.ready === true,
               authenticated: item.authenticated === true,
               capabilities: Array.isArray(item.capabilities) ? item.capabilities.filter((v): v is string => typeof v === 'string') : [],
+              ...(item.policy && Array.isArray(item.policy.triggerPrefixes) ? { policy: item.policy } : {}),
               ...(typeof item.dashboardRoute === 'string' ? { dashboardRoute: item.dashboardRoute } : {}),
               ...(typeof item.reason === 'string' ? { reason: item.reason } : {}),
               ...(typeof item.detail === 'string' ? { detail: item.detail } : {}),
@@ -756,7 +791,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (first) patch({ activeHours: { ...hours, ...first, additional: additional.length ? additional : undefined } });
   };
   const invalidHours = !validPersonalSubstituteHours(hours);
-  const validation = invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
+  const validation = missingSelfChat(candidate) ? 'missingSelfChat' : invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
     ? 'presence'
     : !openIdsValid
       ? 'openIds'
@@ -823,7 +858,11 @@ export function PersonalSubstituteSettingsEditor(props: {
       : draft.chatScope === 'blocklist'
         ? 'settings.personalSubstituteChatScopeBlocklist'
         : draft.dmScope === 'inherit' ? 'settings.personalSubstituteChatScopeAllShort' : 'settings.personalSubstituteAllGroups'),
-    ...(draft.dmScope === 'inherit' ? [] : [tr(draft.dmScope === 'owner_self_only'
+    ...(draft.dmReplyMode ? [tr('settings.personalSubstituteDmReplyMode') + ' ' + tr(draft.dmReplyMode === 'plain'
+      ? 'settings.personalSubstituteDmPlain' : draft.dmReplyMode === 'quote'
+        ? 'settings.personalSubstituteReplyModeQuote' : 'settings.personalSubstituteReplyModeThread')] : []),
+    ...(draft.dmScope === 'inherit' ? [] : [tr(draft.dmScope === 'all_internal_human'
+      ? 'settings.personalSubstituteDmInternal' : draft.dmScope === 'owner_self_only'
       ? 'settings.personalSubstituteDmSelf' : 'settings.personalSubstituteDmAllowlist')]),
     tr(draft.requireMention && groupPrefixEffective
       ? 'settings.personalSubstituteAdvancedMentionPrefix'
@@ -1436,6 +1475,12 @@ export function PersonalSubstituteSettingsEditor(props: {
                             `${tr('settings.personalSubstituteBridgeInboundLabel')}: ${item.capabilities.includes('inbound') ? '✓' : '—'}`,
                           ].join(' · ')}
                         </span>
+                        {item.policy && <small data-testid="personal-substitute-policy">
+                          {policySummary(item.policy)}
+                        </small>}
+                        {policyWarning(item) && <small role="alert" className="hint-warn-inline" data-testid="personal-substitute-policy-warning">
+                          {tr('settings.personalSubstitutePluginPolicyWarning')}
+                        </small>}
                         {item.reason || item.detail ? <small>{item.detail || item.reason}</small> : null}
                       </li>
                     ))}
@@ -1640,10 +1685,13 @@ export function PersonalSubstituteSettingsEditor(props: {
                   if (isPersonalSubstituteDmScope(value)) patch({ dmScope: value });
                 }}>
                 <option value="inherit">{tr('settings.personalSubstituteDmInherit')}</option>
+                <option value="all_internal_human">{tr('settings.personalSubstituteDmInternal')}</option>
                 <option value="owner_self_only">{tr('settings.personalSubstituteDmSelf')}</option>
                 <option value="allowlist">{tr('settings.personalSubstituteDmAllowlist')}</option>
               </select>
-              <p className="settings-help">{tr('settings.personalSubstituteDmScopeHelp')}</p>
+              <p className="settings-help">{tr(draft.dmScope === 'all_internal_human' ? 'settings.personalSubstituteDmInternalHelp'
+                : draft.dmScope === 'inherit' && draft.chatScope === 'all' ? 'settings.personalSubstituteDmInheritHelp'
+                  : 'settings.personalSubstituteDmScopeHelp')}</p>
             </div>
             <div className="settings-field-row">
               <FieldTitle>{tr('settings.personalSubstituteReplyMode')}</FieldTitle>
@@ -1654,6 +1702,20 @@ export function PersonalSubstituteSettingsEditor(props: {
                 <option value="thread">{tr('settings.personalSubstituteReplyModeThread')}</option>
                 <option value="quote">{tr('settings.personalSubstituteReplyModeQuote')}</option>
               </select>
+            </div>
+            <div className="settings-field-row">
+              <FieldTitle>{tr('settings.personalSubstituteDmReplyMode')}</FieldTitle>
+              <select aria-label={tr('settings.personalSubstituteDmReplyMode')} data-testid="personal-substitute-dm-reply-mode"
+                value={draft.dmReplyMode ?? ''} disabled={controlsDisabled} onChange={event => {
+                  const value = event.currentTarget.value;
+                  if (isPersonalSubstituteDmReplyMode(value)) patch({ dmReplyMode: value });
+                }}>
+                {!draft.dmReplyMode && <option value="" disabled>{tr('settings.personalSubstituteDmLegacy')}</option>}
+                <option value="plain">{tr('settings.personalSubstituteDmPlain')}</option>
+                <option value="quote">{tr('settings.personalSubstituteReplyModeQuote')}</option>
+                <option value="thread">{tr('settings.personalSubstituteReplyModeThread')}</option>
+              </select>
+              <p className="settings-help">{tr('settings.personalSubstituteReplyModeHelp')}</p>
             </div>
             {listField('chats', tr('settings.personalSubstituteChats'), tr('settings.personalSubstituteChatsHelp'), 'oc_xxx\noc_yyy')}
             {listField('excludedChats', tr('settings.personalSubstituteExcludedChats'), tr('settings.personalSubstituteExcludedChatsHelp'), 'oc_xxx\noc_yyy')}
@@ -1894,6 +1956,7 @@ export function PersonalSubstituteSettingsEditor(props: {
       </ModalDialog>
 
       <div className="personal-substitute-validation" data-testid="personal-substitute-validation" data-validation={validation ?? 'valid'} aria-live="polite">
+        {validation === 'missingSelfChat' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_self_chat_required')}</p>}
         {validation === 'uniqueOwner' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_unique_owner_required')}</p>}
         {validation === 'tieredReadonlySandbox' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_tiered_readonly_sandbox_unsupported')}</p>}
         {validation === 'guestLaunch' && <p className="hint-warn-inline">{tr('settings.guestCapability.launch')}</p>}

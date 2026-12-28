@@ -10,7 +10,10 @@ import { isSubstituteEnabledForChat } from '../../services/substitute-chat-toggl
 import { isPersonalSubstituteChatPaused } from '../../services/personal-substitute-state-store.js';
 import { runNativeGuest } from '../../services/guest-native/agent.js';
 import { composeEffectiveSubstituteMode, resolveEffectiveSubstituteMode } from '../personal-substitute-runtime.js';
-import { sendSubstituteOwnerFinal } from '../substitute-owner-reply.js';
+import { tieredForScene } from '../personal-substitute-config.js';
+import { matchesPersonalPeer, planPersonalReply } from '../personal-substitute-reply-plan.js';
+import { personalSubstituteReactions } from '../personal-substitute-reactions.js';
+import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../substitute-owner-reply.js';
 import { scopedGuestTools } from '../plugins/mcp/guest-tools.js';
 import { boundOwner } from './identity.js';
 import { directQuestion, publicMessages, tieredRole } from './ingress.js';
@@ -32,17 +35,24 @@ function createService(appId: string, bindings: GuestBindings) {
     const cfg = bot();
     const global = readGlobalConfig({ fresh: true, strict: true });
     const mode = composeEffectiveSubstituteMode(appId, cfg.substituteMode, global.personalSubstitute);
-    const ownerId = mode?.personalSubstitute?.tieredAccessEnabled && boundOwner(mode.targets);
+    const ownerId = mode?.personalSubstitute && tieredForScene(mode.personalSubstitute, 'p2p') && boundOwner(mode.targets);
     if (!ownerId || stopped) throw new Error('guest_disabled');
     const runtime = guestRuntime(cfg, dataDir);
     const cliId = cfg.cliId === 'dsh' && cfg.dshRuntime === 'tui' ? 'dsh-tui' : cfg.cliId;
     const revision = digest([mode, cliId, cfg.model, cfg.reasoningEffort, runtime, bindings.revision, cfg.plugins, global.plugins]);
-    return { appId, ownerId, cliId, model: cfg.model!, revision };
+    return { identity: { appId, ownerId, cliId, model: cfg.model!, revision }, dmScope: mode.personalSubstitute?.dmScope };
   };
   function current(origin: TaskOrigin) {
     try {
-      const live = snapshot();
+      const { identity: live, dmScope } = snapshot();
       const bridge = origin.delivery?.ownerPolicy.personalBridge;
+      const source = bridge?.source;
+      if (origin.delivery && origin.chatType === 'p2p' && dmScope === 'all_internal_human'
+          && !source?.p2pPeer && !(source?.ownerSelfChat && live.ownerId === origin.senderId)) return false;
+      if (source?.p2pPeer && (origin.chatType !== 'p2p' || source.chatType !== 'p2p' || !source.internal
+          || source.chatId !== origin.chatId || bridge?.providerChatId !== origin.chatId
+          || source.senderOpenId !== origin.senderId || source.messageId !== origin.messageId
+          || !matchesPersonalPeer(source.p2pPeer, origin.chatId, origin.senderId, live.ownerId, !!source.ownerSelfChat))) return false;
       return origin.appId === appId && origin.ownerId === live.ownerId && origin.revision === live.revision
         && origin.cliId === live.cliId && origin.model === live.model
         && [origin.chatId, bridge?.providerChatId, bridge?.openChatId].every(chat => !chat
@@ -69,6 +79,10 @@ function createService(appId: string, bindings: GuestBindings) {
     },
     agent: async request => {
       await checkAudience(request.origin);
+      // Previous ledger entries and approved continuations must never open
+      // another OnIt for the original message.
+      const { chatId, messageId, delivery } = request.origin;
+      if (request.lane === 'guest') personalSubstituteReactions.begin(appId, chatId, messageId, delivery?.ownerPolicy);
       return runNativeGuest(request, guestRuntime(bot(), dataDir), bot().reasoningEffort);
     },
     tools(origin, history) {
@@ -89,7 +103,7 @@ function createService(appId: string, bindings: GuestBindings) {
         return tools.execute(action, context);
       } };
     },
-    async answer(origin, text, key) {
+    async answer(origin, text, key, final) {
       await checkAudience(origin);
       if (origin.directDiscussion) {
         // Direct @Bot and DM discussions keep their Bot delivery identity.
@@ -97,11 +111,20 @@ function createService(appId: string, bindings: GuestBindings) {
           undefined, { beforeWrite: () => assertCurrent(origin) });
         return;
       }
-      await sendSubstituteOwnerFinal({
-        bot: bot(), global: readGlobalConfig(), readLiveGlobal: () => readGlobalConfig({ fresh: true, strict: true }),
-        sessionId: key, chatId: origin.chatId, ...origin.delivery!, clientRequestId: key, text,
-        assertCurrent: () => assertCurrent(origin),
-      });
+      let receipt;
+      try {
+        receipt = await sendSubstituteOwnerFinal({
+          bot: bot(), global: readGlobalConfig(), readLiveGlobal: () => readGlobalConfig({ fresh: true, strict: true }),
+          sessionId: key, chatId: origin.chatId, ...origin.delivery!, clientRequestId: key, text,
+          phase: final ? 'final' : 'draft', assertCurrent: () => assertCurrent(origin),
+        });
+      } catch (error) {
+        if (error instanceof SubstituteOwnerSendError && error.uncertain) ledger.deliveryUncertain(key);
+        throw error;
+      }
+      // A public draft can precede an approval card. Only the final
+      // (possibly approved or recovered) answer completes the original turn.
+      if (final && receipt?.messageId) personalSubstituteReactions.delivered(appId, origin.chatId, origin.delivery?.ownerPolicy);
     },
     async ask(row) {
       const result = await sendUserMessageReceipt(appId, row.origin.ownerId, approvalCard(row), 'interactive',
@@ -119,7 +142,7 @@ function createService(appId: string, bindings: GuestBindings) {
   void workflow.recover().catch(failed);
   const timer = setInterval(() => { void workflow.recover(false).catch(failed); }, 30_000);
   timer.unref();
-  return { workflow, ledger, snapshot, close() { stopped = true; clearInterval(timer); ledger.close(); } };
+  return { workflow, ledger, snapshot: () => snapshot().identity, close() { stopped = true; clearInterval(timer); ledger.close(); } };
 }
 
 function service(appId: string) {
@@ -135,7 +158,8 @@ function service(appId: string) {
 }
 
 export function startGuestGovernance(appId: string) {
-  if (resolveEffectiveSubstituteMode(appId)?.personalSubstitute?.tieredAccessEnabled) void service(appId).catch(failed);
+  const personal = resolveEffectiveSubstituteMode(appId)?.personalSubstitute;
+  if (personal && tieredForScene(personal, 'p2p')) void service(appId).catch(failed);
   return () => {
     void apps.get(appId)?.then(instance => instance.close()).catch(failed);
     apps.delete(appId);
@@ -144,7 +168,8 @@ export function startGuestGovernance(appId: string) {
 
 export async function decideGuestTask(id: string | undefined, input: DecisionInput) {
   const { appId } = input;
-  if (!resolveEffectiveSubstituteMode(appId)?.personalSubstitute?.tieredAccessEnabled) return false;
+  const personal = resolveEffectiveSubstituteMode(appId)?.personalSubstitute;
+  if (!personal || !tieredForScene(personal, 'p2p')) return false;
   const { workflow } = await service(appId);
   const result = workflow.decide(id, input);
   if (!result) return false;
@@ -168,7 +193,7 @@ export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: 
 ) => Promise<string | undefined>, peer: boolean): Promise<boolean | (() => void)> {
   const { larkAppId: appId, chatId, chatType, messageId, substituteTrigger: trigger } = ctx;
   const mode = resolveEffectiveSubstituteMode(appId);
-  if (!mode?.personalSubstitute?.tieredAccessEnabled) return !!ctx.tieredSubstitute;
+  if (!mode?.personalSubstitute || !tieredForScene(mode.personalSubstitute, chatType)) return !!ctx.tieredSubstitute;
   if (peer || ctx.forwardSeedData || ctx.crossChatThreadFollowUp || data.message?.chat_id !== chatId
       || data.message?.message_id !== messageId || data.message.chat_type !== chatType) return true;
   const senderId = data.sender?.sender_id?.open_id;
@@ -194,13 +219,23 @@ export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: 
   }
   if (!trigger && role !== 'discuss') return true;
   const quote = data.message.parent_id;
-  const rootId = data.message.root_id || ctx.recoveredThreadRootId || quote || messageId;
+  const plan = evidence?.bridge?.replyPlan;
+  if (plan && (plan.anchor !== ctx.anchor || plan.scope !== ctx.scope
+      || data.message.root_id !== evidence.bridge?.rootMessageId || data.message.parent_id !== evidence.bridge?.parentMessageId
+      || data.message.thread_id !== evidence.bridge?.threadId)) return true;
+  const rootId = plan?.anchor ?? (data.message.root_id || ctx.recoveredThreadRootId || quote || messageId);
   const messages = chatType === 'group' && !evidence?.bridge ? await contextFor(appId, chatId, rootId, quote) : [];
   const { workflow, ledger, snapshot } = await service(appId);
   if (JSON.stringify(mode) !== JSON.stringify(resolveEffectiveSubstituteMode(appId))) return true;
-  const target = chatType === 'p2p' ? { mode: 'plain' as const, chatId }
-    : ctx.scope === 'thread' || mode.replyMode === 'thread' ? { mode: 'thread' as const, rootMessageId: rootId }
-      : { mode: 'quote' as const, rootMessageId: messageId };
+  // New bridge turns already have a frozen plan. Legacy WS routing also
+  // supplies a verified topic anchor independently of the raw Lark message.
+  const wsTopic = !evidence?.bridge && chatType === 'group' && ctx.scope === 'thread' && ctx.anchor === rootId;
+  const target = plan?.target ?? planPersonalReply(mode.personalSubstitute, {
+    chatId, chatType, messageId, chatMode: evidence?.bridge?.chatMode ?? (chatType === 'p2p' ? 'direct' : wsTopic ? 'topic' : 'group'),
+    rootMessageId: wsTopic ? ctx.anchor : data.message.root_id, parentMessageId: quote,
+    threadId: data.message.thread_id, ownerSelfChat: !!evidence?.bridge?.ownerSelfChat,
+  })?.target;
+  if (!target) return true;
   const createdAt = Number(data.message.create_time);
   const base = { chatId, chatType, rootId, messageId, quoteId: quote, senderId,
     ...(Number.isSafeInteger(createdAt) && createdAt > 0 ? { triggeredAt: createdAt } : {}),
@@ -214,7 +249,13 @@ export async function handleTieredTurn(data: any, ctx: RoutingContext, prepare: 
   }
   const origin = { ...base, ...snapshot() };
   const prompt = trigger?.customPrompt ? JSON.stringify({ guidance: trigger.customPrompt, question }) : question;
-  await workflow.receive(origin, role, prompt, messages, quote);
+  try {
+    await workflow.receive(origin, role, prompt, messages, quote);
+  } finally {
+    if (ctx.personalBridgeInbound && trigger?.ownerPolicy?.personalBridge?.source?.reactionPluginId) {
+      personalSubstituteReactions.end(appId, chatId, messageId);
+    }
+  }
   if (ctx.ingressAdmission) ctx.ingressAdmission.admitted = true;
   return true;
 }

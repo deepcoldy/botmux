@@ -1748,3 +1748,33 @@ it('clears the saved state after a weekend toggle is persisted alongside extra w
   expect(saveButton()['data-save-state']).toBe('saved');
   expect(renderer.root.findAllByProps({ role: 'alert' })).toHaveLength(0);
 });
+
+it('shows the loaded scopes, warns about a narrower reader and protects the self-only allowlist', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => String(input).includes('platform-status')
+    ? platformResponse() : bridgeResponse([{ pluginId: 'reader', ready: true, authenticated: true,
+      capabilities: ['status', 'inbound'], policy: { groupScope: 'all_internal', dmScope: 'owner_self_only',
+        hasSelfChat: true, excludedCount: 0, triggerPrefixes: ['ask'] } }])));
+  const config = { enabled: true, enableDm: true, transport: 'platform', inboundTransport: 'plugin',
+    targets: [{ unionId: 'on_owner', openId: 'ou_owner' }], triggerPrefixes: ['ask'], chatScope: 'all',
+    dmScope: 'all_internal_human', chats: [], replyMode: 'thread', dmReplyMode: 'thread' };
+  const { renderer, onSave } = await mountEditor(value(config));
+  const field = (key: string) => renderer.root.findByProps({ 'data-testid': 'personal-substitute-' + key });
+  openAdvanced(renderer);
+  for (const [key, expected] of Object.entries({ 'chat-scope': 'all', 'dm-scope': config.dmScope,
+    'reply-mode': 'thread', 'dm-reply-mode': 'thread' })) expect(field(key).props.value).toBe(expected);
+  expect(field('policy-warning').props.role).toBe('alert');
+  const change = (fieldName: string, value: string) => act(() => field(fieldName).props.onChange({ currentTarget: { value } }));
+  change('dm-scope', 'owner_self_only');
+  expect(field('validation').props['data-validation']).toBe('missingSelfChat');
+  expect(field('save').props.disabled).toBe(true);
+  change('dm-scope', config.dmScope);
+  change('dm-reply-mode', 'plain');
+  expect(field('reply-mode').props.value).toBe('thread');
+  closeAdvanced(renderer);
+  await act(async () => field('save').props.onClick());
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ dmReplyMode: 'plain', replyMode: 'thread',
+    dmScope: config.dmScope, chats: [] }));
+  const reload = await mountEditor(value({ ...config, ...onSave.mock.calls[0][0] }));
+  openAdvanced(reload.renderer);
+  expect(reload.renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-reply-mode' }).props.value).toBe('plain');
+});

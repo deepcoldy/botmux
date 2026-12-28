@@ -297,6 +297,7 @@ import {
 import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './reply-delivery.js';
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isPersonalSubstituteTurn, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { personalReplyPolicy } from './personal-substitute-signature.js';
+import { personalSubstituteReactions } from './personal-substitute-reactions.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
@@ -13787,6 +13788,7 @@ export function killWorker(
     );
     return;
   }
+  if (ds.session.substitutePersonalBridge) personalSubstituteReactions.endSession(ds.session.sessionId);
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds);
   ds.antigravityRotation = undefined;
@@ -13911,6 +13913,7 @@ export function killWorker(
  * (which must prove the local producer process dead before admitting replay).
  */
 export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void {
+  if (ds.session.substitutePersonalBridge) personalSubstituteReactions.endSession(ds.session.sessionId);
   restartCoordinator.cancelSession(ds.session.sessionId);
   clearWorkerRuntimeProvenance(ds);
   ds.antigravityRotation = undefined;
@@ -41459,6 +41462,7 @@ function setupWorkerHandlers(
                 void finishTurnReactions(ds);
               }
               if (screenTurnId && !sessionUsesTurnTerminal(ds, botCfg)) {
+                if (!ds.backgroundTaskCount && !msg.cotHoldForBackground) personalSubstituteReactions.endWorkerTurn(ds, screenTurnId);
                 const backgroundTasks = ds.backgroundTaskCount
                   ?? (msg.cotHoldForBackground ? 1 : undefined);
                 finalizeOrHoldCotMessage(ds, {
@@ -44589,6 +44593,9 @@ function setupWorkerHandlers(
           && terminalHighWater?.turnId === msg.turnId
           && msg.dispatchAttempt < terminalHighWater.dispatchAttempt;
         if (!obsoleteTerminalAttempt) {
+          if (ownsTerminalLifecycle() && !refusalSwitched) {
+            personalSubstituteReactions.endWorkerTurn(ds, msg.turnId, msg.status !== 'completed');
+          }
           // The retry shares its turn's Webhook credential. Revoke it at the
           // current terminal, before any async settlement or background work.
           clearWebhookToolCredential(msg.turnId);
@@ -48468,6 +48475,7 @@ function setupWorkerHandlers(
     cliAutoTitlePoller.dispose();
     if (ds.cliAutoTitleControl === cliAutoTitlePoller) ds.cliAutoTitleControl = undefined;
     const currentWorker = ds.worker === worker;
+    if (currentWorker && ds.session.substitutePersonalBridge) personalSubstituteReactions.endSession(ds.session.sessionId);
     if (currentWorker) ds.codexAppInterruptTarget = undefined;
     if (sessionController && contractWorker) { try { sessionController.workerLost(contractWorker); } catch (error) { logger.warn(`[${t}] Worker loss contract not persisted: ${String(error)}`); } }
     clearInterval(cliNoticeTimer);
@@ -49193,6 +49201,8 @@ async function sendSubstituteOwnerFailureNotice(
   target: FrozenSessionReplyTarget | undefined,
   reply: WorkerPoolCallbacks['sessionReply'],
 ): Promise<void> {
+  // No auxiliary Bot message may expose delivery state in a personal DM.
+  if (ds.chatType === 'p2p' && ds.session.substitutePersonalBridge) return;
   const noticeUuid = `so_${createHash('sha256')
     .update(`substitute-owner-send:${ds.session.sessionId}:${msg.turnId}`)
     .digest('hex').slice(0, 47)}`;
@@ -50211,6 +50221,13 @@ function deliverFinalOutput(
   deliverySequence?: number,
   knownFinalReceipt?: { messageId: string },
 ): void {
+  if (attempt === 0 && ds.session.substitutePersonalBridge) {
+    const complete = onComplete;
+    onComplete = (...args) => {
+      personalSubstituteReactions.endWorkerTurn(ds, msg.replyTurnId ?? msg.turnId);
+      complete?.(...args);
+    };
+  }
   const effortSequence = deliverySequence ?? ++nextReplyEffortDeliverySequence;
   if (internalTaskWorkerInitFlags(ds).internalTaskExecution) {
     try { recordInternalWorkerOutputException(config.session.dataDir, ds.larkAppId, ds.session, msg.turnId, 'internal_unstructured_final', msg.content); }
@@ -51559,10 +51576,10 @@ function deliverFinalOutput(
         ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy,
         renderSnapshot, msg.durationMs ?? native?.durationMs ?? recoveredDuration,
       ) : undefined;
-      const substituteOwnerTarget = ds.scope === 'thread'
+      const substituteOwnerTarget = ownerPolicy?.personalBridge?.source?.replyTarget ?? (ds.scope === 'thread'
         && ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerQuote === true
         ? { mode: 'quote' as const, rootMessageId: msg.replyTurnId ?? msg.turnId }
-        : durableReplyTarget;
+        : durableReplyTarget);
       if (substituteOwnerTurn && !sendReplyFile) {
         // The card's 30KB file fallback exists only for some CLIs. The owner
         // bridge has a separate 128KiB text envelope, so size that exact payload
@@ -51618,7 +51635,7 @@ function deliverFinalOutput(
           readLiveGlobal: () => readGlobalConfig({ fresh: true }),
           ...(effectHooks ? { effectHooks } : {}),
           assertCurrent: () => {
-            if (!ownsOpenSession()) throw new Error('substitute owner session is no longer current');
+            if (!ownsOpenSession() || (outputControl && !outputControl.owns())) throw new Error('substitute owner session is no longer current');
             const policy = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerPolicy;
             if (policy?.personal === true && isPersonalSubstituteChatPaused(ds.larkAppId, ds.chatId)) {
               throw new SubstituteOwnerSendError('chat_paused');
@@ -51626,13 +51643,17 @@ function deliverFinalOutput(
           },
         });
       const substituteOwnerDelivery = substituteOwnerTurn
-        ? outputControl?.record.sink.kind === 'im'
+        ? outputControl?.record.sink.kind === 'im' && !(ownerPolicy?.transport === 'platform' && ownerPolicy.personalBridge?.source?.replyTarget)
           ? await outputControl.effect('substitute-owner-final', hooks => sendOwner(hooks),
             ownerPolicy?.personal === true && (ownerPolicy.transport ?? 'plugin') === 'platform'
               ? { idempotentProvider: 'lark-send-as-user' }
               : undefined)
           : await sendOwner()
         : undefined;
+      if (ds.session.substitutePersonalBridge && substituteOwnerDelivery?.messageId
+          && !msg.turnFailed && !msg.codexAppCancelled && !msg.emptyCompletedNotice) {
+        personalSubstituteReactions.delivered(ds.larkAppId, ds.chatId, ownerPolicy);
+      }
       const durableDelivery = !substituteOwnerDelivery && durableBridgeFinalOutputHandler
         && !managedReceiver
         && !preparedListenerReply
@@ -52310,7 +52331,7 @@ function deliverFinalOutput(
       }
       const next = attempt + 1;
       if (err instanceof SubstituteOwnerSendError
-        && (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length || terminalSubstituteOwnerSendFailure(err.code))) {
+        && (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length || err.uncertain || terminalSubstituteOwnerSendFailure(err.code))) {
         if (outputControl?.recordOwnerSendFailure) {
           try {
             if (!outputControl.recordOwnerSendFailure(err.code)) { onComplete?.(false); return; }

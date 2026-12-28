@@ -87,15 +87,23 @@ Modules run with daemon privileges. Administrators should load them only from tr
 
 - `enableGroup`: regular and topic groups; default `true`.
 - `enableDm` controls person-to-person DMs and defaults to `true`. It requires an available DM reader. The Bot handles its own DMs separately.
-- `chatScope`: `all` (default), `allowlist`, or `blocklist`.
+- `chatScope` accepts `all` (default), `allowlist`, or `blocklist`. The config reader also accepts `whitelist` as an alias for `allowlist`.
+- Omit `dmScope` or choose `inherit` to follow the group scope. The config reader also accepts `follow_chat_scope`. Choose `allowlist` for a separate DM restriction.
+- With `owner_self_only`, enabling DMs requires a self-chat ID in `chats`. The plugin must verify that the signed-in owner, sender and peer match. Use a complete prefix in self-chat. Mentioning yourself is optional.
+- `all_internal_human` accepts verified self-chat and questions initiated by internal colleagues. It requires plugin intake, platform delivery and an explicit prefix. Outgoing messages to colleagues are ignored. Colleagues use the guest workflow even when tiered access is off for groups. Ordinary read-only queries can be answered directly. Sensitive reads and writes require approval through a card in the owner's Bot DM. A typed `/ok` in a DM cannot approve them.
 - `chats`: IDs used by `allowlist`.
 - `excludedChats`: hard deny-list. It always wins over the allowlist and cannot be overridden by `/substitute on`, a custom resume command, or duty mode.
 - `topicGroups`: include topic groups; default `true`.
 - `topicActiveSessionTrigger`: allow personal triggers in an active topic session; default `true`.
 - `replyMode` accepts `thread` or `quote` and defaults to `quote`.
+- `dmReplyMode` independently selects `plain`, `quote`, or `thread` for DMs. Omit it to preserve existing behavior. Native threads keep their root. A quoted message alone does not establish a thread.
 - `disableControlCard`: suppress the existing substitute control card.
 
 ## Trigger rules
+
+With plugin intake and platform delivery, the bound owner can ask a prefixed question directly in an eligible internal group. Bot WebSocket routing yields to the plugin for these requests. Explicit Bot mentions keep their ordinary route. With all internal groups enabled, other users must mention the owner and supply a complete prefix. The [bridge policy](plugin-im-user-bridge.md) can further restrict intake.
+
+The platform sender records a claim for the original message and delivery phase before sending. Replays reuse confirmed receipts. Check the original conversation if a timeout, disconnect, server error or interrupted request leaves delivery uncertain. Botmux will neither resend automatically nor switch channels. Optional reactions remove only the current turn's acknowledged `OnIt` and mark `DONE` after confirmed final delivery.
 
 A group trigger requires both an explicit owner mention and a prefix by default:
 

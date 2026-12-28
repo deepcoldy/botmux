@@ -16,7 +16,7 @@ export function guestTurnTimeoutMs(cliId: string, approved: boolean): number {
 }
 
 export type State = 'draft' | 'answered' | 'pending' | 'executing' | 'completed' | 'rejected'
-  | 'cancelled' | 'expired' | 'uncertain';
+  | 'cancelled' | 'expired' | 'uncertain' | 'delivery_uncertain';
 export interface Approval {
   id: string; nonce: string; state: State; expires: number;
   origin: TaskOrigin; drafts: Draft[]; conclusion: string;
@@ -146,6 +146,10 @@ export class GuestLedger {
     this.db.prepare("UPDATE approvals SET notified=1 WHERE id=? AND state='uncertain'").run(id);
   }
 
+  deliveryUncertain(id: string) {
+    this.db.prepare("UPDATE approvals SET state='delivery_uncertain' WHERE id=? AND state='draft'").run(id);
+  }
+
   answered(id: string, hasCard: boolean) {
     return !!this.db.prepare("UPDATE approvals SET state=? WHERE id=? AND state='draft' AND expires>?")
       .run(hasCard ? 'answered' : 'completed', id, this.now()).changes;
@@ -182,6 +186,7 @@ export class GuestLedger {
     if (row?.state !== 'pending' || !row.card || !row.dm) return;
     const { origin } = row;
     const viaCard = input.card !== undefined || input.nonce !== undefined;
+    if (!viaCard && origin.chatType === 'p2p') return;
     const requesterCancel = !viaCard && input.decision === 'cancel' && input.openId === origin.senderId;
     if (input.appId !== origin.appId || input.senderType !== 'user' || !input.openId
         || (input.openId !== origin.ownerId && !requesterCancel)

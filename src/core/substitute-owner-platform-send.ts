@@ -1,4 +1,5 @@
 import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
+import { samePersonalTarget } from './personal-substitute-reply-plan.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import {
@@ -56,7 +57,8 @@ export async function sendSubstituteOwnerPlatform(
       ? target.chatId === input.chatId && source.chatType === 'p2p'
       : /^om_[\w-]+$/.test(target.rootMessageId) && (target.rootMessageId === source.messageId
         || (target.mode === 'thread' && target.rootMessageId === source.rootMessageId));
-    if (!sameMessage || !/^om_[\w-]+$/.test(source.messageId) || !/^oc_[\w-]+$/.test(input.chatId)
+    if ((source.replyTarget && !samePersonalTarget(target, source.replyTarget))
+        || (source.chatId && source.chatId !== input.chatId) || !sameMessage || !/^om_[\w-]+$/.test(source.messageId) || !/^oc_[\w-]+$/.test(input.chatId)
         || input.chatId !== (bridge.openChatId ?? bridge.providerChatId)) {
       return { ok: false, code: 'reply_target_mismatch', providerAttempted: false };
     }
@@ -73,7 +75,7 @@ export async function sendSubstituteOwnerPlatform(
     text: input.text,
     ...(input.ownerSendSignature !== undefined ? { ownerSendSignature: input.ownerSendSignature } : {}),
     personalPost: input.ownerPolicy.personal
-      ? { chatIds: ownerChatAliases(input.chatId, input.ownerPolicy.personalBridge) }
+      ? { chatIds: ownerChatAliases(input.chatId, bridge), journaled: !!source }
       : undefined,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     clientRequestId: input.clientRequestId,

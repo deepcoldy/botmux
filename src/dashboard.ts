@@ -2787,6 +2787,8 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       dmScope: personalSubstitute?.dmScope ?? 'inherit',
       allowExternal: personalSubstitute?.allowExternal === true,
       replyMode: personalSubstitute?.replyMode ?? 'quote',
+      // Leave the field absent for existing installations with legacy DM behavior.
+      dmReplyMode: personalSubstitute?.dmReplyMode,
       topicGroups: personalSubstitute?.topicGroups !== false,
       topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
       disableControlCard: personalSubstitute?.disableControlCard === true,

@@ -740,6 +740,7 @@ import { codexServiceTierBadge } from './services/codex-service-tier.js';
 import { sessionConfiguredRuntimeDisplayName } from './core/cli-runtime-display.js';
 import { isLocalCliOpenReady } from './services/local-cli-opener.js';
 import { SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './core/pending-response.js';
+import { personalSubstituteReactions } from './core/personal-substitute-reactions.js';
 import { startTurnReceivedReaction, streamingCardDisabledFor } from './core/turn-reaction-receipt.js';
 import { t as tr, localeForBot } from './i18n/index.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
@@ -1619,6 +1620,8 @@ import type { SavedWorkflowActorContext } from './workflows/v3/library-service.j
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { tieredForScene } from './core/personal-substitute-config.js';
+import { planPersonalReply, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
 import { decideGuestTask, handleTieredTurn, startGuestGovernance } from './core/guest-governance/daemon.js';
 import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
 import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
@@ -5611,7 +5614,16 @@ async function prepareSubstituteModeAdmission(
     if (personalSource && !trigger.personalEvidence) return 'personal_policy_changed';
     if (personalSource && mode?.personalSubstitute && trigger.personalEvidence) {
       const evidence = trigger.personalEvidence;
-      if (evidence.bridge?.ownerSelfChat && personalBridgeInbound !== true) return 'personal_inbound_changed';
+      const source = evidence.bridge;
+      if ((source?.ownerSelfChat || source?.p2pPeer) && personalBridgeInbound !== true) return 'personal_inbound_changed';
+      if (source?.replyPlan) {
+        const plan = planPersonalReply(mode.personalSubstitute, { ...source, chatId, chatType: evidence.chatType,
+          messageId: evidence.messageId, ownerSelfChat: !!source.ownerSelfChat });
+        if (!plan || (source.openChatId ?? source.providerChatId) !== chatId
+            || (source.openMessageId ?? source.providerMessageId) !== evidence.messageId
+            || plan.anchor !== source.replyPlan.anchor || plan.scope !== source.replyPlan.scope
+            || !samePersonalTarget(plan.target, source.replyPlan.target)) return 'personal_inbound_changed';
+      }
       const evidenceChatIds = evidence.bridge
         ? [...new Set([evidence.bridge.openChatId, evidence.bridge.providerChatId, evidence.bridge.chatId, chatId].filter((id): id is string => !!id))]
         : [chatId];
@@ -5655,7 +5667,8 @@ async function prepareSubstituteModeAdmission(
       });
       if (!decision.ok) return `personal_gate_${decision.reason}`;
     }
-    if (!mode?.personalSubstitute?.tieredAccessEnabled && (mode?.replyAsOwner === true || mode?.readOnlyTools === true)
+    if (!(mode?.personalSubstitute && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))
+      && (mode?.replyAsOwner === true || mode?.readOnlyTools === true)
       && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true)) {
       return 'owner_reply_transcript_unsupported';
     }
@@ -5712,11 +5725,21 @@ async function prepareSubstituteModeAdmission(
         providerChatId: trigger.personalEvidence.bridge.providerChatId,
         ...(trigger.personalEvidence.bridge.openChatId ? { openChatId: trigger.personalEvidence.bridge.openChatId } : {}),
         ...(mode?.personalSubstitute?.transport === 'platform' || mode?.personalSubstitute?.dmScope === 'allowlist'
-          || mode?.personalSubstitute?.dmScope === 'owner_self_only' ? {
+          || mode?.personalSubstitute?.dmScope === 'owner_self_only' || trigger.personalEvidence.bridge.replyPlan ? {
           source: {
             chatType: trigger.personalEvidence.chatType,
             messageId: trigger.personalEvidence.messageId,
+            ...(personalBridgeInbound && trigger.personalEvidence.bridge.reactionPluginId
+              ? { reactionPluginId: trigger.personalEvidence.bridge.reactionPluginId } : {}),
             rootMessageId: trigger.personalEvidence.bridge.rootMessageId,
+            ...(trigger.personalEvidence.bridge.replyPlan ? {
+              chatId, chatMode: trigger.personalEvidence.bridge.chatMode,
+              senderOpenId: trigger.personalEvidence.sender.openId,
+              parentMessageId: trigger.personalEvidence.bridge.parentMessageId,
+              threadId: trigger.personalEvidence.bridge.threadId,
+              replyTarget: { ...trigger.personalEvidence.bridge.replyPlan.target },
+              ...(trigger.personalEvidence.bridge.p2pPeer ? { p2pPeer: { ...trigger.personalEvidence.bridge.p2pPeer } } : {}),
+            } : {}),
             ...(trigger.personalEvidence.bridge.external === false ? { internal: true as const } : {}),
             ...(trigger.personalEvidence.bridge.ownerSelfChat ? { ownerSelfChat: true as const } : {}),
           },
@@ -5727,10 +5750,10 @@ async function prepareSubstituteModeAdmission(
   if (mode?.personalSubstitute) {
     const ownerSender = !!trigger.personalEvidence
       && isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender);
-    const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender });
+    const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender, scene: trigger.personalEvidence?.chatType });
     if (!admission.allow) return 'external_chat_disabled';
     const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly,
-      mode.personalSubstitute.tieredAccessEnabled || !!trigger.personalEvidence?.bridge?.ownerSelfChat);
+      tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group') || !!trigger.personalEvidence?.bridge?.ownerSelfChat);
     // Routing selected a process slot before the async trust/policy revalidation.
     // Never overwrite that evidence with a different privilege level: a config or
     // trust flip keeps this delivery silent instead of entering the wrong process.
@@ -5746,7 +5769,7 @@ async function prepareSubstituteModeAdmission(
   }
   // Tiered guests terminate in handleTieredTurn, ahead of worker dispatch.
   // Legacy read-only workers still require their own support check.
-  if (!trigger.readOnly || mode?.personalSubstitute?.tieredAccessEnabled) return undefined;
+  if (!trigger.readOnly || (mode?.personalSubstitute && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))) return undefined;
   const unsupported = substituteReadOnlySupportReason({
     ...bot,
     codexRpcInput: resolveBotCodexRpcInput(bot, config.codexRpcInputDefault),
@@ -32664,9 +32687,16 @@ function mergeVcMeetingApplicationContext(
  * 注释），notifyOrdinaryIngressFailure 据此区分「没送达请重发」与「已接纳勿重发」。
  * messageQueue.appendMessage 不算接纳——queues/*.jsonl 仅供 dashboard 预览，
  * 没有投递重放语义；handleCommand 命令路径不参与（其内部 catch 吞掉一切异常）。 */
-function markIngressAdmitted(ctx: RoutingContext): void {
+function markIngressAdmitted(ctx: RoutingContext, ds?: DaemonSession): void {
   if (ctx.ingressAdmission) ctx.ingressAdmission.admitted = true;
   else ctx.ingressAdmission = { admitted: true };
+  // Silent refusals and slash commands also consume ingress. Only actual
+  // worker or queue admissions supply the session owning this exact input.
+  if (ctx.personalBridgeInbound && ds?.session.substitutePersonalBridge === true
+    && ds.larkAppId === ctx.larkAppId && ds.chatId === ctx.chatId) {
+    personalSubstituteReactions.begin(ctx.larkAppId, ctx.chatId, ctx.messageId,
+      ds.session.replyTargets?.[ctx.messageId]?.substituteOwnerPolicy, ds.session.sessionId);
+  }
 }
 
 function markDurablePrimaryInputReachedWorker(ctx: RoutingContext): void {
@@ -34968,7 +34998,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (pinnedWorkingDir && autoWt) {
     if (await replyInvalidWorkingDirs(anchor, larkAppId, ds)) return;
     // 已 durable staging（auto_worktree）且通过放弃闸：detached 建库流程接管投递。
-    markIngressAdmitted(ctx);
+    markIngressAdmitted(ctx, ds);
     ds.initialStartPending = false; // pendingRepo/worktree now owns buffering
     // 头部只交代规格、没写任务（`/t /repo wt X` 这类）：commitRepoSelection 判"有没有开场输入"时
     // 把 `pendingCodexAppText !== undefined` 也算在内，而这里它是空串——不清掉就会烧一个空的
@@ -35028,7 +35058,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     if (forkAccepted) {
       markDurablePrimaryInputReachedWorker(ctx);
     }
-    markIngressAdmitted(ctx);
+    markIngressAdmitted(ctx, forkAccepted ? ds : undefined);
     const reason = oncallEntry
       ? `oncall-bound chat ${chatId}`
       : inheritedFrom
@@ -35043,7 +35073,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   const missingDir = missingStartDir(ds);
   if (missingDir) {
     // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
-    markIngressAdmitted(ctx);
+    markIngressAdmitted(ctx, ds);
     recordInboundMessageAck({
       messageId, status: 'buffered', reason: 'pending_repo',
       botAppId: larkAppId, chatId, sessionId: ds.session.sessionId,
@@ -35070,7 +35100,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     if (projects.length > 0) lastRepoScan.set(chatId, projects);
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
     //（重发会在 pendingRepo 缓冲里再入一份）。
-    markIngressAdmitted(ctx);
+    markIngressAdmitted(ctx, ds);
     if (ds.session.pendingRepoSetup?.requiresConfirmation) {
       recordInboundMessageAck({
         messageId, status: 'buffered', reason: 'pending_repo_setup',
@@ -35109,7 +35139,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // 已 durable staging（picker）且通过放弃闸：即使下面 fork 失败，opening 仍由
     // 会话 durable 持有（pre-init 回滚恢复 queued journal，重启复活），重发会
     // 重复执行——先打接纳标。
-    markIngressAdmitted(ctx);
+    markIngressAdmitted(ctx, ds);
     ds.pendingRepo = false;
     if (topicHeaderIdleStart && !hasBufferedOpeningInput(ds)) {
       forkReservedIdleSession(ds);
@@ -37940,7 +37970,7 @@ async function handleThreadReplyAdmittedInner(
       sessionStore.updateSession(dsPre.session);
       if (nativeTopicChanged) publishNativeTopicLinkPatch(dsPre);
       observeAdmittedSubstituteTurn(dsPre, parsed.messageId);
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, dsPre);
       logger.info(
         `[${tag(dsPre)}] Reused durable-primary provider submit proof for `
         + `${parsed.messageId.slice(0, 12)}`,
@@ -38622,7 +38652,7 @@ async function handleThreadReplyAdmittedInner(
         return followUp;
       },
     });
-    markIngressAdmitted(ctx);
+    markIngressAdmitted(ctx, ds);
     recordInboundMessageAck({
       messageId: parsed.messageId,
       status: 'buffered',
@@ -38833,7 +38863,7 @@ async function handleThreadReplyAdmittedInner(
       }
       // 本轮已持久化接纳（durable opening 或 durable tail）；下面的状态回复再
       // 失败也不得诱导重发（PR #846 review）。
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, ds);
       recordInboundMessageAck({
         messageId: parsed.messageId,
         status: 'buffered',
@@ -39254,7 +39284,7 @@ async function handleThreadReplyAdmittedInner(
     // Auto-worktree: register PENDING, build worktree off-path, commit+fork later.
     if (pinnedWorkingDir && autoWt) {
       if (await replyInvalidWorkingDirs(anchor, larkAppId, newDs)) return;
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, newDs);
       newDs.initialStartPending = false; // pendingRepo/worktree now owns buffering
       startAutoWorktreePending(newDs, { anchor, baseDir: pinnedWorkingDir, title: autoCreateTitle, prompt: promptContent, operatorOpenId: ownerOpenId });
       return;
@@ -39273,7 +39303,7 @@ async function handleThreadReplyAdmittedInner(
       await primaryAdmission?.waitIfMarginal();
       // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
       if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, forkAccepted ? newDs : undefined);
       const reason = oncallEntry
         ? `oncall-bound chat ${autoCreateChatId}`
         : inheritedFrom
@@ -39290,7 +39320,7 @@ async function handleThreadReplyAdmittedInner(
     const missingDir = missingStartDir(newDs);
     if (missingDir) {
       // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, newDs);
       if (newDs.session.pendingRepoSetup?.requiresConfirmation) {
         newDs.initialStartPending = false;
         await publishTopicStartCard(newDs, activeSessions, sessionReply);
@@ -39310,7 +39340,7 @@ async function handleThreadReplyAdmittedInner(
       newDs.initialStartPending = false; // pendingRepo/card now owns buffering
       if (projects.length > 0) lastRepoScan.set(autoCreateChatId, projects);
       // 已 durable staging（picker）且通过放弃闸；卡片发送失败不得诱导重发。
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, newDs);
       if (newDs.session.pendingRepoSetup?.requiresConfirmation) {
         await publishTopicStartCard(newDs, activeSessions, sessionReply, { projects });
         return;
@@ -39340,7 +39370,7 @@ async function handleThreadReplyAdmittedInner(
       // selection, spawn directly.
       // 已 durable staging（picker）：fork 失败后 opening 仍由会话 durable 持有，
       // 先打接纳标（同 handleNewTopicAdmitted 的 no-projects 分支）。
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, newDs);
       newDs.pendingRepo = false;
       ensureSessionWhiteboard(newDs);
       const availableBots = await getAvailableBots(larkAppId, autoCreateChatId);
@@ -39609,7 +39639,7 @@ async function handleThreadReplyAdmittedInner(
       });
       // The exact opening payload is now owned by the durable principal-lane FIFO.
       acceptClaimedInitialUserTurn();
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, ds);
       if (!ds.principalLaneRunningTurn && !ds.activeInteractiveTurn) {
         driveNextPrincipalLaneTurn(ds);
       }
@@ -39644,7 +39674,7 @@ async function handleThreadReplyAdmittedInner(
         if (xpiAdmission.kind === 'queued') {
           // The durable FIFO owns the exact opening; do not resurrect it.
           acceptClaimedInitialUserTurn();
-          markIngressAdmitted(ctx);
+          markIngressAdmitted(ctx, ds);
           logger.info(
             `[${tag(ds)}] Queued turn ${parsed.messageId.slice(0, 12)} behind XPI shared-cwd admission`,
           );
@@ -39724,7 +39754,7 @@ async function handleThreadReplyAdmittedInner(
         // 消息已实际送入 live worker——之后的收尾失败不得再诱导重发。
         markDurablePrimaryInputReachedWorker(ctx);
         // steer 例外：目标轮次结束时会退回，只有提交回执才算接收。
-        if (!durablePrimaryActiveTurnSteer) markIngressAdmitted(ctx);
+        if (!durablePrimaryActiveTurnSteer) markIngressAdmitted(ctx, ds);
         if (ctx.effortTaskReentry && ctx.durablePrimaryDispatch && !hasDurablePrimaryInputCommit(ds, parsed.messageId)) {
           retryDurablePrimaryIngress(ctx, 'attached task provider submit receipt is still pending');
         }
@@ -39756,7 +39786,7 @@ async function handleThreadReplyAdmittedInner(
               ctx.durablePrimaryDispatch.signal,
             );
             if (ctx.effortTaskReentry && ctx.ingressAdmission) delete ctx.ingressAdmission.retryReason;
-            if (durablePrimaryActiveTurnSteer) markIngressAdmitted(ctx);
+            if (durablePrimaryActiveTurnSteer) markIngressAdmitted(ctx, ds);
             queueTurnSteerAcceptedNotice(ds, ctx, parsed.messageId, threadTrustedCaller);
           } catch (error) {
             if (ctx.durablePrimaryDispatch.signal.aborted) throw error;
@@ -39980,7 +40010,7 @@ async function handleThreadReplyAdmittedInner(
       });
       // 本轮已进 durable tail——之后 fork/回执失败可由重启或下一条 inbound 恢复，
       // 不得再诱导重发。
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, ds);
       ds.initialStartPending = true;
       await noteTurnReceived(
         ds,
@@ -40244,7 +40274,7 @@ async function handleThreadReplyAdmittedInner(
       });
       // The durable FIFO owns this exact opening even if driving it later fails.
       acceptClaimedInitialUserTurn();
-      markIngressAdmitted(ctx);
+      markIngressAdmitted(ctx, ds);
       driveNextPrincipalLaneTurn(ds);
       return;
     }
@@ -40269,7 +40299,7 @@ async function handleThreadReplyAdmittedInner(
           explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
         });
         if (queued.kind === 'queued') acceptClaimedInitialUserTurn();
-        markIngressAdmitted(ctx);
+        markIngressAdmitted(ctx, queued.kind === 'queued' ? ds : undefined);
         releaseClaimedInitialUserTurn();
         return;
       }
@@ -40388,7 +40418,7 @@ async function handleThreadReplyAdmittedInner(
           explicitMention: ds.turnExplicitMentions?.has(parsed.messageId),
         });
         if (queued.kind === 'queued') acceptClaimedInitialUserTurn();
-        markIngressAdmitted(ctx);
+        markIngressAdmitted(ctx, queued.kind === 'queued' ? ds : undefined);
       }
       // A real FIFO admission settled the claim above. An unmanaged/rejected
       // delivery still owns the claim and returns it here.
@@ -40397,7 +40427,7 @@ async function handleThreadReplyAdmittedInner(
     }
     acceptClaimedInitialUserTurn();
     markDurablePrimaryInputReachedWorker(ctx);
-    markIngressAdmitted(ctx);
+    markIngressAdmitted(ctx, ds);
     if (reforkAccepted && reforkTrustedCaller) {
       setActiveInteractiveTurn(
         ds,
@@ -44720,6 +44750,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         logger.warn(`[${tag(ds)}] queued /fork cancellation failed: ${String(error)}`));
     },
     async onSessionClosed(session, context) {
+      if (session.substitutePersonalBridge) personalSubstituteReactions.endSession(session.sessionId);
       autoCompactCoordinator.cancel(session.sessionId);
       await bytedcliRetireSession?.(session.sessionId, context.workerGeneration);
       await finalizeClosedXpiSharedCwdMember(session, context);

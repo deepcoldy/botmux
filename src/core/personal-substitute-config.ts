@@ -31,14 +31,27 @@ export interface PersonalSubstituteDutyMode {
  * stay missing on disk; runtime defaults live in personal-substitute-runtime. */
 export type PersonalSubstituteTransport = 'plugin' | 'platform';
 export type PersonalSubstituteInboundTransport = PersonalSubstituteTransport | 'auto';
-export type PersonalSubstituteDmScope = 'inherit' | 'owner_self_only' | 'allowlist';
+export type PersonalSubstituteDmScope = 'inherit' | 'owner_self_only' | 'allowlist' | 'all_internal_human';
+export type PersonalSubstituteDmReplyMode = 'plain' | 'quote' | 'thread';
 
-export function isPersonalSubstituteDmScope(value: unknown): value is PersonalSubstituteDmScope {
-  return value === 'inherit' || value === 'owner_self_only' || value === 'allowlist';
+export function isPersonalSubstituteDmReplyMode(value: unknown): value is PersonalSubstituteDmReplyMode {
+  return value === 'plain' || value === 'quote' || value === 'thread';
 }
 
-/** Shared by admission, queued work and the final send. A self DM always
- * needs an exact allowlisted ID in addition to authenticated peer evidence. */
+export function missingSelfChat(config: Pick<PersonalSubstituteGlobalConfig, 'enableDm' | 'dmScope' | 'chats'>): boolean {
+  return config.enableDm !== false && config.dmScope === 'owner_self_only' && !config.chats?.length;
+}
+
+export function tieredForScene(config: PersonalSubstituteGlobalConfig, scene: 'group' | 'p2p'): boolean {
+  return config.tieredAccessEnabled === true || (scene === 'p2p' && config.dmScope === 'all_internal_human');
+}
+
+export function isPersonalSubstituteDmScope(value: unknown): value is PersonalSubstituteDmScope {
+  return value === 'all_internal_human' || value === 'inherit' || value === 'owner_self_only' || value === 'allowlist';
+}
+
+/** Shared by admission, queued work and the final send. The internal
+ * DM scope uses authenticated peer evidence instead of an ID allowlist. */
 export function personalSubstituteScopeRejection(
   config: PersonalSubstituteGlobalConfig, chatType: 'p2p' | 'group',
   chatId: string, aliases: readonly string[], ownerSelfChat = false,
@@ -46,6 +59,7 @@ export function personalSubstituteScopeRejection(
   const matches = (ids?: string[]) => ids?.some(id => id === chatId || aliases.includes(id));
   if (matches(config.excludedChats)) return 'chat_blocked';
   if (chatType === 'p2p') {
+    if (config.dmScope === 'all_internal_human') return undefined;
     if (config.dmScope === 'owner_self_only' && !ownerSelfChat) return 'chat_not_allowed';
     if (config.dmScope === 'allowlist' || config.dmScope === 'owner_self_only') {
       return config.chats?.includes(chatId) ? undefined : 'chat_not_allowed';
@@ -117,6 +131,7 @@ export interface PersonalSubstituteGlobalConfig {
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
   replyMode?: 'thread' | 'quote';
+  dmReplyMode?: PersonalSubstituteDmReplyMode;
   topicGroups?: boolean;
   topicActiveSessionTrigger?: boolean;
   disableControlCard?: boolean;
@@ -143,7 +158,7 @@ export interface PersonalSubstituteGlobalConfig {
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'dmScope', 'chats', 'alwaysOnChats',
-  'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
+  'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'dmReplyMode', 'topicGroups',
   'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
@@ -247,6 +262,8 @@ export function normalizePersonalSubstituteConfig(
   read<'all' | 'allowlist' | 'blocklist'>('chatScope', chatScope === 'all' || chatScope === 'allowlist' || chatScope === 'blocklist'
     ? chatScope : undefined, value => { out.chatScope = value; });
   read('dmScope', isPersonalSubstituteDmScope(dmScope) ? dmScope : undefined, value => { out.dmScope = value; });
+  read('dmReplyMode', isPersonalSubstituteDmReplyMode(input.dmReplyMode) ? input.dmReplyMode : undefined,
+    value => { out.dmReplyMode = value; });
   read<'thread' | 'quote'>('replyMode', input.replyMode === 'thread' || input.replyMode === 'quote' ? input.replyMode : undefined,
     value => { out.replyMode = value; });
   for (const key of ['chats', 'alwaysOnChats', 'ownerCommandChats', 'excludedChats', 'keywords'] as const) {

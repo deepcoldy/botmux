@@ -1,3 +1,4 @@
+import { matchesPersonalPeer } from './personal-substitute-reply-plan.js';
 import { boundOwner } from './guest-governance/identity.js';
 import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -10,6 +11,7 @@ import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_OWNER_COMMAND_PREFIXES,
   effectivePersonalSubstituteTriggerPrefixes,
+  tieredForScene,
   personalSubstituteScopeRejection,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
@@ -232,12 +234,12 @@ export function isPersonalSubstituteDutyActive(
 export function personalSubstituteTrustAdmission(
   config: PersonalSubstituteGlobalConfig,
   trust: { external: boolean },
-  options: { ownerSender: boolean },
+  options: { ownerSender: boolean; scene?: 'p2p' | 'group' },
 ): { allow: false } | { allow: true; readOnly: boolean } {
   if (config.allowExternal !== true && trust.external !== false) return { allow: false };
   return {
     allow: true,
-    readOnly: trust.external || (!options.ownerSender && (config.tieredAccessEnabled === true || config.readOnlyTools !== false)),
+    readOnly: trust.external || (!options.ownerSender && (tieredForScene(config, options.scene ?? 'group') || config.readOnlyTools !== false)),
   };
 }
 
@@ -263,7 +265,7 @@ export interface PersonalSubstituteGateInput {
   chatId: string;
   /** Authenticated open/provider/preferred aliases for the same bridge chat. */
   chatIds?: readonly string[];
-  bridge?: Pick<NonNullable<PersonalSubstituteTurnEvidence['bridge']>, 'external' | 'chatMode' | 'forwarded' | 'leadingMention' | 'ownerSelfChat'>;
+  bridge?: Pick<NonNullable<PersonalSubstituteTurnEvidence['bridge']>, 'external' | 'chatMode' | 'forwarded' | 'leadingMention' | 'ownerSelfChat' | 'p2pPeer'>;
   sender: PersonalSubstituteSenderIdentity;
   /** Routing text after leading Lark mentions have been removed. */
   text: string;
@@ -339,7 +341,8 @@ export function evaluatePersonalSubstituteGate(
   const ownerPrefix = input.chatType === 'group' && input.bridge
     ? matchUnifiedOwnerGroupQuestion(mode, input.chatId, sender, input.text) : undefined;
   const selfChat = input.bridge?.ownerSelfChat;
-  const signature = (ownerPrefix || selfChat) && normalizeOwnerSendSignature(
+  const humanDm = input.chatType === 'p2p' && config.dmScope === 'all_internal_human';
+  const signature = (ownerPrefix || selfChat || humanDm) && normalizeOwnerSendSignature(
     config.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
   // Echo suppression precedes every scene/scope/sender early return. A known or
@@ -367,11 +370,22 @@ export function evaluatePersonalSubstituteGate(
   // An owner-authored DM may be addressed to a colleague or Bot. Require
   // independent peer evidence, even for a trusted sender or an active duty.
   const ownerDm = input.chatType === 'p2p' && config.transport === 'platform' && (ownerSender || sender.isSelf);
+  const peer = input.bridge?.p2pPeer;
+  if (humanDm || peer) {
+    const owner = boundOwner(mode.targets);
+    if (input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct' || input.bridge.external !== false
+        || input.bridge.forwarded || input.bridge.leadingMention || input.hasAttachments
+        || sender.senderType !== 'user' || sender.isSelf !== !!selfChat || chatIds.some(id => id !== input.chatId)
+        || config.transport !== 'platform' || personalSubstituteInboundRoute(config, 'p2p') !== 'plugin'
+        || ((!selfChat || peer) && !matchesPersonalPeer(peer, input.chatId, senderOpenId, owner, !!selfChat))) {
+      return denied('chat_not_allowed');
+    }
+  }
   if (ownerDm || selfChat) {
     if (!selfChat || input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct'
         || input.bridge.external !== false || input.bridge.forwarded || input.bridge.leadingMention || input.hasAttachments
         || config.transport !== 'platform' || personalSubstituteInboundRoute(config, 'p2p') !== 'plugin'
-        || config.enableDm !== true
+        || (!humanDm && config.enableDm !== true)
         || selfChat.chatId !== input.chatId || chatIds.some(id => id !== input.chatId)) return denied('chat_not_allowed');
     if (sender.senderType !== 'user' || !sender.isSelf || !senderOpenId
         || senderOpenId !== boundOwner(mode.targets) || selfChat.peerOpenId !== senderOpenId) return denied('sender_ignored');
@@ -395,7 +409,7 @@ export function evaluatePersonalSubstituteGate(
   // while at least one trigger prefix is configured.
   const effectivePrefixes = effectivePersonalSubstituteTriggerPrefixes(config);
   const configuredPrefix = ownerPrefix ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
-  if (selfChat && !configuredPrefix?.text) return denied('prefix_required');
+  if ((selfChat || humanDm) && !configuredPrefix?.text) return denied('prefix_required');
   if (input.chatType === 'group' && input.bridge && usesAllInternalGroups(config)) {
     // Unlisted groups require positive internal evidence and an authored
     // question even during duty hours or for otherwise trusted senders.

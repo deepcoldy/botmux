@@ -6,6 +6,7 @@ import { logger } from '../utils/logger.js';
 import {
   isPersonalSubstituteChatPaused,
   isPersonalSubstituteOwnerMessage,
+  isPersonalSubstituteOwnerOutboundEcho,
   notePersonalSubstituteOwnerSpokeAliases,
   personalSubstituteOwnerSpokeAt,
   setPersonalSubstituteChatPaused,
@@ -13,6 +14,7 @@ import {
 import {
   isActivePersonalSubstitute,
   evaluatePersonalSubstituteGate,
+  matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
   personalSubstituteTargetMatchesSender,
   personalSubstituteTrustAdmission,
@@ -21,8 +23,9 @@ import {
   type PersonalSubstituteGateResult,
   type PersonalSubstituteSenderIdentity,
 } from './personal-substitute-runtime.js';
-import { personalSubstituteScopeRejection, personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
-import { personalSubstituteInboundRoute, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
+import { planPersonalReply, type PersonalReplyPlan } from './personal-substitute-reply-plan.js';
+import { tieredForScene, personalSubstituteScopeRejection, personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import { inboundPolicy, personalSubstituteInboundRoute, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
 import {
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
@@ -448,7 +451,7 @@ export interface PersonalSubstituteInboundAdmissionDeps {
 }
 
 export type PersonalSubstituteInboundAdmission =
-  | { ok: false; reason: 'invalid_identity' | 'outbound_echo' | 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
+  | { ok: false; reason: 'invalid_identity' | 'outbound_echo' | 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'unverified_thread' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
   | { ok: false; reason: PersonalSubstituteGateResult['reason']; gate: PersonalSubstituteGateResult }
   | {
       ok: true;
@@ -457,7 +460,8 @@ export type PersonalSubstituteInboundAdmission =
       customPrompt?: string;
       readOnly: boolean;
       chatId: string;
-      replyTarget: { mode: 'plain' | 'quote' | 'thread'; rootMessageId?: string };
+      replyTarget: PersonalReplyPlan['target'];
+      replyPlan: PersonalReplyPlan;
       senderName?: string;
       /** Roll back only a delivery that failed before durable admission. */
       releaseClaim(): void;
@@ -484,7 +488,8 @@ function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: Im
 function bridgeGateEvidence(message: ImUserBridgeInboundMessage, stripped: string) {
   return {
     external: message.isExternal, chatMode: message.chatMode,
-    ...(message.ownerSelfChat ? { ownerSelfChat: message.ownerSelfChat } : {}),
+    ...(message.ownerSelfChat ? { ownerSelfChat: { ...message.ownerSelfChat } } : {}),
+    ...(message.p2pPeer ? { p2pPeer: { ...message.p2pPeer } } : {}),
     ...(message.forwarded ? { forwarded: true } : {}),
     ...(message.text.trimStart() !== stripped ? { leadingMention: true } : {}),
   };
@@ -521,7 +526,11 @@ export function admitPersonalSubstituteInboundMessage(input: {
   const knownOwnerEcho = deps.isKnownOwnerEcho
     ? deps.isKnownOwnerEcho(chatIds, messageIds)
     : defaultEcho(chatIds, messageIds, larkAppId);
-  if (knownOwnerEcho) return { ok: false, reason: 'outbound_echo' };
+  const fingerprint = () => chatIds.some(chat_id => isPersonalSubstituteOwnerOutboundEcho(larkAppId, {
+    chat_id, create_time: String(message.createdAtMs), mentions: message.mentions,
+    message_type: message.postContent ? 'post' : 'text', content: message.postContent ?? JSON.stringify({ text: message.text }),
+  }, { sender_type: message.sender.senderType, sender_id: { open_id: message.sender.openId, union_id: message.sender.unionId } }));
+  if (knownOwnerEcho || fingerprint()) return { ok: false, reason: 'outbound_echo' };
   const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
   const senderId = sanitizedSender.openId ?? sanitizedSender.userId ?? sanitizedSender.unionId
     ?? (sanitizedSender.isSelf ? 'self' : sanitizedSender.name ?? 'unknown');
@@ -612,25 +621,21 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const trust = personalSubstituteTrustAdmission(
       mode.personalSubstitute,
       { external: message.isExternal },
-      { ownerSender },
+      { ownerSender, scene: message.chatType },
     );
     if (!trust.allow) {
       claim.complete('ignored');
       return { ok: false, reason: 'external_blocked', gate };
     }
 
-    const rootMessageId = nonEmptyId(message.rootMessageId);
-    const parentMessageId = nonEmptyId(message.parentMessageId);
-    const replyTarget = message.chatMode === 'topic'
-      ? {
-          mode: 'thread' as const,
-          rootMessageId: rootMessageId ?? parentMessageId ?? resolvedMessageId,
-        }
-      : message.chatType === 'p2p' && (message.ownerSelfChat || mode.personalSubstitute.replyMode === 'thread')
-        ? { mode: 'plain' as const }
-        : mode.personalSubstitute.replyMode === 'thread'
-          ? { mode: 'thread' as const, rootMessageId: resolvedMessageId }
-          : { mode: 'quote' as const, rootMessageId: resolvedMessageId };
+    const replyPlan = planPersonalReply(mode.personalSubstitute, {
+      ...message, chatId: resolvedChatId, messageId: resolvedMessageId, ownerSelfChat: !!message.ownerSelfChat,
+      rootMessageId: nonEmptyId(message.rootMessageId), parentMessageId: nonEmptyId(message.parentMessageId),
+    });
+    if (!replyPlan) {
+      logger.warn('[personal-substitute] unverified_thread: missing or conflicting root, delivery suppressed');
+      return { ok: false, reason: 'unverified_thread' };
+    }
     handedOff = true;
     return {
       ok: true,
@@ -639,7 +644,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
       ...(gate.customPrompt ? { customPrompt: gate.customPrompt } : {}),
       readOnly: trust.readOnly,
       chatId: resolvedChatId,
-      replyTarget,
+      replyPlan, replyTarget: replyPlan.target,
       ...(sanitizedSender.name ? { senderName: sanitizedSender.name } : {}),
       releaseClaim: claim.release,
       completeClaim: claim.complete,
@@ -774,7 +779,8 @@ export function createPersonalSubstituteInboundDelivery(
     if (context?.self && hasContradictingTargetIds(mode.targets, normalizeIdentity(context.self))) {
       return;
     }
-    const tiered = mode.personalSubstitute.tieredAccessEnabled === true;
+    if (message.p2pPeer && (!context?.self?.openId || context.self.openId !== boundOwner(mode.targets))) return;
+    const tiered = tieredForScene(mode.personalSubstitute, message.chatType);
     if (tiered) {
       if (message.forwarded || message.isExternal !== false || message.sender.senderType !== 'user' || !message.sender.openId) return;
       if (personalSubstituteScopeRejection(mode.personalSubstitute, message.chatType, message.openChatId ?? message.providerChatId,
@@ -813,20 +819,26 @@ export function createPersonalSubstituteInboundDelivery(
       const openMessageId = nonEmptyId(message.openMessageId);
       const providerMessageId = nonEmptyId(message.providerMessageId);
       const messageId = openMessageId ?? providerMessageId!;
-      const rootMessageId = nonEmptyId(message.rootMessageId) ?? nonEmptyId(message.parentMessageId);
+      const rootMessageId = nonEmptyId(message.rootMessageId);
+      const parentMessageId = nonEmptyId(message.parentMessageId);
       const chatId = admission.chatId;
       const openChatId = nonEmptyId(message.openChatId);
       const providerChatId = nonEmptyId(message.providerChatId) ?? chatId;
       const preferredChatId = nonEmptyId(message.chatId) ?? chatId;
       const gateText = stripLeadingMentionNames(message.text, message.mentions);
+      // Freeze only the authenticated source of a directly authored, prefixed
+      // question. Actual execution admission is checked separately by each lane.
+      const reactionPluginId = mode.personalSubstitute.transport === 'platform' && admission.gate.explicitPrefix
+        && matchPersonalSubstitutePrefix(gateText, mode.personalSubstitute.triggerPrefixes)?.text
+        && message.isExternal === false && !message.forwarded && !message.hasAttachments
+        && message.sender.senderType === 'user'
+        && (message.chatType === 'group' || message.ownerSelfChat || message.p2pPeer)
+        ? context?.pluginId : undefined;
       // Keep the full event through every daemon routing/classification pass.
       // Only the post-classification execution payload is capped by the daemon.
       const data = personalSubstituteInboundLarkEvent(message);
-      // A self DM has a private owner lane, with no group thread to reply to.
-      const topic = message.chatMode === 'topic' || (tiered && !message.ownerSelfChat);
-      const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
-      const anchor = !topic ? chatId : tiered ? rootMessageId ?? messageId
-        : nonEmptyId(admission.replyTarget.rootMessageId) ?? messageId;
+      const { scope, anchor } = admission.replyPlan;
+      const topic = scope === 'thread';
       const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, tiered || !!message.ownerSelfChat);
       const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
@@ -862,8 +874,12 @@ export function createPersonalSubstituteInboundDelivery(
           ...(message.hasAttachments ? { hasAttachments: true } : {}),
           bridge: {
             ...bridgeGateEvidence(message, gateText),
+            ...(reactionPluginId ? { reactionPluginId } : {}),
             ...(message.chatName ? { chatName: message.chatName } : {}),
             providerMessageId: providerMessageId ?? messageId,
+            replyPlan: admission.replyPlan,
+            ...(parentMessageId ? { parentMessageId } : {}),
+            ...(message.threadId ? { threadId: message.threadId } : {}),
             ...(rootMessageId ? { rootMessageId } : {}),
             ...(openMessageId ? { openMessageId } : {}),
             providerChatId,
@@ -1054,7 +1070,7 @@ export class PersonalSubstituteInboundPoller {
           || personalSubstituteInboundRoute(personal, 'p2p') === 'plugin')) {
         const enabled = [...new Set(this.options.enabledPluginIds())].sort();
         const ownerKey = serializePersonalSubstituteTargets(personal.targets);
-        key = JSON.stringify([personalSubstituteTransport(personal), personal.inboundTransport, enabled, ownerKey]);
+        key = JSON.stringify([personalSubstituteTransport(personal), personal.inboundTransport, enabled, ownerKey, inboundPolicy(personal)]);
         selection = { config: personal, enabled, ownerKey };
       }
     } catch (error) {
