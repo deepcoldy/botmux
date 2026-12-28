@@ -181,6 +181,12 @@ interface LegacyJob {
   journaledLive?: boolean;
   /** ... and kept the connection stopped (a person's later stop). */
   journaledKeptStopped?: boolean;
+  /**
+   * The job's `migration.core` evidence is present but unusable (bad birth
+   * identity, or a core reference inside a malformed migration). The core may
+   * still be alive: never forget the job until a later run can prove it gone.
+   */
+  journalUntrusted?: boolean;
 }
 
 interface Candidate {
@@ -195,6 +201,10 @@ interface Candidate {
   orphan?: boolean;
   /** Its gateway was already gone and a core may still run, unproven: leave it, keep the job. */
   unconfirmed?: boolean;
+  /** A managed core is configured but its descriptor/path was rejected by a
+   *  hardening check (symlink, non-regular file, oversize, illegal path); no
+   *  verified core could be resolved. */
+  coreBlocked?: boolean;
 }
 
 export interface LegacyMigrationSummary {
@@ -346,18 +356,26 @@ function readLegacyJob(path: string, configId: string): LegacyJob | undefined {
     ...(parsed.pidNamespace !== undefined ? { pidNamespace: parsed.pidNamespace } : {}),
   });
   if (!gateway) return undefined;
-  const migration = isPlainObject(parsed.migration)
-    && typeof parsed.migration.startedAt === 'string'
-    && parsed.migration.startedAt.length > 0
-    ? parsed.migration
-    : undefined;
-  const journaledCore = migration ? normalizeBirth(migration.core) : undefined;
+  const migrationObject = isPlainObject(parsed.migration) ? parsed.migration : undefined;
+  const migrationValid = !!migrationObject
+    && typeof migrationObject.startedAt === 'string'
+    && migrationObject.startedAt.length > 0;
+  const migration = migrationValid ? migrationObject : undefined;
+  const corePresent = !!migrationObject
+    && Object.prototype.hasOwnProperty.call(migrationObject, 'core');
+  // Parse a core reference even when the rest of the journal is malformed: it
+  // is still evidence that a core existed. If that evidence cannot be used, the
+  // job is marked untrusted rather than silently treated as "no core".
+  const coreBirth = migrationObject ? normalizeBirth(migrationObject.core) : undefined;
+  const journaledCore = migration ? coreBirth : undefined;
+  const journalUntrusted = corePresent && (!migrationValid || coreBirth === undefined);
   const createdAt = typeof parsed.createdAt === 'number' && Number.isFinite(parsed.createdAt) ? parsed.createdAt : undefined;
   return {
     raw: parsed,
     ...(createdAt !== undefined ? { createdAt } : {}),
     gateway,
     ...(journaledCore ? { journaledCore } : {}),
+    ...(journalUntrusted ? { journalUntrusted: true } : {}),
     ...(migration && journaledCore && migration.orphan === true ? { journaledOrphan: true } : {}),
     ...(migration && migration.orphan !== true ? { journaledLive: true } : {}),
     ...(migration && migration.orphan !== true && migration.keptStopped === true ? { journaledKeptStopped: true } : {}),
@@ -430,7 +448,7 @@ async function stopAll(
   targets: readonly FleetProcessAttestation[],
   graceMs: number,
   deps: LegacyGatewayMigrationDeps,
-): Promise<{ survivors: FleetProcessAttestation[]; signalled: Set<string> }> {
+): Promise<{ survivors: FleetProcessAttestation[]; signalled: Set<string>; killSignalled: Set<string> }> {
   const uniqueTargets: FleetProcessAttestation[] = [];
   const seen = new Set<string>();
   for (const target of targets) {
@@ -440,55 +458,86 @@ async function stopAll(
     uniqueTargets.push(target);
   }
   const signalled = new Set<string>();
+  const killSignalled = new Set<string>();
   for (const target of uniqueTargets) {
     if (deps.signal(target, 'SIGTERM')) signalled.add(birthKey(target));
   }
   const lingering = await waitGone(uniqueTargets, graceMs, deps) as FleetProcessAttestation[];
   for (const target of lingering) {
-    if (deps.signal(target, 'SIGKILL')) signalled.add(birthKey(target));
+    if (deps.signal(target, 'SIGKILL')) {
+      const key = birthKey(target);
+      signalled.add(key);
+      killSignalled.add(key);
+    }
   }
   const survivors = await waitGone(lingering, LEGACY_KILL_WAIT_MS, deps) as FleetProcessAttestation[];
-  return { survivors, signalled };
+  return { survivors, signalled, killSignalled };
 }
+
+/**
+ * What `identifyCore` found. `absent` covers configurations without a managed
+ * core, a missing descriptor, and semantic mismatches the migration deliberately
+ * does not act on (the gateway's own shutdown is relied upon). `untrusted` means
+ * a hardening check rejected the descriptor path/file (symlink, non-regular file,
+ * oversize, illegal path): the core may be alive but its evidence cannot be used,
+ * so the caller must not forget the job once the gateway is force-killed.
+ */
+type CoreIdentification =
+  | { status: 'verified'; core: ProcessBirth }
+  | { status: 'absent' }
+  | { status: 'untrusted' };
 
 /**
  * The core this live gateway is serving: the pid in its core descriptor, when
  * that process has the descriptor's start identity AND is the gateway's child.
- * undefined for an external core (nothing to stop) or when that cannot be
- * shown (then the gateway's own shutdown is relied on, with a warning).
+ * `absent` for an external core / missing descriptor / unprovable relationship
+ * (then the gateway's own shutdown is relied on, with a warning); `untrusted`
+ * when the descriptor path or file failed a security check.
  */
-function identifyCore(candidate: Candidate, deps: LegacyGatewayMigrationDeps): ProcessBirth | undefined {
+function identifyCore(candidate: Candidate, deps: LegacyGatewayMigrationDeps): CoreIdentification {
   const { connection } = candidate;
-  if (connection.config.presence !== 'present') return undefined;
+  if (connection.config.presence !== 'present') return { status: 'absent' };
   let parsed: unknown;
   try {
     parsed = JSON.parse(connection.config.text);
   } catch {
-    return undefined;
+    return { status: 'absent' };
   }
-  if (!isPlainObject(parsed) || !isPlainObject(parsed.managedCore)) return undefined;
+  if (!isPlainObject(parsed) || !isPlainObject(parsed.managedCore)) return { status: 'absent' };
   const { stateDir, botId } = parsed.managedCore;
   if (typeof stateDir !== 'string' || !isAbsolute(stateDir) || typeof botId !== 'string' || !CORE_BOT_ID.test(botId)) {
-    return undefined;
+    return { status: 'absent' };
   }
-  const unidentified = (why: string) => {
+  const unidentified = (why: string, status: 'absent' | 'untrusted' = 'absent'): CoreIdentification => {
     deps.warn(`⚠️  企业微信连接 ${connection.memberName}：无法确认旧网关的 core 进程（${why}），`
       + '只停网关并由它自己收掉 core；之后若 core 端口仍被占用，请手动结束该 core。');
-    return undefined;
+    return { status };
   };
-  if (hasNulByte(stateDir)) return unidentified('core 状态目录路径非法');
+  if (hasNulByte(stateDir)) return unidentified('core 状态目录路径非法', 'untrusted');
   const daemonsDir = join(stateDir, 'dashboard-daemons');
   const daemonsCheck = checkRegularDirectory(daemonsDir);
   if (!daemonsCheck.ok) {
-    return unidentified(daemonsCheck.kind === 'symlink' ? 'core 描述符目录是软链' : '没有可读的 core 描述符');
+    if (daemonsCheck.kind === 'enoent') {
+      return unidentified('没有可读的 core 描述符');
+    }
+    return unidentified(
+      daemonsCheck.kind === 'symlink' ? 'core 描述符目录是软链' : 'core 描述符目录不是普通目录',
+      'untrusted',
+    );
   }
   const descriptorRead = readRegularFileUtf8(join(daemonsDir, `${botId}.json`));
   if (!descriptorRead.ok) {
+    if (descriptorRead.kind === 'enoent') {
+      return unidentified('没有可读的 core 描述符');
+    }
     return unidentified(descriptorRead.kind === 'symlink'
       ? 'core 描述符是软链'
       : descriptorRead.kind === 'too_large'
         ? 'core 描述符超过大小限制'
-        : '没有可读的 core 描述符');
+        : descriptorRead.kind === 'not_file'
+          ? 'core 描述符不是普通文件'
+          : 'core 描述符读不出来',
+    'untrusted');
   }
   let descriptor: unknown;
   try {
@@ -509,7 +558,10 @@ function identifyCore(candidate: Candidate, deps: LegacyGatewayMigrationDeps): P
   const processStart = deps.runtime.readIdentity(corePid);
   if (!processStart) return unidentified('读不到进程出生身份');
   const pidNamespace = deps.runtime.readPidNamespace(corePid);
-  return { pid: corePid, processStart, ...(pidNamespace ? { pidNamespace } : {}) };
+  return {
+    status: 'verified',
+    core: { pid: corePid, processStart, ...(pidNamespace ? { pidNamespace } : {}) },
+  };
 }
 
 /** Journal the core into the job file before any signal is sent. */
@@ -868,7 +920,10 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
   deps.afterStep?.('recorded', live.map(candidate => candidate.connection.configId));
 
   for (const candidate of live) {
-    candidate.core = identifyCore(candidate, deps) ?? candidate.job.journaledCore;
+    const identification = identifyCore(candidate, deps);
+    if (identification.status === 'verified') candidate.core = identification.core;
+    else if (identification.status === 'untrusted') candidate.coreBlocked = true;
+    if (!candidate.core && candidate.job.journaledCore) candidate.core = candidate.job.journaledCore;
     try {
       journal(candidate, deps);
     } catch (err) {
@@ -880,6 +935,15 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
   // below; otherwise look for an orphan it may have left, journal it before
   // any signal, or warn and keep the job when it cannot be proven.
   for (const candidate of gone) {
+    if (candidate.job.journalUntrusted) {
+      // A core reference we cannot validate may name a still-living process.
+      // Do not fall through to descriptor discovery as if no core existed:
+      // keep the job for the next run and tell the person why.
+      candidate.unconfirmed = true;
+      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧迁移记录里的 core 身份无法校验（记录可能损坏或被改动），`
+        + '未处理并保留迁移记录，下一次 `botmux start` / `botmux restart` 会再检查。');
+      continue;
+    }
     if (candidate.job.journaledCore) {
       candidate.core = candidate.job.journaledCore;
       candidate.orphan = candidate.job.journaledOrphan;
@@ -905,6 +969,7 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
   }
   const gatewayStop = await stopAll(live.map(candidate => candidate.gateway!), LEGACY_GATEWAY_STOP_GRACE_MS, deps);
   const gatewaySurvivors = new Set(gatewayStop.survivors.map(target => birthKey(target)));
+  const gatewayKillSignalled = gatewayStop.killSignalled;
   deps.afterStep?.('gateways-stopped', live.map(candidate => candidate.connection.configId));
 
   const settled: Candidate[] = [];
@@ -951,6 +1016,20 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
     }
     if (unverifiedCores.has(candidate)) {
       summary.remaining.push(candidate.connection.configId);
+      continue;
+    }
+    // Core evidence could not be verified (a descriptor path/file failed a
+    // hardening check, or the journal's core reference was unusable) and no
+    // exact core was resolved. If the gateway had to be force-killed, it had no
+    // chance to shut its core down itself: keep the job so the next run can
+    // still recover that core instead of forgetting it while it holds the port.
+    const untrustedCoreEvidence = candidate.coreBlocked
+      || (candidate.job.journalUntrusted && candidate.core === undefined);
+    if (untrustedCoreEvidence && !core && candidate.gateway
+      && gatewayKillSignalled.has(birthKey(candidate.gateway))) {
+      summary.remaining.push(candidate.connection.configId);
+      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧网关未在宽限期内退出、已强制结束，而它的 core 身份证据无法校验，`
+        + '无法确认 core 已退出；迁移记录保留，下一次 `botmux start` / `botmux restart` 再检查。');
       continue;
     }
     try {

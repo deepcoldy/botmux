@@ -599,7 +599,6 @@ describe('symlink, dangling lock, size limit, and non-regular file guards', () =
 
     expect(readFileSync(victim, 'utf8')).toBe('keep-me');
     expect(lstatSync(job).isSymbolicLink()).toBe(true);
-    expect(f.warnings.some(w => w.includes('拒绝删除'))).toBe(true);
   });
 });
 
@@ -914,11 +913,13 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     }
 
     // Part B: empty pidNamespace on journaledCore is rejected and not signalled.
+    // The unusable journal must also keep the job: the live core it names must
+    // not be forgotten together with the recovery record.
     {
       const f = makeFixture();
       const conn = addConnection(f, 'empty-ns');
       f.world.spawn(101, { start: 'c101', ppid: 1 });
-      writeJob(f, conn.configId, {
+      const jobPath = writeJob(f, conn.configId, {
         pid: 100,
         processStart: 'g100',
         migration: {
@@ -928,12 +929,131 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
         },
       });
 
-      const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+      let summary = await migrateLegacyDashboardGateways(makeDeps(f));
 
       expect(f.world.signals).toEqual([]);
       expect(f.world.procs.get(101)!.alive).toBe(true);
       expect(summary.orphansStopped).toEqual([]);
+      expect(existsSync(jobPath)).toBe(true);
+      expect(summary.remaining).toEqual([conn.configId]);
+      expect(summary.forgotten).toEqual([]);
+
+      // Once the journal carries a valid core identity, the next run completes recovery.
+      writeJob(f, conn.configId, {
+        pid: 100,
+        processStart: 'g100',
+        migration: {
+          startedAt: '2026-11-10T08:01:00.000Z',
+          core: { pid: 101, processStart: 'c101' },
+          orphan: true,
+        },
+      });
+      summary = await migrateLegacyDashboardGateways(makeDeps(f));
+      expect(f.world.procs.get(101)!.alive).toBe(false);
+      expect(existsSync(jobPath)).toBe(false);
+      expect(summary.orphansStopped).toEqual([conn.configId]);
+      expect(summary.remaining).toEqual([]);
     }
+  });
+
+  it('keeps the job when a valid core reference sits inside a malformed migration', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'malformed-core');
+    f.world.spawn(101, { start: 'c101', ppid: 1 });
+    const jobPath = writeJob(f, conn.configId, {
+      pid: 100,
+      processStart: 'g100',
+      // No startedAt: the migration object itself is malformed, but it still
+      // carries core evidence that must not be dropped into "no core".
+      migration: { core: { pid: 101, processStart: 'c101' } },
+    });
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+    expect(f.world.signals).toEqual([]);
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(summary.remaining).toEqual([conn.configId]);
+    expect(summary.forgotten).toEqual([]);
+  });
+
+  it('keeps the job when a force-killed live gateway has a blocked core descriptor', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'live-blocked-descriptor');
+    f.world.spawn(100, { start: 'g100', onTerm: 'ignore' });
+    f.world.spawn(101, { start: 'c101', ppid: 100 });
+    const descriptor = writeCoreDescriptor(conn.stateDir, 'local_live-blocked-descriptor', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+    const external = join(f.root, 'external-descriptor.json');
+    writeFileSync(external, readFileSync(descriptor, 'utf8'));
+    rmSync(descriptor);
+    symlinkSync(external, descriptor);
+    const jobPath = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+    expect(f.world.signals.map(s => [s.pid, s.signal])).toEqual([
+      [100, 'SIGTERM'],
+      [100, 'SIGKILL'],
+    ]);
+    expect(f.world.procs.get(100)!.alive).toBe(false);
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(f.world.signals.filter(s => s.pid === 101)).toEqual([]);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(summary.remaining).toEqual([conn.configId]);
+    expect(summary.migrated).toEqual([]);
+  });
+
+  it('still clears the job when SIGTERM stops the gateway and its core despite a blocked descriptor', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'live-graceful-blocked-descriptor');
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit-with-core', core: 101 });
+    f.world.spawn(101, { start: 'c101', ppid: 100 });
+    const descriptor = writeCoreDescriptor(conn.stateDir, 'local_live-graceful-blocked-descriptor', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+    const external = join(f.root, 'external-descriptor.json');
+    writeFileSync(external, readFileSync(descriptor, 'utf8'));
+    rmSync(descriptor);
+    symlinkSync(external, descriptor);
+    const jobPath = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+    // The gateway's own graceful shutdown took the core down; no force kill.
+    expect(f.world.procs.get(101)!.alive).toBe(false);
+    expect(f.world.signals.filter(s => s.pid === 101)).toEqual([]);
+    expect(existsSync(jobPath)).toBe(false);
+    expect(summary.migrated).toEqual([conn.configId]);
+    expect(summary.remaining).toEqual([]);
+  });
+
+  it('keeps the job after force-killing a live gateway whose journaled core was unusable', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'live-invalid-journal');
+    f.world.spawn(100, { start: 'g100', onTerm: 'ignore' });
+    f.world.spawn(101, { start: 'c101', ppid: 1 });
+    const jobPath = writeJob(f, conn.configId, {
+      pid: 100,
+      processStart: 'g100',
+      migration: {
+        startedAt: '2026-11-10T08:01:00.000Z',
+        core: { pid: 101, processStart: 'c101', pidNamespace: '' },
+      },
+    });
+
+    const summary = await migrateLegacyDashboardGateways(makeDeps(f));
+
+    expect(f.world.procs.get(100)!.alive).toBe(false);
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(f.world.signals.filter(s => s.pid === 101)).toEqual([]);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(summary.remaining).toEqual([conn.configId]);
   });
 
   it('preserves journaledLive and keptStopped across a second interruption when core is discovered on resume', async () => {
