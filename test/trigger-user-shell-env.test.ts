@@ -41,7 +41,7 @@ const assembly = ts.transpileModule(worker.slice(start, end), {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
 }).outputText;
 const assemble = new Function('cfg', 'process', 'sessionIdentityBinDir', 'join', 'GIT_ASKPASS_BASENAME',
-  'perBotInjectEnv', 'sandboxRequested', 'effectiveResume',
+  'perBotInjectEnv', 'sandboxRequested', 'fileSandboxMode', 'effectiveResume',
   'effectiveAdapterSessionId', 'boundLark', 'larkToolBindingPath', 'identityDataDir',
   'isMessageListenerTaskAnchor', 'capabilityOn', 'applyOncallTraceDirEnv',
   // The extracted assembly's pre-buildArgs re-check reads the spawn-local
@@ -79,7 +79,7 @@ function workerShellEnv(sessionDataDir: string | undefined, enabled = true, tool
   return assemble(
     { sessionId: 'botmux-session', chatId: 'oc_chat', larkAppId: 'cli_app', cliId: launch.cliId ?? 'traex', wrapperCli: launch.wrapperCli, oncallTraceDir: launch.oncallTraceDir, triggerUserAuth: { enabled, tools } },
     { env: { PATH: path, ...(sessionDataDir === undefined ? {} : { SESSION_DATA_DIR: sessionDataDir, BOTMUX_DAEMON_IPC_PORT: '12345' }) } },
-    sessionIdentityBinDir, join, GIT_ASKPASS_BASENAME, { PATH: launch.path }, sandboxRequested, false, 'native-session', boundLark, larkToolBindingPath, sessionDataDir,
+    sessionIdentityBinDir, join, GIT_ASKPASS_BASENAME, { PATH: launch.path }, sandboxRequested, sandboxRequested ? 'oncall' : 'off', false, 'native-session', boundLark, larkToolBindingPath, sessionDataDir,
     isMessageListenerTaskAnchor, capabilityOn, applyOncallTraceDirEnv,
     // These shell-env contract scenarios never launch AtomCode read isolation;
     // the `isolatedAtomcodeHome && ...` guard short-circuits on undefined.
