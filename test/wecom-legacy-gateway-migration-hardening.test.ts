@@ -1495,6 +1495,75 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     }
   });
 
+  it('preserves both old and fresh cores across repeated interruptions before core signals', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'dual-core-repeated-interruptions');
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit', exitDelayMs: 100 });
+    f.world.spawn(101, { start: 'c101', ppid: 1, onTerm: 'exit', exitDelayMs: 100 });
+    f.world.spawn(102, { start: 'c102', ppid: 100, onTerm: 'ignore', unkillable: true });
+    const descriptor = writeCoreDescriptor(conn.stateDir, 'local_dual-core-repeated-interruptions', {
+      pid: 102,
+      processStartIdentity: 'c102',
+      ipcPort: 18080,
+    });
+    const external = join(f.root, 'external-descriptor.json');
+    writeFileSync(external, readFileSync(descriptor, 'utf8'));
+    rmSync(descriptor);
+    symlinkSync(external, descriptor);
+    const jobPath = writeJob(f, conn.configId, {
+      pid: 100,
+      processStart: 'g100',
+      migration: {
+        startedAt: '2026-11-10T08:01:00.000Z',
+        core: { pid: 101, processStart: 'c101' },
+      },
+    });
+
+    await expect(migrateLegacyDashboardGateways(makeDeps(f, {
+      afterStep: step => { if (step === 'gateways-stopped') throw new Error('crash-live-before-cores'); },
+    }))).rejects.toThrow('crash-live-before-cores');
+    const first = JSON.parse(readFileSync(jobPath, 'utf8'));
+    expect(first.migration.core).toEqual({ pid: 101, processStart: 'c101' });
+    expect(first.migration.coreBlocked).toBe(true);
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(f.world.procs.get(102)!.alive).toBe(true);
+
+    rmSync(descriptor);
+    writeCoreDescriptor(conn.stateDir, 'local_dual-core-repeated-interruptions', {
+      pid: 102,
+      processStartIdentity: 'c102',
+      ipcPort: 18080,
+    });
+    await expect(migrateLegacyDashboardGateways(makeDeps(f, {
+      afterStep: step => { if (step === 'gateways-stopped') throw new Error('crash-resume-before-cores'); },
+    }))).rejects.toThrow('crash-resume-before-cores');
+    const second = JSON.parse(readFileSync(jobPath, 'utf8'));
+    expect(second.migration.core).toEqual({ pid: 101, processStart: 'c101' });
+    expect(second.migration.cores).toEqual([
+      { pid: 101, processStart: 'c101' },
+      { pid: 102, processStart: 'c102' },
+    ]);
+    expect(second.migration.coreBlocked).toBeUndefined();
+    expect(f.world.signals.filter(s => s.pid === 101 || s.pid === 102)).toEqual([]);
+
+    const third = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(false);
+    expect(f.world.procs.get(102)!.alive).toBe(true);
+    expect(f.world.signals.filter(s => s.pid === 101).map(s => s.signal)).toEqual(['SIGTERM']);
+    expect(f.world.signals.filter(s => s.pid === 102).map(s => s.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(third.migrated).toEqual([]);
+    expect(third.remaining).toEqual([conn.configId]);
+
+    Object.assign(f.world.procs.get(102)!, { onTerm: 'exit', unkillable: false, exitDelayMs: 100 });
+    const fourth = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(false);
+    expect(f.world.procs.get(102)!.alive).toBe(false);
+    expect(existsSync(jobPath)).toBe(false);
+    expect(fourth.migrated).toEqual([conn.configId]);
+    expect(fourth.remaining).toEqual([]);
+  });
+
   it('readParentPid rejects non-decimal outputs for both Linux /proc and POSIX ps', () => {
     expect(readParentPid(42, { platform: 'darwin', readPsPpid: () => '  1234 \n' })).toBe(1234);
     expect(readParentPid(42, { platform: 'linux', readProcStat: () => '42 (node) S 567 42 42 0 -1' })).toBe(567);

@@ -180,6 +180,9 @@ interface LegacyJob {
   createdAt?: number;
   /** Journaled by an earlier, interrupted run. */
   journaledCore?: ProcessBirth;
+  /** All known core identities when more than one generation needs recovery.
+   * Includes journaledCore; migration.core remains the legacy single-core field. */
+  journaledCores?: ProcessBirth[];
   /** That core was journaled as an orphan of an already-gone gateway. */
   journaledOrphan?: boolean;
   /** An earlier run had a live gateway here (it journaled before signalling it). */
@@ -206,6 +209,8 @@ interface Candidate {
   job: LegacyJob;
   gateway?: FleetProcessAttestation;
   core?: ProcessBirth;
+  /** Additional distinct generations beyond the legacy primary core. */
+  otherCores?: ProcessBirth[];
   /** A person recorded `stopped` after the gateway was started: stop it, keep the record. */
   keepStopped?: boolean;
   /** Its gateway was already gone and `core` is the orphan it left behind. */
@@ -278,6 +283,30 @@ function normalizeBirth(value: unknown): ProcessBirth | undefined {
 
 function birthKey(target: Pick<ProcessBirth, 'pid' | 'processStart' | 'pidNamespace'>): string {
   return `${target.pid}\0${target.processStart}\0${target.pidNamespace ?? ''}`;
+}
+
+function uniqueBirths(births: readonly ProcessBirth[]): ProcessBirth[] {
+  const result: ProcessBirth[] = [];
+  const seen = new Set<string>();
+  for (const birth of births) {
+    const key = birthKey(birth);
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(birth);
+    }
+  }
+  return result;
+}
+
+function candidateCores(candidate: Candidate): ProcessBirth[] {
+  return candidate.core ? [candidate.core, ...(candidate.otherCores ?? [])] : [];
+}
+
+function addCandidateCore(candidate: Candidate, birth: ProcessBirth, fresh = false): void {
+  if (fresh) candidate.coreFresh = true;
+  if (candidateCores(candidate).some(existing => birthKey(existing) === birthKey(birth))) return;
+  if (!candidate.core) candidate.core = birth;
+  else (candidate.otherCores ??= []).push(birth);
 }
 
 type SafeDirCheck =
@@ -380,12 +409,40 @@ function readLegacyJob(path: string, configId: string): LegacyJob | undefined {
   const migration = migrationValid ? migrationObject : undefined;
   const corePresent = !!migrationObject
     && Object.prototype.hasOwnProperty.call(migrationObject, 'core');
-  // Parse a core reference even when the rest of the journal is malformed: it
-  // is still evidence that a core existed. If that evidence cannot be used, the
-  // job is marked untrusted rather than silently treated as "no core".
+  const coresPresent = !!migrationObject
+    && Object.prototype.hasOwnProperty.call(migrationObject, 'cores');
   const coreBirth = migrationObject ? normalizeBirth(migrationObject.core) : undefined;
-  const journaledCore = migration ? coreBirth : undefined;
-  const journalUntrusted = corePresent && (!migrationValid || coreBirth === undefined);
+  const listedCores: ProcessBirth[] = [];
+  let coresValid = true;
+  if (coresPresent) {
+    if (!Array.isArray(migrationObject!.cores)) {
+      coresValid = false;
+    } else {
+      for (const value of migrationObject!.cores as unknown[]) {
+        const birth = normalizeBirth(value);
+        if (!birth) {
+          coresValid = false;
+          break;
+        }
+        listedCores.push(birth);
+      }
+    }
+  }
+  const blockedPresent = !!migrationObject
+    && Object.prototype.hasOwnProperty.call(migrationObject, 'coreBlocked');
+  const blockedUntrusted = blockedPresent && (migrationObject!.coreBlocked === true
+    ? !migrationValid
+    : typeof migrationObject!.coreBlocked !== 'boolean');
+  // Core evidence inside a malformed migration is still evidence. Never keep
+  // only the readable subset and forget an invalid sibling core/list/marker.
+  const journalUntrusted = (corePresent && (!migrationValid || coreBirth === undefined))
+    || (coresPresent && (!migrationValid || !coresValid))
+    || blockedUntrusted;
+  const usableMigration = migration && !journalUntrusted ? migration : undefined;
+  const journaledCores = usableMigration
+    ? uniqueBirths([...(coreBirth ? [coreBirth] : []), ...listedCores])
+    : [];
+  const journaledCore = journaledCores[0];
   const journalBlocked = migration?.coreBlocked === true;
   const createdAt = typeof parsed.createdAt === 'number' && Number.isFinite(parsed.createdAt) ? parsed.createdAt : undefined;
   return {
@@ -393,6 +450,7 @@ function readLegacyJob(path: string, configId: string): LegacyJob | undefined {
     ...(createdAt !== undefined ? { createdAt } : {}),
     gateway,
     ...(journaledCore ? { journaledCore } : {}),
+    ...(journaledCores.length > 0 ? { journaledCores } : {}),
     ...(journalUntrusted ? { journalUntrusted: true } : {}),
     ...(journalBlocked ? { journalBlocked: true } : {}),
     ...(migration && journaledCore && migration.orphan === true ? { journaledOrphan: true } : {}),
@@ -619,6 +677,9 @@ function journal(candidate: Candidate, deps: LegacyGatewayMigrationDeps): void {
   const migration = {
     startedAt: new Date(deps.now()).toISOString(),
     ...(candidate.core ? { core: candidate.core } : {}),
+    // Keep the legacy single-core field, but never overwrite one generation
+    // with another: all distinct identities are persisted when there are many.
+    ...(candidateCores(candidate).length > 1 ? { cores: candidateCores(candidate) } : {}),
     ...(candidate.orphan ? { orphan: true } : {}),
     ...(candidate.keepStopped ? { keptStopped: true } : {}),
     ...(candidate.coreBlocked && !candidate.coreFresh ? { coreBlocked: true } : {}),
@@ -967,17 +1028,16 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
 
   for (const candidate of live) {
     const identification = identifyCore(candidate, deps);
+    for (const birth of candidate.job.journaledCores ?? []) addCandidateCore(candidate, birth);
     if (identification.status === 'verified') {
-      candidate.core = identification.core;
-      candidate.coreFresh = true;
+      addCandidateCore(candidate, identification.core, true);
     } else if (identification.status === 'untrusted') {
       candidate.coreBlocked = true;
     }
-    if (!candidate.core && candidate.job.journaledCore) candidate.core = candidate.job.journaledCore;
     // A previous run found the descriptor blocked and persisted that evidence.
     // A later live re-entry must not let ENOENT/absent erase it, and a
     // journal-backfilled core is not fresh evidence that clears it: only a
-    // descriptor verified this run may.
+    // descriptor verified this run may. All old identities remain in the set.
     if (!candidate.coreFresh && candidate.job.journalBlocked) candidate.coreBlocked = true;
     // The journal names a core identity that cannot be trusted. Never replace
     // that reference with a different verified core Y: Y does not discharge
@@ -1012,19 +1072,19 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
         + '未处理并保留迁移记录，下一次 `botmux start` / `botmux restart` 会再检查。');
       continue;
     }
+    for (const birth of candidate.job.journaledCores ?? []) addCandidateCore(candidate, birth);
     if (candidate.job.journalBlocked) {
       // Historical blocked evidence must not be discharged by an older
       // journaledCore backfill. Seek a freshly verified descriptor below;
-      // ENOENT/unconfirmed keeps the job via the verdict handling.
-    } else if (candidate.job.journaledCore) {
-      candidate.core = candidate.job.journaledCore;
+      // ENOENT/unconfirmed keeps the job via the verdict handling. Any old
+      // identities stay alongside a fresh one rather than being replaced.
+    } else if (candidateCores(candidate).length > 0) {
       candidate.orphan = candidate.job.journaledOrphan;
       continue;
     }
     const verdict = identifyOrphanCore(candidate, deps);
     if (verdict.kind === 'orphan') {
-      candidate.core = verdict.core;
-      candidate.coreFresh = true;
+      addCandidateCore(candidate, verdict.core, true);
       if (candidate.job.journaledLive) {
         candidate.keepStopped = candidate.job.journaledKeptStopped;
       } else {
@@ -1078,26 +1138,32 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
     settled.push(candidate);
   }
 
-  const coreTargets = new Map<Candidate, FleetProcessAttestation>();
+  const coreTargets = new Map<Candidate, FleetProcessAttestation[]>();
   const unverifiedCores = new Set<Candidate>();
   for (const candidate of settled) {
-    if (!candidate.core) continue;
-    const inspection = inspect(candidate.core, deps.runtime);
-    if (inspection.status === 'exact') coreTargets.set(candidate, inspection.attestation);
-    if (inspection.status === 'unverifiable') {
-      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：无法核验旧 core（pid ${candidate.core.pid}）的出生身份，`
-        + '未处理，保留其记录，下一次 `botmux start` / `botmux restart` 再检查。');
-      unverifiedCores.add(candidate);
+    for (const birth of candidateCores(candidate)) {
+      const inspection = inspect(birth, deps.runtime);
+      if (inspection.status === 'exact') {
+        const targets = coreTargets.get(candidate) ?? [];
+        targets.push(inspection.attestation);
+        coreTargets.set(candidate, targets);
+      }
+      if (inspection.status === 'unverifiable') {
+        deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：无法核验旧 core（pid ${birth.pid}）的出生身份，`
+          + '未处理，保留其记录，下一次 `botmux start` / `botmux restart` 再检查。');
+        unverifiedCores.add(candidate);
+      }
     }
   }
-  const coreStop = await stopAll([...coreTargets.values()], LEGACY_CORE_STOP_GRACE_MS, deps);
+  const coreStop = await stopAll([...coreTargets.values()].flat(), LEGACY_CORE_STOP_GRACE_MS, deps);
   const coreSurvivors = new Set(coreStop.survivors.map(target => birthKey(target)));
   deps.afterStep?.('cores-stopped', settled.map(candidate => candidate.connection.configId));
 
   for (const candidate of settled) {
-    const core = coreTargets.get(candidate);
-    if (core && coreSurvivors.has(birthKey(core))) {
-      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧 core（pid ${core.pid}）`
+    const cores = coreTargets.get(candidate) ?? [];
+    const survivingCores = cores.filter(core => coreSurvivors.has(birthKey(core)));
+    if (survivingCores.length > 0) {
+      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧 core（pid ${survivingCores.map(core => core.pid).join(', ')}）`
         + '强制结束后仍未退出，保留其记录，下一次 `botmux start` / `botmux restart` 再处理。');
       summary.remaining.push(candidate.connection.configId);
       continue;
@@ -1144,6 +1210,7 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
         deps.warn(`⚠️  未能删除 ${candidate.path}（${(err as Error).message}）；下一次启动会再清理。`);
       }
     }
+    const signalledCores = cores.filter(core => coreStop.signalled.has(birthKey(core)));
     const member = candidate.connection.memberName;
     if (candidate.gateway && candidate.keepStopped) {
       summary.keptStopped.push(candidate.connection.configId);
@@ -1159,9 +1226,9 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
       (kept ? summary.keptStopped : summary.migrated).push(candidate.connection.configId);
       deps.info(`企业微信连接 ${member}：完成了上一次中断的迁移（旧版 Dashboard 拉起的网关 pid ${candidate.job.gateway.pid} 已停下）`
         + (kept ? '；按之后记下的「停止」保持停止，需要时执行 `botmux wecom start`。' : '，改由 fleet 管理。'));
-    } else if (candidate.orphan && core && coreStop.signalled.has(birthKey(core))) {
+    } else if (candidate.orphan && signalledCores.length > 0) {
       summary.orphansStopped.push(candidate.connection.configId);
-      deps.info(`企业微信连接 ${member}：旧网关此前已不在，已停下它留下的 core（pid ${core.pid}）；`
+      deps.info(`企业微信连接 ${member}：旧网关此前已不在，已停下它留下的 core（pid ${signalledCores.map(core => core.pid).join(', ')}）；`
         + `该连接当前未运行，需要时执行 \`botmux wecom start ${candidate.connection.configId}\`。`);
     } else {
       // Nothing of it was running any more (a core journaled by an earlier run
