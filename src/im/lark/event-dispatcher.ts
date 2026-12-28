@@ -39,6 +39,7 @@ import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
 import { getChatInfo, findCurrentChatUserMembers, findChatUserMember, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, prepareClickedCard, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
+import { getLarkGatePriorAttemptErrors } from './api-gate.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import { threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
@@ -2045,10 +2046,12 @@ async function updateClickedCardByToken(
   } catch (err) {
     // 11310 also covers invalid cards; only the lock clears by itself.
     if (!cardActionPatchErrorDetail(err).includes('card action is lock')) throw err;
+    // A gate retry before this lock response already spent the token's second use.
+    if (getLarkGatePriorAttemptErrors(err).length > 0) throw err;
     await new Promise(resolve => setTimeout(resolve, CARD_ACTION_LOCK_RETRY_MS));
     if (latestCardUpdates.get(key)?.id !== attempt) throw err;
     if (messageId && peekCardSnapshotWriteRevision(messageId) !== revision) throw err;
-    await updateInteractiveCardByToken(larkAppId, token, card);
+    await updateInteractiveCardByToken(larkAppId, token, card, { singleAttempt: true });
   } finally {
     if (latestCardUpdates.get(key)?.id === attempt) latestCardUpdates.delete(key);
   }

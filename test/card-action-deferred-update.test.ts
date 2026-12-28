@@ -52,6 +52,7 @@ function loadDispatcherSeams(): {
     updateMessage: calls.patch,
     logger: { warn: calls.warn },
     extractLarkErrorShape: (err: unknown) => ({ message: err instanceof Error ? err.message : String(err) }),
+    getLarkGatePriorAttemptErrors: (err: unknown) => (err as { gatePriorAttempts?: unknown[] })?.gatePriorAttempts ?? [],
     latestCardUpdates: new Map(),
     CARD_ACK_REBIND: Symbol('card-ack-rebind'),
     CARD_ACTION_LOCK_RETRY_MS: 20,
@@ -124,7 +125,10 @@ describe('card action deferred update routing', () => {
     await seams.patchTimedOutCardActionResult('app', click, {
       deferredCard: { type: 'raw', data: card, provenanceRebindToken: 'prb_lock' },
     });
-    expect(seams.calls.token.mock.calls).toEqual([['app', 'callback-token', card], ['app', 'callback-token', card]]);
+    expect(seams.calls.token.mock.calls).toEqual([
+      ['app', 'callback-token', card],
+      ['app', 'callback-token', card, { singleAttempt: true }],
+    ]);
     expect((seams.calls as any).commitRebind).toHaveBeenCalledWith('prb_lock');
     expect((seams.calls as any).rollbackRebind).not.toHaveBeenCalled();
   });
@@ -167,6 +171,19 @@ describe('card action deferred update routing', () => {
       })).rejects.toThrow('11310');
       expect(seams.calls.token).toHaveBeenCalledTimes(attempts);
     }
+  });
+
+  it('does not add an outer retry when the gate already retried before reporting the lock', async () => {
+    const seams = loadDispatcherSeams();
+    const lockAfterRetry = Object.assign(new Error('msg: [card action is lock], code: 11310'), {
+      gatePriorAttempts: [new Error('HTTP 429')],
+    });
+    seams.calls.token.mockRejectedValue(lockAfterRetry);
+
+    await expect(seams.patchTimedOutCardActionResult('app', click, {
+      deferredCard: { type: 'raw', data: { schema: '2.0', body: { elements: [] } } },
+    })).rejects.toThrow('card action is lock');
+    expect(seams.calls.token).toHaveBeenCalledTimes(1);
   });
 
   it('drops the retry when a later click has already updated the card', async () => {
