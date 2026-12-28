@@ -410,7 +410,7 @@ describe('Claude credential-source preflight + cold publication', () => {
       willReattachPersistent: false,
       sourceDir,
       sourceFiles: readCredentialSource(sourceDir, 'claude'),
-      state: { sourceIdentity: 'null', hasPrimaryApiKey: false, commit: () => { throw new Error('preflight not run'); } },
+      state: { sourceIdentity: 'null', hasPrimaryApiKey: false, verifyStateDir: () => {}, commit: () => { throw new Error('preflight not run'); } },
       claudeDataDir,
       provisionLock: join(botDir, 'locks', 'cli_test.provision'),
       sandboxRequested: false,
