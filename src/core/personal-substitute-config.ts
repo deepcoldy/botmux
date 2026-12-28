@@ -99,6 +99,8 @@ export interface PersonalSubstituteGlobalConfig {
   customPrompt?: string;
   ownerSendSignature?: string;
   readOnlyTools?: boolean;
+  /** Opt-in. The previous readOnlyTools preference stays dormant while active. */
+  tieredAccessEnabled?: boolean;
 }
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
@@ -108,7 +110,7 @@ export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
   'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
-  'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools',
+  'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools', 'tieredAccessEnabled',
 ] as const;
 
 const RESERVED_COMMANDS = new Set([
@@ -195,7 +197,7 @@ export function normalizePersonalSubstituteConfig(
     'enableGroup', 'enableDm', 'allowExternal', 'topicGroups',
     'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
     'groupRequirePrefix', 'dmRequirePrefix', 'ignoreMentionsBetweenTargets',
-    'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'ownerCommandEnabled',
+    'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'tieredAccessEnabled', 'ownerCommandEnabled',
   ] as const) {
     read(key, typeof input[key] === 'boolean' ? input[key] as boolean : undefined, value => { out[key] = value; });
   }

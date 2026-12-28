@@ -307,6 +307,7 @@ import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeature
 import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, effectivePersonalSubstituteTriggerPrefixes } from './core/personal-substitute-config.js';
+import { supportsGuestLaunch } from './core/guest-governance/capabilities.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -1946,6 +1947,8 @@ interface ResolvedDashboardSettings {
       online: boolean;
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
+      guestLaunchSupported: boolean;
+      sandbox: BotConfig['sandbox'];
       ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
       defaultOwnerTarget?: SubstituteTarget;
@@ -2169,6 +2172,8 @@ function personalSubstituteBotOptions(
       online: onlineByAppId.has(bot.larkAppId),
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
+      guestLaunchSupported: supportsGuestLaunch(bot),
+      sandbox: bot.sandbox,
       ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
     };
@@ -2787,6 +2792,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       dmRequirePrefix: personalSubstitute?.dmRequirePrefix !== false,
       ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
       readOnlyTools: personalSubstitute?.readOnlyTools !== false,
+      tieredAccessEnabled: personalSubstitute?.tieredAccessEnabled === true,
       ...(personalSubstitute?.targets === undefined && personalTarget?.substituteMode?.targets
         ? { targets: structuredClone(personalTarget.substituteMode.targets) } : {}),
       botOptions: personalSubstituteBotOptions(botSnapshot),

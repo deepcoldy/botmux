@@ -4558,6 +4558,12 @@ async function refreshSubstituteReadOnlyTrustForLaunch(
 async function assertSubstituteReadOnlyExecutionTrust(): Promise<void> {
   const cfg = lastInitConfig;
   if (!cfg) return;
+  // Tiered guest turns belong exclusively to the daemon-controlled one-shot
+  // adapter. A restored, previously read-only pane cannot accept new input.
+  const policy = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
+  if (policy?.enabled && policy.tieredAccessEnabled && policy.targetBotAppId === cfg.larkAppId) {
+    throw new Error('tiered_guest_requires_isolated_dispatch');
+  }
   await assertSubstituteReadOnlyExecutionPolicy(
     cfg.substituteReadOnly,
     () => resolveSubstituteChatTrust(cfg.larkAppId, cfg.chatId),

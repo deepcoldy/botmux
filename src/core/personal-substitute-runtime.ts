@@ -1,3 +1,4 @@
+import { boundOwner } from './guest-governance/identity.js';
 import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
 import { logger } from '../utils/logger.js';
@@ -57,7 +58,7 @@ export function composeEffectiveSubstituteMode(
     // field. Only the target list inherits implicitly; migration copies the
     // remaining legacy fields explicitly so hidden per-bot rules cannot survive.
     replyAsOwner: true,
-    readOnlyTools: personal!.readOnlyTools !== false,
+    readOnlyTools: personal!.tieredAccessEnabled === true || personal!.readOnlyTools !== false,
     replyMode: personal!.replyMode ?? 'quote',
     topicGroups: personal!.topicGroups !== false,
     topicActiveSessionTrigger: personal!.topicActiveSessionTrigger !== false,
@@ -116,6 +117,9 @@ export function isPersonalSubstituteOwnerSender(
   mode: EffectiveSubstituteMode | undefined,
   sender: PersonalSubstituteSenderIdentity,
 ): boolean {
+  if (mode?.personalSubstitute?.tieredAccessEnabled) {
+    return sender.senderType === 'user' && !!sender.openId && sender.openId === boundOwner(mode.targets);
+  }
   return !!mode?.personalSubstitute
     && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
 }
@@ -213,7 +217,7 @@ export function personalSubstituteTrustAdmission(
   if (config.allowExternal !== true && trust.external) return { allow: false };
   return {
     allow: true,
-    readOnly: trust.external || (!options.ownerSender && config.readOnlyTools !== false),
+    readOnly: trust.external || (!options.ownerSender && (config.tieredAccessEnabled === true || config.readOnlyTools !== false)),
   };
 }
 
@@ -295,7 +299,7 @@ export function matchesOwnerCommand(
   openId: string | undefined, text: string,
 ): boolean {
   const config = mode?.personalSubstitute;
-  return !!mode && config?.transport === 'platform' && config.readOnlyTools !== false
+  return !!mode && config?.transport === 'platform' && (config.tieredAccessEnabled || config.readOnlyTools !== false)
     && config.ownerCommandEnabled !== false
     && config.ownerCommandChats?.includes(chatId) === true
     && senderType === 'user' && !!openId && mode.targets.length === 1

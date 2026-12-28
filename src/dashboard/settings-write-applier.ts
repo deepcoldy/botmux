@@ -10,6 +10,7 @@
  * funnelled through `deps`, so tests don't touch `~/.botmux`.
  */
 
+import { loosensGuestAccess } from '../core/guest-governance/capabilities.js';
 import type {
   DashboardGlobalConfig,
   GlobalConfig,
@@ -1100,7 +1101,7 @@ export async function applySettingsWrite(
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { ok: false, error: 'invalid_personalSubstitute' };
     }
-    const { revision, ...incoming } = raw as Record<string, unknown>;
+    const { revision, confirmAccessExpansion, ...incoming } = raw as Record<string, unknown>;
     // Deleting a window silently opens automatic replies all day. Require an explicit switch.
     if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
@@ -1119,6 +1120,14 @@ export async function applySettingsWrite(
             || key === 'customPrompt') && value === '')) {
           delete merged[key];
         }
+      }
+      // A hidden preference cannot be edited through a stale full-form save.
+      if (merged.tieredAccessEnabled === true || (currentBlock.tieredAccessEnabled === true && !Object.hasOwn(incoming, 'readOnlyTools'))) {
+        if (currentBlock.readOnlyTools === undefined) delete merged.readOnlyTools;
+        else merged.readOnlyTools = currentBlock.readOnlyTools;
+      }
+      if (loosensGuestAccess(currentBlock, merged) && confirmAccessExpansion !== true) {
+        throw new Error('personalSubstitute_confirm_access_expansion');
       }
       if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete merged.targetBotAppId;
       return merged;

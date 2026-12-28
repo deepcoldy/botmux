@@ -2805,6 +2805,7 @@ export const messages: Record<string, string> = {
   // user's only feedback and must name the offending field.
   'daemon.cascade_unsupported': '⚠️ This session\'s backend (remote sandbox / adopted external session) cannot run several commands cascaded in one message — send them one by one.',
   'daemon.substitute_policy_rejected': '⚠️ Substitute mode\'s safety policy cannot be hard-enforced in this session; the message was not sent to the CLI ({reason}). Start a new substitute topic/session or check the CLI, backend, transcript delivery and read-only settings. Full-permission fallback is not allowed.',
+  'daemon.substitute_tiered_readonly_sandbox_unsupported': 'Tiered guest access cannot be combined with the bot’s Read-only tools mode yet. Disable one of the two settings and try again.',
   'daemon.cascade_timeout': '⚠️ The CLI did not become idle within {seconds}s; the remaining {n} cascaded item(s) were sent as-is.',
   'daemon.cascade_worker_gone': '⚠️ The session ended in the middle of the cascade; the remaining {n} item(s) were not sent.',
   'daemon.cascade_busy': '⚠️ The previous cascade is still running; send this once it finishes.',

@@ -3,6 +3,7 @@ import type { BotConfig } from '../bot-registry.js';
 import type { PersonalSubstituteGlobalConfig } from '../core/personal-substitute-config.js';
 import type { PlatformBinding } from '../platform/binding.js';
 import {
+  ownerSendReady,
   probeLarkCapabilities,
   type LarkCapabilitiesProbe,
 } from '../platform/lark-capabilities-client.js';
@@ -26,7 +27,7 @@ export interface PersonalSubstitutePlatformStatus {
 
 export type PersonalSubstitutePlatformQuery =
   | { ok: true; value: PersonalSubstitutePlatformStatus }
-  | { ok: false; error: 'personalSubstitute_target_required' | 'personalSubstitute_target_unknown' };
+  | { ok: false; error: 'personalSubstitute_target_required' | 'personalSubstitute_target_unknown' | 'personalSubstitute_platform_unavailable' };
 
 /** Enabling the platform transport is a live capability assertion. Plugin and
  * disabled drafts never need platform network access. */
@@ -42,7 +43,9 @@ export async function validatePersonalSubstitutePlatformConfig(
     return { ok: false, error: 'personalSubstitute_platform_unbound' };
   }
   if (probe.reason === 'not_deployed') return { ok: false, error: 'personalSubstitute_platform_not_deployed' };
-  if (probe.reason) return { ok: false, error: 'personalSubstitute_platform_unavailable' };
+  if (probe.reason || !probe.bound || !probe.endpointDeployed || probe.larkUserScopesStatus !== 'known') {
+    return { ok: false, error: 'personalSubstitute_platform_unavailable' };
+  }
   if (!probe.sendAsUserSupported) return { ok: false, error: 'personalSubstitute_send_as_user_unsupported' };
   if (!result.value.ownerIdentityComplete) return { ok: false, error: 'personalSubstitute_owner_identity_required' };
   if (!probe.userAuthorizedSendAsUser) return { ok: false, error: 'personalSubstitute_owner_authorization_required' };
@@ -66,11 +69,16 @@ export async function queryPersonalSubstitutePlatformStatus(
     && rawOwnerIds.every(unionId => /^on_[A-Za-z0-9_-]{1,125}$/.test(unionId));
   const unionIds = ownerIdentityComplete ? [...new Set(rawOwnerIds)] : [];
   const platformUrl = bot.larkTransport?.mode === 'hosted' ? bot.larkTransport.platformUrl : undefined;
-  const binding = deps.readBinding(platformUrl);
   // Missing owner identity still permits an application-level read-only probe,
   // but its userAuthorized bit is never accepted as evidence for any person.
-  const probes = await Promise.all((unionIds.length ? unionIds : [''])
-    .map(unionId => deps.probe(unionId ? { unionId } : {}, { binding })));
+  let probes: LarkCapabilitiesProbe[];
+  try {
+    const binding = deps.readBinding(platformUrl);
+    probes = await Promise.all((unionIds.length ? unionIds : [''])
+      .map(unionId => deps.probe(unionId ? { unionId } : {}, { binding })));
+  } catch {
+    return { ok: false, error: 'personalSubstitute_platform_unavailable' };
+  }
   const first = probes[0]!;
   const platform: LarkCapabilitiesProbe = {
     bound: probes.every(probe => probe.bound),
@@ -79,7 +87,7 @@ export async function queryPersonalSubstitutePlatformStatus(
     larkUserScopesStatus: probes.every(probe => probe.larkUserScopesStatus === 'known') ? 'known' : 'unknown',
     ...(probes.find(probe => probe.larkUserScopesError)?.larkUserScopesError
       ? { larkUserScopesError: probes.find(probe => probe.larkUserScopesError)!.larkUserScopesError } : {}),
-    userAuthorizedSendAsUser: ownerIdentityComplete && probes.every(probe => probe.userAuthorizedSendAsUser),
+    userAuthorizedSendAsUser: ownerIdentityComplete && probes.every(ownerSendReady),
     readGroupAsUserSupported: probes.every(probe => probe.readGroupAsUserSupported),
     readP2pAsUserSupported: probes.every(probe => probe.readP2pAsUserSupported),
     ...(probes.find(probe => probe.platformCredentialsUrl)?.platformCredentialsUrl
