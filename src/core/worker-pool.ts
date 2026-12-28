@@ -19368,10 +19368,10 @@ function requiredReplyDisplayDecision(
   msg: Extract<WorkerToDaemon, { type: 'turn_terminal' }>,
   journal: OutputDeliveryJournal | undefined,
   answerEvidence?: () => boolean,
-): { requiresReply: boolean; hasReply: boolean; missing: boolean; pending: boolean } {
+): { requiresReply: boolean; hasReply: boolean; missing: boolean; pending: boolean; scheduledWait: boolean } {
   const sink = msg.status === 'completed' ? readHistoricalSink(journal, msg.sessionId, msg.turnId) : undefined;
   const requiresReply = sink?.kind === 'im' && sink.answerRequired === true;
-  if (!requiresReply) return { requiresReply: false, hasReply: false, missing: false, pending: false };
+  if (!requiresReply) return { requiresReply: false, hasReply: false, missing: false, pending: false, scheduledWait: false };
   let hasReply = false;
   let outputs: OutputDeliveryRecord[] = [];
   try {
@@ -19392,8 +19392,9 @@ function requiredReplyDisplayDecision(
   const hasInternalRejection = outputs.some(record =>
     record.state === 'rejected' && record.reason === INTERNAL_BRIDGE_FINAL_REJECTION);
   const emptyAnswer = msg.outputDisposition === 'nothing_to_send' || msg.outputDisposition === 'empty_answer';
+  const scheduledWait = !hasReply && msg.outputDisposition === 'scheduled_wait';
   const missing = !hasReply && (emptyAnswer || (hasInternalRejection && !hasInFlightOutput));
-  return { requiresReply: true, hasReply, missing, pending: !hasReply && !missing };
+  return { requiresReply: true, hasReply, missing, pending: !hasReply && !missing && !scheduledWait, scheduledWait };
 }
 
 function settleCurrentTurnDisplay(
@@ -19412,10 +19413,13 @@ function settleCurrentTurnDisplay(
   let settleCard: Promise<void | boolean> | undefined;
   if (!options?.cardHandled && !suppressCard && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
     if (ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
-    settleCard = waitingForReply
-      ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true, message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) },
+    settleCard = display.scheduledWait
+      ? retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true, preserveCot: true },
         send, ownsDisplay)
-      : settleTurnReplyCardTerminal(ds, cardTerminal, send, ownsDisplay);
+      : waitingForReply
+        ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true, message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) },
+          send, ownsDisplay)
+        : settleTurnReplyCardTerminal(ds, cardTerminal, send, ownsDisplay);
   }
   const requiredReplyMissingNeeded = display.missing && !display.hasReply && !suppressCard;
   finalizeOrHoldCotMessage(ds, msg, {
@@ -19463,7 +19467,10 @@ async function settleHistoricalTurnDisplay(
     }
   }
   if (suppressCard) return;
-  if (pending) {
+  if (display.scheduledWait) {
+    await retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true, preserveCot: true },
+      send, ownsDisplay);
+  } else if (pending) {
     await retireReplyCardDisplay(ds, { ...msg, preserveCot: true,
       message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) }, send, ownsDisplay);
   } else {
@@ -44541,10 +44548,11 @@ function setupWorkerHandlers(
           const cardTerminal = hostUnshownAbsorbedCount && hostUnshownAbsorbedCount > 0
             ? { ...cardTerminalWithOrigin, unprocessedQueuedCount: hostUnshownAbsorbedCount }
             : cardTerminalWithOrigin;
-          if (foldAbsorbedReplyCard || retireUnshownSupersededFinal) {
+          const silentScheduledWait = requiredDisplay.scheduledWait;
+          if (foldAbsorbedReplyCard || retireUnshownSupersededFinal || silentScheduledWait) {
             forgetDeferredUnifiedReply(ds, msg.turnId);
           }
-          const settleCard = (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched)
+          const settleCard = (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched || silentScheduledWait)
             ? retireReplyCardDisplay(ds, {
                 turnId: msg.turnId,
                 dispatchAttempt: msg.dispatchAttempt,
@@ -44569,7 +44577,7 @@ function setupWorkerHandlers(
           terminalCardSettlement = settleCard;
           void settleCard
             .then(async () => {
-              if (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched
+              if (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched || silentScheduledWait
                 || cardTerminal.status !== 'completed' || waitingForReply) return;
               if (nextStepIo.enabled(ds) && isCodexFamilyCliId(terminalCliId)) {
                 await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
@@ -45531,7 +45539,8 @@ function setupWorkerHandlers(
         // An explicit progress/auxiliary send is positive proof that the
         // visible card is non-final. The CLI already persists responseKind;
         // never overwrite that contract with a mechanical completion footer.
-        if (!requiresReply && msg.status === 'completed' && !interimCarrierOnly && !msg.backgroundTasks) {
+        if (!requiresReply && msg.status === 'completed' && !interimCarrierOnly && !msg.backgroundTasks
+          && (msg.outputDisposition !== 'scheduled_wait' || ownFinalAlreadyDelivered())) {
           // A successful explicit send is visible output even though the
           // model's final assistant block is the required suppression sentinel.
           // Only a genuinely bodyless turn may claim "AI determined no reply".
@@ -47860,10 +47869,13 @@ function setupWorkerHandlers(
           const historicalCardTerminal = historicalHostUnshownCount > 0
             ? { ...historicalCardTerminalWithOrigin, unprocessedQueuedCount: historicalHostUnshownCount }
             : historicalCardTerminalWithOrigin;
-          const historicalSettlement = historicalDisplay.pending
-            ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true,
-                message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) }, historicalReplySend, ownsDisplay)
-            : settleTurnReplyCardTerminal(ds, historicalCardTerminal, historicalReplySend, ownsDisplay);
+          const historicalSettlement = historicalDisplay.scheduledWait
+            ? retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true, preserveCot: true },
+                historicalReplySend, ownsDisplay)
+            : historicalDisplay.pending
+              ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true,
+                  message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) }, historicalReplySend, ownsDisplay)
+              : settleTurnReplyCardTerminal(ds, historicalCardTerminal, historicalReplySend, ownsDisplay);
           await historicalSettlement.catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
           if (historicalLegacy
             && historicalSupersededCode

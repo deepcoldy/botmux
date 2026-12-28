@@ -400,6 +400,10 @@ export interface CodexBridgeEvent {
   /** CLI-native scheduled task id for scheduled_task_created / scheduled_turn_start /
    *  scheduled_task_retired events (e.g. Antigravity's `<cid>/task-N`). */
   scheduledTaskId?: string;
+  /** True when a `scheduled_task_created` event came from a non-blocking
+   *  one-shot timer (e.g. Antigravity `schedule(DurationSeconds)`), rather than
+   *  a standing recurring cron (`CronExpression` / `IsDaemon: true`). */
+  scheduledOneShot?: true;
   /** Unique per-fire identifier for a scheduled_turn_start event so repeated
    *  iterations mint distinct synthetic `scheduled-<fireId>` turn ids. */
   scheduledFireId?: string;

@@ -1032,7 +1032,7 @@ export async function flushTurnReplyTools(ds: DaemonSession, turnId: string, dis
 export function cardTerminalForRequiredReply<
   M extends {
     status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
-    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait';
   },
 >(msg: M, answerRequired: boolean, isAnswered: () => boolean): M {
   if (answerRequired && msg.status === 'completed'
@@ -1071,7 +1071,7 @@ export function readHistoricalSink(
 export function cardTerminalForHistoricalReply<
   M extends {
     status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
-    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait';
   },
 >(msg: M, sink: OutputSink | undefined, readFinalMessageId: () => string | undefined): M {
   const answerRequired = sink?.kind === 'im' && sink.answerRequired === true;
@@ -1093,7 +1093,7 @@ export function cardTerminalForHistoricalReply<
  * it must not wait on this card's network PATCH. */
 export async function settleTurnReplyCardTerminal(
   ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number; status: 'completed' | 'failed' | 'cancelled' | 'ambiguous'; errorCode?: string; durationMs?: number; completedAtMs?: number;
-    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+    outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait';
     unprocessedQueuedCount?: number;
     hasSameConversationFollowUp?: boolean;
     inactivity?: { idleMs: number; lastStage?: string } },

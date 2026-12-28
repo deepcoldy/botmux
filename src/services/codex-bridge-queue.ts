@@ -260,6 +260,9 @@ export interface CodexPendingTurn {
   isScheduled?: boolean;
   /** Native scheduled task ID that triggered this turn (when {@link isScheduled}). */
   scheduledTaskId?: string;
+  /** Active one-shot scheduled task IDs created while this turn was open and
+   *  still unretired when the turn closed (e.g. Antigravity `schedule(DurationSeconds)`). */
+  createdOneShotScheduleTaskIds?: string[];
   /** Originating Lark turnId captured when the scheduled task was created, so
    *  future fires route back to that topic even after newer turns or restarts. */
   replyAnchorTurnId?: string;
@@ -1943,6 +1946,14 @@ export class CodexBridgeQueue {
     if (ev.kind === 'scheduled_task_created') {
       const taskId = ev.scheduledTaskId;
       if (!taskId) return;
+      if (ev.scheduledOneShot === true) {
+        const owner = this.targetForNativeEvent(ev);
+        if (owner && owner.finalText === undefined) {
+          const list = owner.createdOneShotScheduleTaskIds
+            ?? (owner.createdOneShotScheduleTaskIds = []);
+          if (!list.includes(taskId)) list.push(taskId);
+        }
+      }
       // Bind ONLY to a turn that positively owns this creation in stream
       // order. Antigravity records can be physically reordered (a planner that
       // launches the cron may be read before its USER_INPUT), in which case the
@@ -1966,6 +1977,11 @@ export class CodexBridgeQueue {
     if (ev.kind === 'scheduled_task_retired') {
       const taskId = ev.scheduledTaskId;
       if (!taskId) return;
+      for (const turn of this.queue) {
+        if (turn.finalText !== undefined || !turn.createdOneShotScheduleTaskIds?.length) continue;
+        const remaining = turn.createdOneShotScheduleTaskIds.filter(id => id !== taskId);
+        turn.createdOneShotScheduleTaskIds = remaining.length > 0 ? remaining : undefined;
+      }
       if (this.scheduledTaskAnchors.delete(taskId)) {
         const scheduledTurnNeedsRecovery = this.queue.some(turn =>
           turn.isScheduled === true && turn.scheduledTaskId === taskId);

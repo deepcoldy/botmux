@@ -10,8 +10,10 @@ import {
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
 import {
+  attributableBridgeReplyMarkers,
   bridgeGateInputForTurn,
   bridgePostText,
+  composeFailedBridgeFallbackContent,
   isBridgeNothingToSendFinal,
   shouldSuppressStructuredFallback,
   structuredFallbackKind,
@@ -23,6 +25,10 @@ import {
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
 } from '../src/services/bridge-scheduled-anchors.js';
+import {
+  AntigravityBackgroundReplyPreview,
+  shouldSuppressAntigravityOneShotScheduleFallback,
+} from '../src/services/antigravity-background-reply.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 const dirs: string[] = [];
@@ -33,7 +39,11 @@ afterEach(() => {
 function createEmitHarness(opts: {
   zeroPrompt: boolean;
   adoptMode?: boolean;
+  apiOnly?: boolean;
   replyDelivery?: 'send' | 'transcript';
+  followUpReply?: boolean;
+  frozenImReplyTurn?: (turnId: string) => boolean;
+  antigravityBackgroundReplyPreview?: AntigravityBackgroundReplyPreview;
   markers?: BridgeSendMarker[];
   sessionDataDir?: string;
 }) {
@@ -48,8 +58,11 @@ function createEmitHarness(opts: {
       chatId: 'oc_chat',
       rootMessageId: 'om_root',
       adoptMode: opts.adoptMode === true,
+      ...(opts.apiOnly === true ? { apiOnly: true } : {}),
       promptInjection: opts.zeroPrompt ? 'none' : 'default',
+      ...(opts.followUpReply === true ? { followUpReply: true } : {}),
     },
+    ...(opts.antigravityBackgroundReplyPreview ? { antigravityBackgroundReplyPreview: opts.antigravityBackgroundReplyPreview } : {}),
     cliSpawnGeneration: 1,
     bridgeQueue: claudeQueue,
     codexBridgeQueue: queue,
@@ -62,15 +75,19 @@ function createEmitHarness(opts: {
     structuredBridgeIs: (id: string) => id === 'antigravity',
     antigravityBridgeState: () => ({}),
     readSendMarkers: () => opts.markers ?? [],
+    attributableBridgeReplyMarkers,
     bridgeGateInputForTurn,
+    composeFailedBridgeFallbackContent,
     structuredFallbackKind,
+    emptyCompletedBridgeFallbackContent: () => 'empty completed fallback',
     bridgePostText,
     bridgeTurnOutcome,
     isBridgeNothingToSendFinal,
     replyDeliveryMode: () => opts.replyDelivery ?? (opts.zeroPrompt ? 'transcript' : 'send'),
+    foldReplyEnabled: () => opts.followUpReply === true,
     shouldSuppressStructuredFallback,
     deliveredFinalFailureNoticeSuppressed: () => false,
-    frozenImReplyTurn: () => false,
+    frozenImReplyTurn: opts.frozenImReplyTurn ?? (() => false),
     modelRemovalReceiptKey: () => 'k',
     modelRemovalReceipts: new Map(),
     isModelRemovalAbort: () => false,
@@ -801,5 +818,386 @@ describe('Antigravity native scheduled turn forwarding', () => {
     h.scope.emitReadyCodexTurns();
     expect(h.queue.drainEmittable()).toEqual([]);
     expect(h.sent.filter(m => m.type === 'final_output' && m.content === 'zombie report')).toEqual([]);
+  });
+
+  it('suppresses one-shot schedule wait placeholders in explicit send mode (followUpReply off) across launching and chained wakeup turns, while delivering the final wakeup answer', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-oneshot-wait-'));
+    dirs.push(dir);
+    const transcriptPath = join(dir, 'transcript.jsonl');
+    const convId = '774e4aaa-14fd-41a8-939a-b57c7e05e54b';
+    const timer1 = `${convId}/task-3033`;
+    const timer2 = `${convId}/task-3039`;
+    const baseMs = Date.UTC(2026, 11, 28, 8, 28, 20);
+    const ts = (offsetSec: number) => new Date(baseMs + offsetSec * 1_000).toISOString();
+
+    const h = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: (turnId) => turnId === 'om_origin_human',
+      markers: [{
+        sentAtMs: baseMs + 28_000,
+        sessionId: 'sess-agy-cron',
+        turnId: 'om_origin_human',
+        messageId: 'om_progress_ack',
+        deliveryKind: 'current_session_send',
+        targetChatId: 'oc_chat',
+        targetRootMessageId: 'om_root',
+        responseKind: 'progress',
+        contentLength: 42,
+      }],
+      sessionDataDir: dir,
+    });
+    h.queue.mark('om_origin_human', '你先自己把核心流程跑一遍，确定问题都ok了再给我看', baseMs);
+
+    const turn1Lines = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: ts(1), content: '<USER_REQUEST>\n你先自己把核心流程跑一遍，确定问题都ok了再给我看\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts(166),
+        tool_calls: [{ name: 'schedule', args: { DurationSeconds: 45, Prompt: 'Check MR 23882 CI status' } }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: ts(172),
+        content: `Tool is running as a background task with task id: ${timer1}\nTask Description: Timer: 45s, Prompt: Check MR 23882 CI status\n`,
+      },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(176), content: 'Waiting for MR `!23882` CI checks to complete (45s timer scheduled).' },
+    ];
+    writeFileSync(transcriptPath, turn1Lines.map(r => JSON.stringify(r)).join('\n') + '\n');
+
+    // Step 1: 45s timer fires naturally, flushing Turn 1's provisionalFinal and opening Turn 2.
+    const turn2Lines = [
+      {
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: ts(221),
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${ts(221)} sender=${timer1} priority=MESSAGE_PRIORITY_HIGH content=Check MR 23882 CI status\n</SYSTEM_MESSAGE>`,
+      },
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: ts(235),
+        tool_calls: [{ name: 'schedule', args: { DurationSeconds: 90, Prompt: 'Check MR 23882 Build Check' } }],
+      },
+      {
+        step_index: 6,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: ts(240),
+        content: `Tool is running as a background task with task id: ${timer2}\nTask Description: Timer: 1m 30s, Prompt: Check MR 23882 Build Check\n`,
+      },
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(243), content: 'Waiting for MR `!23882` Build Check to finish (90s timer scheduled).' },
+    ];
+    writeFileSync(transcriptPath, [...turn1Lines, ...turn2Lines].map(r => JSON.stringify(r)).join('\n') + '\n');
+
+    let state: AntigravityTranscriptState = {};
+    const d1 = drainAntigravityTranscript(transcriptPath, 0, state, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: h.queue.scheduledTaskIds(),
+    });
+    state = d1.state;
+    expect(d1.events.filter(e => e.kind === 'scheduled_task_created')).toMatchObject([
+      { scheduledTaskId: timer1, scheduledOneShot: true },
+      { scheduledTaskId: timer2, scheduledOneShot: true },
+    ]);
+    h.queue.ingest(d1.events);
+    h.scope.emitReadyCodexTurns();
+
+    // Neither the launching human turn (even with frozenImReplyTurn=true) nor the
+    // chained 90s wakeup turn should leak its waiting placeholder to Feishu.
+    expect(h.sent.filter(m => m.type === 'final_output')).toEqual([]);
+    // The human turn settles completed with outputDisposition='scheduled_wait',
+    // so daemon requiredReplyDisplayDecision neither posts a missing-reply error
+    // nor flashes required_reply_pending / leaks requiredReplyCotHolds.
+    expect(h.emittedTerminals).toHaveLength(1);
+    expect(h.emittedTerminals[0][0]).toBe('om_origin_human');
+    expect(h.emittedTerminals[0][1]).toBe('completed');
+    expect(h.emittedTerminals[0][4]).toBe('scheduled_wait');
+
+    // Step 2: 90s timer fires, work finishes with no new one-shot timer -> final answer IS forwarded.
+    const turn3Lines = [
+      {
+        step_index: 8,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: ts(333),
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${ts(333)} sender=${timer2} priority=MESSAGE_PRIORITY_HIGH content=Check MR 23882 Build Check\n</SYSTEM_MESSAGE>`,
+      },
+      { step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(340), content: 'MR `!23882` 已合入并完成真机核心流程验收。' },
+    ];
+    writeFileSync(transcriptPath, [...turn1Lines, ...turn2Lines, ...turn3Lines].map(r => JSON.stringify(r)).join('\n') + '\n');
+
+    const d2 = drainAntigravityTranscript(transcriptPath, d1.newOffset, state, {
+      flushTrailingFinal: true,
+      knownScheduledTaskIds: h.queue.scheduledTaskIds(),
+    });
+    h.queue.ingest(d2.events);
+    h.scope.emitReadyCodexTurns();
+
+    const finals = h.sent.filter(m => m.type === 'final_output');
+    expect(finals).toHaveLength(1);
+    expect(finals[0]).toMatchObject({
+      type: 'final_output',
+      turnId: `scheduled-${timer2}@step-8`,
+      replyTurnId: 'om_origin_human',
+      content: 'MR `!23882` 已合入并完成真机核心流程验收。',
+    });
+  });
+
+  it('still delivers the final answer when a one-shot timer is cancelled in the same turn before completion', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-oneshot-kill-'));
+    dirs.push(dir);
+    const transcriptPath = join(dir, 'transcript.jsonl');
+    const convId = '774e4aaa-14fd-41a8-939a-b57c7e05e54c';
+    const timerId = `${convId}/task-50`;
+    const baseMs = Date.UTC(2026, 11, 28, 9, 0, 0);
+    const ts = (offsetSec: number) => new Date(baseMs + offsetSec * 1_000).toISOString();
+
+    const h = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+      sessionDataDir: dir,
+    });
+    h.queue.mark('om_kill_same_turn', '帮我看下结果', baseMs);
+
+    const lines = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: ts(1), content: '<USER_REQUEST>\n帮我看下结果\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(2), tool_calls: [{ name: 'schedule', args: { DurationSeconds: 60, Prompt: 'Poll' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: ts(3), content: `Tool is running as a background task with task id: ${timerId}\nTask Description: Timer: 1m, Prompt: Poll\n` },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(4), tool_calls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: timerId } }] },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: ts(5), content: `Task "${timerId}" cancelled.` },
+      { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(6), content: 'CI 已经直接绿了，定时器已取消，结论如下。' },
+    ];
+    writeFileSync(transcriptPath, lines.map(r => JSON.stringify(r)).join('\n') + '\n');
+
+    const d = drainAntigravityTranscript(transcriptPath, 0, {}, { flushTrailingFinal: true });
+    h.queue.ingest(d.events);
+    h.scope.emitReadyCodexTurns();
+
+    expect(h.sent.filter(m => m.type === 'final_output')).toMatchObject([{
+      turnId: 'om_kill_same_turn',
+      content: 'CI 已经直接绿了，定时器已取消，结论如下。',
+    }]);
+  });
+
+  it('suppresses out-of-order one-shot schedule launches (GENERIC RUNNING before PLANNER_RESPONSE) in explicit send mode', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-oneshot-ooo-'));
+    dirs.push(dir);
+    const transcriptPath = join(dir, 'transcript.jsonl');
+    const convId = '774e4aaa-14fd-41a8-939a-b57c7e05e54d';
+    const timerId = `${convId}/task-60`;
+    const baseMs = Date.UTC(2026, 11, 28, 9, 5, 0);
+    const ts = (offsetSec: number) => new Date(baseMs + offsetSec * 1_000).toISOString();
+
+    const h = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+      sessionDataDir: dir,
+    });
+    h.queue.mark('om_ooo_timer', '盯一下构建', baseMs);
+
+    const lines = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: ts(1), content: '<USER_REQUEST>\n盯一下构建\n</USER_REQUEST>' },
+      // Physical out-of-order: GENERIC RUNNING (step 2) written before PLANNER_RESPONSE (step 1).
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: ts(3), content: `Tool is running as a background task with task id: ${timerId}\nTask Description: Timer: 45s, Prompt: Check build\n` },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(2), tool_calls: [{ name: 'schedule', args: { DurationSeconds: 45, Prompt: 'Check build' } }] },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(4), content: 'Waiting for build (45s timer scheduled).' },
+    ];
+    writeFileSync(transcriptPath, lines.map(r => JSON.stringify(r)).join('\n') + '\n');
+
+    const d = drainAntigravityTranscript(transcriptPath, 0, {}, { flushTrailingFinal: true });
+    expect(d.events.filter(e => e.kind === 'scheduled_task_created')).toMatchObject([
+      { scheduledTaskId: timerId, scheduledOneShot: true },
+    ]);
+    h.queue.ingest(d.events);
+    h.scope.emitReadyCodexTurns();
+
+    expect(h.sent.filter(m => m.type === 'final_output')).toEqual([]);
+  });
+
+  it('preserves one-shot schedule fallback when followUpReply=true, transcript mode, adopt mode, zero-prompt, or recurring cron', () => {
+    const runSingleTurn = (opts: {
+      zeroPrompt: boolean;
+      adoptMode?: boolean;
+      replyDelivery?: 'send' | 'transcript';
+      followUpReply?: boolean;
+      cron?: boolean;
+    }) => {
+      const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-oneshot-modes-'));
+      dirs.push(dir);
+      const transcriptPath = join(dir, 'transcript.jsonl');
+      const taskId = '774e4aaa-14fd-41a8-939a-b57c7e05e54e/task-70';
+      const baseMs = Date.UTC(2026, 11, 28, 9, 10, 0);
+      const ts = (offsetSec: number) => new Date(baseMs + offsetSec * 1_000).toISOString();
+      const h = createEmitHarness({ ...opts, sessionDataDir: dir });
+      h.queue.mark('om_mode_check', '安排定时任务', baseMs);
+      const args = opts.cron
+        ? { CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: '巡检' }
+        : { DurationSeconds: 45, Prompt: 'Check CI' };
+      const desc = opts.cron
+        ? 'Cron: */30 * * * *, Prompt: 巡检'
+        : 'Timer: 45s, Prompt: Check CI';
+      const lines = [
+        { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: ts(1), content: '<USER_REQUEST>\n安排定时任务\n</USER_REQUEST>' },
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(2), tool_calls: [{ name: 'schedule', args }] },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: ts(3), content: `Tool is running as a background task with task id: ${taskId}\nTask Description: ${desc}\n` },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(4), content: 'Timer armed.' },
+      ];
+      writeFileSync(transcriptPath, lines.map(r => JSON.stringify(r)).join('\n') + '\n');
+      const d = drainAntigravityTranscript(transcriptPath, 0, {}, { flushTrailingFinal: true });
+      h.queue.ingest(d.events);
+      h.scope.emitReadyCodexTurns();
+      return h.sent.filter(m => m.type === 'final_output');
+    };
+
+    expect(runSingleTurn({ zeroPrompt: false, replyDelivery: 'send', followUpReply: true })).toHaveLength(1);
+    expect(runSingleTurn({ zeroPrompt: false, replyDelivery: 'transcript', followUpReply: false })).toHaveLength(1);
+    expect(runSingleTurn({ zeroPrompt: true, replyDelivery: 'transcript', followUpReply: false })).toHaveLength(1);
+    expect(runSingleTurn({ zeroPrompt: false, adoptMode: true, replyDelivery: 'send', followUpReply: false })).toHaveLength(1);
+    expect(runSingleTurn({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false, cron: true })).toHaveLength(1);
+  });
+
+  it('stamps scheduled_wait (never nothing_to_send or empty_answer) on both requiresReply and non-requiresReply one-shot wait turns', () => {
+    for (const requiresReply of [true, false]) {
+      for (const finalText of ['BOTMUX_NOTHING_TO_SEND', '']) {
+        const h = createEmitHarness({
+          zeroPrompt: false,
+          replyDelivery: 'send',
+          followUpReply: false,
+          frozenImReplyTurn: () => requiresReply,
+        });
+        h.queue.mark('om_silent_oneshot', '盯 CI', 1_000);
+        h.queue.ingest([
+          { uuid: 'u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+          { uuid: 'c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-80', scheduledOneShot: true },
+          { uuid: 'f1', timestampMs: 1_003, kind: 'assistant_final', text: finalText },
+        ]);
+        h.scope.emitReadyCodexTurns();
+        expect(h.sent.filter(m => m.type === 'final_output')).toEqual([]);
+        expect(h.emittedTerminals).toHaveLength(1);
+        expect(h.emittedTerminals[0][1]).toBe('completed');
+        expect(h.emittedTerminals[0][4]).toBe('scheduled_wait');
+      }
+    }
+  });
+
+  it('clears deferredPreservedFinals instead of leaking earlier waiting prose when the same turn yields to a one-shot timer', () => {
+    const preview = new AntigravityBackgroundReplyPreview();
+    const h = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+      antigravityBackgroundReplyPreview: preview,
+    });
+    h.queue.mark('om_deferred_then_timer', '盯 CI', 1_000);
+    h.queue.ingest([
+      { uuid: 'u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-81', scheduledOneShot: true },
+      { uuid: 'f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for MR `!23882` CI (45s timer scheduled).' },
+    ]);
+    preview.deferPreservedFinal(
+      { turnId: 'om_deferred_then_timer' },
+      { uuid: 'prev-1', timestampMs: 1_001, kind: 'assistant_final', text: 'Checking CI (task-1)...', antigravityBackgroundProgress: true },
+    );
+    h.scope.emitReadyCodexTurns();
+
+    expect(h.sent.filter(m => m.type === 'final_output' || m.type === 'absorbed_reply')).toEqual([]);
+    expect(preview.peekDeferredPreservedFinals({ turnId: 'om_deferred_then_timer' })).toEqual([]);
+  });
+
+  it('does not suppress apiOnly sessions, mismatched sourceTurnId creations, or failed turns', () => {
+    // 1. apiOnly HTTP sessions must never hang on one-shot schedule wait.
+    const hApi = createEmitHarness({
+      zeroPrompt: false,
+      apiOnly: true,
+      replyDelivery: 'send',
+      followUpReply: false,
+    });
+    hApi.queue.mark('trg_http_oneshot', 'run async', 1_000);
+    hApi.queue.ingest([
+      { uuid: 'u1', timestampMs: 1_001, kind: 'user', text: 'run async' },
+      { uuid: 'c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-82', scheduledOneShot: true },
+      { uuid: 'f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for build (45s timer scheduled).' },
+    ]);
+    hApi.scope.emitReadyCodexTurns();
+    expect(hApi.sent.filter(m => m.type === 'final_output')).toMatchObject([
+      { turnId: 'trg_http_oneshot', content: 'Waiting for build (45s timer scheduled).' },
+    ]);
+
+    // 2. A scheduled_task_created with a mismatched sourceTurnId must not attach to an unrelated open turn.
+    const hMismatch = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+    });
+    hMismatch.queue.mark('om_unrelated', '独立问题', 1_000);
+    hMismatch.queue.ingest([
+      { uuid: 'u1', timestampMs: 1_001, kind: 'user', text: '独立问题', sourceTurnId: 'native-turn-A' },
+      { uuid: 'c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-83', scheduledOneShot: true, sourceTurnId: 'native-turn-B' },
+      { uuid: 'f1', timestampMs: 1_003, kind: 'assistant_final', text: '这是独立问题的真实结论。', sourceTurnId: 'native-turn-A' },
+    ]);
+    hMismatch.scope.emitReadyCodexTurns();
+    expect(hMismatch.sent.filter(m => m.type === 'final_output')).toMatchObject([
+      { turnId: 'om_unrelated', content: '这是独立问题的真实结论。' },
+    ]);
+
+    // 3. A failed turn must still emit its failure fallback even after creating a one-shot timer.
+    const hFailed = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+    });
+    hFailed.scope.failedBridgeFailureText = (code?: string) => `failed:${code ?? 'unknown'}`;
+    hFailed.queue.mark('om_failed_oneshot', '盯 CI', 1_000);
+    hFailed.queue.ingest([
+      { uuid: 'u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-84', scheduledOneShot: true },
+      { uuid: 'f1', timestampMs: 1_003, kind: 'turn_aborted', text: '', terminalStatus: 'failed', terminalErrorCode: 'provider_error' },
+    ]);
+    hFailed.scope.emitReadyCodexTurns();
+    expect(hFailed.sent.filter(m => m.type === 'final_output')).toMatchObject([
+      { turnId: 'om_failed_oneshot', turnFailed: true, turnFailureCode: 'provider_error' },
+    ]);
+
+    expect(shouldSuppressAntigravityOneShotScheduleFallback({
+      cliId: 'antigravity',
+      adoptMode: false,
+      zeroPrompt: false,
+      apiOnly: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      fallbackKind: 'final',
+      terminalStatus: 'completed',
+      createdOneShotScheduleTaskIds: ['cid/task-90'],
+    })).toBe(true);
+    expect(shouldSuppressAntigravityOneShotScheduleFallback({
+      cliId: 'codex',
+      adoptMode: false,
+      zeroPrompt: false,
+      apiOnly: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      fallbackKind: 'final',
+      terminalStatus: 'completed',
+      createdOneShotScheduleTaskIds: ['cid/task-90'],
+    })).toBe(false);
   });
 });

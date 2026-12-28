@@ -684,6 +684,7 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
   turnFinalText?: string;
   foldedHostFinalDelivered?: boolean;
   supersededFinalDelivered?: boolean;
+  oneShotScheduleWait?: boolean;
   markers: readonly BridgeSendMarker[];
   adoptMode?: boolean;
   replyDelivery?: 'send' | 'transcript';
@@ -692,7 +693,7 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
   rootMessageId?: string;
 }): boolean {
   if (input.adoptMode) return false;
-  if (input.foldedHostFinalDelivered || input.supersededFinalDelivered) return true;
+  if (input.foldedHostFinalDelivered || input.supersededFinalDelivered || input.oneShotScheduleWait) return true;
   if (antigravityPreviewSuppressedByFinalSend({
     ...input,
     text: input.candidateText,
@@ -767,6 +768,43 @@ export function shouldEmitAntigravityBackgroundReply(opts: {
 export function isAntigravityBackgroundReply(cliId: string | undefined, msg: BackgroundReply): boolean {
   return cliId === 'antigravity' && msg.backgroundProgress === true
     && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;
+}
+
+/**
+ * 显式 `botmux send` 模式且 `followUpReply` 关闭（非接管、非零注入）时，若
+ * Antigravity 回合在本轮内创建了尚未退休的一次性 `schedule(DurationSeconds)`
+ * 定时器并正常让出回合等待唤醒，抑制将终端尾部等待占位（如
+ * `Waiting for MR !23882 CI checks to complete (45s timer scheduled).`）
+ * 当作终态 `final_output` 兜底转发到 IM。
+ *
+ * PR #6037 为避免一次性定时器阻塞空闲与排队消息，将其归类为非阻塞任务，
+ * 不再走 `pendingTaskIds` → `AntigravityBackgroundReplyPreview` 暂存路径；
+ * 这里对齐 PR #5232/#5856 的显式 `send` + `followUpReply` 边界：
+ * - 周期 cron（`CronExpression` / `IsDaemon: true`）无 `scheduledOneShot` 标记，不受影响；
+ * - 定时器在同一回合内被 kill / 抢占 / 已触发后，队列将其移除，不误吞真实结论；
+ * - 最终完成轮次不再新建一次性定时器，照常走原交付与兜底路径；
+ * - `transcript` / 零注入 / `/adopt` / `followUpReply: true` 及失败回合保持放行。
+ */
+export function shouldSuppressAntigravityOneShotScheduleFallback(opts: {
+  cliId?: string;
+  adoptMode?: boolean;
+  zeroPrompt?: boolean;
+  apiOnly?: boolean;
+  replyDelivery?: 'send' | 'transcript';
+  followUpReply?: boolean;
+  fallbackKind?: string;
+  terminalStatus?: 'completed' | 'failed' | 'ambiguous';
+  createdOneShotScheduleTaskIds?: readonly string[];
+}): boolean {
+  return opts.cliId === 'antigravity'
+    && opts.adoptMode !== true
+    && opts.zeroPrompt !== true
+    && opts.apiOnly !== true
+    && opts.replyDelivery === 'send'
+    && opts.followUpReply !== true
+    && opts.fallbackKind !== 'failed'
+    && (opts.terminalStatus === undefined || opts.terminalStatus === 'completed')
+    && (opts.createdOneShotScheduleTaskIds?.length ?? 0) > 0;
 }
 
 /** Antigravity 普通工具调用前播报：归入 bot 的 followUpReply 开关控制。 */

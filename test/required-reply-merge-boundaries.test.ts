@@ -153,3 +153,77 @@ it.each(['exact', 'wrong attempt', 'missing member'] as const)(
     expect(scope.retireReplyCardDisplay).not.toHaveBeenCalled();
   },
 );
+
+it('silently retires unified card and closes CoT cleanly without requiredReplyCotHolds on scheduled_wait', async () => {
+  const { db, ds, scope, msg } = fixture();
+  const scheduledMsg: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = {
+    ...msg,
+    outputDisposition: 'scheduled_wait',
+  };
+  const decision = scope.requiredReplyDisplayDecision(ds, scheduledMsg, db);
+  expect(decision).toEqual({
+    requiresReply: true,
+    hasReply: false,
+    missing: false,
+    pending: false,
+    scheduledWait: true,
+  });
+
+  const publishMissing = vi.fn();
+  const result = scope.settleCurrentTurnDisplay(
+    ds, scheduledMsg, db, vi.fn(), () => true, false, publishMissing, { decision },
+  );
+  await result.settleCard;
+  expect(result.waitingForReply).toBe(false);
+  expect(result.requiredReplyMissing).toBe(false);
+  expect(publishMissing).not.toHaveBeenCalled();
+  expect(ds.requiredReplyCotHolds).toBeUndefined();
+  expect(scope.finalizeCotMessage).toHaveBeenCalledExactlyOnceWith(ds, output.turnId, 'completed', 2);
+  expect(scope.settleTurnReplyCardTerminal).not.toHaveBeenCalled();
+  expect(scope.retireReplyCardDisplay).toHaveBeenCalledExactlyOnceWith(
+    ds,
+    { turnId: output.turnId, dispatchAttempt: 2, silent: true, preserveCot: true },
+    expect.any(Function),
+    expect.any(Function),
+  );
+
+  // Historical path also silently retires instead of showing required_reply_pending.
+  scope.retireReplyCardDisplay.mockClear();
+  await scope.settleHistoricalTurnDisplay(ds, scheduledMsg, db, vi.fn(), () => true, false, decision);
+  expect(scope.retireReplyCardDisplay).toHaveBeenCalledExactlyOnceWith(
+    ds,
+    { turnId: output.turnId, dispatchAttempt: 2, silent: true, preserveCot: true },
+    expect.any(Function),
+    expect.any(Function),
+  );
+});
+
+it('settles normally on scheduled_wait when an explicit final receipt already exists in TurnSendLedger', async () => {
+  const { dir, db, ds, scope, msg } = fixture();
+  const ledger = new TurnSendLedger(dir);
+  await ledger.execute(
+    { larkAppId: app, sessionId: output.sessionId!, turnId: output.turnId, dispatchAttempt: 2 },
+    'final',
+    '已设置 45 秒提醒',
+    async () => 'om_explicit_final',
+    { fenced: true },
+  );
+  const scheduledMsg: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = {
+    ...msg,
+    outputDisposition: 'scheduled_wait',
+  };
+  const decision = scope.requiredReplyDisplayDecision(ds, scheduledMsg, db);
+  expect(decision).toEqual({
+    requiresReply: true,
+    hasReply: true,
+    missing: false,
+    pending: false,
+    scheduledWait: false,
+  });
+  const result = scope.settleCurrentTurnDisplay(
+    ds, scheduledMsg, db, vi.fn(), () => true, false, vi.fn(), { decision },
+  );
+  await result.settleCard;
+  expect(scope.settleTurnReplyCardTerminal).toHaveBeenCalledOnce();
+  expect(scope.retireReplyCardDisplay).not.toHaveBeenCalled();
+});
