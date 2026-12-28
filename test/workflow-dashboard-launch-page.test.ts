@@ -23,6 +23,8 @@ import {
 } from '../src/dashboard/web/workflow-draft-model.js';
 import { draftActionRequest } from '../src/dashboard/web/workflow-draft-api.js';
 import type { WorkflowDraftView } from '../src/workflows/v3/draft-service.js';
+import { readWorkflowDraft, writeWorkflowDraft } from '../src/workflows/v3/draft-store.js';
+import { readGrillState, writeGrillState } from '../src/workflows/v3/grill-state.js';
 import { BOTS, DOC, MAIN, OWNER, ALICE, PI, STEWARD, SKETCHES, architectSettled, makeService, specMarkdown } from './helpers/workflow-draft-fakes.js';
 import { fakeLaunch } from './helpers/workflow-launch-fakes.js';
 import { BotSearchPicker } from '../src/dashboard/web/bot-search-picker.js';
@@ -34,16 +36,21 @@ const FLEET = [...BOTS, { larkAppId: REVIEW, larkAppSecret: 's-rv', name: 'revie
 const ONLINE = [MAIN, DOC, REVIEW, STEWARD, PI];
 
 let base: string;
-beforeEach(() => { base = mkdtempSync(join(tmpdir(), 'wfd-launch-page-')); });
+let otherBase: string;
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), 'wfd-launch-page-'));
+  otherBase = mkdtempSync(join(tmpdir(), 'wfd-launch-page-other-'));
+});
 afterEach(() => {
   vi.unstubAllGlobals();
   rmSync(base, { recursive: true, force: true });
+  rmSync(otherBase, { recursive: true, force: true });
 });
 
-function setup() {
-  const launch = fakeLaunch(base);
+function setup(baseDir: string = base) {
+  const launch = fakeLaunch(baseDir);
   launch.setOnline(ONLINE);
-  const h = makeService(base, { loadBots: () => FLEET, launch: launch.deps });
+  const h = makeService(baseDir, { loadBots: () => FLEET, launch: launch.deps });
   h.setOnline(ONLINE);
   return { h, launch };
 }
@@ -111,7 +118,7 @@ describe('拉群进度的状态（真实视图）', () => {
     expect(launchStepRows(running.launch!).find((row) => row.status === 'running')?.key).toBe('root');
     expect(launchControls(running, true)).toEqual({ canContinue: false, canAbandon: false, needsReconfirm: false, canSwapBots: false, canResendRoot: false, canResendSummary: false });
 
-    const { h: h2 } = setup();
+    const { h: h2 } = setup(otherBase);
     const other = await confirmed(h2);
     await h2.service.launch(other, OWNER, {});
     const started = await settled(h2, other);
@@ -280,6 +287,37 @@ describe('页面渲染', () => {
     await act(async () => { buttonByText(renderer, label)[0]!.props.onClick(); });
     await flush();
     expect(sent.find((call) => call.url.endsWith('/launch/resend-root'))?.body).toEqual({ confirmedAbsent: true, baseVersion: view.version });
+    act(() => { renderer.unmount(); });
+  });
+
+  it.each(['dag_approved', 'dag_ready'] as const)('run.json 已写、commit 记录丢失且 grill=%s：保留「继续」，不显示「放弃」', async (grillStatus) => {
+    const { h, launch } = setup();
+    const runId = await confirmed(h);
+    launch.failNext('startRun', new Error('boom'));
+    await h.service.launch(runId, OWNER, {});
+    await settled(h, runId);
+    const runDir = join(base, runId);
+    const record = readWorkflowDraft(runDir)!;
+    delete record.launch!.commit;
+    writeWorkflowDraft(runDir, record);
+    if (grillStatus === 'dag_ready') {
+      writeGrillState(runDir, { ...readGrillState(runDir)!, status: 'dag_ready' });
+    }
+
+    const next = new (await import('../src/workflows/v3/draft-service.js')).WorkflowDraftService({ ...h.deps });
+    next.recoverInterrupted();
+    const replay = await next.view(runId);
+    expect(replay).toMatchObject({ phase: 'launching', grillStatus, launch: { runCommitted: true } });
+    expect(replay.flowConfirmation?.valid).toBe(grillStatus === 'dag_approved' ? false : true);
+    expect(draftSections(replay).saveTemplate).toBe(false);
+    const { renderer, sent } = await render(replay);
+    expect(renderer.root.findAll((node) => node.props.className === 'wfd-actions wfl-save-entry')).toEqual([]);
+    const continueButton = buttonByText(renderer, '继续')[0];
+    expect(continueButton?.props.disabled).toBe(false);
+    expect(buttonByText(renderer, '放弃')).toEqual([]);
+    await act(async () => { continueButton!.props.onClick(); });
+    await flush();
+    expect(sent.some((call) => call.url.endsWith('/launch/continue'))).toBe(true);
     act(() => { renderer.unmount(); });
   });
 

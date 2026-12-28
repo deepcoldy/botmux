@@ -218,31 +218,58 @@ export function createDurableTerminalRoutePublisher(input: {
   const refreshAfterMs = input.refreshAfterMs
     ?? Math.floor((input.ttlMs ?? DURABLE_TERMINAL_ROUTE_TTL_MS) / 3);
   const publishedAt = new Map<string, number>();
-  return {
-    async publishDue(): Promise<void> {
-      const live = input.listRows().filter(liveTerminalRoutePublishRow);
-      const liveIds = new Set(live.map(row => row.sessionId));
-      for (const sessionId of publishedAt.keys()) {
-        if (!liveIds.has(sessionId)) publishedAt.delete(sessionId);
+  async function publishDue(): Promise<void> {
+    const live = input.listRows().filter(liveTerminalRoutePublishRow);
+    const liveIds = new Set(live.map(row => row.sessionId));
+    for (const sessionId of publishedAt.keys()) {
+      if (!liveIds.has(sessionId)) publishedAt.delete(sessionId);
+    }
+    await Promise.all(live.map(async row => {
+      const last = publishedAt.get(row.sessionId);
+      if (last !== undefined && now() - last < refreshAfterMs) return;
+      const result = await input.registry.publish({
+        larkAppId: row.larkAppId,
+        sessionId: row.sessionId,
+        ownerInstanceId: input.ownerInstanceId,
+        host: input.host,
+        port: input.port,
+      });
+      if (result.kind === 'published') {
+        publishedAt.set(row.sessionId, now());
+      } else if (result.kind !== 'occupied') {
+        // occupied = another Dashboard is writing this record right now; the
+        // next tick retries. Anything else is a store-level failure.
+        input.onWarn?.(`publish ${row.sessionId} failed: ${result.kind}`);
       }
-      await Promise.all(live.map(async row => {
-        const last = publishedAt.get(row.sessionId);
-        if (last !== undefined && now() - last < refreshAfterMs) return;
-        const result = await input.registry.publish({
-          larkAppId: row.larkAppId,
-          sessionId: row.sessionId,
-          ownerInstanceId: input.ownerInstanceId,
-          host: input.host,
-          port: input.port,
-        });
-        if (result.kind === 'published') {
-          publishedAt.set(row.sessionId, now());
-        } else if (result.kind !== 'occupied') {
-          // occupied = another Dashboard is writing this record right now; the
-          // next tick retries. Anything else is a store-level failure.
-          input.onWarn?.(`publish ${row.sessionId} failed: ${result.kind}`);
+    }));
+  }
+
+  let publishInFlight: Promise<void> | undefined;
+  let publishQueued = false;
+  /** Coalesce event bursts into one pass, with a trailing pass for every row
+   * observed while an earlier pass was reading or writing. Errors are reported
+   * through onWarn and the returned promise still resolves, so fire-and-forget
+   * event listeners cannot create an unhandled rejection. */
+  function schedule(): Promise<void> {
+    publishQueued = true;
+    if (!publishInFlight) {
+      publishInFlight = (async () => {
+        while (publishQueued) {
+          publishQueued = false;
+          await publishDue();
         }
-      }));
-    },
-  };
+      })()
+        .catch(error => {
+          input.onWarn?.(`publish failed: ${error instanceof Error ? error.message : String(error)}`);
+        })
+        .finally(() => {
+          publishInFlight = undefined;
+          // Close the microtask gap between the loop exiting and this cleanup.
+          if (publishQueued) void schedule();
+        });
+    }
+    return publishInFlight;
+  }
+
+  return { publishDue, schedule };
 }

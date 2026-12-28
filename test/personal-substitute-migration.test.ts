@@ -135,7 +135,7 @@ describe('personal substitute one-click migration', () => {
   });
 
   it('validates target existence and read-only launch support before writing', async () => {
-    const bots = [bot('cli_a', true, { cliId: 'codex' })];
+    const bots = [bot('cli_a', true, { cliId: 'opencode' })];
     const h = harness(bots);
     await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_missing' }, h.deps))
       .rejects.toThrow('personalSubstitute_target_unknown');
@@ -143,9 +143,22 @@ describe('personal substitute one-click migration', () => {
       .rejects.toThrow('personalSubstitute_read_only_cli_unsupported');
     expect(h.calls).toEqual([]);
 
+    bots[0].cliId = 'codex';
     bots[0].substituteMode.readOnlyTools = false;
     const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps);
     expect(result.config.readOnlyTools).toBe(false);
+  });
+
+  it('accepts Codex App isolated delivery but rejects ordinary Codex read-only mode', async () => {
+    const accepted = harness([bot('cli_a', true, { cliId: 'codex-app' })]);
+    const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, accepted.deps);
+    expect(result.config.readOnlyTools).toBe(true);
+    expect(accepted.calls).toEqual(['global', 'clear:cli_a']);
+
+    const rejected = harness([bot('cli_a', true, { cliId: 'codex' })]);
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, rejected.deps))
+      .rejects.toThrow('personalSubstitute_read_only_cli_unsupported');
+    expect(rejected.calls).toEqual([]);
   });
 
   it('shares apiOnly and transcript capability rejection with ordinary settings', async () => {

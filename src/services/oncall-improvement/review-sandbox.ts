@@ -35,7 +35,7 @@ export function canonicalReviewPath(path: string): string {
   }
 }
 
-const cliHomes = ['.claude', '.claude.json', '.codex', '.trae', '.qoder', '.atomcode', '.gemini'];
+const cliHomes = ['.claude', '.claude.json', '.codex', '.trae', '.qoder', '.atomcode', '.gemini', '.pi'];
 
 // Review evidence never needs host authentication material. These roots are
 // ceilings for user grants (including an ancestor grant such as /etc), and the
@@ -61,19 +61,27 @@ function protectedReviewPaths(home: string, botmuxRoot: string): string[] {
 
 export async function reviewSandboxArgs(input: ReviewSandboxInput, disableUserns = true, unshareUser = true): Promise<string[]> {
   const { home, profile, profileCopy, catalog, work, isolated } = input;
+  const canonicalHome = canonicalReviewPath(home);
+  const canonicalProfile = canonicalReviewPath(profile);
+  const canonicalHostHome = isolated ? canonicalReviewPath(isolated.hostHome) : undefined;
+  const canonicalProfileSource = isolated ? canonicalReviewPath(isolated.profileSource) : undefined;
   const rules: FsRule[] = [];
   const symlinks: Array<{ path: string; target: string }> = [];
   const filePaths = new Set<string>();
   const protectedPaths = protectedReviewPaths(home, input.botmuxRoot);
   const overlaps = (path: string, root: string) => withinReviewPath(path, root) || withinReviewPath(root, path);
+  const overlapsProfile = (path: string) => overlaps(path, profile) || overlaps(path, canonicalProfile);
+  const profileEqualsHome = !!isolated && [home, canonicalHome, isolated.hostHome, canonicalHostHome!]
+    .some(candidate => isolated.profileSource === candidate || canonicalProfileSource === candidate);
   if (isolated) {
     protectedPaths.push(...protectedReviewPaths(isolated.hostHome, input.botmuxRoot),
-      ...[home, isolated.hostHome].flatMap(root => cliHomes.map(name => canonicalReviewPath(join(root, name)))),
-      isolated.profileSource);
+      ...[...new Set([home, canonicalHome, isolated.hostHome, canonicalHostHome!])]
+        .flatMap(root => cliHomes.map(name => canonicalReviewPath(join(root, name)))),
+      canonicalProfileSource!);
     // The dedicated profile can equal HOME (legacy explicit "~"). In that
     // case reject grants of HOME itself, while still permitting its safe CLI
     // packages and explicitly configured read-only subdirectories.
-    if (isolated.profileSource === home || isolated.profileSource === isolated.hostHome) protectedPaths.pop();
+    if (profileEqualsHome) protectedPaths.pop();
   }
   function add(path: string, access: FsRule['access'], source: FsRule['source']) {
     try {
@@ -96,14 +104,16 @@ export async function reviewSandboxArgs(input: ReviewSandboxInput, disableUserns
   for (const raw of [...(input.paths?.readOnly ?? []), ...(isolated ? [] : input.paths?.readWrite ?? [])]) {
     const expanded = raw.replace(/^~(?=\/|$)/, home);
     if (!isAbsolute(expanded)) continue;
-    const path = canonical(resolve(expanded));
+    const logical = resolve(expanded);
+    const path = canonicalReviewPath(logical);
     if (protectedPaths.some(root => overlaps(path, root))
-      || (isolated && (overlaps(path, '/work') || overlaps(path, profile)))) continue;
+      || (isolated && (overlaps(path, '/work') || overlaps(logical, '/work')
+        || overlapsProfile(logical) || overlapsProfile(path)))) continue;
     add(path, 'readOnly', 'user');
   }
   const entries = [...new Set([input.executable, ...(isolated?.executables ?? [])])];
   const cliCarveOuts = entries.flatMap(entry => buildCliExecutableReadCarveOuts({
-    homeDir: canonicalReviewPath(home), cliId: input.cliId, resolvedBin: canonical(entry),
+    homeDir: canonicalHome, cliId: input.cliId, resolvedBin: canonical(entry),
   }).map(canonical));
   const npmPackages = isolated ? entries.flatMap(entry => {
     const match = /^(.*\/node_modules\/(?:@[^/]+\/)?[^/]+)\//.exec(canonical(entry));
@@ -112,27 +122,29 @@ export async function reviewSandboxArgs(input: ReviewSandboxInput, disableUserns
   const executableCarveOuts = [...new Set([...cliCarveOuts, ...npmPackages])];
   const executableMounts = new Map<string, string>();
   for (const entry of entries) {
-    const path = canonical(entry);
+    const path = canonicalReviewPath(entry);
     if (isolated) {
       // Expose a wrapper or executable file, never its whole containing
       // directory. Only known package roots may be mounted as directories.
       const blocked = protectedReviewPaths(home, input.botmuxRoot)
         .concat(protectedReviewPaths(isolated.hostHome, input.botmuxRoot));
-      const own = (candidate: string) => withinReviewPath(candidate, isolated.profileSource)
-        && isolated.profileSource !== home && isolated.profileSource !== isolated.hostHome;
+      const own = (candidate: string) => !profileEqualsHome
+        && (withinReviewPath(candidate, isolated.profileSource) || withinReviewPath(candidate, canonicalProfileSource!));
       if ([entry, path].some(candidate => blocked.some(root => overlaps(candidate, root)) && !own(candidate))
-        || [entry, path].some(candidate => isolated.profileSource !== home && own(candidate)
+        || [entry, path].some(candidate => own(candidate)
           && /(?:^|\/)(?:settings\.json|config\.toml|api-key|auth\.json|auth\.toml)$/.test(candidate))) {
         throw new Error('isolated_cli_unsupported');
       }
       executableMounts.set(entry, path);
-      if (entry !== path && !overlaps(path, profile)) executableMounts.set(path, path);
+      if (entry !== path && !overlapsProfile(path)) executableMounts.set(path, path);
     } else add(path, 'readOnly', 'internal');
   }
   // Rebinding a package tree after the profile copy is safe only while the
   // profile is its ancestor. A profile inside that tree would expose host files
   // instead of the sanitized copy when the executable grant is re-applied.
-  if (executableCarveOuts.some(root => withinReviewPath(profile, root))) throw new Error('isolated_cli_unsupported');
+  if (executableCarveOuts.some(root => withinReviewPath(profile, root) || withinReviewPath(canonicalProfile, root))) {
+    throw new Error('isolated_cli_unsupported');
+  }
   for (const path of executableCarveOuts) {
     if (isolated && (protectedPaths.some(root => overlaps(path, root))
       && !cliCarveOuts.includes(path))) throw new Error('isolated_cli_unsupported');
@@ -146,12 +158,18 @@ export async function reviewSandboxArgs(input: ReviewSandboxInput, disableUserns
   for (const raw of input.paths?.deny ?? []) {
     const expanded = raw.replace(/^~(?=\/|$)/, home);
     if (!isAbsolute(expanded)) continue;
-    const path = canonical(resolve(expanded));
+    const logical = resolve(expanded);
+    const path = canonicalReviewPath(logical);
     // The late executable bind can pierce the fresh-root baseline, but explicit
     // deny rules are not safely composable here: reject every ancestor/descendant
     // overlap instead of letting mount order decide which secret becomes visible.
-    if ([...executableCarveOuts, ...executableMounts.keys(), ...executableMounts.values(),
-      ...(isolated ? [profile, isolated.profileSource, '/work'] : [])].some(root => overlaps(path, root))) {
+    const denyProtectedRoots = [
+      ...executableCarveOuts,
+      ...executableMounts.keys(),
+      ...executableMounts.values(),
+      ...(isolated ? [profile, canonicalProfile, isolated.profileSource, canonicalProfileSource!, '/work'] : []),
+    ];
+    if (denyProtectedRoots.some(root => overlaps(path, root) || overlaps(logical, root))) {
       throw new Error('isolated_cli_unsupported');
     }
     add(path, 'deny', 'mandatory');

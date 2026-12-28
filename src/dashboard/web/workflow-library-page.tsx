@@ -55,12 +55,57 @@ type Translate = ReturnType<typeof useT>;
 /** 模板跑起来以后要用的群设置：草稿页（需要先确认流程时）接着用。 */
 export const TEMPLATE_GROUP_SETUP_KEY = 'botmux.workflow.templateGroupSetup';
 
+const MAX_DAG_DEPTH = 32;
+const FORBIDDEN_PARAM_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+type TemplateDagNodes = SavedWorkflowDetailView['current']['dagTemplate']['nodes'];
+type TemplateDagNode = TemplateDagNodes[number];
+
+function createParamValueStore(): Record<string, string> {
+  return Object.create(null) as Record<string, string>;
+}
+
+function readParamValue(values: Readonly<Record<string, string>>, name: string): string {
+  if (FORBIDDEN_PARAM_KEYS.has(name)) return '';
+  return Object.prototype.hasOwnProperty.call(values, name) ? values[name] ?? '' : '';
+}
+
+function formatTemplateParamValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null) return 'null';
+  if (value === undefined) return '';
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function previewSnapshotKey(workflowId: string, edits: readonly SavedWorkflowParamEdit[]): string {
+  return JSON.stringify({ workflowId, edits });
+}
+
+function extractIssueNames(rawIssues: unknown): string[] {
+  if (!Array.isArray(rawIssues)) return [];
+  const names: string[] = [];
+  for (const issue of rawIssues) {
+    if (issue && typeof issue === 'object') {
+      const name = (issue as { name?: unknown }).name;
+      if (typeof name === 'string' && name) names.push(name);
+    }
+  }
+  return names;
+}
+
 function useBotNames(): Map<string, string> {
   const [names, setNames] = useState<Map<string, string>>(() => new Map());
   useEffect(() => {
+    let cancelled = false;
     void fetchOrchestratorBots().then((result) => {
-      if (result.ok) setNames(new Map(result.bots.map((bot) => [bot.larkAppId, bot.name])));
+      if (!cancelled && result.ok) setNames(new Map(result.bots.map((bot) => [bot.larkAppId, bot.name])));
     });
+    return () => { cancelled = true; };
   }, []);
   return names;
 }
@@ -80,6 +125,8 @@ export function WorkflowLibraryEntry(): React.JSX.Element {
 
 export function WorkflowLibraryPage(): React.JSX.Element {
   const tr = useT();
+  const trRef = useRef(tr);
+  trRef.current = tr;
   const names = useBotNames();
   const [templates, setTemplates] = useState<SavedWorkflowCatalogEntry[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -88,11 +135,18 @@ export function WorkflowLibraryPage(): React.JSX.Element {
   const [checks, check] = useInitiatorChecks();
 
   useEffect(() => {
+    let cancelled = false;
     void fetchTemplates().then((result) => {
-      if (result.ok) setTemplates(result.templates);
-      else setError(describeError(tr, result));
+      if (cancelled) return;
+      if (result.ok) {
+        setTemplates(result.templates);
+        setError(null);
+      } else {
+        setError(describeError(trRef.current, result));
+      }
     });
-  }, [tr]);
+    return () => { cancelled = true; };
+  }, []);
   const bots = useMemo(() => [...new Set((templates ?? []).map((entry) => entry.orchestratorAppId))], [templates]);
   useEffect(() => { for (const appId of bots) check(appId); }, [bots, check]);
   const shown = filterTemplates(templates ?? [], { bot, keyword });
@@ -175,22 +229,66 @@ export function WorkflowLibraryPage(): React.JSX.Element {
 
 // ─── 详情（§5.3）─────────────────────────────────────────────────────────
 
-function templateGraphRows(detail: SavedWorkflowDetailView, nameOf: (appId: string) => string): V3Gate2BotPlanRow[] {
-  const rows: V3Gate2BotPlanRow[] = [];
-  const visit = (nodes: SavedWorkflowDetailView['current']['dagTemplate']['nodes'], prefix: string, inherited?: string) => {
-    for (const node of nodes) {
+function walkTemplateDagNodes(
+  nodes: TemplateDagNodes | undefined,
+  visitor: (node: TemplateDagNode, fullId: string, inheritedBot: string | undefined) => boolean | void,
+): void {
+  const visited = new WeakSet<object>();
+  const visit = (
+    list: TemplateDagNodes | undefined,
+    prefix: string,
+    inheritedBot: string | undefined,
+    depth: number,
+  ): boolean => {
+    if (!Array.isArray(list) || depth > MAX_DAG_DEPTH || visited.has(list)) return false;
+    visited.add(list);
+    for (const node of list) {
+      if (!node || typeof node !== 'object' || visited.has(node)) continue;
+      visited.add(node);
       const id = prefix ? `${prefix}.${node.id}` : node.id;
-      const bot = node.bot ?? inherited;
-      if (node.type === 'loop' && node.body) visit(node.body.nodes, id, bot);
-      else if (node.type !== 'host' && bot) rows.push({ nodeId: id, larkAppId: bot, name: nameOf(bot), main: bot === detail.entry.orchestratorAppId });
+      const bot = node.bot ?? inheritedBot;
+      if (visitor(node, id, bot) === true) return true;
+      if (node.type === 'loop' && node.body && typeof node.body === 'object' && !visited.has(node.body)) {
+        visited.add(node.body);
+        if (visit(node.body.nodes, id, bot, depth + 1)) return true;
+      }
     }
+    return false;
   };
-  visit(detail.current.dagTemplate.nodes, '');
+  visit(nodes, '', undefined, 0);
+}
+
+export function templateGraphRows(detail: SavedWorkflowDetailView, nameOf: (appId: string) => string): V3Gate2BotPlanRow[] {
+  const rows: V3Gate2BotPlanRow[] = [];
+  walkTemplateDagNodes(detail.current.dagTemplate.nodes, (node, id, bot) => {
+    if (node.type === 'loop' && node.body) return;
+    if (node.type !== 'host' && bot) {
+      rows.push({ nodeId: id, larkAppId: bot, name: nameOf(bot), main: bot === detail.entry.orchestratorAppId });
+    }
+  });
   return rows;
+}
+
+export function findTemplateNodeById(
+  nodes: TemplateDagNodes | undefined,
+  selectedId: string | null,
+): TemplateDagNode | undefined {
+  if (!selectedId) return undefined;
+  let found: TemplateDagNode | undefined;
+  walkTemplateDagNodes(nodes, (node, id) => {
+    if (id === selectedId) {
+      found = node;
+      return true;
+    }
+    return false;
+  });
+  return found;
 }
 
 export function WorkflowTemplatePage(props: { workflowId: string }): React.JSX.Element {
   const tr = useT();
+  const trRef = useRef(tr);
+  trRef.current = tr;
   const names = useBotNames();
   const nameOf = useCallback((appId: string) => names.get(appId) ?? appId, [names]);
   const [detail, setDetail] = useState<SavedWorkflowDetailView | null>(null);
@@ -198,15 +296,26 @@ export function WorkflowTemplatePage(props: { workflowId: string }): React.JSX.E
   const [checks, check] = useInitiatorChecks();
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [copyRevision, setCopyRevision] = useState<string | null>(null);
+  const fetchSeqRef = useRef(0);
 
   useEffect(() => {
+    let cancelled = false;
+    const seq = ++fetchSeqRef.current;
     setDetail(null);
+    setError(null);
+    setSelectedId(null);
     setCopyRevision(null);
     void fetchTemplate(props.workflowId).then((result) => {
-      if (result.ok) setDetail(result.template);
-      else setError(describeError(tr, result));
+      if (cancelled || seq !== fetchSeqRef.current) return;
+      if (result.ok) {
+        setDetail(result.template);
+        setError(null);
+      } else {
+        setError(describeError(trRef.current, result));
+      }
     });
-  }, [props.workflowId, tr]);
+    return () => { cancelled = true; };
+  }, [props.workflowId]);
   useEffect(() => { if (detail) check(detail.entry.orchestratorAppId); }, [check, detail]);
 
   const graph = useMemo(() => detail
@@ -225,7 +334,7 @@ export function WorkflowTemplatePage(props: { workflowId: string }): React.JSX.E
   const me = checks.get(entry.orchestratorAppId);
   const meOpenId = me?.state === 'ok' ? me.initiator.openId : undefined;
   const who = (openId: string) => tr(personLabelKey(openId, meOpenId));
-  const selected = current.dagTemplate.nodes.find((node) => node.id === selectedId);
+  const selected = findTemplateNodeById(current.dagTemplate.nodes, selectedId);
   const fields = templateParamFields(current.inputs);
 
   return (
@@ -274,7 +383,7 @@ export function WorkflowTemplatePage(props: { workflowId: string }): React.JSX.E
           <div className="v3r-panel wfd-node-panel" aria-live="polite">
             {selected ? (
               <>
-                <p className="wfd-node-title"><code>{selected.id}</code>{selected.humanGate ? <span className="wfd-tag wfd-tag-gate">{tr('workflow.draft.gate')}</span> : null}</p>
+                <p className="wfd-node-title"><code>{selectedId ?? selected.id}</code>{selected.humanGate ? <span className="wfd-tag wfd-tag-gate">{tr('workflow.draft.gate')}</span> : null}</p>
                 {selected.goal ? <p className="v3r-goal">{selected.goal}</p> : null}
               </>
             ) : <p className="muted">{tr('workflow.library.pickNode')}</p>}
@@ -306,7 +415,7 @@ export function WorkflowTemplatePage(props: { workflowId: string }): React.JSX.E
         ) : <p className="muted">{tr('workflow.library.noParams')}</p>}
       </section>
 
-      <TemplateRunPanel detail={detail} />
+      <TemplateRunPanel key={`${entry.workflowId}:${current.revisionId}`} detail={detail} />
 
       <section className="overview-block wfd-panel" aria-labelledby="wfl-versions-title">
         <div className="sect-head overview-panel-head"><h2 id="wfl-versions-title">{tr('workflow.library.versionsTitle')}</h2></div>
@@ -362,14 +471,30 @@ function GateWarnings(props: { comparisons: Parameters<typeof gateWarningLines>[
 
 function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX.Element {
   const tr = useT();
+  const trRef = useRef(tr);
+  trRef.current = tr;
   const { entry, current } = props.detail;
   const fields = useMemo(() => templateParamFields(current.inputs), [current.inputs]);
-  const [values, setValues] = useState<Record<string, string>>({});
+  const [values, setValues] = useState<Record<string, string>>(createParamValueStore);
   const [groupName, setGroupName] = useState(entry.displayName);
   const [members, setMembers] = useState('');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Set<string>>(() => new Set());
+  const [pendingDraft, setPendingDraft] = useState<{ runId: string; version: number; title: string } | null>(null);
+  const startingRef = useRef(false);
+  // Bumped whenever draft-bound inputs (params / project) change, so a late
+  // response from an earlier start cannot bind a draft to the current form.
+  const draftEpochRef = useRef(0);
+  const invalidateDraft = () => {
+    draftEpochRef.current += 1;
+    setPendingDraft(null);
+  };
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const runnable = templateRunState(entry) === 'runnable';
   const projectTarget = useMemo(() => (runnable ? { larkAppId: entry.orchestratorAppId } : null), [runnable, entry.orchestratorAppId]);
   const [projectCheck, retryProjects] = useProjectOptions(projectTarget);
@@ -377,10 +502,18 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
   const project = projectForRequest(projectCheck, pickedProject);
   // Editing a field clears its own error (and the form-level notice).
   const setValue = (name: string, value: string) => {
-    setValues((current) => ({ ...current, [name]: value }));
-    setFieldErrors((current) => {
-      if (!current.has(name)) return current;
-      const next = new Set(current);
+    if (FORBIDDEN_PARAM_KEYS.has(name)) return;
+    // The draft is already created with the previous params; an edit means the
+    // next start must create a fresh draft instead of reusing the stale one.
+    invalidateDraft();
+    setValues((currentValues) => {
+      const next = Object.assign(createParamValueStore(), currentValues);
+      next[name] = value;
+      return next;
+    });
+    setFieldErrors((currentErrors) => {
+      if (!currentErrors.has(name)) return currentErrors;
+      const next = new Set(currentErrors);
       next.delete(name);
       return next;
     });
@@ -399,41 +532,88 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
   const membersOk = parsed.invalid.length === 0 && parsed.openIds.length === 0;
   const nameOk = groupName.trim().length > 0 && Array.from(groupName.trim()).length <= 100;
   const unsupported = fields.filter((field) => field.unsupported);
+  const requiredUnsupported = unsupported.filter((field) => field.required);
+  const hasRequiredUnsupported = requiredUnsupported.length > 0;
 
   const start = async () => {
+    if (startingRef.current) return;
+    if (hasRequiredUnsupported) {
+      setFieldErrors(new Set(requiredUnsupported.map((field) => field.name)));
+      setNotice({
+        text: trRef.current('workflow.library.unsupportedRequiredParams', { names: requiredUnsupported.map((field) => field.name).join('、') }),
+        error: true,
+      });
+      return;
+    }
     const collected = collectTemplateRunParams(fields, values);
     const bad = new Set([...collected.missing, ...collected.invalid]);
     setFieldErrors(bad);
     if (bad.size || !membersOk || !nameOk || project === null) {
-      setNotice({ text: tr(project === null ? 'workflow.draft.project.pickFirst' : 'workflow.library.fixParams'), error: true });
+      setNotice({ text: trRef.current(project === null ? 'workflow.draft.project.pickFirst' : 'workflow.library.fixParams'), error: true });
       return;
     }
+    startingRef.current = true;
     setBusy(true);
     setNotice(null);
-    const created = await runTemplate(entry.workflowId, { params: collected.params, expectedRevisionId: current.revisionId, project });
-    if (!created.ok) {
-      setBusy(false);
-      const issues = (created.body.issues as Array<{ name?: string }> | undefined) ?? [];
-      setFieldErrors(new Set(issues.map((issue) => issue.name ?? '').filter(Boolean)));
-      setNotice({ text: describeError(tr, created), error: true });
-      if (projectChoicesStale(created.error)) { setPickedProject(''); retryProjects(); }
-      return;
+    const epoch = draftEpochRef.current;
+    try {
+      let draft: { runId: string; version: number; title: string; phase: 'flow_confirmed' | 'dag_ready' };
+      if (pendingDraft) {
+        draft = { runId: pendingDraft.runId, version: pendingDraft.version, title: pendingDraft.title, phase: 'flow_confirmed' };
+      } else {
+        const created = await runTemplate(entry.workflowId, { params: collected.params, expectedRevisionId: current.revisionId, project });
+        if (!mountedRef.current) return;
+        if (!created.ok) {
+          setFieldErrors(new Set(extractIssueNames(created.body?.issues)));
+          setNotice({ text: describeError(trRef.current, created), error: true });
+          if (projectChoicesStale(created.error)) { setPickedProject(''); retryProjects(); }
+          return;
+        }
+        const createdDraft = created.draft;
+        const draftRunId = createdDraft && typeof createdDraft.runId === 'string' ? createdDraft.runId.trim() : '';
+        if (!draftRunId) {
+          setNotice({ text: trRef.current('workflow.draft.err.network_error'), error: true });
+          return;
+        }
+        draft = {
+          runId: draftRunId,
+          version: createdDraft.version,
+          title: createdDraft.title,
+          phase: createdDraft.phase === 'flow_confirmed' ? 'flow_confirmed' : 'dag_ready',
+        };
+      }
+      // Inputs changed while /run was in flight: this draft no longer matches
+      // the form; abandon it instead of launching or reusing it.
+      if (epoch !== draftEpochRef.current) return;
+      const trimmedGroupName = groupName.trim();
+      const setup = {
+        ...(trimmedGroupName !== draft.title ? { groupName: trimmedGroupName } : {}),
+        ...(parsed.members.length ? { extraMembers: parsed.members } : {}),
+      };
+      if (draft.phase === 'flow_confirmed') {
+        // 来源是已结束的运行：不经确认，直接按 4.5 拉群（I13）。
+        const launched = await postDraftAction(draft.runId, { kind: 'launch', ...setup }, draft.version);
+        if (!mountedRef.current) return;
+        if (!launched.ok) {
+          // The user changed draft-bound inputs while launch was in flight;
+          // do not bind this late failure's draft to the current form.
+          if (epoch !== draftEpochRef.current) return;
+          try { sessionStorage.setItem(`${TEMPLATE_GROUP_SETUP_KEY}:${draft.runId}`, JSON.stringify({ groupName: trimmedGroupName, members })); } catch { /* private mode */ }
+          setPendingDraft({ runId: draft.runId, version: draft.version, title: draft.title });
+          setNotice({ text: describeError(trRef.current, launched), error: true });
+          return;
+        }
+        setPendingDraft(null);
+      } else {
+        // 需要先「确认流程」：群设置留给草稿页接着用。
+        try { sessionStorage.setItem(`${TEMPLATE_GROUP_SETUP_KEY}:${draft.runId}`, JSON.stringify({ groupName: trimmedGroupName, members })); } catch { /* private mode */ }
+      }
+      if (!mountedRef.current) return;
+      window.location.hash = workflowDraftHref(draft.runId);
+    } finally {
+      startingRef.current = false;
+      if (mountedRef.current) setBusy(false);
     }
-    const draft = created.draft;
-    const setup = {
-      ...(groupName.trim() !== draft.title ? { groupName: groupName.trim() } : {}),
-      ...(parsed.members.length ? { extraMembers: parsed.members } : {}),
-    };
-    if (draft.phase === 'flow_confirmed') {
-      // 来源是已结束的运行：不经确认，直接按 4.5 拉群（I13）。
-      const launched = await postDraftAction(draft.runId, { kind: 'launch', ...setup }, draft.version);
-      if (!launched.ok) setNotice({ text: describeError(tr, launched), error: true });
-    } else {
-      // 需要先「确认流程」：群设置留给草稿页接着用。
-      try { sessionStorage.setItem(`${TEMPLATE_GROUP_SETUP_KEY}:${draft.runId}`, JSON.stringify({ groupName: groupName.trim(), members })); } catch { /* private mode */ }
-    }
-    setBusy(false);
-    window.location.hash = workflowDraftHref(draft.runId);
   };
 
   return (
@@ -443,11 +623,12 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
         <span className="sect-head-hint">{tr('workflow.library.runHint', { version: current.humanVersion })}</span>
       </div>
       <p className="muted">{entry.savedFromDraft ? tr('workflow.library.runFromDraftVersion') : tr('workflow.library.runNoConfirm')}</p>
-      <ProjectField id="wfl-project" check={projectCheck} picked={pickedProject} onPick={setPickedProject} onRetry={retryProjects} />
+      <ProjectField id="wfl-project" check={projectCheck} picked={pickedProject} disabled={busy} onPick={(projectId) => { invalidateDraft(); setPickedProject(projectId); }} onRetry={retryProjects} />
       <div className="wfd-form wfl-param-form">
         {fields.map((field) => {
           const id = `wfl-param-${field.name}`;
           const invalid = fieldErrors.has(field.name);
+          const fieldValue = readParamValue(values, field.name);
           return (
             <div key={field.name} className="wfl-param-row">
               <label htmlFor={id} className="wfd-label">
@@ -455,7 +636,7 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
                 <small className="muted"> {tr(`workflow.library.type.${field.type}`)}</small>
               </label>
               {field.type === 'boolean' ? (
-                <select id={id} value={values[field.name] ?? ''} aria-invalid={invalid} disabled={busy}
+                <select id={id} value={fieldValue} aria-invalid={invalid} disabled={busy}
                   onChange={(event) => setValue(field.name, event.target.value)}>
                   <option value="">{field.defaultText !== undefined ? tr('workflow.library.useDefault', { value: field.defaultText }) : '—'}</option>
                   <option value="true">{tr('workflow.library.yes')}</option>
@@ -463,7 +644,7 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
                 </select>
               ) : (
                 <input id={id} type={field.type === 'number' ? 'text' : 'text'} inputMode={field.type === 'number' ? 'decimal' : undefined}
-                  value={values[field.name] ?? ''} disabled={busy || field.unsupported} aria-invalid={invalid} required={field.required}
+                  value={fieldValue} disabled={busy || field.unsupported} aria-invalid={invalid} required={field.required}
                   aria-describedby={field.description ? `${id}-help` : undefined}
                   placeholder={field.defaultText !== undefined ? tr('workflow.library.useDefault', { value: field.defaultText }) : ''}
                   onChange={(event) => setValue(field.name, event.target.value)} />
@@ -473,7 +654,9 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
             </div>
           );
         })}
-        {unsupported.length ? <p className="wfd-warning">{tr('workflow.library.unsupportedParams', { names: unsupported.map((f) => f.name).join('、') })}</p> : null}
+        {unsupported.length ? (
+          <p className="wfd-warning">{tr(hasRequiredUnsupported ? 'workflow.library.unsupportedRequiredParams' : 'workflow.library.unsupportedParams', { names: (hasRequiredUnsupported ? requiredUnsupported : unsupported).map((f) => f.name).join('、') })}</p>
+        ) : null}
         <label htmlFor="wfl-group-name" className="wfd-label">{tr('workflow.draft.launch.groupName')}</label>
         <input id="wfl-group-name" type="text" value={groupName} maxLength={100} disabled={busy} aria-invalid={!nameOk}
           aria-describedby="wfl-group-name-help" onChange={(event) => setGroupName(event.target.value)} />
@@ -485,9 +668,14 @@ function TemplateRunPanel(props: { detail: SavedWorkflowDetailView }): React.JSX
         {parsed.invalid.length ? <p className="wfd-error" role="alert">{tr('workflow.draft.launch.memberInvalid', { items: parsed.invalid.join('、') })}</p> : null}
       </div>
       <p className="muted">{tr('workflow.library.runInitiatorNote')}</p>
-      {notice ? <p className={`wfd-notice${notice.error ? ' wfd-error' : ''}`} role={notice.error ? 'alert' : 'status'}>{notice.text}</p> : null}
+      {notice ? (
+        <p className={`wfd-notice${notice.error ? ' wfd-error' : ''}`} role={notice.error ? 'alert' : 'status'}>
+          {notice.text}
+          {pendingDraft ? <> <a href={workflowDraftHref(pendingDraft.runId)}>{pendingDraft.runId}</a></> : null}
+        </p>
+      ) : null}
       <div className="wfd-actions">
-        <button type="button" className="primary" disabled={busy || project === null} onClick={() => { void start(); }}>
+        <button type="button" className="primary" disabled={busy || project === null || hasRequiredUnsupported} onClick={() => { void start(); }}>
           {tr('workflow.draft.startGroup')}
         </button>
       </div>
@@ -507,7 +695,12 @@ export function SaveTemplateDialog(props: {
   requestKey?: string;
 }): React.JSX.Element {
   const tr = useT();
+  const trRef = useRef(tr);
+  trRef.current = tr;
+  const sourceKind = props.source.kind;
+  const sourceRunId = props.source.runId;
   const [preview, setPreview] = useState<TemplateSavePreview | null>(null);
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [target, setTarget] = useState<string>('');
   const [name, setName] = useState('');
@@ -516,74 +709,191 @@ export function SaveTemplateDialog(props: {
   const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState<{ workflowId: string; humanVersion: number } | null>(null);
-  const [requestKey] = useState(() => props.requestKey ?? newTemplateRequestKey());
+  const [requestKey, setRequestKey] = useState(() => props.requestKey ?? newTemplateRequestKey());
   const [fieldKey, setFieldKey] = useState('');
   const [selection, setSelection] = useState<{ start: number; end: number }>({ start: 0, end: 0 });
   const [param, setParam] = useState<ParamEditDraft>(EMPTY_PARAM);
   const [paramError, setParamError] = useState<string | null>(null);
   const textRef = useRef<HTMLTextAreaElement | null>(null);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const loadInFlightRef = useRef(false);
+  const sourceGenRef = useRef(0);
+  const actionInFlightRef = useRef(false);
+  const requestKeyPropRef = useRef(props.requestKey);
+  requestKeyPropRef.current = props.requestKey;
+  const initializedSourceRef = useRef<string>(`${sourceKind}:${sourceRunId}`);
 
-  const load = useCallback(async (next: { workflowId?: string; edits: SavedWorkflowParamEdit[]; allowDraft: boolean }) => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
+  const load = useCallback(async (
+    source: TemplateSaveSource,
+    next: { workflowId?: string; edits: SavedWorkflowParamEdit[]; allowDraft: boolean },
+  ) => {
+    const seq = ++loadSeqRef.current;
+    loadInFlightRef.current = true;
+    setAck(false);
     setBusy(true);
-    const result = await previewTemplateSave(props.source, {
-      ...(next.workflowId ? { workflowId: next.workflowId } : {}),
-      paramEdits: next.edits,
-      allowDraft: next.allowDraft,
-    });
-    setBusy(false);
-    if (result.ok) {
-      setPreview(result.preview);
-      setError(null);
-      setName((current) => current || result.preview.displayName);
-      return true;
+    let effectiveAllowDraft = next.allowDraft;
+    try {
+      let result = await previewTemplateSave(source, {
+        ...(next.workflowId ? { workflowId: next.workflowId } : {}),
+        paramEdits: next.edits,
+        allowDraft: effectiveAllowDraft,
+      });
+      if (!mountedRef.current || seq !== loadSeqRef.current) return false;
+      if (!result.ok && result.body.needsDraft === true && !effectiveAllowDraft) {
+        effectiveAllowDraft = true;
+        setAllowDraft(true);
+        result = await previewTemplateSave(source, {
+          ...(next.workflowId ? { workflowId: next.workflowId } : {}),
+          paramEdits: next.edits,
+          allowDraft: true,
+        });
+        if (!mountedRef.current || seq !== loadSeqRef.current) return false;
+      }
+      if (result.ok) {
+        setPreview(result.preview);
+        setPreviewKey(previewSnapshotKey(next.workflowId ?? '', next.edits));
+        setAck(false);
+        setError(null);
+        setName((current) => current || result.preview.displayName);
+        return true;
+      }
+      setError(describeError(trRef.current, result));
+      return false;
+    } finally {
+      if (seq === loadSeqRef.current) loadInFlightRef.current = false;
+      if (mountedRef.current && seq === loadSeqRef.current) setBusy(false);
     }
-    if (result.body.needsDraft === true && !next.allowDraft) {
-      setAllowDraft(true);
-      return load({ ...next, allowDraft: true });
+  }, []);
+
+  useEffect(() => {
+    const sourceKey = `${sourceKind}:${sourceRunId}`;
+    sourceGenRef.current += 1;
+    actionInFlightRef.current = false;
+    setPreview(null);
+    setPreviewKey(null);
+    setError(null);
+    setTarget('');
+    setName('');
+    setEdits([]);
+    setAllowDraft(false);
+    setAck(false);
+    setSaved(null);
+    setFieldKey('');
+    setSelection({ start: 0, end: 0 });
+    setParam(EMPTY_PARAM);
+    setParamError(null);
+    if (initializedSourceRef.current !== sourceKey) {
+      initializedSourceRef.current = sourceKey;
+      setRequestKey(requestKeyPropRef.current ?? newTemplateRequestKey());
     }
-    setError(describeError(tr, result));
-    return false;
-  }, [props.source, tr]);
-  useEffect(() => { void load({ edits: [], allowDraft: false }); }, [load]);
+    void load({ kind: sourceKind, runId: sourceRunId }, { edits: [], allowDraft: false });
+    return () => {
+      loadSeqRef.current += 1;
+    };
+  }, [sourceKind, sourceRunId, load]);
 
   const nameOf = (appId: string) => props.botNames.get(appId) ?? appId;
   const targets = useMemo(() => preview ? paramEditTargets(preview.dagNodes) : [], [preview]);
   const field = targets.find((candidate) => candidate.key === fieldKey);
+  const currentSnapshotKey = previewSnapshotKey(target, edits);
+  const targetAligned = !target
+    || (
+      typeof preview?.target?.latestRevision === 'string'
+      && preview.target.latestRevision.length > 0
+      && (!preview.target.workflowId || preview.target.workflowId === target)
+    );
+  const previewMatched = preview !== null && previewKey === currentSnapshotKey && targetAligned;
 
   const addParam = async () => {
-    if (!field) return;
+    if (!field || actionInFlightRef.current) return;
     // The textarea's own selection at click time (onSelect does not fire for
     // every way a selection is made).
     const area = textRef.current;
     const chosen = area && area.selectionEnd > area.selectionStart ? { start: area.selectionStart, end: area.selectionEnd } : selection;
     const built = buildParamEdit(field, chosen, param);
-    if (!built.ok) { setParamError(tr(built.reason)); return; }
+    if (!built.ok) { setParamError(trRef.current(built.reason)); return; }
     const next = [...edits, built.edit];
-    if (await load({ ...(target ? { workflowId: target } : {}), edits: next, allowDraft })) {
-      setEdits(next);
-      setParam(EMPTY_PARAM);
-      setParamError(null);
-      setSelection({ start: 0, end: 0 });
+    const gen = sourceGenRef.current;
+    actionInFlightRef.current = true;
+    try {
+      const ok = await load({ kind: sourceKind, runId: sourceRunId }, { ...(target ? { workflowId: target } : {}), edits: next, allowDraft });
+      if (ok && mountedRef.current && sourceGenRef.current === gen) {
+        setEdits(next);
+        setParam(EMPTY_PARAM);
+        setParamError(null);
+        setSelection({ start: 0, end: 0 });
+      }
+    } finally {
+      if (sourceGenRef.current === gen) actionInFlightRef.current = false;
+    }
+  };
+  const clearEdits = async () => {
+    if (actionInFlightRef.current) return;
+    const gen = sourceGenRef.current;
+    actionInFlightRef.current = true;
+    try {
+      const ok = await load({ kind: sourceKind, runId: sourceRunId }, { ...(target ? { workflowId: target } : {}), edits: [], allowDraft });
+      if (ok && mountedRef.current && sourceGenRef.current === gen) {
+        setEdits([]);
+      }
+    } finally {
+      if (sourceGenRef.current === gen) actionInFlightRef.current = false;
     }
   };
   const chooseTarget = (workflowId: string) => {
+    if (actionInFlightRef.current) return;
     setTarget(workflowId);
-    void load({ ...(workflowId ? { workflowId } : {}), edits, allowDraft });
+    void load({ kind: sourceKind, runId: sourceRunId }, { ...(workflowId ? { workflowId } : {}), edits, allowDraft });
   };
   const save = async () => {
-    if (!preview) return;
+    if (actionInFlightRef.current || loadInFlightRef.current) return;
+    const currentNeedsAck = (preview?.lintWarnings.length ?? 0) > 0;
+    const latestRevision = target ? preview?.target?.latestRevision : undefined;
+    if (
+      !preview
+      || !previewMatched
+      || (currentNeedsAck && !ack)
+      || (!target && !name.trim())
+      || (target && !latestRevision)
+    ) {
+      return;
+    }
+    const gen = sourceGenRef.current;
+    actionInFlightRef.current = true;
     setBusy(true);
-    const result = await saveTemplate(props.source, {
-      ...(target ? { workflowId: target, expectedLatestRevision: preview.target?.latestRevision } : { displayName: name.trim() || preview.displayName }),
-      requestKey,
-      paramEdits: edits,
-      flowSummarySha256: preview.flowSummarySha256,
-      allowDraft,
-      acknowledgeUnsafeLiterals: ack,
-    });
-    setBusy(false);
-    if (result.ok) setSaved({ workflowId: result.saved.workflowId, humanVersion: result.saved.humanVersion });
-    else setError(describeError(tr, result));
+    setError(null);
+    try {
+      const result = await saveTemplate(
+        { kind: sourceKind, runId: sourceRunId },
+        {
+          ...(target ? { workflowId: target, expectedLatestRevision: latestRevision } : { displayName: name.trim() || preview.displayName }),
+          requestKey,
+          paramEdits: edits,
+          flowSummarySha256: preview.flowSummarySha256,
+          allowDraft,
+          acknowledgeUnsafeLiterals: ack,
+        },
+      );
+      if (!mountedRef.current || sourceGenRef.current !== gen) return;
+      if (result.ok) {
+        setError(null);
+        setSaved({ workflowId: result.saved.workflowId, humanVersion: result.saved.humanVersion });
+      } else {
+        setError(describeError(trRef.current, result));
+      }
+    } finally {
+      if (sourceGenRef.current === gen) actionInFlightRef.current = false;
+      if (mountedRef.current && sourceGenRef.current === gen) setBusy(false);
+    }
   };
 
   const needsAck = (preview?.lintWarnings.length ?? 0) > 0;
@@ -688,7 +998,7 @@ export function SaveTemplateDialog(props: {
                 <button type="button" disabled={busy} onClick={() => { void addParam(); }}>{tr('workflow.library.param.apply')}</button>
               </>
             ) : <p className="wfd-help">{tr('workflow.library.param.where')}</p>}
-            {edits.length ? <button type="button" className="wfd-small" disabled={busy} onClick={() => { setEdits([]); void load({ ...(target ? { workflowId: target } : {}), edits: [], allowDraft }); }}>{tr('workflow.library.param.clear')}</button> : null}
+            {edits.length ? <button type="button" className="wfd-small" disabled={busy} onClick={() => { void clearEdits(); }}>{tr('workflow.library.param.clear')}</button> : null}
           </div>
 
           {needsAck ? (
@@ -699,7 +1009,7 @@ export function SaveTemplateDialog(props: {
             </div>
           ) : null}
           <div className="wfd-actions">
-            <button type="button" className="primary" disabled={busy || (needsAck && !ack) || (!target && !name.trim())} onClick={() => { void save(); }}>
+            <button type="button" className="primary" disabled={busy || !previewMatched || (needsAck && !ack) || (!target && !name.trim()) || (Boolean(target) && !preview.target?.latestRevision)} onClick={() => { void save(); }}>
               {target ? tr('workflow.library.saveAppend') : tr('workflow.library.saveNew')}
             </button>
           </div>
@@ -716,7 +1026,7 @@ export function TemplateRunInfo(props: {
 }): React.JSX.Element {
   const tr = useT();
   const { template } = props;
-  const params = Object.entries(template.params);
+  const params = template.params && typeof template.params === 'object' ? Object.entries(template.params) : [];
   return (
     <section className="overview-block wfd-panel wfl-template-run" aria-labelledby="wfl-template-run-title">
       <div className="sect-head overview-panel-head">
@@ -727,7 +1037,7 @@ export function TemplateRunInfo(props: {
         <span><span className="wfd-label">{tr('workflow.library.owner')}</span>{props.isOwner ? tr('workflow.library.you') : tr('workflow.library.otherAdmin')}</span>
       </div>
       {params.length ? (
-        <ul className="wfd-summary-list">{params.map(([key, value]) => <li key={key}><code>{key}</code> = {value}</li>)}</ul>
+        <ul className="wfd-summary-list">{params.map(([key, value]) => <li key={key}><code>{key}</code> = {formatTemplateParamValue(value)}</li>)}</ul>
       ) : <p className="muted">{tr('workflow.library.noParamsFilled')}</p>}
       {template.newerPublished ? (
         <p className="wfd-warning" role="note">{tr('workflow.library.newerPublished', { newer: template.newerPublished.humanVersion, version: template.humanVersion })}</p>

@@ -48,6 +48,8 @@ describe('personal substitute target policy', () => {
   it('checks read-only and transcript support independently', () => {
     expect(validatePersonalSubstituteTargetBot(bot({ cliId: 'codex' }), personal()))
       .toEqual({ ok: false, error: 'personalSubstitute_read_only_cli_unsupported' });
+    expect(validatePersonalSubstituteTargetBot(bot({ cliId: 'opencode' }), personal()))
+      .toEqual({ ok: false, error: 'personalSubstitute_read_only_cli_unsupported' });
     expect(validatePersonalSubstituteTargetBot(bot({ cliId: 'codex' }), personal({ readOnlyTools: false })))
       .toEqual({ ok: true });
     expect(validatePersonalSubstituteTargetBot(

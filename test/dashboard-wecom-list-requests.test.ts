@@ -120,6 +120,26 @@ describe('overview requests', () => {
     expect(headingActions.findAll(node => node.type === 'a' && node.props.href === '#/bot-defaults')).toHaveLength(0);
   });
 
+  it('does not overlap the initial WeCom request with scheduled polls', async () => {
+    publishProviderRoster('wecom', 1);
+    let resolveWecom!: (response: Response) => void;
+    stubFetch({
+      wecom: () => new Promise<Response>(resolve => { resolveWecom = resolve; }),
+    });
+    await mount(React.createElement(OverviewPage));
+    expect(wecomListCalls()).toBe(1);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(wecomListCalls()).toBe(1);
+
+    await act(async () => {
+      resolveWecom(json({ connections: [connection] }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+    expect(wecomListCalls()).toBe(2);
+  });
+
   it('refreshes only the small WeCom list while WeCom connections exist', async () => {
     publishProviderRoster('wecom', 1);
     stubFetch({ wecom: () => json({ connections: [connection] }) });

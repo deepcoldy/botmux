@@ -580,6 +580,79 @@ describe('Feishu E2E topic entry pick', () => {
     expect(stuck.reloads[0]).toBeGreaterThanOrEqual(20_000);
   });
 
+  it('reads a reloaded list once even when the reload consumes the list budget', async () => {
+    let t = 0;
+    let reloaded = false;
+    let readsAfterReload = 0;
+    const clicks: ScreenBox[] = [];
+    const deps = {
+      tagTexts: async () => {
+        if (!reloaded) return [];
+        readsAfterReload += 1;
+        return clicks.length > 0 ? [topicTitle, mainRoot] : [topicTitle];
+      },
+      headers: async () => clicks.length > 0 ? [{ x: 680, y: 18, width: 34, height: 20 }] : [],
+      click: async (box: ScreenBox) => { clicks.push(box); },
+      reload: async () => {
+        reloaded = true;
+        t = 70_000;
+      },
+      scrollToLatest: async () => {},
+      viewport,
+      now: () => t,
+      sleep: async (ms: number) => { t += ms; },
+    };
+    await expect(openTopicFromList(deps, 60_000)).resolves.toBe(true);
+    expect(clicks).toEqual([topicTitle.box]);
+    // One read to find the entry and one to confirm it opened; no polling loop
+    // is re-armed after the late reload.
+    expect(readsAfterReload).toBe(2);
+  });
+
+  it('returns false after a late reload with no entry and no root in the main area', async () => {
+    let t = 0;
+    let reloaded = false;
+    const clicks: ScreenBox[] = [];
+    const deps = {
+      // Only the wide-area root: pickTopicEntry must not treat it as a list entry.
+      tagTexts: async () => (reloaded ? [mainRoot] : []),
+      headers: async () => [],
+      click: async (box: ScreenBox) => { clicks.push(box); },
+      reload: async () => {
+        reloaded = true;
+        t = 70_000;
+      },
+      scrollToLatest: async () => {},
+      viewport,
+      now: () => t,
+      sleep: async (ms: number) => { t += ms; },
+    };
+    await expect(openTopicFromList(deps, 60_000)).resolves.toBe(false);
+    expect(clicks).toHaveLength(0);
+  });
+
+  it('returns false after a late reload when the clicked entry does not open', async () => {
+    let t = 0;
+    let reloaded = false;
+    const clicks: ScreenBox[] = [];
+    const deps = {
+      tagTexts: async () => (reloaded ? [topicTitle] : []),
+      // No 「话题」 header appears, so topicOpenInMain stays false.
+      headers: async () => [],
+      click: async (box: ScreenBox) => { clicks.push(box); },
+      reload: async () => {
+        reloaded = true;
+        t = 70_000;
+      },
+      scrollToLatest: async () => {},
+      viewport,
+      now: () => t,
+      sleep: async (ms: number) => { t += ms; },
+    };
+    await expect(openTopicFromList(deps, 60_000)).resolves.toBe(false);
+    expect(clicks).toEqual([topicTitle.box]);
+  });
+
   it('accepts the topic already open in the main area while the list draws blank rows', async () => {
     // CI (run 40257129089): no listed entry for over a minute, the topic itself open.
     const header = { x: 680, y: 18, width: 34, height: 20 };

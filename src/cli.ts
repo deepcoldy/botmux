@@ -18,7 +18,7 @@ import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID } from './core/schedule-result-targets.js';
 import { scheduledResultDeliveryForTurn } from './core/schedule-result-delivery.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
-import { buildReplyConsoleUrl } from './core/dashboard-url.js';
+import { buildReplyConsoleUrl, buildReplyTraceUrl } from './core/dashboard-url.js';
 import { checkFinalOnlyRouterDelivery } from './core/superagent/final-delivery-guard.js';
 /**
  * CLI entry point for botmux.
@@ -3975,6 +3975,9 @@ async function startConfiguredFleet(
         const wecomPart = wecomCount > 0 ? `, ${wecomCount} 个企业微信连接` : '';
         console.log(`\n✅ fleet 已在运行 (supervisor pid ${result.supervisorPid}, ${result.botCount} 个机器人${wecomPart})`);
       } else {
+        // A detached ChildProcess reports ENOENT/EACCES asynchronously. Do not
+        // set the success marker or reach the final ✅ output until spawn wins.
+        await result.spawnSettled;
         startedSupervisor = true;
       }
     }, { maxWaitMs: 5_000 });
@@ -4253,7 +4256,7 @@ async function cmdStop(): Promise<void> {
         }
         if (result.action === 'timeout') {
           throw new Error(
-            `[stop] supervisor (pid ${result.supervisorPid}) 未在超时时间内退出；已发送 SIGKILL，`
+            `[stop] supervisor (pid ${result.supervisorPid}) 未确认退出；已中止操作，`
             + `请用 \`botmux status\` 复核 fleet 状态。`,
           );
         }
@@ -4285,11 +4288,11 @@ async function cmdStop(): Promise<void> {
         return;
       }
       if (result.action === 'timeout') {
-        // SIGKILL sent but exit unconfirmed: the supervisor may still be
-        // alive, so drop the stop intent before surfacing the failure.
+        // Exit is unconfirmed and a signal may not even have been delivered:
+        // the supervisor may still be alive, so drop the stop intent and fail.
         clearWatchdogStopped(CONFIG_DIR);
         throw new Error(
-          `[stop] supervisor (pid ${result.supervisorPid}) 未在超时时间内退出；已发送 SIGKILL，`
+          `[stop] supervisor (pid ${result.supervisorPid}) 未确认退出；已中止操作，`
           + `请用 \`botmux status\` 复核 fleet 状态。`,
         );
       }
@@ -4420,9 +4423,12 @@ async function cmdRestart(): Promise<void> {
         });
         if (r.stop.action === 'timeout') {
           throw new Error(
-            `[restart] 旧 supervisor (pid ${r.stop.supervisorPid}) 未在超时时间内退出；已 SIGKILL 后仍存活，中止重启。`,
+            `[restart] 旧 supervisor (pid ${r.stop.supervisorPid}) 未确认退出；已中止重启，请用 \`botmux status\` 复核。`,
           );
         }
+        // Surface asynchronous spawn errors before health-gating or committing
+        // the restart breadcrumb; no supervisor means the restart failed.
+        await r.start.spawnSettled;
         // Health-gate on every supervised member (bot daemons + dashboard), so a
         // restart that leaves the dashboard down is reported unhealthy, not "ok".
         const members = fleetHealthMembers();
@@ -5848,7 +5854,8 @@ async function startFirstUseDashboard(): Promise<void> {
       await migrateLegacyWecomGateways({ onlyWithoutLiveSupervisor: true });
       const { startFleetViaSupervisor } = await import('./core/fleet-runtime.js');
       // No bot yet: same loopback default as the zero-bot `start --allow-empty`.
-      startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1', loginShellPath: loginShellPath ?? null });
+      const result = startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1', loginShellPath: loginShellPath ?? null });
+      await result.spawnSettled;
     }, { maxWaitMs: 5_000 });
   }, { maxWaitMs: 5_000 });
 }
@@ -9691,13 +9698,15 @@ async function readReplyCardRenderSnapshotForSend(
     }
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
+  const traceUrl = buildReplyTraceUrl(session.sessionId);
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
   const contextSharing = session.chatType === 'group'
     ? groupContextSharingStatus(larkAppId, session.chatId, resolveDataDir()) : undefined;
   return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
     resolveNamedSessionTitle(session)),
     ...(contextSharing ? { contextSharing } : {}),
-    ...(consoleUrl ? { consoleUrl } : {}) };
+    ...(consoleUrl ? { consoleUrl } : {}),
+    ...(traceUrl ? { traceUrl } : {}) };
 }
 
 /**
@@ -29237,6 +29246,11 @@ switch (command) {
   case 'hook': {
     // `botmux hook <cliId>` — hook 客户端，stdin 读 payload，stdout 写 directive
     const cliId = process.argv[3] ?? '';
+    if (cliId === 'bot-readonly-guard') {
+      // Hidden: default-deny Bot read-only-tools PreToolUse plugin guard.
+      const { runBotReadOnlyGuardHook } = await import('./skills/bot-read-only-guard.js');
+      runBotReadOnlyGuardHook(process.argv[4] === '1', process.argv[5] === '1');
+    }
     if (cliId === 'substitute-read-only-guard') {
       // Hidden: process-scoped PreToolUse local-path guard for AI substitutes.
       const { runSubstituteReadOnlyGuardHook } = await import('./skills/substitute-read-only-guard.js');

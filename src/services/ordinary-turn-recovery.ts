@@ -356,6 +356,24 @@ function pruneFoldedAbsorbedTurnHosts(state: OrdinaryTurnRecoveryState): Ordinar
   return Object.keys(kept).length > 0 ? { ...rest, foldedAbsorbedTurnHosts: kept } : rest;
 }
 
+/** Whether a queued member terminal belongs to the current recovery owner or
+ *  to a previously recorded folded host still tracked in provenance. */
+function isAbsorbedIntoCurrentOwner(
+  state: OrdinaryTurnRecoveryState,
+  terminal: OrdinaryTurnRecoveryTerminal,
+): boolean {
+  const hostTurnId = terminal.absorbedIntoHostTurnId;
+  if (!hostTurnId) return false;
+  return hostTurnId === state.logicalTurnId
+    || hostTurnId === state.currentTurnId
+    || state.foldedAbsorbedTurnHosts?.[terminal.turnId] === hostTurnId;
+}
+
+function normalizeRecoveryState(state: OrdinaryTurnRecoveryState): OrdinaryTurnRecoveryState {
+  const { pendingTerminal: _droppedPendingTerminal, ...withoutPending } = state;
+  return pruneRetryInputs(pruneSilentLogicalTurnIds(pruneFoldedAbsorbedTurnHosts(withoutPending)));
+}
+
 export interface OrdinaryTurnRecoveryTerminal {
   turnId: string;
   status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
@@ -561,6 +579,7 @@ type AttachedRecovery = {
   cancelActive: boolean;
   dispose: () => void;
   persist: (state: OrdinaryTurnRecoveryState) => void;
+  getPersistSeq: () => number;
 };
 
 const attachedRecoveries = new Map<string, AttachedRecovery>();
@@ -687,9 +706,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
       // turn failed (or completed) with that owner rather than running on its
       // own. Prune it silently so it neither clobbers an awaiting host nor
       // spams a duplicate `recovery_queued_unrecovered` failure card.
-      const absorbedIntoCurrentOwner = !!terminal.absorbedIntoHostTurnId
-        && (terminal.absorbedIntoHostTurnId === current.logicalTurnId
-          || terminal.absorbedIntoHostTurnId === current.currentTurnId);
+      const absorbedIntoCurrentOwner = isAbsorbedIntoCurrentOwner(current, terminal);
       if (absorbedIntoCurrentOwner && !terminal.absorbedRecoveryIndependent) {
         return this.commit(remaining);
       }
@@ -1000,7 +1017,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     return this.cancelForUserInput('stop', true);
   }
 
-  private ownsQueuedFailure(terminal: OrdinaryTurnRecoveryTerminal): boolean {
+  ownsQueuedFailure(terminal: OrdinaryTurnRecoveryTerminal): boolean {
     return !this.deps.recoverableErrorCodes
       && terminal.status !== 'completed'
       && (this.deps.isOwnedFailure === undefined || this.deps.isOwnedFailure(terminal))
@@ -1034,12 +1051,10 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         // A dispatching prepare has already been invalidated on every policy:
         // rolling it back would leave a timerless owner that captures successors.
         // Retain the cancellation locally and still let the host send Ctrl+C.
-        const cancelled = {
+        return this.retain({
           ...current, status: 'cancelled' as const, nextAttemptAt: undefined,
           cancelledByTurnId: turnId, lastErrorCode: 'recovery_persist_failed',
-        };
-        this.retain(cancelled);
-        return cancelled;
+        });
       }
       if (retainCancellationOnPersistFailure) {
         // Esc/stop is about to be delivered even if its durable cancellation
@@ -1099,6 +1114,21 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         continuation,
         silent: isSilentLogicalTurn(dispatching, dispatching.logicalTurnId),
       };
+      const reportError = (error: unknown): void => {
+        // The input may already have been accepted. Keep the exact durable
+        // dispatching identity; report without rejecting or re-entering prepare.
+        try { this.deps.onError?.(error); } catch { /* reporting must not reject */ }
+      };
+      const failPreparation = (errorCode = 'recovery_enqueue_failed'): void => {
+        const current = this.state;
+        if (!current || current.status !== 'dispatching' || current.currentTurnId !== turnId) return;
+        this.warnOnce({
+          ...current,
+          status: 'attention_required',
+          nextAttemptAt: undefined,
+          lastErrorCode: errorCode,
+        });
+      };
       const finish = (): void => {
         const current = this.state;
         if (!current || current.status !== 'dispatching' || current.currentTurnId !== turnId) return;
@@ -1106,55 +1136,42 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
         try { enqueued = this.deps.enqueue(dispatch); }
         catch { enqueued = false; }
         if (!enqueued) {
-          const failed = this.commit({
-            ...current,
-            status: 'attention_required',
-            nextAttemptAt: undefined,
-            lastErrorCode: 'recovery_enqueue_failed',
-          });
-          this.warnOnce(failed);
+          failPreparation('recovery_enqueue_failed');
           return;
         }
-        this.commit({ ...current, status: 'running' });
-      };
-      const failPreparation = (errorCode = 'recovery_enqueue_failed'): void => {
-        const current = this.state;
-        if (!current || current.status !== 'dispatching' || current.currentTurnId !== turnId) return;
-        const failed = this.commit({
-          ...current,
-          status: 'attention_required',
-          nextAttemptAt: undefined,
-          lastErrorCode: errorCode,
-        });
-        this.warnOnce(failed);
+        try {
+          this.commit({ ...current, status: 'running' });
+        } catch (error) {
+          reportError(error);
+        }
       };
       this.cancelPreparation();
+      let preparation: void | Promise<void>;
       try {
-        const preparation = this.deps.prepare?.(dispatch);
-        if (preparation && typeof (preparation as Promise<void>).then === 'function') {
-          const generation = this.prepareGeneration;
-          const settle = (outcome: 'ready' | 'failed' | 'timeout'): void => {
-            const current = this.state;
-            if (generation !== this.prepareGeneration || !current
-              || current.status !== 'dispatching' || current.currentTurnId !== turnId) return;
-            this.cancelPreparation();
-            if (outcome === 'ready') finish();
-            else failPreparation(outcome === 'timeout' ? RECOVERY_PREPARE_TIMEOUT : 'recovery_enqueue_failed');
-          };
-          // The identity route already budgets grant + union lookup + route work.
-          // Reuse its whole 40s cap instead of inventing a second recovery budget.
-          this.prepareTimer = this.deps.schedule(GRANT_ROUTE_CLIENT_TIMEOUT_MS, () => settle('timeout'));
-          void Promise.resolve(preparation).then(() => settle('ready'), () => settle('failed')).catch(error => {
-            // The input may already have been accepted. Keep the exact durable
-            // dispatching identity; the host stops recovery and raises attention.
-            try { this.deps.onError?.(error); } catch { /* reporting must not reject */ }
-          });
-        } else {
-          finish();
-        }
+        preparation = this.deps.prepare?.(dispatch);
       } catch {
         this.cancelPreparation();
         failPreparation();
+        return;
+      }
+      if (preparation && typeof (preparation as Promise<void>).then === 'function') {
+        const generation = this.prepareGeneration;
+        const settle = (outcome: 'ready' | 'failed' | 'timeout'): void => {
+          const current = this.state;
+          if (generation !== this.prepareGeneration || !current
+            || current.status !== 'dispatching' || current.currentTurnId !== turnId) return;
+          this.cancelPreparation();
+          if (outcome === 'ready') finish();
+          else failPreparation(outcome === 'timeout' ? RECOVERY_PREPARE_TIMEOUT : 'recovery_enqueue_failed');
+        };
+        // The identity route already budgets grant + union lookup + route work.
+        // Reuse its whole 40s cap instead of inventing a second recovery budget.
+        this.prepareTimer = this.deps.schedule(GRANT_ROUTE_CLIENT_TIMEOUT_MS, () => {
+          try { settle('timeout'); } catch (error) { reportError(error); }
+        });
+        void Promise.resolve(preparation).then(() => settle('ready'), () => settle('failed')).catch(reportError);
+      } else {
+        finish();
       }
     });
   }
@@ -1171,21 +1188,35 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     if (!this.pacing || live.windowEndsAt === undefined) return false;
     const now = this.now();
     const occupied = this.deps.isCliOccupied?.() === true;
-    if (now > live.windowEndsAt + ORDINARY_RECOVERY_EXPIRED_GRACE_MS || (occupied && now >= live.windowEndsAt)) {
+    const settlingPastWindow = !occupied && this.settleAfterBusy
+      && now + ORDINARY_RECOVERY_BUSY_RECHECK_MS > live.windowEndsAt;
+    if (now > live.windowEndsAt + ORDINARY_RECOVERY_EXPIRED_GRACE_MS
+      || (occupied && now >= live.windowEndsAt)
+      || settlingPastWindow) {
       this.settleAfterBusy = false;
       this.warnOnce({ ...live, status: 'exhausted', nextAttemptAt: undefined, stopReason: 'window_closed' });
       return true;
     }
     if (!occupied && !this.settleAfterBusy) return false;
+    const delayMs = occupied
+      ? Math.min(ORDINARY_RECOVERY_BUSY_RECHECK_MS, Math.max(0, live.windowEndsAt - now))
+      : ORDINARY_RECOVERY_BUSY_RECHECK_MS;
     this.settleAfterBusy = occupied;
     this.timer = this.deps.schedule(
-      Math.min(ORDINARY_RECOVERY_BUSY_RECHECK_MS, Math.max(0, live.windowEndsAt - now)),
+      delayMs,
       () => {
         this.timer = undefined;
         this.armBackoff();
       },
     );
     return true;
+  }
+
+  /** Drop a reconciled receipt from the in-memory snapshot without re-arming timers. */
+  clearPendingTerminal(): void {
+    if (!this.state?.pendingTerminal) return;
+    const { pendingTerminal: _dropped, ...clean } = this.state;
+    this.state = clean;
   }
 
   private warnOnce(state: OrdinaryTurnRecoveryState): void {
@@ -1202,7 +1233,7 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
 
   private commit(state: OrdinaryTurnRecoveryState): OrdinaryTurnRecoveryState {
     const prior = this.state;
-    const next = pruneRetryInputs(pruneSilentLogicalTurnIds(pruneFoldedAbsorbedTurnHosts({ ...state })));
+    const next = normalizeRecoveryState(state);
     this.state = next;
     try {
       this.deps.persist(next);
@@ -1213,9 +1244,11 @@ export class OrdinaryTurnRecoveryCoordinator<TTimer = unknown> {
     return next;
   }
 
-  private retain(state: OrdinaryTurnRecoveryState): void {
-    this.state = pruneRetryInputs(pruneSilentLogicalTurnIds(pruneFoldedAbsorbedTurnHosts({ ...state })));
-    this.deps.retain?.(this.state);
+  private retain(state: OrdinaryTurnRecoveryState): OrdinaryTurnRecoveryState {
+    const next = normalizeRecoveryState(state);
+    this.state = next;
+    this.deps.retain?.(next);
+    return next;
   }
 
   private cancelTimer(): void {
@@ -1306,6 +1339,7 @@ export function attachOrdinaryTurnRecovery<TTimer>(
   if (attachedRecoveries.get(session.sessionId)?.session === session) return;
   disposeOrdinaryTurnRecovery(session);
   let coordinator!: OrdinaryTurnRecoveryCoordinator<TTimer>;
+  let persistSeq = 0;
   const wrapped: OrdinaryTurnRecoveryDeps<TTimer> = {
     ...deps,
     retain: state => {
@@ -1317,6 +1351,7 @@ export function attachOrdinaryTurnRecovery<TTimer>(
       session.ordinaryTurnRecovery = structuredClone(state);
       try {
         deps.persist(state);
+        persistSeq += 1;
       } catch (err) {
         session.ordinaryTurnRecovery = prior;
         throw err;
@@ -1356,37 +1391,45 @@ export function attachOrdinaryTurnRecovery<TTimer>(
     cancelActive: deps.supersedeOnUserInput === true,
     dispose: () => coordinator.dispose(),
     persist: wrapped.persist,
+    getPersistSeq: () => persistSeq,
   });
-  if (session.ordinaryTurnRecovery) {
-    if (session.ordinaryTurnRecovery.status === 'dispatching'
-      || (session.ordinaryTurnRecovery.status === 'backoff' && deps.resumeRecoveryOnRestore === false)) {
-      const pendingBackoff = session.ordinaryTurnRecovery.status === 'backoff';
-      const wasAlreadyDispatched = session.ordinaryTurnRecovery.warningDispatched === true;
-      const interrupted = {
-        ...session.ordinaryTurnRecovery,
-        status: 'attention_required' as const,
-        lastErrorCode: pendingBackoff ? 'recovery_restart_unverified' : 'recovery_dispatch_interrupted',
-        alertSentAt: session.ordinaryTurnRecovery.alertSentAt ?? Date.now(),
-        warningDispatched: true,
-        failureNoticeOwed: true as const,
-      };
-      session.ordinaryTurnRecovery = interrupted;
-      deps.persist(interrupted);
-      if (!wasAlreadyDispatched) deps.warn(interrupted);
-      coordinator.restore(interrupted);
-    } else {
-      coordinator.restore(session.ordinaryTurnRecovery);
-      if ((session.ordinaryTurnRecovery.status === 'exhausted'
-        || session.ordinaryTurnRecovery.status === 'attention_required')
-        && session.ordinaryTurnRecovery.warningDispatched !== true) {
-        coordinator.requireAttention(
-          session.ordinaryTurnRecovery,
-          session.ordinaryTurnRecovery.lastErrorCode ?? 'recovery_attention_required',
-        );
+  try {
+    if (session.ordinaryTurnRecovery) {
+      if (session.ordinaryTurnRecovery.status === 'dispatching'
+        || (session.ordinaryTurnRecovery.status === 'backoff' && deps.resumeRecoveryOnRestore === false)) {
+        const pendingBackoff = session.ordinaryTurnRecovery.status === 'backoff';
+        const wasAlreadyDispatched = session.ordinaryTurnRecovery.warningDispatched === true;
+        const causeErrorCode = ordinaryTurnRecoveryCauseCode(session.ordinaryTurnRecovery);
+        const interrupted: OrdinaryTurnRecoveryState = {
+          ...session.ordinaryTurnRecovery,
+          status: 'attention_required',
+          nextAttemptAt: undefined,
+          lastErrorCode: pendingBackoff ? 'recovery_restart_unverified' : 'recovery_dispatch_interrupted',
+          ...(causeErrorCode ? { causeErrorCode } : {}),
+          alertSentAt: session.ordinaryTurnRecovery.alertSentAt ?? (deps.now ?? Date.now)(),
+          warningDispatched: true,
+          failureNoticeOwed: true,
+        };
+        wrapped.persist(interrupted);
+        if (!wasAlreadyDispatched) deps.warn(interrupted);
+        coordinator.restore(interrupted);
+      } else {
+        coordinator.restore(session.ordinaryTurnRecovery);
+        if ((session.ordinaryTurnRecovery.status === 'exhausted'
+          || session.ordinaryTurnRecovery.status === 'attention_required')
+          && session.ordinaryTurnRecovery.warningDispatched !== true) {
+          coordinator.requireAttention(
+            session.ordinaryTurnRecovery,
+            session.ordinaryTurnRecovery.lastErrorCode ?? 'recovery_attention_required',
+          );
+        }
       }
     }
+    reconcileOrdinaryTurnRecoveryTerminalReceipt(session);
+  } catch (err) {
+    disposeOrdinaryTurnRecovery(session);
+    throw err;
   }
-  reconcileOrdinaryTurnRecoveryTerminalReceipt(session);
 }
 
 /** Stage only the exact live owner; the caller persists this together with
@@ -1408,9 +1451,15 @@ export function reconcileOrdinaryTurnRecoveryTerminalReceipt(session: OrdinaryTu
   session.ordinaryTurnRecovery = clean;
   try {
     if (clean.status === 'running' && clean.currentTurnId === pendingTerminal.turnId) {
+      const beforePersistSeq = attached.getPersistSeq();
       attached.coordinator.onTerminal(clean, pendingTerminal);
+      if (attached.getPersistSeq() === beforePersistSeq) {
+        attached.persist(clean);
+        attached.coordinator.clearPendingTerminal();
+      }
     } else {
       attached.persist(clean);
+      attached.coordinator.clearPendingTerminal();
     }
   } catch (error) {
     session.ordinaryTurnRecovery = current;
@@ -1424,7 +1473,7 @@ export function handleOrdinaryTurnRecoveryTerminal(
 ): OrdinaryTurnRecoveryState | undefined {
   const attached = attachedRecoveries.get(session.sessionId);
   const current = session.ordinaryTurnRecovery;
-  if (!attached || !current) return current;
+  if (!attached || attached.session !== session || !current) return current;
   return attached.coordinator.onTerminal(current, terminal);
 }
 
@@ -1434,11 +1483,12 @@ export function ordinaryTurnRecoveryHandlesTerminal(
   session: OrdinaryTurnRecoverySession,
   terminal: OrdinaryTurnRecoveryTerminal,
 ): boolean {
+  const attached = attachedRecoveries.get(session.sessionId);
   const current = session.ordinaryTurnRecovery;
-  if (attachedRecoveries.get(session.sessionId)?.session !== session || !current) return false;
-  if (!attachedRecoveries.get(session.sessionId)!.coordinator.handlesTerminal(terminal, current)) return false;
+  if (!attached || attached.session !== session || !current) return false;
+  if (!attached.coordinator.handlesTerminal(terminal, current)) return false;
   if (current.currentTurnId === terminal.turnId) return true;
-  if (attachedRecoveries.get(session.sessionId)!.coordinator.handlesRecoveredPredecessor(terminal, current)) return true;
+  if (attached.coordinator.handlesRecoveredPredecessor(terminal, current)) return true;
   // A queued type-ahead successor is adopted by onTerminal only while the
   // original owner itself is still running (no continuation dispatched). In any
   // other state its terminal is forgotten by the slot; a failure that the
@@ -1447,13 +1497,14 @@ export function ordinaryTurnRecoveryHandlesTerminal(
   // folded into the current owner's failure is owned by the host's notice and
   // silently pruned by onTerminal, so fallback notices must stay quiet too.
   const queued = current.queuedLogicalTurnIds ?? [];
-  const foldedIntoCurrentOwner = !!terminal.absorbedIntoHostTurnId
-    && (terminal.absorbedIntoHostTurnId === current.logicalTurnId
-      || terminal.absorbedIntoHostTurnId === current.currentTurnId);
-  if (foldedIntoCurrentOwner && queued.includes(terminal.turnId)) return true;
+  const foldedIntoCurrentOwner = isAbsorbedIntoCurrentOwner(current, terminal);
+  if (foldedIntoCurrentOwner && queued.includes(terminal.turnId)) {
+    return !terminal.absorbedRecoveryIndependent
+      || attached.coordinator.ownsQueuedFailure(terminal);
+  }
   return (ownerAwaitingOwnTerminal(current)
       && queued.includes(terminal.turnId))
-    || attachedRecoveries.get(session.sessionId)!.coordinator.handlesQueuedFailure(terminal, current);
+    || attached.coordinator.handlesQueuedFailure(terminal, current);
 }
 
 export function beginOrdinaryTurnRecovery(
@@ -1462,7 +1513,7 @@ export function beginOrdinaryTurnRecovery(
   opts: OrdinaryTurnBeginOptions = {},
 ): OrdinaryTurnRecoveryState | undefined {
   const attached = attachedRecoveries.get(session.sessionId);
-  if (!attached) return session.ordinaryTurnRecovery;
+  if (!attached || attached.session !== session) return session.ordinaryTurnRecovery;
   // The persisted session projection is authoritative. Re-sync before intake
   // so restore/reconciliation (or a prior transactional rollback) cannot leave
   // the runtime coordinator making an admission decision from stale state.
@@ -1477,7 +1528,7 @@ export function cancelOrdinaryTurnRecoveryForUserInput(
   turnId: string,
 ): OrdinaryTurnRecoveryState | undefined {
   const attached = attachedRecoveries.get(session.sessionId);
-  if (!attached || !session.ordinaryTurnRecovery
+  if (!attached || attached.session !== session || !session.ordinaryTurnRecovery
     || (!['backoff', 'exhausted', 'attention_required'].includes(session.ordinaryTurnRecovery.status)
       && !(attached.cancelActive && ['running', 'dispatching'].includes(session.ordinaryTurnRecovery.status)))) {
     return session.ordinaryTurnRecovery;
@@ -1492,7 +1543,7 @@ export function requireOrdinaryTurnRecoveryAttention(
 ): OrdinaryTurnRecoveryState | undefined {
   const attached = attachedRecoveries.get(session.sessionId);
   const current = session.ordinaryTurnRecovery;
-  if (!attached || !current || current.currentTurnId !== turnId) return current;
+  if (!attached || attached.session !== session || !current || current.currentTurnId !== turnId) return current;
   return attached.coordinator.requireAttention(current, errorCode);
 }
 

@@ -91,8 +91,8 @@ import {
 } from './dashboard/control-csrf.js';
 import { DaemonRegistry, botsRosterSignature, trackRosterFrames } from './dashboard/registry.js';
 import { fanoutCrossPrincipalInterruptionDisable } from './dashboard/xpi-disable-fanout.js';
-import { Aggregator, subscribeDaemon } from './dashboard/aggregator.js';
-import { reconcileAllDaemonSessions, reconcileDaemonSnapshot } from './dashboard/daemon-reconcile.js';
+import { Aggregator, subscribeDaemon, type DaemonConnectedContext } from './dashboard/aggregator.js';
+import { reconcileAllDaemonSessions, reconcileDaemonSchedules, reconcileDaemonSnapshot } from './dashboard/daemon-reconcile.js';
 import { createSessionPresentationCoordinator } from './dashboard/session-presentation.js';
 import {
   adoptSessionGroupFields,
@@ -105,6 +105,7 @@ import {
   type GroupsMatrix,
 } from './dashboard/groups-matrix-snapshot.js';
 import { createInsightsSummaryCache } from './dashboard/insights-summary-cache.js';
+import { handleInsightsTrajectoryApi } from './dashboard/insights-trajectory-api.js';
 import {
   parseDashboardAskAnswerRequest,
   proxyDashboardAskAnswer,
@@ -118,6 +119,7 @@ import {
 import {
   previewDescriptorFromRow,
   previewTeardownForDaemonEvent,
+  seedSessionPreviewFingerprintFromRow,
   projectSessionDetailForBrowser,
   projectSessionPreviewEventForBrowser,
   projectSessionPreviewsForBrowser,
@@ -1211,10 +1213,18 @@ const sessionPreviewProxy = createSessionPreviewProxy({
  * 重连都会误杀全部预览长连接。
  */
 const lastSeenPreviewFingerprints = new Map<string, string>();
-aggregator.on(ev => {
+const handlePreviewLifecycleEvent = (ev: { type: string; body: unknown }): void => {
   const sessionId = previewTeardownForDaemonEvent(ev, lastSeenPreviewFingerprints);
   if (sessionId) teardownSessionPreview(sessionId);
+};
+// Hydration only seeds a missing baseline: duplicate SSE replay can be deduped
+// without leaving the consumer blind to a later target change. Existing
+// fingerprints change only through the lifecycle path, never through a possibly
+// older snapshot arriving after a newer observation.
+aggregator.onSessionHydrated(rows => {
+  for (const row of rows) seedSessionPreviewFingerprintFromRow(row, lastSeenPreviewFingerprints);
 });
+aggregator.on(handlePreviewLifecycleEvent);
 const previewGuardPage = createPreviewGuardPage({
   authenticated: req => dashboardRequestIdentity(req) !== null,
   resolve: resolveDashboardSessionPreview,
@@ -1578,19 +1588,18 @@ if (terminalRouteRegistry && terminalRouteHost && terminalRoutePort !== undefine
     port: terminalRoutePort,
     onWarn: message => logger.warn(`[terminal-route] ${message}`),
   });
-  let terminalRoutePublishInFlight: Promise<void> | undefined;
-  const scheduleTerminalRoutePublish = (): void => {
-    if (terminalRoutePublishInFlight) return;
-    terminalRoutePublishInFlight = terminalRoutePublisher.publishDue()
-      .catch(error => logger.warn(`[terminal-route] publish failed: ${error instanceof Error ? error.message : String(error)}`))
-      .finally(() => { terminalRoutePublishInFlight = undefined; });
-  };
   aggregator.on(ev => {
     if (ev.type === 'session.spawned' || ev.type === 'session.update') {
-      scheduleTerminalRoutePublish();
+      void terminalRoutePublisher.schedule();
     }
   });
-  const terminalRouteHeartbeat = setInterval(scheduleTerminalRoutePublish, 10_000);
+  // A restored live row must publish even when its first SSE replay is wholly
+  // unchanged and therefore deduped. schedule() coalesces bursts and trails
+  // rows observed during an in-flight pass, without bypassing freshness throttling.
+  aggregator.onSessionHydrated(() => { void terminalRoutePublisher.schedule(); });
+  const terminalRouteHeartbeat = setInterval(() => {
+    void terminalRoutePublisher.schedule();
+  }, 10_000);
   terminalRouteHeartbeat.unref?.();
 } else if (terminalRouteRegistry) {
   logger.warn('[terminal-route] primary coordination is on but BOTMUX_TERMINAL_ROUTE_HOST / '
@@ -2293,7 +2302,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
       }
     },
     managedSideEffectEligible: bot => evaluateVcMeetingConsumerIsolation({
-      sandbox: bot.sandbox,
+      sandbox: bot.sandbox === 'readonly' ? false : bot.sandbox,
       platform: process.platform,
       backendType: resolvePairedSpawnBackendType(
         bot.cliId ?? config.daemon.cliId,
@@ -2304,7 +2313,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
     }).ok,
     sandboxIsolated: bot => {
       const decision = evaluateVcMeetingConsumerIsolation({
-        sandbox: bot.sandbox,
+        sandbox: bot.sandbox === 'readonly' ? false : bot.sandbox,
         platform: process.platform,
         backendType: resolvePairedSpawnBackendType(
           bot.cliId ?? config.daemon.cliId,
@@ -3298,10 +3307,11 @@ async function runLocalDevUpdate(forceToken?: string): Promise<{ dir: string; ch
  * THEN open the SSE subscription.
  *
  * The subscription runs a snapshot barrier (subscribeDaemon's `onConnected`):
- * after every stream establishment — the first included — and BEFORE any
- * frame is read, we install a fresh authoritative snapshot while incoming
- * frames stay queued in the stream; frames then apply on top in order. This
- * gives two guarantees at once:
+ * after every stream establishment and BEFORE any frame is read. When step 1
+ * already hydrated sessions, the first barrier skips only their duplicate fetch;
+ * schedules are still refreshed because they have no SSE replay. All retries and
+ * reconnects install a fresh full snapshot. Incoming frames stay queued in the
+ * stream and then apply on top in order. This gives two guarantees at once:
  *
  * 1. No reverse clobber: the barrier snapshot is installed before any frame
  *    is applied, so a slow snapshot response can never overwrite state that
@@ -3354,7 +3364,7 @@ async function attachDaemon(d: import('./dashboard/registry.js').DaemonInfo): Pr
           // events. The subscription signal is the generation arbitration:
           // if aborted mid-flight (daemon offline, newer generation), the
           // snapshot is discarded instead of clobbering the new generation.
-          signal => reconcileDaemon(d, signal),
+          (signal, context) => reconcileDaemon(d, signal, context),
         ),
       });
     }
@@ -3365,13 +3375,21 @@ async function attachDaemon(d: import('./dashboard/registry.js').DaemonInfo): Pr
 
 /**
  * Reconcile one daemon's snapshot into the aggregator (subscribeDaemon
- * barrier). Thin wrapper over reconcileDaemonSnapshot that also schedules
- * presentation enrichment for the session rows.
+ * barrier). The full path refreshes sessions and schedules and schedules
+ * presentation enrichment; the initial sessions-hydrated path refreshes only
+ * schedules, while session presentation was already scheduled in step 1.
  */
 async function reconcileDaemon(
   d: import('./dashboard/registry.js').DaemonInfo,
   signal: AbortSignal,
+  context: DaemonConnectedContext,
 ): Promise<void> {
+  if (context.skipSessionFetch) {
+    // Sessions already have a pre-subscribe snapshot plus SSE replay. Schedules
+    // have no replay and must retain their post-connect authoritative barrier.
+    await reconcileDaemonSchedules(d, aggregator, signal);
+    return;
+  }
   const snapshot = await reconcileDaemonSnapshot(d, aggregator, signal);
   if (!snapshot) return;
   for (const row of snapshot.sessions) {
@@ -6538,6 +6556,14 @@ const server = createServer(async (req, res) => {
       });
       return jsonRes(res, 200, result);
     }
+    if (await handleInsightsTrajectoryApi(req, res, url, {
+      canManageHost: authed,
+      isHostOwner: legacyAuthed || platformOwner,
+      enforceCsrf: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      listSessions: () => aggregator.getSessions(),
+      getSession: (sid) => aggregator.getSession(sid),
+      invalidateInsightsSummary: () => insightsSummaryCache.clear(),
+    })) return;
     if (req.method === 'GET' && url.pathname === '/api/insights/summary') {
       const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '200', 10) || 200, 1), 500);
       const overview = await insightsSummaryCache.get(limit, { force: url.searchParams.get('refresh') === '1' });

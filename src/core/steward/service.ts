@@ -273,7 +273,9 @@ export class StewardHostService {
     const bot = this.deps.bot();
     const chatId = bot?.steward?.enabled === true ? bot.steward.chatId : undefined;
     if (!bot || !chatId || ctx.chatId !== chatId) fail('steward_session_required', 403);
-    if (ctx.sessionOwner === null) fail('owner_identity_unavailable', 403);
+    if (ctx.sessionOwner === null) {
+      fail('owner_identity_unavailable', 403, { reason: 'session_owner_unavailable' });
+    }
     if (ctx.sessionOwner) {
       const currentOwner = this.deps.owner();
       if (!currentOwner) fail('owner_identity_unavailable', 403);

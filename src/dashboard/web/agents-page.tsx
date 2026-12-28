@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { store } from './store.js';
 import { botAvatarHtml, botOrbStyle, ui } from './ui.js';
 import {
@@ -75,8 +75,13 @@ import { hashQueryParam } from './dashboard-routes.js';
 import { SessionPromptInjectionBulk } from './session-prompt-injection.js';
 
 type Translate = ReturnType<typeof useT>;
+type DashboardLocale = ReturnType<typeof useDashboardLocale>;
 type View = 'graph' | 'list';
 type LinkTarget = { appId: string; agentId: string | null };
+
+function localCopy(locale: DashboardLocale, zh: string, en: string): string {
+  return locale === 'en' ? en : zh;
+}
 
 // ─── 展示辅助 ────────────────────────────────────────────────────────────────
 
@@ -244,12 +249,16 @@ export function AgentsPage() {
   const mountedRef = useRef(true);
   const gateRef = useRef(createRefreshGate());
   const editorDirtyRef = useRef(false);
+  const pendingManualResetRef = useRef(false);
   const refreshConfirmationRef = useRef<AbortController | null>(null);
   const [snapshot, setSnapshot] = useState<AgentsSnapshot>({ agents: [], links: {} });
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
+  const botsRef = useRef(bots);
+  botsRef.current = bots;
   const [cliState, setCliState] = useState<CliOptionsState>(fallbackCliOptionsState);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [manualRefreshEpoch, setManualRefreshEpoch] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   // `#/agents?agent=<id>`（Bot 配置页提示条入口）直接打开该 Agent 的配置视图。
   const deepLinkAgent = useMemo(() => hashQueryParam('agent'), []);
@@ -261,7 +270,8 @@ export function AgentsPage() {
   // 不代表当前用户只读）；写接口另有服务端 canManageHost 兜底。
   const canEdit = ui.authed;
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (options?: { manual?: boolean }) => {
+    if (options?.manual) pendingManualResetRef.current = true;
     const req = gateRef.current.begin();
     try {
       const [agents, botsResult, cli] = await Promise.all([fetchAgents(), fetchBotDefaults(), fetchCliOptions()]);
@@ -270,8 +280,15 @@ export function AgentsPage() {
       setBots(botsResult.bots);
       setCliState(cli);
       setLoadError(botsResult.error);
+      if (pendingManualResetRef.current) {
+        pendingManualResetRef.current = false;
+        setManualRefreshEpoch(epoch => epoch + 1);
+      }
     } catch (error) {
-      if (mountedRef.current && req.commit()) setLoadError(error instanceof Error ? error.message : String(error));
+      if (mountedRef.current && req.commit()) {
+        pendingManualResetRef.current = false;
+        setLoadError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
       if (mountedRef.current && req.commit()) setLoading(false);
     }
@@ -283,6 +300,7 @@ export function AgentsPage() {
     const off = store.onBotsChanged(() => { if (mountedRef.current) void refresh(); });
     return () => {
       mountedRef.current = false;
+      pendingManualResetRef.current = false;
       refreshConfirmationRef.current?.abort();
       off();
     };
@@ -317,7 +335,11 @@ export function AgentsPage() {
       }
     }
     setRefreshing(true);
-    await refresh().finally(() => setRefreshing(false));
+    try {
+      await refresh({ manual: true });
+    } finally {
+      if (mountedRef.current) setRefreshing(false);
+    }
   }
 
   const openAgent = (id: string) => { setSelectedId(id); setView('list'); };
@@ -329,10 +351,10 @@ export function AgentsPage() {
     const pending = targets.filter(bot => agentBotDrift(agent, bot).state !== 'synced');
     if (pending.length === 0) return;
     const results = await syncAgentToBots(agent, pending);
-    const summary = summarizeSync(tr, results, bots);
+    const summary = summarizeSync(tr, results, botsRef.current);
     toast(summary.text, { kind: summary.ok ? 'success' : 'error', duration: summary.ok ? 3000 : 8000 });
     await refresh();
-  }, [bots, refresh, tr]);
+  }, [refresh, tr]);
 
   let body: React.ReactNode;
   if (loading) body = <LoadingState label={tr('agents.loading')} />;
@@ -361,6 +383,7 @@ export function AgentsPage() {
         canEdit={canEdit}
         selectedId={selectedId}
         editorDirtyRef={editorDirtyRef}
+        manualRefreshEpoch={manualRefreshEpoch}
         onSelect={setSelectedId}
         onCreate={() => setCreateOpen(true)}
         onOpenLink={(appId, agentId) => setLinkTarget({ appId, agentId })}
@@ -446,7 +469,7 @@ export function renderAgentsPage(root: HTMLElement): PageDisposer {
 
 // ─── 关联图 ──────────────────────────────────────────────────────────────────
 
-type DragState = { agentId: string; y1: number; x: number; y: number; overBot: string | null };
+type DragState = { pointerId: number; agentId: string; y1: number; x: number; y: number; overBot: string | null };
 
 function AgentGraphView(props: {
   agents: AgentProfile[];
@@ -466,6 +489,7 @@ function AgentGraphView(props: {
   const botById = useMemo(() => new Map(bots.map(bot => [bot.larkAppId, bot])), [bots]);
   const agentById = useMemo(() => new Map(agents.map(agent => [agent.id, agent])), [agents]);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const dragRef = useRef<DragState | null>(null);
   const [hover, setHover] = useState<{ kind: 'agent' | 'bot'; id: string } | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
 
@@ -560,25 +584,49 @@ function AgentGraphView(props: {
                     onClick={event => event.stopPropagation()}
                     onPointerDown={event => {
                       if (event.button !== 0) return;
+                      if (dragRef.current && dragRef.current.pointerId !== event.pointerId) return;
                       event.preventDefault();
                       event.stopPropagation();
-                      event.currentTarget.setPointerCapture(event.pointerId);
+                      event.currentTarget.setPointerCapture?.(event.pointerId);
                       setHover(null);
                       const y1 = node.y + agentPortOffset(metrics);
-                      setDrag({ agentId: node.id, y1, x: 0, y: y1, overBot: null });
+                      const next: DragState = { pointerId: event.pointerId, agentId: node.id, y1, x: 0, y: y1, overBot: null };
+                      dragRef.current = next;
+                      setDrag(prev => (prev && prev.pointerId !== event.pointerId ? prev : next));
                     }}
                     onPointerMove={event => {
-                      if (!drag) return;
+                      const pointerId = event.pointerId;
+                      if (dragRef.current?.pointerId !== pointerId) return;
                       const point = pointerToGraph(event);
-                      if (point) setDrag({ ...drag, ...point });
+                      if (!point) return;
+                      setDrag(prev => {
+                        if (!prev || prev.pointerId !== pointerId) return prev;
+                        const next: DragState = { ...prev, ...point };
+                        dragRef.current = next;
+                        return next;
+                      });
                     }}
                     onPointerUp={event => {
-                      if (!drag) return;
+                      const pointerId = event.pointerId;
+                      const current = dragRef.current;
+                      if (!current || current.pointerId !== pointerId) return;
                       const point = pointerToGraph(event);
-                      setDrag(null);
-                      if (point?.overBot) props.onOpenLink(point.overBot, drag.agentId);
+                      dragRef.current = null;
+                      setDrag(prev => (prev && prev.pointerId === pointerId ? null : prev));
+                      if (event.currentTarget.hasPointerCapture?.(pointerId)) {
+                        event.currentTarget.releasePointerCapture?.(pointerId);
+                      }
+                      if (point?.overBot) props.onOpenLink(point.overBot, current.agentId);
                     }}
-                    onPointerCancel={() => setDrag(null)}
+                    onPointerCancel={event => {
+                      const pointerId = event.pointerId;
+                      if (dragRef.current?.pointerId !== pointerId) return;
+                      dragRef.current = null;
+                      setDrag(prev => (prev && prev.pointerId === pointerId ? null : prev));
+                      if (event.currentTarget.hasPointerCapture?.(pointerId)) {
+                        event.currentTarget.releasePointerCapture?.(pointerId);
+                      }
+                    }}
                   />
                 ) : null}
               </div>
@@ -673,6 +721,7 @@ function AgentListView(props: {
   canEdit: boolean;
   selectedId: string | null;
   editorDirtyRef: React.RefObject<boolean>;
+  manualRefreshEpoch: number;
   onSelect(id: string): void;
   onCreate(): void;
   onOpenLink(appId: string, agentId: string | null): void;
@@ -724,6 +773,7 @@ function AgentListView(props: {
             cliState={cliState}
             canEdit={props.canEdit}
             editorDirtyRef={props.editorDirtyRef}
+            manualRefreshEpoch={props.manualRefreshEpoch}
             onOpenLink={props.onOpenLink}
             onSaved={props.onSaved}
             onDeleted={props.onDeleted}
@@ -801,7 +851,7 @@ function inputFromDraft(draft: Draft): AgentInput {
   };
 }
 
-function AgentEditor(props: {
+export function AgentEditor(props: {
   agent: AgentProfile;
   snapshot: AgentsSnapshot;
   bots: BotDefaultsRow[];
@@ -809,6 +859,7 @@ function AgentEditor(props: {
   cliState: CliOptionsState;
   canEdit: boolean;
   editorDirtyRef: React.RefObject<boolean>;
+  manualRefreshEpoch?: number;
   onOpenLink(appId: string, agentId: string | null): void;
   onSaved(next: AgentsSnapshot, agent: AgentSectionsConfig | null, targets: readonly BotDefaultsRow[]): Promise<void>;
   onDeleted(next: AgentsSnapshot): void;
@@ -816,23 +867,72 @@ function AgentEditor(props: {
   onLinked(next: AgentsSnapshot): Promise<void>;
 }) {
   const tr = useT();
+  const locale = useDashboardLocale();
   const { agent, cliState, canEdit, editorDirtyRef } = props;
+  const manualRefreshEpoch = props.manualRefreshEpoch ?? 0;
   const initial = useMemo(() => draftFromAgent(agent), [agent]);
+  const initialKey = useMemo(() => JSON.stringify(inputFromDraft(initial)), [initial]);
   const [draft, setDraft] = useState<Draft>(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [remoteUpdated, setRemoteUpdated] = useState(false);
   const [syncingBot, setSyncingBot] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
-  useEffect(() => { setDraft(initial); setError(null); }, [initial]);
 
-  const dirty = JSON.stringify(inputFromDraft(draft)) !== JSON.stringify(inputFromDraft(initial));
+  const draftKey = JSON.stringify(inputFromDraft(draft));
+  const dirty = draftKey !== initialKey;
+  const dirtyRef = useRef(false);
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
+  const lastInitialKeyRef = useRef(initialKey);
+  const lastManualRefreshEpochRef = useRef(manualRefreshEpoch);
+  const mountedRef = useRef(true);
   useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    const manualChanged = manualRefreshEpoch !== lastManualRefreshEpochRef.current;
+    const prevInitialKey = lastInitialKeyRef.current;
+    const initialChanged = initialKey !== prevInitialKey;
+    lastManualRefreshEpochRef.current = manualRefreshEpoch;
+    lastInitialKeyRef.current = initialKey;
+
+    if (manualChanged) {
+      setDraft(initial);
+      setError(null);
+      setRemoteUpdated(false);
+      return;
+    }
+    if (!initialChanged) return;
+
+    const currentDraftKey = draftKeyRef.current;
+    const hasLocalChanges = (dirtyRef.current || currentDraftKey !== prevInitialKey) && currentDraftKey !== initialKey;
+    if (!hasLocalChanges) {
+      setDraft(initial);
+      setError(null);
+      setRemoteUpdated(false);
+    } else {
+      setRemoteUpdated(true);
+    }
+  }, [initial, initialKey, manualRefreshEpoch]);
+
+  useEffect(() => {
+    dirtyRef.current = dirty;
     editorDirtyRef.current = dirty;
+    if (!dirty) setRemoteUpdated(false);
     return () => { editorDirtyRef.current = false; };
   }, [dirty, editorDirtyRef]);
 
   const linkedIds = agentLinkedBots(props.snapshot, agent.id);
   const linkedBots = props.bots.filter(bot => linkedIds.includes(bot.larkAppId));
+  const linkedBotsRef = useRef(linkedBots);
+  linkedBotsRef.current = linkedBots;
+  const botsRef = useRef(props.bots);
+  botsRef.current = props.bots;
+  const onSavedRef = useRef(props.onSaved);
+  onSavedRef.current = props.onSaved;
   const otherBots = props.bots.filter(bot => !linkedIds.includes(bot.larkAppId));
   const disabled = !canEdit || busy;
   const patch = <K extends 'exec' | 'workspace' | 'sandbox' | 'backend' | 'startup' | 'promptInjection'>(key: K, value: Partial<Draft[K]>) => {
@@ -846,24 +946,29 @@ function AgentEditor(props: {
       setError(tr('agents.errorDirRequired'));
       return;
     }
-    const switching = botsSwitchingCli(input, linkedBots);
+    const currentLinked = linkedBotsRef.current;
+    const switching = botsSwitchingCli(input, currentLinked);
     if (switching.length > 0) {
       const ok = await confirm({
         title: tr('agents.confirmCliSwitchTitle'),
         message: tr('agents.confirmCliSwitchBody', { count: switching.length, names: switching.map(bot => botName(bot)).join(tr('agents.listSep')) }),
-        confirmLabel: tr('agents.saveAndSync', { count: linkedBots.length }),
+        confirmLabel: tr('agents.saveAndSync', { count: currentLinked.length }),
       });
-      if (!ok) return;
+      if (!ok || !mountedRef.current) return;
     }
     setBusy(true);
     setError(null);
     try {
       const result = await updateAgent(agent.id, input);
-      await props.onSaved(result.snapshot, result.agent, linkedBots);
+      // 保存成功后以服务端归一化结果为准（如 configDir 去尾斜杠、启动命令去重），
+      // 否则本地草稿与新快照的序列化键仍不同，会被误判成后台更新而保留脏状态。
+      setDraft(draftFromAgent(result.agent));
+      setRemoteUpdated(false);
+      await onSavedRef.current(result.snapshot, result.agent, linkedBotsRef.current);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   }
 
@@ -890,11 +995,13 @@ function AgentEditor(props: {
     setSyncingBot(bot.larkAppId);
     try {
       const result = await syncAgentToBot(agent, bot);
-      const summary = summarizeSync(tr, [result], props.bots);
+      const summary = summarizeSync(tr, [result], botsRef.current);
       toast(summary.text, { kind: summary.ok ? 'success' : 'error', duration: summary.ok ? 3000 : 8000 });
       await props.onSynced();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), { kind: 'error', duration: 8000 });
     } finally {
-      setSyncingBot(null);
+      if (mountedRef.current) setSyncingBot(null);
     }
   }
 
@@ -969,7 +1076,7 @@ function AgentEditor(props: {
             disabled={disabled}
             onToggle={on => patch('sandbox', { on })}
           >
-            <SandboxModeFields mode={draft.sandbox.mode} disabled={disabled} onSelect={mode => patch('sandbox', { mode })} />
+            <SandboxModeFields mode={draft.sandbox.mode} disabled={disabled} onSelect={mode => patch('sandbox', { mode: mode === 'readonly' ? 'off' : mode })} />
           </EditorSection>
           <EditorSection
             title={tr('agents.section.backend')}
@@ -1091,12 +1198,28 @@ function AgentEditor(props: {
         }}
       />
 
-      {canEdit && (dirty || error) ? (
+      {canEdit && (dirty || error || remoteUpdated) ? (
         <div className="ag-savebar">
-          <span className={error ? 'ag-error' : 'ag-muted'}>
-            {error ?? (linkedBots.length ? tr('agents.dirtyWithBots', { count: linkedBots.length }) : tr('agents.dirty'))}
+          <span className={error ? 'ag-error' : remoteUpdated ? 'ag-warn' : 'ag-muted'} role={error || remoteUpdated ? 'status' : undefined}>
+            {error ?? (
+              remoteUpdated
+                ? localCopy(
+                  locale,
+                  '该 Agent 在后台已有更新，当前保留你的草稿；可放弃修改载入最新值或继续保存',
+                  'This agent was updated in the background; your draft is preserved. Discard changes to load the latest values or save to overwrite.',
+                )
+                : (linkedBots.length ? tr('agents.dirtyWithBots', { count: linkedBots.length }) : tr('agents.dirty'))
+            )}
           </span>
-          <button type="button" disabled={!dirty || busy} onClick={() => { setDraft(initial); setError(null); }}>{tr('agents.discard')}</button>
+          <button
+            type="button"
+            disabled={!dirty || busy}
+            onClick={() => { setDraft(initial); setError(null); setRemoteUpdated(false); }}
+          >
+            {remoteUpdated
+              ? localCopy(locale, '放弃并载入最新', 'Discard & load latest')
+              : tr('agents.discard')}
+          </button>
           <button type="button" className="primary" disabled={!dirty || busy} onClick={() => void save()}>
             {busy ? tr('agents.saving') : linkedBots.length ? tr('agents.saveAndSync', { count: linkedBots.length }) : tr('agents.save')}
           </button>

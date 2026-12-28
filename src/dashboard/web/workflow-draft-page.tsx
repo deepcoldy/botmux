@@ -12,6 +12,7 @@ import { SectionHeader } from './dashboard-components.js';
 import { confirm } from './confirm-modal.js';
 import { setLeaveGuard } from './leave-guard.js';
 import { useT } from './react-hooks.js';
+import { startVisibilityAwarePolling, useVisibilityAwareInterval } from './visibility-poll.js';
 import { DagGraph } from './v3-components.js';
 import { V3_POLL_MS, formatV3Duration } from './v3-model.js';
 import {
@@ -70,7 +71,7 @@ import {
   orchestratorOptionStates,
   sameDraftInitiator,
   specEditorText,
-  specPreview,
+  specPreviewForDraft,
   turnDisplayText,
   workflowDraftHref,
   workflowEntryMode,
@@ -89,10 +90,6 @@ import type { BotSearchOption } from './bot-search-model.js';
 import { createWorkbenchApi } from './agent-workbench-api.js';
 
 type Translate = ReturnType<typeof useT>;
-
-function isDocumentHidden(): boolean {
-  return typeof document !== 'undefined' && document.hidden;
-}
 
 /** 错误码 → 本地化文案；不认识的码带上服务端的 message。 */
 export function describeError(tr: Translate, result: { error: string; message?: string }): string {
@@ -173,20 +170,16 @@ export function WorkflowDraftsSection(): React.JSX.Element {
 
   useEffect(() => {
     let disposed = false;
-    let timer: number | null = null;
-    async function poll(): Promise<void> {
-      if (disposed) return;
-      if (!isDocumentHidden()) {
-        const result = await fetchDrafts();
-        if (disposed) return;
-        if (result.ok) setDrafts(result.drafts);
-      }
-      if (!disposed) timer = window.setTimeout(() => { void poll(); }, V3_POLL_MS);
-    }
-    void poll();
+    const stopPolling = startVisibilityAwarePolling(async () => {
+      const result = await fetchDrafts();
+      if (!disposed && result.ok) setDrafts(result.drafts);
+    }, V3_POLL_MS, {
+      immediate: true,
+      refreshOnVisible: true,
+    });
     return () => {
       disposed = true;
-      if (timer !== null) window.clearTimeout(timer);
+      stopPolling();
     };
   }, [tick]);
 
@@ -322,6 +315,8 @@ export function ProjectField(props: {
   picked: string;
   onPick: (path: string) => void;
   onRetry: () => void;
+  /** Disable the picker while a run is in flight (form inputs stay bound to it). */
+  disabled?: boolean;
 }): React.JSX.Element | null {
   const tr = useT();
   const check = props.check;
@@ -331,7 +326,7 @@ export function ProjectField(props: {
     return (
       <p className="wfd-project wfd-error" role="alert">
         {tr('workflow.draft.project.loadFailed', { reason: describeError(tr, check) })}
-        {check.retryable ? <> <button type="button" className="wfd-small" onClick={props.onRetry}>{tr('workflow.draft.retry')}</button></> : null}
+        {check.retryable ? <> <button type="button" className="wfd-small" disabled={props.disabled} onClick={props.onRetry}>{tr('workflow.draft.retry')}</button></> : null}
       </p>
     );
   }
@@ -351,7 +346,7 @@ export function ProjectField(props: {
       {candidates.length === 0 ? (
         <p className="wfd-error" role="alert">{tr('workflow.draft.project.noCandidates')}</p>
       ) : (
-        <select id={props.id} required value={props.picked} aria-describedby={`${props.id}-help`} onChange={(event) => props.onPick(event.target.value)}>
+        <select id={props.id} required value={props.picked} disabled={props.disabled} aria-describedby={`${props.id}-help`} onChange={(event) => props.onPick(event.target.value)}>
           <option value="" disabled>{tr('workflow.draft.project.pick')}</option>
           {candidates.map((candidate) => <option key={candidate.path} value={candidate.path}>{projectOptionLabel(candidate)}</option>)}
         </select>
@@ -530,27 +525,23 @@ function useDraft(runId: string): {
 
   useEffect(() => {
     let disposed = false;
-    let timer: number | null = null;
-    async function poll(): Promise<void> {
+    const stop = startVisibilityAwarePolling(async (stopSelf) => {
+      const result = await fetchDraft(runId);
       if (disposed) return;
-      let stop = false;
-      if (!isDocumentHidden()) {
-        const result = await fetchDraft(runId);
-        if (disposed) return;
-        if (result.ok) {
-          setView(result.draft);
-          setMissing(false);
-        } else if (result.status === 404) {
-          setMissing(true);
-          stop = true;
-        }
+      if (result.ok) {
+        setView(result.draft);
+        setMissing(false);
+      } else if (result.status === 404) {
+        setMissing(true);
+        stopSelf();
       }
-      if (!disposed && !stop) timer = window.setTimeout(() => { void poll(); }, V3_POLL_MS);
-    }
-    void poll();
+    }, V3_POLL_MS, {
+      immediate: true,
+      refreshOnVisible: true,
+    });
     return () => {
       disposed = true;
-      if (timer !== null) window.clearTimeout(timer);
+      stop();
     };
   }, [runId, setView, tick]);
 
@@ -644,7 +635,9 @@ export function WorkflowDraftPage(props: { runId: string }): React.JSX.Element {
   };
   const ended = view.phase === 'abandoned' || view.phase === 'committed' || view.phase === 'started';
   // A running launch step or a written run.json: only 「继续」 (the daemon refuses abandon).
-  const abandonable = !ended && !view.launch?.running && !view.launch?.commit;
+  // Use the same model as the launch panel so a half-written commit cannot
+  // leave the heading offering an operation the daemon must reject.
+  const abandonable = !ended && (!view.launch || launchControls(view, isInitiator).canAbandon);
 
   const abandon = async () => {
     const message = view.launch?.chat ? tr('workflow.draft.launch.abandonConfirm') : tr('workflow.draft.abandonConfirm');
@@ -1124,7 +1117,7 @@ function SpecPanel(props: {
     };
   }, [dirty, tr]);
   const finalized = view.phase !== 'clarifying';
-  const preview = finalized && view.spec?.json ? specPreview({ json: view.spec.json }) : specPreview({ markdown: text });
+  const preview = specPreviewForDraft(view, text);
   const problems = props.problems ?? (view.phase === 'clarifying' ? view.problems : undefined);
   const canEdit = props.canWrite && (view.phase === 'clarifying' || view.phase === 'spec_ready') && !props.busy;
 
@@ -1203,11 +1196,11 @@ function ArchitectPanel(props: { view: WorkflowDraftView; fetchedAt: number; can
   const { view } = props;
   const running = view.phase === 'architect_running';
   const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!running) return undefined;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [running]);
+  useVisibilityAwareInterval(
+    () => setNow(Date.now()),
+    running ? 1000 : null,
+    { refreshOnVisible: true },
+  );
   const elapsed = (view.architect?.elapsedMs ?? 0) + (running ? Math.max(0, now - props.fetchedAt) : 0);
   const failed = view.architect && ['failed', 'cancelled', 'timed_out', 'interrupted'].includes(view.architect.state);
 

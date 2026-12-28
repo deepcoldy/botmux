@@ -1,6 +1,10 @@
 import type { HostReadOnlyMcpTools } from './plugins/mcp/read-only-policy.js';
 import { parsePluginImUserBridgeContribution } from './plugins/im-user-bridge/protocol.js';
 import type { PluginRegistryFile } from './plugins/types.js';
+import {
+  effectiveReadOnlyToolOptions,
+  type ReadOnlyToolOptions,
+} from './read-only-tool-options.js';
 
 export type SubstituteChatTrust = 'internal' | 'external' | 'unknown';
 
@@ -60,11 +64,13 @@ export function substituteReadOnlySupportReason(
     sandbox?: unknown;
   },
 ): string | undefined {
-  // Codex 0.177's effective feature list keeps unified_exec and other execution
-  // surfaces enabled even after their documented disable flags. Until a separate
-  // audited CODEX_HOME and real tool-call proof exist, fail closed everywhere.
+  // Claude Code uses a default-deny PreToolUse plugin. Codex App retains its
+  // native isolatedDynamicTools contract. Ordinary Codex read-only still allows
+  // shell credential reads and deep-merges host MCP config, so it fails closed.
+  if (bot.cliId === 'codex') return 'cli_unsupported';
   if (bot.cliId !== 'claude-code' && bot.cliId !== 'codex-app') return 'cli_unsupported';
-  // App uses the native isolatedDynamicTools contract, never CLI feature flags alone.
+  if (bot.codexRpcInput) return 'launcher_unsupported';
+  // Profiles can re-enable execution surfaces or replace the sanitized config.
   if (bot.cliId === 'codex-app' && bot.codexProfile) return 'launcher_unsupported';
   if (bot.sandbox === 'scratch') return 'sandbox_unsupported';
   if (bot.wrapperCli || bot.cliLaunchMode) return 'launcher_unsupported';
@@ -115,4 +121,16 @@ export function substituteReadOnlyMcpTools(
     return [[pluginId, Object.freeze([...tools])] as const];
   });
   return Object.freeze(Object.fromEntries(entries));
+}
+
+/** Host-side reads must obey the same external/unknown trust crop as plugin
+ * reads. The Gateway also enforces these flags on direct calls, so a legacy or
+ * tampered tools/list response cannot restore the cropped capabilities. */
+export function substituteReadOnlyToolOptions(
+  options: ReadOnlyToolOptions | undefined,
+  turn: SubstituteReadOnlyTurnPolicy,
+): ReadOnlyToolOptions {
+  const effective = effectiveReadOnlyToolOptions(options);
+  if (!turn.external) return effective;
+  return { ...effective, larkRead: false, ghRead: false, extensionsRead: false };
 }

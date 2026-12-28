@@ -38,6 +38,11 @@ export interface DurableSessionFacadeStopResult {
   unreleasedSessionKeys: string[];
 }
 
+export type DurableSessionLeaseReleaseGuard = (
+  lastCommittedSessionId: string | undefined,
+  observedRevision: number | null | undefined,
+) => boolean;
+
 export interface DurableSessionFacade {
   readonly ownerId: string;
   /** Process-local proof that this facade currently retains the fencing lease
@@ -54,8 +59,10 @@ export interface DurableSessionFacade {
     sessionKey: string,
     buildValue: DurableSessionExactValueBuilder,
   ): Promise<DurableSessionFacadeWriteResult>;
-  /** Release this facade's current lease in lane order, after checking `when` if supplied. */
-  releaseLease(sessionKey: string, when?: () => boolean): Promise<boolean>;
+  /** Release this facade's current lease in lane order, after checking `when` if supplied.
+   * The predicate observes the latest primary sessionId and canonical revision after all
+   * already-queued writes, so an older operation cannot release a later lifecycle's lease. */
+  releaseLease(sessionKey: string, when?: DurableSessionLeaseReleaseGuard): Promise<boolean>;
   stop(timeoutMs?: number): Promise<DurableSessionFacadeStopResult>;
   terminate(): void;
 }
@@ -87,9 +94,17 @@ type PendingWrite = PendingWriteBase & (
 interface SessionLane {
   sessionKey: string;
   pending: PendingWrite[];
-  releaseWaiters: Array<{ when?: () => boolean; resolve: (released: boolean) => void }>;
+  releaseWaiters: Array<{
+    when?: DurableSessionLeaseReleaseGuard;
+    resolve: (released: boolean) => void;
+  }>;
   running?: Promise<void>;
   lease?: SessionLease;
+  lastCommittedSessionId?: string;
+  observedRevision?: number | null;
+  /** A dispatched write threw before its outcome was known. Fence releases until
+   * a later successful write reconciles the lane; renewal keeps its existing policy. */
+  uncertainWrite?: boolean;
   renewalTimer?: ReturnType<typeof setTimeout>;
 }
 
@@ -128,6 +143,14 @@ function cloneDurableSessionRecord(record: DurableSessionRecord): DurableSession
 
 function sameDurableJson(left: DurableJson, right: DurableJson): boolean {
   return canonicalJson(left) === canonicalJson(right);
+}
+
+function committedPrimarySessionId(value: DurableJson): string | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const session = (value as Record<string, unknown>).session;
+  if (!session || typeof session !== 'object' || Array.isArray(session)) return undefined;
+  const sessionId = (session as Record<string, unknown>).sessionId;
+  return typeof sessionId === 'string' ? sessionId : undefined;
 }
 
 function sameSessionLease(left: SessionLease | undefined, right: SessionLease): boolean {
@@ -218,6 +241,7 @@ export function createDurableSessionFacade(
   };
 
   const releaseLaneLease = async (lane: SessionLane, lease: SessionLease): Promise<boolean> => {
+    if (lane.uncertainWrite) return false;
     clearLaneRenewal(lane);
     try {
       const result = await options.store.releaseSessionLease(lease);
@@ -265,23 +289,33 @@ export function createDurableSessionFacade(
     lane.lease = acquired.lease;
     if (isStopping()) return await stopAfterReleasing(lane, acquired.lease, coalescedCount);
 
+    let writeDispatched = false;
     try {
       const current = await options.store.readSession(lane.sessionKey);
       if (isStopping()) return await stopAfterReleasing(lane, acquired.lease, coalescedCount);
+      lane.observedRevision = current?.revision ?? null;
       const value = batch.mode === 'exact-current'
         ? cloneDurableJson(batch.buildValue(current ? cloneDurableSessionRecord(current) : undefined))
         : batch.value;
       const keepLeaseAlive = options.keepLeaseAlive?.(value) === true;
       if (batch.mode === 'coalesced' && current && sameDurableJson(current.value, value)) {
+        lane.lastCommittedSessionId = committedPrimarySessionId(value);
+        lane.uncertainWrite = false;
         if (keepLeaseAlive) armLaneRenewal(lane, acquired.lease);
         else clearLaneRenewal(lane);
         return { kind: 'unchanged', lease: acquired.lease, record: current, coalescedCount };
       }
+      writeDispatched = true;
       const written = await options.store.writeSession({
         lease: acquired.lease,
         expectedRevision: current?.revision ?? null,
         value,
       });
+      if (written.kind === 'written') {
+        lane.lastCommittedSessionId = committedPrimarySessionId(value);
+        lane.observedRevision = written.record.revision;
+        lane.uncertainWrite = false;
+      }
       if (isStopping()) return await stopAfterReleasing(lane, acquired.lease, coalescedCount);
       if (written.kind === 'written') {
         if (keepLeaseAlive) armLaneRenewal(lane, acquired.lease);
@@ -301,7 +335,15 @@ export function createDurableSessionFacade(
       lane.lease = undefined;
       return { kind: 'stale_lease', coalescedCount };
     } catch (error) {
+      if (writeDispatched) lane.uncertainWrite = true;
       if (isStopping()) return await stopAfterReleasing(lane, acquired.lease, coalescedCount);
+      if (writeDispatched) {
+        // Preserve the existing live-lane renewal policy, but never release an
+        // uncertain write. A fresh lease has no timer and may expire naturally.
+        if (options.keepLeaseAlive && hadLeaseBeforeBatch) armLaneRenewal(lane, acquired.lease);
+        else clearLaneRenewal(lane);
+        throw error;
+      }
       // Only keep renewing a lease this lane already owned before this batch.
       // A freshly acquired lease whose builder/read threw before any commit
       // must be released immediately instead of locking out peers indefinitely.
@@ -327,7 +369,9 @@ export function createDurableSessionFacade(
       }
       const waiters = lane.releaseWaiters.splice(0);
       const lease = lane.lease;
-      const shouldRelease = waiters.some(waiter => !waiter.when || waiter.when());
+      const shouldRelease = waiters.some(waiter =>
+        !waiter.when || waiter.when(lane.lastCommittedSessionId, lane.observedRevision),
+      );
       const released = lease
         ? (shouldRelease ? await releaseLaneLease(lane, lease) : false)
         : true;
