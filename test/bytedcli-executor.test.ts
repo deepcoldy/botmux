@@ -34,6 +34,21 @@ function setup(options: Record<string, any> = {}) {
   const request = (operation = read(), requestId = 'request', extra: Record<string, any> = {}) => ({ operation, requestId, authority, ...extra });
   return { executor, request, dispatches, audit, providers, root, authority };
 }
+// 高负载的 self-hosted runner 上事件循环可能被长时间饿死，100ms 看门狗会在
+// 执行器正常收敛前误报 hung。看门狗只在工作承诺真的不 settle 时才等满；正常
+// 路径先返回并立即清除定时器，不增加通过用例的耗时。
+const WATCHDOG_MS = 2000;
+async function withWatchdog<T>(work: Promise<T>, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const watchdog = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not settle within ${WATCHDOG_MS}ms`)), WATCHDOG_MS);
+  });
+  try {
+    return await Promise.race([work, watchdog]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 const machinePolicy = () => Object.freeze({ globalRevision: 'explicit', botPolicy: parseBytedcliOperationPolicy({
   schema: 'botmux.bytedcli-operation-policy.v2', cliVersion: '0.199.0', catalogVersion: '2026-11-26.1', rules: { 'codebase.mr.close': 'machine' },
 }) });
@@ -304,16 +319,34 @@ describe('bounded host business execution', () => {
   });
   it('bounds initial host authority verification by the request deadline', async () => {
     const s = setup({ recheck: () => new Promise(() => {}) });
-    const result = await Promise.race([s.executor.execute(s.request({ ...read(), timeoutMs: 20 })),
-      new Promise<any>(resolve => setTimeout(() => resolve({ errorCode: 'hung' }), 100))]);
+    const result = await withWatchdog(s.executor.execute(s.request({ ...read(), timeoutMs: 20 })), 'initial authority deadline');
     expect(result.errorCode).toBe('timeout'); expect(s.dispatches).toEqual([]);
   });
   it('does not hang when post-dispatch audit failure recovery is also unavailable', async () => {
-    const s = setup({ dependencies: { audit: { append: (record: any) => record.phase === 'intent'
-      ? Promise.resolve() : new Promise(() => {}) } } });
-    const result = await Promise.race([s.executor.execute(s.request({ ...write(), timeoutMs: 20 })),
-      new Promise<any>(resolve => setTimeout(() => resolve({ outcome: 'hung' }), 100))]);
+    vi.useFakeTimers();
+    // 假时钟在分发/审计等真实异步阶段不前进，因此保留 20ms 截止也不会被前置
+    // 阶段的真实调度耗时击穿；截止只在下面显式推进时钟后触发。
+    const deadlineMs = 20;
+    // 确定性门控：等结果审计第一次被调用，证明已经越过凭据/准入/分发并进入
+    // post-dispatch 挂起路径，而不是靠真实墙钟赌前置阶段能在 20ms 内完成。
+    let resolveResultAudit!: () => void;
+    const resultAuditEntered = new Promise<void>(resolve => { resolveResultAudit = resolve; });
+    const resultAuditRecords: any[] = [];
+    const s = setup({ dependencies: { audit: { append: (record: any) => {
+      if (record.phase === 'intent') return Promise.resolve();
+      resultAuditRecords.push(record);
+      resolveResultAudit();
+      return new Promise<void>(() => {});
+    } } } });
+    const pending = s.executor.execute(s.request({ ...write(), timeoutMs: deadlineMs }, 'post-dispatch-audit-hang'));
+    await resultAuditEntered;
+    expect(s.dispatches).toHaveLength(1);
+    // 截止在“已分发且结果审计永不 resolve”之后由假时钟触发，不依赖 runner 调度速度。
+    await vi.advanceTimersByTimeAsync(deadlineMs);
+    const result = await pending;
     expect(result.outcome).toBe('write_outcome_unknown');
+    // 主结果审计与失败后的恢复审计各尝试一次，两次都由已 abort 的信号边界收口。
+    expect(resultAuditRecords.map(record => record.phase)).toEqual(['result', 'result']);
   });
   it('withholds a deduplicated write result when the leased account was revoked', async () => {
     let revoked = false;
@@ -381,7 +414,7 @@ describe('bounded host business execution', () => {
     const running = Array.from({ length: 8 }, (_, id) => s.executor.execute(s.request(read(), `buffer${id}`, { authority: { ...s.authority, sessionId: `s${Math.floor(id / 4)}` } })));
     await new Promise(resolve => setTimeout(resolve, 20));
     const ninth = s.executor.execute(s.request(read(), 'ninth', { authority: { ...s.authority, sessionId: 's9' } }));
-    const result = await Promise.race([ninth, new Promise<any>(resolve => setTimeout(() => resolve({ errorCode: 'hung' }), 100))]);
+    const result = await withWatchdog(ninth, 'output buffer budget');
     release(); await Promise.all(running); await ninth; expect(result.errorCode).toBe('output_limit');
   });
   it('cancels active requests and releases their private files when the daemon closes', async () => {
@@ -399,7 +432,7 @@ describe('bounded host business execution', () => {
     const abort = new AbortController(); const copies = Array.from({ length: 64 }, () => s.executor.execute(s.request(read(), 'request', { signal: abort.signal })));
     await new Promise(resolve => setTimeout(resolve, 10));
     const overflow = s.executor.execute(s.request());
-    const result = await Promise.race([overflow, new Promise<any>(resolve => setTimeout(() => resolve({ errorCode: 'hung' }), 100))]);
+    const result = await withWatchdog(overflow, 'duplicate waiter overflow');
     abort.abort(); await Promise.all(copies); release(); await first; await overflow;
     expect(result.errorCode).toBe('busy'); expect(s.dispatches).toHaveLength(1);
   });
