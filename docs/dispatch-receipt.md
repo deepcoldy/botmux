@@ -30,18 +30,23 @@
 
 新话题、单 Worker 派发可附带 `--model <catalog-id>` 和
 `--reasoning-effort <low|medium|high|xhigh|max|ultra>`。目标必须由唯一的
-`--bot-app` 指定；`--repo` 场景还要同时提供同一个 Worker 的 `--bot` open_id，
-继续复用既有 `/repo` operate 授权路径。launch spec 不能与 `--into` 同用。
+`--bot-app` 指定。新话题 `--repo <绝对目录>` 可单独使用，也可与模型/强度覆盖组合：
+该形态走同机认证 IPC，由目标 daemon 校验来源 Bot 的 `/repo` 权限、目录范围，并在
+`prepare` 与 `start` 阶段核验目录，不再向话题发送 `/repo` 文本。多目标、兼容 `--bot`
+链路和已有话题 `--into --start-in` 仍复用原有 `/repo` 预设与 operate 授权路径。
+普通 `--into` 不能携带 launch spec；`--into --start-in` 的首轮启动除外。
 
-Botmux 在创建 seed 前用目标 Bot 的实际 CLI 读取实时 model catalog，并复用既有
+Botmux 在创建 seed 前尝试用目标 Bot 的实际 CLI 读取实时 model catalog，并复用既有
 launch-model 与 reasoning compatibility 校验。catalog 不可读、模型不存在、强度不兼容、
-目标不唯一时均拒绝且不会创建 topic、授权或发送消息。
+目标不唯一时均拒绝且不会创建 topic、授权或发送消息。Claude wrapper、凭据隔离等场景
+主动返回 `unprobed` 时，模型授权交给目标 daemon 的 `dispatchLaunchPolicy.allowedModels`；
+静态回退、探测异常和 live catalog 未命中仍 fail-closed。
 
-成功回执会按路径暴露不同层级的 launch 信息。经典 `--repo` 路径在发送 seed 时由
-来源 daemon 登记绑定；该登记 API 当前从来源 daemon 进程的 `getAllBots()` 读取目标
-Bot 的 `dispatchLaunchPolicy`，因此要求参与同一机器/部署的 source 与 target 使用一致的
-`bots.json`。直连 IPC 路径不依赖这个前提：policy 由目标 daemon 自己在
-`prepare/start` 阶段求值。
+成功回执会按路径暴露不同层级的 launch 信息。兼容 `--bot` 的经典 `--repo` 路径在发送
+seed 时由来源 daemon 登记绑定；该登记 API 当前从来源 daemon 进程的 `getAllBots()`
+读取目标 Bot 的 `dispatchLaunchPolicy`，因此要求参与同一机器/部署的 source 与 target
+使用一致的 `bots.json`。新话题单 `--bot-app --repo` 与直连 IPC launch 路径不依赖这个前提：
+policy 与目录权限由目标 daemon 自己在 `prepare/start` 阶段求值。
 
 经典 `--repo` 路径的 CLI 回执包含请求值和启动前冻结的有效值：
 
@@ -73,13 +78,18 @@ Bot 的 `dispatchLaunchPolicy`，因此要求参与同一机器/部署的 source
 上报真实观测后才会返回带 `workerGeneration` / `observedAt` 的 `effectiveRuntime`
 （未观测时该字段直接缺省，不再回退成 requested 的镜像）。当前运行态观测依赖
 Worker 的 `active_runtime` IPC 事件；生产中只有 Codex 与 TraEx 的结构化 bridge 会发出
-该事件。dispatch-launch v1 自身只支持官方 Codex TUI，后续若扩展到其它 CLI，必须先补齐
-对应 bridge 的 `active_runtime` 上报，否则这个字段会保持缺省。
+该事件。当前受管 launch 覆盖支持独立进程的 Codex、Antigravity 与 Claude Code；
+`codex-app`、`existingAppServer` 和 `codexRpcInput` 模式仍被拒绝。运行态观测仍只依赖
+Codex 与 TraEx 的结构化 bridge；Antigravity/Claude Code 若缺少对应 `active_runtime`
+上报，`effectiveRuntime` 会保持缺省，启动参数本身仍由目标 daemon 的身份与策略校验冻结。
 
 绑定键是 exact `targetLarkAppId + chatId + rootMessageId`，有 10 分钟首次消费窗口；
 重复登记同一规格幂等，不同规格冲突，绑定一旦归属 session 后不能被另一 session 消费。
-带 `policyDigest` 的绑定会在目标 Bot 消费前重新比对当前 policy；digest 漂移或 policy
-缺失时拒绝应用并记录 warning。为兼容升级窗口，缺少 `policyDigest` 的旧绑定仍可消费。
+带 `policyDigest` 的绑定会在目标 Bot 消费前重新比对当前 policy；新登记还记录来源 App 与
+由 `bots.json` 派生的目标配置摘要（不含源进程的 backend/RPC 全局默认值），消费前校验发送方
+App、目标实时 launch identity 与配置摘要。policy、来源 App 或目标配置漂移时拒绝应用、关闭
+预建会话并在话题中明确提示，不静默回退到目标 Bot 默认模型。为兼容升级窗口，缺少新字段的旧
+绑定仍按 `policyDigest` 与当前 harness 边界校验。
 规格随 session 行持久化，因此 daemon 重启、Worker crash/restart 和 Bot 默认变更都不会
 改变已成功绑定 session 的 model/effort。
 

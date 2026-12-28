@@ -69,7 +69,9 @@ describe('co-manager GET history/media gate matrix', () => {
   const allowed = [
     '/api/sessions/s1/history',
     '/api/sessions/s1/history/reactions',
+    '/api/sessions/s1/history/cards',
     '/api/sessions/s1/history/om_1/merge-forward',
+    '/api/sessions/s1/members',
     '/api/sessions/s1/media/duty-image-x/0',
   ];
   const denied = [
@@ -90,8 +92,11 @@ describe('co-manager GET history/media gate matrix', () => {
     expect(getDecision(platformIdentity(), pathname).kind).not.toBe('allow');
   });
 
-  it('does not grant history access to an actorless platform owner', () => {
-    const actorless = platformIdentity({ principalUnionId: undefined });
-    expect(getDecision(actorless, '/api/sessions/s1/history').kind).not.toBe('allow');
-  });
+  it.each(['/api/sessions/s1/history', '/api/sessions/s1/history/cards', '/api/sessions/s1/members'])(
+    'does not grant read access to an actorless platform owner: %s',
+    pathname => {
+      const actorless = platformIdentity({ principalUnionId: undefined });
+      expect(getDecision(actorless, pathname).kind).not.toBe('allow');
+    },
+  );
 });

@@ -199,6 +199,7 @@ vi.mock('../src/bot-registry.js', () => ({
     botOpenId: 'ou_test',
     resolvedAllowedUsers: [],
   }]),
+  getStrictOwnerOpenId: vi.fn(() => undefined),
   getBotBrand: vi.fn(() => 'feishu'),
 }));
 

@@ -46,6 +46,12 @@ import {
   normalizeScratchStorage,
   type SandboxMode,
 } from './adapters/cli/sandbox-mode.js';
+import {
+  normalizeReadOnlyExtensions,
+  normalizeReadOnlyToolOptions,
+  type ReadOnlyExtensionConfig,
+  type ReadOnlyToolOptions,
+} from './core/read-only-tool-options.js';
 import type { BackendType, HerdrBackendConfig } from './adapters/backend/types.js';
 import { normalizeHerdrBackendConfig, normalizeHerdrIdlePollMaxMs, MIN_HERDR_IDLE_POLL_MAX_MS, MAX_HERDR_IDLE_POLL_MAX_MS, DEFAULT_HERDR_IDLE_POLL_MAX_MS } from './adapters/backend/types.js';
 import { normalizeMojoConfig, type MojoConfig } from './adapters/backend/mojo-types.js';
@@ -2112,6 +2118,9 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   sessionKeyProof?: boolean;
   /**
    * Local file sandbox selection.
+   *   "readonly" — non-owner turns use managed read-only tools, deterministic
+   *     host credential masks and CLI write denial without a bwrap/Seatbelt
+   *     wrapper. Owner turns use a separate unrestricted session lane.
    *   true/"oncall" — per-session deny-by-default three-tier whitelist
    *     (Linux bwrap + macOS Seatbelt, identical semantics; see
    *     adapters/cli/fs-policy.ts): the agent can read/write the project + its
@@ -2127,7 +2136,14 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * (testing/global); unset/0/false means no force and never turns this off
    * (see resolveSandboxMode).
    */
-  sandbox?: boolean | 'oncall' | 'scratch' | 'off';
+  sandbox?: boolean | 'readonly' | 'oncall' | 'scratch' | 'off';
+  /** Six flat read-only tool categories. Missing/partial objects default each
+   * category to true; explicit false values are preserved. Kept when the mode
+   * changes so returning to readonly does not erase the administrator's choices. */
+  readOnlyTools?: ReadOnlyToolOptions;
+  /** Optional administrator-reviewed host CLI read extensions. Not editable by
+   * chat users or exposed as a general-purpose shell. */
+  readOnlyExtensions?: ReadOnlyExtensionConfig[];
   /**
    * Scratch-mode upper storage (ignored by the other modes). "tmpfs" (default):
    * the upper lives in RAM and dies with the machine; "disk": it survives a
@@ -2697,7 +2713,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
-  /** 页脚和状态卡显示本机器人在本群的上下文共享状态，默认开。 */
+  /** 页脚和状态卡显示本机器人在本群的漏读提示/历史查阅状态（仅 on/strict 渲染，off 隐藏），显示开关默认开。 */
   replyFooterContextSharing?: boolean;
   replyFooterVoice?: boolean;
 
@@ -3177,6 +3193,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   /** Keep regular-group substitute conversations scoped to the source topic. */
   substituteTopicSessions?: boolean;
   codexAppSubstituteSteer?: boolean;
+  codexAppMixedSubstituteSteer?: boolean;
   /**
    * 飞书文档评论监听（/watch-comment；/subscribe-lark-doc 也复用）新绑定的默认触发范围：
    *   • 'mention-only'（或 undefined）— 仅评论里 @bot 才触发（默认，防噪声）
@@ -4848,7 +4865,7 @@ function pathEntryExists(path: string): boolean {
 /** stat(file) said ENOENT/ENOTDIR: true only when the file entry is absent
  *  and its nearest existing ancestor is a real directory. Read faults on the way
  *  (EACCES, EIO, …) throw. */
-function defaultConfigProvenAbsent(file: string, statCode: string): boolean {
+export function defaultConfigProvenAbsent(file: string, statCode: string): boolean {
   if (statCode !== 'ENOENT' || pathEntryExists(file)) return false;
   // Walk up to the nearest entry that exists: the file is absent only if that
   // entry resolves to a real directory (a dangling link anywhere on the way —
@@ -5285,6 +5302,14 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     let sandboxMode: SandboxMode = 'off';
     try {
       sandboxMode = normalizeSandboxMode(entry.sandbox);
+    } catch (e) {
+      throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
+    }
+    let readOnlyTools: ReadOnlyToolOptions | undefined;
+    let readOnlyExtensions: ReadOnlyExtensionConfig[] | undefined;
+    try {
+      readOnlyTools = normalizeReadOnlyToolOptions(entry.readOnlyTools);
+      readOnlyExtensions = normalizeReadOnlyExtensions(entry.readOnlyExtensions);
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
@@ -6019,8 +6044,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
       sessionKeyProof: entry.sessionKeyProof,
       // Wire representation stays backwards compatible: oncall = legacy `true`;
-      // only scratch is a string; off serializes as false.
-      sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' ? 'scratch' : false,
+      // readonly/scratch use their explicit strings; off serializes as false.
+      sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' || sandboxMode === 'readonly' ? sandboxMode : false,
+      readOnlyTools,
+      readOnlyExtensions,
       scratchStorage,
       scratchTmpfsSizeMb,
       scratchDenyPaths,
@@ -6409,6 +6436,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       substituteIntentPlugin: isValidPluginId(entry.substituteIntentPlugin) ? entry.substituteIntentPlugin : undefined,
       substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,
       codexAppSubstituteSteer: entry.codexAppSubstituteSteer === true,
+      codexAppMixedSubstituteSteer: entry.codexAppMixedSubstituteSteer === true,
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,

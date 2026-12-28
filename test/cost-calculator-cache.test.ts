@@ -72,6 +72,33 @@ function claudeLine(id: string | null, input: number, output: number): string {
   });
 }
 
+function claudeMessageLine(
+  id: string,
+  opts: {
+    stopReason?: string | null;
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheCreate?: number;
+    model?: string;
+  } = {},
+): string {
+  return JSON.stringify({
+    type: 'assistant',
+    message: {
+      id,
+      model: opts.model ?? 'claude-sonnet-4-20250514',
+      stop_reason: opts.stopReason === undefined ? 'end_turn' : opts.stopReason,
+      usage: {
+        input_tokens: opts.input ?? 0,
+        output_tokens: opts.output ?? 0,
+        cache_read_input_tokens: opts.cacheRead ?? 0,
+        cache_creation_input_tokens: opts.cacheCreate ?? 0,
+      },
+    },
+  });
+}
+
 function codexCountLine(
   input: number,
   output: number,
@@ -376,6 +403,116 @@ describe('readSessionTokenUsageFile caching', () => {
       turns: 2,
       inputTokens: 300,
     });
+  });
+
+  it('replaces a placeholder group when its settlement arrives in a later incremental batch', () => {
+    const p = join(dir, 'proxy-batch.jsonl');
+    const placeholder = claudeMessageLine('msg_proxy', {
+      stopReason: null, input: 498_000, output: 0,
+    });
+    writeFileSync(p, `${placeholder}\n`);
+    const first = readSessionTokenUsageFile(p, 'claude', { fresh: true });
+    expect(first).toMatchObject({
+      inputTokens: 498_000, outputTokens: 0, cacheReadTokens: 0, turns: 1,
+    });
+
+    const settlement = claudeMessageLine('msg_proxy', {
+      stopReason: 'end_turn', input: 2_355, output: 12_000, cacheRead: 659_332,
+    });
+    appendFileSync(p, `${settlement}\n`);
+    const second = readSessionTokenUsageFile(p, 'claude', { fresh: true });
+    expect(second).toMatchObject({
+      inputTokens: 2_355,
+      outputTokens: 12_000,
+      cacheReadTokens: 659_332,
+      cacheCreateTokens: 0,
+      in: 661_687,
+      turns: 1,
+    });
+
+    // Incremental folded state must be byte-for-byte equivalent to a cold full
+    // parse of the same final content (no placeholder residue, no double count).
+    const cold = join(dir, 'proxy-batch-cold.jsonl');
+    writeFileSync(cold, `${placeholder}\n${settlement}\n`);
+    const coldUsage = readSessionTokenUsageFile(cold, 'claude', { fresh: true });
+    expect(second).toEqual(coldUsage);
+  });
+
+  it('keeps a terminal settlement across a later null row appended incrementally', () => {
+    const p = join(dir, 'proxy-late-null.jsonl');
+    const settlement = claudeMessageLine('msg_proxy', {
+      stopReason: 'end_turn', input: 2_355, output: 12_000, cacheRead: 659_332,
+    });
+    writeFileSync(p, `${settlement}\n`);
+    readSessionTokenUsageFile(p, 'claude', { fresh: true });
+
+    appendFileSync(p, `${claudeMessageLine('msg_proxy', { stopReason: null, input: 498_000, output: 0 })}\n`);
+    const second = readSessionTokenUsageFile(p, 'claude', { fresh: true });
+    expect(second).toMatchObject({
+      inputTokens: 2_355,
+      outputTokens: 12_000,
+      cacheReadTokens: 659_332,
+      turns: 1,
+    });
+  });
+
+  it('reconciles an unterminated placeholder tail with its later settlement', () => {
+    const p = join(dir, 'proxy-tail.jsonl');
+    const placeholder = claudeMessageLine('msg_proxy', {
+      stopReason: null, input: 498_000, output: 0,
+    });
+    // No trailing newline: the placeholder is only folded into the preview.
+    writeFileSync(p, placeholder);
+    expect(readSessionTokenUsageFile(p, 'claude', { fresh: true })).toMatchObject({
+      inputTokens: 498_000, turns: 1,
+    });
+
+    const settlement = claudeMessageLine('msg_proxy', {
+      stopReason: 'end_turn', input: 2_355, output: 12_000, cacheRead: 659_332,
+    });
+    appendFileSync(p, `\n${settlement}\n`);
+    const second = readSessionTokenUsageFile(p, 'claude', { fresh: true });
+    expect(second).toMatchObject({
+      inputTokens: 2_355,
+      cacheReadTokens: 659_332,
+      in: 661_687,
+      turns: 1,
+    });
+
+    const cold = join(dir, 'proxy-tail-cold.jsonl');
+    writeFileSync(cold, `${placeholder}\n${settlement}\n`);
+    expect(second).toEqual(readSessionTokenUsageFile(cold, 'claude', { fresh: true }));
+  });
+
+  it('does not let a placeholder group corrupt a later distinct message across batches', () => {
+    const p = join(dir, 'proxy-mixed.jsonl');
+    writeFileSync(p, `${claudeMessageLine('msg_proxy', { stopReason: null, input: 498_000 })}\n`);
+    readSessionTokenUsageFile(p, 'claude', { fresh: true });
+
+    appendFileSync(p, [
+      claudeMessageLine('msg_proxy', {
+        stopReason: 'end_turn', input: 2_355, output: 12_000, cacheRead: 659_332,
+      }),
+      claudeLine('msg_next', 100, 50),
+    ].join('\n') + '\n');
+    const second = readSessionTokenUsageFile(p, 'claude', { fresh: true });
+    expect(second).toMatchObject({
+      inputTokens: 2_455,
+      outputTokens: 12_050,
+      cacheReadTokens: 659_332,
+      in: 661_787,
+      turns: 2,
+    });
+
+    const cold = join(dir, 'proxy-mixed-cold.jsonl');
+    writeFileSync(cold, [
+      claudeMessageLine('msg_proxy', { stopReason: null, input: 498_000 }),
+      claudeMessageLine('msg_proxy', {
+        stopReason: 'end_turn', input: 2_355, output: 12_000, cacheRead: 659_332,
+      }),
+      claudeLine('msg_next', 100, 50),
+    ].join('\n') + '\n');
+    expect(second).toEqual(readSessionTokenUsageFile(cold, 'claude', { fresh: true }));
   });
 
   it('keeps codex cumulative semantics across incremental reads', () => {

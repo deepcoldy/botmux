@@ -274,6 +274,7 @@ import * as sandboxStore from '../services/sandbox-store.js';
 import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '../services/sandbox-path-guard.js';
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -700,6 +701,10 @@ import {
   handleSessionHistoryReactionsGet,
   type SessionHistoryRouteDeps,
 } from '../dashboard/session-history-structured.js';
+import {
+  handleSessionMembersGet,
+  type SessionMembersRouteDeps,
+} from '../dashboard/session-members.js';
 import { getDaemonSessionHistoryCache } from '../dashboard/session-history-cache.js';
 import { SessionHistoryLiveWriter } from '../dashboard/session-history-live-cache.js';
 import { setSessionHistoryLiveObserver } from '../dashboard/session-history-live-bridge.js';
@@ -12309,6 +12314,10 @@ const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
   },
 };
 
+// The members reader uses the same owned-session, app-binding and transport
+// decisions as history; its response is an independently whitelisted projection.
+const sessionMembersRouteDeps: SessionMembersRouteDeps = sessionHistoryRouteDeps;
+
 const STEWARD_HISTORY_RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
 
 async function readStewardDaemonJson(response: Response): Promise<unknown> {
@@ -12593,6 +12602,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/private-guidance-v2', handleGuidanceI
 
 ipcRoute('GET', '/api/sessions/:sessionId/history', (req, res, params) =>
   handleSessionHistoryGet(req, res, params.sessionId, sessionHistoryRouteDeps),
+);
+
+ipcRoute('GET', '/api/sessions/:sessionId/members', (req, res, params) =>
+  handleSessionMembersGet(req, res, params.sessionId, sessionMembersRouteDeps),
 );
 
 ipcRoute('GET', '/api/sessions/:sessionId/history/reactions', (req, res, params) =>
@@ -17538,6 +17551,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     askOptionLayout,
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
+    readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
     sandboxEnvForce: dashboardSandboxEnvForce(),
@@ -17679,6 +17693,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     substituteIntentPlugin: (() => { try { return getBot(cachedLarkAppId).config.substituteIntentPlugin ?? null; } catch { return null; } })(),
     substituteTopicSessions: (() => { try { return getBot(cachedLarkAppId).config.substituteTopicSessions === true; } catch { return false; } })(),
     codexAppSubstituteSteer: (() => { try { return getBot(cachedLarkAppId).config.codexAppSubstituteSteer === true; } catch { return false; } })(),
+    codexAppMixedSubstituteSteer: (() => { try { return getBot(cachedLarkAppId).config.codexAppMixedSubstituteSteer === true; } catch { return false; } })(),
     feedback: (() => { try { return getBot(cachedLarkAppId).config.feedback ?? null; } catch { return null; } })(),
     oncallGroup: (() => { try { return getBot(cachedLarkAppId).config.oncallGroup ?? null; } catch { return null; } })(),
     steward: (() => { try { return getBot(cachedLarkAppId).config.steward ?? null; } catch { return null; } })(),
@@ -18242,6 +18257,7 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
     substituteIntentPlugin: rec.substituteIntentPlugin,
     substituteTopicSessions: rec.substituteTopicSessions,
     codexAppSubstituteSteer: rec.codexAppSubstituteSteer,
+    codexAppMixedSubstituteSteer: rec.codexAppMixedSubstituteSteer,
   });
   if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason, resolution });
   jsonRes(res, 200, { ok: true, substituteMode: r.substituteMode, resolution });
@@ -20842,7 +20858,7 @@ botConfigPutRoute<{ enabled?: unknown; docCommentNotifyOwner?: unknown }>('/api/
 function dashboardSandboxEnvForce(): 'oncall' | 'scratch' | null {
   try {
     const mode = envSandboxMode(process.env.BOTMUX_SANDBOX);
-    return mode === 'off' ? null : mode;
+    return mode === 'oncall' || mode === 'scratch' ? mode : null;
   } catch {
     return null;
   }
@@ -21414,23 +21430,28 @@ botConfigPutRoute('/api/bot-skills', 'skills', {
 
 // Per-bot file-sandbox selection. Body either:
 //   { enabled: boolean }                 — legacy toggle (true = oncall)
-//   { mode: 'off'|'oncall'|'scratch',    — tri-state + scratch sub-options
-//     scratchStorage?, scratchTmpfsSizeMb?, scratchDenyPaths? }
-// oncall = per-session bwrap/Seatbelt whitelist for bots shared with
-// semi-trusted users; scratch = full-root COW throwaway sandbox (Linux) or an
-// APFS clone of $HOME/project (macOS) for the owner's own disposable experiments.
+//   { mode: 'off'|'readonly'|'oncall'|'scratch',
+//     readOnlyTools?, scratchStorage?, scratchTmpfsSizeMb?, scratchDenyPaths? }
+// readonly = host-mediated read-only tools for non-owner sessions; oncall =
+// per-session bwrap/Seatbelt whitelist; scratch = full-root COW throwaway sandbox.
 ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown }>(req, res);
   if (body === BAD_JSON) return;
 
-  let mode: 'off' | 'oncall' | 'scratch';
+  let mode: SandboxMode;
   if (typeof body.mode === 'string') {
-    if (body.mode !== 'off' && body.mode !== 'oncall' && body.mode !== 'scratch') {
+    if (body.mode !== 'off' && body.mode !== 'readonly' && body.mode !== 'oncall' && body.mode !== 'scratch') {
       return jsonRes(res, 400, { ok: false, error: 'bad_sandbox_mode' });
     }
     mode = body.mode;
   } else {
     mode = body.enabled === true ? 'oncall' : 'off';
+  }
+  let readOnlyTools: ReturnType<typeof normalizeReadOnlyToolOptions>;
+  try {
+    readOnlyTools = normalizeReadOnlyToolOptions(body.readOnlyTools);
+  } catch (error) {
+    return jsonRes(res, 400, { ok: false, error: 'bad_read_only_tools', message: (error as Error).message });
   }
   if (mode === 'scratch' && process.platform !== 'linux' && process.platform !== 'darwin') {
     return jsonRes(res, 400, {
@@ -21478,13 +21499,18 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
   // File-sandbox policy is frozen onto each Session at creation and reused on
   // restore; this selection is intentionally next-session-only and cannot
   // mutate a live pane's profile.
-  const r = await sandboxStore.updateBotSandboxMode(cachedLarkAppId, mode, scratch);
+  const r = await sandboxStore.updateBotSandboxMode(cachedLarkAppId, mode, scratch, readOnlyTools);
   if (!r.ok) {
     const status = r.reason === 'codex_browser_config_conflict'
       || r.reason === 'existing_app_server_sandbox_conflict' ? 409 : 400;
     return jsonRes(res, status, { ok: false, error: r.reason });
   }
-  jsonRes(res, 200, { ok: true, sandbox: r.sandbox !== 'off', mode: r.sandbox });
+  jsonRes(res, 200, {
+    ok: true,
+    sandbox: r.sandbox !== 'off',
+    mode: r.sandbox,
+    readOnlyTools: r.readOnlyTools ?? sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
+  });
 }));
 
 // Per-bot sandboxPaths (three-tier whitelist: readWrite / readOnly / deny).
@@ -21743,6 +21769,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
     botCfg.substituteIntentPlugin = latest.substituteIntentPlugin;
     botCfg.substituteTopicSessions = latest.substituteTopicSessions;
     botCfg.codexAppSubstituteSteer = latest.codexAppSubstituteSteer;
+    botCfg.codexAppMixedSubstituteSteer = latest.codexAppMixedSubstituteSteer;
     botCfg.executionConcurrency = latest.executionConcurrency;
     botCfg.maxLiveWorkers = latest.maxLiveWorkers;
     const executionConcurrencyChanged = JSON.stringify(latest.executionConcurrency ?? null) !== prevExecutionConcurrency;

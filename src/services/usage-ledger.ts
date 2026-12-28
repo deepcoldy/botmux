@@ -22,7 +22,12 @@ import { createHash } from 'node:crypto';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 import { logger } from '../utils/logger.js';
-import { getSessionUsageRecovery, getSessionTokenUsage, type SessionTokenUsage } from '../core/cost-calculator.js';
+import {
+  getSessionUsageRecovery,
+  getSessionTokenUsage,
+  legacyClaudeMigrationDelta,
+  type SessionTokenUsage,
+} from '../core/cost-calculator.js';
 import { estimateCostCny, type ResolvedModelPricing } from './model-pricing.js';
 import type { DaemonSession } from '../core/types.js';
 import { modelTokenDeltas, normalizeModelTokenUsage, type ModelTokenUsage } from './model-token-usage.js';
@@ -34,6 +39,9 @@ export interface UsageLedgerRecord {
   v: 2;
   /** `inputTokens` / `totalInputTokens` exclude both cache buckets. */
   inputTokenSemantics: 'uncached';
+  /** Claude whole-message replacement semantics. Absence on an older row means
+   *  its baseline may still use legacy first-message.id-wins accounting. */
+  claudeMessageGroups?: 1;
   /** 'ownership' marks a zero-delta marker written at session spawn so
    *  consumers can exclude the session from native parsers BEFORE its first
    *  positive delta lands; 'reset' durably records a new baseline epoch with
@@ -137,6 +145,7 @@ interface SessionBaseline {
   /** Missing on v1 state/ledger baselines. For Codex/TraeX/Aiden those legacy
    *  baselines used includes_cache prompt input and must be migrated once. */
   inputTokenSemantics?: InputTokenSemantics;
+  claudeMessageGroups?: 1;
   recordedAt: string;
   nativeCheckpoint?: string;
   /** Byte offset paired with the native checkpoint for bounded post-anchor
@@ -226,6 +235,14 @@ function baselineMemoryKey(dir: string, larkAppId: string | undefined, sessionId
 
 function finiteNum(v: unknown): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+}
+
+function isClaudeUsageCli(cliId: string | undefined): boolean {
+  return cliId === 'claude-code' || cliId === 'seed' || cliId === 'relay' || cliId === 'genius';
+}
+
+function claudeBaselineVersion(cliId: string | undefined): { claudeMessageGroups?: 1 } {
+  return isClaudeUsageCli(cliId) ? { claudeMessageGroups: 1 } : {};
 }
 
 function inputTokenSemantics(v: unknown): InputTokenSemantics | undefined {
@@ -323,6 +340,7 @@ function baselineFromLedger(
           cacheReadTokens: finiteNum(latest.totalCacheReadTokens),
           cacheCreateTokens: finiteNum(latest.totalCacheCreateTokens),
           ...(semanticsPresent ? { inputTokenSemantics: latest.inputTokenSemantics } : {}),
+          ...(latest.claudeMessageGroups === 1 ? { claudeMessageGroups: 1 as const } : {}),
           recordedAt: typeof latest.ts === 'string' ? latest.ts : new Date(0).toISOString(),
           ...(typeof latest.nativeCheckpoint === 'string' ? { nativeCheckpoint: latest.nativeCheckpoint } : {}),
           ...(latest.recoveryAnchor === true ? {
@@ -556,6 +574,14 @@ function appendSessionUsage(
   args: RecordSessionUsageArgs, switchedFrom?: SessionBaseline,
 ): UsageLedgerRecord | null {
   try {
+    // Fold the ledger-safe view without unresolved provisional groups. Other
+    // final groups remain recordable, and an anchor still excludes pre-anchor
+    // stable history while withholding only the provisional contribution.
+    if (args.usage.claudeProvisional) {
+      const stable = args.usage.claudeStableUsage;
+      if (!stable) return null;
+      args = { ...args, usage: stable };
+    }
     const now = args.now ?? new Date();
     const occurredAt = args.occurredAt ?? now;
     if (!Number.isFinite(occurredAt.getTime())) throw new Error('Invalid usage event time');
@@ -566,19 +592,39 @@ function appendSessionUsage(
     const current = resolveBaseline(dir, args.larkAppId, args.sessionId, args.cliId, state.sessions[args.sessionId]);
     const prev = switchedFrom ?? current;
     const cur = args.usage;
+    const prevEpoch = prev?.epoch ?? 0;
+    if (current?.pendingCodexAnchors) journalCodexAnchors(dir, args, current);
+
+    const rawDelta = {
+      inputTokens: cur.inputTokens - (prev?.inputTokens ?? 0),
+      outputTokens: cur.outputTokens - (prev?.outputTokens ?? 0),
+      cacheReadTokens: cur.cacheReadTokens - (prev?.cacheReadTokens ?? 0),
+      cacheCreateTokens: cur.cacheCreateTokens - (prev?.cacheCreateTokens ?? 0),
+    };
+    // Only an unversioned Claude baseline is eligible for this one-time
+    // migration. Exact parser-prefix matching distinguishes settlement
+    // corrections from a real clear and separates old groups from new ids.
+    const migrationDelta = prev && prev.claudeMessageGroups !== 1
+      && isClaudeUsageCli(args.cliId) && cur.claudeLegacyState
+      // Legacy totals alone cannot distinguish an append prefix from a new
+      // transcript whose first placeholder happens to have the same totals.
+      && prev.cliSessionId && args.cliSessionId && prev.cliSessionId === args.cliSessionId
+      ? legacyClaudeMigrationDelta(cur, prev)
+      : undefined;
+    const deltaInput = migrationDelta ? migrationDelta.inputTokens : rawDelta.inputTokens;
+    const deltaOutput = migrationDelta ? migrationDelta.outputTokens : rawDelta.outputTokens;
+    const deltaCacheRead = migrationDelta ? migrationDelta.cacheReadTokens : rawDelta.cacheReadTokens;
+    const deltaCacheCreate = migrationDelta ? migrationDelta.cacheCreateTokens : rawDelta.cacheCreateTokens;
+
     const models = normalizeModelTokenUsage(cur.models, cur);
     const previousModels = prev ? normalizeModelTokenUsage(prev.models, prev) : [];
     // Old aggregate-only baselines cannot identify which model generated the
     // next delta. Preserve that interval as unknown, then seed exact totals.
-    const deltas = models && previousModels ? modelTokenDeltas(models, previousModels) : undefined;
-    const prevEpoch = prev?.epoch ?? 0;
-    if (current?.pendingCodexAnchors) journalCodexAnchors(dir, args, current);
-
-    const deltaInput = cur.inputTokens - (prev?.inputTokens ?? 0);
-    const deltaOutput = cur.outputTokens - (prev?.outputTokens ?? 0);
-    const deltaCacheRead = cur.cacheReadTokens - (prev?.cacheReadTokens ?? 0);
-    const deltaCacheCreate = cur.cacheCreateTokens - (prev?.cacheCreateTokens ?? 0);
-
+    // A legacy correction can move per-model buckets differently from the raw
+    // totals too; fail closed to the aggregate migration delta in that case.
+    const deltas = migrationDelta
+      ? undefined
+      : models && previousModels ? modelTokenDeltas(models, previousModels) : undefined;
     const baseline: SessionBaseline = {
       inputTokens: cur.inputTokens,
       outputTokens: cur.outputTokens,
@@ -586,11 +632,14 @@ function appendSessionUsage(
       cacheCreateTokens: cur.cacheCreateTokens,
       model: cur.model,
       inputTokenSemantics: 'uncached',
+      ...claudeBaselineVersion(args.cliId),
       recordedAt: now.toISOString(),
       ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
       ...(typeof cur.nativeOffset === 'number' ? { nativeOffset: cur.nativeOffset } : {}),
       ...(args.cliSessionId ? { cliSessionId: args.cliSessionId } : {}),
-      epoch: prevEpoch,
+      // A proven accounting-contract migration is a new baseline generation,
+      // including positive-delta migrations whose corrected total sum shrank.
+      epoch: migrationDelta ? prevEpoch + 1 : prevEpoch,
       ...(models ? { models } : {}),
     };
 
@@ -613,6 +662,7 @@ function appendSessionUsage(
       const resetRecord: UsageLedgerRecord = {
         v: 2,
         inputTokenSemantics: 'uncached',
+        ...claudeBaselineVersion(args.cliId),
         kind: 'reset',
         recordId: deterministicRecordId(args.sessionId, baseline.epoch, prev, cur),
         ts: occurredAt.toISOString(),
@@ -657,25 +707,24 @@ function appendSessionUsage(
       const identityChanged = !!cur.nativeCheckpoint
         && (prev?.nativeCheckpoint !== cur.nativeCheckpoint
           || (!!args.cliSessionId && !!prev?.cliSessionId && prev.cliSessionId !== args.cliSessionId));
-      // An identity move is a baseline generation change even though totals do
-      // not shrink: bumping the epoch gives replay/state selection a total
-      // order (cyclic A->B->A->C switches, equal timestamps, cross-day files)
-      // and makes each control record's deterministic recordId unique.
-      const identityEpoch = identityChanged ? prevEpoch + 1 : prevEpoch;
-      if (identityChanged) baseline.epoch = identityEpoch;
-      if (identityChanged) {
-        // Durable, replayable control event: the identity move must survive a
-        // state-file write failure or a state loss followed by ledger-only
-        // restart (state is a cache; the ledger is the crash-recovery source
-        // of truth). Zero deltas; the epoch bump marks the new identity
-        // generation. modelTotals lets replay restore per-model attribution.
+      const claudeContractChanged = !!prev && isClaudeUsageCli(args.cliId) && prev.claudeMessageGroups !== 1;
+      const controlChanged = identityChanged || claudeContractChanged;
+      // An identity move or accounting-contract migration is a baseline
+      // generation change even though usage deltas are zero. Bump the epoch so
+      // replay/state selection has a total order and distinct recordIds.
+      const controlEpoch = controlChanged ? prevEpoch + 1 : prevEpoch;
+      if (controlChanged) baseline.epoch = controlEpoch;
+      if (controlChanged) {
+        // Durable, replayable control event: the identity move / contract move
+        // must survive a state-file write failure or ledger-only restart.
         const checkpointRecord: UsageLedgerRecord = {
           v: 2,
           inputTokenSemantics: 'uncached',
+          ...claudeBaselineVersion(args.cliId),
           kind: 'checkpoint',
-          recordId: deterministicRecordId(args.sessionId, identityEpoch, prev, cur),
+          recordId: deterministicRecordId(args.sessionId, controlEpoch, prev, cur),
           ts: occurredAt.toISOString(),
-          epoch: identityEpoch,
+          epoch: controlEpoch,
           ...(args.larkAppId ? { larkAppId: args.larkAppId } : {}),
           sessionId: args.sessionId,
           ...(args.cliId ? { cliId: args.cliId } : {}),
@@ -701,7 +750,7 @@ function appendSessionUsage(
         // identity replayable from the ledger.
         appendFileSync(ledgerFilePath(dir, occurredAt), JSON.stringify(checkpointRecord) + '\n');
       }
-      if ((models && !previousModels) || identityChanged) {
+      if ((models && !previousModels) || controlChanged) {
         sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
         state.sessions[args.sessionId] = baseline;
         saveState(dir, args.larkAppId, state, now);
@@ -764,10 +813,11 @@ function appendSessionUsage(
     const record: UsageLedgerRecord = {
       v: 2,
       inputTokenSemantics: 'uncached',
-      recordId: deterministicRecordId(args.sessionId, prevEpoch, prev, cur),
+      ...claudeBaselineVersion(args.cliId),
+      recordId: deterministicRecordId(args.sessionId, baseline.epoch ?? 0, prev, cur),
       ts: occurredAt.toISOString(),
       ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
-      epoch: prevEpoch,
+      epoch: baseline.epoch ?? 0,
       ...(args.larkAppId ? { larkAppId: args.larkAppId } : {}),
       sessionId: args.sessionId,
       ...(args.cliId ? { cliId: args.cliId } : {}),
@@ -970,6 +1020,11 @@ function appendCodexRecoveryFrontier(
  */
 export function anchorSessionUsage(args: RecordSessionUsageArgs): void {
   try {
+    if (args.usage.claudeProvisional) {
+      const stable = args.usage.claudeStableUsage;
+      if (!stable) return;
+      args = { ...args, usage: stable };
+    }
     const now = args.now ?? new Date();
     const dir = args.ledgerDir ?? defaultLedgerDir();
     mkdirSync(dir, { recursive: true });
@@ -983,6 +1038,7 @@ export function anchorSessionUsage(args: RecordSessionUsageArgs): void {
       cacheCreateTokens: args.usage.cacheCreateTokens,
       model: args.usage.model,
       inputTokenSemantics: 'uncached',
+      ...claudeBaselineVersion(args.cliId),
       recordedAt: now.toISOString(),
       ...(args.usage.nativeCheckpoint ? { nativeCheckpoint: args.usage.nativeCheckpoint } : {}),
       ...(typeof args.usage.nativeOffset === 'number' ? { nativeOffset: args.usage.nativeOffset } : {}),

@@ -580,6 +580,79 @@ describe('Feishu E2E topic entry pick', () => {
     expect(stuck.reloads[0]).toBeGreaterThanOrEqual(20_000);
   });
 
+  it('reads a reloaded list once even when the reload consumes the list budget', async () => {
+    let t = 0;
+    let reloaded = false;
+    let readsAfterReload = 0;
+    const clicks: ScreenBox[] = [];
+    const deps = {
+      tagTexts: async () => {
+        if (!reloaded) return [];
+        readsAfterReload += 1;
+        return clicks.length > 0 ? [topicTitle, mainRoot] : [topicTitle];
+      },
+      headers: async () => clicks.length > 0 ? [{ x: 680, y: 18, width: 34, height: 20 }] : [],
+      click: async (box: ScreenBox) => { clicks.push(box); },
+      reload: async () => {
+        reloaded = true;
+        t = 70_000;
+      },
+      scrollToLatest: async () => {},
+      viewport,
+      now: () => t,
+      sleep: async (ms: number) => { t += ms; },
+    };
+    await expect(openTopicFromList(deps, 60_000)).resolves.toBe(true);
+    expect(clicks).toEqual([topicTitle.box]);
+    // One read to find the entry and one to confirm it opened; no polling loop
+    // is re-armed after the late reload.
+    expect(readsAfterReload).toBe(2);
+  });
+
+  it('returns false after a late reload with no entry and no root in the main area', async () => {
+    let t = 0;
+    let reloaded = false;
+    const clicks: ScreenBox[] = [];
+    const deps = {
+      // Only the wide-area root: pickTopicEntry must not treat it as a list entry.
+      tagTexts: async () => (reloaded ? [mainRoot] : []),
+      headers: async () => [],
+      click: async (box: ScreenBox) => { clicks.push(box); },
+      reload: async () => {
+        reloaded = true;
+        t = 70_000;
+      },
+      scrollToLatest: async () => {},
+      viewport,
+      now: () => t,
+      sleep: async (ms: number) => { t += ms; },
+    };
+    await expect(openTopicFromList(deps, 60_000)).resolves.toBe(false);
+    expect(clicks).toHaveLength(0);
+  });
+
+  it('returns false after a late reload when the clicked entry does not open', async () => {
+    let t = 0;
+    let reloaded = false;
+    const clicks: ScreenBox[] = [];
+    const deps = {
+      tagTexts: async () => (reloaded ? [topicTitle] : []),
+      // No 「话题」 header appears, so topicOpenInMain stays false.
+      headers: async () => [],
+      click: async (box: ScreenBox) => { clicks.push(box); },
+      reload: async () => {
+        reloaded = true;
+        t = 70_000;
+      },
+      scrollToLatest: async () => {},
+      viewport,
+      now: () => t,
+      sleep: async (ms: number) => { t += ms; },
+    };
+    await expect(openTopicFromList(deps, 60_000)).resolves.toBe(false);
+    expect(clicks).toEqual([topicTitle.box]);
+  });
+
   it('accepts the topic already open in the main area while the list draws blank rows', async () => {
     // CI (run 40257129089): no listed entry for over a minute, the topic itself open.
     const header = { x: 680, y: 18, width: 34, height: 20 };
@@ -967,7 +1040,7 @@ describe('Feishu E2E command reply wait', () => {
 
   // The chat as Feishu shows it: the command is on screen at once; the answer
   // renders `answerMs` later, or — `staleView` — only after a reload.
-  function chat(opts: { answerMs?: number; staleView?: boolean; reopenMs?: number; reopenFails?: boolean }) {
+  function chat(opts: { answerMs?: number; staleView?: boolean; reopenMs?: number; reopenFails?: boolean; postReopenDelayMs?: number }) {
     let t = 0;
     let reloadedAt: number | null = null;
     const calls = { reopens: 0, nudges: 0, reads: 0 };
@@ -975,7 +1048,7 @@ describe('Feishu E2E command reply wait', () => {
     const deps = {
       read: async () => {
         calls.reads += 1;
-        const rendered = answeredOnServer() && (!opts.staleView || (reloadedAt !== null && reloadedAt >= opts.answerMs!));
+        const rendered = answeredOnServer() && (!opts.staleView || (reloadedAt !== null && reloadedAt >= opts.answerMs! && t >= reloadedAt + (opts.postReopenDelayMs ?? 0)));
         return rendered ? answered : `${command} \n`;
       },
       nudge: async () => {
@@ -1026,10 +1099,138 @@ describe('Feishu E2E command reply wait', () => {
     expect(failing.calls.reopens).toBe(1);
   });
 
+  it('keeps polling briefly when reopen used the whole budget and the reply hydrates late', async () => {
+    const c = chat({ answerMs: 1_000, staleView: true, reopenMs: 90_000, postReopenDelayMs: 5_000 });
+    await expect(awaitCommandReply(c.deps, command, updated, 90_000)).resolves.not.toBeNull();
+    // The reopened pane needs its own bounded hydration window; one final read
+    // at the original deadline happens before the answer is rendered at 95s.
+    expect(c.now()).toBeGreaterThan(90_000);
+  });
+
+  it('rethrows a page that closes during the post-reopen hydration grace', async () => {
+    let t = 0;
+    let closed = false;
+    let reopened = false;
+    let readsAfterClose = 0;
+    const deps = {
+      read: async () => {
+        if (closed) readsAfterClose += 1;
+        return `${command} \n`;
+      },
+      nudge: async () => {},
+      reopen: async () => { reopened = true; t = 2_000; },
+      isPageClosed: () => closed,
+      now: () => t,
+      sleep: async (ms: number) => {
+        if (reopened) {
+          t += ms;
+          closed = true;
+        } else {
+          t = 600;
+        }
+      },
+      log: () => {},
+    };
+    await expect(awaitCommandReply(deps, command, updated, 1_000))
+      .rejects.toThrow(/page or context was closed/);
+    expect(readsAfterClose).toBe(0);
+  });
+
+  it('rethrows a page that closes while a grace read returns a matching reply', async () => {
+    let t = 0;
+    let closed = false;
+    let reopened = false;
+    const deps = {
+      read: async () => {
+        if (reopened) {
+          closed = true;
+          // Use rendered text rather than interpolating the RegExp: Bun
+          // stringifies non-ASCII RegExp sources as literal \uXXXX escapes, so
+          // the latter would never enter the matching branch.
+          return answered;
+        }
+        return `${command} \n`;
+      },
+      nudge: async () => {},
+      reopen: async () => { reopened = true; t = 2_000; },
+      isPageClosed: () => closed,
+      now: () => t,
+      sleep: async (ms: number) => {
+        if (reopened) t += ms;
+        else t = 600;
+      },
+      log: () => {},
+    };
+    await expect(awaitCommandReply(deps, command, updated, 1_000))
+      .rejects.toThrow(/page or context was closed/);
+  });
+
   it('does not take an unanswered command for answered after the reload', async () => {
     const silent = chat({ staleView: true });
     await expect(awaitCommandReply(silent.deps, command, updated, 90_000)).resolves.toBeNull();
     expect(silent.calls.reopens).toBe(1);
+    // A quick reopen still keeps the original command deadline; only a reopen
+    // that consumes the deadline gets the separate hydration window.
+    expect(silent.now()).toBe(90_000);
+  });
+
+  it('nudges before a slow first grace read so the hydrated reply can be read', async () => {
+    let t = 0;
+    let reopened = false;
+    let nudgeAfterReopen = 0;
+    let slowReadUsed = false;
+    const deps = {
+      read: async () => {
+        if (reopened && !slowReadUsed) {
+          slowReadUsed = true;
+          t = 91_000 + 15_000;
+        }
+        if (reopened && nudgeAfterReopen > 0) return answered;
+        return `${command} \n`;
+      },
+      nudge: async () => {
+        if (reopened) nudgeAfterReopen += 1;
+      },
+      reopen: async () => {
+        reopened = true;
+        t = 91_000;
+      },
+      isPageClosed: () => false,
+      now: () => t,
+      sleep: async (ms: number) => {
+        t += ms;
+      },
+      log: () => {},
+    };
+
+    const match = await awaitCommandReply(deps, command, updated, 90_000);
+    expect(match).not.toBeNull();
+    expect(nudgeAfterReopen).toBe(1);
+  });
+
+  it.each([89_999, 90_000])('keeps the hydration window for a reopen ending at %sms', async (reopenEnd) => {
+    let t = 0;
+    let reopened = false;
+    const deps = {
+      read: async () => (t >= 95_000 ? answered : `${command} \n`),
+      nudge: async () => {},
+      reopen: async () => {
+        reopened = true;
+        t = reopenEnd;
+      },
+      isPageClosed: () => false,
+      now: () => t,
+      sleep: async (ms: number) => {
+        t += ms;
+      },
+      log: () => {},
+    };
+
+    const match = await awaitCommandReply(deps, command, updated, 90_000);
+    expect(match).not.toBeNull();
+    expect(reopened).toBe(true);
+    expect(t).toBeGreaterThanOrEqual(95_000);
+    expect(t).toBeLessThanOrEqual(96_000);
   });
 
   it('rethrows the reopen failure when the page/context is closed instead of masking it', async () => {
@@ -1132,6 +1333,9 @@ describe('Feishu E2E command reply wait', () => {
     // deadline and returns null rather than throwing.
     await expect(awaitCommandReply(deps as any, command, updated, 1_000)).resolves.toBeNull();
     expect(reopenCalls).toBe(1);
+    // A failed reopen keeps the original deadline; only a successful reopen
+    // that consumes it receives the hydration grace window.
+    expect(t).toBe(1_200);
   });
 
   it('throws a clear closed-page error on the final read when the context died after reopen', async () => {

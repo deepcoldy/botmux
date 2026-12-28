@@ -76,4 +76,45 @@ if touch '${lexicalTools}/unexpected' 2>/dev/null; then echo TOOL-WRITE; else ec
       rmSandboxScratch(root);
     }
   });
+
+  it('resolves a relative effective PATH at the sandbox chdir', () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'sbx-relative-path-cwd-')));
+    const previousCwd = process.cwd();
+    let plan: ReturnType<typeof prepareDirectSandbox> = null;
+    try {
+      const daemon = join(root, 'daemon');
+      const project = join(root, 'project');
+      const home = join(root, 'home');
+      const cmd = 'sbx-relative-path-target';
+      for (const [cwd, output] of [[daemon, 'daemon-target'], [project, 'project-target']]) {
+        mkdirSync(join(cwd, 'vendor', 'bin'), { recursive: true });
+        writeFileSync(join(cwd, 'vendor', 'bin', cmd), `#!/bin/sh\necho ${output}\n`, { mode: 0o755 });
+      }
+      mkdirSync(home, { recursive: true });
+      const projectTool = join(project, 'vendor', 'bin', cmd);
+      const daemonTool = join(daemon, 'vendor', 'bin', cmd);
+      const policy: FsPolicy = { rules: [
+        { path: '/usr', access: 'readOnly', source: 'baseline' },
+        { path: '/bin', access: 'readOnly', source: 'baseline' },
+        { path: project, access: 'readWrite', source: 'internal' },
+        { path: join(project, 'vendor', 'bin'), access: 'readOnly', source: 'mandatory' },
+        { path: join(daemon, 'vendor', 'bin'), access: 'readOnly', source: 'mandatory' },
+      ], net: true, writeRegexes: [] };
+      // Preparing from the daemon cwd reproduces the production boundary:
+      // effective PATH must nevertheless be interpreted at the session chdir.
+      process.chdir(daemon);
+      plan = prepareDirectSandbox({ sessionId: 'relative-path-cwd', dataDir: join(root, 'data'),
+        policy, chdir: project, home, cliBin: '/bin/sh',
+        cliArgs: ['-c', 'exec "$1"', 'sh', cmd],
+        extraExecEntries: [projectTool, daemonTool], effectivePath: 'vendor/bin:/usr/bin:/bin' });
+      expect(plan).not.toBeNull();
+      const result = spawnSync(plan!.bin, plan!.args, { encoding: 'utf8', timeout: 10000 });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe('project-target');
+    } finally {
+      process.chdir(previousCwd);
+      plan?.cleanup();
+      rmSandboxScratch(root);
+    }
+  });
 });

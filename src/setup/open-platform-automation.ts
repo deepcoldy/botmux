@@ -68,6 +68,9 @@ export const MESSAGE_RECALLED_EVENT = 'im.message.recalled_v1';
 /** 群解散事件名（群被解散时推给群内每个订阅了它的 bot）。 */
 export const CHAT_DISBANDED_EVENT = 'im.chat.disbanded_v1';
 
+/** 机器人自定义菜单事件名（用户点击「推送事件」类型的单聊菜单项时推送）。 */
+export const BOT_MENU_EVENT = 'application.bot.menu_v6';
+
 /**
  * Best-effort app events: subscribed alongside the baseline but NEVER part of
  * the fail-closed verification (missingBaselineEvents / MANAGED_VERIFIED_EVENT_COUNT).
@@ -92,6 +95,9 @@ export const BOT_OPTIONAL_APP_EVENTS = [
   // 群解散：结束本 bot 在该群的会话。缺订阅时会话一直挂着，直到 daemon 重启时对账关闭。
   // 存量 bot 由启动时的 ensureChatDisbandedEventSubscribed 增量补订阅。
   CHAT_DISBANDED_EVENT,
+  // 单聊机器人自定义菜单点击事件：只影响私聊菜单，缺订阅时菜单点击无响应；
+  // 存量 bot 由启动时的 ensureBotMenuEventSubscribed 增量补订阅。
+  BOT_MENU_EVENT,
 ] as const;
 
 /** 缺了它 daemon 完全收不到消息——回读确认失败时整个自动配置 fail-closed。 */
