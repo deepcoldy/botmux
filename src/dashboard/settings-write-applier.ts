@@ -21,6 +21,7 @@ import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title-mode.js';
 import { parseSidebarLinkDomains } from '../im/lark/lark-hosts.js';
+import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from '../core/host-overload-alert.js';
 import { getLoadedConfigPath } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
@@ -1044,14 +1045,13 @@ export async function applySettingsWrite(
     if ('enterLoadRatio' in incoming
       && incoming.enterLoadRatio !== null
       && incoming.enterLoadRatio !== undefined
-      && !(typeof incoming.enterLoadRatio === 'number' && Number.isFinite(incoming.enterLoadRatio) && incoming.enterLoadRatio > 0)) {
+      && !(typeof incoming.enterLoadRatio === 'number' && isValidEnterLoadRatio(incoming.enterLoadRatio))) {
       return { ok: false, error: 'invalid_hostOverloadAlert_enterLoadRatio' };
     }
     if ('enterMemUsedFrac' in incoming
       && incoming.enterMemUsedFrac !== null
       && incoming.enterMemUsedFrac !== undefined
-      && !(typeof incoming.enterMemUsedFrac === 'number' && Number.isFinite(incoming.enterMemUsedFrac)
-        && incoming.enterMemUsedFrac > 0 && incoming.enterMemUsedFrac <= 1)) {
+      && !(typeof incoming.enterMemUsedFrac === 'number' && isValidEnterMemUsedFrac(incoming.enterMemUsedFrac))) {
       return { ok: false, error: 'invalid_hostOverloadAlert_enterMemUsedFrac' };
     }
     if (!('enabled' in incoming) && !('targetBotAppId' in incoming)
