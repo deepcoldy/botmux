@@ -13,15 +13,54 @@ export type ReportProvenance =
   | { kind: 'kickoff'; turnId: string; attempt?: number; kickoffDeliveryId: string; sourceAppId: string };
 
 export function sameReportProvenance(a: ReportProvenance, b: ReportProvenance | undefined): boolean {
-  if (!b || a.turnId !== b.turnId || a.attempt !== b.attempt || a.kickoffDeliveryId !== b.kickoffDeliveryId) return false;
+  if (!b
+    || typeof a.turnId !== 'string' || !a.turnId.trim()
+    || a.turnId !== b.turnId
+    || a.attempt !== b.attempt
+    || a.kickoffDeliveryId !== b.kickoffDeliveryId) {
+    return false;
+  }
   // Authentication is checked separately on every read. A signed kickoff may
   // move from live to persisted proof without changing the admitted dispatch.
-  if (a.kickoffDeliveryId) return a.sourceAppId === b.sourceAppId;
-  return a.kind === 'live' && b.kind === 'live' && a.capability === b.capability;
+  if (a.kickoffDeliveryId !== undefined) {
+    if (typeof a.kickoffDeliveryId !== 'string' || !a.kickoffDeliveryId.trim()) return false;
+    if (typeof a.sourceAppId !== 'string' || !a.sourceAppId.trim() || a.sourceAppId !== b.sourceAppId) {
+      return false;
+    }
+    if (a.kind === 'live' && b.kind === 'live') {
+      return typeof a.capability === 'string' && a.capability.length > 0 && a.capability === b.capability;
+    }
+    return true;
+  }
+  return a.kind === 'live'
+    && b.kind === 'live'
+    && typeof a.capability === 'string'
+    && a.capability.length > 0
+    && a.capability === b.capability;
 }
 
 export const REPORT_SESSION_RELAY_ROUTE = '/api/report-relay';
 export const REPORT_SESSION_RELAY_MAX_BYTES = 256 * 1024;
+const MAX_FALLBACK_SESSIONS = 10_000;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function ownRecordValue<T = unknown>(
+  record: Record<string, T> | undefined | null,
+  key: string,
+): T | undefined {
+  if (!isPlainRecord(record) || !Object.hasOwn(record, key)) return undefined;
+  return record[key];
+}
+
+function isSelfRelayTarget(
+  source: { sessionId: string; larkAppId: string },
+  target: { sessionId: string; larkAppId: string },
+): boolean {
+  return source.sessionId === target.sessionId && source.larkAppId === target.larkAppId;
+}
 
 export type ReportDeliveryMode = 'relay' | 'publish' | 'publish-and-relay';
 
@@ -114,7 +153,9 @@ export function prepareAutomaticDispatchReport(input: {
   sourceRouteRevision?: number;
   content: string;
 }): Extract<ReportSessionRelayDecision, { ok: true }> | undefined {
-  if (!input.dispatchRoot || !input.content.trim()) return undefined;
+  if (!input.dispatchRoot || typeof input.content !== 'string' || !input.content.trim()
+    || Buffer.byteLength(input.content, 'utf8') > REPORT_SESSION_RELAY_MAX_BYTES) return undefined;
+  if (!isPlainRecord(ownRecordValue(input.registry, input.dispatchRoot))) return undefined;
   const resolved = resolveVerifiedDispatchReportTarget({ registry: input.registry,
     secret: input.bindingSecret, dispatchRoot: input.dispatchRoot });
   if (!resolved.ok || resolved.binding.targetSessionId === input.sourceSessionId) return undefined;
@@ -170,50 +211,70 @@ interface VerifiedReportRelaySource {
 export function verifyReportRelaySource(
   input: ReportSessionRelayAuthorizationInput,
 ): VerifiedReportRelaySource | { ok: false; status: number; error: string } {
-  const body = input.raw && typeof input.raw === 'object' && !Array.isArray(input.raw)
-    ? input.raw as Record<string, unknown>
-    : undefined;
+  const body = isPlainRecord(input.raw) ? input.raw : undefined;
   if (!body) return { ok: false, status: 400, error: 'bad_json' };
 
-  const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
-  const dispatchRoot = typeof body.dispatchRoot === 'string' ? body.dispatchRoot.trim() : '';
-  const content = typeof body.content === 'string' ? body.content.trim() : '';
+  const rawSessionId = ownRecordValue(body, 'sessionId');
+  const rawDispatchRoot = ownRecordValue(body, 'dispatchRoot');
+  const rawContent = ownRecordValue(body, 'content');
+  const sessionId = typeof rawSessionId === 'string' ? rawSessionId.trim() : '';
+  const dispatchRoot = typeof rawDispatchRoot === 'string' ? rawDispatchRoot.trim() : '';
+  const content = typeof rawContent === 'string' ? rawContent.trim() : '';
   if (!sessionId) return { ok: false, status: 400, error: 'missing_session_id' };
   if (!/^om_[A-Za-z0-9_-]{1,128}$/.test(dispatchRoot)) {
     return { ok: false, status: 400, error: 'bad_dispatch_root' };
   }
   if (!content) return { ok: false, status: 400, error: 'missing_content' };
-  const projectStatus = body.status === undefined ? undefined
-    : body.status === 'pending' || body.status === 'in_progress' || body.status === 'blocked'
-      || body.status === 'completed' || body.status === 'failed'
-      ? body.status
+  if (Buffer.byteLength(content, 'utf8') > REPORT_SESSION_RELAY_MAX_BYTES) {
+    return { ok: false, status: 413, error: 'report_content_too_large' };
+  }
+  const rawStatus = ownRecordValue(body, 'status');
+  const projectStatus = rawStatus === undefined ? undefined
+    : rawStatus === 'pending' || rawStatus === 'in_progress' || rawStatus === 'blocked'
+      || rawStatus === 'completed' || rawStatus === 'failed'
+      ? rawStatus
       : null;
   if (projectStatus === null) return { ok: false, status: 400, error: 'bad_project_status' };
-  const progress = body.progress === undefined ? undefined : body.progress;
+  const rawProgress = ownRecordValue(body, 'progress');
+  const progress = rawProgress === undefined ? undefined : rawProgress;
   if (progress !== undefined && (
     typeof progress !== 'number' || !Number.isInteger(progress) || progress < 0 || progress > 100
   )) return { ok: false, status: 400, error: 'bad_project_progress' };
-  const remaining = typeof body.remaining === 'string' ? body.remaining.trim().slice(0, 300) : undefined;
-  const milestone = typeof body.milestone === 'string' ? body.milestone.trim().slice(0, 300) : undefined;
-  const delivery: ReportDeliveryMode | null = body.delivery === undefined || body.delivery === 'relay'
+  const rawRemaining = ownRecordValue(body, 'remaining');
+  if (rawRemaining !== undefined && typeof rawRemaining !== 'string') {
+    return { ok: false, status: 400, error: 'bad_project_remaining' };
+  }
+  const remaining = typeof rawRemaining === 'string' ? (rawRemaining.trim().slice(0, 300) || undefined) : undefined;
+  const rawMilestone = ownRecordValue(body, 'milestone');
+  if (rawMilestone !== undefined && typeof rawMilestone !== 'string') {
+    return { ok: false, status: 400, error: 'bad_project_milestone' };
+  }
+  const milestone = typeof rawMilestone === 'string' ? (rawMilestone.trim().slice(0, 300) || undefined) : undefined;
+  const rawDelivery = ownRecordValue(body, 'delivery');
+  const delivery: ReportDeliveryMode | null = rawDelivery === undefined || rawDelivery === 'relay'
     ? 'relay'
-    : body.delivery === 'publish' || body.delivery === 'publish-and-relay'
-      ? body.delivery
+    : rawDelivery === 'publish' || rawDelivery === 'publish-and-relay'
+      ? rawDelivery
       : null;
   if (!delivery) return { ok: false, status: 400, error: 'bad_report_delivery' };
-  const publishTo = body.publishTo ?? 'thread';
+  const rawPublishTo = ownRecordValue(body, 'publishTo');
+  const publishTo = rawPublishTo ?? 'thread';
   if (publishTo !== 'thread' && publishTo !== 'chat') return { ok: false, status: 400, error: 'bad_publish_target' };
-  if (delivery === 'relay' && body.publishTo !== undefined) return { ok: false, status: 400, error: 'publish_target_requires_publication' };
-  if (body.relayFallback !== undefined && body.relayFallback !== 'publish') {
+  if (delivery === 'relay' && rawPublishTo !== undefined) return { ok: false, status: 400, error: 'publish_target_requires_publication' };
+  const rawRelayFallback = ownRecordValue(body, 'relayFallback');
+  if (rawRelayFallback !== undefined && rawRelayFallback !== 'publish') {
     return { ok: false, status: 400, error: 'bad_relay_fallback' };
   }
-  if (body.relayFallback !== undefined && delivery !== 'relay') {
+  if (rawRelayFallback !== undefined && delivery !== 'relay') {
     return { ok: false, status: 400, error: 'relay_fallback_requires_relay' };
   }
   const current = input.session;
   if (delivery !== 'relay' && current?.promptInjection === 'none') {
     return { ok: false, status: 409, error: 'report_publication_requires_prompt_injection' };
   }
+  const rawOriginCapability = ownRecordValue(body, 'originCapability');
+  const rawOriginTurnId = ownRecordValue(body, 'originTurnId');
+  const rawOriginDispatchAttempt = ownRecordValue(body, 'originDispatchAttempt');
   const verified = authorizeSessionScopedIpc({
     trustedHost: input.trustedHost,
     sessionExists: !!current && current.sessionId === sessionId,
@@ -221,15 +282,18 @@ export function verifyReportRelaySource(
     allowReceiver: false,
     sessionId,
     ...(current?.liveOrigin ? { liveOrigin: current.liveOrigin } : {}),
-    ...(typeof body.originCapability === 'string'
-      ? { claimedCapability: body.originCapability }
+    ...(typeof rawOriginCapability === 'string'
+      ? { claimedCapability: rawOriginCapability }
       : {}),
-    ...(typeof body.originTurnId === 'string' ? { claimedTurnId: body.originTurnId } : {}),
-    ...(typeof body.originDispatchAttempt === 'number'
-      ? { claimedDispatchAttempt: body.originDispatchAttempt }
+    ...(typeof rawOriginTurnId === 'string' ? { claimedTurnId: rawOriginTurnId } : {}),
+    ...(typeof rawOriginDispatchAttempt === 'number'
+      && Number.isSafeInteger(rawOriginDispatchAttempt)
+      && rawOriginDispatchAttempt >= 0
+      ? { claimedDispatchAttempt: rawOriginDispatchAttempt }
       : {}),
   });
   if (!verified.ok) return { ok: false, status: 403, error: verified.error };
+  if (current?.receiver) return { ok: false, status: 403, error: 'managed_action_required' };
 
   if (!current
     || current.sessionId !== sessionId
@@ -239,8 +303,9 @@ export function verifyReportRelaySource(
     return { ok: false, status: 403, error: 'session_identity_incomplete' };
   }
 
-  if (body.dispatchKickoffId !== undefined && (typeof body.dispatchKickoffId !== 'string'
-    || !/^om_[A-Za-z0-9_-]{1,128}$/.test(body.dispatchKickoffId))) {
+  const rawDispatchKickoffId = ownRecordValue(body, 'dispatchKickoffId');
+  if (rawDispatchKickoffId !== undefined && (typeof rawDispatchKickoffId !== 'string'
+    || !/^om_[A-Za-z0-9_-]{1,128}$/.test(rawDispatchKickoffId))) {
     return { ok: false, status: 400, error: 'bad_dispatch_kickoff' };
   }
   if (current.scope !== 'chat' && current.rootMessageId !== dispatchRoot) {
@@ -249,35 +314,47 @@ export function verifyReportRelaySource(
 
   const live = current.liveOrigin;
   const liveTurnId = live?.turnId;
-  const liveTarget = liveTurnId
-    ? current.replyTargets?.[liveTurnId]
-      ?? (current.currentReplyTarget?.turnId === liveTurnId ? current.currentReplyTarget : undefined)
-    : undefined;
-  const liveRoot = current.scope === 'chat' ? liveTarget?.rootMessageId : current.rootMessageId;
+  const rawLiveTarget = liveTurnId ? ownRecordValue(current.replyTargets, liveTurnId) : undefined;
+  const liveTarget = isPlainRecord(rawLiveTarget)
+    ? rawLiveTarget
+    : (liveTurnId && isPlainRecord(current.currentReplyTarget)
+      && ownRecordValue(current.currentReplyTarget, 'turnId') === liveTurnId
+      ? current.currentReplyTarget
+      : undefined);
+  const liveTargetRoot = liveTarget ? ownRecordValue(liveTarget, 'rootMessageId') : undefined;
+  const liveRoot = current.scope === 'chat'
+    ? (typeof liveTargetRoot === 'string' ? liveTargetRoot : undefined)
+    : current.rootMessageId;
   const kickoff = input.dataDir && current.chatId ? readDispatchReportKickoff({
     dataDir: input.dataDir, secret: input.bindingSecret,
     appId: current.larkAppId, chatId: current.chatId, rootId: dispatchRoot,
   }) : { kind: 'none' as const };
   const stale = { ok: false, status: 403, error: 'turn_provenance_stale' } as const;
-  if (kickoff.kind === 'unavailable' || (body.dispatchKickoffId !== undefined
-    && (kickoff.kind !== 'bound' || kickoff.messageId !== body.dispatchKickoffId))) return stale;
+  if (kickoff.kind === 'unavailable' || (rawDispatchKickoffId !== undefined
+    && (kickoff.kind !== 'bound' || kickoff.messageId !== rawDispatchKickoffId))) return stale;
 
   let provenance: ReportProvenance;
   if (kickoff.kind === 'bound') {
     // A root can be reused. An old command that only names that root must
     // never be interpreted as a report for its replacement.
-    if (kickoff.requiresExact && body.dispatchKickoffId !== kickoff.messageId) return stale;
+    if (kickoff.requiresExact && rawDispatchKickoffId !== kickoff.messageId) return stale;
     if (liveTurnId === kickoff.messageId && liveRoot === dispatchRoot) {
       provenance = { kind: 'live', turnId: liveTurnId, attempt: live?.dispatchAttempt,
         capability: live?.capability, kickoffDeliveryId: kickoff.deliveryId, sourceAppId: kickoff.sourceAppId };
     } else {
       // The signed kickoff names the receiving app/chat/root, not the session.
       // Only this exact session's host-recorded queue commit completes the proof.
-      const receipt = current.dispatchInputReceipts?.[kickoff.messageId];
-      if (current.receiver || receipt?.rootMessageId !== dispatchRoot
-        || !Number.isSafeInteger(receipt.workerGeneration) || (receipt.workerGeneration ?? 0) < 1
-        || !Number.isFinite(Date.parse(receipt.committedAt ?? ''))) return stale;
-      provenance = { kind: 'kickoff', turnId: kickoff.messageId, attempt: receipt.dispatchAttempt,
+      const rawReceipt = ownRecordValue(current.dispatchInputReceipts, kickoff.messageId);
+      const receipt = isPlainRecord(rawReceipt) ? rawReceipt : undefined;
+      const receiptRoot = receipt ? ownRecordValue(receipt, 'rootMessageId') : undefined;
+      const receiptGeneration = receipt ? ownRecordValue(receipt, 'workerGeneration') : undefined;
+      const receiptCommittedAt = receipt ? ownRecordValue(receipt, 'committedAt') : undefined;
+      const receiptAttempt = receipt ? ownRecordValue(receipt, 'dispatchAttempt') : undefined;
+      if (current.receiver || receiptRoot !== dispatchRoot
+        || typeof receiptGeneration !== 'number' || !Number.isSafeInteger(receiptGeneration) || receiptGeneration < 1
+        || typeof receiptCommittedAt !== 'string' || !Number.isFinite(Date.parse(receiptCommittedAt))) return stale;
+      provenance = { kind: 'kickoff', turnId: kickoff.messageId,
+        attempt: typeof receiptAttempt === 'number' ? receiptAttempt : undefined,
         kickoffDeliveryId: kickoff.deliveryId, sourceAppId: kickoff.sourceAppId };
     }
   } else {
@@ -295,8 +372,8 @@ export function verifyReportRelaySource(
     content,
     delivery,
     publishTo,
-    relayFallback: body.relayFallback === 'publish',
-    explicitDispatchRoot: body.explicitDispatchRoot === true,
+    relayFallback: rawRelayFallback === 'publish',
+    explicitDispatchRoot: ownRecordValue(body, 'explicitDispatchRoot') === true,
     ...(projectStatus ? { projectStatus } : {}),
     ...(typeof progress === 'number' ? { progress } : {}),
     ...(remaining !== undefined ? { remaining } : {}),
@@ -313,6 +390,11 @@ export function authorizeReportSessionRelayRequest(
     current, provenance, dispatchRoot, content, delivery, publishTo,
     projectStatus, progress, remaining, milestone,
   } = verified;
+
+  const registryEntry = ownRecordValue(input.registry, dispatchRoot);
+  if (!isPlainRecord(registryEntry)) {
+    return { ok: false, status: 404, error: 'dispatch_target_unavailable' };
+  }
 
   const resolved = resolveVerifiedDispatchReportTarget({
     registry: input.registry,
@@ -340,6 +422,12 @@ export function authorizeReportSessionRelayRequest(
     || attachment.sourceRouteRevision !== current.routeRevision)) {
     return { ok: false, status: 403, error: 'dispatch_attachment_source_mismatch' };
   }
+  if (delivery !== 'publish'
+    && resolved.binding.targetSessionId === current.sessionId
+    && resolved.binding.targetLarkAppId === current.larkAppId) {
+    return { ok: false, status: 409, error: 'report_self_relay_forbidden' };
+  }
+  const replyBinding = ownRecordValue(registryEntry, 'reportBinding') as SignedDispatchReportBinding | undefined;
 
   return {
     ok: true,
@@ -355,8 +443,8 @@ export function authorizeReportSessionRelayRequest(
     sourceName: resolved.binding.sourceName,
     content,
     delivery,
-    ...(resolved.binding.reply && delivery === 'relay' && projectStatus === 'completed'
-      ? { replyBinding: (input.registry[dispatchRoot] as { reportBinding: SignedDispatchReportBinding }).reportBinding } : {}),
+    ...(resolved.binding.reply && delivery === 'relay' && projectStatus === 'completed' && replyBinding
+      ? { replyBinding } : {}),
     ...(verified.relayFallback ? { relayFallback: true as const } : {}),
     ...(delivery !== 'relay' ? {
       publishTo,
@@ -408,7 +496,8 @@ export function classifyUndeliveredReportRelay(result: {
   body: Record<string, unknown>;
 }): UndeliveredReportRelayReason | undefined {
   if (result.status >= 200 && result.status < 300) return undefined;
-  const { error, errorCode } = result.body;
+  const error = ownRecordValue(result.body, 'error');
+  const errorCode = ownRecordValue(result.body, 'errorCode');
   if (error === 'orchestrator_daemon_offline') return 'orchestrator_offline';
   if (typeof error === 'string' && CLOSED_TARGET_RELAY_ERRORS.has(error)) return 'orchestrator_session_closed';
   // Typed /api/trigger rejections from the original or the successor target.
@@ -470,17 +559,17 @@ export function wantsReportRelayFallbackOnMissingTarget(
   raw: unknown,
   evidence: { dispatchKickoffBound: boolean },
 ): boolean {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
-  const body = raw as Record<string, unknown>;
-  return body.relayFallback === 'publish'
-    && (body.explicitDispatchRoot === true || evidence.dispatchKickoffBound);
+  if (!isPlainRecord(raw)) return false;
+  return ownRecordValue(raw, 'relayFallback') === 'publish'
+    && (ownRecordValue(raw, 'explicitDispatchRoot') === true || evidence.dispatchKickoffBound);
 }
 
 export function buildRelayFallbackReportMarkdown(
   reason: UndeliveredReportRelayReason,
   content: string,
 ): string {
-  return `**未送达主编排：${UNDELIVERED_REPORT_RELAY_REASON_TEXT[reason]}**\n\n${content}`;
+  const reasonText = ownRecordValue(UNDELIVERED_REPORT_RELAY_REASON_TEXT, reason) ?? '未知原因';
+  return `**未送达主编排：${reasonText}**\n\n${content}`;
 }
 
 export type ReportRelayFallbackBlockedBy = 'prompt_injection' | 'private_card' | 'no_lark_transport';
@@ -501,16 +590,17 @@ function describeReportFallbackPublicationFailure(error: unknown, blockedBy: unk
 /** One line for the reporting agent: what failed, and whether the report is
  * now visible in the dispatch thread. */
 export function describeReportRelayFallback(raw: unknown): string | undefined {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
-  const fallback = raw as Record<string, unknown>;
-  const reason = typeof fallback.reason === 'string'
-    && Object.hasOwn(UNDELIVERED_REPORT_RELAY_REASON_TEXT, fallback.reason)
-    ? UNDELIVERED_REPORT_RELAY_REASON_TEXT[fallback.reason as UndeliveredReportRelayReason]
-    : typeof fallback.reasonText === 'string' ? fallback.reasonText : undefined;
+  if (!isPlainRecord(raw)) return undefined;
+  const rawReason = ownRecordValue(raw, 'reason');
+  const rawReasonText = ownRecordValue(raw, 'reasonText');
+  const reason = typeof rawReason === 'string'
+    ? ownRecordValue(UNDELIVERED_REPORT_RELAY_REASON_TEXT, rawReason)
+      ?? (typeof rawReasonText === 'string' ? rawReasonText : undefined)
+    : typeof rawReasonText === 'string' ? rawReasonText : undefined;
   const failed = reason ? `回注失败（${reason}）` : '回注失败';
-  return fallback.published === true
+  return ownRecordValue(raw, 'published') === true
     ? `${failed}，已在派单话题可见发布`
-    : `${failed}，未能发布：${describeReportFallbackPublicationFailure(fallback.publicationError, fallback.blockedBy)}`;
+    : `${failed}，未能发布：${describeReportFallbackPublicationFailure(ownRecordValue(raw, 'publicationError'), ownRecordValue(raw, 'blockedBy'))}`;
 }
 
 export function isReportRelayOriginalSessionUnavailable(input: {
@@ -518,32 +608,48 @@ export function isReportRelayOriginalSessionUnavailable(input: {
   body: unknown;
 }): boolean {
   if (input.status !== 404) return false;
-  if (!input.body || typeof input.body !== 'object' || Array.isArray(input.body)) return false;
-  return (input.body as Record<string, unknown>).errorCode === 'session_not_found';
+  if (!isPlainRecord(input.body)) return false;
+  return ownRecordValue(input.body, 'errorCode') === 'session_not_found';
 }
 
 export function resolveReportRelayFallbackTarget(input: {
   originalTarget: { sessionId: string; larkAppId: string; chatId?: string; scope?: 'thread' | 'chat' };
   originalSession?: ReportSessionRelayTargetView;
+  excludeTarget?: { sessionId: string; larkAppId: string };
   sessions: readonly ReportSessionRelayTargetView[];
 }): ReportSessionRelayFallbackDecision {
   const original = input.originalSession;
+  if (original && (
+    original.sessionId !== input.originalTarget.sessionId
+    || original.larkAppId !== input.originalTarget.larkAppId
+  )) {
+    return { ok: false, error: 'fallback_not_applicable' };
+  }
+  const matchingOriginals = input.sessions.filter(session =>
+    session.larkAppId === input.originalTarget.larkAppId
+    && session.sessionId === input.originalTarget.sessionId,
+  );
+  const allOriginalRows = original ? [original, ...matchingOriginals] : matchingOriginals;
   const signedChatId = input.originalTarget.chatId;
-  const recordedChatId = original?.chatId;
+  let recordedChatId: string | undefined;
+  if (!signedChatId) {
+    const distinctChats = new Set<string>();
+    for (const row of allOriginalRows) {
+      if (typeof row.chatId === 'string' && row.chatId.length > 0) distinctChats.add(row.chatId);
+    }
+    if (distinctChats.size === 1) recordedChatId = [...distinctChats][0];
+  }
   const originalChatId = signedChatId ?? recordedChatId;
   // 持久行可以补充旧绑定缺失的 scope/chat，但不能推翻已签字段；原会话实际是
   // thread 时也不能借旧绑定缺少 scope 而落到同群 chat 会话。
-  if (input.originalTarget.scope === 'thread' || original?.scope === 'thread') {
+  if (input.originalTarget.scope === 'thread' || allOriginalRows.some(row => row.scope === 'thread')) {
     return {
       ok: false,
       error: 'fallback_scope_unsupported',
       ...(originalChatId ? { originalChatId } : {}),
     };
   }
-  if (original && original.sessionId !== input.originalTarget.sessionId) {
-    return { ok: false, error: 'fallback_not_applicable' };
-  }
-  if (original && original.status !== 'closed') {
+  if (allOriginalRows.some(row => row.status !== 'closed')) {
     return { ok: false, error: 'original_session_not_closed' };
   }
 
@@ -555,19 +661,26 @@ export function resolveReportRelayFallbackTarget(input: {
   // marker, so a lone live chat row in the same app/chat may still be that
   // receiver. The untrusted envelope prevents privilege escalation, but the
   // receiver may still integrate the report and broadcast a status message.
-  const candidates = input.sessions.filter(session =>
-    session.larkAppId === input.originalTarget.larkAppId
-    && session.sessionId !== input.originalTarget.sessionId
-    && session.chatId === originalChatId
-    && session.scope === 'chat'
-    // /api/sessions projects live DaemonSessions with their screen/runtime
-    // state (starting/working/idle/...), not the persisted literal `active`.
-    // `closed` is historical and `dormant` is a persisted row without a live
-    // daemon session, so neither is a valid retry target.
-    && session.status !== 'closed'
-    && session.status !== 'dormant'
-    && session.status !== undefined,
-  );
+  const exclude = input.excludeTarget;
+  const candidates = input.sessions.filter(session => {
+    const status = typeof session.status === 'string' ? session.status.trim() : '';
+    return typeof session.larkAppId === 'string'
+      && session.larkAppId.trim().length > 0
+      && session.larkAppId === input.originalTarget.larkAppId
+      && typeof session.sessionId === 'string'
+      && session.sessionId.trim().length > 0
+      && session.sessionId !== input.originalTarget.sessionId
+      && (!exclude || session.larkAppId !== exclude.larkAppId || session.sessionId !== exclude.sessionId)
+      && session.chatId === originalChatId
+      && session.scope === 'chat'
+      // /api/sessions projects live DaemonSessions with their screen/runtime
+      // state (starting/working/idle/...), not the persisted literal `active`.
+      // `closed` is historical and `dormant` is a persisted row without a live
+      // daemon session, so neither is a valid retry target.
+      && status.length > 0
+      && status !== 'closed'
+      && status !== 'dormant';
+  });
   if (candidates.length === 0) {
     return {
       ok: false,
@@ -590,7 +703,7 @@ export function resolveReportRelayFallbackTarget(input: {
       sessionId: candidates[0]!.sessionId,
       larkAppId: candidates[0]!.larkAppId,
     },
-    reason: original ? 'original_session_closed' : 'original_session_not_found',
+    reason: allOriginalRows.length > 0 ? 'original_session_closed' : 'original_session_not_found',
     originalChatId,
   };
 }
@@ -646,13 +759,86 @@ interface ReportRelayHttpResponse {
   json(): Promise<unknown>;
 }
 
+async function readJsonRecord(response: ReportRelayHttpResponse): Promise<Record<string, unknown>> {
+  const raw: unknown = await response.json().catch(() => ({}));
+  return isPlainRecord(raw) ? raw : {};
+}
+
+async function safePostProjectUpdate(
+  postProjectUpdate: (target: { larkAppId: string; sessionId: string }) => Promise<{
+    projectSynced: boolean;
+    projectSyncError?: string;
+  }>,
+  target: { larkAppId: string; sessionId: string },
+): Promise<{ projectSynced: boolean; projectSyncError?: string }> {
+  try {
+    return await postProjectUpdate(target);
+  } catch (error) {
+    return {
+      projectSynced: false,
+      projectSyncError: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+export interface RetryAutomaticDispatchReportOptions {
+  signal?: AbortSignal;
+  delaysMs?: readonly number[];
+  shouldRetry?: (error: unknown) => boolean;
+}
+
+const DEFAULT_AUTOMATIC_REPORT_RETRY_DELAYS_MS: readonly number[] = [0, 1000, 5000];
+
+function createRetryAbortError(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) return signal.reason;
+  const error = new Error('automatic dispatch report retry aborted');
+  error.name = 'AbortError';
+  return error;
+}
+
+function waitForRetryDelay(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createRetryAbortError(signal));
+  if (delayMs <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createRetryAbortError(signal!));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /** A separate retry budget for the lead sink; never replay the Lark sink.
  * The caller freezes the entire trigger payload before entering this loop. */
-export async function retryAutomaticDispatchReport(deliver: () => Promise<void>): Promise<void> {
-  for (const delay of [0, 1000, 5000]) {
-    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
-    try { await deliver(); return; }
-    catch (error) { if (delay === 5000) throw error; }
+export async function retryAutomaticDispatchReport(
+  deliver: () => Promise<void>,
+  options?: RetryAutomaticDispatchReportOptions,
+): Promise<void> {
+  const delays = options?.delaysMs ?? DEFAULT_AUTOMATIC_REPORT_RETRY_DELAYS_MS;
+  if (!Array.isArray(delays) || delays.length === 0
+    || delays.some(delay => typeof delay !== 'number' || !Number.isFinite(delay) || delay < 0)) {
+    throw new RangeError('retryAutomaticDispatchReport requires a non-empty array of non-negative finite delays');
+  }
+  const signal = options?.signal;
+  const shouldRetry = options?.shouldRetry;
+  for (let attempt = 0; attempt < delays.length; attempt += 1) {
+    if (signal?.aborted) throw createRetryAbortError(signal);
+    const delay = delays[attempt]!;
+    if (delay > 0) await waitForRetryDelay(delay, signal);
+    if (signal?.aborted) throw createRetryAbortError(signal);
+    try {
+      await deliver();
+      return;
+    } catch (error) {
+      const isLastAttempt = attempt === delays.length - 1;
+      if (isLastAttempt || signal?.aborted || (shouldRetry && !shouldRetry(error))) {
+        throw error;
+      }
+    }
   }
 }
 
@@ -668,18 +854,34 @@ export async function deliverReportSessionRelay(input: {
   }>;
 }): Promise<{ status: number; body: Record<string, unknown> }> {
   const { decision } = input;
-  if (input.beforeWrite) await input.beforeWrite();
   if (decision.replyBinding) {
+    if (input.beforeWrite) await input.beforeWrite();
     const direct = await input.fetchTarget(REPORT_SOURCE_REPLY_ROUTE, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ dispatchRoot: decision.dispatchRoot, binding: decision.replyBinding,
         sourceLarkAppId: decision.source.larkAppId, content: decision.content }),
     });
-    const body = await direct.json().catch(() => ({})) as Record<string, unknown>;
+    const body = await readJsonRecord(direct);
     // 新输入或取消到达后，由原会话处理结果；未知的发布结果不切换出口。
-    if (direct.status !== 409 || body.error !== 'report_reply_source_changed') {
-      const project = direct.ok ? await input.postProjectUpdate(decision.target) : { projectSynced: false };
+    if (direct.status !== 409 || ownRecordValue(body, 'error') !== 'report_reply_source_changed') {
+      const project = direct.ok
+        ? await safePostProjectUpdate(input.postProjectUpdate, decision.target)
+        : { projectSynced: false };
       return { status: direct.status, body: { ...body, reportTarget: decision.target, ...project } };
+    }
+    if (isSelfRelayTarget(decision.source, decision.target)) {
+      return {
+        status: 409,
+        body: { ok: false, error: 'report_self_relay_forbidden', reportTarget: decision.target, projectSynced: false },
+      };
+    }
+    if (input.beforeWrite) await input.beforeWrite();
+  } else {
+    if (isSelfRelayTarget(decision.source, decision.target)) {
+      return {
+        status: 409,
+        body: { ok: false, error: 'report_self_relay_forbidden', reportTarget: decision.target, projectSynced: false },
+      };
     }
     if (input.beforeWrite) await input.beforeWrite();
   }
@@ -688,19 +890,16 @@ export async function deliverReportSessionRelay(input: {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(buildOrchestratorReportTrigger(decision, input.triggerMeta)),
   });
-  const responseBody: unknown = await response.json().catch(() => ({}));
-  const responseRecord = responseBody && typeof responseBody === 'object' && !Array.isArray(responseBody)
-    ? responseBody as Record<string, unknown>
-    : {};
+  const responseRecord = await readJsonRecord(response);
   if (response.ok) {
-    const project = await input.postProjectUpdate(decision.target);
+    const project = await safePostProjectUpdate(input.postProjectUpdate, decision.target);
     return {
       status: response.status,
       body: { ...responseRecord, reportTarget: decision.target, ...project },
     };
   }
 
-  if (!isReportRelayOriginalSessionUnavailable({ status: response.status, body: responseBody })) {
+  if (!isReportRelayOriginalSessionUnavailable({ status: response.status, body: responseRecord })) {
     return {
       status: response.status,
       body: { ...responseRecord, reportTarget: decision.target, projectSynced: false },
@@ -709,11 +908,10 @@ export async function deliverReportSessionRelay(input: {
 
   const sessionsResponse = await input.fetchTarget('/api/sessions', { method: 'GET' });
   const sessionsBody: unknown = await sessionsResponse.json().catch(() => ({}));
+  const rawSessions = isPlainRecord(sessionsBody) ? ownRecordValue(sessionsBody, 'sessions') : undefined;
   if (!sessionsResponse.ok
-    || !sessionsBody
-    || typeof sessionsBody !== 'object'
-    || Array.isArray(sessionsBody)
-    || !Array.isArray((sessionsBody as Record<string, unknown>).sessions)) {
+    || !Array.isArray(rawSessions)
+    || rawSessions.length > MAX_FALLBACK_SESSIONS) {
     return {
       status: 502,
       body: {
@@ -724,25 +922,39 @@ export async function deliverReportSessionRelay(input: {
       },
     };
   }
-  const targetSessions: ReportSessionRelayTargetView[] = ((sessionsBody as Record<string, unknown>).sessions as unknown[])
-    .filter((session): session is Record<string, unknown> =>
-      !!session && typeof session === 'object' && !Array.isArray(session))
+  const targetSessions: ReportSessionRelayTargetView[] = rawSessions
+    .filter((session): session is Record<string, unknown> => isPlainRecord(session))
     .map(session => {
-      const scope = session.scope === 'chat' || session.scope === 'thread'
-        ? session.scope
-        : undefined;
+      const rawSessionId = ownRecordValue(session, 'sessionId');
+      const rawAppId = ownRecordValue(session, 'larkAppId');
+      const rawChatId = ownRecordValue(session, 'chatId');
+      const rawScope = ownRecordValue(session, 'scope');
+      const rawStatus = ownRecordValue(session, 'status');
+      const sessionId = typeof rawSessionId === 'string' ? rawSessionId : '';
+      const status = typeof rawStatus === 'string' ? rawStatus : undefined;
+      const trimmedAppId = typeof rawAppId === 'string' ? rawAppId.trim() : '';
+      // Closed/dormant historical rows for the original target session can omit
+      // larkAppId in /api/sessions. Only backfill those rows; active/other rows
+      // missing larkAppId stay empty so they never spoof same-app candidates.
+      const larkAppId = trimmedAppId
+        || (sessionId === decision.target.sessionId && (status === 'closed' || status === 'dormant')
+          ? decision.target.larkAppId
+          : '');
+      const scope = rawScope === 'chat' || rawScope === 'thread' ? rawScope : undefined;
       return {
-        sessionId: typeof session.sessionId === 'string' ? session.sessionId : '',
-        // Closed/dormant historical rows can miss larkAppId in /api/sessions.
-        // Preserve the signed target app for those rows so same-app fallback
-        // matching stays comparable with current behavior.
-        larkAppId: typeof session.larkAppId === 'string' ? session.larkAppId : decision.target.larkAppId,
-        chatId: typeof session.chatId === 'string' ? session.chatId : undefined,
+        sessionId,
+        larkAppId,
+        chatId: typeof rawChatId === 'string' ? rawChatId : undefined,
         scope,
-        status: typeof session.status === 'string' ? session.status : undefined,
+        status,
       };
     });
-  const originalSession = targetSessions.find(session => session.sessionId === decision.target.sessionId);
+  const originalMatches = targetSessions.filter(session =>
+    session.sessionId === decision.target.sessionId && session.larkAppId === decision.target.larkAppId,
+  );
+  const originalSession = originalMatches.find(session => session.scope === 'thread')
+    ?? originalMatches.find(session => session.status !== 'closed')
+    ?? originalMatches[0];
   const fallback = resolveReportRelayFallbackTarget({
     originalTarget: {
       ...decision.target,
@@ -750,6 +962,10 @@ export async function deliverReportSessionRelay(input: {
       ...(decision.targetScope ? { scope: decision.targetScope } : {}),
     },
     ...(originalSession ? { originalSession } : {}),
+    excludeTarget: {
+      sessionId: decision.source.sessionId,
+      larkAppId: decision.source.larkAppId,
+    },
     sessions: targetSessions,
   });
   if (!fallback.ok) {
@@ -765,6 +981,18 @@ export async function deliverReportSessionRelay(input: {
       },
     };
   }
+  if (isSelfRelayTarget(decision.source, fallback.target)) {
+    return {
+      status: 409,
+      body: {
+        ok: false,
+        error: 'report_self_relay_forbidden',
+        reportTarget: fallback.target,
+        originalReportTarget: decision.target,
+        projectSynced: false,
+      },
+    };
+  }
 
   if (input.beforeWrite) await input.beforeWrite();
   const fallbackResponse = await input.fetchTarget('/api/trigger', {
@@ -772,12 +1000,9 @@ export async function deliverReportSessionRelay(input: {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(buildOrchestratorReportTrigger(decision, input.triggerMeta, fallback.target)),
   });
-  const fallbackBody: unknown = await fallbackResponse.json().catch(() => ({}));
-  const fallbackRecord = fallbackBody && typeof fallbackBody === 'object' && !Array.isArray(fallbackBody)
-    ? fallbackBody as Record<string, unknown>
-    : {};
+  const fallbackRecord = await readJsonRecord(fallbackResponse);
   const project = fallbackResponse.ok
-    ? await input.postProjectUpdate(fallback.target)
+    ? await safePostProjectUpdate(input.postProjectUpdate, fallback.target)
     : { projectSynced: false };
   return {
     status: fallbackResponse.status,
