@@ -704,6 +704,56 @@ describe('topic navigation budgets', () => {
     expect(waitTimeouts[1]).toBe(4_000);
     expect(now).toBeLessThanOrEqual(20_000 + 100);
   });
+
+  it('clamps the topic confirmation poll interval below a sub-three-second remaining budget', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const advance = (ms: number) => { now += ms; };
+    const { page, agent } = budgetPage(() => now, advance);
+    let reloaded = false;
+    let opened = false;
+    const topicTitle = {
+      box: { x: 220, y: 134, width: 330, height: 20 },
+      row: { x: 210, y: 128, width: 380, height: 48 },
+    };
+    const mainRoot = {
+      box: { x: 668, y: 112, width: 1190, height: 20 },
+      row: { x: 640, y: 90, width: 1240, height: 60 },
+    };
+    const header = { x: 680, y: 18, width: 34, height: 20 };
+    page.evaluate = vi.fn(async (fn: unknown) => {
+      if (typeof fn === 'function') return true;
+      const source = String(fn);
+      if (source.includes('data.includes(tag)')) {
+        if (!reloaded) return [];
+        return opened ? [topicTitle, mainRoot] : [topicTitle];
+      }
+      if (source.includes('labels.includes(text)')) return opened ? [header] : [];
+      return [];
+    });
+    page.goto = vi.fn(async () => {
+      reloaded = true;
+      // The late reload leaves 1.5s for click settle and 1.375s for the outer
+      // confirmation, exercising the real final-read path.
+      now = 117_125;
+    });
+    page.url = () => 'about:blank';
+    page.isClosed = () => false;
+    page.mouse.click = vi.fn(async () => { opened = true; });
+    agent.aiWaitFor = vi.fn(async (_prompt: string, opts?: { timeoutMs: number; checkIntervalMs: number }) => {
+      if (opts && opts.checkIntervalMs > opts.timeoutMs) {
+        throw new Error(`wrong config for waitFor: checkIntervalMs=${opts.checkIntervalMs}, timeoutMs=${opts.timeoutMs}`);
+      }
+    });
+
+    await expect(openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 120_000 }))
+      .resolves.toBeUndefined();
+    const options = agent.aiWaitFor.mock.calls[0][1];
+    expect(options.timeoutMs).toBeGreaterThan(0);
+    expect(options.timeoutMs).toBeLessThan(3_000);
+    expect(options.checkIntervalMs).toBeLessThanOrEqual(options.timeoutMs);
+  });
 });
 
 describe('virtualized chat-list scrolling', () => {
