@@ -52,6 +52,7 @@ export const TRACE_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 const MAX_BUNDLE_BYTES = 128 * 1024 * 1024;
 export const MAX_EVENTS_SCAN_BYTES = 32 * 1024 * 1024;
+export const MAX_PROTECTION_SCAN_BYTES = 128 * 1024 * 1024;
 const MAX_HUB_RECORDS = 20_000;
 const MAX_PATH_CHARS = 4096;
 const MAX_TAG_CHARS = 128;
@@ -198,6 +199,7 @@ export interface TraceCommandLimits {
   maxBundleBytes?: number;
   maxIndexBytes?: number;
   maxEventsScanBytes?: number;
+  maxProtectionScanBytes?: number;
   maxHubRecords?: number;
   maxTraceScan?: number;
 }
@@ -1135,6 +1137,7 @@ function readTraceEventsAndMetrics(
   redactor: TraceRedactor | undefined,
   collectEvents: boolean,
   maxEventsScanBytes: number,
+  maxProtectionScanBytes: number,
 ): {
   rawEvents: Array<Record<string, unknown>>;
   eventsTruncated: boolean;
@@ -1262,9 +1265,31 @@ function readTraceEventsAndMetrics(
 
   try {
     const chunk = Buffer.allocUnsafe(EVENT_READ_CHUNK_BYTES);
-    let remainder: Buffer = Buffer.alloc(0);
+    const pendingParts: Buffer[] = [];
+    let pendingBytes = 0;
     let skippingLine = false;
     let totalRead = 0;
+
+    const flushPendingLine = (tailSlice: Buffer, protectionOnly: boolean): void => {
+      const totalLen = pendingBytes + tailSlice.length;
+      if (totalLen > MAX_PROTECTION_EVENT_LINE_BYTES + 1) {
+        pendingParts.length = 0;
+        pendingBytes = 0;
+        if (!protectionOnly) {
+          eventsTruncated = true;
+          metricsPartial = true;
+        }
+        hasProtectedEvent = true;
+        return;
+      }
+      if (tailSlice.length > 0) pendingParts.push(tailSlice);
+      const lineBuf = pendingParts.length === 1 ? pendingParts[0]! : Buffer.concat(pendingParts, totalLen);
+      pendingParts.length = 0;
+      pendingBytes = 0;
+      const end = lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 13 ? lineBuf.length - 1 : lineBuf.length;
+      processLine(lineBuf.subarray(0, end), protectionOnly);
+    };
+
     for (;;) {
       const remainingBudget = maxEventsScanBytes - totalRead;
       if (remainingBudget <= 0) {
@@ -1279,29 +1304,33 @@ function readTraceEventsAndMetrics(
       const count = readSync(fd, chunk, 0, toRead, null);
       if (count <= 0) break;
       totalRead += count;
-      const combined = remainder.length > 0 ? Buffer.concat([remainder, chunk.subarray(0, count)]) : chunk.subarray(0, count);
+      const data = chunk.subarray(0, count);
       let start = 0;
       for (;;) {
-        const nl = combined.indexOf(10, start);
+        const nl = data.indexOf(10, start);
         if (nl === -1) break;
         if (skippingLine) {
           skippingLine = false;
+        } else if (pendingParts.length > 0) {
+          flushPendingLine(data.subarray(start, nl), false);
         } else {
-          const end = nl > start && combined[nl - 1] === 13 ? nl - 1 : nl;
-          processLine(combined.subarray(start, end));
+          const end = nl > start && data[nl - 1] === 13 ? nl - 1 : nl;
+          processLine(data.subarray(start, end), false);
         }
         start = nl + 1;
       }
-      if (skippingLine) {
-        remainder = Buffer.alloc(0);
-      } else {
-        remainder = Buffer.from(combined.subarray(start));
-        if (remainder.length > MAX_PROTECTION_EVENT_LINE_BYTES + 1) {
+      if (!skippingLine && start < data.length) {
+        const remLen = data.length - start;
+        pendingBytes += remLen;
+        if (pendingBytes > MAX_PROTECTION_EVENT_LINE_BYTES + 1) {
           eventsTruncated = true;
           metricsPartial = true;
           hasProtectedEvent = true;
           skippingLine = true;
-          remainder = Buffer.alloc(0);
+          pendingParts.length = 0;
+          pendingBytes = 0;
+        } else {
+          pendingParts.push(Buffer.from(data.subarray(start)));
         }
       }
       if (totalRead >= maxEventsScanBytes && totalRead < stat.size) {
@@ -1311,42 +1340,53 @@ function readTraceEventsAndMetrics(
         break;
       }
     }
-    if (!scanLimitReached && !skippingLine && remainder.length > 0) {
-      const end = remainder[remainder.length - 1] === 13 ? remainder.length - 1 : remainder.length;
-      processLine(remainder.subarray(0, end));
+    if (!scanLimitReached && !skippingLine && pendingBytes > 0) {
+      flushPendingLine(Buffer.alloc(0), false);
     } else if (scanLimitReached && !hasProtectedEvent) {
       // Continue protection-only parsing by complete JSONL lines after the
-      // metrics budget. Valid JSON gets full Unicode and top-level semantics;
-      // malformed/oversized lines use the conservative fallback above.
-      let tailRemainder = remainder;
-      const scanBuf = Buffer.allocUnsafe(EVENT_READ_CHUNK_BYTES);
+      // metrics budget, capped at maxProtectionScanBytes (fail-closed if exceeded).
       for (;;) {
-        const count = readSync(fd, scanBuf, 0, EVENT_READ_CHUNK_BYTES, null);
+        const remainingProtection = maxProtectionScanBytes - totalRead;
+        if (remainingProtection <= 0) {
+          const probe = readSync(fd, chunk, 0, 1, null);
+          if (probe > 0) {
+            hasProtectedEvent = true;
+          }
+          break;
+        }
+        const toRead = Math.min(chunk.length, remainingProtection);
+        const count = readSync(fd, chunk, 0, toRead, null);
         if (count <= 0) break;
-        const combined = tailRemainder.length > 0
-          ? Buffer.concat([tailRemainder, scanBuf.subarray(0, count)])
-          : scanBuf.subarray(0, count);
+        totalRead += count;
+        const data = chunk.subarray(0, count);
         let start = 0;
         for (;;) {
-          const nl = combined.indexOf(10, start);
+          const nl = data.indexOf(10, start);
           if (nl === -1) break;
-          const end = nl > start && combined[nl - 1] === 13 ? nl - 1 : nl;
-          processLine(combined.subarray(start, end), true);
+          if (pendingParts.length > 0) {
+            flushPendingLine(data.subarray(start, nl), true);
+          } else {
+            const end = nl > start && data[nl - 1] === 13 ? nl - 1 : nl;
+            processLine(data.subarray(start, end), true);
+          }
           if (hasProtectedEvent) break;
           start = nl + 1;
         }
         if (hasProtectedEvent) break;
-        tailRemainder = Buffer.from(combined.subarray(start));
-        if (tailRemainder.length > MAX_PROTECTION_EVENT_LINE_BYTES + 1) {
-          hasProtectedEvent = true;
-          break;
+        if (start < data.length) {
+          const remLen = data.length - start;
+          pendingBytes += remLen;
+          if (pendingBytes > MAX_PROTECTION_EVENT_LINE_BYTES + 1) {
+            pendingParts.length = 0;
+            pendingBytes = 0;
+            hasProtectedEvent = true;
+            break;
+          }
+          pendingParts.push(Buffer.from(data.subarray(start)));
         }
       }
-      if (!hasProtectedEvent && tailRemainder.length > 0) {
-        const end = tailRemainder[tailRemainder.length - 1] === 13
-          ? tailRemainder.length - 1
-          : tailRemainder.length;
-        processLine(tailRemainder.subarray(0, end), true);
+      if (!hasProtectedEvent && pendingBytes > 0) {
+        flushPendingLine(Buffer.alloc(0), true);
       }
     }
   } finally {
@@ -1442,6 +1482,7 @@ function loadRawTrace(
   collectFull: boolean,
   protection: HostProtectionContext,
   maxEventsScanBytes: number,
+  maxProtectionScanBytes: number,
   filter?: { mode: TraceModeFilter; sinceMs?: number },
 ): LoadRawTraceResult {
   const metaBytes = readSafeRegularFile(join(traceDir, 'meta.json'), MAX_META_BYTES, traceDir);
@@ -1489,7 +1530,14 @@ function loadRawTrace(
     : undefined;
   if (redactor) redactor.collect(rawMeta);
 
-  const eventScan = readTraceEventsAndMetrics(traceDir, root, redactor, collectFull, maxEventsScanBytes);
+  const eventScan = readTraceEventsAndMetrics(
+    traceDir,
+    root,
+    redactor,
+    collectFull,
+    maxEventsScanBytes,
+    maxProtectionScanBytes,
+  );
   const finalProtection = eventScan.hasProtectedEvent ? protection.classify(rawMeta, true) : preProtection;
   if (collectFull && (finalProtection.state === 'protected' || finalProtection.state === 'unverifiable')) {
     return { kind: 'skipped_protected', state: finalProtection.state };
@@ -1515,17 +1563,25 @@ function loadRawTrace(
   const inputTokens = eventScan.inputTokens ?? summaryTokens.input ?? metaTokens.input;
   const outputTokens = eventScan.outputTokens ?? summaryTokens.output ?? metaTokens.output;
 
+  // The import validator requires non-negative safe integers, so exported
+  // aggregates (per-event token sums, attacker-controlled count fields, and
+  // timestamp spans) must be canonicalized to the same invariant. Saturating at
+  // MAX_SAFE_INTEGER is the explicit partial-metrics semantics: callers see the
+  // cap via metricsPartial instead of an unrepresentable value.
+  const metricSources = [eventScan.toolCallCount, eventScan.errorCount, durationMs, inputTokens, outputTokens];
+  const metricOverflow = metricSources.some(value => typeof value === 'number' && !isNonNegSafeInt(value));
+  const metricsPartial = eventScan.metricsPartial || metricOverflow;
   const metrics: TraceMetrics = {
-    toolCallCount: eventScan.toolCallCount,
-    errorCount: eventScan.errorCount,
-    ...(durationMs !== undefined ? { durationMs } : {}),
-    ...(inputTokens !== undefined ? { inputTokens } : {}),
-    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    toolCallCount: saturateNonNegSafeInt(eventScan.toolCallCount),
+    errorCount: saturateNonNegSafeInt(eventScan.errorCount),
+    ...(durationMs !== undefined ? { durationMs: saturateNonNegSafeInt(durationMs) } : {}),
+    ...(inputTokens !== undefined ? { inputTokens: saturateNonNegSafeInt(inputTokens) } : {}),
+    ...(outputTokens !== undefined ? { outputTokens: saturateNonNegSafeInt(outputTokens) } : {}),
   };
 
   const scanFlags = {
     ...(eventScan.eventsTruncated ? { eventsTruncated: true } : {}),
-    ...(eventScan.metricsPartial ? { metricsPartial: true } : {}),
+    ...(metricsPartial ? { metricsPartial: true } : {}),
     ...(eventScan.invalidEventCount > 0 ? { invalidEventCount: eventScan.invalidEventCount } : {}),
     ...(eventScan.scanLimitReached ? { scanLimitReached: true } : {}),
   };
@@ -1613,7 +1669,7 @@ function loadRawTrace(
     summary,
     events,
     ...(eventsTruncated ? { eventsTruncated: true } : {}),
-    ...(eventScan.metricsPartial ? { metricsPartial: true } : {}),
+    ...(metricsPartial ? { metricsPartial: true } : {}),
     ...(eventScan.invalidEventCount > 0 ? { invalidEventCount: eventScan.invalidEventCount } : {}),
     ...(eventScan.scanLimitReached ? { scanLimitReached: true } : {}),
     metrics,
@@ -1705,6 +1761,20 @@ function isTarGzPath(filePath: string): boolean {
   return lower.endsWith('.tar.gz') || lower.endsWith('.tgz');
 }
 
+function isNonNegSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+// Canonicalizes an aggregated metric to the same non-negative safe-integer
+// invariant validateBundle enforces on import. Non-finite or oversized sums
+// saturate at MAX_SAFE_INTEGER rather than producing a bundle the importer
+// rejects; callers detect saturation via the overflow flag and mark partial.
+function saturateNonNegSafeInt(value: number): number {
+  if (!Number.isFinite(value) || value >= Number.MAX_SAFE_INTEGER) return Number.MAX_SAFE_INTEGER;
+  if (value < 0) return 0;
+  return Math.floor(value);
+}
+
 function isSafeTraceId(value: unknown): value is string {
   return typeof value === 'string' && value !== '.' && value !== '..' && TRACE_ID_PATTERN.test(value);
 }
@@ -1784,7 +1854,14 @@ function validateBundle(
     if (record.invalidEventCount !== undefined && (!Number.isInteger(record.invalidEventCount) || (record.invalidEventCount as number) < 0)) {
       throw new Error(`trace[${i}] invalid invalidEventCount`);
     }
-    if (!isPlainObject(record.metrics) || typeof record.metrics.toolCallCount !== 'number' || typeof record.metrics.errorCount !== 'number') {
+    if (
+      !isPlainObject(record.metrics)
+      || !isNonNegSafeInt(record.metrics.toolCallCount)
+      || !isNonNegSafeInt(record.metrics.errorCount)
+      || (record.metrics.durationMs !== undefined && !isNonNegSafeInt(record.metrics.durationMs))
+      || (record.metrics.inputTokens !== undefined && !isNonNegSafeInt(record.metrics.inputTokens))
+      || (record.metrics.outputTokens !== undefined && !isNonNegSafeInt(record.metrics.outputTokens))
+    ) {
       throw new Error(`trace[${i}] invalid metrics`);
     }
   }
@@ -1913,30 +1990,44 @@ function readHubIndex(
   hubDir: string,
   hubRoot: string,
   maxIndexBytes: number,
-): { entries: Map<string, HubIndexEntry>; hadDuplicatesOrNoise: boolean; exists: boolean } {
+  maxHubRecords = MAX_HUB_RECORDS,
+): { entries: Map<string, HubIndexEntry>; hadDuplicatesOrNoise: boolean; exists: boolean; truncated: boolean } {
   const indexPath = join(hubDir, 'index.jsonl');
   const bytes = readSafeRegularFile(indexPath, maxIndexBytes, hubRoot);
-  if (!bytes) return { entries: new Map(), hadDuplicatesOrNoise: false, exists: false };
+  if (!bytes) return { entries: new Map(), hadDuplicatesOrNoise: false, exists: false, truncated: false };
   const entries = new Map<string, HubIndexEntry>();
   let hadDuplicatesOrNoise = false;
-  for (const line of bytes.toString('utf8').split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = JSON.parse(line);
-      if (!isPlainObject(parsed) || !isSafeTraceId(parsed.traceId)) {
-        hadDuplicatesOrNoise = true;
-        continue;
+  let truncated = false;
+  let start = 0;
+  while (start < bytes.length) {
+    const nl = bytes.indexOf(10, start);
+    const lineEnd = nl === -1 ? bytes.length : nl;
+    const end = lineEnd > start && bytes[lineEnd - 1] === 13 ? lineEnd - 1 : lineEnd;
+    if (end > start) {
+      const line = bytes.subarray(start, end).toString('utf8').trim();
+      if (line) {
+        try {
+          const parsed = JSON.parse(line);
+          assertSafeJsonValue(parsed, 0);
+          if (!isPlainObject(parsed) || !isSafeTraceId(parsed.traceId)) {
+            hadDuplicatesOrNoise = true;
+          } else if (entries.has(parsed.traceId)) {
+            hadDuplicatesOrNoise = true;
+          } else if (entries.size >= maxHubRecords) {
+            truncated = true;
+            break;
+          } else {
+            entries.set(parsed.traceId, stripForbiddenKeys(parsed) as unknown as HubIndexEntry);
+          }
+        } catch {
+          hadDuplicatesOrNoise = true;
+        }
       }
-      if (entries.has(parsed.traceId)) {
-        hadDuplicatesOrNoise = true;
-        continue;
-      }
-      entries.set(parsed.traceId, stripForbiddenKeys(parsed) as unknown as HubIndexEntry);
-    } catch {
-      hadDuplicatesOrNoise = true;
     }
+    if (nl === -1) break;
+    start = nl + 1;
   }
-  return { entries, hadDuplicatesOrNoise, exists: true };
+  return { entries, hadDuplicatesOrNoise, exists: true, truncated };
 }
 
 function reconcileHubIndex(
@@ -1947,16 +2038,16 @@ function reconcileHubIndex(
   maxHubRecords: number,
   fallbackImportedAt: string,
 ): { entries: Map<string, HubIndexEntry>; dirty: boolean; reconciled: number; exists: boolean; diskRecordCount: number } {
-  const index = readHubIndex(anchoredHub.dir, anchoredHub.path, maxIndexBytes);
+  const index = readHubIndex(anchoredHub.dir, anchoredHub.path, maxIndexBytes, maxHubRecords);
   const { ids: diskIds, truncated } = listHubDiskRecordIds(anchoredRecords.dir, maxHubRecords);
   if (truncated) {
     throw new Error(`hub records count exceeds scan limit (${maxHubRecords}); refusing to prune index.jsonl`);
   }
   const diskIdSet = new Set(diskIds);
-  let dirty = index.hadDuplicatesOrNoise;
+  let dirty = index.hadDuplicatesOrNoise || index.truncated;
   let reconciled = 0;
 
-  if (index.hadDuplicatesOrNoise) {
+  if (index.hadDuplicatesOrNoise || index.truncated) {
     index.entries.clear();
   } else {
     for (const id of [...index.entries.keys()]) {
@@ -2058,15 +2149,22 @@ function resolveLimits(limits?: TraceCommandLimits): {
   maxBundleBytes: number;
   maxIndexBytes: number;
   maxEventsScanBytes: number;
+  maxProtectionScanBytes: number;
   maxHubRecords: number;
   maxTraceScan: number;
 } {
   const positive = (value: number | undefined, fallback: number) =>
     typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+  const maxEventsScanBytes = positive(limits?.maxEventsScanBytes, MAX_EVENTS_SCAN_BYTES);
+  const maxProtectionScanBytes = Math.max(
+    maxEventsScanBytes,
+    positive(limits?.maxProtectionScanBytes, MAX_PROTECTION_SCAN_BYTES),
+  );
   return {
     maxBundleBytes: positive(limits?.maxBundleBytes, MAX_BUNDLE_BYTES),
     maxIndexBytes: positive(limits?.maxIndexBytes, MAX_INDEX_BYTES),
-    maxEventsScanBytes: positive(limits?.maxEventsScanBytes, MAX_EVENTS_SCAN_BYTES),
+    maxEventsScanBytes,
+    maxProtectionScanBytes,
     maxHubRecords: positive(limits?.maxHubRecords, MAX_HUB_RECORDS),
     maxTraceScan: positive(limits?.maxTraceScan, MAX_TRACES_SCAN),
   };
@@ -2077,7 +2175,7 @@ function runExport(
   now: Date,
   opts?: Pick<TraceCommandRunOptions, 'salt' | 'dataDir' | 'botsConfigPath' | 'limits'>,
 ): TraceCommandExecutionResult {
-  const { maxBundleBytes, maxEventsScanBytes, maxTraceScan } = resolveLimits(opts?.limits);
+  const { maxBundleBytes, maxEventsScanBytes, maxProtectionScanBytes, maxTraceScan } = resolveLimits(opts?.limits);
   const sourceRoot = ensureSafeDirectory(command.dir, '--dir', false);
   const outPath = prepareSafeOutputFile(command.out);
   const protection = createHostProtectionContext(command.dataDir ?? opts?.dataDir, opts?.botsConfigPath);
@@ -2109,6 +2207,7 @@ function runExport(
         true,
         protection,
         maxEventsScanBytes,
+        maxProtectionScanBytes,
         exportFilter,
       );
       if (loaded.kind === 'filtered') continue;
@@ -2210,19 +2309,30 @@ function runExport(
   return { exitCode: 0, data, output: command.json ? JSON.stringify(data) : text, stream: 'stdout' };
 }
 
+function readAndValidateImportBundle(
+  rawIn: string,
+  maxBundleBytes: number,
+  requireEnvelope: boolean,
+): { bundle: TraceBundleV1; envelopeVerified: boolean } {
+  let input: { path: string; bytes: Buffer } | undefined = readSafeInputFile(rawIn, maxBundleBytes);
+  let jsonBytes: Buffer | undefined = isTarGzPath(input.path)
+    ? extractBundleFromTar(gunzipSync(input.bytes, { maxOutputLength: maxBundleBytes }), maxBundleBytes)
+    : input.bytes;
+  input = undefined;
+  let text: string | undefined = jsonBytes.toString('utf8');
+  jsonBytes = undefined;
+  const parsed = parseJsonStrict(text);
+  text = undefined;
+  return validateBundle(parsed, { requireEnvelope });
+}
+
 function runImport(
   command: Extract<TraceCommand, { action: 'import' }>,
   now: Date,
   opts?: Pick<TraceCommandRunOptions, 'limits'>,
 ): TraceCommandExecutionResult {
   const { maxBundleBytes, maxIndexBytes, maxHubRecords } = resolveLimits(opts?.limits);
-  const { path: inputPath, bytes } = readSafeInputFile(command.input, maxBundleBytes);
-  const jsonBytes = isTarGzPath(inputPath)
-    ? extractBundleFromTar(gunzipSync(bytes, { maxOutputLength: maxBundleBytes }), maxBundleBytes)
-    : bytes;
-  const { bundle, envelopeVerified } = validateBundle(parseJsonStrict(jsonBytes.toString('utf8')), {
-    requireEnvelope: command.verify,
-  });
+  const { bundle, envelopeVerified } = readAndValidateImportBundle(command.input, maxBundleBytes, command.verify);
   const hubRoot = ensureSafeDirectory(command.dir, '--dir', true);
   const recordsDir = ensureSafeDirectory(join(hubRoot, 'records'), 'hub records directory', true);
   if (!isInsideRoot(recordsDir, hubRoot)) {
@@ -2277,6 +2387,17 @@ function runImport(
           toWrite.push({ record, entry: toIndexEntry(record, contributor, bundle.redacted, importedAt) });
         }
 
+        let newUniqueCount = 0;
+        for (const item of toWrite) {
+          if (!entries.has(item.record.traceId)) {
+            newUniqueCount += 1;
+          }
+        }
+        const existingRecordCount = Math.max(entries.size, reconciledState.diskRecordCount);
+        if (existingRecordCount + newUniqueCount > maxHubRecords) {
+          throw new Error(`hub records count would exceed scan limit (${maxHubRecords})`);
+        }
+
         let nextIndexBody = '';
         if (indexDirty || toWrite.length > 0) {
           const candidate = [...entries.values(), ...toWrite.map(item => item.entry)].sort(
@@ -2303,17 +2424,6 @@ function runImport(
             throw new Error(`hub record ${item.record.traceId} exceeds size limit (${maxBundleBytes} bytes)`);
           }
           preparedRecords.push({ item, payload });
-        }
-
-        const newUniqueIds = new Set<string>();
-        for (const { item } of preparedRecords) {
-          if (!entries.has(item.record.traceId)) {
-            newUniqueIds.add(item.record.traceId);
-          }
-        }
-        const existingRecordCount = Math.max(entries.size, reconciledState.diskRecordCount);
-        if (existingRecordCount + newUniqueIds.size > maxHubRecords) {
-          throw new Error(`hub records count would exceed scan limit (${maxHubRecords})`);
         }
 
         for (const { item, payload } of preparedRecords) {
@@ -2398,7 +2508,14 @@ function runStats(
   command: Extract<TraceCommand, { action: 'stats' }>,
   opts?: Pick<TraceCommandRunOptions, 'dataDir' | 'botsConfigPath' | 'limits'>,
 ): TraceCommandExecutionResult {
-  const { maxBundleBytes, maxIndexBytes, maxEventsScanBytes, maxHubRecords, maxTraceScan } = resolveLimits(opts?.limits);
+  const {
+    maxBundleBytes,
+    maxIndexBytes,
+    maxEventsScanBytes,
+    maxProtectionScanBytes,
+    maxHubRecords,
+    maxTraceScan,
+  } = resolveLimits(opts?.limits);
   const root = ensureSafeDirectory(command.dir, '--dir', false);
   const indexStat = tryLstat(join(root, 'index.jsonl'));
   const recordsStat = tryLstat(join(root, 'records'));
@@ -2408,7 +2525,7 @@ function runStats(
   const samples: StatsSample[] = [];
   let verifiedProtectionCount = 0;
   if (isHub) {
-    const index = readHubIndex(root, root, maxIndexBytes);
+    const index = readHubIndex(root, root, maxIndexBytes, maxHubRecords);
     if (recordsStat && !recordsStat.isSymbolicLink() && recordsStat.isDirectory()) {
       const recordsDir = ensureSafeDirectory(join(root, 'records'), 'hub records directory', false);
       if (isInsideRoot(recordsDir, root)) {
@@ -2418,7 +2535,7 @@ function runStats(
         }
         const nowIso = new Date().toISOString();
         for (const id of diskIds) {
-          if (!index.hadDuplicatesOrNoise && index.entries.has(id)) {
+          if (!index.hadDuplicatesOrNoise && !index.truncated && index.entries.has(id)) {
             samples.push(sampleFromRecordLike(index.entries.get(id)! as unknown as Record<string, unknown>, 'anonymous'));
             continue;
           }
@@ -2429,6 +2546,9 @@ function runStats(
         }
       }
     } else if (index.exists) {
+      if (index.truncated) {
+        throw new Error(`hub index records count exceeds scan limit (${maxHubRecords}); cannot compute complete hub stats`);
+      }
       for (const entry of index.entries.values()) {
         samples.push(sampleFromRecordLike(entry as unknown as Record<string, unknown>, 'anonymous'));
       }
@@ -2441,7 +2561,16 @@ function runStats(
     const protection = createHostProtectionContext(command.dataDir ?? opts?.dataDir, opts?.botsConfigPath);
     for (const traceDir of discovery.dirs) {
       try {
-        const loaded = loadRawTrace(traceDir, root, undefined, false, false, protection, maxEventsScanBytes);
+        const loaded = loadRawTrace(
+          traceDir,
+          root,
+          undefined,
+          false,
+          false,
+          protection,
+          maxEventsScanBytes,
+          maxProtectionScanBytes,
+        );
         if (loaded.kind !== 'ok') continue;
         const { record, protectionState } = loaded;
         if (protectionState === 'verified') verifiedProtectionCount += 1;

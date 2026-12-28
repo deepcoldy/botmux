@@ -28,13 +28,23 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  readdirSync,
+  realpathSync,
+  type Stats,
+} from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLockSync } from '../../utils/file-lock.js';
-import { readGrillState, type GrillState, type GrillStatus } from './grill-state.js';
+import { type GrillState, type GrillStatus } from './grill-state.js';
 import { V3_RUN_ENVELOPE_FILE } from './run-envelope.js';
 import { V3FlowSummarySchema } from './flow-summary.js';
 import { isValidRunId } from './ops-projection.js';
@@ -58,9 +68,74 @@ export const WORKFLOW_DRAFT_MAX_ORPHANS = 20;
 export const WORKFLOW_DRAFT_MAX_HANDOFFS = 20;
 /** Bots whose model outcomes a draft remembers (the oldest drop first). */
 export const WORKFLOW_DRAFT_MAX_MODEL_CALL_BOTS = 20;
+/**
+ * Hard byte ceiling for a single draft.json file. The schema bounds UTF-16
+ * characters; CJK text can use three UTF-8 bytes per character and question
+ * options/parameter maps add more, so the ceiling must cover those limits
+ * rather than treating characters as bytes. It still bounds JSON parsing of
+ * tampered files.
+ */
+export const WORKFLOW_DRAFT_MAX_BYTES = 128 * 1024 * 1024;
+/** Entry ceiling for general keyed maps in draft.json. */
+export const WORKFLOW_DRAFT_MAX_RECORD_ENTRIES = 200;
+
+const SPEC_TITLE_MAX_BYTES = 2 * 1024 * 1024;
+const GRILL_STATE_MAX_BYTES = 2 * 1024 * 1024;
+/** Bounded compatibility window for grill files written before the normal cap. */
+const LEGACY_GRILL_STATE_MAX_BYTES = 16 * 1024 * 1024;
+const STREAM_CHUNK_BYTES = 64 * 1024;
 
 const SHA256_RE = /^sha256:[0-9a-f]{64}$/;
-const iso = z.string().min(1).max(64);
+const ISO_8601_RE = /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function parseIsoMs(value: string | undefined): number | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 64) return undefined;
+  if (!ISO_8601_RE.test(value)) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function safeRecord<K extends z.ZodString, V extends z.ZodType>(
+  keySchema: K,
+  valueSchema: V,
+  maxEntries?: number,
+  allowPrototypeKeys = false,
+) {
+  const checkedKey = allowPrototypeKeys ? keySchema : keySchema.refine(
+    (key) => !FORBIDDEN_RECORD_KEYS.has(key),
+    '禁止使用原型链保留键名',
+  );
+  const entriesSchema = z.array(z.tuple([checkedKey, valueSchema]));
+  const boundedEntries = maxEntries === undefined
+    ? entriesSchema
+    : entriesSchema.max(maxEntries, `条目数不能超过 ${maxEntries}`);
+  // z.record accepts but silently drops an own "__proto__" key. Parse entries
+  // instead, then rebuild a null-prototype object so legal DAG ids survive
+  // without dynamic reads ever seeing inherited Object.prototype properties.
+  return z.preprocess((val) => {
+    // The next stage validates entry arrays; a caller-supplied array is not a
+    // dictionary and must not be confused with that internal representation.
+    if (Array.isArray(val)) return undefined;
+    if (!val || typeof val !== 'object') return val;
+    const record = val as Record<string, unknown>;
+    return Object.getOwnPropertyNames(record).map((key) => [key, record[key]]);
+  }, boundedEntries).transform((entries) => {
+    const out = Object.create(null) as Record<z.infer<K>, z.infer<V>>;
+    for (const [rawKey, value] of entries) {
+      // The tuple's key schema is a ZodString; generic optional metadata in
+      // Zod's type cannot express that refinement, so narrow after parsing.
+      const key = rawKey as string;
+      Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
+    }
+    return out;
+  });
+}
+
+const iso = z.string().min(1).max(64).refine(
+  (v) => parseIsoMs(v) !== undefined,
+  '必须是合法的 ISO-8601 时间戳',
+);
 const sha = z.string().regex(SHA256_RE);
 const openId = z.string().regex(/^ou_[A-Za-z0-9_-]{1,128}$/);
 
@@ -181,7 +256,11 @@ const templateRunSchema = z.object({
   displayName: z.string().min(1).max(256),
   /** The template's owner (who saves versions) — not the run's initiator. */
   ownerOpenId: openId,
-  params: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/), z.string().max(WORKFLOW_TEMPLATE_RUN_MAX_PARAM_CHARS)),
+  params: safeRecord(
+    z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/),
+    z.string().max(WORKFLOW_TEMPLATE_RUN_MAX_PARAM_CHARS),
+    WORKFLOW_DRAFT_MAX_RECORD_ENTRIES,
+  ),
   /** The revision declares inputs: its flow carries `${params.…}` markers,
    *  which an ad-hoc run (a swapped bot) could not resolve. */
   hasInputs: z.boolean(),
@@ -245,15 +324,19 @@ const copySchema = z.object({
    *  bots.json, offline, excluded): kept, or — for a bot no longer configured
    *  here — put on the orchestrating bot for now. The page asks for a new
    *  bot; 「确认流程」 waits until each is swapped (or usable again). */
-  needsBot: z.record(z.string().min(1).max(512), z.object({
+  needsBot: safeRecord(z.string().min(1).max(512), z.object({
     larkAppId: z.string().min(1).max(128),
     why: z.string().min(1).max(500),
     /** The bot was not in bots.json: the node is on the orchestrating bot. */
     placeholder: z.literal(true).optional(),
-  }).strict()).optional(),
+  }).strict(), undefined, true).optional(),
   /** Parameters kept from a template (§6: 参数保留为参数); 存为模板 declares
    *  them again, 拉群开始 refuses a flow that still has their markers. */
-  inputs: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/), copyParamSchema).optional(),
+  inputs: safeRecord(
+    z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/),
+    copyParamSchema,
+    WORKFLOW_DRAFT_MAX_RECORD_ENTRIES,
+  ).optional(),
   /** The goal was edited with 「只改文字」 (the flow kept). */
   goalEditedAt: iso.optional(),
 }).strict();
@@ -375,13 +458,13 @@ const launchSchema = z.object({
    *  own app — is recorded as `*Pending`; after, it moves to the side. A grant
    *  whose answer was lost is thus revocable by open_id, also once the
    *  subject has left the group. */
-  grants: z.record(appIdSchema, z.object({
+  grants: safeRecord(appIdSchema, z.object({
     at: iso,
     mainSide: openId.optional(),
     peerSide: openId.optional(),
     mainPending: openId.optional(),
     peerPending: openId.optional(),
-  }).strict()).optional(),
+  }).strict(), WORKFLOW_DRAFT_MAX_RECORD_ENTRIES).optional(),
   commit: z.object({
     at: iso,
     chatId: chatIdSchema,
@@ -465,6 +548,9 @@ const handoffHistorySchema = z.object({
   toAppId: appIdSchema,
   token: z.string().regex(/^[0-9a-f-]{36}$/),
   at: iso,
+  /** Architect attempt existing at this accept boundary; 0 means none.
+   *  Absent only in history written before this identity boundary existed. */
+  architectAttempt: z.number().int().min(0).optional(),
   by: z.object({
     source: initiatorSchema.shape.source,
     fromOpenId: openId,
@@ -500,7 +586,14 @@ export const WorkflowDraftRecordSchema = z.object({
    *  confirmation holds for the revision it was given at only. */
   flowRevision: z.number().int().min(0).optional(),
   /** Per goal node: the executing bot a person chose on the page. */
-  nodeBots: z.record(z.string().min(1).max(512), nodeOverrideSchema).optional(),
+  nodeBots: safeRecord(
+    z.string().min(1).max(512),
+    nodeOverrideSchema,
+    // Node-keyed maps share the draft's byte ceiling; an independent entry
+    // ceiling would reject a DAG that validateDag itself still accepts.
+    undefined,
+    true,
+  ).optional(),
   specConfirmation: specConfirmationSchema.optional(),
   flowConfirmation: flowConfirmationSchema.optional(),
   abandonedAt: iso.optional(),
@@ -521,10 +614,10 @@ export const WorkflowDraftRecordSchema = z.object({
   /** Per bot that orchestrated this draft: its last model call that went
    *  through and its last failure (survives handoffs; the orchestrator
    *  picker's "最近一次调用模型失败" reads it). */
-  modelCalls: z.record(appIdSchema, z.object({
+  modelCalls: safeRecord(appIdSchema, z.object({
     okAt: iso.optional(),
     failure: failureSummarySchema.optional(),
-  }).strict()).optional(),
+  }).strict(), WORKFLOW_DRAFT_MAX_MODEL_CALL_BOTS).optional(),
   handoff: handoffSchema.optional(),
   handoffs: z.array(handoffHistorySchema).max(WORKFLOW_DRAFT_MAX_HANDOFFS).optional(),
 }).strict();
@@ -543,37 +636,249 @@ export class WorkflowDraftBusyError extends Error {
   }
 }
 
+export class WorkflowDraftVersionConflictError extends Error {
+  constructor(
+    public readonly runId: string,
+    public readonly expectedVersion: number,
+    public readonly actualVersion: number | undefined,
+  ) {
+    super(
+      actualVersion === undefined
+        ? `草稿 ${runId} 版本冲突：预期版本 ${expectedVersion}，当前无有效记录`
+        : `草稿 ${runId} 版本冲突：预期版本 ${expectedVersion}，当前磁盘版本 ${actualVersion}`,
+    );
+    this.name = 'WorkflowDraftVersionConflictError';
+  }
+}
+
 const DRAFT_LOCK_WAIT_MS = 2_000;
 
 function draftPath(runDir: string): string {
   return join(runDir, WORKFLOW_DRAFT_FILE);
 }
 
-/** draft.json, or undefined when missing / unreadable / not this schema. */
-export function readWorkflowDraft(runDir: string): WorkflowDraftRecord | undefined {
-  let raw: string;
+function isWithinRealRoot(realPath: string, realRoot: string): boolean {
+  if (realPath === realRoot) return false;
+  const prefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep;
+  return realPath.startsWith(prefix);
+}
+
+function sameInode(left: Pick<Stats, 'dev' | 'ino'>, right: Pick<Stats, 'dev' | 'ino'>): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function isRegularDir(dir: string): boolean {
   try {
-    if (!lstatSync(draftPath(runDir)).isFile()) return undefined;
-    raw = readFileSync(draftPath(runDir), 'utf-8');
+    const st = lstatSync(dir);
+    return st.isDirectory() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    const st = lstatSync(filePath);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+/** Fail-closed existence check via lstat (even dangling symlinks count as present). */
+function pathExistsLstat(filePath: string): boolean {
+  try {
+    lstatSync(filePath);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
+/** Fail-closed existence check for the create-once run marker. */
+export function workflowRunEnvelopeExists(runDir: string): boolean {
+  return pathExistsLstat(join(runDir, V3_RUN_ENVELOPE_FILE));
+}
+
+function assertRegularDir(dir: string): void {
+  let st: Stats;
+  try {
+    st = lstatSync(dir);
+  } catch (err) {
+    throw new Error(`草稿目录不可访问: ${dir}`, { cause: err });
+  }
+  if (!st.isDirectory() || st.isSymbolicLink()) {
+    throw new Error(`草稿目录必须是真实目录，拒绝符号链接或非常规路径: ${dir}`);
+  }
+}
+
+function assertNotSymlinkOrNonRegularFile(filePath: string): Stats | undefined {
+  let st: Stats;
+  try {
+    st = lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw err;
+  }
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error(`草稿文件不是常规文件或为符号链接: ${filePath}`);
+  }
+  return st;
+}
+
+function openReadOnlyNoFollow(filePath: string): number {
+  const posixFlags = process.platform === 'win32'
+    ? 0
+    : (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  return openSync(filePath, constants.O_RDONLY | posixFlags);
+}
+
+function verifyOpenedFileWithinBaseDir(filePath: string, st: Stats, baseDir: string): boolean {
+  if (!isRegularDir(baseDir)) return false;
+  try {
+    const realBase = realpathSync(baseDir);
+    const realFile = realpathSync(filePath);
+    if (!isWithinRealRoot(realFile, realBase)) return false;
+    const realStat = lstatSync(realFile);
+    return realStat.isFile() && !realStat.isSymbolicLink() && sameInode(realStat, st);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Open a regular file without following symlinks (and without blocking on FIFOs),
+ * optionally pin its realpath inside `baseDir`, and read up to `maxBytes`.
+ */
+function readRegularFileBounded(
+  filePath: string,
+  maxBytes: number,
+  baseDir?: string,
+): Buffer | undefined {
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) return undefined;
+  let fd: number;
+  try {
+    fd = openReadOnlyNoFollow(filePath);
   } catch {
     return undefined;
   }
   try {
-    const parsed = WorkflowDraftRecordSchema.safeParse(JSON.parse(raw));
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return undefined;
+    if (baseDir !== undefined && !verifyOpenedFileWithinBaseDir(filePath, st, baseDir)) {
+      return undefined;
+    }
+    const chunks: Buffer[] = [];
+    const scratch = Buffer.allocUnsafe(Math.min(STREAM_CHUNK_BYTES, Math.max(maxBytes + 1, 1)));
+    let total = 0;
+    while (true) {
+      const n = readSync(fd, scratch, 0, scratch.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) return undefined;
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
+  } catch {
+    return undefined;
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+function readWorkflowDraftFile(filePath: string, baseDir?: string): WorkflowDraftRecord | undefined {
+  const buf = readRegularFileBounded(filePath, WORKFLOW_DRAFT_MAX_BYTES, baseDir);
+  if (!buf) return undefined;
+  try {
+    const parsed = WorkflowDraftRecordSchema.safeParse(JSON.parse(buf.toString('utf-8')));
     return parsed.success ? parsed.data : undefined;
   } catch {
     return undefined;
   }
 }
 
-/** Validate then write atomically (0600). Throws on a malformed record. */
-export function writeWorkflowDraft(runDir: string, record: WorkflowDraftRecord): void {
+/** draft.json, or undefined when missing / unreadable / not this schema. */
+export function readWorkflowDraft(runDir: string): WorkflowDraftRecord | undefined {
+  if (!isRegularDir(runDir)) return undefined;
+  return readWorkflowDraftFile(draftPath(runDir), runDir);
+}
+
+/** Validate then write atomically (0600). Throws on a malformed record, symlink
+ *  target, oversized payload, cross-draft overwrite, or version conflict. */
+export function writeWorkflowDraft(
+  runDir: string,
+  record: WorkflowDraftRecord,
+  opts?: { expectedVersion?: number },
+): void {
+  if (opts?.expectedVersion !== undefined) {
+    if (
+      typeof opts.expectedVersion !== 'number'
+      || !Number.isInteger(opts.expectedVersion)
+      || opts.expectedVersion < 0
+    ) {
+      throw new RangeError(`非法的 expectedVersion: ${String(opts.expectedVersion)}`);
+    }
+  }
   const checked = WorkflowDraftRecordSchema.parse(record);
-  atomicWriteFileSync(draftPath(runDir), `${JSON.stringify(checked, null, 2)}\n`, { mode: 0o600 });
+  if (!isValidRunId(checked.runId)) {
+    throw new Error(`非法草稿 runId: ${checked.runId}`);
+  }
+  const payload = `${JSON.stringify(checked, null, 2)}\n`;
+  if (Buffer.byteLength(payload, 'utf-8') > WORKFLOW_DRAFT_MAX_BYTES) {
+    throw new RangeError(`草稿大小超过上限 (${WORKFLOW_DRAFT_MAX_BYTES} 字节)`);
+  }
+  assertRegularDir(runDir);
+  const target = draftPath(runDir);
+  assertNotSymlinkOrNonRegularFile(target);
+
+  atomicWriteFileSync(target, payload, {
+    mode: 0o600,
+    followTargetSymlink: false,
+    preRename: (resolvedTarget) => {
+      assertRegularDir(runDir);
+      const targetStat = assertNotSymlinkOrNonRegularFile(resolvedTarget);
+      if (!targetStat) {
+        if (opts?.expectedVersion !== undefined && opts.expectedVersion !== 0) {
+          throw new WorkflowDraftVersionConflictError(checked.runId, opts.expectedVersion, undefined);
+        }
+        return;
+      }
+      const existing = readWorkflowDraftFile(resolvedTarget);
+      if (!existing) {
+        if (opts?.expectedVersion !== undefined) {
+          throw new WorkflowDraftVersionConflictError(checked.runId, opts.expectedVersion, undefined);
+        }
+        return;
+      }
+      if (existing.runId !== checked.runId) {
+        throw new Error(`拒绝跨草稿覆写：磁盘为 ${existing.runId}，写入为 ${checked.runId}`);
+      }
+      if (checked.version < existing.version) {
+        throw new WorkflowDraftVersionConflictError(
+          checked.runId,
+          opts?.expectedVersion ?? existing.version,
+          existing.version,
+        );
+      }
+      if (opts?.expectedVersion !== undefined) {
+        if (opts.expectedVersion === 0) {
+          throw new WorkflowDraftVersionConflictError(checked.runId, 0, existing.version);
+        }
+        if (existing.version !== opts.expectedVersion || checked.version <= opts.expectedVersion) {
+          throw new WorkflowDraftVersionConflictError(
+            checked.runId,
+            opts.expectedVersion,
+            existing.version,
+          );
+        }
+      }
+    },
+  });
 }
 
 /** The run-scoped draft lock (sync: never hold it across an await). */
 export function withWorkflowDraftLock<T>(runDir: string, runId: string, fn: () => T): T {
+  assertRegularDir(runDir);
   try {
     return withFileLockSync(draftPath(runDir), fn, { maxWaitMs: DRAFT_LOCK_WAIT_MS });
   } catch (err) {
@@ -582,23 +887,63 @@ export function withWorkflowDraftLock<T>(runDir: string, runId: string, fn: () =
   }
 }
 
-/** `sha256:<hex>` of a file's bytes, or undefined when it cannot be read. */
-export function fileSha256(path: string | undefined): `sha256:${string}` | undefined {
+/** `sha256:<hex>` of a regular file's bytes, or undefined when missing, symlinked,
+ *  outside `opts.baseDir`, beyond an explicit `opts.maxBytes`, or unreadable.
+ *  Hashing streams in fixed chunks, so trusted artifacts do not need a whole-file
+ *  byte ceiling to avoid buffering them in memory. */
+export function fileSha256(
+  path: string | undefined,
+  opts?: { baseDir?: string; maxBytes?: number },
+): `sha256:${string}` | undefined {
   if (!path) return undefined;
+  const maxBytes = opts?.maxBytes;
+  if (maxBytes !== undefined && (!Number.isFinite(maxBytes) || maxBytes < 0)) return undefined;
+  let fd: number;
   try {
-    return `sha256:${createHash('sha256').update(readFileSync(path)).digest('hex')}`;
+    fd = openReadOnlyNoFollow(path);
   } catch {
     return undefined;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || (maxBytes !== undefined && st.size > maxBytes)) return undefined;
+    if (opts?.baseDir !== undefined && !verifyOpenedFileWithinBaseDir(path, st, opts.baseDir)) {
+      return undefined;
+    }
+    const hash = createHash('sha256');
+    const buf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES);
+    let total = 0;
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (maxBytes !== undefined && total > maxBytes) return undefined;
+      hash.update(buf.subarray(0, n));
+    }
+    return `sha256:${hash.digest('hex')}`;
+  } catch {
+    return undefined;
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
   }
 }
 
 /** The run dir of `runId` under `baseDir`, or undefined for anything that
- *  is not a plain run id inside it. */
+ *  is not a plain run id inside it (rejecting symlinks and escaped realpaths). */
 export function workflowDraftRunDir(baseDir: string, runId: string): string | undefined {
   if (!isValidRunId(runId)) return undefined;
   const root = resolve(baseDir);
   const dir = resolve(root, runId);
-  if (dir === root || !dir.startsWith(root + sep)) return undefined;
+  if (!isWithinRealRoot(dir, root)) return undefined;
+  try {
+    const st = lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink()) return undefined;
+    const realRoot = realpathSync(root);
+    const realDir = realpathSync(dir);
+    if (!isWithinRealRoot(realDir, realRoot)) return undefined;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
+  }
   return dir;
 }
 
@@ -609,9 +954,10 @@ export function workflowDraftRunDir(baseDir: string, runId: string): string | un
  * run, shown by /api/v3/runs.
  */
 export function isWorkflowDraftDir(runDir: string): boolean {
-  if (!existsSync(draftPath(runDir)) || !existsSync(join(runDir, 'grill.state.json'))) return false;
-  if (existsSync(join(runDir, 'journal.ndjson'))) return false;
-  if (!existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) return true;
+  if (!isRegularDir(runDir)) return false;
+  if (!isRegularFile(draftPath(runDir)) || !isRegularFile(join(runDir, 'grill.state.json'))) return false;
+  if (pathExistsLstat(join(runDir, 'journal.ndjson'))) return false;
+  if (!pathExistsLstat(join(runDir, V3_RUN_ENVELOPE_FILE))) return true;
   // Written by this draft's own launch (possibly before its commit could be
   // recorded): still the draft, 「继续」 finishes it.
   return readWorkflowDraft(runDir)?.launch !== undefined;
@@ -620,7 +966,8 @@ export function isWorkflowDraftDir(runDir: string): boolean {
 /** A draft dir whose 拉群开始 has started the run (routing only: the launch
  *  calls stay answerable, e.g. a second tab's 「继续」). */
 export function isLaunchedWorkflowDraftDir(runDir: string): boolean {
-  if (!existsSync(draftPath(runDir)) || !existsSync(join(runDir, 'grill.state.json'))) return false;
+  if (!isRegularDir(runDir)) return false;
+  if (!isRegularFile(draftPath(runDir)) || !isRegularFile(join(runDir, 'grill.state.json'))) return false;
   return readWorkflowDraft(runDir)?.launch !== undefined;
 }
 
@@ -662,31 +1009,79 @@ export function workflowTemplateRunNeedsConfirmation(draft: Pick<WorkflowDraftRe
 }
 
 /** A template run's flow files are still the prepared revision's. */
-export function templateRunFlowIntact(grill: GrillState, draft: WorkflowDraftRecord): boolean {
+export function templateRunFlowIntact(
+  grill: GrillState,
+  draft: WorkflowDraftRecord,
+  runDir?: string,
+): boolean {
   const template = draft.template;
+  const hashOpts = runDir ? { baseDir: runDir } : undefined;
   return !!template
-    && fileSha256(grill.dagPath) === template.dagSha256
-    && fileSha256(grill.specJsonPath) === template.specSha256;
+    && fileSha256(grill.dagPath, hashOpts) === template.dagSha256
+    && fileSha256(grill.specJsonPath, hashOpts) === template.specSha256;
+}
+
+const BY_GRILL_STATUS: Record<GrillStatus, WorkflowDraftPhase> = {
+  grilling: 'clarifying',
+  spec_ready: 'spec_ready',
+  spec_approved: 'awaiting_architect',
+  architect_running: 'architect_running',
+  dag_ready: 'dag_ready',
+  dag_approved: 'committed',
+};
+
+function isValidGrillState(grill: unknown): grill is GrillState {
+  if (!grill || typeof grill !== 'object' || Array.isArray(grill)) return false;
+  const g = grill as Record<string, unknown>;
+  if (typeof g.runId !== 'string' || !isValidRunId(g.runId)) return false;
+  if (typeof g.status !== 'string' || !Object.hasOwn(BY_GRILL_STATUS, g.status)) return false;
+  if (typeof g.updatedAt !== 'string' || parseIsoMs(g.updatedAt) === undefined) return false;
+  if (typeof g.specJsonPath !== 'string' || g.specJsonPath.length === 0) return false;
+  if (g.dagPath !== undefined && (typeof g.dagPath !== 'string' || g.dagPath.length === 0)) return false;
+  return true;
+}
+
+function readSafeGrillState(runDir: string): GrillState | undefined {
+  const filePath = join(runDir, 'grill.state.json');
+  let buf = readRegularFileBounded(filePath, GRILL_STATE_MAX_BYTES, runDir);
+  if (!buf) {
+    // Grill states written before the normal bound may contain a large problems
+    // list. Keep a bounded 16 MiB compatibility window instead of hiding those
+    // drafts; larger valid or corrupt files remain isolated without full reads.
+    // Both passes retain nofollow / realpath / inode checks. New writes bound
+    // problems in writeGrillState before reaching the disk.
+    try {
+      const st = lstatSync(filePath);
+      if (st.isFile() && !st.isSymbolicLink() && st.size > GRILL_STATE_MAX_BYTES) {
+        buf = readRegularFileBounded(filePath, LEGACY_GRILL_STATE_MAX_BYTES, runDir);
+      }
+    } catch { /* missing or unreadable: isolated below */ }
+  }
+  if (!buf) return undefined;
+  try {
+    const parsed = JSON.parse(buf.toString('utf-8')) as unknown;
+    return isValidGrillState(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export function workflowDraftPhase(
   grill: Pick<GrillState, 'status'>,
   draft: Pick<WorkflowDraftRecord, 'abandonedAt' | 'architect' | 'flowConfirmation' | 'launch'> & Partial<Pick<WorkflowDraftRecord, 'template' | 'nodeBots'>>,
   flowConfirmationValid?: boolean,
+  runCommitted = false,
 ): WorkflowDraftPhase {
   if (draft.abandonedAt) return 'abandoned';
   if (draft.launch?.start) return 'started';
-  if (draft.launch && (draft.launch.commit || grill.status === 'dag_approved')) return 'launching';
+  // run.json is the create-once commit. Once it exists, later mutable config
+  // or confirmation projection drift must not move recovery back to dag_ready.
+  if (draft.launch && (draft.launch.commit || runCommitted || grill.status === 'dag_approved')) return 'launching';
   if (draft.architect?.state === 'running' || grill.status === 'architect_running') return 'architect_running';
-  const byStatus: Record<GrillStatus, WorkflowDraftPhase> = {
-    grilling: 'clarifying',
-    spec_ready: 'spec_ready',
-    spec_approved: 'awaiting_architect',
-    architect_running: 'architect_running',
-    dag_ready: 'dag_ready',
-    dag_approved: 'committed',
-  };
-  const phase = byStatus[grill.status];
+  if (typeof grill.status !== 'string' || !Object.hasOwn(BY_GRILL_STATUS, grill.status)) {
+    throw new Error(`非法 grill 状态: ${String(grill.status)}`);
+  }
+  const phase = BY_GRILL_STATUS[grill.status];
   // A template run that needs no confirmation (I13) stands where a confirmed
   // flow does; `flowConfirmationValid` then says its files are intact.
   const confirmed = draft.template && !workflowTemplateRunNeedsConfirmation(draft) ? true : !!draft.flowConfirmation;
@@ -723,10 +1118,15 @@ export interface WorkflowDraftSummary {
   copiedFrom?: { kind: 'run'; runId: string; unfinished: boolean } | { kind: 'template'; workflowId: string; humanVersion: number; displayName: string };
 }
 
-function specTitle(grill: GrillState): string | undefined {
+function specTitle(grill: GrillState, runDir: string): string | undefined {
+  if (typeof grill.specJsonPath !== 'string' || grill.specJsonPath.length === 0) return undefined;
+  const buf = readRegularFileBounded(grill.specJsonPath, SPEC_TITLE_MAX_BYTES, runDir);
+  if (!buf) return undefined;
   try {
-    const spec = JSON.parse(readFileSync(grill.specJsonPath, 'utf-8')) as { title?: unknown };
-    return typeof spec.title === 'string' && spec.title.trim() ? spec.title.trim().slice(0, 200) : undefined;
+    const spec = JSON.parse(buf.toString('utf-8')) as unknown;
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return undefined;
+    const title = (spec as { title?: unknown }).title;
+    return typeof title === 'string' && title.trim() ? title.trim().slice(0, 200) : undefined;
   } catch {
     return undefined;
   }
@@ -734,32 +1134,48 @@ function specTitle(grill: GrillState): string | undefined {
 
 /** The second confirmation still matches the dag and spec bytes on disk (the
  *  flow summary itself needs bots.json, so only the daemon compares it). */
-export function flowConfirmationMatchesFiles(grill: GrillState, draft: WorkflowDraftRecord): boolean {
-  if (draft.template && !workflowTemplateRunNeedsConfirmation(draft)) return templateRunFlowIntact(grill, draft);
+export function flowConfirmationMatchesFiles(
+  grill: GrillState,
+  draft: WorkflowDraftRecord,
+  runDir?: string,
+): boolean {
+  if (draft.template && !workflowTemplateRunNeedsConfirmation(draft)) {
+    return templateRunFlowIntact(grill, draft, runDir);
+  }
   const confirmation = draft.flowConfirmation;
   if (!confirmation) return false;
+  const hashOpts = runDir ? { baseDir: runDir } : undefined;
   return confirmation.flowRevision === (draft.flowRevision ?? 0)
-    && fileSha256(grill.dagPath) === confirmation.dagSha256
-    && fileSha256(grill.specJsonPath) === confirmation.specSha256;
+    && fileSha256(grill.dagPath, hashOpts) === confirmation.dagSha256
+    && fileSha256(grill.specJsonPath, hashOpts) === confirmation.specSha256;
 }
 
 export function summarizeWorkflowDraft(runDir: string, now: Date = new Date()): WorkflowDraftSummary | undefined {
   if (!isWorkflowDraftDir(runDir)) return undefined;
   const draft = readWorkflowDraft(runDir);
-  const grill = readGrillState(runDir);
+  const grill = readSafeGrillState(runDir);
   if (!draft || !grill || draft.deletedAt || grill.runId !== draft.runId || grill.chatBinding) return undefined;
-  const updatedAt = draft.updatedAt > grill.updatedAt ? draft.updatedAt : grill.updatedAt;
+  const draftUpdatedMs = parseIsoMs(draft.updatedAt);
+  const grillUpdatedMs = parseIsoMs(grill.updatedAt);
+  if (draftUpdatedMs === undefined || grillUpdatedMs === undefined) return undefined;
+  const updatedMs = draftUpdatedMs >= grillUpdatedMs ? draftUpdatedMs : grillUpdatedMs;
+  const updatedAt = draftUpdatedMs >= grillUpdatedMs ? draft.updatedAt : grill.updatedAt;
   return {
     runId: draft.runId,
-    title: specTitle(grill) ?? draft.goal.replace(/\s+/g, ' ').trim().slice(0, 200),
+    title: specTitle(grill, runDir) ?? draft.goal.replace(/\s+/g, ' ').trim().slice(0, 200),
     goal: draft.goal,
     orchestratorAppId: draft.orchestratorAppId,
     initiator: draft.initiator,
-    phase: workflowDraftPhase(grill, draft, flowConfirmationMatchesFiles(grill, draft)),
+    phase: workflowDraftPhase(
+      grill,
+      draft,
+      flowConfirmationMatchesFiles(grill, draft, runDir),
+      workflowRunEnvelopeExists(runDir),
+    ),
     grillStatus: grill.status,
     createdAt: draft.createdAt,
     updatedAt,
-    stale: now.getTime() - Date.parse(updatedAt) >= WORKFLOW_DRAFT_STALE_MS,
+    stale: now.getTime() - updatedMs >= WORKFLOW_DRAFT_STALE_MS,
     ...(draft.template ? { template: { workflowId: draft.template.workflowId, humanVersion: draft.template.humanVersion, displayName: draft.template.displayName } } : {}),
     ...(draft.copy ? { copiedFrom: copiedFromOf(draft.copy) } : {}),
   };
@@ -780,28 +1196,50 @@ export function listWorkflowDraftDirs(baseDir: string, opts: { launched?: boolea
   } catch {
     return [];
   }
-  return entries
-    .filter((entry) => entry.isDirectory() && isValidRunId(entry.name)
-      && (isWorkflowDraftDir(join(baseDir, entry.name)) || (!!opts.launched && isLaunchedWorkflowDraftDir(join(baseDir, entry.name)))))
-    .map((entry) => ({ runId: entry.name, runDir: join(baseDir, entry.name) }));
+  const out: Array<{ runId: string; runDir: string }> = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !isValidRunId(entry.name)) continue;
+    const runDir = workflowDraftRunDir(baseDir, entry.name);
+    if (!runDir) continue;
+    if (!isRegularFile(draftPath(runDir)) || !isRegularFile(join(runDir, 'grill.state.json'))) continue;
+    const hasJournal = pathExistsLstat(join(runDir, 'journal.ndjson'));
+    const hasEnvelope = pathExistsLstat(join(runDir, V3_RUN_ENVELOPE_FILE));
+    const isPlainDraft = !hasJournal && !hasEnvelope;
+    if (isPlainDraft) {
+      out.push({ runId: entry.name, runDir });
+      continue;
+    }
+    if (opts.launched || !hasJournal) {
+      if (readWorkflowDraft(runDir)?.launch !== undefined) {
+        out.push({ runId: entry.name, runDir });
+      }
+    }
+  }
+  return out;
 }
 
 /** Every draft under `baseDir` (newest activity first). */
 export function listWorkflowDrafts(baseDir: string, now: Date = new Date()): WorkflowDraftSummary[] {
-  if (!existsSync(baseDir)) return [];
-  const out: WorkflowDraftSummary[] = [];
   let entries: import('node:fs').Dirent[];
   try {
     entries = readdirSync(baseDir, { withFileTypes: true });
   } catch {
     return [];
   }
+  const out: WorkflowDraftSummary[] = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || !isValidRunId(entry.name)) continue;
-    const summary = summarizeWorkflowDraft(join(baseDir, entry.name), now);
+    const runDir = workflowDraftRunDir(baseDir, entry.name);
+    if (!runDir) continue;
+    const summary = summarizeWorkflowDraft(runDir, now);
     if (summary && summary.runId === entry.name) out.push(summary);
   }
-  return out.sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : a.updatedAt > b.updatedAt ? -1 : 0));
+  return out.sort((a, b) => {
+    const aMs = parseIsoMs(a.updatedAt) ?? Number.NEGATIVE_INFINITY;
+    const bMs = parseIsoMs(b.updatedAt) ?? Number.NEGATIVE_INFINITY;
+    if (aMs !== bMs) return bMs - aMs;
+    return a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0;
+  });
 }
 
 /** The orchestrating bot of a draft, for routing (the Dashboard proxy). */
@@ -820,28 +1258,55 @@ export function workflowDraftOwner(baseDir: string, runId: string): string | und
  * succeeded). Read from the records only — nothing calls a model to find out.
  */
 export function latestModelFailures(records: Iterable<Pick<WorkflowDraftRecord, 'modelCalls'>>): Map<string, WorkflowDraftFailureSummary> {
-  const okAt = new Map<string, string>();
-  const failed = new Map<string, WorkflowDraftFailureSummary>();
+  const okAtMs = new Map<string, number>();
+  const failed = new Map<string, { failure: WorkflowDraftFailureSummary; ms: number }>();
   for (const record of records) {
     for (const [appId, calls] of Object.entries(record.modelCalls ?? {})) {
-      if (calls.okAt && calls.okAt > (okAt.get(appId) ?? '')) okAt.set(appId, calls.okAt);
-      if (calls.failure && calls.failure.at > (failed.get(appId)?.at ?? '')) failed.set(appId, calls.failure);
+      const okMs = parseIsoMs(calls.okAt);
+      if (okMs !== undefined) {
+        const prevOk = okAtMs.get(appId);
+        if (prevOk === undefined || okMs > prevOk) okAtMs.set(appId, okMs);
+      }
+      if (calls.failure) {
+        const failMs = parseIsoMs(calls.failure.at);
+        if (failMs !== undefined) {
+          const prevFail = failed.get(appId);
+          if (prevFail === undefined || failMs > prevFail.ms) {
+            failed.set(appId, { failure: calls.failure, ms: failMs });
+          }
+        }
+      }
     }
   }
-  for (const [appId, failure] of failed) {
-    const ok = okAt.get(appId);
-    if (ok && ok >= failure.at) failed.delete(appId);
+  const result = new Map<string, WorkflowDraftFailureSummary>();
+  for (const [appId, { failure, ms }] of failed) {
+    const ok = okAtMs.get(appId);
+    if (ok === undefined || ok < ms) result.set(appId, failure);
   }
-  return failed;
+  return result;
 }
 
 /** {@link latestModelFailures} over every draft dir under `baseDir` (launched
  *  ones too: their records still hold the outcomes). */
 export function recentModelFailures(baseDir: string): Map<string, WorkflowDraftFailureSummary> {
+  let entries: import('node:fs').Dirent[];
+  try {
+    entries = readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return new Map();
+  }
   const records: WorkflowDraftRecord[] = [];
-  for (const { runDir } of listWorkflowDraftDirs(baseDir, { launched: true })) {
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !isValidRunId(entry.name)) continue;
+    const runDir = workflowDraftRunDir(baseDir, entry.name);
+    if (!runDir) continue;
+    if (!isRegularFile(draftPath(runDir)) || !isRegularFile(join(runDir, 'grill.state.json'))) continue;
     const record = readWorkflowDraft(runDir);
-    if (record?.modelCalls) records.push(record);
+    if (!record || record.runId !== entry.name) continue;
+    const isPlainDraft = !pathExistsLstat(join(runDir, 'journal.ndjson'))
+      && !pathExistsLstat(join(runDir, V3_RUN_ENVELOPE_FILE));
+    if (!isPlainDraft && record.launch === undefined) continue;
+    if (record.modelCalls) records.push(record);
   }
   return latestModelFailures(records);
 }
