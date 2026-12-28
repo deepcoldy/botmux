@@ -121,9 +121,17 @@ export async function openOncallForm(source: OncallGroupSource, operator: NonNul
     throw new Error('转人工配置已变更，请重新打开');
   }
   await assertPrivateOncallCardAccess(source, operator);
+  const forms = new OncallFormStore(config.session.dataDir);
   const existingRequest = new OncallGroupStore(config.session.dataDir).getRequest(source);
   if (existingRequest && existingRequest.status !== 'failed') {
-    throw new Error('表单配置或请求状态已变更，请重新打开入口');
+    const activeDraft = forms.findActiveDraft(source.appId, source, ownerOpenId);
+    const ownPendingSubmission = existingRequest.status === 'pending'
+      && Boolean(existingRequest.attemptId)
+      && typeof activeDraft?.messageId === 'string'
+      && activeDraft.submittingAttemptId === existingRequest.attemptId;
+    if (!ownPendingSubmission) {
+      throw new Error('表单配置或请求状态已变更，请重新打开入口');
+    }
   }
   const client = await import('./client.js');
   const mode = source.privateIntake ? 'p2p' : await client.getChatModeStrict(source.appId, source.chatId);
@@ -138,7 +146,6 @@ export async function openOncallForm(source: OncallGroupSource, operator: NonNul
   const region = getFirstRegionKey(choices);
   const detail = source.privateIntake ? undefined : await getMessageDetail(source.appId, source.questionId);
   const description = source.privateIntake ? '' : parseApiMessage(detail?.items?.[0] ?? detail ?? {}).content;
-  const forms = new OncallFormStore(config.session.dataDir);
   const draft = forms.open({
     appId: source.appId,
     ownerOpenId,
@@ -244,6 +251,15 @@ function recordNativeSubmissionAttempt(
   const duplicate = attempts.find(item => sameSelection(item)
     && item.username === attempt.username && item.typeId === attempt.typeId && item.region === attempt.region
     && item.policyFingerprint === attempt.policyFingerprint && item.forwardMode === attempt.forwardMode);
+  const nextAttemptsFor = (updated: OncallNativeSubmissionAttempt): OncallNativeSubmissionAttempt[] => {
+    // Move a refreshed selection to the end so the cap cannot discard the
+    // attempt that the current card and recovery metadata point to.
+    const rest = duplicate ? attempts.filter(item => item !== duplicate) : attempts;
+    const next = [...rest, updated];
+    return next.length > MAX_NATIVE_SUBMISSION_ATTEMPTS
+      ? next.slice(-MAX_NATIVE_SUBMISSION_ATTEMPTS)
+      : next;
+  };
   if (duplicate?.sidebarLink) {
     // Old private drafts may carry the empty placeholder in the stored link.
     // Keep the issued capability when refreshing the prefill for this selection.
@@ -251,12 +267,9 @@ function recordNativeSubmissionAttempt(
       ...duplicate,
       sidebarLink: { ...duplicate.sidebarLink, href },
     };
-    const nextAttempts = attempts.map(item => (item === duplicate ? refreshed : item));
     draft.nativeSubmission = {
       ...draft.nativeSubmission,
-      attempts: nextAttempts.length > MAX_NATIVE_SUBMISSION_ATTEMPTS
-        ? nextAttempts.slice(-MAX_NATIVE_SUBMISSION_ATTEMPTS)
-        : nextAttempts,
+      attempts: nextAttemptsFor(refreshed),
     };
     return href;
   }
@@ -271,15 +284,11 @@ function recordNativeSubmissionAttempt(
     sidebarLink: { token, href, ...(hosted ? { hostedHref } : {}) },
     ...(hostedSourceLocation ? { hostedSourceLocation } : {}),
   };
-  const nextAttempts = duplicate
-    ? attempts.map(item => (item === duplicate ? issued : item))
-    : [...attempts, issued];
+  const nextAttempts = nextAttemptsFor(issued);
   // Persist the original selection and its capability before exposing the card.
   draft.nativeSubmission = {
     ...draft.nativeSubmission,
-    attempts: nextAttempts.length > MAX_NATIVE_SUBMISSION_ATTEMPTS
-      ? nextAttempts.slice(-MAX_NATIVE_SUBMISSION_ATTEMPTS)
-      : nextAttempts,
+    attempts: nextAttempts,
   };
   return href;
 }
@@ -853,7 +862,15 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
                   }
                   if (current.submittingAttemptId !== attemptId) {
                     if (request.formClosePending) {
-                      store.finish(source, { status: 'failed', formClosePending: false }, attemptId);
+                      // The user has moved to another selection. Publish that
+                      // current draft without writing attempt A's stale error;
+                      // keep the close marker until the card update succeeds.
+                      try {
+                        await writeOncallFormDraft(current, save);
+                        store.finish(source, { status: 'failed', formClosePending: false }, attemptId);
+                      } catch {
+                        /* Leave formClosePending true for recovery. */
+                      }
                     }
                     return;
                   }

@@ -107,6 +107,20 @@ export class OncallFormStore {
       return draft;
     });
   }
+  /** Read the same active draft `open()` would reuse without creating one. */
+  findActiveDraft(appId: string, source: OncallGroupSource, ownerOpenId: string): OncallFormDraft | undefined {
+    const index = this.file('index', appId, source.chatId, source.questionId, ownerOpenId);
+    const legacyIndex = this.file('index', appId, source.sessionId ?? source.questionId, ownerOpenId);
+    const id = this.read<{ id: string }>(index)?.id ?? this.read<{ id: string }>(legacyIndex)?.id;
+    if (!id) return undefined;
+    const draft = this.read<OncallFormDraft>(this.file(appId, id));
+    if (!draft || draft.appId !== appId || draft.ownerOpenId !== ownerOpenId
+      || draft.source.chatId !== source.chatId || draft.source.questionId !== source.questionId
+      || draft.visibility === 'private' || draft.closed
+      || Date.now() - draft.createdAtMs >= FORM_LIFETIME_MS) return undefined;
+    return draft;
+  }
+
   /** An issued capability stays bound to its original selection while the card is active. */
   readNativeSidebarLink(appId: string, id: string, token: string, readPolicy: (appId: string) => OncallGroupPolicy | undefined): string | undefined {
     const draft = this.read<OncallFormDraft>(this.file(appId, id));

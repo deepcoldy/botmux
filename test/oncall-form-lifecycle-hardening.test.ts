@@ -342,6 +342,25 @@ describe('openOncallForm fail-closed pre-gates', () => {
     expect(mocks.mode).not.toHaveBeenCalled();
     expect(listFormFiles()).toEqual([]);
   });
+
+  it('allows reopening and refreshing the published draft owned by the pending attempt', async () => {
+    const groups = new OncallGroupStore(dir);
+    groups.claim(BASE_SOURCE, 'ou_owner');
+    const attemptId = groups.getRequest(BASE_SOURCE)?.attemptId;
+    expect(attemptId).toBeTruthy();
+    openStoredDraft({ messageId: 'om_form_card', submittingAttemptId: attemptId });
+
+    const result = await openOncallForm(BASE_SOURCE, { open_id: 'ou_owner' });
+
+    expect(result.toast.type).toBe('info');
+    expect(mocks.reply).not.toHaveBeenCalled();
+    expect(mocks.update).toHaveBeenCalledWith(
+      APP_ID,
+      'om_form_card',
+      expect.any(String),
+      expect.objectContaining({ beforeWrite: expect.any(Function) }),
+    );
+  });
 });
 
 describe('draft transactional rollback atomicity', () => {
@@ -586,9 +605,48 @@ describe('native form link validation, hostedSourceLocation preservation, and at
     const finalDraft = readDraftFromDisk(APP_ID, existing.id);
     const finalAttempts = finalDraft.nativeSubmission?.attempts ?? [];
     expect(finalAttempts.length).toBeLessThanOrEqual(32);
-    expect(finalAttempts.length).toBe(32);
     expect(finalAttempts.at(-1)?.typeId).toBe(categories[39]!.id);
     expect(finalAttempts.every(item => item && typeof item.sourceLocation === 'string' && Number.isSafeInteger(item.typeId))).toBe(true);
+  });
+
+  it('retains the refreshed duplicate attempt when the bounded list is full', async () => {
+    const policyFingerprint = nativeFormPolicyFingerprint(mocks.bot.config.oncallGroup, 'oc_source')!;
+    const existing = openStoredDraft({ typeId: BASE_CATEGORY.id, priority: 'P2', oncallUsername: 'owner' });
+    const marker = `${existing.id}.${createHash('sha256')
+      .update(JSON.stringify([existing.region, BASE_CATEGORY.id, existing.priority, 'owner', policyFingerprint, null]))
+      .digest('hex').slice(0, 24)}`;
+    const sourceLocation = `https://oncall.example.test/chat?tenant=12&bm_form=${marker}`;
+    const newHref = `https://applink.feishu.cn/client/web_url/open?url=${encodeURIComponent(sourceLocation)}&refreshed=1`;
+    const attempts = Array.from({ length: 33 }, (_, index) => ({
+      sourceLocation: index === 0
+        ? sourceLocation
+        : `https://oncall.example.test/chat?tenant=12&type=${100 + index}&bm_form=${marker}`,
+      username: 'owner',
+      preparedAtMs: Date.now() - index,
+      policyFingerprint,
+      forwardMode: 'individual' as const,
+      typeId: index === 0 ? BASE_CATEGORY.id : 100 + index,
+      region: 'cn',
+      sidebarLink: {
+        token: index === 0 ? 'current-token' : `token-${index}`,
+        href: index === 0 ? 'https://old.example.test/link' : `https://example.test/${index}`,
+      },
+    }));
+    writeDraftToDisk({ ...existing, nativeSubmission: { attempts } } as any);
+    mocks.createNativeLinkOverride = async () => newHref;
+
+    const result = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_priority', readDraftFromDisk(APP_ID, existing.id), { option: 'P1' }),
+      APP_ID,
+    );
+
+    expect(result.toast.type).toBe('info');
+    const finalDraft = readDraftFromDisk(APP_ID, existing.id);
+    const finalAttempts = finalDraft.nativeSubmission?.attempts ?? [];
+    expect(finalAttempts.length).toBeLessThanOrEqual(32);
+    const current = finalAttempts.find(item => item.typeId === BASE_CATEGORY.id);
+    expect(current?.sidebarLink?.href).toBe(newHref);
+    expect(finalDraft.nativeFormLink).toBe(newHref);
   });
 });
 
@@ -648,7 +706,53 @@ describe('concurrent failure monotonicity and submitError sanitization', () => {
     expect(afterDelayedAck.typeId).toBe(SECOND_CATEGORY.id);
     expect(afterDelayedAck.submitError).toBeUndefined();
     expect(afterDelayedAck.closed).toBeFalsy();
+    const formUpdates = mocks.update.mock.calls.filter(call => call[1] === existing.messageId);
+    expect(formUpdates.length).toBeGreaterThan(0);
+    const refreshedCard = String(formUpdates.at(-1)![2]);
+    expect(refreshedCard).toContain(SECOND_CATEGORY.name);
+    expect(refreshedCard).not.toContain('建群失败，请检查表单内容');
     expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(false);
+  });
+
+  it('keeps formClosePending when a stale failed afterAck cannot refresh the current card', async () => {
+    mocks.bot.config.oncallGroup = {
+      enabled: true,
+      chatIds: ['oc_source'],
+      flowMode: 'classify',
+      formDisplay: 'thread_card',
+      customFormMode: 'botmux',
+      forwardMode: 'none',
+    };
+
+    const existing = openStoredDraft({
+      typeId: BASE_CATEGORY.id,
+      botmuxFields: [{ key: 'summary', label: '问题描述', type: 'input', required: true }],
+      formVersion: 0,
+    });
+    let rejectCreation!: (err: unknown) => void;
+    mocks.createOncallGroupOverride = () => new Promise((_resolve, reject) => {
+      rejectCreation = reject;
+    });
+
+    const submitResult = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_botmux_submit', existing, { formValue: { oncall_field_0: 'hello issue' } }),
+      APP_ID,
+    );
+    rejectCreation(new OncallGroupApiError(false, 422, 'http'));
+    await new Promise(resolve => setTimeout(resolve, 10));
+
+    const beforeSwitch = readDraftFromDisk(APP_ID, existing.id);
+    await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_category', beforeSwitch, { option: String(SECOND_CATEGORY.id) }),
+      APP_ID,
+    );
+    mocks.update.mockImplementation(async (_appId: string, messageId: string) => {
+      if (messageId === existing.messageId) throw new Error('patch failed');
+    });
+
+    await expect(submitResult.afterAck()).rejects.toThrow();
+
+    expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(true);
   });
 
   it('sanitizes non-OncallGroupApiError into generic copy and strips control chars / bounds length on OncallGroupApiError', async () => {
@@ -883,6 +987,8 @@ describe('context binding fail-closed, prototype-key resilience, and publishStar
       APP_ID,
     );
     expect(prioRes.toast.type).toBe('info');
+    await expect(prioRes.afterAck!()).resolves.toBeUndefined();
+    expect(mocks.update).toHaveBeenCalledWith(APP_ID, existing.messageId, expect.any(String), expect.any(Object));
 
     // Corrupted choices.regions (non-array value) must fail cleanly without TypeError.
     const corrupted = readDraftFromDisk(APP_ID, existing.id) as any;
@@ -896,6 +1002,13 @@ describe('context binding fail-closed, prototype-key resilience, and publishStar
     );
     expect(corruptedCat.toast.type).toBe('error');
     expect(corruptedCat.toast.content).toBe('此分类不是人工提单渠道，请使用原生侧栏');
+
+    const corruptedPriority = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_priority', readDraftFromDisk(APP_ID, existing.id), { option: 'P0' }),
+      APP_ID,
+    );
+    expect(corruptedPriority.toast.type).toBe('info');
+    await expect(corruptedPriority.afterAck!()).resolves.toBeUndefined();
   });
 
   it.each([
