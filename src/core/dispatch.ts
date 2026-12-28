@@ -1182,25 +1182,39 @@ export function resolveProseBotMentions(input: {
   type MentionCandidate = {
     start: number;
     end: number;
+    matchName: string;
     entry: BotMentionEntry;
     appKey: string;
+    isSelf: boolean;
   };
   const candidates: MentionCandidate[] = [];
   validEntries.forEach((entry, index) => {
-    if (!entry.botName || entry.larkAppId === input.selfAppId) return;
-    const names = eligibleAutoMentionAliases({
-      botName: entry.botName,
-      cliId: entry.cliId ?? undefined,
-      larkAppId: entry.larkAppId ?? undefined,
-      selfAliases,
-      convoBotAppIds: input.convoBotAppIds,
-    });
+    if (!entry.botName) return;
+    const isSelf = entry.larkAppId === input.selfAppId;
+    // Self never emits, but its display name still participates in ambiguity
+    // at the same text position (e.g. Unicode-equivalent self/peer names).
+    const names = isSelf
+      ? [entry.botName]
+      : eligibleAutoMentionAliases({
+          botName: entry.botName,
+          cliId: entry.cliId ?? undefined,
+          larkAppId: entry.larkAppId ?? undefined,
+          selfAliases,
+          convoBotAppIds: input.convoBotAppIds,
+        });
     const appKey = entry.larkAppId ? `app:${entry.larkAppId}` : `anon:${index}`;
     for (const name of names) {
       const pattern = new RegExp(`(?<![A-Za-z0-9_])@${escapeRegExp(name)}(?![\\p{L}\\p{N}_])`, 'giu');
       for (const match of textForBotScan.matchAll(pattern)) {
         const start = match.index ?? 0;
-        candidates.push({ start, end: start + match[0].length, entry, appKey });
+        candidates.push({
+          start,
+          end: start + match[0].length,
+          matchName: name,
+          entry,
+          appKey,
+          isSelf,
+        });
       }
     }
   });
@@ -1213,7 +1227,6 @@ export function resolveProseBotMentions(input: {
   }
 
   const mentioned = new Set(input.alreadyMentioned);
-  const blockedAppKeys = new Set<string>();
   const mentions: Array<Required<OutgoingMention>> = [];
   const unresolved: string[] = [];
   const unresolvedSet = new Set<string>();
@@ -1226,9 +1239,11 @@ export function resolveProseBotMentions(input: {
     const longest = group.filter(candidate => candidate.end === maxEnd);
     const appIds = new Set(longest.map(candidate => candidate.appKey));
     if (appIds.size > 1) {
-      for (const appKey of appIds) blockedAppKeys.add(appKey);
+      // Ambiguity is local to this mention position. Another position can
+      // name the same app by a unique alias and must still resolve.
       for (const candidate of longest) {
-        const name = candidate.entry.botName!;
+        if (candidate.isSelf) continue;
+        const name = candidate.matchName;
         if (!unresolvedSet.has(name)) {
           unresolvedSet.add(name);
           unresolved.push(name);
@@ -1237,12 +1252,11 @@ export function resolveProseBotMentions(input: {
       continue;
     }
 
-    const chosen = longest[0]!.entry;
-    const chosenAppKey = longest[0]!.appKey;
-    if (blockedAppKeys.has(chosenAppKey)) continue;
-    const senderScopedId = readOwnValidMentionOpenId(input.crossRef, chosen.botName!);
+    const chosen = longest[0]!;
+    if (chosen.isSelf) continue;
+    const senderScopedId = readOwnValidMentionOpenId(input.crossRef, chosen.entry.botName!);
     if (!senderScopedId) {
-      const name = chosen.botName!;
+      const name = chosen.matchName;
       if (!unresolvedSet.has(name)) {
         unresolvedSet.add(name);
         unresolved.push(name);
@@ -1250,7 +1264,7 @@ export function resolveProseBotMentions(input: {
       continue;
     }
     if (mentioned.has(senderScopedId)) continue;
-    mentions.push({ open_id: senderScopedId, name: chosen.botName! });
+    mentions.push({ open_id: senderScopedId, name: chosen.entry.botName! });
     mentioned.add(senderScopedId);
   }
   return { mentions, unresolved };

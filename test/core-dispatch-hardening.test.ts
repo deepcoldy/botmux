@@ -234,7 +234,9 @@ describe('prototype key isolation and duplicate botName fail-closed', () => {
       selfAppId: 'cli_self',
       convoBotAppIds: new Set(['cli_same_1']),
     });
-    expect(result.mentions).toEqual([]);
+    // Ambiguity is local to `@Same`; the separate unique `codex` alias still
+    // resolves to the one conversation bot.
+    expect(result.mentions).toEqual([{ open_id: 'ou_same_1', name: 'Same' }]);
     expect(result.unresolved).toEqual(['Same', 'same']);
 
     const exactDup = resolveProseBotMentions({
@@ -333,6 +335,54 @@ describe('prototype key isolation and duplicate botName fail-closed', () => {
     expect(result.mentions).toEqual([]);
     expect(result.unresolved).toContain('Claude-Code');
     expect(result.unresolved).not.toContain('Claude');
+  });
+
+  it.each([
+    '@Shared then @Alpha',
+    '@Alpha then @Shared',
+  ])('keeps ambiguity local to its position for %s', (text) => {
+    const entries = [
+      { larkAppId: 'cli_alpha', botName: 'Alpha', cliId: 'Shared' },
+      { larkAppId: 'cli_shared', botName: 'Shared' },
+    ];
+    const result = resolveProseBotMentions({
+      text,
+      botEntries: entries,
+      crossRef: { Alpha: 'ou_alpha', Shared: 'ou_shared' },
+      selfAppId: 'cli_self',
+      convoBotAppIds: new Set(['cli_alpha']),
+    });
+    expect(result.mentions).toEqual([{ open_id: 'ou_alpha', name: 'Alpha' }]);
+    expect(result.unresolved).toEqual(['Shared']);
+    const inline = applyInlineMentions(text, result.mentions).text;
+    expect(inline).toContain('<at id=ou_alpha></at>');
+    expect(inline).toContain('@Shared');
+  });
+
+  it.each(['@s', '@ſ'])('keeps self in Unicode ambiguity for %s without emitting self', (text) => {
+    const result = resolveProseBotMentions({
+      text,
+      botEntries: [
+        { larkAppId: 'cli_self', botName: 's', cliId: 'self' },
+        { larkAppId: 'cli_peer', botName: 'ſ', cliId: 'peer' },
+      ],
+      crossRef: { 'ſ': 'ou_peer' },
+      selfAppId: 'cli_self',
+      convoBotAppIds: new Set(),
+    });
+    expect(result.mentions).toEqual([]);
+    expect(result.unresolved).toEqual(['ſ']);
+  });
+
+  it('does not report unresolved when only self matches', () => {
+    const result = resolveProseBotMentions({
+      text: '@s',
+      botEntries: [{ larkAppId: 'cli_self', botName: 's', cliId: 'self' }],
+      crossRef: {},
+      selfAppId: 'cli_self',
+      convoBotAppIds: new Set(),
+    });
+    expect(result).toEqual({ mentions: [], unresolved: [] });
   });
 });
 
