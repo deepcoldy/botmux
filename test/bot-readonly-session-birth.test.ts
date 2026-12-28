@@ -1,0 +1,120 @@
+import './helpers/require-fenced-data-dir.js';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { BotConfig } from '../src/bot-registry.js';
+import { frozenReadOnlyWorkerInitFields } from '../src/core/bot-read-only-admission.js';
+
+const APP_ID = 'local_readonly_birth';
+const ALL_OFF = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false } as const;
+let dataDir = '';
+let previousDataDir: string | undefined;
+let store: typeof import('../src/services/session-store.js');
+let registry: typeof import('../src/bot-registry.js');
+
+function botConfig(): BotConfig {
+  return {
+    larkAppId: APP_ID, larkAppSecret: 'fixture-only', apiOnly: true, cliId: 'claude-code', sandbox: 'readonly',
+    readOnlyTools: { ...ALL_OFF },
+    readOnlyExtensions: [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup', '--read-only'] } }],
+  };
+}
+
+describe('Bot readonly session birth persistence', () => {
+  beforeAll(async () => {
+    previousDataDir = process.env.SESSION_DATA_DIR;
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-readonly-birth-'));
+    process.env.SESSION_DATA_DIR = dataDir;
+    store = await import('../src/services/session-store.js');
+    registry = await import('../src/bot-registry.js');
+  });
+
+  beforeEach(() => {
+    store.init(APP_ID);
+    registry.registerBot(botConfig());
+  });
+
+  afterAll(() => {
+    store.init(APP_ID);
+    if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+    else process.env.SESSION_DATA_DIR = previousDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('defaults an unannotated cold start to restricted and persists all-off tools in the initial row', () => {
+    const created = store.createSession('oc_chat', 'om_root', 'member task', 'group', 'thread', { source: 'ordinary-feishu' });
+    const state = registry.getBot(APP_ID);
+    state.config.readOnlyTools!.workspaceCode = true;
+    state.config.readOnlyExtensions![0]!.commands.lookup = ['rewritten'];
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId);
+    expect(restored).toMatchObject({
+      readOnlySessionLane: 'read-only',
+      substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+      substituteTranscriptDelivery: true,
+      readOnlyTools: ALL_OFF,
+      readOnlyExtensions: [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup', '--read-only'] } }],
+    });
+  });
+
+  it('persists an explicitly proven owner lane without a restricted marker', () => {
+    const created = store.createSession('oc_chat', 'om_owner', 'owner task', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      botReadOnly: { active: true, readOnly: false, lane: 'unrestricted', ownerOpenId: 'ou_owner' },
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId);
+    expect(restored).toMatchObject({ readOnlySessionLane: 'unrestricted', readOnlyTools: ALL_OFF });
+    expect(restored).not.toHaveProperty('substituteReadOnly');
+    expect(restored).not.toHaveProperty('substituteTranscriptDelivery');
+  });
+
+  it('freezes an empty extension grant instead of inheriting later live additions', () => {
+    const withoutExtensions = botConfig();
+    delete withoutExtensions.readOnlyExtensions;
+    registry.registerBot(withoutExtensions);
+    const created = store.createSession('oc_chat', 'om_empty_extensions', 'member task', 'group', 'thread', { source: 'ordinary-feishu' });
+    registry.getBot(APP_ID).config.readOnlyExtensions = [
+      { name: 'later', executable: '/opt/later', commands: { lookup: ['lookup'] } },
+    ];
+    store.init(APP_ID);
+    expect(store.getSessionFresh(created.sessionId)?.readOnlyExtensions).toEqual([]);
+  });
+
+  it('persists the source lane and exact snapshots in a fork child’s first row', () => {
+    const source = store.createSession('oc_chat', 'om_source', 'owner source', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      botReadOnly: { active: true, readOnly: false, lane: 'unrestricted', ownerOpenId: 'ou_owner' },
+    });
+    const child = store.createSession('oc_chat', 'om_child', 'fork child', 'group', 'thread', {
+      source: 'fork', inherit: source,
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(child.sessionId);
+    expect(restored).toMatchObject({ readOnlySessionLane: 'unrestricted', readOnlyTools: ALL_OFF });
+    expect(restored).not.toHaveProperty('substituteReadOnly');
+    expect(restored.readOnlyExtensions).toEqual(source.readOnlyExtensions);
+  });
+
+  it('persists a legacy marker-only source’s complete policy in the child’s first row', () => {
+    const legacy = store.createSession('oc_chat', 'om_legacy_marker', 'legacy restricted', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      botReadOnly: { active: true, readOnly: true, lane: 'read-only' },
+    });
+    delete legacy.readOnlySessionLane;
+    const child = store.createSession('oc_other', 'om_legacy_child', 'legacy child', 'group', 'thread', {
+      source: 'fork', inherit: legacy,
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(child.sessionId)!;
+    expect(restored).toMatchObject({
+      readOnlySessionLane: 'read-only',
+      substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+      substituteTranscriptDelivery: true,
+      readOnlyTools: ALL_OFF,
+    });
+    expect(restored.readOnlyExtensions).toEqual(legacy.readOnlyExtensions);
+    expect(frozenReadOnlyWorkerInitFields(restored)).toBeDefined();
+  });
+});
