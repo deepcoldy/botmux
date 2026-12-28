@@ -213,6 +213,33 @@ describe('truncateMarkdown 防 O(N²) DoS、围栏精确闭合与 HTML 块回退
     }
   });
 
+  it('深缩进伪关闭行不被当作围栏闭合：保留围栏正文并补匹配闭合符，而非整段丢弃', () => {
+    // 4 空格缩进的 ``` 是围栏代码正文，不是合法关闭行；切点包含该行时仍应保留前文代码。
+    const src = '```ts\n' + 'a'.repeat(300) + '\n    ```\n' + 'b'.repeat(300);
+    const out = truncateMarkdown(src, 340);
+
+    expect(out.length).toBeLessThanOrEqual(340);
+    expect(out).toContain('a'.repeat(20));
+    expect(out.endsWith('\n```\n\n…')).toBe(true);
+    expect(isTrailingEllipsisParagraph(mdHtml, out)).toBe(true);
+    expect(isTrailingEllipsisParagraph(mdDefault, out)).toBe(true);
+  });
+
+  it('引用块与缩进列表内未闭合围栏补容器前缀闭合符，省略号保持独立段落', () => {
+    const quoteOut = truncateMarkdown(`> \`\`\`ts\n> ${'x'.repeat(300)}`, 240);
+    expect(quoteOut.length).toBeLessThanOrEqual(240);
+    expect(quoteOut).toContain('x'.repeat(20));
+    expect(quoteOut.endsWith('> ```\n\n…')).toBe(true);
+    expect(isTrailingEllipsisParagraph(mdHtml, quoteOut)).toBe(true);
+
+    const listOut = truncateMarkdown(`- item\n\n  \`\`\`ts\n  ${'y'.repeat(300)}`, 240);
+    expect(listOut.length).toBeLessThanOrEqual(240);
+    expect(listOut).toContain('y'.repeat(20));
+    expect(listOut.endsWith('  ```\n\n…')).toBe(true);
+    expect(isTrailingEllipsisParagraph(mdHtml, listOut)).toBe(true);
+    expect(isTrailingEllipsisParagraph(mdDefault, listOut)).toBe(true);
+  });
+
   it('未闭合 HTML 块（<!-- / <pre> 及列表内嵌套）一步回退，不阻塞事件循环、不吞噬省略号且完整保留块前正文', () => {
     const longLead = `${'前文关键结论段落 '.repeat(40).trim()}END_LEAD`;
     const htmlCases = [
