@@ -45506,7 +45506,7 @@ function setupWorkerHandlers(
         if (!outcomeExcluded && !nonLarkFailureHandled && !ordinaryHttpTerminal && !refusalSwitched
           && !refusalReplayBehindNewerTurn) {
           let delivered = false;
-          if (!answered && (
+          if (!answered() && (
             msg.status === 'failed'
             || msg.status === 'cancelled'
             || (msg.status === 'completed' && msg.outputDisposition === 'nothing_to_send')
