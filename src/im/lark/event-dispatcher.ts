@@ -155,6 +155,7 @@ import {
 } from '../../services/personal-substitute-state-store.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
+import { replyP2pDeniedOnce } from '../../services/p2p-denied-reply.js';
 import { beginGrantRequestPreparation, finishGrantRequestPreparation, openPendingMultiIfCurrent, isThrottled, throttleReason, checkNonce, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
 import { resolveGrantApprover, resolveGrantRequestRoute, type GrantRequestRoute } from './grant-owner.js';
 import { localeForBot, t } from '../../i18n/index.js';
@@ -11449,7 +11450,8 @@ export function createLarkEventDispatcherRuntime(
         // 才把申请卡转投 owner 自己的私聊（owner 维度节流），申请人只收到一句中性回执，
         // 授权后重放这条消息；blocked / autoGrantRequestCards=false 仍静默，节流中按真人路径
         // 回一句原因（每张卡一次）。
-        if (getBot(larkAppId).config.grantRequestToOwnerDm === true) {
+        const { grantRequestToOwnerDm, autoGrantRequestCards, p2pDeniedReply } = getBot(larkAppId).config;
+        if (grantRequestToOwnerDm === true && !(autoGrantRequestCards === false && p2pDeniedReply)) {
           if (primary) return ignoredUnsupportedPrimarySideEffect('grant request cards');
           if (data.__durableRecovery?.ingressGap === true) {
             logger.info(`[ingress-gap:${larkAppId}] recovered msg=${messageId} not admitted; no grant request card`);
@@ -11457,6 +11459,15 @@ export function createLarkEventDispatcherRuntime(
           }
           await maybeSendGrantRequestCard(larkAppId, message, chatId, senderOpenId, data, { notifyThrottledRequester: true });
           return;
+        }
+        // 配了 p2pDeniedReply：给对方回这一句（同一个人 24 小时一次），不起会话。bot 发的私聊到不了这里。
+        if (p2pDeniedReply && senderOpenId
+          && evaluateTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId, chatType).reason !== 'blocked') {
+          if (primary) return ignoredUnsupportedPrimarySideEffect('denied DM replies');
+          if (data.__durableRecovery?.ingressGap !== true) {
+            await replyP2pDeniedOnce(larkAppId, senderOpenId, () => replyMessage(larkAppId, messageId, p2pDeniedReply))
+              .catch(err => logger.warn(`[p2p-denied-reply:${larkAppId}] reply to ${senderOpenId.substring(0, 12)} failed: ${err}`));
+          }
         }
         logger.debug(`Ignoring p2p message from non-allowed user: ${senderOpenId}`);
         return;

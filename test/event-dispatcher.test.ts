@@ -429,6 +429,7 @@ import {
 // grant-pending is a real (unmocked) module-level table; reset it per test so the
 // grant-card throttle state never leaks across cases (it backs the @blocked card path).
 import { claimPendingGrant, getPendingGrantLimits, markDenied, _resetForTest as _resetGrantPending } from '../src/im/lark/grant-pending.js';
+import { _resetP2pDeniedReplies } from '../src/services/p2p-denied-reply.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { hasTriggeredMessage } from '../src/services/triggered-message-store.js';
 import { _resetCacheForTest as _resetTriggeredMessagesForTest } from '../src/services/triggered-message-store.js';
@@ -1898,6 +1899,7 @@ function setupBotState(opts?: {
 	  autoStartOnNewTopic?: boolean;
 	  autoGrantRequestCards?: boolean;
 	  grantRequestToOwnerDm?: boolean;
+	  p2pDeniedReply?: string;
 	  grantDefaultDurationMs?: number;
 	  messageListeners?: Record<string, unknown>;
 	  agentAliases?: Array<{ alias: string; agentId: string }>;
@@ -1952,6 +1954,7 @@ function setupBotState(opts?: {
       autoStartOnNewTopic: opts?.autoStartOnNewTopic,
       autoGrantRequestCards: opts?.autoGrantRequestCards,
       grantRequestToOwnerDm: opts?.grantRequestToOwnerDm,
+      p2pDeniedReply: opts?.p2pDeniedReply,
 	      grantDefaultDurationMs: opts?.grantDefaultDurationMs,
 	      messageListeners: opts?.messageListeners,
 	      commandTriggers: opts?.commandTriggers,
@@ -14893,6 +14896,70 @@ describe('im.message.receive_v1 — p2p from a non-allowed user (grantRequestToO
     await capturedHandlers['im.message.receive_v1'](strangerDm('msg-dm-stranger-retry'));
     await flushEventWork();
     expect(mockSendUserMessage).toHaveBeenCalledTimes(2);
+  });
+
+  describe('p2pDeniedReply', () => {
+    const TEXT = '私聊接不了，请到支持群里 @ 我';
+    const replies = () => mockReplyMessage.mock.calls.map((c: any[]) => [c[1], c[2]]);
+    async function start(opts: Parameters<typeof setupBotState>[0], ...events: any[]) {
+      setupBotState({ allowedUsers: [OWNER], p2pDeniedReply: TEXT, ...opts });
+      handlers = makeHandlers();
+      startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+      for (const event of events) {
+        await capturedHandlers['im.message.receive_v1'](event);
+        await flushEventWork();
+      }
+    }
+
+    beforeEach(() => {
+      _resetP2pDeniedReplies();
+      mockReplyMessage.mockReset().mockResolvedValue('om_reply');
+    });
+
+    it('replies once per person, tells nobody else, and never starts a session', async () => {
+      await start({}, strangerDm('om_denied_1'), strangerDm('om_denied_2'));
+      expect(replies()).toEqual([['om_denied_1', TEXT]]);
+      expect(mockSendUserMessage).not.toHaveBeenCalled();
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    });
+
+    it('retries on the next message after a failed send', async () => {
+      mockReplyMessage.mockRejectedValueOnce(new Error('send failed'));
+      await start({}, strangerDm('om_denied_fail'), strangerDm('om_denied_retry'));
+      expect(replies()).toEqual([['om_denied_fail', TEXT], ['om_denied_retry', TEXT]]);
+    });
+
+    it('stays silent for blocked people, bots and recovered old messages', async () => {
+      const fromBot = strangerDm('om_denied_bot');
+      fromBot.sender.sender_type = 'bot';
+      const recovered = { ...strangerDm('om_denied_old'), __durableRecovery: { source: 'lark-history', ingressGap: true } };
+      await start({}, fromBot, recovered);
+      await start({ resolvedBlockedUsers: [STRANGER] }, strangerDm('om_denied_blocked'));
+      expect(mockReplyMessage).not.toHaveBeenCalled();
+    });
+
+    it('does not reply to people who may talk, or to unauthorized @s in a group', async () => {
+      await start({}, makeUserMessageEvent({
+        senderOpenId: OWNER, content: JSON.stringify({ text: '你好' }), messageId: 'om_owner_dm', chatId: 'oc_dm_owner', chatType: 'p2p',
+      }));
+      expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+      mockGetChatMode.mockResolvedValue('group');
+      await start({ autoGrantRequestCards: false }, makeUserMessageEvent({
+        senderOpenId: STRANGER, content: JSON.stringify({ text: '@_bot_a 帮忙' }), messageId: 'om_group_at', chatId: 'oc_group_x', chatType: 'group',
+        mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+      }));
+      expect(replies().filter(([, text]) => text === TEXT)).toEqual([]);
+    });
+
+    it('yields to the forwarded request card, but still replies when request cards are off', async () => {
+      await start({ grantRequestToOwnerDm: true }, strangerDm('om_denied_forward'));
+      expect(mockSendUserMessage).toHaveBeenCalledTimes(1);
+      expect(replies().map(([, text]) => text)).not.toContain(TEXT);
+      mockReplyMessage.mockClear();
+      await start({ grantRequestToOwnerDm: true, autoGrantRequestCards: false }, strangerDm('om_denied_cards_off'));
+      expect(replies()).toEqual([['om_denied_cards_off', TEXT]]);
+    });
   });
 });
 

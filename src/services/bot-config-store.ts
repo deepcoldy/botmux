@@ -128,6 +128,7 @@ import {
   type ZeroPromptCandidateEntry,
 } from './bot-config-invariants.js';
 import { normalizeBotActorOwnerBindings } from '../core/bot-actor-owner-binding.js';
+import { P2P_DENIED_REPLY_MAX_CHARS } from './p2p-denied-reply.js';
 import { bumpPermissionAutoApproveEpoch } from './permission-auto-approve-store.js';
 
 /**
@@ -302,6 +303,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'hideLocalAddresses', configKey: 'hideLocalAddresses', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏开发机地址 on|off（默认 off）：开启后模型回复发到飞书前，由确定性输出策略把开发机文件路径和本机服务地址换成仓库相对引用或「【内部文件】」，卡片按钮指向本机的整条拒发（宿主自己的终端/Dashboard 链接除外）；适合给别人用的 bot，只给自己用、要在回复里看到排障路径的保持 off。回复处理从下一条消息起生效' },
   { key: 'senderTag', configKey: 'senderTag', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '每轮注入 <sender> 发言人标签 on|off（默认 on）：标注本轮是谁在说话（open_id/姓名/邮箱）。关掉后模型看不到发言人身份，多人会话里无法区分谁说的；--mention-back 不受影响（走 daemon 侧独立记录）。代价：/adopt 少一条识别本 bot 自产会话的指纹，dashboard 洞察无法从标签判断发言人类型与 A2A 对方名字' },
   { key: 'restrictGrantCommands', configKey: 'restrictGrantCommands', kind: 'boolean', effect: 'immediate', clearable: false, hint: '被授权人仅能纯对话、拦截斜杠命令 on|off' },
+  { key: 'p2pDeniedReply', configKey: 'p2pDeniedReply', kind: 'string', effect: 'immediate', clearable: true, maxLen: P2P_DENIED_REPLY_MAX_CHARS, hint: `没有对话权限的人私聊时回的一句话（≤${P2P_DENIED_REPLY_MAX_CHARS} 字符，默认不回）：只回话不放行，同一个人 24 小时最多一次；开了 grantRequestToOwnerDm 且未关 autoGrantRequestCards 时以申请回执为准；autoGrantRequestCards=false 时仍回这句；unset 恢复静默` },
   { key: 'grantRequestToOwnerDm', configKey: 'grantRequestToOwnerDm', kind: 'boolean', effect: 'immediate', clearable: false, hint: '授权申请卡转投 owner 私聊 on|off（默认 off）：会话里没有管理员（群里查不到管理员、或私聊被挡）时，申请卡发到主 owner 私聊，申请人只收到中性回执；适合 owner 不进群的用法' },
   { key: 'trustSameOwnerBots', configKey: 'trustSameOwnerBots', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '信任同一 owner 的同机 Bot on|off（默认 on）：本机 bots.json 里管理员都是本 bot 管理员的 bot 可执行管理命令、未认出时也免授权对话，@ 本 bot 时同条消息点名的人自动获本群对话授权（额度/有效期同授权卡）；多一个本 bot 不认的管理员就不受信任；off 则同机 bot 只能对话' },
   { key: 'grantDelegateBots', configKey: 'grantDelegateBots', kind: 'stringList', effect: 'immediate', clearable: true, parseList: parseGrantDelegateBotsInput, hint: '委托授权的外部 bot 名单（发送方在本 bot 视角的 ou_ open_id 或 cli_ app_id，逗号/空格分隔）：名单里的 bot @ 本 bot 时同条消息点名的人自动获本群对话授权（talk-only，额度/有效期同授权卡）；同机 Bot 信任之外的第二条委托来源；unset 清空（默认空，行为与现状一致）' },

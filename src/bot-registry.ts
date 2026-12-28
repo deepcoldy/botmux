@@ -1,3 +1,4 @@
+import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
@@ -2541,6 +2542,12 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * 前提是 autoGrantRequestCards 未关闭。适合关掉 autoInviteOwnerOnGroupAdd、owner 不进群的用法。
    */
   grantRequestToOwnerDm?: boolean;
+  /**
+   * 没有对话权限的真人私聊本 bot 时回的一句话（比如告诉对方去哪个群 @）。未设 = 静默。
+   * 只回话，不放行、不起会话；同一个人 24 小时最多一次。黑名单仍静默；申请卡会转投
+   * owner 私聊时（grantRequestToOwnerDm 且未关 autoGrantRequestCards）以那条回执为准，不再回这句。
+   */
+  p2pDeniedReply?: string;
   /**
    * 信任同一 owner 的同机 Bot。默认开启（undefined = on），只有显式 false 才关。
    * 「同机 Bot」= 本机 bots.json 里登记的另一个 Bot，身份由飞书盖章的 union_id 精确对上；
@@ -6168,6 +6175,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoGrantRequestCards: entry.autoGrantRequestCards === false ? false : undefined,
       // 默认关，只落显式 true。
       grantRequestToOwnerDm: entry.grantRequestToOwnerDm === true || undefined,
+      p2pDeniedReply: normalizeP2pDeniedReply(entry.p2pDeniedReply),
       // 默认开，只落显式 false。
       trustSameOwnerBots: entry.trustSameOwnerBots === false ? false : undefined,
       grantDelegateBots,
