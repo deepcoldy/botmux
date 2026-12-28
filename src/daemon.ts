@@ -3287,6 +3287,9 @@ type VcMeetingDaemonSession = {
   listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
   listenerChatProvisioningPromise?: Promise<void>;
   listenerClosePending?: boolean;
+  listenerCloseAttempts?: number;
+  listenerCloseRetryAtMs?: number;
+  closeRetryTimer?: ReturnType<typeof setTimeout>;
   closePromise?: Promise<void>;
   inviterMembershipPromise?: Promise<void>;
   /** True after this listener bot's own participant_left event. Generic
@@ -17573,7 +17576,9 @@ function resolveVcMeetingPreparation(
 
 function persistVcMeetingRuntimeSession(session: VcMeetingDaemonSession, cfg: VcMeetingAgentConfig): void {
   const listenerChatId = session.listenerChatId ?? configuredVcMeetingListenerChatId(cfg);
-  if (session.ended && !session.consumerClosePhase) return;
+  if (session.ended && !session.consumerClosePhase
+    && !session.listenerClosePending
+    && !session.listenerChatProvisioningPending) return;
   if (!listenerChatId || !session.state.meeting.id) return;
   recordVcMeetingRuntimeSession(config.session.dataDir, {
     larkAppId: session.larkAppId,
@@ -17587,9 +17592,10 @@ function persistVcMeetingRuntimeSession(session: VcMeetingDaemonSession, cfg: Vc
     inviterManagers: session.inviterManagers,
     listenerChatCreatedForMeeting: session.listenerChatCreatedForMeeting,
     listenerChatProvisioningPending: session.listenerChatProvisioningPending === true,
-    ...(session.listenerChatProvisioningPlan
-      ? { listenerChatProvisioningPlan: session.listenerChatProvisioningPlan }
-      : {}),
+    listenerChatProvisioningPlan: session.listenerChatProvisioningPlan,
+    listenerClosePending: session.listenerClosePending === true,
+    listenerCloseAttempts: session.listenerCloseAttempts ?? 0,
+    ...(session.listenerCloseRetryAtMs ? { listenerCloseNextRetryAtMs: session.listenerCloseRetryAtMs } : {}),
     ...(session.consumerMode ? { consumerMode: session.consumerMode } : {}),
     ...(vcMeetingSessionUsesProfileMembers(session, cfg)
       ? { selectedAgents: session.selectedAgents }
@@ -17755,6 +17761,12 @@ function restoreVcMeetingRuntimeSessionRecord(
   session.listenerChatProvisioningPlan = session.listenerChatProvisioningPending
     ? record.listenerChatProvisioningPlan
     : undefined;
+  session.listenerClosePending = record.listenerClosePending === true;
+  session.listenerCloseAttempts = record.listenerCloseAttempts ?? 0;
+  session.listenerCloseRetryAtMs = record.listenerCloseNextRetryAtMs;
+  if (session.listenerClosePending && session.listenerCloseRetryAtMs && session.listenerCloseRetryAtMs > Date.now()) {
+    scheduleVcMeetingListenerCloseRetry(key, cfg, session.listenerCloseAttempts);
+  }
   session.listenerChatId = record.listenerChatId;
   session.state.notificationChatId = record.listenerChatId;
   if (record.attentionTargetOpenId) session.state.attentionTargetOpenId = record.attentionTargetOpenId;
@@ -17948,7 +17960,7 @@ function restoreVcMeetingRuntimeSessionRecord(
           session,
           cfg,
         );
-        if (hasRecentVcMeetingEndedTombstone(key)) {
+        if (hasRecentVcMeetingEndedTombstone(key) || session.listenerClosePending) {
           await closeVcMeetingDaemonSession(key, cfg);
         } else {
           // Provisioning is complete; restore the normal monitoring fast path
@@ -18284,6 +18296,10 @@ function cleanupVcMeetingDaemonSession(session: VcMeetingDaemonSession, reason: 
   clearVcMeetingRestoreTickTimer(session);
   clearVcMeetingConsumerSelectionTimer(session);
   clearVcMeetingConsumerInjectTimer(session);
+  if (session.closeRetryTimer) {
+    clearTimeout(session.closeRetryTimer);
+    session.closeRetryTimer = undefined;
+  }
   clearVcMeetingOutputRequests(session);
   void session.realtimeVoice?.stop(reason).catch(() => { /* ignore best-effort cleanup */ });
 }
@@ -26318,6 +26334,8 @@ function beginVcMeetingDaemonCloseIntent(
 ): number {
   const finalizationDeadlineAt = Date.now() + vcMeetingConsumerCloseHorizonMs();
   session.ended = true;
+  session.listenerClosePending = true;
+  persistVcMeetingRuntimeSession(session, cfg);
   session.consumerCloseResolutionDeadlineAt = undefined;
   session.temporaryInstructionOpenIds = {};
   session.temporaryInstructionUnionIds = {};
@@ -26338,6 +26356,25 @@ function beginVcMeetingDaemonCloseIntent(
   }
   markVcMeetingEnded(key);
   return finalizationDeadlineAt;
+}
+
+const VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as const;
+const VC_MEETING_LISTENER_CLOSE_MAX_ATTEMPTS = VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS.length;
+
+function scheduleVcMeetingListenerCloseRetry(key: string, cfg: VcMeetingAgentConfig, attempt: number): void {
+  const session = vcMeetingSessions.get(key);
+  if (!session || session.listenerClosePending !== true) return;
+  if (session.closeRetryTimer) clearTimeout(session.closeRetryTimer);
+  const delayMs = VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS[
+    Math.min(attempt - 1, VC_MEETING_LISTENER_CLOSE_MAX_ATTEMPTS - 1)
+  ];
+  session.listenerCloseRetryAtMs = Date.now() + delayMs;
+  session.closeRetryTimer = setTimeout(() => {
+    void closeVcMeetingDaemonSession(key, cfg).catch((err) => {
+      logger.warn(`[vc-agent] listener close retry failed ${key}: ${errorMessage(err)}`);
+    });
+  }, delayMs);
+  if (typeof session.closeRetryTimer.unref === 'function') session.closeRetryTimer.unref();
 }
 
 function closeVcMeetingDaemonSession(key: string, cfg: VcMeetingAgentConfig): Promise<void> {
@@ -26417,6 +26454,10 @@ async function closeVcMeetingDaemonSessionOnce(key: string, cfg: VcMeetingAgentC
       }
       // Keep the runtime record and in-memory session for restart/retry; do
       // not treat zero-send as a successful final flush and delete state.
+      session.listenerClosePending = true;
+      session.listenerCloseAttempts = (session.listenerCloseAttempts ?? 0) + 1;
+      persistVcMeetingRuntimeSession(session, cfg);
+      scheduleVcMeetingListenerCloseRetry(key, cfg, session.listenerCloseAttempts);
       return;
     }
   }
@@ -26509,6 +26550,10 @@ async function closeVcMeetingDaemonSessionOnce(key: string, cfg: VcMeetingAgentC
       }
     } else {
       session.listenerClosePending = false;
+      if (session.closeRetryTimer) {
+        clearTimeout(session.closeRetryTimer);
+        session.closeRetryTimer = undefined;
+      }
       removeVcMeetingRuntimeSession(
         config.session.dataDir,
         session.larkAppId,

@@ -91,6 +91,9 @@ export interface VcMeetingRuntimeSessionRecord {
   listenerChatCreatedForMeeting?: boolean;
   listenerChatProvisioningPending?: boolean;
   listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
+  listenerClosePending?: boolean;
+  listenerCloseAttempts?: number;
+  listenerCloseNextRetryAtMs?: number;
   consumerMode?: 'pending' | 'listenOnly' | 'agent';
   selectedAgents: VcMeetingRuntimeSelectedAgent[];
   /** @deprecated Derived only when selectedAgents contains exactly one entry. */
@@ -592,6 +595,9 @@ function hasValidCurrentOptionalFields(r: Record<string, unknown>): boolean {
   if (hasOwnField(r, 'listenerChatCreatedForMeeting') && typeof r.listenerChatCreatedForMeeting !== 'boolean') return false;
   if (hasOwnField(r, 'listenerChatProvisioningPending') && typeof r.listenerChatProvisioningPending !== 'boolean') return false;
   if (hasOwnField(r, 'listenerChatProvisioningPlan') && !isValidProvisioningPlan(r.listenerChatProvisioningPlan)) return false;
+  if (hasOwnField(r, 'listenerClosePending') && typeof r.listenerClosePending !== 'boolean') return false;
+  if (hasOwnField(r, 'listenerCloseAttempts') && (typeof r.listenerCloseAttempts !== 'number' || !Number.isInteger(r.listenerCloseAttempts) || r.listenerCloseAttempts < 0)) return false;
+  if (hasOwnField(r, 'listenerCloseNextRetryAtMs') && (typeof r.listenerCloseNextRetryAtMs !== 'number' || !Number.isInteger(r.listenerCloseNextRetryAtMs) || r.listenerCloseNextRetryAtMs < 0)) return false;
   for (const key of ['temporaryInstructionOpenIds', 'temporaryInstructionUnionIds'] as const) {
     if (hasOwnField(r, key) && !isCanonicalStoredIdList(r[key])) return false;
   }
@@ -678,6 +684,11 @@ function normalizeRecord(value: unknown): VcMeetingRuntimeSessionRecord | undefi
           };
         })()
       : {}),
+    ...(typeof r.listenerClosePending === 'boolean' ? { listenerClosePending: r.listenerClosePending } : {}),
+    ...(typeof r.listenerCloseAttempts === 'number' && Number.isInteger(r.listenerCloseAttempts)
+      ? { listenerCloseAttempts: r.listenerCloseAttempts } : {}),
+    ...(typeof r.listenerCloseNextRetryAtMs === 'number' && Number.isInteger(r.listenerCloseNextRetryAtMs)
+      ? { listenerCloseNextRetryAtMs: r.listenerCloseNextRetryAtMs } : {}),
     ...(typeof r.attentionTargetOpenId === 'string' && r.attentionTargetOpenId.trim()
       ? { attentionTargetOpenId: r.attentionTargetOpenId.trim() }
       : {}),
@@ -912,6 +923,9 @@ export function recordVcMeetingRuntimeSession(
     listenerChatCreatedForMeeting?: boolean;
     listenerChatProvisioningPending?: boolean;
   listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
+  listenerClosePending?: boolean;
+  listenerCloseAttempts?: number;
+  listenerCloseNextRetryAtMs?: number;
     consumerMode?: 'pending' | 'listenOnly' | 'agent';
     selectedAgents?: VcMeetingRuntimeSelectedAgent[];
     /** @deprecated Use selectedAgents. Accepted for the P0 daemon writer. */
@@ -990,6 +1004,15 @@ export function recordVcMeetingRuntimeSession(
         : (prior?.listenerChatProvisioningPlan !== undefined
           ? { listenerChatProvisioningPlan: prior.listenerChatProvisioningPlan }
           : {})),
+      ...(input.listenerClosePending !== undefined
+        ? { listenerClosePending: input.listenerClosePending }
+        : (prior?.listenerClosePending !== undefined ? { listenerClosePending: prior.listenerClosePending } : {})),
+      ...(input.listenerCloseAttempts !== undefined
+        ? { listenerCloseAttempts: input.listenerCloseAttempts }
+        : (prior?.listenerCloseAttempts !== undefined ? { listenerCloseAttempts: prior.listenerCloseAttempts } : {})),
+      ...(input.listenerCloseNextRetryAtMs !== undefined
+        ? { listenerCloseNextRetryAtMs: input.listenerCloseNextRetryAtMs }
+        : (prior?.listenerCloseNextRetryAtMs !== undefined ? { listenerCloseNextRetryAtMs: prior.listenerCloseNextRetryAtMs } : {})),
       ...(input.attentionTargetOpenId ? { attentionTargetOpenId: input.attentionTargetOpenId } : {}),
       ...(input.consumerMode ? { consumerMode: input.consumerMode } : {}),
       selectedAgents,
