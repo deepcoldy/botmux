@@ -293,7 +293,7 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 100_000);
 
-  it.each(['codex', 'codex-app', 'traex'])('retains a visible %s progress summary across direct progress sends', async cliId => {
+  it.each(['codex', 'codex-app', 'traex'])('keeps the latest %s progress visible across direct progress sends', async cliId => {
     const root = mkdtempSync(join(tmpdir(), 'codex-direct-summary-'));
     const dataDir = join(root, 'data');
     try {
@@ -320,7 +320,9 @@ describe('real CLI send into a running reply card', () => {
       }
       const card = JSON.parse(store.read(key)!.lastCard!);
       const visible = card.body.elements.filter((e: any) => e.expanded !== false);
-      expect(JSON.stringify(visible)).toMatch(/running checks.*isolated the issue/);
+      expect(JSON.stringify(visible)).toContain('running checks');
+      expect(JSON.stringify(visible)).not.toContain('isolated the issue');
+      expect(store.read(key)!.lastCard).toContain('isolated the issue');
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 75_000);
 

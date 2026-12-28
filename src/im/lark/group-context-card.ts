@@ -492,7 +492,7 @@ function optionButtons(node: CardNode): CardNode[] {
     && ['ask_select', 'ask_toggle'].includes(callbackValue(child)?.action));
 }
 
-const RUNTIME_ID = /^(?:botmux_turn_(?:status|usage|process|thinking|tools|control|plan(?:_details|_summary)?|stage)(?:_\d+|_hr|_ask_(?:\d+|[0-9a-f]{16}_\d+))?|botmux_turn_progress_(?:\d+|missing_final)|botmux_stream_plan(?:_hr|_details|_summary(?:_\d+)?)?|botmux_feedback|botmux_oncall_group|botmux_reply_footer|botmux_reply_actions)$/;
+const RUNTIME_ID = /^(?:botmux_turn_(?:status|usage|process|thinking|tools|control|plan(?:_details|_activity|_summary)?|stage)(?:_\d+|_hr|_ask_(?:\d+|[0-9a-f]{16}_\d+))?|botmux_turn_progress_(?:\d+|missing_final)|botmux_stream_plan(?:_hr|_details|_activity|_summary(?:_\d+)?)?|botmux_feedback|botmux_oncall_group|botmux_reply_footer|botmux_reply_actions)$/;
 
 function sanitizeButtonUrl(raw: unknown): string | undefined {
   if (typeof raw !== 'string') return undefined;

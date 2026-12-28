@@ -75,10 +75,6 @@ export function unsupportedSample(sampledAt: number): ProcfsSample {
   };
 }
 
-export function parseSystemStat(raw: string): number {
-  return parseSystemCpuTimes(raw).total;
-}
-
 export function parseSystemCpuTimes(raw: string): { total: number; idle: number } {
   const line = raw.split('\n').find(part => part.startsWith('cpu '));
   if (!line) return { total: 0, idle: 0 };

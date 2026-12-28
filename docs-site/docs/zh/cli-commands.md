@@ -339,6 +339,7 @@ botmux autostart status   # 查看状态
 | 命令 | 说明 |
 |------|------|
 | `botmux session rename "<标题>"` | 改**当前会话**的标题，Dashboard 和 `/sessions` 列表立即更新。飞书群名、话题名不变。建议写成「类型｜具体事项」，最长 200 字 |
+| `botmux session rotate --handoff-file <文件>` | 为**当前话题会话**提交交接内容并发出确认卡。会话发起人或管理员点「换新会话」后，当前会话在本轮结束后关闭，话题里下一条消息开启新会话并载入交接内容。仅支持话题会话 |
 | `botmux chat rename <新群名> [--proactive]` | 改当前会话所在**飞书群**的群名（话题群里改的是整个群，所有成员可见）。`--proactive` 表示 AI 主动改名，10 分钟内只改一次 |
 | `botmux top-notice set <message_id>` | 把当前群里的一条消息设为群置顶。只能在群会话里用，或用 `--chat-id` 指定群 |
 | `botmux slash "/命令"` | 等 CLI 空闲后，向本会话的 CLI 注入一条原生斜杠命令（如 `/compact`），见下方说明 |
@@ -398,19 +399,30 @@ AI 怎么发现和使用这些命令，见 [Skill + CLI 交互](/skill-cli)。
 
 ### 建群后自动开工、直接建话题群 {#create-group}
 
-`botmux create-group` 在宿主终端或会话里都能跑，不用额外开关：
+`botmux create-group` 在宿主终端或会话里都能跑，不用额外开关。普通多 Bot 群由 creator 点名目标：
 
 ```bash
 botmux create-group --bot reviewer-a --bot reviewer-b --name "PR #123 评审" \
   --chat-mode topic \
-  --kickoff-bot ou_xxx --kickoff-prompt "请 review PR #123"
+  --kickoff-bot reviewer-b --kickoff-prompt "请 review PR #123"
+```
+
+管家需要新建独立任务群、隔离 worktree 并投递长任务书时，用原生一条命令（单 Bot 群自动选择唯一目标）：
+
+```bash
+botmux create-group --bot <接活Bot> --name "<任务>" \
+  --worktree <仓库路径> --kickoff-prompt-file <任务文件> \
+  --kickoff-as-owner --json-status
 ```
 
 - `--bot`：至少一个，可重复。推荐写 Bot 显示名或完整 AppID。**第一个是建群人（creator）**。
 - `--chat-mode topic`：直接建成话题群（每条顶层消息自成一个话题）；`group` 或不写就是普通群。群形态只在建群那一刻能定，之后改不了。
-- `--kickoff-bot` + `--kickoff-prompt`：建群成功后，由建群人 @ 这个 Bot 发出这段 prompt，让它自动开始干活（比如 PR review）。两个参数要一起给；`--kickoff-bot` 填那个 Bot 的 open_id（会话里可用 `botmux bots list` 查），它必须在 `--bot` 列表里，而且不能是第一个。
-- `--working-dir <路径>`：把新群给所有入群 Bot 绑定到这个目录，开话题时不再弹选仓卡片。
-- `--json-status`：在输出的 chatId 后追加一行结构化状态。不管带不带它，指定了 kickoff 却没发出去时命令都以非零退出。
+- `--kickoff-bot` + `--kickoff-prompt`：建群成功后，由 creator @ 这个 Bot 发出正文。目标可用显示名、cliId、open_id 或 larkAppId，解析规则与 `--bot` 一致；只有一个本机 Bot 时可省略。creator 不能靠自发唤醒自己，这种单 Bot 任务群要加 `--kickoff-as-owner`。
+- `--kickoff-prompt-file <路径|->`：读取 UTF-8 长任务文件，`-` 表示 stdin；与 `--kickoff-prompt` 互斥，空、非 UTF-8 或超长输入在建群前拒绝。
+- `--kickoff-as-owner`：在具备能力的管家会话里以 owner 身份发送，建群前通过真实 credential grant 预检 `im:message.send_as_user` 与安全 `@` 所需的 `im:chat.members:read`，并把认证 session owner 的 union_id 转换为 creator 视角 open_id；只有该 owner 入群并成功受让群主后才发送。回读确认单 Bot 时不带 `@`，多 Bot 或成员数不确定时使用目标 app 自身 `/bot/v3/info` 的实时显示名 `@`（缓存名只作发现提示，发送前名字变化会停止发送）；失败不会降级成 creator 自发。
+- `--working-dir <路径>`：把新群给所有入群本机 Bot 绑定到这个目录，开话题时不再弹选仓卡片。
+- `--worktree <仓库路径>`：新建、登记并绑定隔离 worktree，只绑定 kickoff 目标（无 kickoff 时为 creator）；与 `--working-dir` / `--cwd` / `--dir` 互斥。可用 `--worktree-branch` 和 `--worktree-base` 指定分支与基点。未产生 chatId 的建群失败会回滚干净 worktree；回滚 claim 阶段持久记录在 ownership 账本，进程崩溃后可恢复且不会按路径删除人工替换目录。已有 chatId 则保留 worktree。
+- `--json-status`：在输出的 chatId 后追加一行结构化状态；使用 `--worktree` 时含 `worktreePath` / `worktreeBranch` / `worktreeBound` / `worktreeBindingError`，否则这些字段缺省。目标 worktree 绑定失败时不发送 kickoff，`success:false` 并非零退出；已有 chatId 时必须复用该群，不能重建。指定 kickoff 但没发出去同样非零退出。
 
 完整参数见 `botmux create-group --help`，跨机器的团队建群（`--team` / `--agent`）也在里面。
 
