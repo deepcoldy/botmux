@@ -44362,6 +44362,13 @@ function scheduleSubmitFailureNotify(
     /** argv finalizer exclusively owns native persist/bridge/catalog settlement. */
     deferNativeSessionSettlement?: boolean;
   },
+  /**
+   * Screen text captured immediately before the write that this chain watches.
+   * Used to tell a new local "Unknown command" rejection from a same-name
+   * rejection left on screen by an earlier attempt. `null` (default for
+   * callers without a baseline) fails closed in the diagnosis.
+   */
+  preWriteScreenBaseline: string | null = null,
 ): SubmitFailureChainKey | undefined {
   const preview = buildSubmitMessagePreview(msg);
   const emitDurableTerminal = (errorCode: string): void => {
@@ -44603,6 +44610,7 @@ function scheduleSubmitFailureNotify(
       capturedScreenText: submitDiagnosisScreen,
       cliId: lastInitConfig?.cliId,
       submittedInput: msg,
+      baselineScreen: preWriteScreenBaseline,
       lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
         ? 0 : lastPtyActivityAtMs,
     });
@@ -48147,6 +48155,10 @@ async function flushPending(): Promise<void> {
         log(`Discarded stale writeInput continuation turn=${item.turnId ?? '-'} attempt=${item.dispatchAttempt ?? '-'} generation=${writeGeneration} disposition=${disposition}`);
       };
       let result: Awaited<ReturnType<typeof writeAdapter.writeInput>> | undefined;
+      // Screen captured immediately before this item's write; passed to the
+      // deferred submit-failure chain to distinguish a new local
+      // "Unknown command" rejection from a leftover same-name one.
+      let writeScreenBaseline: string | null = null;
       // An unconfirmed quarantinable write keeps its exact pre-start identity
       // until armInputDeliveryQuarantine() below. settleSubmission() otherwise
       // clears it before redriveRejectedStructuredReady(), whose synchronous
@@ -48486,7 +48498,20 @@ async function flushPending(): Promise<void> {
                 // active turn or written marks preparation commits.
                 if (!deferredQueueOwned) prepareNormalWrite();
               } : () => {},
-              () => writeAdapter.writeInput(
+              () => {
+                // Snapshot the screen before the keystrokes so a local
+                // "Unknown command" rejection already visible for an earlier
+                // attempt is not attributed to this write's deferred chain.
+                if (lastInitConfig?.cliId === 'claude-code') {
+                  try {
+                    writeScreenBaseline = effectiveBackendType === 'zmx'
+                      ? null
+                      : captureBackendScreen(writeBackend, { preserveFormatting: false });
+                  } catch {
+                    writeScreenBaseline = null;
+                  }
+                }
+                return writeAdapter.writeInput(
               frozenInputHandle,
               msg,
               {
@@ -48578,7 +48603,8 @@ async function flushPending(): Promise<void> {
                 ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
                 ...(submitGuard ? { submitGuard } : {}),
               },
-            ), recordScheduledHold),
+                );
+              }, recordScheduledHold),
             settleVerifiableSubmissionForJournal,
             (isScheduledWrite || writeAdapter.writeInputDefersPreparation === true || reattachSteerFence)
               ? undefined : prepareNormalWrite,
@@ -49533,6 +49559,8 @@ async function flushPending(): Promise<void> {
                   { redriveTerminal: true },
                 );
               },
+              undefined,
+              writeScreenBaseline,
             );
             if (result.failureReason && item.queuedActivationToken && !codexAppSafeNonSubmission) {
               // The thread was just told this input was not written; follow-ups

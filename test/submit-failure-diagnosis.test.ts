@@ -339,6 +339,91 @@ describe('Claude Code unknown slash command rejection', () => {
     expect(en).toContain('/help');
     expect(en).not.toMatch(/[一-鿿]/);
   });
+
+  it('does not match when a later submitted-command echo and output follow the rejection', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ /doctor',
+      '● Done working',
+      '  workspace ready',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match when a non-empty human draft sits in the composer', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ /doctor draft text',
+      '  more draft',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match a same-name rejection already present in the pre-write baseline', () => {
+    const postWriteScreen = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const baselineScreen = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('matches a rejection absent from the pre-write baseline', () => {
+    const postWriteScreen = [
+      '● Earlier turn finished.',
+      '────────────────────────────────────────',
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen: '● Earlier turn finished.\n────────────────────────────────────────\n❯ ',
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
+
+  it('fails closed when the baseline could not be established', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      baselineScreen: null,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
 });
 
 describe('diagnoseSubmitFailure still_active 活跃度', () => {

@@ -43,6 +43,15 @@ export interface SubmitFailureDiagnosisInput {
   cliId?: string;
   /** Exact input text submitted to the CLI, used to detect plain hook-mode drafts parked in Claude's composer. */
   submittedInput?: string;
+  /**
+   * Screen text captured immediately before this write. Only a rejection not
+   * already present in that baseline is attributable to this attempt.
+   * `null` means the baseline could not be established and the caller must fail
+   * closed (never classify an old same-name rejection as this submission).
+   * `undefined` leaves the check out for pure/classifier callers without a
+   * write baseline.
+   */
+  baselineScreen?: string | null;
   nowMs?: number;                       // 测试注入
   activeWindowMs?: number;              // 默认 SUBMIT_FAILURE_ACTIVE_WINDOW_MS
 }
@@ -114,14 +123,25 @@ function firstSubmittedClaudeSlashCommand(submittedInput: string): string | unde
 }
 
 /** The latest rejection must still be the last transcript block above the
- *  composer: a later successful command/output means the old error is history. */
+ *  composer: a later successful command/output means the old error is history.
+ *  Only an empty `❯` prompt is the idle composer. A `❯` carrying text is either
+ *  a non-empty draft (human intervention) or a transcript echo of a later
+ *  submitted command, so it fails closed instead of being mistaken for the
+ *  composer tail. */
 function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number): boolean {
+  let blockClosed = false;
   for (let i = matchIndex + 1; i < rows.length; i += 1) {
     const row = rows[i].trim();
     if (!row) continue;
-    if (CLAUDE_SCREEN_RULE_RE.test(row)) continue;
-    if (row.startsWith('∷') || row.startsWith(' Args from unknown skill:')) continue;
-    if (/^❯/.test(row)) return true;
+    if (CLAUDE_SCREEN_RULE_RE.test(row)) {
+      blockClosed = true;
+      continue;
+    }
+    // `∷` lines are the rejection block's own continuations only before its
+    // closing rule; after a separator they would be a newer output block.
+    if (!blockClosed && row.startsWith('∷')) continue;
+    if (!blockClosed && row.startsWith('Args from unknown skill:')) continue;
+    if (/^❯\s*$/.test(row)) return true;
     return false;
   }
   return true;
@@ -129,10 +149,14 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number):
 
 /** Claude Code rejects an unknown slash command locally without adding the
  *  normal user record to the transcript. Match only the latest rejection in
- *  the visible tail and require it to name the command actually submitted. */
+ *  the visible tail and require it to name the command actually submitted and
+ *  to be a NEW rejection relative to the pre-write screen baseline. Without a
+ *  baseline the caller cannot tell this turn's rejection from a leftover
+ *  same-name one, so the worker fails closed; pure callers may omit it. */
 function claudeUnknownCommandMatch(
   screen: string,
   submittedInput: string | undefined,
+  baselineScreen: string | null | undefined,
 ): string | undefined {
   if (!submittedInput) return undefined;
   const command = firstSubmittedClaudeSlashCommand(submittedInput);
@@ -149,6 +173,13 @@ function claudeUnknownCommandMatch(
     }
   }
   if (latestCommand !== command || latestIndex < 0) return undefined;
+  // No usable pre-write baseline: a same-name rejection already on screen may
+  // belong to an earlier attempt whose identical retry was actually accepted.
+  if (baselineScreen === null) return undefined;
+  if (typeof baselineScreen === 'string') {
+    const baseline = stripAnsiScreenText(baselineScreen);
+    if (baseline.includes(rows[latestIndex].trim())) return undefined;
+  }
   return rejectionIsAtComposerTail(rows, latestIndex) ? command : undefined;
 }
 
@@ -245,7 +276,7 @@ export function diagnoseSubmitFailure(input: SubmitFailureDiagnosisInput): Submi
     return { reason: 'draft_parked', evidence: 'screen', matched: 'draft_parked:doubao_composer' };
   }
   if (input.cliId === 'claude-code') {
-    const unknownCommand = claudeUnknownCommandMatch(screen, input.submittedInput);
+    const unknownCommand = claudeUnknownCommandMatch(screen, input.submittedInput, input.baselineScreen);
     if (unknownCommand) {
       return {
         reason: 'unknown_command',
@@ -313,6 +344,8 @@ export interface BackendSubmitFailureInput {
   cliId?: string;
   /** Submitted CLI input text for plain hook-mode composer draft detection. */
   submittedInput?: string;
+  /** Pre-write screen baseline; see SubmitFailureDiagnosisInput. */
+  baselineScreen?: string | null;
   lastActivityAtMs?: number;
   nowMs?: number;
   activeWindowMs?: number;
@@ -326,6 +359,7 @@ export function diagnoseBackendSubmitFailure(input: BackendSubmitFailureInput): 
     cliId: input.cliId,
     screenText: input.backendType === 'zmx' ? '' : input.capturedScreenText,
     submittedInput: input.submittedInput,
+    baselineScreen: input.baselineScreen,
     lastActivityAtMs: input.lastActivityAtMs,
     nowMs: input.nowMs,
     activeWindowMs: input.activeWindowMs,

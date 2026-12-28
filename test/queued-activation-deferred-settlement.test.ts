@@ -211,6 +211,25 @@ function createActivationSubmitHarness(opts: {
   };
 }
 
+/**
+ * Model a screen that is captured once before the write (baseline) and again
+ * after the write resolves. The baseline is what the worker uses to tell a new
+ * rejection from a same-name rejection already visible before the attempt.
+ */
+function modelWriteScreens(
+  h: ReturnType<typeof createActivationSubmitHarness>,
+  postWriteScreen: string,
+  preWriteScreen = '',
+): void {
+  let written = false;
+  const originalWrite = h.scope.cliAdapter.writeInput;
+  h.scope.cliAdapter.writeInput = vi.fn(async (...args: unknown[]) => {
+    written = true;
+    return originalWrite(...args);
+  });
+  h.scope.captureBackendScreen = vi.fn(() => (written ? postWriteScreen : preWriteScreen));
+}
+
 function createDaemonActivationHarness() {
   const dir = mkdtempSync(join(tmpdir(), 'botmux-3748-daemon-'));
   tempDirs.push(dir);
@@ -807,7 +826,7 @@ describe('#3748 Scenario 2: partial submission, short fingerprint, provisional s
       cliId: 'claude-code',
       item: { turnId: 'om_unknown_command', content: '/worktree /tmp/example-repo' },
     });
-    h.scope.captureBackendScreen = vi.fn(() => screen);
+    modelWriteScreens(h, screen, '');
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     // Even fresh PTY activity must not postpone the decisive local rejection.
     h.scope.submitActivityEvidenceSince = () => 'pty-output';
@@ -1711,7 +1730,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
       cliId: 'claude-code',
       item: { turnId: 'om_durable', dispatchAttempt: 3, content: '/worktree x' },
     });
-    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    modelWriteScreens(h, rejectedScreen, '');
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
 
     await h.flush();
@@ -1732,13 +1751,58 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     expect(h.submitFailureChains.size()).toBe(0);
   });
 
+
+  it('does not terminalize a durable attempt when the rejection predates the write', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_old_rejection_durable', dispatchAttempt: 4, content: '/worktree x' },
+    });
+    // The leftover rejection is present both before and after the write; the
+    // screen never changes, so it cannot be attributed to this attempt.
+    modelWriteScreens(h, rejectedScreen, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).not.toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unknown_command' }),
+    );
+    // Fail closed into the ordinary unconfirmed terminal, not a definite failure.
+    expect(terminals).toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unconfirmed', dispatchAttempt: 4 }),
+    );
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.notifyMessages()).toHaveLength(0);
+  });
+
+  it('does not send the unknown-command notice for a leftover rejection on a normal IM turn', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_old_rejection_im', content: '/worktree x' },
+    });
+    modelWriteScreens(h, rejectedScreen, rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages().some(m => m.message === 'submitDiag.unknown_command')).toBe(false);
+    expect(h.notifyMessages()).toHaveLength(1);
+    expect(h.ackMessages()).toHaveLength(0);
+  });
+
   it('performs no rejection settlement after the CLI generation changes during the wait', async () => {
     vi.useFakeTimers();
     const h = createActivationSubmitHarness({
       cliId: 'claude-code',
       item: { turnId: 'om_stale_gen', content: '/worktree x' },
     });
-    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    modelWriteScreens(h, rejectedScreen, '');
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
 
     await h.flush();
@@ -1761,7 +1825,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
       cliId: 'claude-code',
       item: { turnId: 'om_strong', content: '/worktree x' },
     });
-    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    modelWriteScreens(h, rejectedScreen, '');
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
       action: { kind: 'suppress-active', evidence: 'structured-transcript' },
@@ -1785,7 +1849,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
       cliId: 'claude-code',
       item: { turnId: 'om_confirmed', content: '/worktree x' },
     });
-    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    modelWriteScreens(h, rejectedScreen, '');
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
       action: { kind: 'suppress-confirmed' },
@@ -1809,7 +1873,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
       cliId: 'claude-code',
       item: { turnId: 'om_m1', content: '/worktree x' },
     });
-    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    modelWriteScreens(h, rejectedScreen, '');
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     h.scope.pendingMessages.push({ turnId: 'om_m2', content: 'plain follow-up text' });
 
