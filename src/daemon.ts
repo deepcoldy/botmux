@@ -85,6 +85,10 @@ import { createOwnerSendPlatformGate } from './core/owner-send-platform-capabili
 import { resolveStewardChat } from './core/decision-board/steward-chat.js';
 import { chatSessionRefFromSession, peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
 import { stewardTaskBoardCardOn, stewardTaskHintsOn } from './core/decision-board/model.js';
+import {
+  backfillLegacyStewardSessionOwnerFromVerifiedMessage,
+  directLarkHumanMessageSender,
+} from './core/steward/legacy-session-owner-backfill.js';
 import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
 import { onSessionTaskEvent } from './core/session-task-events.js';
 import { resolveSessionGroupSettings } from './core/session-model.js';
@@ -31607,6 +31611,47 @@ function senderIsBotTriState(
   return undefined;
 }
 
+/** Repair only legacy enabled-steward rows after an exact configured owner is
+ * proven by an original human Lark message. No IPC/card/scheduled caller reaches
+ * this evidence adapter, and a persistence error deliberately leaves the IPC
+ * ownerless fail-closed behavior unchanged. */
+function maybeBackfillLegacyStewardSessionOwner(args: {
+  data: any;
+  ctx: RoutingContext;
+  parsed: LarkMessage;
+  replay: boolean;
+  runtimeSessionKey: string;
+  knownBot: boolean;
+}): void {
+  const { data, ctx, parsed, replay, runtimeSessionKey, knownBot } = args;
+  const sender = directLarkHumanMessageSender(data, ctx, parsed, { knownBot, replay });
+  if (!sender) return;
+  const ds = activeSessions.get(runtimeSessionKey);
+  if (!ds || ds.larkAppId !== ctx.larkAppId) return;
+  const readAuthority = () => {
+    const bot = getBot(ctx.larkAppId).config;
+    const unionId = bot.ownerUnionId
+      ?? readBotAdminUnions(config.session.dataDir, ctx.larkAppId, bot.allowedUsers)?.owner;
+    return {
+      steward: bot.steward,
+      configuredOwner: { openId: getOwnerOpenId(ctx.larkAppId), ...(unionId ? { unionId } : {}) },
+    };
+  };
+  try {
+    const patch = backfillLegacyStewardSessionOwnerFromVerifiedMessage({
+      session: ds.session,
+      chatId: ds.chatId,
+      larkAppId: ctx.larkAppId,
+      sender,
+      readAuthority,
+      mutate: sessionStore.mutateOwnedSessionsAtomically,
+    });
+    if (patch) logger.info(`[steward] backfilled legacy session owner from verified owner inbound: session=${ds.session.sessionId}`);
+  } catch (error) {
+    logger.warn(`[steward] legacy session owner backfill was not committed: session=${ds.session.sessionId} error=${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 /** Extract post rich-text inline `at` participants from the given message(s),
  *  concatenated (NOT key/name-merged — the core dedupes by open_id, and stable
  *  cross-message identity is open/app id, never the per-message key). Pass the
@@ -36726,6 +36771,10 @@ async function handleThreadReplyAdmittedInner(
     senderOpenIdForPrefix !== selfBotOpenId &&
     (isBotSenderType ||
       isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenIdForPrefix));
+  maybeBackfillLegacyStewardSessionOwner({
+    data, ctx, parsed, replay: !!replay, runtimeSessionKey,
+    knownBot: senderOpenIdForPrefix === selfBotOpenId || isForeignBot,
+  });
   if (await reconcileRetiredInputBeforeBirth(ctx, parsed, resources, creatorFactsFromTrustedCaller(larkAppId,
     trustedCallerForTurn(larkAppId, senderOpenIdForPrefix, parsed.senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId))) return;
   const nativeBirthEvent = ctx.completionProposalContinuation || ctx.cascadeBodyReentry ? undefined

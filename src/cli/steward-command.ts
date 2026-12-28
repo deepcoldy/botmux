@@ -235,7 +235,9 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
   const emit = (body: Record<string, unknown>, error = false): void => {
     if (parsed.value.json) write(`${JSON.stringify(body, null, 2)}\n`);
     else if (error) {
-      const mentionHint = body.error === 'mention_identity_unavailable'
+      const actionableHint = body.error === 'owner_identity_unavailable'
+        ? '\n当前管家会话未记录主人身份（常见于旧版创建的存量会话）；由主人本人在管家群直接发一条消息，或开启新会话，即可自动补齐。这不代表平台授权过期。'
+        : body.error === 'mention_identity_unavailable'
         ? '\n提及的 ou_ 无法换算为 union_id；请改用同租户 user_id 或同开发商 on_ union_id。'
         : body.error === 'invalid_mentions' ? `\n${MENTION_SYNTAX}。`
           : body.error === 'mention_bot_not_found' ? '\n目标群没有完全同名的机器人；请核对 bot:<机器人显示名>。'
@@ -243,7 +245,7 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
               : body.error === 'mention_bot_lookup_failed' ? '\n群机器人列表查询失败；不会降级为纯文本 @，请检查目标群与授权后重试。'
                 : body.error === 'bot_mention_reply_unsupported' ? '\nBot 提及不能与 --reply-to 同用；请改用 --chat-id 顶层发消息。'
                   : body.error === 'chat_id_required' ? '\n请提供 --chat-id <oc_...> 或 --reply-to <om_...>；Bot 提及仅支持 --chat-id。' : '';
-      writeError(`✗ ${String(body.error ?? 'steward_failed')}${body.authorizeUrl ? `\n授权页：${String(body.authorizeUrl)}` : ''}${body.outcomeUnknown ? '\n结果不确定；重试必须沿用同一个 --client-request-id。' : ''}${typeof body.clientRequestId === 'string' ? `\n幂等键：${body.clientRequestId}` : ''}${mentionHint}\n`);
+      writeError(`✗ ${String(body.error ?? 'steward_failed')}${body.authorizeUrl ? `\n授权页：${String(body.authorizeUrl)}` : ''}${body.outcomeUnknown ? '\n结果不确定；重试必须沿用同一个 --client-request-id。' : ''}${typeof body.clientRequestId === 'string' ? `\n幂等键：${body.clientRequestId}` : ''}${actionableHint}\n`);
     } else printHuman(body, write);
   };
   let body: Record<string, unknown>;
