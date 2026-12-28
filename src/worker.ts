@@ -6404,8 +6404,15 @@ function sendTerminalTurnStarted(turn: {
  *  A late predecessor answer must not clear a successor's active limit. */
 const bridgeTurnUsageSeq = new WeakMap<object, number>();
 
+function currentUsageLimitTurnSeq(): number | undefined {
+  return typeof usageLimitTracker?.currentTurn === 'function'
+    ? usageLimitTracker.currentTurn()
+    : undefined;
+}
+
 function rememberBridgeTurnUsageSeq(turn: object): void {
-  if (!bridgeTurnUsageSeq.has(turn)) bridgeTurnUsageSeq.set(turn, usageLimitTracker.currentTurn());
+  const seq = currentUsageLimitTurnSeq();
+  if (seq !== undefined && !bridgeTurnUsageSeq.has(turn)) bridgeTurnUsageSeq.set(turn, seq);
 }
 
 function noteBridgeTurnCompleted(
@@ -6421,7 +6428,9 @@ function noteBridgeTurnCompleted(
   // capture identity is sufficient; an unrelated predecessor gets no recovery
   // authority over the current active limit.
   if (turn.turnId === currentBotmuxTurnId && turn.dispatchAttempt === currentBotmuxDispatchAttempt) {
-    usageLimitTracker.noteTurnCompleted(outcome, usageLimitTracker.currentTurn());
+    const seq = currentUsageLimitTurnSeq();
+    if (seq !== undefined) usageLimitTracker.noteTurnCompleted(outcome, seq);
+    else usageLimitTracker.noteTurnCompleted(outcome);
   }
 }
 
@@ -26116,7 +26125,7 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
         });
         lastTurnFailureSurfacedAtMs = Date.now();
         lastTurnFailureSurfacedTurnId = turn.turnId;
-        lastTurnFailureSurfacedTurnSeq = usageLimitTracker.currentTurn();
+        lastTurnFailureSurfacedTurnSeq = currentUsageLimitTurnSeq();
         continue;
       }
       deferredTerminalTurnStarts.delete(turn);
@@ -50716,7 +50725,7 @@ function handleClaudeStopFailure(
       });
       lastTurnFailureSurfacedAtMs = Date.now();
       lastTurnFailureSurfacedTurnId = replyTurnId ?? currentBotmuxTurnId;
-      lastTurnFailureSurfacedTurnSeq = usageLimitTracker.currentTurn();
+      lastTurnFailureSurfacedTurnSeq = currentUsageLimitTurnSeq();
     },
     log,
   }, opts);
@@ -67007,7 +67016,7 @@ function emitTurnTerminal(
   if (status !== 'completed') {
     lastTurnFailureSurfacedAtMs = Date.now();
     lastTurnFailureSurfacedTurnId = turnId;
-    lastTurnFailureSurfacedTurnSeq = usageLimitTracker.currentTurn();
+    lastTurnFailureSurfacedTurnSeq = currentUsageLimitTurnSeq();
   }
   traexAutoModelController?.endTurn(turnId);
   const timing = retryTerminal ? undefined : turnExecutionClock.settle(turnId, dispatchAttempt, completedAtMs);
