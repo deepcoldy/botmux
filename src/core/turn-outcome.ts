@@ -44,6 +44,7 @@ export interface TurnOutcomeTerminal {
   dispatchAttempt?: number;
   status: 'completed' | 'failed' | 'cancelled' | 'ambiguous';
   errorCode?: string;
+  hasSameConversationFollowUp?: boolean;
 }
 
 export function classifyTurnOutcome(
@@ -56,6 +57,9 @@ export function classifyTurnOutcome(
   return shouldNotifyTurnFailure({
     status: terminal.status,
     ...(terminal.errorCode !== undefined ? { errorCode: terminal.errorCode } : {}),
+    ...(terminal.hasSameConversationFollowUp !== undefined
+      ? { hasSameConversationFollowUp: terminal.hasSameConversationFollowUp }
+      : {}),
   }) ? 'interrupted' : 'no_output';
 }
 
@@ -75,6 +79,21 @@ const terminalStatuses = new WeakMap<DaemonSession, Map<string, TurnOutcomeTermi
 export function hasCompletedTurn(ds: DaemonSession, turnId: string, dispatchAttempt?: number): boolean {
   const terminal = terminalStatuses.get(ds)?.get(turnId);
   return terminal?.status === 'completed' && terminal.dispatchAttempt === dispatchAttempt;
+}
+
+/** Latest recorded terminal outcome status for `turnId`, when present.
+ *  When `dispatchAttempt` is specified, matches ONLY that exact attempt;
+ *  when omitted, reports the latest recorded outcome for `turnId` regardless
+ *  of its attempt number (preserving failed/cancelled distinctions). */
+export function latestTurnOutcomeStatus(
+  ds: DaemonSession,
+  turnId: string,
+  dispatchAttempt?: number,
+): TurnOutcomeTerminal['status'] | undefined {
+  const terminal = terminalStatuses.get(ds)?.get(turnId);
+  if (!terminal) return undefined;
+  if (dispatchAttempt !== undefined && terminal.dispatchAttempt !== dispatchAttempt) return undefined;
+  return terminal.status;
 }
 const turnStarts = new WeakMap<DaemonSession, Map<string, number>>();
 const turnDispatches = new WeakMap<DaemonSession, Map<string, number>>();

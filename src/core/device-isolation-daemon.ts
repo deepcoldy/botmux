@@ -116,10 +116,11 @@ export interface DeviceIsolationRuntimeSession {
   /** Exact worker-selected persistent resource. Shared Herdr carries both the
    * host session and the one Botmux-owned agent inside it. */
   persistentBackendTarget?: PersistentBackendTarget;
-  /** PID carried only by an unregistered persisted row. It has no process-start
-   * identity or worker-generation attestation, so a still-live/reused PID must
-   * block activation instead of being mistaken for a quiescent PTY session. */
-  unregisteredPid?: number;
+  /** PIDs without process-start identity or worker-generation attestation.
+   *  They can come from the durable row or an unattested CLI record; a
+   *  still-live or reused PID must block activation instead of being mistaken
+   *  for a quiescent session. */
+  unregisteredPids?: number[];
   workerPresent: boolean;
   workerGeneration?: number;
   worker?: ProcessIdentity;
@@ -127,6 +128,9 @@ export interface DeviceIsolationRuntimeSession {
     backendType: BackendType;
     credentialIsolated: boolean;
     cli?: ProcessIdentity;
+    /** Retained when the birth identity could not be read. The PID alone is
+     *  still evidence of a local process and must fail backend consistency. */
+    cliPid?: number;
     workerGeneration?: number;
   };
   /**
@@ -199,7 +203,8 @@ export type DeviceIsolationDaemonResult = {
 interface ActivationTransaction {
   lease: DeviceIsolationFreezeLease;
   inventory: DeviceIsolationInventory;
-  phase: 'prepared' | 'committed';
+  phase: 'prepared' | 'committing' | 'committed';
+  committingMarkerSha256?: string;
   pendingMarkerSha256?: string;
 }
 
@@ -380,7 +385,16 @@ export function resolveRemoteExecutionProven(ds: DaemonSession): boolean {
   }
 }
 
+function isPositiveSafePid(pid: unknown): pid is number {
+  return typeof pid === 'number' && Number.isSafeInteger(pid) && pid > 0;
+}
+
+function isValidTargetPid(pid: unknown): pid is number {
+  return isPositiveSafePid(pid) && pid !== process.pid;
+}
+
 function safeProcessExists(pid: number): boolean {
+  if (!isPositiveSafePid(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -417,11 +431,13 @@ export function mergePersistedDeviceIsolationSessions(
     const adopted = !!session.adoptedFrom;
     const frozenBackend =
       session.backendType ?? session.persistentBackendTarget?.backendType;
+    const persistedPid = typeof session.pid === 'number' ? session.pid : undefined;
+    const hasPersistedPid = persistedPid !== undefined;
     const hasDurableLocalEvidence =
       adopted
       || !!session.persistentBackendTarget
       || isPersistentBackend(frozenBackend ?? 'unknown')
-      || (typeof session.pid === 'number' && session.pid > 0)
+      || hasPersistedPid
       || !!session.cliSessionId
       // mojo is NOT in isPersistentBackend (it is no local multiplexer), so a
       // mojo row whose pid was cleared by a daemon restart and whose lineage
@@ -444,8 +460,8 @@ export function mergePersistedDeviceIsolationSessions(
       ...(session.persistentBackendTarget
         ? { persistentBackendTarget: session.persistentBackendTarget }
         : {}),
-      ...(typeof session.pid === 'number' && session.pid > 0
-        ? { unregisteredPid: session.pid }
+      ...(hasPersistedPid
+        ? { unregisteredPids: [persistedPid] }
         : {}),
       workerPresent: false,
     });
@@ -454,39 +470,81 @@ export function mergePersistedDeviceIsolationSessions(
   return merged;
 }
 
+export function toDeviceIsolationRuntimeSession(
+  ds: DaemonSession,
+): DeviceIsolationRuntimeSession {
+  // ChildProcess.killed flips to true immediately when kill() is called, even
+  // while the worker is still running or ignoring SIGTERM. Only a real exit
+  // status proves the worker process has terminated.
+  const workerExited =
+    !ds.worker
+    || ds.worker.exitCode != null
+    || ds.worker.signalCode != null;
+  const workerPresent = !workerExited;
+  const workerPid = workerPresent ? ds.worker?.pid : undefined;
+  let worker: ProcessIdentity | undefined;
+  if (workerPid !== undefined) {
+    if (!isValidTargetPid(workerPid)) {
+      worker = { pid: workerPid, procStart: '' };
+    } else {
+      let workerStart: string | undefined;
+      try {
+        workerStart = dependencies.processStart(workerPid);
+      } catch {
+        workerStart = undefined;
+      }
+      if (workerStart) worker = { pid: workerPid, procStart: workerStart };
+    }
+  }
+  const attestation = ds.localProcessAttestation;
+  let cli: ProcessIdentity | undefined;
+  if (attestation && attestation.cliPid !== undefined) {
+    if (!isValidTargetPid(attestation.cliPid)) {
+      cli = { pid: attestation.cliPid, procStart: attestation.cliProcStart ?? '' };
+    } else if (attestation.cliProcStart) {
+      cli = { pid: attestation.cliPid, procStart: attestation.cliProcStart };
+    }
+  }
+  const persistentBackendTarget =
+    ds.session.persistentBackendTarget ?? ds.initConfig?.persistentBackendTarget;
+  // When a registered runtime row has no live worker, preserve every PID that
+  // lacks a process-start identity or worker-generation attestation: the
+  // durable worker/row PID and an unattested CLI PID can belong to different
+  // processes. mergePersisted skips this runtime id, so this is the only place
+  // those PIDs survive into the inventory.
+  const unregisteredPids = !workerPresent
+    ? [...new Set([
+      typeof ds.session.pid === 'number' ? ds.session.pid : undefined,
+      attestation?.cliPid !== undefined && !cli ? attestation.cliPid : undefined,
+    ].filter((pid): pid is number => pid !== undefined))]
+    : [];
+  return {
+    sessionId: ds.session.sessionId,
+    adopted: !!(ds.adoptedFrom || ds.initConfig?.adoptMode || ds.session.adoptedFrom),
+    frozenBackend: ds.initConfig?.backendType ?? ds.session.backendType,
+    ...(persistentBackendTarget ? { persistentBackendTarget } : {}),
+    ...(unregisteredPids.length > 0 ? { unregisteredPids } : {}),
+    remoteExecutionProven: resolveRemoteExecutionProven(ds),
+    workerPresent,
+    ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
+    ...(worker ? { worker } : {}),
+    ...(attestation ? {
+      attestation: {
+        backendType: attestation.backendType,
+        credentialIsolated: attestation.credentialIsolated,
+        ...(cli ? { cli } : {}),
+        ...(attestation.cliPid !== undefined ? { cliPid: attestation.cliPid } : {}),
+        ...(attestation.workerGeneration !== undefined
+          ? { workerGeneration: attestation.workerGeneration }
+          : {}),
+      },
+    } : {}),
+    source: ds,
+  };
+}
+
 function defaultRuntimeSessions(): DeviceIsolationRuntimeSession[] {
-  const runtime = listActiveSessions().map((ds) => {
-    const workerPresent = !!ds.worker && !ds.worker.killed;
-    const workerPid = workerPresent ? ds.worker?.pid : undefined;
-    const workerStart = workerPid ? readProcessStartIdentity(workerPid) : undefined;
-    const attestation = ds.localProcessAttestation;
-    const cli = attestation?.cliPid && attestation.cliProcStart
-      ? { pid: attestation.cliPid, procStart: attestation.cliProcStart }
-      : undefined;
-    const persistentBackendTarget =
-      ds.session.persistentBackendTarget ?? ds.initConfig?.persistentBackendTarget;
-    return {
-      sessionId: ds.session.sessionId,
-      adopted: !!(ds.adoptedFrom || ds.initConfig?.adoptMode || ds.session.adoptedFrom),
-      frozenBackend: ds.initConfig?.backendType ?? ds.session.backendType,
-      ...(persistentBackendTarget ? { persistentBackendTarget } : {}),
-      remoteExecutionProven: resolveRemoteExecutionProven(ds),
-      workerPresent,
-      ...(ds.workerGeneration !== undefined ? { workerGeneration: ds.workerGeneration } : {}),
-      ...(workerPid && workerStart ? { worker: { pid: workerPid, procStart: workerStart } } : {}),
-      ...(attestation ? {
-        attestation: {
-          backendType: attestation.backendType,
-          credentialIsolated: attestation.credentialIsolated,
-          ...(cli ? { cli } : {}),
-          ...(attestation.workerGeneration !== undefined
-            ? { workerGeneration: attestation.workerGeneration }
-            : {}),
-        },
-      } : {}),
-      source: ds,
-    };
-  });
+  const runtime = listActiveSessions().map(toDeviceIsolationRuntimeSession);
   // sessionStore is initialized for this daemon's own bot partition. Do not
   // scan sibling files: every daemon proves only the local resources it owns.
   //
@@ -615,7 +673,12 @@ const defaultDependencies: DeviceIsolationDaemonDependencies = {
   processStart: readProcessStartIdentity,
   attestedProcessStart: readAttestedProcessStartIdentity,
   processExists: safeProcessExists,
-  signalProcess: (pid, signal) => { process.kill(pid, signal); },
+  signalProcess: (pid, signal) => {
+    if (!isValidTargetPid(pid)) {
+      throw new Error(`refusing to signal invalid or self pid: ${String(pid)}`);
+    }
+    process.kill(pid, signal);
+  },
   probePersistent: probePersistentBackendTarget,
   killPersistent: killPersistentBackendTarget,
   closeWorker: (session) => {
@@ -703,10 +766,29 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
   ) {
     return blockerEntry(session, backendType, 'backend_inconsistent');
   }
-  if (session.unregisteredPid !== undefined) {
+  if (
+    session.persistentBackendTarget
+    && session.persistentBackendTarget.backendType !== backendType
+  ) {
+    return blockerEntry(session, backendType, 'backend_inconsistent');
+  }
+  if (
+    backendType === 'riff'
+    && (
+      session.persistentBackendTarget
+      || session.attestation?.cli
+      || session.attestation?.cliPid !== undefined
+    )
+  ) {
+    return blockerEntry(session, backendType, 'backend_inconsistent');
+  }
+  for (const pid of session.unregisteredPids ?? []) {
+    if (!isValidTargetPid(pid)) {
+      return blockerEntry(session, backendType, 'process_identity_unavailable');
+    }
     let processMayStillExist = true;
     try {
-      processMayStillExist = dependencies.processExists(session.unregisteredPid);
+      processMayStillExist = dependencies.processExists(pid);
     } catch {
       // Process inspection is itself part of the safety proof. An unavailable
       // probe cannot authorize activation around an unregistered local PID.
@@ -743,15 +825,48 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
       session.persistentBackendTarget,
     )
     : undefined;
-  const persistent = persistentTarget
-    ? {
-      target: persistentTarget,
-      probe: dependencies.probePersistent(persistentTarget),
+  let persistent: { target: PersistentBackendTarget; probe: SessionProbe } | undefined;
+  if (persistentTarget) {
+    let probe: SessionProbe = 'unknown';
+    try {
+      probe = dependencies.probePersistent(persistentTarget);
+    } catch {
+      probe = 'unknown';
     }
-    : undefined;
+    persistent = { target: persistentTarget, probe };
+  }
 
   if (!session.workerPresent) {
+    const aliveIdentities: ProcessIdentity[] = [];
+    for (const [identity, readStart] of [
+      [session.worker, dependencies.processStart],
+      [session.attestation?.cli, dependencies.attestedProcessStart],
+    ] as const) {
+      if (!identity) continue;
+      if (!isValidTargetPid(identity.pid)) {
+        return {
+          ...blockerEntry(session, backendType, 'process_identity_unavailable'),
+          ...(persistent ? { persistent } : {}),
+        };
+      }
+      const state = processIdentityGone(identity, readStart);
+      if (state === 'alive') {
+        aliveIdentities.push(identity);
+      }
+      if (state === 'unknown') {
+        return {
+          ...blockerEntry(session, backendType, 'process_identity_unavailable'),
+          ...(persistent ? { persistent } : {}),
+        };
+      }
+    }
     if (!persistent || persistent.probe === 'missing') {
+      if (aliveIdentities.length > 0) {
+        return {
+          ...blockerEntry(session, backendType, 'unattested_worker'),
+          ...(persistent ? { persistent } : {}),
+        };
+      }
       return {
         sessionId: session.sessionId,
         backendType,
@@ -766,7 +881,9 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
     // after its worker/viewer is gone. Keep it in the teardown inventory so
     // activation closes only that agent and verifies its disappearance; never
     // mistake a missing derived bmx-* host for quiescence while the real agent
-    // is still running inside a shared host session.
+    // is still running inside a shared host session. An attested CLI can still
+    // be alive after worker exit, so carry its identity into the same teardown
+    // and escalation path instead of blocking before the exact agent is killed.
     if (
       persistent.target.backendType === 'herdr'
       && persistent.target.agentName
@@ -776,6 +893,11 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
         backendType,
         disposition: 'owned_local',
         credentialIsolated: false,
+        ...(session.worker ? { worker: session.worker } : {}),
+        ...(session.attestation?.cli ? { cli: session.attestation.cli } : {}),
+        ...(session.workerGeneration !== undefined
+          ? { workerGeneration: session.workerGeneration }
+          : {}),
         persistent,
       };
     }
@@ -790,7 +912,12 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
       ...(persistent ? { persistent } : {}),
     };
   }
-  if (!session.worker || !session.attestation.cli) {
+  if (
+    !session.worker
+    || !session.attestation.cli
+    || !isValidTargetPid(session.worker.pid)
+    || !isValidTargetPid(session.attestation.cli.pid)
+  ) {
     return {
       ...blockerEntry(session, backendType, 'process_identity_unavailable'),
       ...(persistent ? { persistent } : {}),
@@ -805,9 +932,20 @@ function classifySession(session: DeviceIsolationRuntimeSession): DeviceIsolatio
       ...(persistent ? { persistent } : {}),
     };
   }
+  let workerCurrentStart: string | undefined;
+  let cliCurrentStart: string | undefined;
+  try {
+    workerCurrentStart = dependencies.processStart(session.worker.pid);
+    cliCurrentStart = dependencies.attestedProcessStart(session.attestation.cli.pid);
+  } catch {
+    return {
+      ...blockerEntry(session, backendType, 'process_identity_unavailable'),
+      ...(persistent ? { persistent } : {}),
+    };
+  }
   if (
-    dependencies.processStart(session.worker.pid) !== session.worker.procStart
-    || dependencies.attestedProcessStart(session.attestation.cli.pid) !== session.attestation.cli.procStart
+    workerCurrentStart !== session.worker.procStart
+    || cliCurrentStart !== session.attestation.cli.procStart
   ) {
     return {
       ...blockerEntry(session, backendType, 'stale_attestation'),
@@ -874,13 +1012,29 @@ function stableError(status: 409 | 423 | 503, error: string): DeviceIsolationDae
   return { status, body: { ok: false, error } };
 }
 
+function safeReadDaemonProcessStart(): string | undefined {
+  try {
+    return dependencies.processStart(process.pid);
+  } catch {
+    return undefined;
+  }
+}
+
+function safeReadDataDir(): string | undefined {
+  try {
+    return dependencies.dataDir();
+  } catch {
+    return undefined;
+  }
+}
+
 function baseResponse(
   lease: DeviceIsolationFreezeLease,
   inventoryGeneration: string,
 ): DeviceIsolationDaemonResult {
   if (!daemonIdentity) return stableError(503, 'daemon_identity_unavailable');
-  const procStart = dependencies.processStart(process.pid);
-  const dataDir = dependencies.dataDir();
+  const procStart = safeReadDaemonProcessStart();
+  const dataDir = safeReadDataDir();
   if (!procStart || !dataDir) return stableError(503, 'daemon_identity_unavailable');
   return {
     status: 200,
@@ -959,9 +1113,19 @@ function processIdentityGone(
   identity: ProcessIdentity,
   readStart: (pid: number) => string | undefined = dependencies.processStart,
 ): 'gone' | 'alive' | 'unknown' {
-  const current = readStart(identity.pid);
+  if (!isValidTargetPid(identity.pid)) return 'unknown';
+  let current: string | undefined;
+  try {
+    current = readStart(identity.pid);
+  } catch {
+    return 'unknown';
+  }
   if (current !== undefined) return current === identity.procStart ? 'alive' : 'gone';
-  return dependencies.processExists(identity.pid) ? 'unknown' : 'gone';
+  try {
+    return dependencies.processExists(identity.pid) ? 'unknown' : 'gone';
+  } catch {
+    return 'unknown';
+  }
 }
 
 function signalExact(
@@ -969,6 +1133,7 @@ function signalExact(
   signal: NodeJS.Signals,
   readStart: (pid: number) => string | undefined = dependencies.processStart,
 ): void {
+  if (!isValidTargetPid(identity.pid)) return;
   if (processIdentityGone(identity, readStart) !== 'alive') return;
   try { dependencies.signalProcess(identity.pid, signal); } catch { /* verified below */ }
 }
@@ -977,22 +1142,38 @@ async function quiesceOwnedSessions(
   prepared: DeviceIsolationInventory,
   lease: DeviceIsolationFreezeLease,
 ): Promise<'ok' | 'lease_expired' | 'teardown_failed'> {
-  const sessions = new Map(dependencies.listSessions().map(session => [session.sessionId, session]));
-  const targets = prepared.entries.filter(entry => entry.disposition === 'owned_local');
+  let sessions: Map<string, DeviceIsolationRuntimeSession>;
   try {
-    for (const target of targets) {
-      const session = sessions.get(target.sessionId);
-      if (!session) return 'teardown_failed';
-      if (session.workerPresent) dependencies.closeWorker(session);
-      if (target.persistent) {
+    sessions = new Map(dependencies.listSessions().map(session => [session.sessionId, session]));
+  } catch {
+    return 'teardown_failed';
+  }
+  const targets = prepared.entries.filter(entry => entry.disposition === 'owned_local');
+  for (const target of targets) {
+    const session = sessions.get(target.sessionId);
+    if (
+      session?.workerPresent
+      && session.workerGeneration === target.workerGeneration
+      && session.worker?.pid === target.worker?.pid
+      && isValidTargetPid(target.worker?.pid)
+    ) {
+      try {
+        dependencies.closeWorker(session);
+      } catch {
+        // Best-effort graceful close; keep tearing down siblings and rely on
+        // the verification + escalation loop below to confirm quiescence.
+      }
+    }
+    if (target.persistent) {
+      try {
         dependencies.killPersistent(
           target.persistent.target,
           target.sessionId,
         );
+      } catch {
+        // Re-probed and retried in the verification loop below.
       }
     }
-  } catch {
-    return 'teardown_failed';
   }
 
   const startedAt = dependencies.now();
@@ -1015,7 +1196,12 @@ async function quiesceOwnedSessions(
         if (state === 'unknown') unknown = true;
       }
       if (target.persistent) {
-        const probe = dependencies.probePersistent(target.persistent.target);
+        let probe: SessionProbe;
+        try {
+          probe = dependencies.probePersistent(target.persistent.target);
+        } catch {
+          probe = 'unknown';
+        }
         if (probe === 'unknown') unknown = true;
         if (probe === 'exists') {
           clean = false;
@@ -1044,7 +1230,11 @@ async function quiesceOwnedSessions(
         if (target.worker) signalExact(target.worker, 'SIGKILL');
       }
     }
-    await dependencies.sleep(50);
+    try {
+      await dependencies.sleep(50);
+    } catch {
+      return 'teardown_failed';
+    }
   }
   return 'teardown_failed';
 }
@@ -1062,12 +1252,13 @@ export function prepareDeviceIsolationActivation(body: unknown): DeviceIsolation
   if (!input || !validVersion(input.activationVersion) || !validNonce(input.nonce)) {
     return stableError(409, 'invalid_request');
   }
-  if (!daemonIdentity || !dependencies.processStart(process.pid) || !dependencies.dataDir()) {
+  const nonce = input.nonce;
+  if (!daemonIdentity || !safeReadDaemonProcessStart() || !safeReadDataDir()) {
     return stableError(503, 'daemon_identity_unavailable');
   }
 
   const acquired = acquireDeviceIsolationFreeze({
-    nonce: input.nonce,
+    nonce,
     inventoryGeneration: 'pending',
     now: dependencies.now(),
   });
@@ -1077,8 +1268,12 @@ export function prepareDeviceIsolationActivation(body: unknown): DeviceIsolation
     acquired.reused
     && transaction
     && transaction.lease.leaseId === acquired.lease.leaseId
-    && transaction.lease.nonce === input.nonce
+    && transaction.lease.nonce === nonce
   ) {
+    if (transaction.phase === 'committing') {
+      return stableError(423, 'activation_busy');
+    }
+    transaction.lease = acquired.lease;
     const response = baseResponse(acquired.lease, transaction.inventory.generation);
     if (response.status === 200) {
       response.body.phase = transaction.phase;
@@ -1087,42 +1282,49 @@ export function prepareDeviceIsolationActivation(body: unknown): DeviceIsolation
     return response;
   }
 
+  const releaseNewLease = (): void => {
+    if (!acquired.reused) {
+      releaseDeviceIsolationFreeze({
+        nonce,
+        leaseId: acquired.lease.leaseId,
+        now: dependencies.now(),
+      });
+    }
+    transaction = null;
+  };
+
   let inventory: DeviceIsolationInventory;
   try {
     inventory = buildDeviceIsolationInventory();
   } catch {
-    releaseDeviceIsolationFreeze({
-      nonce: input.nonce,
-      leaseId: acquired.lease.leaseId,
-      now: dependencies.now(),
-    });
+    releaseNewLease();
     return stableError(503, 'inventory_unavailable');
   }
   if (inventory.blockers.length > 0) {
-    releaseDeviceIsolationFreeze({
-      nonce: input.nonce,
-      leaseId: acquired.lease.leaseId,
-      now: dependencies.now(),
-    });
-    transaction = null;
+    releaseNewLease();
     return {
       status: 409,
       body: { ok: false, error: 'activation_blocked', blockers: inventory.blockers },
     };
   }
   const bound = bindDeviceIsolationFreezeInventoryGeneration({
-    nonce: input.nonce,
+    nonce,
     leaseId: acquired.lease.leaseId,
     inventoryGeneration: inventory.generation,
     now: dependencies.now(),
   });
-  if (!bound) return stableError(409, 'lease_expired');
-  transaction = { lease: bound, inventory, phase: 'prepared' };
-  const response = baseResponse(bound, inventory.generation);
-  if (response.status === 200) {
-    response.body.phase = 'prepared';
-    response.body.inventory = inventory.entries;
+  if (!bound) {
+    releaseNewLease();
+    return stableError(409, 'lease_expired');
   }
+  const response = baseResponse(bound, inventory.generation);
+  if (response.status !== 200) {
+    releaseNewLease();
+    return response;
+  }
+  transaction = { lease: bound, inventory, phase: 'prepared' };
+  response.body.phase = 'prepared';
+  response.body.inventory = inventory.entries;
   return response;
 }
 
@@ -1145,6 +1347,12 @@ export async function commitDeviceIsolationActivation(body: unknown): Promise<De
     if (response.status === 200) response.body.phase = 'committed';
     return response;
   }
+  if (active.phase === 'committing') {
+    if (active.committingMarkerSha256 !== input.markerSha256) {
+      return stableError(409, 'marker_mismatch');
+    }
+    return stableError(423, 'activation_busy');
+  }
   const marker = readAndMatchMarker(input.markerSha256, 'pending');
   if ('status' in marker) return marker;
 
@@ -1154,32 +1362,70 @@ export async function commitDeviceIsolationActivation(body: unknown): Promise<De
   if (current.generation !== active.inventory.generation) {
     return stableError(409, 'inventory_changed');
   }
-  const quiesced = await quiesceOwnedSessions(active.inventory, active.lease);
-  if (quiesced === 'lease_expired') return stableError(409, 'lease_expired');
-  if (quiesced !== 'ok') return stableError(503, 'teardown_unverified');
 
-  let after: DeviceIsolationInventory;
-  try { after = buildDeviceIsolationInventory(); }
-  catch { return stableError(503, 'inventory_unavailable'); }
-  if (
-    after.blockers.length > 0
-    || after.entries.some(entry => entry.disposition === 'owned_local')
-  ) return stableError(409, 'unsafe_local_process');
+  active.phase = 'committing';
+  active.committingMarkerSha256 = input.markerSha256;
+  let committed = false;
+  try {
+    const quiesced = await quiesceOwnedSessions(active.inventory, active.lease);
+    if (quiesced === 'lease_expired') return stableError(409, 'lease_expired');
+    if (quiesced !== 'ok') return stableError(503, 'teardown_unverified');
 
-  active.phase = 'committed';
-  active.pendingMarkerSha256 = input.markerSha256;
-  active.inventory = after;
-  const rebound = bindDeviceIsolationFreezeInventoryGeneration({
-    nonce: input.nonce,
-    leaseId: input.leaseId,
-    inventoryGeneration: after.generation,
-    now: dependencies.now(),
-  });
-  if (!rebound) return stableError(409, 'lease_expired');
-  active.lease = rebound;
-  const response = baseResponse(rebound, after.generation);
-  if (response.status === 200) response.body.phase = 'committed';
-  return response;
+    const stillActive = currentTransaction({ nonce: input.nonce, leaseId: input.leaseId });
+    if (!stillActive || stillActive !== active) {
+      return stableError(409, 'lease_expired');
+    }
+
+    const markerAfter = readAndMatchMarker(input.markerSha256, 'pending');
+    if ('status' in markerAfter) return markerAfter;
+
+    let after: DeviceIsolationInventory;
+    try { after = buildDeviceIsolationInventory(); }
+    catch { return stableError(503, 'inventory_unavailable'); }
+    if (
+      after.blockers.length > 0
+      || after.entries.some(entry => entry.disposition === 'owned_local')
+    ) return stableError(409, 'unsafe_local_process');
+
+    if (!daemonIdentity || !safeReadDaemonProcessStart() || !safeReadDataDir()) {
+      return stableError(503, 'daemon_identity_unavailable');
+    }
+
+    const rebound = bindDeviceIsolationFreezeInventoryGeneration({
+      nonce: input.nonce,
+      leaseId: input.leaseId,
+      inventoryGeneration: after.generation,
+      now: dependencies.now(),
+    });
+    if (!rebound) return stableError(409, 'lease_expired');
+
+    const response = baseResponse(rebound, after.generation);
+    if (response.status !== 200) return response;
+
+    active.phase = 'committed';
+    active.committingMarkerSha256 = undefined;
+    active.pendingMarkerSha256 = input.markerSha256;
+    active.inventory = after;
+    active.lease = rebound;
+    committed = true;
+    response.body.phase = 'committed';
+    return response;
+  } finally {
+    if (!committed && transaction === active && active.phase === 'committing') {
+      const leaseStillValid = requireDeviceIsolationFreeze({
+        nonce: input.nonce,
+        leaseId: input.leaseId,
+        now: dependencies.now(),
+      });
+      if (!leaseStillValid) {
+        transaction = null;
+      } else {
+        active.phase = 'prepared';
+        active.committingMarkerSha256 = undefined;
+        active.lease = leaseStillValid;
+      }
+    }
+  }
 }
 
 export function releaseDeviceIsolationActivation(body: unknown): DeviceIsolationDaemonResult {
@@ -1192,6 +1438,10 @@ export function releaseDeviceIsolationActivation(body: unknown): DeviceIsolation
   ) return stableError(409, 'invalid_request');
   const active = currentTransaction({ nonce: input.nonce, leaseId: input.leaseId });
   if (!active) return stableError(409, 'lease_mismatch');
+
+  if (active.phase === 'committing') {
+    return stableError(423, 'activation_busy');
+  }
 
   if (input.abort === true) {
     if (active.phase === 'committed') return stableError(409, 'activation_committed');

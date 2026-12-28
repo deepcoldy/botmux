@@ -762,8 +762,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   localSandboxApplies?: boolean | null;
   /** 当前后端是否接受文件沙盒（herdr/zellij/zmx/orca/无远端证明的本地 mojo 为 false；null = daemon 太旧）。 */
   sandboxCapable?: boolean | null;
-  /** Worker spawn 实际生效的沙盒模式（含全局 env / legacy readIsolation；null = daemon 太旧）。 */
-  effectiveSandboxMode?: 'off' | 'oncall' | 'scratch' | null;
+  /** Worker spawn 实际生效的沙盒/工具策略模式（含全局 env / legacy readIsolation；null = daemon 太旧）。 */
+  effectiveSandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
   /** daemon 环境变量 BOTMUX_SANDBOX 对所有 bot 的强制模式（null = 未强制 / daemon 太旧）。 */
   sandboxEnvForce?: 'oncall' | 'scratch' | null;
   brandLabel?: string | null;
@@ -772,8 +772,10 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   /** Per-bot ask option layout; null means the built-in compact default. */
   askOptionLayout?: AskOptionLayout | null;
   sandbox?: boolean;
-  /** Tri-state sandbox selection ('off' absent historically → derive from sandbox). */
-  sandboxMode?: 'off' | 'oncall' | 'scratch' | null;
+  /** Four-state selection ('off' absent historically → derive from sandbox). */
+  sandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
+  /** Effective six-category policy; absent from old daemons means all enabled. */
+  readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
   scratchStorage?: 'tmpfs' | 'disk' | null;
   /** Whether the tmpfs/disk storage segmented control applies (Linux only;
    *  macOS scratch is always APFS-clonefile backed). */
@@ -1078,7 +1080,7 @@ export type LoadBotsResult = {
   error: string | null;
 };
 
-function configuredSandboxMode(bot: BotDefaultsRow): 'off' | 'oncall' | 'scratch' {
+function configuredSandboxMode(bot: BotDefaultsRow): 'off' | 'readonly' | 'oncall' | 'scratch' {
   return bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
 }
 

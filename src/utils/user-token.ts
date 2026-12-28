@@ -40,6 +40,7 @@ import {
   HOSTED_DEVICE_FLOW_UNSUPPORTED_MESSAGE,
   isHostedDeviceFlowUnsupported,
   type HostedOAuthDevicePayload,
+  type HostedOAuthTransport,
 } from './hosted-oauth-transport.js';
 import type { LarkClientAssertionConfig } from '../im/lark/client-assertion.js';
 import { postOAuthWithClientAuth, registeredClientAssertionFor } from '../im/lark/lark-auth.js';
@@ -179,6 +180,13 @@ export interface TokenStore {
    * 没记在这里的，后续授权不再连带申请（否则会被飞书塞进待审版本卡住审核）。
    */
   onDemandScopes?: string[];
+}
+
+interface LoadedTokenStore {
+  token: TokenStore;
+  source: string;
+  /** Exact file selected by the unlocked read; refresh must never fall back to another file. */
+  path: string;
 }
 
 interface TokenResponse {
@@ -486,6 +494,8 @@ interface TokenReplacementResult {
   absent?: boolean;
   /** A caller-specific final guard (deadline/cancellation/origin) refused the write. */
   guardRefused?: boolean;
+  /** Exact source selected for a superseded token, when refresh needs to retry it. */
+  sourcePath?: string;
 }
 
 type TokenReplacementPolicy = 'authorization' | 'refresh';
@@ -515,6 +525,7 @@ function replaceTokenForApp(
   policy: TokenReplacementPolicy = 'authorization',
   epoch?: number,
   beforeWrite?: () => boolean,
+  expectedPath?: string,
 ): TokenReplacementResult {
   const path = tokenPathForApp(appId, openId);
   const dir = dirname(path);
@@ -532,7 +543,11 @@ function replaceTokenForApp(
         absent: true,
       };
     }
-    const current = loadTokenForApp(appId, brand, openId);
+    // Refresh compares the exact file selected by the initial read. Falling
+    // back to another legacy file here would resurrect a deleted credential.
+    const current = expectedPath
+      ? loadExactTokenForApp(expectedPath, appId, brand, openId)
+      : loadTokenForApp(appId, brand, openId);
     // Refresh must not recreate a file a revoke deleted while the network
     // request was in flight. `expected && !current` used to fall through and save.
     if (expected && !current) {
@@ -542,7 +557,23 @@ function replaceTokenForApp(
         droppedScopes: [],
         superseded: true,
         absent: true,
+        sourcePath: expectedPath,
       };
+    }
+    // A legacy global file is migrated to the per-app target on refresh. A new
+    // authorization may have created that target in the meantime; once the
+    // exact source is proven present, the app-specific target is authoritative.
+    if (expected && current && expectedPath && expectedPath !== path) {
+      const target = loadExactTokenForApp(path, appId, brand, openId);
+      if (target && !sameTokenVersion(target.token, expected)) {
+        return {
+          saved: false,
+          token: target.token,
+          droppedScopes: [],
+          superseded: true,
+          sourcePath: path,
+        };
+      }
     }
     if (expected && current && !sameTokenVersion(current.token, expected)) {
       return {
@@ -550,6 +581,7 @@ function replaceTokenForApp(
         token: current.token,
         droppedScopes: [],
         superseded: true,
+        sourcePath: expectedPath,
       };
     }
     const replacementScopes = new Set(splitScopes(token.scope));
@@ -592,6 +624,10 @@ function isValid(isoDate: string): boolean {
   return Date.now() + BUFFER_MS < new Date(isoDate).getTime();
 }
 
+function accessTokenUsable(token: TokenStore): boolean {
+  return !!token.access_token && isValid(token.expires_at);
+}
+
 /**
  * 一个落盘 token 是否真的属于本次请求的 (appId, brand)。除文件名外，**再校验文件
  * 内容里的 appId/brand**（Codex review hardening）——防止 per-app 文件被改名 / 手动
@@ -619,24 +655,36 @@ function tokenMatches(t: TokenStore, appId: string, brand: Brand): boolean {
  * `allowUnattributed` 是给「owner 个人功能」开的一道窄口子（见
  * {@link resolveOwnerUserToken}），普通按人取绝不能打开。
  */
+function loadExactTokenForApp(
+  path: string,
+  appId: string,
+  brand: Brand,
+  openId?: string,
+): LoadedTokenStore | null {
+  const token = loadTokenFromPath(path);
+  if (!token || !tokenMatches(token, appId, brand)) return null;
+  if (isUsableOpenId(openId) && token.openId !== openId) return null;
+  return { token, source: 'botmux(exact)', path };
+}
+
 function loadTokenForApp(
   appId: string,
   brand: Brand,
   openId?: string,
   allowUnattributed = false,
-): { token: TokenStore; source: string } | null {
+): LoadedTokenStore | null {
   if (isUsableOpenId(openId)) {
-    const perPerson = loadTokenFromPath(tokenPathForApp(appId, openId));
-    if (perPerson && tokenMatches(perPerson, appId, brand) && perPerson.openId === openId) {
-      return { token: perPerson, source: 'botmux' };
-    }
+    const path = tokenPathForApp(appId, openId);
+    const perPerson = loadExactTokenForApp(path, appId, brand, openId);
+    if (perPerson) return { token: perPerson.token, source: 'botmux', path };
     if (!allowUnattributed) return null;
     // 落到下面的 per-app / legacy 查找。
   }
-  const perApp = loadTokenFromPath(tokenPathForApp(appId));
-  if (perApp && tokenMatches(perApp, appId, brand)) return { token: perApp, source: 'botmux' };
+  const perAppPath = tokenPathForApp(appId);
+  const perApp = loadTokenFromPath(perAppPath);
+  if (perApp && tokenMatches(perApp, appId, brand)) return { token: perApp, source: 'botmux', path: perAppPath };
   const legacy = loadTokenFromPath(LEGACY_TOKEN_PATH);
-  if (legacy && tokenMatches(legacy, appId, brand)) return { token: legacy, source: 'botmux(legacy)' };
+  if (legacy && tokenMatches(legacy, appId, brand)) return { token: legacy, source: 'botmux(legacy)', path: LEGACY_TOKEN_PATH };
   return null;
 }
 
@@ -880,8 +928,159 @@ function requireHostedOAuthTransport(appId: string) {
 
 // ─── Token refresh ────────────────────────────────────────────────────────────
 
+function refreshTokenUsable(token: TokenStore): boolean {
+  return !!token.refresh_token
+    && (isValid(token.refresh_expires_at) || (!token.refresh_expires_at && !!token.refresh_token));
+}
+
+type RefreshDiskAction =
+  | { kind: 'return'; token: TokenStore; path: string }
+  | { kind: 'refresh'; token: TokenStore; rotated: boolean; path: string }
+  | { kind: 'deny' };
+
+/**
+ * Re-read the exact credential under its normal replacement lock. No network
+ * request runs in this lock: it only decides whether the in-memory version is
+ * still the one that may be refreshed. A revoke/deletion always wins.
+ */
+function recheckTokenForRefresh(
+  token: TokenStore,
+  sourcePath: string,
+  appId: string,
+  brand: Brand,
+  authEpoch: number | undefined,
+): RefreshDiskAction {
+  const openId = token.openId;
+  const dir = dirname(sourcePath);
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return withFileLockSync(sourcePath, () => {
+    if (isUsableOpenId(openId) && authEpoch !== undefined
+      && readUserTokenEpochUnlocked(appId, openId) !== authEpoch) {
+      return { kind: 'deny' };
+    }
+    const current = loadExactTokenForApp(sourcePath, appId, brand, openId);
+    if (!current) return { kind: 'deny' };
+    const actionFor = (selected: LoadedTokenStore, path: string): RefreshDiskAction => {
+      if (!sameTokenVersion(selected.token, token) && accessTokenUsable(selected.token)) {
+        return { kind: 'return', token: selected.token, path };
+      }
+      // Never continue with an old in-memory refresh token after the on-disk
+      // offline grant itself has expired or disappeared.
+      if (!refreshTokenUsable(selected.token)) return { kind: 'deny' };
+      return {
+        kind: 'refresh',
+        token: selected.token,
+        rotated: selected.token.refresh_token !== token.refresh_token,
+        path,
+      };
+    };
+    const migrationPath = tokenPathForApp(appId, openId);
+    if (sourcePath !== migrationPath) {
+      // The exact legacy source must still exist (checked above), but a
+      // competitor may already have migrated this app to its own file. That
+      // app-specific target is the winner, not a fallback to another file.
+      const migrated = loadExactTokenForApp(migrationPath, appId, brand, openId);
+      if (migrated && !sameTokenVersion(migrated.token, token)) {
+        return actionFor(migrated, migrationPath);
+      }
+    }
+    return actionFor(current, sourcePath);
+  }, { maxWaitMs: 30_000 });
+}
+
+async function requestRemoteRefresh(
+  token: TokenStore,
+  appId: string,
+  appSecret: string,
+  brand: Brand,
+  signal: AbortSignal | undefined,
+  openApiBaseUrl: string | undefined,
+  hostedTransport: HostedOAuthTransport | undefined,
+  assertionConfig: LarkClientAssertionConfig | undefined,
+): Promise<{ ok: boolean; status: number; data: TokenResponse }> {
+  if (hostedTransport) {
+    const result = await hostedTransport.refresh({
+      appId, brand, refreshToken: token.refresh_token,
+      ...(openApiBaseUrl ? { openApiBaseUrl } : {}), ...(signal ? { signal } : {}),
+    });
+    return { ok: result.ok, status: result.status, data: result.body };
+  }
+  if (assertionConfig) {
+    const result = await postOAuthWithClientAuth<TokenResponse>({
+      auth: { appId, brand, openApiBaseUrl, clientAssertion: assertionConfig },
+      body: {
+        grant_type: 'refresh_token',
+        refresh_token: token.refresh_token,
+        client_id: appId,
+      },
+      encoding: 'json',
+      signal,
+    });
+    return { ok: result.ok, status: result.status, data: result.body };
+  }
+  const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
+    method: 'POST',
+    ...(signal ? { signal } : {}),
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      grant_type: 'refresh_token',
+      refresh_token: token.refresh_token,
+      client_id: appId,
+      client_secret: appSecret,
+    }),
+  });
+  return { ok: res.ok, status: res.status, data: await res.json() as TokenResponse };
+}
+
+class RemoteRefreshRejected extends Error {
+  constructor(readonly status: number, readonly data: TokenResponse) {
+    super('Remote user token refresh rejected');
+    this.name = 'RemoteRefreshRejected';
+  }
+}
+
+// Never log arbitrary provider/transport strings: even an `error` field can
+// reflect a newly issued credential. Unknown diagnostics remain classifiable
+// without copying their contents.
+const OAUTH_REFRESH_DIAGNOSTICS = new Set([
+  'access_denied', 'authorization_pending', 'expired_token', 'invalid_client',
+  'invalid_grant', 'invalid_request', 'slow_down', 'unauthorized_client',
+  'unsupported_grant_type',
+]);
+const SYSTEM_REFRESH_DIAGNOSTICS = new Set([
+  'EAI_AGAIN', 'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE',
+  'ETIMEDOUT', 'ENOTFOUND', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+]);
+const REFRESH_ERROR_NAMES = new Set([
+  'AbortError', 'Error', 'FileLockTimeoutError', 'SyntaxError', 'TimeoutError', 'TypeError',
+]);
+
+function allowlistedDiagnostic(value: unknown, allowed: ReadonlySet<string>): string | undefined {
+  if (typeof value !== 'string' || !value) return undefined;
+  return allowed.has(value) ? value : 'unrecognized';
+}
+
+function logRefreshFailure(error: unknown): void {
+  const rejected = error instanceof RemoteRefreshRejected ? error : undefined;
+  const rawStatus = rejected?.status ?? (error as { httpStatus?: unknown } | null)?.httpStatus;
+  const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus)
+    && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : undefined;
+  const providerCode = allowlistedDiagnostic(rejected?.data?.error, OAUTH_REFRESH_DIAGNOSTICS);
+  const systemCode = allowlistedDiagnostic((error as { code?: unknown } | null)?.code, SYSTEM_REFRESH_DIAGNOSTICS);
+  const errorName = allowlistedDiagnostic((error as { name?: unknown } | null)?.name, REFRESH_ERROR_NAMES);
+  const detail = [
+    status !== undefined ? `http=${status}` : undefined,
+    providerCode ? `oauth_error=${providerCode}` : undefined,
+    systemCode ? `system_error=${systemCode}` : undefined,
+    !rejected && errorName ? `error_type=${errorName}` : undefined,
+  ].filter(Boolean).join(' ');
+  logger.debug(`[user-token] Refresh failed${detail ? ` (${detail})` : ''}`);
+}
+
 async function refreshToken(
   token: TokenStore,
+  sourcePath: string,
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
@@ -895,83 +1094,66 @@ async function refreshToken(
   const assertionConfig = effectiveClientAssertion(appId, clientAssertion);
   const hostedTransport = hostedOAuthRequired(appId, appSecret, assertionConfig)
     ? requireHostedOAuthTransport(appId) : undefined;
+
+  // Another process may have completed the rotation between the caller's first
+  // unlocked read and this refresh. Prefer its valid credential instead of
+  // consuming the old refresh token again.
+  let before: RefreshDiskAction;
   try {
-    let responseOK: boolean;
-    let data: TokenResponse;
-    if (hostedTransport) {
-      const result = await hostedTransport.refresh({
-        appId, brand, refreshToken: token.refresh_token,
-        ...(openApiBaseUrl ? { openApiBaseUrl } : {}), ...(signal ? { signal } : {}),
-      });
-      responseOK = result.ok;
-      data = result.body;
-    } else if (assertionConfig) {
-      const result = await postOAuthWithClientAuth<TokenResponse>({
-        auth: { appId, brand, openApiBaseUrl, clientAssertion: assertionConfig },
-        body: {
-          grant_type: 'refresh_token',
-          refresh_token: token.refresh_token,
-          client_id: appId,
-        },
-        encoding: 'json',
-        signal,
-      });
-      responseOK = result.ok;
-      data = result.body;
-    } else {
-      const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v2/oauth/token`, {
-        method: 'POST',
-        ...(signal ? { signal } : {}),
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          grant_type: 'refresh_token',
-          refresh_token: token.refresh_token,
-          client_id: appId,
-          client_secret: appSecret,
-        }),
-      });
-      responseOK = res.ok;
-      data = await res.json() as TokenResponse;
-    }
-    if (!responseOK) return null;
-    signal?.throwIfAborted();
-    if (data.error || !data.access_token) return null;
+    before = recheckTokenForRefresh(token, sourcePath, appId, brand, authEpoch);
+  } catch (error) {
+    logRefreshFailure(error);
+    return null;
+  }
+  if (before.kind === 'return') return before.token;
+  if (before.kind === 'deny') return null;
 
-    const now = new Date();
-    const updated: TokenStore = {
-      access_token: data.access_token,
-      // A hosted refresh response may omit offline credentials; retain the
-      // existing refresh token instead of silently making the next expiry final.
-      refresh_token: hostedTransport ? (data.refresh_token || token.refresh_token) : data.refresh_token,
-      token_type: data.token_type,
-      expires_at: new Date(now.getTime() + data.expires_in * 1000).toISOString(),
-      refresh_expires_at: data.refresh_token_expires_in > 0
-        ? new Date(now.getTime() + data.refresh_token_expires_in * 1000).toISOString()
-        : token.refresh_expires_at,
-      scope: data.scope || token.scope,
-      ...(token.authorizationStartedAt !== undefined ? { authorizationStartedAt: token.authorizationStartedAt } : {}),
-      ...(token.authorizationState ? { authorizationState: token.authorizationState } : {}),
-      appId,
-      brand,
-      // 归属不因刷新而改变——刷新的是同一个人的 token。旧文件没有 openId 时保持
-      // 没有，绝不在这里凭空归属给某个人。
-      ...(token.openId ? { openId: token.openId } : {}),
-      ...(token.userName ? { userName: token.userName } : {}),
-      ...onDemandMarker(token.onDemandScopes, data.scope || token.scope),
-    };
-
-    // 写回原来那个文件：per-person token 刷新后仍是 per-person，不能落到
-    // per-app 路径去覆盖别的东西。网络请求期间若另一进程已经换发了 token，
-    // 锁内版本检查会保留较新的磁盘版本。
+  let candidate = before.token;
+  let candidatePath = before.path;
+  let retryUsed = false;
+  while (true) {
     try {
+      const result = await requestRemoteRefresh(
+        candidate, appId, appSecret, brand, signal, openApiBaseUrl, hostedTransport, assertionConfig,
+      );
+      if (!result.ok || result.data.error || !result.data.access_token) {
+        throw new RemoteRefreshRejected(result.status, result.data);
+      }
+      signal?.throwIfAborted();
+
+      const now = new Date();
+      const updated: TokenStore = {
+        access_token: result.data.access_token,
+        // A hosted refresh response may omit offline credentials; retain the
+        // existing refresh token instead of silently making the next expiry final.
+        refresh_token: hostedTransport ? (result.data.refresh_token || candidate.refresh_token) : result.data.refresh_token,
+        token_type: result.data.token_type,
+        expires_at: new Date(now.getTime() + result.data.expires_in * 1000).toISOString(),
+        refresh_expires_at: result.data.refresh_token_expires_in > 0
+          ? new Date(now.getTime() + result.data.refresh_token_expires_in * 1000).toISOString()
+          : candidate.refresh_expires_at,
+        scope: result.data.scope || candidate.scope,
+        ...(candidate.authorizationStartedAt !== undefined ? { authorizationStartedAt: candidate.authorizationStartedAt } : {}),
+        ...(candidate.authorizationState ? { authorizationState: candidate.authorizationState } : {}),
+        appId,
+        brand,
+        // 归属不因刷新而改变——刷新的是同一个人的 token。旧文件没有 openId 时保持
+        // 没有，绝不在这里凭空归属给某个人。
+        ...(candidate.openId ? { openId: candidate.openId } : {}),
+        ...(candidate.userName ? { userName: candidate.userName } : {}),
+        ...onDemandMarker(candidate.onDemandScopes, result.data.scope || candidate.scope),
+      };
+
       const replacement = replaceTokenForApp(
         updated,
         appId,
         brand,
-        token.openId,
-        token,
+        candidate.openId,
+        candidate,
         'refresh',
         authEpoch,
+        undefined,
+        candidatePath,
       );
       if (replacement.saved) {
         if (replacement.droppedScopes.length > 0) {
@@ -982,18 +1164,125 @@ async function refreshToken(
         } else {
           logger.info('[user-token] Refreshed User Access Token');
         }
+        return replacement.token;
       }
       // Revoked or deleted while the refresh was in flight. The body we just
       // received must not be handed back or written later.
-      if (!replacement.saved && replacement.absent) return null;
-      return replacement.token;
-    } catch {
+      if (replacement.absent) return null;
+      if (accessTokenUsable(replacement.token)) return replacement.token;
+      if (!retryUsed && refreshTokenUsable(replacement.token)
+        && replacement.token.refresh_token !== candidate.refresh_token) {
+        retryUsed = true;
+        candidate = replacement.token;
+        candidatePath = replacement.sourcePath ?? candidatePath;
+        continue;
+      }
+      return null;
+    } catch (error) {
+      // The shared signal is aborted only after its last waiter leaves. Never
+      // persist or recover work for an abandoned flight.
+      if (signal?.aborted) return null;
+      logRefreshFailure(error);
+      let after: RefreshDiskAction;
+      try {
+        after = recheckTokenForRefresh(candidate, candidatePath, appId, brand, authEpoch);
+      } catch (diskError) {
+        logRefreshFailure(diskError);
+        return null;
+      }
+      if (after.kind === 'return') return after.token;
+      if (after.kind === 'refresh' && after.rotated && !retryUsed) {
+        // A competitor rotated the offline grant but its access token is also
+        // unusable. Follow the new grant exactly once; never loop on rotation.
+        retryUsed = true;
+        candidate = after.token;
+        candidatePath = after.path;
+        continue;
+      }
       return null;
     }
-  } catch (err: any) {
-    logger.debug(`[user-token] Refresh failed: ${err.message}`);
-    return null;
   }
+}
+
+interface UserTokenRefreshFlight {
+  controller: AbortController;
+  promise: Promise<TokenStore | null>;
+  waiters: number;
+}
+
+const userTokenRefreshFlights = new Map<string, UserTokenRefreshFlight>();
+
+/** Merge only the same app/brand/person. Each caller races its own signal; the
+ * shared transport is aborted only after the final waiter has cancelled. */
+function refreshTokenSingleFlight(
+  token: TokenStore,
+  sourcePath: string,
+  appId: string,
+  appSecret: string,
+  brand: Brand,
+  signal?: AbortSignal,
+  openApiBaseUrl?: string,
+  clientAssertion?: LarkClientAssertionConfig,
+): Promise<TokenStore | null> {
+  signal?.throwIfAborted();
+  const openId = isUsableOpenId(token.openId) ? token.openId : '__legacy_app__';
+  const key = JSON.stringify([appId, brand, openId]);
+  let flight = userTokenRefreshFlights.get(key);
+  if (flight?.controller.signal.aborted) {
+    userTokenRefreshFlights.delete(key);
+    flight = undefined;
+  }
+  if (!flight) {
+    const created: UserTokenRefreshFlight = {
+      controller: new AbortController(),
+      waiters: 0,
+      promise: undefined as unknown as Promise<TokenStore | null>,
+    };
+    created.promise = refreshToken(
+      token, sourcePath, appId, appSecret, brand, created.controller.signal, openApiBaseUrl, clientAssertion,
+    );
+    flight = created;
+    userTokenRefreshFlights.set(key, flight);
+    const cleanup = () => {
+      if (userTokenRefreshFlights.get(key) === created) userTokenRefreshFlights.delete(key);
+    };
+    // Use then(on,on), not finally(): the derived promise must not reject without
+    // a handler when the deterministic hosted boundary throws.
+    void created.promise.then(cleanup, cleanup);
+  }
+  const joined = flight;
+  joined.waiters += 1;
+
+  return new Promise<TokenStore | null>((resolve, reject) => {
+    let finished = false;
+    const finish = (cancelled: boolean) => {
+      if (finished) return;
+      finished = true;
+      joined.waiters -= 1;
+      signal?.removeEventListener('abort', onAbort);
+      if (cancelled && joined.waiters === 0) {
+        // Retire synchronously: a caller arriving in the same turn as abort()
+        // must start a fresh flight, not join this already-doomed promise.
+        if (userTokenRefreshFlights.get(key) === joined) userTokenRefreshFlights.delete(key);
+        joined.controller.abort(signal?.reason ?? new Error('User token refresh cancelled'));
+      }
+    };
+    const onAbort = () => {
+      finish(true);
+      reject(signal?.reason ?? new Error('User token refresh cancelled'));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+    }
+    joined.promise.then(
+      value => { finish(false); resolve(value); },
+      error => { finish(false); reject(error); },
+    );
+  });
 }
 
 // ─── Public API: resolve token ────────────────────────────────────────────────
@@ -1023,7 +1312,7 @@ export async function resolveOwnerUserToken(
 
 /** {@link resolveUserToken} / {@link resolveOwnerUserToken} 共用的过期与刷新处理。 */
 async function resolveTokenStoreFrom(
-  loaded: { token: TokenStore; source: string } | null,
+  loaded: LoadedTokenStore | null,
   appId: string,
   appSecret: string,
   brand: Brand,
@@ -1035,11 +1324,11 @@ async function resolveTokenStoreFrom(
   if (!loaded) return null;
   const { token } = loaded;
 
-  if (isValid(token.expires_at)) return token;
+  if (accessTokenUsable(token)) return token;
 
   // access_token expired — try refresh
-  if (isValid(token.refresh_expires_at) || (!token.refresh_expires_at && token.refresh_token)) {
-    const refreshed = await refreshToken(token, appId, appSecret, brand, signal, openApiBaseUrl, clientAssertion);
+  if (refreshTokenUsable(token)) {
+    const refreshed = await refreshTokenSingleFlight(token, loaded.path, appId, appSecret, brand, signal, openApiBaseUrl, clientAssertion);
     signal?.throwIfAborted();
     if (refreshed) return refreshed;
   }
@@ -1049,7 +1338,7 @@ async function resolveTokenStoreFrom(
 }
 
 async function resolveTokenFrom(
-  loaded: { token: TokenStore; source: string } | null,
+  loaded: LoadedTokenStore | null,
   appId: string,
   appSecret: string,
   brand: Brand,

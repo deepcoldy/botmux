@@ -698,6 +698,28 @@ describe('handleOverviewCardAction', () => {
     expect(r.toast?.content).not.toContain('http_401');
   });
 
+  it.each([
+    { label: 'error-shaped body', body: { ok: false, error: 'db_down' }, reason: 'db_down' },
+    { label: 'null chat', body: { chats: [null], bots: [] }, reason: 'invalid_response' },
+    { label: 'null memberBots', body: { chats: [{ chatId: 'oc_bad', memberBots: null }], bots: [] }, reason: 'invalid_response' },
+  ])('goto_groups 200 $label → error toast and no card', async ({ body, reason }) => {
+    const deps = makeDeps({
+      createClient: vi.fn(() => ({
+        request: async () => ({ status: 200, body, raw: '' }),
+      })) as any,
+    });
+
+    const r = await handleOverviewCardAction(
+      makeAction({ action: OVERVIEW_ACTION_GOTO_GROUPS, invoker_open_id: INVOKER }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.card).toBeUndefined();
+    expect(r.toast?.type).toBe('error');
+    expect(r.toast?.content).toContain(reason);
+  });
+
   it('unknown action → invalid_action toast, no client call', async () => {
     const deps = makeDeps();
     const r = await handleOverviewCardAction(

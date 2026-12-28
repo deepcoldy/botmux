@@ -3,6 +3,7 @@ import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { createCodexAdapter } from '../src/adapters/cli/codex.js';
 import { botmuxGatewayServerConfig } from '../src/core/plugins/mcp/gateway-installer.js';
 
 const BASE = { sessionId: 'substitute-read-only', resume: false, workingDir: '/tmp' } as const;
@@ -82,7 +83,8 @@ describe('substitute read-only CLI enforcement', () => {
     }
     const pluginDirs = (args: string[]) => args.flatMap((arg, index) => arg === '--plugin-dir' ? [args[index + 1]!] : []);
     expect(pluginDirs(ordinary)).not.toEqual(pluginDirs(substitute));
-    expect(pluginDirs(substitute)).toEqual([]);
+    expect(pluginDirs(substitute)).toHaveLength(1);
+    expect(pluginDirs(substitute)[0]).toContain('bot-readonly');
   });
 
   it('keeps the path guard active when prompt injection is disabled', () => {
@@ -90,5 +92,32 @@ describe('substitute read-only CLI enforcement', () => {
     expect(args).not.toContain('--append-system-prompt');
     const settings = JSON.parse(flag(args, '--settings')!);
     expect(settings.hooks.PreToolUse.some((group: any) => group.matcher === 'Read|Grep|Glob|NotebookRead')).toBe(true);
+  });
+
+  it('cuts disabled Claude categories from both argv and the wildcard guard plugin', () => {
+    const args = createClaudeCodeAdapter('/usr/bin/claude').buildArgs({
+      ...BASE,
+      substituteReadOnly: true,
+      readOnlyTools: { workspaceCode: false, chatHistory: true, larkRead: true, ghRead: true, extensionsRead: true, webRead: false },
+    });
+    const denied = flag(args, '--disallowed-tools')?.split(',') ?? [];
+    expect(denied).toEqual(expect.arrayContaining(['Read', 'Grep', 'Glob', 'NotebookRead', 'WebFetch', 'WebSearch', 'TodoWrite', 'TaskCreate']));
+    const pluginDir = args[args.indexOf('--plugin-dir') + 1]!;
+    const hooks = JSON.parse(readFileSync(join(pluginDir, 'hooks', 'hooks.json'), 'utf8'));
+    expect(hooks.hooks.PreToolUse[0].matcher).toBe('*');
+    expect(hooks.hooks.PreToolUse[0].hooks[0].command.endsWith(' 0 0')).toBe(true);
+  });
+
+  it('fails closed for every ordinary Codex readonly launch shape', () => {
+    const adapter = createCodexAdapter('/usr/bin/codex');
+    expect(adapter.buildArgs({ ...BASE, substituteReadOnly: false })).toEqual(adapter.buildArgs({ ...BASE }));
+    for (const input of [
+      { ...BASE, substituteReadOnly: true },
+      { ...BASE, substituteReadOnly: true, readOnlyTools: { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false } },
+      { ...BASE, substituteReadOnly: true, codexProfile: 'personal' },
+      { ...BASE, substituteReadOnly: true, remoteWsUrl: 'ws://127.0.0.1', remoteThreadId: 'thread' },
+    ]) {
+      expect(() => adapter.buildArgs(input)).toThrow('does not support read-only tools');
+    }
   });
 });
