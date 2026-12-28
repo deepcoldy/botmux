@@ -20,9 +20,11 @@ import {
 import { createEphemeralPool } from '../src/workflows/v3/ephemeral-pool.js';
 import { hostApproveSpec, hostArchitect, hostNew, hostSpecFinalize, type ArchitectDeps } from '../src/workflows/v3/host.js';
 import { DagValidationError } from '../src/workflows/v3/dag.js';
+import { loadDag } from '../src/workflows/v3/dag-loader.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import type { WorkerHandle, WorkerProcessFactory, WorkerSpawnOptions } from '../src/workflows/shared/worker-process.js';
+import { readV3AttemptWorkerFence } from '../src/workflows/v3/worker-fence.js';
 
 const BOT: BotSnapshot = {
   larkAppId: 'cli_architect',
@@ -329,35 +331,37 @@ class TmuxWorker extends EventEmitter implements WorkerHandle {
   readonly pid = process.pid;
   private exited = false;
   private contractScope?: WorkerSessionEventScope;
+  private pendingSession?: { name: string; persistId: string; sessionId: string };
+  private ackTimeout?: NodeJS.Timeout;
 
   constructor(private readonly tmux: LingeringTmux, private readonly opts: WorkerSpawnOptions) {
     super();
   }
 
   send(msg: unknown): void {
-    const m = msg as { type?: string; sessionId?: string; sessionContract?: any; bindingId?: string; runtime?: any };
+    const m = msg as { type?: string; sessionId?: string; sessionContract?: any; bindingId?: string; runtime?: any; persistId?: string };
     if (m.type === 'init') {
       const name = TmuxBackend.sessionName(m.sessionId!);
-      if (this.tmux.sessions.has(name)) {
-        this.tmux.refused.push(name);
-        setImmediate(() => {
-          this.emitMessage({ type: 'error', message: `tmux 创建会话失败：duplicate session: ${name}` });
-          this.exit(1);
-        });
-        return;
-      }
-      this.tmux.sessions.set(name, m.sessionId!);
+      const persistId = `architect-${m.sessionId}`;
+      this.pendingSession = { name, persistId, sessionId: m.sessionId! };
       if (m.sessionContract) {
         this.contractScope = new WorkerSessionEventScope(m.sessionContract.session, m.sessionContract.worker);
         const binding = this.contractScope.beginRuntime();
         this.contractScope.enterRuntime(binding);
         this.emitMessage({ type: 'runtime_binding_started', bindingId: binding.bindingId });
-        this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: { backend: 'tmux', physicalId: name, proof: 'opaque' } });
       }
-      setImmediate(() => {
-        this.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
-        this.emitMessage({ type: 'prompt_ready' });
+      // Match the real worker: no tmux session, runtime_binding, or ready may be
+      // produced until the pool durably records this exact target and ACKs it.
+      this.ackTimeout = setTimeout(() => {
+        this.emitMessage({ type: 'error', message: 'daemon 未在 15000ms 内确认后端与 target 已落盘' });
+        this.exit(1);
+      }, 15_000);
+      this.emitMessage({
+        type: 'persistent_backend_target', persistId,
+        target: { backendType: 'tmux', sessionName: name, socketName: 'v3-architect-test' },
       });
+    } else if (m.type === 'persistent_backend_target_ack' && this.pendingSession?.persistId === m.persistId) {
+      this.completePersistentSpawn();
     } else if (m.type === 'runtime_contract_assigned') {
       this.contractScope?.assign(m.bindingId!, m.runtime);
     } else if (m.type === 'raw_input') {
@@ -367,6 +371,29 @@ class TmuxWorker extends EventEmitter implements WorkerHandle {
     }
   }
 
+  private completePersistentSpawn(): void {
+    const pending = this.pendingSession;
+    if (!pending || this.exited) return;
+    this.pendingSession = undefined;
+    if (this.ackTimeout) clearTimeout(this.ackTimeout);
+    const { name } = pending;
+    if (this.tmux.sessions.has(name)) {
+      this.tmux.refused.push(name);
+      setImmediate(() => {
+        this.emitMessage({ type: 'error', message: `tmux 创建会话失败：duplicate session: ${name}` });
+        this.exit(1);
+      });
+      return;
+    }
+    this.tmux.sessions.set(name, pending.sessionId);
+    const binding = this.contractScope?.currentBinding();
+    if (binding) this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: { backend: 'tmux', physicalId: name, proof: 'opaque' } });
+    setImmediate(() => {
+      this.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+      this.emitMessage({ type: 'prompt_ready' });
+    });
+  }
+
   kill(): void {
     setImmediate(() => this.exit(0));
   }
@@ -374,7 +401,10 @@ class TmuxWorker extends EventEmitter implements WorkerHandle {
   private writeProducts(): void {
     const outputDir = this.opts.env[GOAL_ENV.OUTPUT_DIR]!;
     const files = [
-      writeProduct(outputDir, 'dag.json', JSON.stringify({ schemaVersion: 2, runId: 'r', nodes: [] })),
+      writeProduct(outputDir, 'dag.json', JSON.stringify({
+        schemaVersion: 2, runId: 'r',
+        nodes: [{ id: 'research', type: 'goal', goal: 'write report' }],
+      })),
       writeProduct(outputDir, 'architect-notes.md', `# Notes ${this.opts.env[GOAL_ENV.ATTEMPT_DIR]}`),
     ];
     writeFileSync(this.opts.env[GOAL_ENV.MANIFEST_PATH]!, JSON.stringify({ schemaVersion: 1, status: 'ok', summary: 'ok', files }));
@@ -388,6 +418,7 @@ class TmuxWorker extends EventEmitter implements WorkerHandle {
   private exit(code: number): void {
     if (this.exited) return;
     this.exited = true;
+    if (this.ackTimeout) clearTimeout(this.ackTimeout);
     this.emit('exit', code);
     this.emit('close', code);
   }
@@ -409,6 +440,48 @@ function toApprovedSpec(baseDir: string): { runDir: string; runId: string } {
   hostApproveSpec(runDir);
   return { runDir, runId };
 }
+
+describe('Architect persistent backend handshake (#6675)', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('completes a tmux-target architect run instead of timing out before CLI spawn', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-architect-target-ack-'));
+    const bot: BotSnapshot = { ...BOT, cliId: 'traex' };
+    vi.stubEnv('SESSION_DATA_DIR', join(base, 'data'));
+    writeFileSync(join(base, 'bots.json'), JSON.stringify([{ larkAppId: bot.larkAppId, larkAppSecret: 'secret', cliId: bot.cliId }]));
+    vi.stubEnv('BOTS_CONFIG', join(base, 'bots.json'));
+    try {
+      const { runDir, runId } = toApprovedSpec(base);
+      const tmux = new LingeringTmux();
+      const pool = createEphemeralPool({
+        factory: tmux.factory(), workerPath: '/tmp/worker.js', quiesceMs: 1,
+        cancelGraceMs: 2_000, manifestPollMs: 5, manifestSettleMs: 15,
+        resolveLarkAppSecret: () => 'secret',
+      });
+      const result = await hostArchitect(runDir, {
+        runArchitect: input => runArchitect({ ...input, runNode: pool.runNode }),
+        loadDag,
+        botSnapshot: bot,
+        resolveLarkAppSecret: () => 'secret',
+        timeoutMs: 60_000,
+      });
+
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(result).toMatchObject({ state: { status: 'dag_ready' } });
+      expect(tmux.refused).toEqual([]);
+      expect(tmux.sessions.size).toBe(1);
+      expect(readV3AttemptWorkerFence(result.attemptDir!, { runId, attemptId: 'architect/attempts/001' })).toMatchObject({
+        phase: 'closed',
+        persistentBackendTarget: {
+          backendType: 'tmux', sessionName: expect.stringMatching(/^bmx-/), socketName: 'v3-architect-test',
+        },
+      });
+      expect(readFileSync(join(result.attemptDir!, 'stderr.log'), 'utf8')).not.toContain('15000ms');
+    } finally {
+      rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 20_000);
+});
 
 describe('Architect rerun in one run (#3129)', () => {
   afterEach(() => { vi.unstubAllEnvs(); });

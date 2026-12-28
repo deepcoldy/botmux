@@ -11,7 +11,8 @@ const FUTURE_H5_KEY = `${H5_PREFIX}FUTURE_SPAWN_TEST`;
 
 const io = vi.hoisted(() => ({
   spawn: vi.fn(() => ({ pid: 4321, unref: vi.fn() })),
-  openSync: vi.fn(() => 1),
+  openSync: vi.fn(() => 3),
+  closeSync: vi.fn(),
 }));
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -21,7 +22,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, openSync: io.openSync };
+  return { ...actual, openSync: io.openSync, closeSync: io.closeSync };
 });
 
 describe('startFleetViaSupervisor restart environment', () => {
@@ -48,6 +49,7 @@ describe('startFleetViaSupervisor restart environment', () => {
     vi.stubEnv('BOTMUX_WORKER_HOST', '::');
     io.spawn.mockClear();
     io.openSync.mockClear();
+    io.closeSync.mockClear();
     vi.resetModules();
   });
 

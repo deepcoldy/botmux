@@ -1142,6 +1142,34 @@ describe('Worker Auto configuration boundary', () => {
     expect(scope.lastInitConfig).toMatchObject({ model: 'core', codexRpcInput: false });
     expect(scope.traexAutoModelController.currentModel()).toBe('core');
   });
+  it('applies an explicit per-candidate variant even when the bot-level variant differs', () => {
+    const autoPool = {
+      enabled: true, models: ['custom-ark-model', 'deepseek-backup'], queueTimeoutMs: 5_000,
+      modelSettings: {
+        'custom-ark-model': { reasoningEffort: 'max', modelBackendVariant: 'standard' },
+        'deepseek-backup': { reasoningEffort: 'xhigh', modelBackendVariant: 'max' },
+      },
+    };
+    const cfg: any = {
+      cliId: 'traex', model: 'auto', codexRpcInput: false,
+      traexAutoModel: autoPool, modelBackendVariant: 'max',
+    };
+    const scope: Record<string, any> = {
+      lastInitConfig: { ...cfg }, TraexAutoModelController,
+      resolveTraexAutoModelSettings, validTraexAutoModelRuntime: () => false,
+    };
+    configureAutoModel(scope, cfg);
+    expect(cfg).toMatchObject({
+      model: 'custom-ark-model', reasoningEffort: 'max', modelBackendVariant: 'standard',
+    });
+    // Switching to the backup resolves its own Max tier rather than inheriting Standard.
+    const controller = scope.traexAutoModelController as TraexAutoModelController;
+    expect(controller.currentModelIndex()).toBe(0);
+    cfg.model = 'deepseek-backup';
+    scope.applyTraexAutoModelSettings(cfg, controller, 'deepseek-backup');
+    expect(cfg.modelBackendVariant).toBe('max');
+    expect(cfg.reasoningEffort).toBe('xhigh');
+  });
   it.each([
     { adoptMode: true }, { wrapperCli: 'wrapper' }, { cliLaunchMode: 'forge-traex' },
     { existingAppServerEndpoint: 'ws://localhost:1234' }, { cliId: 'codex' },

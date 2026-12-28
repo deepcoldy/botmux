@@ -2,6 +2,7 @@ import { accessSync, constants, existsSync, mkdirSync, readFileSync } from 'node
 import { homedir } from 'node:os';
 import { dirname, join, win32 } from 'node:path';
 import { atomicWriteFileSync } from '../../utils/atomic-write.js';
+import { withFileLockSync } from '../../utils/file-lock.js';
 
 function shellWord(value: string): string {
   if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(value)) return value;
@@ -105,6 +106,16 @@ export function installCodexNotifierHook(options: {
   mode?: 'full' | 'legacy-stop';
 } = {}): { path: string; command: string; changed: boolean } {
   const path = options.path ?? codexHooksPath();
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  // The daemon's codex-hooks installer and board-sync reconciler use the same
+  // `<hooks.json>.lock`; serialize the whole read-modify-write with them.
+  return withFileLockSync(path, () => installCodexNotifierHookAtPath(path, options));
+}
+
+function installCodexNotifierHookAtPath(
+  path: string,
+  options: { command?: string; mode?: 'full' | 'legacy-stop' },
+): { path: string; command: string; changed: boolean } {
   const requestedCommand = options.command ?? botmuxCodexNotifierHookCommand();
   const mode = options.mode ?? 'full';
   const root = readHooksRoot(path);
@@ -157,7 +168,6 @@ export function installCodexNotifierHook(options: {
 
   const changed = JSON.stringify(root) !== original;
   if (changed) {
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     atomicWriteFileSync(path, `${JSON.stringify(root, null, 2)}\n`, {
       mode: 0o600,
       durable: true,
