@@ -613,9 +613,23 @@ function isLineStartRefDefOrFenced(input: string, start: number, fencedRanges: r
   }
   const lineStart = input.lastIndexOf('\n', start - 1) + 1;
   const prefix = input.slice(lineStart, start);
-  // Reference definitions may sit inside a list item (`- [label]: …`,
-  // `1. [label]: …`), optionally under a blockquote.
-  return /^(?: {0,3}> ?)*(?: {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+)? {0,3}$/.test(prefix);
+  // Reference definitions may sit inside nested lists and blockquotes in
+  // any order (`- - [label]:`, `> - [label]:`, `- > [label]:`).
+  return isContainerOnlyPrefix(prefix);
+}
+
+/** Whether a line prefix before `[` consists only of whitespace and CommonMark
+ * blockquote/list container markers, repeated for nesting. A prefix with no
+ * marker allows at most three spaces (four spaces would be indented code). */
+function isContainerOnlyPrefix(prefix: string): boolean {
+  if (/^ {0,3}$/.test(prefix)) return true;
+  let rest = prefix;
+  while (rest.length > 0) {
+    const marker = /^ {0,3}(?:>[ \t]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
+    if (!marker) return false;
+    rest = rest.slice(marker[0].length);
+  }
+  return true;
 }
 
 function collectFencedCodeRanges(input: string): Array<[number, number]> {
@@ -625,7 +639,7 @@ function collectFencedCodeRanges(input: string): Array<[number, number]> {
   let fence: { char: '`' | '~'; length: number; quoteDepth: number; start: number } | undefined;
   for (const line of lines) {
     const { depth: quoteDepth, rest } = parseQuotePrefix(line.content);
-    const content = stripListMarker(rest);
+    const content = stripContainerMarkers(rest);
     if (fence) {
       if (quoteDepth < fence.quoteDepth) {
         ranges.push([fence.start, line.start]);
@@ -851,35 +865,34 @@ function parseQuotePrefix(line: string): { depth: number; rest: string } {
   return { depth, rest: line.slice(prefix.length) };
 }
 
-/** Remove one CommonMark list-item marker (`- `, `* `, `1. `, `1) `) after
- * blockquote prefixes have been stripped. Up to three leading spaces keep
- * top-level/nested lists recognized while four spaces stay indented code. */
-function stripListMarker(line: string): string {
-  return line.replace(/^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/, '');
+/** Strip leading CommonMark blockquote/list container markers (any order,
+ * repeated for nested lists) so a fence or definition header is reachable. */
+function stripContainerMarkers(line: string): string {
+  let rest = line;
+  for (;;) {
+    const marker = /^ {0,3}(?:>[ \t]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
+    if (!marker) return rest;
+    rest = rest.slice(marker[0].length);
+  }
 }
 
-function stripQuotePrefixUpTo(line: string, maxDepth: number): string {
-  let pos = 0;
-  for (let d = 0; d < maxDepth; d++) {
-    const m = /^ {0,3}> ?/.exec(line.slice(pos));
-    if (!m) break;
-    pos += m[0].length;
-  }
-  return line.slice(pos);
-}
+// CommonMark limits a link label to 999 characters; titles have no small
+// line limit, so bound the multi-line scan by characters instead of lines.
+const REF_LABEL_MAX_CHARS = 999;
+const REF_TITLE_MAX_CHARS = 20_000;
 
 function consumeRefTitleLines(
   lines: readonly TextLine[],
   startLine: number,
   firstLineRemainder: string,
-  quoteDepth: number,
 ): number | undefined {
   const trimmed = firstLineRemainder.trimStart();
-  if (!trimmed || !'"\'('.includes(trimmed[0]!)) return undefined;
+  if (!trimmed || !"\"'(".includes(trimmed[0]!)) return undefined;
   let combined = trimmed;
-  for (let j = startLine; j < lines.length && j < startLine + 8; j++) {
+  for (let j = startLine; j < lines.length && combined.length <= REF_TITLE_MAX_CHARS; j++) {
     if (j > startLine) {
-      const cont = stripQuotePrefixUpTo(lines[j]!.content, quoteDepth);
+      // Continuation lines may carry blockquote/list container markers.
+      const cont = stripContainerMarkers(lines[j]!.content);
       if (cont.trim() === '') return undefined;
       combined += '\n' + cont;
     }
@@ -893,9 +906,10 @@ function consumeRefTitleLines(
 
 /**
  * Remove CommonMark link reference definitions whose labels are in
- * `localDefinitions`, including blockquoted definitions, labels with escaped
- * brackets (`[a\]b]:`), multi-line destinations and optional continuation
- * titles, while skipping fenced code blocks and keeping `tail` aligned.
+ * `localDefinitions`, including nested list/blockquote definitions, labels
+ * with escaped brackets (`[a\]b]:`), multi-line destinations and optional
+ * continuation titles, while skipping fenced code blocks and keeping `tail`
+ * aligned.
  */
 function removeLocalReferenceDefinitions(
   text: string,
@@ -910,7 +924,7 @@ function removeLocalReferenceDefinitions(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     const { depth: quoteDepth, rest } = parseQuotePrefix(line.content);
-    const content = stripListMarker(rest);
+    const content = stripContainerMarkers(rest);
 
     if (fence) {
       if (quoteDepth < fence.quoteDepth) {
@@ -918,7 +932,7 @@ function removeLocalReferenceDefinitions(
       } else {
         out += text.slice(line.start, line.end);
         if (quoteDepth === fence.quoteDepth) {
-          const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(rest);
+          const closeMatch = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(content);
           if (closeMatch && closeMatch[1]![0] === fence.char && closeMatch[1]!.length >= fence.length) {
             fence = undefined;
           }
@@ -947,8 +961,8 @@ function removeLocalReferenceDefinitions(
       afterColon = single[2]!;
     } else if (/^ {0,3}\[(?:\\.|[^[\]\\\n])*$/.test(content)) {
       let acc = content.replace(/^ {0,3}\[/, '');
-      for (let j = i + 1; j < lines.length && j < i + 8; j++) {
-        const cont = stripQuotePrefixUpTo(lines[j]!.content, quoteDepth);
+      for (let j = i + 1; j < lines.length && acc.length <= REF_LABEL_MAX_CHARS; j++) {
+        const cont = stripContainerMarkers(lines[j]!.content);
         if (cont.trim() === '') break;
         const close = /^((?:\\.|[^[\]\\\n])*)\]:(.*)$/.exec(cont);
         if (close) {
@@ -976,7 +990,7 @@ function removeLocalReferenceDefinitions(
     const afterTrimmed = afterColon.trim();
     if (afterTrimmed === '') {
       if (defEndLine + 1 < lines.length) {
-        const destLine = stripQuotePrefixUpTo(lines[defEndLine + 1]!.content, quoteDepth);
+        const destLine = stripContainerMarkers(lines[defEndLine + 1]!.content);
         const destStart = destLine.length - destLine.trimStart().length;
         if (destStart < destLine.length) {
           const dest = md.helpers.parseLinkDestination(destLine, destStart, destLine.length);
@@ -985,12 +999,12 @@ function removeLocalReferenceDefinitions(
             const tailAfterDest = destLine.slice(dest.pos);
             if (tailAfterDest.trim() === '') {
               if (lastRemoved + 1 < lines.length) {
-                const nextLine = stripQuotePrefixUpTo(lines[lastRemoved + 1]!.content, quoteDepth);
-                const titleEnd = consumeRefTitleLines(lines, lastRemoved + 1, nextLine, quoteDepth);
+                const nextLine = stripContainerMarkers(lines[lastRemoved + 1]!.content);
+                const titleEnd = consumeRefTitleLines(lines, lastRemoved + 1, nextLine);
                 if (titleEnd !== undefined) lastRemoved = titleEnd;
               }
             } else {
-              const titleEnd = consumeRefTitleLines(lines, lastRemoved, tailAfterDest, quoteDepth);
+              const titleEnd = consumeRefTitleLines(lines, lastRemoved, tailAfterDest);
               if (titleEnd !== undefined) lastRemoved = titleEnd;
             }
           }
@@ -1003,12 +1017,12 @@ function removeLocalReferenceDefinitions(
         const tailAfterDest = afterColon.slice(dest.pos);
         if (tailAfterDest.trim() === '') {
           if (lastRemoved + 1 < lines.length) {
-            const nextLine = stripQuotePrefixUpTo(lines[lastRemoved + 1]!.content, quoteDepth);
-            const titleEnd = consumeRefTitleLines(lines, lastRemoved + 1, nextLine, quoteDepth);
+            const nextLine = stripContainerMarkers(lines[lastRemoved + 1]!.content);
+            const titleEnd = consumeRefTitleLines(lines, lastRemoved + 1, nextLine);
             if (titleEnd !== undefined) lastRemoved = titleEnd;
           }
         } else {
-          const titleEnd = consumeRefTitleLines(lines, lastRemoved, tailAfterDest, quoteDepth);
+          const titleEnd = consumeRefTitleLines(lines, lastRemoved, tailAfterDest);
           if (titleEnd !== undefined) lastRemoved = titleEnd;
         }
       }
@@ -1033,11 +1047,17 @@ function scrubText(input: string, ctx: Context): string {
     const value = trailing ? address.slice(0, -trailing.length) : address;
     return (inWorkspace(value, ctx) ?? ctx.internalFile) + trailing;
   };
+  const scrubBareEndpoint = (match: string): string => {
+    const { core, tail } = splitTrailingProse(match);
+    if (!core || !bareEndpointIsLocal(core, ctx, true)) return match;
+    return ctx.internalFile + tail;
+  };
   const scrubSegment = (segment: string): string => segment
     .replace(ADDRESS_TOKEN, scrubAddress)
     .replace(ctx.hostPaths, scrubAddress)
     .replace(ctx.bracketedHostNames, ctx.internalFile)
-    .replace(ctx.hostNames, ctx.internalFile);
+    .replace(ctx.hostNames, ctx.internalFile)
+    .replace(BARE_ENDPOINT_RE, scrubBareEndpoint);
   // URL spans are protected as whole strings: /home in a business URL is not
   // a host filesystem path. Only the URL's authority determines locality.
   let out = '';
@@ -1224,6 +1244,10 @@ export function isLocalAddressUrl(value: string, localHosts?: readonly string[])
 // (`http://[fd00::1]:8800/…`), dotted-mapped IPv6 (`[::ffff:192.168.1.1]`) and
 // parentheses/brackets in a path or query (`/s/(x)?viewToken=…`) in one match.
 const ENDPOINT_URL_PART = '(?<![\\w.])(?:(?:[a-z][a-z0-9+.-]*:)?//|(?:https?|wss?|ftp|file):[/\\\\]+)[^\\s<>"\'`，。、；！？]+';
+// One IPv4 part as WHATWG accepts it: decimal (1-3 digits), octal (`0177`)
+// or hex (`0xff`); the host parser canonicalizes shorthand forms such as
+// `127.1` and the integer/hex spellings.
+const IPV4_PART = '(?:0[xX][0-9a-fA-F]+|0[0-7]+|\\d{1,3})';
 const ENDPOINT_BARE_PART = [
   // A host authority never starts right after `/` (that is a path segment, and
   // URL-like spans are already consumed by the alternative above).
@@ -1231,10 +1255,12 @@ const ENDPOINT_BARE_PART = [
   '(?:',
   // bracketed IPv6, including dotted mapped form and optional zone
   '\\[[0-9a-fA-F:.]+(?:%[\\w.-]+)?\\]',
-  // plain IPv4, optionally with the root trailing dot (`192.168.1.1.`). The
-  // trailing boundary rejects `10.0.0.2.evil.com` (the dot starts another
-  // label) while still allowing `10.0.0.2.:80` / `10.0.0.2.` at an end.
-  '|(?:\\d{1,3}\\.){3}\\d{1,3}(?!\\d)\\.?(?![A-Za-z0-9.-])',
+  // dotted IPv4 with 2-4 parts (`127.1`, octal `0177.0.0.1`). The trailing
+  // boundary rejects `10.0.0.2.evil.com` while allowing `10.0.0.2.:80`.
+  `|(?:${IPV4_PART}\\.){1,3}${IPV4_PART}(?!\\d)\\.?(?![A-Za-z0-9.-])`,
+  // Single-part integer/hex IPv4 is ambiguous with build numbers, so require
+  // an explicit port or path/query context (`2130706433:3000`, `0x7f000001/`).
+  '|(?:0[xX][0-9a-fA-F]{1,8}|\\d{5,10})(?=:\\d{1,5}|[/?#])(?!\\d)',
   // localhost / home.arpa as bare names, or a host under a definitive local
   // suffix. The optional root dot (`localhost.`, `build.localhost.`) is consumed;
   // the boundary stops `local` matching inside `localhost` and `home.arpa`
@@ -1246,6 +1272,9 @@ const ENDPOINT_BARE_PART = [
   '(?::\\d{1,5})?(?:[/?#][^\\s<>"\'`，。、；！？]*)?',
 ].join('');
 const ENDPOINT_RE = new RegExp(`(?:${ENDPOINT_URL_PART})|(?:${ENDPOINT_BARE_PART})`, 'gi');
+// Bare endpoints only, for the prose pass that must keep unrelated RFC1918
+// peers readable (narrow classification via `isLocalServiceHost`).
+const BARE_ENDPOINT_RE = new RegExp(`(?:${ENDPOINT_BARE_PART})`, 'gi');
 const ENDPOINT_PROSE_PUNCT = new Set([...'.,;:!?。，；：！？\'"]}）】']);
 
 type BracketCounts = { '[': number; ']': number; '(': number; ')': number; '{': number; '}': number };
@@ -1291,24 +1320,35 @@ function splitTrailingProse(whole: string): { core: string; tail: string } {
   return { core: whole.slice(0, end), tail };
 }
 
-/** Classify a scheme-less endpoint core (host[:port][/path…]). */
-function bareEndpointIsLocal(core: string): boolean {
+/** Extract the host authority from a scheme-less endpoint core. A malformed
+ * bracket literal is reported as `malformed` so callers fail closed. */
+function bareEndpointHost(core: string): { host: string; malformed: boolean } {
   const authority = core.split(/[/?#]/)[0] ?? '';
   if (authority.startsWith('[')) {
     const close = authority.indexOf(']');
-    if (close < 0) return true;
-    const rawHost = authority.slice(0, close + 1);
+    if (close < 0) return { host: '', malformed: true };
     const after = authority.slice(close + 1);
-    if (after && !/^:\d{1,5}$/.test(after)) return true;
-    const canonical = canonicalizeHost(rawHost);
-    if (canonical === undefined) return true;
-    return isPrivateOrLocalHostname(canonical);
+    if (after && !/^:\d{1,5}$/.test(after)) return { host: '', malformed: true };
+    return { host: authority.slice(0, close + 1), malformed: false };
   }
   const portColon = authority.lastIndexOf(':');
   const host = portColon >= 0 && /^\d{1,5}$/.test(authority.slice(portColon + 1))
     ? authority.slice(0, portColon)
     : authority;
-  return isPrivateOrLocalHostname(host);
+  return { host, malformed: false };
+}
+
+/** Classify a scheme-less endpoint core (host[:port][/path…]). With `narrow`,
+ * only loopback/unspecified/this-host addresses count (prose contract: unrelated
+ * RFC1918 peers stay readable); otherwise all private ranges count. */
+function bareEndpointIsLocal(core: string, ctx?: Context, narrow = false): boolean {
+  const { host, malformed } = bareEndpointHost(core);
+  if (malformed) return true;
+  const canonical = canonicalizeHost(host);
+  if (canonical === undefined) return true;
+  return narrow && ctx
+    ? isLocalServiceHost(canonical, ctx)
+    : isPrivateOrLocalHostname(canonical);
 }
 
 /**

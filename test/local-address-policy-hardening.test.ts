@@ -221,6 +221,37 @@ describe('local-address-policy hardening', () => {
       expect(redactLocalEndpointSpans('open http:/example.com/path now', '[internal]'))
         .toBe('open http:/example.com/path now');
     });
+
+    it.each([
+      '0177.0.0.1:3000/?viewToken=OCTAL_SECRET',
+      '127.1:3000/?viewToken=SHORT_SECRET',
+      '2130706433:3000/?viewToken=INTEGER_SECRET',
+      '0x7f000001:3000/?viewToken=HEX_SECRET',
+    ])('recognizes canonical IPv4 shorthand in bare endpoints: %s', endpoint => {
+      expect(redactLocalEndpointSpans(`see ${endpoint} now`, '[internal]'))
+        .toBe('see [internal] now');
+      expect(sanitizeLocalAddressText(`see ${endpoint} now`, { internalFileLabel: '[F]' }))
+        .toBe('see [F] now');
+    });
+
+    it('leaves version numbers, build integers and public IPs intact as bare endpoints', () => {
+      for (const value of [
+        'version 1.2.3 is out',
+        'build 12345',
+        'port 3000',
+        'v2.1.0',
+        '1.2.3.4 is public',
+      ]) {
+        expect(redactLocalEndpointSpans(value, '[internal]'), value).toBe(value);
+        expect(sanitizeLocalAddressText(value, { internalFileLabel: '[F]' }), value).toBe(value);
+      }
+    });
+
+    it('keeps unrelated RFC1918 peers readable in prose but redacts them in endpoint spans', () => {
+      const peer = 'see 10.20.30.41/api now';
+      expect(sanitizeLocalAddressText(peer, { internalFileLabel: '[F]' })).toBe(peer);
+      expect(redactLocalEndpointSpans(peer, '[internal]')).toBe('see [internal] now');
+    });
   });
 
   describe('CommonMark reference definition leak prevention', () => {
@@ -296,6 +327,43 @@ describe('local-address-policy hardening', () => {
       const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
       expect(out).toContain('[ref]: ./code-in-list.md');
       expect(out).not.toContain('./real-secret.md');
+    });
+
+    it.each([
+      '- - [ref]: ./nested-bullet.md',
+      '1. 1. [ref]: ./nested-ordered.md',
+      '- - - [ref]: ./triple.md',
+      '> - - [ref]: ./quote-nested.md',
+      '- > [ref]: ./list-then-quote.md',
+    ])('removes reference definitions in nested containers: %s', def => {
+      const input = `See [plan][ref]\n\n${def}\n\nKeep this line`;
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toMatch(/nested-bullet|nested-ordered|triple|quote-nested|list-then-quote/);
+      expect(out).toContain('Keep this line');
+    });
+
+    it('removes a definition whose label spans more than eight lines', () => {
+      const label = Array.from({ length: 9 }, (_, i) => String.fromCharCode(97 + i)).join('\n');
+      const input = `See [plan][${label}]\n\n[${label}]: ./nine-line-label.md\n\nKeep`;
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toContain('./nine-line-label.md');
+      expect(out).toContain('Keep');
+    });
+
+    it('removes a definition with a title spanning more than eight lines', () => {
+      const title = Array.from({ length: 10 }, (_, i) => `title line ${i}`).join('\n');
+      const input = `See [plan][ref]\n\n[ref]: ./long-title-dest.md\n"${title}"\n\nKeep`;
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toContain('./long-title-dest.md');
+      expect(out).not.toContain('title line 9');
+      expect(out).toContain('Keep');
+    });
+
+    it('keeps the paragraph immediately following a definition', () => {
+      const input = 'See [plan][ref]\n\n[ref]: ./a.md\nbar paragraph\n';
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toContain('./a.md');
+      expect(out).toContain('bar paragraph');
     });
   });
 
