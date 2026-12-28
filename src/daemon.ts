@@ -141,7 +141,7 @@ import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, susp
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
-import { acceptedDispatchBotAppIds } from './core/dispatch.js';
+import { acceptedDispatchBotAppIds, neutralizeDispatchAtTags } from './core/dispatch.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { recordReceiverNativeBirthEvent, recordReceiverServiceBirthEvent, receiverBirthEventForTurn, receiverBirthEventFacts, runBirthDigest, type ReceiverBirthEvent } from './services/run-birth-authorization.js';
 import { receiverNativeRunBirthIssuer } from './workflows/v3/receiver-run-birth.js';
@@ -12320,7 +12320,7 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
       if (body.op === 'read-report') return readSharedReport(run, body.row, body.reportId);
       if (!run.root.id && initial) {
         const beforeWrite = async () => { await fence(); assertReplayWindow(run.root); };
-        run.root.id = await sendMessage(ds.larkAppId, ds.chatId, '📋 ' + run.title, 'text', effectId(run.id, 'root'), undefined, { beforeWrite });
+        run.root.id = await sendMessage(ds.larkAppId, ds.chatId, '📋 ' + neutralizeDispatchAtTags(run.title), 'text', effectId(run.id, 'root'), undefined, { beforeWrite });
         save();
       }
       if (body.op === 'reserve-launch') {
@@ -12563,7 +12563,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   let dispatchRoot: string;
   const sentAtMs = performance.timeOrigin + performance.now();
   try {
-    dispatchRoot = await sendMessage(ds.larkAppId, targetChatId, seedText, 'text', undefined, undefined, sourceWriteOptions);
+    dispatchRoot = await sendMessage(ds.larkAppId, targetChatId, neutralizeDispatchAtTags(seedText), 'text', undefined, undefined, sourceWriteOptions);
   } catch (error) {
     if (isDispatchOriginNotSendableError(error)) {
       return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
@@ -44722,7 +44722,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (existing) return existing.rootMessageId;
         return sendMessage(
           cfg.larkAppId, operation.chatId,
-          `📋 子项目：${operation.kickoff.payload.title}`, 'text', providerUuid,
+          `📋 子项目：${neutralizeDispatchAtTags(operation.kickoff.payload.title)}`, 'text', providerUuid,
         );
       },
       ensureSession: async ({ operation, rootMessageId, sourceOpenId }) => {
