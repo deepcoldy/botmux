@@ -154,6 +154,11 @@ export const BUN_ISOLATED_FILES = new Set([
   // processes and needs clean per-process proof state (batch-only in CI
   // shard 1; the cross-session borrow assertion fails only in the batch).
   'test/assistant-cli-session-lookup.test.ts',
+  // Launches the full dist/cli.js bundle three times for supervisor spawn
+  // settlement; shared-batch CPU/startup contention made the first child exceed
+  // its spawnSync timeout in CI run 52184642930 shard 1, while isolated retry
+  // passed. Keep the real-CLI suite outside a 50-file Bun batch.
+  'test/fleet-cli-spawn-settlement.test.ts',
   // v2 plugin + v1 CLI turn-idle version skew spawns real plugin/CLI
   // processes with lifecycle/afterEach ordering disturbed by batch siblings.
   'test/turn-idle-version-skew.test.ts',

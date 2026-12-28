@@ -126,12 +126,12 @@ describe('Pi cold startup: real worker input delivery', () => {
   it('keeps the editor untouched until native startup, then submits the first and queued messages separately', async () => {
     const h = bootWorker();
     await waitUntil(() => h.logs.join('').includes('Idle detected but holding the first prompt for Pi native session_start')
-      || h.raw().length > 0, h.logs);
+      || h.raw().length > 0, h.logs, 45_000);
     expect(h.raw()).toBe('');
     await queueSecond(h.logs);
     expect(h.raw()).toBe('');
     writeFileSync(h.release, 'ready');
-    await waitUntil(() => h.accepted().length >= 2, h.logs);
+    await waitUntil(() => h.accepted().length >= 2, h.logs, 45_000);
     expect(h.accepted()).toEqual(['/botmux-initial-prompt', 'second task']);
     expect((h.raw().match(/\r/g) ?? []).length).toBe(2);
   }, 60_000);

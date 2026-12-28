@@ -80,6 +80,12 @@ const SERVER_BOOT_DEADLINE_MS = 5000;
 // agent still re-arms the watcher and we never accumulate an
 // indefinitely-orphaned subprocess on process teardown.
 const STATUS_WAIT_TIMEOUT_MS = 30_000;
+// Bound status-wait stdout accumulation so a misbehaving or noisy child cannot
+// grow memory unboundedly; a valid Herdr status JSON payload is < 1 KiB.
+const STATUS_WAIT_STDOUT_MAX_BYTES = 64 * 1024;
+// Escalate SIGTERM to SIGKILL if a stopped status-wait subprocess ignores
+// termination, cleared as soon as the child exits.
+const STATUS_WAIT_FORCE_KILL_DELAY_MS = 1_000;
 // A fully backed-off poll of an unchanged pane may skip its `agent list` exit
 // probe while an `agent wait` status watcher is live: that wait already returns
 // as soon as the CLI goes away and runs its own `agent list` check. The skip is
@@ -219,13 +225,14 @@ function requiredJsonCommand(
   } catch (err: any) {
     const stderr = typeof err?.stderr === 'string' ? err.stderr.trim() : err?.stderr?.toString?.().trim();
     const stdout = typeof err?.stdout === 'string' ? err.stdout.trim() : err?.stdout?.toString?.().trim();
-    const detail = stderr || stdout;
+    const rawDetail = stderr || stdout;
+    const detail = rawDetail ? maskCredentialShapes(rawDetail) : '';
     // herdr did not answer (our exec deadline hit, the host could not fork, or
     // it exited without output), as opposed to answering with an error. A
     // missing or unusable executable will not get better by waiting.
     const transient = err?.code
       ? !HERDR_EXEC_PERMANENT_CODES.has(err.code)
-      : !detail;
+      : !rawDetail;
     throw Object.assign(new Error(`${operation} failed${detail ? `: ${detail.slice(0, 1000)}` : ''}`),
       transient ? { herdrTransient: true } : {});
   }
@@ -241,7 +248,9 @@ function requiredJsonCommand(
   }
   if (value?.error) {
     const code = typeof value.error.code === 'string' ? value.error.code : 'unknown_error';
-    const message = typeof value.error.message === 'string' ? value.error.message : 'unknown error';
+    const message = typeof value.error.message === 'string'
+      ? maskCredentialShapes(value.error.message)
+      : 'unknown error';
     throw new Error(`${operation} failed: ${code}: ${message}`);
   }
   return value;
@@ -325,6 +334,8 @@ export function buildHerdrFinalCommand(
   return unsetFlags.length > 0 ? ['/usr/bin/env', ...unsetFlags, bin, ...args] : [bin, ...args];
 }
 
+const CANONICAL_EXECUTABLE_RE = /^[A-Za-z0-9._-]+$/;
+
 /** Build a short-lived canonical launcher for Herdr's managed-agent facade.
  *
  * Run this script by absolute path so interactive shell rc files cannot
@@ -341,6 +352,14 @@ export function createPaneAgentLauncher(
   originalPath: string,
   opts: { unsetEnv?: readonly string[]; protectedUnsetEnv?: readonly string[] },
 ): { dir: string; path: string } {
+  if (
+    !CANONICAL_EXECUTABLE_RE.test(canonicalExecutable)
+    || canonicalExecutable === '.'
+    || canonicalExecutable === '..'
+    || canonicalExecutable.includes('..')
+  ) {
+    throw new Error(`Invalid canonical executable name for Herdr launcher: ${JSON.stringify(canonicalExecutable)}`);
+  }
   const dir = mkdtempSync(join(tmpdir(), 'botmux-herdr-launch-'));
   const path = join(dir, canonicalExecutable);
   const command = buildHerdrFinalCommand(bin, args, opts).map(shellSingleQuote).join(' ');
@@ -401,6 +420,49 @@ function herdrSessionArgs(sessionName: string, args: string[]): string[] {
  *  Keep the `pane send-text` argument below it with headroom, since execve
  *  rejects the whole call (E2BIG) once any single element reaches the cap. */
 const HERDR_SEND_TEXT_MAX_ARG_BYTES = 131072 - 8192;
+
+const BRACKETED_PASTE_START = '\x1b[200~';
+const BRACKETED_PASTE_END = '\x1b[201~';
+const BRACKETED_PASTE_START_8BIT = '\x9b200~';
+const BRACKETED_PASTE_END_8BIT = '\x9b201~';
+const BRACKETED_PASTE_MAX_MARKER_LEN = BRACKETED_PASTE_START.length;
+
+/** Strip embedded bracketed-paste boundary sequences (7-bit CSI and 8-bit CSI)
+ *  and NUL bytes so untrusted paste text cannot prematurely close paste mode
+ *  and inject raw keystrokes or break execve argv.
+ *
+ *  A single left-to-right pass keeps the unconfirmed suffix in a stack: NULs
+ *  are dropped as they arrive, and whenever the tail is a complete marker it is
+ *  popped. Removing a marker can join the prefix before it with later bytes into
+ *  another marker, so the tail is rechecked after each append; every character is
+ *  pushed and popped at most once, keeping this linear even for deeply nested
+ *  input (a repeated global-replace-to-fixed-point loop was O(n²) there). */
+export function sanitizeBracketedPastePayload(text: string): string {
+  const chars: string[] = [];
+  for (const ch of text) {
+    if (ch === '\0') continue;
+    chars.push(ch);
+    for (;;) {
+      const len = chars.length;
+      if (len >= BRACKETED_PASTE_MAX_MARKER_LEN) {
+        const tail = chars.slice(len - BRACKETED_PASTE_MAX_MARKER_LEN).join('');
+        if (tail === BRACKETED_PASTE_START || tail === BRACKETED_PASTE_END) {
+          chars.splice(len - BRACKETED_PASTE_MAX_MARKER_LEN, BRACKETED_PASTE_MAX_MARKER_LEN);
+          continue;
+        }
+      }
+      if (len >= BRACKETED_PASTE_START_8BIT.length) {
+        const tail = chars.slice(len - BRACKETED_PASTE_START_8BIT.length).join('');
+        if (tail === BRACKETED_PASTE_START_8BIT || tail === BRACKETED_PASTE_END_8BIT) {
+          chars.splice(len - BRACKETED_PASTE_START_8BIT.length, BRACKETED_PASTE_START_8BIT.length);
+          continue;
+        }
+      }
+      break;
+    }
+  }
+  return chars.join('');
+}
 
 /** Split a string into pieces whose UTF-8 byte length is <= maxBytes, never
  *  cutting through a multi-byte character. Returns one piece for short/empty
@@ -618,6 +680,7 @@ export class HerdrBackend implements SessionBackend {
   private unchangedPolls = 0;
   private readonly idlePollMaxMs: number;
   private statusWaitProcesses: ChildProcess[] = [];
+  private statusWatcherRetryTimer: NodeJS.Timeout | null = null;
   private readonly dataCbs: Array<(d: string) => void> = [];
   private readonly snapshotCbs: Array<(snapshot: string) => void> = [];
   private readonly paneGridCbs: Array<(grid: HerdrWebTerminalSize) => void> = [];
@@ -648,6 +711,7 @@ export class HerdrBackend implements SessionBackend {
    *  SESSION_PROBE_CONFIRM_MIN_INTERVAL_MS). 0 = probe immediately. */
   private sessionProbeAllowedAfterMs = 0;
   private webAttach: pty.IPty | null = null;
+  private webAttachDisposables: pty.IDisposable[] = [];
   private webCursorTerminal: InstanceType<typeof Terminal> | null = null;
   private webCursor: HerdrWebTerminalCursor | null = null;
   private webCursorTimer: NodeJS.Timeout | null = null;
@@ -1005,7 +1069,10 @@ export class HerdrBackend implements SessionBackend {
     this.startStatusWatcher();
   }
 
-  write(data: string): boolean {
+  private sendTextChunks(
+    data: string,
+    opts?: { closeBracketedPasteOnPartialFailure?: boolean },
+  ): boolean {
     this.wakePolling();
     if (this.exited) return false;
     const target = this.paneId ?? this.agentName;
@@ -1014,16 +1081,37 @@ export class HerdrBackend implements SessionBackend {
     // with E2BIG before exec — the whole message is lost, and runHerdr reports
     // false. Split oversized payloads into argv-safe pieces on UTF-8 boundaries
     // and write them in order: the pane receives the identical byte sequence.
-    // A bracketed paste keeps one pair of markers because they are part of the
-    // stream; split points between the markers never leave paste mode.
     const chunks = chunkByUtf8Bytes(data, HERDR_SEND_TEXT_MAX_ARG_BYTES);
-    for (const chunk of chunks) {
-      if (!runHerdr(
-        herdrSessionArgs(this.sessionName, ['pane', 'send-text', target, chunk]),
+    for (let i = 0; i < chunks.length; i++) {
+      const ok = runHerdr(
+        herdrSessionArgs(this.sessionName, ['pane', 'send-text', target, chunks[i]!]),
         { timeout: 5000 },
-      )) return false;
+      );
+      if (!ok) {
+        // If chunk 0 succeeded in bracketed-paste mode, the terminal already
+        // received ESC[200~ and is waiting for ESC[201~. Best-effort close it
+        // so the pane does not remain stuck in paste mode.
+        if (opts?.closeBracketedPasteOnPartialFailure && i > 0) {
+          runHerdr(
+            herdrSessionArgs(this.sessionName, ['pane', 'send-text', target, BRACKETED_PASTE_END]),
+            { timeout: 5000 },
+          );
+        }
+        return false;
+      }
     }
     return true;
+  }
+
+  write(data: string): boolean {
+    // Strip NUL bytes so execFileSync never throws ERR_INVALID_ARG_VALUE when
+    // passing the payload via argv to `herdr pane send-text`.
+    const safeData = data.includes('\0') ? data.replaceAll('\0', '') : data;
+    if (data.length > 0 && safeData.length === 0) {
+      this.wakePolling();
+      return !this.exited;
+    }
+    return this.sendTextChunks(safeData);
   }
 
   sendText(text: string): boolean {
@@ -1044,7 +1132,11 @@ export class HerdrBackend implements SessionBackend {
   /** One frame avoids per-line Enter/paste-burst ambiguity in Claude's composer.
    * Send the paste boundaries through the raw terminal transport. */
   sendBracketedPaste(text: string): boolean {
-    return this.write('\x1b[200~' + text + '\x1b[201~');
+    const sanitized = sanitizeBracketedPastePayload(text);
+    return this.sendTextChunks(
+      `${BRACKETED_PASTE_START}${sanitized}${BRACKETED_PASTE_END}`,
+      { closeBracketedPasteOnPartialFailure: true },
+    );
   }
 
   pasteText(text: string): boolean {
@@ -1069,8 +1161,7 @@ export class HerdrBackend implements SessionBackend {
     if (this.opts.externalTarget || this.exited || !this.webViewers.has(viewer)) return null;
     const size = { cols, rows };
     this.webViewers.set(viewer, size);
-    if (!this.webOwner) this.webOwner = viewer;
-    if (this.webOwner !== viewer) return null;
+    if (this.webOwner && this.webOwner !== viewer) return null;
 
     if (this.webAttach) {
       this.webCursorTerminal?.resize(cols, rows);
@@ -1078,6 +1169,7 @@ export class HerdrBackend implements SessionBackend {
     } else if (!this.startWebAttach(size)) {
       return null;
     }
+    if (!this.webOwner) this.webOwner = viewer;
     this.cols = cols;
     this.rows = rows;
     this.webSize = size;
@@ -1316,24 +1408,44 @@ export class HerdrBackend implements SessionBackend {
     // server must be credential-neutral. Each agent receives childEnv
     // explicitly in startPaneAgent()/agent start. Legacy per-topic owned
     // sessions keep the historical server-env behavior for compatibility.
-    const serverEnv = this.opts.ownsSession === false
+    const isSharedHost = this.opts.ownsSession === false
+      || this.sessionName === HerdrBackend.managedSessionName();
+    const serverEnv = isSharedHost
       ? sharedServerEnv(process.env)
       : this.childEnv;
-    this.serverProcess = spawn(herdrExecutable(), ['--session', this.sessionName, 'server'], {
+    const serverProcess = spawn(herdrExecutable(), ['--session', this.sessionName, 'server'], {
       stdio: 'ignore',
       detached: true,
       env: serverEnv,
     });
-    this.serverProcess.unref();
+    this.serverProcess = serverProcess;
+    let spawnError: Error | undefined;
+    serverProcess.on('error', (err) => {
+      spawnError = err;
+      logger.error(`[herdr-backend] herdr server process error for session ${this.sessionName}: ${err?.message ?? err}`);
+      if (this.serverProcess === serverProcess) {
+        this.serverProcess = null;
+      }
+    });
+    serverProcess.unref?.();
 
     // Bounded poll with sleeps so we don't pin a core spamming `session list`
     // while the herdr server is still binding its socket.
     const deadline = Date.now() + SERVER_BOOT_DEADLINE_MS;
     while (Date.now() < deadline) {
+      if (spawnError) break;
       if (HerdrBackend.hasSession(this.sessionName)) return;
       sleepSync(SERVER_BOOT_POLL_MS);
     }
-    throw new Error(`failed to start herdr session ${this.sessionName}`);
+    if (this.serverProcess === serverProcess) {
+      this.serverProcess = null;
+    }
+    try { serverProcess.kill('SIGTERM'); } catch { /* already gone */ }
+    throw new Error(
+      spawnError
+        ? `failed to start herdr session ${this.sessionName}: ${spawnError.message}`
+        : `failed to start herdr session ${this.sessionName}`,
+    );
   }
 
   private resolveTargetWorkspaceId(target?: string): string {
@@ -1649,37 +1761,42 @@ export class HerdrBackend implements SessionBackend {
   }
 
   private startWebAttach(size: HerdrWebTerminalSize): boolean {
+    this.disposeWebAttach();
     const target = this.paneId ?? this.agentName;
-    const cursorTerminal = new Terminal({
-      cols: size.cols,
-      rows: size.rows,
-      scrollback: 0,
-      allowProposedApi: true,
-    });
+    let cursorTerminal: InstanceType<typeof Terminal> | null = null;
+    let attach: pty.IPty | null = null;
+    const disposables: pty.IDisposable[] = [];
     try {
-      const attach = pty.spawn(herdrExecutable(), [
+      cursorTerminal = new Terminal({
+        cols: size.cols,
+        rows: size.rows,
+        scrollback: 0,
+        allowProposedApi: true,
+      });
+      attach = pty.spawn(herdrExecutable(), [
         '--session', this.sessionName,
         'agent', 'attach', target,
       ], {
         name: 'xterm-256color',
         cols: size.cols,
         rows: size.rows,
-        env: this.childEnv ?? {},
+        env: sharedServerEnv(this.childEnv ?? process.env),
       });
       this.webAttach = attach;
-      this.resetWebCursorTracking();
       this.webCursorTerminal = cursorTerminal;
-      attach.onData(data => {
+      const activeTerminal = cursorTerminal;
+      const activeAttach = attach;
+      const dataDisposable = activeAttach.onData(data => {
         // The polling read API returns screen text but no cursor metadata. The
         // managed attach stream is the authoritative source for cursor moves;
         // render it headlessly and relay only the final coordinates.
-        cursorTerminal.write(data, () => {
-          if (this.webCursorTerminal !== cursorTerminal) return;
+        activeTerminal.write(data, () => {
+          if (this.webCursorTerminal !== activeTerminal) return;
           if (this.webCursorTimer) clearTimeout(this.webCursorTimer);
           this.webCursorTimer = setTimeout(() => {
             this.webCursorTimer = null;
-            if (this.webCursorTerminal !== cursorTerminal) return;
-            const buffer = cursorTerminal.buffer.active;
+            if (this.webCursorTerminal !== activeTerminal) return;
+            const buffer = activeTerminal.buffer.active;
             const cursor = { col: buffer.cursorX, row: buffer.cursorY };
             if (this.webCursor?.col === cursor.col && this.webCursor?.row === cursor.row) return;
             this.webCursor = cursor;
@@ -1690,18 +1807,45 @@ export class HerdrBackend implements SessionBackend {
           this.webCursorTimer.unref?.();
         });
       });
-      attach.onExit(({ exitCode, signal }) => {
-        if (this.webAttach !== attach) return;
+      if (dataDisposable) {
+        disposables.push(dataDisposable);
+        if (this.webAttach === activeAttach) this.webAttachDisposables.push(dataDisposable);
+      }
+      const exitDisposable = activeAttach.onExit(({ exitCode, signal }) => {
+        if (this.webAttach !== activeAttach) return;
         this.webAttach = null;
+        const currentDisposables = this.webAttachDisposables;
+        this.webAttachDisposables = [];
+        for (const d of currentDisposables) {
+          try { d?.dispose?.(); } catch { /* already disposed */ }
+        }
         this.resetWebCursorTracking();
         logger.warn(
           `[herdr] web terminal attach exited session=${this.sessionName} target=${target} ` +
           `code=${exitCode} signal=${signal ?? 'null'}`,
         );
       });
+      if (exitDisposable) {
+        disposables.push(exitDisposable);
+        if (this.webAttach === activeAttach) this.webAttachDisposables.push(exitDisposable);
+      }
       return true;
     } catch (err: any) {
-      cursorTerminal.dispose();
+      for (const d of disposables) {
+        try { d?.dispose?.(); } catch { /* already disposed */ }
+      }
+      this.webAttachDisposables = [];
+      if (this.webAttach === attach) {
+        this.webAttach = null;
+      }
+      if (this.webCursorTerminal === cursorTerminal) {
+        this.resetWebCursorTracking();
+      } else {
+        try { cursorTerminal?.dispose(); } catch { /* best effort */ }
+      }
+      if (attach) {
+        try { attach.kill(); } catch { /* already gone */ }
+      }
       logger.error(
         `[herdr] web terminal attach failed session=${this.sessionName} target=${target}: ` +
         `${err?.message ?? err}`,
@@ -1710,16 +1854,25 @@ export class HerdrBackend implements SessionBackend {
     }
   }
 
-  private resetWebTerminal(): void {
+  private disposeWebAttach(): void {
+    const disposables = this.webAttachDisposables;
+    this.webAttachDisposables = [];
+    for (const d of disposables) {
+      try { d?.dispose?.(); } catch { /* already disposed */ }
+    }
     const attach = this.webAttach;
     this.webAttach = null;
-    this.webOwner = null;
-    this.webSize = null;
-    this.webViewers.clear();
     this.resetWebCursorTracking();
     if (attach) {
       try { attach.kill(); } catch { /* already gone */ }
     }
+  }
+
+  private resetWebTerminal(): void {
+    this.webOwner = null;
+    this.webSize = null;
+    this.webViewers.clear();
+    this.disposeWebAttach();
   }
 
   private resetWebCursorTracking(): void {
@@ -2002,6 +2155,7 @@ export class HerdrBackend implements SessionBackend {
       // First exit in this cohort — tear down siblings, then read+re-arm.
       this.stopStatusWatcher();
       this.readAndEmitDelta();
+      if (this.exited) return;
 
       // code 0 means the watched status is now current. Re-arm immediately,
       // but exclude that status from the next cohort: Herdr returns success
@@ -2016,10 +2170,7 @@ export class HerdrBackend implements SessionBackend {
         if (agents === null) {
           // Unconfirmed. Waits are level-triggered, so re-arming with the
           // previous status returns this one again for another check.
-          const t = setTimeout(() => {
-            if (!this.exited) this.startStatusWatcher(currentStatus);
-          }, POLL_INTERVAL_MS);
-          t.unref?.();
+          this.scheduleStatusWatcherRetry(currentStatus);
           return;
         }
         const matching = agents.find(a => a?.pane_id === this.paneId || a?.name === this.agentName);
@@ -2029,9 +2180,11 @@ export class HerdrBackend implements SessionBackend {
           return;
         }
         this.wakePolling();
-        for (const cb of this.agentStatusCbs) {
+        for (const cb of [...this.agentStatusCbs]) {
+          if (this.exited) return;
           try { cb(status); } catch { /* listener crash shouldn't kill watcher */ }
         }
+        if (this.exited) return;
         this.startStatusWatcher(status);
         return;
       }
@@ -2065,10 +2218,7 @@ export class HerdrBackend implements SessionBackend {
         // can't spin: the deferred timer yields the loop to poll(). unref
         // so we never hold the event loop open.
         if (this.exited) return;
-        const t = setTimeout(() => {
-          if (!this.exited) this.startStatusWatcher(currentStatus);
-        }, POLL_INTERVAL_MS);
-        t.unref?.();
+        this.scheduleStatusWatcherRetry(currentStatus);
         return;
       }
       // A real long-timeout after ~30s: preserve the last winning status so
@@ -2076,10 +2226,15 @@ export class HerdrBackend implements SessionBackend {
       // waiter for the unchanged current state.
       this.startStatusWatcher(currentStatus);
     };
-    // `herdr` missing or unspawnable: drop from cohort. Timer-based poll
-    // still acts as the fallback signal.
-    const drop = (child: ChildProcess) => () => {
+    // `herdr` temporarily unspawnable or child error: drop from active cohort
+    // and schedule a deferred re-arm rather than leaving the watcher dead.
+    const onChildError = (child: ChildProcess) => () => {
+      if (!this.statusWaitProcesses.includes(child)) return;
       this.statusWaitProcesses = this.statusWaitProcesses.filter(c => c !== child);
+      try { child.stdout?.destroy?.(); } catch { /* already closed */ }
+      if (this.exited) return;
+      this.stopStatusWatcher();
+      this.scheduleStatusWatcherRetry(currentStatus);
     };
 
     if (supportsAgentWait()) {
@@ -2089,12 +2244,26 @@ export class HerdrBackend implements SessionBackend {
         ...watched.flatMap(status => ['--until', status]),
         '--timeout', String(STATUS_WAIT_TIMEOUT_MS),
       ], { stdio: ['ignore', 'pipe', 'ignore'] });
+      child.unref?.();
       let stdout = '';
+      let stdoutBytes = 0;
       child.stdout?.setEncoding('utf8');
-      child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
+      child.stdout?.on('data', (chunk: string | Buffer) => {
+        if (stdoutBytes >= STATUS_WAIT_STDOUT_MAX_BYTES) return;
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        const chunkBytes = Buffer.byteLength(text, 'utf8');
+        if (stdoutBytes + chunkBytes <= STATUS_WAIT_STDOUT_MAX_BYTES) {
+          stdout += text;
+          stdoutBytes += chunkBytes;
+        } else {
+          const remaining = STATUS_WAIT_STDOUT_MAX_BYTES - stdoutBytes;
+          stdout += Buffer.from(text, 'utf8').subarray(0, remaining).toString('utf8');
+          stdoutBytes = STATUS_WAIT_STDOUT_MAX_BYTES;
+        }
+      });
       // `close` (not `exit`) so the matched status in stdout is complete.
       child.on('close', (code) => settle(child, code, code === 0 ? agentWaitStatus(stdout, watched) : undefined));
-      child.on('error', drop(child));
+      child.on('error', onChildError(child));
       cohort.push(child);
     } else {
       for (const status of watched) {
@@ -2104,19 +2273,68 @@ export class HerdrBackend implements SessionBackend {
           '--status', status,
           '--timeout', String(STATUS_WAIT_TIMEOUT_MS),
         ], { stdio: ['ignore', 'ignore', 'ignore'] });
+        child.unref?.();
         child.on('exit', (code) => settle(child, code, status));
-        child.on('error', drop(child));
+        child.on('error', onChildError(child));
         cohort.push(child);
       }
     }
     this.statusWaitProcesses = cohort;
   }
 
+  private clearStatusWatcherRetryTimer(): void {
+    if (this.statusWatcherRetryTimer) {
+      clearTimeout(this.statusWatcherRetryTimer);
+      this.statusWatcherRetryTimer = null;
+    }
+  }
+
+  private scheduleStatusWatcherRetry(currentStatus?: WatchedStatus): void {
+    if (this.exited) return;
+    this.clearStatusWatcherRetryTimer();
+    const timer = setTimeout(() => {
+      this.statusWatcherRetryTimer = null;
+      if (!this.exited) this.startStatusWatcher(currentStatus);
+    }, POLL_INTERVAL_MS);
+    timer.unref?.();
+    this.statusWatcherRetryTimer = timer;
+  }
+
   private stopStatusWatcher(): void {
+    this.clearStatusWatcherRetryTimer();
     const active = this.statusWaitProcesses;
     this.statusWaitProcesses = [];
     for (const child of active) {
+      try { child.stdout?.destroy?.(); } catch { /* already closed */ }
       try { child.kill('SIGTERM'); } catch { /* already gone */ }
+      try { child.unref?.(); } catch { /* best effort */ }
+      if (
+        (child.exitCode === null || child.exitCode === undefined)
+        && (child.signalCode === null || child.signalCode === undefined)
+      ) {
+        let killTimer: NodeJS.Timeout | null = null;
+        const clearKillTimer = () => {
+          if (!killTimer) return;
+          clearTimeout(killTimer);
+          killTimer = null;
+          child.off?.('exit', clearKillTimer);
+          child.off?.('close', clearKillTimer);
+          child.off?.('error', clearKillTimer);
+        };
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          child.off?.('exit', clearKillTimer);
+          child.off?.('close', clearKillTimer);
+          child.off?.('error', clearKillTimer);
+          if (child.exitCode !== null && child.exitCode !== undefined) return;
+          if (child.signalCode !== null && child.signalCode !== undefined) return;
+          try { child.kill('SIGKILL'); } catch { /* already gone */ }
+        }, STATUS_WAIT_FORCE_KILL_DELAY_MS);
+        killTimer.unref?.();
+        child.once?.('exit', clearKillTimer);
+        child.once?.('close', clearKillTimer);
+        child.once?.('error', clearKillTimer);
+      }
     }
   }
 

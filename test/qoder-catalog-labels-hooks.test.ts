@@ -9,7 +9,7 @@ import { resolveDispatchLaunchSpec } from '../src/core/dispatch-launch-spec.js';
 import { isConversationTranscriptKind } from '../src/core/quota-fallback-chain-switch.js';
 import { catalogModelLabels } from '../src/dashboard/web/bot-defaults.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
-import { buildDefaultModelPickerCard, buildSessionModelPickerCard, disambiguateCardModelLabels, sanitizeCardModelLabel, truncateUtf8Bytes, fitModelPickerCardToBudget, MAX_CARD_MODEL_LABEL_CHARS, MAX_CARD_MODEL_LABEL_BYTES } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, disambiguateCardModelLabels, sanitizeCardModelLabel, truncateUtf8Bytes, fitModelPickerCardToBudget, MAX_CARD_MODEL_LABEL_CHARS } from '../src/im/lark/session-model-picker.js';
 import { turnReplyCardRequestBytes, TURN_REPLY_CARD_MAX_BYTES } from '../src/im/lark/turn-reply-card-size.js';
 import { getConfigCardData } from '../src/services/bot-config-store.js';
 import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
@@ -468,7 +468,6 @@ describe('飞书模型卡标签 R2 硬化：重名消歧与超长/控制字符�
     // 码点不超 64 但 UTF-8 字节超 192（多字节放大）同样拒绝。
     expect(sanitizeCardModelLabel('😀'.repeat(48))).toBe('😀'.repeat(48)); // 192 bytes / 48 码点
     expect(sanitizeCardModelLabel('😀'.repeat(49))).toBeNull(); // 196 bytes
-    expect(MAX_CARD_MODEL_LABEL_BYTES).toBe(192);
     expect(truncateUtf8Bytes('abcdefgh', 6)).toBe('abc…'); // 截断到 3 ASCII + 省略号(3B) = 6B
     expect(Buffer.byteLength(truncateUtf8Bytes('abcdef', 4), 'utf8')).toBeLessThanOrEqual(4);
     expect(Buffer.byteLength(truncateUtf8Bytes('😀😀😀', 8), 'utf8')).toBeLessThanOrEqual(8);

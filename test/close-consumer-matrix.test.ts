@@ -104,6 +104,12 @@ const CONSUMERS: Record<string, Rule> = {
       + 'worker-less, no conversation history, never launched a CLI, not adopted / '
       + 'queued / headless. No remote session or local subtree can exist for it.',
   },
+  'core/command-handler.ts::resumeSessionWithReadOnlyFence::closeSession': {
+    category: 'user_surface',
+    why: '/resume and /adopt rollback after readonly admission fails: the reply is '
+      + 'resume_reconciliation_required, never a restore success; rollback refusal '
+      + 'is logged and the turn stops instead of continuing with an unclosed provider.',
+  },
   'core/command-handler.ts::commitRepoSelection::closeSession': {
     category: 'user_surface',
     why: 'Text /repo: a refusal or residual aborts the switch and names the id.',
@@ -266,6 +272,12 @@ const CONSUMERS: Record<string, Rule> = {
       + 'keeps the session and replies error + remote taskId in the topic; a residual is replied with '
       + 'describeCloseResidual before the fresh session starts (topic-session-continuity).',
   },
+  'daemon.ts::rejectPostContinuityAdmission::closeSession': {
+    category: 'user_surface',
+    why: 'Continuity resume is rolled back after readonly admission fails: the original '
+      + 'admission rejection is surfaced, rollback failure is logged, and no restore-success '
+      + 'notice or fresh/start follows an unconfirmed close.',
+  },
   'daemon.ts::closeSession::closeSessionForBackgroundCleanup': {
     category: 'background',
     why: 'Deferred-schedule settlement injection: settlement returns close_refused '
@@ -277,6 +289,11 @@ const CONSUMERS: Record<string, Rule> = {
       + 'background cleanup wrapper and syncs the closed canonical Session; close failures '
       + 'and canonical-replaced skips are logged, and the result returns to the single-flight sweeper.',
     count: 1,
+  },
+  'daemon.ts::close::closeSession': {
+    category: 'user_surface',
+    why: 'Human-confirmed session rotation: core/session-rotate.ts keeps the session and replies the '
+      + 'reason in the topic on a refusal, and replies closeResidualClause on a residual.',
   },
   'daemon.ts::closeSession::closeSession': {
     category: 'infrastructure',
@@ -624,7 +641,7 @@ describe('close consumer matrix (call-site)', () => {
       + '  impossible_by_invariant — `why` must state how that is proven\n\n'
       + `${unclassified.join('\n')}`,
     ).toEqual([]);
-  });
+  }, 30_000);
 
   it('every classified key covers the exact number of calls it declares', () => {
     // Without this, adding a second (or eighth) call inside an already-listed

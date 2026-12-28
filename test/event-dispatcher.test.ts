@@ -183,6 +183,7 @@ vi.mock('../src/bot-registry.js', () => ({
   getAllBots: () => mockGetAllBots(),
   getBotOpenId: (...args: any[]) => mockGetBotOpenId(...(args as [string])),
   getOwnerOpenId: (...args: any[]) => mockGetOwnerOpenId(...args),
+  getStrictOwnerOpenId: (...args: any[]) => mockGetOwnerOpenId(...args),
   getDashboardAdminOpenIds: (larkAppId: string) =>
     (mockGetBot(larkAppId)?.resolvedAllowedUsers ?? []).filter((id: string) => id.startsWith('ou_')),
   findOncallChat: (...args: any[]) => mockFindOncallChat(...(args as [string, string])),
@@ -1880,6 +1881,7 @@ function setupBotState(opts?: {
   /** 整群 talk 授权（owner 在群里裸 `/grant` 写入的 chat_id 列表）。 */
   allowedChatGroups?: string[];
   allowedUsers?: string[];
+  sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch';
   p2pOpen?: boolean;
   ownerOpenId?: string;
   oncallGroup?: import('../src/services/oncall-group-policy.js').OncallGroupPolicy;
@@ -1935,6 +1937,7 @@ function setupBotState(opts?: {
       // 生产里 config.allowedUsers 是原始配置（启动后 resolvedAllowedUsers 才是解析结果）。
       // 默认镜像, 单测可用 configAllowedUsers 单独构造「配了但解析为空」的 fail-closed 场景。
       allowedUsers: opts?.configAllowedUsers ?? opts?.allowedUsers,
+      sandbox: opts?.sandbox,
       ownerOpenId: opts?.ownerOpenId,
       oncallGroup: opts?.oncallGroup,
       chatGrants: opts?.chatGrants,
@@ -10947,6 +10950,39 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       if (chatMode === 'topic') expect(ctx.replyRootId).toBeUndefined();
       else expect(ctx.replyRootId).toBe(ctx.messageId);
     }
+  });
+
+  it.each([
+    { route: 'group', command: '/queue follow up', senderOpenId: 'ou_sub' },
+    { route: 'topic', command: '/status', senderOpenId: USER_OPEN_ID },
+    { route: 'p2p', command: '/stop', senderOpenId: USER_OPEN_ID },
+  ] as const)('personalSubstitute WS: direct Bot commands keep the ordinary session ($route $command)', async ({ route, command, senderOpenId }) => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'always', regularGroupReplyMode: 'chat',
+    });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+    };
+    mockGetChatMode.mockResolvedValue(route === 'topic' ? 'topic' : 'group');
+    handlers.isSessionOwner.mockReturnValue(true);
+    const chatId = 'oc_direct_command';
+    const event = makeUserMessageEvent({
+      senderOpenId, chatId, chatType: route === 'p2p' ? 'p2p' : 'group',
+      ...(route === 'topic' ? { rootId: 'om_direct_root', threadId: 'omt_direct' } : {}),
+      content: JSON.stringify({ text: route === 'p2p' ? command : '@_bot ' + command }),
+      mentions: route === 'p2p' ? [] : [{ key: '@_bot', name: 'Bot', id: { open_id: MY_OPEN_ID } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls];
+    expect(calls).toHaveLength(1);
+    const ctx = calls[0][1];
+    expect(ctx.anchor).toBe(route === 'topic' ? 'om_direct_root' : chatId);
+    expect(ctx.substituteTrigger).toBeUndefined();
+    expect(ctx.personalSubstituteSessionLane).toBeUndefined();
+    expect(ctx.runtimeRoutingAnchor).toBeUndefined();
   });
 
   it.each([
@@ -25809,5 +25845,50 @@ describe('application.bot.menu_v6 event wiring', () => {
     })).not.toThrow();
     await flushMenuWork();
     expect(handleBotMenu).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Bot readonly tools process lanes', () => {
+  let handlers: ReturnType<typeof makeHandlers>;
+
+  beforeEach(() => {
+    capturedHandlers = {};
+    __resetAnchorQueues();
+    __resetEventClaimsForTest();
+    _resetGrantPending();
+    mockGetOwnerOpenId.mockReset().mockReturnValue(USER_OPEN_ID);
+    setupBotState({ sandbox: 'readonly', allowedUsers: [USER_OPEN_ID, 'ou_member'] });
+    handlers = makeHandlers();
+    mockFindOncallChat.mockReturnValue(undefined);
+    startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
+  });
+
+  async function route(senderOpenId: string, messageId: string) {
+    const event = makeUserMessageEvent({
+      senderOpenId,
+      content: JSON.stringify({ text: '@BotA inspect this repository' }),
+      rootId: 'om_readonly_topic',
+      messageId,
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    return handlers.handleThreadReply.mock.calls.at(-1)?.[1] ?? handlers.handleNewTopic.mock.calls.at(-1)?.[1];
+  }
+
+  it('routes the strict owner and another member to different privileged contexts', async () => {
+    const owner = await route(USER_OPEN_ID, 'om_readonly_owner');
+    const member = await route('ou_member', 'om_readonly_member');
+    expect(owner).toMatchObject({
+      runtimeRoutingAnchor: 'om_readonly_topic::bot-readonly:unrestricted',
+      botReadOnly: { readOnly: false, lane: 'unrestricted', ownerOpenId: USER_OPEN_ID },
+      botReadOnlySender: { openId: USER_OPEN_ID, senderType: 'user' },
+    });
+    expect(member).toMatchObject({
+      runtimeRoutingAnchor: 'om_readonly_topic::bot-readonly:read-only',
+      botReadOnly: { readOnly: true, lane: 'read-only' },
+      botReadOnlySender: { openId: 'ou_member', senderType: 'user' },
+    });
+    expect(owner.runtimeRoutingAnchor).not.toBe(member.runtimeRoutingAnchor);
   });
 });

@@ -8,21 +8,28 @@ import { createHash } from 'node:crypto';
 import {
   allocateArchitectAttempt,
   buildArchitectGoal,
+  renderArchitectGoal,
   runArchitect,
 } from '../src/workflows/v3/architect.js';
 import {
+  ASK_HUMAN_ERROR_CODE,
+  GOAL_ASK_FILE,
   GOAL_ENV,
   SPEC_SCHEMA_VERSION,
   type BotSnapshot,
   type Manifest,
   type RunNode,
+  type RunNodeRequest,
 } from '../src/workflows/v3/contract.js';
+import { validateManifest } from '../src/workflows/v3/manifest.js';
 import { createEphemeralPool } from '../src/workflows/v3/ephemeral-pool.js';
 import { hostApproveSpec, hostArchitect, hostNew, hostSpecFinalize, type ArchitectDeps } from '../src/workflows/v3/host.js';
 import { DagValidationError } from '../src/workflows/v3/dag.js';
+import { loadDag } from '../src/workflows/v3/dag-loader.js';
 import { TmuxBackend } from '../src/adapters/backend/tmux-backend.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
 import type { WorkerHandle, WorkerProcessFactory, WorkerSpawnOptions } from '../src/workflows/shared/worker-process.js';
+import { readV3AttemptWorkerFence } from '../src/workflows/v3/worker-fence.js';
 
 const BOT: BotSnapshot = {
   larkAppId: 'cli_architect',
@@ -100,6 +107,20 @@ describe('buildArchitectGoal', () => {
     expect(goal).toContain('"output": "<stable-output-key>"');
     expect(goal).toContain('Do not emit legacy `select.name` or `select.path`');
     expect(goal).toContain('artifact contract table');
+  });
+
+  it('显式要求两个产物的非空 mime，并区分 manifest 与 DAG 的 schemaVersion', () => {
+    const goal = buildArchitectGoal('/r/spec.md', '/r/spec.json');
+    // 根因：旧提示只说把 manifest 写到某个路径，没提 files[].mime 必填，
+    // 模型漏掉 mime 后整条 manifest 被拒、ok 状态又因 0 个有效文件失败。
+    expect(goal).toMatch(/non-empty `mime`/i);
+    expect(goal).toContain('application/json');
+    expect(goal).toContain('text/markdown');
+    expect(goal).toContain('"kind": "json"');
+    expect(goal).toContain('"kind": "markdown"');
+    // manifest 契约版本是 1；dag.json 的 DAG schema 才是 2，避免模型照抄。
+    expect(goal).toContain('The manifest `schemaVersion` is `1`');
+    expect(goal).toContain('"schemaVersion": 2');
   });
 });
 
@@ -207,6 +228,121 @@ describe('runArchitect', () => {
       expect(res.status).toBe('fail');
       expect(res.dagPath).toBeUndefined();
       expect(res.problems?.join('\n')).toMatch(/must stay inside outputDir|does not exist|bytes mismatch/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** Run the real architect runner over a fake worker and capture the
+   *  request plus the two products the worker writes. */
+  async function runCapturingGoal() {
+    const dir = mkdtempSync(join(tmpdir(), 'v3-architect-contract-'));
+    const specPath = join(dir, 'spec.md');
+    const specJsonPath = join(dir, 'spec.json');
+    writeFileSync(specPath, '# Spec');
+    writeFileSync(specJsonPath, '{}');
+    const attempt = allocateArchitectAttempt(dir);
+    let req: RunNodeRequest | undefined;
+    const products: Manifest['files'] = [];
+    const runNode: RunNode = async (request) => {
+      req = request;
+      products.push(
+        writeProduct(request.outputDir, 'dag.json', JSON.stringify({ schemaVersion: 2, runId: 'x', nodes: [] })),
+        writeProduct(request.outputDir, 'architect-notes.md', '# Notes'),
+      );
+      writeManifest(request, {
+        schemaVersion: 1,
+        status: 'ok',
+        summary: 'architect ok',
+        files: products,
+      });
+      return { status: 'ok', manifestPath: request.env[GOAL_ENV.MANIFEST_PATH]! };
+    };
+    const result = await runArchitect({
+      runId: 'r1',
+      runDir: dir,
+      attempt,
+      specPath,
+      specJsonPath,
+      botSnapshot: BOT,
+      runNode,
+    });
+    return { dir, attempt, req: req!, products, result };
+  }
+
+  it('renders the complete manifest contract into goal.txt and req.node.goal', async () => {
+    const { dir, attempt, req, result } = await runCapturingGoal();
+    try {
+      expect(result.status).toBe('ok');
+      const goalFile = readFileSync(join(attempt.attemptDir, 'goal.txt'), 'utf8');
+      // 与 manifest.ts 校验项一一对应的必填字段，以及两个产物的具体 mime。
+      for (const fragment of [
+        '"schemaVersion": 1',
+        '"status": "ok" | "fail"',
+        '"files"',
+        '"name"',
+        '"path"',
+        '"kind"',
+        '"bytes"',
+        '"sha256"',
+        '"mime"',
+        'application/json',
+        'text/markdown',
+        '"kind": "json"',
+        '"kind": "markdown"',
+      ]) {
+        expect(goalFile, fragment).toContain(fragment);
+      }
+      // manifest schemaVersion 恒为 1；dag.json 的 DAG schema 才是 2。
+      expect(goalFile).toContain('"schemaVersion": 2');
+      expect(req.node.goal).toBe(goalFile);
+      // Architect 宿主没有 ask.json 提问卡与答案注入链路，不能把 DAG 节点的
+      // human-ask 协议带进来，否则 worker 提问后只会退回 spec_approved 并在
+      // 下一轮重复提问。
+      expect(goalFile).not.toContain('## Asking a human');
+      expect(goalFile).not.toContain(GOAL_ASK_FILE);
+      expect(goalFile).not.toContain(ASK_HUMAN_ERROR_CODE);
+      expect(goalFile).not.toContain('human-ask escape hatch');
+      expect(goalFile).toContain('record assumptions and open questions');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('renderArchitectGoal omits the human-ask rail while keeping the manifest contract', () => {
+    const goal = renderArchitectGoal(buildArchitectGoal('/r/spec.md', '/r/spec.json'));
+    expect(goal).toContain('"mime"');
+    expect(goal).not.toContain('## Asking a human');
+    expect(goal).not.toContain(GOAL_ASK_FILE);
+    expect(goal).not.toContain(ASK_HUMAN_ERROR_CODE);
+  });
+
+  it('the manifest shape the goal mandates validates, while missing mime is rejected', async () => {
+    const { dir, req, products } = await runCapturingGoal();
+    try {
+      const accepted = await validateManifest(
+        { schemaVersion: 1, status: 'ok', summary: 'ok', files: products },
+        req.outputDir,
+      );
+      expect(accepted.status).toBe('ok');
+      expect(accepted.files.map((file) => [file.path, file.mime])).toEqual([
+        ['dag.json', 'application/json'],
+        ['architect-notes.md', 'text/markdown'],
+      ]);
+
+      // 回归：旧提示未要求 mime，模型写出的这种 manifest 必须被严格拒绝，
+      // 同时还会连带报 status "ok" requires at least one file。
+      const withoutMime = products.map(({ name, path, kind, bytes, sha256 }) => ({
+        name,
+        path,
+        kind,
+        bytes,
+        sha256,
+      }));
+      await expect(validateManifest(
+        { schemaVersion: 1, status: 'ok', summary: 'bad', files: withoutMime },
+        req.outputDir,
+      )).rejects.toThrow(/files\[0\]\.mime must be a non-empty string/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -329,35 +465,37 @@ class TmuxWorker extends EventEmitter implements WorkerHandle {
   readonly pid = process.pid;
   private exited = false;
   private contractScope?: WorkerSessionEventScope;
+  private pendingSession?: { name: string; persistId: string; sessionId: string };
+  private ackTimeout?: NodeJS.Timeout;
 
   constructor(private readonly tmux: LingeringTmux, private readonly opts: WorkerSpawnOptions) {
     super();
   }
 
   send(msg: unknown): void {
-    const m = msg as { type?: string; sessionId?: string; sessionContract?: any; bindingId?: string; runtime?: any };
+    const m = msg as { type?: string; sessionId?: string; sessionContract?: any; bindingId?: string; runtime?: any; persistId?: string };
     if (m.type === 'init') {
       const name = TmuxBackend.sessionName(m.sessionId!);
-      if (this.tmux.sessions.has(name)) {
-        this.tmux.refused.push(name);
-        setImmediate(() => {
-          this.emitMessage({ type: 'error', message: `tmux 创建会话失败：duplicate session: ${name}` });
-          this.exit(1);
-        });
-        return;
-      }
-      this.tmux.sessions.set(name, m.sessionId!);
+      const persistId = `architect-${m.sessionId}`;
+      this.pendingSession = { name, persistId, sessionId: m.sessionId! };
       if (m.sessionContract) {
         this.contractScope = new WorkerSessionEventScope(m.sessionContract.session, m.sessionContract.worker);
         const binding = this.contractScope.beginRuntime();
         this.contractScope.enterRuntime(binding);
         this.emitMessage({ type: 'runtime_binding_started', bindingId: binding.bindingId });
-        this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: { backend: 'tmux', physicalId: name, proof: 'opaque' } });
       }
-      setImmediate(() => {
-        this.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
-        this.emitMessage({ type: 'prompt_ready' });
+      // Match the real worker: no tmux session, runtime_binding, or ready may be
+      // produced until the pool durably records this exact target and ACKs it.
+      this.ackTimeout = setTimeout(() => {
+        this.emitMessage({ type: 'error', message: 'daemon 未在 15000ms 内确认后端与 target 已落盘' });
+        this.exit(1);
+      }, 15_000);
+      this.emitMessage({
+        type: 'persistent_backend_target', persistId,
+        target: { backendType: 'tmux', sessionName: name, socketName: 'v3-architect-test' },
       });
+    } else if (m.type === 'persistent_backend_target_ack' && this.pendingSession?.persistId === m.persistId) {
+      this.completePersistentSpawn();
     } else if (m.type === 'runtime_contract_assigned') {
       this.contractScope?.assign(m.bindingId!, m.runtime);
     } else if (m.type === 'raw_input') {
@@ -367,6 +505,29 @@ class TmuxWorker extends EventEmitter implements WorkerHandle {
     }
   }
 
+  private completePersistentSpawn(): void {
+    const pending = this.pendingSession;
+    if (!pending || this.exited) return;
+    this.pendingSession = undefined;
+    if (this.ackTimeout) clearTimeout(this.ackTimeout);
+    const { name } = pending;
+    if (this.tmux.sessions.has(name)) {
+      this.tmux.refused.push(name);
+      setImmediate(() => {
+        this.emitMessage({ type: 'error', message: `tmux 创建会话失败：duplicate session: ${name}` });
+        this.exit(1);
+      });
+      return;
+    }
+    this.tmux.sessions.set(name, pending.sessionId);
+    const binding = this.contractScope?.currentBinding();
+    if (binding) this.emitMessage({ type: 'runtime_binding', bindingId: binding.bindingId, identity: { backend: 'tmux', physicalId: name, proof: 'opaque' } });
+    setImmediate(() => {
+      this.emitMessage({ type: 'ready', port: 3001, token: 'tok' });
+      this.emitMessage({ type: 'prompt_ready' });
+    });
+  }
+
   kill(): void {
     setImmediate(() => this.exit(0));
   }
@@ -374,7 +535,10 @@ class TmuxWorker extends EventEmitter implements WorkerHandle {
   private writeProducts(): void {
     const outputDir = this.opts.env[GOAL_ENV.OUTPUT_DIR]!;
     const files = [
-      writeProduct(outputDir, 'dag.json', JSON.stringify({ schemaVersion: 2, runId: 'r', nodes: [] })),
+      writeProduct(outputDir, 'dag.json', JSON.stringify({
+        schemaVersion: 2, runId: 'r',
+        nodes: [{ id: 'research', type: 'goal', goal: 'write report' }],
+      })),
       writeProduct(outputDir, 'architect-notes.md', `# Notes ${this.opts.env[GOAL_ENV.ATTEMPT_DIR]}`),
     ];
     writeFileSync(this.opts.env[GOAL_ENV.MANIFEST_PATH]!, JSON.stringify({ schemaVersion: 1, status: 'ok', summary: 'ok', files }));
@@ -388,6 +552,7 @@ class TmuxWorker extends EventEmitter implements WorkerHandle {
   private exit(code: number): void {
     if (this.exited) return;
     this.exited = true;
+    if (this.ackTimeout) clearTimeout(this.ackTimeout);
     this.emit('exit', code);
     this.emit('close', code);
   }
@@ -409,6 +574,48 @@ function toApprovedSpec(baseDir: string): { runDir: string; runId: string } {
   hostApproveSpec(runDir);
   return { runDir, runId };
 }
+
+describe('Architect persistent backend handshake (#6675)', () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('completes a tmux-target architect run instead of timing out before CLI spawn', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-architect-target-ack-'));
+    const bot: BotSnapshot = { ...BOT, cliId: 'traex' };
+    vi.stubEnv('SESSION_DATA_DIR', join(base, 'data'));
+    writeFileSync(join(base, 'bots.json'), JSON.stringify([{ larkAppId: bot.larkAppId, larkAppSecret: 'secret', cliId: bot.cliId }]));
+    vi.stubEnv('BOTS_CONFIG', join(base, 'bots.json'));
+    try {
+      const { runDir, runId } = toApprovedSpec(base);
+      const tmux = new LingeringTmux();
+      const pool = createEphemeralPool({
+        factory: tmux.factory(), workerPath: '/tmp/worker.js', quiesceMs: 1,
+        cancelGraceMs: 2_000, manifestPollMs: 5, manifestSettleMs: 15,
+        resolveLarkAppSecret: () => 'secret',
+      });
+      const result = await hostArchitect(runDir, {
+        runArchitect: input => runArchitect({ ...input, runNode: pool.runNode }),
+        loadDag,
+        botSnapshot: bot,
+        resolveLarkAppSecret: () => 'secret',
+        timeoutMs: 60_000,
+      });
+
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(result).toMatchObject({ state: { status: 'dag_ready' } });
+      expect(tmux.refused).toEqual([]);
+      expect(tmux.sessions.size).toBe(1);
+      expect(readV3AttemptWorkerFence(result.attemptDir!, { runId, attemptId: 'architect/attempts/001' })).toMatchObject({
+        phase: 'closed',
+        persistentBackendTarget: {
+          backendType: 'tmux', sessionName: expect.stringMatching(/^bmx-/), socketName: 'v3-architect-test',
+        },
+      });
+      expect(readFileSync(join(result.attemptDir!, 'stderr.log'), 'utf8')).not.toContain('15000ms');
+    } finally {
+      rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }, 20_000);
+});
 
 describe('Architect rerun in one run (#3129)', () => {
   afterEach(() => { vi.unstubAllEnvs(); });
@@ -468,6 +675,63 @@ describe('Architect rerun in one run (#3129)', () => {
       for (const [file, content] of firstRound) {
         expect(readFileSync(join(attempts, '001', file), 'utf8'), file).toBe(content);
       }
+    } finally {
+      rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+});
+
+describe('Architect human-ask rail is not offered without an answer channel', () => {
+  it('host retreats twice without injecting an answer, and the goal never advertises ask.json', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-architect-ask-'));
+    const question = 'Which deployment target is authoritative?';
+    const seen: Array<{ goal: string; inputs: Array<{ from: string; name?: string }> }> = [];
+    try {
+      const { runDir } = toApprovedSpec(base);
+      // Simulate a worker that follows the generic ask protocol even though
+      // the Architect host has no ask card / answer injection.
+      const runNode: RunNode = async (req) => {
+        const inputs = JSON.parse(readFileSync(req.inputsPath, 'utf8')).inputs as Array<{
+          from: string;
+          name?: string;
+        }>;
+        seen.push({ goal: req.node.goal, inputs });
+        writeFileSync(join(req.env[GOAL_ENV.ATTEMPT_DIR]!, GOAL_ASK_FILE), JSON.stringify({ question }));
+        const manifestPath = writeManifest(req, {
+          schemaVersion: 1,
+          status: 'fail',
+          summary: question,
+          error: { code: ASK_HUMAN_ERROR_CODE, message: question, retryable: true },
+          files: [],
+        });
+        return { status: 'ok', manifestPath };
+      };
+      const deps: ArchitectDeps = {
+        runArchitect: (input) => runArchitect({ ...input, runNode }),
+        loadDag: () => {
+          throw new Error('dag validation must not run after a failed manifest');
+        },
+        botSnapshot: BOT,
+        resolveLarkAppSecret: () => 'secret',
+      };
+
+      const first = await hostArchitect(runDir, deps);
+      expect(first).toMatchObject({ ok: false, state: { status: 'spec_approved' } });
+      expect(first.problems).toEqual([`${ASK_HUMAN_ERROR_CODE}: ${question}`]);
+      expect(seen[0]!.goal).not.toContain('## Asking a human');
+      expect(seen[0]!.goal).not.toContain(GOAL_ASK_FILE);
+
+      // The host records the question as a previous problem and re-runs, but
+      // there is still no human-answer input and the prompt still does not
+      // offer the unsupported rail.
+      const second = await hostArchitect(runDir, deps);
+      expect(second).toMatchObject({ ok: false, state: { status: 'spec_approved' } });
+      expect(seen).toHaveLength(2);
+      expect(seen[1]!.inputs.map((entry) => entry.from)).toEqual(['grill', 'grill']);
+      expect(seen[1]!.inputs.some((entry) => entry.from === 'human')).toBe(false);
+      expect(seen[1]!.goal).toContain(question);
+      expect(seen[1]!.goal).not.toContain('## Asking a human');
+      expect(seen[1]!.goal).not.toContain(GOAL_ASK_FILE);
     } finally {
       rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }

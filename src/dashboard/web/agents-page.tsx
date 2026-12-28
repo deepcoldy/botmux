@@ -1076,7 +1076,7 @@ export function AgentEditor(props: {
             disabled={disabled}
             onToggle={on => patch('sandbox', { on })}
           >
-            <SandboxModeFields mode={draft.sandbox.mode} disabled={disabled} onSelect={mode => patch('sandbox', { mode })} />
+            <SandboxModeFields mode={draft.sandbox.mode} disabled={disabled} onSelect={mode => patch('sandbox', { mode: mode === 'readonly' ? 'off' : mode })} />
           </EditorSection>
           <EditorSection
             title={tr('agents.section.backend')}

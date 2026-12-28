@@ -30,7 +30,10 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     return;
   }
   if (command.type === 'start' || command.type === 'resume') {
-    emit({ type: 'ready', requestId: command.requestId, state });
+    const readyState = command.type === 'resume' && command.resumeMode === 'rebuild'
+      ? command.state
+      : state;
+    emit({ type: 'ready', requestId: command.requestId, state: readyState });
     return;
   }
   if (command.type !== 'turn') return;

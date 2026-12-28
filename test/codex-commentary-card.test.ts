@@ -90,7 +90,7 @@ it('keeps the latest public note visible and older notes folded on the same live
   expect(snapshot().commentary?.at(-1)).toBe('step-49');
 });
 
-it.each(['claude-code', 'seed', 'relay', 'genius'] as const)('shows %s public progress summary and full updates on the live card', cli => {
+it.each(['claude-code', 'seed', 'relay', 'genius'] as const)('shows %s public progress and structured activity on the live card', cli => {
   const { ds, config, execution } = fixture();
   config.cliId = ds.session.cliId = cli;
   expect(notePublicCommentary(ds, 'om_turn', 2, '已复现问题。')).toBe(true);
@@ -102,11 +102,12 @@ it.each(['claude-code', 'seed', 'relay', 'genius'] as const)('shows %s public pr
   const elements = JSON.parse(buildStreamingCard('test', 'om_root', '', 'Test', '', 'working', cli, 'hidden', 'nonce',
     undefined, false, false, 'zh', undefined, undefined, false, usage)).elements as any[];
   const visible = JSON.stringify(elements.filter((e: any) => e.expanded !== false));
-  expect(visible).toContain('任务总结');
-  expect(visible).toContain('已复现问题');
+  expect(visible).toContain('最新进展');
+  expect(visible).toContain('正在查阅代码');
   expect(visible).toContain('运行测试');
-  const history = elements.find((e: any) => e.tag === 'collapsible_panel' && e.header?.title?.content === '完整进展');
-  expect(JSON.stringify(history)).toContain('正在查阅代码');
+  expect(visible).not.toContain('任务总结');
+  const history = elements.find((e: any) => e.tag === 'collapsible_panel' && e.header?.title?.content === '此前进展');
+  expect(JSON.stringify(history)).toContain('已复现问题');
 });
 
 it('shows the opening reply in an existing thread without attributing it to the root or a successor', () => {

@@ -42,6 +42,10 @@ import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.j
 import { isCriticalInterruptKey } from '../../src/adapters/backend/critical-control-key.js';
 import { revalidateRestoredTaskContinuation } from '../../src/core/task-continuation-caller.js';
 import { isUnsentInputReplayable, removeTakenUnsentInputs } from '../../src/services/unsent-input-journal.js';
+import {
+  classifyRawSessionRotationCommand,
+  resolveRotationSupersededMeta,
+} from '../../src/services/rotation-command-origin.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync, watch as fsWatch } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -118,6 +122,7 @@ import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js
 import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
 import { syncWorkerSendCredForSpawn as realSyncWorkerSendCredForSpawn, isolationPanePolicyDigestSet } from '../../src/adapters/cli/read-isolation.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
+import { fileSandboxOnlyMode } from '../../src/adapters/cli/file-sandbox-mode.js';
 import { validateCodexConfigHome } from '../../src/services/codex-config-home.js';
 import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
 import { syncClientAssertionApp } from '../../src/im/lark/lark-auth.js';
@@ -483,6 +488,10 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'restoredUnsentInputs') return (scope.restoredUnsentInputs ??= new Set());
   if (key === 'scheduledInputReceipts') return (scope.scheduledInputReceipts ??= new Map());
   if (key === 'scheduledAdmissionWrites') return (scope.scheduledAdmissionWrites ??= new Set());
+  if (key === 'bridgeTurnUsageSeq') return (scope.bridgeTurnUsageSeq ??= new WeakMap());
+  if (key === 'currentUsageLimitTurnSeq') return loadWorkerFunction(key, scope);
+  if (key === 'rememberBridgeTurnUsageSeq' || key === 'noteBridgeTurnCompleted') return loadWorkerFunction(key, scope);
+  if (key === 'holdAutomaticScheduleForQuota' || key === 'automaticScheduleQuotaIsActive') return loadWorkerFunction(key, scope);
   if (key === 'scheduledAdmissionRetryAttempts') return (scope.scheduledAdmissionRetryAttempts ??= new WeakMap());
   if (key === 'stoppedScheduledAdmissionItems' || key === 'literalInvalidatedScheduledAdmissionItems' || key === 'discardedUnwrittenScheduledInputs') return (scope[key] ??= new WeakSet());
   if (['coalescePendingScheduledInputs', 'discardRestoredUnsentInput', 'discardUnwrittenScheduledInput', 'discardScheduledBacklogForStop', 'requestScheduledInputAdmission', 'requestScheduledWriteAdmission', 'runScheduledCliInputWrite', 'scheduledAdmissionIsCurrent', 'scheduledAdmissionCandidate', 'scheduledAdmissionWasStopped', 'scheduledAdmissionWasLiteralInvalidated', 'unsentInputJournalPath', 'cancelScheduledAdmissionRetry', 'scheduleScheduledAdmissionRetry', 'scheduledCliInputWriteHold', 'settleScheduledCliInputHold', 'restoreSuspendedHeldWrite', 'suspendHeldForLiteralWrite', 'invalidateHeldForLiteralWrite', 'heldScheduledWriteIsCurrent', 'retireScheduledTaskItem'].includes(String(key))) return loadWorkerFunction(String(key), scope);
@@ -782,6 +791,8 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'sessionInputBlocksDeliveryNow') return () => false;
     if (key === 'recordStructuredInput') return () => {};
     if (key === 'updateSessionTurnNativeAnchor') return () => {};
+    if (key === 'classifyRawSessionRotationCommand') return classifyRawSessionRotationCommand;
+    if (key === 'resolveRotationSupersededMeta') return resolveRotationSupersededMeta;
     if (key === 'claudeEffortObserver') {
       if (!dependencies.has(key)) dependencies.set(key, new ClaudeEffortObserver());
       return dependencies.get(key);
@@ -842,6 +853,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // AST-evaluated scope cannot see worker.ts's module imports. Wire the real
     // pure helpers for both Node/vitest and Bun harness paths.
     if (key === 'envSandboxMode') return envSandboxMode;
+    if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
     if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
     // Runtime-plugin lifecycle predicates/helpers are module imports invisible to
     // the AST-extracted spawnCliBody; wire the real pure implementations (and
@@ -1206,6 +1218,7 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (key === 'deserializeTraexModelLoadSnapshot') return deserializeTraexModelLoadSnapshot;
       // PR #4811 Codex Home pin in extracted IPC cases (contract/init paths).
       if (key === 'envSandboxMode') return envSandboxMode;
+      if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
       if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
     // sessionTmpRoot is pinned in the init handler; the AST-extracted function
     // cannot see worker.ts's module import, so wire the real setter (Bun shard

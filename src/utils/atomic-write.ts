@@ -25,6 +25,7 @@ import {
   constants,
   fchmodSync,
   fsyncSync,
+  linkSync,
   openSync,
   realpathSync,
   renameSync,
@@ -139,6 +140,47 @@ export function atomicWriteFileSync(
   writeAtomicFileSync(options.followTargetSymlink === false
     ? resolveParentPathSync(filePath)
     : resolveRealPathSync(filePath), data, options);
+}
+
+/**
+ * Atomically publish `data` at `filePath` only when no directory entry exists
+ * yet. The complete payload is written to a unique temp file and published with
+ * `link(2)`, which fails with EEXIST if another process won the create; readers
+ * never see a torn target. Returns false when the target already existed (left
+ * untouched). A symlink at the target also fails EEXIST; callers validate it.
+ */
+export function atomicCreateFileSync(
+  filePath: string,
+  data: string | Buffer,
+  options: AtomicWriteOptions = {},
+): boolean {
+  const tmp = tmpPathFor(filePath);
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmp, exclusiveCreateFlags(), options.mode ?? 0o666);
+    writeFileSync(fd, data, {
+      encoding: typeof data === 'string' ? (options.encoding ?? 'utf-8') : undefined,
+    });
+    if (options.mode !== undefined) fchmodSync(fd, options.mode);
+    if (options.durable) fsyncSync(fd);
+    closeSync(fd);
+    fd = undefined;
+    try {
+      linkSync(tmp, filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw error;
+    }
+    if (options.durable) fsyncDirectorySync(filePath);
+    return true;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+    // After a successful link the temp is a second hard link; removing it leaves
+    // the target in place.
+    try { unlinkSync(tmp); } catch { /* best effort */ }
+  }
 }
 
 /** Replace one leaf in a directory already opened and validated by the caller. */
