@@ -653,6 +653,10 @@ function traexHomeRowField(input: {
   allowSpawnInitFallback?: boolean;
 }): Pick<SessionRow, 'traeHome'> | Record<string, never> {
   if (input.cliId !== 'traex') return {};
+  // Remote Runner state lives behind the provider boundary. Its TraeX home
+  // must never be resolved on the daemon host or projected to the row, even
+  // though the usage/TODO readers short-circuit separately.
+  if (input.session.backendType === 'remote-runner') return {};
   try {
     // While an import is deferred (or its native-id receipt beat ready), the
     // confirmed home and adopt init still belong to the old external worker.

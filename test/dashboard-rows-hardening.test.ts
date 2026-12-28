@@ -134,26 +134,30 @@ describe('remote-runner host boundary isolation', () => {
     expect(activeRow.tokenUsage).toBeNull();
     expect(activeRow.contextUsage).toBeUndefined();
     expect(activeRow.openTodos).toBeUndefined();
+    expect(activeRow.traeHome).toBeUndefined();
 
     const persistedRow = composeRowFromPersistedActive(makeSession({
-      cliId: 'claude-code',
+      cliId: 'traex',
       backendType: 'remote-runner',
       sessionId: 'remote-persisted-1',
     }));
     expect(persistedRow.tokenUsage).toBeNull();
     expect(persistedRow.contextUsage).toBeUndefined();
+    expect(persistedRow.traeHome).toBeUndefined();
 
     const closedRow = composeRowFromClosed(makeSession({
-      cliId: 'claude-code',
+      cliId: 'traex',
       backendType: 'remote-runner',
       status: 'closed',
       sessionId: 'remote-closed-1',
     }));
     expect(closedRow.tokenUsage).toBeNull();
     expect(closedRow.contextUsage).toBeUndefined();
+    expect(closedRow.traeHome).toBeUndefined();
 
     expect(getSessionUsageWithContext).not.toHaveBeenCalled();
     expect(readSessionOpenTodos).not.toHaveBeenCalled();
+    expect(sessionTraexHome).not.toHaveBeenCalled();
   });
 
   it('keeps valid persisted remote-runner openTodos without falling through to host reader', () => {
