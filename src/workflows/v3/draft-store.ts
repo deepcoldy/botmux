@@ -68,12 +68,17 @@ export const WORKFLOW_DRAFT_MAX_ORPHANS = 20;
 export const WORKFLOW_DRAFT_MAX_HANDOFFS = 20;
 /** Bots whose model outcomes a draft remembers (the oldest drop first). */
 export const WORKFLOW_DRAFT_MAX_MODEL_CALL_BOTS = 20;
-/** Hard byte ceiling for a single draft.json file (above max turns + spec candidate). */
-export const WORKFLOW_DRAFT_MAX_BYTES = 16 * 1024 * 1024;
+/**
+ * Hard byte ceiling for a single draft.json file. The schema bounds UTF-16
+ * characters; CJK text can use three UTF-8 bytes per character and question
+ * options/parameter maps add more, so the ceiling must cover those limits
+ * rather than treating characters as bytes. It still bounds JSON parsing of
+ * tampered files.
+ */
+export const WORKFLOW_DRAFT_MAX_BYTES = 128 * 1024 * 1024;
 /** Entry ceiling for general keyed maps in draft.json. */
 export const WORKFLOW_DRAFT_MAX_RECORD_ENTRIES = 200;
 
-const FILE_HASH_DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
 const SPEC_TITLE_MAX_BYTES = 2 * 1024 * 1024;
 const GRILL_STATE_MAX_BYTES = 2 * 1024 * 1024;
 const STREAM_CHUNK_BYTES = 64 * 1024;
@@ -861,14 +866,16 @@ export function withWorkflowDraftLock<T>(runDir: string, runId: string, fn: () =
 }
 
 /** `sha256:<hex>` of a regular file's bytes, or undefined when missing, symlinked,
- *  outside `opts.baseDir`, oversized, or unreadable. */
+ *  outside `opts.baseDir`, beyond an explicit `opts.maxBytes`, or unreadable.
+ *  Hashing streams in fixed chunks, so trusted artifacts do not need a whole-file
+ *  byte ceiling to avoid buffering them in memory. */
 export function fileSha256(
   path: string | undefined,
   opts?: { baseDir?: string; maxBytes?: number },
 ): `sha256:${string}` | undefined {
   if (!path) return undefined;
-  const maxBytes = opts?.maxBytes ?? FILE_HASH_DEFAULT_MAX_BYTES;
-  if (!Number.isFinite(maxBytes) || maxBytes < 0) return undefined;
+  const maxBytes = opts?.maxBytes;
+  if (maxBytes !== undefined && (!Number.isFinite(maxBytes) || maxBytes < 0)) return undefined;
   let fd: number;
   try {
     fd = openReadOnlyNoFollow(path);
@@ -877,7 +884,7 @@ export function fileSha256(
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size > maxBytes) return undefined;
+    if (!st.isFile() || (maxBytes !== undefined && st.size > maxBytes)) return undefined;
     if (opts?.baseDir !== undefined && !verifyOpenedFileWithinBaseDir(path, st, opts.baseDir)) {
       return undefined;
     }
@@ -888,7 +895,7 @@ export function fileSha256(
       const n = readSync(fd, buf, 0, buf.length, null);
       if (n === 0) break;
       total += n;
-      if (total > maxBytes) return undefined;
+      if (maxBytes !== undefined && total > maxBytes) return undefined;
       hash.update(buf.subarray(0, n));
     }
     return `sha256:${hash.digest('hex')}`;

@@ -18,6 +18,7 @@ import {
   WORKFLOW_DRAFT_MAX_BYTES,
   WORKFLOW_DRAFT_MAX_MODEL_CALL_BOTS,
   WORKFLOW_DRAFT_MAX_RECORD_ENTRIES,
+  WORKFLOW_DRAFT_MAX_TURNS,
   WORKFLOW_DRAFT_SCHEMA_VERSION,
   WORKFLOW_DRAFT_STALE_MS,
   WorkflowDraftRecordSchema,
@@ -213,6 +214,15 @@ describe('fileSha256、specTitle 与确认摘要路径边界防护', () => {
     expect(fileSha256(insideFile)).toBe(sha256Of(content));
     expect(fileSha256(insideFile, { baseDir: runDir })).toBe(sha256Of(content));
     expect(fileSha256(insideFile, { baseDir: runDir, maxBytes: 4 })).toBeUndefined();
+
+    // Hashing streams fixed-size chunks; callers without an explicit size bound
+    // must still hash trusted artifacts larger than the old 16 MiB whole-read cap.
+    const largeContent = Buffer.alloc(17 * 1024 * 1024, 0x61);
+    const largeFile = join(runDir, 'large.json');
+    writeFileSync(largeFile, largeContent);
+    expect(fileSha256(largeFile)).toBe(sha256Of(largeContent));
+    expect(fileSha256(largeFile, { baseDir: runDir })).toBe(sha256Of(largeContent));
+
     expect(fileSha256(runDir)).toBeUndefined();
 
     // 指向目录外文件的软链被 O_NOFOLLOW 拒绝
@@ -420,6 +430,31 @@ describe('超大草稿隔离与字典原型键/数量上限防护', () => {
     expect(readWorkflowDraft(hugeDir)).toBeUndefined();
     const listed = listWorkflowDrafts(baseDir, new Date('2026-11-06T02:00:00.000Z'));
     expect(listed.map((d) => d.runId)).toEqual([healthy.draft.runId]);
+  });
+
+  it('UTF-8 多字节长文本按字节上限保留，不把字符上限误当成字节上限', () => {
+    const runId = 'draft-cjk-bytes-12345678';
+    const runDir = join(baseDir, runId);
+    mkdirSync(runDir, { recursive: true });
+    const at = '2026-11-06T01:00:00.000Z';
+    const draft = makeDraft({
+      runId,
+      clarify: {
+        state: 'active',
+        turns: Array.from({ length: WORKFLOW_DRAFT_MAX_TURNS }, () => ({
+          role: 'user' as const,
+          text: '报'.repeat(30_000),
+          at,
+        })),
+      },
+    });
+
+    expect(Buffer.byteLength(JSON.stringify(draft, null, 2))).toBeGreaterThan(16 * 1024 * 1024);
+    writeWorkflowDraft(runDir, draft);
+
+    const read = readWorkflowDraft(runDir);
+    expect(read?.clarify.turns).toHaveLength(WORKFLOW_DRAFT_MAX_TURNS);
+    expect(read?.clarify.turns[0]?.text).toHaveLength(30_000);
   });
 
   it('Schema 拒绝超过上限的 modelCalls / nodeBots 与 __proto__ / constructor / prototype 键', () => {
