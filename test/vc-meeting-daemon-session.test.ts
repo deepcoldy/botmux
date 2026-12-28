@@ -2828,6 +2828,59 @@ describe('VC meeting daemon session lifecycle', () => {
     expect(chatOwnerState.owner).toBe('ou_inviter');
   });
 
+  it('does not reconcile a stale dedicated-group plan into a preparation chat', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      vcMeetingAgent: { enabled: true, larkCliProfile: APP_ID },
+    });
+    preparationRecords.push({
+      larkAppId: APP_ID,
+      meetingNo: '616161616',
+      prepChatId: 'oc_preparation_shared',
+      agentAppId: APP_ID,
+      agentSessionId: 'sess_prep_shared',
+      qaMode: 'off',
+    });
+    recordVcMeetingRuntimeSession(config.session.dataDir, {
+      larkAppId: APP_ID,
+      meeting: { id: 'm_joined_616161616', meetingNo: '616161616', topic: 'Prep rebind' },
+      listenerChatId: 'oc_dedicated_old',
+      listenerChatCreatedForMeeting: true,
+      listenerChatProvisioningPending: true,
+      listenerChatProvisioningPlan: {
+        userOpenIds: ['ou_inviter', TARGET_OPEN_ID],
+        transferOwnerTo: 'ou_inviter',
+      },
+      selectedAgents: [],
+    }, Date.now());
+    __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      eventId: 'evt_prep_rebind',
+      meeting: { id: 'm_joined_616161616', meetingNo: '616161616', topic: 'Prep rebind' },
+    });
+
+    expect(groupCreateCalls).toHaveLength(0);
+    expect(transferGroupOwnerCalls).toHaveLength(0);
+    expect(inviterAdds).not.toContain('ou_inviter');
+
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_ended',
+      eventType: 'vc.bot.meeting_ended_v1',
+      eventId: 'evt_prep_rebind_end',
+      meeting: { id: 'm_joined_616161616', meetingNo: '616161616', topic: 'Prep rebind' },
+    });
+    expect(transferGroupOwnerCalls).toHaveLength(0);
+    expect(inviterAdds).not.toContain('ou_inviter');
+  });
+
   it('flushes queued content during meeting close after pending reconciliation', async () => {
     registerBot({
       larkAppId: APP_ID,

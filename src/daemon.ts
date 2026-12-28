@@ -3286,6 +3286,7 @@ type VcMeetingDaemonSession = {
   listenerChatProvisioningPending?: boolean;
   listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
   listenerChatProvisioningPromise?: Promise<void>;
+  listenerClosePending?: boolean;
   inviterMembershipPromise?: Promise<void>;
   /** True after this listener bot's own participant_left event. Generic
    * activity must not infer presence again; only an explicit own join or a
@@ -17738,8 +17739,11 @@ function restoreVcMeetingRuntimeSessionRecord(
   session.listenerRejoinCardMessageId = record.listenerRejoinCardMessageId;
   session.inviterManagers = record.inviterManagers;
   session.listenerChatCreatedForMeeting = record.listenerChatCreatedForMeeting;
-  session.listenerChatProvisioningPending = record.listenerChatProvisioningPending === true;
-  session.listenerChatProvisioningPlan = record.listenerChatProvisioningPlan;
+  session.listenerChatProvisioningPending = record.listenerChatProvisioningPending === true
+    && record.listenerChatCreatedForMeeting === true;
+  session.listenerChatProvisioningPlan = session.listenerChatProvisioningPending
+    ? record.listenerChatProvisioningPlan
+    : undefined;
   session.listenerChatId = record.listenerChatId;
   session.state.notificationChatId = record.listenerChatId;
   if (record.attentionTargetOpenId) session.state.attentionTargetOpenId = record.attentionTargetOpenId;
@@ -17933,8 +17937,12 @@ function restoreVcMeetingRuntimeSessionRecord(
           session,
           cfg,
         );
-        await flushVcMeetingListenerSession(key, cfg).catch(() => undefined);
-        await injectVcMeetingConsumerSession(key, cfg, { force: true }).catch(() => undefined);
+        if (hasRecentVcMeetingEndedTombstone(key)) {
+          await closeVcMeetingDaemonSession(key, cfg);
+        } else {
+          await flushVcMeetingListenerSession(key, cfg).catch(() => undefined);
+          await injectVcMeetingConsumerSession(key, cfg, { force: true }).catch(() => undefined);
+        }
       } catch (err) {
         logger.warn(
           `[vc-agent] restored listener provisioning retry failed meeting=${record.meeting.id}: `
@@ -18732,8 +18740,19 @@ async function reconcileVcMeetingListenerChatProvisioningOnce(
   session: VcMeetingDaemonSession,
   cfg: VcMeetingAgentConfig,
 ): Promise<void> {
+  const dedicatedChatStillCurrent = (): boolean =>
+    session.listenerChatCreatedForMeeting === true && session.listenerChatId === chatId;
+  if (!dedicatedChatStillCurrent()) {
+    // A preparation/shared/configured chat must never inherit the old
+    // dedicated chat's plan. Quarantine it and do not mutate that group.
+    session.listenerChatProvisioningPending = false;
+    session.listenerChatProvisioningPlan = undefined;
+    persistVcMeetingRuntimeSession(session, cfg);
+    return;
+  }
   const members = await listChatMemberDisplays(larkAppId, chatId);
   const memberIds = new Set(members.map(member => member.openId));
+  if (!dedicatedChatStillCurrent()) return;
 
   // Recheck the veto after the asynchronous member read and before any write.
   const allowedUserOpenIds = targets.userOpenIds
@@ -18765,6 +18784,13 @@ async function reconcileVcMeetingListenerChatProvisioningOnce(
   const missingAfterReadback = allowedUserOpenIds.filter(id => !verifiedMemberIds.has(id));
   if (missingAfterReadback.length > 0) {
     throw new Error(`listener group members were not verified (${missingAfterReadback.join(', ')})`);
+  }
+  if (!dedicatedChatStillCurrent()) return;
+  const blockedAfterReadback = targets.userOpenIds.some(
+    openId => !vcMeetingUnblockedOpenId(larkAppId, openId),
+  );
+  if (blockedAfterReadback) {
+    throw new Error('listener group target became blocked during provisioning');
   }
 
   if (ownerId) {
@@ -25514,7 +25540,12 @@ async function startVcMeetingMonitoring(input: {
       if (preparation) {
         if (session.listenerChatId !== preparation.prepChatId) {
           session.listenerChatCreatedForMeeting = false;
+          // Do not carry the old dedicated-group provisioning plan into a
+          // shared/preparation chat.
+          session.listenerChatProvisioningPending = false;
+          session.listenerChatProvisioningPlan = undefined;
           for (const grant of session.inviterManagers ?? []) grant.memberReady = false;
+          persistVcMeetingRuntimeSession(session, input.cfg);
         }
         session.listenerChatId = preparation.prepChatId;
         session.state.notificationChatId = preparation.prepChatId;
@@ -26250,7 +26281,13 @@ function beginVcMeetingDaemonCloseIntent(
 async function closeVcMeetingDaemonSession(key: string, cfg: VcMeetingAgentConfig): Promise<void> {
   const session = vcMeetingSessions.get(key);
   if (!session) return;
-  if (session.ended) return;
+  if (session.ended) {
+    // A prior close attempt may have stopped while provisioning was pending.
+    // Allow the ended event to re-enter and finish that close.
+    if (session.listenerClosePending === true) session.ended = false;
+    else return;
+  }
+  session.listenerClosePending = true;
   // Meeting end is a barrier against profile activation. Wait for the one
   // already-authorized selection to settle, then snapshot every membership it
   // created into the durable close. New selections fail once this flag is set.
@@ -26398,6 +26435,7 @@ async function closeVcMeetingDaemonSession(key: string, cfg: VcMeetingAgentConfi
         return;
       }
     } else {
+      session.listenerClosePending = false;
       removeVcMeetingRuntimeSession(
         config.session.dataDir,
         session.larkAppId,
