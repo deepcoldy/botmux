@@ -57,6 +57,9 @@ function archiveReplayOptions(events: WorkflowEvent[]): ReplayOptions {
     maxEvents: eventCount,
     maxAttemptsPerActivity: eventCount,
     maxLoopIterations: eventCount,
+    // The parser has already accepted the journal; cloning is iterative, so
+    // there is no recursion-depth cap to reject schema-valid nested records.
+    maxCloneDepth: Number.POSITIVE_INFINITY,
   };
 }
 

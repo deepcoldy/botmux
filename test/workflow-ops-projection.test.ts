@@ -350,4 +350,45 @@ describe('frozen v2 archive replay limits', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ runId, lastSeq: seq - 1, dAct: 1 });
   }, 30_000);
+
+  it('keeps deeply nested schema-valid refs visible in list and snapshot', async () => {
+    const runId = 'deep-refs';
+    const outputRef = { outputHash: SHA, outputBytes: 12, outputSchemaVersion: 1 };
+    let nested: Record<string, unknown> = { leaf: true };
+    for (let i = 0; i < 20; i += 1) nested = { child: nested };
+
+    writeJournal(runId, [
+      envelope(runId, 1, 'runCreated', {
+        workflowId: DEF.workflowId,
+        revisionId: `sha256:${'b'.repeat(64)}`,
+        inputRef: outputRef,
+        initiator: 'archive-test',
+      }),
+      envelope(runId, 2, 'attemptCreated', {
+        nodeId: 'node',
+        activityId: 'activity',
+        attemptId: 'attempt-1',
+        attemptNumber: 1,
+        inputRef: outputRef,
+      }),
+      envelope(runId, 3, 'activitySucceeded', {
+        activityId: 'activity',
+        attemptId: 'attempt-1',
+        outputRef,
+        externalRefs: nested,
+      }),
+    ]);
+
+    const rows = await listRuns(runsDir, { all: true });
+    expect(rows).toHaveLength(1);
+
+    const snapshot = await readRunSnapshot(runsDir, runId);
+    expect(snapshot).not.toBeNull();
+    let projected = snapshot!.activities[0]!.attempts[0]!.externalRefs as Record<string, unknown>;
+    for (let i = 0; i < 20; i += 1) {
+      expect(projected.child).toBeDefined();
+      projected = projected.child as Record<string, unknown>;
+    }
+    expect(projected.leaf).toBe(true);
+  });
 });

@@ -286,7 +286,7 @@ describe('replay hardening — attempt state machine and split-brain prevention'
     expect(snap.nodes.get('n1')?.status).toBe('retrying');
   });
 
-  it('ignores a late terminal event from a nonterminal superseded attempt', () => {
+  it('records a late terminal event on a superseded attempt without changing aggregate state', () => {
     const events = [
       makeRunCreated(),
       makeEvent(2, 'attemptCreated', {
@@ -296,7 +296,14 @@ describe('replay hardening — attempt state machine and split-brain prevention'
         attemptNumber: 1,
         inputRef: makeOutputRef(SHA_A),
       }),
-      makeEvent(3, 'activityRunning', { activityId: 'a1', attemptId: 'at1', leaseId: 'L1' }),
+      makeEvent(3, 'effectAttempted', {
+        activityId: 'a1',
+        attemptId: 'at1',
+        idempotencyKey: 'idem-1',
+        inputHash: SHA_A,
+        idempotencyTtlMs: 60_000,
+        provider: 'feishu-im',
+      }),
       makeEvent(4, 'attemptCreated', {
         nodeId: 'n1',
         activityId: 'a1',
@@ -315,11 +322,63 @@ describe('replay hardening — attempt state machine and split-brain prevention'
     const act = snap.activities.get('a1')!;
     expect(act.currentAttemptId).toBe('at2');
     expect(act.status).toBe('pending');
-    expect(act.attempts[0]!.status).toBe('running');
+    expect(act.attempts[0]!.status).toBe('succeeded');
+    expect(act.attempts[0]!.output?.outputHash).toBe(SHA_B);
     expect(act.attempts[1]!.status).toBe('pending');
     expect(snap.outputs.has('a1')).toBe(false);
     expect(snap.danglingActivities).toEqual(['a1']);
   });
+
+  it.each([
+    {
+      type: 'activityFailed',
+      status: 'failed',
+      payload: {
+        error: { errorCode: 'WorkerCrashed', errorClass: 'fatal', errorMessage: 'late failure' },
+      },
+    },
+    {
+      type: 'activityTimedOut',
+      status: 'timedOut',
+      payload: { runningMs: 1_000, reason: 'LeaseExpired', errorClass: 'retryable' },
+    },
+    {
+      type: 'activityCanceled',
+      status: 'cancelled',
+      payload: { cancelOriginEventId: `${RUN_ID}-3` },
+    },
+  ] as const)(
+    'records $type on a superseded attempt without changing aggregate state',
+    ({ type, status, payload }) => {
+      const events = [
+        makeRunCreated(),
+        makeEvent(2, 'attemptCreated', {
+          nodeId: 'n1',
+          activityId: 'a1',
+          attemptId: 'at1',
+          attemptNumber: 1,
+          inputRef: makeOutputRef(SHA_A),
+        }),
+        makeEvent(3, 'activityRunning', { activityId: 'a1', attemptId: 'at1', leaseId: 'L1' }),
+        makeEvent(4, 'attemptCreated', {
+          nodeId: 'n1',
+          activityId: 'a1',
+          attemptId: 'at2',
+          attemptNumber: 2,
+          inputRef: makeOutputRef(SHA_A),
+        }),
+        makeEvent(5, type, { activityId: 'a1', attemptId: 'at1', ...payload }),
+      ];
+
+      const snap = replay(events);
+      const act = snap.activities.get('a1')!;
+      expect(act.currentAttemptId).toBe('at2');
+      expect(act.status).toBe('pending');
+      expect(act.attempts[0]!.status).toBe(status);
+      expect(act.attempts[1]!.status).toBe('pending');
+      expect(snap.danglingActivities).toEqual(['a1']);
+    },
+  );
 
   it('prevents terminal attempts from being resurrected or overwritten by late events', () => {
     const events = [
@@ -634,7 +693,7 @@ describe('replay hardening — terminal monotonicity, loop closeout, and cancel 
 });
 
 describe('replay hardening — prototype pollution protection and defensive isolation', () => {
-  it('strips __proto__, constructor, and prototype keys from botSnapshots, externalRefs, and evidence', () => {
+  it('preserves constructor/prototype metadata while keeping Object.prototype unpolluted', () => {
     const maliciousBotSnapshots = JSON.parse(
       '{"__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"safeBot":{"cliId":"codex","__proto__":{"inner":true}}}',
     );
@@ -678,21 +737,28 @@ describe('replay hardening — prototype pollution protection and defensive isol
     ]);
 
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-    expect(Object.getPrototypeOf(snap.run.botSnapshots)).toBe(Object.prototype);
-    expect(Object.prototype.hasOwnProperty.call(snap.run.botSnapshots, '__proto__')).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(snap.run.botSnapshots, 'constructor')).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(snap.run.botSnapshots, 'prototype')).toBe(false);
-    expect(snap.run.botSnapshots).toEqual({ safeBot: { cliId: 'codex' } });
+    const botSnapshots = snap.run.botSnapshots as Record<string, unknown>;
+    expect(Object.getPrototypeOf(botSnapshots)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(botSnapshots, '__proto__')).toBe(true);
+    expect(botSnapshots.__proto__).toEqual({ polluted: true });
+    expect(botSnapshots.constructor).toEqual({ bad: 1 });
+    expect(botSnapshots.prototype).toEqual({ bad: 2 });
+    expect((botSnapshots.safeBot as Record<string, unknown>).__proto__).toEqual({ inner: true });
 
     const at = snap.activities.get('a1')!.attempts[0]!;
-    expect(Object.prototype.hasOwnProperty.call(at.externalRefs, '__proto__')).toBe(false);
-    expect(Object.prototype.hasOwnProperty.call(at.externalRefs, 'constructor')).toBe(false);
-    expect(at.externalRefs).toEqual({ messageId: 'om_1', nested: { ok: true } });
+    const externalRefs = at.externalRefs as Record<string, unknown>;
+    expect(Object.getPrototypeOf(externalRefs)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(externalRefs, '__proto__')).toBe(true);
+    expect(externalRefs.__proto__).toEqual({ polluted: true });
+    expect(externalRefs.constructor).toBe('evil');
+    expect(externalRefs.messageId).toBe('om_1');
+    expect((externalRefs.nested as Record<string, unknown>).prototype).toEqual({ x: 1 });
 
-    expect(
-      Object.prototype.hasOwnProperty.call(at.latestReconcileResult!.evidence, '__proto__'),
-    ).toBe(false);
-    expect(at.latestReconcileResult!.evidence).toEqual({ source: 'lookup' });
+    const evidence = at.latestReconcileResult!.evidence as Record<string, unknown>;
+    expect(Object.getPrototypeOf(evidence)).toBe(Object.prototype);
+    expect(Object.prototype.hasOwnProperty.call(evidence, '__proto__')).toBe(true);
+    expect(evidence.__proto__).toEqual({ polluted: true });
+    expect(evidence.constructor).toEqual({ evil: 1 });
   });
 
   it('rejects excessively nested evidence or externalRefs beyond max clone depth', () => {

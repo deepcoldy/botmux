@@ -381,9 +381,16 @@ function isTerminalLoopStatus(status: LoopState['status']): boolean {
   return status === 'succeeded' || status === 'failed' || status === 'cancelled';
 }
 
-function resolvePositiveOption(value: number | undefined, fallback: number, name: string): number {
+function resolvePositiveOption(
+  value: number | undefined,
+  fallback: number,
+  name: string,
+  allowInfinity = false,
+): number {
   if (value === undefined) return fallback;
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+  const validInteger = typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+  const validInfinity = allowInfinity && value === Number.POSITIVE_INFINITY;
+  if (!validInteger && !validInfinity) {
     throw new Error(`replay: invalid option ${name} — expected positive safe integer`);
   }
   return value;
@@ -465,6 +472,26 @@ function requireEnum<T extends string>(
   return value as T;
 }
 
+type CloneTask = {
+  source: object;
+  target: Record<string, unknown> | unknown[];
+  depth: number;
+};
+
+function assignCloneProperty(target: object, key: string, value: unknown): void {
+  if (DANGEROUS_KEYS.has(key)) {
+    // Define an own data property instead of invoking the __proto__ setter.
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    return;
+  }
+  (target as Record<string, unknown>)[key] = value;
+}
+
 function cloneSafeValue(
   value: unknown,
   maxDepth: number,
@@ -483,23 +510,76 @@ function cloneSafeValue(
   if (depth >= maxDepth) {
     throw new Error(`replay: maximum nesting depth (${maxDepth}) exceeded in ${context}`);
   }
-  if (Array.isArray(value)) {
-    const out: unknown[] = new Array(value.length);
-    for (let i = 0; i < value.length; i += 1) {
-      out[i] = cloneSafeValue(value[i], maxDepth, context, depth + 1);
-    }
-    return out;
+  if (typeof value !== 'object') {
+    throw new Error(`replay: unsupported value type '${typeof value}' in ${context}`);
   }
-  if (typeof value === 'object') {
-    const src = value as Record<string, unknown>;
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(src)) {
-      if (DANGEROUS_KEYS.has(key)) continue;
-      out[key] = cloneSafeValue(src[key], maxDepth, context, depth + 1);
+
+  const root: Record<string, unknown> | unknown[] = Array.isArray(value) ? [] : {};
+  const seen = new WeakSet<object>();
+  const stack: CloneTask[] = [{ source: value, target: root, depth }];
+
+  while (stack.length > 0) {
+    const task = stack.pop()!;
+    if (seen.has(task.source)) {
+      throw new Error(`replay: cyclic value encountered in ${context}`);
     }
-    return out;
+    seen.add(task.source);
+
+    if (Array.isArray(task.source)) {
+      for (let i = 0; i < task.source.length; i += 1) {
+        if (!Object.prototype.hasOwnProperty.call(task.source, i)) continue;
+        const key = String(i);
+        const child = task.source[i];
+        const childDepth = task.depth + 1;
+        if (
+          child === null ||
+          child === undefined ||
+          typeof child === 'boolean' ||
+          typeof child === 'number' ||
+          typeof child === 'string'
+        ) {
+          assignCloneProperty(task.target, key, child);
+          continue;
+        }
+        if (childDepth >= maxDepth) {
+          throw new Error(`replay: maximum nesting depth (${maxDepth}) exceeded in ${context}`);
+        }
+        if (typeof child !== 'object') {
+          throw new Error(`replay: unsupported value type '${typeof child}' in ${context}`);
+        }
+        const childTarget = Array.isArray(child) ? [] : {};
+        assignCloneProperty(task.target, key, childTarget);
+        stack.push({ source: child, target: childTarget, depth: childDepth });
+      }
+    } else {
+      const sourceRecord = task.source as Record<string, unknown>;
+      for (const key of Object.keys(sourceRecord)) {
+        const child = sourceRecord[key];
+        const childDepth = task.depth + 1;
+        if (
+          child === null ||
+          child === undefined ||
+          typeof child === 'boolean' ||
+          typeof child === 'number' ||
+          typeof child === 'string'
+        ) {
+          assignCloneProperty(task.target, key, child);
+          continue;
+        }
+        if (childDepth >= maxDepth) {
+          throw new Error(`replay: maximum nesting depth (${maxDepth}) exceeded in ${context}`);
+        }
+        if (typeof child !== 'object') {
+          throw new Error(`replay: unsupported value type '${typeof child}' in ${context}`);
+        }
+        const childTarget = Array.isArray(child) ? [] : {};
+        assignCloneProperty(task.target, key, childTarget);
+        stack.push({ source: child, target: childTarget, depth: childDepth });
+      }
+    }
   }
-  throw new Error(`replay: unsupported value type '${typeof value}' in ${context}`);
+
+  return root;
 }
 
 function cloneSafeRecord(
@@ -613,6 +693,7 @@ export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapsh
     options?.maxCloneDepth,
     DEFAULT_MAX_CLONE_DEPTH,
     'maxCloneDepth',
+    true,
   );
 
   if (!Array.isArray(events) || events.length === 0) {
@@ -1390,17 +1471,19 @@ export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapsh
 
           const a = activities.get(activityId);
           const at = attemptsByActivity.get(activityId)?.get(attemptId);
-          if (a && at && at.attemptId === a.currentAttemptId && !isTerminalAttemptStatus(at.status)) {
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'succeeded';
             at.output = outputRef;
             at.externalRefs = externalRefs;
-            a.status = 'succeeded';
-            outputs.set(
-              activityId,
-              cloneOutputRef(outputRef, 'activitySucceeded.outputRef', eventId),
-            );
-            waitsOpen.delete(activityId);
-            untrackUncanceledOpen(activityId, a.ownerNodeId);
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'succeeded';
+              outputs.set(
+                activityId,
+                cloneOutputRef(outputRef, 'activitySucceeded.outputRef', eventId),
+              );
+              waitsOpen.delete(activityId);
+              untrackUncanceledOpen(activityId, a.ownerNodeId);
+            }
           }
         }
         break;
@@ -1421,12 +1504,14 @@ export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapsh
 
           const a = activities.get(activityId);
           const at = attemptsByActivity.get(activityId)?.get(attemptId);
-          if (a && at && at.attemptId === a.currentAttemptId && !isTerminalAttemptStatus(at.status)) {
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'failed';
             at.error = error;
-            a.status = 'failed';
-            waitsOpen.delete(activityId);
-            untrackUncanceledOpen(activityId, a.ownerNodeId);
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'failed';
+              waitsOpen.delete(activityId);
+              untrackUncanceledOpen(activityId, a.ownerNodeId);
+            }
           }
         }
         break;
@@ -1451,12 +1536,14 @@ export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapsh
 
           const a = activities.get(activityId);
           const at = attemptsByActivity.get(activityId)?.get(attemptId);
-          if (a && at && at.attemptId === a.currentAttemptId && !isTerminalAttemptStatus(at.status)) {
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'timedOut';
             at.runningMs = runningMs;
-            a.status = 'timedOut';
-            waitsOpen.delete(activityId);
-            untrackUncanceledOpen(activityId, a.ownerNodeId);
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'timedOut';
+              waitsOpen.delete(activityId);
+              untrackUncanceledOpen(activityId, a.ownerNodeId);
+            }
           }
         }
         break;
@@ -1476,15 +1563,17 @@ export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapsh
 
           const a = activities.get(activityId);
           const at = attemptsByActivity.get(activityId)?.get(attemptId);
-          if (a && at && at.attemptId === a.currentAttemptId && !isTerminalAttemptStatus(at.status)) {
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'running';
-            a.status = 'running';
-            // Project node.status from triggered/retrying → running when
-            // the current attempt's worker actually starts work.
-            if (a.ownerNodeId) {
-              const n = getNode(a.ownerNodeId);
-              if (n.status === 'triggered' || n.status === 'retrying') {
-                n.status = 'running';
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'running';
+              // Project node.status from triggered/retrying → running when
+              // the current attempt's worker actually starts work.
+              if (a.ownerNodeId) {
+                const n = getNode(a.ownerNodeId);
+                if (n.status === 'triggered' || n.status === 'retrying') {
+                  n.status = 'running';
+                }
               }
             }
           }
@@ -1527,12 +1616,14 @@ export function replay(events: WorkflowEvent[], options?: ReplayOptions): Snapsh
 
           const a = activities.get(activityId);
           const at = attemptsByActivity.get(activityId)?.get(attemptId);
-          if (a && at && at.attemptId === a.currentAttemptId && !isTerminalAttemptStatus(at.status)) {
+          if (a && at && !isTerminalAttemptStatus(at.status)) {
             at.status = 'cancelled';
             at.cancelOriginEventId = cancelOriginEventId;
-            a.status = 'cancelled';
-            waitsOpen.delete(activityId);
-            untrackUncanceledOpen(activityId, a.ownerNodeId);
+            if (at.attemptId === a.currentAttemptId) {
+              a.status = 'cancelled';
+              waitsOpen.delete(activityId);
+              untrackUncanceledOpen(activityId, a.ownerNodeId);
+            }
           }
         }
         break;
