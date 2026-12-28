@@ -484,10 +484,6 @@ describe('readBytecloudKeychainJwt — expiry safety window', () => {
   beforeEach(() => { home = mkdtempSync(join(tmpdir(), 'riff-keychain-win-')); });
   afterEach(() => { rmSync(home, { recursive: true, force: true }); });
 
-  it('has a positive safety window (documents the constant is wired in)', () => {
-    expect(JWT_EXPIRY_SAFETY_WINDOW_SEC).toBeGreaterThan(0);
-  });
-
   it('skips a token expiring within the safety window in favour of a longer-lived one', () => {
     // kaboo expires in 10s (< window) — must be treated as expired and skipped;
     // bytedcli is well beyond the window and should win.

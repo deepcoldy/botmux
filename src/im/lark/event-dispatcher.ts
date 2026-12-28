@@ -38,7 +38,8 @@ import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admissio
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
 import { config, isVcMeetingAgentGloballyEnabled, vcMeetingAgentGlobalListenerBotAppId } from '../../config.js';
-import { getChatInfo, findCurrentChatUserMembers, findChatUserMember, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
+import { getChatInfo, findCurrentChatUserMembers, findChatUserMember, getChatMode, getChatModeStrict, getCachedChatMode, getChatName, getUserProfile, getMessageDetail, listChatMessagesUntil, resolveSiblingBotBySenderOpenId, resolveMessageSenderUnionId, resolveUnionIdFromOpenId, resolveUnionIdFromOpenIdStrict, replyMessage, sendUserMessage, sendUserMessageReceipt, forwardMessageReceipt, isHumanOpenId, prepareClickedCard, updateInteractiveCardByToken, updateMessage, type ChatModeEventAttempt, type ChatModeResolution } from './client.js';
+import { getLarkGatePriorAttemptErrors } from './api-gate.js';
 import { rememberVisibleThreadMessage } from './visible-thread-fallback.js';
 import { threadPositionCache } from './thread-position-cache.js';
 import { buildMarkdownCard } from './md-card.js';
@@ -70,7 +71,7 @@ import { extractPostListenerText, resolvePostBody, stripBotMentions, stripLeadin
 import { reportMentionDrop, type MentionDropReason } from './mention-drop-telemetry.js';
 import { matchesSubstituteKeywords, substituteKeywordText } from '../../services/substitute-keywords.js';
 import { classifySubstituteIntent } from '../../core/plugins/substitute-intent/gateway.js';
-import { commitStagedCardRebind, rollbackStagedCardRebind } from '../../core/plugins/card-action-provenance.js';
+import { commitStagedCardRebind, rollbackStagedCardRebind, stagedCardRebindTakesOver } from '../../core/plugins/card-action-provenance.js';
 import { recordSubstituteRoute, type SubstituteRouteReason } from '../../services/substitute-route-audit.js';
 import { emitHookEvent, runGroupJoinCommand } from '../../services/hook-runner.js';
 import { isTraeLoginCallbackEvent } from '../../services/trae-login-message.js';
@@ -155,6 +156,7 @@ import {
 } from '../../services/personal-substitute-state-store.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
+import { replyP2pDeniedOnce } from '../../services/p2p-denied-reply.js';
 import { beginGrantRequestPreparation, finishGrantRequestPreparation, openPendingMultiIfCurrent, isThrottled, throttleReason, checkNonce, clearPending, markPendingDelivered, tryReserveOwnerDmSlot, releaseOwnerDmSlot, claimThrottleNotice, holdPendingMessage } from './grant-pending.js';
 import { resolveGrantApprover, resolveGrantRequestRoute, type GrantRequestRoute } from './grant-owner.js';
 import { localeForBot, t } from '../../i18n/index.js';
@@ -172,6 +174,7 @@ import {
   legacyEvidenceMayBeIncomplete,
   markListenerPreflightPending, markListenerPreflightRejected, releaseMessageClaim, _resetCacheForTest as _resetSeenMessagesForTest,
 } from '../../services/seen-message-store.js';
+import { messageAckRegistry } from '../../core/steward/message-ack.js';
 import {
   acquireReverifySlot,
   contentHasMentionPlaceholder,
@@ -249,6 +252,7 @@ import {
 } from '../../services/bot-loop-breaker.js';
 import { resolveBotLoopBreaker } from '../../core/bot-loop-breaker-config.js';
 import { readGlobalConfig } from '../../global-config.js';
+import { peekCardSnapshotWriteRevision } from '../../dashboard/session-history-card-cache.js';
 import { observeSessionHistoryLive } from '../../dashboard/session-history-live-bridge.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
@@ -1868,9 +1872,53 @@ export function rawMessageIngressAnchor(larkAppId: string, message: any): string
 // `/botconfig` update takes effect without reconnecting the dispatcher.
 const CARD_ACTION_TIMEOUT = Symbol('card-action-timeout');
 const cardActionInFlight = new Set<string>();
+/** The newest update still under way for a clicked card, by app and message.
+ *  Click order prevents a late timeout fallback from displacing a newer retry. */
+const latestCardUpdates = new Map<string, { id: symbol; clickGeneration: number }>();
+/** Latest card-producing click per message, retained after its request settles. */
+const latestCardResultGenerations = new Map<string, number>();
+let latestCardResultGenerationFloor = 0;
+/** Only direct-ACK or successfully patched cards advance the applied generation. */
+const latestAppliedCardGenerations = new Map<string, number>();
+let latestAppliedCardGenerationFloor = 0;
+const CARD_RESULT_GENERATION_LIMIT = 1_024;
+let cardActionClickGeneration = 0;
+const CARD_ACK_REBIND = Symbol('card-ack-rebind');
+const CARD_ACK_REBIND_MAX_ATTEMPTS = 3;
+const CARD_ACK_REBIND_RETRY_MS = 100;
+const CARD_IN_ACK_MAX_MS = 1_500;
+const CARD_ACTION_LOCK_RETRY_MS = 1_000;
 
 function cardActionMessageId(data: any): string | undefined {
   return data?.context?.open_message_id ?? data?.open_message_id ?? data?.message_id;
+}
+
+function cardActionResultSuperseded(larkAppId: string, data: any, clickGeneration: number, applied = false): boolean {
+  const messageId = cardActionMessageId(data);
+  if (!messageId) return false;
+  const generations = applied ? latestAppliedCardGenerations : latestCardResultGenerations;
+  const floor = applied ? latestAppliedCardGenerationFloor : latestCardResultGenerationFloor;
+  const latest = generations.get(`${larkAppId}:${messageId}`) ?? 0;
+  return latest > clickGeneration || floor > clickGeneration;
+}
+
+function claimCardActionResultGeneration(larkAppId: string, data: any, clickGeneration: number, applied = false): void {
+  const messageId = cardActionMessageId(data);
+  let floor = applied ? latestAppliedCardGenerationFloor : latestCardResultGenerationFloor;
+  if (!messageId || clickGeneration < floor) return;
+  const generations = applied ? latestAppliedCardGenerations : latestCardResultGenerations;
+  const key = `${larkAppId}:${messageId}`;
+  if ((generations.get(key) ?? 0) > clickGeneration) return;
+  generations.delete(key);
+  generations.set(key, clickGeneration);
+  while (generations.size > CARD_RESULT_GENERATION_LIMIT) {
+    const oldest = generations.keys().next().value;
+    if (oldest === undefined) break;
+    floor = Math.max(floor, generations.get(oldest) ?? 0);
+    generations.delete(oldest);
+  }
+  if (applied) latestAppliedCardGenerationFloor = floor;
+  else latestCardResultGenerationFloor = floor;
 }
 
 function cardActionAckBudgetMs(larkAppId: string): number {
@@ -1957,6 +2005,57 @@ function cardActionKey(larkAppId: string, data: any): string {
   })}`;
 }
 
+/** Put the new card in the click's own ACK when it can go there. Lark then swaps the
+ *  card in one step; an update sent after the ACK is a second request, refused while
+ *  the click still holds the card locked. Left to that later update: a handler slow
+ *  enough that the ACK may miss Lark's 3 s limit, a card with an earlier click's update
+ *  still on its way (it would land on top of this one), results that
+ *  write the card again after the ACK or need the update confirmed (a plugin replacing
+ *  another plugin's card does), cards other than Card 2.0 (their audience needs working
+ *  out), and the older callback shape without `context`. A handler that must stay out
+ *  of the ACK returns `deferredCard`. */
+function cardInAck(larkAppId: string, data: any, result: any, elapsedMs: number): any | undefined {
+  const card = result?.card;
+  if (card?.type !== 'raw' || card.data?.schema !== '2.0') return undefined;
+  if (result.deferredCard || typeof result.afterAck === 'function' || typeof result.afterCardPatch === 'function') return undefined;
+  const messageId = data?.context?.open_message_id;
+  if (!messageId || elapsedMs > CARD_IN_ACK_MAX_MS || latestCardUpdates.has(`${larkAppId}:${messageId}`)) return undefined;
+  const { provenanceRebindToken: rebindToken, ...envelope } = card;
+  if (rebindToken !== undefined && stagedCardRebindTakesOver(rebindToken)) return undefined;
+  try {
+    const answer = {
+      ...(result.toast ? { toast: result.toast } : {}),
+      card: { ...envelope, data: prepareClickedCard(larkAppId, card.data) },
+    };
+    if (rebindToken !== undefined) Object.defineProperty(answer, CARD_ACK_REBIND, { value: rebindToken });
+    return answer;
+  } catch (err) {
+    // The click itself succeeded; the later update tries again and reports what is wrong.
+    logger.debug(`[card-action] new card left out of the ACK: ${err}`);
+    return undefined;
+  }
+}
+
+function commitCardAckRebind(larkAppId: string, data: any, clickGeneration: number, token: string, attempt = 1): void {
+  if (cardActionResultSuperseded(larkAppId, data, clickGeneration, true)) {
+    rollbackStagedCardRebind(token);
+    return;
+  }
+  try {
+    commitStagedCardRebind(token);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    if (attempt < CARD_ACK_REBIND_MAX_ATTEMPTS) {
+      setTimeout(() => commitCardAckRebind(larkAppId, data, clickGeneration, token, attempt + 1), CARD_ACK_REBIND_RETRY_MS * attempt);
+      return;
+    }
+    // The ACK is already on its way; never issue a second card update here.
+    // Drop the otherwise-unrecoverable in-memory stage and make the final loss visible.
+    rollbackStagedCardRebind(token);
+    logger.error(`[card-action] ACK card rebind persistence failed permanently: ${detail}`);
+  }
+}
+
 function shapeCardActionResult(result: any): any {
   // The handler may return:
   //   - an already-shaped Lark response ({toast} and/or {card}) -> pass through;
@@ -1978,6 +2077,45 @@ function shapeCardActionResult(result: any): any {
 function serializeRawCardForPatch(cardData: any): string | undefined {
   if (cardData === undefined || cardData === null) return undefined;
   return typeof cardData === 'string' ? cardData : JSON.stringify(cardData);
+}
+
+/** Lark keeps the card locked until the click's ACK reaches it, and refuses updates
+ *  until then. We only know when we returned the ACK, not when it arrived (a hosted
+ *  bot's goes through the platform first), so wait a moment and use the token's
+ *  second and last update, unless something newer has reached the card meanwhile:
+ *  a later click, or a background write (which moves the snapshot revision). */
+async function updateClickedCardByToken(
+  larkAppId: string,
+  data: any,
+  token: string,
+  card: Record<string, unknown>,
+  clickGeneration = 0,
+): Promise<void> {
+  const messageId = cardActionMessageId(data);
+  const key = `${larkAppId}:${messageId ?? token}`;
+  const revision = messageId && peekCardSnapshotWriteRevision(messageId);
+  const existing = latestCardUpdates.get(key);
+  if (cardActionResultSuperseded(larkAppId, data, clickGeneration)
+    || (existing && existing.clickGeneration > clickGeneration)) {
+    throw new Error('card action update superseded by a newer click');
+  }
+  const attempt = Symbol(key);
+  latestCardUpdates.set(key, { id: attempt, clickGeneration });
+  try {
+    await updateInteractiveCardByToken(larkAppId, token, card);
+  } catch (err) {
+    // 11310 also covers invalid cards; only the lock clears by itself.
+    if (!cardActionPatchErrorDetail(err).includes('card action is lock')) throw err;
+    // A gate retry before this lock response already spent the token's second use.
+    if (getLarkGatePriorAttemptErrors(err).length > 0) throw err;
+    await new Promise(resolve => setTimeout(resolve, CARD_ACTION_LOCK_RETRY_MS));
+    if (cardActionResultSuperseded(larkAppId, data, clickGeneration)) throw err;
+    if (latestCardUpdates.get(key)?.id !== attempt) throw err;
+    if (messageId && peekCardSnapshotWriteRevision(messageId) !== revision) throw err;
+    await updateInteractiveCardByToken(larkAppId, token, card, { singleAttempt: true });
+  } finally {
+    if (latestCardUpdates.get(key)?.id === attempt) latestCardUpdates.delete(key);
+  }
 }
 
 function cardActionPatchErrorDetail(err: unknown): string {
@@ -2032,7 +2170,7 @@ function delayedUpdateCardFromRaw(raw: any, operatorOpenId?: string): Record<str
   return card as Record<string, unknown>;
 }
 
-async function patchTimedOutCardActionResult(larkAppId: string, data: any, shapedResult: any): Promise<void> {
+async function patchTimedOutCardActionResult(larkAppId: string, data: any, shapedResult: any, clickGeneration = 0): Promise<void> {
   const messageId = cardActionMessageId(data);
   const card = shapedResult?.card ?? shapedResult?.deferredCard;
   if (!card) return;
@@ -2042,15 +2180,21 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
   // resolves; roll back (keep the old owner) on any failure or no-update.
   const rebindToken = typeof (card as { provenanceRebindToken?: unknown })?.provenanceRebindToken === 'string'
     ? (card as { provenanceRebindToken: string }).provenanceRebindToken
-    : undefined;
+    : typeof shapedResult?.[CARD_ACK_REBIND] === 'string'
+      ? shapedResult[CARD_ACK_REBIND] as string
+      : undefined;
   const token = cardActionToken(data);
   // The Lark update itself is the only condition that justifies discarding the
   // staged rebind. Update failures roll the stage back (old owner stays).
   try {
+    if (cardActionResultSuperseded(larkAppId, data, clickGeneration)) {
+      throw new Error('card action update superseded by a newer click');
+    }
+    claimCardActionResultGeneration(larkAppId, data, clickGeneration);
     if (token) {
       const delayedCard = delayedUpdateCardFromRaw(raw, cardActionOperatorOpenId(data));
       if (delayedCard) {
-        await updateInteractiveCardByToken(larkAppId, token, delayedCard);
+        await updateClickedCardByToken(larkAppId, data, token, delayedCard, clickGeneration);
       } else {
         await patchMessageCard();
       }
@@ -2064,6 +2208,7 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
   // The card update is confirmed applied. Commit the rebind durably; if the
   // provenance write fails, commitStagedCardRebind retains the stage and
   // throws — do NOT roll back (the visible card is already the new content).
+  claimCardActionResultGeneration(larkAppId, data, clickGeneration, true);
   commitStagedCardRebind(rebindToken);
 
   async function patchMessageCard(): Promise<void> {
@@ -2075,6 +2220,9 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
     if (!body) {
       rollbackStagedCardRebind(rebindToken);
       return;
+    }
+    if (cardActionResultSuperseded(larkAppId, data, clickGeneration)) {
+      throw new Error('card action update superseded by a newer click');
     }
     await updateMessage(larkAppId, messageId, body);
   }
@@ -2133,9 +2281,11 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
 
   const ackTimeoutMs = cardActionAckBudgetMs(larkAppId);
   cardActionInFlight.add(key);
+  const clickGeneration = ++cardActionClickGeneration;
   let timedOut = false;
   let deferredCardUpdateScheduled = false;
   let afterAckScheduled = false;
+  const startedAt = Date.now();
   let rawWork: Promise<any>;
   try {
     rawWork = Promise.resolve(handlers.handleCardAction(data, larkAppId));
@@ -2143,7 +2293,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
     rawWork = Promise.reject(err);
   }
   const work = rawWork
-    .then(shapeCardActionResult)
+    .then(result => (timedOut ? undefined : cardInAck(larkAppId, data, result, Date.now() - startedAt)) ?? shapeCardActionResult(result))
     .then(result => {
       if (!result?.deferredCard && typeof result?.afterAck !== 'function' && typeof result?.afterCardPatch !== 'function') return result;
       // ACK the callback before patching. If we await message.patch here, Lark
@@ -2152,14 +2302,17 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
       // A result such as {card: running, afterAck: publishResult} has two writes
       // to the same message. Settle the intermediate update before starting the
       // continuation; otherwise a slow token request can overwrite the result.
-      if (result.deferredCard) deferredCardUpdateScheduled = true;
+      if (result.deferredCard) {
+        deferredCardUpdateScheduled = true;
+        claimCardActionResultGeneration(larkAppId, data, clickGeneration);
+      }
       if (typeof result.afterAck === 'function') afterAckScheduled = true;
       setTimeout(() => {
         void (async () => {
           let cardPatchApplied = false;
           if (result.deferredCard) {
             try {
-              await patchTimedOutCardActionResult(larkAppId, data, result);
+              await patchTimedOutCardActionResult(larkAppId, data, result, clickGeneration);
               cardPatchApplied = true;
             } catch (err) {
               logger.warn(`Failed to patch deferred card action result: ${cardActionPatchErrorDetail(err)}`);
@@ -2222,7 +2375,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
       logger.warn('[card-action] slow handler resolved to a toast-only result after ACK; not shown to user');
       return;
     }
-    return patchTimedOutCardActionResult(larkAppId, data, result)
+    return patchTimedOutCardActionResult(larkAppId, data, result, clickGeneration)
       .catch(err => logger.warn(`Failed to patch timed-out card action result: ${err}`));
   }).finally(() => {
     cardActionInFlight.delete(key);
@@ -2238,6 +2391,26 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
     );
     return { toast: { type: 'info', content: t('toast.action_received_bg', undefined, localeForBot(larkAppId)) } };
   }
+  if (result?.card && cardActionResultSuperseded(larkAppId, data, clickGeneration)) {
+    rollbackStagedCardRebind(result[CARD_ACK_REBIND] as string | undefined);
+    return result.toast ? { toast: result.toast } : {};
+  }
+  // Only a card that actually wins this callback's ACK retires an older retry.
+  // A late result after the timeout must leave a newer click's marker intact.
+  if (result?.card) {
+    claimCardActionResultGeneration(larkAppId, data, clickGeneration);
+    // Direct ACK has no remote confirmation; this is its intentional applied boundary.
+    claimCardActionResultGeneration(larkAppId, data, clickGeneration, true);
+    const updateKey = `${larkAppId}:${cardActionMessageId(data)}`;
+    const inFlight = latestCardUpdates.get(updateKey);
+    if (!inFlight || inFlight.clickGeneration <= clickGeneration) latestCardUpdates.delete(updateKey);
+  }
+  const ackRebindToken = result?.[CARD_ACK_REBIND] as string | undefined;
+  if (ackRebindToken) {
+    // DatabaseSync can wait on another process's write lock. Run only after this
+    // callback's promise has resolved so persistence cannot consume Lark's ACK budget.
+    setTimeout(() => commitCardAckRebind(larkAppId, data, clickGeneration, ackRebindToken), 0);
+  }
   return result;
 }
 
@@ -2245,6 +2418,12 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
 export function __resetEventClaimsForTest(): void {
   eventClaims.clear();
   cardActionInFlight.clear();
+  latestCardUpdates.clear();
+  latestCardResultGenerations.clear();
+  latestCardResultGenerationFloor = 0;
+  latestAppliedCardGenerations.clear();
+  latestAppliedCardGenerationFloor = 0;
+  cardActionClickGeneration = 0;
   // The message path now dedupes via the persistent seen-message store; clear its
   // in-memory cache too so cases reusing the same message_id don't suppress each other.
   _resetSeenMessagesForTest();
@@ -11449,7 +11628,8 @@ export function createLarkEventDispatcherRuntime(
         // 才把申请卡转投 owner 自己的私聊（owner 维度节流），申请人只收到一句中性回执，
         // 授权后重放这条消息；blocked / autoGrantRequestCards=false 仍静默，节流中按真人路径
         // 回一句原因（每张卡一次）。
-        if (getBot(larkAppId).config.grantRequestToOwnerDm === true) {
+        const { grantRequestToOwnerDm, autoGrantRequestCards, p2pDeniedReply } = getBot(larkAppId).config;
+        if (grantRequestToOwnerDm === true && !(autoGrantRequestCards === false && p2pDeniedReply)) {
           if (primary) return ignoredUnsupportedPrimarySideEffect('grant request cards');
           if (data.__durableRecovery?.ingressGap === true) {
             logger.info(`[ingress-gap:${larkAppId}] recovered msg=${messageId} not admitted; no grant request card`);
@@ -11457,6 +11637,15 @@ export function createLarkEventDispatcherRuntime(
           }
           await maybeSendGrantRequestCard(larkAppId, message, chatId, senderOpenId, data, { notifyThrottledRequester: true });
           return;
+        }
+        // 配了 p2pDeniedReply：给对方回这一句（同一个人 24 小时一次），不起会话。bot 发的私聊到不了这里。
+        if (p2pDeniedReply && senderOpenId
+          && evaluateTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId, chatType).reason !== 'blocked') {
+          if (primary) return ignoredUnsupportedPrimarySideEffect('denied DM replies');
+          if (data.__durableRecovery?.ingressGap !== true) {
+            await replyP2pDeniedOnce(larkAppId, senderOpenId, () => replyMessage(larkAppId, messageId, p2pDeniedReply))
+              .catch(err => logger.warn(`[p2p-denied-reply:${larkAppId}] reply to ${senderOpenId.substring(0, 12)} failed: ${err}`));
+          }
         }
         logger.debug(`Ignoring p2p message from non-allowed user: ${senderOpenId}`);
         return;
@@ -11550,7 +11739,10 @@ export function createLarkEventDispatcherRuntime(
       // slot only now, from their final values; never carry an earlier personal
       // lane into a legacy trigger or a converted chat.
       let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
+      // Direct @Bot commands and Bot DMs must address the same session as ordinary input.
+      // Only unaddressed group commands need a sender-specific substitute lane.
       if (!substituteTrigger && isControlCommand && !messageListener
+          && chatType === 'group' && !explicitlyMentionedThisBot
           && substituteCfg?.personalSubstitute && sender?.sender_type === 'user') {
         // Slash commands are not substitute turns and deliberately have no
         // substituteTrigger. Select their process-isolation lane from the same
@@ -12720,7 +12912,20 @@ export function createLarkEventDispatcherRuntime(
             data,
           };
         }).then(result => {
-          if ((result as { kind?: unknown } | undefined)?.kind === 'duplicate') markHostedIngressDuplicate();
+          if ((result as { kind?: unknown } | undefined)?.kind === 'duplicate') {
+            markHostedIngressDuplicate();
+            if (messageIdForKey) {
+              try {
+                messageAckRegistry.record({
+                  messageId: messageIdForKey,
+                  status: 'ignored',
+                  reason: 'duplicate_delivery',
+                  botAppId: larkAppId,
+                  chatId: typeof rawMessage?.chat_id === 'string' ? rawMessage.chat_id : undefined,
+                });
+              } catch { /* observational only */ }
+            }
+          }
         });
       }
       let seedRoutingGate: { ready: Promise<void>; complete: () => void } | undefined;
@@ -12759,6 +12964,19 @@ export function createLarkEventDispatcherRuntime(
         'message event',
         claim,
       );
+      if (!scheduled && messageIdForKey) {
+        // 重复投递在 claim 层被静默吞掉：记一条 ignored 回执供管家观测；
+        // 已有 buffered/consumed 记录时环形缓存的状态优先级会拒绝降级。
+        try {
+          messageAckRegistry.record({
+            messageId: messageIdForKey,
+            status: 'ignored',
+            reason: 'duplicate_delivery',
+            botAppId: larkAppId,
+            chatId: typeof rawMessage?.chat_id === 'string' ? rawMessage.chat_id : undefined,
+          });
+        } catch { /* observational only */ }
+      }
       const rawSenderType = data?.sender?.sender_type;
       const rawMsgType = rawMessage?.message_type ?? rawMessage?.msg_type;
       const mayHoldSeed = rawMessage?.chat_type !== 'p2p'

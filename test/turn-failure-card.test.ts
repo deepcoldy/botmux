@@ -213,6 +213,14 @@ describe('turnRetryOffer', () => {
     }
   });
 
+  it('does not offer continuation for a locally rejected unknown slash command', () => {
+    // The CLI rejected the command before any model turn existed; a Continue
+    // would create new work rather than recover an interrupted turn.
+    expect(turnRetryOffer({
+      status: 'failed', errorCode: 'submit_unknown_command', retryable: false,
+    })).toBe('none');
+  });
+
   it('caveats retry for a turn that may have already executed', () => {
     // cli_exit is the motivating case: the CLI may have pushed a commit before
     // dying. We still offer the button (hiding it strands the user), but the

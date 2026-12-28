@@ -16,6 +16,7 @@ import {
 } from './core/personal-substitute-config.js';
 export type { PersonalSubstituteGlobalConfig } from './core/personal-substitute-config.js';
 import { normalizeOwnerReadDelegationConfig, type OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
+import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from './core/host-overload-alert.js';
 export type { OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
 export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
 /**
@@ -1222,18 +1223,12 @@ function readHostOverloadAlert(raw: unknown): HostOverloadAlertGlobalConfig | un
   if (typeof value.targetBotAppId === 'string' && value.targetBotAppId.trim()) {
     out.targetBotAppId = value.targetBotAppId.trim();
   }
-  // Enter thresholds: keep only sane, finite, positive values; the resolver
-  // (daemon side) layers env > config > default and derives the exit lines with
-  // hysteresis, so a missing/garbage value here just falls through to defaults.
-  if (typeof value.enterLoadRatio === 'number' && Number.isFinite(value.enterLoadRatio) && value.enterLoadRatio > 0) {
+  // Enter thresholds: share the runtime resolver's exact validity rule so a
+  // saved value is always one the daemon actually uses (single source of truth).
+  if (typeof value.enterLoadRatio === 'number' && isValidEnterLoadRatio(value.enterLoadRatio)) {
     out.enterLoadRatio = value.enterLoadRatio;
   }
-  if (
-    typeof value.enterMemUsedFrac === 'number'
-    && Number.isFinite(value.enterMemUsedFrac)
-    && value.enterMemUsedFrac > 0
-    && value.enterMemUsedFrac <= 1
-  ) {
+  if (typeof value.enterMemUsedFrac === 'number' && isValidEnterMemUsedFrac(value.enterMemUsedFrac)) {
     out.enterMemUsedFrac = value.enterMemUsedFrac;
   }
   const browserTargets = readBrowserRestartTargets(value.browserRestartTargets);

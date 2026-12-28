@@ -253,6 +253,7 @@ import {
 import { createLarkAskCardDispatcher } from '../src/im/lark/ask-card.js';
 import { t as tr, localeForBot } from '../src/i18n/index.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { messageAckRegistry } from '../src/core/steward/message-ack.js';
 import {
   nextStepIdle,
   noteNextStepCard,
@@ -432,6 +433,7 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
       openId: `ou_target_${unionId.slice(3)}`,
     }));
     mocks.sessions.clear();
+    messageAckRegistry.clear();
     mocks.forkWorker.mockImplementation((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
     });
@@ -3330,6 +3332,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
     mocks.getChatMode.mockResolvedValue('group');
     mocks.getChatNameAndMode.mockResolvedValue({ name: null, mode: 'group' });
     mocks.sessions.clear();
+    messageAckRegistry.clear();
     mocks.forkWorker.mockImplementation((ds: any) => {
       ds.worker = { killed: false, send: vi.fn() };
     });
@@ -3676,6 +3679,9 @@ describe('durable admission then failing status reply → no resend advice (PR #
     await Promise.resolve();
     expect(resolved).toBe(false);
     expect(queuePostAdmissionOutput).not.toHaveBeenCalled();
+    expect(messageAckRegistry.get(anchor)).toMatchObject({
+      status: 'buffered', reason: 'worker_admission_deferred', botAppId: APP,
+    });
 
     forkOptions.onAdmissionBlocked({
       content: 'Memory pressure is critical',
@@ -3689,6 +3695,64 @@ describe('durable admission then failing status reply → no resend advice (PR #
       content: 'Memory pressure is critical',
       providerUuid: expect.stringMatching(/^admission_blocked_[a-f0-9]{24}$/),
     }));
+    expect(messageAckRegistry.get(anchor)).toMatchObject({
+      status: 'rejected', reason: 'worker_admission_rejected', botAppId: APP,
+    });
+  });
+
+  it.each(
+    (['pinned', 'no-projects'] as const).flatMap(branch => ([
+      { name: 'deferred then accepted', initial: 'deferred', terminal: 'accepted' },
+      { name: 'deferred then rejected', initial: 'deferred', terminal: 'rejected' },
+      { name: 'pending then accepted', initial: undefined, terminal: 'accepted' },
+      { name: 'pending then rejected', initial: undefined, terminal: 'rejected' },
+      { name: 'immediately accepted', initial: 'accepted', terminal: undefined },
+      { name: 'immediately rejected', initial: 'rejected', terminal: undefined },
+    ] as const).map(test => ({ branch, ...test }))),
+  )('records $branch reserved opening admission: $name', async scenario => {
+    const bot = getBot(APP);
+    if (scenario.branch === 'pinned') {
+      bot.config.defaultWorkingDir = mocks.dataDir;
+    } else {
+      // workingDir supplies the fallback cwd without pinning it; dsh-tui skips
+      // the no-project confirmation and reaches the second production call site.
+      bot.config.workingDir = mocks.dataDir;
+      bot.config.cliId = 'dsh-tui';
+    }
+    const anchor = `om_reserved_${scenario.branch}_${scenario.initial ?? 'pending'}_${scenario.terminal ?? 'sync'}`;
+    let forkOptions: any;
+    mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, _turn: unknown, options: any) => {
+      forkOptions = options;
+      if (scenario.initial === 'accepted') target.worker = { killed: false, send: vi.fn() };
+      if (scenario.initial) options.onAdmission?.(scenario.initial);
+      return true;
+    });
+
+    await handleNewTopic(makeEventData(anchor, 'observe reserved admission'), makeCtx(anchor, anchor));
+
+    expect(forkOptions).toBeDefined();
+    const initialStatus = scenario.initial === 'accepted' ? 'consumed'
+      : scenario.initial === 'rejected' ? 'rejected' : 'buffered';
+    const initialReason = scenario.initial === 'deferred' ? 'worker_admission_deferred'
+      : scenario.initial === 'rejected' ? 'worker_admission_rejected'
+        : scenario.initial === undefined ? 'worker_admission_pending' : undefined;
+    expect(messageAckRegistry.get(anchor)).toMatchObject({
+      status: initialStatus,
+      ...(initialReason ? { reason: initialReason } : {}),
+      ...(initialStatus === 'consumed' ? { stage: 'enqueued_to_worker' } : {}),
+      botAppId: APP,
+    });
+
+    if (scenario.terminal) {
+      forkOptions.onAdmission(scenario.terminal);
+      expect(messageAckRegistry.get(anchor)).toMatchObject({
+        status: scenario.terminal === 'accepted' ? 'consumed' : 'rejected',
+        ...(scenario.terminal === 'accepted'
+          ? { stage: 'enqueued_to_worker' }
+          : { reason: 'worker_admission_rejected' }),
+        botAppId: APP,
+      });
+    }
   });
 
   it('initial raw passthrough: a failing startup form retains the command for confirmation', async () => {

@@ -1155,6 +1155,17 @@ export interface Session {
    *  button). Such a session is not resumed automatically when the topic gets a
    *  new message (core/topic-session-continuity.ts); cleared on reactivation. */
   userClosedAt?: string;
+  /** Human-confirmed switch to a new session in the same topic, with the handoff
+   *  the next session loads (core/session-rotate.ts). Cleared on reactivation. */
+  rotation?: {
+    id: string;
+    state: 'pending' | 'confirmed';
+    handoff: string;
+    requestedAt: number;
+    cardMessageId?: string;
+    confirmedBy?: string;
+    confirmedAt?: number;
+  };
   /** How this session relates to an earlier closed session of the same bot in
    *  the same topic (core/topic-session-continuity.ts). Absent for a first
    *  session. Shown in `botmux observe` so a lead can tell a continued

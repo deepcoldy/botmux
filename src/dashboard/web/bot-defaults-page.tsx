@@ -1,3 +1,4 @@
+import { P2P_DENIED_REPLY_MAX_CHARS } from '../../services/p2p-denied-reply.js';
 import { useOncallWrite } from './oncall-request.js';
 import { TraceViewer, TraceSettings, recordingConfigured, traceSettingsRemountKey } from './oncall-traces.js';
 import { OncallWorkbench, OncallSheet, type OncallReviewPanel, type OncallWorkbenchPage } from './oncall-workbench.js';
@@ -17088,6 +17089,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const tr = useT();
   const [autoCard, setAutoCard] = useState(props.bot.autoGrantRequestCards !== false);
   const [ownerDm, setOwnerDm] = useState(props.bot.grantRequestToOwnerDm === true);
+  const [deniedReplyInput, setDeniedReplyInput] = useState(props.bot.p2pDeniedReply ?? '');
   const [restrict, setRestrict] = useState(props.bot.restrictGrantCommands === true);
   const [p2pOpen, setP2pOpen] = useState(props.bot.p2pOpen === true);
   const [talkerSchedules, setTalkerSchedules] = useState(props.bot.scheduleCreateByTalkers === true);
@@ -17113,6 +17115,10 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   useEffect(() => {
     setOwnerDm(props.bot.grantRequestToOwnerDm === true);
   }, [props.bot.grantRequestToOwnerDm]);
+
+  useEffect(() => {
+    setDeniedReplyInput(props.bot.p2pDeniedReply ?? '');
+  }, [props.bot.p2pDeniedReply]);
 
   useEffect(() => {
     setRestrict(props.bot.restrictGrantCommands === true);
@@ -17160,6 +17166,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     patch: {
       autoGrantRequestCards?: boolean;
       grantRequestToOwnerDm?: boolean;
+      p2pDeniedReply?: string | null;
       restrictGrantCommands?: boolean;
       p2pOpen?: boolean;
       allowArbitraryMention?: boolean;
@@ -17203,10 +17210,13 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         if ('messageQuotaDefaultLimit' in patch) {
           setQuotaInput(nextQuota === null ? '' : String(nextQuota));
         }
+        const nextDeniedReply = typeof body.p2pDeniedReply === 'string' ? body.p2pDeniedReply : null;
+        if ('p2pDeniedReply' in patch) setDeniedReplyInput(nextDeniedReply ?? '');
         if ('grantDelegateBots' in patch) setDelegateBotsInput(nextDelegateBots.join(', '));
         props.patchBot(props.bot.larkAppId, {
           autoGrantRequestCards: body.autoGrantRequestCards !== false,
           grantRequestToOwnerDm: body.grantRequestToOwnerDm === true,
+          p2pDeniedReply: nextDeniedReply,
           restrictGrantCommands: body.restrictGrantCommands === true,
           p2pOpen: body.p2pOpen === true,
           allowArbitraryMention: body.allowArbitraryMention === true,
@@ -17272,6 +17282,17 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     }
     const previousInput = delegateBots.join(', ');
     void savePatch({ grantDelegateBots: parsed }, 'delegateBots', () => setDelegateBotsInput(previousInput));
+  }
+
+  function saveDeniedReply(): void {
+    const saved = props.bot.p2pDeniedReply ?? '';
+    const next = deniedReplyInput.trim();
+    setStatus(null);
+    if (next === saved) {
+      setDeniedReplyInput(saved);
+      return;
+    }
+    void savePatch({ p2pDeniedReply: next || null }, 'p2pDeniedReply', () => setDeniedReplyInput(saved));
   }
 
   const durationOptions: DropdownFieldOption<string>[] = [
@@ -17431,6 +17452,30 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           saveQuota();
         }}
       >
+        <div className="bd-row bd-grant-denied-reply">
+          <label>
+            <FieldTitle help={tr('botDefaults.p2pDeniedReplyHelp')}>{tr('botDefaults.p2pDeniedReply')}</FieldTitle>
+            <input
+              type="text"
+              data-input="p2pDeniedReply"
+              maxLength={P2P_DENIED_REPLY_MAX_CHARS}
+              placeholder={tr('botDefaults.p2pDeniedReplyPlaceholder')}
+              value={deniedReplyInput}
+              disabled={busy !== null}
+              aria-label={tr('botDefaults.p2pDeniedReply')}
+              onChange={event => {
+                setDeniedReplyInput(event.currentTarget.value);
+                setStatus(null);
+              }}
+              onBlur={saveDeniedReply}
+              onKeyDown={event => {
+                if (event.key !== 'Enter') return;
+                event.preventDefault();
+                event.currentTarget.blur();
+              }}
+            />
+          </label>
+        </div>
         <div className="bd-row bd-grant-delegate-bots">
           <label>
             <FieldTitle help={tr('botDefaults.grantDelegateBotsHelp')}>{tr('botDefaults.grantDelegateBots')}</FieldTitle>

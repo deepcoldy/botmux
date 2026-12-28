@@ -80,7 +80,7 @@ import { join } from 'node:path';
 import { createGroupWithBots, transferGroupOwner } from '../src/services/group-creator.js';
 import { invalidateGlobalConfigCache, setGroupOwnerNoticeEnabled } from '../src/global-config.js';
 import { isStewardSilentJoin } from '../src/services/steward-auto-join.js';
-import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
+import { adminListFingerprint, adminOwnerConfigFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
 import { config } from '../src/config.js';
 
 const CREATOR = 'cli_creator_app';
@@ -866,6 +866,39 @@ describe('createGroupWithBots', () => {
     expect(invited).toEqual(expect.arrayContaining([OTHER_BOT, REMOTE_BOT]));
   });
 
+  it('restricts a task worktree binding to the requested local target only', async () => {
+    mockCreateChat.mockResolvedValue({ chatId: 'oc_task_binding', invalidBotIds: [], invalidUserIds: [] });
+    mockBindOncall.mockResolvedValue({ ok: true, created: true });
+    const result = await createGroupWithBots({
+      creatorLarkAppId: CREATOR,
+      larkAppIds: [CREATOR, OTHER_BOT],
+      bindWorkingDir: '/repo-wt-task',
+      bindWorkingDirLarkAppIds: [OTHER_BOT],
+    });
+    expect(mockBindOncall).toHaveBeenCalledOnce();
+    expect(mockBindOncall).toHaveBeenCalledWith(OTHER_BOT, 'oc_task_binding', '/repo-wt-task');
+    expect(result.oncallBindings).toEqual([{ larkAppId: OTHER_BOT, ok: true, created: true }]);
+    expect(result.worktreeBindingError).toBeNull();
+  });
+
+  it('blocks a task kickoff when its required worktree binding failed', async () => {
+    mockCreateChat.mockResolvedValue({ chatId: 'oc_task_binding_failed', invalidBotIds: [], invalidUserIds: [] });
+    mockBindOncall.mockResolvedValue({ ok: false, reason: 'config_write_failed' });
+    const result = await createGroupWithBots({
+      creatorLarkAppId: CREATOR,
+      larkAppIds: [CREATOR, OTHER_BOT],
+      bindWorkingDir: '/repo-wt-task',
+      bindWorkingDirLarkAppIds: [OTHER_BOT],
+      kickoffBotLarkAppId: OTHER_BOT,
+      kickoffPrompt: 'must not run in the default checkout',
+    });
+    expect(result.worktreeBindingError).toContain('config_write_failed');
+    expect(result.kickoffError).toContain('worktree_binding_failed');
+    expect(result.kickoffMessageId).toBeNull();
+    expect(mockListChatBotMembers).not.toHaveBeenCalled();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+  });
+
   it('does not send kickoff when Lark rejected the target bot invite', async () => {
     mockCreateChat.mockResolvedValue({ chatId: 'oc_kickoff', invalidBotIds: [], invalidUserIds: [] });
     mockAddBotToChat.mockResolvedValue([{ id: OTHER_BOT, ok: false, error: 'invalid_id' }]);
@@ -1092,7 +1125,8 @@ describe('createGroupWithBots', () => {
         stewardBot({ enabled: true, chatId: 'oc_steward_home' }),
       ]);
       writeBotAdminUnions(config.session.dataDir, STEWARD, {
-        fingerprint: adminListFingerprint(STEWARD_ADMINS), admins: ['on_alice'], exact: true, owner: 'on_alice', updatedAt: 1,
+        fingerprint: adminListFingerprint(STEWARD_ADMINS), admins: ['on_alice'], exact: true,
+        owner: 'on_alice', ownerOpenId: 'ou_alice', ownerConfigFingerprint: adminOwnerConfigFingerprint(), updatedAt: 1,
       });
       mockResolveUnionIdStrict.mockReset().mockImplementation(async (_app: string, openId: string) =>
         (openId === USER_OPEN_ID ? { status: 'resolved', unionId: 'on_alice' } : { status: 'unavailable' }));

@@ -144,6 +144,44 @@ describe('signed single-hop peer trigger forwarding transport', () => {
     expect(dispatched[0]?.target.botId).toBe('cli_bot_a');
   });
 
+  it('accepts signed legacy trailing-colon source and target IDs end-to-end', async () => {
+    let dispatched = 0;
+    const peerHandler = createPeerTriggerForwardHandler({
+      enabled: true,
+      secret: SECRET,
+      localReplicaId: 'replica-b:',
+      isShuttingDown: () => false,
+      isDraining: () => false,
+      hasLocalLiveSession: () => false,
+      dispatchLocal: async (): Promise<{ status: number; body: TriggerResponse }> => {
+        dispatched += 1;
+        return {
+          status: 200,
+          body: { ok: true, triggerId: 'trg_legacy_ok', action: 'delivered', target: { kind: 'turn', sessionId: 'sess-legacy' } },
+        };
+      },
+    });
+    const { port } = await startServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      if (await peerHandler.handle(req, res, url)) return;
+      res.writeHead(404).end();
+    });
+
+    const result = await forwardTriggerToPeer({
+      sourceReplicaId: 'replica-a:',
+      target: { replicaId: 'replica-b:', host: '127.0.0.1', port },
+      secret: SECRET,
+      payload: samplePayload(),
+    });
+    expect(result.kind).toBe('responded');
+    if (result.kind === 'responded') {
+      expect(result.status).toBe(200);
+      expect(result.body.ok).toBe(true);
+      expect(result.executedReplicaId).toBe('replica-b:');
+    }
+    expect(dispatched).toBe(1);
+  });
+
   it('rejects signed response headers whose body, status, or request nonce does not match', async () => {
     let mode: 'body' | 'status' | 'nonce' = 'body';
     const { port } = await startServer(async (req, res) => {
