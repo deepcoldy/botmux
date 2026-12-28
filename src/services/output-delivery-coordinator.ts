@@ -19,6 +19,9 @@ export interface OutputDeliveryControl {
    * outer ledger so its FinalPublicationUnknownError fence stays intact. */
   noSideEffectError?: unknown;
   rejectedReason?: string;
+  /** Ephemeral: this dispatch entered the verified-Ask dual HTTP+IM final path,
+   *  so a later terminal discovery must settle without a fabricated card receipt. */
+  verifiedAskUnifiedFinal?: boolean;
   /** Ephemeral per-dispatch marker: a durable owner failure still needs its
    * auxiliary notice, so the outer journal must remain recoverable. */
   ownerSendFailureNoticePending?: boolean;

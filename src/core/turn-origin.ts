@@ -93,9 +93,13 @@ export function isExternallySubmittedTriggerSource(source: { type: string; conne
     && source.connectorId !== REPORT_RELAY_CONNECTOR_ID;
 }
 
+/** The daemon's own Ask continuation (`core/explicit-ask-continuation`), never a
+ *  person: it is the one connector that may still reach the unified reply card,
+ *  and only when the host attests a verified answerer (see below). */
+export const ASK_CONTINUATION_CONNECTOR_ID = 'ask-continuation';
+
 const NON_HUMAN_UI_CONNECTOR_IDS: ReadonlySet<string> = new Set([
   REPORT_RELAY_CONNECTOR_ID,
-  'ask-continuation',
   'project-import',
   'duty-sessions',
   'message-listener-preview',
@@ -107,7 +111,15 @@ const NON_HUMAN_UI_CONNECTOR_IDS: ReadonlySet<string> = new Set([
  *  satisfies every Feishu chat/reply-target/CLI/sandbox gate. Fail-closed:
  *  webhooks, schedules, workflows, VC meetings, headless runs, internal relays,
  *  HTTP response-mode turns, suppressed-final turns, handoff live cards, and
- *  private duty turns are all excluded. */
+ *  private duty turns are all excluded.
+ *
+ *  The one exception is the Ask continuation: a person answered a question card
+ *  and the daemon continues that turn. It is still not a human-origin request,
+ *  so `ask-continuation` is never admitted on the connector id alone — the host
+ *  must attest, from its own Ask receipt, that a verified person answered
+ *  (`context.verifiedAskContinuationAnswer`). Its HTTP-style async/suppressed
+ *  options belong to that receipt dispatch, not to its origin, so they are not
+ *  read as a downgrade there; every other connector keeps the original rule. */
 export function isHumanReplyCardTriggerRequest(
   req: Pick<TriggerRequest, 'source' | 'options' | 'presentation'>,
   triggerId: string,
@@ -115,6 +127,7 @@ export function isHumanReplyCardTriggerRequest(
     verifiedUserWebhook?: boolean;
     suppressFinalOutput?: boolean;
     hasMessageListener?: boolean;
+    verifiedAskContinuationAnswer?: boolean;
   } = {},
 ): boolean {
   if (!triggerId.startsWith('trg_')) return false;
@@ -122,13 +135,20 @@ export function isHumanReplyCardTriggerRequest(
   if (triggerId.startsWith('trg_runas_internal_') || isWebhookCredentialTurn(triggerId)) return false;
   if (context.verifiedUserWebhook || context.suppressFinalOutput || context.hasMessageListener) return false;
   if (req.source.type !== 'ui') return false;
-  if (req.source.connectorId && NON_HUMAN_UI_CONNECTOR_IDS.has(req.source.connectorId)) return false;
-  if (req.options?.dryRun || req.options?.waitForFinalOutput || req.options?.asyncReturnSessionId || req.options?.suppressFinalOutput) return false;
+  const askContinuation = req.source.connectorId === ASK_CONTINUATION_CONNECTOR_ID;
+  if (askContinuation) {
+    if (context.verifiedAskContinuationAnswer !== true) return false;
+  } else {
+    if (req.source.connectorId && NON_HUMAN_UI_CONNECTOR_IDS.has(req.source.connectorId)) return false;
+    if (req.options?.asyncReturnSessionId || req.options?.suppressFinalOutput) return false;
+  }
+  if (req.options?.dryRun || req.options?.waitForFinalOutput) return false;
   if (req.presentation?.liveCard === 'on-start') return false;
   return true;
 }
 
 const humanReplyCardTriggerTurns = new Set<string>();
+const verifiedAskContinuationReplyCardTurns = new Set<string>();
 
 export function rememberHumanReplyCardTriggerTurn(turnId: string): void {
   if (!turnId || !turnId.startsWith('trg_')) return;
@@ -145,10 +165,28 @@ export function isHumanReplyCardTriggerTurn(turnId: string): boolean {
   return humanReplyCardTriggerTurns.has(turnId);
 }
 
+/** Remember a host-attested Ask continuation turn whose async/suppressed
+ *  options belong to its durable receipt dispatch rather than a non-UI origin. */
+export function rememberVerifiedAskContinuationReplyCardTurn(turnId: string): void {
+  if (!turnId || !turnId.startsWith('trg_')) return;
+  verifiedAskContinuationReplyCardTurns.delete(turnId);
+  verifiedAskContinuationReplyCardTurns.add(turnId);
+  while (verifiedAskContinuationReplyCardTurns.size > TRIGGER_TURN_LIMIT) {
+    const oldest = verifiedAskContinuationReplyCardTurns.values().next().value;
+    if (oldest === undefined) break;
+    verifiedAskContinuationReplyCardTurns.delete(oldest);
+  }
+}
+
+export function isVerifiedAskContinuationReplyCardTurn(turnId: string): boolean {
+  return verifiedAskContinuationReplyCardTurns.has(turnId);
+}
+
 export function __testOnly_resetTriggerTurns(): void {
   triggerTurns.clear();
   externalTriggerTurns.clear();
   humanReplyCardTriggerTurns.clear();
+  verifiedAskContinuationReplyCardTurns.clear();
 }
 
 type OriginSession = Pick<DaemonSession, 'activeInteractiveTurn'> & {

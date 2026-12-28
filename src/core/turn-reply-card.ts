@@ -74,7 +74,7 @@ import { TurnSendLedger, type TurnSendLedgerRecord } from '../services/turn-send
 import { turnInactivityStageLabel } from '../i18n/turn-inactivity.js';
 import { isSilentScheduledTurn } from './silent-schedule-turns.js';
 import { privateReplyEnabled } from './private-reply.js';
-import { isHumanReplyCardTriggerTurn } from './turn-origin.js';
+import { isHumanReplyCardTriggerTurn, isVerifiedAskContinuationReplyCardTurn } from './turn-origin.js';
 import { isDutyOwnerTurn, isDutyTurn } from '../utils/duty-turn.js';
 import { isWebhookCredentialTurn } from './workflow-event-turn.js';
 import { isTriggerFinalSuppressed } from './trigger-final-suppression.js';
@@ -153,6 +153,20 @@ function isRecoveryContinuationTurn(ds: DaemonSession, turnId: string): boolean 
   return false;
 }
 
+/**
+ * Live host attestation, or the same admission restored from the daemon-owned
+ * async store. The durable flag is written only by `beginAsyncTrigger` after
+ * the verified Ask-continuation registry admits the turn; callers cannot mint
+ * it through TriggerRequest or through an ordinary persisted reply card.
+ */
+export function hasVerifiedAskContinuationReplyCardAdmission(
+  ds: DaemonSession,
+  turnId: string,
+): boolean {
+  return isVerifiedAskContinuationReplyCardTurn(turnId)
+    || ds.asyncTriggerResults?.get(turnId)?.verifiedAskContinuation === true;
+}
+
 /** Whether a non-`om_` `trg_` turn is eligible for the unified dynamic reply card:
  *  - genuinely human-triggered (registered by `trigger-session` for a non-internal
  *    `ui` request, or already holding a persisted unified card record across restart);
@@ -168,8 +182,9 @@ export function isEligibleHumanTriggerReplyCardTurn(
   if (!turnId.startsWith('trg_')) return false;
   if (isDutyTurn(turnId) || isDutyOwnerTurn(turnId)) return false;
   if (turnId.startsWith('trg_runas_internal_') || isWebhookCredentialTurn(turnId)) return false;
-  if (ds.pendingWaitPromises?.has(turnId) || ds.asyncTriggerResults?.has(turnId)) return false;
-  if (isTriggerFinalSuppressed(ds, turnId) || ds.suppressedFinalOutputTurns?.has(turnId)) return false;
+  const verifiedAskContinuation = hasVerifiedAskContinuationReplyCardAdmission(ds, turnId);
+  if (ds.pendingWaitPromises?.has(turnId) || (!verifiedAskContinuation && ds.asyncTriggerResults?.has(turnId))) return false;
+  if (!verifiedAskContinuation && (isTriggerFinalSuppressed(ds, turnId) || ds.suppressedFinalOutputTurns?.has(turnId))) return false;
   if (hasPendingTriggerStreamingCard(ds, turnId) || ds.session.handoffLiveCard?.turnId === turnId) return false;
   if (ds.session.messageListenerRun || ds.session.workflowNode) return false;
   if (isRecoveryContinuationTurn(ds, turnId)) return false;
