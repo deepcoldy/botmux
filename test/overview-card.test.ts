@@ -17,6 +17,7 @@ import { resolveWorkbenchButtonLinks } from '../src/core/workbench-link.js';
 import type { ScheduleCardTaskInput } from '../src/dashboard/schedule-card-model.js';
 import type { DashboardSettingsInput } from '../src/dashboard/settings-card-model.js';
 import { rotatePersistedToken } from '../src/dashboard/auth.js';
+import { t } from '../src/i18n/index.js';
 import type { CardActionData } from '../src/im/lark/card-handler.js';
 import { appCenterAppLink } from '../src/im/lark/lark-hosts.js';
 import {
@@ -605,6 +606,73 @@ describe('handleOverviewCardAction', () => {
     expect(r.card?.type).toBe('raw');
     const cardJson = JSON.stringify(r.card?.data);
     expect(cardJson).toContain('Dashboard 定时任务');
+  });
+
+  it('goto_schedules rejects a missing schedules field instead of rendering a fake empty card', async () => {
+    const deps = makeDeps({
+      createClient: () => ({ request: async () => ({ status: 200, body: { ok: true }, raw: '' }) }),
+    });
+    const r = await handleOverviewCardAction(
+      makeAction({ action: OVERVIEW_ACTION_GOTO_SCHEDULES, invoker_open_id: INVOKER }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.card).toBeUndefined();
+    expect(r.toast?.type).toBe('error');
+    expect(r.toast?.content).toContain('invalid_schedules');
+  });
+
+  it('goto_schedules preserves valid rows and marks dropped rows as partial data', async () => {
+    const deps = makeDeps({
+      createClient: () => ({
+        request: async () => ({ status: 200, body: { schedules: [scheduleTask({ id: 'good' }), null] }, raw: '' }),
+      }),
+    });
+    const r = await handleOverviewCardAction(
+      makeAction({ action: OVERVIEW_ACTION_GOTO_SCHEDULES, invoker_open_id: INVOKER }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.toast).toBeUndefined();
+    const card = JSON.parse(JSON.stringify(r.card?.data));
+    const detailIds = card.elements
+      .filter((element: any) => element.tag === 'action')
+      .flatMap((element: any) => element.actions ?? [])
+      .filter((action: any) => action.value?.schedule_id)
+      .map((action: any) => action.value.schedule_id);
+    expect(detailIds).toEqual(['good']);
+    const notes = card.elements
+      .filter((element: any) => element.tag === 'note')
+      .flatMap((element: any) => element.elements ?? [])
+      .map((element: any) => element.content);
+    expect(notes).toContain(t('card.dashboard.schedules.partial_data', { count: '1' }, 'zh'));
+  });
+
+  it('overview refresh uses the same partial-data marker for malformed schedule rows', async () => {
+    const deps = makeDeps({
+      createClient: () => ({
+        request: async () => ({
+          status: 200,
+          body: { sessions: [], schedules: [scheduleTask({ id: 'good' }), null], settings: makeSettings() },
+          raw: '',
+        }),
+      }),
+    });
+    const r = await handleOverviewCardAction(
+      makeAction({ action: OVERVIEW_ACTION_REFRESH, invoker_open_id: INVOKER }),
+      LARK_APP_ID,
+      deps,
+    );
+
+    expect(r.toast).toBeUndefined();
+    const card = JSON.parse(JSON.stringify(r.card?.data));
+    const notes = card.elements
+      .filter((element: any) => element.tag === 'note')
+      .flatMap((element: any) => element.elements ?? [])
+      .map((element: any) => element.content);
+    expect(notes).toContain(t('card.dashboard.schedules.partial_data', { count: '1' }, 'zh'));
   });
 
   it('goto_settings → GET /__daemon/settings-snapshot, returns settings card as { card }', async () => {

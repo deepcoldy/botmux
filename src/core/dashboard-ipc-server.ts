@@ -474,6 +474,11 @@ import {
 import * as chatFirstSeenStore from '../services/chat-first-seen-store.js';
 import * as scheduler from './scheduler.js';
 import {
+  mutateOwnedSchedule,
+  type OwnerScheduleExecutionPosition,
+  type OwnerScheduleMutationDeps,
+} from '../dashboard/schedule-owner-mutation.js';
+import {
   createTaskWithOptionalPrecondition,
   removeTaskWithPrecondition,
   toggleTaskDeliveryWithPrecondition,
@@ -14340,35 +14345,46 @@ ipcRoute('POST', '/api/schedules/precondition/test', requireBoundBot(async (req,
   }
 }, NOT_BOUND_BODY.okFalse));
 
+function ownerScheduleMutationDeps(): OwnerScheduleMutationDeps {
+  return {
+    getTask: id => scheduler.getRuntimeTask(id, cachedLarkAppId || undefined),
+    effectiveAppId: task => (task as { larkAppId?: string } | null)?.larkAppId ?? cachedLarkAppId,
+    setEnabled: (id, enabled) => scheduler.setEnabled(id, enabled),
+    updateDelivery: (id, executionPosition, effectiveAppId) =>
+      updateTaskWithOptionalPrecondition(id, { executionPosition }, effectiveAppId),
+    toggleDelivery: (id, effectiveAppId) => toggleTaskDeliveryWithPrecondition(id, effectiveAppId),
+  };
+}
+
 ipcRoute('POST', '/api/schedules/:id/run',    (_req, res, p) => jsonRes(res, 200, scheduler.runNow(p.id)));
-ipcRoute('POST', '/api/schedules/:id/pause',  (_req, res, p) => jsonRes(res, 200, scheduler.setEnabled(p.id, false)));
-ipcRoute('POST', '/api/schedules/:id/resume', (_req, res, p) => jsonRes(res, 200, scheduler.setEnabled(p.id, true)));
+ipcRoute('POST', '/api/schedules/:id/pause',  async (_req, res, p) => {
+  const result = await mutateOwnedSchedule(p.id, 'pause', undefined, ownerScheduleMutationDeps());
+  return jsonRes(res, result.status, result.body);
+});
+ipcRoute('POST', '/api/schedules/:id/resume', async (_req, res, p) => {
+  const result = await mutateOwnedSchedule(p.id, 'resume', undefined, ownerScheduleMutationDeps());
+  return jsonRes(res, result.status, result.body);
+});
 // Backward-compatible route used by Lark cards and cached dashboard clients.
 // Modern callers send an exact target; body-less legacy callers keep the
 // historical toggle behavior, now cycling topic → top-level → fresh topic →
-// dedicated task topic.
+// dedicated task topic. Every caller shares the owner-side read-check-write.
 ipcRoute('POST', '/api/schedules/:id/delivery', async (req, res, p) => {
   let body: unknown;
   try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'invalid_json' }); }
-  const task = scheduleStore.getTask(p.id);
-  if (!task) return jsonRes(res, 200, { ok: false, error: 'not_found' });
-  const effectiveAppId = task.larkAppId ?? cachedLarkAppId;
-  if (!effectiveAppId) return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
   const requested = body && typeof body === 'object'
     ? (body as Record<string, unknown>).executionPosition
     : undefined;
-  if (requested !== undefined) {
-    if (requested !== 'top-level' && requested !== 'topic' && requested !== 'new-topic' && requested !== 'task') {
-      return jsonRes(res, 400, { ok: false, error: 'invalid_execution_position', field: 'executionPosition' });
-    }
-    const result = updateTaskWithOptionalPrecondition(
-      p.id,
-      { executionPosition: requested },
-      effectiveAppId,
-    );
-    return jsonRes(res, 200, result.ok ? { ...result, executionPosition: requested } : result);
+  if (requested !== undefined && requested !== 'top-level' && requested !== 'topic' && requested !== 'new-topic' && requested !== 'task') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_execution_position', field: 'executionPosition' });
   }
-  return jsonRes(res, 200, toggleTaskDeliveryWithPrecondition(p.id, effectiveAppId));
+  const result = await mutateOwnedSchedule(
+    p.id,
+    'delivery',
+    requested as OwnerScheduleExecutionPosition | undefined,
+    ownerScheduleMutationDeps(),
+  );
+  return jsonRes(res, result.status, result.body);
 });
 
 type DashboardScheduleWorkingDir =

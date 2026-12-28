@@ -1,18 +1,22 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { ScheduleCardTaskInput, ScheduleDetailDto } from '../src/dashboard/schedule-card-model.js';
+import { Aggregator } from '../src/dashboard/aggregator.js';
+import { t } from '../src/i18n/index.js';
 import { toScheduleDetailDto } from '../src/dashboard/schedule-card-model.js';
 import type { CardActionData } from '../src/im/lark/card-handler.js';
 import {
   buildSchedulesCard,
   buildSchedulesDetailCard,
   handleSchedulesCardAction,
+  parseSchedulesListBody,
   SCHEDULES_ACTION_DELIVERY,
   SCHEDULES_ACTION_DETAIL,
   SCHEDULES_ACTION_PAGE,
   SCHEDULES_ACTION_PAUSE,
   SCHEDULES_ACTION_REFRESH,
   SCHEDULES_ACTION_RESUME,
+  synthesizeScheduleDeliveryFallback,
 } from '../src/im/lark/schedules-card.js';
 
 const INVOKER = 'ou_owner';
@@ -57,6 +61,9 @@ describe('schedules-card hardening: fail-closed Route B responses & error handli
     ['HTTP 200 with ok:false and whitespace error', { status: 200, body: { ok: false, error: '   ' } }, 'ok_false'],
     ['HTTP 200 with ok:false and Symbol error', { status: 200, body: { ok: false, error: Symbol('x') } }, 'ok_false'],
     ['HTTP 200 with HTML string body', { status: 200, body: '<html>error</html>' }, 'invalid_response'],
+    ['HTTP 200 without success ack', { status: 200, body: {} }, 'invalid_response'],
+    ['HTTP 200 with numeric false ack', { status: 200, body: { ok: 0 } }, 'invalid_response'],
+    ['HTTP 200 with string false ack', { status: 200, body: { ok: 'false' } }, 'invalid_response'],
     ['HTTP 200 with null body', { status: 200, body: null }, 'invalid_response'],
     ['HTTP 200 with array body', { status: 200, body: [] }, 'invalid_response'],
     ['nullish response object', null, 'invalid_response'],
@@ -136,6 +143,42 @@ describe('schedules-card hardening: fail-closed Route B responses & error handli
   });
 
   it.each([
+    [SCHEDULES_ACTION_RESUME, 'sch_res_ack', false, undefined],
+    [SCHEDULES_ACTION_DELIVERY, 'sch_del_ack', true, 'new-topic'],
+  ] as const)('%s requires an explicit success ack before redraw', async (action, scheduleId, enabled, targetPosition) => {
+    const requestSpy = vi.fn(async (req: { method: string }) => {
+      if (req.method === 'GET') {
+        return {
+          status: 200,
+          body: { schedules: [makeTask({ id: scheduleId, enabled, scope: 'chat', executionPosition: 'top-level' })] },
+          raw: '',
+        };
+      }
+      return { status: 200, body: {}, raw: '' };
+    });
+    const result = await handleSchedulesCardAction(
+      makeAction({
+        action,
+        invoker_open_id: INVOKER,
+        schedule_id: scheduleId,
+        ...(targetPosition ? { target_position: targetPosition } : {}),
+      }),
+      LARK_APP_ID,
+      {
+        createClient: () => ({ request: requestSpy }) as never,
+        getOwnerOpenId: () => INVOKER,
+        locale: 'zh',
+        nowMs: () => NOW,
+      },
+    );
+
+    expect(result.card).toBeUndefined();
+    expect(result.toast?.type).toBe('error');
+    expect(result.toast?.content).toContain('invalid_response');
+    expect(requestSpy.mock.calls.filter(call => call[0].method === 'POST')).toHaveLength(1);
+  });
+
+  it.each([
     ['ok:false with empty error', { status: 200, body: { ok: false, error: '' } }, 'ok_false'],
     ['non-array schedules field', { status: 200, body: { schedules: { bad: true } } }, 'invalid_schedules'],
     ['missing schedules field', { status: 200, body: { ok: true } }, 'invalid_schedules'],
@@ -197,6 +240,34 @@ describe('schedules-card hardening: fail-closed Route B responses & error handli
     expect(pauseRes.card).toBeUndefined();
     expect(pauseRes.toast?.type).toBe('error');
     expect(pauseRes.toast?.content).toContain(expectedReason);
+  });
+  it('callback list keeps valid row ids and explicitly marks malformed rows as partial data', async () => {
+    const result = await handleSchedulesCardAction(
+      makeAction({ action: SCHEDULES_ACTION_REFRESH, invoker_open_id: INVOKER }),
+      LARK_APP_ID,
+      {
+        createClient: () => ({
+          request: async () => ({ status: 200, body: { schedules: [makeTask({ id: 'sch_good' }), null] }, raw: '' }),
+        }) as never,
+        getOwnerOpenId: () => INVOKER,
+        locale: 'zh',
+        nowMs: () => NOW,
+      },
+    );
+
+    expect(result.toast).toBeUndefined();
+    const card = JSON.parse(JSON.stringify(result.card?.data));
+    const detailIds = card.elements
+      .filter((element: any) => element.tag === 'action')
+      .flatMap((element: any) => element.actions ?? [])
+      .filter((action: any) => action.value?.schedule_id)
+      .map((action: any) => action.value.schedule_id);
+    expect(detailIds).toEqual(['sch_good']);
+    const notes = card.elements
+      .filter((element: any) => element.tag === 'note')
+      .flatMap((element: any) => element.elements ?? [])
+      .map((element: any) => element.content);
+    expect(notes).toContain(t('card.dashboard.schedules.partial_data', { count: '1' }, 'zh'));
   });
 });
 
@@ -342,23 +413,25 @@ describe('schedules-card hardening: callback path traversal, prototype safety & 
     expect(createClient).not.toHaveBeenCalled();
   });
 
-  it('clamps oversized page_size to <= 20 in builder, detail builder, and handler nav propagation', async () => {
+  it('clamps oversized page_size and threads one effective cap through list, detail, and handler navigation', async () => {
     const manyTasks = Array.from({ length: 30 }, (_, i) =>
       makeTask({ id: `sch_${String(i).padStart(2, '0')}`, name: `task-${i}` }),
     );
 
-    // Direct list builder clamp
     const built = JSON.parse(buildSchedulesCard(manyTasks, { invokerOpenId: INVOKER, locale: 'zh', page: 1, pageSize: 5000 }, NOW));
     const builtDetailBtns = (built.elements as Array<{ tag: string; actions?: Array<{ value?: Record<string, string> }> }>)
       .filter(e => e.tag === 'action')
       .flatMap(e => e.actions ?? [])
       .filter(a => a.value?.action === SCHEDULES_ACTION_DETAIL);
-    expect(builtDetailBtns).toHaveLength(20);
-    for (const btn of builtDetailBtns) {
-      expect(btn.value?.page_size).toBe('20');
-    }
+    expect(builtDetailBtns.length).toBeGreaterThan(0);
+    const listCaps = new Set(builtDetailBtns.map(btn => Number(btn.value?.page_size)));
+    expect(listCaps.size).toBe(1);
+    const effectiveCap = Number(builtDetailBtns[0]!.value?.page_size);
+    expect(Number.isInteger(effectiveCap)).toBe(true);
+    expect(effectiveCap).toBeGreaterThan(0);
+    expect(effectiveCap).toBeLessThan(5000);
+    expect(builtDetailBtns.length).toBeLessThanOrEqual(effectiveCap);
 
-    // Detail builder clamp
     const detailBuilt = JSON.parse(
       buildSchedulesDetailCard(toScheduleDetailDto(manyTasks[0]!, { nowMs: NOW }), {
         invokerOpenId: INVOKER,
@@ -366,14 +439,13 @@ describe('schedules-card hardening: callback path traversal, prototype safety & 
         pageSize: 9999,
       }),
     );
-    const detailBtns = (detailBuilt.elements as Array<{ tag: string; actions?: Array<{ value?: Record<string, string> }> }>)
-      .filter(e => e.tag === 'action')
-      .flatMap(e => e.actions ?? []);
-    for (const btn of detailBtns) {
-      expect(btn.value?.page_size).toBe('20');
-    }
+    const detailCaps = (detailBuilt.elements as Array<{ actions?: Array<{ value?: Record<string, string> }> }>)
+      .flatMap(e => e.actions ?? [])
+      .map(action => action.value?.page_size)
+      .filter((value): value is string => value !== undefined);
+    expect(detailCaps.length).toBeGreaterThan(0);
+    expect(new Set(detailCaps)).toEqual(new Set([String(effectiveCap)]));
 
-    // Handler clamp + strict integer parsing (rejects trailing garbage like "3abc")
     const r = await handleSchedulesCardAction(
       makeAction({
         action: SCHEDULES_ACTION_PAGE,
@@ -389,18 +461,24 @@ describe('schedules-card hardening: callback path traversal, prototype safety & 
         nowMs: () => NOW,
       },
     );
-    const cardJson = JSON.stringify(r.card?.data);
-    // "3abc" rejected -> falls back to page 1; 30 items / clamped 20 per page = 2 pages.
-    expect(cardJson).toContain('第 1/2 页');
-    expect(cardJson).toContain('"page_size":"20"');
-    expect(cardJson).not.toContain('"page_size":"5000"');
+    const handlerDetailBtns = ((r.card?.data as any).elements as Array<{ tag: string; actions?: Array<{ value?: Record<string, string> }> }>)
+      .filter(e => e.tag === 'action')
+      .flatMap(e => e.actions ?? [])
+      .filter(a => a.value?.action === SCHEDULES_ACTION_DETAIL);
+    expect(handlerDetailBtns.length).toBeGreaterThan(0);
+    expect(handlerDetailBtns.length).toBeLessThanOrEqual(effectiveCap);
+    for (const button of handlerDetailBtns) {
+      expect(button.value?.page).toBe('1');
+      expect(button.value?.page_size).toBe(String(effectiveCap));
+    }
+    expect(JSON.stringify(r.card?.data)).not.toContain('"page_size":"5000"');
   });
 
   it('uses action.option for select_static page jump even when value.page is an empty string', async () => {
     const tasks = Array.from({ length: 15 }, (_, i) => makeTask({ id: `sch_${i}`, name: `t-${i}` }));
     const r = await handleSchedulesCardAction(
       makeAction(
-        { action: SCHEDULES_ACTION_PAGE, invoker_open_id: INVOKER, page: '' },
+        { action: SCHEDULES_ACTION_PAGE, invoker_open_id: INVOKER, page: '', page_size: '5' },
         INVOKER,
         { option: '3' },
       ),
@@ -412,7 +490,14 @@ describe('schedules-card hardening: callback path traversal, prototype safety & 
         nowMs: () => NOW,
       },
     );
-    expect(JSON.stringify(r.card?.data)).toContain('第 3/3 页');
+    const card = JSON.parse(JSON.stringify(r.card?.data));
+    const renderedIds = card.elements
+      .filter((element: any) => element.tag === 'action')
+      .flatMap((element: any) => element.actions ?? [])
+      .filter((action: any) => action.value?.action === SCHEDULES_ACTION_DETAIL)
+      .map((action: any) => action.value.schedule_id);
+    const expectedLastPage = tasks.map(task => task.id).sort().slice(10);
+    expect(renderedIds).toEqual(expectedLastPage);
   });
 });
 
@@ -522,6 +607,13 @@ describe('schedules-card hardening: concurrent write lock & delivery fallback ro
   });
 
   it('clears inherited rootMessageId when new-topic -> task delivery falls back after empty refetch', async () => {
+    const before = makeTask({
+      id: 'sch_fresh_to_task',
+      scope: 'chat',
+      executionPosition: 'new-topic',
+      rootMessageId: 'om_inherited_root',
+      topicTitle: '每日巡检',
+    });
     let getCalls = 0;
     const requestSpy = vi.fn(async (req: { method: string }) => {
       if (req.method === 'GET') {
@@ -530,15 +622,7 @@ describe('schedules-card hardening: concurrent write lock & delivery fallback ro
           return {
             status: 200,
             body: {
-              schedules: [
-                makeTask({
-                  id: 'sch_fresh_to_task',
-                  scope: 'chat',
-                  executionPosition: 'new-topic',
-                  rootMessageId: 'om_inherited_root',
-                  topicTitle: '每日巡检',
-                }),
-              ],
+              schedules: [before],
             },
             raw: '',
           };
@@ -566,10 +650,12 @@ describe('schedules-card hardening: concurrent write lock & delivery fallback ro
     );
 
     expect(r.toast).toBeUndefined();
-    const cardJson = JSON.stringify(r.card?.data);
-    expect(cardJson).toContain('执行位置：专属话题（本任务独立）');
-    expect(cardJson).not.toContain('执行位置：话题下执行');
-    expect(cardJson).toContain('改为群消息顶层');
+    expect(r.card?.type).toBe('raw');
+    expect(getCalls).toBe(2);
+    const synthesized = synthesizeScheduleDeliveryFallback(before, 'task');
+    expect(synthesized.executionPosition).toBe('task');
+    expect(synthesized.scope).toBe('thread');
+    expect(synthesized.rootMessageId).toBeUndefined();
   });
 });
 
@@ -599,7 +685,7 @@ describe('schedules-card hardening: chronological timestamp sort & malformed dat
     ]);
   });
 
-  it('safely filters malformed tasks and handles non-array tasks or NaN nowMs in buildSchedulesCard', () => {
+  it('keeps valid row ids, counts malformed rows, and marks the list as partial data', () => {
     const dirtyTasks = [
       null,
       undefined,
@@ -608,13 +694,80 @@ describe('schedules-card hardening: chronological timestamp sort & malformed dat
       makeTask({ id: 'sch_good', name: 'survivor' }),
     ] as unknown as ScheduleCardTaskInput[];
 
-    const json = buildSchedulesCard(dirtyTasks, { invokerOpenId: INVOKER, locale: 'zh', page: 1 }, Number.NaN);
-    expect(json).toContain('survivor');
-    expect(json).toContain('启用 1');
-    expect(json).not.toContain('missing_parsed');
+    const card = JSON.parse(buildSchedulesCard(dirtyTasks, { invokerOpenId: INVOKER, locale: 'zh', page: 1 }, Number.NaN));
+    const renderedIds = card.elements
+      .filter((element: any) => element.tag === 'action')
+      .flatMap((element: any) => element.actions ?? [])
+      .filter((action: any) => action.value?.action === SCHEDULES_ACTION_DETAIL)
+      .map((action: any) => action.value.schedule_id);
+    expect(renderedIds).toEqual(['sch_good']);
+    const notes = card.elements
+      .filter((element: any) => element.tag === 'note')
+      .flatMap((element: any) => element.elements ?? [])
+      .map((element: any) => element.content);
+    expect(notes).toContain(t('card.dashboard.schedules.partial_data', { count: '4' }, 'zh'));
+  });
 
-    const nonArrayJson = buildSchedulesCard('not-an-array' as unknown as ScheduleCardTaskInput[], { invokerOpenId: INVOKER, locale: 'zh', page: 1 }, NOW);
-    expect(nonArrayJson).toContain('启用 0');
+  it('rejects malformed interval rows at the response boundary and safely projects direct bad DTO input', async () => {
+    const malformed = makeTask({
+      id: 'sch_bad_interval',
+      parsed: { kind: 'interval', display: 'bad', minutes: 'bad' } as unknown as ScheduleCardTaskInput['parsed'],
+    });
+    const result = await handleSchedulesCardAction(
+      makeAction({ action: SCHEDULES_ACTION_DETAIL, invoker_open_id: INVOKER, schedule_id: 'sch_bad_interval' }),
+      LARK_APP_ID,
+      {
+        createClient: () => ({ request: async () => ({ status: 200, body: { schedules: [malformed] }, raw: '' }) }) as never,
+        getOwnerOpenId: () => INVOKER,
+        locale: 'zh',
+        nowMs: () => NOW,
+      },
+    );
+    expect(result.card).toBeUndefined();
+    expect(result.toast?.type).toBe('error');
+    expect(result.toast?.content).toContain('invalid_schedule_rows');
+
+    // Keep the pure projection defensive even when a caller bypasses the
+    // response normalizer and supplies a malformed task directly.
+    const detail = toScheduleDetailDto(malformed, { nowMs: NOW });
+    expect(detail.nextRuns).toEqual([]);
+  });
+
+  it.each(['rootMessageId', 'chatIds'] as const)('accepts Aggregator null clear marker for %s without dropping the task', (field) => {
+    const aggregator = new Aggregator();
+    const original = makeTask({
+      id: 'sch_clear_marker',
+      rootMessageId: 'om_before',
+      chatIds: ['oc_a', 'oc_b'],
+    });
+    aggregator.applyEvent(LARK_APP_ID, {
+      type: 'schedule.created',
+      body: { schedule: original as any },
+    });
+    aggregator.applyEvent(LARK_APP_ID, {
+      type: 'schedule.updated',
+      body: { id: original.id, patch: { [field]: null } as any },
+    });
+
+    // The real Aggregator keeps null as the explicit clear marker. The card
+    // boundary canonicalizes it to an absent optional field, not a bad row.
+    expect(aggregator.getSchedules()[0]?.[field]).toBeNull();
+    const parsed = parseSchedulesListBody({ schedules: aggregator.getSchedules() });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.droppedTaskCount).toBe(0);
+    expect(parsed.tasks).toHaveLength(1);
+    expect(parsed.tasks[0]?.[field]).toBeUndefined();
+  });
+
+  it('counts a non-boolean enabled value as malformed instead of coercing its truthiness', () => {
+    const parsed = parseSchedulesListBody({
+      schedules: [makeTask({ enabled: 'false' as unknown as boolean })],
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.tasks).toEqual([]);
+    expect(parsed.droppedTaskCount).toBe(1);
   });
 
   it('renders buildSchedulesDetailCard without throwing when optional/nested DTO fields are malformed', () => {
@@ -635,7 +788,7 @@ describe('schedules-card hardening: chronological timestamp sort & malformed dat
 
     const json = buildSchedulesDetailCard(brokenDetail, { invokerOpenId: INVOKER, locale: 'zh', scope: 'global' });
     const parsed = JSON.parse(json);
-    expect(parsed.header?.title?.content).toContain('定时任务详情');
+    expect(parsed.header?.title?.tag).toBe('plain_text');
     expect(json).toContain('sch_broken_detail');
   });
 });

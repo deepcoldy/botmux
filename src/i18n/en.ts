@@ -2947,6 +2947,7 @@ export const messages: Record<string, string> = {
   'card.dashboard.schedules.dm_sent': '📬 The dashboard schedules list was DMed to you.',
   'card.dashboard.schedules.dm_failed': '⚠️ Failed to DM you the schedules list: {reason}',
   'card.dashboard.schedules.list_failed': '⚠️ Failed to fetch schedules list: {reason}',
+  'card.dashboard.schedules.partial_data': '⚠️ Partial data: {count} malformed schedule(s) are hidden. Refresh or inspect the task data.',
   // schedules card (PR3 slice 2a) — detail card + pause/resume actions
   'card.dashboard.schedules.row_detail': '📂 Detail',
   'card.dashboard.schedules.detail.title': '⏰ Schedule Detail',

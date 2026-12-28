@@ -19,6 +19,7 @@
 import type { LarkMessage } from '../../types.js';
 import { localeForBot, t, type Locale } from '../../i18n/index.js';
 import { buildOverviewCard } from '../../im/lark/overview-card.js';
+import { parseSchedulesListBody } from '../../im/lark/schedules-card.js';
 import { createDaemonClientFor } from '../../daemon-internal-client-wrapper.js';
 import { sendUserMessage as defaultSendUserMessage } from '../../im/lark/client.js';
 import type { DaemonClient } from '../../dashboard/daemon-internal-client.js';
@@ -95,6 +96,16 @@ export async function handleDashboardOverview(
     return;
   }
 
+  const parsedSchedules = parseSchedulesListBody(body);
+  if (!parsedSchedules.ok) {
+    await deps.sessionReply(
+      rootId,
+      t('card.dashboard.overview.overview_failed', { reason: parsedSchedules.reason }, locale),
+      undefined, larkAppId,
+    );
+    return;
+  }
+
   // 「打开工作台」入口是一条带长期 Dashboard token 的**常驻链接**（产品决策见
   // core/workbench-link.ts：自部署 owner 要能收藏，泄漏由 rotate 兜底）。正因为
   // 它是常驻凭证，只在这里解析——即 admin gate（handleDashboardCommand →
@@ -105,7 +116,8 @@ export async function handleDashboardOverview(
   const cardJson = buildOverviewCard(
     {
       sessions: body.sessions ?? [],
-      schedules: body.schedules ?? [],
+      schedules: parsedSchedules.tasks,
+      schedulesDroppedTaskCount: parsedSchedules.droppedTaskCount,
       settings: body.settings,
     },
     { invokerOpenId: adminOpenId, locale, workbench },
