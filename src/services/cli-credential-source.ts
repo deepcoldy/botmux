@@ -442,9 +442,10 @@ export function planClaudeAccountStateReconciliation(statePath: string, sourceDi
     srcAccount = Object.hasOwn(parsed, 'oauthAccount') ? parsed.oauthAccount : undefined;
   }
   const stateDir = dirname(statePath);
+  let stateDirIdentity: Stats | undefined;
   let stateDirExists = false;
   try {
-    assertRealDirectory(stateDir, 'read per-bot Claude state');
+    stateDirIdentity = assertRealDirectory(stateDir, 'read per-bot Claude state');
     stateDirExists = true;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -477,7 +478,12 @@ export function planClaudeAccountStateReconciliation(statePath: string, sourceDi
     sourceIdentity: JSON.stringify(srcAccount ?? null),
     hasPrimaryApiKey,
     commit: () => {
-      assertRealDirectory(stateDir, 'write credentials');
+      const currentStateDir = assertRealDirectory(stateDir, 'write credentials');
+      if (stateDirIdentity
+        && (stateDirIdentity.dev !== currentStateDir.dev
+          || stateDirIdentity.ino !== currentStateDir.ino)) {
+        throw new Error(`refusing to write credentials: ${stateDir} changed during reconciliation`);
+      }
       let latestBody = body;
       try {
         const latest = parseJsonObject(readRegularFileNoFollow(statePath, MAX_CLAUDE_STATE_FILE_BYTES));
@@ -628,6 +634,7 @@ export function writeFileAtomic0600(
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
   // O_EXCL creation with 0600 (umask can only narrow it): always private.
   const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  const tempStat = fstatSync(fd);
   try {
     try {
       writeFileSync(fd, body); // loops until the whole buffer is written
@@ -648,13 +655,39 @@ export function writeFileAtomic0600(
       const current = assertRealDirectory(parent);
       if (before.dev === current.dev && before.ino === current.ino) {
         rmSync(tmp, { force: true });
+      } else {
+        // The parent was replaced by a different real directory. The rename was
+        // refused, but our secret-bearing temp file may have been carried into
+        // that directory; remove it only if the random-name path still resolves
+        // to the exact temp inode we created (never through a symlink/foreign file).
+        unlinkOwnTempFile(tmp, tempStat);
       }
     } catch {
-      // Best-effort cleanup only while parent stays the same real directory;
+      // Best-effort cleanup only while the parent path is a real directory;
       // never mask the original error or unlink through a swapped symlink.
     }
     throw e;
   }
+}
+
+/** Remove the temp file only when `tmp` is still a regular file (O_NOFOLLOW)
+ *  with the same dev/inode created by this call. Missing or replaced paths are
+ *  left untouched. */
+function unlinkOwnTempFile(tmp: string, tempStat: Stats): void {
+  let fd: number;
+  try {
+    fd = openSync(tmp, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return; // absent, a symlink, or otherwise unreadable: nothing safe to unlink
+  }
+  let ours = false;
+  try {
+    const st = fstatSync(fd);
+    ours = st.dev === tempStat.dev && st.ino === tempStat.ino;
+  } finally {
+    closeSync(fd);
+  }
+  if (ours) rmSync(tmp, { force: true });
 }
 
 /** Throw unless `dir` itself is a real directory, not a symlink. The per-bot
@@ -786,21 +819,36 @@ export function purgeClaudeKeychainCredential(
   // so it cannot spin or stall.
   // Failures past this point carry `preserved`: the item may already be gone.
   for (;;) {
-    if (count >= MAX_KEYCHAIN_DELETIONS) {
-      return {
-        kind: 'failed',
-        service,
-        detail: `exceeded maximum deletion limit (${MAX_KEYCHAIN_DELETIONS})`,
-        unreachable: false,
-        preserved,
-      };
-    }
     const left = deadline - now();
     if (left <= 0) {
       return { kind: 'failed', service, detail: `timed out after ${count} deletion(s)`, unreachable: false, preserved };
     }
     const r = run(['delete-generic-password', '-s', service], left);
-    if (r.status === 0) { count++; continue; }
+    if (r.status === 0) {
+      count++;
+      if (count < MAX_KEYCHAIN_DELETIONS) continue;
+      // Exactly the cap may be the last item(s). One bounded confirmation call
+      // distinguishes "all gone" (44) from "more duplicates remain" (0) so a
+      // fully-cleared keychain is not rejected as though cleanup failed.
+      const confirmLeft = deadline - now();
+      if (confirmLeft <= 0) {
+        return { kind: 'failed', service, detail: `timed out after ${count} deletion(s)`, unreachable: false, preserved };
+      }
+      const confirm = run(['delete-generic-password', '-s', service], confirmLeft);
+      if (confirm.status === SECURITY_ITEM_NOT_FOUND) {
+        return { kind: 'deleted', service, count, preserved };
+      }
+      if (confirm.status === 0) {
+        return {
+          kind: 'failed',
+          service,
+          detail: `exceeded maximum deletion limit (${MAX_KEYCHAIN_DELETIONS})`,
+          unreachable: false,
+          preserved,
+        };
+      }
+      return { kind: 'failed', service, detail: detail(confirm), unreachable: false, preserved };
+    }
     if (r.status === SECURITY_ITEM_NOT_FOUND && count) return { kind: 'deleted', service, count, preserved };
     return { kind: 'failed', service, detail: detail(r), unreachable: false, preserved };
   }

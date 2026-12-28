@@ -157,6 +157,30 @@ describe('symlink and intermediate directory confinement', () => {
     expect(readFileSync(hostStatePath, 'utf-8')).toBe(hostPayload);
   });
 
+  it('refuses commit() when the state directory is replaced by another real directory after planning', () => {
+    const sourceDir = makeTempDir();
+    mkdirSync(join(sourceDir, 'claude'));
+    writeFileSync(join(sourceDir, 'claude', '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'b@b' } }));
+
+    const botRoot = makeTempDir();
+    const stateDir = join(botRoot, 'claude');
+    mkdirSync(stateDir);
+    const statePath = join(stateDir, '.claude.json');
+    writeFileSync(statePath, JSON.stringify({ projects: { '/safe': {} } }));
+
+    const replacementDir = join(botRoot, 'claude-replacement');
+    mkdirSync(replacementDir);
+
+    const plan = planClaudeAccountStateReconciliation(statePath, sourceDir);
+    // Replace the state directory with a different real directory (not a symlink).
+    renameSync(stateDir, join(botRoot, 'claude-original'));
+    renameSync(replacementDir, stateDir);
+
+    expect(() => plan.commit()).toThrow(/changed during reconciliation/);
+    // Nothing is published into the replacement directory.
+    expect(existsSync(join(stateDir, '.claude.json'))).toBe(false);
+  });
+
   it('refuses cold spawn when sandboxed .credentials.json is a symlink to a host JSON file', () => {
     const sourceDir = makeTempDir();
     mkdirSync(join(sourceDir, 'claude'));
@@ -509,7 +533,7 @@ describe('keychain purge boundaries: account validation, iteration cap, budget, 
     expect(res).toMatchObject({ kind: 'failed', service: SERVICE, unreachable: false, preserved: {} });
   });
 
-  it('enforces a hard deletion iteration cap even under a frozen clock', () => {
+  it('bounds the deletion loop at the cap plus one absence confirmation under a frozen clock', () => {
     let deleteCount = 0;
     const res = purgeClaudeKeychainCredential(DIR, {
       platform: 'darwin',
@@ -518,14 +542,37 @@ describe('keychain purge boundaries: account validation, iteration cap, budget, 
       run: (args) => {
         if (args[0] === 'find-generic-password') return { status: 0, stdout: ITEM };
         deleteCount++;
-        return { status: 0 };
+        return { status: 0 }; // duplicates still remain; the confirmation call also finds one
       },
     });
-    expect(deleteCount).toBeLessThanOrEqual(64);
+    // 64 cap deletions + one confirmation probe; the loop must not spin forever.
+    expect(deleteCount).toBe(65);
     expect(res).toMatchObject({
       kind: 'failed',
       service: SERVICE,
       unreachable: false,
+      preserved: { mcpOAuth: { srv: { token: 1 } } },
+    });
+    if (res.kind === 'failed') expect(res.detail).toMatch(/exceeded maximum deletion limit \(64\)/);
+  });
+
+  it('reports deleted when exactly the cap number of keychain items were removed', () => {
+    let deleteCount = 0;
+    const res = purgeClaudeKeychainCredential(DIR, {
+      platform: 'darwin',
+      account: 'alice',
+      now: () => 0,
+      run: (args) => {
+        if (args[0] === 'find-generic-password') return { status: 0, stdout: ITEM };
+        deleteCount++;
+        return { status: deleteCount >= 65 ? 44 : 0 }; // 64th delete removes the last item; confirm is 44
+      },
+    });
+    expect(deleteCount).toBe(65);
+    expect(res).toEqual({
+      kind: 'deleted',
+      service: SERVICE,
+      count: 64,
       preserved: { mcpOAuth: { srv: { token: 1 } } },
     });
   });
@@ -665,5 +712,32 @@ describe('atomic write mode hardening and cold-provision filename validation', (
     // The credential must not be published into the replacement directory.
     expect(existsSync(dst)).toBe(false);
     expect(readdirSync(parent)).not.toContain('.credentials.json');
+    // The secret-bearing temp file must be removed from the replacement
+    // directory instead of being left behind after the refused publish.
+    expect(readdirSync(parent).filter((n) => n.includes('.tmp-'))).toEqual([]);
+    expect(readdirSync(parent)).toEqual([]);
+  });
+
+  it('does not unlink a foreign file when the swapped parent holds a replaced temp inode', () => {
+    const root = makeTempDir();
+    const parent = join(root, 'claude');
+    mkdirSync(parent);
+    const dst = join(parent, '.credentials.json');
+    const parentMoved = join(root, 'claude-original');
+    const foreignTarget = join(root, 'foreign-target');
+    writeFileSync(foreignTarget, 'keep');
+
+    expect(() => writeFileAtomic0600(dst, 'secret', {
+      afterTempClosed: () => {
+        const tmpName = readdirSync(parent).find((n) => n.includes('.tmp-'));
+        renameSync(parent, parentMoved);
+        mkdirSync(parent);
+        symlinkSync(foreignTarget, join(parent, tmpName!));
+      },
+    })).toThrow(/changed during atomic write/);
+
+    // Cleanup must not unlink through the swapped symlink: the target survives.
+    expect(existsSync(foreignTarget)).toBe(true);
+    expect(readFileSync(foreignTarget, 'utf-8')).toBe('keep');
   });
 });
