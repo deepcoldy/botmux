@@ -2975,7 +2975,7 @@ describe('VC meeting daemon session lifecycle', () => {
       .some(record => record.meeting.id === 'm_joined_808080808')).toBe(false);
   });
 
-  it('notifies the listener chat when ownerless provisioning fails', async () => {
+  it('notifies the inviter when ownerless provisioning fails before owner DM is available', async () => {
     registerBot({
       larkAppId: APP_ID,
       larkAppSecret: 'secret',
@@ -3003,7 +3003,7 @@ describe('VC meeting daemon session lifecycle', () => {
       },
     }));
 
-    expect(sentMessages.some(message => message.receiveId === 'oc_listener_1'
+    expect(sentMessages.some(message => message.receiveId === 'ou_inviter'
       && JSON.parse(message.content).text.includes('owner transfer failed'))).toBe(true);
   });
 
