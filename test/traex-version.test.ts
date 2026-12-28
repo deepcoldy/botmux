@@ -29,10 +29,10 @@ function fakeTraecli(name: string, output: string, exitCode = 0, binName = 'trae
 }
 
 const HOOK_TRUST = '--dangerously-bypass-hook-trust';
-const launch = (bin: string, opts: { disableCliBypass?: boolean; bypassHookTrust?: boolean } = {}) => {
+const launch = (bin: string, opts: { disableCliBypass?: boolean; bypassHookTrust?: boolean; workingDir?: string } = {}) => {
   const adapter = createTraexAdapter(bin);
   const args = adapter.buildArgs({ sessionId: 's', resume: false, bypassHookTrust: true, ...opts });
-  return { args, notice: adapter.launchNotice?.() };
+  return { args, notice: adapter.launchNotice?.(), resolvedBin: adapter.resolvedBin };
 };
 
 describe('traecli version parsing', () => {
@@ -180,6 +180,45 @@ printf '%s\\n' 'traecli 0.200.7'
     const newInstall = fakeTraecli('install-b', 'traecli 0.212.1');
     expect(probeTraexHookTrustSupport(oldInstall.bin)).toEqual({ status: 'unsupported', version: '0.200.7' });
     expect(probeTraexHookTrustSupport(newInstall.bin)).toEqual({ status: 'supported', version: '0.212.1' });
+  });
+
+  it('ignores an unresolved bare command name even when process.cwd() has a file named "traex"', () => {
+    const decoy = fakeTraecli('cwd-decoy', 'traecli 0.200.7', 0, 'traex');
+    const decoyDir = join(dir, 'cwd-decoy');
+    const prevCwd = process.cwd();
+    const prevPath = process.env.PATH;
+    try {
+      process.chdir(decoyDir);
+      process.env.PATH = dir;
+      expect(probeTraexHookTrustSupport('traex')).toEqual({ status: 'unknown' });
+      expect(decoy.calls()).toBe(0);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+    }
+  });
+
+  it('keeps a real PATH=. launch bare and probes its version at the explicit cwd', () => {
+    const fake = fakeTraecli('path-dot', 'traecli 0.200.7', 0, 'traex');
+    const cwdDir = join(dir, 'path-dot');
+    const shell = join(cwdDir, 'fake-shell');
+    writeFileSync(shell, `#!/bin/sh\ncd '${cwdDir}'\ncommand -v -- "$4"\n`, { mode: 0o755 });
+    const prevPath = process.env.PATH;
+    const prevShell = process.env.SHELL;
+    try {
+      process.env.PATH = '.';
+      process.env.SHELL = shell;
+      const { args, resolvedBin } = launch('traex', { workingDir: cwdDir });
+      expect(resolvedBin).toBe('traex');
+      expect(args).not.toContain(HOOK_TRUST);
+      expect(fake.calls()).toBe(1);
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      if (prevShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = prevShell;
+    }
   });
 });
 

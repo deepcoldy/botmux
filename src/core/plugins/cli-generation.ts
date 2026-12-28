@@ -82,6 +82,8 @@ export function prepareCliPluginGeneration(opts: {
   /** Strict ByteCloud sessions admit audited reads and configured protected stdio. */
   hostMcpEnabled?: boolean;
   hostReadOnlyMcpTools?: import('./mcp/read-only-policy.js').HostReadOnlyMcpTools;
+  readOnlyTools?: import('../read-only-tool-options.js').ReadOnlyToolOptions;
+  readOnlyExtensions?: import('../read-only-tool-options.js').ReadOnlyExtensionConfig[];
   protectedMcpPolicy?: import('../protected-mcp-capabilities.js').ProtectedMcpWorkerPolicy;
   compactCatalog?: boolean;
   deferCatalogToContextManager?: boolean;
@@ -106,6 +108,8 @@ export function prepareCliPluginGeneration(opts: {
     pluginRuntime: opts.bot.pluginRuntime,
     hostMcpEnabled: opts.hostMcpEnabled,
     hostReadOnlyMcpTools: opts.hostReadOnlyMcpTools,
+    readOnlyTools: opts.readOnlyTools,
+    readOnlyExtensions: opts.readOnlyExtensions,
     protectedMcpPolicy: opts.protectedMcpPolicy,
     maxToolTimeoutMs: opts.global?.mcpGatewayMaxToolTimeoutMs,
     dataDir: opts.dataDir,

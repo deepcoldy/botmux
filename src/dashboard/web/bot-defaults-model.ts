@@ -688,7 +688,17 @@ export type CodexConfigInfo = {
 
 // ── Sandbox, backend, herdr, zero-prompt & network policy ─────────────────────
 
-export type SandboxMode = 'off' | 'oncall' | 'scratch';
+export type SandboxMode = 'off' | 'readonly' | 'oncall' | 'scratch';
+
+export type ReadOnlyToolSupport = 'full' | 'partial' | 'unknown';
+
+/** Read-only tool support is deliberately CLI-specific; do not inherit the
+ * allowlist file-sandbox matrix, which proves a different security boundary. */
+export function readOnlyToolSupportForCli(cliId: string | null | undefined): ReadOnlyToolSupport {
+  if (cliId === 'claude-code') return 'full';
+  if (cliId === 'codex-app') return 'partial';
+  return 'unknown';
+}
 
 /**
  * Overrides that cause local spawns to ignore or reject the stored sandbox
@@ -857,7 +867,7 @@ export function zeroPromptSupportedFor(
 export function zeroPromptUnsupportedReasonFor(
   bot: Pick<BotDefaultsRow, 'cliId' | 'backendType' | 'defaultBackendType' | 'sandbox' | 'sandboxMode' | 'doubaoTransport'>,
 ): ZeroPromptUnsupportedReason | null {
-  const sandbox = bot.sandboxMode === 'off' || bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch'
+  const sandbox = bot.sandboxMode === 'off' || bot.sandboxMode === 'readonly' || bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch'
     ? bot.sandboxMode
     : bot.sandbox ? 'oncall' : 'off';
   // 后端按新会话 spawn 时的生效值（覆盖值，否则 daemon 默认，再按 CLI 配对），与 daemon
