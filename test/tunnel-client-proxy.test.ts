@@ -20,7 +20,7 @@ const PROXY = 'http://127.0.0.1:7890';
 const sockets = FakeWebSocket.instances;
 /** Proxy each dial of one round was given (undefined = direct). */
 const routes = (dials: FakeWebSocket[]) =>
-  dials.map(({ opts }) => (opts as { agent?: { proxy: URL } }).agent?.proxy.origin);
+  dials.map(({ opts }) => (opts as { agent?: { proxy?: URL } }).agent?.proxy?.origin);
 const all = (route: string | undefined) => Array(DIALS).fill(route);
 
 function start(log = vi.fn(), originFailover?: PlatformOriginFailover) {
@@ -173,6 +173,40 @@ describe('platform tunnel on a proxy-only host', () => {
     handle.stop();
   });
 
+  it('starts a direct round for the active origin after failover switches mid-round', async () => {
+    vi.stubEnv('https_proxy', PROXY);
+    vi.stubEnv('no_proxy', 'companion.test');
+    let resolveProbe: ((result: { ok: boolean; reason: string }) => void) | undefined;
+    const probe = vi.fn(() => new Promise<{ ok: boolean; reason: string }>((resolve) => {
+      resolveProbe = resolve;
+    }));
+    const failover = new PlatformOriginFailover('https://platform.test', ['https://companion.test'], {
+      failureThreshold: 1,
+      probe,
+      log: () => {},
+    });
+    const handle = start(vi.fn(), failover);
+
+    sockets[0]!.emit('error', Object.assign(new Error('reset'), { code: 'ECONNRESET' }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(probe).toHaveBeenCalledOnce();
+
+    resolveProbe?.({ ok: true, reason: 'verified' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failover.activeOrigin()).toBe('https://companion.test');
+
+    sockets[1]!.emit('close', 1006);
+    sockets[2]!.emit('close', 1006);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const next = sockets.slice(3, 6);
+    expect(next).toHaveLength(DIALS);
+    expect(next.every(socket => new URL(socket.url).host === 'companion.test')).toBe(true);
+    expect(next.every(socket =>
+      (socket.opts as { agent?: unknown }).agent === undefined)).toBe(true);
+    handle.stop();
+  });
+
   it.each([
     ['no proxy is configured', {}],
     ['no_proxy covers the platform', { https_proxy: PROXY, no_proxy: 'platform.test' }],
@@ -181,6 +215,19 @@ describe('platform tunnel on a proxy-only host', () => {
     const handle = start();
     expect(await failRound(noResponse)).toMatchObject({ routes: all(undefined), waited: 1_000 });
     expect((await failRound(noResponse)).routes).toEqual(all(undefined));
+    handle.stop();
+  });
+
+  it('does not use non-HTTP proxies whose pending dial cannot be aborted', async () => {
+    vi.stubEnv('all_proxy', 'socks5://127.0.0.1:1080');
+    const log = vi.fn();
+    const handle = start(log);
+
+    expect(await failRound(noResponse)).toMatchObject({ routes: all(undefined), waited: 1_000 });
+    expect(log).toHaveBeenCalledWith(
+      '隧道代理仅支持 HTTP CONNECT，跳过该代理并保持直连',
+      { proxy: 'socks5://127.0.0.1:1080' },
+    );
     handle.stop();
   });
 });

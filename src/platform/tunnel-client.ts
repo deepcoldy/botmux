@@ -7,7 +7,7 @@ import { hostname, networkInterfaces } from 'node:os';
 import type { Agent } from 'node:http';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 import { WebSocket, type RawData } from 'ws';
-import { bunWsIgnoresCustomAgents, describeLarkWsProxy, larkWsAgentFor, resolveLarkWsProxy } from '../im/lark/ws-proxy-agent.js';
+import { describeLarkWsProxy, larkWsAgentFor, resolveLarkWsProxy } from '../im/lark/ws-proxy-agent.js';
 import { setPlatformTeams, setPlatformCompanionOrigins, removePlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
 import { companionFromPlatformPair, isReciprocalSameMachineAlias, platformOriginPairFromTunnelClaims } from './origin-pair.js';
 import {
@@ -259,10 +259,15 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   };
   // 当前控制连接经代理连上时，它的代理和域名；直连为 undefined。数据流跟着它走同一条路。
   let proxiedControl: { agent: Agent; origin: string } | undefined;
-  /** 环境变量里适用于这个域名的代理；没配、被 NO_PROXY 排除、或当前运行时用不了时为 undefined。 */
+  /** 环境变量里适用于这个域名的 HTTP(S) CONNECT 代理；没配、被 NO_PROXY 排除或类型不支持时为 undefined。 */
   const proxyAgentFor = (origin: string): Agent | undefined => {
     const proxy = resolveLarkWsProxy(origin);
-    if (proxy.kind === 'other' && bunWsIgnoresCustomAgents()) return undefined;
+    if (proxy.kind === 'other') {
+      // SOCKS/PAC 等通用 agent 在 CONNECT 应答前没有可中止的拨号句柄；静默代理会让
+      // terminate/stop 后仍保留底层连接。隧道回退只支持可逐拨号 abort 的 HTTP CONNECT。
+      opts.log('隧道代理仅支持 HTTP CONNECT，跳过该代理并保持直连', { proxy: describeLarkWsProxy(proxy) });
+      return undefined;
+    }
     const agent = larkWsAgentFor(proxy);
     if (agent) opts.log('隧道直连没有响应，改走代理', { proxy: describeLarkWsProxy(proxy) });
     return agent;
@@ -424,7 +429,15 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       if (--pending > 0) return; // 本轮还有在拨的，等它们
       settled = true; // 一整轮都没连上才判负，按 backoff 重连
       dropLosers(null);
-      const proxyAgent = agent || answered || stopped ? undefined : proxyAgentFor(dialOrigin);
+      if (stopped) return;
+      const activeOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;
+      if (activeOrigin !== dialOrigin) {
+        // 故障转移可能在旧域拨号期间完成。旧域选出的代理/NO_PROXY 不能用于新域，
+        // 新域也必须先跑自己的直连轮。
+        connect();
+        return;
+      }
+      const proxyAgent = agent || answered ? undefined : proxyAgentFor(dialOrigin);
       if (proxyAgent) connect(proxyAgent);
       else scheduleReconnect();
     };
