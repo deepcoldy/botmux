@@ -85,6 +85,11 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
         routerAppId: 'cli_r', title: '超大预占号', originChatId: 'oc_dm',
         reservedTicketId: `T-${Number.MAX_SAFE_INTEGER + 1}`, now: 5000,
       })).toThrow('invalid reserved ticket id');
+      // 恰好等于上限 MAX_SAFE_TICKET_SEQ（2^53-1）的预占号也拒绝：reserved 路径也要保留 >= 上界守卫。
+      expect(() => store.createTicket({
+        routerAppId: 'cli_r', title: '上限边界预占号', originChatId: 'oc_dm',
+        reservedTicketId: `T-${Number.MAX_SAFE_INTEGER}`, now: 6000,
+      })).toThrow('invalid reserved ticket id');
       // 重复使用已占用的预占号必须失败并整体回滚，不能覆盖已有工单。
       expect(() => store.createTicket({
         routerAppId: 'cli_r', title: '重复预占号', originChatId: 'oc_dm', reservedTicketId: 'T-1', now: 4000,
