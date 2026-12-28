@@ -820,7 +820,7 @@ describe('readPrivateGuidanceMessages lifecycle, threadId check, and bounded san
     })).rejects.toThrow(/mismatched thread id/);
   });
 
-  it('tolerates malformed transcript structures and enforces bounded message and text limits', async () => {
+  it('tolerates malformed transcript structures and bounds each message text', async () => {
     const dir = makeTempDir('botmux-guidance-bounds-');
     const bin = writeMockAppServer(dir, `
       rl.on('line', (raw) => {
@@ -828,7 +828,7 @@ describe('readPrivateGuidanceMessages lifecycle, threadId check, and bounded san
         if (msg.method === 'initialize') return send({ id: msg.id, result: {} });
         if (msg.method === 'thread/read') {
           const validItems = [];
-          for (let i = 0; i < 250; i++) {
+          for (let i = 0; i < 10; i++) {
             validItems.push({ type: 'agentMessage', text: 'reply-' + i });
           }
           return send({
@@ -877,11 +877,67 @@ describe('readPrivateGuidanceMessages lifecycle, threadId check, and bounded san
       timeoutMs: 5000,
     });
 
-    expect(messages.length).toBe(200);
+    expect(messages.length).toBe(12);
     expect(messages[0]!.role).toBe('user');
     expect(messages[0]!.text.startsWith('first-line\n')).toBe(true);
     expect(messages[0]!.text.length).toBeLessThanOrEqual(4000);
     expect(messages[1]).toEqual({ role: 'assistant', text: 'y'.repeat(4000) });
+    expect(messages.at(-1)).toEqual({ role: 'assistant', text: 'reply-9' });
+  });
+
+  it('keeps the latest messages when the total exceeds the message cap', async () => {
+    const dir = makeTempDir('botmux-guidance-latest-');
+    const bin = writeMockAppServer(dir, `
+      rl.on('line', (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'initialize') return send({ id: msg.id, result: {} });
+        if (msg.method === 'thread/read') {
+          const items = [];
+          for (let i = 0; i < 250; i++) items.push({ type: 'agentMessage', text: 'reply-' + i });
+          return send({ id: msg.id, result: { thread: { id: msg.params.threadId, turns: [{ items }] } } });
+        }
+      });
+    `);
+
+    const messages = await readPrivateGuidanceMessages({
+      threadId: 'th-many',
+      codexBin: bin,
+      cwd: dir,
+      timeoutMs: 5000,
+    });
+
+    expect(messages.length).toBe(200);
+    expect(messages[0]!.text).toBe('reply-50');
+    expect(messages.at(-1)!.text).toBe('reply-249');
+  });
+
+  it('keeps the final agentMessage after many non-message items in a long tool turn', async () => {
+    const dir = makeTempDir('botmux-guidance-tool-turn-');
+    const bin = writeMockAppServer(dir, `
+      rl.on('line', (raw) => {
+        const msg = JSON.parse(raw);
+        if (msg.method === 'initialize') return send({ id: msg.id, result: {} });
+        if (msg.method === 'thread/read') {
+          const items = [{ type: 'userMessage', content: [{ type: 'text', text: 'USER_Q' }] }];
+          for (let i = 0; i < 250; i++) {
+            items.push({ type: 'reasoning', text: 'reasoning-' + i });
+            items.push({ type: 'item/completed', item: { type: 'commandExecution' } });
+          }
+          items.push({ type: 'agentMessage', text: 'FINAL_REPLY_MARKER' });
+          return send({ id: msg.id, result: { thread: { id: msg.params.threadId, turns: [{ items }] } } });
+        }
+      });
+    `);
+
+    const messages = await readPrivateGuidanceMessages({
+      threadId: 'th-long-tool',
+      codexBin: bin,
+      cwd: dir,
+      timeoutMs: 5000,
+    });
+
+    expect(messages.map(m => m.role)).toEqual(['user', 'assistant']);
+    expect(messages[1]!.text).toBe('FINAL_REPLY_MARKER');
   });
 });
 

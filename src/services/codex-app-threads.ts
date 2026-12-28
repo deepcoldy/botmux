@@ -43,7 +43,6 @@ const MAX_THREAD_LIST_LIMIT = 200;
 const DEFAULT_THREAD_LIST_LIMIT = 30;
 const DEFAULT_STRUCTURED_TEXT_MAX_BYTES = 4_096;
 const MAX_GUIDANCE_TURNS = 20;
-const MAX_GUIDANCE_ITEMS_PER_TURN = 200;
 const MAX_GUIDANCE_CONTENT_PARTS = 200;
 const MAX_GUIDANCE_MESSAGES = 200;
 const MAX_GUIDANCE_TEXT_CHARS = 4_000;
@@ -850,7 +849,7 @@ function copyIsolatedAuthFile(
   let data: Buffer;
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.ino !== before.ino || stat.dev !== before.dev || stat.size > MAX_AUTH_FILE_BYTES) {
+    if (!stat.isFile() || stat.nlink !== 1 || stat.ino !== before.ino || stat.dev !== before.dev || stat.size > MAX_AUTH_FILE_BYTES) {
       return fail('config_changed');
     }
     const buffer = Buffer.alloc(MAX_AUTH_FILE_BYTES + 1);
@@ -1192,18 +1191,24 @@ export async function readPrivateGuidanceMessages(opts: ReadCodexAppThreadMetada
     for (const turn of turns) {
       if (!turn || typeof turn !== 'object' || Array.isArray(turn)) continue;
       const items = Array.isArray((turn as JsonObject).items) ? (turn as JsonObject).items : [];
-      const itemLimit = Math.min(items.length, MAX_GUIDANCE_ITEMS_PER_TURN);
-      for (let i = 0; i < itemLimit; i += 1) {
-        if (messages.length >= MAX_GUIDANCE_MESSAGES) return messages;
-        const item = items[i];
+      // 不能按 item 总数截断：工具/reasoning item 不产生消息，长工具轮的最终
+      // agentMessage 排在它们之后，按前 N 个 item 截断会确定性丢最新答复。响应本身
+      // 已随 thread/read 整体解析，这里只限制消息条数（保留最近的上限）与单条长度。
+      for (const item of items) {
         if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
         if (item.type === 'userMessage') {
           if (!Array.isArray(item.content)) continue;
           const text = extractBoundedUserMessageText(item.content);
-          if (text) messages.push({ role: 'user', text });
+          if (text) {
+            messages.push({ role: 'user', text });
+            if (messages.length > MAX_GUIDANCE_MESSAGES) messages.shift();
+          }
         } else if (item.type === 'agentMessage' && typeof item.text === 'string') {
           const text = item.text.trimStart().slice(0, MAX_GUIDANCE_TEXT_CHARS).trimEnd();
-          if (text) messages.push({ role: 'assistant', text });
+          if (text) {
+            messages.push({ role: 'assistant', text });
+            if (messages.length > MAX_GUIDANCE_MESSAGES) messages.shift();
+          }
         }
       }
     }
