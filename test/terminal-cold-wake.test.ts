@@ -124,8 +124,24 @@ describe('terminalWakeMissingWorkingDir — fresh recovery check', () => {
 
   it('marks a backend without a persistent target unsupported for cold wake', () => {
     state.backendType = undefined;
-    const ds = makeDs();
+    const existing = mkdtempSync(join(tmpdir(), 'terminal-no-backend-'));
+    const ds = makeDs({ workingDir: existing });
     expect(terminalWakeRecoveryStatus(ds)).toBe('unsupported');
+
+    const root = mkdtempSync(join(tmpdir(), 'terminal-no-backend-missing-'));
+    const worktree = join(root, 'worktree');
+    mkdirSync(worktree);
+    rmSync(worktree, { recursive: true });
+    const missingDs = makeDs({ workingDir: worktree });
+    try {
+      // The passive legacy gate still reports the missing directory even
+      // though the stronger page/POST contract hides the wake button.
+      expect(terminalWakeMissingWorkingDir(missingDs)).toBe(worktree);
+      expect(terminalWakeRecoveryStatus(missingDs)).toBe('missing-working-dir');
+    } finally {
+      rmSync(existing, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

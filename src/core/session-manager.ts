@@ -6461,10 +6461,6 @@ function inspectTerminalWakeWorkingDir(ds: DaemonSession): TerminalWakeDirectory
   // Mirror the production live-worker predicate used by the fork path
   // (`!killed && connected !== false`); a disconnected worker is not serving.
   if (ds.worker && !ds.worker.killed && ds.worker.connected !== false) return { status: 'recoverable' };
-  // ensureTerminalWorkerPort only re-attaches/forks backends with a persistent
-  // target. Remote-runner and other non-suspendable backends can have a live
-  // web terminal while running, but cannot be cold-woken through this route.
-  if (!getSessionPersistentBackendType(ds)) return { status: 'unsupported' };
   let dir: string | undefined;
   try {
     dir = getSessionWorkingDir(ds);
@@ -6485,14 +6481,15 @@ export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undef
   return inspected.status === 'missing-working-dir' ? inspected.dir : undefined;
 }
 
-/** Adopted sessions must not cold-create a replacement pane: only an existing
- * backing can be re-attached. Mirror that gate for the wake form so a missing
- * adopted pane never offers a button the real wake path cannot fulfill. */
-function adoptedBackingRecoveryStatus(
+/** Render-only wakeability check: a missing persistent backend cannot be cold
+ * woken, and an adopted session must not cold-create a replacement pane. The
+ * legacy `terminalWakeMissingWorkingDir` gate intentionally keeps its own
+ * narrower fail-open behavior for passive polls. */
+function persistentBackingRecoveryStatus(
   ds: DaemonSession,
 ): 'recoverable' | 'unsupported' | 'unavailable' {
-  if (!ds.adoptedFrom && !ds.session.adoptedFrom) return 'recoverable';
   if (!getSessionPersistentBackendType(ds)) return 'unsupported';
+  if (!ds.adoptedFrom && !ds.session.adoptedFrom) return 'recoverable';
   const target = persistentBackendTargetForSession(ds);
   if (!target) return 'unsupported';
   const probe = probePersistentBackendTarget(target);
@@ -6507,7 +6504,7 @@ function adoptedBackingRecoveryStatus(
 export function terminalWakeRecoveryStatus(ds: DaemonSession): 'recoverable' | 'missing-working-dir' | 'unsupported' | 'unavailable' {
   const inspected = inspectTerminalWakeWorkingDir(ds);
   if (inspected.status !== 'recoverable') return inspected.status;
-  return adoptedBackingRecoveryStatus(ds);
+  return persistentBackingRecoveryStatus(ds);
 }
 
 /**
