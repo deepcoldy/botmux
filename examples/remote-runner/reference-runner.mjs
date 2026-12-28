@@ -20,8 +20,16 @@ let rows = 40;
 let pendingOutboundTurn;
 let pendingSessionToolTurn;
 
+function encodeEvent(event) {
+  return `${JSON.stringify({ protocol, version, ...event })}\n`;
+}
+
 function emit(event) {
-  process.stdout.write(`${JSON.stringify({ protocol, version, ...event })}\n`);
+  process.stdout.write(encodeEvent(event));
+}
+
+function emitBatch(events) {
+  process.stdout.write(events.map(encodeEvent).join(''));
 }
 
 function fail(command, code, message) {
@@ -36,15 +44,19 @@ function fail(command, code, message) {
   });
 }
 
-function emitScreen() {
-  emit({
+function screenEvent() {
+  return {
     type: 'terminal_screen',
     generation: state?.generation ?? 0,
     sequence: screenSequence++,
     cols,
     rows,
     snapshot: screen,
-  });
+  };
+}
+
+function emitScreen() {
+  emit(screenEvent());
 }
 
 function finishTurn(command, content = command.content) {
@@ -107,9 +119,15 @@ input.on('line', line => {
           }
         : command.state;
       status = 'ready';
-      emit({ type: 'ready', requestId: command.requestId, state });
       screen = 'reference runner resumed';
-      emitScreen();
+      if (command.resumeMode === 'rebuild') {
+        // Exercise the legal transport shape where readiness and the first
+        // screen for the new generation arrive in one stdout chunk.
+        emitBatch([{ type: 'ready', requestId: command.requestId, state }, screenEvent()]);
+      } else {
+        emit({ type: 'ready', requestId: command.requestId, state });
+        emitScreen();
+      }
       return;
     case 'turn': {
       if (status !== 'ready' || !state) {
