@@ -234,9 +234,27 @@ describe('local-address-policy hardening', () => {
         .toBe('see [F] now');
     });
 
+    it.each([
+      '017700000001:3000/?viewToken=LONG_OCTAL',
+      '0177:3000/?viewToken=OCTAL_SHORT',
+      '127:3000/?viewToken=INT_SHORT',
+      '0:3000/?viewToken=ZERO',
+      '2130706433.:3000/?viewToken=ROOT_DOT',
+      '0x7f000001.:3000/?viewToken=HEX_DOT',
+    ])('recognizes single-part octal/short/root-dotted IPv4: %s', endpoint => {
+      expect(redactLocalEndpointSpans(`see ${endpoint} now`, '[internal]'))
+        .toBe('see [internal] now');
+      expect(sanitizeLocalAddressText(`see ${endpoint} now`, { internalFileLabel: '[F]' }))
+        .toBe('see [F] now');
+    });
+
     it('leaves version numbers, build integers and public IPs intact as bare endpoints', () => {
       for (const value of [
         'version 1.2.3 is out',
+        'version 10.2.3 is out',
+        'version 172.16.0 is out',
+        'version 192.168.1 is out',
+        'version 127.1 is out',
         'build 12345',
         'port 3000',
         'v2.1.0',
@@ -342,6 +360,19 @@ describe('local-address-policy hardening', () => {
       expect(out).toContain('Keep this line');
     });
 
+    it.each([
+      '>  [ref]: ./quote-two-space.md',
+      '>   [ref]: ./quote-three-space.md',
+      '> - >  [ref]: ./nested-quote.md',
+      '- >  [ref]: ./list-then-quote.md',
+      '>  - [ref]: ./quote-list-indented.md',
+    ])('accepts extra whitespace after container markers: %s', def => {
+      const input = `See [plan][ref]\n\n${def}\n\nKeep this line`;
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toMatch(/quote-two-space|quote-three-space|nested-quote|list-then-quote|quote-list-indented/);
+      expect(out).toContain('Keep this line');
+    });
+
     it('removes a definition whose label spans more than eight lines', () => {
       const label = Array.from({ length: 9 }, (_, i) => String.fromCharCode(97 + i)).join('\n');
       const input = `See [plan][${label}]\n\n[${label}]: ./nine-line-label.md\n\nKeep`;
@@ -356,6 +387,24 @@ describe('local-address-policy hardening', () => {
       const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
       expect(out).not.toContain('./long-title-dest.md');
       expect(out).not.toContain('title line 9');
+      expect(out).toContain('Keep');
+    });
+
+    it('fails closed on an over-long single-line title beyond the scan budget', () => {
+      const title = `${'x'.repeat(20_001)} LONG_TITLE_SECRET`;
+      const input = `See [plan][ref]\n\n[ref]: ./dest.md\n"${title}"\n\nKeep`;
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toContain('LONG_TITLE_SECRET');
+      expect(out).not.toContain('./dest.md');
+      expect(out).toContain('Keep');
+    });
+
+    it('fails closed on an over-long multi-line title beyond the scan budget', () => {
+      const title = Array.from({ length: 2_500 }, () => 'y'.repeat(10)).join('\n');
+      const input = `See [plan][ref]\n\n[ref]: ./dest.md\n"${title}"\n\nKeep`;
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toContain('./dest.md');
+      expect(out).not.toContain('yyyyyyyyyy');
       expect(out).toContain('Keep');
     });
 

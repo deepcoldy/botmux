@@ -625,7 +625,7 @@ function isContainerOnlyPrefix(prefix: string): boolean {
   if (/^ {0,3}$/.test(prefix)) return true;
   let rest = prefix;
   while (rest.length > 0) {
-    const marker = /^ {0,3}(?:>[ \t]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
+    const marker = /^ {0,3}(?:>[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
     if (!marker) return false;
     rest = rest.slice(marker[0].length);
   }
@@ -870,7 +870,7 @@ function parseQuotePrefix(line: string): { depth: number; rest: string } {
 function stripContainerMarkers(line: string): string {
   let rest = line;
   for (;;) {
-    const marker = /^ {0,3}(?:>[ \t]?|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
+    const marker = /^ {0,3}(?:>[ \t]*|[-*+][ \t]+|\d{1,9}[.)][ \t]+)/.exec(rest);
     if (!marker) return rest;
     rest = rest.slice(marker[0].length);
   }
@@ -888,20 +888,38 @@ function consumeRefTitleLines(
 ): number | undefined {
   const trimmed = firstLineRemainder.trimStart();
   if (!trimmed || !"\"'(".includes(trimmed[0]!)) return undefined;
-  let combined = trimmed;
-  for (let j = startLine; j < lines.length && combined.length <= REF_TITLE_MAX_CHARS; j++) {
-    if (j > startLine) {
-      // Continuation lines may carry blockquote/list container markers.
-      const cont = stripContainerMarkers(lines[j]!.content);
-      if (cont.trim() === '') return undefined;
-      combined += '\n' + cont;
+  const opener = trimmed[0]!;
+  const closer = opener === '(' ? ')' : opener;
+  // Gather the contiguous continuation block once and parse it a single time
+  // (linear even for a very long title). A blank line ends the definition.
+  const parts = [trimmed];
+  let lastGathered = startLine;
+  let total = trimmed.length;
+  let overflow = total > REF_TITLE_MAX_CHARS;
+  for (let j = startLine + 1; j < lines.length; j++) {
+    const cont = stripContainerMarkers(lines[j]!.content);
+    if (cont.trim() === '') break;
+    lastGathered = j;
+    if (overflow) {
+      // Past the budget, only scan cheaply for the closing delimiter.
+      if (cont.includes(closer)) break;
+      continue;
     }
-    const parsed = md.helpers.parseLinkTitle(combined, 0, combined.length);
-    if (parsed.ok) {
-      return combined.slice(parsed.pos).trim() === '' ? j : undefined;
-    }
+    parts.push(cont);
+    total += cont.length + 1;
+    if (total > REF_TITLE_MAX_CHARS) overflow = true;
   }
-  return undefined;
+  const combined = parts.join('\n');
+  const parsed = md.helpers.parseLinkTitle(combined, 0, combined.length);
+  if (parsed.ok) {
+    // Only remove through the line holding the closing delimiter; later
+    // gathered lines (e.g. a following paragraph) stay intact.
+    const newlines = (combined.slice(0, parsed.pos).match(/\n/g) ?? []).length;
+    return startLine + newlines;
+  }
+  // A title opener was present but the bounded scan could not confirm its
+  // end: fail closed and remove the gathered continuation lines.
+  return overflow ? lastGathered : undefined;
 }
 
 /**
@@ -1248,19 +1266,28 @@ const ENDPOINT_URL_PART = '(?<![\\w.])(?:(?:[a-z][a-z0-9+.-]*:)?//|(?:https?|wss
 // or hex (`0xff`); the host parser canonicalizes shorthand forms such as
 // `127.1` and the integer/hex spellings.
 const IPV4_PART = '(?:0[xX][0-9a-fA-F]+|0[0-7]+|\\d{1,3})';
+// Full dotted quad, optionally with the root trailing dot. It stays
+// context-free so bare IP endpoints are masked even without a port.
+const IPV4_QUAD = `(?:${IPV4_PART}\\.){3}${IPV4_PART}(?!\\d)\\.?(?![A-Za-z0-9.-])`;
+// 2-3 part shorthand (`127.1`) overlaps common version strings (`10.2.3`),
+// so only accept it when followed by an explicit port.
+const IPV4_SHORT = `(?:${IPV4_PART}\\.){1,2}${IPV4_PART}(?!\\d)(?=:\\d{1,5})`;
+// Single-part integer/octal/hex IPv4 (`0`, `0177`, `017700000001`,
+// `2130706433.`, `0x7f000001.`), optionally root-dotted. Endpoint context
+// is required to avoid matching build numbers and versions.
+const IPV4_INT = '(?:0[xX][0-9a-fA-F]{1,8}|0[0-7]{1,12}|\\d{1,10})\\.?(?=:\\d{1,5})(?!\\d)';
 const ENDPOINT_BARE_PART = [
   // A host authority never starts right after `/` (that is a path segment, and
   // URL-like spans are already consumed by the alternative above).
   '(?<![\\w./])',
   '(?:',
-  // bracketed IPv6, including dotted mapped form and optional zone
-  '\\[[0-9a-fA-F:.]+(?:%[\\w.-]+)?\\]',
-  // dotted IPv4 with 2-4 parts (`127.1`, octal `0177.0.0.1`). The trailing
-  // boundary rejects `10.0.0.2.evil.com` while allowing `10.0.0.2.:80`.
-  `|(?:${IPV4_PART}\\.){1,3}${IPV4_PART}(?!\\d)\\.?(?![A-Za-z0-9.-])`,
-  // Single-part integer/hex IPv4 is ambiguous with build numbers, so require
-  // an explicit port or path/query context (`2130706433:3000`, `0x7f000001/`).
-  '|(?:0[xX][0-9a-fA-F]{1,8}|\\d{5,10})(?=:\\d{1,5}|[/?#])(?!\\d)',
+  // bracketed IPv6 (must contain a colon) or dotted IPv4, with optional zone.
+  // Requiring an IP-shaped body keeps the prose pass from re-matching an
+  // internal-file placeholder such as `[F]` followed by `:port/path`.
+  '\\[(?:[0-9a-fA-F:.]*:[0-9a-fA-F:.]*|[0-9]{1,3}(?:\\.[0-9]{1,3}){3})(?:%[\\w.-]+)?\\]',
+  `|${IPV4_QUAD}`,
+  `|${IPV4_SHORT}`,
+  `|${IPV4_INT}`,
   // localhost / home.arpa as bare names, or a host under a definitive local
   // suffix. The optional root dot (`localhost.`, `build.localhost.`) is consumed;
   // the boundary stops `local` matching inside `localhost` and `home.arpa`
