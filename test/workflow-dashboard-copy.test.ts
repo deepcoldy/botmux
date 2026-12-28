@@ -104,6 +104,45 @@ async function settled(service: WorkflowDraftService, runId: string) {
 
 const nodeBots = (nodes: Array<{ id: string; bot?: string }>) => Object.fromEntries(nodes.map((node) => [node.id, node.bot]));
 
+function seedCustomRun(runId: string, nodes: Array<ReturnType<typeof goalNode>>) {
+  const runDir = join(base, runId);
+  mkdirSync(runDir);
+  const writeJson = (path: string, value: unknown) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+  writeJson(join(runDir, 'dag.json'), { schemaVersion: 2, runId, nodes });
+  writeJson(join(runDir, 'spec.json'), {
+    schemaVersion: 1,
+    runId,
+    title: 'custom source',
+    requirement: 'copy every node safely',
+    nodes: nodes.map((node) => ({
+      sketchId: node.id,
+      goal: `goal ${node.id}`,
+      input_needs: [],
+      expected_outputs: [`${node.id}.md`],
+      acceptance: 'ok',
+      risk_gate: false,
+      unknowns: [],
+    })),
+  });
+  writeJson(join(runDir, 'bots.snapshot.json'), {
+    [DOC]: { larkAppId: DOC, cliId: 'claude-code', workingDir: '/source' },
+  });
+  publishRunEnvelopeOnce(runDir, makeAdHocRunEnvelope({
+    runId,
+    createdAt: '2026-11-01T08:00:00.000Z',
+    authorizedAt: '2026-11-01T08:01:00.000Z',
+    chatBinding: { larkAppId: MAIN, chatId: 'oc_src', chatType: 'group', rootMessageId: 'om_src', ownerOpenId: OWNER.openId },
+    artifacts: {
+      dag: artifactRef(runDir, 'dag.json'),
+      spec: artifactRef(runDir, 'spec.json'),
+      botSnapshots: artifactRef(runDir, 'bots.snapshot.json'),
+    },
+  }));
+  appendEvent(join(runDir, 'journal.ndjson'), { type: 'runStarted', runId });
+  appendEvent(join(runDir, 'journal.ndjson'), { type: 'runSucceeded' });
+  return runDir;
+}
+
 describe('从运行复制（§6）', () => {
   it('a finished run: the final effective flow and the bots that ran it, at 待确认需求 with no session; the source untouched', async () => {
     const { h } = setup();
@@ -222,6 +261,57 @@ describe('从运行复制（§6）', () => {
     expect((await gone.service.approveFlow(draft.runId, OWNER, { flowSummarySha256: swapped.flow!.flowSummarySha256 })).phase).toBe('flow_confirmed');
     void h;
   });
+
+  it('保留键节点 ID 在复制、待换 Bot、实际换 Bot 与确认流程中全程可用', async () => {
+    const ids = ['__proto__', 'constructor', 'prototype'];
+    seedCustomRun('src-reserved-ids-12345678', ids.map((id) => goalNode(id, DOC)));
+    const h = makeService(base, {
+      loadBots: () => FLEET.filter((bot) => bot.larkAppId !== DOC),
+      libraryDataDir: library,
+    });
+    h.setOnline([MAIN, REVIEW]);
+    const created = await h.service.createFromSource(OWNER, { source: { kind: 'run', runId: 'src-reserved-ids-12345678' } });
+    expect(created.copy!.needsBot!.map((item) => item.nodeId).sort()).toEqual(ids);
+    expect(created.copy!.needsBot!.every((item) => !item.resolved)).toBe(true);
+    expect(created.copy!.prefillDag!.nodes.every((node) => node.bot === MAIN)).toBe(true);
+    const createdRecord = readWorkflowDraft(join(base, created.runId))!;
+    expect(Object.getPrototypeOf(createdRecord.copy!.needsBot)).toBeNull();
+    expect(Object.keys(createdRecord.copy!.needsBot ?? {}).sort()).toEqual(ids);
+
+    await h.service.approveSpec(created.runId, OWNER);
+    for (const nodeId of ids) {
+      await h.service.setNodeBot(created.runId, OWNER, nodeId, { larkAppId: REVIEW });
+    }
+    const view = await h.service.view(created.runId);
+    expect(view.copy!.needsBot!.every((item) => item.resolved)).toBe(true);
+    const confirmed = await h.service.approveFlow(created.runId, OWNER, { flowSummarySha256: view.flow!.flowSummarySha256 });
+    expect(confirmed.phase).toBe('flow_confirmed');
+    const stored = readWorkflowDraft(join(base, created.runId))!;
+    expect(Object.getPrototypeOf(stored.nodeBots)).toBeNull();
+    for (const nodeId of ids) {
+      expect(Object.hasOwn(stored.nodeBots ?? {}, nodeId)).toBe(true);
+      expect(stored.nodeBots?.[nodeId]?.larkAppId).toBe(REVIEW);
+    }
+  });
+
+  it('201 个合法节点可逐个换 Bot，不在第 201 项留下半完成状态', async () => {
+    const nodes = Array.from({ length: 201 }, (_, i) => goalNode(`n${i}`, DOC));
+    seedCustomRun('src-node201-12345678', nodes);
+    const { h } = setup();
+    const created = await h.service.createFromSource(OWNER, { source: { kind: 'run', runId: 'src-node201-12345678' } });
+    expect(created.copy!.prefillDag!.nodes).toHaveLength(201);
+    await h.service.approveSpec(created.runId, OWNER);
+    const before = readWorkflowDraft(join(base, created.runId))!;
+    for (let i = 0; i < nodes.length; i++) {
+      await h.service.setNodeBot(created.runId, OWNER, `n${i}`, { larkAppId: MAIN });
+    }
+    const after = readWorkflowDraft(join(base, created.runId))!;
+    expect(Object.keys(after.nodeBots ?? {})).toHaveLength(201);
+    expect(after.version).toBe(before.version + 201);
+    expect(after.flowRevision).toBe((before.flowRevision ?? 0) + 201);
+    const dag = JSON.parse(readFileSync(join(base, created.runId, 'dag.json'), 'utf8'));
+    expect(dag.nodes.every((node: { bot?: string }) => node.bot === MAIN)).toBe(true);
+  }, 60_000);
 
   it('a structurally invalid copy is still refused before anything is written', async () => {
     const { h } = setup();

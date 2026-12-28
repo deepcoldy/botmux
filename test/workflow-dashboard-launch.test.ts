@@ -11,7 +11,7 @@
  * daemon process.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -377,6 +377,30 @@ describe('断点续做: crash after each step, then 「继续」', () => {
     await next.continueLaunch(runId, OWNER);
     expect((await settled(next, runId)).phase).toBe('started');
     expect(readFileSync(join(runDir, 'run.json'), 'utf-8')).toBe(runJson);
+  });
+
+  it('dangling run.json symlink counts as committed consistently in list and detail', async () => {
+    const { h, launch } = setup();
+    const runId = await confirmed(h);
+    launch.uninvitable.add(DOC);
+    await h.service.launch(runId, OWNER, {});
+    await settled(h.service, runId);
+
+    const runDir = join(base, runId);
+    symlinkSync(join(base, 'missing-run.json'), join(runDir, 'run.json'));
+    // The recorded confirmation is now stale, but the marker must stay fail-closed.
+    appendFileSync(readGrillState(runDir)!.dagPath!, '\n');
+
+    const view = await h.service.view(runId);
+    expect(view.phase).toBe('launching');
+    expect(view.launch?.runCommitted).toBe(true);
+    expect(view.flowConfirmation?.valid).toBe(false);
+    expect(launchControls(view, true)).toMatchObject({
+      canContinue: true,
+      canAbandon: false,
+      needsReconfirm: false,
+    });
+    expect(listWorkflowDrafts(base).find((draft) => draft.runId === runId)?.phase).toBe('launching');
   });
 
   it('the group was built and its record lost, then its name was changed: listed as a possible orphan, a new group built', async () => {
