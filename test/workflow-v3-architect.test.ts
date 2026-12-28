@@ -680,3 +680,60 @@ describe('Architect rerun in one run (#3129)', () => {
     }
   });
 });
+
+describe('Architect human-ask rail is not offered without an answer channel', () => {
+  it('host retreats twice without injecting an answer, and the goal never advertises ask.json', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-architect-ask-'));
+    const question = 'Which deployment target is authoritative?';
+    const seen: Array<{ goal: string; inputs: Array<{ from: string; name?: string }> }> = [];
+    try {
+      const { runDir } = toApprovedSpec(base);
+      // Simulate a worker that follows the generic ask protocol even though
+      // the Architect host has no ask card / answer injection.
+      const runNode: RunNode = async (req) => {
+        const inputs = JSON.parse(readFileSync(req.inputsPath, 'utf8')).inputs as Array<{
+          from: string;
+          name?: string;
+        }>;
+        seen.push({ goal: req.node.goal, inputs });
+        writeFileSync(join(req.env[GOAL_ENV.ATTEMPT_DIR]!, GOAL_ASK_FILE), JSON.stringify({ question }));
+        const manifestPath = writeManifest(req, {
+          schemaVersion: 1,
+          status: 'fail',
+          summary: question,
+          error: { code: ASK_HUMAN_ERROR_CODE, message: question, retryable: true },
+          files: [],
+        });
+        return { status: 'ok', manifestPath };
+      };
+      const deps: ArchitectDeps = {
+        runArchitect: (input) => runArchitect({ ...input, runNode }),
+        loadDag: () => {
+          throw new Error('dag validation must not run after a failed manifest');
+        },
+        botSnapshot: BOT,
+        resolveLarkAppSecret: () => 'secret',
+      };
+
+      const first = await hostArchitect(runDir, deps);
+      expect(first).toMatchObject({ ok: false, state: { status: 'spec_approved' } });
+      expect(first.problems).toEqual([`${ASK_HUMAN_ERROR_CODE}: ${question}`]);
+      expect(seen[0]!.goal).not.toContain('## Asking a human');
+      expect(seen[0]!.goal).not.toContain(GOAL_ASK_FILE);
+
+      // The host records the question as a previous problem and re-runs, but
+      // there is still no human-answer input and the prompt still does not
+      // offer the unsupported rail.
+      const second = await hostArchitect(runDir, deps);
+      expect(second).toMatchObject({ ok: false, state: { status: 'spec_approved' } });
+      expect(seen).toHaveLength(2);
+      expect(seen[1]!.inputs.map((entry) => entry.from)).toEqual(['grill', 'grill']);
+      expect(seen[1]!.inputs.some((entry) => entry.from === 'human')).toBe(false);
+      expect(seen[1]!.goal).toContain(question);
+      expect(seen[1]!.goal).not.toContain('## Asking a human');
+      expect(seen[1]!.goal).not.toContain(GOAL_ASK_FILE);
+    } finally {
+      rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+});
