@@ -161,6 +161,16 @@ function fakeStore() {
   return { store, records };
 }
 
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 function withSqliteTempDir<T>(prefix: string, fn: (dir: string) => Promise<T>): Promise<T> {
   const base = join(homedir(), 'temp');
   mkdirSync(base, { recursive: true });
@@ -195,6 +205,71 @@ function coalescedFacade(record: DurableSessionRecord, coalescedCount = 2): Dura
     stop: vi.fn(async () => ({ kind: 'stopped' as const, pendingSessionKeys: [], unreleasedSessionKeys: [] })),
     terminate: vi.fn(),
   };
+}
+
+async function expectCommittedCloseFollowedByActiveWriteToKeepLease(sameSessionResume: boolean): Promise<void> {
+  await withSqliteTempDir('botmux-close-release-later-write-', async dir => {
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 1_000 });
+    const makeFacade = (ownerId: string) => createDurableSessionFacade({
+      store,
+      ownerId,
+      leaseDurationMs: 10_000,
+      keepLeaseAlive: value => (value as { session?: { status?: string } })?.session?.status === 'active',
+    });
+    const a = makeFacade('owner-a');
+    const b = makeFacade('owner-b');
+    const key = 'om_root::cli_test';
+    const nextSessionId = sameSessionResume ? 'session-old' : 'session-successor';
+    try {
+      const oldSession = makeSession({ sessionId: 'session-old' });
+      await admitDurableLarkSession({ facade: a, message: makeMessage('om_old'), session: oldSession });
+      const writeStarted = deferred<void>();
+      const releaseWrite = deferred<void>();
+      const originalWrite = store.writeSession.bind(store);
+      let blockCloseWrite = true;
+      vi.spyOn(store, 'writeSession').mockImplementation(async input => {
+        const value = input.value as { session?: { sessionId?: string; status?: string } };
+        if (blockCloseWrite && value.session?.sessionId === 'session-old' && value.session.status === 'closed') {
+          blockCloseWrite = false;
+          writeStarted.resolve();
+          await releaseWrite.promise;
+        }
+        return originalWrite(input);
+      });
+
+      const closePromise = commitDurableLarkBackgroundClose({
+        facade: a,
+        session: { ...oldSession, status: 'closed', closedAt: '2026-10-05T00:05:00.000Z' },
+        reason: 'takeover-close',
+      });
+      await writeStarted.promise;
+      const activeWritePromise = admitDurableLarkSession({
+        facade: a,
+        message: makeMessage(sameSessionResume ? 'om_resume' : 'om_successor'),
+        session: makeSession({ sessionId: nextSessionId }),
+      });
+      releaseWrite.resolve();
+      const [close, activeWrite] = await Promise.all([closePromise, activeWritePromise]);
+      expect(close.kind).toBe('committed');
+      expect(activeWrite.kind).toBe('committed');
+
+      const canonical = parseDurablePrimarySessionRecord((await store.readSession(key))!).session;
+      expect(canonical).toMatchObject({ sessionId: nextSessionId, status: 'active' });
+      expect(a.ownsLease(key)).toBe(true);
+      const peerClaim = await claimDurableLarkActiveSession({
+        facade: b,
+        sessionKey: key,
+        expectedSessionId: nextSessionId,
+        expectedLarkAppId: 'cli_test',
+      });
+      expect(peerClaim).toMatchObject({ kind: 'occupied', ownerId: 'owner-a' });
+    } finally {
+      vi.restoreAllMocks();
+      a.terminate();
+      b.terminate();
+      await store.close();
+    }
+  });
 }
 
 describe('durable-session-primary hardening', () => {
@@ -254,6 +329,207 @@ describe('durable-session-primary hardening', () => {
           expect(acquired.kind).toBe('acquired');
           if (acquired.kind === 'acquired') await store.releaseSessionLease(acquired.lease);
         } finally {
+          a.terminate();
+          b.terminate();
+          await store.close();
+        }
+      });
+    });
+
+    it('keeps a same-facade successor lease when a delayed old-session snapshot is not applicable', async () => {
+      await withSqliteTempDir('botmux-remote-snap-same-facade-successor-', async dir => {
+        const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 1_000 });
+        const makeFacade = (ownerId: string) => createDurableSessionFacade({
+          store,
+          ownerId,
+          leaseDurationMs: 10_000,
+          keepLeaseAlive: value => (value as { session?: { status?: string } })?.session?.status === 'active',
+        });
+        const a = makeFacade('owner-a');
+        const b = makeFacade('owner-b');
+        const key = 'om_root::cli_test';
+        try {
+          const oldSession = makeSession({
+            sessionId: 'session-old',
+            remoteBackendState: { version: 1, provider: 'demo', generation: 2, remoteSessionId: 'rs-2' },
+          });
+          await admitDurableLarkSession({ facade: a, message: makeMessage('om_old'), session: oldSession });
+          await commitDurableLarkBackgroundClose({
+            facade: a,
+            session: { ...oldSession, status: 'closed', closedAt: '2026-10-05T00:05:00.000Z' },
+            reason: 'takeover-close',
+          });
+          const successor = makeSession({ sessionId: 'session-successor' });
+          await admitDurableLarkSession({ facade: a, message: makeMessage('om_successor'), session: successor });
+          expect(a.ownsLease(key)).toBe(true);
+
+          const res = await commitDurableLarkRemoteSnapshot({
+            facade: a,
+            session: {
+              ...oldSession,
+              remoteBackendState: { version: 1, provider: 'demo', generation: 3, remoteSessionId: 'rs-3' },
+            },
+          });
+          expect(res).toEqual({ kind: 'not_applicable', reason: 'canonical Session was replaced' });
+          expect(a.ownsLease(key)).toBe(true);
+          expect(await store.readSessionLease(key)).toMatchObject({ ownerId: 'owner-a' });
+
+          const peerClaim = await claimDurableLarkActiveSession({
+            facade: b,
+            sessionKey: key,
+            expectedSessionId: successor.sessionId,
+            expectedLarkAppId: successor.larkAppId,
+          });
+          expect(peerClaim).toMatchObject({ kind: 'occupied', ownerId: 'owner-a' });
+        } finally {
+          a.terminate();
+          b.terminate();
+          await store.close();
+        }
+      });
+    });
+
+    it('keeps a same-session resumed lease when a delayed snapshot is followed by resume', async () => {
+      await withSqliteTempDir('botmux-remote-snap-resume-race-', async dir => {
+        const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 1_000 });
+        const makeFacade = (ownerId: string) => createDurableSessionFacade({
+          store,
+          ownerId,
+          leaseDurationMs: 10_000,
+          keepLeaseAlive: value => (value as { session?: { status?: string } })?.session?.status === 'active',
+        });
+        const a = makeFacade('owner-a');
+        const b = makeFacade('owner-b');
+        const key = 'om_root::cli_test';
+        try {
+          const oldSession = makeSession({
+            remoteBackendState: { version: 1, provider: 'demo', generation: 2, remoteSessionId: 'rs-2' },
+          });
+          await admitDurableLarkSession({ facade: a, message: makeMessage('om_old'), session: oldSession });
+          await commitDurableLarkBackgroundClose({
+            facade: a,
+            session: { ...oldSession, status: 'closed', closedAt: '2026-10-05T00:05:00.000Z' },
+            reason: 'takeover-close',
+          });
+
+          const readStarted = deferred<void>();
+          const releaseRead = deferred<void>();
+          const originalRead = store.readSession.bind(store);
+          let blockSnapshotRead = true;
+          vi.spyOn(store, 'readSession').mockImplementation(async requestedKey => {
+            if (blockSnapshotRead && requestedKey === key) {
+              blockSnapshotRead = false;
+              readStarted.resolve();
+              await releaseRead.promise;
+            }
+            return originalRead(requestedKey);
+          });
+          const snapshotPromise = commitDurableLarkRemoteSnapshot({ facade: a, session: oldSession });
+          await readStarted.promise;
+          const resumePromise = admitDurableLarkSession({
+            facade: a,
+            message: makeMessage('om_resume'),
+            session: makeSession(),
+          });
+          releaseRead.resolve();
+          const [snapshot, resume] = await Promise.all([snapshotPromise, resumePromise]);
+          expect(snapshot).toEqual({ kind: 'not_applicable', reason: 'canonical Session is not active' });
+          expect(resume.kind).toBe('committed');
+
+          const canonical = parseDurablePrimarySessionRecord((await store.readSession(key))!).session;
+          expect(canonical).toMatchObject({ sessionId: oldSession.sessionId, status: 'active' });
+          expect(a.ownsLease(key)).toBe(true);
+          const peerClaim = await claimDurableLarkActiveSession({
+            facade: b,
+            sessionKey: key,
+            expectedSessionId: oldSession.sessionId,
+            expectedLarkAppId: oldSession.larkAppId,
+          });
+          expect(peerClaim).toMatchObject({ kind: 'occupied', ownerId: 'owner-a' });
+        } finally {
+          vi.restoreAllMocks();
+          a.terminate();
+          b.terminate();
+          await store.close();
+        }
+      });
+    });
+
+    it('keeps a successor lease when its admission is queued behind a committed background close', async () => {
+      await expectCommittedCloseFollowedByActiveWriteToKeepLease(false);
+    });
+
+    it('keeps a resumed lease when it is queued behind a committed background close', async () => {
+      await expectCommittedCloseFollowedByActiveWriteToKeepLease(true);
+    });
+
+    it('withholds obsolete release after a successor write commits with an unknown outcome', async () => {
+      await withSqliteTempDir('botmux-unknown-successor-write-', async dir => {
+        const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 1_000 });
+        const makeFacade = (ownerId: string) => createDurableSessionFacade({
+          store,
+          ownerId,
+          leaseDurationMs: 10_000,
+          keepLeaseAlive: value => (value as { session?: { status?: string } })?.session?.status === 'active',
+        });
+        const a = makeFacade('owner-a');
+        const b = makeFacade('owner-b');
+        const key = 'om_root::cli_test';
+        try {
+          const oldSession = makeSession({
+            sessionId: 'session-old',
+            remoteBackendState: { version: 1, provider: 'demo', generation: 2, remoteSessionId: 'rs-2' },
+          });
+          await admitDurableLarkSession({ facade: a, message: makeMessage('om_old'), session: oldSession });
+          await commitDurableLarkSessionControl({
+            facade: a,
+            control: makeControl('ctrl-close-old', 'close', { sessionId: 'session-old' }),
+            session: { ...oldSession, status: 'closed', closedAt: '2026-10-05T00:05:00.000Z' },
+            result: { status: 'closed' },
+          });
+
+          const successor = makeSession({ sessionId: 'session-successor' });
+          const originalWrite = store.writeSession.bind(store);
+          let failSuccessorWrite = true;
+          vi.spyOn(store, 'writeSession').mockImplementation(async input => {
+            const result = await originalWrite(input);
+            const value = input.value as { session?: { sessionId?: string } };
+            if (failSuccessorWrite && value.session?.sessionId === 'session-successor') {
+              failSuccessorWrite = false;
+              throw new Error('provider outcome unknown after commit');
+            }
+            return result;
+          });
+          await expect(admitDurableLarkSession({
+            facade: a,
+            message: makeMessage('om_successor_unknown'),
+            session: successor,
+          })).rejects.toThrow('provider outcome unknown after commit');
+          expect(parseDurablePrimarySessionRecord((await store.readSession(key))!).session)
+            .toMatchObject({ sessionId: 'session-successor', status: 'active' });
+          expect(a.ownsLease(key)).toBe(true);
+
+          const snapshot = await commitDurableLarkRemoteSnapshot({ facade: a, session: oldSession });
+          expect(snapshot).toEqual({ kind: 'not_applicable', reason: 'canonical Session was replaced' });
+          expect(a.ownsLease(key)).toBe(true);
+          expect(await store.readSessionLease(key)).toMatchObject({ ownerId: 'owner-a' });
+          const peerClaim = await claimDurableLarkActiveSession({
+            facade: b,
+            sessionKey: key,
+            expectedSessionId: successor.sessionId,
+            expectedLarkAppId: successor.larkAppId,
+          });
+          expect(peerClaim).toMatchObject({ kind: 'occupied', ownerId: 'owner-a' });
+
+          const reconciled = await admitDurableLarkSession({
+            facade: a,
+            message: makeMessage('om_reconciled_successor'),
+            session: successor,
+          });
+          expect(reconciled.kind).toBe('committed');
+          await expect(a.releaseLease(key)).resolves.toBe(true);
+        } finally {
+          vi.restoreAllMocks();
           a.terminate();
           b.terminate();
           await store.close();
@@ -880,6 +1156,122 @@ describe('durable-session-primary hardening', () => {
       }
     });
 
+    it('settles a canonical-only pending confirmation for the current admission and writes it back', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner-canonical-current-effort' });
+      const key = 'om_root::cli_test';
+      const messageId = 'om_canonical_only_current';
+      try {
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: makeSession() });
+        await checkpointDurableLarkSession({
+          facade,
+          message: makeMessage(messageId),
+          session: makeSession({ codexEffortTaskConfirmations: [makeEffort(messageId)] }),
+        });
+
+        const staleLocal = makeSession();
+        const admitted = await admitDurableLarkSession({
+          facade,
+          message: makeMessage(messageId),
+          session: staleLocal,
+        });
+        expect(admitted.kind).toBe('committed');
+        const expected = [{ ...makeEffort(messageId), terminal: 'admitted' }];
+        expect(parseDurablePrimarySessionRecord(records.get(key)!).session.codexEffortTaskConfirmations)
+          .toEqual(expected);
+        expect(staleLocal.codexEffortTaskConfirmations).toEqual(expected);
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('materializes confirmation terminal state from an existing provider commit', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner-committed-confirmation-terminal' });
+      const key = 'om_root::cli_test';
+      const turnId = 'om_committed_but_nonterminal';
+      try {
+        await admitDurableLarkSession({
+          facade,
+          message: makeMessage('om_seed'),
+          session: makeSession({
+            codexEffortTaskConfirmations: [makeEffort(turnId)],
+            durablePrimaryInputCommits: [{
+              version: 1,
+              turnId,
+              workerGeneration: 3,
+              dispatchAttempt: 1,
+              committedAt: '2026-10-05T00:01:00.000Z',
+            }],
+          }),
+        });
+        const local = makeSession();
+        const checkpoint = await checkpointDurableLarkSession({
+          facade,
+          message: makeMessage('om_after_commit'),
+          session: local,
+        });
+        expect(checkpoint.kind).toBe('checkpointed');
+        const persisted = parseDurablePrimarySessionRecord(records.get(key)!).session;
+        expect(persisted.codexEffortTaskConfirmations).toEqual([{ ...makeEffort(turnId), terminal: 'admitted' }]);
+        expect(persisted.durablePrimaryInputCommits).toEqual([
+          expect.objectContaining({ turnId }),
+        ]);
+        expect(local.codexEffortTaskConfirmations).toEqual(persisted.codexEffortTaskConfirmations);
+        expect(local.durablePrimaryInputCommits).toEqual(persisted.durablePrimaryInputCommits);
+      } finally {
+        await facade.stop();
+      }
+    });
+
+    it('preserves provider commits reported while a checkpoint write is resolving', async () => {
+      const { store, records } = fakeStore();
+      const facade = createDurableSessionFacade({ store, ownerId: 'owner-late-provider-commit' });
+      const key = 'om_root::cli_test';
+      const lateProof = {
+        version: 1 as const,
+        turnId: 'om_late_provider_commit',
+        workerGeneration: 4,
+        dispatchAttempt: 2,
+        committedAt: '2026-10-05T00:02:00.000Z',
+      };
+      try {
+        await admitDurableLarkSession({ facade, message: makeMessage('om_seed'), session: makeSession() });
+        const local = makeSession();
+        const originalWrite = vi.mocked(store.writeSession).getMockImplementation()!;
+        let injected = false;
+        vi.mocked(store.writeSession).mockImplementation(async input => {
+          const result = await originalWrite(input);
+          if (!injected) {
+            injected = true;
+            local.durablePrimaryInputCommits = [lateProof];
+          }
+          return result;
+        });
+
+        const first = await checkpointDurableLarkSession({
+          facade,
+          message: makeMessage('om_before_late_commit'),
+          session: local,
+        });
+        expect(first.kind).toBe('checkpointed');
+        expect(injected).toBe(true);
+        expect(parseDurablePrimarySessionRecord(records.get(key)!).session.durablePrimaryInputCommits).toBeUndefined();
+        expect(local.durablePrimaryInputCommits).toEqual([lateProof]);
+
+        const second = await checkpointDurableLarkSession({
+          facade,
+          message: makeMessage('om_after_late_commit'),
+          session: local,
+        });
+        expect(second.kind).toBe('checkpointed');
+        expect(parseDurablePrimarySessionRecord(records.get(key)!).session.durablePrimaryInputCommits)
+          .toEqual([lateProof]);
+      } finally {
+        await facade.stop();
+      }
+    });
+
     it('counts canonical durablePrimaryInputCommits so already-committed effort tasks do not exhaust the 64-item pending cap', async () => {
       const { store, records } = fakeStore();
       const facade = createDurableSessionFacade({ store, ownerId: 'owner-effort-cap' });
@@ -912,6 +1304,22 @@ describe('durable-session-primary hardening', () => {
         expect(checkpoint.kind).toBe('checkpointed');
         const persisted = parseDurablePrimarySessionRecord(records.get(key)!).session;
         expect(persisted.codexEffortTaskConfirmations).toHaveLength(64);
+        expect(persisted.codexEffortTaskConfirmations?.some(item => item.messageId === 'om_committed_in_canonical')).toBe(false);
+        expect(persisted.durablePrimaryInputCommits).toEqual([
+          expect.objectContaining({ turnId: 'om_committed_in_canonical' }),
+        ]);
+        expect(localWithoutCommits.durablePrimaryInputCommits).toEqual(persisted.durablePrimaryInputCommits);
+
+        const admissionLocal = makeSession();
+        const admitted = await admitDurableLarkSession({
+          facade,
+          message: makeMessage('om_after_capacity_checkpoint'),
+          session: admissionLocal,
+        });
+        expect(admitted.kind).toBe('committed');
+        expect(admissionLocal.durablePrimaryInputCommits).toEqual(persisted.durablePrimaryInputCommits);
+        expect(parseDurablePrimarySessionRecord(records.get(key)!).session.durablePrimaryInputCommits)
+          .toEqual(persisted.durablePrimaryInputCommits);
       } finally {
         await facade.stop();
       }

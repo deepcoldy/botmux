@@ -140,10 +140,41 @@ function preserveRemoteBackendLineage(current: Session, next: Session): Session 
   return { ...next, remoteBackendState: current.remoteBackendState };
 }
 
+const DURABLE_PRIMARY_INPUT_COMMIT_LIMIT = 64;
+
+function mergeDurablePrimaryInputCommits(canonicalSession: Session, nextSession: Session): {
+  session: Session;
+  committedTurnIds: ReadonlySet<string>;
+} {
+  const commits: NonNullable<Session['durablePrimaryInputCommits']> = [];
+  const committedTurnIds = new Set<string>();
+  // Canonical proof wins a duplicate turnId: local appendDurablePrimaryInputCommit
+  // also treats an existing provider-commit proof as immutable.
+  for (const proof of [
+    ...(canonicalSession.durablePrimaryInputCommits ?? []),
+    ...(nextSession.durablePrimaryInputCommits ?? []),
+  ]) {
+    if (committedTurnIds.has(proof.turnId)) continue;
+    committedTurnIds.add(proof.turnId);
+    commits.push(proof);
+  }
+  const retained = commits.slice(-DURABLE_PRIMARY_INPUT_COMMIT_LIMIT);
+  return {
+    session: retained.length > 0
+      ? { ...nextSession, durablePrimaryInputCommits: retained }
+      : nextSession,
+    committedTurnIds,
+  };
+}
+
 function mergeEffortTaskConfirmations(canonicalSession: Session, nextSession: Session): Session {
+  const { session: sessionWithCommits, committedTurnIds } = mergeDurablePrimaryInputCommits(
+    canonicalSession,
+    nextSession,
+  );
   const canonicalItems = canonicalSession.codexEffortTaskConfirmations ?? [];
   const nextItems = nextSession.codexEffortTaskConfirmations ?? [];
-  if (canonicalItems.length === 0 && nextItems.length === 0) return nextSession;
+  if (canonicalItems.length === 0 && nextItems.length === 0) return sessionWithCommits;
   const confirmations = [...canonicalItems];
   for (const item of nextItems) {
     const index = confirmations.findIndex(saved => saved.messageId === item.messageId);
@@ -154,22 +185,80 @@ function mergeEffortTaskConfirmations(canonicalSession: Session, nextSession: Se
     if (index < 0) confirmations.push(item);
     else confirmations[index] = canonical?.terminal ? { ...item, terminal: canonical.terminal } : item;
   }
-  const committedTurnIds = new Set<string>([
-    ...(canonicalSession.durablePrimaryInputCommits ?? []).map(proof => proof.turnId),
-    ...(nextSession.durablePrimaryInputCommits ?? []).map(proof => proof.turnId),
-  ]);
-  const pending = confirmations.filter(item => !item.terminal && !committedTurnIds.has(item.messageId));
+  // A provider commit is stronger than the capacity-only confirmation metadata.
+  // Materialize its terminal state before either history is bounded so a pruned
+  // proof can never leave the same confirmation looking unsubmitted.
+  const completed = confirmations.map(item => !item.terminal && committedTurnIds.has(item.messageId)
+    ? { ...item, terminal: 'admitted' as const }
+    : item);
+  const pending = completed.filter(item => !item.terminal && !committedTurnIds.has(item.messageId));
   if (pending.length > 64) throw new Error('canonical pending effort task capacity is exhausted');
-  const terminal = confirmations.filter(item => !pending.includes(item));
+  const terminal = completed.filter(item => !pending.includes(item));
   const retained = [...(pending.length < 64 ? terminal.slice(-(64 - pending.length)) : []), ...pending];
   if (retained.length > 0) {
-    return { ...nextSession, codexEffortTaskConfirmations: retained };
+    return { ...sessionWithCommits, codexEffortTaskConfirmations: retained };
   }
-  if (nextSession.codexEffortTaskConfirmations !== undefined) {
-    const { codexEffortTaskConfirmations: _removed, ...rest } = nextSession;
+  if (sessionWithCommits.codexEffortTaskConfirmations !== undefined) {
+    const { codexEffortTaskConfirmations: _removed, ...rest } = sessionWithCommits;
     return rest;
   }
-  return nextSession;
+  return sessionWithCommits;
+}
+
+function settleCurrentAdmissionConfirmation(session: Session, messageId: string): Session {
+  const confirmations = session.codexEffortTaskConfirmations;
+  if (!confirmations?.some(item => item.messageId === messageId && !item.terminal)) return session;
+  return {
+    ...session,
+    codexEffortTaskConfirmations: confirmations.map(item => item.messageId === messageId && !item.terminal
+      ? { ...item, terminal: 'admitted' as const }
+      : item),
+  };
+}
+
+function synchronizeMergedEffortState(
+  target: Session,
+  persisted: Session,
+  initialCommitTurnIds: ReadonlySet<string>,
+): void {
+  if (persisted.codexEffortTaskConfirmations !== undefined) {
+    target.codexEffortTaskConfirmations = persisted.codexEffortTaskConfirmations;
+  } else if (target.codexEffortTaskConfirmations !== undefined) {
+    delete target.codexEffortTaskConfirmations;
+  }
+  const commits = [...(persisted.durablePrimaryInputCommits ?? [])];
+  const persistedTurnIds = new Set(commits.map(proof => proof.turnId));
+  // The provider may report a commit after the projection was frozen but before
+  // this write resolves. Preserve only those late proofs; do not resurrect the
+  // caller's older entries that canonical retention deliberately pruned.
+  for (const proof of target.durablePrimaryInputCommits ?? []) {
+    if (initialCommitTurnIds.has(proof.turnId) || persistedTurnIds.has(proof.turnId)) continue;
+    persistedTurnIds.add(proof.turnId);
+    commits.push(proof);
+  }
+  const retained = commits.slice(-DURABLE_PRIMARY_INPUT_COMMIT_LIMIT);
+  if (retained.length > 0) {
+    target.durablePrimaryInputCommits = retained;
+  } else if (target.durablePrimaryInputCommits !== undefined) {
+    delete target.durablePrimaryInputCommits;
+  }
+}
+
+async function releaseObsoleteSessionLease(
+  facade: DurableSessionFacade,
+  key: string,
+  sessionId: string,
+  canonicalRevision: number | null,
+): Promise<void> {
+  await facade.releaseLease(key, (lastCommittedSessionId, observedRevision) =>
+    // No successful primary write on this lane means a newly acquired lease,
+    // never a successor admitted by this facade. The observed revision binds
+    // cleanup to this operation: any later committed lifecycle, including a
+    // same-sessionId resume, makes the old release a no-op.
+    (lastCommittedSessionId === undefined || lastCommittedSessionId === sessionId)
+      && observedRevision !== undefined
+      && observedRevision === canonicalRevision,
+  ).catch(() => undefined);
 }
 
 function sameAdmission(
@@ -428,7 +517,11 @@ function mergePrimaryProjection(
             mergeEffortTaskConfirmations(parsed.session, nextSession),
           ),
         );
-        next = { ...next, session: cloneSession(mergedSession) };
+        const admittedSession = settleCurrentAdmissionConfirmation(
+          mergedSession,
+          next.admission.messageId,
+        );
+        next = { ...next, session: cloneSession(admittedSession) };
         previousAdmissions = parsed.admissions;
         previousControls = parsed.controls;
       } else if (parsed.session.status !== 'closed') {
@@ -623,6 +716,7 @@ class DurableRemoteSnapshotNotApplicable extends Error {
   constructor(
     message: string,
     readonly shouldReleaseLease: boolean,
+    readonly canonicalRevision: number | null,
   ) {
     super(message);
   }
@@ -662,19 +756,19 @@ export async function commitDurableLarkRemoteSnapshot(input: {
   try {
     written = await input.facade.writeExactFromCurrent(identity.sessionKey, current => {
       if (!current) {
-        throw new DurableRemoteSnapshotNotApplicable('canonical Session is missing', true);
+        throw new DurableRemoteSnapshotNotApplicable('canonical Session is missing', true, null);
       }
       const parsed = parseDurablePrimarySessionRecord(current);
       if (parsed.session.sessionId !== input.session.sessionId) {
-        throw new DurableRemoteSnapshotNotApplicable('canonical Session was replaced', true);
+        throw new DurableRemoteSnapshotNotApplicable('canonical Session was replaced', true, current.revision);
       }
       if (parsed.session.status !== 'active') {
-        throw new DurableRemoteSnapshotNotApplicable('canonical Session is not active', true);
+        throw new DurableRemoteSnapshotNotApplicable('canonical Session is not active', true, current.revision);
       }
       const prior = parsed.session.remoteBackendState?.generation;
       const next = local.remoteBackendState?.generation;
       if (typeof prior === 'number' && (typeof next !== 'number' || next < prior)) {
-        throw new DurableRemoteSnapshotNotApplicable('local remote lineage is behind the canonical record', false);
+        throw new DurableRemoteSnapshotNotApplicable('local remote lineage is behind the canonical record', false, current.revision);
       }
       const session: Session = { ...preserveContractCheckpoint(parsed.session, parsed.session) };
       if (local.remoteBackendState) session.remoteBackendState = local.remoteBackendState;
@@ -740,7 +834,12 @@ export async function commitDurableLarkRemoteSnapshot(input: {
   } catch (error) {
     if (error instanceof DurableRemoteSnapshotNotApplicable) {
       if (error.shouldReleaseLease) {
-        await input.facade.releaseLease(identity.sessionKey).catch(() => undefined);
+        await releaseObsoleteSessionLease(
+          input.facade,
+          identity.sessionKey,
+          input.session.sessionId,
+          error.canonicalRevision,
+        );
       }
       return { kind: 'not_applicable', reason: error.message };
     }
@@ -762,6 +861,7 @@ class DurableBackgroundCloseNotApplicable extends Error {
   constructor(
     message: string,
     readonly shouldReleaseLease: boolean,
+    readonly canonicalRevision: number | null,
   ) {
     super(message);
   }
@@ -816,20 +916,21 @@ export async function commitDurableLarkBackgroundClose(input: {
   try {
     written = await input.facade.writeExactFromCurrent(identity.sessionKey, current => {
       if (!current) {
-        throw new DurableBackgroundCloseNotApplicable('canonical Session is missing', true);
+        throw new DurableBackgroundCloseNotApplicable('canonical Session is missing', true, null);
       }
       const parsed = parseDurablePrimarySessionRecord(current);
       if (parsed.session.sessionId !== input.session.sessionId) {
-        throw new DurableBackgroundCloseNotApplicable('canonical Session was replaced', true);
+        throw new DurableBackgroundCloseNotApplicable('canonical Session was replaced', true, current.revision);
       }
       if (parsed.session.status !== 'active') {
-        throw new DurableBackgroundCloseNotApplicable('canonical Session is already closed', true);
+        throw new DurableBackgroundCloseNotApplicable('canonical Session is already closed', true, current.revision);
       }
       const merged = preserveContractCheckpoint(parsed.session, snapshot);
       if (merged.status !== 'closed') {
         throw new DurableBackgroundCloseNotApplicable(
           'canonical Session contract superseded background close',
           false,
+          current.revision,
         );
       }
       const controls = [
@@ -850,7 +951,12 @@ export async function commitDurableLarkBackgroundClose(input: {
   } catch (error) {
     if (error instanceof DurableBackgroundCloseNotApplicable) {
       if (error.shouldReleaseLease) {
-        await input.facade.releaseLease(identity.sessionKey).catch(() => undefined);
+        await releaseObsoleteSessionLease(
+          input.facade,
+          identity.sessionKey,
+          input.session.sessionId,
+          error.canonicalRevision,
+        );
       }
       return { kind: 'not_applicable', reason: error.message };
     }
@@ -860,7 +966,12 @@ export async function commitDurableLarkBackgroundClose(input: {
     if (written.coalescedCount !== 1) {
       throw new Error('durable background close was unexpectedly coalesced');
     }
-    await input.facade.releaseLease(identity.sessionKey).catch(() => undefined);
+    await releaseObsoleteSessionLease(
+      input.facade,
+      identity.sessionKey,
+      input.session.sessionId,
+      written.record.revision,
+    );
     return { kind: 'committed', record: written.record };
   }
   return written;
@@ -879,6 +990,9 @@ export async function checkpointDurableLarkSession(input: {
   assertCurrent?: () => void;
 }): Promise<DurableLarkSessionCheckpointResult> {
   input.assertCurrent?.();
+  const initialCommitTurnIds = new Set(
+    (input.session.durablePrimaryInputCommits ?? []).map(proof => proof.turnId),
+  );
   const sessionValue = cloneSession(input.session);
   const nextSession = sessionValue as unknown as Session;
   const messageAppId = boundedText(input.message.larkAppId, 'durable checkpoint larkAppId', 256);
@@ -910,7 +1024,8 @@ export async function checkpointDurableLarkSession(input: {
   if (written.coalescedCount !== 1) {
     throw new Error('durable pre-admission checkpoint was unexpectedly coalesced');
   }
-  input.session.codexEffortTaskConfirmations = parseDurablePrimarySessionRecord(written.record).session.codexEffortTaskConfirmations;
+  const persisted = parseDurablePrimarySessionRecord(written.record).session;
+  synchronizeMergedEffortState(input.session, persisted, initialCommitTurnIds);
   return { kind: 'checkpointed', lease: written.lease, record: written.record };
 }
 
@@ -926,6 +1041,9 @@ export async function admitDurableLarkSession(input: {
    * predecessor proof; revalidated inside this final fenced CAS builder. */
   requireProvenSuccessor?: boolean;
 }): Promise<DurableLarkSessionAdmissionResult> {
+  const initialCommitTurnIds = new Set(
+    (input.session.durablePrimaryInputCommits ?? []).map(proof => proof.turnId),
+  );
   const confirmation = input.session.codexEffortTaskConfirmations?.find(item => item.messageId === input.message.messageId);
   const snapshot = confirmation ? { ...input.session, codexEffortTaskConfirmations:
     input.session.codexEffortTaskConfirmations!.map(item => item === confirmation ? { ...item, terminal: 'admitted' as const } : item) } : input.session;
@@ -949,13 +1067,8 @@ export async function admitDurableLarkSession(input: {
     throw new Error('durable primary admission was unexpectedly coalesced');
   }
   if (confirmation) confirmation.terminal = 'admitted';
-  const persistedConfirmations = parseDurablePrimarySessionRecord(written.record)
-    .session.codexEffortTaskConfirmations;
-  if (persistedConfirmations !== undefined) {
-    input.session.codexEffortTaskConfirmations = persistedConfirmations;
-  } else if (input.session.codexEffortTaskConfirmations !== undefined) {
-    delete input.session.codexEffortTaskConfirmations;
-  }
+  const persisted = parseDurablePrimarySessionRecord(written.record).session;
+  synchronizeMergedEffortState(input.session, persisted, initialCommitTurnIds);
   return {
     kind: 'committed',
     receipt: durableLarkAdmissionReceipt({
