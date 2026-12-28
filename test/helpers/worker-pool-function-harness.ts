@@ -35,10 +35,17 @@ import { runtimeStartRefusal } from '../../src/services/runtime-reservation.js';
 import { cotMessageFinishStatus } from '../../src/im/lark/cot-message.js';
 import { resetStartingCardHealth } from '../../src/core/starting-card-health.js';
 import { isStructuredNoticeProtocolMessage } from '../../src/services/structured-notice-protocol.js';
+import { hasProvenHandoffActor, resolveFinalOutputHandoffActor } from '../../src/services/final-output-handoff-store.js';
 import { nativeFinalPublicationContent } from '../../src/services/output-delivery-journal.js';
 import { ProtectedResultStore } from '../../src/services/protected-result-store.js';
 import { protectedResultEgressPolicy, protectedResultReadPolicy } from '../../src/core/plugins/mcp/result-egress-policy.js';
 import { recordSubstituteRouteReply } from '../../src/services/substitute-route-audit.js';
+import {
+  botRoundTopicKey,
+  collectBotRoundActiveTurnIds,
+  recordBotRoundEffectiveReplyIfTracked,
+  releaseBotRoundAdmittedTurnIfTracked,
+} from '../../src/services/bot-round-guard.js';
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
@@ -177,6 +184,31 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'getDaemonBootId') return scope[key] ??= () => 'worker-pool-test-boot';
   if (key === 'controllerForSession') return controllerForSession;
   if (key === 'recordSubstituteRouteReply') return recordSubstituteRouteReply;
+  // Unattended bot-to-bot round accounting called beside recordSubstituteRouteReply
+  // inside sliced settlement/recovery/delivery closures; wire both the real
+  // module-local wrappers and their store helpers so fixtures execute production
+  // round tracking against their isolated dataDir (no-op when no DB exists).
+  if (key === 'recordBotRoundEffectiveReplyIfTracked') return recordBotRoundEffectiveReplyIfTracked;
+  if (key === 'releaseBotRoundAdmittedTurnIfTracked') return releaseBotRoundAdmittedTurnIfTracked;
+  if (key === 'botRoundBucketDrainHandler') return scope[key];
+  if (key === 'recordBotRoundEffectiveReply') {
+    return scope[key] ??= loadWorkerPoolFunction('recordBotRoundEffectiveReply', scope);
+  }
+  if (key === 'releaseBotRoundAdmittedTurn') {
+    return scope[key] ??= loadWorkerPoolFunction('releaseBotRoundAdmittedTurn', scope);
+  }
+  if (key === 'releaseClosedSessionBotRoundTurns') {
+    return scope[key] ??= loadWorkerPoolFunction('releaseClosedSessionBotRoundTurns', scope);
+  }
+  if (key === 'collectBotRoundActiveTurnIds') return collectBotRoundActiveTurnIds;
+  if (key === 'botRoundTopicKey') return botRoundTopicKey;
+  if (key === 'hasProvenHandoffActor') return hasProvenHandoffActor;
+  if (key === 'resolveFinalOutputHandoffActor') return resolveFinalOutputHandoffActor;
+  // Do NOT statically import `evaluateBotTalk` (or `bot-round-recovery.ts`) from
+  // `event-dispatcher.ts` here: that pulls `worker-pool.ts` and `verify-permissions.ts`
+  // into every sliced test file and breaks partial `vi.mock()` suites. Callers that
+  // exercise bot-actor permission checks inject `evaluateBotTalk` in `scope` (matching
+  // `evaluateTalk` and `canTalk`).
   // PR #5546 owner-identity final delivery: sliced deliverFinalOutput erases the
   // module imports, so wire the real decision/transport/error bindings. Fixtures
   // without substituteOwnerSession resolve to not_requested and never send.

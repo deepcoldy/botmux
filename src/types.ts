@@ -2861,6 +2861,10 @@ export interface FrozenSessionReplyContext {
   /** Actual authenticated inbound requester; distinct from the quoted author. */
   requesterOpenId?: string;
   requesterIsBot?: boolean;
+  /** Feishu-stamped bot app_id when `requesterIsBot === true` (used for frozen delivery talk re-checks). */
+  requesterAppId?: string;
+  /** Feishu-stamped bot union_id when `requesterIsBot === true` (used for frozen delivery talk re-checks). */
+  requesterUnionId?: string;
   sourceMessageId?: string;
   quoteTargetId?: string;
   replyTargetSenderOpenId?: string;

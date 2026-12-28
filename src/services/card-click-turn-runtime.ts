@@ -35,7 +35,7 @@ export interface CardClickTurnRuntimeDeps {
     memberUnionId?: string,
   ): { allowed: boolean; reason?: string };
   canOperate(larkAppId: string, chatId: string, openId: string, unionId?: string): boolean;
-  grantCommandRestriction(larkAppId: string, chatId: string, openId: string): { blocked: boolean };
+  grantCommandRestriction(larkAppId: string, chatId: string, openId: string, chatType?: 'group' | 'p2p'): { blocked: boolean };
   findSession(larkAppId: string, claims: CardClickTurnClaims): CardClickBoundSession | undefined;
   createSession(
     larkAppId: string,
@@ -124,7 +124,7 @@ export async function acceptCardClickTurn(
   const unionId = memberUnionId(input.operatorUnionId);
 
   const talk = deps.evaluateTalk(input.larkAppId, chatId, openId, chatType, unionId);
-  const grant = deps.grantCommandRestriction(input.larkAppId, chatId, openId);
+  const grant = deps.grantCommandRestriction(input.larkAppId, chatId, openId, chatType);
   const operate = deps.canOperate(input.larkAppId, chatId, openId, unionId);
   const admitted = admitCardClickSender({
     openId,
