@@ -1035,6 +1035,56 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     expect(summary.migrated).toEqual([]);
   });
 
+  it('persists blocked descriptor evidence so a later missing descriptor is not treated as core-gone', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'blocked-persist');
+    // Gateway exits on SIGTERM; the core is left alive.
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit' });
+    f.world.spawn(101, { start: 'c101', ppid: 100, onTerm: 'ignore' });
+    const descriptor = writeCoreDescriptor(conn.stateDir, 'local_blocked-persist', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+    const external = join(f.root, 'external-descriptor.json');
+    writeFileSync(external, readFileSync(descriptor, 'utf8'));
+    rmSync(descriptor);
+    symlinkSync(external, descriptor);
+    const jobPath = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+
+    const first = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(f.world.signals.filter(s => s.pid === 101)).toEqual([]);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(first.remaining).toEqual([conn.configId]);
+    // The blocked state is persisted, not left only in memory.
+    const journal = JSON.parse(readFileSync(jobPath, 'utf8'));
+    expect(journal.migration.coreBlocked).toBe(true);
+
+    // The anomalous descriptor is removed without stopping the core.
+    rmSync(descriptor);
+    const second = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(second.remaining).toEqual([conn.configId]);
+    expect(second.forgotten).toEqual([]);
+    expect(second.migrated).toEqual([]);
+
+    // Independent evidence (a valid descriptor naming the live core) resolves it.
+    writeCoreDescriptor(conn.stateDir, 'local_blocked-persist', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+    const third = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(false);
+    expect(existsSync(jobPath)).toBe(false);
+    // The journal carries journaledLive, so completing the live migration is
+    // reported as migrated rather than orphansStopped.
+    expect(third.migrated).toEqual([conn.configId]);
+    expect(third.orphansStopped).toEqual([]);
+  });
+
   it('keeps the job after graceful SIGTERM even when the gateway took its core down but the descriptor is blocked', async () => {
     const f = makeFixture();
     const conn = addConnection(f, 'live-graceful-blocked-descriptor');

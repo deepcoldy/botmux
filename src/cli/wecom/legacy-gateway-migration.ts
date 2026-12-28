@@ -189,6 +189,12 @@ interface LegacyJob {
    * still be alive: never forget the job until a later run can prove it gone.
    */
   journalUntrusted?: boolean;
+  /**
+   * A prior run found the core descriptor path/file blocked by a hardening
+   * check (symlink/non-file/oversize/illegal path) and could not verify a core.
+   * Once persisted, a later missing descriptor is not proof the core exited.
+   */
+  journalBlocked?: boolean;
 }
 
 interface Candidate {
@@ -371,6 +377,7 @@ function readLegacyJob(path: string, configId: string): LegacyJob | undefined {
   const coreBirth = migrationObject ? normalizeBirth(migrationObject.core) : undefined;
   const journaledCore = migration ? coreBirth : undefined;
   const journalUntrusted = corePresent && (!migrationValid || coreBirth === undefined);
+  const journalBlocked = migration?.coreBlocked === true;
   const createdAt = typeof parsed.createdAt === 'number' && Number.isFinite(parsed.createdAt) ? parsed.createdAt : undefined;
   return {
     raw: parsed,
@@ -378,6 +385,7 @@ function readLegacyJob(path: string, configId: string): LegacyJob | undefined {
     gateway,
     ...(journaledCore ? { journaledCore } : {}),
     ...(journalUntrusted ? { journalUntrusted: true } : {}),
+    ...(journalBlocked ? { journalBlocked: true } : {}),
     ...(migration && journaledCore && migration.orphan === true ? { journaledOrphan: true } : {}),
     ...(migration && migration.orphan !== true ? { journaledLive: true } : {}),
     ...(migration && migration.orphan !== true && migration.keptStopped === true ? { journaledKeptStopped: true } : {}),
@@ -604,6 +612,7 @@ function journal(candidate: Candidate, deps: LegacyGatewayMigrationDeps): void {
     ...(candidate.core ? { core: candidate.core } : {}),
     ...(candidate.orphan ? { orphan: true } : {}),
     ...(candidate.keepStopped ? { keptStopped: true } : {}),
+    ...(candidate.coreBlocked && !candidate.core ? { coreBlocked: true } : {}),
   };
   atomicWriteFileSync(candidate.path, serializeJournal(candidate, migration), {
     mode: 0o600,
@@ -998,6 +1007,13 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
     } else if (verdict.kind === 'unconfirmed') {
       candidate.unconfirmed = true;
       deps.warn(unconfirmedOrphanWarning(candidate.connection.memberName, verdict));
+    } else if (candidate.job.journalBlocked) {
+      // The descriptor was once blocked and has since disappeared. Its ENOENT
+      // cannot prove the core exited (it may have been removed externally), so
+      // do not silently forget the job: keep it for manual confirmation.
+      candidate.unconfirmed = true;
+      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：core 描述符此前未通过安全校验，现在又找不到它，无法证明 core 已退出；`
+        + '迁移记录保留，请人工确认该 core 进程后再清理，下一次 `botmux start` / `botmux restart` 会再检查。');
     }
   }
   const gatewayStop = await stopAll(live.map(candidate => candidate.gateway!), LEGACY_GATEWAY_STOP_GRACE_MS, deps);
