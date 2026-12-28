@@ -9,13 +9,18 @@
 
 import type { LarkMessage } from '../../types.js';
 import { localeForBot, t, type Locale } from '../../i18n/index.js';
-import { buildGroupsCard, buildProjectGroupRolesCard } from '../../im/lark/groups-card.js';
+import {
+  buildGroupsCard,
+  buildProjectGroupRolesCard,
+  formatThrownError,
+  groupsResponseFailureReason,
+} from '../../im/lark/groups-card.js';
 import { createDaemonClientFor } from '../../daemon-internal-client-wrapper.js';
 import { sendUserMessage as defaultSendUserMessage } from '../../im/lark/client.js';
 import type { DaemonClient } from '../../dashboard/daemon-internal-client.js';
-import type {
-  GroupsBotInput,
-  GroupsChatInput,
+import {
+  parseGroupsMatrix,
+  type GroupsMatrix,
 } from '../../dashboard/groups-card-model.js';
 import type { CommandHandlerDeps } from '../command-handler.js';
 
@@ -37,22 +42,27 @@ async function loadGlobalGroupsMatrix(
   larkAppId: string,
   locale: Locale,
   testDeps: DashboardGroupsCommandDeps,
-): Promise<{ chats: ReadonlyArray<GroupsChatInput>; bots: ReadonlyArray<GroupsBotInput> } | undefined> {
+): Promise<GroupsMatrix | undefined> {
   const client = (testDeps.createClient ?? createDaemonClientFor)(larkAppId);
   let snap;
   try {
     snap = await client.request({ method: 'GET', path: '/__daemon/groups-matrix?scope=global' });
-  } catch (e: any) {
-    await deps.sessionReply(rootId, t('card.dashboard.groups.list_failed', { reason: e?.message ?? String(e) }, locale), undefined, larkAppId);
+  } catch (e) {
+    await deps.sessionReply(rootId, t('card.dashboard.groups.list_failed', { reason: formatThrownError(e) }, locale), undefined, larkAppId);
     return undefined;
   }
   if (snap.status !== 200) {
-    const reason = String((snap.body as any)?.error ?? `http_${snap.status}`);
+    const reason = groupsResponseFailureReason(snap.body, snap.status);
     await deps.sessionReply(rootId, t('card.dashboard.groups.list_failed', { reason }, locale), undefined, larkAppId);
     return undefined;
   }
-  const body = (snap.body as { chats?: ReadonlyArray<GroupsChatInput>; bots?: ReadonlyArray<GroupsBotInput> }) ?? {};
-  return { chats: body.chats ?? [], bots: body.bots ?? [] };
+  const matrix = parseGroupsMatrix(snap.body);
+  if (!matrix) {
+    const reason = groupsResponseFailureReason(snap.body, snap.status);
+    await deps.sessionReply(rootId, t('card.dashboard.groups.list_failed', { reason }, locale), undefined, larkAppId);
+    return undefined;
+  }
+  return matrix;
 }
 
 export async function handleDashboardGroups(
@@ -86,10 +96,10 @@ export async function handleDashboardGroups(
       t('card.dashboard.groups.dm_sent', undefined, locale),
       undefined, larkAppId,
     );
-  } catch (e: any) {
+  } catch (e) {
     await deps.sessionReply(
       rootId,
-      t('card.dashboard.groups.dm_failed', { reason: e?.message ?? String(e) }, locale),
+      t('card.dashboard.groups.dm_failed', { reason: formatThrownError(e) }, locale),
       undefined, larkAppId,
     );
   }
