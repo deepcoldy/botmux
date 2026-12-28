@@ -27,6 +27,7 @@ import {
   selectSubmitActivityEvidence,
   settleDeferredSubmitConfirmation,
 } from '../src/services/submit-confirmation.js';
+import { diagnoseBackendSubmitFailure } from '../src/services/submit-failure-diagnosis.js';
 import { cancelSubmitFailureChainForTerminal } from '../src/services/submit-failure-chain.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
@@ -790,6 +791,105 @@ describe('#3748 Scenario 2: partial submission, short fingerprint, provisional s
     expect(h.queuedActivationReceipts.size()).toBe(1);
     expect(h.notifyMessages()).toHaveLength(1);
     expect(h.notifyMessages()[0].message).toBe('worker.activation_submit_unconfirmed');
+  });
+
+  it('cleans up a Claude local unknown-command rejection without a second timeout notice', async () => {
+    vi.useFakeTimers();
+    const screen = [
+      '● Earlier turn finished.',
+      '────────────────────────────────────────',
+      '∷ Unknown command: /worktree',
+      '∷ Args from unknown skill: /tmp/example-repo',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_unknown_command', content: '/worktree /tmp/example-repo' },
+    });
+    h.scope.captureBackendScreen = vi.fn(() => screen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    // Even fresh PTY activity must not postpone the decisive local rejection.
+    h.scope.submitActivityEvidenceSince = () => 'pty-output';
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()).toHaveLength(1);
+    expect(h.notifyMessages()[0].message).toBe('submitDiag.unknown_command');
+    expect(h.ackMessages()).toEqual([
+      expect.objectContaining({ type: 'queued_activation_submitted', activationToken: 'tok-act-001' }),
+    ]);
+    expect(h.queuedActivationReceipts.has('tok-act-001')).toBe(false);
+    expect(h.scope.dropFailedBridgeMark).toHaveBeenCalledWith(
+      expect.any(String),
+      undefined,
+      false,
+      true,
+    );
+
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.notifyMessages()).toHaveLength(1);
+  });
+
+  it('does not classify stale unknown-command history for a later queued /bar input', async () => {
+    vi.useFakeTimers();
+    const screen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_followup_bar', content: '/bar' },
+    });
+    // The session's opening write already happened in this worker generation.
+    h.scope.cliGenerationTurnWrites = 2;
+    h.scope.captureBackendScreen = vi.fn(() => screen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const messages = h.notifyMessages();
+    expect(messages).toHaveLength(1);
+    expect(messages[0].message).not.toBe('submitDiag.unknown_command');
+    expect(messages[0].message).toBe('worker.queued_submit_unconfirmed');
+  });
+
+  it('gives a specific screen diagnosis priority over the opening activation copy', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_opening', content: 'opening task' },
+    });
+    h.scope.cliGenerationTurnWrites = 0;
+    h.scope.diagnoseBackendSubmitFailure = vi.fn(() => ({
+      reason: 'logged_out',
+      evidence: 'screen',
+      matched: 'logged_out:waiting_for_login',
+    }));
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()[0].message).toBe('submitDiag.logged_out');
+  });
+
+  it('uses queued-message copy after an earlier turn even when the activation token is reused', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_followup', content: 'second task' },
+    });
+    h.scope.cliGenerationTurnWrites = 2;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()[0].message).toBe('worker.queued_submit_unconfirmed');
+    expect(h.notifyMessages()[0].message).not.toContain('首条消息');
+    expect(h.notifyMessages()[0].message).not.toContain('Opening message');
   });
 
   it('refuses to settle on Codex provisional task_started or 30-char prefix-only match or closed provisional terminal', async () => {

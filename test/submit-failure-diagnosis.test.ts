@@ -177,6 +177,170 @@ describe('diagnoseSubmitFailure 屏幕证据', () => {
   });
 });
 
+describe('Claude Code unknown slash command rejection', () => {
+  const claudeScreen = [
+    '● Previous turn completed.',
+    '────────────────────────────────────────',
+    '∷ Unknown command: /worktree',
+    '∷ Args from unknown skill: /root/example-repo',
+    '────────────────────────────────────────',
+    '❯ ',
+    '  bypass permissions on',
+  ].join('\n');
+
+  it('matches the current command in the visible tail and reports its name', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d).toEqual({
+      reason: 'unknown_command',
+      evidence: 'screen',
+      matched: 'unknown_command:claude_code',
+      command: '/worktree',
+    });
+  });
+
+  it('accepts leading whitespace before the slash command', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: '  /worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/worktree');
+  });
+
+  it('ignores foreign-bot and quote metadata prefixes before the command', () => {
+    for (const prefix of [
+      '[来自 协作 Bot 的 @mention]\n@Claude\n',
+      '[用户引用了消息 用 botmux quoted om_example 查看]\n',
+    ]) {
+      const d = diagnoseSubmitFailure({
+        screenText: claudeScreen,
+        cliId: 'claude-code',
+        submittedInput: `${prefix}/worktree /root/example-repo`,
+        nowMs: NOW,
+      });
+      expect(d.reason).toBe('unknown_command');
+      expect(d.command).toBe('/worktree');
+    }
+  });
+
+  it('does not accept a slash command quoted later in ordinary prose', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: 'please inspect /worktree later',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not use an older rejection when newer command output follows it', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '● Later command ran successfully',
+      '  workspace ready',
+      '────────────────────────────────────────',
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match an old unknown command when the current input is plain text', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: 'please summarize the result',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+    expect(d.command).toBeUndefined();
+  });
+
+  it('does not match an old command when the current slash command differs', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'claude-code',
+      submittedInput: '/bar',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('does not match a rejection scrolled outside the visible tail', () => {
+    const history = Array.from({ length: 40 }, (_, i) => `older transcript line ${i}`);
+    const screenText = [
+      ...history,
+      'Unknown command: /old-command',
+      ...Array.from({ length: 25 }, (_, i) => `recent output line ${i}`),
+      '❯ ',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/old-command',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('ignores the Claude rule for other CLIs', () => {
+    const d = diagnoseSubmitFailure({
+      screenText: claudeScreen,
+      cliId: 'codex',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('prefers a draft still held by the composer over a historical rejection', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '❯ /worktree /root/example-repo',
+      '────────────────────────────────────────',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /root/example-repo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('draft_parked');
+  });
+
+  it('renders zh/en copy with command and preview', () => {
+    const zh = t('submitDiag.unknown_command', {
+      cliName: 'Claude Code',
+      command: '/worktree',
+      preview: '/worktree /root/example-repo',
+    }, 'zh');
+    const en = t('submitDiag.unknown_command', {
+      cliName: 'Claude Code',
+      command: '/worktree',
+      preview: '/worktree /root/example-repo',
+    }, 'en');
+    expect(zh).toContain('/worktree');
+    expect(zh).toContain('/help');
+    expect(en).toContain('/worktree');
+    expect(en).toContain('/help');
+    expect(en).not.toMatch(/[一-鿿]/);
+  });
+});
+
 describe('diagnoseSubmitFailure still_active 活跃度', () => {
   it('19s 前有活动 → still_active（默认窗口 20s）', () => {
     const d = diagnoseSubmitFailure({
@@ -251,6 +415,7 @@ const DIAG_KEYS = [
   'submitDiag.draft_parked',
   'submitDiag.draft_parked_held',
   'submitDiag.session_locked',
+  'submitDiag.unknown_command',
 ] as const;
 
 describe('submitDiag i18n 文案接缝', () => {
@@ -555,6 +720,12 @@ describe('shouldWaitThroughBusyTurn', () => {
   it('never extends over a recognised session writer lock', () => {
     expect(shouldWaitThroughBusyTurn({
       busy: true, diagnosisReason: 'session_locked', waitsSoFar: 0,
+    })).toBe(false);
+  });
+
+  it('never extends over a locally rejected unknown command', () => {
+    expect(shouldWaitThroughBusyTurn({
+      busy: true, diagnosisReason: 'unknown_command', waitsSoFar: 0,
     })).toBe(false);
   });
 

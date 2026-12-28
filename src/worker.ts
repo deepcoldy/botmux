@@ -44399,6 +44399,25 @@ function scheduleSubmitFailureNotify(
   const firstGenerationWriteAtSchedule = cliGenerationTurnWrites === 1;
   const evidenceTurnId = turnIdentity?.turnId ?? bridgeTurnId;
   const allowStandaloneSendMarker = cliGenerationTurnWrites <= 1;
+  // queuedActivationToken identifies the daemon's current queued head, not
+  // necessarily the session's opening message: after the first turn completes,
+  // promoting the next tail mints a fresh token. Prefer the token/turn identity
+  // from this spawn, with the generation write count covering an empty-start
+  // worker whose first message arrives over IPC.
+  const isInitActivationToken = !!lastInitConfig?.queuedActivationToken
+    && turnIdentity?.queuedActivationToken === lastInitConfig.queuedActivationToken;
+  const isInitTurnIdentity = !!lastInitConfig?.turnId
+    && turnIdentity?.turnId === lastInitConfig.turnId;
+  const isOpeningActivationTurn = !!turnIdentity?.queuedActivationToken
+    && !lastInitConfig?.resume
+    && !lastInitConfig?.adoptMode
+    && (
+      isInitActivationToken
+      || isInitTurnIdentity
+      || !!options?.argvStartGate
+      || (firstGenerationWriteAtSchedule && !lastInitConfig?.prompt?.trim())
+    );
+  const activationTurnHasReceiptTarget = !!recheck || !!evidenceTurnId;
   // A successful botmux send can precede writeInput's submitted:false return.
   // Anchor to the literal write, not to the end of adapter receipt polling.
   const activityBaselineMs = inputDeliveryEvidence.writeStartedAtMs({
@@ -44568,6 +44587,70 @@ function scheduleSubmitFailureNotify(
       log(`Deferred recheck threw (${err?.message ?? err}); falling through to warning.`);
     }
     const { action, cliSessionId } = settlement;
+    // Classify the visible screen before the weak-activity/busy wait branches:
+    // a local slash-command rejection is decisive evidence and must not be
+    // delayed by repeated "CLI is still active" rechecks.
+    let submitDiagnosisScreen = '';
+    if (effectiveBackendType !== 'zmx') {
+      try {
+        submitDiagnosisScreen = backend
+          ? captureBackendScreen(backend, { preserveFormatting: lastInitConfig?.cliId === 'traex' })
+          : (lastAnalyzerSnapshot || renderer?.rawSnapshot() || '');
+      } catch { submitDiagnosisScreen = ''; }
+    }
+    const submitDiagnosis = diagnoseBackendSubmitFailure({
+      backendType: effectiveBackendType,
+      capturedScreenText: submitDiagnosisScreen,
+      cliId: lastInitConfig?.cliId,
+      submittedInput: msg,
+      lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
+        ? 0 : lastPtyActivityAtMs,
+    });
+    const strongSuccessEvidence = action.kind === 'suppress-active'
+      && (action.evidence === 'structured-transcript' || action.evidence === 'botmux-send');
+    if (submitDiagnosis.reason === 'unknown_command'
+      && action.kind !== 'suppress-confirmed'
+      && !strongSuccessEvidence) {
+      // The CLI rejected the slash command locally and will not append a normal
+      // user record. Do not retain the receipt mark or wait through the generic
+      // confirmation window: settle the exact activation/bridge ownership and
+      // let the queued head advance immediately.
+      log(`Submit failure diagnosis: ${submitDiagnosis.reason} (${submitDiagnosis.evidence}, command=${submitDiagnosis.command}) preview="${preview}"`);
+      submitFailureChains.cancel(chainKey);
+      if (retainQuarantinedReceipt && quarantineAtSchedule) {
+        releaseInputDeliveryQuarantine(quarantineAtSchedule, 'unknown slash command rejected locally', { redriveTerminal: true });
+      }
+      dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt, false, true);
+      redriveRejectedStructuredReady();
+      if (turnIdentity?.queuedActivationToken) {
+        unconfirmedQueuedActivations.delete(turnIdentity.queuedActivationToken);
+        acknowledgeQueuedActivationToken(turnIdentity.queuedActivationToken);
+      }
+      if (turnIdentity?.turnId && turnIdentity.dispatchAttempt !== undefined) {
+        emitTurnTerminal(
+          turnIdentity.turnId,
+          'failed',
+          'submit_unknown_command',
+          turnIdentity.dispatchAttempt,
+        );
+      }
+      if (turnIdentity?.dispatchAttempt === undefined) {
+        send({
+          type: 'user_notify',
+          kind: 'input_not_submitted',
+          turnId: turnIdentity?.turnId ?? currentBotmuxTurnId,
+          message: t('submitDiag.unknown_command', {
+            cliName: cliName(),
+            command: submitDiagnosis.command ?? '',
+            preview,
+          }),
+        });
+      }
+      void Promise.resolve().then(() => flushPending()).catch(err => {
+        log(`Flush after unknown-command rejection failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
 
     switch (action.kind) {
       case 'suppress-confirmed':
@@ -44765,24 +44848,6 @@ function scheduleSubmitFailureNotify(
         break;
     }
 
-    // 发卡前现场分类（submitDiag）：ZMX 屏幕历史非权威，不读屏；其余用当前
-    // viewport + PTY 活跃度分类。纯判定见 services/submit-failure-diagnosis.ts。
-    let submitDiagnosisScreen = '';
-    if (effectiveBackendType !== 'zmx') {
-      try {
-        submitDiagnosisScreen = backend
-          ? captureBackendScreen(backend, { preserveFormatting: lastInitConfig?.cliId === 'traex' })
-          : (lastAnalyzerSnapshot || renderer?.rawSnapshot() || '');
-      } catch { submitDiagnosisScreen = ''; }
-    }
-    const submitDiagnosis = diagnoseBackendSubmitFailure({
-      backendType: effectiveBackendType,
-      capturedScreenText: submitDiagnosisScreen,
-      cliId: lastInitConfig?.cliId,
-      submittedInput: msg,
-      lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
-        ? 0 : lastPtyActivityAtMs,
-    });
     // A retained (quarantined) draft can stop being submittable without any
     // receipt: the user cleared it in the Web terminal, or typed and sent
     // something else. Once two rechecks in a row (20s apart, receipt still
@@ -45199,18 +45264,20 @@ function scheduleSubmitFailureNotify(
         message: t(
           effectiveBackendType === 'zmx'
             ? 'worker.submit_unconfirmed_zmx'
-            : turnIdentity?.queuedActivationToken && (recheck || evidenceTurnId)
-              ? 'worker.activation_submit_unconfirmed'
-              : submitDiagnosis.reason === 'logged_out'
-                ? 'submitDiag.logged_out'
-                : submitDiagnosis.reason === 'session_locked'
-                  ? 'submitDiag.session_locked'
-                  : submitDiagnosis.reason === 'interactive_menu'
-                    ? 'submitDiag.interactive_menu'
-                    : submitDiagnosis.reason === 'draft_parked'
-                      // Later input is held behind this exact draft: say so.
-                      ? (quarantineAtSchedule && !pendingInputGone ? 'submitDiag.draft_parked_held' : 'submitDiag.draft_parked')
-                      : 'worker.submit_unconfirmed',
+            : submitDiagnosis.reason === 'logged_out'
+              ? 'submitDiag.logged_out'
+              : submitDiagnosis.reason === 'session_locked'
+                ? 'submitDiag.session_locked'
+                : submitDiagnosis.reason === 'interactive_menu'
+                  ? 'submitDiag.interactive_menu'
+                  : submitDiagnosis.reason === 'draft_parked'
+                    // Later input is held behind this exact draft: say so.
+                    ? (quarantineAtSchedule && !pendingInputGone ? 'submitDiag.draft_parked_held' : 'submitDiag.draft_parked')
+                    : isOpeningActivationTurn && activationTurnHasReceiptTarget
+                      ? 'worker.activation_submit_unconfirmed'
+                      : turnIdentity?.queuedActivationToken && activationTurnHasReceiptTarget
+                        ? 'worker.queued_submit_unconfirmed'
+                        : 'worker.submit_unconfirmed',
           {
             cliName: cliName(),
             secs: Math.round(SUBMIT_DEFERRED_RECHECK_MS / 1000),

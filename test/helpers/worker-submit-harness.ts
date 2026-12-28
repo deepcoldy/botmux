@@ -121,6 +121,7 @@ export function workerSubmitHarness() {
     queuedActivationReceipts,
     expireHeldInputBeforeReceivedTurn: vi.fn(),
     inputDeliveryEvidence, submitFailureChains, SUBMIT_DEFERRED_RECHECK_MS: 20_000,
+    unconfirmedQueuedActivations: new Map<string, unknown>(),
     screenMayShowCredential, diagnoseSubmitFailure,
     SUBMIT_DEFERRED_RECHECK_MAX_ATTEMPTS: 2, unscopedSubmitFailureChainSequence: 0,
     combineSubmitCurrentFences,

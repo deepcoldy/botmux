@@ -10,6 +10,7 @@
  */
 import { stripAnsiScreenText } from '../utils/idle-detector.js';
 import { doubaoComposerState } from '../adapters/cli/doubao-screen.js';
+import { extractMessageContentForFingerprint } from '../adapters/cli/claude-code.js';
 import { classifyStuckPage } from '../utils/stuck-detector.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from './claude-transcript.js';
 import { parseTestMsEnv } from '../utils/timing.js';
@@ -19,6 +20,7 @@ export type SubmitFailureDiagnosisReason =
   | 'interactive_menu'  // 菜单/迁移/hooks review/确认框等键盘选择界面
   | 'session_locked'
   | 'draft_parked'      // 正文停在 composer，尚未提交
+  | 'unknown_command'    // Claude Code 本地拒绝了本轮斜杠命令
   | 'still_active'      // CLI 仍有持续活动证据（弱证据，只用于有限度静默，不用于下结论）
   | 'unknown';
 
@@ -28,6 +30,8 @@ export interface SubmitFailureDiagnosis {
   evidence: 'screen' | 'activity' | 'none';
   /** 命中的规则稳定 id（用于日志，禁止回传屏幕原文） */
   matched?: string;
+  /** unknown_command 命中的命令名，例如 `/help` */
+  command?: string;
 }
 
 export interface SubmitFailureDiagnosisInput {
@@ -84,6 +88,69 @@ const DRAFT_PARKED_RULES: readonly ScreenRule[] = [
   // 真机反馈：3882 字停在 [Pasted Content N chars]
   { id: 'draft_parked:pasted_content', re: /\[\s*pasted content\s+\d+\s+chars?\s*\]/i },
 ];
+
+const CLAUDE_SUBMITTED_SLASH_COMMAND_RE = /^(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$)/;
+const CLAUDE_LEADING_MENTION_RE = /^(?:@[^\s@]+(?:\s+|$))+/;
+const CLAUDE_UNKNOWN_COMMAND_RE = /Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)/i;
+const CLAUDE_SCREEN_RULE_RE = /^\s*[─━═╌-]{3,}\s*$/;
+// The rejection is painted in the transcript region immediately above the
+// composer. Searching only the viewport tail prevents a command from an older
+// scrolled-up turn from being attributed to the current submission.
+const CLAUDE_UNKNOWN_COMMAND_TAIL_LINES = 24;
+
+function firstSubmittedClaudeSlashCommand(submittedInput: string): string | undefined {
+  const content = extractMessageContentForFingerprint(submittedInput, { unwrapPastedContent: false });
+  for (const rawLine of content.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line) continue;
+    // Foreign-bot handoffs can place an @mention on its own line or directly
+    // before the real slash command.
+    line = line.replace(CLAUDE_LEADING_MENTION_RE, '').trim();
+    if (!line) continue;
+    const match = CLAUDE_SUBMITTED_SLASH_COMMAND_RE.exec(line);
+    return match?.[1];
+  }
+  return undefined;
+}
+
+/** The latest rejection must still be the last transcript block above the
+ *  composer: a later successful command/output means the old error is history. */
+function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number): boolean {
+  for (let i = matchIndex + 1; i < rows.length; i += 1) {
+    const row = rows[i].trim();
+    if (!row) continue;
+    if (CLAUDE_SCREEN_RULE_RE.test(row)) continue;
+    if (row.startsWith('∷') || row.startsWith(' Args from unknown skill:')) continue;
+    if (/^❯/.test(row)) return true;
+    return false;
+  }
+  return true;
+}
+
+/** Claude Code rejects an unknown slash command locally without adding the
+ *  normal user record to the transcript. Match only the latest rejection in
+ *  the visible tail and require it to name the command actually submitted. */
+function claudeUnknownCommandMatch(
+  screen: string,
+  submittedInput: string | undefined,
+): string | undefined {
+  if (!submittedInput) return undefined;
+  const command = firstSubmittedClaudeSlashCommand(submittedInput);
+  if (!command) return undefined;
+  const rows = screen.split(/\r?\n/);
+  const tailStart = Math.max(0, rows.length - CLAUDE_UNKNOWN_COMMAND_TAIL_LINES);
+  let latestIndex = -1;
+  let latestCommand: string | undefined;
+  for (let i = tailStart; i < rows.length; i += 1) {
+    const match = CLAUDE_UNKNOWN_COMMAND_RE.exec(rows[i]);
+    if (match) {
+      latestIndex = i;
+      latestCommand = match[1];
+    }
+  }
+  if (latestCommand !== command || latestIndex < 0) return undefined;
+  return rejectionIsAtComposerTail(rows, latestIndex) ? command : undefined;
+}
 
 function matchScreenRule(rules: readonly ScreenRule[], screen: string): string | undefined {
   for (const rule of rules) {
@@ -176,6 +243,17 @@ export function diagnoseSubmitFailure(input: SubmitFailureDiagnosisInput): Submi
   // Doubao keeps a draft whose Enter it refused in its `❯` composer box.
   if (input.cliId === 'doubao' && doubaoComposerState(screen) === 'draft') {
     return { reason: 'draft_parked', evidence: 'screen', matched: 'draft_parked:doubao_composer' };
+  }
+  if (input.cliId === 'claude-code') {
+    const unknownCommand = claudeUnknownCommandMatch(screen, input.submittedInput);
+    if (unknownCommand) {
+      return {
+        reason: 'unknown_command',
+        evidence: 'screen',
+        matched: 'unknown_command:claude_code',
+        command: unknownCommand,
+      };
+    }
   }
 
   const nowMs = input.nowMs ?? Date.now();
@@ -348,6 +426,7 @@ export function shouldWaitThroughBusyTurn(state: {
   if (state.diagnosisReason === 'logged_out') return false;
   if (state.diagnosisReason === 'interactive_menu') return false;
   if (state.diagnosisReason === 'session_locked') return false;
+  if (state.diagnosisReason === 'unknown_command') return false;
   return state.waitsSoFar < (state.maxWaits ?? SUBMIT_BUSY_TURN_MAX_WAITS);
 }
 
