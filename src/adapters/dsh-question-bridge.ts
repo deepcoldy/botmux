@@ -180,12 +180,14 @@ function runHook(payload, signal) {
       resolve({ ok: false, reason: 'payload-serialize-error', detail: String(error && error.message || error) });
       return;
     }
-    if (Buffer.byteLength(input, 'utf8') > MAX_STDIN_BYTES) {
-      resolve({ ok: false, reason: 'stdin-overflow', detail: 'botmux hook stdin exceeded 1MiB' });
-      return;
-    }
+    // Cancellation must win over payload-size rejection: an already-aborted
+    // request reports ASK_ABORTED even if its serialized body is oversized.
     if (signal && signal.aborted) {
       resolve({ ok: false, reason: 'aborted', detail: 'ask_user_question was aborted' });
+      return;
+    }
+    if (Buffer.byteLength(input, 'utf8') > MAX_STDIN_BYTES) {
+      resolve({ ok: false, reason: 'stdin-overflow', detail: 'botmux hook stdin exceeded 1MiB' });
       return;
     }
     const effectiveTimeoutMs = timeoutMs();
@@ -542,13 +544,38 @@ function isValidBotmuxSessionId(value) {
     && !value.includes('..');
 }
 
+/** Read at most expectedSize+1 bytes from an fd whose size was just fstat'd.
+ *  A short read means the file was truncated after fstat; reading the extra
+ *  byte means it grew afterwards. Either mismatch fails closed, so a
+ *  concurrent writer cannot pull more than the size cap into memory or
+ *  JSON.parse. */
+function readBoundedJsonFd(fd, expectedSize) {
+  if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0
+    || expectedSize > BOTMUX_MAX_STATUS_JSON_BYTES) {
+    return undefined;
+  }
+  const buffer = Buffer.allocUnsafe(expectedSize + 1);
+  let bytesRead;
+  try {
+    bytesRead = readSync(fd, buffer, 0, expectedSize + 1, 0);
+  } catch {
+    return undefined;
+  }
+  if (bytesRead !== expectedSize) return undefined;
+  try {
+    return JSON.parse(buffer.toString('utf8', 0, bytesRead));
+  } catch {
+    return undefined;
+  }
+}
+
 function readBoundedRegularJsonFile(filePath) {
   let fd;
   try {
     fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size > BOTMUX_MAX_STATUS_JSON_BYTES) return undefined;
-    return JSON.parse(readFileSync(fd, 'utf8'));
+    if (!st.isFile()) return undefined;
+    return readBoundedJsonFd(fd, st.size);
   } catch {
     return undefined;
   } finally {
@@ -931,12 +958,13 @@ function installBotmuxStatusChannel(ctx) {
 function buildDshTuiWrapperPlugin(parts: HookCommandParts, originalDshTuiUrl: string): string {
   return `// botmux generated dsh-tui question wrapper v${BRIDGE_VERSION}
 import { spawn } from 'node:child_process';
-import { closeSync, constants, fstatSync, ftruncateSync, openSync, readFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, ftruncateSync, openSync, readSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import * as original from ${jsonLiteral(originalDshTuiUrl)};
 ${buildRuntimeBridgeSnippet(parts, 'dsh-tui')}
 ${buildDshTuiStatusSnippet()}
+export { readBoundedJsonFd };
 export const name = original.name;
 export const inject = original.inject;
 export const Config = original.Config;

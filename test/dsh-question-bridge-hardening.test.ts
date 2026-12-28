@@ -1,12 +1,18 @@
 import { type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
+  appendFileSync,
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -863,4 +869,77 @@ export async function apply(ctx) {
       delete (globalThis as any).__thirdPartyDuringApply;
     }
   }, 20_000);
+});
+
+describe('dsh-question-bridge hardening: bounded JSON reads and abort ordering', () => {
+  async function loadTuiWrapper(salt: string) {
+    const home = tmp();
+    const profile = makeDshTuiProfile(home);
+    process.env.BOTMUX_SESSION_ID = 'sess-bounded-json';
+    process.env.BOTMUX_CHAT_ID = 'oc_bounded';
+    process.env.BOTMUX_LARK_APP_ID = 'cli_bounded';
+    const patch = ensureDshQuestionBridgePatch({
+      cliId: 'dsh-tui',
+      homeDir: home,
+      dshTuiProfileDir: profile,
+      hookCommand: { cmd: '/bin/true', args: [] },
+      buildSalt: salt,
+    })!;
+    const mod = await import(`${pathToFileURL(patch.pluginPath).href}?case=${salt}`);
+    return { home, mod };
+  }
+
+  it('rejects growth/truncation after fstat and enforces the size cap', async () => {
+    const { home, mod } = await loadTuiWrapper('bounded-json-race');
+    expect(typeof mod.readBoundedJsonFd).toBe('function');
+    const file = join(home, 'servers.json');
+    const valid = JSON.stringify([{ pid: 1, sessionId: 's', startedAt: Date.now() }]);
+    writeFileSync(file, valid);
+
+    let fd = openSync(file, constants.O_RDONLY);
+    let size = fstatSync(fd).size;
+    expect(mod.readBoundedJsonFd(fd, size)).toEqual([
+      { pid: 1, sessionId: 's', startedAt: expect.any(Number) },
+    ]);
+    closeSync(fd);
+
+    // Growth between fstat and read: the extra byte changes bytesRead vs size.
+    fd = openSync(file, constants.O_RDONLY);
+    size = fstatSync(fd).size;
+    appendFileSync(file, ' '.repeat(4 * 1024 * 1024));
+    expect(mod.readBoundedJsonFd(fd, size)).toBeUndefined();
+    closeSync(fd);
+
+    // Truncation after fstat: a short read must fail closed.
+    fd = openSync(file, constants.O_RDONLY);
+    size = fstatSync(fd).size;
+    truncateSync(file, Math.max(1, Math.floor(size / 2)));
+    expect(mod.readBoundedJsonFd(fd, size)).toBeUndefined();
+    closeSync(fd);
+
+    // An advertised size above the cap is rejected before allocating.
+    fd = openSync(file, constants.O_RDONLY);
+    expect(mod.readBoundedJsonFd(fd, 256 * 1024 + 1)).toBeUndefined();
+    closeSync(fd);
+  });
+
+  it('reports aborted before stdin-overflow for an already cancelled request', async () => {
+    const home = tmp();
+    const hook = makeHookScript(home, 'never.mjs', 'setInterval(() => {}, 1000);');
+    const listener = await loadOfficialListener(
+      home,
+      { cmd: process.execPath, args: [hook] },
+      'abort-order',
+    );
+    const request = {
+      signal: AbortSignal.abort(),
+      questions: [{
+        id: 'q',
+        question: 'Q?',
+        detail: 'd'.repeat(1024 * 1024 + 64),
+        options: [{ label: 'A' }, { label: 'B' }],
+      }],
+    };
+    await expect(listener(request, async () => ({ answers: [] }))).rejects.toThrow(/aborted/);
+  });
 });
