@@ -321,7 +321,7 @@ exec /bin/git "$@"
     const claim = join(tempRoot, '.repo-wt-committed.botmux-rollback-test');
     execFileSync('git', ['-C', repo, 'worktree', 'move', prepared.creation.path, claim]);
     setBotmuxWorktreeRollback(dataDir, prepared.creation.path, {
-      claim, repo, branch: prepared.creation.branch, identity: prepared.identity, phase: 'deleting', updatedAt: Date.now(),
+      claim, repo, branch: prepared.creation.branch, identity: prepared.identity, phase: 'admin-removed', updatedAt: Date.now(),
     });
     await removeCleanWorktree(repo, claim);
 
@@ -334,7 +334,8 @@ exec /bin/git "$@"
     const repo = join(tempRoot, 'repo');
     execFileSync('git', ['init', '-b', 'master', repo]);
     writeFileSync(join(repo, '.gitignore'), '*.local\n');
-    execFileSync('git', ['-C', repo, 'add', '.gitignore']);
+    writeFileSync(join(repo, 'tracked.txt'), 'original tracked bytes\n');
+    execFileSync('git', ['-C', repo, 'add', '.gitignore', 'tracked.txt']);
     execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'init']);
     const dataDir = join(tempRoot, 'data');
     vi.stubEnv('SESSION_DATA_DIR', dataDir);
@@ -364,9 +365,73 @@ exec /bin/git "$@"
     const claim = readFileSync(log, 'utf8').trim();
     expect(existsSync(saved)).toBe(true);
     expect(await readWorktreeCurrentBranch(saved)).toBe('wt/original');
+    expect(readFileSync(join(saved, 'tracked.txt'), 'utf8')).toBe('original tracked bytes\n');
+    expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).not.toContain('prunable');
     expect(existsSync(claim)).toBe(true);
     expect(existsSync(join(claim, 'human.local'))).toBe(true);
     expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback).toBeDefined();
+  });
+
+  it('preserves tracked and untracked writes made at the last Git wait', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    writeFileSync(join(repo, 'tracked.txt'), 'original bytes\n');
+    execFileSync('git', ['-C', repo, 'add', 'tracked.txt']);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'init']);
+    const dataDir = join(tempRoot, 'data');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    const bin = join(tempRoot, 'bin');
+    mkdirSync(bin);
+    const wrapper = join(bin, 'git');
+    writeFileSync(wrapper, `#!/bin/bash
+set -u
+if [[ "\${1:-}" == "submodule" && "$PWD" == *botmux-rollback-* ]]; then
+  printf 'human new file\\n' > "$PWD/human-after-status.txt"
+  printf 'human tracked append\\n' >> "$PWD/tracked.txt"
+fi
+exec /bin/git "$@"
+`);
+    chmodSync(wrapper, 0o755);
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    const outcome = await rollbackCreateGroupWorktree(prepared);
+    expect(outcome.removed).toBe(false);
+    expect(existsSync(prepared.creation.path)).toBe(true);
+    expect(readFileSync(join(prepared.creation.path, 'human-after-status.txt'), 'utf8')).toBe('human new file\n');
+    expect(readFileSync(join(prepared.creation.path, 'tracked.txt'), 'utf8'))
+      .toBe('original bytes\nhuman tracked append\n');
+    expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback).toBeUndefined();
+    expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).not.toContain('prunable');
+  });
+
+  it('does not settle a deleting journal when the whole claim moved elsewhere', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    writeFileSync(join(repo, 'tracked.txt'), 'original bytes\n');
+    execFileSync('git', ['-C', repo, 'add', 'tracked.txt']);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'init']);
+    const dataDir = join(tempRoot, 'data');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    const claim = join(tempRoot, '.repo-wt-moved.botmux-rollback-test');
+    const saved = join(tempRoot, 'saved-by-human');
+    execFileSync('git', ['-C', repo, 'worktree', 'move', prepared.creation.path, claim]);
+    setBotmuxWorktreeRollback(dataDir, prepared.creation.path, {
+      claim, repo, branch: prepared.creation.branch, identity: prepared.identity, phase: 'deleting', updatedAt: Date.now(),
+    });
+    execFileSync('git', ['-C', repo, 'worktree', 'move', claim, saved]);
+
+    const outcome = await rollbackCreateGroupWorktree(prepared);
+    expect(outcome.removed).toBe(false);
+    expect(outcome.error).toContain('outcome uncertain');
+    expect(readFileSync(join(saved, 'tracked.txt'), 'utf8')).toBe('original bytes\n');
+    expect(await readWorktreeCurrentBranch(saved)).toBe('wt/original');
+    expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback?.phase).toBe('deleting');
+    expect(execFileSync('git', ['-C', repo, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' })).not.toContain('prunable');
   });
 
   it('clears a matching stale Git registration after direct deletion and allows same-branch retry', async () => {

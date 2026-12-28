@@ -22,7 +22,7 @@ export interface BotmuxWorktreeRollbackState {
   repo: string;
   branch: string;
   identity: { dev: number; ino: number; ctimeMs: number };
-  phase: 'prepared' | 'claimed' | 'deleting' | 'removed';
+  phase: 'prepared' | 'claimed' | 'deleting' | 'entries-removed' | 'admin-removed' | 'removed';
   updatedAt: number;
 }
 

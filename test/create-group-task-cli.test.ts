@@ -339,6 +339,7 @@ describe('create-group native task CLI', () => {
     expect(result.requests[1]).toMatchObject({
       chatId: 'oc_cli_created', text: 'owner task body', mentions: [],
       clientRequestId: 'create-group:oc_cli_created:kickoff-v1',
+      expectedBinding: { larkAppId: CREATOR, workingDir: join(tempRoot, 'repo-wt-owner-single') },
     });
     expect(JSON.parse(result.stdout.trim().split('\n')[1]!)).toMatchObject({
       success: true, kickoffAccepted: true, kickoffMessageId: 'om_owner_kickoff',
@@ -377,6 +378,7 @@ describe('create-group native task CLI', () => {
       chatId: 'oc_cli_created', text: 'multi owner body',
       mentions: [{ botName: 'Worker', name: 'Worker' }],
       clientRequestId: 'create-group:oc_cli_created:kickoff-v1',
+      expectedBinding: { larkAppId: WORKER, workingDir: expect.any(String) },
     });
     // No creator @-kickoff went through Feishu's bot message endpoint.
     expect(result.stderr).not.toContain('CAPTURE_SEND=');

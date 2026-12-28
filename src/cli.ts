@@ -24514,6 +24514,10 @@ botmux create-group — 用一组机器人新建飞书群
             chatId: result.chatId,
             prompt: kickoff.prompt,
             targetBotName: mentionName,
+            expectedBinding: preparedWorktree ? {
+              larkAppId: kickoff.targetLarkAppId,
+              workingDir: preparedWorktree.creation.path,
+            } : undefined,
           }, {
             run: async argv => {
               let stdout = '';

@@ -77,7 +77,12 @@ export type OwnerKickoffSendResult =
   | { ok: false; error: string; clientRequestId: string };
 
 export async function sendCreateGroupOwnerKickoff(
-  input: { chatId: string; prompt: string; targetBotName?: string },
+  input: {
+    chatId: string;
+    prompt: string;
+    targetBotName?: string;
+    expectedBinding?: { larkAppId: string; workingDir: string };
+  },
   deps: { run(argv: string[]): Promise<{ code: number; stdout: string }> },
 ): Promise<OwnerKickoffSendResult> {
   const clientRequestId = createGroupOwnerKickoffRequestId(input.chatId);
@@ -85,6 +90,10 @@ export async function sendCreateGroupOwnerKickoff(
   const argv = [
     'send-as-owner', '--chat-id', input.chatId,
     ...mentions.flatMap(mention => ['--mention', `bot:${mention.botName}`]),
+    ...(input.expectedBinding ? [
+      '--expect-binding-app', input.expectedBinding.larkAppId,
+      '--expect-binding-dir', input.expectedBinding.workingDir,
+    ] : []),
     '--text', input.prompt, '--client-request-id', clientRequestId, '--json',
   ];
   let code: number;

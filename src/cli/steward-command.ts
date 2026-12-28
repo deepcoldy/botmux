@@ -51,11 +51,12 @@ export interface StewardCommandDeps {
 const VALUE_FLAGS = new Set([
   '--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id',
   '--machine', '--bot', '--status', '--query', '--session-id', '--limit',
+  '--expect-binding-app', '--expect-binding-dir',
 ]);
 const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--json']);
 const ACTION_FLAGS: Record<ParsedCommand['action'], { value: Set<string>; bool: Set<string> }> = {
   'send-as-owner': {
-    value: new Set(['--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id']),
+    value: new Set(['--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id', '--expect-binding-app', '--expect-binding-dir']),
     bool: new Set(['--thread', '--json']),
   },
   sessions: {
@@ -157,6 +158,11 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
     if (replyToMessageId && parsedMentions.some(mention => mention.botName !== undefined)) {
       throw new StewardArgumentError(BOT_MENTION_REPLY_UNSUPPORTED);
     }
+    const expectedBindingApp = one(parsed, '--expect-binding-app');
+    const expectedBindingDir = one(parsed, '--expect-binding-dir');
+    if (!!expectedBindingApp !== !!expectedBindingDir) {
+      throw new Error('--expect-binding-app 与 --expect-binding-dir 必须同时提供');
+    }
     return {
       action: parsed.action,
       text,
@@ -164,6 +170,9 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
       ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
       replyInThread: parsed.flags.has('--thread'),
       mentions: parsedMentions,
+      ...(expectedBindingApp && expectedBindingDir ? {
+        expectedBinding: { larkAppId: expectedBindingApp, workingDir: expectedBindingDir },
+      } : {}),
       clientRequestId: one(parsed, '--client-request-id') ?? deps.newClientRequestId?.() ?? `steward:${randomUUID()}`,
     };
   }

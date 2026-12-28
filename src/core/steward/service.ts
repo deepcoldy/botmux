@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import type { BotConfig } from '../../bot-registry.js';
+import { isAbsolute, resolve } from 'node:path';
+import { loadBotConfigs, type BotConfig } from '../../bot-registry.js';
 import { appendOwnerSendSignature, normalizeOwnerSendSignature } from '../owner-send-signature.js';
 import {
   OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS,
@@ -78,6 +79,8 @@ export interface StewardHostServiceDeps {
   platform?: PlatformReader;
   send?: typeof sendOwnerTextViaPlatform;
   sendOverrides?: Partial<OwnerPlatformSendDeps>;
+  /** Fresh shared-config assertion at the final provider-write fence. */
+  checkExpectedWorktreeBinding?(binding: StewardExpectedWorktreeBinding): boolean;
   /** Test seam for the hard provider timeout; production uses the shared default. */
   sendTimeoutMs?: number;
   /** Test seam for the whole send deadline; production stays below the CLI timeout. */
@@ -93,6 +96,12 @@ export interface StewardMention {
   botName?: string;
 }
 
+export interface StewardExpectedWorktreeBinding {
+  larkAppId: string;
+  chatId: string;
+  workingDir: string;
+}
+
 export interface StewardSendRequest {
   action: 'send-as-owner';
   text: string;
@@ -101,6 +110,7 @@ export interface StewardSendRequest {
   replyInThread?: boolean;
   mentions: StewardMention[];
   clientRequestId: string;
+  expectedBinding?: StewardExpectedWorktreeBinding;
 }
 
 export interface StewardSessionsRequest {
@@ -180,9 +190,22 @@ function parseSend(body: Record<string, unknown>): StewardSendRequest {
   if (replyToMessageId && mentions.some(mention => mention.botName !== undefined)) {
     fail('bot_mention_reply_unsupported');
   }
+  let expectedBinding: StewardExpectedWorktreeBinding | undefined;
+  if (body.expectedBinding !== undefined) {
+    const rec = body.expectedBinding && typeof body.expectedBinding === 'object' && !Array.isArray(body.expectedBinding)
+      ? body.expectedBinding as Record<string, unknown> : {};
+    const larkAppId = stringField(rec.larkAppId);
+    const workingDir = stringField(rec.workingDir);
+    if (!chatId || replyToMessageId || !larkAppId || !larkAppId.startsWith('cli_') || !BOT_ID_RE.test(larkAppId)
+      || !workingDir || workingDir.length > 4096 || /[\r\n\0]/.test(workingDir) || !isAbsolute(workingDir)) {
+      fail('invalid_expected_binding');
+    }
+    expectedBinding = { larkAppId, chatId, workingDir: resolve(workingDir) };
+  }
   return {
     action: 'send-as-owner', text, ...(chatId ? { chatId } : {}),
     ...(replyToMessageId ? { replyToMessageId } : {}), replyInThread, mentions, clientRequestId,
+    ...(expectedBinding ? { expectedBinding } : {}),
   };
 }
 
@@ -255,6 +278,16 @@ function platformFailure(code: string, status?: number): never {
       : code === 'platform_endpoint_unsupported' ? 501
         : code === 'platform_invalid_response' || code === 'platform_response_too_large' ? 502 : 503;
   fail(code, httpStatus, { ...(status !== undefined ? { platformStatus: status } : {}) });
+}
+
+export function freshExpectedWorktreeBindingMatches(binding: StewardExpectedWorktreeBinding): boolean {
+  try {
+    const bot = loadBotConfigs().find(cfg => cfg.larkAppId === binding.larkAppId);
+    const current = bot?.oncallChats?.find(row => row.chatId === binding.chatId);
+    return !!current && resolve(current.workingDir) === resolve(binding.workingDir);
+  } catch {
+    return false;
+  }
 }
 
 export class StewardHostService {
@@ -370,6 +403,7 @@ export class StewardHostService {
       // Rendered canonical text is for byte accounting, not identity: bot names
       // may contain markup characters. Hash the normalized structure and order.
       mentions: request.mentions,
+      expectedBinding: request.expectedBinding ?? null,
     })).digest('hex');
     const previous = this.sendRequests.get(requestKey);
     if (previous && previous.fingerprint !== fingerprint) fail('client_request_id_reused', 409);
@@ -381,6 +415,14 @@ export class StewardHostService {
         ...(request.replyInThread ? { thread: true } : {}),
       };
     }
+    const assertExpectedBinding = (): void => {
+      if (!request.expectedBinding) return;
+      let matches = false;
+      try {
+        matches = (this.deps.checkExpectedWorktreeBinding ?? freshExpectedWorktreeBindingMatches)(request.expectedBinding);
+      } catch { matches = false; }
+      if (!matches) throw Object.assign(new Error('worktree_binding_changed'), { code: 'worktree_binding_changed' });
+    };
     const assertAuthority = (): void => {
       if (ctx.signal?.aborted) {
         throw Object.assign(new Error('steward_request_cancelled'), { code: 'steward_request_cancelled' });
@@ -394,6 +436,7 @@ export class StewardHostService {
       ])) {
         throw Object.assign(new Error('steward_authority_changed'), { code: 'steward_authority_changed' });
       }
+      assertExpectedBinding();
     };
     assertAuthority();
     if (!previous) {

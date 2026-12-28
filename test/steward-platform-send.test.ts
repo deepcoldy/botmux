@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { StewardHostService, StewardRequestError, type StewardHostBot } from '../src/core/steward/service.js';
+import { StewardHostService, StewardRequestError, freshExpectedWorktreeBindingMatches, type StewardHostBot } from '../src/core/steward/service.js';
 import { sendOwnerTextViaPlatform } from '../src/core/owner-platform-send.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
 
@@ -20,6 +20,8 @@ function fixture(signature = '-- signed', sendTimeoutMs = 5, sendTotalTimeoutMs?
     steward: { enabled: true, chatId: 'oc_steward', ...(signature ? { ownerSendSignature: signature } : {}) },
   };
   let owner: { openId: string; unionId: string } = { openId: 'ou_owner', unionId: 'on_owner' };
+  let expectedBindingMatches = true;
+  const checkExpectedWorktreeBinding = vi.fn(() => expectedBindingMatches);
   const requestGrant = vi.fn(async () => GRANT);
   const resolveUnionId = vi.fn(async (_appId: string, openId: string) => openId === 'ou_target' ? 'on_target' : null);
   const post = vi.fn(async () => ({ status: 200, json: { code: 0, data: { message_id: 'om_owner_sent' } } }));
@@ -36,13 +38,15 @@ function fixture(signature = '-- signed', sendTimeoutMs = 5, sendTotalTimeoutMs?
     platformCredentialsUrl: () => 'https://platform.example/credentials',
     send,
     sendOverrides: { requestGrant, resolveUnionId, post, get },
+    checkExpectedWorktreeBinding,
     sendTimeoutMs,
     ...(sendTotalTimeoutMs !== undefined ? { sendTotalTimeoutMs } : {}),
   });
   return {
-    service, requestGrant, resolveUnionId, post, get, send,
+    service, requestGrant, resolveUnionId, post, get, send, checkExpectedWorktreeBinding,
     setBot: (next: StewardHostBot) => { bot = next; },
     setOwner: (next: { openId: string; unionId: string }) => { owner = next; },
+    setExpectedBindingMatches: (next: boolean) => { expectedBindingMatches = next; },
     ctx: { sessionId: 'sess_steward', chatId: 'oc_steward', assertCurrent: vi.fn() },
   };
 }
@@ -622,6 +626,50 @@ describe('Steward platform owner send', () => {
     await expect(f.service.handle(sendBody(), f.ctx))
       .rejects.toMatchObject({ code: 'steward_session_required', status: 403 });
     expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it('revalidates the expected worktree binding after grant and before provider POST', async () => {
+    const f = fixture();
+    f.requestGrant.mockImplementationOnce(async () => {
+      f.setExpectedBindingMatches(false);
+      return GRANT;
+    });
+    await expect(f.service.handle(sendBody({
+      expectedBinding: { larkAppId: 'cli_worker', workingDir: '/tmp/task-worktree' },
+    }), f.ctx)).rejects.toMatchObject({ code: 'worktree_binding_changed', status: 409 });
+    expect(f.checkExpectedWorktreeBinding).toHaveBeenLastCalledWith({
+      larkAppId: 'cli_worker', chatId: 'oc_target', workingDir: '/tmp/task-worktree',
+    });
+    expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it('checks the real bots.json binding again after a real unbind', async () => {
+    const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const root = mkdtempSync(join(tmpdir(), 'steward-expected-binding-'));
+    const botsPath = join(root, 'bots.json');
+    const worktree = join(root, 'repo-wt-task');
+    vi.stubEnv('BOTS_CONFIG', botsPath);
+    try {
+      writeFileSync(botsPath, JSON.stringify([{
+        larkAppId: 'cli_binding_probe', larkAppSecret: 'unused', cliId: 'codex', workingDir: root, allowedUsers: [],
+      }]));
+      const registry = await import('../src/bot-registry.js');
+      for (const cfg of registry.loadBotConfigs()) registry.registerBot(cfg);
+      const oncall = await import('../src/services/oncall-store.js');
+      await oncall.bindOncall('cli_binding_probe', 'oc_task', worktree);
+      expect(freshExpectedWorktreeBindingMatches({
+        larkAppId: 'cli_binding_probe', chatId: 'oc_task', workingDir: worktree,
+      })).toBe(true);
+      await oncall.unbindOncall('cli_binding_probe', 'oc_task');
+      expect(freshExpectedWorktreeBindingMatches({
+        larkAppId: 'cli_binding_probe', chatId: 'oc_task', workingDir: worktree,
+      })).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      vi.unstubAllEnvs();
+    }
   });
 
   it('replays a completed request and rejects reuse with a different canonical payload', async () => {

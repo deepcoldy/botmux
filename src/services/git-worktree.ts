@@ -1462,7 +1462,7 @@ export interface AtomicCleanWorktreeRemovalExpectation {
 export interface AtomicCleanWorktreeRollbackState extends AtomicCleanWorktreeRemovalExpectation {
   claim: string;
   repo: string;
-  phase: 'prepared' | 'claimed' | 'deleting' | 'removed';
+  phase: 'prepared' | 'claimed' | 'deleting' | 'entries-removed' | 'admin-removed' | 'removed';
   updatedAt: number;
 }
 
@@ -1533,21 +1533,78 @@ function directoryFdRoot(fd: number): string {
   throw new Error(`FD-bound worktree deletion is unsupported on ${process.platform}`);
 }
 
-/** All traversal starts below the open directory FD, never below the claim
- * pathname. A replacement at that pathname is therefore never recursively
- * deleted. Symlinks and mount points are not followed. */
-function deleteDirectoryEntriesViaFd(root: string, rootDev: number): void {
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    const path = join(root, entry.name);
-    const stat = lstatSync(path);
-    if (stat.dev !== rootDev) throw new Error(`refusing to cross mount point in claimed worktree: ${path}`);
-    if (stat.isDirectory() && !stat.isSymbolicLink()) {
-      deleteDirectoryEntriesViaFd(path, rootDev);
-      rmdirSync(path);
-    } else {
-      unlinkSync(path);
+interface WorktreeSnapshotEntry {
+  segments: string[];
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mode: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+  directory: boolean;
+  symlink: boolean;
+}
+
+type WorktreeSnapshot = { root: WorktreeSnapshotEntry; entries: WorktreeSnapshotEntry[] };
+
+function snapshotEntry(path: string, segments: string[]): WorktreeSnapshotEntry {
+  const stat = lstatSync(path, { bigint: true });
+  return {
+    segments, dev: stat.dev, ino: stat.ino, size: stat.size, mode: stat.mode,
+    mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs,
+    directory: stat.isDirectory(), symlink: stat.isSymbolicLink(),
+  };
+}
+
+function sameSnapshotEntry(a: WorktreeSnapshotEntry, b: WorktreeSnapshotEntry): boolean {
+  return a.segments.join('/') === b.segments.join('/') && a.dev === b.dev && a.ino === b.ino
+    && a.size === b.size && a.mode === b.mode && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs
+    && a.directory === b.directory && a.symlink === b.symlink;
+}
+
+function readWorktreeSnapshot(rootPath: string): WorktreeSnapshot {
+  const root = snapshotEntry(rootPath, []);
+  const entries: WorktreeSnapshotEntry[] = [];
+  const walk = (path: string, segments: string[]): void => {
+    for (const raw of readdirSync(path, { withFileTypes: true })) {
+      const childSegments = [...segments, raw.name];
+      const childPath = join(path, raw.name);
+      const entry = snapshotEntry(childPath, childSegments);
+      if (entry.dev !== root.dev) throw new Error(`refusing to cross mount point in claimed worktree: ${childPath}`);
+      entries.push(entry);
+      if (entry.directory && !entry.symlink) walk(childPath, childSegments);
     }
+  };
+  walk(rootPath, []);
+  entries.sort((a, b) => a.segments.join('/').localeCompare(b.segments.join('/')));
+  return { root, entries };
+}
+
+function assertSnapshotUnchanged(before: WorktreeSnapshot, after: WorktreeSnapshot): void {
+  if (!sameSnapshotEntry(before.root, after.root) || before.entries.length !== after.entries.length
+    || before.entries.some((entry, index) => !sameSnapshotEntry(entry, after.entries[index]!))) {
+    throw new Error('claimed worktree content changed after the clean check');
   }
+}
+
+/** Delete only the authorized snapshot, deepest entries first. Any file created
+ * after that snapshot is left alone and makes a parent/root rmdir fail. */
+function deleteWorktreeSnapshotViaFd(
+  fdRoot: string,
+  snapshot: WorktreeSnapshot,
+  assertClaimPinned: () => void,
+): void {
+  const ordered = [...snapshot.entries].sort((a, b) => b.segments.length - a.segments.length);
+  for (const entry of ordered) {
+    assertClaimPinned();
+    const path = join(fdRoot, ...entry.segments);
+    if (!sameSnapshotEntry(entry, snapshotEntry(path, entry.segments))) {
+      throw new Error(`claimed worktree entry changed during delete: ${entry.segments.join('/')}`);
+    }
+    if (entry.directory && !entry.symlink) rmdirSync(path);
+    else unlinkSync(path);
+  }
+  assertClaimPinned();
 }
 
 async function resumeAtomicWorktreeClaim(
@@ -1558,17 +1615,25 @@ async function resumeAtomicWorktreeClaim(
   const { claim, repo } = state;
   if (existsSync(target)) throw new WorktreePathError(`both original and claimed paths exist: ${target} / ${claim}`, [target, claim]);
   if (!existsSync(claim)) {
-    // The directory may be gone while registration cleanup or the final store
-    // update was interrupted. Settle only exact metadata, then mark removed.
-    const admin = await worktreeAdminDir(repo, claim);
-    if (admin) removeWorktreeAdmin(admin);
+    if (state.phase === 'entries-removed') {
+      const admin = await worktreeAdminDir(repo, claim);
+      if (admin) removeWorktreeAdmin(admin);
+      saveRollbackPhase(journal, state, 'admin-removed');
+    } else if (state.phase !== 'admin-removed' && state.phase !== 'removed') {
+      // A missing path is not proof of deletion: a human may have moved the
+      // still-complete checkout elsewhere before this recovery.
+      throw new WorktreePathError(`rollback outcome uncertain: claim is absent in ${state.phase}: ${claim}`, [target, claim]);
+    }
     saveRollbackPhase(journal, state, 'removed');
     return;
+  }
+  if (state.phase === 'entries-removed' || state.phase === 'admin-removed' || state.phase === 'removed') {
+    throw new WorktreePathError(`claim reappeared after ${state.phase}: ${claim}`, [target, claim]);
   }
 
   const flags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
   const fd = openSync(claim, flags);
-  let deleting = state.phase === 'deleting';
+  let deleteStarted = state.phase === 'deleting';
   try {
     const pinned = directoryIdentity(fstatSync(fd), claim);
     if (!sameInode(pinned, state.identity)) {
@@ -1581,41 +1646,52 @@ async function resumeAtomicWorktreeClaim(
     if (admin && existsSync(join(admin, 'locked'))) {
       throw new WorktreePathError(`claimed worktree is locked: ${claim}`, [target, claim]);
     }
-    if (!deleting) {
+    if (deleteStarted) {
+      // The immutable pre-delete snapshot lived only in the crashed process.
+      // Resume only an already-empty root; never invent authorization for a
+      // non-empty tree whose contents may include later human writes.
+      if (readdirSync(claim).length > 0) {
+        throw new WorktreePathError(`interrupted deleting phase requires manual review: ${claim}`, [target, claim]);
+      }
+      rmdirSync(claim);
+      saveRollbackPhase(journal, state, 'entries-removed');
+    } else {
       const branch = await readWorktreeCurrentBranch(claim);
       if (branch !== state.branch) {
         throw new WorktreePathError(`worktree branch changed before rollback (expected ${state.branch}): ${target}`, [target, claim]);
       }
+      // Snapshot before both Git waits, then prove the entire tree is unchanged
+      // afterwards. Only this exact immutable snapshot is eligible for delete.
+      const snapshot = readWorktreeSnapshot(claim);
       const dirty = await git(['status', '--porcelain', '--untracked-files=all'], claim, 30_000);
       if (dirty) throw new WorktreePathError(`claimed worktree is dirty or has untracked files: ${claim}`, [target, claim]);
       const submodules = await git(['submodule', 'status'], claim, 30_000);
       if (submodules) throw new WorktreePathError(`claimed worktree contains submodules: ${claim}`, [target, claim]);
-    }
-    const fdRoot = directoryFdRoot(fd);
-    if (!existsSync(fdRoot)) throw new Error(`directory FD path is unavailable: ${fdRoot}`);
-    // Final pathname check before the durable deleting phase. Every later
-    // content operation is FD-bound, so a post-check replacement is not read.
-    if (!sameInode(directoryIdentity(lstatSync(claim), claim), pinned)) {
-      throw new WorktreePathError(`claimed path was replaced before FD delete: ${claim}`, [target, claim]);
-    }
-    if (!deleting) {
+      const afterWaits = readWorktreeSnapshot(claim);
+      assertSnapshotUnchanged(snapshot, afterWaits);
+      if (afterWaits.root.dev !== BigInt(pinned.dev) || afterWaits.root.ino !== BigInt(pinned.ino)) {
+        throw new WorktreePathError(`claimed path was replaced before FD delete: ${claim}`, [target, claim]);
+      }
+      const fdRoot = directoryFdRoot(fd);
+      if (!existsSync(fdRoot)) throw new Error(`directory FD path is unavailable: ${fdRoot}`);
+      const assertClaimPinned = (): void => {
+        if (!sameInode(directoryIdentity(lstatSync(claim), claim), pinned)) {
+          throw new WorktreePathError(`claimed path changed during FD delete; replacement retained: ${claim}`, [target, claim]);
+        }
+      };
+      assertClaimPinned();
       saveRollbackPhase(journal, state, 'deleting');
-      deleting = true;
+      deleteStarted = true;
+      deleteWorktreeSnapshotViaFd(fdRoot, snapshot, assertClaimPinned);
+      rmdirSync(claim);
+      saveRollbackPhase(journal, state, 'entries-removed');
     }
-    deleteDirectoryEntriesViaFd(fdRoot, pinned.dev);
-    // If a human moved the original and installed a replacement while deletion
-    // was in progress, leave that replacement and its registration untouched.
-    if (!sameInode(directoryIdentity(lstatSync(claim), claim), pinned)) {
-      throw new WorktreePathError(`claimed path changed during FD delete; replacement retained: ${claim}`, [target, claim]);
-    }
-    rmdirSync(claim);
     const remainingAdmin = await worktreeAdminDir(repo, claim);
     if (remainingAdmin) removeWorktreeAdmin(remainingAdmin);
+    saveRollbackPhase(journal, state, 'admin-removed');
     saveRollbackPhase(journal, state, 'removed');
   } catch (error) {
-    // Restore only before any content was deleted, and only when the claim is
-    // still the pinned inode. Never move/delete an intervening replacement.
-    if (!deleting && existsSync(claim) && !existsSync(target)) {
+    if (!deleteStarted && existsSync(claim) && !existsSync(target)) {
       try {
         const pinned = fstatSync(fd);
         if (sameInode(pinned, directoryIdentity(lstatSync(claim), claim))) {
@@ -1652,7 +1728,7 @@ export async function recoverCleanWorktreeRollback(
     || !basename(state.claim).includes('.botmux-rollback-')) {
     throw new WorktreePathError(`rollback journal does not match ${target}`, [target, state.claim]);
   }
-  if (existsSync(target) && !existsSync(state.claim) && state.phase !== 'deleting' && state.phase !== 'removed') {
+  if (existsSync(target) && !existsSync(state.claim) && (state.phase === 'prepared' || state.phase === 'claimed')) {
     journal.clear();
     return false;
   }
