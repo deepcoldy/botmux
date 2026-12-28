@@ -41,8 +41,10 @@ import {
 import {
   SUPERAGENT_GLOBAL_SCOPES,
   SUPERAGENT_LIMITS,
+  SUPERAGENT_ROUTER_PROMPT_MODES,
   SUPERAGENT_ROUTER_SESSION_MODES,
   type SuperAgentGlobalScope,
+  type SuperAgentRouterPromptMode,
   type SuperAgentRouterSessionMode,
 } from '../../core/superagent/model.js';
 import { DEFAULT_OWNER_REMINDER_QUIET_HOURS, normalizeOwnerReminderQuietHours } from '../../core/session-owner-reminder-quiet-hours.js';
@@ -13367,6 +13369,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
   const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
   const savedRouterPrompt = current?.routerPrompt ?? '';
+  const savedRouterPromptMode: SuperAgentRouterPromptMode = current?.routerPromptMode ?? 'append';
 
   const [routerSessionMode, setRouterSessionMode] = useState<SuperAgentRouterSessionMode>(savedRouterMode);
   const [routerHomeChatId, setRouterHomeChatId] = useState(savedRouterHomeChat);
@@ -13381,6 +13384,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
   const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
   const [routerPrompt, setRouterPrompt] = useState(savedRouterPrompt);
+  const [routerPromptMode, setRouterPromptMode] = useState<SuperAgentRouterPromptMode>(savedRouterPromptMode);
   const [chats, setChats] = useState<GroupChat[] | null>(null);
   const chatsGateRef = useRef(createOncePerKeyGate());
   const [busy, setBusy] = useState(false);
@@ -13406,11 +13410,12 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setMaxHandbacks(savedMaxHandbacks);
     setStickyWindowMs(savedStickyMs);
     setRouterPrompt(savedRouterPrompt);
+    setRouterPromptMode(savedRouterPromptMode);
     setFormStatus(null);
   }, [
     appId, savedRouterMode, savedRouterHomeChat, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
     savedGlobalChatsKey, savedExcludedChatsKey, savedFinalOnlyOriginChatsKey, savedInlineTickets, savedMaxHandbacks,
-    savedStickyMs, savedRouterPrompt,
+    savedStickyMs, savedRouterPrompt, savedRouterPromptMode,
   ]);
 
   useEffect(() => {
@@ -13442,6 +13447,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
       ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
       ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
       ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
+      routerPromptMode,
       maxInlineTickets: Number(maxInlineTickets) || SUPERAGENT_LIMITS.defaultInlineTickets,
       maxHandbacksPerMessage: Number(maxHandbacks) || SUPERAGENT_LIMITS.defaultHandbacksPerMessage,
       stickySingleActiveWindowMs: Math.max(0, Number(stickyWindowMs) || 0),
@@ -13646,6 +13652,25 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
               <FieldTitle>{tr('botDefaults.superAgentStickyMs')}</FieldTitle>
               <input type="number" min={0} max={86400000} disabled={busy} value={stickyWindowMs} onChange={e => setStickyWindowMs(e.currentTarget.value)} />
             </label>
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentRouterPromptModeHelp')}>{tr('botDefaults.superAgentRouterPromptMode')}</FieldTitle>
+            <div className="bd-tr-tier-group" role="radiogroup" aria-label={tr('botDefaults.superAgentRouterPromptMode')}>
+              {SUPERAGENT_ROUTER_PROMPT_MODES.map(modeOpt => (
+                <button
+                  key={modeOpt}
+                  type="button"
+                  role="radio"
+                  aria-checked={routerPromptMode === modeOpt}
+                  className={`bd-tr-tier-btn${routerPromptMode === modeOpt ? ' is-active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setRouterPromptMode(modeOpt)}
+                >
+                  {modeOpt === 'append' ? tr('botDefaults.superAgentRouterPromptModeAppend') : tr('botDefaults.superAgentRouterPromptModeReplace')}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="bd-field">

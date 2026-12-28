@@ -983,6 +983,7 @@ describe('statusline-entry 模块图', () => {
       'src/services/statusline-snapshot.ts',
       'src/statusline-entry.ts',
       'src/utils/atomic-write.ts',
+      'src/utils/durable-config-path.ts',
     ]);
   });
 });

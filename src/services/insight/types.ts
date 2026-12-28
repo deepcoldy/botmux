@@ -1,4 +1,5 @@
 import type { CliId } from '../../adapters/cli/types.js';
+import type { BackendType } from '../../adapters/backend/types.js';
 
 export type InsightDetail = 'summary' | 'spans';
 export type InsightStatus = 'ok' | 'unsupported_cli' | 'transcript_missing' | 'parse_error';
@@ -429,6 +430,9 @@ export interface InsightReportQuery {
   /** Owning bot's Lark app id — lets the transcript resolver find sandboxed
    *  (CLI-data-redirected) bots' transcripts under BOT_HOME. */
   larkAppId?: string;
+  /** Launch facts for TraeX host-boundary and generation-safe transcript reads. */
+  backendType?: BackendType;
+  traeHome?: string;
 }
 
 export interface RawInsightSpan {

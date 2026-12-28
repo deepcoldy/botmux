@@ -4933,14 +4933,16 @@ function warnAndCollectCyclicQuotaFallbackIds(
  * durable array index; filtering first would make a later ready bot load a
  * different App whenever concurrent onboarding left an earlier slot pending.
  */
-export function loadBotConfigAtIndex(index: number): BotConfig {
+export function loadBotConfigAtIndex(index: number, onRaw?: (raw: Buffer) => void): BotConfig {
   if (!Number.isInteger(index) || index < 0) {
     throw new Error(`Invalid bot config index: ${index}`);
   }
   const filePath = resolveBotConfigPath();
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
+    const raw = readFileSync(filePath);
+    onRaw?.(raw);
+    parsed = JSON.parse(raw.toString('utf-8'));
   } catch (err: any) {
     throw new Error(`Invalid JSON in bot config file (file: ${filePath}): ${err?.message ?? String(err)}`);
   }

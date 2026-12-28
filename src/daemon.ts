@@ -91,7 +91,7 @@ import {
   verifiedLegacyStewardSessionOwner,
 } from './core/steward/legacy-session-owner-backfill.js';
 import { messageAckRegistry, type MessageAckObservation } from './core/steward/message-ack.js';
-import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
+import { composeRowFromActive, composeRowFromPersistedActive, liveTraexHomeForDaemonSession } from './core/dashboard-rows.js';
 import { onSessionTaskEvent } from './core/session-task-events.js';
 import { resolveSessionGroupSettings } from './core/session-model.js';
 import { validateProjectAttachmentReport, getProjectAttachmentSource, projectWorkstreamAttachments, setProjectWorkstreamPool } from './services/project-workstream-runtime.js';
@@ -141,7 +141,7 @@ import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, susp
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
-import { acceptedDispatchBotAppIds } from './core/dispatch.js';
+import { acceptedDispatchBotAppIds, neutralizeDispatchAtTags } from './core/dispatch.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { recordReceiverNativeBirthEvent, recordReceiverServiceBirthEvent, receiverBirthEventForTurn, receiverBirthEventFacts, runBirthDigest, type ReceiverBirthEvent } from './services/run-birth-authorization.js';
 import { receiverNativeRunBirthIssuer } from './workflows/v3/receiver-run-birth.js';
@@ -362,6 +362,7 @@ import {
   groupContextSettingsStorePath,
   installGroupContextSettingsReadSnapshot,
   readGroupContextSettingsDocument,
+  readGroupContextSettingsDocumentWithProof,
   type GroupContextSettingsRegistry,
 } from './services/group-context-settings-store.js';
 import {
@@ -1612,6 +1613,7 @@ import type { SavedWorkflowActorContext } from './workflows/v3/library-service.j
 import { resolveEffectivePluginIds } from './core/plugins/effective.js';
 import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-send.js';
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { decideGuestTask, handleTieredTurn, startGuestGovernance } from './core/guest-governance/daemon.js';
 import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
 import { personalSubstituteSessionLaneForReadOnly, personalSubstituteSessionLaneMatches } from './core/personal-substitute-session-lane.js';
 import {
@@ -5556,6 +5558,10 @@ function validateBotReadOnlyAdmission(
   ds: DaemonSession | undefined,
   trigger?: RoutingContext['substituteTrigger'],
 ): string | undefined {
+  if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
+      && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled === true) {
+    return 'tiered_readonly_sandbox_unsupported';
+  }
   const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined);
   const routed = ctx.botReadOnly;
   if (!current && !routed) return undefined;
@@ -5634,7 +5640,7 @@ async function prepareSubstituteModeAdmission(
       });
       if (!decision.ok) return `personal_gate_${decision.reason}`;
     }
-    if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
+    if (!mode?.personalSubstitute?.tieredAccessEnabled && (mode?.replyAsOwner === true || mode?.readOnlyTools === true)
       && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true)) {
       return 'owner_reply_transcript_unsupported';
     }
@@ -5698,7 +5704,7 @@ async function prepareSubstituteModeAdmission(
       && isPersonalSubstituteOwnerSender(mode, trigger.personalEvidence.sender);
     const admission = personalSubstituteTrustAdmission(mode.personalSubstitute, trust!, { ownerSender });
     if (!admission.allow) return 'external_chat_disabled';
-    const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+    const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, mode.personalSubstitute.tieredAccessEnabled);
     // Routing selected a process slot before the async trust/policy revalidation.
     // Never overwrite that evidence with a different privilege level: a config or
     // trust flip keeps this delivery silent instead of entering the wrong process.
@@ -5712,7 +5718,9 @@ async function prepareSubstituteModeAdmission(
   } else if (mode?.readOnlyTools === true) {
     trigger.readOnly = trust!;
   }
-  if (!trigger.readOnly) return undefined;
+  // Tiered guests terminate in handleTieredTurn, ahead of worker dispatch.
+  // Legacy read-only workers still require their own support check.
+  if (!trigger.readOnly || mode?.personalSubstitute?.tieredAccessEnabled) return undefined;
   const unsupported = substituteReadOnlySupportReason({
     ...bot,
     codexRpcInput: resolveBotCodexRpcInput(bot, config.codexRpcInputDefault),
@@ -5763,8 +5771,11 @@ async function rejectSubstituteAdmission(ctx: RoutingContext, reason: string): P
     markIngressAdmitted(ctx);
     return;
   }
+  const reasonDetail = reason === 'tiered_readonly_sandbox_unsupported'
+    ? tr('daemon.substitute_tiered_readonly_sandbox_unsupported', undefined, localeForBot(ctx.larkAppId))
+    : reason;
   await replyMessage(ctx.larkAppId, ctx.messageId,
-    tr('daemon.substitute_policy_rejected', { reason }, localeForBot(ctx.larkAppId)), 'text')
+    tr('daemon.substitute_policy_rejected', { reason: reasonDetail }, localeForBot(ctx.larkAppId)), 'text')
     .catch(error => logger.warn(`[substitute] rejection notice failed: ${error instanceof Error ? error.message : String(error)}`));
   markIngressAdmitted(ctx);
 }
@@ -11185,6 +11196,7 @@ let externalAuthorizationCoordinator: ExternalAuthorizationCoordinator | undefin
 let localExternalAuthorizationStore: SqliteDurableCoordinationStore | undefined;
 
 const cardDeps: CardHandlerDeps = {
+  guestDecision: decideGuestTask,
   activeSessions,
   sessionReply,
   lastRepoScan,
@@ -12325,7 +12337,7 @@ ipcRoute('POST', SHARED_ROUTE, async (req, res) => {
       if (body.op === 'read-report') return readSharedReport(run, body.row, body.reportId);
       if (!run.root.id && initial) {
         const beforeWrite = async () => { await fence(); assertReplayWindow(run.root); };
-        run.root.id = await sendMessage(ds.larkAppId, ds.chatId, '📋 ' + run.title, 'text', effectId(run.id, 'root'), undefined, { beforeWrite });
+        run.root.id = await sendMessage(ds.larkAppId, ds.chatId, '📋 ' + neutralizeDispatchAtTags(run.title), 'text', effectId(run.id, 'root'), undefined, { beforeWrite });
         save();
       }
       if (body.op === 'reserve-launch') {
@@ -12568,7 +12580,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   let dispatchRoot: string;
   const sentAtMs = performance.timeOrigin + performance.now();
   try {
-    dispatchRoot = await sendMessage(ds.larkAppId, targetChatId, seedText, 'text', undefined, undefined, sourceWriteOptions);
+    dispatchRoot = await sendMessage(ds.larkAppId, targetChatId, neutralizeDispatchAtTags(seedText), 'text', undefined, undefined, sourceWriteOptions);
   } catch (error) {
     if (isDispatchOriginNotSendableError(error)) {
       return jsonRes(res, 409, { ok: false, error: 'origin_not_sendable' });
@@ -27612,6 +27624,19 @@ function rotatedSessionPinnedStart(rotatedFrom: Session | undefined): Awaited<Re
 }
 
 export const __testOnly_resolvePinnedWorkingDir = resolvePinnedWorkingDir;
+// The dispatcher and in-process integration fixtures share the very same
+// turn entry points, including the card gateway and admission locks.
+export const larkTurnHandlers: Pick<EventHandlers,
+  'handleCardAction' | 'handleGuestDecision' | 'handleNewTopic' | 'handleThreadReply'> = {
+  handleCardAction: (data, appId) => {
+    noteCardStopBeforeAdmission(data, activeSessions, appId);
+    return withBotTurnAdmission(appId, () => cardActionPluginGateway.dispatch(data, appId));
+  },
+  handleGuestDecision: decideGuestTask,
+  handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
+  handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
+};
+
 // Production message routes (function declarations hoist, so the references
 // are valid here). Exposed for route-level regression tests — e.g. asserting
 // that `/rename` in a fresh topic/thread does NOT pre-create a phantom session,
@@ -33523,6 +33548,27 @@ function authorizeTakeoverIngress(data: any, context: TakeoverIngressRouting): b
 function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | undefined {
   return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
 }
+async function admitTieredTurn(data: any, ctx: RoutingContext, next: () => Promise<void>): Promise<void> {
+  if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
+      && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled === true) {
+    await rejectSubstituteAdmission(ctx, 'tiered_readonly_sandbox_unsupported');
+    return;
+  }
+  const sender = data.sender?.sender_id?.open_id;
+  let handled;
+  try {
+    handled = await handleTieredTurn(data, ctx, prepareSubstituteModeAdmission,
+      !!sender && (sender === getBot(ctx.larkAppId).botOpenId || isKnownPeerBot(config.session.dataDir, ctx.larkAppId, sender)));
+  } catch {
+    logger.warn('[guest] isolated turn unavailable, interactive fallback refused');
+    await rejectSubstituteAdmission(ctx, 'guest_isolation_or_delivery_unavailable');
+    return;
+  }
+  if (handled === true) return;
+  await next();
+  if (handled && ctx.ingressAdmission?.admitted) handled();
+}
+
 async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
   // Rotation removes the old active owner before the next message arrives, so
   // the dispatcher falls back to handleNewTopic. Re-enter the existing thread
@@ -33541,7 +33587,10 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
   }
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
-  return runProtectedHumanInboundRead(data, ctx, () => handleNewTopicAdmittedInner(data, ctx));
+  return runProtectedHumanInboundRead(data, ctx, () => ctx.tieredSubstitute || (ctx.substituteTrigger?.personalSubstitute
+    && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled)
+    ? admitTieredTurn(data, ctx, () => handleNewTopicAdmittedInner(data, ctx))
+    : handleNewTopicAdmittedInner(data, ctx));
 }
 
 async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Promise<void> {
@@ -36817,8 +36866,10 @@ async function handleThreadReplyAdmitted(
 ): Promise<void> {
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
-  return runProtectedHumanInboundRead(data, ctx,
-    () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent));
+  const next = () => handleThreadReplyAdmittedInner(data, ctx, prepared, replay, effortSessionIsCurrent);
+  return runProtectedHumanInboundRead(data, ctx, () => ctx.tieredSubstitute || (ctx.substituteTrigger?.personalSubstitute
+    && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled)
+    ? admitTieredTurn(data, ctx, next) : next());
 }
 
 async function handleThreadReplyAdmittedInner(
@@ -42985,7 +43036,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         apply: async () => {
           switch (scope) {
             case 'bots': {
-              const latest = reloadExactDaemonBotConfig(idx, cfg.larkAppId, loadBotConfigAtIndex);
+              let appliedFileSha256 = '';
+              const latest = reloadExactDaemonBotConfig(idx, cfg.larkAppId, index =>
+                loadBotConfigAtIndex(index, raw => {
+                  appliedFileSha256 = createHash('sha256').update(raw).digest('hex');
+                }));
               const changed = hotReloadBotConfigSnapshot(cfg.larkAppId, latest);
               if (changed.changedKeys.includes('steward') || changed.changedKeys.includes('cliId') || changed.changedKeys.includes('cliConfigDir')) {
                 syncStewardBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
@@ -43018,7 +43073,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               logger.info(
                 `[durable-config:${cfg.larkAppId}] applied bots generation; changed=${changed.changedKeys.join(',') || '(none)'}`,
               );
-              break;
+              if (!appliedFileSha256) throw new Error('durable_config_bot_apply_proof_missing');
+              return { fileSha256: appliedFileSha256 };
             }
             case 'global': {
               const previous = appliedGlobalConfig;
@@ -43030,19 +43086,21 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   && next.dashboard?.crossPrincipalInterruption !== true) {
                 cancelAllCrossPrincipalInterruptionsForFeatureDisable();
               }
-              break;
+              const fileSha256 = globalController.readDocumentFileSha256();
+              if (!fileSha256) throw new Error('durable_config_global_apply_proof_missing');
+              return { fileSha256 };
             }
             case 'group-context': {
               const observedGeneration = groupContextGeneration;
               const loaded = await readRequiredConfigWithBudget(
-                () => readGroupContextSettingsDocument(path),
+                () => readGroupContextSettingsDocumentWithProof(path),
                 DEFAULT_CONFIG_SNAPSHOT_PRIME_BUDGET_MS,
               );
               if (groupContextGeneration === observedGeneration) {
                 groupContextGeneration += 1;
-                groupContextRegistry = loaded;
+                groupContextRegistry = loaded.document;
               }
-              break;
+              return { fileSha256: loaded.fileSha256 };
             }
             default: {
               const unsupported: never = scope;
@@ -43274,7 +43332,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   void runDurableConfigMutation({
     scope: 'global',
     path: globalConfigPath(),
-    mutation: () => migrateOverloadAlertAtStartup(
+    mutation: _boundPath => migrateOverloadAlertAtStartup(
       botConfigs.map(b => ({ larkAppId: b.larkAppId, apiOnly: b.apiOnly })),
     ),
   }).catch(error => logger.warn(
@@ -44695,7 +44753,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (existing) return existing.rootMessageId;
         return sendMessage(
           cfg.larkAppId, operation.chatId,
-          `📋 子项目：${operation.kickoff.payload.title}`, 'text', providerUuid,
+          `📋 子项目：${neutralizeDispatchAtTags(operation.kickoff.payload.title)}`, 'text', providerUuid,
         );
       },
       ensureSession: async ({ operation, rootMessageId, sourceOpenId }) => {
@@ -46069,20 +46127,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           const p2pMode = getBot(cfg.larkAppId).config.p2pMode;
           return p2pMode !== 'thread' && p2pMode !== 'group' && !isP2pForceTopicRoot(cfg.larkAppId, rootId, chatId);
         }),
-      handleCardAction: (data, appId) => {
-        noteCardStopBeforeAdmission(data, activeSessions, appId);
-        return withBotTurnAdmission(
-          appId,
-          () => cardActionPluginGateway.dispatch(data, appId),
-        );
-      },
+      ...larkTurnHandlers,
       handleBotMenu: (event, appId) => withBotTurnAdmission(
         appId,
         () => handlePrivateChatMenuClick(event, appId),
       ),
       handleSecretaryInput,
-      handleNewTopic: (data, ctx) => handleNewTopic(data, ctx),
-      handleThreadReply: (data, ctx) => handleThreadReply(data, ctx),
       listKnownP2pChats: () => [...new Set(sessionStore.listSessionsStrict()
         .filter(s => s.larkAppId === cfg.larkAppId && s.chatType === 'p2p' && s.chatId?.startsWith('oc_'))
         .map(s => s.chatId))],
@@ -46143,6 +46193,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         handleChatModeConverted(chatId, appId);
       },
     };
+    if (!cfg.apiOnly) stopInternalTaskConsumers.push(startGuestGovernance(cfg.larkAppId));
     const personalSubstituteInboundPoller = new PersonalSubstituteInboundPoller({
       larkAppId: cfg.larkAppId,
       readConfig: () => readGlobalConfig().personalSubstitute,
@@ -46150,6 +46201,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       deliver: createPersonalSubstituteInboundDelivery({
         larkAppId: cfg.larkAppId,
         resolveMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
+        handleGuestDecision: decideGuestTask,
         ownsSession: anchor => activeSessions.has(sessionKey(anchor, cfg.larkAppId)),
         handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
         handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),
@@ -47231,7 +47283,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // 文档订阅恢复 + 评论轮询：都是主动调飞书文档 API 的路径。apiOnly（core-only）
   // bot 从不连飞书，且其合成身份不会有真实文档订阅——整块跳过，否则非 pristine
   // dataDir 上的遗留订阅会让「无飞书连接」的 bot 每 5 秒主动打飞书。
-  const oncallImprovement = startOncallImprovement(cfg.larkAppId, config.session.dataDir);
+  const oncallImprovement = startOncallImprovement(cfg.larkAppId, config.session.dataDir, () => {
+    const homes = new Map<string, string>();
+    for (const ds of activeSessions.values()) {
+      const traeHome = liveTraexHomeForDaemonSession(ds);
+      if (ds.larkAppId === cfg.larkAppId && traeHome) {
+        homes.set(ds.session.sessionId, traeHome);
+      }
+    }
+    return homes;
+  });
   const ownerGroupFollower = cfg.apiOnly ? undefined : startOwnerGroupFollow(cfg.larkAppId, config.session.dataDir);
   let docCommentPollTimer: ReturnType<typeof setInterval> | undefined;
   const stopOncallHandoffRecovery = cfg.apiOnly ? undefined : startOncallHandoffRecovery(cfg.larkAppId);

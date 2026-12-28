@@ -16,6 +16,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   deleteScheduledTaskAnchor,
+  markScheduledTaskFired,
+  markScheduledTaskPendingCancel,
+  markScheduledTaskWaitOriginEmitted,
+  readScheduledTaskAnchorAttempts,
+  readScheduledTaskAnchorState,
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
 } from '../src/services/bridge-scheduled-anchors.js';
@@ -130,5 +135,41 @@ describe('readScheduledTaskAnchors', () => {
     deleteScheduledTaskAnchor(file, 'jobMissing');
     const map = readScheduledTaskAnchors(file);
     expect([...map.entries()]).toEqual([['jobB', 'om_B']]);
+  });
+
+  it('persists wait-origin, pendingCancel, and natural-fire proofs with cross-generation write fencing', () => {
+    upsertScheduledTaskAnchor(file, 'job1', 'om_1', 100, 2, 1);
+    expect(markScheduledTaskWaitOriginEmitted(file, 'job1', { turnId: 'om_1', dispatchAttempt: 2 }, 110, 1)).toBe(true);
+    let state = readScheduledTaskAnchorState(file);
+    expect(state.waitOrigins.get('job1')).toEqual({ turnId: 'om_1', dispatchAttempt: 2 });
+    expect(state.pendingCancels.size).toBe(0);
+    expect(state.firedTaskIds.size).toBe(0);
+
+    // Gen 2 marks job1 as naturally fired -> clears waitOrigin and fences out stale Gen 1 writes.
+    expect(markScheduledTaskFired(file, 'job1', 200, 2)).toBe(true);
+    expect(markScheduledTaskWaitOriginEmitted(file, 'job1', { turnId: 'om_1', dispatchAttempt: 2 }, 210, 1)).toBe(false);
+    expect(markScheduledTaskPendingCancel(file, 'job1', { turnId: 'om_1', dispatchAttempt: 2 }, 220, 2)).toBe(false);
+    deleteScheduledTaskAnchor(file, 'job1', 1); // stale gen 1 delete ignored
+    state = readScheduledTaskAnchorState(file);
+    expect(state.firedTaskIds.has('job1')).toBe(true);
+    expect(state.waitOrigins.has('job1')).toBe(false);
+    expect(state.pendingCancels.has('job1')).toBe(false);
+
+    // Gen 2 pendingCancel survives until Gen 2 deletes the anchor.
+    expect(markScheduledTaskPendingCancel(file, 'job2', { turnId: 'om_2', dispatchAttempt: 5 }, 300, 2)).toBe(true);
+    state = readScheduledTaskAnchorState(file);
+    expect(state.pendingCancels.get('job2')).toEqual({ turnId: 'om_2', dispatchAttempt: 5 });
+    deleteScheduledTaskAnchor(file, 'job2', 2);
+    expect(readScheduledTaskAnchorState(file).pendingCancels.has('job2')).toBe(false);
+  });
+
+  it('refuses stale-identity deletion after an anchor has been rebound, but accepts the exact owner', () => {
+    upsertScheduledTaskAnchor(file, 'task', 'om_old', 100, 1, 1);
+    upsertScheduledTaskAnchor(file, 'task', 'om_newer', 200, 9, 2);
+    deleteScheduledTaskAnchor(file, 'task', 2, { turnId: 'om_old', dispatchAttempt: 1 });
+    expect(readScheduledTaskAnchors(file).get('task')).toBe('om_newer');
+    expect(readScheduledTaskAnchorAttempts(file).get('task')).toBe(9);
+    deleteScheduledTaskAnchor(file, 'task', 2, { turnId: 'om_newer', dispatchAttempt: 9 });
+    expect(readScheduledTaskAnchors(file).has('task')).toBe(false);
   });
 });

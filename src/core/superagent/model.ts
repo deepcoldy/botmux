@@ -74,6 +74,9 @@ export type SuperAgentGlobalScope = typeof SUPERAGENT_GLOBAL_SCOPES[number];
 export const SUPERAGENT_ROUTER_SESSION_MODES = ['unified', 'per_chat'] as const;
 export type SuperAgentRouterSessionMode = typeof SUPERAGENT_ROUTER_SESSION_MODES[number];
 
+export const SUPERAGENT_ROUTER_PROMPT_MODES = ['append', 'replace'] as const;
+export type SuperAgentRouterPromptMode = typeof SUPERAGENT_ROUTER_PROMPT_MODES[number];
+
 export interface SuperAgentConfig {
   /** 总开关，缺省或非 true 彻底关闭（对现有 bot 零行为变化）。 */
   enabled: boolean;
@@ -111,6 +114,12 @@ export interface SuperAgentConfig {
   defaultWorkerAppId?: string;
   /** 追加注入给全局 Router 会话的自定义路由偏好提示。 */
   routerPrompt?: string;
+  /**
+   * `routerPrompt` 的注入方式：
+   *   - `'append'`（默认）：在内置路由提示之后追加「用户附加路由规则」；
+   *   - `'replace'`：用 `routerPrompt` 替换内置静态路由提示（动态上下文与 finalOnly 提醒仍保留）。
+   */
+  routerPromptMode?: SuperAgentRouterPromptMode;
   /** 注入给全局 Router 的活跃 Ticket 摘要条数上限（DeepSeek Inline vs Spill）。 */
   maxInlineTickets?: number;
   /** 单条用户消息允许 Worker Handback 退回 Router 的最大次数（防 ping-pong 死循环）。 */
@@ -650,6 +659,21 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
     if (trimmed) routerPrompt = trimmed;
   }
 
+  let routerPromptMode: SuperAgentRouterPromptMode = 'append';
+  const rawRouterPromptMode = own(obj, 'routerPromptMode');
+  if (rawRouterPromptMode !== undefined) {
+    if (
+      typeof rawRouterPromptMode !== 'string'
+      || !(SUPERAGENT_ROUTER_PROMPT_MODES as readonly string[]).includes(rawRouterPromptMode)
+    ) {
+      return { ok: false, reason: `routerPromptMode 必须是 ${SUPERAGENT_ROUTER_PROMPT_MODES.join(' | ')}` };
+    }
+    routerPromptMode = rawRouterPromptMode as SuperAgentRouterPromptMode;
+  }
+  if (routerPromptMode === 'replace' && !routerPrompt) {
+    return { ok: false, reason: 'routerPromptMode=replace 时必须配置 routerPrompt' };
+  }
+
   let maxInlineTickets: number = SUPERAGENT_LIMITS.defaultInlineTickets;
   const rawMaxInlineTickets = own(obj, 'maxInlineTickets');
   if (rawMaxInlineTickets !== undefined) {
@@ -715,6 +739,7 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
       ...(defaultWorkerChatId ? { defaultWorkerChatId } : {}),
       ...(defaultWorkerAppId ? { defaultWorkerAppId } : {}),
       ...(routerPrompt ? { routerPrompt } : {}),
+      routerPromptMode,
       maxInlineTickets,
       maxHandbacksPerMessage,
       stickySingleActiveWindowMs,

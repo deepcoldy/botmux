@@ -239,6 +239,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.superAgentMaxInline',
       'botDefaults.superAgentMaxHandbacks',
       'botDefaults.superAgentStickyMs',
+      'botDefaults.superAgentRouterPromptMode',
       'botDefaults.superAgentRouterPrompt',
     ],
   },

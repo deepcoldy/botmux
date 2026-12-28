@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { CliId } from '../adapters/cli/types.js';
 import type { BackendType } from '../adapters/backend/types.js';
@@ -150,12 +150,16 @@ export interface TranscriptPathQuery {
   sessionId: string;
   cliSessionId?: string;
   cwd?: string;
-  /** Host-side TraeX profile for the selected worker, when it differs from the daemon. */
+  /** Host-side TraeX profile for the selected worker, when it differs from the daemon.
+   *  When omitted, TraeX lookups with `larkAppId` derive it via `sessionTraexHome`. */
   traeHome?: string;
   /** Owning bot's Lark app id. Enables the BOT_HOME fallback for sandboxed
    *  (CLI-data-redirected) bots whose transcripts live under
    *  `<botmuxHome>/bots/<appId>/claude` instead of the global data dir. */
   larkAppId?: string;
+  /** Authoritative session backend when the caller already holds it. Remote
+   *  Runner transcripts never cross into daemon-host path resolution. */
+  backendType?: BackendType;
   /** Bypass a cached miss; for Codex also refresh a possibly rotated path. */
   fresh?: boolean;
 }
@@ -634,9 +638,9 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
   // transcript for a scratch session (it belongs to a different state).
   const svMappings = sessionScratchMappings(q);
   const v = (hostPath: string): string => scratchViewPath(svMappings, hostPath);
-  const withWritableRoot = (path: string | null, kind: TranscriptKind): ResolvedTranscriptPath | null => {
+  const withWritableRoot = (path: string | null, kind: TranscriptKind, trustedRoot?: string): ResolvedTranscriptPath | null => {
     if (!path) return null;
-    const writableTreeRoot = claudeWritableTreeRoot(path, svMappings, q.larkAppId);
+    const writableTreeRoot = trustedRoot ?? claudeWritableTreeRoot(path, svMappings, q.larkAppId);
     if (writableTreeRoot && noFollowRegularFileMtime(writableTreeRoot, path) === null) return null;
     return { path, kind, ...(writableTreeRoot ? { writableTreeRoot } : {}) };
   };
@@ -826,20 +830,57 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return withWritableRoot(path, 'cursor');
     }
     case 'traex': {
-      const traeHome = q.traeHome
-        ? v(isAbsolute(q.traeHome) ? q.traeHome : resolve(q.cwd ?? process.cwd(), q.traeHome))
-        : undefined;
-      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${traeHome ?? ''}`, null, () => {
+      let session: ReturnType<typeof getSession>;
+      try { session = getSession(q.sessionId); } catch { session = undefined; }
+      if (q.backendType === 'remote-runner' || session?.backendType === 'remote-runner') return null;
+      if (!session && q.larkAppId) {
+        try { if (getBot(q.larkAppId).config.backendType === 'remote-runner') return null; } catch { /* unknown bot: retain legacy fallback */ }
+      }
+      const explicitTraeHome = q.traeHome?.trim();
+      const resolvedTraeHome = explicitTraeHome
+        ? (isAbsolute(explicitTraeHome) ? explicitTraeHome : resolve(q.cwd ?? process.cwd(), explicitTraeHome))
+        : q.larkAppId
+          ? sessionTraexHome(q.sessionId, q.larkAppId, q.cwd, session ? { session } : undefined)
+          : undefined;
+      let traeHome = resolvedTraeHome ? v(resolvedTraeHome) : undefined;
+      // Every selected home is writable by its CLI, including an explicit home
+      // projected from a confirmed launch. Anchor checks at the existing trusted
+      // scratch/BOT_HOME root, otherwise at the home's parent; never treat the
+      // replaceable home itself as the trust boundary. Canonicalize only that
+      // trusted parent so a legitimate symlinked cwd remains supported while the
+      // home and every descendant still use no-follow lookup.
+      let noFollowRoot: string | undefined;
+      if (traeHome) {
+        const existingRoot = claudeWritableTreeRoot(join(traeHome, 'cli'), svMappings, q.larkAppId);
+        if (existingRoot) {
+          noFollowRoot = existingRoot;
+        } else {
+          const resolvedHome = resolve(traeHome);
+          const parent = dirname(resolvedHome);
+          try {
+            noFollowRoot = realpathSync(parent);
+            traeHome = join(noFollowRoot, basename(resolvedHome));
+          } catch {
+            noFollowRoot = parent;
+          }
+        }
+      }
+      const lookupOpts = noFollowRoot ? { noFollowRoot } : undefined;
+      const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${traeHome ?? ''}:${noFollowRoot ?? ''}`, null, () => {
         const mappedSid = q.cliSessionId
           ? undefined
           : traeHome
-            ? findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite'))
+            ? (lookupOpts
+              ? findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite'), lookupOpts)
+              : findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite')))
             : findTraexSessionIdByBotmuxSessionId(q.sessionId);
         const traexSid = q.cliSessionId || mappedSid || q.sessionId;
-        const rollout = findTraexRolloutBySessionId(traexSid, traeHome);
+        const rollout = lookupOpts
+          ? findTraexRolloutBySessionId(traexSid, traeHome, lookupOpts)
+          : findTraexRolloutBySessionId(traexSid, traeHome);
         return traeHome ? rollout ?? null : foundWrap(rollout, v);
       }, { retryMiss: q.fresh, refreshHit: q.fresh });
-      return withWritableRoot(path, 'traex');
+      return withWritableRoot(path, 'traex', noFollowRoot);
     }
     case 'grok': {
       const path = cachedTranscriptPathLookup(

@@ -914,6 +914,7 @@ import {
   type DashboardRowOptions,
   setBotName as setRowsBotName,
   getBotName,
+  liveTraexHomeForDaemonSession,
   type SessionRow,
 } from './dashboard-rows.js';
 import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
@@ -1373,6 +1374,7 @@ function durableConfigPath(scope: DurableConfigScope): string {
 
 function durableConfigErrorStatus(error: string): number {
   if (error === 'durable_config_coordinator_unavailable') return 503;
+  if (error === 'durable_config_read_capacity') return 429;
   if (error.startsWith('durable config ')) return 400;
   if (error.includes('_mismatch') || error.includes('_content_drift') || error.includes('_not_drifted')
       || error.includes('_uninitialized') || error.includes('_requires_committed_v2')
@@ -11411,6 +11413,16 @@ function findSessionRecord(sessionId: string): Session | undefined {
   return findActiveBySessionId(sessionId)?.session ?? sessionStore.getSession(sessionId);
 }
 
+function insightSessionLaunchFields(session: Pick<Session, 'sessionId' | 'backendType'>): Pick<Session, 'backendType'> & { traeHome?: string } {
+  const active = findActiveBySessionId(session.sessionId);
+  const backendType = active?.initConfig?.backendType ?? session.backendType;
+  const traeHome = active ? liveTraexHomeForDaemonSession(active) : undefined;
+  return {
+    ...(backendType ? { backendType } : {}),
+    ...(traeHome ? { traeHome } : {}),
+  };
+}
+
 /** True when a session-bound IPC route must NOT touch Feishu: the owning bot is
  *  core-only (apiOnly) OR the session is an HTTP virtual chat. Central guard for
  *  every session-write route (chat-rename / write-link-card / resume-notice /
@@ -12350,7 +12362,9 @@ setSessionHistoryLiveObserver(observation => {
 });
 
 const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
-  readLocalHistory: (session, params) => readLocalSessionHistory(session, params, config.session.dataDir),
+  readLocalHistory: (session, params) => readLocalSessionHistory({
+    ...session, ...insightSessionLaunchFields(session),
+  }, params, config.session.dataDir),
   findSessionRecord: sessionId => findSessionRecord(sessionId),
   resolveAppId: session => session.larkAppId || cachedLarkAppId || undefined,
   isTransportEnabled: (session, appId) => {
@@ -13388,6 +13402,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/insight', (req, res, params) => {
       cliSessionId: session.cliSessionId,
       cwd: session.workingDir,
       larkAppId: session.larkAppId,
+      ...insightSessionLaunchFields(session),
     }, {
       offset,
       limit,
@@ -13407,6 +13422,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/insight', (req, res, params) => {
       cliSessionId: session.cliSessionId,
       cwd: session.workingDir,
       larkAppId: session.larkAppId,
+      ...insightSessionLaunchFields(session),
     }, { detail });
     jsonRes(res, 200, { ok: true, report });
   } catch (err: any) {
@@ -13427,6 +13443,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/insight/turn/:turnIndex', (req, res, p
       cliSessionId: session.cliSessionId,
       cwd: session.workingDir,
       larkAppId: session.larkAppId,
+      ...insightSessionLaunchFields(session),
     }, parseInt(params.turnIndex, 10) || 0, { offset, limit });
     jsonRes(res, 200, { ok: true, turn });
   } catch (err: any) {
@@ -13452,6 +13469,8 @@ ipcRoute('GET', '/api/insights/summary', async (req, res) => {
       title: row.title,
       botName: row.botName,
       larkAppId: row.larkAppId,
+      ...(session ? insightSessionLaunchFields(session) : {}),
+      ...(row.traeHome ? { traeHome: row.traeHome } : {}),
       status: row.status,
       lastMessageAt: row.lastMessageAt,
     };

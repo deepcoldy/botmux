@@ -229,7 +229,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill, ensureChatManagerSkill, removeWorkflowSkills, removeGlobalBotmuxSkills } from '../skills/installer.js';
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
-import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome, traexHomeFromSpawn } from '../services/transcript-resolver.js';
+import { cliSupportsNativeUsage, resolveSessionTranscriptPath, traexHomeFromSpawn } from '../services/transcript-resolver.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { mergeStatuslineAndCostIntoCardUsage } from '../services/card-statusline-merge.js';
@@ -655,10 +655,10 @@ import { recordSubstituteRouteReply } from '../services/substitute-route-audit.j
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
 import { mergeQoderStartupAuthority, resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
-import { createTurnResultRuntime, setTurnResultRuntime } from './turn-result-runtime.js';
+import { createTurnResultRuntime, getTurnResultRuntime, setTurnResultRuntime } from './turn-result-runtime.js';
 import { PersistentTurnResultStore } from '../services/persistent-turn-result-store.js';
 import type { TurnResult, TurnDeliveryReceipt } from '../services/turn-result.js';
-import { turnResultEnabled, turnResultBinding, turnResultSessionEligible, observeTurnResultTerminal, observeTurnResultDelivery } from './turn-result-session.js';
+import { turnResultEnabled, turnResultBinding, scheduledTurnResultBinding, turnResultSessionEligible, observeTurnResultTerminal, observeTurnResultDelivery } from './turn-result-session.js';
 
 /** A random id minted once per daemon process (this lifetime). Stamped onto
  *  isolated persistent panes so a suspend→resume reattach (same id) is
@@ -1199,7 +1199,9 @@ function readDaemonSessionUsageSnapshot(
       // it a read-isolated bot's transcript is invisible and the card shows no
       // usage even though it exists under BOT_HOME.
       larkAppId,
-      ...(resolvedCliId === 'traex' ? { traeHome: sessionTraexHome(ds.session.sessionId, larkAppId, cwd) } : {}),
+      ...(resolvedCliId === 'traex'
+        ? { traeHome: liveTraexHomeForDaemonSession(ds) }
+        : {}),
       // Reply cards read at the exact turn boundary (fresh); the live streaming
       // card refreshes on every status tick and rides the reader's reparse
       // throttle instead (fresh:false) to stay off the disk.
@@ -1739,7 +1741,7 @@ import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
 } from './session-preview-registry.js';
-import { composeRowFromActive } from './dashboard-rows.js';
+import { composeRowFromActive, liveTraexHomeForDaemonSession } from './dashboard-rows.js';
 import {
   buildChangedSessionUsagePatchForSession,
   buildSessionUsagePatchForSession,
@@ -2102,8 +2104,12 @@ function workerOncallTraceDir(
 ): string | undefined {
   const prior = ds.session.oncallTraceDir;
   const priorRoot = ds.session.oncallTraceRoot;
+  const traeHome = liveTraexHomeForDaemonSession(ds);
   const trace = {
-    bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir),
+    bot, session: {
+      ...ds.session,
+      ...(traeHome ? { traeHome } : {}),
+    }, protection: new ProtectedResultStore(config.session.dataDir),
     stillActive: () => sessionStore.getSessionFresh(ds.session.sessionId)?.status === 'active',
     ...launch,
   };
@@ -2144,9 +2150,10 @@ function queueOncallTraceTurn(
   session: Session | undefined,
   turn: Parameters<typeof publishTurnFinished>[1],
   workerlessSessionId?: string,
+  traeHome?: string,
 ): void {
   if (!session?.oncallTraceDir && !workerlessSessionId) return;
-  const captured = session ? { ...session } : undefined;
+  const captured = session ? { ...session, ...(traeHome ? { traeHome } : {}) } : undefined;
   const senderOpenId = turn.senderOpenId ?? (session && turnFinishedSenderOpenId(session, turn.turnId));
   const now = new Date();
   setImmediate(() => {
@@ -2169,17 +2176,20 @@ function queueOncallTraceTurn(
   });
 }
 
-export function queueOncallTraceClose(larkAppId: string | undefined, session?: Session): void {
+export function queueOncallTraceClose(larkAppId: string | undefined, session?: Session, traeHome?: string): void {
   if (!larkAppId || !session?.oncallTraceDir) return;
+  const traceSession: Session & { traeHome?: string } = {
+    ...session, ...(traeHome ? { traeHome } : {}),
+  };
   const now = new Date();
-  const expectedTraceDir = session.oncallTraceDir;
-  const sessionId = session.sessionId;
+  const expectedTraceDir = traceSession.oncallTraceDir;
+  const sessionId = traceSession.sessionId;
   const task = new Promise<void>(resolve => {
     setImmediate(() => {
       try {
         const bot = getBot(larkAppId).config;
         void recordOncallTraceClosedBestEffort({
-          bot, session, reason: 'closed', now,
+          bot, session: traceSession, reason: 'closed', now,
           onFollowupDue: async () => {
             const { collectOncallTraceFollowup } = await import('../services/oncall-trace-runtime.js');
             await collectOncallTraceFollowup(larkAppId, sessionId);
@@ -19425,24 +19435,102 @@ function settleRequiredReplyCotMessage(
   return true;
 }
 
+const SCHEDULED_WAIT_TURNS_MAX = 64;
+
+function recordScheduledWaitTurn(ds: DaemonSession, turnId: string, dispatchAttempt?: number): void {
+  const waits = ds.scheduledWaitTurns ?? (ds.scheduledWaitTurns = new Map());
+  waits.delete(turnId);
+  waits.set(turnId, dispatchAttempt);
+  while (waits.size > SCHEDULED_WAIT_TURNS_MAX) {
+    const oldest = waits.keys().next().value;
+    if (oldest === undefined) break;
+    waits.delete(oldest);
+  }
+  const persisted: Record<string, { dispatchAttempt?: number; updatedAtMs: number }> = {
+    ...(ds.session.scheduledWaitTurns ?? {}),
+    [turnId]: {
+      ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+      updatedAtMs: Date.now(),
+    },
+  };
+  const entries = Object.entries(persisted).sort((a, b) => a[1].updatedAtMs - b[1].updatedAtMs);
+  ds.session.scheduledWaitTurns = Object.fromEntries(
+    entries.length > SCHEDULED_WAIT_TURNS_MAX ? entries.slice(entries.length - SCHEDULED_WAIT_TURNS_MAX) : entries,
+  );
+  try { sessionStore.updateSession(ds.session); } catch { /* unit fixtures may not init sessionStore */ }
+}
+
+function getScheduledWaitTurn(
+  ds: DaemonSession,
+  turnId: string,
+): { found: true; dispatchAttempt?: number } | { found: false } {
+  if (ds.scheduledWaitTurns?.has(turnId)) {
+    return { found: true, dispatchAttempt: ds.scheduledWaitTurns.get(turnId) };
+  }
+  const persisted = ds.session.scheduledWaitTurns;
+  if (persisted && Object.prototype.hasOwnProperty.call(persisted, turnId)) {
+    const entry = persisted[turnId];
+    const waits = ds.scheduledWaitTurns ?? (ds.scheduledWaitTurns = new Map());
+    waits.set(turnId, entry?.dispatchAttempt);
+    return { found: true, dispatchAttempt: entry?.dispatchAttempt };
+  }
+  return { found: false };
+}
+
+function hasAmbiguousScheduledTurnResultBindings(
+  ds: DaemonSession,
+  turnId: string,
+  dispatchAttempt?: number,
+): boolean {
+  return dispatchAttempt === undefined
+    && (getTurnResultRuntime()?.eligibleBindingCount(ds.larkAppId, ds.session.sessionId, turnId) ?? 0) > 1;
+}
+
+function hasAnyScheduledWaitTurns(ds: DaemonSession): boolean {
+  return (ds.scheduledWaitTurns?.size ?? 0) > 0
+    || (ds.session.scheduledWaitTurns !== undefined && Object.keys(ds.session.scheduledWaitTurns).length > 0);
+}
+
+function deleteScheduledWaitTurn(ds: DaemonSession, turnId: string): boolean {
+  const deletedMemory = ds.scheduledWaitTurns?.delete(turnId) ?? false;
+  let deletedPersisted = false;
+  if (ds.session.scheduledWaitTurns && Object.prototype.hasOwnProperty.call(ds.session.scheduledWaitTurns, turnId)) {
+    const next = { ...ds.session.scheduledWaitTurns };
+    delete next[turnId];
+    ds.session.scheduledWaitTurns = Object.keys(next).length > 0 ? next : undefined;
+    deletedPersisted = true;
+    try { sessionStore.updateSession(ds.session); } catch { /* unit fixtures may not init sessionStore */ }
+  }
+  return deletedMemory || deletedPersisted;
+}
+
 function requiredReplyDisplayDecision(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'turn_terminal' }>,
   journal: OutputDeliveryJournal | undefined,
   answerEvidence?: () => boolean,
-): { requiresReply: boolean; hasReply: boolean; missing: boolean; pending: boolean } {
+): { requiresReply: boolean; hasReply: boolean; missing: boolean; pending: boolean; scheduledWait: boolean } {
   const sink = msg.status === 'completed' ? readHistoricalSink(journal, msg.sessionId, msg.turnId) : undefined;
   const requiresReply = sink?.kind === 'im' && sink.answerRequired === true;
-  if (!requiresReply) return { requiresReply: false, hasReply: false, missing: false, pending: false };
-  let hasReply = false;
-  let outputs: OutputDeliveryRecord[] = [];
-  try {
-    hasReply = answerEvidence ? answerEvidence() : !!new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
-      larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
-    })?.messageId;
-  } catch (error) {
-    logger.warn(`required-reply ledger evidence unreadable: ${error instanceof Error ? error.message : String(error)}`);
+  const readHasReply = (): boolean => {
+    try {
+      return answerEvidence ? answerEvidence() : !!new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
+        larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+      })?.messageId;
+    } catch (error) {
+      logger.warn(`required-reply ledger evidence unreadable: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  };
+  if (!requiresReply) {
+    if (msg.status === 'completed' && msg.outputDisposition === 'scheduled_wait') {
+      const hasReply = readHasReply();
+      return { requiresReply: false, hasReply, missing: false, pending: false, scheduledWait: !hasReply };
+    }
+    return { requiresReply: false, hasReply: false, missing: false, pending: false, scheduledWait: false };
   }
+  const hasReply = readHasReply();
+  let outputs: OutputDeliveryRecord[] = [];
   try {
     outputs = journal?.forTurn(msg.sessionId, msg.turnId).filter(record =>
       record.output.dispatchAttempt === msg.dispatchAttempt) ?? [];
@@ -19454,8 +19542,9 @@ function requiredReplyDisplayDecision(
   const hasInternalRejection = outputs.some(record =>
     record.state === 'rejected' && record.reason === INTERNAL_BRIDGE_FINAL_REJECTION);
   const emptyAnswer = msg.outputDisposition === 'nothing_to_send' || msg.outputDisposition === 'empty_answer';
+  const scheduledWait = !hasReply && msg.outputDisposition === 'scheduled_wait';
   const missing = !hasReply && (emptyAnswer || (hasInternalRejection && !hasInFlightOutput));
-  return { requiresReply: true, hasReply, missing, pending: !hasReply && !missing };
+  return { requiresReply: true, hasReply, missing, pending: !hasReply && !missing && !scheduledWait, scheduledWait };
 }
 
 function settleCurrentTurnDisplay(
@@ -19474,10 +19563,13 @@ function settleCurrentTurnDisplay(
   let settleCard: Promise<void | boolean> | undefined;
   if (!options?.cardHandled && !suppressCard && replyCardModeFor(ds, msg.turnId) !== 'legacy') {
     if (ds.replyCardRunningTurnId === msg.turnId) ds.replyCardRunningTurnId = undefined;
-    settleCard = waitingForReply
-      ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true, message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) },
+    settleCard = display.scheduledWait
+      ? retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true, preserveCot: true },
         send, ownsDisplay)
-      : settleTurnReplyCardTerminal(ds, cardTerminal, send, ownsDisplay);
+      : waitingForReply
+        ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true, message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) },
+          send, ownsDisplay)
+        : settleTurnReplyCardTerminal(ds, cardTerminal, send, ownsDisplay);
   }
   const requiredReplyMissingNeeded = display.missing && !display.hasReply && !suppressCard;
   finalizeOrHoldCotMessage(ds, msg, {
@@ -19525,7 +19617,10 @@ async function settleHistoricalTurnDisplay(
     }
   }
   if (suppressCard) return;
-  if (pending) {
+  if (display.scheduledWait) {
+    await retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true, preserveCot: true },
+      send, ownsDisplay);
+  } else if (pending) {
     await retireReplyCardDisplay(ds, { ...msg, preserveCot: true,
       message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) }, send, ownsDisplay);
   } else {
@@ -21550,7 +21645,7 @@ async function closeSessionBody(
   if (wasOpen) {
     notifySessionClose(sessionId, 'closed');
     const after = sessionStore.getOwnedSession(sessionId);
-    queueOncallTraceClose(closeAppId, after ?? ds?.session ?? stored);
+    queueOncallTraceClose(closeAppId, after ?? ds?.session ?? stored, ds ? liveTraexHomeForDaemonSession(ds) : undefined);
     publishClosedSessionPatch(
       sessionId,
       after?.closedAt ? Date.parse(after.closedAt) : undefined,
@@ -36289,7 +36384,7 @@ function setupWorkerHandlers(
                     ...(frozenSender ? { senderOpenId: frozenSender } : {}),
                   };
                   publishTurnFinished(ds, terminal);
-                  if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
+                  if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal, undefined, liveTraexHomeForDaemonSession(ds));
                 }
                 return true;
               } catch (err) {
@@ -37244,6 +37339,30 @@ function setupWorkerHandlers(
         // a later terminal GC once no live structure names it (and always on
         // teardown); a small retention lag beats a fail-closed 77 window.
         collectSessionTurnGarbage(ds);
+        break;
+      }
+      case 'scheduled_wait_cancelled': {
+        if (msg.sessionId !== ds.session.sessionId || !ownsLifecycleMutation()) break;
+        const waited = getScheduledWaitTurn(ds, msg.turnId);
+        const attemptMatchesWait = !waited.found
+          || msg.dispatchAttempt === undefined
+          || waited.dispatchAttempt === undefined
+          || waited.dispatchAttempt === msg.dispatchAttempt;
+        const dispatchAttempt = msg.dispatchAttempt ?? (waited.found ? waited.dispatchAttempt : undefined);
+        const existingLookup = getTurnResultRuntime()?.read(ds.larkAppId, ds.session.sessionId, msg.turnId, dispatchAttempt);
+        if (!waited.found && existingLookup?.status === 'ready') break;
+        if (hasAmbiguousScheduledTurnResultBindings(ds, msg.turnId, dispatchAttempt)) break;
+        const binding = scheduledTurnResultBinding(ds, msg.turnId, dispatchAttempt, workerGeneration);
+        observeTurnResultDelivery(binding,
+          { status: 'unavailable', reason: 'scheduled_wait_cancelled' },
+          { channel: 'im', status: 'suppressed', platform: 'lark', chatId: ds.chatId,
+            messages: [], reason: 'scheduled_wait_cancelled' });
+        if (waited.found && attemptMatchesWait) {
+          deleteScheduledWaitTurn(ds, msg.turnId);
+          await finishTurnReactions(ds, { turnId: msg.turnId, delivered: false, owns: ownsLifecycleMutation });
+        } else if (!waited.found && binding) {
+          await finishTurnReactions(ds, { turnId: msg.turnId, delivered: false, owns: ownsLifecycleMutation });
+        }
         break;
       }
       case 'turn_input_superseded': {
@@ -39926,6 +40045,13 @@ function setupWorkerHandlers(
         const wasLocalCliOpenReady = isLocalCliOpenReady(ds, { cliId: effectiveCliId });
         const previousNativeId = ds.session.cliSessionId;
         const nativeEpisodeChanged = !!previousNativeId && previousNativeId !== msg.cliSessionId;
+        if (nativeEpisodeChanged && effectiveCliId === 'traex' && !ds.cliReady) {
+          // A replacement can publish its new native id before ready. The old
+          // generation's confirmed home must not be paired with that new id;
+          // live readers fall back to this launch's exact init (or adopted env)
+          // until a fresh ready/restart receipt confirms the replacement.
+          ds.confirmedTraeHome = undefined;
+        }
         // Deferred until after the id assignment + persistence so a card-render
         // throw can never block the core /clear//resume state migration.
         let claudeEffortClearedForEpisode = false;
@@ -43555,7 +43681,32 @@ function setupWorkerHandlers(
                 releaseOnDeliveredFinal: policy.releaseOnDeliveredFinal,
               }));
             }
-            const binding = turnResultBinding(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
+            const explicitScheduledWaitOrigin = (() => {
+              if (!hasAnyScheduledWaitTurns(ds)) return undefined;
+              const direct = getScheduledWaitTurn(ds, msg.turnId);
+              if (direct.found) return { turnId: msg.turnId, dispatchAttempt: direct.dispatchAttempt };
+              if (msg.turnId.startsWith('scheduled-')) {
+                const taskId = msg.turnId.slice('scheduled-'.length).split('@step-')[0];
+                const anchor = taskId ? ds.session.cronTaskReplyAnchors?.[taskId]?.turnId ?? undefined : undefined;
+                if (anchor) {
+                  const anchored = getScheduledWaitTurn(ds, anchor);
+                  if (anchored.found) return { turnId: anchor, dispatchAttempt: anchored.dispatchAttempt };
+                }
+              }
+              return undefined;
+            })();
+            const explicitScheduledWaitOriginTurnId = explicitScheduledWaitOrigin?.turnId;
+            const explicitScheduledWaitOriginAttempt = explicitScheduledWaitOrigin?.dispatchAttempt;
+            const explicitScheduledWaitOriginAmbiguous = explicitScheduledWaitOriginTurnId !== undefined
+              && hasAmbiguousScheduledTurnResultBindings(ds, explicitScheduledWaitOriginTurnId, explicitScheduledWaitOriginAttempt);
+            if (explicitScheduledWaitOriginTurnId !== undefined && !explicitScheduledWaitOriginAmbiguous) {
+              deleteScheduledWaitTurn(ds, explicitScheduledWaitOriginTurnId);
+              void finishTurnReactions(ds, { turnId: explicitScheduledWaitOriginTurnId, delivered: true, owns: ownsWorkerSession });
+            }
+            const binding = explicitScheduledWaitOriginTurnId !== undefined
+              ? scheduledTurnResultBinding(ds, explicitScheduledWaitOriginTurnId, explicitScheduledWaitOriginAttempt,
+                workerGeneration, { legacyFallback: true })
+              : turnResultBinding(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
             observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
               channel: 'im', platform: 'lark',
               // A replay/legacy marker without attachment evidence cannot prove
@@ -44672,10 +44823,11 @@ function setupWorkerHandlers(
           const cardTerminal = hostUnshownAbsorbedCount && hostUnshownAbsorbedCount > 0
             ? { ...cardTerminalWithOrigin, unprocessedQueuedCount: hostUnshownAbsorbedCount }
             : cardTerminalWithOrigin;
-          if (foldAbsorbedReplyCard || retireUnshownSupersededFinal) {
+          const silentScheduledWait = requiredDisplay.scheduledWait;
+          if (foldAbsorbedReplyCard || retireUnshownSupersededFinal || silentScheduledWait) {
             forgetDeferredUnifiedReply(ds, msg.turnId);
           }
-          const settleCard = (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched)
+          const settleCard = (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched || silentScheduledWait)
             ? retireReplyCardDisplay(ds, {
                 turnId: msg.turnId,
                 dispatchAttempt: msg.dispatchAttempt,
@@ -44700,7 +44852,7 @@ function setupWorkerHandlers(
           terminalCardSettlement = settleCard;
           void settleCard
             .then(async () => {
-              if (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched
+              if (foldAbsorbedReplyCard || retireUnshownSupersededFinal || refusalSwitched || silentScheduledWait
                 || cardTerminal.status !== 'completed' || waitingForReply) return;
               if (nextStepIo.enabled(ds) && isCodexFamilyCliId(terminalCliId)) {
                 await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
@@ -44837,7 +44989,7 @@ function setupWorkerHandlers(
           else {
             const terminal = recovery && emptyRequiredReply && !answered() ? { ...msg, status: 'failed' as const } : msg;
             publishTurnFinished(ds, terminal);
-            if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
+            if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal, undefined, liveTraexHomeForDaemonSession(ds));
           }
         }
         // A TRAE failed final is allowed to precede its terminal. Now that the
@@ -45381,6 +45533,11 @@ function setupWorkerHandlers(
             }
           }
         }
+        if (msg.status === 'completed' && msg.outputDisposition === 'scheduled_wait' && !answered()) {
+          recordScheduledWaitTurn(ds, msg.turnId, msg.dispatchAttempt);
+        } else if (getScheduledWaitTurn(ds, msg.turnId).found) {
+          deleteScheduledWaitTurn(ds, msg.turnId);
+        }
         if (!outcomeExcluded && !nonLarkFailureHandled && !ordinaryHttpTerminal && !refusalSwitched
           && !refusalReplayBehindNewerTurn) {
           let delivered = false;
@@ -45403,7 +45560,10 @@ function setupWorkerHandlers(
             // effect. Keep the original ack until it can report an actual result.
             // A blocked turn's reply was the blocker itself: nothing is left to
             // reconcile, so take the ack down without claiming success.
-            if (requiresReply && msg.status === 'completed' && !delivered && !requiredReplyMissing
+            // A scheduled_wait turn keeps its ack until the anchored scheduled-*
+            // wakeup (or explicit final) delivers and settles it once.
+            if ((requiresReply || msg.outputDisposition === 'scheduled_wait')
+              && msg.status === 'completed' && !delivered && !requiredReplyMissing
               && !isTurnBlocked(ds, msg.turnId, msg.dispatchAttempt)) return;
             await finishTurnReactions(ds, {
               turnId: msg.turnId,
@@ -45662,7 +45822,8 @@ function setupWorkerHandlers(
         // An explicit progress/auxiliary send is positive proof that the
         // visible card is non-final. The CLI already persists responseKind;
         // never overwrite that contract with a mechanical completion footer.
-        if (!requiresReply && msg.status === 'completed' && !interimCarrierOnly && !msg.backgroundTasks) {
+        if (!requiresReply && msg.status === 'completed' && !interimCarrierOnly && !msg.backgroundTasks
+          && (msg.outputDisposition !== 'scheduled_wait' || ownFinalAlreadyDelivered())) {
           // A successful explicit send is visible output even though the
           // model's final assistant block is the required suppression sentinel.
           // Only a genuinely bodyless turn may claim "AI determined no reply".
@@ -47996,10 +48157,13 @@ function setupWorkerHandlers(
           const historicalCardTerminal = historicalHostUnshownCount > 0
             ? { ...historicalCardTerminalWithOrigin, unprocessedQueuedCount: historicalHostUnshownCount }
             : historicalCardTerminalWithOrigin;
-          const historicalSettlement = historicalDisplay.pending
-            ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true,
-                message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) }, historicalReplySend, ownsDisplay)
-            : settleTurnReplyCardTerminal(ds, historicalCardTerminal, historicalReplySend, ownsDisplay);
+          const historicalSettlement = historicalDisplay.scheduledWait
+            ? retireReplyCardDisplay(ds, { turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, silent: true, preserveCot: true },
+                historicalReplySend, ownsDisplay)
+            : historicalDisplay.pending
+              ? retireReplyCardDisplay(ds, { ...msg, preserveCot: true,
+                  message: tr('worker.required_reply_pending', undefined, localeForBot(ds.larkAppId)) }, historicalReplySend, ownsDisplay)
+              : settleTurnReplyCardTerminal(ds, historicalCardTerminal, historicalReplySend, ownsDisplay);
           await historicalSettlement.catch(error => logger.warn(`[${t}] historical reply-card terminal: ${error.message}`));
           if (historicalLegacy
             && historicalSupersededCode
@@ -50329,7 +50493,22 @@ function deliverFinalOutput(
         workerGeneration: ds.session.workerGeneration,
       }) : undefined;
   let topicMessageLookup: TopicMessageLookup | undefined;
-  const resultBinding = turnResultBinding(ds, msg.turnId, msg.dispatchAttempt);
+  const scheduledWaitOrigin = msg.turnId.startsWith('scheduled-') && msg.replyTurnId
+    ? getScheduledWaitTurn(ds, msg.replyTurnId)
+    : { found: false as const };
+  const scheduledWaitOriginTurnId = scheduledWaitOrigin.found ? msg.replyTurnId : undefined;
+  const scheduledWaitOriginAttempt = scheduledWaitOrigin.found ? scheduledWaitOrigin.dispatchAttempt : undefined;
+  const scheduledWaitOriginAmbiguous = scheduledWaitOriginTurnId !== undefined
+    && hasAmbiguousScheduledTurnResultBindings(ds, scheduledWaitOriginTurnId, scheduledWaitOriginAttempt);
+  const settleScheduledWaitOrigin = (delivered: boolean): void => {
+    if (scheduledWaitOriginAmbiguous) return;
+    if (!scheduledWaitOriginTurnId || !deleteScheduledWaitTurn(ds, scheduledWaitOriginTurnId)) return;
+    void finishTurnReactions(ds, { turnId: scheduledWaitOriginTurnId, delivered, owns: isStillOwned });
+  };
+  const resultBinding = scheduledWaitOriginTurnId !== undefined
+    ? scheduledTurnResultBinding(ds, scheduledWaitOriginTurnId, scheduledWaitOriginAttempt,
+      undefined, { legacyFallback: true })
+    : turnResultBinding(ds, msg.turnId, msg.dispatchAttempt);
   const resultTarget = frozenReplyTarget ? { ...frozenReplyTarget } : undefined;
   let finalPublication: { output: TurnResult['output']; receipt: Pick<TurnDeliveryReceipt, 'status' | 'messages' | 'reason'> } | undefined;
   // Legacy outputControl may replay an older frozen body. Capture what actually
@@ -51702,6 +51881,20 @@ function deliverFinalOutput(
       }
       if (messageId && !managedReceiver) {
         if (handoff?.suppressed) {
+          if (scheduledWaitOriginTurnId !== undefined) {
+            observeTurnResultDelivery(
+              resultBinding,
+              finalPublication?.output ?? (msg.turnFailed
+                ? { status: 'unavailable', reason: 'execution_failed' }
+                : { status: 'available', format: 'markdown', content: safeAssistantText, source: 'transcript' }),
+              resultReceipt(
+                finalPublication?.receipt.status ?? 'delivered',
+                finalPublication?.receipt.messages ?? [{ kind: 'primary', messageId }],
+                finalPublication?.receipt.reason,
+              ),
+            );
+            settleScheduledWaitOrigin(!msg.turnFailed);
+          }
           ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
           onComplete?.(true, messageId);
           return;
@@ -51802,6 +51995,7 @@ function deliverFinalOutput(
         ...(deliveredOverflowMessageId
           ? [{ kind: 'attachment' as const, messageId: deliveredOverflowMessageId }] : []),
       ]), finalPublication?.receipt.reason));
+      settleScheduledWaitOrigin(!msg.turnFailed);
       confirmLinkRefDraft();
       onComplete?.(true, messageId);
     } catch (err: any) {
@@ -51831,6 +52025,7 @@ function deliverFinalOutput(
         const deliveredParts = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'message_withdrawn' },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, 'message_withdrawn'));
+        settleScheduledWaitOrigin(false);
         // Withdrawing one answer is not closing the conversation. Preserve the
         // session and consume only this turn's automatic delivery retry.
         ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
@@ -51863,6 +52058,7 @@ function deliverFinalOutput(
         if (outputControl) outputControl.rejectedReason = permanentReason;
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: permanentReason },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, permanentReason));
+        settleScheduledWaitOrigin(false);
         // Image downgrade already ran above. A remaining card-content or audit
         // rejection is permanent for this payload. Retrying it leaves the
         // Codex runner unacknowledged and restarts the entire retry loop.
@@ -51917,6 +52113,7 @@ function deliverFinalOutput(
         const deliveredParts = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'topic_send_blocked' },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, 'topic_send_blocked'));
+        settleScheduledWaitOrigin(false);
         // The original topic cannot receive a notice. Surface the failure on the
         // existing Dashboard attention channel without changing the send route.
         // Push the needs-you row immediately; the owner-reminder sweep would
@@ -51934,6 +52131,7 @@ function deliverFinalOutput(
         const deliveredParts = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'message_withdrawn' },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, 'message_withdrawn'));
+        settleScheduledWaitOrigin(false);
         // A first-attempt withdrawal can settle the native turn. Earlier attempts
         // or delivered fragments still need their own publication reconciliation.
         if (msg.codexAppSettlement && !managedReceiver && !resolveDocCommentTarget(ds, msg.turnId)
@@ -51971,6 +52169,7 @@ function deliverFinalOutput(
         const reason = 'substitute_owner_send_failed';
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
           resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
+        settleScheduledWaitOrigin(false);
         if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${err.code}`, msg.turnId)) publishAttentionPatch(ds);
         emitSessionLifecycleHook(ds, 'session.requires_attention', {
           reason, message: `Owner bridge send failed: ${err.code}`, turnId: msg.turnId,
@@ -51997,6 +52196,7 @@ function deliverFinalOutput(
         const partialMessages = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'delivery_unknown' },
           resultReceipt(partialMessages.length ? 'partial' : 'unknown', partialMessages, 'delivery_unknown'));
+        settleScheduledWaitOrigin(false);
         if (sendReplyFile && raiseDaemonAttention(ds, 'blocked', 'MiniMax reply.md delivery failed', msg.turnId)) {
           publishAttentionPatch(ds);
         }

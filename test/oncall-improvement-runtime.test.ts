@@ -39,7 +39,7 @@ async function waitForRunToSettle(runtime: ReturnType<typeof createOncallImprove
   });
 }
 
-function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot?: string) {
+function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot?: string, liveTraeHomes?: ReadonlyMap<string, string>) {
   const root = runtimeRoot ?? realpathSync(mkdtempSync(join(tmpdir(), 'oncall-runtime-')));
   const dataDir = runtimeRoot ? join(root, 'state', 'data') : root;
   if (runtimeRoot) mkdirSync(dataDir, { recursive: true });
@@ -63,6 +63,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot
   const resultAttempts: string[] = [];
   const failureWriteChecks: boolean[] = [];
   const collectionWindows: Array<{ from: number; to: number }> = [];
+  const collectionHomes: Array<ReadonlyMap<string, string> | undefined> = [];
   let resultSendError: Error | undefined;
   let proposalSendError: Error | undefined;
   let loseResultReceipt = false;
@@ -78,14 +79,16 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot
   const bot = { larkAppId: appId, defaultOncall: { enabled: true, workingDir: dataDir, since: now }, oncallSelfImprovement: config } as BotConfig;
   const create = () => createOncallImprovementRuntime(appId, dataDir, {
     bot: () => bot, owner: () => currentOwner, groups: () => ['oc_fixture'], sessions: () => [], now: () => now,
+    ...(liveTraeHomes ? { traeHomes: () => liveTraeHomes } : {}),
     diagnostics: (bot, draft, source, options) => oncallAuthorizationDiagnostics(bot, draft, source, {
       ...options, readConsole: async () => undefined,
     }),
     credential: async () => ready
       ? { readiness: { state: 'ready', source: 'local', checkedAt: now }, read: read ?? (async () => ({ code: 0 })) }
       : { readiness: { state: 'user_authorization_required', source: 'local', checkedAt: now, missingScopes: ['im:message:readonly'] } },
-    collect: read ? collectImprovementEvidence : async ({ from, to }) => {
+    collect: read ? collectImprovementEvidence : async ({ from, to, traeHomes }) => {
       collectionWindows.push({ from, to });
+      collectionHomes.push(traeHomes);
       await deferredCollection?.wait();
       return { coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
         evidence: [{ id: 'observed', source: 'oncall', text: 'Please repeat the reproduction step.', at: to }] };
@@ -148,7 +151,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot
   });
   const runtime = create();
   const store = new ImprovementStore(dataDir, appId, () => now);
-  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, proposalNotices, resultNotices, resultAttempts, startNotices, collectionWindows,
+  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, proposalNotices, resultNotices, resultAttempts, startNotices, collectionWindows, collectionHomes,
     failureWriteChecks, startWriteChecks, startAttempts,
     failAnalysis: (error: Error | undefined) => { analysisError = error; },
     failResultNotice: (error: Error | undefined) => { resultSendError = error; },
@@ -925,6 +928,16 @@ it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before han
     f.dispose();
     vi.unstubAllEnvs();
   }
+});
+
+it('forwards one live TraeX home snapshot into an evidence collection run', async () => {
+  const homes = new Map([['session-live', '/launch/home-a']]);
+  const f = fixture(undefined, undefined, undefined, homes);
+  try {
+    await claimRun(f.runtime, 'live-traex-home-snapshot');
+    await waitForRunToSettle(f.runtime);
+    expect(f.collectionHomes).toEqual([homes]);
+  } finally { f.dispose(); }
 });
 
 it('uses two analyzer calls and persists only evidence from bound and selected groups', async () => {

@@ -35,6 +35,7 @@ import {
 import { promises as fsp } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, basename, join } from 'node:path';
+import { resolveDurableConfigMutationPath } from './durable-config-path.js';
 
 export interface AtomicWriteOptions {
   /**
@@ -137,6 +138,7 @@ export function atomicWriteFileSync(
   data: string | Buffer,
   options: AtomicWriteOptions = {},
 ): void {
+  filePath = resolveDurableConfigMutationPath(filePath);
   writeAtomicFileSync(options.followTargetSymlink === false
     ? resolveParentPathSync(filePath)
     : resolveRealPathSync(filePath), data, options);
@@ -229,6 +231,7 @@ export async function atomicWriteFile(
   data: string | Buffer,
   options: AtomicWriteOptions = {},
 ): Promise<void> {
+  filePath = resolveDurableConfigMutationPath(filePath);
   filePath = options.followTargetSymlink === false
     ? await resolveParentPath(filePath)
     : await resolveRealPath(filePath);

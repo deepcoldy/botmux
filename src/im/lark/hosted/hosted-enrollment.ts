@@ -19,6 +19,7 @@ import {
 } from '../../../platform/secure-host-file.js';
 import { withFileLock } from '../../../utils/file-lock.js';
 import { runDurableConfigMutation } from '../../../services/durable-config-mutation.js';
+import { resolveDurableConfigMutationPath } from '../../../utils/durable-config-path.js';
 import { mutateBotsJsonAtomic } from '../../../setup/bots-store.js';
 import { assertUniqueBotProcessNames, hasOwnerEntry } from '../../../setup/bot-config-editor.js';
 import { validateCredentials } from '../../../setup/verify-permissions.js';
@@ -699,14 +700,20 @@ export class HostedEnrollmentService {
   private readonly exchange: (binding: PlatformBinding, request: HostedBotEnrollmentRequest) => Promise<ExchangeResult>;
   private readonly runConfigMutation: <T>(mutation: () => Promise<T>) => Promise<T>;
   private readonly log: (message: string, extra?: Record<string, unknown>) => void;
+  private readonly options: HostedEnrollmentServiceOptions;
 
-  constructor(private readonly options: HostedEnrollmentServiceOptions) {
+  constructor(options: HostedEnrollmentServiceOptions) {
+    this.options = {
+      ...options,
+      get botsJsonPath() { return resolveDurableConfigMutationPath(options.botsJsonPath); },
+    };
     this.readBinding = options.readBinding ?? readPlatformBindingByUrl;
     this.exchange = options.exchange ?? ((selected, request) =>
       exchangeHostedEnrollmentCode(selected, request.enrollmentCode));
     this.log = options.log ?? ((message, extra) => console.warn(message, extra ?? {}));
     this.runConfigMutation = options.runConfigMutation ?? (<T>(mutation: () => Promise<T>) => runDurableConfigMutation({
-      scope: 'bots', path: options.botsJsonPath, mutation,
+      scope: 'bots', path: options.botsJsonPath,
+      mutation: async _boundPath => mutation(),
     }));
   }
 

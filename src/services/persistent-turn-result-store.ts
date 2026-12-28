@@ -30,6 +30,20 @@ export class PersistentTurnResultStore extends TurnResultStore {
     const { store, session } = this.contract(ref);
     return store.resultBinding(session, ref.turnId, ref.dispatchAttempt) ?? super.readBinding(ref);
   }
+  override readBindingsForTurn(ref: Omit<TurnResult['ref'], 'dispatchAttempt'>): TurnResultBinding[] {
+    const { store, session } = this.contract(ref);
+    const durable = store.resultBindingsForTurn(session, ref.turnId);
+    // A binding can reach the volatile superclass cache before its durable
+    // second write fails. Merge both views or that half-written candidate would
+    // disappear and an omitted attempt could be mistaken for a unique origin.
+    const byRef = new Map<string, TurnResultBinding>();
+    for (const candidate of [...super.readBindingsForTurn(ref), ...durable]) {
+      const key = JSON.stringify([candidate.ref.botId, candidate.ref.sessionId,
+        candidate.ref.turnId, candidate.ref.dispatchAttempt ?? null]);
+      byRef.set(key, candidate);
+    }
+    return [...byRef.values()];
+  }
   override recordDelivery(binding: TurnResultBinding, output: TurnResult['output'], receipt: TurnDeliveryReceipt): void {
     super.recordDelivery(binding, output, receipt);
     const { store, session } = this.contract(binding.ref);
@@ -55,10 +69,19 @@ export class PersistentTurnResultStore extends TurnResultStore {
     const { execution, source, delivery } = result;
     if (!source) return { status: 'not_found' };
     if (!execution.terminal && execution.phase !== 'reconciling') return { status: 'not_ready' };
+    if (execution.terminal?.status === 'succeeded'
+      && execution.terminal.evidence === 'scheduled_wait'
+      && !delivery
+      && !execution.output) {
+      return { status: 'not_ready' };
+    }
     const output: TurnResult['output'] = execution.output?.availability === 'available'
-      ? { status: 'available', content: execution.output.content, format: 'markdown' }
+      ? { status: 'available', content: execution.output.content, format: 'markdown',
+          ...(delivery?.output.status === 'available' && delivery.output.source ? { source: delivery.output.source } : {}) }
       : execution.output?.availability === 'empty' ? { status: 'empty' }
-        : { status: 'unavailable', reason: 'output_not_observed' };
+        : delivery?.output
+          ? delivery.output
+          : { status: 'unavailable', reason: 'output_not_observed' };
     return { status: 'ready', result: { version: 1, ref, source, resultRevision: result.resultRevision,
       execution: { status: execution.terminal?.status === 'succeeded' ? 'completed' : execution.terminal?.status ?? 'ambiguous',
         ...(execution.terminal?.errorCode ? { errorCode: execution.terminal.errorCode } : {}) },

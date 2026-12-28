@@ -1,3 +1,4 @@
+import { topicDecision } from './guest-governance/ingress.js';
 import { createHash } from 'node:crypto';
 import { getBot, type SubstituteTarget } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
@@ -655,6 +656,7 @@ export function personalSubstituteInboundLarkEvent(message: ImUserBridgeInboundM
       chat_id: chatId,
       chat_type: message.chatType,
       message_type: 'text',
+      ...(message.forwarded ? { forwarded: true } : {}),
       content: JSON.stringify({ text: message.text }),
       create_time: String(createdAtMs),
       ...(rootId ? { root_id: rootId } : {}),
@@ -685,6 +687,7 @@ export interface PersonalSubstituteInboundDeliveryOptions {
   larkAppId: string;
   resolveMode(): EffectiveSubstituteMode | undefined;
   ownsSession(anchor: string): boolean;
+  handleGuestDecision?: (id: string | undefined, input: import('./guest-governance/ledger.js').DecisionInput) => Promise<boolean>;
   handleThreadReply(data: any, ctx: RoutingContext): Promise<void>;
   handleNewTopic(data: any, ctx: RoutingContext): Promise<void>;
   admissionDeps?: PersonalSubstituteInboundAdmissionDeps;
@@ -736,6 +739,17 @@ export function createPersonalSubstituteInboundDelivery(
     if (context?.self && hasContradictingTargetIds(mode.targets, normalizeIdentity(context.self))) {
       return;
     }
+    const tiered = mode.personalSubstitute.tieredAccessEnabled === true;
+    if (tiered) {
+      if (message.forwarded || message.isExternal || message.sender.senderType !== 'user' || !message.sender.openId) return;
+      const reply = topicDecision(options.larkAppId, personalSubstituteInboundLarkEvent(message));
+      if (reply) {
+        const owner = message.sender.isSelf && isPersonalSubstituteOwnerSender(mode, message.sender);
+        if ((!owner && reply.input.decision !== 'cancel') || message.hasAttachments || message.mentions.length
+            || isPersonalSubstituteOwnerMessage(options.larkAppId, reply.input.chatId, reply.input.messageId!)) return;
+        if (await options.handleGuestDecision?.(reply.id, reply.input) || !owner) return;
+      }
+    }
     const admission = admitPersonalSubstituteInboundMessage({
       larkAppId: options.larkAppId,
       message,
@@ -773,10 +787,11 @@ export function createPersonalSubstituteInboundDelivery(
       // Keep the full event through every daemon routing/classification pass.
       // Only the post-classification execution payload is capped by the daemon.
       const data = personalSubstituteInboundLarkEvent(message);
-      const topic = message.chatMode === 'topic';
+      const topic = message.chatMode === 'topic' || tiered;
       const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
-      const anchor = topic ? nonEmptyId(admission.replyTarget.rootMessageId) ?? messageId : chatId;
-      const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+      const anchor = tiered ? message.rootMessageId || message.parentMessageId || messageId
+        : topic ? nonEmptyId(admission.replyTarget.rootMessageId) ?? messageId : chatId;
+      const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, tiered);
       const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
       const targetOpenId = nonEmptyId(target.openId);
@@ -840,6 +855,7 @@ export function createPersonalSubstituteInboundDelivery(
         larkAppId: options.larkAppId,
         substituteTrigger,
         personalBridgeInbound: true,
+        ...(tiered ? { tieredSubstitute: true as const, personalSubstituteSessionLane: sessionLane } : {}),
         ingressAdmission: { admitted: false },
         ...(!topic && message.chatType === 'group' ? { regularGroupTopLevel: true } : {}),
         ...(!topic && admission.replyTarget.mode !== 'plain' && admission.replyTarget.rootMessageId

@@ -25,7 +25,7 @@ export async function readDurableSessionControlCanonical(options: {
   };
   const visible = await readKey(sessionKey(options.rootId, options.larkAppId));
   if (visible.session?.sessionId === options.sessionId) return visible;
-  for (const lane of ['unrestricted', 'read-only'] as const) {
+  for (const lane of ['unrestricted', 'read-only', 'owner'] as const) {
     const candidate = await readKey(sessionKey(
       personalSubstituteSessionRoutingAnchor(options.rootId, lane),
       options.larkAppId,
