@@ -211,7 +211,8 @@ import { sessionPromptInjection, type PromptInjection } from './prompt-injection
 import { SessionPromptInjectionUpdater } from './session-prompt-injection-update.js';
 import { zeroPromptInjectionUnsupportedReason } from './zero-prompt-support.js';
 import { inheritSessionLaunchConfiguration, sessionRuntimeAnchorForVisibleTarget } from './session-launch-inheritance.js';
-import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode, fileSandboxOnlyMode } from '../adapters/cli/sandbox-mode.js';
+import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { fileSandboxOnlyMode } from '../adapters/cli/file-sandbox-mode.js';
 /**
  * Worker pool — manages forking, killing, and lifecycle of worker processes.
  * Extracted from daemon.ts for modularity.

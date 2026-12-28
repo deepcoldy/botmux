@@ -118,6 +118,7 @@ import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js
 import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
 import { syncWorkerSendCredForSpawn as realSyncWorkerSendCredForSpawn, isolationPanePolicyDigestSet } from '../../src/adapters/cli/read-isolation.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
+import { fileSandboxOnlyMode } from '../../src/adapters/cli/file-sandbox-mode.js';
 import { validateCodexConfigHome } from '../../src/services/codex-config-home.js';
 import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
 import { syncClientAssertionApp } from '../../src/im/lark/lark-auth.js';
@@ -842,6 +843,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // AST-evaluated scope cannot see worker.ts's module imports. Wire the real
     // pure helpers for both Node/vitest and Bun harness paths.
     if (key === 'envSandboxMode') return envSandboxMode;
+    if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
     if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
     // Runtime-plugin lifecycle predicates/helpers are module imports invisible to
     // the AST-extracted spawnCliBody; wire the real pure implementations (and
@@ -1206,6 +1208,7 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (key === 'deserializeTraexModelLoadSnapshot') return deserializeTraexModelLoadSnapshot;
       // PR #4811 Codex Home pin in extracted IPC cases (contract/init paths).
       if (key === 'envSandboxMode') return envSandboxMode;
+    if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
       if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
     // sessionTmpRoot is pinned in the init handler; the AST-extracted function
     // cannot see worker.ts's module import, so wire the real setter (Bun shard

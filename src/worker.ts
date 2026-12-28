@@ -383,7 +383,8 @@ import { CodexModelMigrationDialogGuard, codexModelMigrationSafeKeys, isCodexMod
 import { ClaudeSwitchConfirmGuard, claudeSwitchKindForCommand, type ClaudeSwitchKind } from './utils/claude-switch-confirm.js';
 import { applyCodexEffortMenu, hasEmptyCodexComposer, parseCodexEffortMenu } from './utils/codex-effort-menu.js';
 import { detectCodexChoiceModal } from './utils/codex-choice-modal.js';
-import { sandboxBoolValue, resolveSpawnNetworkShape, envSandboxMode, fileSandboxOnlyMode } from './adapters/cli/sandbox-mode.js';
+import { sandboxBoolValue, resolveSpawnNetworkShape, envSandboxMode } from './adapters/cli/sandbox-mode.js';
+import { fileSandboxOnlyMode } from './adapters/cli/file-sandbox-mode.js';
 import {
   ClaudeBtwCaptureGuard,
   claudeBtwOverlayVisible,

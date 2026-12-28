@@ -110,9 +110,7 @@ export function readOnlyToolsModeActive(mode: SandboxMode): boolean {
 
 /** Narrow the public four-mode config to the three values accepted by the OS
  * file-sandbox stack. readonly intentionally maps to off there and nowhere else. */
-export function fileSandboxOnlyMode(mode: SandboxMode): 'off' | 'oncall' | 'scratch' {
-  return mode === 'readonly' ? 'off' : mode;
-}
+export { fileSandboxOnlyMode } from './file-sandbox-mode.js';
 
 /** Whether a raw boolean-style `sandbox === true` check (legacy call sites that
  *  mean "ANY sandbox engaged") holds for the mode. */

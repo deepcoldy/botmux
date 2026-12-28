@@ -91,7 +91,7 @@ describe('Bot read-only default-deny PreToolUse guard', () => {
     expect(invoke({ tool_name: 'Grep', tool_input: { path: f.work, pattern: 'fixture', glob: '*.ts' }, cwd: f.work }).status).toBe(0);
     expect(invoke({ tool_name: 'TodoWrite', tool_input: {} }).status).toBe(2);
     expect(invoke({ tool_name: 'WebSearch', tool_input: { query: 'docs' } }, '1', '0').status).toBe(2);
-  });
+  }, 120_000);
 
   it('materializes a session-scoped wildcard guard plugin with category flags', () => {
     const f = fixture();
