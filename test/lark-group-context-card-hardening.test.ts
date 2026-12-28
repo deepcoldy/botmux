@@ -5,6 +5,7 @@ import {
   markGroupContextCardPurpose,
   projectGroupContextCard,
 } from '../src/im/lark/group-context-card.js';
+import { normalizeGroupContextEvent } from '../src/services/group-context-ingest.js';
 import { extractCardContent } from '../src/im/lark/message-parser.js';
 
 describe('group-context card U+2063 marker separation and carrier restamping', () => {
@@ -391,6 +392,113 @@ describe('group-context card interactive callback value and user_dsl leak preven
       expect(optionProjection.content).not.toContain('HIDDEN_OPTION');
       expect(optionProjection.content).not.toContain('HIDDEN_VALUE');
     }
+  });
+});
+
+describe('group-context card hidden footer and Format A split carrier classification', () => {
+  const appId = 'cli_app_a';
+  const event = (content: string) => ({
+    sender: { sender_id: { app_id: appId }, sender_type: 'app' },
+    message: {
+      message_id: 'om_hidden_footer',
+      message_type: 'interactive',
+      content,
+      chat_id: 'oc_chat',
+      chat_type: 'group',
+      create_time: '1700000000123',
+    },
+  });
+
+  const hiddenFooter = () => ({
+    tag: 'markdown',
+    element_id: 'botmux_reply_footer',
+    content: "<font color='grey'>hidden footer</font>",
+  });
+
+  it.each([
+    ['value', (footer: Record<string, unknown>) => ({ tag: 'button', text: { content: 'Stop' }, value: footer })],
+    ['callback', (footer: Record<string, unknown>) => ({ tag: 'button', text: { content: 'Stop' }, callback: footer })],
+    ['behaviors.value', (footer: Record<string, unknown>) => ({
+      tag: 'button',
+      text: { content: 'Stop' },
+      behaviors: [{ type: 'callback', value: footer }],
+    })],
+  ])('does not let a %s hidden footer intercept runtime stamping', (_name, makeControl) => {
+    const card = {
+      schema: '2.0',
+      body: {
+        elements: [
+          { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中**' },
+          { tag: 'markdown', content: 'PRIVATE_RUNTIME_NOTICE' },
+          makeControl(hiddenFooter()),
+        ],
+      },
+    };
+    const raw = JSON.stringify(card);
+
+    // An unmarked hidden footer must not be accepted as a visible legacy final footer.
+    expect(projectGroupContextCard(raw, { botmuxSender: true })).toEqual({ kind: 'unresolved' });
+
+    const stamped = markGroupContextCardPurpose(raw, 'runtime');
+    expect(projectGroupContextCard(stamped, { botmuxSender: true })).toEqual({ kind: 'runtime' });
+    expect(normalizeGroupContextEvent(appId, event(stamped))).toBeUndefined();
+
+    const parsed = JSON.parse(stamped);
+    const button = parsed.body.elements.find((node: { tag?: string }) => node.tag === 'button');
+    const hiddenContent = button.value?.content
+      ?? button.callback?.content
+      ?? button.behaviors?.[0]?.value?.content;
+    expect(hiddenContent).toBe("<font color='grey'>hidden footer</font>");
+    expect(hiddenContent).not.toContain('\u2063'.repeat(12));
+  });
+
+  it.each([1, 4, 12])('recognizes a runtime carrier split across text nodes (%s chars/node)', (chunkSize) => {
+    const marker = '\u2063'.repeat(12);
+    const textNodes = [];
+    for (let index = 0; index < marker.length; index += chunkSize) {
+      textNodes.push({ tag: 'text', text: marker.slice(index, index + chunkSize) });
+    }
+    const raw = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [[{ tag: 'text', text: 'PRIVATE_SPLIT_RUNTIME' }, ...textNodes]] },
+    });
+    expect(projectGroupContextCard(raw, { botmuxSender: true })).toEqual({ kind: 'runtime' });
+    expect(normalizeGroupContextEvent(appId, event(raw))).toBeUndefined();
+  });
+
+  it('recognizes split message and turn-message carriers and reports split conflicts', () => {
+    const splitParagraph = (purposeLength: number, chunkSize = 4) => {
+      const marker = '\u2063'.repeat(purposeLength);
+      const nodes = [];
+      for (let index = 0; index < marker.length; index += chunkSize) {
+        nodes.push({ tag: 'text', text: marker.slice(index, index + chunkSize) });
+      }
+      return [{ tag: 'text', text: 'VISIBLE' }, ...nodes];
+    };
+
+    const messageRaw = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [splitParagraph(13)] },
+    });
+    const messageProjection = projectGroupContextCard(messageRaw, { botmuxSender: true });
+    expect(messageProjection?.kind).toBe('conversation');
+
+    const turnMessageRaw = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [splitParagraph(14)] },
+    });
+    expect(projectGroupContextCard(turnMessageRaw, { botmuxSender: true })).toEqual({ kind: 'unresolved' });
+
+    const conflictRaw = JSON.stringify({
+      schema: '2.0',
+      body: {
+        elements: [
+          splitParagraph(12),
+          splitParagraph(13),
+        ],
+      },
+    });
+    expect(projectGroupContextCard(conflictRaw, { botmuxSender: true })).toEqual({ kind: 'unresolved' });
   });
 });
 

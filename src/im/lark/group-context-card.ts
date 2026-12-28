@@ -121,6 +121,63 @@ function elements(card: CardNode): any[] | undefined {
   return Array.isArray(card.body?.elements) ? card.body.elements : Array.isArray(card.elements) ? card.elements : undefined;
 }
 
+/** Join adjacent Format A `text` nodes before carrier matching. Lark may split
+ * one reserved U+2063 run across several inline text nodes; matching each node
+ * separately loses the marker. Only visible, non-metadata text nodes count. */
+function collectAdjacentTextRuns(
+  value: unknown,
+  budget: TraversalBudget,
+  depth = 0,
+  ancestors: WeakSet<object> = new WeakSet(),
+): string[] {
+  if (!value || typeof value !== 'object') return [];
+  if (depth > MAX_TRAVERSAL_DEPTH || ancestors.has(value)) {
+    budget.exceeded = true;
+    return [];
+  }
+  if (budget.nodesVisited >= MAX_TRAVERSAL_NODES) {
+    budget.exceeded = true;
+    return [];
+  }
+  budget.nodesVisited++;
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const runs: string[] = [];
+      let current = '';
+      const flush = () => { if (current) { runs.push(current); current = ''; } };
+      for (const child of value) {
+        const text = child && typeof child === 'object'
+          && ownProperty(child as CardNode, 'tag') === 'text'
+          && typeof ownProperty(child as CardNode, 'text') === 'string'
+          ? ownProperty(child as CardNode, 'text') as string
+          : undefined;
+        if (text !== undefined) {
+          current += text;
+          continue;
+        }
+        flush();
+        runs.push(...collectAdjacentTextRuns(child, budget, depth + 1, ancestors));
+      }
+      flush();
+      return runs;
+    }
+    const runs: string[] = [];
+    for (const [key, child] of Object.entries(value)) {
+      if (DANGEROUS_OBJECT_KEYS.has(key)
+        || key === 'user_dsl'
+        || key === 'behaviors'
+        || key === 'value'
+        || key === 'callback'
+        || key === '__botmux_card_text__') continue;
+      runs.push(...collectAdjacentTextRuns(child, budget, depth + 1, ancestors));
+    }
+    return runs;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
 function renderedText(
   value: any,
   depth = 0,
@@ -363,9 +420,10 @@ export function markGroupContextCardPurpose(card: string | Record<string, any>, 
   }
   const marker = '\u2063'.repeat(PURPOSE_LENGTH[purpose]);
   const mediaMarker = '\u2063'.repeat(PURPOSE_LENGTH[purpose] + 3);
-  const allNodes = nodes(root, false, budget);
-  if (budget.exceeded) return card;
-  const footer = allNodes.find(node => node.element_id === REPLY_CARD_FOOTER_ELEMENT_ID && typeof node.content === 'string');
+  // Only visible footer nodes may receive the purpose carrier. Hidden callback
+  // values can carry the same element_id/content shape but are excluded from
+  // purposeOf's visible traversal, so stamping them would leave the card unmarked.
+  const footer = visibleNodes.find(node => node.element_id === REPLY_CARD_FOOTER_ELEMENT_ID && typeof node.content === 'string');
   if (footer) {
     footer.content = stampFooterPurposeCarrier(footer.content, marker);
   } else if (!inlinePurposeCarrier(root, marker)
@@ -415,6 +473,13 @@ function purposeOf(card: CardNode): GroupContextCardPurpose | 'conflict' | 'over
     }
   }
   if (budget.exceeded) return 'overflow';
+  for (const text of collectAdjacentTextRuns(card, budget)) {
+    for (const run of text.matchAll(CARRIER)) {
+      const purpose = PURPOSE_BY_LENGTH.get(run[0].length);
+      if (purpose) purposes.add(purpose);
+    }
+  }
+  if (budget.exceeded) return 'overflow';
   return purposes.size > 1 ? 'conflict' : purposes.values().next().value;
 }
 
@@ -423,7 +488,7 @@ function callbackValue(node: CardNode): CardNode | undefined {
 }
 
 function optionButtons(node: CardNode): CardNode[] {
-  return nodes(node).filter(child => child.tag === 'button'
+  return nodes(node, true).filter(child => child.tag === 'button'
     && ['ask_select', 'ask_toggle'].includes(callbackValue(child)?.action));
 }
 
@@ -624,7 +689,7 @@ function isLegacyProcess(node: CardNode): boolean {
 }
 
 function hasLegacyFinalFooter(root: any[]): boolean {
-  return nodes(root).some(node => {
+  return nodes(root, true).some(node => {
     if (node.element_id !== REPLY_CARD_FOOTER_ELEMENT_ID || node.tag !== 'markdown') return false;
     const text = renderedText(node);
     // Normalized B keeps the reserved footer ID but may render its font tag
@@ -649,7 +714,7 @@ function legacyQuestions(root: any[]): { publicElements: CardNode[]; end: number
     if (typeof prompt.content !== 'string' || !prompt.content.trim()) return undefined;
     const labels: string[] = [];
     while (root[index]?.tag === 'column_set' && optionButtons(root[index]).length) {
-      const buttons = nodes(root[index]).filter(node => node.tag === 'button');
+      const buttons = nodes(root[index], true).filter(node => node.tag === 'button');
       for (const button of buttons) {
         const value = callbackValue(button);
         if (!value || !['ask_select', 'ask_toggle'].includes(value.action)
