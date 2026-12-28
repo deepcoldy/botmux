@@ -286,6 +286,41 @@ describe('replay hardening — attempt state machine and split-brain prevention'
     expect(snap.nodes.get('n1')?.status).toBe('retrying');
   });
 
+  it('ignores a late terminal event from a nonterminal superseded attempt', () => {
+    const events = [
+      makeRunCreated(),
+      makeEvent(2, 'attemptCreated', {
+        nodeId: 'n1',
+        activityId: 'a1',
+        attemptId: 'at1',
+        attemptNumber: 1,
+        inputRef: makeOutputRef(SHA_A),
+      }),
+      makeEvent(3, 'activityRunning', { activityId: 'a1', attemptId: 'at1', leaseId: 'L1' }),
+      makeEvent(4, 'attemptCreated', {
+        nodeId: 'n1',
+        activityId: 'a1',
+        attemptId: 'at2',
+        attemptNumber: 2,
+        inputRef: makeOutputRef(SHA_A),
+      }),
+      makeEvent(5, 'activitySucceeded', {
+        activityId: 'a1',
+        attemptId: 'at1',
+        outputRef: makeOutputRef(SHA_B),
+      }),
+    ];
+
+    const snap = replay(events);
+    const act = snap.activities.get('a1')!;
+    expect(act.currentAttemptId).toBe('at2');
+    expect(act.status).toBe('pending');
+    expect(act.attempts[0]!.status).toBe('running');
+    expect(act.attempts[1]!.status).toBe('pending');
+    expect(snap.outputs.has('a1')).toBe(false);
+    expect(snap.danglingActivities).toEqual(['a1']);
+  });
+
   it('prevents terminal attempts from being resurrected or overwritten by late events', () => {
     const events = [
       makeRunCreated(),
