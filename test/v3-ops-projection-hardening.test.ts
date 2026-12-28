@@ -1,10 +1,12 @@
 import { describe, it, expect } from 'vitest';
 import {
+  closeSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
   symlinkSync,
   truncateSync,
+  readFileSync,
   writeFileSync,
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -15,9 +17,9 @@ import { v3RevisionDigest, v3RevisionFilePaths } from '../src/workflows/v3/dag-r
 import {
   listRuns,
   liveV3TerminalPortForSession,
+  openPtyLogFor,
   projectRun,
   projectRunById,
-  ptyLogPathFor,
 } from '../src/workflows/v3/ops-projection.js';
 
 function withTempDir<T>(prefix: string, fn: (dir: string) => T): T {
@@ -45,6 +47,13 @@ function seedBasicRun(
   mkdirSync(runDir, { recursive: true });
   writeFileSync(join(runDir, 'dag.json'), JSON.stringify({ runId, nodes }), 'utf-8');
   return runDir;
+}
+
+function ptyLogPathFor(runsDir: string, runId: string, nodeId: string): string | undefined {
+  const opened = openPtyLogFor(runsDir, runId, nodeId);
+  if (!opened) return undefined;
+  closeSync(opened.fd);
+  return opened.path;
 }
 
 describe('v3 ops-projection hardening — 1. path & symlink containment', () => {
@@ -194,8 +203,10 @@ describe('v3 ops-projection hardening — 2. read-only redaction & field boundar
         'utf-8',
       );
       const revPaths = v3RevisionFilePaths(runDir, 2);
+      const revPatchBytes = Buffer.from(JSON.stringify({ ops: [] }));
       mkdirSync(join(runDir, 'dag-revisions'), { recursive: true });
       writeFileSync(revPaths.dag, revDagBytes);
+      writeFileSync(revPaths.patch, revPatchBytes);
 
       const longSuffix = 'X'.repeat(600);
       const dirtyErrorCode =
@@ -263,7 +274,7 @@ describe('v3 ops-projection hardening — 2. read-only redaction & field boundar
           revision: 2,
           baseRevision: 1,
           sha256: v3RevisionDigest(revDagBytes),
-          patchSha256: 'p2',
+          patchSha256: v3RevisionDigest(revPatchBytes),
           summary: '修改 b',
           by: 'main_bot',
           auto: { reason: '同步 token=ghp_1234567890abcdef123456 到 /private/var/run/app.sock' },
@@ -471,8 +482,10 @@ describe('v3 ops-projection hardening — 3. bounded scans, size caps & per-run 
       const revDagBytes = Buffer.from(JSON.stringify({ runId: badId, nodes: [{ id: 'a', type: 'goal', goal: 'v2', depends: [], inputs: [] }] }), 'utf-8');
       const badBotsBytes = Buffer.from(JSON.stringify({ sel: null, arr: [1, 2] }), 'utf-8');
       const revPaths = v3RevisionFilePaths(badDir, 2);
+      const revPatchBytes = Buffer.from(JSON.stringify({ ops: [] }));
       mkdirSync(join(badDir, 'dag-revisions'), { recursive: true });
       writeFileSync(revPaths.dag, revDagBytes);
+      writeFileSync(revPaths.patch, revPatchBytes);
       writeFileSync(revPaths.bots, badBotsBytes);
 
       writeJournalLines(badDir, [
@@ -489,7 +502,7 @@ describe('v3 ops-projection hardening — 3. bounded scans, size caps & per-run 
           revision: 2,
           baseRevision: 1,
           sha256: v3RevisionDigest(revDagBytes),
-          patchSha256: 'p2',
+          patchSha256: v3RevisionDigest(revPatchBytes),
           botsSha256: v3RevisionDigest(badBotsBytes),
           summary: 'edit',
           by: 'main_bot',
@@ -738,8 +751,10 @@ describe('v3 ops-projection hardening — 4. state-machine consistency with mate
         'utf-8',
       );
       const revPaths = v3RevisionFilePaths(runDir, 2);
+      const revPatchBytes = Buffer.from(JSON.stringify({ ops: [] }));
       mkdirSync(join(runDir, 'dag-revisions'), { recursive: true });
       writeFileSync(revPaths.dag, revDagBytes);
+      writeFileSync(revPaths.patch, revPatchBytes);
 
       writeJournalLines(runDir, [
         { ts: 1_000, type: 'runStarted', runId },
@@ -755,7 +770,7 @@ describe('v3 ops-projection hardening — 4. state-machine consistency with mate
           revision: 2,
           baseRevision: 1,
           sha256: v3RevisionDigest(revDagBytes),
-          patchSha256: 'p2',
+          patchSha256: v3RevisionDigest(revPatchBytes),
           summary: 'revise',
           by: 'owner',
           effects: {
@@ -860,6 +875,249 @@ describe('v3 ops-projection hardening — 4. state-machine consistency with mate
 
       const view2 = projectRun(runId, runDir);
       expect(view2.nodes.find((n) => n.id === 'instNode')!.attemptId).toBe('instNode#002/attempts/001');
+    });
+  });
+});
+
+describe('v3 ops-projection hardening — 5. independent review regressions', () => {
+  it('redacts arbitrary POSIX roots and Windows forward-slash paths without consuming URLs', () => {
+    withTempDir('v3-hardening-generic-path-', (root) => {
+      const runId = 'generic-path-261228-0001';
+      const runDir = seedBasicRun(root, runId);
+      const reason =
+        '读取 /data00/workspaces/private/config.pem 和 /workspace/app/key.pem ，' +
+        'Windows C:/Users/admin/keys.pem 与 \\\\server\\share\\secret.pem ，' +
+        'URI file:///home/alice/private/key.pem ；保留 ' +
+        'https://example.com/search?next=/home/alice/private ' +
+        'https://[2001:db8::1]/home/alice/private ' +
+        'https://example.com/data00/public 与 //cdn.example.com/x 以及 and/or';
+      writeJournalLines(runDir, [
+        { ts: 1, type: 'runStarted', runId },
+        { ts: 2, type: 'nodeDispatched', nodeId: 'a', attemptId: 'a/001' },
+        {
+          ts: 3, type: 'nodeHandedToHuman', nodeId: 'a', attemptId: 'a/001',
+          by: 'main_bot', reason,
+        },
+      ]);
+      const projected = projectRun(runId, runDir).nodes[0]!.interventions![0]!.reason;
+      expect(projected).not.toContain('/data00/workspaces/private/config.pem');
+      expect(projected).not.toContain('/workspace/app/key.pem');
+      expect(projected).not.toContain('C:/Users/');
+      expect(projected).not.toContain('\\\\server\\share\\secret.pem');
+      expect(projected).not.toContain('file:///home/alice/private/key.pem');
+      expect(projected).toContain('https://example.com/search?next=/home/alice/private');
+      expect(projected).toContain('https://[2001:db8::1]/home/alice/private');
+      expect(projected).toContain('https://example.com/data00/public');
+      expect(projected).toContain('//cdn.example.com/x');
+      expect(projected).toContain('and/or');
+      expect(projected).toContain('[REDACTED]');
+    });
+  });
+
+  it('whitelists loop refs instead of serializing arbitrary event properties', () => {
+    withTempDir('v3-hardening-loop-fields-', (root) => {
+      const runId = 'loop-fields-261228-0001';
+      const runDir = seedBasicRun(root, runId, []);
+      writeJournalLines(runDir, [
+        { ts: 1, type: 'runStarted', runId },
+        {
+          ts: 2, type: 'nodeDispatched', nodeId: 'L.i001.a', attemptId: 'L.i001.a/001',
+          loop: {
+            loopId: 'L', iteration: 1, bodyNodeId: 'a',
+            viewToken: 'vt-secret', nestedSecret: { token: 'nested-secret' },
+          },
+        },
+      ]);
+      const view = projectRun(runId, runDir);
+      expect(view.nodes[0]!.loop).toEqual({ loopId: 'L', iteration: 1, bodyNodeId: 'a' });
+      expect(JSON.stringify(view)).not.toContain('vt-secret');
+      expect(JSON.stringify(view)).not.toContain('nested-secret');
+    });
+  });
+
+  it('keeps current retry terminal and replay path when an older ready arrives last', () => {
+    withTempDir('v3-hardening-stale-ready-', (root) => {
+      const runId = 'stale-ready-261228-0001';
+      const runDir = seedBasicRun(root, runId);
+      const oldLog = join(runDir, 'old.log');
+      const currentLog = join(runDir, 'current.log');
+      writeFileSync(oldLog, 'old');
+      writeFileSync(currentLog, 'current');
+      writeJournalLines(runDir, [
+        { ts: 1, type: 'runStarted', runId },
+        { ts: 2, type: 'nodeDispatched', nodeId: 'a', attemptId: '001' },
+        {
+          ts: 3, type: 'nodeSessionReady', nodeId: 'a', attemptId: '001',
+          sessionInfo: { sessionId: 'sess-old', webPort: 5201, viewToken: 'view-old' },
+          ptyLogPath: oldLog,
+        },
+        { ts: 4, type: 'nodeBlocked', nodeId: 'a', attemptId: '001', errorClass: 'workerError' },
+        { ts: 5, type: 'runBlocked', blockedNodeId: 'a' },
+        {
+          ts: 6, type: 'nodeRetryRequested', nodeId: 'a', previousAttemptId: '001',
+          nextAttemptId: '002', reason: 'blockedRetry',
+        },
+        { ts: 7, type: 'nodeDispatched', nodeId: 'a', attemptId: '002' },
+        {
+          ts: 8, type: 'nodeSessionReady', nodeId: 'a', attemptId: '002',
+          sessionInfo: { sessionId: 'sess-current', webPort: 5203, viewToken: 'view-current' },
+          ptyLogPath: currentLog,
+        },
+        {
+          ts: 9, type: 'nodeSessionReady', nodeId: 'a', attemptId: '001',
+          sessionInfo: { sessionId: 'sess-stale', webPort: 5202, viewToken: 'view-stale' },
+          ptyLogPath: oldLog,
+        },
+      ]);
+
+      const node = projectRun(runId, runDir).nodes[0]!;
+      expect(node.attemptId).toBe('002');
+      expect(node.webTerminal).toEqual({ sessionId: 'sess-current', webPort: 5203, status: 'live' });
+      expect(ptyLogPathFor(root, runId, 'a')).toBe(currentLog);
+      expect(liveV3TerminalPortForSession(root, 'sess-current')).toBe(5203);
+      expect(liveV3TerminalPortForSession(root, 'sess-stale')).toBeUndefined();
+    });
+  });
+
+  it('applies cancellation cuts consistently to projected live and replay ready', () => {
+    withTempDir('v3-hardening-ready-cancel-cut-', (root) => {
+      const cancellingId = 'cancelling-ready-261228-0001';
+      const cancellingDir = seedBasicRun(root, cancellingId);
+      const beforeLog = join(cancellingDir, 'before.log');
+      const lateLog = join(cancellingDir, 'late.log');
+      writeFileSync(beforeLog, 'before');
+      writeFileSync(lateLog, 'late');
+      writeJournalLines(cancellingDir, [
+        { ts: 1, type: 'runStarted', runId: cancellingId },
+        { ts: 2, type: 'nodeDispatched', nodeId: 'a', attemptId: 'a/001' },
+        {
+          ts: 3, type: 'nodeSessionReady', nodeId: 'a', attemptId: 'a/001',
+          sessionInfo: { sessionId: 'sess-before', webPort: 5601, viewToken: 'view-before' },
+          ptyLogPath: beforeLog,
+        },
+        { ts: 4, type: 'runCancelRequested', cancelRequestId: 'cancel-1', by: 'owner' },
+        {
+          ts: 5, type: 'nodeSessionReady', nodeId: 'a', attemptId: 'a/001',
+          sessionInfo: { sessionId: 'sess-late', webPort: 5602, viewToken: 'view-late' },
+          ptyLogPath: lateLog,
+        },
+      ]);
+      const cancelling = projectRun(cancellingId, cancellingDir);
+      expect(cancelling.runStatus).toBe('cancelling');
+      expect(cancelling.nodes[0]!.webTerminal?.sessionId).toBe('sess-before');
+      expect(ptyLogPathFor(root, cancellingId, 'a')).toBe(beforeLog);
+      expect(liveV3TerminalPortForSession(root, 'sess-before')).toBe(5601);
+      expect(liveV3TerminalPortForSession(root, 'sess-late')).toBeUndefined();
+
+      const cancelledId = 'node-cancelled-ready-261228-0001';
+      const cancelledDir = seedBasicRun(root, cancelledId);
+      const preLog = join(cancelledDir, 'pre.log');
+      const afterLog = join(cancelledDir, 'after.log');
+      writeFileSync(preLog, 'pre');
+      writeFileSync(afterLog, 'after');
+      writeJournalLines(cancelledDir, [
+        { ts: 1, type: 'runStarted', runId: cancelledId },
+        { ts: 2, type: 'nodeDispatched', nodeId: 'a', attemptId: 'a/001' },
+        {
+          ts: 3, type: 'nodeSessionReady', nodeId: 'a', attemptId: 'a/001',
+          sessionInfo: { sessionId: 'pre', webPort: 5611, viewToken: 'view-pre' },
+          ptyLogPath: preLog,
+        },
+        {
+          ts: 4, type: 'nodeCancelled', nodeId: 'a', attemptId: 'a/001',
+          reason: 'earlyReleaseLoser', byNodeId: 'peer',
+        },
+        {
+          ts: 5, type: 'nodeSessionReady', nodeId: 'a', attemptId: 'a/001',
+          sessionInfo: { sessionId: 'after', webPort: 5612, viewToken: 'view-after' },
+          ptyLogPath: afterLog,
+        },
+      ]);
+      expect(ptyLogPathFor(root, cancelledId, 'a')).toBe(preLog);
+      expect(liveV3TerminalPortForSession(root, 'after')).toBeUndefined();
+    });
+  });
+
+  it('requires the complete pinned revision artifact set before applying it', () => {
+    withTempDir('v3-hardening-revision-artifacts-', (root) => {
+      const runId = 'revision-artifacts-261228-0001';
+      const runDir = seedBasicRun(root, runId);
+      const revBytes = Buffer.from(JSON.stringify({
+        runId,
+        nodes: [
+          { id: 'a', type: 'goal', goal: 'a-v2', depends: [], inputs: [] },
+          { id: 'b', type: 'goal', goal: 'b-v2', depends: ['a'], inputs: [{ from: 'a' }] },
+        ],
+      }));
+      const patchBytes = Buffer.from(JSON.stringify({ ops: [] }));
+      const paths = v3RevisionFilePaths(runDir, 2);
+      mkdirSync(join(runDir, 'dag-revisions'), { recursive: true });
+      writeFileSync(paths.dag, revBytes);
+      writeJournalLines(runDir, [
+        { ts: 1, type: 'runStarted', runId },
+        {
+          ts: 2, type: 'dagRevised', revision: 2, baseRevision: 1,
+          sha256: v3RevisionDigest(revBytes), patchSha256: v3RevisionDigest(patchBytes),
+          summary: 'revise', by: 'owner',
+        },
+      ]);
+
+      const incomplete = projectRun(runId, runDir);
+      expect(incomplete.revision?.current).toBe(1);
+      expect(incomplete.revision?.integrityError).toBe(true);
+      expect(incomplete.nodes.map((node) => node.id)).toEqual(['a']);
+      expect(incomplete.nodes[0]!.goal).toBe('do a');
+      expect(listRuns(root)[0]!.nodeCount).toBe(1);
+
+      writeFileSync(paths.patch, patchBytes);
+      const complete = projectRun(runId, runDir);
+      expect(complete.revision?.current).toBe(2);
+      expect(complete.revision?.integrityError).toBeUndefined();
+      expect(complete.nodes.map((node) => node.id)).toEqual(['a', 'b']);
+      expect(complete.nodes[0]!.goal).toBe('a-v2');
+      expect(listRuns(root)[0]!.nodeCount).toBe(2);
+    });
+  });
+
+  it('applies the metadata cap to checkpoint secondary revision reads', () => {
+    withTempDir('v3-hardening-checkpoint-cap-', (root) => {
+      const runId = 'checkpoint-cap-261228-0001';
+      const runDir = seedBasicRun(root, runId, [
+        { id: 'a', type: 'goal', goal: 'a', depends: [], inputs: [] },
+        { id: 'b', type: 'goal', goal: 'b', depends: [], inputs: [] },
+      ]);
+      const revised = {
+        runId,
+        nodes: [
+          { id: 'a', type: 'goal', goal: 'x'.repeat(1000), checkpoint: true, depends: [], inputs: [] },
+          { id: 'b', type: 'goal', goal: 'b', depends: ['a'], inputs: [{ from: 'a' }] },
+        ],
+      };
+      const revBytes = Buffer.from(JSON.stringify(revised));
+      const patchBytes = Buffer.from(JSON.stringify({ ops: [] }));
+      const revPaths = v3RevisionFilePaths(runDir, 2);
+      mkdirSync(join(runDir, 'dag-revisions'), { recursive: true });
+      writeFileSync(revPaths.dag, revBytes);
+      writeFileSync(revPaths.patch, patchBytes);
+      writeJournalLines(runDir, [
+        { ts: 1, type: 'runStarted', runId, nodeExecutor: 'bot' },
+        {
+          ts: 2, type: 'dagRevised', revision: 2, baseRevision: 1,
+          sha256: v3RevisionDigest(revBytes), patchSha256: v3RevisionDigest(patchBytes),
+          summary: 'revise', by: 'owner',
+        },
+        { ts: 3, type: 'nodeDispatched', nodeId: 'a', attemptId: 'a/001' },
+        {
+          ts: 4, type: 'nodeSucceeded', nodeId: 'a', attemptId: 'a/001',
+          manifestPath: join(runDir, 'a/manifest.json'),
+        },
+      ]);
+      const maxMetaFileBytes = readFileSync(join(runDir, 'dag.json')).byteLength;
+      expect(revBytes.byteLength).toBeGreaterThan(maxMetaFileBytes);
+      const view = projectRun(runId, runDir, { maxMetaFileBytes });
+      expect(view.revision?.integrityError).toBe(true);
+      expect(view.nodes.find((node) => node.id === 'a')!.checkpoint).toBeUndefined();
+      expect(view.nodes.find((node) => node.id === 'b')!.waitingOnCheckpoint).toBeUndefined();
     });
   });
 });

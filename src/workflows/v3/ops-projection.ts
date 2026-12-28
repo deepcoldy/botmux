@@ -16,6 +16,7 @@
  */
 import {
   closeSync,
+  constants,
   fstatSync,
   lstatSync,
   openSync,
@@ -24,24 +25,28 @@ import {
   realpathSync,
   type Dirent,
 } from 'node:fs';
-import { join, resolve, sep } from 'node:path';
+import { basename, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import type { StoredEvent } from './journal.js';
 import { materialize, type V3RunSnapshot, type V3RunStatus } from './state.js';
 import type { V3NodeStatus } from './orchestrator.js';
 import {
   foldV3Revisions,
+  readVerifiedV3Revision,
   tryLoadEffectiveV3Dag,
   v3RevisionDigest,
   v3RevisionFilePaths,
+  type V3RevisionFileReader,
   type V3RevisionHistory,
+  type V3RevisionRecord,
 } from './dag-revision.js';
+import type { V3Dag } from './dag.js';
 import { foldV3NodeInterventions, type V3NodeIntervention } from './interventions.js';
 import { v3CheckpointMarkedSince, v3CheckpointSuccesses } from './checkpoint-hold.js';
-import { loadDag } from './dag-loader.js';
+import { parseDag } from './dag-loader.js';
 import { foldV3ExternalAttempts } from './external-attempt-ledger.js';
 import { attemptNumber } from './attempt-numbering.js';
-import { readRunEnvelope } from './run-envelope.js';
+import { validateRunEnvelope } from './run-envelope.js';
 
 /** Same allowlist shape as v0.2 ops-projection — validate BEFORE path-joining a
  *  caller-supplied runId, so it can't escape runsDir via traversal. */
@@ -86,17 +91,30 @@ const REDACT_SECRET_PREFIX_RE =
 const REDACT_KV_SECRET_RE =
   /\b["']?(?:secret[_-]?access[_-]?key|access[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|view[_-]?token|token|secret|password|passwd)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\s,;"'`]+)/gi;
 const REDACT_UNIX_ABS_PATH_RE =
-  /(?<![A-Za-z0-9.])\/(?:Users|home|root|var|tmp|etc|opt|private|srv|mnt)\/[^\s"'`<>]+/g;
-const REDACT_WIN_ABS_PATH_RE = /(?<![A-Za-z0-9])[A-Za-z]:\\[^\s"'`<>]+/g;
+  /(?<![A-Za-z0-9.+?~\/-])\/(?![\/\s])[^\s"'`<>]+/g;
+const REDACT_WIN_ABS_PATH_RE = /(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'`<>]+/g;
+const REDACT_WIN_UNC_PATH_RE = /\\\\[^\s"'`<>]+/g;
+const REDACT_FILE_URI_RE = /\bfile:\/\/[^\s"'`<>]+/gi;
+const HTTP_URL_SPAN_SPLIT_RE = /(\bhttps?:\/\/[^\s"'`<>]+|(?<![A-Za-z0-9])\/\/[^\s"'`<>]+)/gi;
+
+function redactHostPaths(text: string): string {
+  return text
+    .replace(REDACT_FILE_URI_RE, REDACTED)
+    .split(HTTP_URL_SPAN_SPLIT_RE)
+    .map((part, index) => index % 2 === 1 ? part : part
+      .replace(REDACT_UNIX_ABS_PATH_RE, REDACTED)
+      .replace(REDACT_WIN_ABS_PATH_RE, REDACTED)
+      .replace(REDACT_WIN_UNC_PATH_RE, REDACTED))
+    .join('');
+}
 
 function redactSensitivePatterns(text: string): string {
-  return text
+  const redacted = text
     .replace(REDACT_BEARER_RE, REDACTED)
     .replace(REDACT_SECRET_PREFIX_RE, REDACTED)
     .replace(REDACT_KV_SECRET_RE, REDACTED)
-    .replace(REDACT_OPEN_ID_RE, REDACTED)
-    .replace(REDACT_UNIX_ABS_PATH_RE, REDACTED)
-    .replace(REDACT_WIN_ABS_PATH_RE, REDACTED);
+    .replace(REDACT_OPEN_ID_RE, REDACTED);
+  return redactHostPaths(redacted);
 }
 
 /** Redact open_ids, credentials, and host absolute paths from free-text fields
@@ -178,21 +196,30 @@ function resolveDirectRealRunDir(runDir: string): string | undefined {
   }
 }
 
-/** Verify a path is a non-symlink regular file within `maxBytes` and (when
- *  given) strictly inside `realRootDir`, then read its bytes with a hard byte
- *  ceiling. Returns undefined on any violation or I/O error. */
-function safeReadFileBounded(
+interface OpenRegularFile {
+  fd: number;
+  size: number;
+}
+
+/** Open the exact inode approved by lstat/realpath, never a path substitute.
+ * O_NONBLOCK prevents a race-swapped FIFO from hanging the synchronous reader;
+ * O_NOFOLLOW plus dev/ino closes the lstat→open substitution window. */
+function openRegularFilePinned(
   filePath: string,
-  maxBytes: number,
+  maxBytes: number | undefined,
   realRootDir?: string,
-): Buffer | undefined {
+): OpenRegularFile | undefined {
   let st: ReturnType<typeof lstatSync>;
   try {
     st = lstatSync(filePath);
   } catch {
     return undefined;
   }
-  if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) return undefined;
+  if (
+    st.isSymbolicLink() ||
+    !st.isFile() ||
+    (maxBytes !== undefined && st.size > maxBytes)
+  ) return undefined;
   if (realRootDir !== undefined) {
     let realPath: string;
     try {
@@ -202,14 +229,49 @@ function safeReadFileBounded(
     }
     if (!isStrictlyInsideDir(realRootDir, realPath)) return undefined;
   }
+
   let fd: number | undefined;
+  let keepOpen = false;
   try {
-    fd = openSync(filePath, 'r');
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
     const fst = fstatSync(fd);
-    if (!fst.isFile() || fst.size > maxBytes) return undefined;
+    if (
+      !fst.isFile() ||
+      fst.dev !== st.dev ||
+      fst.ino !== st.ino ||
+      (maxBytes !== undefined && fst.size > maxBytes)
+    ) return undefined;
+    keepOpen = true;
+    return { fd, size: fst.size };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined && !keepOpen) {
+      try {
+        closeSync(fd);
+      } catch { /* ignore */ }
+    }
+  }
+}
+
+/** Verify a path is a non-symlink regular file within `maxBytes` and (when
+ *  given) strictly inside `realRootDir`, then read the pinned fd with a hard
+ *  byte ceiling. Returns undefined on any violation or I/O error. */
+function safeReadFileBounded(
+  filePath: string,
+  maxBytes: number,
+  realRootDir?: string,
+): Buffer | undefined {
+  const opened = openRegularFilePinned(filePath, maxBytes, realRootDir);
+  if (!opened) return undefined;
+  const { fd } = opened;
+  try {
     const chunks: Buffer[] = [];
     let total = 0;
-    const bufSize = Math.min(Math.max(fst.size, 1), 65_536);
+    const bufSize = Math.min(Math.max(opened.size, 1), 65_536);
     const buf = Buffer.allocUnsafe(bufSize);
     while (true) {
       const n = readSync(fd, buf, 0, buf.length, null);
@@ -222,35 +284,10 @@ function safeReadFileBounded(
   } catch {
     return undefined;
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch { /* ignore */ }
-    }
-  }
-}
-
-function isRegularContainedFileBounded(
-  filePath: string,
-  maxBytes: number,
-  realRootDir?: string,
-): boolean {
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(filePath);
-  } catch {
-    return false;
-  }
-  if (st.isSymbolicLink() || !st.isFile() || st.size > maxBytes) return false;
-  if (realRootDir !== undefined) {
     try {
-      const realPath = realpathSync(filePath);
-      if (!isStrictlyInsideDir(realRootDir, realPath)) return false;
-    } catch {
-      return false;
-    }
+      closeSync(fd);
+    } catch { /* ignore */ }
   }
-  return true;
 }
 
 /** Parse NDJSON bytes with the same torn-final-line rule as `readJournal`,
@@ -318,7 +355,7 @@ export interface RunNodeView {
   webTerminal?: WebTerminalView;
   /** Whether a raw PTY log exists for replay.  The absolute path is NOT exposed
    *  to the frontend (codex review) — a replay endpoint locates it server-side
-   *  via `ptyLogPathFor(runsDir, runId, nodeId)`. */
+   *  via `openPtyLogFor(runsDir, runId, nodeId)`. */
   hasPtyLog: boolean;
   /** Whether the node produced a manifest (i.e. succeeded with a recorded
    *  manifest).  The raw fs path is NOT exposed — same rationale as `hasPtyLog`:
@@ -599,6 +636,62 @@ function readDagNodesFrom(
   }
 }
 
+function boundedRevisionReader(
+  runDir: string,
+  maxMetaFileBytes: number,
+  realRunDir?: string,
+): V3RevisionFileReader {
+  return (path) => {
+    const bytes = safeReadFileBounded(path, maxMetaFileBytes, realRunDir);
+    if (!bytes) throw new Error('revision file failed bounded containment read');
+    return bytes;
+  };
+}
+
+function readAuthorizedDag(
+  runDir: string,
+  maxMetaFileBytes: number,
+  realRunDir?: string,
+): V3Dag | undefined {
+  const dagPath = join(runDir, 'dag.json');
+  const bytes = safeReadFileBounded(dagPath, maxMetaFileBytes, realRunDir);
+  if (!bytes) return undefined;
+  try {
+    return parseDag(bytes.toString('utf-8'), dagPath);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Runtime-equivalent artifact verification plus the raw node shape needed for
+ * revision signatures. DAG, patch, and optional bots must all pass together. */
+function readVerifiedRevisionProjection(
+  runDir: string,
+  record: Pick<V3RevisionRecord, 'revision' | 'sha256' | 'patchSha256' | 'botsSha256'>,
+  authorizedDag: V3Dag,
+  maxMetaFileBytes: number,
+  realRunDir?: string,
+) {
+  try {
+    const verified = readVerifiedV3Revision(
+      runDir,
+      record,
+      authorizedDag,
+      boundedRevisionReader(runDir, maxMetaFileBytes, realRunDir),
+    );
+    const nodes = readDagNodesFrom(
+      v3RevisionFilePaths(runDir, record.revision).dag,
+      record.sha256,
+      maxMetaFileBytes,
+      realRunDir,
+    );
+    if (nodes.length === 0) return undefined;
+    return { nodes, bots: verified.bots };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Display-safe slice of `bots.snapshot.json` (selector → snapshot). Only the
  *  identity fields the dashboard shows are kept; everything else in a frozen
  *  snapshot (workingDir, sandbox paths, env policy, wrapper) stays on disk. */
@@ -634,6 +727,156 @@ function latestStamp(stamps: Array<number | undefined>): number | undefined {
     (latest, ts) => (ts === undefined || (latest !== undefined && ts < latest) ? latest : ts),
     undefined,
   );
+}
+
+type SessionReadyEvent = Extract<StoredEvent, { type: 'nodeSessionReady' }>;
+
+/** A run has only one projected terminal/log slot per node. Keep a ready event
+ * only when it belongs to the effective instance and its latest attempt. Some
+ * legacy journals have ready events without any dispatch identity; preserve
+ * their historical replay behavior because there is no current attempt to
+ * compare against. */
+function isCurrentSessionReady(event: SessionReadyEvent, snapshot: V3RunSnapshot): boolean {
+  const nodeState = snapshot.nodes.get(event.nodeId);
+  const currentAttempt = snapshot.attempts.get(event.instanceId ?? event.nodeId);
+  if (!nodeState && currentAttempt === undefined) return true;
+  const effectiveInstanceMatches = event.instanceId
+    ? nodeState?.effectiveInstanceId === event.instanceId
+    : nodeState?.effectiveInstanceId === undefined;
+  return effectiveInstanceMatches &&
+    (currentAttempt === undefined || currentAttempt === event.attemptId);
+}
+
+function displayLoopRef(value: unknown): NonNullable<RunNodeView['loop']> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as { loopId?: unknown; iteration?: unknown; bodyNodeId?: unknown };
+  if (
+    typeof raw.loopId !== 'string' || !raw.loopId ||
+    typeof raw.bodyNodeId !== 'string' || !raw.bodyNodeId ||
+    typeof raw.iteration !== 'number' || !Number.isFinite(raw.iteration)
+  ) return undefined;
+  return { loopId: raw.loopId, iteration: raw.iteration, bodyNodeId: raw.bodyNodeId };
+}
+
+interface ProjectedSessionReady {
+  eventIndex: number;
+  instanceId?: string;
+  attemptId?: string;
+  sessionId?: string;
+  webPort?: number;
+  /** Internal live-proxy capability only; never copied into RunView. */
+  viewToken?: string;
+  ptyLogPath?: string;
+}
+
+/** Shared ready fold for public projection, replay, and the central live proxy.
+ * It mirrors the durable cancellation cut and stale-instance fences, then uses
+ * the final snapshot to select only each node's current attempt. */
+function foldProjectedSessionReadies(
+  events: StoredEvent[],
+  snapshot: V3RunSnapshot,
+): Map<string, ProjectedSessionReady> {
+  const out = new Map<string, ProjectedSessionReady>();
+  const cancelRequestIndex = snapshot.cancelRequestId === undefined
+    ? -1
+    : events.findIndex((event) =>
+      event?.type === 'runCancelRequested' && event.cancelRequestId === snapshot.cancelRequestId);
+  const cancelledAttempts = new Map<string, string | undefined>();
+  const supersededInstances = new Set<string>();
+  const regateInstances = new Set<string>();
+  const cancelledCovers = (key: string, attemptId?: string): boolean => {
+    if (!cancelledAttempts.has(key)) return false;
+    const cancelledAttemptId = cancelledAttempts.get(key);
+    return cancelledAttemptId === undefined || cancelledAttemptId === attemptId;
+  };
+  const isStale = (nodeId: string, instanceId?: string, attemptId?: string): boolean =>
+    Boolean(instanceId && supersededInstances.has(instanceId)) ||
+    cancelledCovers(instanceId ?? nodeId, attemptId);
+
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index];
+    if (!event || typeof event !== 'object') continue;
+    if (
+      cancelRequestIndex >= 0 &&
+      index > cancelRequestIndex &&
+      event.type !== 'runCancelRequested' &&
+      event.type !== 'nodeCancelled' &&
+      event.type !== 'nodeAttemptDrained' &&
+      event.type !== 'hostEffectUncertain' &&
+      event.type !== 'hostEffectRetryDeferred' &&
+      event.type !== 'runCancelled'
+    ) continue;
+    try {
+      if (event.type === 'nodeCancelled') {
+        if (typeof event.nodeId === 'string') {
+          cancelledAttempts.set(event.instanceId ?? event.nodeId, event.attemptId);
+        }
+      } else if (event.type === 'nodeInstanceSuperseded') {
+        if (typeof event.instanceId === 'string') supersededInstances.add(event.instanceId);
+      } else if (event.type === 'nodeRetryRequested') {
+        if (typeof event.instanceId === 'string' && regateInstances.has(event.instanceId)) {
+          regateInstances.delete(event.instanceId);
+          supersededInstances.add(event.instanceId);
+        }
+      } else if (event.type === 'dagRevised') {
+        const effects = event.effects;
+        if (effects && typeof effects === 'object') {
+          for (const item of Array.isArray(effects.supersede) ? effects.supersede : []) {
+            if (item && typeof item === 'object' && typeof item.instanceId === 'string') {
+              supersededInstances.add(item.instanceId);
+            }
+          }
+          for (const item of Array.isArray(effects.cancel) ? effects.cancel : []) {
+            if (!item || typeof item !== 'object' || typeof item.nodeId !== 'string') continue;
+            cancelledAttempts.set(
+              typeof item.instanceId === 'string' ? item.instanceId : item.nodeId,
+              typeof item.attemptId === 'string' ? item.attemptId : undefined,
+            );
+          }
+          for (const item of Array.isArray(effects.regate) ? effects.regate : []) {
+            if (item && typeof item === 'object' && typeof item.instanceId === 'string') {
+              regateInstances.add(item.instanceId);
+            }
+          }
+        }
+      } else if (event.type === 'nodeSessionReady') {
+        if (
+          typeof event.nodeId !== 'string' ||
+          isStale(event.nodeId, event.instanceId, event.attemptId) ||
+          !isCurrentSessionReady(event, snapshot)
+        ) continue;
+        const info = event.sessionInfo;
+        const rawSessionId = info && typeof info === 'object' && typeof info.sessionId === 'string'
+          ? info.sessionId.trim()
+          : '';
+        const sessionId = rawSessionId.length <= MAX_SESSION_ID_LEN ? rawSessionId : '';
+        const rawPort = info && typeof info === 'object' ? info.webPort : undefined;
+        const webPort = typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65_535
+          ? rawPort
+          : undefined;
+        const viewToken = info && typeof info === 'object' && typeof info.viewToken === 'string' && info.viewToken
+          ? info.viewToken
+          : undefined;
+        const ptyLogPath = typeof event.ptyLogPath === 'string' && event.ptyLogPath.length > 0 &&
+          !event.ptyLogPath.includes('\0')
+          ? event.ptyLogPath
+          : undefined;
+        if (!sessionId && !ptyLogPath) continue;
+        out.set(event.nodeId, {
+          eventIndex: index,
+          ...(typeof event.instanceId === 'string' ? { instanceId: event.instanceId } : {}),
+          ...(typeof event.attemptId === 'string' ? { attemptId: event.attemptId } : {}),
+          ...(sessionId ? { sessionId } : {}),
+          ...(webPort !== undefined ? { webPort } : {}),
+          ...(viewToken ? { viewToken } : {}),
+          ...(ptyLogPath ? { ptyLogPath } : {}),
+        });
+      }
+    } catch {
+      /* isolate malformed records just like the main projection fold */
+    }
+  }
+  return out;
 }
 
 /**
@@ -689,7 +932,7 @@ export function projectRun(runId: string, runDir: string, opts: ProjectRunOption
     : undefined;
   const dagNodes = revisions?.effectiveNodes ?? approvedNodes;
 
-  const sessions = new Map<string, { sessionId?: string; webPort?: number; ptyLogPath?: string }>();
+  const sessions = foldProjectedSessionReadies(events, snap);
   const manifests = new Map<string, string>();
   const errors = new Map<string, { errorClass?: string; errorCode?: string }>();
   const loopRefs = new Map<string, { loopId: string; iteration: number; bodyNodeId: string }>();
@@ -840,9 +1083,8 @@ export function projectRun(runId: string, runDir: string, opts: ProjectRunOption
             // Worker (goal) attempts start at dispatch.
             beginAttempt(e.nodeId, e.attemptId, ts, e.instanceId);
           }
-          if (e.loop && typeof e.loop === 'object') {
-            loopRefs.set(e.nodeId, e.loop);
-          }
+          const loopRef = displayLoopRef(e.loop);
+          if (loopRef) loopRefs.set(e.nodeId, loopRef);
         }
       } else if (e.type === 'hostEffectIntent') {
         // Host nodes never emit nodeDispatched: the approved effect INTENT is
@@ -981,34 +1223,6 @@ export function projectRun(runId: string, runDir: string, opts: ProjectRunOption
         if (cancelRequestId === undefined && typeof e.nodeId === 'string') {
           endAttempt(e.attemptId, ts, 'blocked', e.errorCode);
           blockedAt.set(e.nodeId, ts);
-        }
-      } else if (e.type === 'nodeSessionReady') {
-        if (typeof e.nodeId === 'string' && !isStaleSettle(e.nodeId, e.instanceId, e.attemptId)) {
-          // Pick only display-safe fields — never spread `viewToken` or arbitrary
-          // properties into projection state.
-          const info = e.sessionInfo;
-          const rawSessionId =
-            info && typeof info === 'object' && typeof info.sessionId === 'string'
-              ? info.sessionId.trim()
-              : '';
-          // Same ceiling as liveV3TerminalPortForSession's lookup input: an
-          // over-long id can never match a proxy lookup, so don't project it.
-          const sessionId =
-            rawSessionId.length <= MAX_SESSION_ID_LEN ? rawSessionId : '';
-          const rawPort = info && typeof info === 'object' ? info.webPort : undefined;
-          const webPort =
-            typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65_535
-              ? rawPort
-              : undefined;
-          const ptyLogPath =
-            typeof e.ptyLogPath === 'string' && e.ptyLogPath.length > 0 ? e.ptyLogPath : undefined;
-          if (sessionId || ptyLogPath) {
-            sessions.set(e.nodeId, {
-              ...(sessionId ? { sessionId } : {}),
-              ...(webPort !== undefined ? { webPort } : {}),
-              ...(ptyLogPath ? { ptyLogPath } : {}),
-            });
-          }
         }
       } else if (e.type === 'loopIterationDecision') {
         if (typeof e.loopId === 'string') {
@@ -1207,11 +1421,13 @@ function isBotExecutedRunDir(
   realRunDir?: string,
 ): boolean {
   try {
-    if (isRegularContainedFileBounded(join(runDir, 'run.json'), maxMetaFileBytes, realRunDir)) {
-      const read = readRunEnvelope(runDir);
-      if (read.kind === 'ok' && 'nodeExecutor' in read.envelope && read.envelope.nodeExecutor === 'bot') {
-        return true;
-      }
+    const bytes = safeReadFileBounded(join(runDir, 'run.json'), maxMetaFileBytes, realRunDir);
+    if (bytes) {
+      const envelope = validateRunEnvelope(
+        JSON.parse(bytes.toString('utf-8')) as unknown,
+        basename(runDir),
+      );
+      if ('nodeExecutor' in envelope && envelope.nodeExecutor === 'bot') return true;
     }
   } catch { /* fall through to the journal stamp */ }
   return events.some((event) => event.type === 'runStarted' && event.nodeExecutor === 'bot');
@@ -1279,14 +1495,14 @@ function projectCheckpoints(
   realRunDir?: string,
 ): { states: Map<string, 'holding' | 'reviewed' | 'notReviewed'>; waiting: Map<string, string[]> } | undefined {
   try {
-    const dagPath = join(runDir, 'dag.json');
-    if (!isRegularContainedFileBounded(dagPath, maxMetaFileBytes, realRunDir)) return undefined;
-    const authorized = loadDag(dagPath);
-    const effective = tryLoadEffectiveV3Dag(runDir, authorized, events)?.dag ?? authorized;
+    const authorized = readAuthorizedDag(runDir, maxMetaFileBytes, realRunDir);
+    if (!authorized) return undefined;
+    const readRevisionFile = boundedRevisionReader(runDir, maxMetaFileBytes, realRunDir);
+    const effective = tryLoadEffectiveV3Dag(runDir, authorized, events, readRevisionFile)?.dag ?? authorized;
     const successes = v3CheckpointSuccesses({
       events,
       dag: effective,
-      markedSince: v3CheckpointMarkedSince(runDir, authorized, events),
+      markedSince: v3CheckpointMarkedSince(runDir, authorized, events, readRevisionFile),
     });
     if (successes.length === 0) return undefined;
     const states = new Map<string, 'holding' | 'reviewed' | 'notReviewed'>();
@@ -1352,43 +1568,24 @@ function projectRevisions(
   let integrityError = false;
   let effectiveNodes: DagNodeLite[] | undefined;
   let verifiedRevision = 1;
+  const authorizedDag = readAuthorizedDag(runDir, maxMetaFileBytes, realRunDir);
   for (const record of history.applied) {
-    const nodes = readDagNodesFrom(
-      v3RevisionFilePaths(runDir, record.revision).dag,
-      record.sha256,
-      maxMetaFileBytes,
-      realRunDir,
-    );
-    if (nodes.length === 0) {
+    const verified = authorizedDag
+      ? readVerifiedRevisionProjection(runDir, record, authorizedDag, maxMetaFileBytes, realRunDir)
+      : undefined;
+    if (!verified) {
       integrityError = true;
       break;
     }
-    effectiveNodes = nodes;
+    effectiveNodes = verified.nodes;
     verifiedRevision = record.revision;
-    if (record.botsSha256) {
-      try {
-        const bytes = safeReadFileBounded(
-          v3RevisionFilePaths(runDir, record.revision).bots,
-          maxMetaFileBytes,
-          realRunDir,
-        );
-        if (bytes && v3RevisionDigest(bytes) === record.botsSha256) {
-          const parsed = JSON.parse(bytes.toString('utf-8')) as unknown;
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            for (const [selector, value] of Object.entries(parsed as Record<string, unknown>)) {
-              if (botSnapshots.has(selector) || !value || typeof value !== 'object' || Array.isArray(value)) {
-                continue;
-              }
-              const snap = value as { larkAppId?: unknown; cliId?: unknown; model?: unknown };
-              botSnapshots.set(selector, {
-                ...(typeof snap.larkAppId === 'string' ? { larkAppId: snap.larkAppId } : {}),
-                ...(typeof snap.cliId === 'string' ? { cliId: snap.cliId } : {}),
-                ...(typeof snap.model === 'string' && snap.model ? { model: snap.model } : {}),
-              });
-            }
-          }
-        }
-      } catch { /* display only */ }
+    for (const [selector, snap] of verified.bots) {
+      if (botSnapshots.has(selector)) continue;
+      botSnapshots.set(selector, {
+        ...(typeof snap.larkAppId === 'string' ? { larkAppId: snap.larkAppId } : {}),
+        ...(typeof snap.cliId === 'string' ? { cliId: snap.cliId } : {}),
+        ...(typeof snap.model === 'string' && snap.model ? { model: snap.model } : {}),
+      });
     }
   }
   const current = effectiveNodes ?? approvedNodes;
@@ -1405,13 +1602,11 @@ function projectRevisions(
   let pendingNodes: DagNodeLite[] | undefined;
   const pending = history.pending;
   if (pending) {
-    const proposed = readDagNodesFrom(
-      v3RevisionFilePaths(runDir, pending.revision).dag,
-      pending.sha256,
-      maxMetaFileBytes,
-      realRunDir,
-    );
-    if (proposed.length > 0) {
+    const verified = authorizedDag
+      ? readVerifiedRevisionProjection(runDir, pending, authorizedDag, maxMetaFileBytes, realRunDir)
+      : undefined;
+    if (verified) {
+      const proposed = verified.nodes;
       pendingNodes = proposed;
       const currentById = new Map(current.map((node) => [node.id, node]));
       const proposedIds = new Set(proposed.map((node) => node.id));
@@ -1422,6 +1617,8 @@ function projectRevisions(
       }
       for (const node of current) if (!proposedIds.has(node.id)) pendingChanges.set(node.id, 'remove');
       for (const nodeId of pending.touched ?? []) if (!pendingChanges.has(nodeId)) pendingChanges.set(nodeId, 'change');
+    } else {
+      integrityError = true;
     }
   }
   return {
@@ -1512,30 +1709,22 @@ export function liveV3TerminalPortForSession(
       if (!events) continue;
       const snapshot = materialize(events);
       if (TERMINAL_RUN_STATUSES.has(snapshot.runStatus)) continue;
-      for (let index = events.length - 1; index >= 0; index -= 1) {
-        const event = events[index];
-        if (!event || typeof event !== 'object' || event.type !== 'nodeSessionReady') continue;
-        const info = event.sessionInfo;
-        if (
-          !info ||
-          typeof info !== 'object' ||
-          typeof info.sessionId !== 'string' ||
-          info.sessionId.trim() !== sessionId ||
-          typeof info.viewToken !== 'string' ||
-          !info.viewToken
-        ) continue;
-        const port = info.webPort;
-        if (typeof port !== 'number' || !Number.isInteger(port) || port <= 0 || port > 65_535) continue;
-        const nodeState = snapshot.nodes.get(event.nodeId);
-        const effectiveInstanceMatches = event.instanceId
-          ? nodeState?.effectiveInstanceId === event.instanceId
+      const sessions = foldProjectedSessionReadies(events, snapshot);
+      let selected: ProjectedSessionReady | undefined;
+      for (const [nodeId, ready] of sessions) {
+        if (ready.sessionId !== sessionId || !ready.viewToken || ready.webPort === undefined) continue;
+        const nodeState = snapshot.nodes.get(nodeId);
+        const effectiveInstanceMatches = ready.instanceId
+          ? nodeState?.effectiveInstanceId === ready.instanceId
           : nodeState?.effectiveInstanceId === undefined;
         if (
           nodeState?.status === 'running' &&
           effectiveInstanceMatches &&
-          snapshot.attempts.get(event.instanceId ?? event.nodeId) === event.attemptId
-        ) return port;
+          snapshot.attempts.get(ready.instanceId ?? nodeId) === ready.attemptId &&
+          (!selected || ready.eventIndex > selected.eventIndex)
+        ) selected = ready;
       }
+      if (selected?.webPort !== undefined) return selected.webPort;
     } catch {
       continue;
     }
@@ -1543,14 +1732,21 @@ export function liveV3TerminalPortForSession(
   return undefined;
 }
 
+export interface OpenPtyLog {
+  /** Display/debug label only; readers must use the pinned fd. */
+  path: string;
+  fd: number;
+  size: number;
+}
+
 /**
- * Server-side resolver for a node's raw PTY log path (for the replay endpoint).
- * The absolute path is NEVER in the public RunView — callers locate it here by
- * runId/nodeId, and it's re-validated to be a non-symlink regular file strictly
- * inside the canonical run dir (defense in depth) before any read. Returns
- * undefined for invalid id / traversal / symlink escape / non-regular / no log.
+ * Server-side opener for a node's raw PTY log (for the replay endpoint).
+ * The absolute path is NEVER in the public RunView. The returned descriptor is
+ * the exact non-symlink regular inode validated to stay inside the canonical
+ * run dir, so a later path swap cannot redirect the HTTP stream. The caller
+ * owns the fd and must close it (directly or through a stream with autoClose).
  */
-export function ptyLogPathFor(runsDir: string, runId: string, nodeId: string): string | undefined {
+export function openPtyLogFor(runsDir: string, runId: string, nodeId: string): OpenPtyLog | undefined {
   if (!isValidRunId(runId) || typeof nodeId !== 'string' || nodeId.length === 0) return undefined;
   const resolved = resolveContainedRunDir(runsDir, runId);
   if (!resolved) return undefined;
@@ -1561,21 +1757,8 @@ export function ptyLogPathFor(runsDir: string, runId: string, nodeId: string): s
   // "no pty log" (→ 404) rather than a 500 (hardening #11 read-only carve-out).
   const events = readJournalBounded(journalPath, DEFAULT_MAX_JOURNAL_BYTES, realRunDir);
   if (!events) return undefined;
-
-  let recorded: string | undefined;
-  for (const e of events) {
-    if (
-      e &&
-      typeof e === 'object' &&
-      e.type === 'nodeSessionReady' &&
-      e.nodeId === nodeId &&
-      typeof e.ptyLogPath === 'string' &&
-      e.ptyLogPath.length > 0 &&
-      !e.ptyLogPath.includes('\0')
-    ) {
-      recorded = e.ptyLogPath;
-    }
-  }
+  const snapshot = safeMaterialize(events);
+  const recorded = foldProjectedSessionReadies(events, snapshot).get(nodeId)?.ptyLogPath;
   if (!recorded) return undefined;
 
   // Resolve relative paths against `runDir` (never process.cwd()), and forbid
@@ -1584,23 +1767,9 @@ export function ptyLogPathFor(runsDir: string, runId: string, nodeId: string): s
   if (!isStrictlyInsideDir(runDir, abs) && !isStrictlyInsideDir(realRunDir, abs)) {
     return undefined;
   }
-
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(abs);
-  } catch {
-    return undefined;
-  }
-  if (st.isSymbolicLink() || !st.isFile()) return undefined;
-
-  let realTarget: string;
-  try {
-    realTarget = realpathSync(abs);
-  } catch {
-    return undefined;
-  }
-  if (!isStrictlyInsideDir(realRunDir, realTarget)) return undefined;
-  return abs;
+  const opened = openRegularFilePinned(abs, undefined, realRunDir);
+  if (!opened) return undefined;
+  return { path: abs, fd: opened.fd, size: opened.size };
 }
 
 export interface RunSummary {
@@ -1629,23 +1798,23 @@ function summarizeRun(
   if (events.some((e) => e.type === 'dagRevised' || e.type === 'dagRevisionProposed')) {
     try {
       const history = foldV3Revisions(events);
+      const authorizedDag = readAuthorizedDag(runDir, maxMetaFileBytes, realRunDir);
       for (const record of history.applied) {
-        const nodes = readDagNodesFrom(
-          v3RevisionFilePaths(runDir, record.revision).dag,
-          record.sha256,
-          maxMetaFileBytes,
-          realRunDir,
-        );
-        if (nodes.length === 0) break;
-        dagNodes = nodes;
+        const verified = authorizedDag
+          ? readVerifiedRevisionProjection(runDir, record, authorizedDag, maxMetaFileBytes, realRunDir)
+          : undefined;
+        if (!verified) break;
+        dagNodes = verified.nodes;
       }
-      if (history.pending) {
-        pendingNodes = readDagNodesFrom(
-          v3RevisionFilePaths(runDir, history.pending.revision).dag,
-          history.pending.sha256,
+      if (history.pending && authorizedDag) {
+        const verified = readVerifiedRevisionProjection(
+          runDir,
+          history.pending,
+          authorizedDag,
           maxMetaFileBytes,
           realRunDir,
         );
+        if (verified) pendingNodes = verified.nodes;
       }
     } catch { /* degrade to approvedNodes */ }
   }
