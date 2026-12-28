@@ -70,6 +70,9 @@ export function withBotSessionDirective(content: string, mode: TopicSessionMode)
 /** Why a closed session must not be resumed automatically, or undefined when it may be. */
 export function topicResumeBlockReason(session: Session): string | undefined {
   if (session.status !== 'closed') return 'not_closed';
+  // Before user_closed: the confirmation is durable before the close starts, so
+  // this also covers a crash between the close and its userClosedAt stamp.
+  if (session.rotation?.state === 'confirmed') return 'rotated';
   if (session.userClosedAt) return 'user_closed';
   if (sessionHasLegacyTMatesRetirement(session)) return 'legacy_tmates_retirement';
   if (session.workspaceRetirement) return 'workspace_retired';
