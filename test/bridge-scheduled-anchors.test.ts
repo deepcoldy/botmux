@@ -19,6 +19,7 @@ import {
   markScheduledTaskFired,
   markScheduledTaskPendingCancel,
   markScheduledTaskWaitOriginEmitted,
+  readScheduledTaskAnchorAttempts,
   readScheduledTaskAnchorState,
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
@@ -160,5 +161,15 @@ describe('readScheduledTaskAnchors', () => {
     expect(state.pendingCancels.get('job2')).toEqual({ turnId: 'om_2', dispatchAttempt: 5 });
     deleteScheduledTaskAnchor(file, 'job2', 2);
     expect(readScheduledTaskAnchorState(file).pendingCancels.has('job2')).toBe(false);
+  });
+
+  it('refuses stale-identity deletion after an anchor has been rebound, but accepts the exact owner', () => {
+    upsertScheduledTaskAnchor(file, 'task', 'om_old', 100, 1, 1);
+    upsertScheduledTaskAnchor(file, 'task', 'om_newer', 200, 9, 2);
+    deleteScheduledTaskAnchor(file, 'task', 2, { turnId: 'om_old', dispatchAttempt: 1 });
+    expect(readScheduledTaskAnchors(file).get('task')).toBe('om_newer');
+    expect(readScheduledTaskAnchorAttempts(file).get('task')).toBe(9);
+    deleteScheduledTaskAnchor(file, 'task', 2, { turnId: 'om_newer', dispatchAttempt: 9 });
+    expect(readScheduledTaskAnchors(file).has('task')).toBe(false);
   });
 });

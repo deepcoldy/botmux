@@ -404,6 +404,10 @@ export interface CodexBridgeEvent {
    *  one-shot timer (e.g. Antigravity `schedule(DurationSeconds)`), rather than
    *  a standing recurring cron (`CronExpression` / `IsDaemon: true`). */
   scheduledOneShot?: true;
+  /** True when the retirement follows a proven natural one-shot fire rather
+   *  than a kill. Used when an active explicit turn prevents opening a new
+   *  scheduled-* turn but cancellation must still be suppressed. */
+  scheduledNaturalFire?: true;
   /** Unique per-fire identifier for a scheduled_turn_start event so repeated
    *  iterations mint distinct synthetic `scheduled-<fireId>` turn ids. */
   scheduledFireId?: string;

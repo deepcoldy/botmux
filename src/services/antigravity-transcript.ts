@@ -4540,6 +4540,7 @@ function foldRecordInner(
           kind: 'scheduled_task_retired',
           text: '',
           scheduledTaskId: daemonId,
+          scheduledNaturalFire: true,
         });
       }
       let daemonState = (provenTerminalExit || oneShotFiredWithoutNewTurn)

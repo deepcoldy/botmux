@@ -20301,8 +20301,8 @@ codexBridgeQueue.setScheduledTaskAnchorObserver(
     persistScheduledTaskAnchor(taskId, anchor, dispatchAttempt);
     syncCronTaskAnchorsToDaemon();
   },
-  (taskId) => {
-    removePersistedScheduledTaskAnchor(taskId);
+  (taskId, expected) => {
+    removePersistedScheduledTaskAnchor(taskId, expected);
     syncCronTaskAnchorsToDaemon();
   },
   (taskId) => {
@@ -21111,26 +21111,37 @@ function persistScheduledTaskWaitOrigin(
   turnId: string,
   dispatchAttempt?: number,
 ): void {
+  if (lastInitConfig?.cliId !== 'antigravity') return;
   const path = scheduledTaskAnchorsFilePath();
   if (!path || !taskId || !turnId) return;
-  try {
-    markScheduledTaskWaitOriginEmitted(
-      path, taskId, { turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) },
-      Date.now(), currentScheduledAnchorWriterGeneration(),
-    );
-  } catch (err: any) {
-    log(`Scheduled task wait-origin persist failed (${err.message}) for task ${taskId.substring(0, 8)}`);
-  }
+  const applied = markScheduledTaskWaitOriginEmitted(
+    path, taskId, { turnId, ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}) },
+    Date.now(), currentScheduledAnchorWriterGeneration(),
+  );
+  if (applied) return;
+  const state = readScheduledTaskAnchorState(path);
+  const origin = state.waitOrigins.get(taskId) ?? state.pendingCancels.get(taskId);
+  if (state.firedTaskIds.has(taskId)
+    || (origin?.turnId === turnId && origin.dispatchAttempt === dispatchAttempt)) return;
+  throw new Error(`scheduled_wait_origin_persist_failed:${taskId}`);
 }
 
 function persistScheduledTaskFired(taskId: string): void {
+  if (lastInitConfig?.cliId !== 'antigravity') return;
   const path = scheduledTaskAnchorsFilePath();
   if (!path || !taskId) return;
-  try {
-    markScheduledTaskFired(path, taskId, Date.now(), currentScheduledAnchorWriterGeneration());
-  } catch (err: any) {
-    log(`Scheduled task fired persist failed (${err.message}) for task ${taskId.substring(0, 8)}`);
-  }
+  const applied = markScheduledTaskFired(path, taskId, Date.now(), currentScheduledAnchorWriterGeneration());
+  if (applied || readScheduledTaskAnchorState(path).firedTaskIds.has(taskId)) return;
+  throw new Error(`scheduled_fire_persist_failed:${taskId}`);
+}
+
+function scheduledTaskFiredDurably(taskId: string): boolean {
+  if (lastInitConfig?.cliId !== 'antigravity') return false;
+  const path = scheduledTaskAnchorsFilePath();
+  if (!path) return false;
+  // A different worker may have persisted fire after this worker closed its
+  // owner. Durable natural-fire evidence must win over in-memory cancellation.
+  return readScheduledTaskAnchorState(path).firedTaskIds.has(taskId);
 }
 
 function persistScheduledTaskPendingCancel(owner: {
@@ -21140,26 +21151,32 @@ function persistScheduledTaskPendingCancel(owner: {
   durableOriginProof?: true;
   fromScheduledContinuation?: true;
 }): void {
+  if (lastInitConfig?.cliId !== 'antigravity') return;
   const path = scheduledTaskAnchorsFilePath();
   if (!path || !owner.taskId || !owner.turnId) return;
   const proven = owner.durableOriginProof === true
     || (typeof oneShotScheduleOriginProofKey === 'function'
       && oneShotScheduleOriginProofKey(owner, owner.fromScheduledContinuation === true) !== undefined);
   if (!proven) return;
-  try {
-    markScheduledTaskPendingCancel(
-      path,
-      owner.taskId,
-      { turnId: owner.turnId, ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}) },
-      Date.now(),
-      currentScheduledAnchorWriterGeneration(),
-    );
-  } catch (err: any) {
-    log(`Scheduled task pending-cancel persist failed (${err.message}) for task ${owner.taskId.substring(0, 8)}`);
-  }
+  const applied = markScheduledTaskPendingCancel(
+    path,
+    owner.taskId,
+    { turnId: owner.turnId, ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}) },
+    Date.now(),
+    currentScheduledAnchorWriterGeneration(),
+  );
+  if (applied) return;
+  const state = readScheduledTaskAnchorState(path);
+  const pending = state.pendingCancels.get(owner.taskId);
+  if (state.firedTaskIds.has(owner.taskId)
+    || (pending?.turnId === owner.turnId && pending.dispatchAttempt === owner.dispatchAttempt)) return;
+  throw new Error(`scheduled_pending_cancel_persist_failed:${owner.taskId}`);
 }
 
-function removePersistedScheduledTaskAnchor(taskId: string): void {
+function removePersistedScheduledTaskAnchor(
+  taskId: string,
+  expected?: { turnId: string; dispatchAttempt?: number },
+): void {
   const path = scheduledTaskAnchorsFilePath();
   if (!path) return;
   try {
@@ -21167,6 +21184,7 @@ function removePersistedScheduledTaskAnchor(taskId: string): void {
       path,
       taskId,
       typeof currentScheduledAnchorWriterGeneration === 'function' ? currentScheduledAnchorWriterGeneration() : undefined,
+      expected,
     );
   } catch (err: any) {
     log(`Scheduled task anchor delete failed (${err.message}) for task ${taskId.substring(0, 8)}`);
@@ -30571,6 +30589,9 @@ function codexBridgeIngest(opts: {
   ) {
     return false;
   }
+  const previousBridgeOffset = codexBridgeOffset;
+  const previousBridgePendingTail = codexBridgePendingTail;
+  const previousStructuredDriverState = structuredBridgeDriverState;
   const result = structuredBridgeIngestPath(codexBridgeRolloutPath, codexBridgeOffset, {
     flushOmpTrailingFinal: opts.flushOmpTrailingFinal,
     flushAntigravityTrailingFinal: opts.flushAntigravityTrailingFinal,
@@ -30613,7 +30634,17 @@ function codexBridgeIngest(opts: {
   if (backend instanceof OrcaBackend) {
     backend.appendWebHistory(renderOrcaTranscriptHistory(result.events));
   }
-  const rolloutPredecessorSettled = codexBridgeQueue.ingest(result.events);
+  let rolloutPredecessorSettled: boolean;
+  try {
+    rolloutPredecessorSettled = codexBridgeQueue.ingest(result.events);
+  } catch (error) {
+    if (structuredBridgeIs('antigravity')) {
+      codexBridgeOffset = previousBridgeOffset;
+      codexBridgePendingTail = previousBridgePendingTail;
+      structuredBridgeDriverState = previousStructuredDriverState;
+    }
+    throw error;
+  }
   if (structuredBridgeIs('antigravity') && typeof syncAntigravityBaselineTurnDaemons === 'function') {
     syncAntigravityBaselineTurnDaemons();
   }
@@ -32774,15 +32805,17 @@ function oneShotScheduleOriginProofKey(
   }
   const prefix = `${candidate.turnId}\0`;
   const matches = [...emittedOneShotScheduleOriginTerminals].filter(key => key.startsWith(prefix));
+  if (candidate.durableOriginProof === true) {
+    // Durable attemptless identity is exact. A sole numeric in-memory proof is
+    // conflicting evidence, never a replacement for the persisted identity.
+    return matches.some(key => key !== exact) ? undefined : exact;
+  }
   if (matches.length > 0) {
     // Only a unique proof may supply an omitted attempt. Mixed attemptless and
     // numeric proofs must never be resolved by first-match order.
     return matches.length === 1 ? matches[0]! : undefined;
   }
-  // A direct post-restart wait whose attemptless scheduled_wait terminal was
-  // durably proved on disk may settle when no conflicting proof exists in this
-  // worker generation.
-  return candidate.durableOriginProof === true ? exact : undefined;
+  return undefined;
 }
 function oneShotScheduleOriginAttemptFromProofKey(key: string): number | undefined {
   const separator = key.lastIndexOf('\0');
@@ -32793,23 +32826,24 @@ function oneShotScheduleOriginAttemptFromProofKey(key: string): number | undefin
 function flushRetiredOneShotScheduleOwners(): void {
   if (!sessionId || lastInitConfig?.cliId !== 'antigravity') return;
   for (const candidate of codexBridgeQueue.peekRetiredOneShotScheduleOwners()) {
+    if (typeof scheduledTaskFiredDurably === 'function' && scheduledTaskFiredDurably(candidate.taskId)) {
+      codexBridgeQueue.markScheduledTaskFired(candidate.taskId);
+      continue;
+    }
     const allowCrossRestartProof = candidate.fromScheduledContinuation === true
       || candidate.durableOriginProof === true;
     const key = oneShotScheduleOriginProofKey(candidate, allowCrossRestartProof);
     if (!key) continue;
-    if (allowCrossRestartProof) {
-      const originStillQueued = codexBridgeQueue.peek().some(turn =>
-        !turn.isScheduled
-        && turn.turnId === candidate.turnId
-        // An attemptless replay cannot be distinguished from this numeric
-        // candidate; hold cancellation until its terminal is public. Different
-        // explicit numeric attempts remain isolated from one another.
-        && (turn.dispatchAttempt === undefined || candidate.dispatchAttempt === undefined
-          || turn.dispatchAttempt === candidate.dispatchAttempt));
-      if (originStillQueued) continue;
-    } else if (!emittedOneShotScheduleOriginTerminals.has(key)) {
-      continue;
-    }
+    const originStillQueued = codexBridgeQueue.peek().some(turn =>
+      !turn.isScheduled
+      && turn.turnId === candidate.turnId
+      // Any same-turn attemptless origin can conflict with the candidate's
+      // numeric proof. Hold cancellation until that origin's terminal is public,
+      // regardless of whether this candidate came from a chained/restored path.
+      && (turn.dispatchAttempt === undefined || candidate.dispatchAttempt === undefined
+        || turn.dispatchAttempt === candidate.dispatchAttempt));
+    if (originStillQueued) continue;
+    if (!allowCrossRestartProof && !emittedOneShotScheduleOriginTerminals.has(key)) continue;
     const shouldCancel = shouldSuppressAntigravityOneShotScheduleFallback({
       cliId: lastInitConfig.cliId,
       adoptMode: lastInitConfig.adoptMode,
@@ -33712,13 +33746,16 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     // succeeds so a failed terminal IPC never lets a queued cancellation
     // overtake the originating scheduled_wait terminal on the next tick, and
     // persist durable wait-origin proof for direct-timer worker restarts.
-    if (outputDisposition === 'scheduled_wait') {
+    // Record every published one-shot owner terminal so substantive/failed
+    // finals also reach no-cancel cleanup. Durable wait-origin proof remains
+    // restricted to scheduled_wait and is never inferred from substantive text.
+    if ((turn.createdOneShotScheduleTaskIds?.length ?? 0) > 0) {
       if (typeof emittedOneShotScheduleOriginTerminals !== 'undefined') {
         emittedOneShotScheduleOriginTerminals.add(
           oneShotScheduleOriginKey(turn.turnId, turn.dispatchAttempt),
         );
       }
-      if (typeof persistScheduledTaskWaitOrigin === 'function') {
+      if (outputDisposition === 'scheduled_wait' && typeof persistScheduledTaskWaitOrigin === 'function') {
         for (const taskId of turn.createdOneShotScheduleTaskIds ?? []) {
           persistScheduledTaskWaitOrigin(taskId, turn.turnId, turn.dispatchAttempt);
         }

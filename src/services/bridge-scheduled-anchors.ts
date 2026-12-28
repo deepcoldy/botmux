@@ -303,11 +303,17 @@ export function deleteScheduledTaskAnchor(
   path: string,
   taskId: string,
   workerGeneration?: number,
+  expected?: { turnId: string; dispatchAttempt?: number },
 ): void {
-  const existing = readAnchorFile(path);
-  if (!existing || !(taskId in existing.tasks)) return;
   mutateAnchorFile(path, workerGeneration, false, tasks => {
-    if (!(taskId in tasks)) return { write: false, result: undefined };
+    const current = tasks[taskId];
+    if (!current) return { write: false, result: undefined };
+    // Check and delete under the same lock. A newer writer must not slip a
+    // rebound identity between our precheck and the destructive operation.
+    if (expected && (current.anchor !== expected.turnId
+      || current.dispatchAttempt !== (validDispatchAttempt(expected.dispatchAttempt) ? expected.dispatchAttempt : undefined))) {
+      return { write: false, result: undefined };
+    }
     delete tasks[taskId];
     return { write: true, result: undefined };
   });

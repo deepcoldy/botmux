@@ -126,6 +126,7 @@ function createEmitHarness(opts: {
   scope.persistScheduledTaskAnchor = loadWorkerFunction('persistScheduledTaskAnchor', scope);
   scope.persistScheduledTaskWaitOrigin = loadWorkerFunction('persistScheduledTaskWaitOrigin', scope);
   scope.persistScheduledTaskFired = loadWorkerFunction('persistScheduledTaskFired', scope);
+  scope.scheduledTaskFiredDurably = loadWorkerFunction('scheduledTaskFiredDurably', scope);
   scope.persistScheduledTaskPendingCancel = loadWorkerFunction('persistScheduledTaskPendingCancel', scope);
   scope.removePersistedScheduledTaskAnchor = loadWorkerFunction('removePersistedScheduledTaskAnchor', scope);
   scope.syncCronTaskAnchorsToDaemon = loadWorkerFunction('syncCronTaskAnchorsToDaemon', scope);
@@ -141,8 +142,8 @@ function createEmitHarness(opts: {
       scope.persistScheduledTaskAnchor(taskId, anchor, dispatchAttempt);
       scope.syncCronTaskAnchorsToDaemon();
     },
-    (taskId) => {
-      scope.removePersistedScheduledTaskAnchor(taskId);
+    (taskId, expected) => {
+      scope.removePersistedScheduledTaskAnchor(taskId, expected);
       scope.syncCronTaskAnchorsToDaemon();
     },
     (taskId) => {
@@ -1270,8 +1271,10 @@ describe('Antigravity native scheduled turn forwarding', () => {
 
   it('emits cancellation for a retired scheduled wait without a fire, but not for natural wakeups or substantive finals', () => {
     for (const mode of ['kill', 'natural-wake', 'substantive'] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `bmx-agy-cancel-${mode}-`));
+      dirs.push(dir);
       const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
-        frozenImReplyTurn: () => true });
+        frozenImReplyTurn: () => true, sessionDataDir: dir });
       const taskId = `cid/task-cancel-${mode}`;
       h.queue.mark('om_cancel_origin', '盯 CI', 1_000, 2);
       h.queue.ingest([
@@ -1303,10 +1306,37 @@ describe('Antigravity native scheduled turn forwarding', () => {
       } else {
         expect(cancellations).toEqual([]);
       }
+      if (mode === 'substantive') {
+        expect(h.queue.peekRetiredOneShotScheduleOwners()).toEqual([]);
+        expect(readScheduledTaskAnchors(join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json')).size).toBe(0);
+      }
       if (mode === 'natural-wake') {
         expect(h.sent.filter(m => m.type === 'final_output')).toMatchObject([{ content: '定时唤醒后的真实结论。' }]);
       }
     }
+  });
+
+  it('cleans a same-worker substantive final without requiring scheduled_wait proof', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-substantive-live-cleanup-'));
+    dirs.push(dir);
+    const taskId = 'cid/task-substantive-live-cleanup';
+    const anchorsPath = join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.queue.mark('om_substantive_live_cleanup', '盯 CI', 1_000, 2);
+    h.queue.ingest([
+      { uuid: 'slc-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'slc-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, scheduledOneShot: true },
+      { uuid: 'slc-f1', timestampMs: 1_003, kind: 'assistant_final', text: '已设置提醒并给出完整结论。' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    h.queue.ingest([
+      { uuid: 'slc-r1', timestampMs: 2_000, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toEqual([]);
+    expect(h.queue.peekRetiredOneShotScheduleOwners()).toEqual([]);
+    expect(readScheduledTaskAnchors(anchorsPath).size).toBe(0);
   });
 
   it('buffers a one-shot creation that lands one transcript poll before USER_INPUT and attaches it when the owner arrives (P2 cross-poll)', () => {
@@ -1919,5 +1949,277 @@ describe('Antigravity native scheduled turn forwarding', () => {
     ]);
     s2.scope.emitReadyCodexTurns();
     expect(s2.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
+    expect(s2.queue.peekRetiredOneShotScheduleOwners()).toEqual([]);
+    expect(readScheduledTaskAnchors(join(dir4, 'turn-marks', 'sess-agy-cron.cron-anchors.json')).has(taskSubstantive)).toBe(false);
+  });
+
+  it('records natural fire during an active explicit turn instead of cancelling the fired origin', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-active-explicit-fire-'));
+    dirs.push(dir);
+    const transcriptPath = join(dir, 'transcript.jsonl');
+    const timer = 'cid/task-active-explicit-fire';
+    const base = Date.UTC(2026, 11, 28, 8, 28, 20);
+    const ts = (seconds: number) => new Date(base + seconds * 1000).toISOString();
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.queue.mark('om_active_fire_origin', 'watch CI', base, 2);
+    const initial = [
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: ts(1), content: '<USER_REQUEST>\nwatch CI\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(2), tool_calls: [{ name: 'schedule', args: { DurationSeconds: 45, Prompt: 'Check CI' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: ts(3), content: `Tool is running as a background task with task id: ${timer}\nTask Description: Timer: 45s, Prompt: Check CI\n` },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: ts(4), content: 'Waiting for CI (45s timer scheduled).' },
+    ];
+    writeFileSync(transcriptPath, initial.map(record => JSON.stringify(record)).join('\n') + '\n');
+    let state: AntigravityTranscriptState = {};
+    const first = drainAntigravityTranscript(transcriptPath, 0, state, { flushTrailingFinal: true });
+    state = first.state;
+    h.queue.ingest(first.events);
+    h.scope.emitReadyCodexTurns();
+
+    h.queue.mark('om_other_active', 'unrelated active request', base + 5_000);
+    writeFileSync(transcriptPath, [...initial,
+      { step_index: 4, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: ts(5), content: '<USER_REQUEST>\nunrelated active request\n</USER_REQUEST>' },
+      { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: ts(6), content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${ts(6)} sender=${timer} priority=MESSAGE_PRIORITY_HIGH content=Check CI\n</SYSTEM_MESSAGE>` },
+    ].map(record => JSON.stringify(record)).join('\n') + '\n');
+    const second = drainAntigravityTranscript(transcriptPath, first.newOffset, state, { flushTrailingFinal: true });
+    expect(second.events.some(event => event.kind === 'scheduled_task_retired'
+      && event.scheduledTaskId === timer && event.scheduledNaturalFire === true)).toBe(true);
+    h.queue.ingest(second.events);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toEqual([]);
+    expect(h.queue.peekRetiredOneShotScheduleOwners()).toEqual([]);
+  });
+
+  it('records fire before an active explicit turn can return before its origin terminal', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-fire-before-origin-terminal-'));
+    dirs.push(dir);
+    const taskId = 'cid/task-fire-before-origin-terminal';
+    const anchorsPath = join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.queue.mark('om_fire_before_origin_terminal', 'watch CI', 1_000, 2);
+    h.queue.ingest([
+      { uuid: 'fbot-u1', timestampMs: 1_001, kind: 'user', text: 'watch CI' },
+      { uuid: 'fbot-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, scheduledOneShot: true },
+      { uuid: 'fbot-s1', timestampMs: 1_003, kind: 'scheduled_turn_start', text: '', scheduledTaskId: taskId, scheduledFireId: `${taskId}@step-4` },
+      { uuid: 'fbot-f1', timestampMs: 1_004, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(readScheduledTaskAnchorState(anchorsPath).firedTaskIds.has(taskId)).toBe(true);
+    h.queue.ingest([
+      { uuid: 'fbot-r1', timestampMs: 2_000, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toEqual([]);
+  });
+
+  it('does not make non-Antigravity scheduled turns depend on Antigravity fire persistence', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-grok-scheduled-fire-'));
+    dirs.push(dir);
+    const taskId = 'cid/task-grok-scheduled-fire';
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.scope.lastInitConfig.cliId = 'grok';
+    h.scope.markScheduledTaskFired = () => { throw new Error('EACCES: non-Antigravity persistence must not run'); };
+    h.queue.restoreScheduledTaskAnchors(new Map([[taskId, 'om_grok_topic']]));
+    h.queue.ingest([
+      { uuid: 'grok-s1', timestampMs: 1_000, kind: 'scheduled_turn_start', text: '', scheduledTaskId: taskId, scheduledFireId: `${taskId}@step-4` },
+      { uuid: 'grok-f1', timestampMs: 1_001, kind: 'assistant_final', text: 'Grok scheduled answer.' },
+    ]);
+    expect(() => h.scope.emitReadyCodexTurns()).not.toThrow();
+    expect(h.sent.filter(message => message.type === 'final_output')).toMatchObject([
+      { turnId: `scheduled-${taskId}@step-4`, replyTurnId: 'om_grok_topic', content: 'Grok scheduled answer.' },
+    ]);
+  });
+
+  it('suppresses a natural retirement in absorb without creating a cancellation candidate', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-absorb-natural-fire-'));
+    dirs.push(dir);
+    const taskId = 'cid/task-absorb-natural-fire';
+    const anchorsPath = join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    expect(markScheduledTaskWaitOriginEmitted(anchorsPath, taskId,
+      { turnId: 'om_absorb_natural', dispatchAttempt: 1 }, 1_000, 1)).toBe(true);
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.scope.restoreScheduledTaskAnchorsOnce('structured');
+    const pending = vi.fn();
+    h.queue.setScheduledTaskAnchorObserver(undefined, undefined, undefined, pending);
+    h.queue.absorb([{ uuid: 'absorb-natural-retire', timestampMs: 2_000, kind: 'scheduled_task_retired',
+      text: '', scheduledTaskId: taskId, scheduledNaturalFire: true }]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.queue.peekRetiredOneShotScheduleOwners()).toEqual([]);
+    expect(pending).not.toHaveBeenCalled();
+    expect(h.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toEqual([]);
+  });
+
+  it('honors durable fire evidence written after the in-memory owner closed', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-durable-fired-readback-'));
+    dirs.push(dir);
+    const taskId = 'cid/task-durable-fired-readback';
+    const anchorsPath = join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.queue.mark('om_durable_fired_readback', 'watch CI', 1_000, 2);
+    h.queue.ingest([
+      { uuid: 'dfr-u1', timestampMs: 1_001, kind: 'user', text: 'watch CI' },
+      { uuid: 'dfr-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, scheduledOneShot: true },
+      { uuid: 'dfr-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    // Another writer can persist natural fire after this worker already closed
+    // the owner, leaving this process without an in-memory fired marker.
+    markScheduledTaskFired(anchorsPath, taskId, 1_500);
+    h.queue.ingest([
+      { uuid: 'dfr-r1', timestampMs: 2_000, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toEqual([]);
+    expect(h.queue.peekRetiredOneShotScheduleOwners()).toEqual([]);
+  });
+
+  it('holds an attemptless origin behind an older numeric proof until its own terminal arrives', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-attemptless-queued-origin-'));
+    dirs.push(dir);
+    const olderTask = 'cid/task-attemptless-older';
+    const retryTask = 'cid/task-attemptless-retry';
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.queue.mark('om_shared_origin', 'watch CI', 1_000, 2);
+    h.queue.ingest([
+      { uuid: 'aqo-u1', timestampMs: 1_001, kind: 'user', text: 'watch CI' },
+      { uuid: 'aqo-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: olderTask, scheduledOneShot: true },
+      { uuid: 'aqo-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'CI is already green.' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    h.queue.mark('om_shared_origin', 'watch CI', 2_000);
+    h.queue.ingest([
+      { uuid: 'aqo-u2', timestampMs: 2_001, kind: 'user', text: 'watch CI' },
+      { uuid: 'aqo-c2', timestampMs: 2_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: retryTask, scheduledOneShot: true },
+      { uuid: 'aqo-f2', timestampMs: 2_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+      { uuid: 'aqo-r2', timestampMs: 2_004, kind: 'scheduled_task_retired', text: '', scheduledTaskId: retryTask },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toEqual([]);
+    expect(h.emittedTerminals.some(args => args[0] === 'om_shared_origin'
+      && args[3] === undefined && args[4] === 'scheduled_wait')).toBe(true);
+  });
+
+  it('restores and settles every durable origin beyond twenty without deleting unsettled anchors', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-restore-overflow-'));
+    dirs.push(dir);
+    const anchorsPath = join(dir, 'anchors.json');
+    for (let index = 0; index < 21; index += 1) {
+      expect(markScheduledTaskWaitOriginEmitted(anchorsPath, `overflow-${index}`,
+        { turnId: `om_overflow_${index}`, dispatchAttempt: index }, 1_000 + index, 1)).toBe(true);
+    }
+    const queue = new CodexBridgeQueue(() => 10_000);
+    const state = readScheduledTaskAnchorState(anchorsPath);
+    queue.setScheduledTaskAnchorObserver(undefined,
+      (taskId, expected) => deleteScheduledTaskAnchor(anchorsPath, taskId, undefined, expected), undefined,
+      owner => markScheduledTaskPendingCancel(anchorsPath, owner.taskId,
+        { turnId: owner.turnId, ...(owner.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}) }, 10_000, 1));
+    queue.restoreScheduledTaskAnchors(state.anchors, state.attempts, state);
+    queue.ingest([
+      { uuid: 'overflow-retire-oldest', timestampMs: 10_001, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'overflow-0' },
+      { uuid: 'overflow-retire-newest', timestampMs: 10_002, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'overflow-20' },
+    ]);
+    expect(queue.peekRetiredOneShotScheduleOwners().map(owner => owner.taskId)).toEqual(expect.arrayContaining(['overflow-0', 'overflow-20']));
+    queue.commitScheduledTaskAnchorRetirements();
+    expect(readScheduledTaskAnchors(anchorsPath).has('overflow-0')).toBe(true);
+    expect(readScheduledTaskAnchors(anchorsPath).has('overflow-20')).toBe(true);
+    expect(readScheduledTaskAnchorState(anchorsPath).pendingCancels.has('overflow-0')).toBe(true);
+
+    queue.takeRetiredOneShotScheduleOwner('overflow-0');
+    queue.takeRetiredOneShotScheduleOwner('overflow-20');
+    expect(readScheduledTaskAnchors(anchorsPath).has('overflow-0')).toBe(false);
+    expect(readScheduledTaskAnchors(anchorsPath).has('overflow-20')).toBe(false);
+  });
+
+  it('keeps durable attemptless identity exact when a numeric proof exists, and accepts it when unambiguous', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-mixed-durable-attempt-'));
+    dirs.push(dir);
+    const anchorsPath = join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    expect(markScheduledTaskPendingCancel(anchorsPath, 'mixed-durable',
+      { turnId: 'om_mixed_durable' }, 1_000, 1)).toBe(true);
+    const mixed = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    mixed.scope.restoreScheduledTaskAnchorsOnce('structured');
+    mixed.scope.emittedOneShotScheduleOriginTerminals.add(mixed.scope.oneShotScheduleOriginKey('om_mixed_durable', 7));
+    mixed.scope.emitReadyCodexTurns();
+    expect(mixed.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toEqual([]);
+
+    const exact = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    exact.scope.restoreScheduledTaskAnchorsOnce('structured');
+    exact.scope.emitReadyCodexTurns();
+    expect(exact.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toMatchObject([
+      { turnId: 'om_mixed_durable', dispatchAttempt: undefined },
+    ]);
+  });
+
+  it('preserves the originating reply target when retirement precedes natural fire', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-retire-before-fire-'));
+    dirs.push(dir);
+    const taskId = 'cid/task-retire-before-fire';
+    const anchorsPath = join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.queue.mark('om_retire_before_fire', '盯 CI', 1_000, 2);
+    h.queue.ingest([
+      { uuid: 'rbf-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'rbf-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, scheduledOneShot: true },
+      { uuid: 'rbf-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    h.queue.ingest([
+      { uuid: 'rbf-r1', timestampMs: 2_000, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+      { uuid: 'rbf-s1', timestampMs: 2_001, kind: 'scheduled_turn_start', text: '', scheduledTaskId: taskId, scheduledFireId: `${taskId}@step-4` },
+      { uuid: 'rbf-f2', timestampMs: 2_002, kind: 'assistant_final', text: 'CI passed naturally.' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toEqual([]);
+    expect(h.sent.filter(message => message.type === 'final_output')).toMatchObject([
+      { turnId: `scheduled-${taskId}@step-4`, replyTurnId: 'om_retire_before_fire', content: 'CI passed naturally.' },
+    ]);
+    expect(readScheduledTaskAnchorState(anchorsPath).firedTaskIds.has(taskId)).toBe(true);
+  });
+
+  it('retries wait-origin persistence after an injected write failure before allowing restart cancellation', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-origin-write-retry-'));
+    dirs.push(dir);
+    const taskId = 'cid/task-origin-write-retry';
+    const anchorsPath = join(dir, 'turn-marks', 'sess-agy-cron.cron-anchors.json');
+    const h = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    h.queue.mark('om_origin_write_retry', '盯 CI', 1_000, 2);
+    h.queue.ingest([
+      { uuid: 'owr-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'owr-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, scheduledOneShot: true },
+      { uuid: 'owr-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    const original = h.scope.markScheduledTaskWaitOriginEmitted;
+    let fail = true;
+    h.scope.markScheduledTaskWaitOriginEmitted = (...args: any[]) => {
+      if (fail) throw new Error('EACCES: injected wait-origin write failure');
+      return original(...args);
+    };
+    expect(() => h.scope.emitReadyCodexTurns()).toThrow('EACCES');
+    expect(readScheduledTaskAnchorState(anchorsPath).waitOrigins.has(taskId)).toBe(false);
+    fail = false;
+    h.scope.emitReadyCodexTurns();
+    expect(readScheduledTaskAnchorState(anchorsPath).waitOrigins.get(taskId)).toMatchObject({
+      turnId: 'om_origin_write_retry', dispatchAttempt: 2,
+    });
+
+    const restarted = createEmitHarness({ zeroPrompt: false, replyDelivery: 'send', followUpReply: false,
+      frozenImReplyTurn: () => true, sessionDataDir: dir });
+    restarted.scope.restoreScheduledTaskAnchorsOnce('structured');
+    restarted.queue.ingest([
+      { uuid: 'owr-r1', timestampMs: 2_000, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+    ]);
+    restarted.scope.emitReadyCodexTurns();
+    expect(restarted.sent.filter(message => message.type === 'scheduled_wait_cancelled')).toMatchObject([
+      { turnId: 'om_origin_write_retry', dispatchAttempt: 2 },
+    ]);
   });
 });
