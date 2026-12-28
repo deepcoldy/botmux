@@ -71,6 +71,16 @@ export function findRotatedTopicSession(
     : undefined;
 }
 
+/** Commands that cannot do their job without a session row. */
+const SESSION_OPENING_COMMANDS: ReadonlySet<string> = new Set(['/repo', '/cd', '/adopt', '/relay', '/subscribe-lark-doc']);
+
+/** While a handoff waits in a topic, the next real message must open the session
+ * (its sender owns it, in the old directory). A command that merely reports or
+ * configures something must not take that place. */
+export function commandLeavesHandoffWaiting(cmd: string): boolean {
+  return !SESSION_OPENING_COMMANDS.has(cmd);
+}
+
 /** A live session a slash command pre-created: it has not reached the model, so
  * the first real message still has to carry the handoff. */
 export function isUnopenedSession(ds: DaemonSession): boolean {
@@ -105,6 +115,9 @@ export function createSessionRotation(deps: {
 }) {
   const now = deps.now ?? Date.now;
   const advancing = new Set<string>();
+  /** The switch already failed, but clearing the confirmation could not be saved.
+   * Only that save is retried: the person was promised the session stays. */
+  const unsavedFailures = new WeakMap<DaemonSession, { rotation: SessionRotation; failure: string }>();
   const text = (error: unknown) => error instanceof Error ? error.message : String(error);
 
   /** Commit first: a failed write must leave the live object as it was. */
@@ -163,6 +176,18 @@ export function createSessionRotation(deps: {
       ? 'confirmed' : 'save_failed';
   }
 
+  /** Disarm durably before telling anyone. */
+  async function fail(ds: DaemonSession, rotation: SessionRotation, failure: string): Promise<void> {
+    if (!write(ds, undefined)) {
+      unsavedFailures.set(ds, { rotation, failure });
+      return;
+    }
+    unsavedFailures.delete(ds);
+    deps.log(`${ds.session.sessionId}: kept, switch failed: ${failure}`);
+    await patch(ds, rotation, 'failed');
+    await deps.notifyFailure(ds, failure);
+  }
+
   /** Close a confirmed session once settled. Never sends it any input. */
   async function advance(sessionId: string): Promise<void> {
     const ds = deps.find(sessionId);
@@ -171,9 +196,14 @@ export function createSessionRotation(deps: {
     const expired = (rotation: SessionRotation) => now() - (rotation.confirmedAt ?? 0) >= SESSION_ROTATE_MAX_WAIT_MS;
     // The mutation gate holds up the whole bot's admissions: only ask for it
     // when there is something to do. Settledness is re-read under it below.
-    if (!deps.settled(ds) && !expired(armed)) return;
+    const unsaved = unsavedFailures.get(ds);
+    if (!unsaved && !deps.settled(ds) && !expired(armed)) return;
     advancing.add(sessionId);
     try {
+      if (unsaved) {
+        await fail(ds, unsaved.rotation, unsaved.failure);
+        return;
+      }
       const mutation = await deps.withMutation(ds.larkAppId, async (): Promise<
         { rotation: SessionRotation; failure?: string; residual?: CloseResidual } | undefined
       > => {
@@ -199,11 +229,7 @@ export function createSessionRotation(deps: {
         if (outcome.residual) await deps.notifyResidual(ds, outcome.residual);
         return;
       }
-      // Disarm durably before telling anyone; otherwise the next sweep retries.
-      if (!write(ds, undefined)) return;
-      deps.log(`${sessionId}: kept, close failed: ${outcome.failure}`);
-      await patch(ds, outcome.rotation, 'failed');
-      await deps.notifyFailure(ds, outcome.failure);
+      await fail(ds, outcome.rotation, outcome.failure);
     } catch (error) {
       deps.log(`${sessionId}: ${text(error)}`);
     } finally {

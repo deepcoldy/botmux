@@ -208,6 +208,32 @@ describe('closing a confirmed session', () => {
     expect(row.rotation).toBeUndefined();
   });
 
+  it('a failed close whose result could not be saved is never closed later: only the save is retried', async () => {
+    const ds = openSession();
+    const close = vi.fn(async (): Promise<any> => ({ ok: false, alreadyClosed: false, error: 'teardown_unproven' }));
+    const { deps, rotation } = await confirmed(ds, harness({ close }));
+    const diskFull = () => { throw new Error('disk full'); };
+    deps.save.mockImplementationOnce(diskFull).mockImplementationOnce(diskFull);
+    await rotation.sweep();
+    await rotation.sweep();
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(deps.notifyFailure).not.toHaveBeenCalled();
+    // Still retried while the session is busy again.
+    ds.lastScreenStatus = 'working';
+    await rotation.sweep();
+    await rotation.sweep();
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(deps.notifyFailure).toHaveBeenCalledTimes(1);
+    expect(deps.notifyFailure).toHaveBeenCalledWith(ds, 'teardown_unproven');
+    expect(sessionStore.getSession(ds.session.sessionId)).toMatchObject({ status: 'active' });
+    expect(sessionStore.getSession(ds.session.sessionId)?.rotation).toBeUndefined();
+    // A new request is a new decision and closes normally.
+    ds.lastScreenStatus = 'idle';
+    await confirmed(ds, { deps, rotation });
+    await rotation.sweep();
+    expect(close).toHaveBeenCalledTimes(2);
+  });
+
   it('reports a remote task that outlived the close instead of a plain success', async () => {
     const ds = openSession();
     const residual = { taskId: 'remote-1', reason: 'cancel_unconfirmed' };

@@ -133,6 +133,7 @@ import {
 } from '../src/daemon.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { t as tr } from '../src/i18n/index.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 
@@ -1136,16 +1137,45 @@ describe('a topic whose session a person rotated away (real route)', () => {
     expect(live()?.workingDir).toBe(picked);
   });
 
-  it('a slash command sent first does not swallow the handoff', async () => {
-    mocks.closedRows.push(closedRow({ rotation: rotation() }));
-    const command = event('/status', 'human');
+  it.each(['/status', '/help', '/role', '/oncall status', '/schedule list'])('%s sent first opens no session: the next message does, as its own sender and in the old directory', async text => {
+    const picked = `${mocks.dataDir}/picked-repo`;
+    mkdirSync(picked, { recursive: true });
+    mocks.closedRows.push(closedRow({ rotation: rotation(), workingDir: picked, workingDirSource: 'pinned' }));
+    const command = event(text, 'human');
+    await handleThreadReply(command.data, command.ctx);
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(live()).toBeUndefined();
+    // The command still answers, using the chat it was sent in.
+    expect(replies().length).toBeGreaterThan(0);
+    for (const key of ['role.no_chat', 'cmd.oncall.need_group']) expect(replies().join()).not.toContain(tr(key));
+
+    const { data, ctx } = fromSender('continue');
+    await handleThreadReply(data, ctx);
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(prompt()).toContain(HANDOFF);
+    expect(live()?.session.ownerOpenId).toBe(SENDER);
+    expect(live()?.workingDir).toBe(picked);
+  });
+
+  it('a command that needs a session still opens one, in the old directory and with the handoff kept', async () => {
+    const picked = `${mocks.dataDir}/picked-repo`;
+    mkdirSync(picked, { recursive: true });
+    mocks.closedRows.push(closedRow({ rotation: rotation(), workingDir: picked, workingDirSource: 'pinned' }));
+    const command = event('/cd', 'human');
     await handleThreadReply(command.data, command.ctx);
     expect(mocks.forkWorker).not.toHaveBeenCalled();
-    expect(live()).toBeDefined();
+    expect(live()?.workingDir).toBe(picked);
     const { data, ctx } = event('continue', 'human');
     await handleThreadReply(data, ctx);
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
     expect(prompt()).toContain(HANDOFF);
+  });
+
+  it('without a confirmed rotation a slash command opens its session as before', async () => {
+    mocks.closedRows.push(closedRow({ rotation: rotation({ state: 'pending' }) }));
+    const command = event('/status', 'human');
+    await handleThreadReply(command.data, command.ctx);
+    expect(live()).toBeDefined();
   });
 
   it('once the new session has history, a later session no longer loads the old handoff', async () => {

@@ -543,7 +543,7 @@ import { missingCliExecutableAfterRetry } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { validateWorkingDir } from './core/working-dir.js';
 import { bindSessionWorkingDir } from './core/session-working-dir.js';
-import { createSessionRotation, findRotatedTopicSession, isUnopenedSession, renderSessionHandoff, SESSION_HANDOFF_MAX_BYTES } from './core/session-rotate.js';
+import { commandLeavesHandoffWaiting, createSessionRotation, findRotatedTopicSession, isUnopenedSession, renderSessionHandoff, SESSION_HANDOFF_MAX_BYTES } from './core/session-rotate.js';
 import { buildSessionRotateCard } from './im/lark/session-rotate-card.js';
 import { checkBotWorkingDir, describeBotWorkingDirRefusal, comparableSessionDir } from './core/working-dir-range.js';
 import type { DaemonToWorker, LarkAttachment, LarkMessage, WorkerToDaemon } from './types.js';
@@ -40977,7 +40977,19 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       // commands (/rename) must NOT get one — a pre-created worker:null session
       // would be a phantom conversation that only exists to be renamed. Let
       // handleCommand's `!ds` branch reply no_active_session instead.
-      if (chatId && slashDecision.sessionPolicy === 'precreate') {
+      // 话题里有待载入的交接内容时，只读 / 配置类命令不预建会话：否则会话归属和目录
+      // 会被这条命令占住，而不是由下一条真正的消息决定（docs/session-rotate.md）。
+      let rotatedFrom: ReturnType<typeof findRotatedTopicSession>;
+      if (chatId && scope === 'thread' && slashDecision.sessionPolicy === 'precreate') {
+        try {
+          rotatedFrom = findRotatedTopicSession(sessionStore.listSessionsStrict(), {
+            larkAppId, chatId, anchor: ctx.runtimeRoutingAnchor ?? anchor,
+          });
+        } catch (err) {
+          logger.warn(`[${larkAppId}] session handoff lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (chatId && slashDecision.sessionPolicy === 'precreate' && !(rotatedFrom && commandLeavesHandoffWaiting(cmd))) {
         const assistantSpawn = resolveAssistantSpawn(larkAppId, chatId, chatType, senderOpenId);
         if (assistantSpawn.kind === 'unclaimed') {
           await notifyAssistantUnclaimed(larkAppId, chatId);
@@ -41032,7 +41044,8 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         // EVERY session-needing daemon command, not just `/repo`, and skip the
         // pin when it would have meant auto-worktree. This record becomes the
         // thread's real session.
-        const { pinnedWorkingDir, pinnedFromBotDefault } = await resolvePinnedWorkingDir({ scope, anchor, chatId, chatType, larkAppId, assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined });
+        const { pinnedWorkingDir, pinnedFromBotDefault } = (assistantSpawn.kind !== 'owner' && cmd !== '/adopt' ? rotatedSessionPinnedStart(rotatedFrom) : undefined)
+          ?? await resolvePinnedWorkingDir({ scope, anchor, chatId, chatType, larkAppId, assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined });
         const cmdAutoWorktree = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
         const cmdPinnedWorkingDir = cmd === '/repo' || !cmdAutoWorktree ? pinnedWorkingDir : undefined;
         if (cmdPinnedWorkingDir) bindSessionWorkingDir(session, cmdPinnedWorkingDir, pinnedFromBotDefault && !cmdAutoWorktree);
