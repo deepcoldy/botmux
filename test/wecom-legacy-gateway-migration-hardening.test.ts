@@ -1133,6 +1133,90 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     expect(third.migrated).toEqual([conn.configId]);
   });
 
+  it('withholds signals when the blocked-state journal cannot be written and retains the job', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'journal-write-failure');
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit' });
+    f.world.spawn(101, { start: 'c101', ppid: 100, onTerm: 'ignore' });
+    const descriptor = writeCoreDescriptor(conn.stateDir, 'local_journal-write-failure', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+    const external = join(f.root, 'external-descriptor.json');
+    writeFileSync(external, readFileSync(descriptor, 'utf8'));
+    rmSync(descriptor);
+    symlinkSync(external, descriptor);
+
+    // Required field alone makes even the bounded projection exceed the cap.
+    const jobPath = join(f.root, 'dashboard-jobs', `${conn.configId}.json`);
+    mkdirSync(dirname(jobPath), { recursive: true });
+    const base = {
+      version: 1, configId: conn.configId, botKey: 'k', launchId: '',
+      createdAt: JOB_CREATED, pid: 100, processStart: 'g100',
+    };
+    const launchLength = MAX_STATE_FILE_BYTES - 16 - Buffer.byteLength(JSON.stringify(base), 'utf8');
+    writeFileSync(jobPath, JSON.stringify({ ...base, launchId: 'l'.repeat(launchLength) }));
+
+    const first = await migrateLegacyDashboardGateways(makeDeps(f));
+    // No signal at all: the gateway must stay alive so a later run can retry.
+    expect(f.world.signals).toEqual([]);
+    expect(f.world.procs.get(100)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(first.remaining).toEqual([conn.configId]);
+
+    // Removing the descriptor does not help: the oversized required field still
+    // makes the journal unwritable, so the candidate stays withheld.
+    rmSync(descriptor);
+    const second = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.signals).toEqual([]);
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(second.remaining).toEqual([conn.configId]);
+  });
+
+  it('does not replace an untrusted journal core X with a verified different core Y', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'swap-core');
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit' });
+    const yPid = 101;
+    const xPid = 102;
+    f.world.spawn(yPid, { start: 'c101', ppid: 100, onTerm: 'exit' });
+    // X is a separate live process the invalid journal reference names.
+    f.world.spawn(xPid, { start: 'c102', ppid: 1, onTerm: 'ignore' });
+    writeCoreDescriptor(conn.stateDir, 'local_swap-core', {
+      pid: yPid,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+    const jobPath = writeJob(f, conn.configId, {
+      pid: 100,
+      processStart: 'g100',
+      migration: {
+        startedAt: '2026-11-10T08:01:00.000Z',
+        core: { pid: xPid, processStart: 'c102', pidNamespace: '' },
+      },
+    });
+
+    const first = await migrateLegacyDashboardGateways(makeDeps(f));
+    // The verified gateway core Y is stopped, but X is never signaled.
+    expect(f.world.procs.get(yPid)!.alive).toBe(false);
+    expect(f.world.procs.get(xPid)!.alive).toBe(true);
+    expect(f.world.signals.some(s => s.pid === xPid)).toBe(false);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(first.remaining).toEqual([conn.configId]);
+    expect(first.migrated).toEqual([]);
+    // The untrusted X reference is preserved, not overwritten with Y.
+    const written = JSON.parse(readFileSync(jobPath, 'utf8'));
+    expect(written.migration.core.pid).toBe(xPid);
+
+    // A later gone run keeps treating X as unaccounted for.
+    const second = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(xPid)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(second.remaining).toEqual([conn.configId]);
+  });
+
   it('keeps the job after graceful SIGTERM even when the gateway took its core down but the descriptor is blocked', async () => {
     const f = makeFixture();
     const conn = addConnection(f, 'live-graceful-blocked-descriptor');

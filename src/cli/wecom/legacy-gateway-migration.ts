@@ -114,6 +114,9 @@ const STRICT_POSITIVE_DECIMAL = /^[1-9]\d*$/;
 /** Job/descriptor/lock files are read with a bounded buffer; the journal
  *  writer must never emit a job above this size or the next run cannot read it. */
 export const MAX_STATE_FILE_BYTES = 64 * 1024;
+/** Stable message for the deterministic case where no journal serialization
+ *  fits the reader's size cap (e.g. an oversized required identity field). */
+const JOURNAL_TOO_LARGE_MESSAGE = 'journal_exceeds_max_state_file_bytes';
 
 export type LegacyMigrationStep = 'recorded' | 'gateways-stopped' | 'cores-stopped';
 
@@ -213,6 +216,9 @@ interface Candidate {
    *  hardening check (symlink, non-regular file, oversize, illegal path); no
    *  verified core could be resolved. */
   coreBlocked?: boolean;
+  /** The recovery journal could not be written; the run must not signal this
+   *  candidate because the persisted evidence would be missing. */
+  journalWriteFailed?: boolean;
 }
 
 export interface LegacyMigrationSummary {
@@ -595,7 +601,7 @@ function serializeJournal(candidate: Candidate, migration: Record<string, unknow
     // Even the required identity fields are too large to fit. Do not rename an
     // unreadable file over the original: journal() throws before touching it,
     // so the last readable job stays on disk for the next run.
-    throw new Error('journal_exceeds_max_state_file_bytes');
+    throw new Error(JOURNAL_TOO_LARGE_MESSAGE);
   }
   return boundedText;
 }
@@ -966,16 +972,24 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
     // replacement core (candidate.core above) is independent evidence that can
     // clear the marker.
     if (!candidate.core && candidate.job.journalBlocked) candidate.coreBlocked = true;
-    // An unusable core reference in the existing journal is the only evidence
-    // that a core may still run. Rewriting the journal here would erase it into
-    // a trusted-looking core-less record, so leave the file untouched until a
-    // run can verify and replace the identity.
-    if (candidate.job.journalUntrusted && candidate.core === undefined) continue;
+    // The journal names a core identity that cannot be trusted. Never replace
+    // that reference with a different verified core Y: Y does not discharge
+    // the responsibility for the unknown X the journal recorded. Preserve the
+    // original file and account for the candidate at settlement.
+    if (candidate.job.journalUntrusted) continue;
     try {
       journal(candidate, deps);
     } catch (err) {
-      // Only an interrupted run needs the journal; this one still knows the core.
       deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：未能记录迁移进度（${(err as Error).message}），继续。`);
+      // Withhold signals when the recovery evidence cannot be persisted:
+      //  - the job is deterministically too large to journal on any re-run
+      //    (oversized required fields), or
+      //  - this run holds blocked-core evidence that would otherwise be lost.
+      const tooLarge = (err as Error).message === JOURNAL_TOO_LARGE_MESSAGE;
+      if (tooLarge || candidate.coreBlocked || candidate.job.journalBlocked) {
+        candidate.journalWriteFailed = true;
+        summary.remaining.push(candidate.connection.configId);
+      }
     }
   }
   // Gateways already gone: a core journaled by an earlier run is checked again
@@ -1008,6 +1022,9 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
         journal(candidate, deps);
       } catch (err) {
         deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：未能记录迁移进度（${(err as Error).message}），继续。`);
+        // The verified orphan identity must be journaled before it is signaled;
+        // without the write, withhold the core and retain the job.
+        candidate.journalWriteFailed = true;
       }
     } else if (verdict.kind === 'unconfirmed') {
       candidate.unconfirmed = true;
@@ -1021,12 +1038,14 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
         + '迁移记录保留，请人工确认该 core 进程后再清理，下一次 `botmux start` / `botmux restart` 会再检查。');
     }
   }
-  const gatewayStop = await stopAll(live.map(candidate => candidate.gateway!), LEGACY_GATEWAY_STOP_GRACE_MS, deps);
+  const signalableLive = live.filter(candidate => !candidate.journalWriteFailed);
+  const gatewayStop = await stopAll(signalableLive.map(candidate => candidate.gateway!), LEGACY_GATEWAY_STOP_GRACE_MS, deps);
   const gatewaySurvivors = new Set(gatewayStop.survivors.map(target => birthKey(target)));
-  deps.afterStep?.('gateways-stopped', live.map(candidate => candidate.connection.configId));
+  deps.afterStep?.('gateways-stopped', signalableLive.map(candidate => candidate.connection.configId));
 
   const settled: Candidate[] = [];
   for (const candidate of live) {
+    if (candidate.journalWriteFailed) continue;
     if (gatewaySurvivors.has(birthKey(candidate.gateway!))) {
       deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧网关（pid ${candidate.gateway!.pid}）`
         + '强制结束后仍未退出，保留其记录，下一次 `botmux start` / `botmux restart` 再处理。');
@@ -1037,6 +1056,10 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
   }
   for (const candidate of gone) {
     if (candidate.unconfirmed) {
+      summary.remaining.push(candidate.connection.configId);
+      continue;
+    }
+    if (candidate.journalWriteFailed) {
       summary.remaining.push(candidate.connection.configId);
       continue;
     }
@@ -1071,12 +1094,12 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
       summary.remaining.push(candidate.connection.configId);
       continue;
     }
-    // The existing journal carries an unusable core reference and was left
-    // untouched (not rewritten): the core's fate is unproven, so the job must
-    // survive regardless of whether the gateway exited on SIGTERM or SIGKILL.
-    if (candidate.job.journalUntrusted && candidate.core === undefined && !core) {
+    // The journal carries an unusable core reference X. A different verified
+    // core Y was stopped, but that does not prove X exited: the job (which was
+    // left untouched) must survive for manual recovery of X.
+    if (candidate.job.journalUntrusted) {
       summary.remaining.push(candidate.connection.configId);
-      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧迁移记录里的 core 身份无法校验，无法确认 core 已退出；`
+      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧迁移记录里的 core 身份无法校验，无法确认它已退出；`
         + '迁移记录保留，下一次 `botmux start` / `botmux restart` 再检查。');
       continue;
     }
