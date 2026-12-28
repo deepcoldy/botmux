@@ -5,7 +5,6 @@ import { publicReverseProxyBaseUrl } from '../../platform/binding.js';
 import { botmuxOncallFields, botmuxOncallFieldsStructureEqual, extractBotmuxOncallFormValues, serializeBotmuxOncallForm, type BotmuxFormFallbackInfo } from '../../services/oncall-custom-form.js';
 import { readOncallDeploymentEnv } from '../../services/oncall-deployment-config.js';
 import {
-  MAX_NATIVE_SUBMISSION_ATTEMPTS,
   normalizeNativeSubmissionAttempts,
   OncallFormStore,
   type OncallFormDraft,
@@ -251,14 +250,11 @@ function recordNativeSubmissionAttempt(
     && item.username === attempt.username && item.typeId === attempt.typeId && item.region === attempt.region
     && item.policyFingerprint === attempt.policyFingerprint && item.forwardMode === attempt.forwardMode);
   const nextAttemptsFor = (updated: OncallNativeSubmissionAttempt): OncallNativeSubmissionAttempt[] => {
-    // Move a refreshed selection to the end. Receipted attempts own durable
-    // platform-flow identity and must survive the history cap; only prune
-    // unreceipted older selections to keep the list bounded.
+    // Move a refreshed selection to the end so recovery treats it as latest.
+    // Keep every valid attempt: an old tab may still submit its issued capability,
+    // and the presence of a local receipt is not a reliable completion signal.
     const rest = duplicate ? attempts.filter(item => item !== duplicate) : attempts;
-    const receipted = rest.filter(item => item.receipt);
-    const capacity = Math.max(0, MAX_NATIVE_SUBMISSION_ATTEMPTS - 1 - receipted.length);
-    const pruned = rest.filter(item => !item.receipt).slice(-capacity);
-    return [...receipted, ...pruned, updated];
+    return [...rest, updated];
   };
   if (duplicate?.sidebarLink) {
     // Old private drafts may carry the empty placeholder in the stored link.

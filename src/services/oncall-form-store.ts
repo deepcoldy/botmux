@@ -10,7 +10,6 @@ import { nativeFormPolicyMatches, type OncallForwardMode, type OncallGroupPolicy
 import type { OncallCardField } from './oncall-custom-form.js';
 
 const FORM_LIFETIME_MS = 24 * 60 * 60_000;
-export const MAX_NATIVE_SUBMISSION_ATTEMPTS = 32;
 
 export function normalizeNativeSubmissionAttempts(value: unknown): OncallNativeSubmissionAttempt[] {
   if (!Array.isArray(value)) return [];
@@ -43,12 +42,22 @@ export interface OncallNativeSubmission {
 
 function normalizeNativeSubmission(draft: any): void {
   const submission = draft?.nativeSubmission;
-  if (!submission || Array.isArray(submission.attempts) || typeof submission.sourceLocation !== 'string') return;
-  const { completed, ...attempt } = submission;
-  // The first native-form implementation persisted one slot and took the route
-  // from the draft. Migrate that record without discarding its verified identity.
-  draft.nativeSubmission = { attempts: [{ ...attempt, typeId: draft.typeId, region: draft.region }],
-    ...(completed !== undefined ? { completed } : {}) };
+  if (!submission || typeof submission !== 'object') return;
+  if (!Array.isArray(submission.attempts)) {
+    if (typeof submission.sourceLocation !== 'string') {
+      submission.attempts = [];
+    } else {
+      const { completed, ...attempt } = submission;
+      // The first native-form implementation persisted one slot and took the route
+      // from the draft. Migrate that record without discarding its verified identity.
+      draft.nativeSubmission = { attempts: [{ ...attempt, typeId: draft.typeId, region: draft.region }],
+        ...(completed !== undefined ? { completed } : {}) };
+    }
+  }
+  // Isolate structurally corrupt entries. Do not position-prune valid attempts:
+  // an old tab may still submit any issued capability, and receipts are not a
+  // reliable proxy for whether that happened.
+  submission.attempts = normalizeNativeSubmissionAttempts(submission.attempts);
 }
 
 export interface OncallFormDraft {

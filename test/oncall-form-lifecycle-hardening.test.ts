@@ -556,7 +556,7 @@ describe('native form link validation, hostedSourceLocation preservation, and at
     expect(attempt!.sidebarLink?.hostedHref).toContain('https%3A%2F%2Fproxy.example.test');
   });
 
-  it('tolerates corrupted nativeSubmission.attempts (non-array or null/malformed entries) and caps attempts at 32', async () => {
+  it('filters corrupted nativeSubmission.attempts and retains every valid selection', async () => {
     const categories: OncallCategory[] = Array.from({ length: 40 }, (_, index) => ({
       id: 100 + index,
       name: `cat-${100 + index}`,
@@ -616,7 +616,7 @@ describe('native form link validation, hostedSourceLocation preservation, and at
 
     const finalDraft = readDraftFromDisk(APP_ID, existing.id);
     const finalAttempts = finalDraft.nativeSubmission?.attempts ?? [];
-    expect(finalAttempts.length).toBeLessThanOrEqual(32);
+    expect(finalAttempts).toHaveLength(40);
     expect(finalAttempts.at(-1)?.typeId).toBe(categories[39]!.id);
     expect(finalAttempts.every(item => item && typeof item.sourceLocation === 'string' && Number.isSafeInteger(item.typeId))).toBe(true);
   });
@@ -655,7 +655,7 @@ describe('native form link validation, hostedSourceLocation preservation, and at
     expect(result.toast.type).toBe('info');
     const finalDraft = readDraftFromDisk(APP_ID, existing.id);
     const finalAttempts = finalDraft.nativeSubmission?.attempts ?? [];
-    expect(finalAttempts.length).toBeLessThanOrEqual(32);
+    expect(finalAttempts).toHaveLength(33);
     const current = finalAttempts.find(item => item.typeId === BASE_CATEGORY.id);
     expect(current?.sidebarLink?.href).toBe(newHref);
     expect(current?.sidebarLink?.token).toBe('current-token');
@@ -663,7 +663,7 @@ describe('native form link validation, hostedSourceLocation preservation, and at
     expect(finalDraft.nativeFormLink).toBe(newHref);
   });
 
-  it('preserves receipted attempts when the history cap prunes unreceipted selections', async () => {
+  it('preserves every valid old selection, including unreceipted links, after adding a new one', async () => {
     const policyFingerprint = nativeFormPolicyFingerprint(mocks.bot.config.oncallGroup, 'oc_source')!;
     const existing = openStoredDraft({ typeId: BASE_CATEGORY.id, priority: 'P2', oncallUsername: 'owner' });
     const marker = `${existing.id}.${'0'.repeat(24)}`;
@@ -688,7 +688,8 @@ describe('native form link validation, hostedSourceLocation preservation, and at
 
     expect(result.toast.type).toBe('info');
     const finalAttempts = readDraftFromDisk(APP_ID, existing.id).nativeSubmission?.attempts ?? [];
-    expect(finalAttempts.length).toBeLessThanOrEqual(32);
+    expect(finalAttempts).toHaveLength(34);
+    expect(finalAttempts[0]?.typeId).toBe(100);
     expect(finalAttempts.some(item => item.receipt?.flowId === 'flow-receipt')).toBe(true);
   });
 
@@ -748,7 +749,7 @@ describe('native form link validation, hostedSourceLocation preservation, and at
         receipt: { flowId: 'flow-1', openChatId: 'oc_created' },
       } : {}),
     }));
-    writeDraftToDisk({ ...existing, nativeSubmission: { attempts } } as any);
+    writeDraftToDisk({ ...existing, nativeSubmission: { attempts: [null, ...attempts] } } as any);
 
     const pending = new OncallFormStore(dir).pendingNativeSubmissions(APP_ID);
     const found = pending.find(draft => draft.id === existing.id);
