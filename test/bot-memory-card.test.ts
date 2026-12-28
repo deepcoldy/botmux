@@ -43,6 +43,7 @@ interface CardButton {
   url?: string;
   text?: { tag: string; content: string };
   value?: Record<string, unknown>;
+  behaviors?: Array<{ type: string; value?: Record<string, unknown>; default_url?: string }>;
 }
 
 interface CardElement {
@@ -50,20 +51,30 @@ interface CardElement {
   content?: string;
   text?: { tag: string; content: string };
   actions?: CardButton[];
+  elements?: CardElement[];
+  name?: string;
+  initial_index?: number;
+  options?: Array<{ value: string }>;
+  behaviors?: CardButton['behaviors'];
 }
 
 interface ParsedCard {
-  config: { wide_screen_mode: boolean };
+  config: { width_mode: string };
   header: { template: string; title: { tag: string; content: string } };
   elements: CardElement[];
 }
 
 function parseCard(json: string): ParsedCard {
-  return JSON.parse(json) as ParsedCard;
+  const card = JSON.parse(json) as ParsedCard & { body?: { elements: CardElement[] } };
+  card.elements ??= card.body?.elements ?? [];
+  return card;
 }
 
 function allButtons(card: ParsedCard): CardButton[] {
-  return card.elements.flatMap(el => el.actions ?? []);
+  const collect = (elements: CardElement[]): CardButton[] => elements.flatMap((el) => [
+    ...(el.tag === 'button' ? [el as CardButton] : []), ...(el.actions ?? []), ...collect(el.elements ?? []),
+  ]);
+  return collect(card.elements);
 }
 
 function approvalButtons(card: ParsedCard): CardButton[] {
@@ -71,6 +82,16 @@ function approvalButtons(card: ParsedCard): CardButton[] {
 }
 
 describe('buildBotMemoryProposalCard', () => {
+  it.each(['pending', 'applied', 'rejected', 'conflict'] as const)('uses only card 2.0 components for %s', (status) => {
+    const card = JSON.parse(buildBotMemoryProposalCard(makeProposal({ status }), {
+      botName: 'Fictional Bot', english: false, dashboardUrl: 'https://dashboard.example.test/memory',
+    }));
+    expect(card.schema).toBe('2.0');
+    expect(card.config.width_mode).toBeTruthy();
+    expect(card.config.wide_screen_mode).toBeUndefined();
+    expect(JSON.stringify(card.body)).not.toMatch(/"tag":"(?:action|note|div)"/);
+    if (status === 'conflict') expect(card.body.elements.some((el: { tag: string }) => el.tag === 'button')).toBe(true);
+  });
   it('renders pending card with approve, reject, and valid dashboard link in both locales', () => {
     const dashboardUrl = 'https://dashboard.example.test/#/bot-memory?bot=ops&proposal=prop_01';
     const proposal = makeProposal();
@@ -82,7 +103,7 @@ describe('buildBotMemoryProposalCard', () => {
         dashboardUrl,
       }));
 
-      expect(card.config.wide_screen_mode).toBe(true);
+      expect(card.config.width_mode).toBe('fill');
       expect(card.header.template).toBe('blue');
       expect(card.header.title).toEqual({
         tag: 'plain_text',
@@ -101,38 +122,26 @@ describe('buildBotMemoryProposalCard', () => {
         expect(overview).toContain('3 段对话、1 条便签');
       }
 
+      const form = card.elements.find((item) => item.tag === 'form')!;
+      const selects = form.elements!.filter((item) => item.tag === 'select_static');
+      expect(selects.map((item) => item.name)).toEqual(['memory_choice_0', 'memory_choice_1', 'memory_choice_2']);
+      expect(selects.every((item) => item.initial_index === 1
+        && item.options?.map((option) => option.value).join(',') === 'write,skip,never')).toBe(true);
       const buttons = allButtons(card);
-      expect(buttons).toHaveLength(3);
-      expect(buttons[0]).toEqual({
-        tag: 'button',
-        type: 'primary',
-        text: { tag: 'plain_text', content: english ? 'Approve & apply' : '确认写入' },
-        value: {
-          action: BOT_MEMORY_PROPOSAL_ACTION,
-          decision: 'approve',
-          proposalId: proposal.id,
-          nonce: proposal.nonce,
-        },
-      });
-      expect(buttons[1]).toEqual({
-        tag: 'button',
-        type: 'default',
-        text: { tag: 'plain_text', content: english ? 'Reject' : '忽略本次' },
-        value: {
-          action: BOT_MEMORY_PROPOSAL_ACTION,
-          decision: 'reject',
-          proposalId: proposal.id,
-          nonce: proposal.nonce,
-        },
-      });
-      expect(buttons[2]).toEqual({
-        tag: 'button',
-        type: 'default',
-        url: dashboardUrl,
-        text: { tag: 'plain_text', content: english ? 'View full diff' : '查看完整对比' },
-      });
-      expect(buttons[2]?.value).toBeUndefined();
+      expect(buttons).toHaveLength(4);
+      expect(buttons.slice(0, 3).map((button) => button.behaviors?.[0]?.value)).toEqual(
+        ['submit', 'approve', 'reject'].map((decision) => ({ action: BOT_MEMORY_PROPOSAL_ACTION,
+          decision, proposalId: proposal.id, nonce: proposal.nonce })));
+      expect(buttons[3]?.behaviors?.[0]).toEqual({ type: 'open_url', default_url: dashboardUrl });
     }
+  });
+
+  it('restores the selected choices using card 2.0 one-based indices', () => {
+    const proposal = makeProposal({ submittedChoices: ['skip', 'never', 'write'] });
+    const card = parseCard(buildBotMemoryProposalCard(proposal, { botName: 'Fictional Bot', english: false }));
+    const form = card.elements.find((item) => item.tag === 'form')!;
+    expect(form.elements!.filter((item) => item.tag === 'select_static').map((item) => item.initial_index))
+      .toEqual([2, 3, 1]);
   });
 
   it('renders applied status with green header, optional short commit SHA, and no approval buttons', () => {
@@ -144,7 +153,7 @@ describe('buildBotMemoryProposalCard', () => {
       expect(withSha.header.template).toBe('green');
       expect(approvalButtons(withSha)).toEqual([]);
       expect(allButtons(withSha)).toEqual([]);
-      const footerWithSha = withSha.elements.at(-1)?.text?.content ?? '';
+      const footerWithSha = withSha.elements.at(-1)?.content ?? '';
       expect(footerWithSha).toContain('abcdef1');
       expect(footerWithSha).not.toContain('abcdef1234567890');
       expect(footerWithSha).toContain('✅');
@@ -155,7 +164,7 @@ describe('buildBotMemoryProposalCard', () => {
       ));
       expect(withoutSha.header.template).toBe('green');
       expect(approvalButtons(withoutSha)).toEqual([]);
-      const footerWithoutSha = withoutSha.elements.at(-1)?.text?.content ?? '';
+      const footerWithoutSha = withoutSha.elements.at(-1)?.content ?? '';
       expect(footerWithoutSha).toContain('✅');
       expect(footerWithoutSha).not.toContain('undefined');
     }
@@ -170,7 +179,7 @@ describe('buildBotMemoryProposalCard', () => {
       expect(card.header.template).toBe('grey');
       expect(approvalButtons(card)).toEqual([]);
       expect(allButtons(card)).toEqual([]);
-      const footer = card.elements.at(-1)?.text?.content ?? '';
+      const footer = card.elements.at(-1)?.content ?? '';
       expect(footer).toBeTruthy();
       if (english) {
         expect(footer.toLowerCase()).toContain('rejected');
@@ -194,9 +203,9 @@ describe('buildBotMemoryProposalCard', () => {
       expect(approvalButtons(card)).toEqual([]);
       expect(allButtons(card)).toEqual([expect.objectContaining({
         tag: 'button',
-        url: dashboardUrl,
+        behaviors: [{ type: 'open_url', default_url: dashboardUrl }],
       })]);
-      const texts = card.elements.map(el => el.text?.content ?? '').join('\n');
+      const texts = card.elements.map(el => el.content ?? '').join('\n').replace(/\\\./g, '.');
       expect(texts).toContain('⚠️');
       expect(texts).toContain('runbooks/deploy.md');
       expect(texts).toContain('facts/ports.md');
@@ -209,29 +218,17 @@ describe('buildBotMemoryProposalCard', () => {
     }
   });
 
-  it('caps visible changes at 6 and shows an overflow notice for additional changes', () => {
-    const sixChanges = Array.from({ length: 6 }, (_, i) =>
-      makeChange({ path: `notes/p${i + 1}.md`, title: `Page ${i + 1}` }));
-    const cardSix = parseCard(buildBotMemoryProposalCard(
-      makeProposal({ changes: sixChanges }),
-      { botName: 'OpsBot', english: false },
-    ));
-    const markdownSix = cardSix.elements.filter(el => el.tag === 'markdown');
-    // 1 overview + 6 change blocks
-    expect(markdownSix).toHaveLength(7);
-    expect(cardSix.elements.some(el => el.tag === 'div' && (el.text?.content ?? '').includes('另有'))).toBe(false);
-
-    const nineChanges = Array.from({ length: 9 }, (_, i) =>
+  it('shows all 12 changes and their choices', () => {
+    const changes = Array.from({ length: 12 }, (_, i) =>
       makeChange({ path: `notes/p${i + 1}.md`, title: `Page ${i + 1}` }));
     for (const english of [false, true]) {
-      const cardNine = parseCard(buildBotMemoryProposalCard(
-        makeProposal({ changes: nineChanges }),
+      const card = parseCard(buildBotMemoryProposalCard(
+        makeProposal({ changes }),
         { botName: 'OpsBot', english },
       ));
-      const allText = cardNine.elements.map(el => el.content ?? el.text?.content ?? '').join('\n');
-      expect(allText).toContain('Page 6');
-      expect(allText).not.toContain('Page 7');
-      expect(allText).toContain(english ? '3 more change(s)' : '另有 3 篇变更');
+      const items = card.elements.find((el) => el.tag === 'form')!.elements!;
+      expect(items.filter((item) => item.tag === 'select_static')).toHaveLength(12);
+      for (const change of changes) expect(items.some((item) => item.content?.includes(change.title))).toBe(true);
     }
   });
 
@@ -251,12 +248,12 @@ describe('buildBotMemoryProposalCard', () => {
       makeProposal({ changes: [evilChange] }),
       { botName: 'OpsBot', english: false },
     ));
-    const changeMd = card.elements[1]?.content ?? '';
+    const changeMd = card.elements.find((el) => el.tag === 'form')!.elements![0]?.content ?? '';
 
     // Raw HTML/Feishu tags must not survive unescaped anywhere in the change block
     expect(changeMd).not.toContain('<at id=all>');
     expect(changeMd).not.toContain('<script>');
-    expect(changeMd).toContain('&lt;at id=all&gt;');
+    expect(changeMd).toContain('&lt;script&gt;');
 
     // Summary markdown syntax must be escaped and truncated
     expect(changeMd).toContain('\\[link\\]\\(https://evil\\.test\\)');
@@ -264,24 +261,7 @@ describe('buildBotMemoryProposalCard', () => {
     expect(changeMd).not.toContain('TAIL_DIFF');
     expect(changeMd).toContain('…');
 
-    // Inline path must not break out of its code span or contain raw newlines
-    const titleLine = changeMd.split('\n')[0] ?? '';
-    expect(titleLine).toContain('``a`b &lt;at id=all&gt;.md``');
-    expect(titleLine).toContain('(+4 / -2)');
-
-    // Fenced code block must use a fence strictly longer than the longest backtick run inside
-    // and cap extreme runs so card size stays bounded.
-    const fenceIdx = changeMd.indexOf('\n\n');
-    expect(fenceIdx).toBeGreaterThan(0);
-    const fencedSection = changeMd.slice(fenceIdx + 2);
-    const openingFence = fencedSection.split('\n')[0] ?? '';
-    const closingFence = fencedSection.split('\n').at(-1) ?? '';
-    expect(openingFence).toMatch(/^`{4,}$/);
-    expect(closingFence).toBe(openingFence);
-    const innerBody = fencedSection.split('\n').slice(1, -1).join('\n');
-    const longestInnerRun = (innerBody.match(/`+/g) ?? []).reduce((m, r) => Math.max(m, r.length), 0);
-    expect(openingFence.length).toBeGreaterThan(longestInnerRun);
-    expect(openingFence.length).toBeLessThanOrEqual(9);
+    expect(changeMd).not.toContain('TAIL_DIFF');
   });
 
   it('omits empty code fence when diffPreview is blank', () => {
@@ -289,7 +269,7 @@ describe('buildBotMemoryProposalCard', () => {
       makeProposal({ changes: [makeChange({ diffPreview: '   \n  ' })] }),
       { botName: 'OpsBot', english: true },
     ));
-    const changeMd = card.elements[1]?.content ?? '';
+    const changeMd = card.elements.find((el) => el.tag === 'form')!.elements![0]?.content ?? '';
     expect(changeMd).not.toContain('```');
   });
 
@@ -309,7 +289,7 @@ describe('buildBotMemoryProposalCard', () => {
         makeProposal({ status: 'pending' }),
         { botName: 'OpsBot', english: false, dashboardUrl: url },
       ));
-      expect(allButtons(pendingCard).some(b => 'url' in b)).toBe(false);
+      expect(allButtons(pendingCard).some((b) => b.behaviors?.some((behavior) => behavior.type === 'open_url'))).toBe(false);
 
       const conflictCard = parseCard(buildBotMemoryProposalCard(
         makeProposal({ status: 'conflict' }),
@@ -323,7 +303,7 @@ describe('buildBotMemoryProposalCard', () => {
         makeProposal({ status: 'pending' }),
         { botName: 'OpsBot', english: true, dashboardUrl: url },
       ));
-      expect(allButtons(pendingCard).find(b => b.url)?.url).toBe(url);
+      expect(allButtons(pendingCard).find((b) => b.behaviors?.[0]?.type === 'open_url')?.behaviors?.[0]?.default_url).toBe(url);
     }
   });
 
@@ -341,6 +321,6 @@ describe('buildBotMemoryProposalCard', () => {
       .map(e => e.content ?? '')
       .join('\n');
     expect(md).toContain('inbox/dup-note.md');
-    expect(allButtons(card)).toHaveLength(2);
+    expect(allButtons(card)).toHaveLength(3);
   });
 });

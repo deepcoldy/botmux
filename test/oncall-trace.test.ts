@@ -30,6 +30,8 @@ import { ProtectedResultStore } from '../src/services/protected-result-store.js'
 import { applyOncallBytedcliTraceBinEnv, applyOncallTraceDirEnv, ONCALL_BYTEDCLI_TRACE_BIN_ENV, scrubSessionTurnMarkerEnv } from '../src/utils/child-env.js';
 import { acquireFileLockSync, FileLockTimeoutError } from '../src/utils/file-lock.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { compileBotMemory, enableBotMemory, getBotMemoryOverview } from '../src/services/bot-memory.js';
+import { parseMemoryTraceTurns, readMemoryProgress, writeMemoryProgress } from '../src/services/bot-memory-progress.js';
 import { once } from 'node:events';
 
 let dir: string;
@@ -890,6 +892,47 @@ describe('Oncall session trace files', () => {
     await record('om_new');
     expect(readFileSync(events, 'utf8')).not.toContain('First turn');
     expect(await readOncallTraces(bot, [session], protection)).toMatchObject({ rows: [{ turnCount: 1, restricted: false }] });
+  });
+
+  it.each(['unchanged prefix', 'prefix drift'])('round7 keeps expired conversation out of memory after real retention and resume: %s', async (scenario) => {
+    const path = prepare();
+    appendTranscript([user('Fictional ignored earlier turn')]);
+    await record('om_old');
+    const eventsPath = join(path, 'events.jsonl');
+    const old = parseMemoryTraceTurns(readFileSync(eventsPath, 'utf8')).turns[0]!.cursor;
+    const dataDir = join(dir, 'sessions'); const stateDir = join(dir, 'memory-state');
+    mkdirSync(dataDir, { recursive: true });
+    const opts = { homeDir: dir, dataDir, stateDir, loadedBotsConfigPath: join(dir, 'bots.json'),
+      now: () => new Date(2026, 11, 18) };
+    await enableBotMemory(bot.larkAppId, {}, opts);
+    writeMemoryProgress(stateDir, bot.larkAppId, { version: 1, sessions: { [session.sessionId]: { cursor: old,
+      history: [{ from: null, to: old, kind: 'ignored' }] } } });
+    await recordOncallTraceClosed({ bot, session, reason: 'closed', now: later });
+    const closed = { ...session, status: 'closed' as const, closedAt: later.toISOString() };
+    bot.defaultOncall!.traceRetentionDays = 7;
+    await expireOncallTraces(bot, [closed], () => closed, later.getTime() + 8 * 86400000);
+    expect(existsSync(eventsPath)).toBe(false);
+    expect(readMeta(path)).toMatchObject({ expired: true, retentionBoundary: true, turnCount: 0 });
+    await getBotMemoryOverview(bot.larkAppId, opts);
+    expect(readMemoryProgress(stateDir, bot.larkAppId).sessions[session.sessionId]).toBeUndefined();
+    expect(prepare()).toBe(path);
+    if (scenario === 'prefix drift') {
+      // Prefix drift causes the writer to establish a fresh checkpoint, not replay old messages.
+      writeFileSync(transcript, JSON.stringify(user('Fictional earlier prefix')) + '\n' + readFileSync(transcript, 'utf8'));
+      appendTranscript([user('Fictional checkpoint', later)]);
+      await record('om_checkpoint');
+    }
+    appendTranscript([user('Fictional genuinely new turn', later)]);
+    await record('om_new');
+    const newEvents = readFileSync(eventsPath, 'utf8');
+    expect(newEvents).not.toContain('Fictional ignored earlier turn');
+    let prompt = '';
+    await compileBotMemory(bot.larkAppId, { ...opts, analyzerFactory: () => ({ async analyze(_system, input) {
+      prompt = input;
+      return JSON.stringify({ operations: [], consumedInbox: [], consumedTraces: [], skippedTraces: [session.sessionId] });
+    } }) });
+    expect(prompt).toContain('Fictional genuinely new turn');
+    expect(prompt).not.toContain('Fictional ignored earlier turn');
   });
 
   it('creates private files, snapshots scoped skills, and reuses the persisted directory on a later date', async () => {

@@ -597,7 +597,7 @@ it('keeps server values and lets the user retry when an immediate setting fails'
   const settings = all('fieldset')[0];
   const toggle = settings.findAllByType('input').find(n => n.props.role === 'switch')!;
   const select = settings.findByType('select');
-  const draft = settings.findByType('form').findAllByType('input')[0];
+  const draft = settings.findByProps({ 'data-section': 'memory-storage' }).findByType('form').findAllByType('input')[0];
   await change(draft, '/draft');
   const denied = () => json({ ok: false, error: 'owner_required' }, 403);
   requests.mockReturnValueOnce(denied()).mockReturnValueOnce(denied());
@@ -679,7 +679,7 @@ it('keeps the labeled current folder and copy action inside the storage disclosu
   await mount();
   await press('advanced');
   const settings = all('fieldset')[0];
-  const details = settings.findByType('details');
+  const details = settings.findByProps({ 'data-section': 'memory-storage' });
   expect(details.props.open).toBeUndefined();
   expect(text(details.findByType('summary'))).toBe('存储目录与索引上限');
   const folder = details.findByProps({ className: 'bm-mem-root-row' });
@@ -695,7 +695,7 @@ it('keeps the labeled current folder and copy action inside the storage disclosu
   const form = details.findByType('form');
   const submit = () => act(async () => form.props.onSubmit({ preventDefault() {} }));
   const save = form.findByType('button');
-  expect(settings.findAllByType('button').filter(n => text(n) === label('save'))).toEqual([save]);
+  expect(details.findAllByType('button').filter(n => text(n) === label('save'))).toEqual([save]);
   expect(save.props.disabled).toBe(true);
   await submit();
   const fields = form.findAllByType('input');
@@ -712,8 +712,9 @@ it('keeps the labeled current folder and copy action inside the storage disclosu
   await submit();
   expect(write('PUT', '/settings')).toEqual({ compiledWiki });
   expect(patchBot).toHaveBeenCalledWith('a', { compiledWiki });
-  expect(text(all('details')[0].findByType('code'))).toBe('/custom');
-  expect(all('form')[0].findByType('button').props.disabled).toBe(true);
+  const updatedStorage = all('fieldset')[0].findByProps({ 'data-section': 'memory-storage' });
+  expect(text(updatedStorage.findByType('code'))).toBe('/custom');
+  expect(updatedStorage.findByType('form').findByType('button').props.disabled).toBe(true);
 });
 
 const scheduled = { ...overview, autoCompile: { enabled: true, intervalMinutes: 60 } };
@@ -1112,6 +1113,29 @@ it('renders pendingProposal with line-level diffs, expand toggle, and disables c
   expect(card.findAllByProps({ className: 'bm-mem-diff' })).toHaveLength(3);
 });
 
+it('explains suppression and empty rejection lists and uses the bot-owner error', async () => {
+  const suppressed = [{ title: '虚构候选', matches: [{ rejectionId: 'fictional', rejectionTitle: '虚构拒绝' }] }];
+  await mount({ ...overview, pendingProposal: sampleProposal({ suppressed }), rejections: [], lastSuppressed: suppressed });
+  expect(text(renderer.root)).toContain('「虚构候选」与以后别记中的「虚构拒绝」意思相同');
+  expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal-choice' })).toHaveLength(3);
+  await press('advanced');
+  expect(text(renderer.root)).toContain(label('rejectionsEmpty'));
+  requests.mockReturnValueOnce(json({ ok: false, error: 'bot_owner_required' }, 403));
+  await press('allWrite');
+  expect(toast).toHaveBeenCalledWith(label('error.bot_owner_required'), { kind: 'error' });
+});
+
+it('refreshes a previously locked proposal after a failed write so choices become editable', async () => {
+  const locked = sampleProposal({ submittedChoices: ['write', 'never', 'write'] });
+  await mount({ ...overview, pendingProposal: locked });
+  expect(all('select').filter((item) => item.props.disabled)).toHaveLength(3);
+  requests.mockReturnValueOnce(json({ ok: false, error: 'lint_failed' }, 409))
+    .mockReturnValueOnce(json({ ...overview, pendingProposal: sampleProposal() }));
+  await press('allWrite');
+  expect(all('select').filter((item) => item.props.disabled)).toHaveLength(0);
+  expect(toast).toHaveBeenCalledWith(label('error.lint_failed'), { kind: 'error' });
+});
+
 it('approves, rejects, and reloads on proposal_conflict', async () => {
   await mount({ ...overview, pendingProposal: sampleProposal() });
   requests.mockReturnValueOnce(json({
@@ -1119,7 +1143,7 @@ it('approves, rejects, and reloads on proposal_conflict', async () => {
     proposal: sampleProposal({ status: 'applied' }),
     overview: { ...overview, pendingProposal: null },
   }));
-  await press('proposalApprove');
+  await press('allWrite');
   expect(write('POST', '/proposals/prop-123/approve')).toEqual({});
   expect(toast).toHaveBeenCalledWith(label('proposalApproved'), { kind: 'success' });
   expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal' })).toHaveLength(0);
@@ -1133,7 +1157,7 @@ it('approves, rejects, and reloads on proposal_conflict', async () => {
     proposal: sampleProposal({ status: 'rejected' }),
     overview: { ...overview, pendingProposal: null },
   }));
-  await press('proposalReject');
+  await press('allSkip');
   expect(write('POST', '/proposals/prop-123/reject')).toEqual({});
   expect(toast).toHaveBeenCalledWith(label('proposalRejected'), { kind: 'success' });
   expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal' })).toHaveLength(0);
@@ -1149,9 +1173,22 @@ it('approves, rejects, and reloads on proposal_conflict', async () => {
       proposal: sampleProposal({ status: 'conflict' }),
     }, 409))
     .mockReturnValueOnce(json({ ...overview, pendingProposal: null }));
-  await press('proposalApprove');
+  await press('allWrite');
   expect(toast).toHaveBeenCalledWith(label('error.proposal_conflict'), { kind: 'error' });
   expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal' })).toHaveLength(0);
+});
+
+it('submits individual memory choices with a single request', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  const card = renderer.root.findByProps({ className: 'bm-mem-proposal' });
+  const selects = card.findAllByType('select');
+  expect(selects.map((item) => item.props.value)).toEqual(['write', 'write', 'write']);
+  await change(selects[1]!, 'never');
+  await change(selects[2]!, 'skip');
+  requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'applied' }),
+    overview: { ...overview, pendingProposal: null } }));
+  await press('submitChoices');
+  expect(write('POST', '/proposals/prop-123/approve')).toEqual({ choices: ['write', 'never', 'skip'] });
 });
 
 it('switches daily, weekly, interval schedules and approval mode with weekday min-1 guard', async () => {

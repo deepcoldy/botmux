@@ -1,6 +1,6 @@
 export const BOT_MEMORY_PROPOSAL_ACTION = 'bot_memory_proposal_decision';
 
-const MAX_VISIBLE_CHANGES = 6;
+const MAX_VISIBLE_CHANGES = 12;
 const MAX_SUMMARY_CHARS = 160;
 const MAX_DIFF_PREVIEW_CHARS = 320;
 const MAX_BACKTICK_RUN = 8;
@@ -17,6 +17,8 @@ export interface BotMemoryCardChange {
 }
 
 export interface BotMemoryCardProposal {
+  suppressed?: Array<{ title: string; matches: Array<{ rejectionTitle: string }> }>;
+  submittedChoices?: Array<'write' | 'skip' | 'never'>;
   id: string;
   nonce: string;
   status: 'pending' | 'applied' | 'rejected' | 'conflict';
@@ -141,9 +143,15 @@ function dashboardLinkButton(dashboardUrl: string, english: boolean): Record<str
   return {
     tag: 'button',
     type: 'default',
-    url: dashboardUrl,
     text: { tag: 'plain_text', content: english ? 'View full diff' : '查看完整对比' },
+    behaviors: [{ type: 'open_url', default_url: dashboardUrl }],
   };
+}
+
+function suppressionText(title: string, rejectionTitle: string, english: boolean): string {
+  return english
+    ? `“${markdown(title)}” has the same meaning as “${markdown(rejectionTitle)}” in Do not remember`
+    : `「${markdown(title)}」与以后别记中的「${markdown(rejectionTitle)}」意思相同`;
 }
 
 export function buildBotMemoryProposalCard(
@@ -164,12 +172,50 @@ export function buildBotMemoryProposalCard(
     ? `${createdCount} created · ${updatedCount} updated · Sources: ${traceCount} conversation(s), ${inboxCount} inbox note(s)`
     : `新增 ${createdCount} 篇 · 更新 ${updatedCount} 篇 · 来源：${traceCount} 段对话、${inboxCount} 条便签`;
 
+  if (proposal.status === 'pending') {
+    const controls: Array<Record<string, unknown>> = [];
+    for (const [index, change] of proposal.changes.entries()) {
+      controls.push({ tag: 'markdown', content: `**${markdown(change.title)}**\n${markdown(truncate(change.summary, MAX_SUMMARY_CHARS))}` });
+      controls.push({ tag: 'select_static', name: `memory_choice_${index}`, required: true,
+        initial_index: { write: 1, skip: 2, never: 3 }[proposal.submittedChoices?.[index] ?? 'write'],
+        options: [
+          { text: { tag: 'plain_text', content: english ? 'Write' : '写入' }, value: 'write' },
+          { text: { tag: 'plain_text', content: english ? 'Skip this time' : '这次不记' }, value: 'skip' },
+          { text: { tag: 'plain_text', content: english ? 'Do not remember' : '以后别记' }, value: 'never' },
+        ] });
+    }
+    for (const [decision, label] of [
+      ['submit', english ? 'Submit' : '提交'], ['approve', english ? 'Write all' : '全部写入'],
+      ['reject', english ? 'Skip all this time' : '全部这次不记'],
+    ]) {
+      controls.push({ tag: 'button', name: `memory_${decision}`, type: decision === 'submit' ? 'primary' : 'default',
+        text: { tag: 'plain_text', content: label }, form_action_type: 'submit',
+        behaviors: [{ type: 'callback', value: { action: BOT_MEMORY_PROPOSAL_ACTION, decision, proposalId: proposal.id, nonce: proposal.nonce } }] });
+    }
+    const bodyElements: Array<Record<string, unknown>> = [{ tag: 'markdown', content: overview }];
+    if (proposal.changes.length === 0 && proposal.processedInboxPaths.length) {
+      bodyElements.push({ tag: 'markdown', content: proposal.processedInboxPaths.map(inlineCode).join('、') });
+    }
+    if (proposal.suppressed?.length) bodyElements.push({ tag: 'markdown', content:
+      `${english ? `Blocked ${proposal.suppressed.length}` : `拦下 ${proposal.suppressed.length} 条`}\n${proposal.suppressed.map((entry) =>
+        entry.matches.map((match) => suppressionText(entry.title, match.rejectionTitle, english)).join('\n')).join('\n')}` });
+    bodyElements.push({ tag: 'form', name: 'memory_proposal', elements: controls });
+    const url = safeDashboardUrl(opts.dashboardUrl);
+    if (url) bodyElements.push({ tag: 'button', type: 'default', text: { tag: 'plain_text', content: english ? 'View full diff' : '查看完整对比' },
+      behaviors: [{ type: 'open_url', default_url: url }] });
+    return JSON.stringify({ schema: '2.0', config: { width_mode: 'fill' },
+      header: { template: 'blue', title: { tag: 'plain_text', content: headerTitle } }, body: { elements: bodyElements } });
+  }
+
   const visibleChanges = proposal.changes.slice(0, MAX_VISIBLE_CHANGES);
   const hiddenCount = proposal.changes.length - visibleChanges.length;
   const dashboardUrl = safeDashboardUrl(opts.dashboardUrl);
 
   const elements: Array<Record<string, unknown>> = [
     { tag: 'markdown', content: overview },
+    ...((proposal.suppressed?.length ?? 0) ? [{ tag: 'markdown', content:
+      `${english ? `Blocked ${proposal.suppressed!.length}` : `拦下 ${proposal.suppressed!.length} 条`}\n${proposal.suppressed!.map((entry) =>
+        entry.matches.map((match) => suppressionText(entry.title, match.rejectionTitle, english)).join('\n')).join('\n')}` }] : []),
     ...visibleChanges.map(change => ({
       tag: 'markdown',
       content: formatChangeMarkdown(change, english),
@@ -190,67 +236,31 @@ export function buildBotMemoryProposalCard(
 
   if (hiddenCount > 0) {
     elements.push({
-      tag: 'div',
-      text: {
-        tag: 'plain_text',
-        content: english
+      tag: 'markdown',
+      content: english
           ? `${hiddenCount} more change(s) not shown. View the full diff in Dashboard.`
           : `另有 ${hiddenCount} 篇变更，请在 Dashboard 查看完整对比`,
-      },
     });
   }
 
-  if (proposal.status === 'pending') {
-    const actions: Array<Record<string, unknown>> = [
-      {
-        tag: 'button',
-        type: 'primary',
-        text: { tag: 'plain_text', content: english ? 'Approve & apply' : '确认写入' },
-        value: {
-          action: BOT_MEMORY_PROPOSAL_ACTION,
-          decision: 'approve',
-          proposalId: proposal.id,
-          nonce: proposal.nonce,
-        },
-      },
-      {
-        tag: 'button',
-        type: 'default',
-        text: { tag: 'plain_text', content: english ? 'Reject' : '忽略本次' },
-        value: {
-          action: BOT_MEMORY_PROPOSAL_ACTION,
-          decision: 'reject',
-          proposalId: proposal.id,
-          nonce: proposal.nonce,
-        },
-      },
-    ];
-    if (dashboardUrl) {
-      actions.push(dashboardLinkButton(dashboardUrl, english));
-    }
-    elements.push({ tag: 'action', actions });
-  } else {
-    const footer = statusFooterText(proposal, english);
-    if (footer) {
-      elements.push({
-        tag: 'div',
-        text: { tag: 'plain_text', content: footer },
-      });
-    }
-    if (proposal.status === 'conflict' && dashboardUrl) {
-      elements.push({
-        tag: 'action',
-        actions: [dashboardLinkButton(dashboardUrl, english)],
-      });
-    }
+  const footer = statusFooterText(proposal, english);
+  if (footer) {
+    elements.push({
+      tag: 'markdown',
+      content: markdown(footer),
+    });
+  }
+  if (proposal.status === 'conflict' && dashboardUrl) {
+    elements.push(dashboardLinkButton(dashboardUrl, english));
   }
 
   return JSON.stringify({
-    config: { wide_screen_mode: true },
+    schema: '2.0',
+    config: { width_mode: 'fill' },
     header: {
       template: headerTemplate(proposal.status),
       title: { tag: 'plain_text', content: headerTitle },
     },
-    elements,
+    body: { elements },
   });
 }

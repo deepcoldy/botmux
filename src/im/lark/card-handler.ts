@@ -2873,7 +2873,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       || !cardMessageId
       || typeof value.proposalId !== 'string'
       || typeof value.nonce !== 'string'
-      || (value.decision !== 'approve' && value.decision !== 'reject')
+      || (value.decision !== 'approve' && value.decision !== 'reject' && value.decision !== 'submit')
     ) return refused;
     const owner = getStrictOwnerOpenId(larkAppId);
     if (!owner || operatorOpenId !== owner) return refused;
@@ -2892,11 +2892,31 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       || cardMessageId !== proposal.cardMessageId
       || nonce !== proposal.nonce
     ) return refused;
+    let choices: Array<'write' | 'skip' | 'never'> | undefined;
+    if (decision === 'submit') {
+      const form = action?.form_value;
+      if (!form || typeof form !== 'object' || Array.isArray(form)) return refused;
+      choices = [];
+      for (let index = 0; index < proposal.changes.length; index += 1) {
+        const choice = form[`memory_choice_${index}`];
+        if (choice !== 'write' && choice !== 'skip' && choice !== 'never') return refused;
+        choices.push(choice);
+      }
+    }
+    const requestedChoices = choices ?? proposal.changes.map(() => 'write');
+    if (proposal.submittedChoices && (decision === 'reject'
+      || JSON.stringify(proposal.submittedChoices) !== JSON.stringify(requestedChoices))) {
+      return { toast: { type: 'warning', content: english
+        ? 'A different selection was already submitted and is being resumed.'
+        : '之前提交的选择不同，正在恢复处理。' } };
+    }
     const resolveOpts = {
       ...memoryOpts,
       resolvedBy: `lark:${operatorOpenId}`,
+      current: () => getStrictOwnerOpenId(larkAppId) === operatorOpenId,
       cardNonce: nonce,
       cardMessageId,
+      choices,
     };
     const refreshFallbackCard = async () => {
       try {
@@ -2919,13 +2939,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     return {
       toast: {
         type: 'info',
-        content: decision === 'approve'
+        content: decision !== 'reject'
           ? (english ? 'Applying memory changes…' : '正在应用记忆变更…')
           : (english ? 'Proposal rejected' : '已忽略本次记忆提案'),
       },
       afterAck: async () => {
         try {
-          if (decision === 'approve') {
+          if (decision !== 'reject') {
             await approveBotMemoryProposal(larkAppId, proposalId, resolveOpts);
           } else {
             await rejectBotMemoryProposal(larkAppId, proposalId, resolveOpts);

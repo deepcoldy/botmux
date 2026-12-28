@@ -15,6 +15,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   BOT_MEMORY_APP_HEADER,
+  BOT_MEMORY_ACTOR_HEADER,
   isValidMemoryEtag,
   validateRelativeMemoryPathSyntax,
 } from '../services/bot-memory.js';
@@ -22,6 +23,7 @@ import { guardControlRequest, type ControlCsrfTokens } from './control-csrf.js';
 import type { DaemonProxyDeps } from './daemon-proxy-routes.js';
 import { jsonRes } from './http.js';
 import type { DashboardRequestIdentity } from './request-identity.js';
+import { BOT_MEMORY_SETTINGS_PUT_MAX_BYTES } from '../services/bot-memory-rules.js';
 
 export const BOT_MEMORY_PAGE_PUT_MAX_BYTES = 512 * 1024;
 export const BOT_MEMORY_NOTES_POST_MAX_BYTES = 64 * 1024;
@@ -67,6 +69,7 @@ function replyNoStore(res: ServerResponse, status: number, payload: unknown): tr
 function maxBodyBytesFor(action: BotMemoryAction, method: string): number {
   if (action === 'page' && method === 'PUT') return BOT_MEMORY_PAGE_PUT_MAX_BYTES;
   if (action === 'notes' && method === 'POST') return BOT_MEMORY_NOTES_POST_MAX_BYTES;
+  if (action === 'settings' && method === 'PUT') return BOT_MEMORY_SETTINGS_PUT_MAX_BYTES;
   return BOT_MEMORY_DEFAULT_MUTATION_MAX_BYTES;
 }
 
@@ -95,7 +98,7 @@ export async function handleBotMemoryProxy(
   res: ServerResponse,
   url: URL,
   deps: DaemonProxyDeps,
-  identity: Pick<DashboardRequestIdentity, 'canManageHost' | 'authSessionId'> | null,
+  identity: Pick<DashboardRequestIdentity, 'canManageHost' | 'authSessionId' | 'kind' | 'principalUnionId'> | null,
   csrfTokens: ControlCsrfTokens,
 ): Promise<boolean> {
   const proposalMatch = MEMORY_PROPOSAL_ROUTE_RE.exec(url.pathname);
@@ -195,6 +198,7 @@ export async function handleBotMemoryProxy(
     headers: {
       ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       [BOT_MEMORY_APP_HEADER]: appId,
+      [BOT_MEMORY_ACTOR_HEADER]: identity.kind === 'legacy-dashboard' ? 'legacy' : (identity.principalUnionId ?? ''),
     },
   });
   res.writeHead(response.status, {
