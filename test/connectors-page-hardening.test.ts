@@ -697,11 +697,11 @@ describe('connectors-page URL/curl escaping and input validation bounds', () => 
     });
     expect(buildConnectorTopicMessageConfig('custom', '🚀'.repeat(201), '{}')).toEqual({
       ok: false,
-      error: 'connectors.errTopicExtractors',
+      error: 'connectors.errTopicMessageTooLong',
     });
     expect(buildConnectorTopicMessageConfig('template', '🚀'.repeat(201), '{}')).toEqual({
       ok: false,
-      error: 'connectors.errTopicExtractors',
+      error: 'connectors.errTopicMessageTooLong',
     });
 
     // Prototype pollution keys must be rejected.
@@ -747,6 +747,16 @@ describe('connectors-page URL/curl escaping and input validation bounds', () => 
       '{{title}}',
       JSON.stringify({ title: { path: '$.title', kind: 'text', identityPath: '$.email' } }),
     )).toEqual({ ok: false, error: 'connectors.errTopicExtractors' });
+    // Non-string optional paths are ignored by the server normalization; keep
+    // the client from rejecting legacy API-written values that the server drops.
+    expect(buildConnectorTopicMessageConfig(
+      'template',
+      '{{owner}}',
+      JSON.stringify({ owner: { path: '$.owner', kind: 'mention', identityPath: null, namePath: 42 } }),
+    )).toEqual({
+      ok: true,
+      value: { mode: 'template', text: '{{owner}}', extractors: { owner: { path: '$.owner', kind: 'mention' } } },
+    });
 
     const tooMany: Record<string, { path: string; kind: 'text' }> = {};
     for (let i = 0; i < 21; i += 1) {

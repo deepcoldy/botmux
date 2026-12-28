@@ -262,10 +262,10 @@ export function buildConnectorTopicMessageConfig(
   rawExtractors: string,
 ):
   | { ok: true; value: NonNullable<Connector['topicMessage']> }
-  | { ok: false; error: 'connectors.errTopicExtractors' } {
+  | { ok: false; error: 'connectors.errTopicExtractors' | 'connectors.errTopicMessageTooLong' } {
   const text = rawText.trim();
   if ((mode === 'custom' || mode === 'template') && Array.from(text).length > CONNECTOR_TOPIC_MESSAGE_MAX_LENGTH) {
-    return { ok: false, error: 'connectors.errTopicExtractors' };
+    return { ok: false, error: 'connectors.errTopicMessageTooLong' };
   }
   if (mode !== 'template') {
     return {
@@ -298,12 +298,6 @@ export function buildConnectorTopicMessageConfig(
       }
       const path = typeof entry.path === 'string' ? entry.path.trim() : '';
       if (!isSafeExtractorPath(path)) {
-        return { ok: false, error: 'connectors.errTopicExtractors' };
-      }
-      if (entry.identityPath !== undefined && typeof entry.identityPath !== 'string') {
-        return { ok: false, error: 'connectors.errTopicExtractors' };
-      }
-      if (entry.namePath !== undefined && typeof entry.namePath !== 'string') {
         return { ok: false, error: 'connectors.errTopicExtractors' };
       }
       const identityPath = typeof entry.identityPath === 'string' ? entry.identityPath.trim() : undefined;
@@ -815,7 +809,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       form.topicMessageExtractors,
     );
     if (!topicMessage.ok) {
-      setCreateMsg({ text: tr(topicMessage.error), error: true });
+      setCreateMsg({ text: tr(topicMessage.error, { max: CONNECTOR_TOPIC_MESSAGE_MAX_LENGTH }), error: true });
       return;
     }
 

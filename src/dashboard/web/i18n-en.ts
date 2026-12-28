@@ -1918,6 +1918,7 @@ export const en: Record<keyof typeof zh, string> = {
   'connectors.errGroupName': 'Enter the new group name',
   'connectors.errGroupNameTemplate': 'The new group name template can only use {{source}}, {{dedupKey}}, {{requestId}}, or safe JSON paths.',
   'connectors.errTopicMessage': 'Enter custom trigger notice text',
+  'connectors.errTopicMessageTooLong': 'The trigger notice cannot exceed {max} characters. Shorten it and try again.',
   'connectors.errTopicExtractors': 'Field extractors must be valid JSON',
   'connectors.creating': 'Creating…',
   'connectors.saving': 'Saving…',
