@@ -17956,7 +17956,12 @@ function restoreVcMeetingRuntimeSessionRecord(
         if (session.listenerClosePending === true) {
           if (session.listenerCloseRetryAtMs
             && session.listenerCloseRetryAtMs > Date.now()) {
-            scheduleVcMeetingListenerCloseRetry(key, cfg, session.listenerCloseAttempts ?? 1);
+            scheduleVcMeetingListenerCloseRetry(
+              key,
+              cfg,
+              session.listenerCloseAttempts ?? 1,
+              session.listenerCloseRetryAtMs,
+            );
             return;
           }
           await closeVcMeetingDaemonSession(key, cfg);
@@ -26440,14 +26445,21 @@ function scheduleVcMeetingProvisioningRetry(key: string, cfg: VcMeetingAgentConf
   if (typeof session.provisioningRetryTimer.unref === 'function') session.provisioningRetryTimer.unref();
 }
 
-function scheduleVcMeetingListenerCloseRetry(key: string, cfg: VcMeetingAgentConfig, attempt: number): void {
+function scheduleVcMeetingListenerCloseRetry(
+  key: string,
+  cfg: VcMeetingAgentConfig,
+  attempt: number,
+  scheduledAtMs?: number,
+): void {
   const session = vcMeetingSessions.get(key);
   if (!session || session.listenerClosePending !== true) return;
   if (session.closeRetryTimer) clearTimeout(session.closeRetryTimer);
-  const delayMs = VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS[
+  const fallbackDelayMs = VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS[
     Math.min(attempt - 1, VC_MEETING_LISTENER_CLOSE_MAX_ATTEMPTS - 1)
   ];
-  session.listenerCloseRetryAtMs = Date.now() + delayMs;
+  const retryAtMs = scheduledAtMs ?? Date.now() + fallbackDelayMs;
+  const delayMs = Math.max(0, retryAtMs - Date.now());
+  session.listenerCloseRetryAtMs = retryAtMs;
   persistVcMeetingRuntimeSession(session, cfg);
   session.closeRetryTimer = setTimeout(() => {
     void closeVcMeetingDaemonSession(key, cfg).catch((err) => {
