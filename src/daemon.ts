@@ -1704,6 +1704,10 @@ function startAdminUnionsPublisher(larkAppId: string): void {
           rawAllowedUsers: bot.config.allowedUsers ?? [],
           resolution: bot.rawAllowedUserResolution,
           ownerOpenId: getOwnerOpenId(larkAppId),
+          ownerConfig: {
+            ownerOpenId: bot.config.ownerOpenId,
+            ownerUnionId: bot.config.ownerUnionId,
+          },
         };
       } catch {
         return undefined;
@@ -31719,7 +31723,9 @@ function maybeBackfillLegacyStewardSessionOwner(args: {
     // was current when it was published. It must pass the same current-openId
     // check: a stale snapshot may still name the removed owner's union.
     const snapshotUnion = sameOwnerUnion(
-      readBotAdminUnions(config.session.dataDir, ctx.larkAppId, bot.allowedUsers)?.owner,
+      readBotAdminUnions(config.session.dataDir, ctx.larkAppId, bot.allowedUsers, {
+        ownerConfig: bot, currentOwnerOpenId: openId, requireCurrentOwnerOpenId: true,
+      })?.owner,
     );
     // Both sources, when present, are tied to openId. Disagreement is not
     // evidence that either union belongs to the sender, so fail closed here.

@@ -1,6 +1,7 @@
 /**
- * Production wiring for cross-daemon wait-ack. Only the external Feishu send is
- * mocked; daemon discovery, owner snapshots, the Steward route and peer IPC are real.
+ * Production wiring for cross-daemon wait-ack. The external Feishu send and
+ * active-session fixture are mocked; daemon discovery, owner snapshots, the
+ * Steward route and peer IPC transport are real.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -38,7 +39,12 @@ import {
   type IpcServerHandle,
 } from '../src/core/dashboard-ipc-server.js';
 import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
-import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
+import {
+  adminListFingerprint,
+  adminOwnerConfigFingerprint,
+  writeBotAdminUnions,
+  type BotAdminUnionsOwnerConfig,
+} from '../src/services/bot-admin-unions-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
 
 const APP = 'cli_ack_steward';
@@ -48,6 +54,8 @@ const PEER_CHAT = 'oc_ack_peer';
 const OWNER_OPEN = 'ou_ack_steward_owner';
 const PEER_OWNER_OPEN = 'ou_ack_peer_owner';
 const OWNER_UNION = 'on_ack_shared_owner';
+const OLD_OWNER_UNION = 'on_ack_previous_owner';
+const OTHER_OWNER_OPEN = 'ou_ack_other_owner';
 const CAP = 'ab'.repeat(32);
 const SID = 'sess_ack_steward';
 
@@ -68,12 +76,24 @@ function config(appId: string, allowedUsers: string[], steward = false) {
   };
 }
 
-function publishOwner(appId: string, allowedUsers: string[]) {
+function publishOwner(
+  appId: string,
+  allowedUsers: string[],
+  options: {
+    unionId?: string;
+    ownerOpenId?: string;
+    ownerConfig?: BotAdminUnionsOwnerConfig;
+  } = {},
+) {
+  const unionId = options.unionId ?? OWNER_UNION;
+  const ownerOpenId = options.ownerOpenId ?? (appId === APP ? OWNER_OPEN : PEER_OWNER_OPEN);
   writeBotAdminUnions(harness.dataDir, appId, {
     fingerprint: adminListFingerprint(allowedUsers),
-    admins: [OWNER_UNION],
+    admins: [unionId],
     exact: true,
-    owner: OWNER_UNION,
+    owner: unionId,
+    ownerOpenId,
+    ownerConfigFingerprint: adminOwnerConfigFingerprint(options.ownerConfig),
     updatedAt: Date.now(),
   });
 }
@@ -127,6 +147,14 @@ async function postSend(): Promise<Response> {
       waitAckTimeoutMs: 500,
     }),
   });
+}
+
+async function getAck(ownerUnionId: string): Promise<Response> {
+  const path = `/api/steward/message-ack?messageId=om_ack_production&ownerUnionId=${ownerUnionId}`;
+  const headers = new Headers();
+  const signed = daemonIpcAuthHeaders({ secret: harness.secret, port: handle.port, method: 'GET', path });
+  signed.forEach((value, key) => headers.set(key, value));
+  return fetch(`http://127.0.0.1:${handle.port}${path}`, { headers });
 }
 
 beforeEach(async () => {
@@ -206,5 +234,40 @@ describe('production cross-daemon wait-ack wiring', () => {
         checkedDaemons: 1,
       },
     });
+  });
+
+  it('fails closed immediately when explicit owner changes but the old snapshot and warm cache remain', async () => {
+    const bot = getBot(APP);
+    const allowedUsers = [OWNER_OPEN, OTHER_OWNER_OPEN];
+    bot.config.allowedUsers = allowedUsers;
+    bot.config.ownerOpenId = OWNER_OPEN;
+    bot.resolvedAllowedUsers = [...allowedUsers];
+    bot.rawAllowedUserResolution = new Map([
+      [OWNER_OPEN, OWNER_OPEN],
+      [OTHER_OWNER_OPEN, OTHER_OWNER_OPEN],
+    ]);
+    publishOwner(APP, allowedUsers, {
+      unionId: OLD_OWNER_UNION,
+      ownerOpenId: OWNER_OPEN,
+      ownerConfig: { ownerOpenId: OWNER_OPEN },
+    });
+
+    // Populate the real 5s identity cache while A is still the explicit owner.
+    expect((await getAck(OLD_OWNER_UNION)).status).toBe(200);
+
+    // Switch A→B without changing allowedUsers or republishing the snapshot.
+    bot.config.ownerOpenId = OTHER_OWNER_OPEN;
+    active.session.ownerOpenId = OTHER_OWNER_OPEN;
+    active.session.ownerUnionId = undefined;
+
+    // The warm A cache must not authenticate after the generation changed.
+    expect((await getAck(OLD_OWNER_UNION)).status).toBe(403);
+    const response = await postSend();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      ack: { status: 'no_local_daemon', checkedDaemons: 0 },
+    });
+    expect(peerRequests).toEqual([]);
   });
 });

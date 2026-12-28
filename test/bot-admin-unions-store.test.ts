@@ -82,6 +82,57 @@ describe('owner union_id（管家拉群认 owner）', () => {
     expect(readBotAdminUnions(dir, 'cli_s', ['on_me'])?.owner).toBeUndefined();
   });
 
+  it('显式 owner A→B 且 allowedUsers 不变时，旧快照保留 admins 但不再返回 A 的 owner union', async () => {
+    const raw = ['a@example.com', 'b@example.com'];
+    const resolution = new Map([['a@example.com', 'ou_a'], ['b@example.com', 'ou_b']]);
+    const unions: Record<string, string> = { ou_a: 'on_a', ou_b: 'on_b' };
+    const { snapshot } = await computeBotAdminUnions(
+      raw, resolution, async ou => unions[ou], 1, 'ou_a', { ownerOpenId: 'ou_a' },
+    );
+    writeBotAdminUnions(dir, 'cli_owner_generation', snapshot);
+
+    expect(readBotAdminUnions(dir, 'cli_owner_generation', raw, {
+      ownerConfig: { ownerOpenId: 'ou_a' },
+      currentOwnerOpenId: 'ou_a',
+      requireCurrentOwnerOpenId: true,
+    })?.owner).toBe('on_a');
+    expect(readBotAdminUnions(dir, 'cli_owner_generation', raw, {
+      ownerConfig: { ownerOpenId: 'ou_a' },
+    })?.owner).toBe('on_a');
+    const switched = readBotAdminUnions(dir, 'cli_owner_generation', raw, {
+      ownerConfig: { ownerOpenId: 'ou_b' },
+      currentOwnerOpenId: 'ou_b',
+      requireCurrentOwnerOpenId: true,
+    });
+    expect(switched?.owner).toBeUndefined();
+    expect(switched?.admins).toEqual(new Set(['on_a', 'on_b']));
+    // Peer discovery has no live registry open_id; the config generation alone
+    // must reject the old owner before any peer IPC query is attempted.
+    expect(readBotAdminUnions(dir, 'cli_owner_generation', raw, {
+      ownerConfig: { ownerOpenId: 'ou_b' },
+    })?.owner).toBeUndefined();
+
+    // Even with the same explicit config, a current-app reader must not combine
+    // a different resolved open_id with the snapshot's union.
+    expect(readBotAdminUnions(dir, 'cli_owner_generation', raw, {
+      ownerConfig: { ownerOpenId: 'ou_a' },
+      currentOwnerOpenId: 'ou_b',
+      requireCurrentOwnerOpenId: true,
+    })?.owner).toBeUndefined();
+  });
+
+  it('legacy snapshots without an owner generation never authenticate an owner union', async () => {
+    const { snapshot } = await computeBotAdminUnions(
+      ['on_me'], new Map([['on_me', 'ou_me']]), async () => undefined, 1, 'ou_me',
+    );
+    writeBotAdminUnions(dir, 'cli_legacy_owner', {
+      ...snapshot, ownerConfigFingerprint: undefined, ownerOpenId: undefined,
+    });
+    const result = readBotAdminUnions(dir, 'cli_legacy_owner', ['on_me']);
+    expect(result?.admins).toEqual(new Set(['on_me']));
+    expect(result?.owner).toBeUndefined();
+  });
+
   it('发布器：owner 换了（allowedUsers 没变）也重新发布', async () => {
     let ownerOpenId = 'ou_a';
     const raw = ['a@example.com', 'b@example.com'];

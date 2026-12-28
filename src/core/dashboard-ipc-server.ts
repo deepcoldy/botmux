@@ -1028,7 +1028,7 @@ import {
   ownerReadDelegationAuditLine,
   type OwnerReadTurnIdentity,
 } from './owner-read-delegation.js';
-import { readBotAdminUnions } from '../services/bot-admin-unions-store.js';
+import { adminListFingerprint, adminOwnerConfigFingerprint, readBotAdminUnions } from '../services/bot-admin-unions-store.js';
 import { capabilityOfTool, bytecloudBrokerEnabled } from './identity-policy.js';
 import { BYTEDCLI_EXEC_ROUTE } from '../cli/bytedcli-exec-protocol.js';
 import { resolveProtectedExecutionPeer } from './bytedcli-protected-loopback.js';
@@ -7791,7 +7791,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (!managedConfig) return { ok: false, reason: 'profile_not_configured' };
     try {
       syncHostedOAuthTransport(managedConfig);
-      const adminSnapshot = readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers);
+      const adminSnapshot = readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers, {
+        ownerConfig: managedConfig,
+      });
       const rawAllowedUsers = managedConfig.allowedUsers ?? [];
       const explicitOpenId = managedConfig.ownerOpenId;
       const explicitUnionId = managedConfig.ownerUnionId;
@@ -12449,12 +12451,10 @@ async function readStewardLocalMessages(
  * 本机某个 bot daemon 的 owner 身份（跨 app 只比 union_id；ou_ 仅同 app 可比）。
  * 小 TTL 缓存避免多 daemon 扇出时每轮同步读 admin-unions 文件。
  */
-const stewardOwnerIdentityCache = new Map<string, { at: number; value: AckOwnerIdentity }>();
+const stewardOwnerIdentityCache = new Map<string, { at: number; generation: string; value: AckOwnerIdentity }>();
 const STEWARD_OWNER_IDENTITY_TTL_MS = 5_000;
 function readStewardDaemonOwnerIdentity(appId: string): AckOwnerIdentity | undefined {
   const now = Date.now();
-  const cached = stewardOwnerIdentityCache.get(appId);
-  if (cached && now - cached.at < STEWARD_OWNER_IDENTITY_TTL_MS) return cached.value;
   try {
     // Each daemon registers only its selected BOTMUX_BOT_INDEX. Peer identity
     // therefore comes from the shared raw config plus that peer's published
@@ -12466,13 +12466,28 @@ function readStewardDaemonOwnerIdentity(appId: string): AckOwnerIdentity | undef
       : loadBotConfigsCached().find(candidate => candidate.larkAppId === appId);
     if (!bot) return undefined;
     const openId = current ? getOwnerOpenId(appId) : undefined;
-    const unionId = readBotAdminUnions(config.session.dataDir, appId, bot.allowedUsers)?.owner;
+    // TTL must never span an owner generation. In particular, a warm cache from
+    // owner A must not authenticate a request immediately after switching to B.
+    const generation = JSON.stringify([
+      adminListFingerprint(bot.allowedUsers ?? []),
+      adminOwnerConfigFingerprint(bot),
+      current ? openId ?? null : 'peer',
+    ]);
+    const cached = stewardOwnerIdentityCache.get(appId);
+    if (cached && cached.generation === generation && now - cached.at < STEWARD_OWNER_IDENTITY_TTL_MS) {
+      return cached.value;
+    }
+    const unionId = readBotAdminUnions(config.session.dataDir, appId, bot.allowedUsers, {
+      ownerConfig: bot,
+      currentOwnerOpenId: openId,
+      requireCurrentOwnerOpenId: current,
+    })?.owner;
     const value: AckOwnerIdentity = {
       appId,
       ...(openId ? { openId } : {}),
       ...(unionId ? { unionId } : {}),
     };
-    stewardOwnerIdentityCache.set(appId, { at: now, value });
+    stewardOwnerIdentityCache.set(appId, { at: now, generation, value });
     return value;
   } catch {
     return undefined;
@@ -12564,7 +12579,9 @@ function productionStewardHostService(): StewardHostService {
       try {
         const bot = getBot(cachedLarkAppId).config;
         const openId = getOwnerOpenId(cachedLarkAppId);
-        const unionId = readBotAdminUnions(config.session.dataDir, cachedLarkAppId, bot.allowedUsers)?.owner;
+        const unionId = readBotAdminUnions(config.session.dataDir, cachedLarkAppId, bot.allowedUsers, {
+          ownerConfig: bot, currentOwnerOpenId: openId, requireCurrentOwnerOpenId: true,
+        })?.owner;
         return openId || unionId ? { ...(openId ? { openId } : {}), ...(unionId ? { unionId } : {}) } : undefined;
       } catch { return undefined; }
     },

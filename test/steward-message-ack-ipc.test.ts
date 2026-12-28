@@ -32,6 +32,7 @@ import {
 } from '../src/core/steward/message-ack.js';
 import {
   adminListFingerprint,
+  adminOwnerConfigFingerprint,
   writeBotAdminUnions,
 } from '../src/services/bot-admin-unions-store.js';
 
@@ -50,6 +51,8 @@ function adminSnapshot() {
     admins: [OWNER_UNION],
     exact: true,
     owner: OWNER_UNION,
+    ownerOpenId: OWNER_OPEN,
+    ownerConfigFingerprint: adminOwnerConfigFingerprint(),
     updatedAt: Date.now(),
   });
 }
