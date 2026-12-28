@@ -1306,6 +1306,8 @@ export interface Session {
   /** Host-persisted physical association version. Only explicit route/import
    * commits advance this, never a worker restart or ordinary new turn. */
   projectRouteRevision?: number;
+  /** One-shot CAS token for compensating a card claim that never reaches attach. */
+  projectImportClaimId?: string;
   projectImportSource?: 'relay' | 'bind' | 'adopt' | 'resume_import' | 'fork';
   /** Write-ahead recovery marker for an explicitly enabled project import.
    * Cleared only after durable outbox enqueue or a definite disabled policy. */
