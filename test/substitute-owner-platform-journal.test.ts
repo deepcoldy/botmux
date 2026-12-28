@@ -94,6 +94,47 @@ describe('platform owner idempotent journal recovery', () => {
     expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_recovered')).toBe(true);
   });
 
+  it('adopts a receipt committed while the replacement is still preparing', async () => {
+    const dir = directory();
+    const first = journal(dir);
+    const saved = record(first);
+    expect(first.claim(saved.id, 'old-owner')).toBe(true);
+    let resolveOld!: (value: { status: number; json: unknown }) => void;
+    const post = vi.fn()
+      .mockImplementationOnce(() => new Promise<{ status: number; json: unknown }>(resolve => { resolveOld = resolve; }));
+    const oldDeps = { requestGrant: vi.fn(async () => grant()), post };
+    const oldRun = (effectHooks: OutputProviderEffectHooks) => sendSubstituteOwnerFinal({
+      ...BASE, platform: oldDeps, effectHooks,
+    });
+    const oldEffect = first.effect(saved.id, 'old-owner', 'substitute-owner-final', oldRun, () => {}, EFFECT_OPTIONS);
+    await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+
+    const recovered = journal(dir);
+    expect(recovered.claim(saved.id, 'new-owner', Date.now() + 61_000)).toBe(true);
+    let releaseGrant!: () => void;
+    const grantGate = new Promise<void>(resolve => { releaseGrant = resolve; });
+    const newDeps = {
+      requestGrant: vi.fn(async () => {
+        await grantGate;
+        return grant();
+      }),
+      post,
+    };
+    const newRun = (effectHooks: OutputProviderEffectHooks) => sendSubstituteOwnerFinal({
+      ...BASE, platform: newDeps, effectHooks,
+    });
+    const newEffect = recovered.effect(saved.id, 'new-owner', 'substitute-owner-final', newRun, () => {}, EFFECT_OPTIONS);
+    await vi.waitFor(() => expect(newDeps.requestGrant).toHaveBeenCalledOnce());
+
+    resolveOld({ status: 200, json: { code: 0, data: { message_id: 'om_committed' } } });
+    await expect(oldEffect).resolves.toEqual({ messageId: 'om_committed' });
+    releaseGrant();
+
+    await expect(newEffect).resolves.toEqual({ messageId: 'om_committed' });
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_committed')).toBe(true);
+  });
+
   it.each([
     { label: 'body', patch: { text: 'changed answer' } },
     { label: 'target', patch: { chatId: 'oc_other' } },

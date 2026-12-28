@@ -93,6 +93,16 @@ function sameProviderRequest(a: OutputProviderRequestIdentity, b: OutputProvider
     && a.requestFingerprint === b.requestFingerprint;
 }
 
+/** A competing invocation committed the authoritative receipt while this
+ * invocation was still preparing the provider request. The caller must adopt
+ * that receipt instead of treating the lost attempt as an unknown delivery. */
+class OutputEffectAlreadyDelivered extends Error {
+  constructor(readonly receipt: unknown) {
+    super('output_effect_already_delivered');
+    this.name = 'OutputEffectAlreadyDelivered';
+  }
+}
+
 function providerRetryExhausted(attempt: NonNullable<StoredProviderAttempt['idempotency']>, now: number): boolean {
   const elapsed = now - attempt.firstAttemptAt;
   return attempt.attempts >= LARK_SEND_AS_USER_MAX_ATTEMPTS
@@ -375,53 +385,62 @@ export class OutputDeliveryJournal {
     });
     if (previous) return previous.value;
     let attempt: string | undefined;
-    const receipt = await dispatch({
-      beforeProviderEffect: assertAuthority,
-      providerRequestStarted: identity => {
-        if (attempt) throw new Error('output_effect_unknown');
-        this.transaction(() => {
-          assertAuthority();
-          const normalizedIdentity = identity ? providerRequestIdentity(identity) : undefined;
-          if (options.idempotentProvider
-            ? normalizedIdentity?.provider !== options.idempotentProvider
-            : normalizedIdentity !== undefined) {
-            throw new Error('output_effect_unknown');
-          }
-          const row = this.db.prepare('SELECT state,receipt FROM output_effects WHERE output_id=? AND effect_key=?').get(id, key) as { state: string; receipt: string | null } | undefined;
-          const now = Date.now();
-          let idempotency: StoredProviderAttempt['idempotency'];
-          if (row) {
-            const saved = storedProviderAttempt(row.receipt);
-            if (row.state !== 'attempting' || !saved?.idempotency || !normalizedIdentity
-              || !sameProviderRequest(saved.idempotency, normalizedIdentity)) {
+    let receipt: T;
+    try {
+      receipt = await dispatch({
+        beforeProviderEffect: assertAuthority,
+        providerRequestStarted: identity => {
+          if (attempt) throw new Error('output_effect_unknown');
+          this.transaction(() => {
+            assertAuthority();
+            const normalizedIdentity = identity ? providerRequestIdentity(identity) : undefined;
+            if (options.idempotentProvider
+              ? normalizedIdentity?.provider !== options.idempotentProvider
+              : normalizedIdentity !== undefined) {
               throw new Error('output_effect_unknown');
             }
-            if (providerRetryExhausted(saved.idempotency, now)) throw new Error('output_effect_retry_exhausted');
-            idempotency = { ...saved.idempotency, attempts: saved.idempotency.attempts + 1 };
-          } else if (normalizedIdentity) {
-            idempotency = { ...normalizedIdentity, attempts: 1, firstAttemptAt: now };
-          }
-          const nextAttempt = JSON.stringify({ attempt: randomUUID(), owner, ...(idempotency ? { idempotency } : {}) });
-          if (row) {
-            // Rotate the attempt token before the repeated POST. A late response
-            // from an older process can no longer overwrite this attempt's receipt.
-            const updated = this.db.prepare("UPDATE output_effects SET receipt=? WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?")
-              .run(nextAttempt, id, key, row.receipt);
-            if (Number(updated.changes) !== 1) throw new Error('output_effect_unknown');
-          } else {
-            this.db.prepare("INSERT INTO output_effects(output_id,effect_key,state,receipt) VALUES(?,?,'attempting',?)").run(id, key, nextAttempt);
-          }
-          attempt = nextAttempt;
-        });
-      },
-      providerRequestNotDelivered: () => {
-        if (!attempt) return;
-        // This HTTP response is evidence even if its lease has expired. The
-        // exact token prevents an old response clearing a newer request.
-        this.db.prepare("DELETE FROM output_effects WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?").run(id, key, attempt);
-        attempt = undefined;
-      },
-    });
+            const row = this.db.prepare('SELECT state,receipt FROM output_effects WHERE output_id=? AND effect_key=?').get(id, key) as { state: string; receipt: string | null } | undefined;
+            if (row?.state === 'delivered') {
+              throw new OutputEffectAlreadyDelivered(JSON.parse(row.receipt!) as T);
+            }
+            const now = Date.now();
+            let idempotency: StoredProviderAttempt['idempotency'];
+            if (row) {
+              const saved = storedProviderAttempt(row.receipt);
+              if (row.state !== 'attempting' || !saved?.idempotency || !normalizedIdentity
+                || !sameProviderRequest(saved.idempotency, normalizedIdentity)) {
+                throw new Error('output_effect_unknown');
+              }
+              if (providerRetryExhausted(saved.idempotency, now)) throw new Error('output_effect_retry_exhausted');
+              idempotency = { ...saved.idempotency, attempts: saved.idempotency.attempts + 1 };
+            } else if (normalizedIdentity) {
+              idempotency = { ...normalizedIdentity, attempts: 1, firstAttemptAt: now };
+            }
+            const nextAttempt = JSON.stringify({ attempt: randomUUID(), owner, ...(idempotency ? { idempotency } : {}) });
+            if (row) {
+              // Rotate the attempt token before the repeated POST. A late response
+              // from an older process can no longer overwrite this attempt's receipt.
+              const updated = this.db.prepare("UPDATE output_effects SET receipt=? WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?")
+                .run(nextAttempt, id, key, row.receipt);
+              if (Number(updated.changes) !== 1) throw new Error('output_effect_unknown');
+            } else {
+              this.db.prepare("INSERT INTO output_effects(output_id,effect_key,state,receipt) VALUES(?,?,'attempting',?)").run(id, key, nextAttempt);
+            }
+            attempt = nextAttempt;
+          });
+        },
+        providerRequestNotDelivered: () => {
+          if (!attempt) return;
+          // This HTTP response is evidence even if its lease has expired. The
+          // exact token prevents an old response clearing a newer request.
+          this.db.prepare("DELETE FROM output_effects WHERE output_id=? AND effect_key=? AND state='attempting' AND receipt=?").run(id, key, attempt);
+          attempt = undefined;
+        },
+      });
+    } catch (error) {
+      if (error instanceof OutputEffectAlreadyDelivered) return error.receipt as T;
+      throw error;
+    }
     if (!attempt) throw new Error('output_effect_not_started');
     // Returned provider receipts survive cancellation/lease loss. Never
     // overwrite another invocation's receipt or an unrelated attempt.
