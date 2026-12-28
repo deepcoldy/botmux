@@ -7719,6 +7719,7 @@ export const zh = {
   "workflow.library.yes": "是",
   "workflow.library.no": "否",
   "workflow.library.unsupportedParams": "这些参数是对象或列表，页面填不了，只能用默认值：{names}",
+  "workflow.library.unsupportedRequiredParams": "以下必填参数是对象或列表，页面无法填写，不能从这里启动：{names}；请在飞书会话中以 JSON 提供参数后再运行。",
   "workflow.library.runInitiatorNote": "你是这次运行的发起人：你会进群并当群主。",
   "workflow.library.saveFromRun": "保存为模板",
   "workflow.copy.action": "复制为新工作流",
