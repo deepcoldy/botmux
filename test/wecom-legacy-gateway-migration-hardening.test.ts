@@ -1177,6 +1177,45 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     expect(second.forgotten).toEqual([]);
   });
 
+  it('preserves the original readable job when even required fields make the journal too large', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'huge-fields');
+    f.world.spawn(100, { start: 'g100', onTerm: 'ignore' });
+    f.world.spawn(101, { start: 'c101', ppid: 100, onTerm: 'ignore', unkillable: true });
+    writeCoreDescriptor(conn.stateDir, 'local_huge-fields', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+
+    // launchId is a required string with no length cap; build a job at MAX-16.
+    const jobPath = join(f.root, 'dashboard-jobs', `${conn.configId}.json`);
+    mkdirSync(dirname(jobPath), { recursive: true });
+    const base = {
+      version: 1, configId: conn.configId, botKey: 'k', launchId: '',
+      createdAt: JOB_CREATED, pid: 100, processStart: 'g100',
+    };
+    const launchLength = MAX_STATE_FILE_BYTES - 16 - Buffer.byteLength(JSON.stringify(base), 'utf8');
+    const initial = JSON.stringify({ ...base, launchId: 'l'.repeat(launchLength) });
+    expect(Buffer.byteLength(initial, 'utf8')).toBeLessThanOrEqual(MAX_STATE_FILE_BYTES);
+    writeFileSync(jobPath, initial);
+
+    const first = await migrateLegacyDashboardGateways(makeDeps(f));
+    // The journal write is refused before rename; the original readable file
+    // is left untouched and the living core keeps the job pending.
+    expect(Buffer.byteLength(readFileSync(jobPath), 'utf8')).toBeLessThanOrEqual(MAX_STATE_FILE_BYTES);
+    expect(JSON.parse(readFileSync(jobPath, 'utf8')).launchId.length).toBe(launchLength);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(first.remaining).toEqual([conn.configId]);
+
+    // Round 2 still reads the original job, re-proves the orphan core and keeps it.
+    const second = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(second.remaining).toEqual([conn.configId]);
+    expect(second.forgotten).toEqual([]);
+  });
+
   it('preserves journaledLive and keptStopped across a second interruption when core is discovered on resume', async () => {
     const f = makeFixture();
     const conn = addConnection(f, 'mono');

@@ -582,7 +582,14 @@ function serializeJournal(candidate: Candidate, migration: Record<string, unknow
     ...(createdAt !== undefined ? { createdAt } : {}),
     migration,
   };
-  return JSON.stringify(bounded);
+  const boundedText = JSON.stringify(bounded);
+  if (Buffer.byteLength(boundedText, 'utf8') > MAX_STATE_FILE_BYTES) {
+    // Even the required identity fields are too large to fit. Do not rename an
+    // unreadable file over the original: journal() throws before touching it,
+    // so the last readable job stays on disk for the next run.
+    throw new Error('journal_exceeds_max_state_file_bytes');
+  }
+  return boundedText;
 }
 
 /** Journal the core into the job file before any signal is sent. */
