@@ -347,7 +347,7 @@ export function readCredentialSource(sourceDir: string, family: CredentialSource
 /** Non-blocking bounded regular-file read on a single descriptor: rejects
  *  FIFOs, directories, devices, oversize files (both via fstat and during
  *  incremental reads against concurrent growth), and optionally leaf symlinks. */
-function readBoundedRegularFile(
+export function readBoundedRegularFile(
   path: string,
   opts: { noFollow: boolean; maxBytes: number },
 ): string {
@@ -609,9 +609,20 @@ export function writeCredentialSourceStamp(dataDir: string, sessionId: string, s
   writeFileAtomic0600(path, `${JSON.stringify({ sourceDir })}\n`);
 }
 
+/** Test seam for deterministically exercising the parent-identity re-check:
+ *  invoked after the temp file is closed and before the final re-stat/publish.
+ *  Production callers never supply it. */
+export interface WriteFileAtomic0600Hooks {
+  afterTempClosed?: () => void;
+}
+
 /** Write `body` to `path` via a fresh 0600 temp file + rename: never follows
  *  an existing leaf symlink and always leaves a private regular file. */
-export function writeFileAtomic0600(path: string, body: string): void {
+export function writeFileAtomic0600(
+  path: string,
+  body: string,
+  hooks?: WriteFileAtomic0600Hooks,
+): void {
   const parent = dirname(path);
   const before = assertRealDirectory(parent);
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
@@ -624,6 +635,7 @@ export function writeFileAtomic0600(path: string, body: string): void {
     } finally {
       closeSync(fd);
     }
+    hooks?.afterTempClosed?.();
     // Re-check right before publishing: the parent must still be the exact same
     // real directory (not swapped for a symlink or replaced dir since open).
     const after = assertRealDirectory(parent);

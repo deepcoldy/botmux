@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   truncateSync,
@@ -26,6 +27,7 @@ import {
   planClaudeAccountStateReconciliation,
   provisionClaudeCredentialSourceForColdSpawn,
   purgeClaudeKeychainCredential,
+  readBoundedRegularFile,
   readCredentialSource,
   readCredentialSourceStamp,
   writeCredentialSourceStamp,
@@ -396,6 +398,15 @@ describe('bounded regular-file I/O and fail-closed settings validation', () => {
     expect(() => readCredentialSource(sourceDir, 'claude')).toThrow(/not a regular file/);
   });
 
+  it('caps a stream that grows after fstat (Linux /proc regular file reports size 0)', () => {
+    // /proc virtual regular files report st.size === 0 yet stream unbounded
+    // content, exercising the incremental byte cap that the fstat size check
+    // alone cannot cover. Other platforms skip; the branch is platform-neutral.
+    if (process.platform !== 'linux') return;
+    expect(() => readBoundedRegularFile('/proc/self/status', { noFollow: true, maxBytes: 64 }))
+      .toThrow(/exceeds limit/);
+  });
+
   it('fails closed on malformed settings.env and settings.apiKeyHelper types while preserving valid symlinked settings', () => {
     const root = makeTempDir();
     const settingsPath = join(root, 'settings.json');
@@ -626,5 +637,33 @@ describe('atomic write mode hardening and cold-provision filename validation', (
 
     // Best-effort cleanup failure (e.g. unwritable parent after open is impossible, so check cleanup leaves no error masking).
     chmodSync(occupiedDir, 0o700);
+  });
+
+  it('refuses publish when the parent directory inode is replaced after the temp file is closed', () => {
+    const root = makeTempDir();
+    const parent = join(root, 'claude');
+    mkdirSync(parent);
+    const dst = join(parent, '.credentials.json');
+    const parentMoved = join(root, 'claude-original');
+
+    let swapped = false;
+    expect(() => writeFileAtomic0600(dst, 'secret', {
+      afterTempClosed: () => {
+        const tmpName = readdirSync(parent).find((n) => n.includes('.tmp-'));
+        expect(tmpName).toBeTruthy();
+        // Move the original directory (carrying the temp file) aside, replace
+        // the path with a fresh real directory, then move the temp file into it
+        // so a missing rename target would not mask a removed identity check.
+        renameSync(parent, parentMoved);
+        mkdirSync(parent);
+        renameSync(join(parentMoved, tmpName!), join(parent, tmpName!));
+        swapped = true;
+      },
+    })).toThrow(/changed during atomic write/);
+
+    expect(swapped).toBe(true);
+    // The credential must not be published into the replacement directory.
+    expect(existsSync(dst)).toBe(false);
+    expect(readdirSync(parent)).not.toContain('.credentials.json');
   });
 });
