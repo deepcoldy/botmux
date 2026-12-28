@@ -8,7 +8,7 @@ import {
   type ImUserBridgeGateway,
 } from './plugins/im-user-bridge/gateway.js';
 import { logger } from '../utils/logger.js';
-import type { OutputProviderEffectHooks } from '../services/output-delivery-journal.js';
+import type { OutputProviderEffectHooks, OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from './personal-substitute-config.js';
 import { notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
@@ -158,7 +158,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     input.assertCurrent?.();
     assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
   };
-  const beforeSend = (): void => {
+  const beforeSend = (identity?: OutputProviderRequestIdentity): void => {
     try {
       assertDeliveryCurrent();
       input.effectHooks?.beforeProviderEffect();
@@ -170,7 +170,9 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     }
     // From this point every upstream HTTP status is ambiguous: the provider may
     // have accepted the owner message even when it answers 401/409/429/503.
-    input.effectHooks?.providerRequestStarted();
+    // Only the native platform sender supplies a retry identity. Plugin bridges
+    // call this hook without one and keep the journal's strict uncertainty fence.
+    input.effectHooks?.providerRequestStarted(identity);
   };
 
   let delivered: { messageId: string; pluginId?: string };
@@ -199,6 +201,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         beforeSend,
       }, input.platform);
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
       reportNotDelivered();
       throw error instanceof SubstituteOwnerSendError
         ? error

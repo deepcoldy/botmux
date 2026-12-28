@@ -298,6 +298,7 @@ import { effectiveReplyDelivery, resolveLegacyReplyDeliveryForSession } from './
 import { fallbackTurnId, frozenReplyContextForTurn, inheritTurnReplyRouting, prunedEvictedAdmittedAtMs, substituteOwnerDeliveryDecision, isPersonalSubstituteTurn, isSubstituteTurn, normalizeBackgroundTaskPins, pickTurnReplyRequester, pickTurnReplyTarget, reconcileCronTaskReplyAnchors, rehomeReplyTargetState, replyTargetKey, resolveSessionReplyTarget } from './reply-target.js';
 import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
+import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
@@ -3199,10 +3200,10 @@ function guardRecoveredImOutput(ds: DaemonSession, control: OutputDeliveryContro
   return { ...control, owns: () => {
     try { check(); return control.owns(); } catch { return false; }
   },
-    effect: (key, dispatch) => control.effect(key, hooks => {
+    effect: (key, dispatch, options) => control.effect(key, hooks => {
       check();
       return dispatch({ ...hooks, beforeProviderEffect: () => { check(); hooks.beforeProviderEffect(); } });
-    }) };
+    }, options) };
 }
 
 function assertFrozenImDeliveryAllowed(ds: DaemonSession, sink: Extract<OutputSink, { kind: 'im' }>): void {
@@ -48815,7 +48816,7 @@ async function sendSubstituteOwnerFailureNotice(
     .update(`substitute-owner-send:${ds.session.sessionId}:${msg.turnId}`)
     .digest('hex').slice(0, 47)}`;
   await reply(sessionAnchorId(ds),
-    tr('worker.substitute_owner_send_failed', { code }, localeForBot(ds.larkAppId)),
+    tr(substituteOwnerFailureNoticeKey(code), { code }, localeForBot(ds.larkAppId)),
     'text', ds.larkAppId, msg.replyTurnId ?? msg.turnId, {
       uuid: noticeUuid,
       responseKind: 'auxiliary',
@@ -51244,7 +51245,10 @@ function deliverFinalOutput(
         });
       const substituteOwnerDelivery = substituteOwnerTurn
         ? outputControl?.record.sink.kind === 'im'
-          ? await outputControl.effect('substitute-owner-final', hooks => sendOwner(hooks))
+          ? await outputControl.effect('substitute-owner-final', hooks => sendOwner(hooks),
+            ownerPolicy?.personal === true && (ownerPolicy.transport ?? 'plugin') === 'platform'
+              ? { idempotentProvider: 'lark-send-as-user' }
+              : undefined)
           : await sendOwner()
         : undefined;
       const durableDelivery = !substituteOwnerDelivery && durableBridgeFinalOutputHandler
@@ -51750,7 +51754,7 @@ function deliverFinalOutput(
       confirmLinkRefDraft();
       onComplete?.(true, messageId);
     } catch (err: any) {
-      if (err?.message === 'output_effect_unknown'
+      if ((err?.message === 'output_effect_unknown' || err?.message === 'output_effect_retry_exhausted')
         && substituteOwnerDeliveryDecision(ds, msg.replyTurnId ?? msg.turnId) !== 'not_requested') {
         err = new SubstituteOwnerSendError('delivery_uncertain');
       }
@@ -51906,43 +51910,44 @@ function deliverFinalOutput(
         return;
       }
       const next = attempt + 1;
-      if (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length) {
-        if (err instanceof SubstituteOwnerSendError) {
-          if (outputControl?.recordOwnerSendFailure) {
-            try {
-              if (!outputControl.recordOwnerSendFailure(err.code)) { onComplete?.(false); return; }
-            } catch {
-              logger.warn(`[${t}] Could not persist owner delivery failure; withholding notice`);
-              onComplete?.(false);
-              return;
-            }
-          }
-          const reason = 'substitute_owner_send_failed';
-          observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
-            resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
-          settleScheduledWaitOrigin(false);
-          if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${err.code}`, msg.turnId)) publishAttentionPatch(ds);
-          emitSessionLifecycleHook(ds, 'session.requires_attention', {
-            reason, message: `Owner bridge send failed: ${err.code}`, turnId: msg.turnId,
-          });
+      if (err instanceof SubstituteOwnerSendError
+        && (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length || terminalSubstituteOwnerSendFailure(err.code))) {
+        if (outputControl?.recordOwnerSendFailure) {
           try {
-            await sendSubstituteOwnerFailureNotice(ds, msg, err.code, frozenReplyTarget, cb.sessionReply);
-            outputControl?.finishOwnerFailureNotice?.();
-          } catch (noticeError) {
-            // The durable owner failure is already recorded, but its only
-            // user-facing explanation is not. Keep the output recoverable so
-            // the next pump retries just this notice with the same UUID.
-            if (outputControl && !isPermanentSubstituteOwnerNoticeError(noticeError)) {
-              outputControl.ownerSendFailureNoticePending = true;
-            }
-            logger.warn(`[${t}] Owner-send failure notice failed: ${noticeError instanceof Error ? noticeError.message : String(noticeError)}`);
+            if (!outputControl.recordOwnerSendFailure(err.code)) { onComplete?.(false); return; }
+          } catch {
+            logger.warn(`[${t}] Could not persist owner delivery failure; withholding notice`);
+            onComplete?.(false);
+            return;
           }
-          // This callback reports provider success only. The outer journal
-          // settles after the auxiliary notice succeeds, or when its frozen
-          // target is permanently withdrawn; transient failures stay recoverable.
-          onComplete?.(false);
-          return;
         }
+        const reason = 'substitute_owner_send_failed';
+        observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
+          resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
+        settleScheduledWaitOrigin(false);
+        if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${err.code}`, msg.turnId)) publishAttentionPatch(ds);
+        emitSessionLifecycleHook(ds, 'session.requires_attention', {
+          reason, message: `Owner bridge send failed: ${err.code}`, turnId: msg.turnId,
+        });
+        try {
+          await sendSubstituteOwnerFailureNotice(ds, msg, err.code, frozenReplyTarget, cb.sessionReply);
+          outputControl?.finishOwnerFailureNotice?.();
+        } catch (noticeError) {
+          // The durable owner failure is already recorded, but its only
+          // user-facing explanation is not. Keep the output recoverable so
+          // the next pump retries just this notice with the same UUID.
+          if (outputControl && !isPermanentSubstituteOwnerNoticeError(noticeError)) {
+            outputControl.ownerSendFailureNoticePending = true;
+          }
+          logger.warn(`[${t}] Owner-send failure notice failed: ${noticeError instanceof Error ? noticeError.message : String(noticeError)}`);
+        }
+        // This callback reports provider success only. The outer journal
+        // settles after the auxiliary notice succeeds, or when its frozen
+        // target is permanently withdrawn; transient failures stay recoverable.
+        onComplete?.(false);
+        return;
+      }
+      if (next >= FINAL_OUTPUT_RETRY_BACKOFF_MS.length) {
         const partialMessages = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'delivery_unknown' },
           resultReceipt(partialMessages.length ? 'partial' : 'unknown', partialMessages, 'delivery_unknown'));
