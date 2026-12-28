@@ -8,8 +8,12 @@
  */
 
 import {
-  existsSync,
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -33,7 +37,7 @@ import {
   parseFrozenBotSnapshots,
   serializeFrozenBotSnapshots,
 } from './bot-resolve.js';
-import { readJournal } from './journal.js';
+import { parseJournalText, readJournal } from './journal.js';
 import { loadEffectiveV3Dag, snapshotForSelector, v3ApprovedBotScope } from './dag-revision.js';
 import { materialize } from './state.js';
 import { validateSpec } from './spec.js';
@@ -61,7 +65,9 @@ import {
   makeSavedDefinitionRunEnvelope,
   publishRunEnvelopeOnce,
   readRunEnvelope,
+  sha256Bytes,
   type LoadedAuthorizedV3Run,
+  type V3ArtifactRef,
   type V3HandoffIdentityRecord,
   type V3FlowConfirmation,
   type V3RunInitiator,
@@ -69,6 +75,7 @@ import {
 } from './run-envelope.js';
 import type { BotSnapshot, Spec } from './contract.js';
 import {
+  assertSavedWorkflowSpecTemplateBindings,
   assertSavedWorkflowTemplateBindings,
   collectSavedWorkflowTemplateBindings,
 } from './template-bindings.js';
@@ -127,6 +134,107 @@ export interface BuiltSavedWorkflowRevisionBaseline {
   lintWarnings: string[];
 }
 
+const MAX_REUSABLE_TEXT_LINT_DEPTH = 64;
+const REUSABLE_TEXT_SECRET_RE = /(?:api[_-]?key|access[_-]?token|password|secret)["']?\s*[:=]\s*["']?[^\s"']{6,}|bearer\s+[A-Za-z0-9._-]{16,}/i;
+const REUSABLE_TEXT_LOCAL_PATH_RE = /(?:^|[\s"'=`([,]|file:\/\/)(?:\/(?:Users|home|root|tmp|etc|var)\/[^\s"'`),\]]+|[A-Za-z]:\\[^\s"'`),\]]+)/;
+
+function assertRealDirectory(dirPath: string, label = 'directory'): void {
+  let stat;
+  try {
+    stat = lstatSync(dirPath);
+  } catch (err) {
+    throw new Error(`${label} is missing or unreadable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`${label} must be a real directory (symlinks are not allowed)`);
+  }
+}
+
+function ensureRealDirectory(dirPath: string, label = 'directory'): void {
+  try {
+    const stat = lstatSync(dirPath);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error(`${label} must be a real directory (symlinks are not allowed)`);
+    }
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  assertRealDirectory(dirPath, label);
+}
+
+function pathEntryExists(targetPath: string): boolean {
+  try {
+    lstatSync(targetPath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+function assertNoSymlinkTarget(filePath: string, label = basename(filePath)): void {
+  let stat;
+  try {
+    stat = lstatSync(filePath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`refusing to write non-regular file or symlink target: ${label}`);
+  }
+}
+
+function readRegularFileNoFollow(filePath: string, label = basename(filePath)): Buffer {
+  let stat;
+  try {
+    stat = lstatSync(filePath);
+  } catch (err) {
+    throw new Error(`${label} is missing or unreadable: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`${label} must be a regular file`);
+  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.dev !== stat.dev || st.ino !== stat.ino) {
+      throw new Error(`${label} must be a regular file`);
+    }
+    return readFileSync(fd);
+  } catch (err) {
+    if (err instanceof Error && err.message === `${label} must be a regular file`) throw err;
+    const code = (err as NodeJS.ErrnoException).code;
+    throw new Error(`${label} must be a regular file (${code ?? (err instanceof Error ? err.message : String(err))})`);
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* best effort */ }
+    }
+  }
+}
+
+function readRegularJournalForSave(journalPath: string): ReturnType<typeof readJournal> {
+  // Read from the same validated fd: reopening by path after the lstat/open
+  // checks would reopen the check→read TOCTOU window (symlink/FIFO swap).
+  let bytes: Buffer;
+  try {
+    bytes = readRegularFileNoFollow(journalPath, 'journal.ndjson');
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.startsWith('journal.ndjson is missing or unreadable:')) {
+      throw new Error('cannot save workflow: source run has not started');
+    }
+    throw new Error(`cannot save workflow: ${message}`);
+  }
+  return parseJournalText(bytes.toString('utf-8'), journalPath, true);
+}
+
 function cloneNodes(nodes: V3Node[]): V3Node[] {
   return JSON.parse(JSON.stringify(nodes)) as V3Node[];
 }
@@ -137,7 +245,33 @@ function canonicalizeNodeBots(
   inheritedSelector?: string,
 ): V3Node[] {
   return nodes.map((node) => {
-    if (!isGoalNode(node) && !isLoopNode(node)) return { ...node };
+    if (isLoopNode(node)) {
+      const hasLoopSelector = node.bot !== undefined || inheritedSelector !== undefined;
+      if (!hasLoopSelector) {
+        return {
+          ...node,
+          body: {
+            nodes: canonicalizeNodeBots(node.body.nodes, snapshots, undefined),
+          },
+        };
+      }
+      const selector = node.bot ?? inheritedSelector!;
+      const snapshot = snapshots.get(selector);
+      if (!snapshot) {
+        throw new Error(
+          `cannot save workflow: bots.snapshot.json has no frozen bot for selector ` +
+          `${JSON.stringify(selector || '<default>')} (node ${node.id})`,
+        );
+      }
+      return {
+        ...node,
+        bot: snapshot.larkAppId,
+        body: {
+          nodes: canonicalizeNodeBots(node.body.nodes, snapshots, selector),
+        },
+      };
+    }
+    if (!isGoalNode(node)) return { ...node };
     const selector = node.bot ?? inheritedSelector ?? '';
     const snapshot = snapshots.get(selector);
     if (!snapshot) {
@@ -146,14 +280,41 @@ function canonicalizeNodeBots(
         `${JSON.stringify(selector || '<default>')} (node ${node.id})`,
       );
     }
-    const next: V3Node = { ...node, bot: snapshot.larkAppId };
-    if (isLoopNode(next)) {
-      next.body = {
-        nodes: canonicalizeNodeBots(next.body.nodes, snapshots, selector),
-      };
-    }
-    return next;
+    return { ...node, bot: snapshot.larkAppId };
   });
+}
+
+function collectSavedWorkflowReusableTextWarningsInternal(
+  value: unknown,
+  path: string,
+  warnings: string[],
+  depth: number,
+  seen: WeakSet<object>,
+): void {
+  if (typeof value === 'string') {
+    if (REUSABLE_TEXT_SECRET_RE.test(value)) {
+      warnings.push(`${path} looks like an embedded secret`);
+    }
+    if (REUSABLE_TEXT_LOCAL_PATH_RE.test(value)) {
+      warnings.push(`${path} contains an absolute machine-local path`);
+    }
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  if (seen.has(value)) return;
+  if (depth >= MAX_REUSABLE_TEXT_LINT_DEPTH) {
+    warnings.push(`${path} exceeds maximum lint nesting depth`);
+    return;
+  }
+  seen.add(value);
+  if (Array.isArray(value)) {
+    value.forEach((item, index) =>
+      collectSavedWorkflowReusableTextWarningsInternal(item, `${path}[${index}]`, warnings, depth + 1, seen));
+    return;
+  }
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    collectSavedWorkflowReusableTextWarningsInternal(child, `${path}.${key}`, warnings, depth + 1, seen);
+  }
 }
 
 export function collectSavedWorkflowReusableTextWarnings(
@@ -161,25 +322,7 @@ export function collectSavedWorkflowReusableTextWarnings(
   path: string,
   warnings: string[],
 ): void {
-  if (typeof value === 'string') {
-    if (/(?:api[_-]?key|access[_-]?token|password|secret)\s*[:=]\s*[^\s"']{6,}/i.test(value)) {
-      warnings.push(`${path} looks like an embedded secret`);
-    }
-    if (/(?:^|[\s"'])(?:\/(?:Users|home|root|tmp|etc|var)\/[^\s"']+|[A-Za-z]:\\[^\s"']+)/.test(value)) {
-      warnings.push(`${path} contains an absolute machine-local path`);
-    }
-    return;
-  }
-  if (Array.isArray(value)) {
-    value.forEach((item, index) =>
-      collectSavedWorkflowReusableTextWarnings(item, `${path}[${index}]`, warnings));
-    return;
-  }
-  if (value && typeof value === 'object') {
-    for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-      collectSavedWorkflowReusableTextWarnings(child, `${path}.${key}`, warnings);
-    }
-  }
+  collectSavedWorkflowReusableTextWarningsInternal(value, path, warnings, 0, new WeakSet());
 }
 
 /**
@@ -226,13 +369,16 @@ export function buildSavedWorkflowRevisionFromFlow(
   const { runId: _runId, ...specWithoutRunId } = flow.spec;
   const specTemplate = validateSpecTemplate(specWithoutRunId);
   const inputs = opts.inputs ?? {};
+  validateWorkflowParamSchema({ params: inputs });
   const contextRefs = opts.contextRefs ?? collectSavedWorkflowTemplateBindings(dagTemplate).context;
   assertSavedWorkflowTemplateBindings(dagTemplate, inputs, contextRefs);
+  assertSavedWorkflowSpecTemplateBindings(specTemplate, inputs, contextRefs);
   const lintWarnings = formatSavedWorkflowChatSideEffectProblems(
     collectSavedWorkflowChatSideEffectProblems(dagTemplate),
   );
   collectSavedWorkflowReusableTextWarnings(dagTemplate, 'dagTemplate', lintWarnings);
   collectSavedWorkflowReusableTextWarnings(specTemplate, 'specTemplate', lintWarnings);
+  collectSavedWorkflowReusableTextWarnings(inputs, 'inputs', lintWarnings);
   const revision: SavedWorkflowRevisionDraft = {
     ...(flow.sourceRunId !== undefined ? { sourceRunId: flow.sourceRunId } : {}),
     inputs,
@@ -253,12 +399,12 @@ export function compileSavedWorkflowFromRun(
   runDir: string,
   opts: CompileSavedWorkflowFromRunOptions = {},
 ): CompiledSavedWorkflowFromRun {
+  assertRealDirectory(runDir, 'runDir');
   const loaded = loadAuthorizedV3Run(runDir, {
     allowedSources: ['ad_hoc', 'saved_definition', 'legacy_v3'],
   });
   const journalPath = join(runDir, 'journal.ndjson');
-  if (!existsSync(journalPath)) throw new Error('cannot save workflow: source run has not started');
-  const events = readJournal(journalPath);
+  const events = readRegularJournalForSave(journalPath);
   const status = materialize(events).runStatus;
   if (status !== 'succeeded' && status !== 'failed' && status !== 'blocked') {
     throw new Error(`cannot save workflow: source run is not terminal (status=${status})`);
@@ -266,21 +412,24 @@ export function compileSavedWorkflowFromRun(
   if (status !== 'succeeded' && opts.allowDraft !== true) {
     throw new Error(`cannot publish workflow from a ${status} run; pass allowDraft to save it as draft`);
   }
+  if (!loaded.spec) throw new Error('cannot save workflow: source run has no validated spec.json');
+  if (loaded.botSnapshots === undefined) {
+    throw new Error('cannot save workflow: source run has no pinned bots.snapshot.json');
+  }
+  const frozen = parseFrozenBotSnapshots(loaded.botSnapshots, loaded.dag);
 
   // Save what actually ran: the final effective flow (authorized DAG plus
   // every applied runtime revision, digest-verified) and the bots it used.
   const effective = loadEffectiveV3Dag(runDir, loaded.dag, events);
-  const source: LoadedAuthorizedV3Run = effective.revision === 1
-    ? loaded
-    : {
-        ...loaded,
-        dag: effective.dag,
-        botSnapshots: Object.fromEntries(v3ApprovedBotScope(
-          new Map(Object.entries(loaded.botSnapshots as Record<string, BotSnapshot>)),
-          effective.botAdditions,
-        )),
-      };
-  const built = buildSavedWorkflowRevisionBaseline(source, opts);
+  const scope = effective.revision === 1
+    ? frozen
+    : v3ApprovedBotScope(frozen, effective.botAdditions);
+  const built = buildSavedWorkflowRevisionFromFlow({
+    dag: effective.dag,
+    spec: loaded.spec,
+    snapshots: scope,
+    sourceRunId: loaded.envelope.runId,
+  }, opts);
   const { lintWarnings } = built;
   if (lintWarnings.length > 0 && opts.acknowledgeUnsafeLiterals !== true) {
     throw new SavedWorkflowUnsafeLiteralError(lintWarnings);
@@ -371,12 +520,12 @@ export function compileDashboardSavedWorkflowFromRun(
   runDir: string,
   opts: CompileSavedWorkflowFromRunOptions = {},
 ): CompiledDashboardSavedWorkflowFromRun {
+  assertRealDirectory(runDir, 'runDir');
   const loaded = loadAuthorizedV3Run(runDir, {
     allowedSources: ['ad_hoc', 'saved_definition', 'legacy_v3'],
   });
   const journalPath = join(runDir, 'journal.ndjson');
-  if (!existsSync(journalPath)) throw new Error('cannot save workflow: source run has not started');
-  const events = readJournal(journalPath);
+  const events = readRegularJournalForSave(journalPath);
   const snap = materialize(events);
   const status = snap.runStatus;
   if (status !== 'succeeded' && status !== 'failed' && status !== 'blocked') {
@@ -522,6 +671,14 @@ export class SavedWorkflowRunReplayError extends Error {
 
 export function replaySavedWorkflowRunCommit(runDir: string, expected: SavedWorkflowRunCommitIdentity): V3SavedDefinitionRunEnvelope {
   const runId = basename(runDir);
+  if (!isValidRunId(runId)) {
+    throw new SavedWorkflowRunReplayError(`invalid Saved Workflow runId: ${JSON.stringify(runId)}`);
+  }
+  try {
+    assertRealDirectory(runDir, 'runDir');
+  } catch (error) {
+    throw new SavedWorkflowRunReplayError(error instanceof Error ? error.message : String(error));
+  }
   const existing = readRunEnvelope(runDir, runId);
   if (existing.kind !== 'ok') {
     throw new SavedWorkflowRunReplayError(existing.kind === 'invalid' ? `run.json 已存在但无效，拒绝覆盖：${existing.problems.join('; ')}` : 'run.json 不存在');
@@ -570,6 +727,10 @@ export function replaySavedWorkflowRunCommit(runDir: string, expected: SavedWork
 export function commitSavedWorkflowRunInPlace(input: CommitSavedWorkflowRunInPlaceInput): V3SavedDefinitionRunEnvelope {
   const runDir = input.runDir;
   const runId = basename(runDir);
+  if (!isValidRunId(runId)) {
+    throw new Error(`invalid Saved Workflow runId: ${JSON.stringify(runId)}`);
+  }
+  assertRealDirectory(runDir, 'runDir');
   if (input.metadata.workflowId !== input.revision.payload.workflowId) {
     throw new Error('Saved Workflow metadata/revision workflowId mismatch');
   }
@@ -599,23 +760,43 @@ export function commitSavedWorkflowRunInPlace(input: CommitSavedWorkflowRunInPla
     input.revision.payload.inputs,
     input.revision.payload.contextRefs,
   );
+  // Spec markers are documentation mirrors and are never interpolated at run
+  // time. The spec binding check is enforced on the write side
+  // (buildSavedWorkflowRevisionFromFlow); re-running it here would reject
+  // revisions persisted by older versions that contain inert markers.
   const resolvedParams = resolveSavedWorkflowRunParams(input.revision, input.rawParams);
   const resolvedContext = resolveContext(input.revision.payload.contextRefs, {
     chatBinding: input.chatBinding,
     initiatorOpenId: input.initiator.openId,
   });
   const { dag, spec } = savedWorkflowRunFlow(input.revision, runId);
-  // The prepared files are what was shown (and, for a draft-born revision,
-  // confirmed): exactly the revision's flow, byte-pinned.
-  for (const [file, value, sha] of [
-    ['dag.json', dag, input.expected.dagSha256],
-    ['spec.json', spec, input.expected.specSha256],
+  // Pre-check every artifact target before writing anything so a pre-planted
+  // symlink in runDir cannot be overwritten or partially written.
+  for (const targetFile of [
+    'bots.snapshot.json',
+    'params.resolved.json',
+    'definition.snapshot.json',
+    'run.json',
   ] as const) {
-    const ref = artifactRef(runDir, file);
-    if (ref.sha256 !== sha) throw new Error(`${file} changed since the template run was prepared`);
-    const onDisk = JSON.parse(readFileSync(join(runDir, file), 'utf-8')) as unknown;
-    if (JSON.stringify(onDisk) !== JSON.stringify(value)) throw new Error(`${file} is not this revision's flow`);
+    assertNoSymlinkTarget(join(runDir, targetFile), targetFile);
   }
+  // The prepared files are what was shown (and, for a draft-born revision,
+  // confirmed): read once without following symlinks and verify both digest
+  // and canonical content against the exact same bytes (no double-read TOCTOU).
+  const verifyPreparedArtifact = <Path extends 'dag.json' | 'spec.json'>(
+    file: Path,
+    value: unknown,
+    expectedSha: string,
+  ): V3ArtifactRef<Path> => {
+    const bytes = readRegularFileNoFollow(join(runDir, file), file);
+    const actualSha = sha256Bytes(bytes);
+    if (actualSha !== expectedSha) throw new Error(`${file} changed since the template run was prepared`);
+    const onDisk = JSON.parse(bytes.toString('utf-8')) as unknown;
+    if (JSON.stringify(onDisk) !== JSON.stringify(value)) throw new Error(`${file} is not this revision's flow`);
+    return { path: file, sha256: actualSha };
+  };
+  const dagRef = verifyPreparedArtifact('dag.json', dag, input.expected.dagSha256);
+  const specRef = verifyPreparedArtifact('spec.json', spec, input.expected.specSha256);
   const botSnapshots = freezeDagBotSnapshots(dag, input.bots, { defaultSelector: input.chatBinding.larkAppId });
   const now = input.now ?? new Date();
   writeJson0600(join(runDir, 'bots.snapshot.json'), serializeFrozenBotSnapshots(botSnapshots));
@@ -646,8 +827,8 @@ export function commitSavedWorkflowRunInPlace(input: CommitSavedWorkflowRunInPla
     initiator: input.initiator,
     ...(flowConfirmation ? { flowConfirmation } : {}),
     artifacts: {
-      dag: artifactRef(runDir, 'dag.json'),
-      spec: artifactRef(runDir, 'spec.json'),
+      dag: dagRef,
+      spec: specRef,
       botSnapshots: artifactRef(runDir, 'bots.snapshot.json'),
       resolvedParams: artifactRef(runDir, 'params.resolved.json'),
       definitionSnapshot: artifactRef(runDir, 'definition.snapshot.json'),
@@ -696,24 +877,33 @@ export function resolveContext(
   context: SavedWorkflowMaterializeContext | undefined,
 ): Partial<Record<SavedWorkflowBuiltinContextRef, string>> {
   const binding = context?.chatBinding;
-  const available: Partial<Record<SavedWorkflowBuiltinContextRef, string | undefined>> = {
-    chatId: binding?.chatId,
-    larkAppId: binding?.larkAppId,
-    chatType: binding?.chatType,
-    rootMessageId: binding?.rootMessageId,
-    initiatorOpenId: context?.initiatorOpenId ?? binding?.ownerOpenId,
-  };
+  const available = Object.create(null) as Record<SavedWorkflowBuiltinContextRef, string | undefined>;
+  available.chatId = binding?.chatId;
+  available.larkAppId = binding?.larkAppId;
+  available.chatType = binding?.chatType;
+  available.rootMessageId = binding?.rootMessageId;
+  available.initiatorOpenId = context?.initiatorOpenId ?? binding?.ownerOpenId;
   const resolved: Partial<Record<SavedWorkflowBuiltinContextRef, string>> = {};
   for (const ref of refs) {
+    if (typeof ref !== 'string' || !Object.prototype.hasOwnProperty.call(available, ref)) {
+      throw new Error(`Saved Workflow requires unsupported context.${String(ref)}, which is unavailable`);
+    }
     const value = available[ref];
-    if (!value) throw new Error(`Saved Workflow requires context.${ref}, but it is unavailable`);
+    if (typeof value !== 'string' || value.length === 0) {
+      throw new Error(`Saved Workflow requires context.${ref}, but it is unavailable`);
+    }
     resolved[ref] = value;
   }
   return resolved;
 }
 
 function writeJson0600(path: string, value: unknown): void {
-  atomicWriteFileSync(path, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  assertNoSymlinkTarget(path);
+  atomicWriteFileSync(path, `${JSON.stringify(value, null, 2)}\n`, {
+    mode: 0o600,
+    followTargetSymlink: false,
+    preRename: (targetPath) => assertNoSymlinkTarget(targetPath),
+  });
 }
 
 /** Published revision → fresh immutable v3 run directory. */
@@ -744,32 +934,14 @@ export function materializeSavedWorkflowRun(
     input.revision.payload.inputs,
     input.revision.payload.contextRefs,
   );
+  // Spec binding validation is write-side only (see commitSavedWorkflowRunInPlace):
+  // historical persisted revisions must remain runnable after an upgrade.
 
   const now = input.now ?? new Date();
   const runId = input.runId ?? mintV3RunId(input.metadata.displayName, now);
   if (!isValidRunId(runId)) throw new Error(`invalid Saved Workflow runId: ${JSON.stringify(runId)}`);
-  mkdirSync(input.baseDir, { recursive: true, mode: 0o700 });
-  const runDir = join(input.baseDir, runId);
 
-  const sensitiveParams = Object.entries(input.revision.payload.inputs)
-    .filter(([, definition]) => definition.sensitive === true)
-    .map(([name]) => name);
-  if (sensitiveParams.length > 0) {
-    throw new Error(
-      `Saved Workflow sensitive parameters are not executable yet (${sensitiveParams.join(', ')}): ` +
-      'P0 does not persist secrets in run artifacts; use a bot-managed credential or remove sensitive=true.',
-    );
-  }
-
-  const paramSchema = { params: input.revision.payload.inputs };
-  // v3 owns a strict revision schema, so fail loudly even when this low-level
-  // materializer is called with an object not loaded through library-store.
-  // The shared coercer itself stays permissive for the v2 migration window.
-  validateWorkflowParamSchema(paramSchema);
-  const resolvedParams = coerceWorkflowParams(
-    paramSchema,
-    input.rawParams ?? {},
-  );
+  const resolvedParams = resolveSavedWorkflowRunParams(input.revision, input.rawParams ?? {});
   const resolvedContext = resolveContext(input.revision.payload.contextRefs, input.context);
   const dag = validateDag({
     ...(input.revision.payload.dagTemplate.schemaVersion !== undefined
@@ -783,19 +955,24 @@ export function materializeSavedWorkflowRun(
     ? { defaultSelector: input.context?.chatBinding?.larkAppId }
     : {});
 
+  ensureRealDirectory(input.baseDir, 'baseDir');
+  const runDir = join(input.baseDir, runId);
+
   // Reserve the final run id across cooperating CLI/daemon processes. A plain
   // exists+rename sequence can replace an empty directory on POSIX when two
-  // callers race with the same explicit runId.
+  // callers race with the same explicit runId, and existsSync misses dangling
+  // symlinks.
   const initiator = feishuRunInitiator(input.context?.chatBinding?.ownerOpenId, input.handoffIdentity);
   const savedConfirmation = savedWorkflowRunFlowConfirmation(input.revision);
   return withFileLockSync(runDir, () => {
-    if (existsSync(runDir)) throw new Error(`v3 run already exists: ${runId}`);
+    if (pathEntryExists(runDir)) throw new Error(`v3 run already exists: ${runId}`);
 
     // Stage under the same base filesystem, but keep the staged run directory's
     // basename equal to runId because publishRunEnvelopeOnce validates it.
     const stagingRoot = join(input.baseDir, `.staging-${randomUUID()}`);
     const stagedRunDir = join(stagingRoot, runId);
     mkdirSync(stagedRunDir, { recursive: true, mode: 0o700 });
+    let committed = false;
     try {
       writeJson0600(join(stagedRunDir, 'dag.json'), dag);
       writeJson0600(join(stagedRunDir, 'spec.json'), spec);
@@ -846,7 +1023,12 @@ export function materializeSavedWorkflowRun(
       });
       publishRunEnvelopeOnce(stagedRunDir, envelope);
       renameSync(stagedRunDir, runDir);
-      rmSync(stagingRoot, { recursive: true, force: true });
+      committed = true;
+      try {
+        rmSync(stagingRoot, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup: the run is already committed at runDir.
+      }
       // publishRunEnvelopeOnce made the staged directory's contents durable;
       // persist the cross-directory rename before reporting a runnable final
       // path. Directory fsync may be unsupported on a narrow set of hosts, in
@@ -863,7 +1045,13 @@ export function materializeSavedWorkflowRun(
         envelope,
       };
     } catch (err) {
-      rmSync(stagingRoot, { recursive: true, force: true });
+      if (!committed) {
+        try {
+          rmSync(stagingRoot, { recursive: true, force: true });
+        } catch {
+          // Best-effort staging cleanup on failure.
+        }
+      }
       throw err;
     }
   });

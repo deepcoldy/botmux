@@ -9,7 +9,7 @@ import {
   supportsZeroPromptStructuredBridge,
 } from '../services/structured-bridge-clis.js';
 
-export type ZeroPromptSandboxValue = boolean | 'off' | 'oncall' | 'scratch';
+export type ZeroPromptSandboxValue = boolean | 'off' | 'readonly' | 'oncall' | 'scratch';
 
 export interface DoubaoTransportCapabilityOpts {
   /** Explicit transport resolved from the frozen session environment. */

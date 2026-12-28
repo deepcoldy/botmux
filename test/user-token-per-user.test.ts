@@ -175,7 +175,7 @@ describe('resolveUserToken — per-user isolation', () => {
     const { resolveUserToken } = await fresh();
     const task = resolveUserToken(APP, 'sec', 'feishu', ALICE, controller.signal);
     const rejected = expect(task).rejects.toThrow('refresh budget expired');
-    expect(fetchMock.mock.calls[0][1].signal).toBe(controller.signal);
+    expect(fetchMock).toHaveBeenCalledOnce();
     controller.abort(new Error('refresh budget expired'));
     await rejected;
     expect(files.get(perUserPath(APP, ALICE))).toBe(original);

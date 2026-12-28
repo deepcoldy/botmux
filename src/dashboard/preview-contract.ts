@@ -180,6 +180,21 @@ export function previewDescriptorFromRow(row: unknown): SessionPreviewDescriptor
   return sessionPreviewDescriptor(source.sessionId, source.previewTarget);
 }
 
+/** Seed a missing baseline from an accepted hydration row without treating the
+ * snapshot itself as a lifecycle transition. Existing fingerprints are left
+ * untouched: a later spawned replay performs change detection and teardown, so
+ * an older snapshot can never prematurely close a newer preview stream. */
+export function seedSessionPreviewFingerprintFromRow(
+  row: unknown,
+  lastSeenFingerprints: Map<string, string>,
+): void {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return;
+  const source = row as Record<string, unknown>;
+  if (typeof source.sessionId !== 'string' || !source.sessionId) return;
+  if (lastSeenFingerprints.has(source.sessionId)) return;
+  lastSeenFingerprints.set(source.sessionId, sessionPreviewFingerprint(source.previewTarget));
+}
+
 /**
  * P1-1：daemon 生命周期事件 → 「这个会话的预览长连接要不要收口」。
  *

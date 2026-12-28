@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { chooseWebTerminalSeed } from '../src/utils/web-terminal-seed.js';
+import { chooseWebTerminalSeed, wrapFullHistorySeed } from '../src/utils/web-terminal-seed.js';
 
 describe('chooseWebTerminalSeed', () => {
   it('uses the tmux capture when capture is available and non-empty', () => {
@@ -42,5 +42,20 @@ describe('chooseWebTerminalSeed', () => {
     expect(seed).toBe('RAW-SCROLLBACK');
     expect(onError).toHaveBeenCalledOnce();
     expect(onError.mock.calls[0][0]).toContain('pane gone');
+  });
+});
+
+describe('wrapFullHistorySeed', () => {
+  it('marks a normal full-history capture as a replacement snapshot', () => {
+    expect(wrapFullHistorySeed('history\r\nscreen')).toBe('\x1b]1989;history;0\x07history\r\nscreen');
+  });
+
+  it('leaves alternate-screen captures untouched so normal history survives', () => {
+    const frame = '\x1b[?1049h\x1b[H\x1b[2Jalt screen';
+    expect(wrapFullHistorySeed(frame)).toBe(frame);
+  });
+
+  it('leaves an empty capture untouched for the scrollback fallback', () => {
+    expect(wrapFullHistorySeed('')).toBe('');
   });
 });

@@ -13,6 +13,7 @@ import {
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
   hasAntigravityPendingTasks,
+  hasAntigravityTrailingSilentSentinel,
   antigravityTranscriptPath,
   findCompletedAntigravityTurnIdsPaired,
   hasAntigravityTranscriptPendingTasks,
@@ -4630,5 +4631,71 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     expect(userB).toBeGreaterThanOrEqual(0);
     expect(created).toBeGreaterThan(userB);
     expect(drained.events[created]).toMatchObject({ logicalStep: 4 });
+  });
+});
+
+describe('Antigravity silent-sentinel & swarm_wait background-progress guards', () => {
+  it('classifies trailing silent sentinels accurately without false positives on concept discussion', () => {
+    for (const silent of [
+      'BOTMUX_NO_REPLY',
+      'BOTMUX_NOTHING_TO_SEND',
+      '  `BOTMUX_NO_REPLY`  ',
+      '```\nBOTMUX_NOTHING_TO_SEND\n```',
+      '```\nBOTMUX_NO_REPLY\n````',
+      '__BOTMUX_NOTHING_TO_SEND__',
+      '已派发子代理处理中。\nBOTMUX_NO_REPLY',
+      'Batch 1 done.\nWaiting for Batch 2...\n\n`BOTMUX_NOTHING_TO_SEND`',
+      'Waiting for subagent (task-1) to complete. BOTMUX_NO_REPLY',
+    ]) {
+      expect(hasAntigravityTrailingSilentSentinel(silent), silent).toBe(true);
+    }
+
+    for (const visible of [
+      '',
+      '正常进度汇报：已完成 2/3 个模块的排查。',
+      '我们在代码里通过 BOTMUX_NO_REPLY 控制静默，但本条需要正常外发。',
+      '静默哨兵约定为 `BOTMUX_NOTHING_TO_SEND`。',
+      'BOTMUX_NO_REPLY\n\n以上为哨兵名，接下来汇报当前检查结论。',
+      '发现变量 MY_BOTMUX_NO_REPLY_FLAG 未初始化',
+      '```ts\nconst sentinel = "BOTMUX_NO_REPLY";\n```',
+    ]) {
+      expect(hasAntigravityTrailingSilentSentinel(visible), visible).toBe(false);
+    }
+  });
+
+  it('keeps pending background waits alive across swarm_wait instead of clearing them as ordinary foreground work', () => {
+    const path = join(dir, 'swarm-wait-preserves-pending.jsonl');
+    const records = [
+      { step_index: 0, created_at: '2026-12-27T10:20:00Z', type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\n等待 swarm 成员\n</USER_REQUEST>' },
+      { step_index: 1, created_at: '2026-12-27T10:20:01Z', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task' },
+      { step_index: 2, created_at: '2026-12-27T10:20:02Z', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待其余成员回报中。' },
+      {
+        step_index: 3,
+        created_at: '2026-12-27T10:20:03Z',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'swarm_wait', args: { since: 10, mentions_only: true } }],
+      },
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
+    expect(drained.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it('retains a held waiting candidate across swarm_wait and releases only the post-wakeup final after task completion', () => {
+    const path = join(dir, 'swarm-wait-then-wakeup-final.jsonl');
+    const records = [
+      { step_index: 0, created_at: '2026-12-27T10:25:00Z', type: 'USER_INPUT', source: 'USER_EXPLICIT', content: '<USER_REQUEST>\n并发执行检查\n</USER_REQUEST>' },
+      { step_index: 1, created_at: '2026-12-27T10:25:01Z', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: conv/task-sw1' },
+      { step_index: 2, created_at: '2026-12-27T10:25:02Z', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting for swarm workers...\n`BOTMUX_NO_REPLY`' },
+      { step_index: 3, created_at: '2026-12-27T10:25:03Z', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'swarm_wait', args: { since: 5 } }] },
+      { step_index: 4, created_at: '2026-12-27T10:25:10Z', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\n[Message] sender=conv/task-sw1 content=Task finished\n</SYSTEM_MESSAGE>' },
+      { step_index: 5, created_at: '2026-12-27T10:25:11Z', type: 'PLANNER_RESPONSE', status: 'DONE', content: '所有检查已通过。' },
+    ];
+    writeFileSync(path, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(false);
+    expect(drained.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['所有检查已通过。']);
   });
 });

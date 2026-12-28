@@ -25,10 +25,10 @@ import type {
   GroupCoverageStatus,
   GroupDetailMemberDto,
   GroupRowDto,
-  GroupsBotInput,
   GroupsChatInput,
+  GroupsMatrix,
 } from '../../dashboard/groups-card-model.js';
-import { buildGroupDetail, buildGroupRow } from '../../dashboard/groups-card-model.js';
+import { buildGroupDetail, buildGroupRow, parseGroupsMatrix } from '../../dashboard/groups-card-model.js';
 import type { DaemonClient } from '../../dashboard/daemon-internal-client.js';
 import { type Locale, t } from '../../i18n/index.js';
 
@@ -49,6 +49,100 @@ export const GROUPS_ACTION_ROLE_DELETE = 'dash_groups_role_delete' as const;
 export const GROUPS_ACTION_PROJECT_ROLES = 'dash_groups_project_roles' as const;
 
 const MAX_PAGE_SIZE = 100;
+// 与 dashboard 项目群写入接口的 workerAppIds 上限保持一致。
+const MAX_PROJECT_WORKERS = 64;
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function readStringField(obj: Record<string, unknown>, key: string): string | undefined {
+  if (!hasOwn(obj, key)) return undefined;
+  const v = obj[key];
+  return typeof v === 'string' ? v : undefined;
+}
+
+function escapeCardMd(text: string, opts?: { singleLine?: boolean }): string {
+  const singleLine = opts?.singleLine ?? true;
+  const sanitized = singleLine
+    ? text
+        .replace(/^[\r\n\u0000-\u001f\u007f]+|[\r\n\u0000-\u001f\u007f]+$/g, '')
+        .replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ')
+    : text
+        .replace(/\r\n?/g, '\n')
+        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  return escapeLarkMd(sanitized).replace(/([\[\]()])/g, '\\$1');
+}
+
+function isSafePathSegment(id: string): boolean {
+  if (typeof id !== 'string' || id.length === 0) return false;
+  if (id === '.' || id === '..') return false;
+  return !/[\/\\?%#\s\u0000-\u001f\u007f]/.test(id);
+}
+
+function isSafeWorkingDir(dir: string): boolean {
+  if (typeof dir !== 'string' || dir.length === 0) return false;
+  // workingDir 位于 JSON body，由 daemon 的 validateWorkingDir 按既有信任模型
+  // 校验存在性；相对路径、~ 和 .. 都可能是用户显式选择的合法路径，不能在卡片层
+  // 另加一套更严的路径语法。这里只拦截会破坏表单/日志文本的控制字符。
+  return !/[\u0000-\u001f\u007f]/.test(dir);
+}
+
+function parseStrictPositiveInt(raw: string | undefined): number | undefined {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return undefined;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 1) return undefined;
+  return n;
+}
+
+function normalizeOptionalPage(page: number | undefined): number | undefined {
+  if (typeof page !== 'number' || !Number.isFinite(page)) return undefined;
+  const n = Math.floor(page);
+  if (!Number.isSafeInteger(n) || n < 1) return undefined;
+  return n;
+}
+
+function normalizeProjectWorkerAppIds(ids: ReadonlyArray<string> | undefined): string[] {
+  if (!Array.isArray(ids)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of ids) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!isSafePathSegment(trimmed) || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= MAX_PROJECT_WORKERS) break;
+  }
+  return out;
+}
+
+function safeStringify(e: unknown): string {
+  try {
+    return String(e);
+  } catch {
+    return 'unknown_error';
+  }
+}
+
+export function formatThrownError(e: unknown): string {
+  try {
+    if (e instanceof Error && e.message) return e.message;
+    if (isPlainRecord(e) && hasOwn(e, 'message') && typeof e.message === 'string' && e.message.length > 0) {
+      return e.message;
+    }
+    if (typeof e === 'string' && e.length > 0) return e;
+    if (e === null || e === undefined) return 'unknown_error';
+    const text = safeStringify(e);
+    return text.length > 0 ? text : 'unknown_error';
+  } catch {
+    return 'unknown_error';
+  }
+}
 
 /** Mapping from coverage status to a stable colour-emoji prefix. Pure. */
 function statusIcon(status: string): string {
@@ -68,7 +162,7 @@ function statusLabel(status: string, locale: Locale): string {
     case 'out':     return t('card.dashboard.groups.status.out', undefined, locale);
     case 'unknown': return t('card.dashboard.groups.status.unknown', undefined, locale);
     case 'error':   return t('card.dashboard.groups.status.error', undefined, locale);
-    default:        return status;
+    default:        return t('card.dashboard.groups.status.unknown', undefined, locale);
   }
 }
 
@@ -101,13 +195,8 @@ interface GroupsNavOpts {
   projectWorkerAppIds?: string[];
 }
 
-type GroupsMatrix = {
-  chats: ReadonlyArray<GroupsChatInput>;
-  bots: ReadonlyArray<GroupsBotInput>;
-};
-
 function clampPageSize(pageSize: number | undefined): number {
-  if (typeof pageSize !== 'number' || !Number.isFinite(pageSize) || pageSize <= 0) return DASH_PAGE_SIZE;
+  if (typeof pageSize !== 'number' || !Number.isFinite(pageSize) || pageSize < 1) return DASH_PAGE_SIZE;
   return Math.min(Math.floor(pageSize), MAX_PAGE_SIZE);
 }
 
@@ -123,8 +212,14 @@ function buildNavFields(opts: {
   if (opts.origin === 'overview') navFields.origin = 'overview';
   if (opts.origin === 'project_roles') {
     navFields.origin = 'project_roles';
-    if (opts.projectCoordinatorAppId) navFields.project_coordinator_app_id = opts.projectCoordinatorAppId;
-    if (opts.projectWorkerAppIds?.length) navFields.project_worker_app_ids = opts.projectWorkerAppIds.join(',');
+    const coordinatorId = typeof opts.projectCoordinatorAppId === 'string'
+      ? opts.projectCoordinatorAppId.trim()
+      : '';
+    if (isSafePathSegment(coordinatorId)) {
+      navFields.project_coordinator_app_id = coordinatorId;
+    }
+    const workerIds = normalizeProjectWorkerAppIds(opts.projectWorkerAppIds);
+    if (workerIds.length > 0) navFields.project_worker_app_ids = workerIds.join(',');
   }
   if (effectivePageSize !== DASH_PAGE_SIZE) navFields.page_size = String(effectivePageSize);
   if (opts.scope === 'global') navFields.dashboard_scope = 'global';
@@ -316,10 +411,11 @@ export function buildGroupsDetailCard(
     ? detail.name
     : t('card.dashboard.groups.unnamed', undefined, opts.locale);
   const navFields = buildNavFields({ pageSize: opts.pageSize, origin: opts.origin, scope: opts.scope });
+  const normalizedPage = normalizeOptionalPage(opts.page);
   const backValue = {
     action: GROUPS_ACTION_BACK_TO_LIST,
     invoker_open_id: opts.invokerOpenId,
-    ...(opts.page ? { page: String(opts.page) } : {}),
+    ...(normalizedPage !== undefined ? { page: String(normalizedPage) } : {}),
     ...navFields,
   };
 
@@ -329,12 +425,13 @@ export function buildGroupsDetailCard(
       text: {
         tag: 'lark_md',
         content:
-          `**${escapeLarkMd(displayName)}**` +
-          `\n<font color="grey">${escapeLarkMd(detail.chatId)} · ${escapeLarkMd(
+          `**${escapeCardMd(displayName, { singleLine: true })}**` +
+          `\n<font color="grey">${escapeCardMd(detail.chatId, { singleLine: true })} · ${escapeCardMd(
             t('card.dashboard.groups.joined_ratio', {
               joined: String(detail.members.filter(m => m.status === 'in').length),
               total: String(detail.members.length),
             }, opts.locale),
+            { singleLine: true },
           )}</font>`,
       },
     },
@@ -392,14 +489,16 @@ export function buildProjectGroupRolesCard(
   project: ProjectGroupRolesConfig,
   opts: Omit<GroupsNavOpts, 'origin' | 'projectCoordinatorAppId' | 'projectWorkerAppIds'>,
 ): string {
-  const projectIds = [...new Set([project.coordinatorAppId, ...project.workerAppIds].filter(Boolean))];
+  const normalizedWorkerIds = normalizeProjectWorkerAppIds(project.workerAppIds);
+  const coordinatorId = typeof project.coordinatorAppId === 'string' ? project.coordinatorAppId.trim() : '';
+  const projectIds = [...new Set([coordinatorId, ...normalizedWorkerIds].filter(Boolean))];
   const projectBots = matrix.bots.filter(bot => projectIds.includes(bot.larkAppId));
   const detail = buildGroupDetail(chat, projectBots);
   const navOpts: GroupsNavOpts = {
     ...opts,
     origin: 'project_roles',
-    projectCoordinatorAppId: project.coordinatorAppId,
-    projectWorkerAppIds: project.workerAppIds,
+    projectCoordinatorAppId: coordinatorId,
+    projectWorkerAppIds: normalizedWorkerIds,
   };
   const navFields = buildNavFields(navOpts);
   const displayName = detail.name && detail.name !== detail.chatId
@@ -410,13 +509,13 @@ export function buildProjectGroupRolesCard(
       tag: 'div',
       text: {
         tag: 'lark_md',
-        content: `**${escapeLarkMd(displayName)}**\n<font color="grey">${escapeLarkMd(t('card.dashboard.groups.project_roles.help', undefined, opts.locale))}</font>`,
+        content: `**${escapeCardMd(displayName, { singleLine: true })}**\n<font color="grey">${escapeCardMd(t('card.dashboard.groups.project_roles.help', undefined, opts.locale), { singleLine: true })}</font>`,
       },
     },
     { tag: 'hr' },
   ];
   for (const member of detail.members) {
-    const isCoordinator = member.larkAppId === project.coordinatorAppId;
+    const isCoordinator = member.larkAppId === coordinatorId;
     const roleKind = t(
       isCoordinator ? 'card.dashboard.groups.project_roles.coordinator' : 'card.dashboard.groups.project_roles.worker',
       undefined,
@@ -436,7 +535,7 @@ export function buildProjectGroupRolesCard(
       tag: 'div',
       text: {
         tag: 'lark_md',
-        content: `${member.status === 'in' ? '🟢' : '⚪'} **${escapeLarkMd(member.botName)}** · <font color="${isCoordinator ? 'purple' : 'blue'}">${escapeLarkMd(roleKind)}</font>\n<font color="grey">${escapeLarkMd(roleState)}</font>`,
+        content: `${member.status === 'in' ? '🟢' : '⚪'} **${escapeCardMd(member.botName, { singleLine: true })}** · <font color="${isCoordinator ? 'purple' : 'blue'}">${escapeCardMd(roleKind, { singleLine: true })}</font>\n<font color="grey">${escapeCardMd(roleState, { singleLine: true })}</font>`,
       },
     });
     elements.push({
@@ -505,11 +604,12 @@ function renderDetailMember(
     oncallLabel,
     member.isOwnerBot ? t('card.dashboard.groups.owner_bot', undefined, opts.locale) : undefined,
   ].filter((x): x is string => typeof x === 'string' && x.length > 0);
+  const normalizedPage = normalizeOptionalPage(opts.page);
   const valueBase = {
     invoker_open_id: opts.invokerOpenId,
     chat_id: chatId,
     app_id: member.larkAppId,
-    ...(opts.page ? { page: String(opts.page) } : {}),
+    ...(normalizedPage !== undefined ? { page: String(normalizedPage) } : {}),
     ...navFields,
   };
   const actions: unknown[] = [];
@@ -583,9 +683,9 @@ function renderDetailMember(
       text: {
         tag: 'lark_md',
         content:
-          `${icon} **${escapeLarkMd(member.botName)}** ` +
-          `<font color="grey">${escapeLarkMd(member.larkAppId.slice(-6))}</font>` +
-          `\n<font color="grey">${escapeLarkMd(secondary.join(' · '))}</font>`,
+          `${icon} **${escapeCardMd(member.botName, { singleLine: true })}** ` +
+          `<font color="grey">${escapeCardMd(member.larkAppId.slice(-6), { singleLine: true })}</font>` +
+          `\n<font color="grey">${escapeCardMd(secondary.join(' · '), { singleLine: true })}</font>`,
       },
     },
     {
@@ -612,11 +712,12 @@ export function buildGroupsRoleCard(
     projectCoordinatorAppId: opts.projectCoordinatorAppId,
     projectWorkerAppIds: opts.projectWorkerAppIds,
   });
+  const normalizedPage = normalizeOptionalPage(opts.page);
   const valueBase = {
     invoker_open_id: opts.invokerOpenId,
     chat_id: chat.chatId,
     app_id: member.larkAppId,
-    ...(opts.page ? { page: String(opts.page) } : {}),
+    ...(normalizedPage !== undefined ? { page: String(normalizedPage) } : {}),
     ...navFields,
   };
   const elements: unknown[] = [
@@ -625,8 +726,8 @@ export function buildGroupsRoleCard(
       text: {
         tag: 'lark_md',
         content:
-          `**${escapeLarkMd(displayName)} · ${escapeLarkMd(member.botName)}**` +
-          `\n<font color="grey">${escapeLarkMd(chat.chatId)} · ${escapeLarkMd(member.larkAppId)}</font>`,
+          `**${escapeCardMd(displayName, { singleLine: true })} · ${escapeCardMd(member.botName, { singleLine: true })}**` +
+          `\n<font color="grey">${escapeCardMd(chat.chatId, { singleLine: true })} · ${escapeCardMd(member.larkAppId, { singleLine: true })}</font>`,
       },
     },
     { tag: 'hr' },
@@ -637,8 +738,8 @@ export function buildGroupsRoleCard(
         content:
           `**${t('card.dashboard.groups.current_role', undefined, opts.locale)}**` +
           `\n${roleContent.trim().length > 0
-            ? escapeLarkMd(roleContent)
-            : `_${escapeLarkMd(t('card.dashboard.groups.current_role_empty', undefined, opts.locale))}_`}`,
+            ? escapeCardMd(roleContent, { singleLine: false })
+            : `_${escapeCardMd(t('card.dashboard.groups.current_role_empty', undefined, opts.locale), { singleLine: true })}_`}`,
       },
     },
     { tag: 'hr' },
@@ -720,7 +821,7 @@ function renderRow(
     ? row.name
     : t('card.dashboard.groups.unnamed', undefined, locale);
   const idSuffix = row.chatIdSuffix
-    ? ` <font color="grey">${escapeLarkMd(row.chatIdSuffix)}</font>`
+    ? ` <font color="grey">${escapeCardMd(row.chatIdSuffix, { singleLine: true })}</font>`
     : '';
 
   // Secondary: aggregate coverage across all bot columns.
@@ -733,7 +834,7 @@ function renderRow(
     ),
   ];
 
-  const secondary = `\n<font color="grey">${escapeLarkMd(secondaryParts.join(' · '))}</font>`;
+  const secondary = `\n<font color="grey">${escapeCardMd(secondaryParts.join(' · '), { singleLine: true })}</font>`;
 
   return [
     {
@@ -741,7 +842,7 @@ function renderRow(
       text: {
         tag: 'lark_md',
         content:
-          `${icon} **${escapeLarkMd(displayName)}**${idSuffix}` + secondary,
+          `${icon} **${escapeCardMd(displayName, { singleLine: true })}**${idSuffix}` + secondary,
       },
     },
     {
@@ -787,17 +888,6 @@ function cardResult(cardJson: string): GroupsCardHandlerResult {
   };
 }
 
-function matrixFromBody(body: unknown): GroupsMatrix {
-  const b = (body as {
-    chats?: ReadonlyArray<GroupsChatInput>;
-    bots?: ReadonlyArray<GroupsBotInput>;
-  }) ?? {};
-  return {
-    chats: b.chats ?? [],
-    bots: b.bots ?? [],
-  };
-}
-
 async function loadGroupsMatrix(
   client: DaemonClient,
   pathSuffix: string,
@@ -809,17 +899,24 @@ async function loadGroupsMatrix(
   } catch (e) {
     return {
       ok: false,
-      result: errorToast('card.dashboard.groups.list_failed', { reason: (e as Error).message }, locale),
+      result: errorToast('card.dashboard.groups.list_failed', { reason: formatThrownError(e) }, locale),
     };
   }
   if (r.status !== 200) {
-    const reason = String((r.body as any)?.error ?? `http_${r.status}`);
+    const reason = groupsResponseFailureReason(r.body, r.status);
     return {
       ok: false,
       result: errorToast('card.dashboard.groups.list_failed', { reason }, locale),
     };
   }
-  return { ok: true, matrix: matrixFromBody(r.body) };
+  const matrix = parseGroupsMatrix(r.body);
+  if (!matrix) {
+    return {
+      ok: false,
+      result: errorToast('card.dashboard.groups.list_failed', { reason: groupsResponseFailureReason(r.body, r.status) }, locale),
+    };
+  }
+  return { ok: true, matrix };
 }
 
 function findChat(matrix: GroupsMatrix, chatId: string | undefined): GroupsChatInput | undefined {
@@ -836,9 +933,20 @@ function findDetailMember(
   return buildGroupDetail(chat, matrix.bots).members.find(m => m.larkAppId === appId);
 }
 
+function rawFormString(data: CardActionData, key: string): string | undefined {
+  const actionObj = isPlainRecord(data.action) ? data.action : undefined;
+  const formObj = actionObj && isPlainRecord(actionObj.form_value) ? actionObj.form_value : undefined;
+  const fromForm = formObj ? readStringField(formObj, key) : undefined;
+  if (fromForm !== undefined) return fromForm;
+  if (key === 'role' && actionObj) {
+    return readStringField(actionObj, 'input_value');
+  }
+  return undefined;
+}
+
 function formValue(data: CardActionData, key: string): string {
-  const raw = data.action?.form_value?.[key] ?? (key === 'role' ? (data.action as any)?.input_value : undefined);
-  return typeof raw === 'string' ? raw.trim() : '';
+  const raw = rawFormString(data, key);
+  return raw !== undefined ? raw.trim() : '';
 }
 
 // Feishu form names must be unique per card; the detail card renders one
@@ -853,22 +961,48 @@ function oncallFormNameSuffix(appId: string): string {
   return `id_${hex}`;
 }
 
-function actionFailureReason(body: unknown, status: number): string {
-  const b = body as any;
-  if (b?.ok === false && typeof b.error === 'string') return b.error;
-  if (typeof b?.error === 'string') return b.error;
-  if (Array.isArray(b?.result)) {
-    const failed = b.result.find((x: any) => x?.ok === false);
-    if (failed?.error) return String(failed.error);
+function isHttp2xx(status: unknown): boolean {
+  return typeof status === 'number' && Number.isInteger(status) && status >= 200 && status < 300;
+}
+
+export function groupsResponseFailureReason(body: unknown, status: number): string {
+  if (isPlainRecord(body)) {
+    if (hasOwn(body, 'error') && body.error) {
+      return typeof body.error === 'string' ? body.error : safeStringify(body.error);
+    }
+    if (hasOwn(body, 'result') && Array.isArray(body.result)) {
+      const failed = body.result.find((x: unknown) =>
+        !isPlainRecord(x)
+        || x.ok !== true
+        || (hasOwn(x, 'error') && Boolean(x.error)),
+      );
+      if (isPlainRecord(failed) && hasOwn(failed, 'error') && failed.error) {
+        return typeof failed.error === 'string' ? failed.error : safeStringify(failed.error);
+      }
+      if (failed !== undefined && isHttp2xx(status)) {
+        return 'invalid_response';
+      }
+    }
   }
-  return `http_${status}`;
+  if (!isHttp2xx(status)) return `http_${status}`;
+  return 'invalid_response';
 }
 
 function bodyOk(body: unknown): boolean {
-  const b = body as any;
-  if (b?.ok === false) return false;
-  if (Array.isArray(b?.result)) return b.result.every((x: any) => x?.ok !== false);
-  return true;
+  if (!isPlainRecord(body)) return false;
+  if (hasOwn(body, 'error') && Boolean(body.error)) return false;
+  // 顶层失败标志优先于 result：不能让部分/单项成功数组覆盖整响应的 ok:false。
+  if (hasOwn(body, 'ok') && body.ok !== true) return false;
+  if (hasOwn(body, 'result')) {
+    if (!Array.isArray(body.result) || body.result.length === 0) return false;
+    return body.result.every((x: unknown) =>
+      isPlainRecord(x)
+      && hasOwn(x, 'ok')
+      && x.ok === true
+      && !(hasOwn(x, 'error') && Boolean(x.error)),
+    );
+  }
+  return hasOwn(body, 'ok') && body.ok === true;
 }
 
 async function writeGroupAction(
@@ -882,10 +1016,10 @@ async function writeGroupAction(
   try {
     r = await client.request({ method, path, body });
   } catch (e) {
-    return errorToast('card.dashboard.groups.action_failed', { reason: (e as Error).message }, locale);
+    return errorToast('card.dashboard.groups.action_failed', { reason: formatThrownError(e) }, locale);
   }
-  if (r.status >= 400 || !bodyOk(r.body)) {
-    return errorToast('card.dashboard.groups.action_failed', { reason: actionFailureReason(r.body, r.status) }, locale);
+  if (!isHttp2xx(r.status) || (r.status !== 204 && !bodyOk(r.body))) {
+    return errorToast('card.dashboard.groups.action_failed', { reason: groupsResponseFailureReason(r.body, r.status) }, locale);
   }
   return undefined;
 }
@@ -897,16 +1031,20 @@ export async function handleGroupsCardAction(
   deps: GroupsCardHandlerDeps,
 ): Promise<GroupsCardHandlerResult> {
   const locale: Locale = deps.locale ?? 'zh';
-  const value = (data.action?.value ?? {}) as Record<string, string>;
-  const operatorOpenId = data.operator?.open_id;
-  const action = value.action;
-
-  // Invoker lock — fail-closed.
-  const invokerOpenId = value.invoker_open_id;
-  if (typeof invokerOpenId !== 'string' || !invokerOpenId) {
+  const rawValue = isPlainRecord(data.action) ? data.action.value : undefined;
+  if (!isPlainRecord(rawValue)) {
     return ackToast('card.dashboard.settings.not_invoker', locale);
   }
-  if (typeof operatorOpenId !== 'string' || !operatorOpenId) {
+  const value = rawValue;
+  const operatorOpenId = isPlainRecord(data.operator) ? readStringField(data.operator, 'open_id') : undefined;
+  const action = readStringField(value, 'action');
+
+  // Invoker lock — fail-closed.
+  const invokerOpenId = readStringField(value, 'invoker_open_id');
+  if (!invokerOpenId || invokerOpenId.trim().length === 0) {
+    return ackToast('card.dashboard.settings.not_invoker', locale);
+  }
+  if (!operatorOpenId || operatorOpenId.trim().length === 0) {
     return ackToast('card.dashboard.settings.not_invoker', locale);
   }
   if (invokerOpenId !== operatorOpenId) {
@@ -922,17 +1060,24 @@ export async function handleGroupsCardAction(
   // Threaded by buildGroupsCard onto every button.value; we parse here so
   // the rebuild path keeps the same shape (origin + page_size persist
   // across refresh/page round-trips).
-  const navOrigin: 'overview' | 'project_roles' | undefined = value.origin === 'overview'
+  const rawOrigin = readStringField(value, 'origin');
+  const navOrigin: 'overview' | 'project_roles' | undefined = rawOrigin === 'overview'
     ? 'overview'
-    : value.origin === 'project_roles'
+    : rawOrigin === 'project_roles'
       ? 'project_roles'
       : undefined;
-  const parsedPageSize = Number.parseInt(value.page_size ?? '', 10);
+  const parsedPageSize = parseStrictPositiveInt(readStringField(value, 'page_size'));
   const navPageSize: number | undefined =
-    Number.isFinite(parsedPageSize) && parsedPageSize > 0 ? parsedPageSize : undefined;
-  const navScope: 'global' | undefined = value.dashboard_scope === 'global' ? 'global' : undefined;
-  const projectCoordinatorAppId = value.project_coordinator_app_id;
-  const projectWorkerAppIds = (value.project_worker_app_ids ?? '').split(',').map(item => item.trim()).filter(Boolean);
+    parsedPageSize !== undefined ? clampPageSize(parsedPageSize) : undefined;
+  const navScope: 'global' | undefined = readStringField(value, 'dashboard_scope') === 'global' ? 'global' : undefined;
+  const rawCoordinatorAppId = readStringField(value, 'project_coordinator_app_id')?.trim();
+  const projectCoordinatorAppId = rawCoordinatorAppId && isSafePathSegment(rawCoordinatorAppId)
+    ? rawCoordinatorAppId
+    : undefined;
+  const rawWorkerAppIds = readStringField(value, 'project_worker_app_ids');
+  const projectWorkerAppIds = normalizeProjectWorkerAppIds(
+    rawWorkerAppIds ? rawWorkerAppIds.split(',') : undefined,
+  );
   const pathSuffix = navScope === 'global' ? '?scope=global' : '';
   const navOptsBase: GroupsNavOpts = {
     invokerOpenId: operatorOpenId,
@@ -943,21 +1088,23 @@ export async function handleGroupsCardAction(
     projectCoordinatorAppId,
     projectWorkerAppIds,
   };
-  const chatId = value.chat_id;
-  const appId = value.app_id;
+  const chatId = readStringField(value, 'chat_id');
+  const appId = readStringField(value, 'app_id');
 
   // Resolve target page.
   let page = 1;
+  const rawValuePage = readStringField(value, 'page');
   if (action === GROUPS_ACTION_PAGE) {
     // Page comes from value.page (prev/next button) OR action.option
     // (select_static "jump to page" picker). Same action key, different
     // dispatch field — handler converges on one branch.
-    const raw = value.page ?? (data.action as { option?: string } | undefined)?.option ?? '1';
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isFinite(parsed) && parsed >= 1) page = parsed;
-  } else if (value.page) {
-    const parsed = Number.parseInt(value.page, 10);
-    if (Number.isFinite(parsed) && parsed >= 1) page = parsed;
+    const rawOptionPage = isPlainRecord(data.action) ? readStringField(data.action, 'option') : undefined;
+    const raw = rawValuePage && rawValuePage.length > 0 ? rawValuePage : rawOptionPage;
+    const parsed = parseStrictPositiveInt(raw);
+    if (parsed !== undefined) page = parsed;
+  } else if (rawValuePage) {
+    const parsed = parseStrictPositiveInt(rawValuePage);
+    if (parsed !== undefined) page = parsed;
   }
 
   const knownActions = new Set<string>([
@@ -974,7 +1121,7 @@ export async function handleGroupsCardAction(
     GROUPS_ACTION_ROLE_DELETE,
     GROUPS_ACTION_PROJECT_ROLES,
   ]);
-  if (!knownActions.has(String(action))) {
+  if (!action || !knownActions.has(action)) {
     return ackToast('card.dashboard.settings.invalid_action', locale);
   }
 
@@ -999,7 +1146,7 @@ export async function handleGroupsCardAction(
     matrix,
     chat,
     {
-      coordinatorAppId: projectCoordinatorAppId ?? larkAppId,
+      coordinatorAppId: projectCoordinatorAppId || larkAppId,
       workerAppIds: projectWorkerAppIds,
     },
     navOptsBase,
@@ -1019,6 +1166,9 @@ export async function handleGroupsCardAction(
   const member = findDetailMember(matrix, chat, appId);
   if (!member) {
     return errorToast('card.dashboard.groups.bot_not_found', undefined, locale);
+  }
+  if (!isSafePathSegment(chat.chatId) || !isSafePathSegment(member.larkAppId)) {
+    return errorToast('card.dashboard.groups.action_not_allowed', { reason: 'invalid_identifier' }, locale);
   }
 
   if (action === GROUPS_ACTION_ADD_BOT) {
@@ -1051,10 +1201,19 @@ export async function handleGroupsCardAction(
     }
     // New cards use a per-member key; cards sent before the rename still carry
     // the shared `working_dir` field, so fall back to it for in-flight cards.
-    const workingDir = formValue(data, `working_dir_${oncallFormNameSuffix(member.larkAppId)}`)
-      || formValue(data, 'working_dir');
+    const primaryRawWorkingDir = rawFormString(data, `working_dir_${oncallFormNameSuffix(member.larkAppId)}`);
+    const fallbackRawWorkingDir = rawFormString(data, 'working_dir');
+    const primaryWorkingDir = primaryRawWorkingDir?.trim() ?? '';
+    // 与旧 formValue(...).trim() || legacy 的选择顺序一致：纯空白 primary 视为未填写。
+    const selectedRawWorkingDir = primaryWorkingDir.length > 0
+      ? primaryRawWorkingDir
+      : fallbackRawWorkingDir;
+    const workingDir = (selectedRawWorkingDir ?? '').trim();
     if (!workingDir) {
       return errorToast('card.dashboard.groups.working_dir_required', undefined, locale);
+    }
+    if (!isSafeWorkingDir(workingDir)) {
+      return errorToast('card.dashboard.groups.action_not_allowed', { reason: 'invalid_working_dir' }, locale);
     }
     const failed = await writeGroupAction(
       client,
@@ -1087,12 +1246,20 @@ export async function handleGroupsCardAction(
         path: `/__daemon/groups/${encodeURIComponent(chat.chatId)}/roles/${encodeURIComponent(member.larkAppId)}`,
       });
     } catch (e) {
-      return errorToast('card.dashboard.groups.action_failed', { reason: (e as Error).message }, locale);
+      return errorToast('card.dashboard.groups.action_failed', { reason: formatThrownError(e) }, locale);
     }
-    if (r.status !== 200) {
-      return errorToast('card.dashboard.groups.action_failed', { reason: actionFailureReason(r.body, r.status) }, locale);
+    if (
+      r.status !== 200
+      || !isPlainRecord(r.body)
+      || (hasOwn(r.body, 'error') && Boolean(r.body.error))
+      || (hasOwn(r.body, 'ok') && r.body.ok !== true)
+      || !hasOwn(r.body, 'content')
+      || (r.body.content !== null && typeof r.body.content !== 'string')
+    ) {
+      return errorToast('card.dashboard.groups.action_failed', { reason: groupsResponseFailureReason(r.body, r.status) }, locale);
     }
-    const roleContent = typeof (r.body as any)?.content === 'string' ? (r.body as any).content : '';
+    // 未配置 Role 时 daemon 返回 content: null；与旧卡片一致按空编辑器处理。
+    const roleContent = r.body.content ?? '';
     return cardResult(buildGroupsRoleCard(chat, member, roleContent, { ...navOptsBase, page }));
   } else if (action === GROUPS_ACTION_ROLE_SAVE) {
     if (member.status !== 'in') {
@@ -1132,7 +1299,7 @@ export async function handleGroupsCardAction(
       fresh.matrix,
       freshChat,
       {
-        coordinatorAppId: projectCoordinatorAppId ?? larkAppId,
+        coordinatorAppId: projectCoordinatorAppId || larkAppId,
         workerAppIds: projectWorkerAppIds,
       },
       navOptsBase,

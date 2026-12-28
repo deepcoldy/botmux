@@ -1070,6 +1070,8 @@ describe('mixed turn-identity rolling-upgrade fallback', () => {
     turnId: 'turn-source',
     dispatchAttempt: 4,
     deliveryKind: 'current_session_send',
+    targetChatId: 'oc_source',
+    targetRootMessageId: 'om_source_root',
     responseKind: 'final',
     contentLength: finalText.length,
     previewText: finalText,
@@ -1181,6 +1183,7 @@ describe('shouldSuppressBridgeEmit', () => {
       responseKind: 'final',
       deliveryKind: 'current_session_send',
       targetChatId: 'oc_source',
+      targetRootMessageId: 'om_source_root',
       contentLength: 42,
     };
     const folded = (finalText: string) => ({
@@ -1218,6 +1221,7 @@ describe('shouldSuppressBridgeEmit', () => {
       responseKind: 'final',
       deliveryKind: 'current_session_send',
       targetChatId: 'oc_source',
+      targetRootMessageId: 'om_source_root',
       contentLength: 42,
     };
     const queuedTurn = {
@@ -1231,6 +1235,19 @@ describe('shouldSuppressBridgeEmit', () => {
       finalText: '已通过 botmux 发出最终结论，并已把只读 DB 查询部分交接给 Celebi。',
     };
     expect(shouldSuppressBridgeEmit(queuedTurn, undefined, [marker], false)).toBe(true);
+    // Rootless or chat-top-level (`oc_*`) predecessor current_session_send must NOT be borrowed by a rooted topic.
+    expect(shouldSuppressBridgeEmit(
+      queuedTurn,
+      undefined,
+      [{ ...marker, targetRootMessageId: undefined }],
+      false,
+    )).toBe(false);
+    expect(shouldSuppressBridgeEmit(
+      queuedTurn,
+      undefined,
+      [{ ...marker, targetRootMessageId: 'oc_source' }],
+      false,
+    )).toBe(false);
 
     // No proven folding relation → the text must be delivered (no timestamp borrowing).
     expect(shouldSuppressBridgeEmit(
@@ -1338,6 +1355,7 @@ describe('shouldSuppressBridgeEmit', () => {
       responseKind: 'final',
       deliveryKind: 'current_session_send',
       targetChatId: 'oc_source',
+      targetRootMessageId: 'om_source_root',
       contentLength: 42,
     };
     const queuedTurn = {
@@ -1377,6 +1395,7 @@ describe('shouldSuppressBridgeEmit', () => {
       responseKind: 'final',
       deliveryKind: 'current_session_send',
       targetChatId: 'oc_1',
+      targetRootMessageId: 'om_root',
       contentLength: 42,
     };
     const queuedTurn = {

@@ -7,6 +7,39 @@ type Row = { sessionId: string; larkAppId: string; [k: string]: unknown };
 type Sched = { id: string; [k: string]: unknown };
 const SESSION_PRESENTATION_FIELDS = ['botAvatarUrl', 'repoName', 'gitBranch', 'workspace'] as const;
 
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b)) {
+    return true;
+  }
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA);
+  const keysB = Object.keys(objB);
+  let definedA = 0;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (objA[k] === undefined) continue;
+    definedA++;
+    if (!deepEqual(objA[k], objB[k])) return false;
+  }
+  let definedB = 0;
+  for (let i = 0; i < keysB.length; i++) {
+    if (objB[keysB[i]] !== undefined) definedB++;
+  }
+  return definedA === definedB;
+}
+
 function mergeSpawnedRow(current: Row | undefined, incoming: Row, larkAppId: string): Row {
   const next: Row = { ...incoming, larkAppId };
   if (current && current.workingDir === next.workingDir && current.backendType === next.backendType) {
@@ -53,11 +86,39 @@ export class Aggregator {
   private sessions = new Map<string, Row>();
   private schedules = new Map<string, Sched>();
   private listeners = new Set<(e: DashboardEvent & { larkAppId: string }) => void>();
+  /** Internal observers of authoritative snapshot rows. Unlike public events,
+   * these also fire for unchanged rows so consumers can seed per-row state. */
+  private sessionHydrationListeners = new Set<(rows: readonly Row[], larkAppId: string) => void>();
   /** Monotonic observation clock shared by snapshot request starts and live
    *  writes. Each row stores the sequence of the newest observation applied to
    *  it, so responses can be ordered by request start rather than completion. */
   private rowObservationSeq = 0;
   private rowObservations = new Map<string, number>();
+  /** Active SSE subscription count per daemon (managed by subscribeDaemon). */
+  private activeSubscriptions = new Map<string, number>();
+  /** Daemons that have ever had an SSE subscription opened on this Aggregator. */
+  private everSubscribed = new Set<string>();
+  /** Daemons with an unconsumed pre-subscribe initial sessions hydrate marker. */
+  private pendingInitialSessionHydrations = new Set<string>();
+  /** Sessions created or modified by a live/re-attach hydrateSessions call
+   *  whose next SSE `session.spawned` replay must still be broadcast once to
+   *  notify listeners (browsers, preview teardown, presentation). */
+  private pendingSpawnBroadcasts = new Set<string>();
+
+  /** @internal Mark a daemon subscription active and consume any pending
+   *  pre-subscribe initial hydration marker. */
+  beginSubscription(larkAppId: string): boolean {
+    this.activeSubscriptions.set(larkAppId, (this.activeSubscriptions.get(larkAppId) ?? 0) + 1);
+    this.everSubscribed.add(larkAppId);
+    return this.pendingInitialSessionHydrations.delete(larkAppId);
+  }
+
+  /** @internal Mark a daemon subscription ended. */
+  endSubscription(larkAppId: string): void {
+    const next = (this.activeSubscriptions.get(larkAppId) ?? 0) - 1;
+    if (next > 0) this.activeSubscriptions.set(larkAppId, next);
+    else this.activeSubscriptions.delete(larkAppId);
+  }
 
   private noteRowObservation(sessionId: string): void {
     this.rowObservations.set(sessionId, ++this.rowObservationSeq);
@@ -74,10 +135,18 @@ export class Aggregator {
     switch (ev.type) {
       case 'session.spawned': {
         const r = ev.body.session as Row;
-        const next = mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId);
-        this.sessions.set(r.sessionId, next);
+        const prev = this.sessions.get(r.sessionId);
+        const next = mergeSpawnedRow(prev, r, larkAppId);
+        const wasPendingBroadcast = this.pendingSpawnBroadcasts.delete(r.sessionId);
+        const unchanged = prev !== undefined && deepEqual(prev, next);
+        if (!unchanged) {
+          this.sessions.set(r.sessionId, next);
+        }
         this.noteRowObservation(r.sessionId);
-        emitted = { ...ev, body: { session: next } };
+        if (unchanged && !wasPendingBroadcast) {
+          return;
+        }
+        emitted = { ...ev, body: { session: unchanged ? prev : next } };
         break;
       }
       case 'session.update': {
@@ -100,6 +169,7 @@ export class Aggregator {
       }
       case 'session.exited': {
         const cur = this.sessions.get(ev.body.sessionId);
+        this.pendingSpawnBroadcasts.delete(ev.body.sessionId);
         if (cur) {
           this.sessions.set(ev.body.sessionId, mergeSessionPatch(cur, {
             status: 'closed',
@@ -147,11 +217,30 @@ export class Aggregator {
    *  sequence, so response order cannot invert request order (#6270). */
   hydrateSessions(larkAppId: string, rows: Row[], requestSeq?: number): void {
     const snapshotSeq = requestSeq ?? ++this.rowObservationSeq;
+    const isLiveSubscription = (this.activeSubscriptions.get(larkAppId) ?? 0) > 0;
+    const notifyChangedRows = isLiveSubscription || this.everSubscribed.has(larkAppId);
+    if (!isLiveSubscription) {
+      this.pendingInitialSessionHydrations.add(larkAppId);
+    }
+    const observedRows: Row[] = [];
     for (const r of rows) {
       if ((this.rowObservations.get(r.sessionId) ?? 0) > snapshotSeq) continue;
-      const next = mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId);
-      this.sessions.set(r.sessionId, next);
+      const prev = this.sessions.get(r.sessionId);
+      const next = mergeSpawnedRow(prev, r, larkAppId);
+      const changed = !prev || !deepEqual(prev, next);
+      if (changed) {
+        this.sessions.set(r.sessionId, next);
+        if (notifyChangedRows) {
+          this.pendingSpawnBroadcasts.add(r.sessionId);
+        }
+      }
       this.rowObservations.set(r.sessionId, snapshotSeq);
+      observedRows.push(changed ? next : prev!);
+    }
+    if (observedRows.length > 0) {
+      for (const fn of this.sessionHydrationListeners) {
+        try { fn(observedRows, larkAppId); } catch { /* observer failures do not block hydration */ }
+      }
     }
   }
   /**
@@ -224,10 +313,26 @@ export class Aggregator {
     return this.schedules.has(id);
   }
 
+  /** Observe each accepted snapshot batch after freshness arbitration, including
+   * unchanged rows. This is an internal side-channel for per-row consumer state
+   * (for example preview fingerprints and terminal-route publication); it does
+   * not rebroadcast hydrated rows to the dashboard's public event listeners. */
+  onSessionHydrated(fn: (rows: readonly Row[], larkAppId: string) => void): () => void {
+    this.sessionHydrationListeners.add(fn);
+    return () => this.sessionHydrationListeners.delete(fn);
+  }
+
   on(fn: (e: DashboardEvent & { larkAppId: string }) => void): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
+}
+
+export interface DaemonConnectedContext {
+  /** The initial sessions snapshot was hydrated before subscribing, so the
+   * caller may skip that duplicate fetch. Schedules have no SSE replay and MUST
+   * still be reconciled on this connection. */
+  readonly skipSessionFetch: boolean;
 }
 
 /**
@@ -235,16 +340,16 @@ export class Aggregator {
  * Auto-reconnects on error OR clean EOF with 1s backoff. Returns an abort
  * function.
  *
- * `onConnected` fires after EVERY successful stream establishment — the first
- * connection included — BEFORE any frame is read, and receives the
- * subscription's abort signal. While it runs, incoming frames stay queued in
- * the stream; once it resolves, reading begins and the queued frames are
- * applied in order. The caller uses it to install an authoritative snapshot
- * (GET /api/sessions) that is therefore at least as fresh as every frame
- * applied afterwards: a slow snapshot response can never clobber state that
- * a faster SSE event already delivered (the reverse race of a naive
- * post-subscribe hydrate). The same barrier on reconnect recovers events
- * missed while the stream was down.
+ * `onConnected` runs after EVERY successful stream establishment and BEFORE
+ * any frame is read. On the initial connection after a pre-subscribe sessions
+ * hydrate, `context.skipSessionFetch` is true so the caller can skip only the
+ * redundant sessions fetch while still installing a fresh schedules barrier.
+ * On retries, reconnects, or when no initial sessions hydrate exists, it is
+ * false and the caller installs the full snapshot. While `onConnected` runs,
+ * incoming frames stay queued in the stream; once it resolves, reading begins
+ * and the queued frames are applied in order, so a slow snapshot response can
+ * never clobber state that a faster SSE event already delivered, and reconnects
+ * recover events missed while the stream was down.
  *
  * The signal is also the generation arbitration: if this subscription is
  * aborted (daemon offline, superseded by a newer generation) while the
@@ -260,15 +365,17 @@ export function subscribeDaemon(
   agg: Aggregator,
   onError: (e: Error) => void,
   fetchImpl: typeof fetch = loopbackFetchImpl,
-  onConnected?: (signal: AbortSignal) => Promise<void> | void,
+  onConnected?: (signal: AbortSignal, context: DaemonConnectedContext) => Promise<void> | void,
 ): () => void {
   const ctrl = new AbortController();
   const url = `http://127.0.0.1:${d.ipcPort}/api/events`;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  const hasInitialSessionSnapshot = agg.beginSubscription(d.larkAppId);
 
   // Clear the reconnect backoff immediately on abort so the loop exits
   // without waiting the full second.
   ctrl.signal.addEventListener('abort', () => {
+    agg.endSubscription(d.larkAppId);
     if (reconnectTimer) clearTimeout(reconnectTimer);
   }, { once: true });
 
@@ -281,20 +388,20 @@ export function subscribeDaemon(
   };
 
   (async () => {
+    let attempt = 0;
     while (!ctrl.signal.aborted) {
       try {
         const res = await fetchImpl(url, { signal: ctrl.signal });
         if (!res.ok || !res.body) throw new Error(`bad status ${res.status}`);
 
-        // Snapshot barrier: install the caller's authoritative snapshot
-        // before any frame is applied. Frames arriving during this call
-        // remain queued in the stream and are applied afterwards, in order,
-        // so the snapshot can never overwrite fresher SSE-delivered state.
-        // The subscription signal is passed through as the generation
-        // arbitration — the callback must not apply after abort.
+        // Snapshot barrier: install authoritative state before any frame is
+        // applied. A pre-hydrated initial connection can skip only sessions;
+        // schedules still need their barrier because SSE never replays them.
         if (onConnected) {
           try {
-            await onConnected(ctrl.signal);
+            await onConnected(ctrl.signal, {
+              skipSessionFetch: attempt === 0 && hasInitialSessionSnapshot,
+            });
           } catch (e) {
             onError(e instanceof Error ? e : new Error(String(e)));
           }
@@ -332,6 +439,7 @@ export function subscribeDaemon(
         }
       } catch (e) {
         if (ctrl.signal.aborted) break;
+        attempt++;
         onError(e as Error);
         await new Promise(r => { reconnectTimer = setTimeout(r, 1_000); });
         reconnectTimer = undefined;

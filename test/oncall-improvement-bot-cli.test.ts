@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BotConfig } from '../src/bot-registry.js';
 import { CONSTRAINED_CODEX_CONFIG } from '../src/services/constrained-invocation/codex-profile.js';
 import { ANALYZER_TIMEOUT_MS, analyzerFor, currentBotCliUnavailableReason, supportsCurrentBotCli } from '../src/services/oncall-improvement/analyzer.js';
+import { assertSandboxedLaunchUnchanged, prepareReviewSandbox } from '../src/services/oncall-improvement/bot-cli-drivers.js';
 import { __resetKeychainProbeCache } from '../src/services/oncall-improvement/darwin-review.js';
 
 const deps = vi.hoisted(() => ({ spawn: vi.fn(), security: vi.fn(), locate: vi.fn(), supports: vi.fn(), setuid: false, managedSettings: [] as string[] }));
@@ -367,6 +368,66 @@ describe.skipIf(process.platform !== 'linux')('current Bot analyzer', () => {
     expect(rpc.request.mock.calls.filter(([method]) => method === 'thread/start')).toHaveLength(1);
     expect(rpc.generateStructuredTurn).not.toHaveBeenCalled();
     expect(rpc.forceClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts TraeX with authority_changed when the binary changes during protocol probe', async () => {
+    const bot = fixture('traex', { env: { TRAE_HOME: profile } });
+    deps.spawn.mockImplementationOnce((_bin: string, args: string[]) => {
+      writeTraeProtocol(args);
+      writeFileSync(binary, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x01, 0x02]));
+      return childReturning('').child;
+    });
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', 'fixture evidence', signal))
+      .rejects.toThrow('authority_changed');
+    expect(deps.spawn).toHaveBeenCalledTimes(1);
+    expect(rpc.initialize).not.toHaveBeenCalled();
+  });
+
+  it('aborts TraeX with authority_changed when traecli.toml changes during protocol or model catalog probe', async () => {
+    const configPath = join(profile, 'traecli.toml');
+    writeFileSync(configPath, 'model = "fixture-model"\n');
+    const bot = fixture('traex', { env: { TRAE_HOME: profile } });
+
+    deps.spawn.mockImplementationOnce((_bin: string, args: string[]) => {
+      writeTraeProtocol(args);
+      return childReturning('').child;
+    }).mockImplementationOnce(() => {
+      writeFileSync(configPath, 'model = "tampered-model"\n');
+      return childReturning(JSON.stringify({ models: [{ slug: 'fixture-model' }] })).child;
+    });
+
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', 'fixture evidence', signal))
+      .rejects.toThrow('authority_changed');
+    expect(deps.spawn).toHaveBeenCalledTimes(2);
+    expect(rpc.initialize).not.toHaveBeenCalled();
+    expect(rpc.generateStructuredTurn).not.toHaveBeenCalled();
+  });
+
+  it('isolates TraeX probe/catalog workdirs from app-server work and binds models.json read-only outside /work', async () => {
+    const bot = prepareAppServerReview('traex');
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', 'fixture evidence', signal))
+      .resolves.toBe(answer);
+
+    expect(deps.spawn).toHaveBeenCalledTimes(2);
+    const protocolArgs = deps.spawn.mock.calls[0]![1] as string[];
+    const catalogArgs = deps.spawn.mock.calls[1]![1] as string[];
+    const workOf = (argv: string[]) => argv[argv.findIndex((value, index) => value === '/work' && argv[index - 2] === '--bind') - 1];
+    expect(workOf(protocolArgs)).not.toBe(workOf(catalogArgs));
+
+    const starts = rpc.request.mock.calls.filter(([method]) => method === 'thread/start');
+    const catalogPath = starts[0]![1].config.model_catalog_json as string;
+    expect(catalogPath).not.toBe('/work/models.json');
+    expect(catalogPath.endsWith('/models.json')).toBe(true);
+  });
+
+  it('surfaces isolated_cli_unsupported for TraeX when sandboxPaths.deny overlaps the profile', async () => {
+    const bot = fixture('traex', {
+      env: { TRAE_HOME: profile },
+      sandboxPaths: { deny: [join(profile, 'nonexistent-secret.toml')] },
+    });
+    await expect(analyzerFor(settings, bot, reviewDataDir).analyze('Review only', 'fixture evidence', signal))
+      .rejects.toThrow('isolated_cli_unsupported');
+    expect(deps.spawn).not.toHaveBeenCalled();
   });
 
   it('reports the unsupported platform before checking the executable', () => {
@@ -1176,5 +1237,106 @@ describe('macOS current Bot analyzer', () => {
     const bot = fixture('antigravity', { sandboxPaths: { deny: [join(root, 'secret')] } });
     expect(currentBotCliUnavailableReason(bot, reviewDataDir)).toBe('isolated_cli_sandbox');
     expect(deps.security).not.toHaveBeenCalled();
+  });
+});
+
+describe('sandboxed review preparation and launch verification', () => {
+  it('canonicalizes symlinked HOME and profile paths in prepareReviewSandbox and blocks .pi / overlapping non-existent deny', async () => {
+    const realHome = join(root, 'real-home');
+    const linkHome = join(root, 'link-home');
+    const realProfile = join(realHome, '.claude');
+    const piAgent = join(realHome, '.pi', 'agent');
+    const safeDocs = join(realHome, 'docs');
+    const scratch = join(root, 'scratch');
+    const work = join(scratch, 'work');
+    const catalogFile = join(scratch, 'models.json');
+    mkdirSync(realProfile, { recursive: true });
+    mkdirSync(piAgent, { recursive: true });
+    mkdirSync(safeDocs, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    symlinkSync(realHome, linkHome, 'dir');
+    writeFileSync(join(piAgent, 'auth.json'), '{"openai":{"key":"secret"}}');
+    writeFileSync(catalogFile, '{"models":[]}');
+
+    const launch = {
+      appId: 'cli_own',
+      cliId: 'claude-code',
+      command: 'claude',
+      commandOverride: false,
+      searchPath: process.env.PATH,
+      home: linkHome,
+      source: join(linkHome, '.claude'),
+      botCodexHome: false,
+      sandbox: true,
+      paths: { readOnly: ['~/.pi/agent/auth.json', '~/docs'] },
+      env: {},
+    };
+    const { launchFor, childEnv } = prepareReviewSandbox(
+      'claude',
+      { env: 'CLAUDE_CONFIG_DIR', dir: '.claude' },
+      launch,
+      reviewDataDir,
+      scratch,
+      work,
+      binary,
+      realProfile,
+      { files: new Map([['settings.json', '{}']]) },
+      '/test/bwrap',
+    );
+
+    expect(childEnv.HOME).toBe(realHome);
+    expect(childEnv.CLAUDE_CONFIG_DIR).toBe(realProfile);
+
+    const prepared = await launchFor('run', new Map([['settings.json', '{}']]), ['--help'], work, undefined, catalogFile);
+    expect(prepared.args).toContain(realHome);
+    expect(prepared.args).not.toContain(linkHome);
+    expect(prepared.args).toContain(realProfile);
+    expect(prepared.args).not.toContain(join(linkHome, '.claude'));
+    expect(prepared.args).toContain(safeDocs);
+    expect(prepared.args.some(arg => arg.includes('/.pi'))).toBe(false);
+    const catalogIndex = prepared.args.indexOf(catalogFile);
+    expect(catalogIndex).toBeGreaterThan(0);
+    expect(prepared.args[catalogIndex - 1]).toBe('--ro-bind');
+
+    const denySandbox = prepareReviewSandbox(
+      'claude',
+      { env: 'CLAUDE_CONFIG_DIR', dir: '.claude' },
+      { ...launch, paths: { deny: ['~/.claude/future-secret.json'] } },
+      reviewDataDir,
+      scratch,
+      work,
+      binary,
+      realProfile,
+      { files: new Map() },
+      '/test/bwrap',
+    );
+    await expect(denySandbox.launchFor('deny-check', new Map(), ['--help'], work))
+      .rejects.toThrow('isolated_cli_unsupported');
+  });
+
+  it('rejects any TOCTOU drift in executable path, stat identity, profile source, or profile contents', () => {
+    const initial = {
+      executable: '/bin/traex',
+      executableIdentity: [1, 2, 3, 4, 5],
+      source: '/home/u/.trae',
+      profile: { files: new Map<string, string | Buffer>([['traecli.toml', 'model = "a"\n']]) },
+    };
+    expect(() => assertSandboxedLaunchUnchanged(initial, {
+      executable: '/bin/traex',
+      executableIdentity: [1, 2, 3, 4, 5],
+      source: '/home/u/.trae',
+      profile: { files: new Map<string, string | Buffer>([['traecli.toml', 'model = "a"\n']]) },
+    })).not.toThrow();
+
+    expect(() => assertSandboxedLaunchUnchanged(initial, { ...initial, executable: '/tmp/evil-traex' }))
+      .toThrow('authority_changed');
+    expect(() => assertSandboxedLaunchUnchanged(initial, { ...initial, executableIdentity: [1, 2, 99, 4, 5] }))
+      .toThrow('authority_changed');
+    expect(() => assertSandboxedLaunchUnchanged(initial, { ...initial, source: '/home/other/.trae' }))
+      .toThrow('authority_changed');
+    expect(() => assertSandboxedLaunchUnchanged(initial, {
+      ...initial,
+      profile: { files: new Map<string, string | Buffer>([['traecli.toml', 'model = "tampered"\n']]) },
+    })).toThrow('authority_changed');
   });
 });

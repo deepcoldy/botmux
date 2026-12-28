@@ -1,10 +1,11 @@
-# 文件沙盒（oncall 白名单 + scratch 一次性）
+# 文件沙盒与 Bot 级只读工具
 
-BotMux 有**两种正交的文件沙盒**，一个开关三档：
+BotMux 有**两种 OS 文件沙盒和一种工具权限模式**，统一为四档：
 
 | 模式 | 目标 | 可读 | 写 | 平台 |
 |---|---|---|---|---|
 | `off` | — | 全部 | 直达宿主 | 全 |
+| `readonly` | **只读工具**：Oncall / 多人共享群的零路径配置默认项 | 勾选的宿主只读工具 + 凭据屏蔽后的代码/Web | CLI 写入、Bash、委派均禁止 | Claude Code 完整支持；Codex App 仅隔离回答 |
 | `oncall`（缺省沙盒） | **保密**：分享给半受信任的人 | deny-by-default 白名单 | 白名单内直达宿主、即时落盘 | Linux + macOS |
 | `scratch`（2026-09 新增） | **完整可弃**：owner 自己的一次性草稿环境 | 整个真实文件系统 | Linux：全部进 COW upper 宿主永不变；mac：$HOME/项目写进 APFS 克隆副本，系统路径只读 | Linux + macOS |
 
@@ -12,11 +13,11 @@ BotMux 有**两种正交的文件沙盒**，一个开关三档：
 >
 > scratch 仍会遮住 botmux 自身的传输凭证（bots.json、dashboard secret、各 bot 的 send-cred 等），也会整目录遮住几个按人存放凭据的目录（`bytedcli-home/`、`meego-home/`、`cli-identity/` 里别的会话、`vc-meeting-daemon-auth/`、`oauth-pending/`），会话期间在里面新建的文件同样读不到。这些只是减少暴露，不构成凭据边界：`user-token-*` 只遮会话启动时已存在的文件，`lark-cli-home/` 不遮（scratch 里按人身份的 lark-cli 依赖它）。`meego-home/` 被遮住后，沙盒会话用不了在本机器人里共用的 Meego 登录：群里的 `bytedcli meego login` 会被拒绝，私聊里仍可在本会话内登录。Dashboard 的按触发人鉴权面板和 worker 日志据此只把白名单隔离算作「token 已受保护」。
 
-## 三模式的配置
+## 四模式的配置
 
-- dashboard：bot 默认设置面板「文件沙盒」三选一分段控件（关闭 / oncall / scratch），scratch 下可选存储（内存即焚 / 磁盘可跨重启续跑）。
-- `bots.json`：`"sandbox": true`（=oncall，向后兼容）、`"sandbox": "oncall"`、`"sandbox": "scratch"`、省略/`false`/`"off"`。
-- 环境变量：`BOTMUX_SANDBOX=1`（=oncall，向后兼容）、`BOTMUX_SANDBOX=scratch`；未识别取值**报错拒绝启动**（绝不静默关沙盒）。
+- dashboard：bot 默认设置面板「文件沙盒」四选一分段控件（关闭 / 只读工具 / 白名单隔离 / scratch 一次性），scratch 下可选存储（内存即焚 / 磁盘可跨重启续跑）。
+- `bots.json`：`"sandbox": true`（=oncall，向后兼容）、`"sandbox": "readonly"`、`"sandbox": "oncall"`、`"sandbox": "scratch"`、省略/`false`/`"off"`。
+- 环境变量：`BOTMUX_SANDBOX=1`（=oncall，向后兼容）、`BOTMUX_SANDBOX=scratch`；未识别取值**报错拒绝启动**（绝不静默关沙盒）。`readonly` 目前只能通过 Dashboard / `bots.json` 按 Bot 配置，`BOTMUX_SANDBOX=readonly` 也属于非法值并拒绝启动。
 - 优先级：`BOTMUX_SANDBOX` 为 `1`/`oncall`/`scratch` > 旧字段 `readIsolation: true`（= oncall）> bot 自己的 `sandbox`。未设、空、`0`、`false` 都是「不强制」，按 bot 配置走，**不会关掉 bot 自己开的沙盒**——这个变量只能全局强制开，不能全局关。
 
 scratch 专属字段（均可选）：
@@ -33,6 +34,60 @@ scratch 专属字段（均可选）：
 - `scratchStorage`：`tmpfs`（默认，upper 在内存，关盒/重启即焚）或 `disk`（upper 落盘，daemon 重启可冷恢复续跑，会话结束时删除）。
 - `scratchTmpfsSizeMb`：tmpfs 容量上限（0=内核默认 ≈ 半内存）；大构建可调大或用 disk。
 - `scratchDenyPaths`：在「读全盘」之上额外遮罩的路径（mode-000 空源，同 oncall deny 编译）。botmux 自身传输凭证（bots.json 及 sidecar、dashboard secret、每会话沙盒树）**固定遮罩不可配开**；`~/.ssh`/`~/.aws` 不遮（git ssh/云 CLI 要用），需要时自行加。
+
+## readonly：Bot 级只读工具
+
+`readonly` 是工具权限模式，**不会**给 CLI 套 bwrap/Seatbelt。它面向无需逐条手配白名单路径的 Oncall / 多人共享群：普通成员使用独立的受限会话；严格 owner 本人发起的会话自动豁免，并落在另一条进程与会话上下文车道，绝不与非 owner 混用。严格 owner 指显式声明且仍在当前应用已解析 allowlist 中的 owner；未声明时，只接受唯一且全部配置项均完整解析为同一人的管理员。owner 证据缺失、多人管理员、解析失败、Bot sender、定时/系统回合默认受限。
+
+六个扁平开关缺省全部开启，可全部关闭；缺省/部分对象按 key 补 `true`，未知 key 或非布尔值会拒绝配置，绝不静默修正：
+
+```json
+{
+  "sandbox": "readonly",
+  "readOnlyTools": {
+    "workspaceCode": true,
+    "chatHistory": true,
+    "larkRead": true,
+    "ghRead": true,
+    "extensionsRead": true,
+    "webRead": true
+  }
+}
+```
+
+| key | 能力 | 关闭后的硬边界 |
+|---|---|---|
+| `workspaceCode` | 凭据屏蔽后的 `Read/Grep/Glob/NotebookRead` + `botmux_git_read` | CLI 参数和 PreToolUse 同时拒绝文件工具；Git 内置工具从 `tools/list` 与执行层消失 |
+| `chatHistory` | 宿主锁定当前群/话题的 `botmux_history`、`botmux_quoted`、`botmux_chat_info` | 三个工具不可见，直接调用也拒绝 |
+| `larkRead` | `botmux_lark_read`：以宿主固定 Bot 身份运行只读 lark-cli 文档/Wiki/表格/Base/云盘/搜索/日历/群查询 | 工具移除；未知命令、写操作、raw API、身份/profile 切换、输出路径默认拒绝 |
+| `ghRead` | `botmux_gh_read`：白名单 GitHub issue/PR/release/run/repo/search 只读查询 | 工具移除；merge/create/edit/auth/secret/variable/api/JQ/template 等默认拒绝 |
+| `extensionsRead` | 管理员审核的插件只读 MCP + 配置驱动的 `botmux_extension_read` | 管理员插件只读项与扩展内置工具全部裁掉 |
+| `webRead` | `WebFetch` / `WebSearch`（保留既有内网地址 SSRF 防护） | Claude `--disallowed-tools` 与默认拒绝守卫双层关闭；Codex App 本身不加载浏览器 |
+
+安全边界：
+
+- **Claude Code 完整支持**：进程级 `--setting-sources ''`、严格托管 MCP、默认拒绝 PreToolUse 插件和 `--disallowed-tools` 同时生效；不继承用户 hooks/Skills。`~/.botmux`（当前会话受控附件目录除外）、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker`、`~/.config/gh`、`~/.config/glab-cli`、`~/.lark-cli*`、lark-cli 的 Linux/macOS 数据存储、bytedcli/Meego 凭据目录、`~/.claude*`、`~/.codex`、常见 rc/凭据文件，以及任意位置的 `.env*`、`.envrc`、`*.pem`、`*.key`、`credentials.json` 等均由词法 + `realpath` 检查；`/proc`、`/sys` 整体拒绝，避免经进程 environ/argv/fd/mem 读取 provider 凭据。宽 Grep/Glob 会预检可能命中的条目；遇到受保护条目会要求缩小路径或使用明确的源码 glob，不凭 prompt 自觉。
+- **Codex App 部分能力**：仅使用原生 `isolatedDynamicTools` 临时线程，不加载内置工具、MCP、浏览器或项目指令；六类开关不表示逐项开放宿主读取。普通 Codex CLI 的 `read-only` 仍允许 shell 读取凭据，且 `mcp_servers={}` 会与宿主配置 deep-merge，不能形成隔离边界，因此普通 Codex 不支持受限会话；非 owner 的 readonly 准入失败，owner 的 unrestricted 车道不受影响。
+- **其它 CLI**：无法证明只读约束时准入失败，不会静默放行。wrapper、RPC remote、共享 server、adopt、dispatch-launch 等无法证明边界或缺少受限出生事务的组合同样拒绝。
+- 所有宿主命令均使用 `execFile` 参数数组（`shell:false`）、白名单参数、canonical 路径、超时和输出字节上限；Git 禁止 `-c`、外部 diff/textconv、输出文件和写/远程操作，敏感文件 patch 整体拦截。lark-cli / gh 未安装时返回明确的不可用信息，输出先脱敏再截断。
+
+管理员可额外声明只读扩展。可执行文件必须是绝对路径（拒绝 shell/通用解释器），operation 只映射固定 argv prefix；模型只能追加少量位置 ID，不能传 flag、可执行文件或工作目录。管理员必须逐条核实这些 operation 确实无写副作用：
+
+```json
+{
+  "readOnlyExtensions": [
+    {
+      "name": "example-reader",
+      "executable": "/opt/example/bin/read",
+      "commands": {
+        "lookup": ["lookup", "--read-only"]
+      }
+    }
+  ]
+}
+```
+
+模式与六项配置通过同一个 Dashboard PUT 原子落盘；切离 `readonly` 保留六项选择。Session 创建时冻结权限车道、六项与扩展快照，之后才允许 worker/Gateway 启动；后续编辑只影响新会话。
 
 ### macOS 实现（APFS clonefile 软链农场 + Seatbelt，与 Linux 的语义差异）
 

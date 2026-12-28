@@ -20,9 +20,13 @@ import { type Locale, t } from '../../i18n/index.js';
 import { buildSessionsCard } from './sessions-card.js';
 import { buildSchedulesCard } from './schedules-card.js';
 import { buildSettingsCard } from './settings-card.js';
-import { buildGroupsCard } from './groups-card.js';
+import {
+  buildGroupsCard,
+  formatThrownError,
+  groupsResponseFailureReason,
+} from './groups-card.js';
 import { composeSections } from '../../dashboard/settings-card-model.js';
-import type { GroupsBotInput, GroupsChatInput } from '../../dashboard/groups-card-model.js';
+import { parseGroupsMatrix } from '../../dashboard/groups-card-model.js';
 import {
   resolveWorkbenchButtonLinks,
   type WorkbenchButtonLinks,
@@ -557,14 +561,17 @@ export async function handleOverviewCardAction(
     try {
       r = await client.request({ method: 'GET', path: '/__daemon/groups-matrix?scope=global' });
     } catch (e) {
-      return errorToast('card.dashboard.groups.list_failed', { reason: (e as Error).message }, locale);
+      return errorToast('card.dashboard.groups.list_failed', { reason: formatThrownError(e) }, locale);
     }
     if (r.status !== 200) {
-      const reason = String((r.body as any)?.error ?? `http_${r.status}`);
+      const reason = groupsResponseFailureReason(r.body, r.status);
       return errorToast('card.dashboard.groups.list_failed', { reason }, locale);
     }
-    const body = (r.body as { chats?: ReadonlyArray<GroupsChatInput>; bots?: ReadonlyArray<GroupsBotInput> }) ?? {};
-    const matrix = { chats: body.chats ?? [], bots: body.bots ?? [] };
+    const matrix = parseGroupsMatrix(r.body);
+    if (!matrix) {
+      const reason = groupsResponseFailureReason(r.body, r.status);
+      return errorToast('card.dashboard.groups.list_failed', { reason }, locale);
+    }
     // Drilldown subcard — `origin` preserves return-to-overview;
     // `scope: 'global'` keeps full matrix semantics.
     const cardJson = buildGroupsCard(matrix, {
