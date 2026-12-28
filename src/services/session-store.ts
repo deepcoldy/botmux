@@ -3855,6 +3855,7 @@ export function reactivateClosedSession(
   next.status = 'active';
   next.closedAt = undefined;
   next.userClosedAt = undefined;
+  next.rotation = undefined;
   next.backgroundExecutionCleanupClosedAt = undefined;
   next.lastMessageAt = new Date().toISOString();
   next.codexAppDispatchLedger = undefined;

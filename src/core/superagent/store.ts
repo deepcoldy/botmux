@@ -14,6 +14,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from '../../services/sqlite-compat.js';
 import {
+  MAX_SAFE_TICKET_SEQ,
   SUPERAGENT_LIMITS,
   isTicketActiveStatus,
   isTicketReusableStatus,
@@ -781,6 +782,11 @@ export class SuperAgentStore {
         .prepare('SELECT next_seq FROM sa_ticket_seq WHERE router_app_id = ?')
         .get(input.routerAppId) as { next_seq?: number } | undefined;
       const seq = seqRow ? Number(seqRow.next_seq) : 1;
+      // SQLite INTEGER 经 JS Number 读取；越过安全整数后工单 ID 无法被
+      // normalizeTicketId 寻址，且 seq+1 会停止递增触发唯一键冲突。显式耗尽，不写精度丢失的计数器。
+      if (!Number.isSafeInteger(seq) || seq >= MAX_SAFE_TICKET_SEQ) {
+        throw new Error(`superagent ticket sequence exhausted for ${input.routerAppId} at seq ${seq}`);
+      }
       this.db
         .prepare(`
           INSERT INTO sa_ticket_seq (router_app_id, next_seq)

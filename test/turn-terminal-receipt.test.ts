@@ -3189,4 +3189,76 @@ describe('independent turn terminal receipt', () => {
     expect((sessionReplyMock.mock.calls[0]?.[5] as any).uuid)
       .toBe((sessionReplyMock.mock.calls[1]?.[5] as any).uuid);
   });
+
+  it('admits Antigravity scheduled final_output handoff under frozenImOnly and settles back to worker', async () => {
+    Object.assign(botConfig, { cliId: 'antigravity' });
+    const ds = makeDs();
+    ds.session.cliId = 'antigravity';
+    ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+    bindLarkTurn(ds, 'om_origin_topic', 'om_origin_root');
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    const turnId = 'scheduled-task-1@step-1';
+    const baseOutput = {
+      type: 'final_output' as const,
+      sessionId: ds.session.sessionId,
+      turnId,
+      replyTurnId: 'om_origin_topic',
+      content: '定时任务巡检完成，一切正常。',
+      lastUuid: 'agy-sched-1',
+    };
+    const { id, fingerprint } = outputSnapshot(ds.larkAppId, baseOutput);
+    const msg: WorkerToDaemon = {
+      ...baseOutput,
+      handoff: { version: 2, id, fingerprint, token: 'trial' },
+    };
+
+    await deliver(ds, msg);
+    await settle(ds);
+
+    expect(sessionReplyMock).toHaveBeenCalledTimes(1);
+    const call = sessionReplyMock.mock.calls[0] as any[];
+    expect(String(call[1])).toContain('定时任务巡检完成，一切正常。');
+    expect(call[5]?.replyTarget).toEqual({ mode: 'thread', rootMessageId: 'om_origin_root' });
+    expect((ds.worker as any).send).toHaveBeenCalledWith({
+      type: 'final_output_settled',
+      id,
+      fingerprint,
+      token: 'trial',
+    });
+    expect(outputDeliveryJournal(dataDir, ds.larkAppId).read(id)).toMatchObject({ state: 'settled' });
+  });
+
+  it('keeps rejecting non-Antigravity scheduled final_output handoff under frozenImOnly', async () => {
+    Object.assign(botConfig, { cliId: 'codex' });
+    const ds = makeDs();
+    ds.session.cliId = 'codex';
+    ds.initConfig = { finalOutputHandoff: { version: 2, token: 'trial', frozenImOnly: true } } as DaemonSession['initConfig'];
+    bindLarkTurn(ds, 'om_origin_topic', 'om_origin_root');
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+
+    const turnId = 'scheduled-task-2@step-1';
+    const baseOutput = {
+      type: 'final_output' as const,
+      sessionId: ds.session.sessionId,
+      turnId,
+      replyTurnId: 'om_origin_topic',
+      content: '不应绕过 frozenImOnly 的回复',
+      lastUuid: 'codex-sched-1',
+    };
+    const { id, fingerprint } = outputSnapshot(ds.larkAppId, baseOutput);
+    const msg: WorkerToDaemon = {
+      ...baseOutput,
+      handoff: { version: 2, id, fingerprint, token: 'trial' },
+    };
+
+    await deliver(ds, msg);
+    await settle(ds);
+
+    expect(sessionReplyMock).not.toHaveBeenCalled();
+    expect((ds.worker as any).send).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'final_output_settled', id }),
+    );
+    expect(outputDeliveryJournal(dataDir, ds.larkAppId).read(id)).toBeUndefined();
+  });
 });

@@ -79,7 +79,15 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, 
 import { cliReportsStatuslineQuota } from '../services/statusline-snapshot.js';
 import { resumeSuccessMessage } from './resume-result-message.js';
 import { boardErrorStatus, type BoardCliRequest, type DecisionBoardService } from './decision-board/service.js';
-import { StewardHostService, StewardRequestError } from './steward/service.js';
+import { StewardHostService, StewardRequestError, type StewardLocalDaemon } from './steward/service.js';
+import {
+  MESSAGE_ACK_ID_RE,
+  MESSAGE_ACK_UNION_ID_RE,
+  messageAckRegistry,
+  sameAckOwnerIdentity,
+  type AckOwnerIdentity,
+  type MessageAckView,
+} from './steward/message-ack.js';
 import {
   SUPERAGENT_EXTERNAL_INBOUND_ROUTE,
   SUPERAGENT_IPC_MAX_BYTES,
@@ -1020,7 +1028,7 @@ import {
   ownerReadDelegationAuditLine,
   type OwnerReadTurnIdentity,
 } from './owner-read-delegation.js';
-import { readBotAdminUnions } from '../services/bot-admin-unions-store.js';
+import { adminListFingerprint, adminOwnerConfigFingerprint, readBotAdminUnions } from '../services/bot-admin-unions-store.js';
 import { capabilityOfTool, bytecloudBrokerEnabled } from './identity-policy.js';
 import { BYTEDCLI_EXEC_ROUTE } from '../cli/bytedcli-exec-protocol.js';
 import { resolveProtectedExecutionPeer } from './bytedcli-protected-loopback.js';
@@ -1942,7 +1950,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // 该会话的 rotating per-turn
   // capability 并绑定到 URL 里的 sessionId（同 /api/asks 姿势）——capability 只
   // 证明「我是这个会话当前这一轮的 CLI」，选不了别的会话。
-  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/(?:slash|cd|close|rotate|preview|chat-rename|chat-manager|rename|project|project-workstream|dispatch-tree|decision-board|decision-board\/upload|steward|superagent|task-routing|project-dispatch-policy|continuation|self-continue|dispatch-handoff|oncall-trace|durable-send|turn-delivery|duty-publication|turn-reply|feedback-send-lease|reply-card-ready|reply-card-answered|feedback-bind|deferred-topic|link-refs\/register|link-refs\/resolve|auth-request|auth-status|auth-check|native-gateway-send)$/.test(pathname)) return true;
   // UserPromptSubmit hook 的 envelope claim：沙箱内 hook 读不到 host secret，
   // 走 body 里的 per-turn capability；handler 内 sessionCliIpcAuth 绑定到 URL 的
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
@@ -7783,7 +7791,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (!managedConfig) return { ok: false, reason: 'profile_not_configured' };
     try {
       syncHostedOAuthTransport(managedConfig);
-      const adminSnapshot = readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers);
+      const adminSnapshot = readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers, {
+        ownerConfig: managedConfig,
+      });
       const rawAllowedUsers = managedConfig.allowedUsers ?? [];
       const explicitOpenId = managedConfig.ownerOpenId;
       const explicitUnionId = managedConfig.ownerUnionId;
@@ -12437,6 +12447,119 @@ async function readStewardLocalMessages(
   }
 }
 
+/**
+ * 本机某个 bot daemon 的 owner 身份（跨 app 只比 union_id；ou_ 仅同 app 可比）。
+ * 小 TTL 缓存避免多 daemon 扇出时每轮同步读 admin-unions 文件。
+ */
+const stewardOwnerIdentityCache = new Map<string, { at: number; generation: string; value: AckOwnerIdentity }>();
+const STEWARD_OWNER_IDENTITY_TTL_MS = 5_000;
+function readStewardDaemonOwnerIdentity(appId: string): AckOwnerIdentity | undefined {
+  const now = Date.now();
+  try {
+    // Each daemon registers only its selected BOTMUX_BOT_INDEX. Peer identity
+    // therefore comes from the shared raw config plus that peer's published
+    // union snapshot; getBot/getOwnerOpenId remain live-registry reads for the
+    // current app only. A peer open_id would not be comparable cross-app anyway.
+    const current = appId === cachedLarkAppId;
+    const bot = current
+      ? getBot(appId).config
+      : loadBotConfigsCached().find(candidate => candidate.larkAppId === appId);
+    if (!bot) return undefined;
+    const openId = current ? getOwnerOpenId(appId) : undefined;
+    // TTL must never span an owner generation. In particular, a warm cache from
+    // owner A must not authenticate a request immediately after switching to B.
+    const generation = JSON.stringify([
+      adminListFingerprint(bot.allowedUsers ?? []),
+      adminOwnerConfigFingerprint(bot),
+      current ? openId ?? null : 'peer',
+    ]);
+    const cached = stewardOwnerIdentityCache.get(appId);
+    if (cached && cached.generation === generation && now - cached.at < STEWARD_OWNER_IDENTITY_TTL_MS) {
+      return cached.value;
+    }
+    const unionId = readBotAdminUnions(config.session.dataDir, appId, bot.allowedUsers, {
+      ownerConfig: bot,
+      currentOwnerOpenId: openId,
+      requireCurrentOwnerOpenId: current,
+    })?.owner;
+    const value: AckOwnerIdentity = {
+      appId,
+      ...(openId ? { openId } : {}),
+      ...(unionId ? { unionId } : {}),
+    };
+    stewardOwnerIdentityCache.set(appId, { at: now, generation, value });
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 同机在线 daemon 及其会话所在 chatId（离线库快照，不额外打 peer IPC）。 */
+async function listStewardLocalDaemons(): Promise<StewardLocalDaemon[]> {
+  const dataDir = config.session.dataDir;
+  const daemons = listOnlineDaemons(dataDir);
+  const chatsByApp = new Map<string, Set<string>>();
+  try {
+    const snapshot = sessionStore.loadAllSessionsSnapshot({
+      dataDir,
+      fallbackAppId: cachedLarkAppId || undefined,
+    });
+    for (const session of snapshot.values()) {
+      if (!session.larkAppId || !session.chatId) continue;
+      let chats = chatsByApp.get(session.larkAppId);
+      if (!chats) {
+        chats = new Set<string>();
+        chatsByApp.set(session.larkAppId, chats);
+      }
+      chats.add(session.chatId);
+    }
+  } catch {
+    // 会话快照只是 chatId 优先定位的提示；发现 daemon 本身不依赖它。
+  }
+  return daemons.map(daemon => ({
+    botAppId: daemon.larkAppId,
+    ipcPort: daemon.ipcPort,
+    ...(daemon.botName ? { botName: daemon.botName } : {}),
+    chatIds: [...(chatsByApp.get(daemon.larkAppId) ?? [])],
+  }));
+}
+
+/**
+ * 读单个 daemon 的回执。任何失败/身份不符都按未命中处理，绝不影响发送成功结论。
+ *
+ * 同进程（管家自身也是目标 bot）直接读内存单例：HTTP 自证的 callerAppId/ou_
+ * 无法被外层机器共享 HMAC 证明，不能用于同 app 判定。跨进程只携带 union_id
+ * （跨 app 唯一稳定的 owner 证据）。
+ */
+async function queryStewardDaemonMessageAck(
+  daemon: StewardLocalDaemon,
+  messageId: string,
+  claim: AckOwnerIdentity,
+): Promise<{ found: boolean; record?: MessageAckView }> {
+  if (daemon.botAppId === cachedLarkAppId) {
+    const ack = messageAckRegistry.get(messageId);
+    return ack ? { found: true, record: ack } : { found: false };
+  }
+  if (!claim.unionId) return { found: false };
+  const params = new URLSearchParams();
+  params.set('messageId', messageId);
+  params.set('ownerUnionId', claim.unionId);
+  const response = await fetchDaemonIpc(
+    daemon.ipcPort,
+    `/api/steward/message-ack?${params.toString()}`,
+    { signal: AbortSignal.timeout(2_500) },
+  );
+  if (!response.ok) return { found: false };
+  const body = await readStewardDaemonJson(response) as {
+    ok?: boolean; botAppId?: string; ack?: unknown;
+  };
+  if (!body || body.ok !== true || body.botAppId !== daemon.botAppId
+    || !body.ack || typeof body.ack !== 'object') {
+    return { found: false };
+  }
+  return { found: true, record: body.ack as MessageAckView };
+}
+
 function readStewardPlatformBinding(): ReturnType<typeof readPlatformBinding> {
   try {
     const bot = cachedLarkAppId ? getBot(cachedLarkAppId).config : undefined;
@@ -12456,13 +12579,18 @@ function productionStewardHostService(): StewardHostService {
       try {
         const bot = getBot(cachedLarkAppId).config;
         const openId = getOwnerOpenId(cachedLarkAppId);
-        const unionId = readBotAdminUnions(config.session.dataDir, cachedLarkAppId, bot.allowedUsers)?.owner;
+        const unionId = readBotAdminUnions(config.session.dataDir, cachedLarkAppId, bot.allowedUsers, {
+          ownerConfig: bot, currentOwnerOpenId: openId, requireCurrentOwnerOpenId: true,
+        })?.owner;
         return openId || unionId ? { ...(openId ? { openId } : {}), ...(unionId ? { unionId } : {}) } : undefined;
       } catch { return undefined; }
     },
     localMachineId: () => readStewardPlatformBinding()?.machineId,
     listLocalSessions: listStewardLocalSessions,
     readLocalSessionMessages: readStewardLocalMessages,
+    listLocalDaemons: listStewardLocalDaemons,
+    readDaemonOwner: readStewardDaemonOwnerIdentity,
+    queryDaemonAck: queryStewardDaemonMessageAck,
     platformCredentialsUrl: () => platformCredentialsUrl({ binding: readStewardPlatformBinding() }),
     platform: {
       sessions: filter => readPlatformOwnerSessions(filter, { binding: readStewardPlatformBinding() }),
@@ -12545,6 +12673,36 @@ ipcRoute('POST', '/api/sessions/:sessionId/steward', async (req, res, params) =>
     req.off('aborted', abortRequest);
     res.off('close', responseClosed);
   }
+});
+
+/**
+ * 管家 send-as-owner 的同机消费回执只读查询。
+ *
+ * 外层 trusted-host HMAC 证明「同机持有 dashboard secret」；handler 内再做同
+ * owner 边界：跨 app 只接受 union_id（ou_ 是 app-scoped，而 query 里的
+ * callerAppId 无法被共享 HMAC 认证，不能作为同 app 证据）。管家查自身 daemon
+ * 走进程内单例，不经本端点。回执只含 ID/状态/阶段码，无正文与隐私字段。
+ */
+ipcRoute('GET', '/api/steward/message-ack', async (req, res) => {
+  if (!cachedLarkAppId) return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const messageId = url.searchParams.get('messageId') ?? '';
+  if (!MESSAGE_ACK_ID_RE.test(messageId)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_message_id' });
+  }
+  const unionId = url.searchParams.get('ownerUnionId') ?? '';
+  if (!unionId) {
+    return jsonRes(res, 403, { ok: false, error: 'owner_claim_required' });
+  }
+  if (!MESSAGE_ACK_UNION_ID_RE.test(unionId)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_owner_union_id' });
+  }
+  const local = readStewardDaemonOwnerIdentity(cachedLarkAppId);
+  if (!local?.unionId || !sameAckOwnerIdentity(local, { unionId })) {
+    return jsonRes(res, 403, { ok: false, error: 'owner_mismatch' });
+  }
+  const ack = messageAckRegistry.get(messageId);
+  return jsonRes(res, 200, { ok: true, botAppId: cachedLarkAppId, ack: ack ?? null });
 });
 
 ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, params) => {
@@ -17714,6 +17872,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     autoGrantRequestCards: grantPrefs.autoGrantRequestCards,
     p2pOpen: grantPrefs.p2pOpen,
     grantRequestToOwnerDm: grantPrefs.grantRequestToOwnerDm,
+    p2pDeniedReply: grantPrefs.p2pDeniedReply,
     trustSameOwnerBots: grantPrefs.trustSameOwnerBots,
     grantDelegateBots: grantPrefs.grantDelegateBots,
     allowArbitraryMention: grantPrefs.allowArbitraryMention,
@@ -18293,6 +18452,7 @@ ipcRoute('PUT', '/api/bot-summary-range', requireBoundBot(async (req, res) => {
 //   • autoGrantRequestCards: boolean       — 未授权 @ 被挡住时是否发 grant 申请卡
 //   • p2pOpen: boolean                     — 私聊对话全开（talk-only；管理权仍只认 allowedUsers）
 //   • grantRequestToOwnerDm: boolean       — 无管理员可点卡时申请卡转投 owner 私聊
+//   • p2pDeniedReply: string|null          — 没有对话权限的人私聊时回的一句话（null/空白 = 静默）
 //   • messageQuotaDefaultLimit: number|null — 授权卡访客额度覆盖（null = 卡片内置 3 条）；Oncall 恒不限额、不读它
 //   • grantDefaultDurationMs: number|null   — 新授权默认有限时长（null = 产品默认 1 小时）
 //   • trustSameOwnerBots: boolean          — 信任同一 owner 的同机 Bot（管理命令 + 点名授权）
@@ -18310,6 +18470,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     autoGrantRequestCards?: unknown;
     p2pOpen?: unknown;
     grantRequestToOwnerDm?: unknown;
+    p2pDeniedReply?: unknown;
     messageQuotaDefaultLimit?: unknown;
     grantDefaultDurationMs?: unknown;
     trustSameOwnerBots?: unknown;
@@ -18325,6 +18486,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     autoGrantRequestCards?: boolean;
     p2pOpen?: boolean;
     grantRequestToOwnerDm?: boolean;
+    p2pDeniedReply?: string | null;
     messageQuotaDefaultLimit?: number | null;
     grantDefaultDurationMs?: number | null;
     trustSameOwnerBots?: boolean;
@@ -18338,6 +18500,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.autoGrantRequestCards === 'boolean') patch.autoGrantRequestCards = body.autoGrantRequestCards;
   if (typeof body.p2pOpen === 'boolean') patch.p2pOpen = body.p2pOpen;
   if (typeof body.grantRequestToOwnerDm === 'boolean') patch.grantRequestToOwnerDm = body.grantRequestToOwnerDm;
+  if (body.p2pDeniedReply === null || typeof body.p2pDeniedReply === 'string') patch.p2pDeniedReply = body.p2pDeniedReply;
   if (typeof body.trustSameOwnerBots === 'boolean') patch.trustSameOwnerBots = body.trustSameOwnerBots;
   if (typeof body.allowArbitraryMention === 'boolean') patch.allowArbitraryMention = body.allowArbitraryMention;
   if (typeof body.scheduleCreateByTalkers === 'boolean') patch.scheduleCreateByTalkers = body.scheduleCreateByTalkers;

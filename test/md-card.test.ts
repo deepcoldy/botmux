@@ -7,6 +7,7 @@
  * rewrite plus baseline behaviors that must not regress.
  */
 import { describe, it, expect } from 'vitest';
+import MarkdownIt from 'markdown-it';
 import assert from 'node:assert/strict';
 import { customFinalCardError } from '../src/im/lark/final-card-sections.js';
 import { homedir, tmpdir } from 'node:os';
@@ -382,6 +383,291 @@ describe('buildCardBodyElements', () => {
     expect(content).toMatch(/^````plain_text/m);
     expect(content).toMatch(/```\ninner code\n```/);
     expect(content).toMatch(/^````$/m);
+  });
+
+  describe('blocks nested inside list items', () => {
+    const parser = new MarkdownIt({ html: false, linkify: false, breaks: false });
+    // An indented code block is the regression signature: a fragment whose
+    // first line keeps 4+ spaces is parsed as `code_block` instead of a list.
+    const indentedCodeBlocks = (elements: any[]): unknown[] =>
+      mdElements(elements).flatMap(element =>
+        parser.parse(element.content, {}).filter(token => token.type === 'code_block'));
+    const markdownContents = (elements: any[]): string[] =>
+      mdElements(elements).map(element => element.content);
+
+    it('lifts consecutive indented quotes from nested list subitems', () => {
+      const input = [
+        '1. Outer item:',
+        '   - Child A:',
+        '     > Quote body A.',
+        '   - Child B:',
+        '     > Quote body B.',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+
+      expect(markdownContents(out)).toEqual([
+        '1. Outer item:\n   - Child A:',
+        '> Quote body A.',
+        '- Child B:',
+        '> Quote body B.',
+      ]);
+      // Both quotes survive as standalone, column-0 blockquotes.
+      expect(markdownContents(out).filter(content => content.startsWith('> '))).toEqual([
+        '> Quote body A.',
+        '> Quote body B.',
+      ]);
+      // The truncated sibling marker must not remain indented into a code block.
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+      expect(out.some(element => element.tag === 'markdown' && element.content === '- Child B:')).toBe(true);
+
+      // The same content survives the full canonical card envelope.
+      const card = JSON.parse(buildCanonicalFinalReplyCard({ markdown: input }));
+      const cardText = JSON.stringify(card.body.elements);
+      expect(cardText).toContain('Quote body A.');
+      expect(cardText).toContain('Quote body B.');
+    });
+
+    it.each([
+      ['four-space sublist indentation', [
+        '- Outer',
+        '    - Deep A',
+        '        > Deep quote A.',
+        '    - Deep B',
+        '        > Deep quote B.',
+      ]],
+      ['six-space sublist indentation under an ordered item', [
+        '1. Outer',
+        '      - Deep A',
+        '          > Deep quote A.',
+        '      - Deep B',
+        '          > Deep quote B.',
+      ]],
+    ])('normalizes %s after lifting a quote', (_label, lines) => {
+      const out = buildCardBodyElements(lines.join('\n'));
+      const contents = markdownContents(out);
+
+      expect(contents.filter(content => content === '> Deep quote A.')).toHaveLength(1);
+      expect(contents.filter(content => content === '> Deep quote B.')).toHaveLength(1);
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+      // Every element starts at column 0; leading spaces would make Feishu's
+      // CommonMark parser treat the fragment as an indented code block.
+      for (const content of contents) {
+        expect(content.split('\n')[0]).not.toMatch(/^ {4,}/);
+      }
+      expect(contents.join('\n')).toContain('Deep A');
+      expect(contents.join('\n')).toContain('Deep B');
+    });
+
+    it('preserves multi-paragraph quotes with blank quote lines and nested fences', () => {
+      const input = [
+        '- Item A',
+        '  > First paragraph',
+        '  >',
+        '  > Second paragraph',
+        '  > ```js',
+        '  > const value = 1;',
+        '  > ```',
+        '- Item B',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+      const contents = markdownContents(out);
+
+      expect(contents).toContain('> First paragraph\n>\n> Second paragraph');
+      const fence = out.find(element =>
+        element.tag === 'markdown' && element.content.includes('```js'));
+      expect(fence?.content).toBe('```js\nconst value = 1;\n```');
+      expect(contents.join('\n')).toContain('- Item B');
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('dedents a sibling marker following an intervening paragraph', () => {
+      const input = [
+        '- Outer',
+        '    - A',
+        '        > Quote A.',
+        '',
+        '        Paragraph after quote A.',
+        '',
+        '    - B',
+        '        > Quote B.',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+      const contents = markdownContents(out);
+
+      expect(contents).toContain('Paragraph after quote A.\n\n- B');
+      expect(contents.filter(content => content === '> Quote A.')).toHaveLength(1);
+      expect(contents.filter(content => content === '> Quote B.')).toHaveLength(1);
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('trims quote-only separator lines at lifted quote boundaries', () => {
+      const input = [
+        '- Item A',
+        '  >',
+        '  > Actual quote.',
+        '  >',
+        '- Item B',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+      const contents = markdownContents(out);
+
+      expect(contents.filter(content => content.includes('Actual quote.')))
+        .toEqual(['> Actual quote.']);
+      expect(contents).not.toContain('>');
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('expands tab indentation when dedenting lifted fragments', () => {
+      const input = [
+        '- Outer',
+        '\t- A',
+        '\t  > Quote A.',
+        '',
+        '\t  Paragraph after quote A.',
+        '',
+        '\t- B',
+        '\t  > Quote B.',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+      const contents = markdownContents(out);
+
+      expect(contents).toContain('Paragraph after quote A.\n\n- B');
+      expect(contents.filter(content => content === '> Quote A.')).toHaveLength(1);
+      expect(contents.filter(content => content === '> Quote B.')).toHaveLength(1);
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it.each([
+      ['bullet', '- > Quote on the marker line\n- next'],
+      ['ordered', '1. > Quote on the marker line\n2. next'],
+      ['nested', '- Outer\n  - > Quote on the marker line\n  - next'],
+    ])('lifts a quote that shares its list marker (%s)', (_label, input) => {
+      const out = buildCardBodyElements(input);
+      const contents = markdownContents(out);
+
+      expect(contents.filter(content => content === '> Quote on the marker line'))
+        .toHaveLength(1);
+      expect(contents.join('\n')).toContain('next');
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('preserves ordered markers for quote-only list items', () => {
+      const input = '1. > Quote A\n\n2. > Quote B';
+      const out = buildCardBodyElements(input);
+
+      expect(markdownContents(out)).toEqual([
+        '1.',
+        '> Quote A',
+        '2.',
+        '> Quote B',
+      ]);
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('keeps a nested list when a tab crosses the dedent boundary', () => {
+      const input = '- Outer\n  > Quote\n  - B\n\t  - C';
+      const out = buildCardBodyElements(input);
+      const suffix = markdownContents(out)
+        .find(content => content.includes('- B') && content.includes('- C'));
+
+      expect(suffix).toBe('- B\n    - C');
+      expect(parser.parse(suffix!, {}).some(token => token.type === 'bullet_list_open'))
+        .toBe(true);
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('preserves ordered markers for tables sharing the marker line', () => {
+      const input = [
+        '1. | A |',
+        '   | - |',
+        '   | x |',
+        '2. | B |',
+        '   | - |',
+        '   | y |',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+
+      expect(out.map(element => element.tag))
+        .toEqual(['markdown', 'table', 'markdown', 'table']);
+      expect(markdownContents(out)).toEqual(['1.', '2.']);
+      expect(out.filter(element => element.tag === 'table')
+        .map(element => element.rows)).toEqual([[{ c0: 'x' }], [{ c0: 'y' }]]);
+    });
+
+    it('lifts a native table nested inside a list item', () => {
+      const input = [
+        '- Item A',
+        '  | H1 | H2 |',
+        '  | --- | --- |',
+        '  | a | b |',
+        '- Item B',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+      const tables = out.filter(element => element.tag === 'table');
+
+      expect(tables).toHaveLength(1);
+      expect(tables[0]!.columns.map((column: any) => column.display_name)).toEqual(['H1', 'H2']);
+      expect(tables[0]!.rows).toEqual([{ c0: 'a', c1: 'b' }]);
+      const contents = markdownContents(out).join('\n');
+      expect(contents).toContain('- Item A');
+      expect(contents).toContain('- Item B');
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('splits a table nested inside a quote lifted from a list', () => {
+      const input = [
+        '- Item A',
+        '  > | H1 | H2 |',
+        '  > | --- | --- |',
+        '  > | a | b |',
+        '  - Item B',
+      ].join('\n');
+      const out = buildCardBodyElements(input);
+      const tables = out.filter(element => element.tag === 'table');
+
+      expect(tables).toHaveLength(1);
+      expect(tables[0]!.rows).toEqual([{ c0: 'a', c1: 'b' }]);
+      expect(markdownContents(out).join('\n')).toContain('- Item B');
+      expect(indentedCodeBlocks(out)).toHaveLength(0);
+    });
+
+    it('counts nested tables toward the native table cap without losing rows', () => {
+      const table = (index: number) => [
+        `- item ${index}`,
+        `  | A${index} | B${index} |`,
+        '  | --- | --- |',
+        `  | x${index} | y${index} |`,
+      ].join('\n');
+      const markdown = Array.from({ length: 6 }, (_, index) => table(index)).join('\n');
+      const card = JSON.parse(buildCanonicalFinalReplyCard({ markdown }));
+      const elements = card.body.elements as any[];
+
+      expect(elements.filter(element => element.tag === 'table')).toHaveLength(5);
+      const overflow = elements.find(element =>
+        element.tag === 'div' && typeof element.text?.content === 'string'
+        && element.text.content.includes('A5'));
+      expect(overflow?.text.content).toContain('y5');
+    });
+
+    it('leaves an ordinary top-level blockquote unchanged', () => {
+      const input = ['> First line', '>', '> Second line'].join('\n');
+      expect(buildCardBodyElements(input)).toEqual([
+        { tag: 'markdown', content: input },
+      ]);
+    });
+
+    it('keeps lifting fences from top-level quotes as before', () => {
+      const input = [
+        '> before',
+        '> ```js',
+        '> x();',
+        '> ```',
+      ].join('\n');
+      expect(markdownContents(buildCardBodyElements(input))).toEqual([
+        '> before',
+        '```js\nx();\n```',
+      ]);
+    });
   });
 
   it('GFM pipe table → native `table` element (not text)', () => {

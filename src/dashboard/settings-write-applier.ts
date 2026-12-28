@@ -20,6 +20,8 @@ import type {
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title-mode.js';
+import { parseSidebarLinkDomains } from '../im/lark/lark-hosts.js';
+import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from '../core/host-overload-alert.js';
 import { getLoadedConfigPath } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
@@ -103,6 +105,7 @@ export interface ResolvedDashboardSettingsView {
   /** Default-OFF switch: local TCP peers auto-resolve as legacy owner. */
   trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  sidebarLinkDomains?: string[];
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
@@ -394,6 +397,7 @@ export type ApplySettingsWriteError =
   | 'invalid_publicReadOnly'
   | 'invalid_trustLocalPeer'
   | 'invalid_openTerminalInFeishu'
+  | 'invalid_sidebarLinkDomains'
   | 'invalid_taskProgressInCard'
   | 'invalid_taskProgressMinSteps'
   | 'invalid_enableLocalCliOpen'
@@ -839,6 +843,13 @@ export async function applySettingsWrite(
     }
     patch.openTerminalInFeishu = obj.openTerminalInFeishu;
   }
+  if ('sidebarLinkDomains' in obj) {
+    const domains = parseSidebarLinkDomains(obj.sidebarLinkDomains);
+    if (!domains) {
+      return { ok: false, error: 'invalid_sidebarLinkDomains' };
+    }
+    patch.sidebarLinkDomains = domains.length > 0 ? domains : undefined;
+  }
   if ('taskProgressInCard' in obj) {
     if (typeof obj.taskProgressInCard !== 'boolean') {
       return { ok: false, error: 'invalid_taskProgressInCard' };
@@ -1034,14 +1045,13 @@ export async function applySettingsWrite(
     if ('enterLoadRatio' in incoming
       && incoming.enterLoadRatio !== null
       && incoming.enterLoadRatio !== undefined
-      && !(typeof incoming.enterLoadRatio === 'number' && Number.isFinite(incoming.enterLoadRatio) && incoming.enterLoadRatio > 0)) {
+      && !(typeof incoming.enterLoadRatio === 'number' && isValidEnterLoadRatio(incoming.enterLoadRatio))) {
       return { ok: false, error: 'invalid_hostOverloadAlert_enterLoadRatio' };
     }
     if ('enterMemUsedFrac' in incoming
       && incoming.enterMemUsedFrac !== null
       && incoming.enterMemUsedFrac !== undefined
-      && !(typeof incoming.enterMemUsedFrac === 'number' && Number.isFinite(incoming.enterMemUsedFrac)
-        && incoming.enterMemUsedFrac > 0 && incoming.enterMemUsedFrac <= 1)) {
+      && !(typeof incoming.enterMemUsedFrac === 'number' && isValidEnterMemUsedFrac(incoming.enterMemUsedFrac))) {
       return { ok: false, error: 'invalid_hostOverloadAlert_enterMemUsedFrac' };
     }
     if (!('enabled' in incoming) && !('targetBotAppId' in incoming)

@@ -18989,6 +18989,30 @@ form.dashboard-toolbar > input[type="text"]:focus {
   color: var(--danger);
 }
 
+.connector-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--border));
+  border-radius: var(--radius-md);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.connector-load-error .err {
+  color: inherit;
+}
+
+.connector-retry-button {
+  flex: none;
+}
+
 @media (max-width: 720px) {
   .connector-create-modal {
     width: calc(100vw - 24px);

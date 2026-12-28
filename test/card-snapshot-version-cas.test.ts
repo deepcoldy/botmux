@@ -85,6 +85,14 @@ describe('SessionHistoryCardCache version CAS', () => {
     expect(cache.getEntry('om_1')?.card).toMatchObject({ body: { elements: [{ content: 'v2' }] } });
   });
 
+  it('moves the revision when an element of a card that was never cached is updated', () => {
+    const cache = new SessionHistoryCardCache();
+    const before = cache.peekRevision('om_1');
+    expect(cache.updateElementContent('card_1', 'el_1', 'new text', 'om_1')).toBe(false);
+    expect(cache.peekRevision('om_1')).not.toBe(before);
+    expect(cache.recordResolved('om_1', v1, undefined, before)).toBe(false);
+  });
+
   it('does not reuse revision zero after the current entry is evicted', () => {
     const cache = new SessionHistoryCardCache({ maxEntries: 1 });
     const expected = cache.peekRevision('om_1');

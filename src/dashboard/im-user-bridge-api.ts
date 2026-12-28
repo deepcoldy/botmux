@@ -72,7 +72,9 @@ const REACT_AS_USER_TOTAL_DEADLINE_MS = 13_000;
 const REACT_AS_USER_PROXY_TIMEOUT_MS = 15_000;
 const MEMBERS_TOTAL_DEADLINE_MS = 13_000;
 const MEMBERS_PROXY_TIMEOUT_MS = 15_000;
+const STATUS_PROXY_TIMEOUT_MS = 8_000;
 const BRIDGE_OPERATION_PROXY_TIMEOUT_MS = 12_000;
+const MAX_DAEMON_PROXY_RESPONSE_BYTES = 1024 * 1024;
 const MIN_SEND_RESERVE_FOR_ANCHOR_MS = 3_000;
 const MIN_USER_PROFILE_BUDGET_MS = 200;
 const CHAT_MODE_FETCH_TIMEOUT_MS = 2_000;
@@ -221,8 +223,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function writeJson(res: ServerResponse, status: number, body: unknown): void {
-  if (res.headersSent || res.writableEnded) return;
+function writeJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  options: { closeConnection?: boolean } = {},
+): void {
+  if (res.destroyed || res.headersSent || res.writableEnded) return;
+  if (options.closeConnection) {
+    res.setHeader('connection', 'close');
+  }
   const payload = Buffer.from(JSON.stringify(body), 'utf8');
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -240,31 +250,123 @@ class BodyTooLargeError extends Error {
   }
 }
 
-async function readBoundedJsonBodyWithSize(
+class ProxyResponseTooLargeError extends Error {
+  constructor() {
+    super('daemon_response_too_large');
+    this.name = 'ProxyResponseTooLargeError';
+  }
+}
+
+export async function readBoundedJsonBodyWithSize(
   req: IncomingMessage,
   maxBytes: number,
+  signal?: AbortSignal,
 ): Promise<{ value: unknown; byteLength: number }> {
-  const contentLength = Number(req.headers['content-length']);
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException('aborted', 'AbortError');
+  }
+  const rawContentLength = req.headers?.['content-length'];
+  const contentLength = typeof rawContentLength === 'string' && rawContentLength.trim() !== ''
+    ? Number(rawContentLength)
+    : NaN;
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
     throw new BodyTooLargeError();
   }
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.byteLength;
-    if (total > maxBytes) {
-      throw new BodyTooLargeError();
-    }
-    chunks.push(buf);
+  if (req.aborted || (req.destroyed && !req.readableEnded)) {
+    throw new DOMException('client_disconnected', 'AbortError');
   }
-  const text = Buffer.concat(chunks, total).toString('utf8').trim();
-  if (!text) return { value: {}, byteLength: total };
-  return { value: JSON.parse(text), byteLength: total };
+  if (req.readableEnded) {
+    return { value: {}, byteLength: 0 };
+  }
+
+  return new Promise<{ value: unknown; byteLength: number }>((resolve, reject) => {
+    let settled = false;
+    let chunks: Buffer[] = [];
+    let total = 0;
+
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
+      signal?.removeEventListener('abort', onSignalAbort);
+    };
+
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      chunks = [];
+      reject(err);
+    };
+
+    const finishResolve = (result: { value: unknown; byteLength: number }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      chunks = [];
+      resolve(result);
+    };
+
+    const onData = (chunk: Buffer | string | Uint8Array) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        req.pause?.();
+        finishReject(new BodyTooLargeError());
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      try {
+        const text = Buffer.concat(chunks, total).toString('utf8').trim();
+        if (!text) {
+          finishResolve({ value: {}, byteLength: total });
+          return;
+        }
+        finishResolve({ value: JSON.parse(text), byteLength: total });
+      } catch (err) {
+        finishReject(err);
+      }
+    };
+
+    const onError = (err: Error) => {
+      finishReject(err);
+    };
+
+    const onAborted = () => {
+      finishReject(new DOMException('client_disconnected', 'AbortError'));
+    };
+
+    const onClose = () => {
+      if (!req.readableEnded) {
+        finishReject(new DOMException('client_disconnected', 'AbortError'));
+      }
+    };
+
+    const onSignalAbort = () => {
+      req.pause?.();
+      finishReject(signal?.reason ?? new DOMException('aborted', 'AbortError'));
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
+    signal?.addEventListener('abort', onSignalAbort, { once: true });
+  });
 }
 
-async function readBoundedJsonBody(req: IncomingMessage, maxBytes: number): Promise<unknown> {
-  return (await readBoundedJsonBodyWithSize(req, maxBytes)).value;
+async function readBoundedJsonBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  return (await readBoundedJsonBodyWithSize(req, maxBytes, signal)).value;
 }
 
 function parseOptionalMessageAnchor(raw: unknown): ImUserBridgeMessageAnchor | null {
@@ -707,6 +809,7 @@ async function defaultResolveChatMode(
 function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
+    promise.catch(() => {});
     return Promise.reject(signal.reason ?? new DOMException('aborted', 'AbortError'));
   }
   return new Promise<T>((resolve, reject) => {
@@ -1259,39 +1362,92 @@ export async function handleSendAsUserRequest(
     ? Math.floor(deps.sendDeadlineMs)
     : undefined;
   let totalDeadlineMs = Math.min(
-    SEND_AS_USER_TOTAL_DEADLINE_MS,
-    requestedDeadlineMs ?? SEND_AS_USER_TOTAL_DEADLINE_MS,
+    SEND_AS_USER_ATTACHMENTS_TOTAL_DEADLINE_MS,
+    requestedDeadlineMs ?? SEND_AS_USER_ATTACHMENTS_TOTAL_DEADLINE_MS,
   );
   let deadlineAt = startedAt + totalDeadlineMs;
   const remainingBudgetMs = () => Math.max(0, deadlineAt - now());
 
   const deadlineController = new AbortController();
   let deadlineTimer: NodeJS.Timeout | undefined;
+  let deadlineTimedOut = false;
+  let clientDisconnected = false;
+
+  const clearDeadlineTimer = () => {
+    if (deadlineTimer !== undefined) {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = undefined;
+    }
+  };
+
+  const armDeadlineTimer = (ms: number) => {
+    clearDeadlineTimer();
+    if (deadlineController.signal.aborted) return;
+    if (ms <= 0) {
+      deadlineTimedOut = true;
+      deadlineController.abort(new DOMException('send_as_user_deadline_exceeded', 'AbortError'));
+      return;
+    }
+    deadlineTimer = setTimeout(() => {
+      deadlineTimer = undefined;
+      if (!deadlineController.signal.aborted) {
+        deadlineTimedOut = true;
+        deadlineController.abort(new DOMException('send_as_user_deadline_exceeded', 'AbortError'));
+      }
+    }, ms);
+    deadlineTimer.unref?.();
+  };
+
   const onClientDisconnect = () => {
     if (!res.writableEnded) {
+      clientDisconnected = true;
       deadlineController.abort(new DOMException('client_disconnected', 'AbortError'));
     }
   };
   res.on('close', onClientDisconnect);
+  if (res.destroyed || res.writableEnded) onClientDisconnect();
+  armDeadlineTimer(totalDeadlineMs);
 
   try {
     let rawBody: unknown;
     let rawBodyBytes = 0;
     try {
       if (deps.readBody) {
-        rawBody = await deps.readBody(req, MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES);
+        rawBody = await raceWithSignal(
+          deps.readBody(req, MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES),
+          deadlineController.signal,
+        );
         rawBodyBytes = Buffer.byteLength(JSON.stringify(rawBody) ?? '');
       } else {
-        const read = await readBoundedJsonBodyWithSize(req, MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES);
+        const read = await readBoundedJsonBodyWithSize(
+          req,
+          MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES,
+          deadlineController.signal,
+        );
         rawBody = read.value;
         rawBodyBytes = read.byteLength;
       }
     } catch (error) {
-      if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
-        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+      if (clientDisconnected || res.destroyed || res.writableEnded) return;
+      if (deadlineTimedOut || deadlineController.signal.aborted) {
+        const durationMs = Math.max(0, now() - startedAt);
+        log.warn(
+          `[im-user-bridge] action=send-as-user status=error sessionId=${sessionId} `
+          + `code=plugin_im_user_bridge_timeout httpStatus=504 durationMs=${durationMs}`,
+        );
+        writeJson(res, 504, {
+          ok: false,
+          code: 'plugin_im_user_bridge_timeout',
+          error: 'plugin_im_user_bridge_timeout',
+          message: '发送超时，已中止本次请求',
+        }, { closeConnection: true });
         return;
       }
-      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+      if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' }, { closeConnection: true });
+        return;
+      }
+      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' }, { closeConnection: true });
       return;
     }
 
@@ -1317,10 +1473,22 @@ export async function handleSendAsUserRequest(
         : SEND_AS_USER_TOTAL_DEADLINE_MS),
     );
     deadlineAt = startedAt + totalDeadlineMs;
-    deadlineTimer = setTimeout(() => {
-      deadlineController.abort(new DOMException('send_as_user_deadline_exceeded', 'AbortError'));
-    }, totalDeadlineMs);
-    deadlineTimer.unref?.();
+    armDeadlineTimer(remainingBudgetMs());
+    if (clientDisconnected || res.destroyed || res.writableEnded) return;
+    if (deadlineTimedOut || deadlineController.signal.aborted || remainingBudgetMs() <= 0) {
+      const durationMs = Math.max(0, now() - startedAt);
+      log.warn(
+        `[im-user-bridge] action=send-as-user status=error sessionId=${sessionId} `
+        + `code=plugin_im_user_bridge_timeout httpStatus=504 durationMs=${durationMs}`,
+      );
+      writeJson(res, 504, {
+        ok: false,
+        code: 'plugin_im_user_bridge_timeout',
+        error: 'plugin_im_user_bridge_timeout',
+        message: '发送超时，已中止本次请求',
+      });
+      return;
+    }
 
     const target = await resolveSessionTarget(sessionId, DEFAULT_PLATFORM, deps, {
       allowChatModeNetwork: false,
@@ -1345,6 +1513,7 @@ export async function handleSendAsUserRequest(
     const { fetchMessageDetail, fetchMessageThreadId } = messageVerificationFetchers(deps);
 
     const failDeadline = (pluginId?: string) => {
+      if (clientDisconnected || res.destroyed || res.writableEnded || res.headersSent) return;
       const durationMs = Math.max(0, now() - startedAt);
       log.warn(
         `[im-user-bridge] action=send-as-user status=error sessionId=${sessionId} appId=${appId} `
@@ -1516,7 +1685,7 @@ export async function handleSendAsUserRequest(
       ...(outcome.candidates ? { candidates: outcome.candidates } : {}),
     });
   } finally {
-    clearTimeout(deadlineTimer);
+    clearDeadlineTimer();
     res.off('close', onClientDisconnect);
   }
 }
@@ -1539,28 +1708,50 @@ export async function handleReactAsUserRequest(
   const deadlineAt = startedAt + totalDeadlineMs;
   const remainingBudgetMs = () => Math.max(0, deadlineAt - now());
   const deadlineController = new AbortController();
+  let deadlineTimedOut = false;
+  let clientDisconnected = false;
   const deadlineTimer = setTimeout(() => {
-    deadlineController.abort(new DOMException('react_as_user_deadline_exceeded', 'AbortError'));
+    if (!deadlineController.signal.aborted) {
+      deadlineTimedOut = true;
+      deadlineController.abort(new DOMException('react_as_user_deadline_exceeded', 'AbortError'));
+    }
   }, totalDeadlineMs);
   deadlineTimer.unref?.();
   const onClientDisconnect = () => {
     if (!res.writableEnded) {
+      clientDisconnected = true;
       deadlineController.abort(new DOMException('client_disconnected', 'AbortError'));
     }
   };
   res.on('close', onClientDisconnect);
+  if (res.destroyed || res.writableEnded) onClientDisconnect();
 
   try {
     let rawBody: unknown;
     try {
-      const readBody = deps.readBody ?? readBoundedJsonBody;
-      rawBody = await readBody(req, MAX_SEND_BODY_BYTES);
+      rawBody = deps.readBody
+        ? await raceWithSignal(deps.readBody(req, MAX_SEND_BODY_BYTES), deadlineController.signal)
+        : await readBoundedJsonBody(req, MAX_SEND_BODY_BYTES, deadlineController.signal);
     } catch (error) {
-      if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
-        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+      if (clientDisconnected || res.destroyed || res.writableEnded) return;
+      if (deadlineTimedOut || deadlineController.signal.aborted) {
+        log.warn(
+          `[im-user-bridge] action=react-as-user status=error sessionId=${sessionId} `
+          + 'code=plugin_im_user_bridge_timeout httpStatus=504',
+        );
+        writeJson(res, 504, {
+          ok: false,
+          code: 'plugin_im_user_bridge_timeout',
+          error: 'plugin_im_user_bridge_timeout',
+          message: '表情回应超时，已中止本次请求',
+        }, { closeConnection: true });
         return;
       }
-      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+      if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' }, { closeConnection: true });
+        return;
+      }
+      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' }, { closeConnection: true });
       return;
     }
     const parsedInput = parseReactAsUserClientBody(rawBody);
@@ -1593,6 +1784,7 @@ export async function handleReactAsUserRequest(
     const scope = target.scope;
     const rootMessageId = target.rootMessageId;
     const failDeadline = (pluginId?: string) => {
+      if (clientDisconnected || res.destroyed || res.writableEnded || res.headersSent) return;
       log.warn(
         `[im-user-bridge] action=react-as-user status=error sessionId=${sessionId} appId=${appId} `
         + `chatId=${chatId} pluginId=${pluginId ?? '-'} reactAction=${parsedInput.value.action} `
@@ -1697,23 +1889,44 @@ export async function handleImUserBridgeMembersRequest(
   const now = deps.now ?? Date.now;
   const startedAt = now();
   const deadlineController = new AbortController();
+  let deadlineTimedOut = false;
+  let clientDisconnected = false;
   const deadlineTimer = setTimeout(() => {
-    deadlineController.abort(new DOMException('members_deadline_exceeded', 'AbortError'));
+    if (!deadlineController.signal.aborted) {
+      deadlineTimedOut = true;
+      deadlineController.abort(new DOMException('members_deadline_exceeded', 'AbortError'));
+    }
   }, MEMBERS_TOTAL_DEADLINE_MS);
   deadlineTimer.unref?.();
   const onClientDisconnect = () => {
-    if (!res.writableEnded) deadlineController.abort(new DOMException('client_disconnected', 'AbortError'));
+    if (!res.writableEnded) {
+      clientDisconnected = true;
+      deadlineController.abort(new DOMException('client_disconnected', 'AbortError'));
+    }
   };
   res.on('close', onClientDisconnect);
+  if (res.destroyed || res.writableEnded) onClientDisconnect();
   try {
     let rawBody: unknown;
     try {
-      rawBody = await (deps.readBody ?? readBoundedJsonBody)(req, MAX_SEND_BODY_BYTES);
+      rawBody = deps.readBody
+        ? await raceWithSignal(deps.readBody(req, MAX_SEND_BODY_BYTES), deadlineController.signal)
+        : await readBoundedJsonBody(req, MAX_SEND_BODY_BYTES, deadlineController.signal);
     } catch (error) {
+      if (clientDisconnected || res.destroyed || res.writableEnded) return;
+      if (deadlineTimedOut || deadlineController.signal.aborted) {
+        writeJson(res, 504, {
+          ok: false,
+          code: 'plugin_im_user_bridge_timeout',
+          error: 'plugin_im_user_bridge_timeout',
+          message: '成员查询超时',
+        }, { closeConnection: true });
+        return;
+      }
       if (error instanceof BodyTooLargeError || (error instanceof Error && error.message === 'body_too_large')) {
-        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
+        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' }, { closeConnection: true });
       } else {
-        writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
+        writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' }, { closeConnection: true });
       }
       return;
     }
@@ -1762,7 +1975,8 @@ export async function handleImUserBridgeMembersRequest(
       signal: deadlineController.signal,
       timeoutMs: Math.max(0, MEMBERS_TOTAL_DEADLINE_MS - (now() - startedAt)),
     });
-    if (deadlineController.signal.aborted && !res.writableEnded) {
+    if (clientDisconnected || res.destroyed || res.writableEnded) return;
+    if (deadlineController.signal.aborted) {
       writeJson(res, 504, {
         ok: false,
         code: 'plugin_im_user_bridge_timeout',
@@ -1912,6 +2126,279 @@ export interface DashboardImUserBridgeHttpDeps {
   ownerOf: (sessionId: string) => string | undefined;
   proxyToDaemon: (larkAppId: string, path: string, init: RequestInit) => Promise<Response>;
   statusDeps?: ImUserBridgeApiDeps;
+  proxyTimeoutMs?: number;
+  maxProxyResponseBytes?: number;
+}
+
+export interface ForwardDaemonProxyResponseParams {
+  res: ServerResponse;
+  owner: string;
+  path: string;
+  init: Omit<RequestInit, 'signal'>;
+  timeoutMs: number;
+  timeoutReason: string;
+  timeoutMessage: string;
+  unreachableMessage: string;
+  proxyToDaemon: DashboardImUserBridgeHttpDeps['proxyToDaemon'];
+  maxResponseBytes?: number;
+}
+
+function resolveProxyTimeoutMs(defaultMs: number, overrideMs?: number): number {
+  if (typeof overrideMs === 'number' && Number.isFinite(overrideMs) && overrideMs > 0) {
+    return Math.min(defaultMs, Math.floor(overrideMs));
+  }
+  return defaultMs;
+}
+
+function resolveMaxProxyResponseBytes(overrideBytes?: number): number {
+  if (typeof overrideBytes === 'number' && Number.isFinite(overrideBytes) && overrideBytes > 0) {
+    return Math.floor(overrideBytes);
+  }
+  return MAX_DAEMON_PROXY_RESPONSE_BYTES;
+}
+
+async function readBoundedResponseText(
+  upstream: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<string> {
+  if (signal.aborted) {
+    void upstream.body?.cancel?.(signal.reason).catch(() => {});
+    throw signal.reason ?? new DOMException('aborted', 'AbortError');
+  }
+  const rawContentLength = upstream.headers?.get?.('content-length');
+  const contentLength = rawContentLength !== null && rawContentLength !== undefined && rawContentLength.trim() !== ''
+    ? Number(rawContentLength)
+    : NaN;
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    void upstream.body?.cancel?.().catch(() => {});
+    throw new ProxyResponseTooLargeError();
+  }
+
+  const hasCustomText = Object.prototype.hasOwnProperty.call(upstream, 'text');
+  if (!hasCustomText && upstream.body && typeof upstream.body.getReader === 'function') {
+    const reader = upstream.body.getReader();
+    const onAbort = () => {
+      void reader.cancel(signal.reason).catch(() => {});
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const readPromise = reader.read();
+        const { done, value } = await raceWithSignal(readPromise, signal);
+        if (done) break;
+        if (value) {
+          const buf = typeof value === 'string' ? Buffer.from(value, 'utf8') : value;
+          if (buf.byteLength > 0) {
+            total += buf.byteLength;
+            if (total > maxBytes) {
+              void reader.cancel().catch(() => {});
+              throw new ProxyResponseTooLargeError();
+            }
+            chunks.push(buf);
+          }
+        }
+      }
+      return Buffer.concat(chunks, total).toString('utf8');
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader may already be cancelled/released.
+      }
+    }
+  }
+
+  const text = await raceWithSignal(upstream.text(), signal);
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new ProxyResponseTooLargeError();
+  }
+  return text;
+}
+
+async function readDashboardJsonBodyWithSize(
+  req: IncomingMessage,
+  res: ServerResponse,
+  maxBytes: number,
+  timeoutMs: number,
+): Promise<
+  | { ok: true; value: unknown; byteLength: number }
+  | { ok: false }
+> {
+  if (res.destroyed || res.writableEnded || res.headersSent) {
+    return { ok: false };
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  let clientDisconnected = false;
+  const timer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      timedOut = true;
+      controller.abort(new DOMException('request_body_timeout', 'TimeoutError'));
+    }
+  }, timeoutMs);
+  timer.unref?.();
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      clientDisconnected = true;
+      controller.abort(new DOMException('client_disconnected', 'AbortError'));
+    }
+  };
+  res.on('close', onClientClose);
+  if (res.destroyed || res.writableEnded) onClientClose();
+  try {
+    const read = await readBoundedJsonBodyWithSize(req, maxBytes, controller.signal);
+    return { ok: true, value: read.value, byteLength: read.byteLength };
+  } catch (error) {
+    if (clientDisconnected || res.destroyed || res.writableEnded || res.headersSent) {
+      return { ok: false };
+    }
+    if (timedOut || controller.signal.aborted) {
+      writeJson(res, 408, {
+        ok: false,
+        code: 'request_timeout',
+        error: 'request_timeout',
+        message: '读取请求体超时',
+      }, { closeConnection: true });
+      return { ok: false };
+    }
+    if (error instanceof BodyTooLargeError) {
+      writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' }, { closeConnection: true });
+      return { ok: false };
+    }
+    writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' }, { closeConnection: true });
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+    res.off('close', onClientClose);
+  }
+}
+
+export async function forwardDaemonProxyResponse(
+  params: ForwardDaemonProxyResponseParams,
+): Promise<true> {
+  const {
+    res,
+    owner,
+    path,
+    init,
+    timeoutMs,
+    timeoutReason,
+    timeoutMessage,
+    unreachableMessage,
+    proxyToDaemon,
+  } = params;
+  const canWriteResponse = () => !res.destroyed && !res.writableEnded && !res.headersSent;
+  if (!canWriteResponse()) return true;
+
+  const maxResponseBytes = resolveMaxProxyResponseBytes(params.maxResponseBytes);
+  const controller = new AbortController();
+  let timedOut = false;
+  let clientDisconnected = false;
+
+  const proxyTimer = setTimeout(() => {
+    if (!controller.signal.aborted) {
+      timedOut = true;
+      controller.abort(new DOMException(timeoutReason, 'TimeoutError'));
+    }
+  }, timeoutMs);
+  proxyTimer.unref?.();
+
+  const onClientClose = () => {
+    if (!res.writableEnded) {
+      clientDisconnected = true;
+      controller.abort(new DOMException('client_disconnected', 'AbortError'));
+    }
+  };
+  res.on('close', onClientClose);
+  if (res.destroyed || res.writableEnded) onClientClose();
+
+  const writeTimeoutIfOpen = () => {
+    if (!clientDisconnected && canWriteResponse()) {
+      writeJson(res, 504, {
+        ok: false,
+        code: 'daemon_timeout',
+        error: 'daemon_timeout',
+        message: timeoutMessage,
+      });
+    }
+  };
+
+  try {
+    if (controller.signal.aborted) {
+      if (timedOut) writeTimeoutIfOpen();
+      return true;
+    }
+
+    const upstreamPromise = proxyToDaemon(owner, path, {
+      ...init,
+      signal: controller.signal,
+    });
+    upstreamPromise.then(
+      lateResponse => {
+        if (controller.signal.aborted) {
+          void lateResponse?.body?.cancel?.(controller.signal.reason).catch(() => {});
+        }
+      },
+      () => {},
+    );
+    const upstream = await raceWithSignal(upstreamPromise, controller.signal);
+    if (controller.signal.aborted) {
+      void upstream.body?.cancel?.(controller.signal.reason).catch(() => {});
+      writeTimeoutIfOpen();
+      return true;
+    }
+    if (clientDisconnected || !canWriteResponse()) {
+      void upstream.body?.cancel?.().catch(() => {});
+      return true;
+    }
+
+    const text = await readBoundedResponseText(upstream, maxResponseBytes, controller.signal);
+    if (controller.signal.aborted) {
+      writeTimeoutIfOpen();
+      return true;
+    }
+    if (clientDisconnected || !canWriteResponse()) return true;
+
+    const payload = Buffer.from(text, 'utf8');
+    res.writeHead(upstream.status, {
+      'content-type': 'application/json; charset=utf-8',
+      ...(upstream.status !== 204 && upstream.status !== 304
+        ? { 'content-length': String(payload.byteLength) }
+        : {}),
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    });
+    res.end(payload);
+    return true;
+  } catch (err: any) {
+    if (clientDisconnected || !canWriteResponse()) return true;
+    if (err instanceof ProxyResponseTooLargeError) {
+      writeJson(res, 502, {
+        ok: false,
+        code: 'daemon_response_too_large',
+        error: 'daemon_response_too_large',
+        message: unreachableMessage,
+      });
+      return true;
+    }
+    const isTimeout = timedOut
+      || err?.name === 'TimeoutError'
+      || err?.name === 'AbortError';
+    writeJson(res, isTimeout ? 504 : 502, {
+      ok: false,
+      code: isTimeout ? 'daemon_timeout' : 'daemon_unreachable',
+      error: isTimeout ? 'daemon_timeout' : 'daemon_unreachable',
+      message: isTimeout ? timeoutMessage : unreachableMessage,
+    });
+    return true;
+  } finally {
+    clearTimeout(proxyTimer);
+    res.off('close', onClientClose);
+  }
 }
 
 /**
@@ -2001,17 +2488,10 @@ export async function handleDashboardImUserBridgeHttp(
       });
       return true;
     }
-    let rawBody: unknown;
-    try {
-      rawBody = await readBoundedJsonBody(req, MAX_SEND_BODY_BYTES);
-    } catch (error) {
-      if (error instanceof BodyTooLargeError) {
-        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
-      } else {
-        writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
-      }
-      return true;
-    }
+    const membersTimeoutMs = resolveProxyTimeoutMs(MEMBERS_PROXY_TIMEOUT_MS, deps.proxyTimeoutMs);
+    const bodyRead = await readDashboardJsonBodyWithSize(req, res, MAX_SEND_BODY_BYTES, membersTimeoutMs);
+    if (!bodyRead.ok) return true;
+    const rawBody = bodyRead.value;
     const parsed = parseImUserBridgeMembersClientBody(rawBody);
     if (!parsed.ok) {
       writeJson(res, parsed.status, { ok: false, code: parsed.code, error: parsed.code, message: parsed.message });
@@ -2027,46 +2507,22 @@ export async function handleDashboardImUserBridgeHttp(
       });
       return true;
     }
-    const proxyController = new AbortController();
-    const proxyTimer = setTimeout(() => {
-      proxyController.abort(new DOMException('daemon_members_timeout', 'TimeoutError'));
-    }, MEMBERS_PROXY_TIMEOUT_MS);
-    proxyTimer.unref?.();
-    const onClientClose = () => {
-      if (!res.writableEnded) proxyController.abort(new DOMException('client_disconnected', 'AbortError'));
-    };
-    res.on('close', onClientClose);
-    if (res.destroyed || res.writableEnded) onClientClose();
-    try {
-      const upstream = await deps.proxyToDaemon(owner, '/api/im-user-bridge/members', {
+    return forwardDaemonProxyResponse({
+      res,
+      owner,
+      path: '/api/im-user-bridge/members',
+      init: {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(parsed.value),
-        signal: proxyController.signal,
-      });
-      if (proxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
-      const text = await upstream.text();
-      if (proxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
-      res.writeHead(upstream.status, {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff',
-      });
-      res.end(text);
-    } catch (err: any) {
-      if (res.destroyed || res.writableEnded) return true;
-      const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-      writeJson(res, timedOut ? 504 : 502, {
-        ok: false,
-        code: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
-        error: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
-        message: '查询会话成员失败',
-      });
-    } finally {
-      clearTimeout(proxyTimer);
-      res.off('close', onClientClose);
-    }
-    return true;
+      },
+      timeoutMs: membersTimeoutMs,
+      timeoutReason: 'daemon_members_timeout',
+      timeoutMessage: '查询会话成员失败',
+      unreachableMessage: '查询会话成员失败',
+      proxyToDaemon: deps.proxyToDaemon,
+      maxResponseBytes: deps.maxProxyResponseBytes,
+    });
   }
 
   if (url.pathname === '/api/im-user-bridge/status') {
@@ -2106,47 +2562,18 @@ export async function handleDashboardImUserBridgeHttp(
     if (sessionId) {
       const owner = deps.ownerOf(sessionId);
       if (owner) {
-        const statusProxyController = new AbortController();
-        const statusProxyTimer = setTimeout(() => {
-          statusProxyController.abort(new DOMException('daemon_status_timeout', 'TimeoutError'));
-        }, 8_000);
-        statusProxyTimer.unref?.();
-        const onStatusClientClose = () => {
-          if (!res.writableEnded) {
-            statusProxyController.abort(new DOMException('client_disconnected', 'AbortError'));
-          }
-        };
-        res.on('close', onStatusClientClose);
-        if (res.destroyed || res.writableEnded) onStatusClientClose();
-        try {
-          const upstream = await deps.proxyToDaemon(owner, `/api/im-user-bridge/status${url.search}`, {
-            method: 'GET',
-            signal: statusProxyController.signal,
-          });
-          if (statusProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
-          const text = await upstream.text();
-          if (statusProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
-          res.writeHead(upstream.status, {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-            'x-content-type-options': 'nosniff',
-          });
-          res.end(text);
-          return true;
-        } catch (err: any) {
-          if (res.destroyed || res.writableEnded) return true;
-          const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-          writeJson(res, timedOut ? 504 : 502, {
-            ok: false,
-            code: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
-            error: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
-            message: '查询桥接状态失败',
-          });
-          return true;
-        } finally {
-          clearTimeout(statusProxyTimer);
-          res.off('close', onStatusClientClose);
-        }
+        return forwardDaemonProxyResponse({
+          res,
+          owner,
+          path: `/api/im-user-bridge/status${url.search}`,
+          init: { method: 'GET' },
+          timeoutMs: resolveProxyTimeoutMs(STATUS_PROXY_TIMEOUT_MS, deps.proxyTimeoutMs),
+          timeoutReason: 'daemon_status_timeout',
+          timeoutMessage: '查询桥接状态失败',
+          unreachableMessage: '查询桥接状态失败',
+          proxyToDaemon: deps.proxyToDaemon,
+          maxResponseBytes: deps.maxProxyResponseBytes,
+        });
       }
     }
     await handleImUserBridgeStatusRequest(req, res, url, deps.statusDeps);
@@ -2202,23 +2629,19 @@ export async function handleDashboardImUserBridgeHttp(
       return true;
     }
 
-    let rawBody: unknown;
-    let rawBodyBytes = 0;
-    try {
-      const read = await readBoundedJsonBodyWithSize(
-        req,
-        actionKind === 'send-as-user' ? MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES : MAX_SEND_BODY_BYTES,
-      );
-      rawBody = read.value;
-      rawBodyBytes = read.byteLength;
-    } catch (error) {
-      if (error instanceof BodyTooLargeError) {
-        writeJson(res, 413, { ok: false, code: 'body_too_large', error: 'body_too_large', message: '请求体过大' });
-        return true;
-      }
-      writeJson(res, 400, { ok: false, code: 'bad_json', error: 'bad_json', message: '请求体 JSON 格式无效' });
-      return true;
-    }
+    const bodyReadTimeoutMs = resolveProxyTimeoutMs(
+      actionKind === 'send-as-user' ? SEND_AS_USER_ATTACHMENTS_PROXY_TIMEOUT_MS : REACT_AS_USER_PROXY_TIMEOUT_MS,
+      deps.proxyTimeoutMs,
+    );
+    const bodyRead = await readDashboardJsonBodyWithSize(
+      req,
+      res,
+      actionKind === 'send-as-user' ? MAX_SEND_WITH_ATTACHMENTS_BODY_BYTES : MAX_SEND_BODY_BYTES,
+      bodyReadTimeoutMs,
+    );
+    if (!bodyRead.ok) return true;
+    const rawBody = bodyRead.value;
+    const rawBodyBytes = bodyRead.byteLength;
 
     // Fail fast at the Dashboard edge on target tampering and malformed input
     // before touching any daemon. Text-only sends retain their original cap.
@@ -2266,60 +2689,32 @@ export async function handleDashboardImUserBridgeHttp(
       return true;
     }
 
-    const proxyTimeoutMs = actionKind === 'react-as-user'
-      ? REACT_AS_USER_PROXY_TIMEOUT_MS
-      : hasAttachments
-        ? SEND_AS_USER_ATTACHMENTS_PROXY_TIMEOUT_MS
-        : SEND_AS_USER_PROXY_TIMEOUT_MS;
-    const sendProxyController = new AbortController();
-    const sendProxyTimer = setTimeout(() => {
-      sendProxyController.abort(new DOMException('daemon_send_timeout', 'TimeoutError'));
-    }, proxyTimeoutMs);
-    sendProxyTimer.unref?.();
-    const onSendClientClose = () => {
-      if (!res.writableEnded) {
-        sendProxyController.abort(new DOMException('client_disconnected', 'AbortError'));
-      }
-    };
-    res.on('close', onSendClientClose);
-    if (res.destroyed || res.writableEnded) onSendClientClose();
-
-    try {
-      const upstream = await deps.proxyToDaemon(
-        owner,
-        `/api/sessions/${encodeURIComponent(sid)}/${actionKind}`,
-        {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(parsedBody),
-          signal: sendProxyController.signal,
-        },
-      );
-      if (sendProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
-      const text = await upstream.text();
-      if (sendProxyController.signal.aborted || res.destroyed || res.writableEnded) return true;
-      res.writeHead(upstream.status, {
-        'content-type': 'application/json; charset=utf-8',
-        'cache-control': 'no-store',
-        'x-content-type-options': 'nosniff',
-      });
-      res.end(text);
-    } catch (err: any) {
-      if (res.destroyed || res.writableEnded) return true;
-      const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-      writeJson(res, timedOut ? 504 : 502, {
-        ok: false,
-        code: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
-        error: timedOut ? 'daemon_timeout' : 'daemon_unreachable',
-        message: timedOut
-          ? actionKind === 'send-as-user' ? '发送超时，请检查飞书或插件状态' : '表情回应超时，请检查插件状态'
-          : '无法连接到所属 Bot 进程',
-      });
-    } finally {
-      clearTimeout(sendProxyTimer);
-      res.off('close', onSendClientClose);
-    }
-    return true;
+    const proxyTimeoutMs = resolveProxyTimeoutMs(
+      actionKind === 'react-as-user'
+        ? REACT_AS_USER_PROXY_TIMEOUT_MS
+        : hasAttachments
+          ? SEND_AS_USER_ATTACHMENTS_PROXY_TIMEOUT_MS
+          : SEND_AS_USER_PROXY_TIMEOUT_MS,
+      deps.proxyTimeoutMs,
+    );
+    return forwardDaemonProxyResponse({
+      res,
+      owner,
+      path: `/api/sessions/${encodeURIComponent(sid)}/${actionKind}`,
+      init: {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(parsedBody),
+      },
+      timeoutMs: proxyTimeoutMs,
+      timeoutReason: 'daemon_send_timeout',
+      timeoutMessage: actionKind === 'send-as-user'
+        ? '发送超时，请检查飞书或插件状态'
+        : '表情回应超时，请检查插件状态',
+      unreachableMessage: '无法连接到所属 Bot 进程',
+      proxyToDaemon: deps.proxyToDaemon,
+      maxResponseBytes: deps.maxProxyResponseBytes,
+    });
   }
 
   return false;

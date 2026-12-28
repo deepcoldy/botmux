@@ -90,6 +90,7 @@ import {
   directLarkHumanMessageSender,
   verifiedLegacyStewardSessionOwner,
 } from './core/steward/legacy-session-owner-backfill.js';
+import { messageAckRegistry, type MessageAckObservation } from './core/steward/message-ack.js';
 import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
 import { onSessionTaskEvent } from './core/session-task-events.js';
 import { resolveSessionGroupSettings } from './core/session-model.js';
@@ -400,7 +401,7 @@ import { noteDurableIngressWaiting } from './core/durable-ingress-wait.js';
 import { permanentStartupFailureCloseOperationId } from './core/worker-start-failure.js';
 import { requestDurableSessionControl } from './services/durable-session-control-request.js';
 import { buildSessionControlPendingCard } from './im/lark/session-control-pending-card.js';
-import { guardCloseEffectWithBusyConfirmation } from './core/session-close-busy-runtime.js';
+import { guardCloseEffectWithBusyConfirmation, sessionCloseBusyNow } from './core/session-close-busy-runtime.js';
 import {
   createDurableGroupContextRecallFacade,
   readDurableGroupContextRecalls,
@@ -426,7 +427,7 @@ import {
   runDurableConfigMutation,
   setDurableConfigCoordinator,
 } from './services/durable-config-mutation.js';
-import { closeResidualIsLocal, describeCloseResidual } from './core/close-residual.js';
+import { closeResidualClause, closeResidualIsLocal, describeCloseResidual } from './core/close-residual.js';
 import { createSessionRuntimeSweeper } from './core/session-runtime-sweep.js';
 import {
   durableDirectSessionControlEvent,
@@ -548,6 +549,8 @@ import { missingCliExecutableAfterRetry } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { validateWorkingDir } from './core/working-dir.js';
 import { bindSessionWorkingDir } from './core/session-working-dir.js';
+import { commandLeavesHandoffWaiting, createSessionRotation, findRotatedTopicSession, isUnopenedSession, renderSessionHandoff, SESSION_HANDOFF_MAX_BYTES } from './core/session-rotate.js';
+import { buildSessionRotateCard } from './im/lark/session-rotate-card.js';
 import { checkBotWorkingDir, describeBotWorkingDirRefusal, comparableSessionDir } from './core/working-dir-range.js';
 import type { DaemonToWorker, LarkAttachment, LarkMessage, WorkerToDaemon } from './types.js';
 import { mergeStagedSessionTurnInputs, projectLarkTurnInbound, stageSessionTurnInbound } from './services/session-turns.js';
@@ -1180,6 +1183,7 @@ import {
   persistStreamCardState,
   rememberLastCliInput,
   ensureTerminalWorkerPort,
+  terminalWakeRecoveryStatus,
   ensureSessionWhiteboard,
   resumeSession,
   takeOverDurableActiveRemoteSession,
@@ -1414,6 +1418,7 @@ import {
   REMOTE_IDLE_RETIRE_REFUSED_BACKOFF_MS,
   remoteIdleTtlMs,
   selectIdleRemoteRetirementCandidates,
+  unsettledReplyHoldUntil,
 } from './core/idle-worker-sweeper.js';
 import { resolveIdleSpinSuspendConfig } from './core/idle-spin-config.js';
 import { createIdleSpinSampler } from './core/idle-spin-sampler.js';
@@ -1700,6 +1705,10 @@ function startAdminUnionsPublisher(larkAppId: string): void {
           rawAllowedUsers: bot.config.allowedUsers ?? [],
           resolution: bot.rawAllowedUserResolution,
           ownerOpenId: getOwnerOpenId(larkAppId),
+          ownerConfig: {
+            ownerOpenId: bot.config.ownerOpenId,
+            ownerUnionId: bot.config.ownerUnionId,
+          },
         };
       } catch {
         return undefined;
@@ -7712,6 +7721,10 @@ export async function enforceMessageQuotaForCliInput(
         `[hooks:${larkAppId}] prompt.submit gate denied ${opts.personalSubstituteAuthorized ? 'personal bridge' : 'listener'} message ${messageId.substring(0, 12)}`
         + `${listenerGate.reason ? `: ${listenerGate.reason}` : ''}`,
       );
+      recordInboundMessageAck({
+        messageId, status: 'rejected', reason: 'prompt_submit_gate_denied',
+        botAppId: larkAppId, chatId,
+      });
       return false;
     }
     return true;
@@ -7750,6 +7763,10 @@ export async function enforceMessageQuotaForCliInput(
       memberUnionId, privateIntake ? 'group' : chatType);
   if (!ev.allowed) {
     logger.info(`[quota:${larkAppId}] dropping message ${messageId.substring(0, 12)} from non-allowed sender ${senderOpenId?.substring(0, 12) ?? '?'}`);
+    recordInboundMessageAck({
+      messageId, status: 'rejected', reason: 'sender_not_allowed',
+      botAppId: larkAppId, chatId,
+    });
     return false;
   }
   // Control/setup messages still need the authorization decision above, but
@@ -7786,6 +7803,10 @@ export async function enforceMessageQuotaForCliInput(
       `[hooks:${larkAppId}] prompt.submit gate denied message ${messageId.substring(0, 12)} `
       + `from ${senderOpenId?.substring(0, 12) ?? '?'}${gate.reason ? `: ${gate.reason}` : ''}`,
     );
+    recordInboundMessageAck({
+      messageId, status: 'rejected', reason: 'prompt_submit_gate_denied',
+      botAppId: larkAppId, chatId,
+    });
     // 明确告诉用户被拦了。静默丢弃在这里是最坏选项：用户有权限、消息也没超额，
     // 却凭空消失，只能反复重发。（内置权限模型的静默丢弃是另一回事——那里
     // 沉默本身是为了不向未授权者泄露 bot 的存在。）
@@ -11154,6 +11175,11 @@ const cardDeps: CardHandlerDeps = {
   codexNotifierCardAction: (data, appId) => handleCodexNotifierCardAction(data, appId),
   scheduleIdentityClaimCardAction: (data, appId) =>
     scheduleIdentityClaims.handleCardAction(data, appId, hostedIngressTurnSourceRef()),
+  // Late-bound: the instance is created further down this module.
+  sessionRotation: {
+    click: (...args) => sessionRotation.click(...args),
+    advance: sessionId => sessionRotation.advance(sessionId),
+  },
   completionProposalDeps: {
     store: completionProposalStore,
     loadBaseCard: (messageId, larkAppId) => readCompletionProposalBaseCard(messageId, larkAppId),
@@ -16091,6 +16117,52 @@ ipcRoute('POST', '/api/sessions/:sessionId/self-continue', async (req, res, para
   } catch (err) {
     return jsonRes(res, 409, { ok: false, error: err instanceof Error ? err.message : String(err) });
   }
+});
+
+// 换新会话（docs/session-rotate.md）：会话里的 agent 只能为**自己这张会话**登记
+// 交接内容并发出确认卡；真正的切换只由卡片回调里的真人点击触发。
+const sessionRotation = createSessionRotation({
+  find: findActiveBySessionId,
+  active: () => activeSessions.values(),
+  save: session => sessionStore.updateSession(session),
+  postCard: (ds, rotation) => sessionReply(sessionAnchorId(ds), buildSessionRotateCard({
+    rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId, rotation, phase: 'pending',
+  }, localeForBot(ds.larkAppId)), 'interactive', ds.larkAppId, undefined, { sourceSessionId: ds.session.sessionId }),
+  patchCard: (ds, messageId, rotation, phase) => updateMessage(ds.larkAppId, messageId, buildSessionRotateCard({
+    rootId: sessionAnchorId(ds), sessionId: ds.session.sessionId, rotation, phase,
+  }, localeForBot(ds.larkAppId))),
+  notifyFailure: (ds, reason) => {
+    const locale = localeForBot(ds.larkAppId);
+    return sessionReply(sessionAnchorId(ds), tr('card.session_rotate.failure_notice', {
+      reason: reason === 'still_busy' ? tr('card.session_rotate.failure_busy', undefined, locale) : reason,
+    }, locale), 'text', ds.larkAppId);
+  },
+  notifyResidual: (ds, residual) => sessionReply(sessionAnchorId(ds), tr('card.session_rotate.residual_notice', {
+    detail: closeResidualClause(residual),
+  }, localeForBot(ds.larkAppId)), 'text', ds.larkAppId),
+  settled: ds => !sessionCloseBusyNow(ds) && unsettledReplyHoldUntil(ds) === undefined,
+  close: sessionId => closeSessionHelper(sessionId, { userClosed: true }),
+  withMutation: (larkAppId, action) => tryWithBotTurnMutation(larkAppId, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, action),
+  log: message => logger.warn(`[session-rotate] ${message}`),
+});
+export const __testOnly_sessionRotation = sessionRotation;
+ipcRoute('POST', '/api/sessions/:sessionId/rotate', async (req, res, params) => {
+  let body: Record<string, unknown>;
+  // JSON escaping can grow the text; the exact byte limit is checked after parsing.
+  try { body = await readJsonBody<Record<string, unknown>>(req, SESSION_HANDOFF_MAX_BYTES * 8); }
+  catch (error) {
+    return jsonRes(res, error instanceof JsonBodyTooLargeError ? 413 : 400, {
+      ok: false, error: error instanceof JsonBodyTooLargeError ? 'handoff_too_large' : 'bad_json',
+    });
+  }
+  const ds = findActiveBySessionId(params.sessionId);
+  const auth = sessionCliIpcAuth(req, ds, params.sessionId, body);
+  if (!auth.ok) return jsonRes(res, 403, { ok: false, error: auth.error });
+  if (!ds) return jsonRes(res, 404, { ok: false, error: 'session_not_active' });
+  // 副本本地关闭不是权威状态；durable primary 下不提供，不降级。
+  if (coordinationModeIsPrimary()) return jsonRes(res, 409, { ok: false, error: 'durable_primary_unsupported' });
+  const result = await sessionRotation.request(ds, body.handoff);
+  return jsonRes(res, result.ok ? 200 : result.status, result.ok ? { ...result, status: 'pending' } : { ok: false, error: result.error });
 });
 
 // 跨会话派发交回：原话题的回报绑定属于同 app 的另一会话时，调用方不能代派。
@@ -27512,6 +27584,16 @@ async function resolvePinnedWorkingDir(ctx: {
   return { pinnedWorkingDir, oncallEntry, inheritedFrom, pinnedFromBotDefault };
 }
 
+/** A rotated session's successor continues the same task, so it starts in the
+ * directory that session was working in (picked repo, worktree, `/cd`). */
+function rotatedSessionPinnedStart(rotatedFrom: Session | undefined): Awaited<ReturnType<typeof resolvePinnedWorkingDir>> | undefined {
+  const dir = rotatedFrom?.workingDirSource === 'bot-default' ? undefined : rotatedFrom?.workingDir;
+  try {
+    if (!dir || !statSync(dir).isDirectory()) return undefined;
+  } catch { return undefined; }
+  return { pinnedWorkingDir: dir, oncallEntry: undefined, inheritedFrom: null, pinnedFromBotDefault: false };
+}
+
 export const __testOnly_resolvePinnedWorkingDir = resolvePinnedWorkingDir;
 // Production message routes (function declarations hoist, so the references
 // are valid here). Exposed for route-level regression tests — e.g. asserting
@@ -31642,7 +31724,9 @@ function maybeBackfillLegacyStewardSessionOwner(args: {
     // was current when it was published. It must pass the same current-openId
     // check: a stale snapshot may still name the removed owner's union.
     const snapshotUnion = sameOwnerUnion(
-      readBotAdminUnions(config.session.dataDir, ctx.larkAppId, bot.allowedUsers)?.owner,
+      readBotAdminUnions(config.session.dataDir, ctx.larkAppId, bot.allowedUsers, {
+        ownerConfig: bot, currentOwnerOpenId: openId, requireCurrentOwnerOpenId: true,
+      })?.owner,
     );
     // Both sources, when present, are tied to openId. Disagreement is not
     // evidence that either union belongs to the sender, so fail closed here.
@@ -33034,6 +33118,55 @@ function personalBridgeSenderForTurn(ctx: RoutingContext): ResolvedSender | unde
   };
 }
 
+/** 最佳努力写入入站消费回执；回执是纯观测面，任何异常都不得影响消息主链路。 */
+function recordInboundMessageAck(observation: MessageAckObservation): void {
+  try {
+    messageAckRegistry.record(observation);
+  } catch { /* no-op: observation must never break ingress */ }
+}
+
+/**
+ * A reserved opening's boolean only says that the fork pipeline retained the
+ * input. Worker admission is the authoritative delivery outcome: true may mean
+ * deferred, rejected, or still preparing asynchronously. Observe the real
+ * callback so wait-ack never turns retention into an early consumed receipt.
+ */
+function observeReservedInitialMessageAck(
+  ds: DaemonSession,
+  messageId: string,
+  chatId: string,
+  forkOptions: ForkWorkerOptions,
+): (forkAccepted: boolean) => void {
+  let admission: WorkerForkAdmission | undefined;
+  let terminal = false;
+  const identity = {
+    messageId,
+    botAppId: ds.larkAppId,
+    chatId,
+    sessionId: ds.session.sessionId,
+  };
+  observeForkAdmission(forkOptions, next => {
+    if (terminal) return;
+    admission = next;
+    if (next === 'deferred') {
+      recordInboundMessageAck({ ...identity, status: 'buffered', reason: 'worker_admission_deferred' });
+      return;
+    }
+    terminal = true;
+    if (next === 'accepted') {
+      recordInboundMessageAck({ ...identity, status: 'consumed', stage: 'enqueued_to_worker' });
+    } else {
+      recordInboundMessageAck({ ...identity, status: 'rejected', reason: 'worker_admission_rejected' });
+    }
+  });
+  return forkAccepted => {
+    if (admission || !forkAccepted) return;
+    // True without a synchronous callback is asynchronous preparation, not a
+    // delivery decision. Its late accepted/rejected callback settles the ack.
+    recordInboundMessageAck({ ...identity, status: 'buffered', reason: 'worker_admission_pending' });
+  };
+}
+
 async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
   // 结构防线：ask-only 无论在哪个上游失配，都不能成为新会话的首轮业务输入。
   if (ctx.askTextReplyOnly) {
@@ -33374,6 +33507,21 @@ function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | und
   return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
 }
 async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
+  // Rotation removes the old active owner before the next message arrives, so
+  // the dispatcher falls back to handleNewTopic. Re-enter the existing thread
+  // path for exactly this durable handoff; it owns injection, directory
+  // inheritance and the slash-command precreate exemption. This is below all
+  // group/p2p entry branches so neither chat type can bypass the handoff.
+  const anchor = ctx.runtimeRoutingAnchor ?? ctx.anchor;
+  if (ctx.scope === 'thread' && ctx.chatId && !ctx.messageListener && !coordinationModeIsPrimary()) {
+    try {
+      if (findRotatedTopicSession(sessionStore.listSessionsStrict(), {
+        larkAppId: ctx.larkAppId, chatId: ctx.chatId, anchor,
+      })) return handleThreadReplyAdmitted(data, ctx);
+    } catch (err) {
+      logger.warn(`[${ctx.larkAppId}] session handoff route lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
   return runProtectedHumanInboundRead(data, ctx, () => handleNewTopicAdmittedInner(data, ctx));
@@ -34659,6 +34807,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       ...(headerWorktree?.branch ? { branch: headerWorktree.branch } : {}),
       ...(headerWorktree?.targetPath ? { worktreePath: headerWorktree.targetPath } : {}),
     });
+    recordInboundMessageAck({
+      messageId, status: 'buffered', reason: 'worktree_creating',
+      botAppId: larkAppId, chatId, sessionId: ds.session.sessionId,
+    });
     return;
   }
 
@@ -34690,11 +34842,17 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // (5th arg) is the reply anchor so provenance holds on session-group births.
     await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
-    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
+    const forkOptions = primaryAdmission?.options ?? {};
+    const settleOpeningAck = observeReservedInitialMessageAck(ds, messageId, chatId, forkOptions);
+    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions);
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
-    // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
-    if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
+    settleOpeningAck(forkAccepted);
+    // The legacy durable marker follows the fork pipeline's retained-input
+    // contract; the observational ack above instead follows actual admission.
+    if (forkAccepted) {
+      markDurablePrimaryInputReachedWorker(ctx);
+    }
     markIngressAdmitted(ctx);
     const reason = oncallEntry
       ? `oncall-bound chat ${chatId}`
@@ -34711,6 +34869,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (missingDir) {
     // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
     markIngressAdmitted(ctx);
+    recordInboundMessageAck({
+      messageId, status: 'buffered', reason: 'pending_repo',
+      botAppId: larkAppId, chatId, sessionId: ds.session.sessionId,
+    });
     if (ds.session.pendingRepoSetup?.requiresConfirmation) {
       ds.initialStartPending = false;
       await publishTopicStartCard(ds, activeSessions, sessionReply);
@@ -34735,6 +34897,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     //（重发会在 pendingRepo 缓冲里再入一份）。
     markIngressAdmitted(ctx);
     if (ds.session.pendingRepoSetup?.requiresConfirmation) {
+      recordInboundMessageAck({
+        messageId, status: 'buffered', reason: 'pending_repo_setup',
+        botAppId: larkAppId, chatId, sessionId: ds.session.sessionId,
+      });
       await publishTopicStartCard(ds, activeSessions, sessionReply, { projects });
       return;
     }
@@ -34753,6 +34919,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       ds.repoCardMessageId = repoCardMessageId;
       persistPendingRepoCardMessageId(ds, ds.repoCardMessageId);
       announcePendingRepoSession(ds);
+      recordInboundMessageAck({
+        messageId, status: 'buffered', reason: 'pending_repo',
+        botAppId: larkAppId, chatId, sessionId: ds.session.sessionId,
+      });
       logger.info(`[${tag(ds)}] Waiting for repo selection (${projects.length} projects)`);
     } else {
       ds.repoCardMessageId = undefined;
@@ -34784,10 +34954,15 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // (5th arg) is the reply anchor so provenance holds on session-group births.
     await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
-    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
+    const forkOptions = primaryAdmission?.options ?? {};
+    const settleOpeningAck = observeReservedInitialMessageAck(ds, messageId, chatId, forkOptions);
+    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions);
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
-    if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
+    settleOpeningAck(forkAccepted);
+    if (forkAccepted) {
+      markDurablePrimaryInputReachedWorker(ctx);
+    }
     logger.info(`Session ${session.sessionId} ready (no projects to select), total active: ${getActiveCount()}`);
   }
 }
@@ -37441,6 +37616,9 @@ async function handleThreadReplyAdmittedInner(
   })) return;
   let pendingTopicContinuity: Omit<TopicContinuityRecord, 'at'> | undefined;
   let announceFreshTopicSession = false;
+  // The topic's last session was rotated away by a person: the session this
+  // message opens loads its handoff and starts in its directory.
+  let rotatedFrom: ReturnType<typeof findRotatedTopicSession>;
   if (!workflowGate && effortSessionIsCurrent && !effortSessionIsCurrent()) return;
   const workflowAdmission = workflowGate?.admission;
   // A retry / later round handed off into a node topic this bot already has
@@ -37807,6 +37985,20 @@ async function handleThreadReplyAdmittedInner(
       }
     }
     dsPre = activeSessions.get(runtimeSessionKey);
+    // Same boundaries as resuming that session: a substitute turn speaks to
+    // outsiders, and another privilege lane or assistant owner must not read it.
+    // Automatic listener turns are external triggers, not the person's next message.
+    if (!substituteTrigger && !ctx.messageListener && (!dsPre || isUnopenedSession(dsPre))) {
+      try {
+        const candidate = findRotatedTopicSession(sessionStore.listSessionsStrict(), {
+          larkAppId, chatId: ctxChatId, anchor: ctx.runtimeRoutingAnchor ?? anchor,
+        });
+        if (candidate && assistantSessionStillOwned(candidate, larkAppId, threadSenderOpenId)
+          && !validateBotReadOnlyAdmission(ctx, { session: candidate } as DaemonSession)) rotatedFrom = candidate;
+      } catch (err) {
+        logger.warn(`[${larkAppId}] session handoff lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
 
   const rejectPostContinuityAdmission = async (rejection: string): Promise<void> => {
@@ -37955,6 +38147,15 @@ async function handleThreadReplyAdmittedInner(
   // into hidden untrusted context. Simple quote/bot prefixes use only the
   // prefix as context, avoiding a duplicate copy of the user text.
   let codexAppMessageContext = initialCodexAppMessageContext + (workflowPrompt ?? '');
+  let openingCodexAppText = parsed.content;
+  if (rotatedFrom) {
+    // Explicitly confirmed by a person, so it is delivered even with zero prompt
+    // injection — where structured Codex input drops the message context.
+    const handoff = renderSessionHandoff(rotatedFrom.rotation.handoff);
+    promptContent = handoff + promptContent;
+    codexAppMessageContext = handoff + codexAppMessageContext;
+    if (zeroInjection) openingCodexAppText = handoff + parsed.content;
+  }
   const codexAppApplicationContext = initialCodexAppApplicationContext;
 
   // 附件落盘也是一次跨 owner 写入，必须早于 download / prepared attachments 交接。
@@ -38228,6 +38429,14 @@ async function handleThreadReplyAdmittedInner(
       },
     });
     markIngressAdmitted(ctx);
+    recordInboundMessageAck({
+      messageId: parsed.messageId,
+      status: 'buffered',
+      reason: 'queued_activation_ack',
+      botAppId: larkAppId,
+      chatId: ctxChatId,
+      sessionId: ds.session.sessionId,
+    });
     logger.info(
       `[${tag(ds)}] buffered same-anchor turn ${parsed.messageId.substring(0, 12)} `
       + 'behind queued activation submission ACK',
@@ -38431,6 +38640,16 @@ async function handleThreadReplyAdmittedInner(
       // 本轮已持久化接纳（durable opening 或 durable tail）；下面的状态回复再
       // 失败也不得诱导重发（PR #846 review）。
       markIngressAdmitted(ctx);
+      recordInboundMessageAck({
+        messageId: parsed.messageId,
+        status: 'buffered',
+        reason: ds.worktreeCreating || ds.pendingRepoCommitInFlight
+          ? 'worktree_creating'
+          : 'pending_repo',
+        botAppId: larkAppId,
+        chatId: ctxChatId,
+        sessionId: ds.session.sessionId,
+      });
       const pendingReplyKey = ds.worktreeCreating
         ? 'daemon.worktree_building_wait'
         : ds.session.pendingRepoSetup?.requiresConfirmation
@@ -38516,6 +38735,16 @@ async function handleThreadReplyAdmittedInner(
       );
     }
     if (initialStartPending && !ds.pendingRepo) {
+      recordInboundMessageAck({
+        messageId: parsed.messageId,
+        status: 'buffered',
+        reason: hasQueuedActivationAdmissionGate(ds)
+          ? 'queued_activation_ack'
+          : traexHandoffHolding ? 'traex_handoff_reclaim' : 'initial_start_pending',
+        botAppId: larkAppId,
+        chatId: ctxChatId,
+        sessionId: ds.session.sessionId,
+      });
       logger.info(
         `[${tag(ds)}] buffered same-anchor turn ${parsed.messageId.substring(0, 12)} `
         + 'behind reserved initial start',
@@ -38526,6 +38755,16 @@ async function handleThreadReplyAdmittedInner(
     // message IS buffered (folded on commit), so just say "hold on, building worktree"
     // instead of the misleading "pick a repo from the card above".
     // 头部 `/repo wt` 失败后会停在 pendingRepo 但从没发过选仓卡：别指着一张不存在的卡。
+    recordInboundMessageAck({
+      messageId: parsed.messageId,
+      status: 'buffered',
+      reason: ds.worktreeCreating || ds.pendingRepoCommitInFlight
+        ? 'worktree_creating'
+        : 'pending_repo',
+      botAppId: larkAppId,
+      chatId: ctxChatId,
+      sessionId: ds.session.sessionId,
+    });
     const pendingReplyKey = (ds.worktreeCreating || ds.pendingRepoCommitInFlight)
       ? 'daemon.worktree_building_wait'
       : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
@@ -38575,6 +38814,11 @@ async function handleThreadReplyAdmittedInner(
     const rootIdForStore = scope === 'thread' ? anchor : parsed.messageId;
     const assistantSpawn = resolveAssistantSpawn(larkAppId, autoCreateChatId, autoCreateChatType, threadSenderOpenId);
     if (assistantSpawn.kind === 'unclaimed') {
+      recordInboundMessageAck({
+        messageId: parsed.messageId ?? ctx.messageId,
+        status: 'ignored', reason: 'assistant_unclaimed',
+        botAppId: larkAppId, chatId: autoCreateChatId,
+      });
       await notifyAssistantUnclaimed(larkAppId, autoCreateChatId);
       return;
     }
@@ -38672,6 +38916,7 @@ async function handleThreadReplyAdmittedInner(
     // that (just range-checked) directory instead (design §15.4).
     const workflowStart = workflowNodePinnedStart(workflowAdmission);
     const { pinnedWorkingDir, oncallEntry, inheritedFrom, pinnedFromBotDefault } = workflowStart
+      ?? (assistantSpawn.kind !== 'owner' ? rotatedSessionPinnedStart(rotatedFrom) : undefined)
       ?? await resolvePinnedWorkingDir({
         scope,
         anchor,
@@ -38785,6 +39030,7 @@ async function handleThreadReplyAdmittedInner(
       }
       return;
     }
+    newDs.pendingCodexAppText = openingCodexAppText;
     rememberOncallOrigin(newDs, data, ctx);
     mirrorDurableSessionShadow(newDs.session);
     // transcript 模式的 solo 判定（同 handleNewTopicAdmitted）：fork 前算好。
@@ -39168,6 +39414,11 @@ async function handleThreadReplyAdmittedInner(
       logger.info(
         `[${tag(ds)}] Queued turn ${parsed.messageId.slice(0, 12)} behind principal-lane FIFO`,
       );
+      recordInboundMessageAck({
+        messageId: parsed.messageId,
+        status: 'buffered', reason: 'principal_lane_queued',
+        botAppId: larkAppId, chatId: ctxChatId, sessionId: ds.session.sessionId,
+      });
       return;
     }
     // Codex App steer authorization was computed ONCE before the branch split
@@ -39195,14 +39446,31 @@ async function handleThreadReplyAdmittedInner(
           logger.info(
             `[${tag(ds)}] Queued turn ${parsed.messageId.slice(0, 12)} behind XPI shared-cwd admission`,
           );
+          recordInboundMessageAck({
+            messageId: parsed.messageId,
+            status: 'buffered', reason: 'xpi_admission_queued',
+            botAppId: larkAppId, chatId: ctxChatId, sessionId: ds.session.sessionId,
+          });
           return;
         }
         if (xpiAdmission.kind !== 'acquired') {
           throw new Error('grouped XPI input could not acquire shared-cwd admission');
         }
       }
+      let activationAckDeferred = false;
       accepted = sendWorkerInput(ds, cliInput, parsed.messageId,
         {
+          onDeferred: (deferReason) => {
+            activationAckDeferred = true;
+            recordInboundMessageAck({
+              messageId: parsed.messageId,
+              status: 'buffered',
+              reason: deferReason === 'capacity_waiting' ? 'capacity_waiting' : 'queued_activation_tail',
+              botAppId: larkAppId,
+              chatId: ctxChatId,
+              sessionId: ds.session.sessionId,
+            });
+          },
           ...(ds.chatType === 'p2p' && parsed.senderType === 'user' && parsed.msgType === 'text'
             && !substituteTrigger && !ctx.messageListener && !ctx.crossChatThreadFollowUp
             ? { deliveryPreview: parsed.content.slice(0, 80) } : {}),
@@ -39238,6 +39506,16 @@ async function handleThreadReplyAdmittedInner(
       // next message's worker-null refork would read it as `hadPriorCliInput`
       // and wrongly `--resume` a CLI that never took a real turn.
       if (accepted) {
+        if (!activationAckDeferred) {
+          recordInboundMessageAck({
+            messageId: parsed.messageId,
+            status: 'consumed',
+            stage: 'enqueued_to_worker',
+            botAppId: larkAppId,
+            chatId: ctxChatId,
+            sessionId: ds.session.sessionId,
+          });
+        }
         // The worker owns the opening now; later receipt/finalization failures
         // must not resurrect it as a second opening.
         acceptClaimedInitialUserTurn();
@@ -39479,7 +39757,7 @@ async function handleThreadReplyAdmittedInner(
             whiteboardId: ds.session.whiteboardId,
             substituteTrigger,
             displayText: parsed.content,
-            codexAppText: parsed.content,
+            codexAppText: openingCodexAppText,
             acceptedInput: ctx.acceptedInput,
             codexAppApplicationContext,
             codexAppMessageContext,
@@ -40983,7 +41261,19 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       // commands (/rename) must NOT get one — a pre-created worker:null session
       // would be a phantom conversation that only exists to be renamed. Let
       // handleCommand's `!ds` branch reply no_active_session instead.
-      if (chatId && slashDecision.sessionPolicy === 'precreate') {
+      // 话题里有待载入的交接内容时，只读 / 配置类命令不预建会话：否则会话归属和目录
+      // 会被这条命令占住，而不是由下一条真正的消息决定（docs/session-rotate.md）。
+      let rotatedFrom: ReturnType<typeof findRotatedTopicSession>;
+      if (chatId && scope === 'thread' && slashDecision.sessionPolicy === 'precreate') {
+        try {
+          rotatedFrom = findRotatedTopicSession(sessionStore.listSessionsStrict(), {
+            larkAppId, chatId, anchor: ctx.runtimeRoutingAnchor ?? anchor,
+          });
+        } catch (err) {
+          logger.warn(`[${larkAppId}] session handoff lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      if (chatId && slashDecision.sessionPolicy === 'precreate' && !(rotatedFrom && commandLeavesHandoffWaiting(cmd))) {
         const assistantSpawn = resolveAssistantSpawn(larkAppId, chatId, chatType, senderOpenId);
         if (assistantSpawn.kind === 'unclaimed') {
           await notifyAssistantUnclaimed(larkAppId, chatId);
@@ -41038,7 +41328,8 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         // EVERY session-needing daemon command, not just `/repo`, and skip the
         // pin when it would have meant auto-worktree. This record becomes the
         // thread's real session.
-        const { pinnedWorkingDir, pinnedFromBotDefault } = await resolvePinnedWorkingDir({ scope, anchor, chatId, chatType, larkAppId, assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined });
+        const { pinnedWorkingDir, pinnedFromBotDefault } = (assistantSpawn.kind !== 'owner' && cmd !== '/adopt' ? rotatedSessionPinnedStart(rotatedFrom) : undefined)
+          ?? await resolvePinnedWorkingDir({ scope, anchor, chatId, chatType, larkAppId, assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined });
         const cmdAutoWorktree = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
         const cmdPinnedWorkingDir = cmd === '/repo' || !cmdAutoWorktree ? pinnedWorkingDir : undefined;
         if (cmdPinnedWorkingDir) bindSessionWorkingDir(session, cmdPinnedWorkingDir, pinnedFromBotDefault && !cmdAutoWorktree);
@@ -44849,6 +45140,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         }
         return localeForBot(sessionStore.getOwnedSession(sessionId)?.larkAppId);
       },
+      resolveSuspendedStatus: (sessionId) => {
+        const current = findActiveBySessionId(sessionId);
+        if (!current) return undefined;
+        let maxLiveWorkers: number | undefined;
+        if (current.lastSuspendReason === 'live_worker_cap') {
+          try { maxLiveWorkers = getBot(current.larkAppId).config.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS; }
+          catch { /* A bot removed during shutdown leaves the reason without a limit. */ }
+        }
+        return {
+          reason: current.lastSuspendReason,
+          ...(maxLiveWorkers !== undefined ? { maxLiveWorkers } : {}),
+          recovery: !sessionSupportsWebTerminal(current) ? 'unsupported' : terminalWakeRecoveryStatus(current),
+        };
+      },
       authorizeStatusPage: (sessionId, capability) => {
         let live: DaemonSession | undefined;
         for (const ds of activeSessions.values()) {
@@ -46476,6 +46781,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       const askRecoveryTimer = setInterval(() => { void explicitAskContinuation.sweep(); }, 5000);
       askRecoveryTimer.unref();
       void explicitAskContinuation.sweep();
+      const rotationTimer = setInterval(() => { void sessionRotation.sweep(); }, 5000);
+      rotationTimer.unref();
     },
     driveRestoredXpiGroup: groupId => { void driveNextXpiSharedCwdTurn(groupId); },
     driveRestoredPrincipalLane: ds => { driveNextPrincipalLaneTurn(ds); },

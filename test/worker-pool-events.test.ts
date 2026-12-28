@@ -572,7 +572,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.reply).not.toHaveBeenCalled();
   });
 
-  it.each(['codex-app', 'codex'])('summarizes recent public %s milestones on both reminders, never on recovery', async cliId => {
+  it.each(['codex-app', 'codex'])('shows the latest public %s progress on both reminders, never on recovery', async cliId => {
     const h = setup('p2p', cliId, false, false, { currentTurnId: 'om_turn' });
     h.start();
     expect(notePublicCommentary(h.ds, 'om_turn', undefined, '已确认复现路径')).toBe(true);
@@ -582,7 +582,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     for (const call of h.reply.mock.calls) {
       const text = JSON.parse(call[1]).body.elements.find((e: any) => e.tag === 'div')?.text;
       expect(text?.tag).toBe('plain_text');
-      expect(text?.content).toMatch(/任务总结[\s\S]*▶ 当前 · 跑回归测试[\s\S]*✓ 结果 · 已确认复现路径/);
+      expect(text?.content).toBe('正在跑回归测试');
     }
     h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage: 'model_output' });
     await advance(15_000);

@@ -19,6 +19,8 @@ import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-refere
 import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
 import { isLabeledReplyFooterRecipients, isUnsignedReplyFooterLine, startsWithReplyFooterSessionName } from '../../services/reply-card-render.js';
+import { unwrapSidebarWebUrlAppLink } from './lark-hosts.js';
+import { unwrapSidebarAppLinksInMarkdown } from './card-markdown-urls.js';
 
 // Event data structure from WSClient im.message.receive_v1
 // sender is at data top-level, NOT inside data.message
@@ -2699,7 +2701,7 @@ function normalizeCardLinkUrl(value: unknown): string | undefined {
     ) {
       return undefined;
     }
-    return trimmed;
+    return unwrapSidebarWebUrlAppLink(trimmed) ?? trimmed;
   } catch {
     return undefined;
   }
@@ -3234,7 +3236,7 @@ export function cardLinkUrl(value: unknown): string | undefined {
  *  table into extra rows. */
 function cardTableCellText(value: unknown): string {
   const text = nestedCardText(value);
-  return stripTrailingGroupContextCardPurposeMarker(text ?? '')
+  return unwrapSidebarAppLinksInMarkdown(stripTrailingGroupContextCardPurposeMarker(text ?? ''))
     .replace(/\r\n?/g, '\n')
     .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
@@ -3381,7 +3383,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
       const visibleText = typeof text === 'string'
         ? (isPlainText
           ? stripTrailingGroupContextCardPurposeMarker(text)
-          : resolveCardMarkdownHrefVars(stripTrailingGroupContextCardPurposeMarker(text), el.text?.href ?? el.href))
+          : unwrapSidebarAppLinksInMarkdown(resolveCardMarkdownHrefVars(stripTrailingGroupContextCardPurposeMarker(text), el.text?.href ?? el.href)))
         : text;
       if (visibleText) parts.push(visibleText);
     }
@@ -3407,7 +3409,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
         const strippedField = stripTrailingGroupContextCardPurposeMarker(rawField);
         const visibleField = isPlainField
           ? strippedField
-          : resolveCardMarkdownHrefVars(strippedField, f?.text?.href ?? f?.href ?? el.href);
+          : unwrapSidebarAppLinksInMarkdown(resolveCardMarkdownHrefVars(strippedField, f?.text?.href ?? f?.href ?? el.href));
         if (visibleField) parts.push(visibleField);
       }
     }
@@ -3467,7 +3469,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
           ?? (n?.i18n !== undefined || n?.property !== undefined ? nestedCardText(n) : undefined);
         if (typeof rawNote !== 'string' || !rawNote) return '';
         if (n?.tag === 'plain_text' || n?.text?.tag === 'plain_text') return rawNote;
-        return resolveCardMarkdownHrefVars(rawNote, n?.href ?? n?.text?.href ?? el.href);
+        return unwrapSidebarAppLinksInMarkdown(resolveCardMarkdownHrefVars(rawNote, n?.href ?? n?.text?.href ?? el.href));
       })
       .filter(Boolean);
     if (noteTexts.length) parts.push(noteTexts.join(' '));
