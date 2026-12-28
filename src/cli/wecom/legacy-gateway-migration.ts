@@ -924,6 +924,11 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
     if (identification.status === 'verified') candidate.core = identification.core;
     else if (identification.status === 'untrusted') candidate.coreBlocked = true;
     if (!candidate.core && candidate.job.journaledCore) candidate.core = candidate.job.journaledCore;
+    // An unusable core reference in the existing journal is the only evidence
+    // that a core may still run. Rewriting the journal here would erase it into
+    // a trusted-looking core-less record, so leave the file untouched until a
+    // run can verify and replace the identity.
+    if (candidate.job.journalUntrusted && candidate.core === undefined) continue;
     try {
       journal(candidate, deps);
     } catch (err) {
@@ -1018,14 +1023,19 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
       summary.remaining.push(candidate.connection.configId);
       continue;
     }
-    // Core evidence could not be verified (a descriptor path/file failed a
-    // hardening check, or the journal's core reference was unusable) and no
-    // exact core was resolved. If the gateway had to be force-killed, it had no
-    // chance to shut its core down itself: keep the job so the next run can
-    // still recover that core instead of forgetting it while it holds the port.
-    const untrustedCoreEvidence = candidate.coreBlocked
-      || (candidate.job.journalUntrusted && candidate.core === undefined);
-    if (untrustedCoreEvidence && !core && candidate.gateway
+    // The existing journal carries an unusable core reference and was left
+    // untouched (not rewritten): the core's fate is unproven, so the job must
+    // survive regardless of whether the gateway exited on SIGTERM or SIGKILL.
+    if (candidate.job.journalUntrusted && candidate.core === undefined && !core) {
+      summary.remaining.push(candidate.connection.configId);
+      deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧迁移记录里的 core 身份无法校验，无法确认 core 已退出；`
+        + '迁移记录保留，下一次 `botmux start` / `botmux restart` 再检查。');
+      continue;
+    }
+    // A descriptor path/file failed a hardening check and no exact core was
+    // resolved. If the gateway had to be force-killed, it had no chance to shut
+    // its core down itself: keep the job so the next run can still recover it.
+    if (candidate.coreBlocked && !core && candidate.gateway
       && gatewayKillSignalled.has(birthKey(candidate.gateway))) {
       summary.remaining.push(candidate.connection.configId);
       deps.warn(`⚠️  企业微信连接 ${candidate.connection.memberName}：旧网关未在宽限期内退出、已强制结束，而它的 core 身份证据无法校验，`

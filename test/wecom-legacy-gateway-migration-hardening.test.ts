@@ -1054,6 +1054,58 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     expect(f.world.signals.filter(s => s.pid === 101)).toEqual([]);
     expect(existsSync(jobPath)).toBe(true);
     expect(summary.remaining).toEqual([conn.configId]);
+
+    // The first run must not rewrite the untrusted core evidence into a
+    // trusted-looking no-core journal. A second run (gateway already gone)
+    // must keep the job again rather than forget the still-living core.
+    const journalAfterFirst = JSON.parse(readFileSync(jobPath, 'utf8'));
+    expect(journalAfterFirst.migration.core).toMatchObject({ pid: 101, processStart: 'c101' });
+    const second = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(second.remaining).toEqual([conn.configId]);
+    expect(second.forgotten).toEqual([]);
+
+    // Once the journal carries a valid core identity, recovery finishes.
+    writeJob(f, conn.configId, {
+      pid: 100,
+      processStart: 'g100',
+      migration: {
+        startedAt: '2026-11-10T08:01:00.000Z',
+        core: { pid: 101, processStart: 'c101' },
+        orphan: true,
+      },
+    });
+    const third = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(false);
+    expect(existsSync(jobPath)).toBe(false);
+    expect(third.orphansStopped).toEqual([conn.configId]);
+  });
+
+  it('keeps an untrusted journal even when the live gateway exits on SIGTERM', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'live-invalid-journal-graceful');
+    f.world.spawn(100, { start: 'g100', onTerm: 'exit-with-core', core: 101 });
+    f.world.spawn(101, { start: 'c101', ppid: 100 });
+    const jobPath = writeJob(f, conn.configId, {
+      pid: 100,
+      processStart: 'g100',
+      migration: {
+        startedAt: '2026-11-10T08:01:00.000Z',
+        core: { pid: 101, processStart: 'c101', pidNamespace: '' },
+      },
+    });
+
+    const first = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(100)!.alive).toBe(false);
+    expect(f.world.signals.filter(s => s.pid === 101)).toEqual([]);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(first.remaining).toEqual([conn.configId]);
+
+    // The evidence must survive the next run too (the file was not rewritten).
+    const second = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(existsSync(jobPath)).toBe(true);
+    expect(second.remaining).toEqual([conn.configId]);
   });
 
   it('preserves journaledLive and keptStopped across a second interruption when core is discovered on resume', async () => {
