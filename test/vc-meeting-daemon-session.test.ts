@@ -72,6 +72,7 @@ function stubAllFetch(mock: unknown): void {
 }
 
 const inviterMembers = vi.hoisted(() => new Set<string>());
+const groupMembers = vi.hoisted(() => new Set<string>());
 const inviterAdds = vi.hoisted(() => [] as string[]);
 const inviterAddFailure = vi.hoisted(() => ({ enabled: false }));
 const addBotToChatCalls = vi.hoisted(() => [] as Array<{ proxyLarkAppId: string; chatId: string; targetLarkAppIds: string[] }>);
@@ -220,6 +221,7 @@ vi.mock('../src/vc-agent/polling-source.js', () => ({
 vi.mock('../src/services/group-creator.js', () => ({
   createGroupWithBots: vi.fn(async (opts: Record<string, unknown>) => {
     groupCreateCalls.push(opts);
+    for (const openId of (opts.userOpenIds as string[] | undefined) ?? []) groupMembers.add(openId);
     (opts.onChatCreated as ((chatId: string) => void) | undefined)?.(`oc_listener_${groupCreateCalls.length}`);
     if (groupCreateHolds.count > 0) {
       groupCreateHolds.count -= 1;
@@ -256,7 +258,9 @@ vi.mock('../src/services/group-creator.js', () => ({
 
 vi.mock('../src/services/groups-store.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/services/groups-store.js')>()),
-  listChatMemberDisplays: vi.fn(async () => [...inviterMembers].map(openId => ({ openId, name: openId, memberType: 'user' }))),
+  listChatMemberDisplays: vi.fn(async () => [
+    ...new Set([...inviterMembers, ...groupMembers]),
+  ].map(openId => ({ openId, name: openId, memberType: 'user' }))),
   addUsersToChatByOpenId: vi.fn(async (_app: string, _chat: string, ids: string[]) => {
     inviterAdds.push(...ids);
     if (inviterAddFailure.enabled) return { invalidUserIds: ids };
@@ -890,6 +894,7 @@ describe('VC meeting daemon session lifecycle', () => {
   beforeEach(() => {
     __vcMeetingAgentTest.reset();
     inviterMembers.clear();
+    groupMembers.clear();
     inviterAdds.length = 0;
     inviterAddFailure.enabled = false;
     dataDirBeforeTest = config.session.dataDir;
@@ -1067,12 +1072,20 @@ describe('VC meeting daemon session lifecycle', () => {
       const bot = configure(true);
       let resumeRead!: () => void;
       let readStarted!: () => void;
+      let memberReads = 0;
       const hold = new Promise<void>(resolve => { resumeRead = resolve; });
       const reading = new Promise<void>(resolve => { readStarted = resolve; });
-      vi.mocked(listChatMemberDisplays).mockImplementationOnce(async () => {
-        readStarted();
-        await hold;
-        return [];
+      vi.mocked(listChatMemberDisplays).mockImplementation(async () => {
+        memberReads += 1;
+        // First read is the initial creation readback; the blocked/off race
+        // is exercised by the later inviter-membership synchronization read.
+        if (memberReads === 2) {
+          readStarted();
+          await hold;
+          return [];
+        }
+        return [...new Set([...inviterMembers, ...groupMembers])]
+          .map(openId => ({ openId, name: openId, memberType: 'user' }));
       });
       const started = invite();
       await reading;
@@ -1302,7 +1315,8 @@ describe('VC meeting daemon session lifecycle', () => {
       }));
       preparationRecords.push({ larkAppId: APP_ID, meetingNo, prepChatId: 'oc_shared_prep',
         agentAppId: APP_ID, qaMode: 'off' });
-      inviterMembers.clear(); // The inviter is not a member of the new shared chat.
+      inviterMembers.clear();
+    groupMembers.clear(); // The inviter is not a member of the new shared chat.
       await __vcMeetingAgentTest.handleCardAction({ operator: { open_id: TARGET_OPEN_ID },
         action: { value: lastInteractiveCardAction('vc_meeting_listener_rejoin') } }, APP_ID);
       await invite('ou_inviterB');
@@ -3077,14 +3091,30 @@ describe('VC meeting daemon session lifecycle', () => {
     }
   });
 
-  it('ignores host identifiers that are not app-scoped open_ids', () => {
-    const ctx = parseVcMeetingPushEvent({
+  it('ignores invalid high-priority host fields and falls through to valid IDs', () => {
+    const invalidOnly = parseVcMeetingPushEvent({
       larkAppId: APP_ID,
       kind: 'meeting_invited',
       eventType: VC_BOT_MEETING_INVITED_EVENT,
       data: { event: { meeting: { id: 'm_invalid_host', host_user_id: 'u_123' } } },
     });
-    expect(ctx.meeting.hostOpenId).toBeUndefined();
+    expect(invalidOnly.meeting.hostOpenId).toBeUndefined();
+
+    const fallback = parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event: {
+          meeting: {
+            id: 'm_invalid_host_fallback',
+            host_open_id: 'u_123',
+            host_user_id: 'ou_host_valid',
+          },
+        },
+      },
+    });
+    expect(fallback.meeting.hostOpenId).toBe('ou_host_valid');
   });
 
   it('restores the pending provisioning plan and reconciles after restart without inviter data', async () => {
@@ -3378,6 +3408,7 @@ describe('VC meeting daemon session lifecycle', () => {
 
     groupCreateTransferFailures.count = 1;
     await invite();
+    groupMembers.clear();
     vi.mocked(addUsersToChatByOpenId).mockImplementationOnce(async () => ({ invalidUserIds: [] }));
 
     await invite();

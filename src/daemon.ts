@@ -3287,6 +3287,7 @@ type VcMeetingDaemonSession = {
   listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
   listenerChatProvisioningPromise?: Promise<void>;
   listenerClosePending?: boolean;
+  closePromise?: Promise<void>;
   inviterMembershipPromise?: Promise<void>;
   /** True after this listener bot's own participant_left event. Generic
    * activity must not infer presence again; only an explicit own join or a
@@ -4034,15 +4035,13 @@ function notifyVcMeetingInviteFailure(
   meeting: VcMeetingPushContext['meeting'],
   errorText: string,
 ): void {
-  if (session) {
-    if (session.inviteFailureNotified) return;
-    session.inviteFailureNotified = true;
-  }
+  if (session?.inviteFailureNotified) return;
   const target = vcMeetingTargetOpenId(larkAppId, cfg);
   const title = vcMeetingTitle(meeting);
   const message = `⚠️ 机器人未能加入会议「${title}」。\n\n原因：${errorText}\n\n`
     + '请到 dashboard 检查该会议 bot 的 lark-cli profile / appSecret / VC 权限后重新邀请。';
   if (target) {
+    if (session) session.inviteFailureNotified = true;
     void sendUserMessage(larkAppId, target, message, 'text').catch((err) => {
       logger.warn(
         `[vc-agent] invite failure notice failed meeting=${meeting.id || '?'}: `
@@ -4053,6 +4052,7 @@ function notifyVcMeetingInviteFailure(
   }
   const fallbackChatId = session?.listenerChatId;
   if (fallbackChatId) {
+    if (session) session.inviteFailureNotified = true;
     void sendMessage(larkAppId, fallbackChatId, message, 'text',
       `vc_invite_failure_${meeting.id.slice(-12) || createHash('sha1').update(errorText).digest('hex').slice(0, 12)}`).catch((err) => {
       logger.warn(
@@ -18714,7 +18714,15 @@ async function synchronizeVcMeetingInviters(session: VcMeetingDaemonSession, cfg
   try { await work; } finally { session.inviterMembershipPromise = undefined; }
 }
 
-function reconcileVcMeetingListenerChatProvisioning(
+function listenerChatMissingMembers(
+  members: Array<{ openId?: string }>,
+  expectedIds: readonly string[],
+): string[] {
+  const memberIds = new Set(members.map(member => member.openId).filter(Boolean));
+  return expectedIds.filter(openId => !memberIds.has(openId));
+}
+
+async function reconcileVcMeetingListenerChatProvisioning(
   larkAppId: string,
   chatId: string,
   targets: VcMeetingListenerChatTargets,
@@ -18822,6 +18830,15 @@ async function reconcileVcMeetingListenerChatProvisioningOnce(
     }
   }
 
+  // The transfer write is another asynchronous window; do not open delivery
+  // until every planned target is still allowed after it returns.
+  const blockedAfterTransfer = targets.userOpenIds.some(
+    openId => !vcMeetingUnblockedOpenId(larkAppId, openId),
+  );
+  if (blockedAfterTransfer) {
+    throw new Error('listener group target became blocked during owner transfer');
+  }
+
   session.listenerChatProvisioningPending = false;
   persistVcMeetingRuntimeSession(session, cfg);
 }
@@ -18890,6 +18907,16 @@ async function ensureVcMeetingListenerChat(
     session.listenerChatProvisioningPending = true;
     persistVcMeetingRuntimeSession(session, cfg);
     throw new Error(`listener group created but target user was not invited (${targets.userOpenIds.join(', ')})`);
+  }
+  const createdMembers = await listChatMemberDisplays(larkAppId, result.chatId).catch((err) => {
+    logger.warn(`[vc-agent] listener chat member readback failed: ${err instanceof Error ? err.message : String(err)}`);
+    return [];
+  });
+  const missingAfterCreation = listenerChatMissingMembers(createdMembers, targets.userOpenIds);
+  if (missingAfterCreation.length > 0) {
+    session.listenerChatProvisioningPending = true;
+    persistVcMeetingRuntimeSession(session, cfg);
+    throw new Error(`listener group members were not verified (${missingAfterCreation.join(', ')})`);
   }
   if (ownerTransferFailed) {
     session.listenerChatProvisioningPending = true;
@@ -26282,7 +26309,18 @@ function beginVcMeetingDaemonCloseIntent(
   return finalizationDeadlineAt;
 }
 
-async function closeVcMeetingDaemonSession(key: string, cfg: VcMeetingAgentConfig): Promise<void> {
+function closeVcMeetingDaemonSession(key: string, cfg: VcMeetingAgentConfig): Promise<void> {
+  const session = vcMeetingSessions.get(key);
+  if (!session) return Promise.resolve();
+  if (session.closePromise) return session.closePromise;
+  const promise = closeVcMeetingDaemonSessionOnce(key, cfg).finally(() => {
+    if (session.closePromise === promise) session.closePromise = undefined;
+  });
+  session.closePromise = promise;
+  return promise;
+}
+
+async function closeVcMeetingDaemonSessionOnce(key: string, cfg: VcMeetingAgentConfig): Promise<void> {
   const session = vcMeetingSessions.get(key);
   if (!session) return;
   if (session.ended) {

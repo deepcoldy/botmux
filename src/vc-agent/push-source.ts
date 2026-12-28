@@ -100,12 +100,10 @@ function meetingRefFromPush(data: unknown): VcMeetingRef {
   const hostOpenId = actorOpenId(getPath(meeting, 'host_user'))
     ?? actorOpenId(getPath(meeting, 'hostUser'))
     ?? actorOpenId(getPath(meeting, 'host'))
-    ?? actorOpenId(firstString(
-      getPath(meeting, 'host_open_id'),
-      getPath(meeting, 'hostOpenId'),
-      getPath(meeting, 'host_user_id'),
-      getPath(meeting, 'hostUserId'),
-    ));
+    ?? actorOpenId(getPath(meeting, 'host_open_id'))
+    ?? actorOpenId(getPath(meeting, 'hostOpenId'))
+    ?? actorOpenId(getPath(meeting, 'host_user_id'))
+    ?? actorOpenId(getPath(meeting, 'hostUserId'));
   const hostName = firstString(
     getPath(meeting, 'host_user.user_name'),
     getPath(meeting, 'host_user.userName'),
