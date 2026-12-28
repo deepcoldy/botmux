@@ -22,6 +22,7 @@
  * `$TMUX_TMPDIR/tmux-<uid>/`, so private test roots stay private.
  */
 
+import { isAbsolute } from 'node:path';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from './tmux-socket-root.js';
 
 /** Env override for the socket NEW managed sessions use. `default` opts out. */
@@ -74,22 +75,31 @@ export function managedTmuxCandidateSockets(
 }
 
 /** Leading tmux argv selecting the server. An explicit root uses -S so the
- * command cannot be retargeted by its cwd or ambient TMUX_TMPDIR. */
+ * command cannot be retargeted by its cwd or ambient TMUX_TMPDIR. An absolute
+ * socketName is likewise a full -S path; every other value is a -L label. */
 export function tmuxSocketArgs(socketName?: string, socketRoot?: string): string[] {
   if (socketRoot !== undefined) {
     const uid = typeof process.getuid === 'function' ? process.getuid() : -1;
     const root = resolveTmuxSocketRoot({ TMUX_TMPDIR: socketRoot });
     return ['-S', tmuxSocketPathIn(root, uid, socketName)];
   }
-  return socketName ? ['-L', socketName] : [];
+  return socketName ? [isAbsolute(socketName) ? '-S' : '-L', socketName] : [];
 }
 
-/** `tmux` / `tmux -L <name>` for shell command strings and user-facing hints. */
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** `tmux` / `tmux -L <name>` / `tmux -S <absolute-path>` for shell commands. */
 export function tmuxCommand(socketName?: string): string {
-  return socketName ? `tmux -L ${socketName}` : 'tmux';
+  if (!socketName) return 'tmux';
+  return isAbsolute(socketName)
+    ? `tmux -S ${shellSingleQuote(socketName)}`
+    : `tmux -L ${socketName}`;
 }
 
 /** Human-readable server label for logs. */
 export function tmuxServerLabel(socketName?: string): string {
-  return socketName ? `-L ${socketName}` : 'default server';
+  if (!socketName) return 'default server';
+  return `${isAbsolute(socketName) ? '-S' : '-L'} ${socketName}`;
 }

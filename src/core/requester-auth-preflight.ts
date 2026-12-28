@@ -10,6 +10,7 @@ import { t, localeForBot } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
 import { BoundedMap } from '../utils/bounded-map.js';
 import { executionDisplayTurnId } from './session-execution-activity.js';
+import { readCliAuthEpoch } from '../services/cli-auth-epoch.js';
 
 const checked = new BoundedMap<string, number>(256);
 /** An advisory read for the exact admitted requester, never a login/refresh or an admission gate. */
@@ -42,10 +43,13 @@ export async function preflightRequesterAuth(ds: DaemonSession, seams: {
   const now = seams.now?.() ?? Date.now(); const key = JSON.stringify([appId, caller.requestUserOpenId]);
   if (checked.get(key) !== undefined && now - checked.get(key)! < 60_000) return;
   checked.set(key, now);
+  const authEpoch = readCliAuthEpoch(caller.requestUserOpenId);
   const status = await (seams.query ?? queryTriggerUserAuthStatus)({ appId, openId: caller.requestUserOpenId, brand: getBotBrand(appId) });
   const current = () => {
     const live = ds.activeInteractiveTurn;
-    return ds.larkAppId === appId && ds.chatId === chatId && ds.session.status === 'active'
+    // A revocation during the query makes its answer stale.
+    return readCliAuthEpoch(caller.requestUserOpenId!) === authEpoch
+      && ds.larkAppId === appId && ds.chatId === chatId && ds.session.status === 'active'
       && ds.initConfig === init && ds.workerGeneration === generation
       && executionDisplayTurnId(ds) === turnId
       && (live ? live.turnId === turnId && sameCaller(live.caller) : sameCaller(init?.trustedCaller));
@@ -61,6 +65,7 @@ export async function preflightRequesterAuth(ds: DaemonSession, seams: {
       resolve(appId, caller.requestUserOpenId, tool);
     }
     if (value.state !== 'needs-login' && !value.expiringSoon) continue;
+    if (value.state === 'needs-login' && !modelCredentialHealthStore().hadToolLogin(appId, caller.requestUserOpenId, tool)) continue;
     const reason: ToolNoticeReason = value.state === 'needs-login' ? 'needs-login' : 'expiring';
     const claim = seams.claim ?? ((app, user, name, why) => modelCredentialHealthStore().claimToolNotice(app, user, name, why));
     const claimed = claim(appId, caller.requestUserOpenId, tool, reason);

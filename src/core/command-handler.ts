@@ -431,7 +431,7 @@ export { SESSIONLESS_DAEMON_COMMANDS } from './command-schema.js';
  */
 export { EXISTING_SESSION_ONLY_DAEMON_COMMANDS } from './command-schema.js';
 
-function cliSelectionSecurityError(botCfg: { env?: Record<string, string>; backendType?: string; riff?: unknown; codexRpcInput?: boolean; sandbox?: boolean | 'off' | 'oncall' | 'scratch' }, cliId: string, promptInjection: PromptInjection): string | undefined {
+function cliSelectionSecurityError(botCfg: { env?: Record<string, string>; backendType?: string; riff?: unknown; codexRpcInput?: boolean; sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch' }, cliId: string, promptInjection: PromptInjection): string | undefined {
   if (promptInjection === 'none' && !supportsZeroPromptInjectionForBot(cliId, botCfg)) return 'zero prompt injection requires a CLI with automatic final reply capture';
   if (cliId === 'riff') return 'Riff requires bot-level backend configuration and cannot be selected per session';
   if (botCfg.env && Object.keys(botCfg.env).length > 0) return 'CLI-selected sessions cannot use bot env';
@@ -1148,6 +1148,8 @@ export interface CommandHandlerDeps {
   /** Re-run the daemon's CURRENT route authorization at queued execution time.
    * Missing policy wiring fails closed rather than reviving a revoked fork. */
   canRunQueuedFork?: (source: DaemonSession, message: LarkMessage) => boolean;
+  /** Revalidate this invocation's readonly lane when a fork is about to commit. */
+  revalidateReadOnly?: (source: DaemonSession) => string | undefined;
   prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined;
   submitQueuedMessage?: (ds: DaemonSession, message: LarkMessage, text: string, replyTarget?: FrozenSessionReplyTarget) => Promise<boolean>;
   /** Task text attached to a successful native effort change uses normal input delivery. */
@@ -2826,6 +2828,24 @@ function resumeResultMessage(
     case 'resume_reconciliation_required': return t('card.action.resume_reconciliation_required', undefined, loc);
     default: return t('cmd.adopt.resume_not_found', undefined, loc);
   }
+}
+
+/** Restore first (remote providers may already have started), then enforce the
+ * current lane. A rejected restoration is closed before any success notice. */
+async function resumeSessionWithReadOnlyFence(
+  sessionId: string,
+  activeSessions: Map<string, DaemonSession>,
+  deps: CommandHandlerDeps,
+): Promise<Awaited<ReturnType<typeof resumeSession>>> {
+  const result = await resumeSession(sessionId, activeSessions);
+  if (!result.ok || !deps.revalidateReadOnly) return result;
+  const rejection = deps.revalidateReadOnly(result.ds);
+  if (!rejection) return result;
+  const closeResult = await closeWorkerPoolSession(sessionId);
+  if (!closeResult.ok) {
+    logger.warn(`[${sessionId.substring(0, 8)}] readonly resume rollback failed after ${rejection}: ${closeResult.error}`);
+  }
+  return { ok: false, error: 'resume_reconciliation_required' };
 }
 
 /** principal lane 的影子车道行：可见锚点与源会话相同，但路由身份是虚拟车道锚点。
@@ -5745,6 +5765,7 @@ export async function handleCommand(
             const hasBufferedInput = pendingPrompt.trim().length > 0
               || current.pendingCodexAppText !== undefined
               || (current.pendingAttachments?.length ?? 0) > 0
+              || (current.pendingAttachmentRefusals?.length ?? 0) > 0
               || (current.pendingFollowUps?.length ?? 0) > 0
               || current.pendingChatContext !== undefined
               || current.pendingGroupJoinContext !== undefined;
@@ -5794,6 +5815,7 @@ export async function handleCommand(
                   codexAppMessageContext: current.pendingCodexAppMessageContext,
                   codexAppFollowUps: current.pendingCodexAppFollowUps,
                   codexAppFollowUpContexts: current.pendingCodexAppFollowUpContexts,
+                  ...(current.pendingAttachmentRefusals?.length ? { attachmentRefusals: current.pendingAttachmentRefusals } : {}),
                   chatContext: current.pendingChatContext,
                   groupJoinContext: current.pendingGroupJoinContext,
                   // Pending repo selection still owns the original fresh
@@ -5919,6 +5941,7 @@ export async function handleCommand(
             current.pendingGroupJoinContext = undefined;
             current.pendingTrustedCaller = undefined;
             current.pendingAttachments = undefined;
+            current.pendingAttachmentRefusals = undefined;
             current.pendingInlineMention = undefined;
             current.pendingMentions = undefined;
             current.pendingSubstituteTrigger = undefined;
@@ -8321,6 +8344,7 @@ export async function handleCommand(
                 turnId: message.messageId,
                 senderOpenId: message.senderId,
                 senderIsBot,
+                revalidateReadOnly: deps.revalidateReadOnly,
                 childOwnerOpenId: senderIsBot ? undefined : message.senderId,
               },
             );
@@ -8344,7 +8368,7 @@ export async function handleCommand(
             }
             return;
           }
-          const result = await resumeSession(session.sessionId, activeSessions);
+          const result = await resumeSessionWithReadOnlyFence(session.sessionId, activeSessions, deps);
           const notice = resumeResultMessage(result, loc, true);
           if (notice) await sessionReply(rootId, notice);
         };
@@ -8422,7 +8446,7 @@ export async function handleCommand(
               break;
             }
 
-            const result = await resumeSession(managedTarget.sessionId, activeSessions);
+            const result = await resumeSessionWithReadOnlyFence(managedTarget.sessionId, activeSessions, deps);
             const notice = resumeResultMessage(result, loc, true);
             if (notice) await sessionReply(rootId, notice);
             break;
@@ -10035,6 +10059,7 @@ export async function handleCommand(
         if (!createsGroup) {
           const result = await startForkSubtopicSession(argsLine, ds, message, forkAppId, forkChildOwnerOpenId, {
             attempt: queuedFork?.attempt ?? 0, expectedSourceCliSessionId, recheckCommand: Boolean(queuedFork),
+            revalidateReadOnly: deps.revalidateReadOnly,
           });
           if (!result.ok) {
             if (result.error === 'worker_busy' && !result.orphanTopic) {
@@ -10177,6 +10202,7 @@ export async function handleCommand(
           forkTaskText: forkGroupName,
           childOwnerOpenId: forkChildOwnerOpenId,
           expectedSourceCliSessionId,
+          revalidateReadOnly: deps.revalidateReadOnly,
           ...(queuedFork ? { checkSourceMessage: () => checkForkSourceMessage(forkAppId, message.messageId) } : {}),
         }).catch((error: unknown) => {
           logger.warn(`[${logTag}] /fork --create: fork into ${forkChatId} threw: ${String(error)}`);
@@ -11984,7 +12010,12 @@ export async function startForkSubtopicSession(
   /** Owner for the child session; omit to inherit the parent's. Set by the
    *  `/fork` handler when an admin forks someone else's session. */
   childOwnerOpenId?: string,
-  options?: { attempt: number; expectedSourceCliSessionId?: string; recheckCommand: boolean },
+  options?: {
+    attempt: number;
+    expectedSourceCliSessionId?: string;
+    recheckCommand: boolean;
+    revalidateReadOnly?: (source: DaemonSession) => string | undefined;
+  },
 ): Promise<ForkSubtopicResult> {
   const appId = parentDs.larkAppId ?? larkAppId;
   if (!appId) return { ok: false, error: 'missing_lark_app_id', orphanTopic: false };
@@ -12214,6 +12245,7 @@ export async function startForkSubtopicSession(
         senderIsBot,
         childOwnerOpenId,
         expectedSourceCliSessionId,
+        revalidateReadOnly: options?.revalidateReadOnly,
         ...(options?.recheckCommand ? { checkSourceMessage: () => checkForkSourceMessage(appId, message.messageId) } : {}),
         buildInitialPrompt: childSessionId => buildNewTopicCliInput(
           `${childIntro}\n\n${taskText}`,

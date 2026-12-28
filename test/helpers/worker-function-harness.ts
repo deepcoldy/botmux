@@ -1,5 +1,5 @@
 import { hasDutyPublishPermission, isDutyTurn } from '../../src/utils/duty-turn.js';
-import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../../src/utils/codex-app-steerable.js';
+import { matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from '../../src/utils/codex-app-steerable.js';
 import { normalizeBackendType } from '../../src/core/backend-type.js';
 import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
 import { readClaudeCapacityObservationPrefix, readClaudeCapacityObservationAppend, selectClaudeCapacityObservationReplay } from '../../src/services/claude-capacity-observation.js';
@@ -91,6 +91,7 @@ import {
   pendingMarkerIdentity,
   pendingMarkersCovered,
   drainAntigravityTranscript,
+  extractBotmuxMessageLocationTurnId,
   findCompletedAntigravityTurnIdsPaired,
   foldOutstandingCommands,
   isAntigravityConversationFullyIdleInSummaryDb,
@@ -111,12 +112,13 @@ import { clearStatuslineSnapshot } from '../../src/services/statusline-snapshot.
 import { contractTerminalStatus, executionObserverSupported } from '../../src/services/session-contract.js';
 import * as runtimeReservation from '../../src/services/runtime-reservation.js';
 import { isRemoteBackendType } from '../../src/core/persistent-backend.js';
-import { locateOnPath } from '../../src/adapters/cli/registry.js';
+import { cliKeepsExactResumeAcrossRestarts, locateOnPath } from '../../src/adapters/cli/registry.js';
 import { buildReproduceCommand, selectReproduceLaunch, shouldCaptureSpawnReproduceCommand } from '../../src/adapters/backend/reproduce-command.js';
 import { TmuxPipeBackend } from '../../src/adapters/backend/tmux-pipe-backend.js';
 import { migrateLegacySandboxFields } from '../../src/adapters/cli/fs-policy.js';
 import { syncWorkerSendCredForSpawn as realSyncWorkerSendCredForSpawn, isolationPanePolicyDigestSet } from '../../src/adapters/cli/read-isolation.js';
 import { envSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
+import { fileSandboxOnlyMode } from '../../src/adapters/cli/file-sandbox-mode.js';
 import { validateCodexConfigHome } from '../../src/services/codex-config-home.js';
 import { setWorkerSessionTempRoot } from '../../src/core/session-temp.js';
 import { syncClientAssertionApp } from '../../src/im/lark/lark-auth.js';
@@ -134,6 +136,7 @@ import { readGrokRuntimeObservation } from '../../src/services/grok-runtime-obse
 import { ClaudeEffortObserver } from '../../src/services/claude-effort-observer.js';
 import { TerminalEffortChoiceTracker } from '../../src/services/terminal-effort-choice.js';
 import { shouldSkipScratchResumeProbe } from '../../src/services/atomcode-sessions.js';
+import { diagnoseBackendSubmitFailure } from '../../src/services/submit-failure-diagnosis.js';
 import { runtimePluginSandboxConflict } from '../../src/core/runtime-plugin-setting.js';
 import {
   clearRuntimePluginRetirementTombstone,
@@ -254,6 +257,15 @@ import { LocalPassthroughTurnTracker, isLocalPassthroughTurnEligible } from '../
 import { isCompactCommandContent, isLocalCliCommand } from '../../src/core/passthrough-commands.js';
 import { sanitizeQoderRuntimeMode, validateQoderAvailableCommandsPayload } from '../../src/services/qoder-live-notifications.js';
 import { createLiveOwnerSendSignatureProvider } from '../../src/core/plugins/owner-send.js';
+import {
+  applyLaunchSettingsFromIpc,
+  createBackendGenerationFence,
+  decideFirstPromptTimeoutGateAction,
+  decideResumeFallbackToFresh,
+  decideSandboxPaneRelayReattachSafety,
+  fenceToGeneration,
+  shouldUseBwrapArgsFile,
+} from '../../src/core/worker-lifecycle-seams.js';
 
 /** Failed-turn rewind wiring that emitTurnTerminal, flushPending and
  *  handleTermAction call into (see src/worker.ts startFailedTurnRewind):
@@ -392,7 +404,15 @@ function transpiledWorkerFunction(name: string): string {
  * `undefined` for keys this does not own so callers keep their own fallbacks.
  */
 function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | symbol): unknown {
+  if (key === 'applyLaunchSettingsFromIpc') return applyLaunchSettingsFromIpc;
+  if (key === 'createBackendGenerationFence') return createBackendGenerationFence;
+  if (key === 'decideFirstPromptTimeoutGateAction') return decideFirstPromptTimeoutGateAction;
+  if (key === 'decideResumeFallbackToFresh') return decideResumeFallbackToFresh;
+  if (key === 'decideSandboxPaneRelayReattachSafety') return decideSandboxPaneRelayReattachSafety;
+  if (key === 'fenceToGeneration') return fenceToGeneration;
+  if (key === 'shouldUseBwrapArgsFile') return shouldUseBwrapArgsFile;
   if (key === 'codexAppRootCanReceiveSteer') return codexAppRootCanReceiveSteer;
+  if (key === 'matchesSteerScope') return matchesSteerScope;
   if (key === 'codexAppSteerFields') return codexAppSteerFields;
   if (key === 'doubaoTurnTools') return (scope[key] ??= new DoubaoTurnTools());
   if (key === 'readClaudeCapacityObservationPrefix') return readClaudeCapacityObservationPrefix;
@@ -823,6 +843,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // AST-evaluated scope cannot see worker.ts's module imports. Wire the real
     // pure helpers for both Node/vitest and Bun harness paths.
     if (key === 'envSandboxMode') return envSandboxMode;
+    if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
     if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
     // Runtime-plugin lifecycle predicates/helpers are module imports invisible to
     // the AST-extracted spawnCliBody; wire the real pure implementations (and
@@ -977,6 +998,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'inspectAntigravityAccounts') return inspectAntigravityAccounts;
     if (key === 'resolveAntigravitySpawnStoreOptions') return resolveAntigravitySpawnStoreOptions;
     if (key === 'drainAntigravityTranscript') return drainAntigravityTranscript;
+    if (key === 'extractBotmuxMessageLocationTurnId') return extractBotmuxMessageLocationTurnId;
     if (key === 'shouldAcceptAntigravityDiscoveredSessionId') return shouldAcceptAntigravityDiscoveredSessionId;
     if (key === 'antigravityDeferredPreservedFinalSuppressed') return antigravityDeferredPreservedFinalSuppressed;
     if (key === 'antigravityFoldedSuccessorFinalCoversCandidate') return antigravityFoldedSuccessorFinalCoversCandidate;
@@ -1044,6 +1066,12 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     // function's free variable must resolve to the real pure implementation
     // (returns false for non-atomcode cli ids such as the TraeX gate tests).
     if (key === 'shouldSkipScratchResumeProbe') return shouldSkipScratchResumeProbe;
+    // The resume fallback seam receives this predicate as an eagerly evaluated
+    // argument; bind the real pure implementation for AST-extracted spawnCliBody.
+    if (key === 'cliKeepsExactResumeAcrossRestarts') return cliKeepsExactResumeAcrossRestarts;
+    // spawnCliBody's submit-failure diagnosis is a static worker import; bind
+    // the real pure implementation for Bun/AST-extracted harness paths.
+    if (key === 'diagnoseBackendSubmitFailure') return diagnoseBackendSubmitFailure;
     // #5973 moved the install-root derivation into this layout resolver; the
     // AST-extracted spawnCliBody cannot see worker.ts's static import, so bind
     // the real pure implementation (source/npm layout under the test runtime).
@@ -1180,6 +1208,7 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (key === 'deserializeTraexModelLoadSnapshot') return deserializeTraexModelLoadSnapshot;
       // PR #4811 Codex Home pin in extracted IPC cases (contract/init paths).
       if (key === 'envSandboxMode') return envSandboxMode;
+      if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
       if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
     // sessionTmpRoot is pinned in the init handler; the AST-extracted function
     // cannot see worker.ts's module import, so wire the real setter (Bun shard

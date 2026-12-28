@@ -195,6 +195,7 @@ function applyClose(row: Session, command: SessionCloseCommand, now: Date): Sess
     }
     row.dashboardAttachments = undefined;
     row.queuedAttachments = undefined;
+    row.queuedAttachmentRefusals = undefined;
     changed = true;
   } else if (row.dashboardAttachments?.length) {
     // A row closed by an older build can still carry leftover images; re-close
@@ -204,8 +205,9 @@ function applyClose(row: Session, command: SessionCloseCommand, now: Date): Sess
     row.dashboardAttachments = undefined;
     changed = true;
   }
-  if (alreadyClosed && row.queuedAttachments !== undefined) {
+  if (alreadyClosed && (row.queuedAttachments !== undefined || row.queuedAttachmentRefusals !== undefined)) {
     row.queuedAttachments = undefined;
+    row.queuedAttachmentRefusals = undefined;
     changed = true;
   }
   const previousCleanup = row.backgroundExecutionCleanupClosedAt;

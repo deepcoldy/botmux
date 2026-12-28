@@ -1360,6 +1360,34 @@ describe('forkClosedSession（/resume <别处的 id>：从已关闭记录复制�
     expect(row).toEqual(before);
   });
 
+  it('revalidates source lane before a cross-location closed resume mints a child', async () => {
+    const row = closedRow({ readOnlySessionLane: 'unrestricted' });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValue(row);
+    const revalidateReadOnly = vi.fn(() => 'bot_readonly_session_lane_mismatch');
+    const result = await forkClosedSession(row.sessionId, 'oc_here', 'om_here_root', 'group', 'thread', {
+      forkWorkerImpl: forkWorkerSpy as any,
+      revalidateReadOnly,
+    });
+    expect(result).toEqual({ ok: false, error: 'bot_readonly_session_lane_mismatch' });
+    expect(revalidateReadOnly).toHaveBeenCalledOnce();
+    expect(sessionStore.createSession).not.toHaveBeenCalled();
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses to carry bridge-internal provenance into a different chat', async () => {
+    const row = closedRow({
+      readOnlySessionLane: 'read-only',
+      substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal', source: 'im-user-bridge' },
+      substituteTranscriptDelivery: true,
+      readOnlyExtensions: [],
+    });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValue(row);
+    const result = await callClosedFork(row);
+    expect(result).toEqual({ ok: false, error: 'cross_chat_bridge_trust_unproven' });
+    expect(sessionStore.createSession).not.toHaveBeenCalled();
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
+  });
+
   it('两个复制请求并发打到同一个空锚点：先注册者胜出，后到者不会把它替换/关掉', async () => {
     const row = closedRow();
     vi.mocked(sessionStore.getOwnedSession).mockReturnValue(row);
@@ -1495,6 +1523,22 @@ describe('forkSession：等目标锁期间源会话变化', () => {
     });
 
     expect(result).toEqual({ ok: false, error: change === 'command withdrawn' ? 'source_withdrawn' : 'source_changed' });
+    expect(sessionStore.createSession).not.toHaveBeenCalled();
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
+  });
+
+  it('rechecks readonly admission after the source lookup and before minting a child', async () => {
+    const src = makeSourceDs({ readOnlySessionLane: 'unrestricted' });
+    const registry = new Map([[sessionKey('om_source_root', 'cli_app_test'), src]]);
+    setActiveSessionsRegistry(registry);
+    const revalidateReadOnly = vi.fn(() => 'bot_readonly_policy_changed');
+    const result = await forkSession(src.session.sessionId, 'oc_child', 'oc_child', 'group', 'chat', {
+      forkWorkerImpl: forkWorkerSpy as any,
+      checkSourceMessage: async () => { await Promise.resolve(); },
+      revalidateReadOnly,
+    });
+    expect(result).toEqual({ ok: false, error: 'bot_readonly_policy_changed' });
+    expect(revalidateReadOnly).toHaveBeenCalledWith(src);
     expect(sessionStore.createSession).not.toHaveBeenCalled();
     expect(forkWorkerSpy).not.toHaveBeenCalled();
   });

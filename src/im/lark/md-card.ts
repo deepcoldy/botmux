@@ -469,7 +469,7 @@ export interface CardUsageSnapshot {
    *  this snapshot for the same reason as `modelFallback`: every live-card call
    *  site already forwards it. Absent ⇒ unsupported here, toggle not rendered. */
   idleAutoCompact?: { enabled: boolean; minutes: number };
-  /** 本机器人在本群的上下文共享状态，实时状态卡用；私聊不带。 */
+  /** 本机器人在本群的漏读提示/历史查阅状态，实时状态卡用；私聊不带，off 不渲染。 */
   contextSharing?: GroupContextSharingStatus;
   codexAppFollowUpMode?: { mode: 'steer' | 'queue'; revision: number; groupLocked: boolean };
   /** Per-session 缓存过期自动压缩 toggle (core/kimi-cache-expiry.ts), Kimi
@@ -1267,9 +1267,11 @@ function brandSegmentHasConsoleEntry(brandSeg: string, consoleUrl: string): bool
   return false;
 }
 
-/** 本机器人在本群的上下文共享状态；没有状态（私聊、旧快照）时不显示。 */
+/** 本机器人在本群的漏读提示/历史查阅状态；off（群功能关闭）与无状态（私聊、旧快照）一样不渲染，
+ *  避免默认状态在每张卡上制造噪音。on/strict 才展示。 */
 export function contextSharingSegment(status: GroupContextSharingStatus | undefined, locale?: Locale): string | null {
-  return status ? t(`card.context_sharing.${status}`, undefined, locale) : null;
+  if (!status || status === 'off') return null;
+  return t(`card.context_sharing.${status}`, undefined, locale);
 }
 
 /** Build the one canonical footer shared by all Bot Session reply cards.

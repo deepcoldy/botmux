@@ -1860,6 +1860,281 @@ describe('getSessionTokenUsage', () => {
     const readPaths = vi.mocked(readFileSync).mock.calls.map((c) => String(c[0]));
     expect(readPaths.some((p) => p.startsWith(`${FORK_DATA_DIR}/projects/`))).toBe(true);
   });
+
+  describe('same message.id placeholder → settlement groups (proxy/Gemini dialect)', () => {
+    const claudeMsg = (
+      id: string,
+      opts: {
+        stopReason?: string | null;
+        input?: number;
+        output?: number;
+        cacheRead?: number;
+        cacheCreate?: number;
+        model?: string;
+        sidechain?: boolean;
+        timestamp?: string;
+      } = {},
+    ) => JSON.stringify({
+      type: 'assistant',
+      ...(opts.timestamp ? { timestamp: opts.timestamp } : {}),
+      ...(opts.sidechain ? { isSidechain: true } : {}),
+      message: {
+        id,
+        model: opts.model ?? 'claude-sonnet-4-20250514',
+        stop_reason: opts.stopReason === undefined ? 'end_turn' : opts.stopReason,
+        usage: {
+          input_tokens: opts.input ?? 0,
+          output_tokens: opts.output ?? 0,
+          cache_read_input_tokens: opts.cacheRead ?? 0,
+          cache_creation_input_tokens: opts.cacheCreate ?? 0,
+        },
+      },
+    });
+
+    it('replaces the null-stop_reason placeholder with the terminal settlement totals', () => {
+      setupJsonl([
+        // message_start-style placeholder: full context counted as input,
+        // zero output/cache reads, no terminal stop reason.
+        claudeMsg('msg_proxy_1', { stopReason: null, input: 498_000, output: 0 }),
+        claudeMsg('msg_proxy_1', { stopReason: null, input: 498_000, output: 0 }),
+        // Final settlement line for the SAME id with the correct split.
+        claudeMsg('msg_proxy_1', {
+          stopReason: 'end_turn',
+          input: 2_355,
+          output: 12_000,
+          cacheRead: 659_332,
+        }),
+        claudeMsg('msg_other', { input: 100, output: 50, cacheRead: 10 }),
+      ].join('\n'));
+
+      const usage = getSessionTokenUsage({
+        cliId: 'claude-code',
+        sessionId: 's-proxy',
+        cwd: '/tmp',
+        fresh: true,
+      });
+
+      // Placeholder 498k must not remain in the totals; the settlement is the
+      // only contribution of msg_proxy_1, and the other message is counted once.
+      expect(usage).toEqual({
+        in: 661_797,
+        out: 12_050,
+        inputTokens: 2_455,
+        outputTokens: 12_050,
+        cacheReadTokens: 659_342,
+        cacheCreateTokens: 0,
+        turns: 2,
+        model: 'claude-sonnet-4-20250514',
+      });
+      expect(usage?.modelAttributionIncomplete).toBeUndefined();
+      expect(usage?.models).toBeUndefined();
+
+      const snapshot = getSessionUsageSnapshot({
+        cliId: 'claude-code',
+        sessionId: 's-proxy',
+        cwd: '/tmp',
+        fresh: true,
+      });
+      // The last assistant message (msg_other) owns the live context gauge.
+      expect(snapshot.context?.usedTokens).toBe(110);
+      // Per-turn delta uses the winning settlement row, not the placeholder.
+      expect(snapshot.turnTokens).toEqual({ in: 2_455, out: 12_050 });
+    });
+
+    it('restores a ~99% cache hit denominator (card formula: cacheRead / prompt total)', () => {
+      setupJsonl([
+        claudeMsg('msg_hit', { stopReason: null, input: 498_000, output: 0 }),
+        claudeMsg('msg_hit', {
+          stopReason: 'end_turn',
+          input: 2_355,
+          output: 1_000,
+          cacheRead: 659_332,
+        }),
+      ].join('\n'));
+
+      const usage = getSessionTokenUsage({
+        cliId: 'claude-code',
+        sessionId: 's-hit',
+        cwd: '/tmp',
+        fresh: true,
+      })!;
+      const promptTotal = usage.inputTokens + usage.cacheReadTokens + usage.cacheCreateTokens;
+      const pct = Math.floor((usage.cacheReadTokens * 100) / promptTotal);
+      expect(promptTotal).toBe(661_687);
+      expect(usage.cacheReadTokens).toBe(659_332);
+      expect(pct).toBe(99);
+      expect(usage.cacheReadTokens / promptTotal).toBeGreaterThan(0.99);
+
+      const snapshot = getSessionUsageSnapshot({
+        cliId: 'claude-code',
+        sessionId: 's-hit',
+        cwd: '/tmp',
+        fresh: true,
+      });
+      // Context gauge is the settlement's cache-inclusive prompt size, not the
+      // placeholder's inflated uncached input.
+      expect(snapshot.context?.usedTokens).toBe(661_687);
+    });
+
+    it('never downgrades a terminal settlement with a later null-stop_reason row', () => {
+      setupJsonl([
+        claudeMsg('msg_order', {
+          stopReason: 'end_turn',
+          input: 2_355,
+          output: 12_000,
+          cacheRead: 659_332,
+        }),
+        // A late placeholder/re-emission must be ignored for the same id.
+        claudeMsg('msg_order', { stopReason: null, input: 498_000, output: 0 }),
+      ].join('\n'));
+
+      expect(getSessionTokenUsage({
+        cliId: 'claude-code',
+        sessionId: 's-order',
+        cwd: '/tmp',
+        fresh: true,
+      })).toMatchObject({
+        inputTokens: 2_355,
+        outputTokens: 12_000,
+        cacheReadTokens: 659_332,
+        turns: 1,
+      });
+    });
+
+    it('uses the later row when both rows share the same stop_reason class', () => {
+      setupJsonl([
+        // Same terminal class: later complete row wins wholesale.
+        claudeMsg('msg_terminal', { stopReason: 'tool_use', input: 100, output: 10 }),
+        claudeMsg('msg_terminal', { stopReason: 'end_turn', input: 200, output: 50 }),
+        // Same null class: later row wins as well.
+        claudeMsg('msg_null', { stopReason: null, input: 100, output: 0 }),
+        claudeMsg('msg_null', { stopReason: null, input: 120, output: 0 }),
+      ].join('\n'));
+
+      expect(getSessionTokenUsage({
+        cliId: 'claude-code',
+        sessionId: 's-class',
+        cwd: '/tmp',
+        fresh: true,
+      })).toMatchObject({
+        inputTokens: 320,
+        outputTokens: 50,
+        turns: 2,
+      });
+    });
+
+    it('replaces modelTotals attribution instead of adding the placeholder', () => {
+      setupJsonl([
+        claudeMsg('msg_a', { stopReason: null, input: 498_000, output: 0, model: 'model-a' }),
+        claudeMsg('msg_a', {
+          stopReason: 'end_turn', input: 2_355, output: 12_000, cacheRead: 659_332, model: 'model-a',
+        }),
+        claudeMsg('msg_b', { input: 10, output: 5, model: 'model-b' }),
+      ].join('\n'));
+
+      const usage = getSessionTokenUsage({
+        cliId: 'claude-code',
+        sessionId: 's-models',
+        cwd: '/tmp',
+        fresh: true,
+      })!;
+      expect(usage.model).toBe('model-a');
+      expect(usage.models).toHaveLength(2);
+      expect(usage.models).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          model: 'model-a', inputTokens: 2_355, outputTokens: 12_000, cacheReadTokens: 659_332,
+        }),
+        expect.objectContaining({ model: 'model-b', inputTokens: 10, outputTokens: 5 }),
+      ]));
+      expect(usage.modelAttributionIncomplete).toBeUndefined();
+    });
+
+    it('reconciles the first-model latch when a placeholder renames the model on settlement', () => {
+      setupJsonl([
+        claudeMsg('msg_rename', { stopReason: null, input: 498_000, output: 0, model: 'placeholder-model' }),
+        claudeMsg('msg_rename', {
+          stopReason: 'end_turn', input: 2_355, output: 1_000, cacheRead: 659_332, model: 'real-model',
+        }),
+      ].join('\n'));
+
+      const usage = getSessionTokenUsage({
+        cliId: 'claude-code',
+        sessionId: 's-rename',
+        cwd: '/tmp',
+        fresh: true,
+      });
+      expect(usage?.model).toBe('real-model');
+      expect(usage).toMatchObject({ inputTokens: 2_355, cacheReadTokens: 659_332, turns: 1 });
+      expect(usage?.modelAttributionIncomplete).toBeUndefined();
+    });
+
+    it('clears unattributed state when a synthetic placeholder is settled with a real model', () => {
+      setupJsonl([
+        claudeMsg('msg_syn_settle', {
+          stopReason: null, input: 498_000, output: 0, model: '<synthetic>',
+        }),
+        claudeMsg('msg_syn_settle', {
+          stopReason: 'end_turn', input: 2_355, output: 1_000, cacheRead: 659_332,
+          model: 'claude-sonnet-4-20250514',
+        }),
+      ].join('\n'));
+
+      const usage = getSessionTokenUsage({
+        cliId: 'claude-code',
+        sessionId: 's-syn-settle',
+        cwd: '/tmp',
+        fresh: true,
+      });
+      expect(usage).toMatchObject({
+        inputTokens: 2_355,
+        outputTokens: 1_000,
+        cacheReadTokens: 659_332,
+        model: 'claude-sonnet-4-20250514',
+        turns: 1,
+      });
+      expect(usage?.modelAttributionIncomplete).toBeUndefined();
+    });
+
+    it('still counts every id-less usage line and leaves sidechain context untouched', () => {
+      setupJsonl([
+        JSON.stringify({
+          type: 'assistant',
+          message: { usage: { input_tokens: 100, output_tokens: 10 } },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          message: { usage: { input_tokens: 200, output_tokens: 20 } },
+        }),
+        claudeMsg('msg_main', { stopReason: 'end_turn', input: 50, output: 5, cacheRead: 900 }),
+        claudeMsg('msg_sub', {
+          stopReason: 'end_turn', input: 999_999, output: 1, sidechain: true,
+        }),
+      ].join('\n'));
+
+      const usage = getSessionTokenUsage({
+        cliId: 'claude-code',
+        sessionId: 's-noid',
+        cwd: '/tmp',
+        fresh: true,
+      });
+      // Sidechain usage still folds into cumulative totals (unchanged), but its
+      // prompt size must not replace the main conversation context gauge.
+      expect(usage).toMatchObject({
+        inputTokens: 1_000_349,
+        outputTokens: 36,
+        cacheReadTokens: 900,
+        turns: 4,
+      });
+      const snapshot = getSessionUsageSnapshot({
+        cliId: 'claude-code',
+        sessionId: 's-noid',
+        cwd: '/tmp',
+        fresh: true,
+      });
+      // Sidechain prompt size must not replace the main conversation gauge.
+      expect(snapshot.context?.usedTokens).toBe(950);
+    });
+  });
 });
 
 describe('usage recovery checkpoints', () => {

@@ -151,6 +151,15 @@ export function managedHcRepairNeeded(
     if (selectedBin !== managed) return false;
   }
   const inspected = inspectManagedHc(env, targets);
+  if (inspected.state === 'foreign') {
+    try {
+      if (lstatSync(managed).isFile() && !lstatSync(managedHcManifestPath(env), { throwIfNoEntry: false })) {
+        return false;
+      }
+    } catch {
+      return true;
+    }
+  }
   return !managedHcComplete(inspected, env);
 }
 

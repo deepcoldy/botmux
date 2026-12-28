@@ -1462,6 +1462,7 @@ export async function commitRepoSelection(
       const needsPromptContext = !ds.pendingRawInput ||
         (ds.pendingPrompt?.trim().length ?? 0) > 0 ||
         (ds.pendingAttachments?.length ?? 0) > 0 ||
+        (ds.pendingAttachmentRefusals?.length ?? 0) > 0 ||
         (ds.pendingFollowUps?.length ?? 0) > 0 ||
         ds.pendingChatContext !== undefined ||
         ds.pendingGroupJoinContext !== undefined;
@@ -1486,6 +1487,7 @@ export async function commitRepoSelection(
         pendingPrompt.trim().length > 0 ||
         ds.pendingCodexAppText !== undefined ||
         (ds.pendingAttachments?.length ?? 0) > 0 ||
+        (ds.pendingAttachmentRefusals?.length ?? 0) > 0 ||
         (ds.pendingFollowUps?.length ?? 0) > 0 ||
         ds.pendingChatContext !== undefined ||
         ds.pendingGroupJoinContext !== undefined;
@@ -1524,6 +1526,7 @@ export async function commitRepoSelection(
               codexAppMessageContext: ds.pendingCodexAppMessageContext,
               codexAppFollowUps: ds.pendingCodexAppFollowUps,
               codexAppFollowUpContexts: ds.pendingCodexAppFollowUpContexts,
+              ...(ds.pendingAttachmentRefusals?.length ? { attachmentRefusals: ds.pendingAttachmentRefusals } : {}),
               chatContext: ds.pendingChatContext,
               groupJoinContext: ds.pendingGroupJoinContext,
               // Repo selection commits the original fresh launch. Restoring
@@ -1655,6 +1658,7 @@ export async function commitRepoSelection(
       ds.pendingGroupJoinContext = undefined;
       ds.pendingTrustedCaller = undefined;
       ds.pendingAttachments = undefined;
+      ds.pendingAttachmentRefusals = undefined;
       ds.pendingInlineMention = undefined;
       ds.pendingMentions = undefined;
       ds.pendingSubstituteTrigger = undefined;

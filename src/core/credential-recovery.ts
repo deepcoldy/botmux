@@ -13,14 +13,14 @@ import { traeHomeFor, pinWorkerTraeHome } from '../services/traex-paths.js';
 import { botInjectedEnv, buildBotWorkerEnv, buildSessionChildEnv } from './env-policy.js';
 import { findTraexRolloutBySessionId } from '../services/traex-transcript.js';
 import { inspectTraexFailedPrompt } from '../services/traex-prompt-checkpoint.js';
-import { ModelCredentialHealthStore, credentialDomain } from '../services/credential-health.js';
+import { ModelCredentialHealthStore, credentialDomain, modelCredentialHealthRoot } from '../services/credential-health.js';
 import { traeLoginManager, type TraeAuthenticatedEvent } from '../services/trae-login.js';
 import { logger } from '../utils/logger.js';
 
 const workerDomains = new WeakMap<DaemonSession, { domain: string; revision: number; generation?: number }>();
 let healthStore: ModelCredentialHealthStore | undefined;
 export function modelCredentialHealthStore(): ModelCredentialHealthStore {
-  return healthStore ??= new ModelCredentialHealthStore(join(config.session.dataDir, '.dashboard-secret.model-credential-health'));
+  return healthStore ??= new ModelCredentialHealthStore(modelCredentialHealthRoot(config.session.dataDir));
 }
 function sessionTarget(ds: DaemonSession) {
   const cfg = getBot(ds.larkAppId).config;

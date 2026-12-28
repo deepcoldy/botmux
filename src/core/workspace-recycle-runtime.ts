@@ -64,7 +64,7 @@ export function recycleBusyReasons(session: Session, ds?: DaemonSession): string
   if (ds.managedTurnOrigin?.turnId) reasons.push('managed_turn_not_terminal');
   if (ds.pendingRepo || ds.pendingRepoCommitInFlight) reasons.push('repository_setup');
   if (ds.pendingPrompt || ds.pendingRawInput || ds.pendingFollowUpInput
-      || ds.pendingFollowUps?.length || ds.pendingAttachments?.length) reasons.push('buffered_input');
+      || ds.pendingFollowUps?.length || ds.pendingAttachments?.length || ds.pendingAttachmentRefusals?.length) reasons.push('buffered_input');
   if (ds.pendingWaitPromises?.size) reasons.push('pending_reply');
   if (ds.idempotentAsyncTurns?.size || [...(ds.asyncTriggerResults?.values() ?? [])].some(t => t.status === 'pending')) reasons.push('async_trigger_pending');
   if (ds.tuiPromptProcessing || ds.stuckWarningProcessing) reasons.push('interactive_input_pending');

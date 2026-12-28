@@ -4,6 +4,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { getBot } from '../bot-registry.js';
 import { resolveEffectiveLinkRefMode } from '../services/link-ref-config.js';
 import * as sessionStore from '../services/session-store.js';
+import { cloneSanitizedAttachmentRefusals } from '../im/lark/lark-errors.js';
 
 /** Display-only cancelled preparation-card turnId carried across restart.
  *  Verified against `cancelledActivationTurnIds` so display metadata can never
@@ -50,12 +51,14 @@ export function stagePendingRepoSetup(
     queuedPrompt: ds.session.queuedPrompt,
     queuedCodexAppText: ds.session.queuedCodexAppText,
     queuedCodexAppMessageContext: ds.session.queuedCodexAppMessageContext,
+    queuedAttachmentRefusals: ds.session.queuedAttachmentRefusals,
     pendingRepoSetup: ds.session.pendingRepoSetup,
     cancelledPreparationTurnIds: ds.session.cancelledPreparationTurnIds
       ? [...ds.session.cancelledPreparationTurnIds]
       : undefined,
     pendingLinkRefMode: ds.pendingLinkRefMode,
   };
+  const sanitizedAttachmentRefusals = cloneSanitizedAttachmentRefusals(ds.pendingAttachmentRefusals);
   const setup: PendingRepoSetup = {
     mode: args.mode,
     ...(args.mode === 'picker' && (args.requiresConfirmation || prior.pendingRepoSetup?.requiresConfirmation) ? {
@@ -84,6 +87,7 @@ export function stagePendingRepoSetup(
     ...(ds.pendingAttachments?.length
       ? { attachments: ds.pendingAttachments.map(attachment => ({ ...attachment })) }
       : {}),
+    ...(sanitizedAttachmentRefusals ? { attachmentRefusals: sanitizedAttachmentRefusals } : {}),
     ...(ds.pendingInlineMention ? { inlineMention: true as const } : {}),
     ...(ds.pendingMentions?.length
       ? { mentions: ds.pendingMentions.map(mention => ({ ...mention })) }
@@ -100,6 +104,7 @@ export function stagePendingRepoSetup(
   ds.session.queuedPrompt = setup.prompt;
   ds.session.queuedCodexAppText = setup.codexAppText;
   ds.session.queuedCodexAppMessageContext = setup.codexAppMessageContext;
+  ds.session.queuedAttachmentRefusals = cloneSanitizedAttachmentRefusals(setup.attachmentRefusals);
   ds.session.pendingRepoSetup = setup;
   ds.pendingLinkRefMode = setup.linkRefMode;
   // Replacing the setup must not orphan an older cancelled display card. Move
@@ -112,6 +117,7 @@ export function stagePendingRepoSetup(
     ds.session.queuedPrompt = prior.queuedPrompt;
     ds.session.queuedCodexAppText = prior.queuedCodexAppText;
     ds.session.queuedCodexAppMessageContext = prior.queuedCodexAppMessageContext;
+    ds.session.queuedAttachmentRefusals = prior.queuedAttachmentRefusals;
     ds.session.pendingRepoSetup = prior.pendingRepoSetup;
     ds.session.cancelledPreparationTurnIds = prior.cancelledPreparationTurnIds;
     ds.pendingLinkRefMode = prior.pendingLinkRefMode;
@@ -149,6 +155,7 @@ function restoredEmptyBareCodexOpening(setup: PendingRepoSetup): boolean {
   return setup.mode === 'picker' && setup.requiresConfirmation === true
     && setup.codexAppText === '' && !setup.prompt.trim() && !setup.rawInput
     && !setup.acceptedInput && (setup.attachments?.length ?? 0) === 0
+    && (setup.attachmentRefusals?.length ?? 0) === 0
     && !setup.codexAppApplicationContext && !setup.codexAppMessageContext
     && !setup.substituteTrigger;
 }
@@ -198,6 +205,7 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
     ds.pendingCodexAppMessageContext = undefined;
     ds.pendingAcceptedInput = undefined;
     ds.pendingAttachments = undefined;
+    ds.pendingAttachmentRefusals = undefined;
     ds.pendingChatContext = undefined;
     ds.pendingGroupJoinContext = undefined;
     ds.pendingLinkRefMode = setup.linkRefMode;
@@ -216,6 +224,7 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   ds.pendingCodexAppApplicationContext = setup.codexAppApplicationContext;
   ds.pendingCodexAppMessageContext = setup.codexAppMessageContext;
   ds.pendingAttachments = setup.attachments?.map(attachment => ({ ...attachment }));
+  ds.pendingAttachmentRefusals = cloneSanitizedAttachmentRefusals(setup.attachmentRefusals);
   ds.pendingInlineMention = setup.inlineMention;
   ds.pendingMentions = setup.mentions?.map(mention => ({ ...mention }));
   ds.pendingSubstituteTrigger = setup.substituteTrigger

@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
+import type { BotConfig } from '../bot-registry.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
@@ -10,8 +11,10 @@ import {
   dispatchLaunchPolicyDigest,
   effectiveOverrideSchema,
   requestedOverrideSchema,
+  type DispatchLaunchErrorCode,
   type DispatchLaunchPolicyV1,
 } from './dispatch-launch-contract.js';
+import { validateDispatchLaunchBindingTarget } from './dispatch-launch-identity.js';
 
 export interface DispatchLaunchSelection {
   requested: { model?: string; reasoningEffort?: CodexReasoningEffort };
@@ -21,6 +24,8 @@ export interface DispatchLaunchSelection {
 export interface DispatchLaunchBinding extends DispatchLaunchSelection {
   version: 1;
   targetLarkAppId: string;
+  /** Source daemon/app that registered this Path B launch. */
+  sourceLarkAppId?: string;
   chatId: string;
   rootMessageId: string;
   createdAt: string;
@@ -28,6 +33,8 @@ export interface DispatchLaunchBinding extends DispatchLaunchSelection {
   sessionId?: string;
   /** Frozen digest of the target policy that authorised this binding. */
   policyDigest?: string;
+  /** Frozen digest of the shared bots.json-derived target configuration. */
+  bindingConfigDigest?: string;
 }
 
 type BindingFile = { version: 1; bindings: Record<string, DispatchLaunchBinding> };
@@ -61,7 +68,7 @@ function write(path: string, value: BindingFile): void {
 /** Register once; an exact replay is a no-op and a changed tuple fails closed.
  *  The `requested` / `effective` fields are schema-parsed at the boundary so a
  *  malformed enum, extra key or missing model can never reach the on-disk store
- *  (nor, via applyDispatchLaunchBinding, the codex argv). */
+ *  (nor, via evaluateDispatchLaunchBindingApplication, the codex argv). */
 export function registerDispatchLaunchBinding(
   dataDir: string,
   binding: DispatchLaunchBinding,
@@ -78,7 +85,10 @@ export function registerDispatchLaunchBinding(
     const existing = file.bindings[bindingKey];
     if (existing) {
       const same = JSON.stringify(existing.requested) === JSON.stringify(validated.requested)
-        && JSON.stringify(existing.effective) === JSON.stringify(validated.effective);
+        && JSON.stringify(existing.effective) === JSON.stringify(validated.effective)
+        && existing.policyDigest === validated.policyDigest
+        && existing.bindingConfigDigest === validated.bindingConfigDigest
+        && existing.sourceLarkAppId === validated.sourceLarkAppId;
       if (!same) throw new Error('dispatch launch binding conflicts with an existing launch spec');
       return existing;
     }
@@ -88,67 +98,117 @@ export function registerDispatchLaunchBinding(
   });
 }
 
-/** Claim without deleting: duplicate Lark deliveries resolve to the same session/spec. */
-export function bindDispatchLaunchToSession(
-  dataDir: string,
-  input: Pick<DispatchLaunchBinding, 'targetLarkAppId' | 'chatId' | 'rootMessageId'> & { sessionId: string },
-): DispatchLaunchBinding | null {
-  const path = dispatchLaunchBindingsPath(dataDir);
-  return withFileLockSync(path, () => {
-    const file = read(path);
-    const binding = file.bindings[key(input)];
-    if (!binding) return null;
-    if (!Number.isFinite(Date.parse(binding.expiresAt)) || Date.parse(binding.expiresAt) < Date.now()) return null;
-    if (binding.sessionId && binding.sessionId !== input.sessionId) {
-      throw new Error('dispatch launch binding is already owned by another session');
-    }
-    if (!binding.sessionId) {
-      binding.sessionId = input.sessionId;
-      write(path, file);
-    }
-    return binding;
-  });
+export type DispatchLaunchBindingApplyResult =
+  | { status: 'none' }
+  | { status: 'applied'; binding: DispatchLaunchBinding }
+  | { status: 'rejected'; errorCode: DispatchLaunchErrorCode; reason: string; message: string };
+
+function isBotConfigTarget(value: BotConfig | DispatchLaunchPolicyV1 | undefined): value is BotConfig {
+  return Boolean(value && typeof value === 'object' && 'cliId' in value && 'larkAppId' in value);
 }
 
-export function applyDispatchLaunchBinding(
+/**
+ * Validate and apply a registered dispatch launch binding at target consume
+ * time. When the full live `BotConfig` is supplied (production daemon call
+ * sites), re-validates harness, existingAppServer, codexRpcInput, effective
+ * override tuple, and policy digest before claiming the binding — returning an
+ * explicit `rejected` outcome so callers refuse launch instead of silently
+ * falling back to the target bot's default model.
+ */
+export function evaluateDispatchLaunchBindingApplication(
   dataDir: string,
   session: Session,
   targetLarkAppId: string,
-  targetPolicy?: DispatchLaunchPolicyV1,
-): DispatchLaunchBinding | null {
-  const binding = bindDispatchLaunchToSession(dataDir, {
-    targetLarkAppId,
-    chatId: session.chatId,
-    rootMessageId: session.rootMessageId,
-    sessionId: session.sessionId,
+  target?: BotConfig | DispatchLaunchPolicyV1,
+  senderAppId?: string,
+): DispatchLaunchBindingApplyResult {
+  const path = dispatchLaunchBindingsPath(dataDir);
+  return withFileLockSync(path, (): DispatchLaunchBindingApplyResult => {
+    const file = read(path);
+    const binding = file.bindings[key({
+      targetLarkAppId,
+      chatId: session.chatId,
+      rootMessageId: session.rootMessageId,
+    })];
+    if (!binding) return { status: 'none' };
+    if (!Number.isFinite(Date.parse(binding.expiresAt)) || Date.parse(binding.expiresAt) < Date.now()) {
+      return { status: 'none' };
+    }
+    if (binding.sessionId && binding.sessionId !== session.sessionId) {
+      throw new Error('dispatch launch binding is already owned by another session');
+    }
+    if (binding.sourceLarkAppId && senderAppId !== binding.sourceLarkAppId) {
+      logger.warn(
+        `[dispatch-launch] binding rejected target=${binding.targetLarkAppId} `
+        + `chat=${binding.chatId} root=${binding.rootMessageId} session=${session.sessionId} `
+        + `reason=source_app_mismatch expected=${binding.sourceLarkAppId} actual=${senderAppId ?? 'missing'}`,
+      );
+      return {
+        status: 'rejected',
+        errorCode: 'UNAUTHORIZED_SOURCE',
+        reason: 'source_app_mismatch',
+        message: 'binding was registered by another source app',
+      };
+    }
+
+    if (isBotConfigTarget(target)) {
+      const verdict = validateDispatchLaunchBindingTarget({
+        targetBot: target,
+        requested: binding.requested,
+        effective: binding.effective,
+        expectedPolicyDigest: binding.policyDigest,
+        expectedBindingConfigDigest: binding.bindingConfigDigest,
+      });
+      if (!verdict.ok) {
+        logger.warn(
+          `[dispatch-launch] binding rejected target=${binding.targetLarkAppId} `
+          + `chat=${binding.chatId} root=${binding.rootMessageId} session=${session.sessionId} `
+          + `errorCode=${verdict.errorCode} reason=${verdict.reason} message=${verdict.message}`,
+        );
+        return {
+          status: 'rejected',
+          errorCode: verdict.errorCode,
+          reason: verdict.reason,
+          message: verdict.message,
+        };
+      }
+    } else {
+      // Policy-only path retained for backwards-compatible unit callers.
+      const expected = binding.policyDigest;
+      const current = target ? dispatchLaunchPolicyDigest(target) : undefined;
+      if (expected !== undefined && expected !== current) {
+        const reason = current === undefined ? 'policy_missing' : 'policy_digest_mismatch';
+        logger.warn(
+          `[dispatch-launch] binding policy mismatch target=${binding.targetLarkAppId} `
+          + `chat=${binding.chatId} root=${binding.rootMessageId} session=${session.sessionId} `
+          + `reason=${reason} expected=${expected} current=${current ?? 'missing'}`,
+        );
+        return {
+          status: 'rejected',
+          errorCode: current === undefined ? 'POLICY_DENIED' : 'POLICY_CHANGED',
+          reason,
+          message: current === undefined
+            ? 'target has no dispatch launch policy'
+            : 'target dispatch launch policy changed after registration',
+        };
+      }
+    }
+
+    if (!binding.sessionId) {
+      binding.sessionId = session.sessionId;
+      write(path, file);
+    }
+    session.dispatchLaunchSpec = {
+      version: 1,
+      targetLarkAppId: binding.targetLarkAppId,
+      chatId: binding.chatId,
+      rootMessageId: binding.rootMessageId,
+      requested: binding.requested,
+      effective: binding.effective,
+      createdAt: binding.createdAt,
+      expiresAt: binding.expiresAt,
+    };
+    session.reasoningEffort = binding.effective.reasoningEffort;
+    return { status: 'applied', binding };
   });
-  if (!binding) return null;
-  // Digest comparison is the target-side fail-closed gate promised by the PR
-  // contract ("target end is authoritative"): the source stamps the policy
-  // digest at register time, and if the target policy has drifted since then
-  // (rotated allow-lists, disabled, or removed entirely) we refuse to activate
-  // the binding — mirrors the direct-IPC coordinator's POLICY_CHANGED behaviour.
-  const expected = binding.policyDigest;
-  const current = targetPolicy ? dispatchLaunchPolicyDigest(targetPolicy) : undefined;
-  if (expected !== undefined && expected !== current) {
-    logger.warn(
-      `[dispatch-launch] binding policy mismatch target=${binding.targetLarkAppId} `
-      + `chat=${binding.chatId} root=${binding.rootMessageId} session=${session.sessionId} `
-      + `reason=${current === undefined ? 'policy_missing' : 'policy_digest_mismatch'} `
-      + `expected=${expected} current=${current ?? 'missing'}`,
-    );
-    return null;
-  }
-  session.dispatchLaunchSpec = {
-    version: 1,
-    targetLarkAppId: binding.targetLarkAppId,
-    chatId: binding.chatId,
-    rootMessageId: binding.rootMessageId,
-    requested: binding.requested,
-    effective: binding.effective,
-    createdAt: binding.createdAt,
-    expiresAt: binding.expiresAt,
-  };
-  session.reasoningEffort = binding.effective.reasoningEffort;
-  return binding;
 }

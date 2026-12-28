@@ -4984,4 +4984,233 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       h.service.close();
     }
   });
+
+  it('附件全部因飞书下载限制被拒（count=0 但携带 unavailable_attachments 块）仍透传原因给 Router，且不虚报附件数量', async () => {
+    const h = setupHarness({
+      enabled: true,
+      includeDm: true,
+      globalChatIds: ['oc_global_hub'],
+      routerHomeChatId: 'oc_home',
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    try {
+      const refusalBlock = '<unavailable_attachments hint="test">\n  <image n="1" reason="restricted" code="234038">restricted</image>\n</unavailable_attachments>';
+      const res = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_global_hub',
+        chatType: 'group',
+        messageId: 'om_refused_only',
+        text: '请只基于正文说明处理方案',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+        resolveAttachments: async () => ({ count: 0, block: refusalBlock }),
+      });
+      expect(res.handled).toBe(true);
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.prompt).toContain('请只基于正文说明处理方案');
+      expect(h.localRouterTurns[0]!.prompt).toContain('<unavailable_attachments');
+      expect(h.localRouterTurns[0]!.prompt).toContain('code="234038"');
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('并发重复入站（汇聚与直通）、失败恢复与不同消息：onClaimed 仅首次认领执行一次且恢复保留拒绝块', async () => {
+    const h = setupHarness({
+      enabled: true,
+      includeDm: true,
+      globalChatIds: ['oc_global_hub'],
+      routerHomeChatId: 'oc_home',
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    try {
+      const refusalBlock = '<unavailable_attachments hint="test">\n  <image n="1" reason="restricted" code="234038">restricted</image>\n</unavailable_attachments>';
+      const notified: string[] = [];
+
+      // 1) 汇聚路径并发重复收取同一 messageId：两路同时进入 resolveAttachments，仅 claim 胜出者触发一次 onClaimed。
+      let convArrived = 0;
+      let releaseConv!: () => void;
+      const convGate = new Promise<void>(resolve => { releaseConv = resolve; });
+      const convResolve = async () => {
+        convArrived += 1;
+        if (convArrived >= 2) releaseConv();
+        await convGate;
+        return {
+          count: 0,
+          block: refusalBlock,
+          onClaimed: async () => { notified.push('om_conv_dup'); },
+        };
+      };
+      const [convA, convB] = await Promise.all([
+        h.service.tryHandleInbound({
+          routerAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group',
+          messageId: 'om_conv_dup', text: '汇聚并发正文', senderOpenId: 'ou_owner', senderIsOwner: true,
+          isSlashCommand: false, resolveAttachments: convResolve,
+        }),
+        h.service.tryHandleInbound({
+          routerAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group',
+          messageId: 'om_conv_dup', text: '汇聚并发正文', senderOpenId: 'ou_owner', senderIsOwner: true,
+          isSlashCommand: false, resolveAttachments: convResolve,
+        }),
+      ]);
+      expect([convA.outcome, convB.outcome].sort()).toEqual(['duplicate', 'router_converged']);
+      expect(h.localRouterTurns).toHaveLength(1);
+      expect(h.localRouterTurns[0]!.prompt).toContain('<unavailable_attachments');
+      expect(notified).toEqual(['om_conv_dup']);
+
+      // 2) 直通路径并发重复收取同一 messageId：仅 claim 胜出者触发一次 onClaimed。
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: '直通去重', brief: '验证并发重复直通不重发拒绝通知' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_home', chatType: 'p2p' },
+      );
+      const beforePtWorkers = h.localWorkerTurns.length;
+      let ptArrived = 0;
+      let releasePt!: () => void;
+      const ptGate = new Promise<void>(resolve => { releasePt = resolve; });
+      const ptResolve = async () => {
+        ptArrived += 1;
+        if (ptArrived >= 2) releasePt();
+        await ptGate;
+        return {
+          count: 0,
+          block: refusalBlock,
+          onClaimed: async () => { notified.push('om_pt_dup'); },
+        };
+      };
+      const [ptA, ptB] = await Promise.all([
+        h.service.tryHandleInbound({
+          routerAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group',
+          messageId: 'om_pt_dup', text: '#T-1 直通并发正文', senderOpenId: 'ou_owner', senderIsOwner: true,
+          isSlashCommand: false, resolveAttachments: ptResolve,
+        }),
+        h.service.tryHandleInbound({
+          routerAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group',
+          messageId: 'om_pt_dup', text: '#T-1 直通并发正文', senderOpenId: 'ou_owner', senderIsOwner: true,
+          isSlashCommand: false, resolveAttachments: ptResolve,
+        }),
+      ]);
+      expect([ptA.outcome, ptB.outcome].sort()).toEqual(['duplicate', 'passthrough_delivered']);
+      expect(h.localWorkerTurns).toHaveLength(beforePtWorkers + 1);
+      expect(h.localWorkerTurns.at(-1)!.prompt).toContain('<unavailable_attachments');
+      expect(notified).toEqual(['om_conv_dup', 'om_pt_dup']);
+
+      // 3) 汇聚失败后重投恢复：首次认领触发一次 onClaimed，持久化 recoveryPayload 剥离 onClaimed 但保留拒绝块；
+      // 后续 reclaim/重投不重发通知且仍携带拒绝块。
+      const claimSpy = vi.spyOn(SuperAgentStore.prototype, 'claimRoutingEvent');
+      let capturedRecoveryPayload: string | undefined;
+      try {
+        h.failNextLocalRouterOnce();
+        const firstFail = await h.service.tryHandleInbound({
+          routerAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group',
+          messageId: 'om_conv_recover', text: '汇聚恢复正文', senderOpenId: 'ou_owner', senderIsOwner: true,
+          isSlashCommand: false,
+          resolveAttachments: async () => ({
+            count: 0,
+            block: refusalBlock,
+            onClaimed: async () => { notified.push('om_conv_recover'); },
+          }),
+        });
+        expect(firstFail.handled && firstFail.outcome === 'router_converge_failed').toBe(true);
+        expect(notified).toEqual(['om_conv_dup', 'om_pt_dup', 'om_conv_recover']);
+        capturedRecoveryPayload = claimSpy.mock.calls.at(-1)?.[0]?.recoveryPayload;
+      } finally {
+        claimSpy.mockRestore();
+      }
+      expect(capturedRecoveryPayload).toContain('<unavailable_attachments');
+      expect(capturedRecoveryPayload).not.toContain('onClaimed');
+
+      const store = h.rawStore();
+      try {
+        const persisted = store.getRoutingEvent('cli_router', 'om_conv_recover');
+        expect(persisted?.status).toBe('failed');
+      } finally {
+        store.close();
+      }
+      // 模拟在线重投（仍携带 live onClaimed）：reclaimed=true 不得再次触发通知，但拒绝块仍送达。
+      const retried = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group',
+        messageId: 'om_conv_recover', text: '汇聚恢复正文', senderOpenId: 'ou_owner', senderIsOwner: true,
+        isSlashCommand: false,
+        resolveAttachments: async () => ({
+          count: 0,
+          block: refusalBlock,
+          onClaimed: async () => { notified.push('om_conv_recover_SHOULD_NOT_REPEAT'); },
+        }),
+      });
+      expect(retried.handled && retried.outcome === 'router_converged').toBe(true);
+      expect(h.localRouterTurns.at(-1)!.prompt).toContain('<unavailable_attachments');
+      expect(h.localRouterTurns.at(-1)!.prompt).toContain('code="234038"');
+      expect(notified).toEqual(['om_conv_dup', 'om_pt_dup', 'om_conv_recover']);
+
+      // 3b) 崩溃/启动恢复（recoverStale startup）：用生产 serializeInboundRecovery 产出的载荷模拟崩溃重启，
+      // recoverStale 接管后仍送达拒绝事实且不重复通知。
+      const crashStore = h.rawStore();
+      try {
+        const crashPayload = JSON.parse(capturedRecoveryPayload!);
+        crashPayload.message.messageId = 'om_conv_startup_crash';
+        crashPayload.message.text = '崩溃重启恢复正文';
+        crashStore.claimRoutingEvent({
+          routerAppId: 'cli_router',
+          sourceChatId: 'oc_global_hub',
+          sourceMessageId: 'om_conv_startup_crash',
+          path: 'router_converge',
+          targetAppId: 'cli_router',
+          targetChatId: 'oc_home',
+          recoveryPayload: JSON.stringify(crashPayload),
+          now: 5_000,
+        });
+      } finally {
+        crashStore.close();
+      }
+      const dataDir = h.dataDir;
+      h.service.close();
+      const hRestart = setupHarness({
+        enabled: true,
+        includeDm: true,
+        globalChatIds: ['oc_global_hub'],
+        routerHomeChatId: 'oc_home',
+        defaultWorkerChatId: 'oc_worker_pool',
+        maxInlineTickets: 12,
+        maxHandbacksPerMessage: 2,
+        stickySingleActiveWindowMs: 0,
+      }, dataDir);
+      try {
+        await hRestart.service.recoverStale({ startup: true });
+        expect(hRestart.localRouterTurns).toHaveLength(1);
+        expect(hRestart.localRouterTurns[0]!.prompt).toContain('崩溃重启恢复正文');
+        expect(hRestart.localRouterTurns[0]!.prompt).toContain('<unavailable_attachments');
+        expect(hRestart.localRouterTurns[0]!.prompt).toContain('code="234038"');
+
+        // 4) 不同消息 ID 各自独立触发，不误去重。
+        await hRestart.service.tryHandleInbound({
+          routerAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group',
+          messageId: 'om_diff_msg_a', text: '不同消息A', senderOpenId: 'ou_owner', senderIsOwner: true,
+          isSlashCommand: false,
+          resolveAttachments: async () => ({
+            count: 0, block: refusalBlock, onClaimed: async () => { notified.push('om_diff_msg_a'); },
+          }),
+        });
+        await hRestart.service.tryHandleInbound({
+          routerAppId: 'cli_router', chatId: 'oc_global_hub', chatType: 'group',
+          messageId: 'om_diff_msg_b', text: '不同消息B', senderOpenId: 'ou_owner', senderIsOwner: true,
+          isSlashCommand: false,
+          resolveAttachments: async () => ({
+            count: 0, block: refusalBlock, onClaimed: async () => { notified.push('om_diff_msg_b'); },
+          }),
+        });
+        expect(notified).toEqual(['om_conv_dup', 'om_pt_dup', 'om_conv_recover', 'om_diff_msg_a', 'om_diff_msg_b']);
+      } finally {
+        hRestart.service.close();
+      }
+    } finally {
+      h.service.close();
+    }
+  });
 });

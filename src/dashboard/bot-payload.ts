@@ -1,3 +1,4 @@
+import { normalizeReadOnlyToolOptions, effectiveReadOnlyToolOptions, type ReadOnlyToolOptions } from '../core/read-only-tool-options.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
 
 function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | null {
@@ -44,6 +45,11 @@ import {
   normalizeCompiledWikiConfig,
   type CompiledWikiConfig,
 } from '../core/wiki/index.js';
+
+function readOnlyToolsForClient(raw: unknown): ReadOnlyToolOptions {
+  try { return effectiveReadOnlyToolOptions(normalizeReadOnlyToolOptions(raw)); }
+  catch { return effectiveReadOnlyToolOptions(undefined); }
+}
 
 /** Shared parser so a malformed payload can't reach the selector half-shaped;
  *  anything invalid degrades to the registry default (`inherit`). */
@@ -304,7 +310,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     localSandboxApplies: typeof j?.localSandboxApplies === 'boolean' ? j.localSandboxApplies : null,
     sandboxCapable: typeof j?.sandboxCapable === 'boolean' ? j.sandboxCapable : null,
     sandboxEnvForce: j?.sandboxEnvForce === 'oncall' || j?.sandboxEnvForce === 'scratch' ? j.sandboxEnvForce : null,
-    effectiveSandboxMode: j?.effectiveSandboxMode === 'off' || j?.effectiveSandboxMode === 'oncall' || j?.effectiveSandboxMode === 'scratch'
+    effectiveSandboxMode: j?.effectiveSandboxMode === 'off' || j?.effectiveSandboxMode === 'readonly' || j?.effectiveSandboxMode === 'oncall' || j?.effectiveSandboxMode === 'scratch'
       ? j.effectiveSandboxMode
       : null,
     brandLabel: j?.brandLabel ?? null,
@@ -313,10 +319,11 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     replyStyle: normalizeSparseReplyStyleConfig(j?.replyStyle).config ?? null,
     // 同上：非法手改值 fail-soft 丢掉，缺省（compact）以 null 表达。
     askOptionLayout: normalizeAskOptionLayout(j?.askOptionLayout).layout ?? null,
-    sandbox: j?.sandbox === true || j?.sandbox === 'oncall' || j?.sandbox === 'scratch',
-    sandboxMode: j?.sandboxMode === 'off' || j?.sandboxMode === 'oncall' || j?.sandboxMode === 'scratch'
+    sandbox: j?.sandbox === true || j?.sandbox === 'readonly' || j?.sandbox === 'oncall' || j?.sandbox === 'scratch',
+    sandboxMode: j?.sandboxMode === 'off' || j?.sandboxMode === 'readonly' || j?.sandboxMode === 'oncall' || j?.sandboxMode === 'scratch'
       ? j.sandboxMode
-      : (j?.sandbox === 'scratch' ? 'scratch' : j?.sandbox === true || j?.sandbox === 'oncall' ? 'oncall' : 'off'),
+      : (j?.sandbox === 'scratch' ? 'scratch' : j?.sandbox === 'readonly' ? 'readonly' : j?.sandbox === true || j?.sandbox === 'oncall' ? 'oncall' : 'off'),
+    readOnlyTools: readOnlyToolsForClient(j?.readOnlyTools),
     scratchStorage: j?.scratchStorage === 'disk' || j?.scratchStorage === 'tmpfs' ? j.scratchStorage : null,
     // tmpfs-vs-disk selection exists only on Linux (full-root overlay). On
     // macOS scratch is always APFS clonefile COW (disk-backed, swap-backed);
@@ -453,6 +460,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       : null,
     substituteTopicSessions: j?.substituteTopicSessions === true,
     codexAppSubstituteSteer: j?.codexAppSubstituteSteer === true,
+    codexAppMixedSubstituteSteer: j?.codexAppMixedSubstituteSteer === true,
     feedback: j?.feedback && typeof j.feedback === 'object' ? j.feedback : null,
     oncallGroup: j?.oncallGroup && typeof j.oncallGroup === 'object' ? j.oncallGroup : null,
     steward: j?.steward && typeof j.steward === 'object' ? j.steward : null,
@@ -563,6 +571,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
  * `false` dropped here renders a disabled binding back as enabled.
  */
 export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPayloadAudience): ReplyFooterPreferences & {
+  sandbox: BotConfig['sandbox'];
+  readOnlyTools: ReadOnlyToolOptions | undefined;
   defaultWorkingDirAutoWorktreeNotify: boolean;
   quotaFallbackBot: any;
   autoInviteOwnerOnGroupAdd: any;
@@ -611,6 +621,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
 } {
   return {
     ...normalizeReplyFooter(rawEntry),
+    // Offline Bot Defaults must not turn a saved readonly mode or its sparse
+    // deny choices back into the all-enabled defaults while the daemon is down.
+    sandbox: rawEntry?.sandbox,
+    readOnlyTools: rawEntry?.readOnlyTools,
     defaultWorkingDirAutoWorktreeNotify: rawEntry?.defaultWorkingDirAutoWorktreeNotify !== false,
     quotaFallbackBot: rawEntry?.quotaFallbackBot,
     autoInviteOwnerOnGroupAdd: rawEntry?.autoInviteOwnerOnGroupAdd,

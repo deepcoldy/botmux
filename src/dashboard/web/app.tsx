@@ -611,6 +611,8 @@ function TopbarVersionControl(props: {
   const [lastRefreshFailed, setRefreshFailed] = useState(false);
   const refreshFailed = lastRefreshFailed || status?.readFailed === true;
   const [errorDetail, setErrorDetail] = useState('');
+  const [resultUnknown, setResultUnknown] = useState(false);
+  const [restartFailed, setRestartFailed] = useState(false);
   const [rollbackOpen, setRollbackOpen] = useState(false);
   const [rollbackLoaded, setRollbackLoaded] = useState(false);
   const [rollbackLoading, setRollbackLoading] = useState(false);
@@ -665,6 +667,8 @@ function TopbarVersionControl(props: {
     setRefreshing(false);
     setRefreshFailed(false);
     setErrorDetail('');
+    setResultUnknown(false);
+    setRestartFailed(false);
     setRollbackOpen(false);
     setRollbackLoaded(false);
     setRollbackLoading(false);
@@ -847,8 +851,8 @@ function TopbarVersionControl(props: {
     setBinaryStatus(kind === 'progress' ? snapshot.binaryUpdate ?? null : null);
   };
 
-  // Progress-only polling while our own POST is in flight (no timeout: the
-  // POST settling ends it).
+  // Progress-only polling while our own update is in flight. The update
+  // action bounds result recovery and stops this poller when it settles.
   const startStatusPolling = (): (() => void) =>
     pollUpdateStatus(fetch, handleStatusSnapshot, 1000);
 
@@ -886,6 +890,17 @@ function TopbarVersionControl(props: {
   };
 
   const run = async () => {
+    if (restartFailed) {
+      setOpen(false);
+      location.hash = '#/settings';
+      return;
+    }
+    if (resultUnknown) {
+      await props.onRefresh();
+      setResultUnknown(false);
+      setPhase('idle');
+      return;
+    }
     if (!behind && !restartPending) return;
     if (!automatic) {
       setOpen(false);
@@ -910,6 +925,7 @@ function TopbarVersionControl(props: {
       stopStatusPolling();
       actionInFlightRef.current = false;
       setPhase('error');
+      setResultUnknown(updateActionErrorCode(error) === 'update_result_unknown');
       setErrorDetail(error instanceof Error ? error.message : String(error));
       return;
     }
@@ -929,11 +945,16 @@ function TopbarVersionControl(props: {
         return;
       }
       if (!result.restarted) {
+        if (result.restartUnconfirmed) {
+          pollReconnect(previousInstance);
+          return;
+        }
         // Update installed but the restart handoff failed — surface it
         // directly instead of polling for a reconnect that will never come.
         actionInFlightRef.current = false;
         setPhase('error');
-        setErrorDetail(t('update.restartFailed', { detail: result.restartError ?? 'unknown' }));
+        setRestartFailed(true);
+        setErrorDetail(t('update.installedRestartFailed', { version: `v${result.newVersion}`, detail: result.restartError ?? 'unknown' }));
         return;
       }
       pollReconnect(previousInstance);
@@ -945,6 +966,7 @@ function TopbarVersionControl(props: {
       stopStatusPolling();
       actionInFlightRef.current = false;
       setPhase('error');
+      setResultUnknown(updateActionErrorCode(error) === 'update_result_unknown');
       setErrorDetail(error instanceof Error ? error.message : String(error));
     }
   };
@@ -1048,9 +1070,13 @@ function TopbarVersionControl(props: {
         ? t('update.rollbackRestarting', { version: activeRollback })
         : t('update.restarting')
       : phase === 'error'
-        ? activeRollback
-          ? t('update.rollbackFailed', { detail: errorDetail })
-          : t('update.updateFailed', { detail: errorDetail })
+        ? resultUnknown
+          ? t('update.resultUnknown')
+          : restartFailed
+            ? errorDetail
+            : activeRollback
+              ? t('update.rollbackFailed', { detail: errorDetail })
+              : t('update.updateFailed', { detail: errorDetail })
         : restartPending
           ? t('update.source_release_restart_required')
           : refreshFailed
@@ -1066,7 +1092,11 @@ function TopbarVersionControl(props: {
               ? t('update.mirrorUpToDate')
               : t('update.upToDate')
             : t('update.checkUnavailable');
-  const action = restartPending
+  const action = restartFailed
+    ? t('update.topbarRestartSettings')
+    : resultUnknown
+    ? t('update.topbarRefresh')
+    : restartPending
     ? t('update.topbarRestartSettings')
     : !automatic
     ? t('update.topbarReview')

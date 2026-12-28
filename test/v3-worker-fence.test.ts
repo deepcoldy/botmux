@@ -20,6 +20,8 @@ const procScanControl = {
   enabled: false,
   pid: 42_424,
   environReads: 0,
+  directoryFsyncError: undefined as string | undefined,
+  directoryFsyncCalls: 0,
 };
 
 vi.mock('node:fs', () => {
@@ -38,6 +40,14 @@ vi.mock('node:fs', () => {
         return { uid: process.getuid?.() };
       }
       return (actual.lstatSync as any)(...args);
+    },
+    fsyncSync: (fd: number) => {
+      if (actual.fstatSync(fd).isDirectory()) {
+        procScanControl.directoryFsyncCalls += 1;
+        const code = procScanControl.directoryFsyncError;
+        if (code) throw Object.assign(new Error(`injected directory fsync ${code}`), { code });
+      }
+      return actual.fsyncSync(fd);
     },
     readFileSync: (...args: any[]) => {
       if (procScanControl.enabled && args[0] === `/proc/${procScanControl.pid}/cmdline`) {
@@ -59,6 +69,7 @@ import {
   bindV3AttemptWorkerFence,
   closeV3ArmedFenceWithoutSpawn,
   discoverV3AttemptWorker,
+  persistV3AttemptBackendTarget,
   probeV3AttemptWorkerFence,
   readV3AttemptWorkerFence,
   removeV3AttemptWorkerFence,
@@ -79,6 +90,8 @@ describe('v3 attempt worker fence', () => {
   const children = new Set<ChildProcess>();
 
   beforeEach(() => {
+    procScanControl.directoryFsyncError = undefined;
+    procScanControl.directoryFsyncCalls = 0;
     root = mkdtempSync(join(tmpdir(), 'botmux-v3-worker-fence-'));
     attemptDir = join(root, 'attempt');
     mkdirSync(attemptDir);
@@ -280,6 +293,79 @@ describe('v3 attempt worker fence', () => {
     expect(() => activateV3AttemptWorkerFence({ attemptDir, armed, workerPid: process.pid }))
       .toThrow(/another worker/);
   });
+
+  it('persists an exact worker target idempotently and retains it through close until settled cleanup', () => {
+    class FakeWorker extends EventEmitter {
+      readonly pid = process.pid;
+    }
+    const worker = new FakeWorker();
+    const armed = armV3AttemptWorkerFence({ attemptDir, ...binding });
+    const active = bindV3AttemptWorkerFence({ worker, attemptDir, armed });
+    const target = { backendType: 'tmux' as const, sessionName: 'bmx-attempt', socketName: 'private' };
+
+    expect(() => persistV3AttemptBackendTarget({
+      attemptDir, expected: { ...active, workerProcStart: 'stale-worker' }, target,
+    })).toThrow(/stale or inactive/);
+    expect(() => persistV3AttemptBackendTarget({
+      attemptDir, expected: active, target: { ...target, injected: true } as never,
+    })).toThrow(/unknown or missing/);
+    expect(() => persistV3AttemptBackendTarget({
+      attemptDir, expected: active, target: { ...target, sessionName: undefined } as never,
+    })).toThrow(/invalid v3 attempt persistent backend target field/);
+    expect(() => persistV3AttemptBackendTarget({
+      attemptDir, expected: active,
+      target: {
+        backendType: 'hc', sessionName: '会'.repeat(4_096),
+        hcSession: '话'.repeat(4_096), socket: '路'.repeat(4_096),
+      },
+    })).toThrow(/too large/);
+    expect(readV3AttemptWorkerFence(attemptDir, binding)).toEqual(active);
+
+    const persisted = persistV3AttemptBackendTarget({ attemptDir, expected: active, target });
+    expect(persisted.persistentBackendTarget).toEqual(target);
+    // A retry may hold the original pre-target active token after an ACK was lost.
+    expect(persistV3AttemptBackendTarget({ attemptDir, expected: active, target })).toEqual(persisted);
+    const effectiveHc = {
+      backendType: 'hc' as const, sessionName: 'bmx-attempt', hcSession: 'private', socket: join(root, 'hc.sock'),
+    };
+    expect(persistV3AttemptBackendTarget({ attemptDir, expected: active, target: effectiveHc }))
+      .toMatchObject({ persistentBackendTarget: effectiveHc });
+    expect(lstatSync(v3AttemptWorkerFencePath(attemptDir)).mode & 0o777).toBe(0o600);
+
+    worker.emit('close', 0);
+    const closed = readV3AttemptWorkerFence(attemptDir, binding);
+    expect(closed).toMatchObject({ phase: 'closed', persistentBackendTarget: effectiveHc });
+    expect(() => persistV3AttemptBackendTarget({ attemptDir, expected: active, target })).toThrow(/stale or inactive/);
+    expect(readV3AttemptWorkerFence(attemptDir, binding)).toEqual(closed);
+    expect(removeV3AttemptWorkerFence(attemptDir, closed!)).toBe('removed');
+    expect(existsSync(v3AttemptWorkerFencePath(attemptDir))).toBe(false);
+  });
+
+  it.each(['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EIO'])(
+    'treats directory fsync %s as a target-publication failure and confirms it on replay',
+    (code) => {
+      class FakeWorker extends EventEmitter {
+        readonly pid = process.pid;
+      }
+      const worker = new FakeWorker();
+      const active = bindV3AttemptWorkerFence({
+        worker, attemptDir, armed: armV3AttemptWorkerFence({ attemptDir, ...binding }),
+      });
+      const target = { backendType: 'tmux' as const, sessionName: 'bmx-strict-fsync' };
+      procScanControl.directoryFsyncError = code;
+
+      expect(() => persistV3AttemptBackendTarget({ attemptDir, expected: active, target })).toThrow(code);
+      // rename may already be visible; visibility is not proof of durability.
+      const visible = readV3AttemptWorkerFence(attemptDir, binding);
+      expect(visible).toMatchObject({ persistentBackendTarget: target });
+      // The same-target path must also use strict directory durability.
+      expect(() => persistV3AttemptBackendTarget({ attemptDir, expected: active, target })).toThrow(code);
+      expect(procScanControl.directoryFsyncCalls).toBeGreaterThanOrEqual(2);
+
+      procScanControl.directoryFsyncError = undefined;
+      expect(persistV3AttemptBackendTarget({ attemptDir, expected: active, target })).toEqual(visible);
+    },
+  );
 
   it('retains active on exit and writes a durable closed tombstone only on close', () => {
     class FakeWorker extends EventEmitter {

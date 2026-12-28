@@ -57,6 +57,7 @@ import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
   requireScheduleCreatorUnionId, requireScheduleOperatorAuthorization } from './core/schedule-creator-authorization.js';
 import { messageTriggerFilterLines, messageTriggerFlagValues, messageTriggerLimitText, messageTriggerReceiptLines, readMessageTriggerFlags, readScheduleUpdate, SCHEDULE_UPDATE_USAGE, ScheduleUpdateHelpRequested, ScheduleUpdateUsageError, type ScheduleUpdateInput } from './cli/schedule-update.js';
 import { SCHEDULE_HELP_BODY } from './cli/schedule-help.js';
+import { scheduleListErrorJson, scheduleListJson, type ScheduleListTask } from './cli/schedule-list.js';
 import type { ManagedScheduleUpdateReceipt } from './core/schedule-managed-update.js';
 import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
@@ -256,13 +257,13 @@ import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
-import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, type DispatchArgs } from './cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, validateNewTopicRepoDispatchArgs, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
   buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
 } from './core/dispatch-task-tree-json.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
-import { createDispatchModelDetector } from './cli/dispatch-model-probe.js';
+import { createDispatchModelProbe } from './cli/dispatch-model-probe.js';
 import { isCodexReasoningEffort, type CodexReasoningEffort } from './services/codex-reasoning-effort.js';
 import { resolveDispatchLaunchSpec } from './core/dispatch-launch-spec.js';
 import {
@@ -3974,6 +3975,9 @@ async function startConfiguredFleet(
         const wecomPart = wecomCount > 0 ? `, ${wecomCount} 个企业微信连接` : '';
         console.log(`\n✅ fleet 已在运行 (supervisor pid ${result.supervisorPid}, ${result.botCount} 个机器人${wecomPart})`);
       } else {
+        // A detached ChildProcess reports ENOENT/EACCES asynchronously. Do not
+        // set the success marker or reach the final ✅ output until spawn wins.
+        await result.spawnSettled;
         startedSupervisor = true;
       }
     }, { maxWaitMs: 5_000 });
@@ -4252,7 +4256,7 @@ async function cmdStop(): Promise<void> {
         }
         if (result.action === 'timeout') {
           throw new Error(
-            `[stop] supervisor (pid ${result.supervisorPid}) 未在超时时间内退出；已发送 SIGKILL，`
+            `[stop] supervisor (pid ${result.supervisorPid}) 未确认退出；已中止操作，`
             + `请用 \`botmux status\` 复核 fleet 状态。`,
           );
         }
@@ -4284,11 +4288,11 @@ async function cmdStop(): Promise<void> {
         return;
       }
       if (result.action === 'timeout') {
-        // SIGKILL sent but exit unconfirmed: the supervisor may still be
-        // alive, so drop the stop intent before surfacing the failure.
+        // Exit is unconfirmed and a signal may not even have been delivered:
+        // the supervisor may still be alive, so drop the stop intent and fail.
         clearWatchdogStopped(CONFIG_DIR);
         throw new Error(
-          `[stop] supervisor (pid ${result.supervisorPid}) 未在超时时间内退出；已发送 SIGKILL，`
+          `[stop] supervisor (pid ${result.supervisorPid}) 未确认退出；已中止操作，`
           + `请用 \`botmux status\` 复核 fleet 状态。`,
         );
       }
@@ -4419,9 +4423,12 @@ async function cmdRestart(): Promise<void> {
         });
         if (r.stop.action === 'timeout') {
           throw new Error(
-            `[restart] 旧 supervisor (pid ${r.stop.supervisorPid}) 未在超时时间内退出；已 SIGKILL 后仍存活，中止重启。`,
+            `[restart] 旧 supervisor (pid ${r.stop.supervisorPid}) 未确认退出；已中止重启，请用 \`botmux status\` 复核。`,
           );
         }
+        // Surface asynchronous spawn errors before health-gating or committing
+        // the restart breadcrumb; no supervisor means the restart failed.
+        await r.start.spawnSettled;
         // Health-gate on every supervised member (bot daemons + dashboard), so a
         // restart that leaves the dashboard down is reported unhealthy, not "ok".
         const members = fleetHealthMembers();
@@ -5847,7 +5854,8 @@ async function startFirstUseDashboard(): Promise<void> {
       await migrateLegacyWecomGateways({ onlyWithoutLiveSupervisor: true });
       const { startFleetViaSupervisor } = await import('./core/fleet-runtime.js');
       // No bot yet: same loopback default as the zero-bot `start --allow-empty`.
-      startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1', loginShellPath: loginShellPath ?? null });
+      const result = startFleetViaSupervisor({ defaultDashboardHost: '127.0.0.1', loginShellPath: loginShellPath ?? null });
+      await result.spawnSettled;
     }, { maxWaitMs: 5_000 });
   }, { maxWaitMs: 5_000 });
 }
@@ -10596,6 +10604,8 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               启动有鉴权的本机模型协议入口（Chat Completions 子集）
   env-policy get|set <JSON>|unset [--bot <name|appId>]
               查看或配置本 bot 的进程环境继承（仅显示模式/变量名）
+  menu print [--json] [--lang zh|en]
+              输出飞书私聊机器人自定义菜单配置表（分组、命令与 event_key）
   status      查看 daemon 与 dashboard 状态（--json 输出结构化 JSON）
   upgrade     升级到最新版本（别名：update）
               支持可选 target：canary / beta / rc 等频道，或具体版本号（默认 latest）；--restart 升级后自动重启 daemon
@@ -10751,6 +10761,7 @@ ${SEND_HELP_BODY}
   topic search [<词...>] [--tag path] [--exact-tag] [--exclude-anchor anchor]
           [--limit N] [--hits N] [--since 时间] [--until 时间] [--bot name|appId] [--format json|text]
                                        按正文或归属标签检索；--tag 默认按层级前缀匹配，可不带关键词
+                                       短语加双引号，例如：botmux topic search '"claude code"'
   topic show <anchor|messageId|threadId> [--limit N] [--format json|text]
   topic status                       查看话题索引状态
   topic reindex [--rebuild]           同步或重建话题索引
@@ -11797,18 +11808,50 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     ?? (!trustedRemoteRunnerRelay ? argValue(rest, '--lark-app-id') : undefined)
     ?? (!trustedRemoteRunnerRelay ? (await detectCurrentSession())?.larkAppId : undefined)
     ?? process.env.BOTMUX_LARK_APP_ID;
-  // LAZY + sandbox-safe bots.json read: sandboxed sessions always carry a
+  // LAZY + sandbox-safe bots registry read: sandboxed sessions always carry a
   // scope (env-injected appId) and must never touch bots.json — it is denied
   // and `loadBotsJson()` process.exit(1)s on the read error. Only the bare
-  // unsandboxed terminal (aggregate list / cross-store id lookup) reads it,
-  // and even then failure degrades to "no other stores visible".
-  const allBotAppIds = (): string[] => {
-    try {
-      return parseBotConfigsJson(readFileSync(BOTS_JSON_FILE, 'utf-8'), BOTS_JSON_FILE)
-        .map((b: { larkAppId?: unknown }) => b?.larkAppId)
-        .filter((x: unknown): x is string => typeof x === 'string');
-    } catch { return []; } // absent OR sandbox-denied → own scope only
+  // unsandboxed terminal (aggregate list / cross-store id lookup) reads it.
+  // Text listing keeps the historical degrade-to-empty behavior; JSON listing
+  // uses strict=true so a broken registry cannot look like an empty fleet.
+  const uniqueBotAppIds = (bots: readonly unknown[]): string[] => {
+    const seen = new Set<string>();
+    const appIds: string[] = [];
+    for (const bot of bots) {
+      const appId = (bot as { larkAppId?: unknown } | null)?.larkAppId;
+      if (typeof appId === 'string' && appId.length > 0 && !seen.has(appId)) {
+        seen.add(appId);
+        appIds.push(appId);
+      }
+    }
+    return appIds;
   };
+  const readBotAppIds = (strict: boolean): string[] => {
+    const configPath = resolveBotsConfigFile();
+    let bots: unknown[];
+    try {
+      bots = parseBotConfigsJson(readFileSync(configPath, 'utf-8'), configPath);
+    } catch (error) {
+      if (!strict) return []; // absent OR sandbox-denied → own scope only
+      const explicitConfig = process.env.BOTS_CONFIG?.trim();
+      const defaultConfigAbsent = !explicitConfig
+        && (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
+        && defaultConfigProvenAbsent(configPath, 'ENOENT');
+      if (defaultConfigAbsent) return [];
+      throw error;
+    }
+
+    if (strict) {
+      for (const [index, bot] of bots.entries()) {
+        const appId = (bot as { larkAppId?: unknown } | null)?.larkAppId;
+        if (!bot || typeof bot !== 'object' || typeof appId !== 'string' || appId.length === 0) {
+          throw new Error(`Bot registry entry ${index} is missing a valid larkAppId`);
+        }
+      }
+    }
+    return uniqueBotAppIds(bots as readonly unknown[]);
+  };
+  const allBotAppIds = () => readBotAppIds(false);
   if (cliScopeAppId) scheduleStore.setScheduleScope(cliScopeAppId);
   else {
     const first = allBotAppIds()[0];
@@ -11839,12 +11882,28 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     return;
   }
   if (!sub || sub === 'list' || sub === 'ls') {
-    let tasks: ReturnType<typeof scheduleStore.listTasksStrict>;
+    const json = rest.includes('--json');
+    let tasks: ScheduleListTask[];
     try {
-      tasks = cliScopeAppId
-        ? scheduleStore.listTasksStrict()
-        : scheduleStore.listTasksForBots(allBotAppIds());
+      if (cliScopeAppId) {
+        tasks = scheduleStore.listTasksStrict();
+      } else if (json) {
+        // JSON 巡检不能把 registry 或某个 Bot 存储读失败静默成“其他 Bot 都为空”。
+        // 普通文本列表保留聚合时跳过不可读 registry/store 的既有行为。
+        tasks = [];
+        for (const appId of readBotAppIds(true)) {
+          for (const task of scheduleStore.listTasksStrict(appId)) {
+            tasks.push({ ...task, _storeAppId: appId });
+          }
+        }
+      } else {
+        tasks = scheduleStore.listTasksForBots(allBotAppIds());
+      }
     } catch (error) {
+      if (json) {
+        await writeAndFlush(process.stdout, `${JSON.stringify(scheduleListErrorJson(error))}\n`);
+        process.exit(1);
+      }
       // Never print "no tasks" for a store this process cannot read: inside a
       // personal-assistant sandbox the bot-level store is withheld on purpose
       // (it holds every owner's tasks), and an empty listing would send the
@@ -11854,12 +11913,20 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         + '个人助理模式的沙盒里看不到任务列表；管理任务请用创建时返回的任务 id。');
       process.exit(1);
     }
+    const filter = argValue(rest, '--chat-id');
+    const filtered = filter ? tasks.filter(t => t.chatId === filter) : tasks;
+    if (json) {
+      console.log(JSON.stringify(scheduleListJson(
+        filtered,
+        scheduleTimeZone(),
+        scheduleStore.getScheduleScope() ?? undefined,
+      )));
+      return;
+    }
     if (tasks.length === 0) {
       console.log('暂无定时任务。\n\n用法:\n  botmux schedule add "每日17:50" "帮我看AI新闻"\n  botmux schedule add "every 2h" "检查构建"\n  botmux schedule add "0 9 * * *" "每天早安"');
       return;
     }
-    const filter = argValue(rest, '--chat-id');
-    const filtered = filter ? tasks.filter(t => t.chatId === filter) : tasks;
     console.log(`定时任务 (${filtered.length}${filter ? '/' + tasks.length : ''}):\n`);
     for (const t of filtered) {
       const status = t.enabled ? '✅' : '⏸️';
@@ -13431,6 +13498,7 @@ import { resolveWorkflowEntryLink } from './core/workflow-entry-link.js';
 import { applyInlineMentions, applyInlineMentionsToCard } from './im/lark/inline-mentions.js';
 import { renderBrandTemplate } from './im/lark/brand-template.js';
 import {
+  defaultConfigProvenAbsent,
   effectiveDefaultWorkingDir,
   getBot,
   getBotBrand,
@@ -21698,7 +21766,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
 说明:
   新开话题: 发一条顶层「子项目」种子消息，在它线程里把 bot @ 进来各起独立会话。
-  --repo:   先用 /repo 给每个子 bot 定好工作目录——spawn 时不弹「选仓库」卡、不用手点。
+  --repo:   单 --bot-app 新话题走同机认证 IPC，由目标 daemon 校验 /repo 权限和目录范围并锁定会话目录；
+            其它形态仍发送 /repo 预设，spawn 时不弹「选仓库」卡、不用手点。
   --model / --reasoning-effort: 为唯一 --bot-app 冻结启动规格；新话题使用；与 --into 同用仅限 --start-in 首轮启动，不指定覆盖时由每个目标自行启动。
   --standby: 配合 --repo——只把 bot 拉起来定好目录待命（不派简报），之后用 --into 派具体任务。
   --into:   不建种子，直接回到已有话题线程 @ bot 追加一条。
@@ -21733,12 +21802,12 @@ async function cmdDispatch(rest: string[]): Promise<void> {
                         请求把当前真人回合的 schedule 创建权限委托给目标 Bot 当前派发 turn（需宿主策略开启）
   --no-delegate schedule:create
                         本次派发不附带来源 Bot 配置的默认 schedule 创建权限
-  --repo <path>         预设子 bot 工作目录（绝对路径，需在子 bot 所在机器上存在）；
+  --repo <path>         新话题单 --bot-app 时经认证 IPC 校验并锁定目录（绝对路径，需真实存在且在目标目录范围内）；
                         已有话题用 --bot-app 启动首轮，多个目标各用自己的配置；旧 --bot 仅 --standby 选仓
   --start-in <绝对目录>  已有话题 --repo 的兼容拼写：在该已有话题里为目标
                         Bot 启动首轮任务；目录必须是绝对路径、真实存在且在目标 Bot 配置的目录
                         范围内，目标须授权来源 Bot 的 /repo 权限；覆盖模型仍需受管启动策略
-  --model <catalog-id>  目标 Codex 实时目录中的模型；单 Worker（新话题，或 --into --start-in 首轮启动）
+  --model <catalog-id>  目标 CLI 实时目录中的模型（主动跳过探测时以目标策略为准）；单 Worker（新话题，或 --into --start-in 首轮启动）
   --reasoning-effort <level>  low|medium|high|xhigh|max|ultra（按模型校验）
   --shared-thread <key>  同群共享工作话题，每个目标单列；用同一个 key 和相同参数恢复。--repo 仅支持稳定 App 目标。
   --standby             仅 --repo 待命，不派简报
@@ -21868,6 +21937,17 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
   const topicDir = topicDispatchDirectory(dispatchArgs);
   const topicStart = topicDir === undefined ? undefined : { workingDir: topicDir, rootMessageId: intoRoot ?? '' };
+  // New-topic `--repo <abs-dir>` targeting a single local `--bot-app` (with or
+  // without `--model`/`--reasoning-effort`) routes through authenticated
+  // dispatch-launch IPC so the target daemon validates `/repo` permission +
+  // working-dir range and pins `session.workingDir` atomically (also works for
+  // zero-injection targets without posting `@bot /repo` in Feishu).
+  const newTopicRepoLaunch = isNewTopicRepoDispatch(dispatchArgs);
+  const newTopicRepoError = validateNewTopicRepoDispatchArgs(dispatchArgs);
+  if (newTopicRepoError) {
+    console.error(newTopicRepoError);
+    process.exit(2);
+  }
   if (topicStart && (!/^om_[A-Za-z0-9_-]{1,128}$/.test(topicStart.rootMessageId)
       || !isAbsolute(topicStart.workingDir) || !botAppSpecs.length || botSpecs.length
       || standby || steer || dispatchArgs.sessionMode || dispatchArgs.resultDelivery
@@ -21905,7 +21985,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--model/--reasoning-effort 只允许一个 Worker 目标。');
     process.exit(1);
   }
-  if (hasLaunchOverride && repo && !topicStart && botSpecs.length !== 1) {
+  if (hasLaunchOverride && repo && !topicStart && !newTopicRepoLaunch && botSpecs.length !== 1) {
     console.error('--repo 与 launch spec 同用时仍需一个 --bot open_id 走既有 operate 授权入口。');
     process.exit(1);
   }
@@ -21933,7 +22013,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error('--delegate schedule:create 仅支持带 --bot-app 的非 standby 受管派发。');
     process.exit(1);
   }
-  if (botAppSpecs.length > 0 && repo && !topicStart && !hasLaunchOverride && !dispatchArgs.sharedThread) {
+  if (botAppSpecs.length > 0 && repo && !topicStart && !newTopicRepoLaunch && !hasLaunchOverride && !dispatchArgs.sharedThread) {
     console.error('--bot-app 仅自动建立 talk-only chatGrant，不能授权 /repo 管理命令；请使用驻守 Bot 的默认工作目录，或另走显式 operate 信任链路。');
     process.exit(1);
   }
@@ -22230,7 +22310,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     // The caller's session is not the target worker's identity baseline. The
     // shared detector strips that identity and fail-closes when no trusted
     // target profile/endpoint is available; Claude wrappers never probe native.
-    const detectModels = createDispatchModelDetector({
+    const detectModels = createDispatchModelProbe({
       target,
       callerEnv: process.env,
       adapter,
@@ -22284,16 +22364,18 @@ async function cmdDispatch(rest: string[]): Promise<void> {
 
   const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
     const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
+    const requestedWorkingDir = !startTopic && newTopicRepoLaunch ? repo : undefined;
+    const requiresDirectoryProof = Boolean(startTopic || requestedWorkingDir);
     const targetDaemon = findDaemon(target.appId);
     if (!targetDaemon) {
       throw new Error(`目标 Bot daemon 不在线: ${target.appId}`);
     }
     const origin = findAncestorSessionContext();
     const sourceTurnId = origin?.turnId;
-    if (!sourceTurnId || (startTopic && origin?.sessionId !== sid)) {
+    if (!sourceTurnId || (requiresDirectoryProof && origin?.sessionId !== sid)) {
       throw new Error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
     }
-    if (startTopic) await assertDispatchOriginLive();
+    if (requiresDirectoryProof) await assertDispatchOriginLive();
     const dispatchId = shared ? sharedLaunchId(shared.runId, target.appId) : createDispatchLaunchId();
     const request: DispatchLaunchPrepareRequestV1 = {
       schemaVersion: 1,
@@ -22304,6 +22386,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       chatId: targetChatId,
       kickoff: canonicalizeDispatchLaunchKickoff({
         ...(startTopic ? { topicStart: startTopic } : {}),
+        ...(requestedWorkingDir ? { workingDir: requestedWorkingDir } : {}),
         title: title.trim() || '话题任务', brief: shared?.brief ?? brief,
         ...(target.role ? { role: target.role } : {}),
         sourceDisplay: appId, targetLarkAppId: target.appId,
@@ -22316,8 +22399,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const sourceAppCredential = resolveCliDispatchSourceCredential(
       resolveDataDir(),
       sourceConfig,
-      // startTopic 是话题头对象（或 undefined）；helper 只区分是否为 topic-start。
-      Boolean(startTopic),
+      requiresDirectoryProof,
     );
     const coordinator = createDispatchLaunchSourceCoordinator({
       sourceLarkAppId: appId,
@@ -22328,7 +22410,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     });
     const prepared = await coordinator.prepare(request);
     if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
-    if (startTopic) await assertDispatchOriginLive();
+    if (requiresDirectoryProof) await assertDispatchOriginLive();
     const sentAtMs = performance.timeOrigin + performance.now();
     const started = await coordinator.start(dispatchId);
     if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
@@ -22549,7 +22631,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`dispatch 构建失败: ${err.message}`);
     process.exit(1);
   }
-  if (requestedLaunch && effectiveRuntime && !repo) {
+  if ((requestedLaunch && effectiveRuntime && (!repo || newTopicRepoLaunch)) || newTopicRepoLaunch) {
     const receipt = await launchTarget(parsedBotApps[0]!);
     console.log(JSON.stringify(receipt));
     if (!receipt.success) process.exitCode = 1;
@@ -28402,6 +28484,11 @@ if(command!=='bytedcli-config'&&!isolatedCliProcess()&&!isSessionScopedCliProces
   (await import('./core/bytedcli-registry-host-context.js')).useExistingBytedcliConfiguration();
 }
 switch (command) {
+  case 'menu': {
+    const { botMenuConfigCommand } = await import('./cli/bot-menu-config.js');
+    await botMenuConfigCommand(process.argv.slice(3));
+    break;
+  }
   case 'managed-directories': {
     const { managedDirectoriesCommand } = await import('./cli/managed-directories.js');
     await managedDirectoriesCommand(process.argv.slice(3));
@@ -28981,6 +29068,11 @@ switch (command) {
   case 'hook': {
     // `botmux hook <cliId>` — hook 客户端，stdin 读 payload，stdout 写 directive
     const cliId = process.argv[3] ?? '';
+    if (cliId === 'bot-readonly-guard') {
+      // Hidden: default-deny Bot read-only-tools PreToolUse plugin guard.
+      const { runBotReadOnlyGuardHook } = await import('./skills/bot-read-only-guard.js');
+      runBotReadOnlyGuardHook(process.argv[4] === '1', process.argv[5] === '1');
+    }
     if (cliId === 'substitute-read-only-guard') {
       // Hidden: process-scoped PreToolUse local-path guard for AI substitutes.
       const { runSubstituteReadOnlyGuardHook } = await import('./skills/substitute-read-only-guard.js');

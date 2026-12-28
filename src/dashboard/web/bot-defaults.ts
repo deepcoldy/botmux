@@ -251,7 +251,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteExcludedChats', 'botDefaults.substituteReplyMode', 'botDefaults.substituteDisclosure',
       'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
       'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
-      'botDefaults.substituteTopicSessions', 'botDefaults.codexAppSubstituteSteer', 'botDefaults.substituteIntentPlugin',
+      'botDefaults.substituteTopicSessions', 'botDefaults.codexAppSubstituteSteer', 'botDefaults.codexAppMixedSubstituteSteer', 'botDefaults.substituteIntentPlugin',
       'botDefaults.substituteReplyAsOwner', 'botDefaults.substituteReadOnlyTools', 'botDefaults.substituteOwnerSendSignature',
     ],
   },
@@ -310,6 +310,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.triggerUserAuthSourceDefault',
     'botDefaults.triggerUserAuthDelegateOnMention',
     'botDefaults.triggerUserAuthAllowSpeakerSwitch',
+    'botDefaults.triggerUserAuthAllowTalkPrincipal',
     'botDefaults.triggerUserAuthAllowBotActorOwner',
     'botDefaults.triggerUserAuthGitCommitIdentity',
     'botDefaults.larkBotDocumentDeliveryToggle',
@@ -772,8 +773,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   localSandboxApplies?: boolean | null;
   /** 当前后端是否接受文件沙盒（herdr/zellij/zmx/orca/无远端证明的本地 mojo 为 false；null = daemon 太旧）。 */
   sandboxCapable?: boolean | null;
-  /** Worker spawn 实际生效的沙盒模式（含全局 env / legacy readIsolation；null = daemon 太旧）。 */
-  effectiveSandboxMode?: 'off' | 'oncall' | 'scratch' | null;
+  /** Worker spawn 实际生效的沙盒/工具策略模式（含全局 env / legacy readIsolation；null = daemon 太旧）。 */
+  effectiveSandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
   /** daemon 环境变量 BOTMUX_SANDBOX 对所有 bot 的强制模式（null = 未强制 / daemon 太旧）。 */
   sandboxEnvForce?: 'oncall' | 'scratch' | null;
   brandLabel?: string | null;
@@ -782,8 +783,10 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   /** Per-bot ask option layout; null means the built-in compact default. */
   askOptionLayout?: AskOptionLayout | null;
   sandbox?: boolean;
-  /** Tri-state sandbox selection ('off' absent historically → derive from sandbox). */
-  sandboxMode?: 'off' | 'oncall' | 'scratch' | null;
+  /** Four-state selection ('off' absent historically → derive from sandbox). */
+  sandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
+  /** Effective six-category policy; absent from old daemons means all enabled. */
+  readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
   scratchStorage?: 'tmpfs' | 'disk' | null;
   /** Whether the tmpfs/disk storage segmented control applies (Linux only;
    *  macOS scratch is always APFS-clonefile backed). */
@@ -824,6 +827,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
     delegateOnMention?: boolean;
     /** One command can run as another speaker of a multi-person turn. Absent = off. */
     allowSpeakerSwitch?: boolean;
+    /** Talk-only chat members may be the no-sender session principal. Absent = off. */
+    allowTalkPrincipal?: boolean;
     gitHost?: string;
     gitCommitIdentity?: boolean;
     gitTokenExchangeUrl?: string;
@@ -997,6 +1002,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   /** 普通群替身问题是否按消息开独立话题会话；缺省/false = 共享群会话。 */
   substituteTopicSessions?: boolean;
   codexAppSubstituteSteer?: boolean;
+  codexAppMixedSubstituteSteer?: boolean;
   feedback?: FeedbackPolicyLayer | null;
   oncallGroup?: import('../../services/oncall-group-policy.js').OncallGroupPolicy | null;
   /** 管家（决策看板）配置；null / 缺省 = 未开启。 */
@@ -1087,7 +1093,7 @@ export type LoadBotsResult = {
   error: string | null;
 };
 
-function configuredSandboxMode(bot: BotDefaultsRow): 'off' | 'oncall' | 'scratch' {
+function configuredSandboxMode(bot: BotDefaultsRow): 'off' | 'readonly' | 'oncall' | 'scratch' {
   return bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
 }
 
