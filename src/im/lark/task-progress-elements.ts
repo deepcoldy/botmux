@@ -178,7 +178,7 @@ function escapeCardInline(raw: string, maxChars?: number): string {
     stripCardMarkdownImages(raw)
       .replace(/\r?\n+/g, ' ')
       .trim(),
-  ).replace(/<at(?=\/)/giu, '＜at');
+  );
   const clipped = maxChars !== undefined ? clipInlineChars(cleaned, maxChars) : cleaned;
   const bounded = stabilizeInlineCodeSpans(clipped, clipped !== cleaned);
   return bounded

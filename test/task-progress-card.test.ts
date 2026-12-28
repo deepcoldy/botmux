@@ -472,20 +472,30 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     }
   });
 
-  it('neutralizes native at tags in the visible latest-progress body', () => {
-    const notes = ['已复现问题。', '正在检查 <at id="all"></at> 全员'];
-    const cardFor = (codexSummary: boolean) => JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
-      showProcess: true, showToolResults: false, canStop: true, codexSummary, locale: 'zh',
-      ...(codexSummary ? { toolActivity: 'test' as const } : {}),
-    }));
-    for (const codexSummary of [true, false]) {
-      const card = cardFor(codexSummary);
-      const body = card.body.elements.find((e: any) =>
-        typeof e.content === 'string' && String(e.element_id ?? '').startsWith('botmux_turn_progress_'));
-      expect(body, `progress body carrier for codexSummary=${codexSummary}`).toBeDefined();
-      // The mention label stays visible, but the native tag syntax is inert.
-      expect(body.content).toContain('全员');
-      expect(body.content).not.toMatch(/<\/?at\b/i);
+  it('neutralizes native at-tag variants in the visible latest-progress body', () => {
+    const variants = [
+      '正在检查 <at id="all"></at> 全员',
+      '斜杠形式 <at/id=all> 全员',
+      '自闭合 <at/> 全员',
+      '大写换行 <AT\nid=all> 全员',
+      '普通标签 <atlas> 保留',
+    ];
+    for (const latest of variants) {
+      const notes = ['已复现问题。', latest];
+      const cardFor = (codexSummary: boolean) => JSON.parse(buildTurnReplyCard(makeTurnRecord({ progress: notes }), {
+        showProcess: true, showToolResults: false, canStop: true, codexSummary, locale: 'zh',
+        ...(codexSummary ? { toolActivity: 'test' as const } : {}),
+      }));
+      for (const codexSummary of [true, false]) {
+        const card = cardFor(codexSummary);
+        const body = card.body.elements.find((e: any) =>
+          typeof e.content === 'string' && String(e.element_id ?? '').startsWith('botmux_turn_progress_'));
+        expect(body, `progress body carrier for ${latest} codexSummary=${codexSummary}`).toBeDefined();
+        // Ordinary text and the mention label stay visible; native tag syntax is inert.
+        const expected = latest.includes('<atlas') ? '<atlas>' : '全员';
+        expect(body.content).toContain(expected);
+        expect(body.content).not.toMatch(/<\/?at(?:\s|>|\/)/i);
+      }
     }
   });
 
