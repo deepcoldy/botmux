@@ -2826,6 +2826,17 @@ describe('VC meeting daemon session lifecycle', () => {
     await waitForAsyncCondition(() => transferGroupOwnerCalls.length === 1);
     expect(groupCreateCalls).toHaveLength(0);
     expect(chatOwnerState.owner).toBe('ou_inviter');
+
+    const messagesBeforeRedelivery = sentMessages.length;
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      eventId: 'evt_restored_pending_redelivery',
+      meeting: { id: 'm_joined_909090909', meetingNo: '909090909', topic: 'Restart no invite' },
+    });
+    expect(transferGroupOwnerCalls).toHaveLength(1);
+    expect(sentMessages).toHaveLength(messagesBeforeRedelivery);
   });
 
   it('does not reconcile a stale dedicated-group plan into a preparation chat', async () => {

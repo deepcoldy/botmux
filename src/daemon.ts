@@ -17940,6 +17940,10 @@ function restoreVcMeetingRuntimeSessionRecord(
         if (hasRecentVcMeetingEndedTombstone(key)) {
           await closeVcMeetingDaemonSession(key, cfg);
         } else {
+          // Provisioning is complete; restore the normal monitoring fast path
+          // so a redelivered invite does not start the meeting a second time.
+          session.monitoringStarted = true;
+          persistVcMeetingRuntimeSession(session, cfg);
           await flushVcMeetingListenerSession(key, cfg).catch(() => undefined);
           await injectVcMeetingConsumerSession(key, cfg, { force: true }).catch(() => undefined);
         }
