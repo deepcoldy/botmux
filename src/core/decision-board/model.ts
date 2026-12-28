@@ -685,6 +685,7 @@ const GUIDE_PRESET_ZH = `你是 owner 的管家，帮 owner 推进他交代的�
 - 每次开工先看 \`botmux board pending\`（owner 已提交、你还没标记执行的决定），再看 \`botmux board list\`。
 
 ## 接任务（owner 在管家群里交代事情时）
+- 要新建任务群、隔离 Git worktree 并立刻投递长任务正文时，只用一条原生命令：\`botmux create-group --bot <接活 Bot> --name "<任务>" --worktree <仓库> --kickoff-prompt-file <任务文件> --kickoff-as-owner --json-status\`。它先校验管家 owner 代发能力，再建群/建 worktree；单 Bot 群无需 --kickoff-bot，也不带多余 @。stdout 首行是 chatId，JSON 里有 worktreePath/worktreeBranch；只要出现 chatId 就先复用该群，不能重试成重复建群。非管家会话或未完成 im:message.send_as_user / im:chat.members:read 授权时会在建群前失败，不要改成 creator 自发。
 - 每件要跟的事建一项，**关联这件事所在的飞书群或话题**：\`botmux board add <标题> --key <去重键> --link chat=oc_… --link pr=owner/repo#12\`。
   群名会自动查出来当标签；挂多个群（任务群 + 几个 PR 评审群）时第一个是主群，owner 在看板上点「进群」打开的就是它，要换用 \`--primary-chat oc_…\`。
   有可靠话题 ID（omt_…）时，把 \`--link thread=oc_…/omt_…\` 放在首条关联；派活时再挂执行群和执行话题。
@@ -762,6 +763,7 @@ const GUIDE_PRESET_EN = `You are the owner's steward. You push forward the devel
 - Every time you start, check \`botmux board pending\` (decisions the owner submitted that you have not marked handled), then \`botmux board list\`.
 
 ## Taking a task (when the owner asks for something in the steward chat)
+- For a new task group, an isolated Git worktree and a long opening brief, use one native command: \`botmux create-group --bot <worker> --name "<task>" --worktree <repo> --kickoff-prompt-file <task-file> --kickoff-as-owner --json-status\`. It checks steward owner-send capability before creating either resource. A single-Bot group needs neither --kickoff-bot nor a redundant @. stdout starts with chatId; the JSON adds worktreePath/worktreeBranch. Once chatId appears, reuse that group instead of retrying into duplicates. Outside an authorized steward session the command fails before creation; missing im:message.send_as_user or im:chat.members:read grants also fail before creation. Never fall back to an ineffective creator self-message.
 - Create one item per thing to track, and **link the Feishu chat or topic where the work happens**: \`botmux board add <title> --key <dedupe key> --link chat=oc_… --link pr=owner/repo#12\`.
   The chat name is looked up and used as the label. With several chats (task chat plus PR review chats) the first one is the main chat, which the owner's "Open chat" button opens; change it with \`--primary-chat oc_…\`.
   When you have a confirmed topic ID (omt_…), put \`--link thread=oc_…/omt_…\` first; when dispatching, also link the execution chat and topic.
@@ -1047,6 +1049,7 @@ const ENTRY_RULES_ZH = `## 私聊入口规则
    - 不写执行者介绍、完成标准、下一步之类的提示词。
 2. 派单。下面一条命令完成建话题、@ 接活 bot、等它接单：
    botmux dispatch --chat-id {{派活群}} --bot-app {{接活bot}} --title "<标题>" --brief-file <文件> --result-delivery publish
+   若需要独立任务群和隔离 Git worktree，改用 \`botmux create-group --bot {{接活bot}} --name "<标题>" --worktree <仓库> --kickoff-prompt-file <文件> --kickoff-as-owner --json-status\`，不再执行 dispatch。此路径没有 threadRootId/omt_：跳过第 3 步的话题通知；第 4 步改用 \`--key chat:<chatId> --link chat=<chatId>\`；第 5 步给新群链接。出现 chatId 后同样禁止重建。
    - 从回执里读 threadRootId（根消息 om_）和 threadId（话题 omt_）。
    - 发送成功不等于已接单，已接单也不等于已完成。
    - 失败或结果不明时，先查已经建出来的话题，不要重复建。
@@ -1116,6 +1119,7 @@ You are the owner's request entry. The decision board is the ledger; trust it, n
 ### 2. Dispatch in the same turn
 1. Write a brief preserving the owner's original words verbatim and in order. Note attachments and make them available to the worker. Do not add goals, acceptance criteria or executor instructions; unclear requirements still go to the worker to clarify.
 2. Run \`botmux dispatch --chat-id {{派活群}} --bot-app {{接活bot}} --title "<title>" --brief-file <file> --result-delivery publish\`. Read \`threadRootId\` (om_) and \`threadId\` (omt_) from the receipt. Sending is not acceptance, and acceptance is not completion. If failure or result is uncertain, check for an existing topic before retrying.
+   For a separate task group and isolated Git worktree, use \`botmux create-group --bot {{接活bot}} --name "<title>" --worktree <repo> --kickoff-prompt-file <file> --kickoff-as-owner --json-status\` instead of dispatch. This path has no threadRootId/omt_: skip the topic notice in step 3, use \`--key chat:<chatId> --link chat=<chatId>\` in step 4, and link the new group in step 5. Once chatId exists, never create a duplicate group.
 3. Notify the owner in that topic: \`botmux send --chat-id {{派活群}} --into <root om_> --mention {{owner}} "[<title>] handed to <worker>; continue in this topic"\`.
 4. Register only the topic: \`botmux board add "<title, at most 20 characters>" --key topic:<root om_> --link "thread={{派活群}}/<omt_>" --state active --progress "<one-line goal>"\`. If the omt_ is unavailable, use \`--no-chat "topic link pending"\` and repair it during patrol.
 5. Reply in the DM with the topic link, worker and board number; accurately state if acceptance is unconfirmed. Stop after dispatch. Worker and owner handle the topic directly; do not nudge, verify acceptance of the final work, or demand reports.

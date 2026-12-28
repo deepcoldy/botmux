@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
-import type { BotConfig } from '../../bot-registry.js';
+import { isAbsolute, resolve } from 'node:path';
+import { loadBotConfigs, type BotConfig } from '../../bot-registry.js';
 import { appendOwnerSendSignature, normalizeOwnerSendSignature } from '../owner-send-signature.js';
 import {
   OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS,
+  checkOwnerPlatformTextRequest,
+  requestOwnerPlatformGrant,
   sendOwnerTextViaPlatform,
   type OwnerPlatformSendDeps,
   type OwnerPlatformSendOutcome,
@@ -119,6 +122,8 @@ export interface StewardHostServiceDeps {
   platform?: PlatformReader;
   send?: typeof sendOwnerTextViaPlatform;
   sendOverrides?: Partial<OwnerPlatformSendDeps>;
+  /** Fresh shared-config assertion at the final provider-write fence. */
+  checkExpectedWorktreeBinding?(binding: StewardExpectedWorktreeBinding): boolean;
   /** Test seam for the hard provider timeout; production uses the shared default. */
   sendTimeoutMs?: number;
   /** Test seam for the whole send deadline; production stays below the CLI timeout. */
@@ -146,6 +151,12 @@ export interface StewardMention {
   botName?: string;
 }
 
+export interface StewardExpectedWorktreeBinding {
+  larkAppId: string;
+  chatId: string;
+  workingDir: string;
+}
+
 export interface StewardSendRequest {
   action: 'send-as-owner';
   text: string;
@@ -156,6 +167,7 @@ export interface StewardSendRequest {
   clientRequestId: string;
   waitAck: boolean;
   waitAckTimeoutMs?: number;
+  expectedBinding?: StewardExpectedWorktreeBinding;
 }
 
 export interface StewardSessionsRequest {
@@ -251,11 +263,33 @@ function parseSend(body: Record<string, unknown>): StewardSendRequest {
     }
     waitAckTimeoutMs = raw;
   }
+  let expectedBinding: StewardExpectedWorktreeBinding | undefined;
+  if (body.expectedBinding !== undefined) {
+    const rec = body.expectedBinding && typeof body.expectedBinding === 'object' && !Array.isArray(body.expectedBinding)
+      ? body.expectedBinding as Record<string, unknown> : {};
+    const larkAppId = stringField(rec.larkAppId);
+    const workingDir = stringField(rec.workingDir);
+    if (!chatId || replyToMessageId || !larkAppId || !larkAppId.startsWith('cli_') || !BOT_ID_RE.test(larkAppId)
+      || !workingDir || workingDir.length > 4096 || /[\r\n\0]/.test(workingDir) || !isAbsolute(workingDir)) {
+      fail('invalid_expected_binding');
+    }
+    expectedBinding = { larkAppId, chatId, workingDir: resolve(workingDir) };
+  }
   return {
     action: 'send-as-owner', text, ...(chatId ? { chatId } : {}),
     ...(replyToMessageId ? { replyToMessageId } : {}), replyInThread, mentions, clientRequestId,
     waitAck, ...(waitAckTimeoutMs !== undefined ? { waitAckTimeoutMs } : {}),
+    ...(expectedBinding ? { expectedBinding } : {}),
   };
+}
+
+function parseOwnerSendPreflight(body: Record<string, unknown>): StewardSendRequest {
+  // A synthetic target/key lets the real text, mention and signature validators
+  // run without reserving a replay key or touching any chat.
+  return parseSend({
+    action: 'send-as-owner', text: body.text, mentions: body.mentions,
+    chatId: 'oc_preflight', clientRequestId: 'preflight',
+  });
 }
 
 function parseMachine(value: unknown): string | undefined {
@@ -320,6 +354,16 @@ function platformFailure(code: string, status?: number): never {
   fail(code, httpStatus, { ...(status !== undefined ? { platformStatus: status } : {}) });
 }
 
+export function freshExpectedWorktreeBindingMatches(binding: StewardExpectedWorktreeBinding): boolean {
+  try {
+    const bot = loadBotConfigs().find(cfg => cfg.larkAppId === binding.larkAppId);
+    const current = bot?.oncallChats?.find(row => row.chatId === binding.chatId);
+    return !!current && resolve(current.workingDir) === resolve(binding.workingDir);
+  } catch {
+    return false;
+  }
+}
+
 export class StewardHostService {
   private readonly platform: PlatformReader;
   private readonly send: typeof sendOwnerTextViaPlatform;
@@ -355,20 +399,22 @@ export class StewardHostService {
     ctx.assertCurrent();
     switch (body.action) {
       case 'send-as-owner': return this.sendAsOwner(parseSend(body), ctx);
+      case 'check-send-as-owner': return this.checkSendAsOwner(parseOwnerSendPreflight(body), ctx);
       case 'sessions': return this.sessions(parseSessions(body));
       case 'session-messages': return this.messages(parseMessages(body));
       default: return fail('unknown_steward_action', 400);
     }
   }
 
-  private async sendAsOwner(request: StewardSendRequest, ctx: StewardRequestContext): Promise<Record<string, unknown>> {
+  private readSessionOwner(ctx: StewardRequestContext): { openId?: string; unionId?: string } | null | undefined {
+    return ctx.sessionOwner === undefined ? this.deps.owner() : ctx.sessionOwner;
+  }
+
+  private prepareSend(request: StewardSendRequest, ctx: StewardRequestContext) {
     const { bot } = this.authority(ctx);
-    const readOwner = (): { openId?: string; unionId?: string } | null | undefined =>
-      ctx.sessionOwner === undefined ? this.deps.owner() : ctx.sessionOwner;
-    const owner = readOwner();
+    const owner = this.readSessionOwner(ctx);
     if (!owner) fail('owner_identity_unavailable', 403);
     const signature = normalizeOwnerSendSignature(bot.steward?.ownerSendSignature ?? '');
-    const snapshot = JSON.stringify([bot.larkAppId, owner?.openId ?? '', owner?.unionId ?? '', signature]);
     const mentionText = request.mentions
       .map(mention => {
         const identity = mention.botName !== undefined
@@ -383,6 +429,47 @@ export class StewardHostService {
     // cannot duplicate either of them.
     const canonicalText = appendOwnerSendSignature(`${mentionText ? `${mentionText} ` : ''}${safeBody}`, signature);
     if (Buffer.byteLength(canonicalText, 'utf8') > SEND_TEXT_MAX_BYTES) fail('text_too_large', 413);
+    const requestSize = checkOwnerPlatformTextRequest({
+      target: {
+        chatId: request.chatId ?? '',
+        ...(request.replyToMessageId ? { replyToMessageId: request.replyToMessageId } : {}),
+        replyInThread: request.replyInThread,
+      },
+      text: safeBody,
+      ownerSendSignature: signature,
+      mentions: request.mentions,
+      clientRequestId: request.clientRequestId,
+    });
+    if (!requestSize.ok) fail(requestSize.code, requestSize.code === 'text_too_large' ? 413 : 400);
+    return { bot, owner, signature, mentionText, safeBody, canonicalText };
+  }
+
+  private async checkSendAsOwner(request: StewardSendRequest, ctx: StewardRequestContext): Promise<Record<string, unknown>> {
+    const { bot, owner } = this.prepareSend(request, ctx);
+    const ownerSnapshot = JSON.stringify(owner);
+    const assertAuthority = (): void => {
+      ctx.assertCurrent();
+      this.authority(ctx);
+      if (ownerSnapshot !== JSON.stringify(this.readSessionOwner(ctx))) {
+        throw Object.assign(new Error('steward_authority_changed'), { code: 'steward_authority_changed' });
+      }
+    };
+    // Request the exact scopes (including bot-roster read for a bot mention)
+    // before the caller creates a group/worktree. No provider message is sent.
+    const granted = await requestOwnerPlatformGrant({
+      bot, owner, sessionId: ctx.sessionId, mentions: request.mentions,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+      beforeGrant: assertAuthority,
+    }, this.deps.sendOverrides);
+    if (!granted.ok) return sendFailure(granted, this.deps.platformCredentialsUrl());
+    assertAuthority();
+    return { authorized: true, ownerUnionId: granted.grant.unionId };
+  }
+
+  private async sendAsOwner(request: StewardSendRequest, ctx: StewardRequestContext): Promise<Record<string, unknown>> {
+    const { bot, owner, signature, safeBody, canonicalText } = this.prepareSend(request, ctx);
+    const readOwner = (): { openId?: string; unionId?: string } | null | undefined => this.readSessionOwner(ctx);
+    const snapshot = JSON.stringify([bot.larkAppId, owner?.openId ?? '', owner?.unionId ?? '', signature]);
     const requestKey = `${ctx.sessionId}\0${request.clientRequestId}`;
     const fingerprint = createHash('sha256').update(JSON.stringify({
       bot: bot.larkAppId, owner, target: [request.chatId ?? '', request.replyToMessageId ?? '', request.replyInThread],
@@ -390,6 +477,7 @@ export class StewardHostService {
       // Rendered canonical text is for byte accounting, not identity: bot names
       // may contain markup characters. Hash the normalized structure and order.
       mentions: request.mentions,
+      expectedBinding: request.expectedBinding ?? null,
     })).digest('hex');
     const previous = this.sendRequests.get(requestKey);
     if (previous && previous.fingerprint !== fingerprint) fail('client_request_id_reused', 409);
@@ -407,6 +495,14 @@ export class StewardHostService {
       }
       return result;
     }
+    const assertExpectedBinding = (): void => {
+      if (!request.expectedBinding) return;
+      let matches = false;
+      try {
+        matches = (this.deps.checkExpectedWorktreeBinding ?? freshExpectedWorktreeBindingMatches)(request.expectedBinding);
+      } catch { matches = false; }
+      if (!matches) throw Object.assign(new Error('worktree_binding_changed'), { code: 'worktree_binding_changed' });
+    };
     const assertAuthority = (): void => {
       if (ctx.signal?.aborted) {
         throw Object.assign(new Error('steward_request_cancelled'), { code: 'steward_request_cancelled' });
@@ -420,6 +516,7 @@ export class StewardHostService {
       ])) {
         throw Object.assign(new Error('steward_authority_changed'), { code: 'steward_authority_changed' });
       }
+      assertExpectedBinding();
     };
     assertAuthority();
     if (!previous) {
@@ -507,7 +604,8 @@ export class StewardHostService {
     // sufficient to recover that same person's union for cross-app discovery.
     // Never combine unlike identifiers or invent a union for a peer app.
     const currentOwner = !owner.unionId && owner.openId ? this.deps.owner() : undefined;
-    const recoveredUnionId = currentOwner?.openId === owner.openId ? currentOwner.unionId : undefined;
+    const recoveredUnionId = currentOwner && owner.openId && currentOwner.openId === owner.openId
+      ? currentOwner.unionId : undefined;
     const claim: AckOwnerIdentity = {
       appId: this.deps.bot()?.larkAppId,
       ...(owner.openId ? { openId: owner.openId } : {}),

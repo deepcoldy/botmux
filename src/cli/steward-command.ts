@@ -62,11 +62,15 @@ const VALUE_FLAGS = new Set([
   '--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id',
   '--machine', '--bot', '--status', '--query', '--session-id', '--limit',
   '--wait-ack-timeout',
+  '--expect-binding-app', '--expect-binding-dir',
 ]);
 const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--json', '--wait-ack']);
 const ACTION_FLAGS: Record<ParsedCommand['action'], { value: Set<string>; bool: Set<string> }> = {
   'send-as-owner': {
-    value: new Set(['--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id', '--wait-ack-timeout']),
+    value: new Set([
+      '--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id',
+      '--wait-ack-timeout', '--expect-binding-app', '--expect-binding-dir',
+    ]),
     bool: new Set(['--thread', '--json', '--wait-ack']),
   },
   sessions: {
@@ -189,6 +193,11 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
       }
       waitAckTimeoutMs = value;
     }
+    const expectedBindingApp = one(parsed, '--expect-binding-app');
+    const expectedBindingDir = one(parsed, '--expect-binding-dir');
+    if (!!expectedBindingApp !== !!expectedBindingDir) {
+      throw new Error('--expect-binding-app 与 --expect-binding-dir 必须同时提供');
+    }
     return {
       action: parsed.action,
       text,
@@ -196,6 +205,9 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
       ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
       replyInThread: parsed.flags.has('--thread'),
       mentions: parsedMentions,
+      ...(expectedBindingApp && expectedBindingDir ? {
+        expectedBinding: { larkAppId: expectedBindingApp, workingDir: expectedBindingDir },
+      } : {}),
       clientRequestId: one(parsed, '--client-request-id') ?? deps.newClientRequestId?.() ?? `steward:${randomUUID()}`,
       ...(waitAck ? { waitAck: true } : {}),
       ...(waitAckTimeoutMs !== undefined ? { waitAckTimeoutMs } : {}),

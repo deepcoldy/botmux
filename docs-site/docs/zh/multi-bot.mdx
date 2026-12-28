@@ -135,6 +135,22 @@ botmux bots invite --chat <chatId> --team <teamId> --agent <appId> [--agent ...]
 
 只用本机机器人建群，用 `botmux create-group --bot <名字>` 或 [一键建会话群](/group)。
 
+### 一条命令建任务群、隔离 worktree 并开工
+
+在已开启 owner 代发能力的管家会话里，把长任务书写成 UTF-8 文件，然后运行：
+
+```bash
+botmux create-group --bot <接活Bot> --name "<任务>" \
+  --worktree <仓库路径> --kickoff-prompt-file <任务文件> \
+  --kickoff-as-owner --json-status
+```
+
+- 命令基于远端默认分支新建隔离 worktree；`--worktree-branch <名称>` 指定分支，`--worktree-base <ref>` 指定新分支基点。未指定分支时按任务名/正文生成安全的 `wt/...` 名称。`--worktree` 与 `--working-dir` / `--cwd` / `--dir` 互斥。
+- 单个本机 Bot 时可省略 `--kickoff-bot`；回读确认单 Bot 后，owner 消息直接唤醒它，不带多余 `@`。多 Bot 时用 `--kickoff-bot <显示名>` 选择目标；多 Bot 或成员数不确定时以目标 app 自身 `/bot/v3/info` 返回的实时显示名结构化 `@`，`bots-info.json` 缓存只作发现提示；预检后名字再变化会停止发送，不会猜测旧名。
+- `--kickoff-prompt-file -` 从 stdin 读取；空正文、非 UTF-8 或超长正文在建群前报错。也可改用 `--kickoff-prompt "<正文>"`，两种正文参数互斥。预检按真实飞书请求包计算嵌套 JSON 转义后的大小。
+- `--kickoff-as-owner` 在建群和创建 worktree **之前**通过真实 credential grant 检查管家会话、`im:message.send_as_user` 以及安全 `@` 所需的 `im:chat.members:read`，并将认证 session owner 的 union_id 前置转换为 creator 视角 open_id；该 owner 入群并成功受让群主后才发送。不可用就失败，不会退化成目标收不到的 creator 自发消息。
+- 建群失败且尚未产生 `chatId` 时自动清理刚建的干净 worktree；登记失败同样在建群前失败并回滚。回滚在 ownership 账本持久记录 claim 阶段，先原子认领目录，再核对固定 FD、目录身份和分支；进程在 move/delete 中崩溃后可按 claim 恢复。若 deleting 阶段 claim 已消失，root 删除写盘失败与人工普通 `mv` 无法自动区分，会保留账本和 registration 供人工确认（人工移动可先 `git worktree repair <saved>`），不会猜测结算。一旦输出 `chatId`，worktree 会保留并登记，后续失败应复用该群。目标绑定失败或发送前被人工解绑不会发送 kickoff，`success:false` 并非零退出。`--json-status` 给出 `worktreePath`、`worktreeBranch`、`worktreeBound` 和 `worktreeBindingError`，不使用 `--worktree` 时这些字段缺省。
+
 ## 相关
 
 - [角色与团队](/roles)：给每个机器人设人设和能力标签
