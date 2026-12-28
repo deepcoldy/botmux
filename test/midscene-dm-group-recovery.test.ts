@@ -1,5 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
 const fake = vi.hoisted(() => ({
   navigateToMessenger: vi.fn(),
   openChat: vi.fn(),
@@ -121,16 +129,51 @@ describe('DM session-group reply recovery', () => {
     // Initial group open plus one original-group link click per recovery.
     expect(link.click).toHaveBeenCalledTimes(3);
     expect(fake.openChat).toHaveBeenCalledTimes(3);
-    expect(session.page.getByRole).toHaveBeenCalledWith('link', {
-      name: expect.stringMatching(/^e2e-sg-\d{13}$/),
-      exact: false,
-    });
+
+    const groupName = session.page.getByRole.mock.calls[0][1].name as string;
+    expect(groupName).toMatch(/^e2e-sg-\d{13}$/);
+    expect(session.page.getByRole.mock.calls.map((call) => call[1].name)).toEqual([
+      groupName,
+      groupName,
+      groupName,
+    ]);
+    expect(fake.openGroupChat).toHaveBeenNthCalledWith(
+      1,
+      session.page,
+      session.agent,
+      groupName,
+      { lease: false, timeoutMs: 90_000 },
+    );
 
     const dmOrders = fake.navigateToMessenger.mock.invocationCallOrder;
     const groupOrders = link.click.mock.invocationCallOrder;
     expect(dmOrders[0]).toBeLessThan(groupOrders[1]);
     expect(groupOrders[1]).toBeLessThan(dmOrders[1]);
     expect(dmOrders[1]).toBeLessThan(groupOrders[2]);
+  });
+
+  it('waits for DM reopen to finish before opening the original group', async () => {
+    const { session, link } = rig();
+    const dmReopen = deferred();
+    let openChatCalls = 0;
+    fake.openChat.mockImplementation(() => {
+      if (openChatCalls++ === 0) return Promise.resolve();
+      return dmReopen.promise;
+    });
+    fake.waitForReplyLine.mockImplementation(async (_page: unknown, _line: unknown, opts: any) => {
+      await opts.reopen();
+    });
+
+    const run = dmGroupMode(session, 'Claude');
+    await vi.waitFor(() => expect(fake.openChat).toHaveBeenCalledTimes(2));
+    // The initial group open is the only click before DM reopen completes.
+    expect(link.click).toHaveBeenCalledTimes(1);
+
+    dmReopen.resolve();
+    await run;
+
+    expect(fake.navigateToMessenger).toHaveBeenCalledTimes(2);
+    expect(link.click).toHaveBeenCalledTimes(3);
   });
 
   it('skips typing /dismiss in the DM after recovery fails and uses exact-name OpenAPI cleanup', async () => {
@@ -150,7 +193,14 @@ describe('DM session-group reply recovery', () => {
 
     await expect(dmGroupMode(session, 'Codex')).rejects.toThrow('ACK missing after recovery');
 
+    const groupName = session.page.getByRole.mock.calls[0][1].name as string;
+    expect(groupName).toMatch(/^e2e-sg-\d{13}$/);
+    expect(session.page.getByRole.mock.calls.map((call) => call[1].name)).toEqual([
+      groupName,
+      groupName,
+    ]);
+    expect(fake.openGroupChat.mock.calls.map((call) => call[2])).toEqual([groupName, groupName]);
     expect(fake.typeChatMessage.mock.calls.map((call) => call[2])).not.toContain('/dismiss');
-    expect(fake.cleanup).toHaveBeenCalledWith(['app-codex'], expect.objectContaining({ exactName: expect.stringMatching(/^e2e-sg-\d{13}$/) }));
+    expect(fake.cleanup).toHaveBeenCalledWith(['app-codex'], expect.objectContaining({ exactName: groupName }));
   });
 });
