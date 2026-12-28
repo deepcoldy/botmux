@@ -206,9 +206,19 @@ function parsePersistentBackendTarget(value: unknown): PersistentBackendTarget {
   }
   const normalized: Record<string, string> = {};
   for (const key of allowed) {
-    if (Object.prototype.hasOwnProperty.call(record, key) && record[key] !== undefined) {
-      normalized[key] = validateBoundedString(record[key], `target.${key}`, 4_096);
+    if (!Object.prototype.hasOwnProperty.call(record, key)) {
+      if (schema.required.includes(key)) {
+        throw new V3AttemptWorkerFenceIntegrityError('unknown or missing v3 attempt persistent backend target field');
+      }
+      continue;
     }
+    if (record[key] === undefined) {
+      if (schema.required.includes(key)) {
+        throw new V3AttemptWorkerFenceIntegrityError('invalid v3 attempt persistent backend target field');
+      }
+      continue;
+    }
+    normalized[key] = validateBoundedString(record[key], `target.${key}`, 4_096);
   }
   return normalized as unknown as PersistentBackendTarget;
 }

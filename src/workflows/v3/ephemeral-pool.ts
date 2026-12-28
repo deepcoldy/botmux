@@ -935,7 +935,23 @@ async function runNodeWithLogs(
           // The controller has already authenticated the current worker and
           // generation. Also fence scheduler supersession and outer close: a
           // delayed report must not mutate or advance a replacement attempt.
-          if (settled || outerCloseSeen || req.isExecutionCurrent?.() === false) break;
+          if (settled || outerCloseSeen) break;
+          let executionCurrent = true;
+          try {
+            executionCurrent = req.isExecutionCurrent?.() !== false;
+          } catch (error) {
+            // The authority check reads the locked workflow journal. A corrupt
+            // journal or I/O failure must fail only this attempt instead of
+            // escaping the IPC listener and taking down the shared daemon.
+            const message = `v3 worker backend target authority check failed: ${error instanceof Error ? error.message : String(error)}`;
+            stderr.writeLine(`[v3] WORKFLOW_BACKEND_TARGET_AUTHORITY_FAILED: ${message}`);
+            finish('fail', 'backend-target-authority-failed', {
+              detail: message,
+              error: { code: 'WORKFLOW_BACKEND_TARGET_AUTHORITY_FAILED', message },
+            });
+            break;
+          }
+          if (!executionCurrent) break;
           try {
             if (!event.target) throw new Error('worker supplied no persistent backend target');
             if (!activeWorkerFence) throw new Error('worker fence is not active');
@@ -945,8 +961,8 @@ async function runNodeWithLogs(
               target: event.target,
             });
           } catch (error) {
-            // Never ACK an unpersisted target: the worker must not spawn a CLI
-            // whose persistent resource a crash/cancel path could not recover.
+            // Never ACK an unpersisted target: the worker must not start a
+            // backend before the daemon has a durable record of its target.
             const message = `v3 worker backend target persistence failed: ${error instanceof Error ? error.message : String(error)}`;
             stderr.writeLine(`[v3] WORKFLOW_BACKEND_TARGET_PERSIST_FAILED: ${message}`);
             finish('fail', 'backend-target-persist-failed', {

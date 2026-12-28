@@ -310,6 +310,9 @@ describe('v3 attempt worker fence', () => {
       attemptDir, expected: active, target: { ...target, injected: true } as never,
     })).toThrow(/unknown or missing/);
     expect(() => persistV3AttemptBackendTarget({
+      attemptDir, expected: active, target: { ...target, sessionName: undefined } as never,
+    })).toThrow(/invalid v3 attempt persistent backend target field/);
+    expect(() => persistV3AttemptBackendTarget({
       attemptDir, expected: active,
       target: {
         backendType: 'hc', sessionName: '会'.repeat(4_096),

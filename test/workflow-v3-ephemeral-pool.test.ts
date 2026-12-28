@@ -408,6 +408,37 @@ describe('v3 ephemeral pool persistent backend target handshake (#6675)', () => 
     });
   });
 
+  it('contains a throwing scheduler authority check and fails the attempt without ACK', async () => {
+    const worker = new ScriptedWorker();
+    const req = request();
+    const running = createEphemeralPool({
+      factory: factoryFor(worker), workerPath: '/tmp/worker.js', cancelGraceMs: 10_000,
+      resolveLarkAppSecret: () => 'secret',
+    }).runNode({
+      ...req,
+      isExecutionCurrent: () => {
+        throw new Error('v3 journal corrupted at line 1');
+      },
+    });
+    await worker.waitForInit();
+
+    expect(() => worker.emitMessage({
+      type: 'persistent_backend_target', persistId: 'journal-unavailable',
+      target: { backendType: 'tmux', sessionName: 'bmx-journal' },
+    })).not.toThrow();
+    expect(worker.targetAcks).toEqual([]);
+    expect(readV3AttemptWorkerFence(req.attemptDir, req)?.persistentBackendTarget).toBeUndefined();
+    expect(worker.rawInputs).toEqual([]);
+    await waitFor(() => worker.kills.includes('SIGTERM'));
+    worker.emitExit(1);
+    await expect(running).resolves.toMatchObject({
+      status: 'fail',
+      error: { code: 'WORKFLOW_BACKEND_TARGET_AUTHORITY_FAILED' },
+    });
+    expect(readFileSync(join(req.attemptDir, 'stderr.log'), 'utf8'))
+      .toContain('WORKFLOW_BACKEND_TARGET_AUTHORITY_FAILED');
+  });
+
   it('does not persist or ACK a late target after cancellation', async () => {
     const worker = new ScriptedWorker();
     const req = request();
