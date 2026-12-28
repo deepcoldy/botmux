@@ -192,11 +192,30 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     expect(requestGrant).not.toHaveBeenCalled();
   });
 
-  it('keeps a Lark HTTP failure uncertain in the real journal and blocks a duplicate retry', async () => {
+  it.each([
+    { name: 'network', expected: 'lark_send_network' },
+    { name: 'http-503', expected: 'lark_send_http_503' },
+    { name: 'http-408', expected: 'lark_send_http_408' },
+    { name: 'http-400-230049', expected: 'lark_send_transient_230049' },
+    { name: 'body-230049', expected: 'lark_send_transient_230049' },
+  ] as const)('replays an ambiguous %s attempt with the identical native uuid and body', async ({ name, expected }) => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-platform-owner-journal-'));
     const journal = new OutputDeliveryJournal(directory, 'cli_target');
     const gateway = forbiddenGateway();
-    const post = vi.fn(async () => ({ status: 503, json: { code: 503 } }));
+    const post = vi.fn();
+    if (name === 'network') {
+      post.mockRejectedValueOnce(Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }));
+    } else if (name === 'http-503') {
+      post.mockResolvedValueOnce({ status: 503, json: { code: 503 } });
+    } else if (name === 'http-408') {
+      post.mockResolvedValueOnce({ status: 408, json: { code: 408 } });
+    } else if (name === 'http-400-230049') {
+      post.mockResolvedValueOnce({ status: 400, json: { code: 230049 } });
+    } else {
+      post.mockResolvedValueOnce({ status: 200, json: { code: 230049 } });
+    }
+    post.mockResolvedValue({ status: 200, json: { code: 0, data: { message_id: 'om_platform' } } });
+    const deps = platformDeps(post);
     try {
       const output = {
         type: 'final_output' as const, sessionId: 'session-platform', turnId: 'om_turn',
@@ -207,13 +226,25 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       });
       expect(journal.claim(record.id, 'owner')).toBe(true);
       const dispatch = (effectHooks: OutputProviderEffectHooks) => sendSubstituteOwnerFinal({
-        ...BASE, ownerPolicy: POLICY, gateway, platform: platformDeps(post), effectHooks,
+        ...BASE, ownerPolicy: POLICY, gateway, platform: deps, effectHooks,
       });
-      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch))
-        .rejects.toMatchObject({ code: 'lark_send_http_503' });
-      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch))
-        .rejects.toThrow('output_effect_unknown');
-      expect(post).toHaveBeenCalledOnce();
+      const options = { idempotentProvider: 'lark-send-as-user' as const };
+      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch, () => {}, options))
+        .rejects.toMatchObject({ code: expected });
+      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch, () => {}, options))
+        .resolves.toEqual({ messageId: 'om_platform' });
+
+      expect(post).toHaveBeenCalledTimes(2);
+      const [firstUrl, firstBody] = post.mock.calls[0];
+      const [retryUrl, retryBody] = post.mock.calls[1];
+      expect(retryUrl).toBe(firstUrl);
+      expect(JSON.stringify(retryBody)).toBe(JSON.stringify(firstBody));
+      expect(retryBody.uuid).toMatch(/^bm1_[a-f0-9]{46}$/);
+      expect(journal.hasDeliveredOwnerMessage('oc_group', 'om_platform')).toBe(true);
+      // A later recovery replays only the durable receipt, never a third POST.
+      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch, () => {}, options))
+        .resolves.toEqual({ messageId: 'om_platform' });
+      expect(post).toHaveBeenCalledTimes(2);
       expect(gateway.send).not.toHaveBeenCalled();
     } finally {
       journal.close();
