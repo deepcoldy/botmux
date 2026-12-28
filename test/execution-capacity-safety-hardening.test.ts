@@ -143,7 +143,7 @@ describe('execution-capacity prototype and numeric boundary hardening', () => {
     expect(recordOf(s.sessionId)?.retryNotBefore).toBe(12_500);
   });
 
-  it('does not deadlock dequeueExecutionCapacity when a persisted record carries a non-finite retryNotBefore', () => {
+  it('does not deadlock dequeueExecutionCapacity when an in-memory record carries a non-finite retryNotBefore', () => {
     const p = policy({ defaultPerInitiator: 1, totalPerBot: 1 });
     const blocker = makeSession('ou_block');
     const waiter = makeSession('ou_wait');
@@ -155,12 +155,13 @@ describe('execution-capacity prototype and numeric boundary hardening', () => {
     settleExecutionCapacityTurn(APP, blocker.sessionId, 'turn:b1', 1, undefined, g1.ownerEpoch);
     expect(observeExecutionCapacityScreen(APP, blocker.sessionId, 1, 'idle', 0, { ownerEpoch: g1.ownerEpoch })).toBe(true);
 
-    store.mutateExecutionCapacity(APP, state => {
+    const next = store.runExecutionCapacityHousekeeping(APP, () => {
+      const state = store.readExecutionCapacityState(APP)!;
       state.records[waiter.sessionId]!.retryNotBefore = Number.NaN;
-    });
-    const next = dequeueExecutionCapacity({
-      botId: APP, policy: p, bootId: BOOT, now: 10_500,
-      allowed: () => true, registered: () => true, canSendFollowup: () => false,
+      return dequeueExecutionCapacity({
+        botId: APP, policy: p, bootId: BOOT, now: 10_500,
+        allowed: () => true, registered: () => true, canSendFollowup: () => false,
+      });
     });
     expect(next?.sessionId).toBe(waiter.sessionId);
     expect(next?.request.id).toBe('w1');
@@ -458,7 +459,7 @@ describe('execution-capacity ghost waiting_for_capacity, pending starvation, and
     expect(recordOf(s.sessionId)?.phase).toBe('cancelled');
   });
 
-  it('clears recoveryFence on pty_terminal reconciliation and transitions pending work to waiting_for_capacity', () => {
+  function setupPtyTerminalReconciliation() {
     const base = Date.parse('2026-01-01T00:00:00Z');
     const row = makeSession('ou_pty_clean');
     Object.assign(row, {
@@ -485,7 +486,11 @@ describe('execution-capacity ghost waiting_for_capacity, pending starvation, and
     const fenced = beginExecutionCapacityRecovery(APP, row.sessionId, snap, BOOT)!;
     const proof = proveClaudePtyTerminal(store.getOwnedSession(row.sessionId)!, recordOf(row.sessionId)!);
     expect(proof).toBeDefined();
+    return { base, row, fenced, proof: proof! };
+  }
 
+  it('clears recoveryFence on exact pty_terminal reconciliation and releases the idle slot', () => {
+    const { row, fenced, proof } = setupPtyTerminalReconciliation();
     reconcileExecutionCapacity(APP, row.sessionId, 'absent', BOOT, fenced.token, { receipt: fenced, kind: 'pty_terminal', ptyTerminal: proof });
     const rec = recordOf(row.sessionId)!;
     expect(rec.token).toBeUndefined();
@@ -493,6 +498,20 @@ describe('execution-capacity ghost waiting_for_capacity, pending starvation, and
     expect(rec.backgroundTasks).toBe(0);
     expect(rec.recoveryFence).toBeUndefined();
     expect(rec.spawnAttempted).toBe(false);
+  });
+
+  it('clears recoveryFence during H5a periodic pty_terminal reprobe', () => {
+    const { base, row, proof } = setupPtyTerminalReconciliation();
+    const result = reconcileExecutionCapacityStaleSlots({
+      botId: APP, policy: policy(), bootId: BOOT, now: base + 3_000,
+      inspect: () => ({ hasLiveWorker: false, workerPidGone: true, ptyTerminalProof: proof }),
+    });
+    expect(result.released).toEqual([{ sessionId: row.sessionId, reason: 'pty_terminal_tasks_reconciled' }]);
+    const rec = recordOf(row.sessionId)!;
+    expect(rec.token).toBeUndefined();
+    expect(rec.phase).toBe('idle');
+    expect(rec.backgroundTasks).toBe(0);
+    expect(rec.recoveryFence).toBeUndefined();
   });
 
   it('releases an unspawned slot via rollbackExecutionCapacityPreparedInput even when pending items exist so pending is not starved', () => {
@@ -640,12 +659,18 @@ describe('execution-capacity unclaimed queueNotice lifecycle closure', () => {
     expect(admitExecutionCapacity({ botId: APP, sessionId: blocker.sessionId, request: makeRequest('blk2'), policy: p, bootId: BOOT }).kind).toBe('dispatch');
     expect(admitExecutionCapacity({ botId: APP, sessionId: sCancel.sessionId, request: makeRequest('td-1'), policy: p, bootId: BOOT }).kind).toBe('waiting');
     expect(recordOf(sCancel.sessionId)?.queueNotice?.state).toBe('pending');
+    store.mutateExecutionCapacity(APP, state => {
+      state.records[sCancel.sessionId]!.priorQueueNotices = [{
+        requestId: 'td-old', position: 1, queuedAt: 10_000, uuid: 'u-old', state: 'pending',
+      }];
+    });
 
-    // Close and tear down sCancel without ever claiming its queue notice.
+    // Close and tear down sCancel without ever claiming its queue notices.
     store.closeSession(sCancel.sessionId);
     releaseExecutionCapacityAfterTeardown(APP, sCancel.sessionId, undefined, null);
     flushExecutionCapacityTerminals(APP);
     expect(recordOf(sCancel.sessionId)?.queueNotice?.state).toBe('suppressed');
+    expect(recordOf(sCancel.sessionId)?.priorQueueNotices?.map(notice => notice.state)).toEqual(['suppressed']);
     expect(recordOf(sCancel.sessionId)?.phase).toBe('cancelled');
 
     // After 24h, the closed record is evictable because its unclaimed pending notice was suppressed.
