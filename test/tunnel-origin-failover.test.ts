@@ -50,10 +50,12 @@ const hostedConnections: HostedConnection[] = [];
 beforeEach(() => {
   vi.useFakeTimers();
   FakeSocket.instances.length = 0;
+  vi.stubEnv('no_proxy', '*'); // a developer's own proxy would add proxied dial rounds
   clearPlatformBinding();
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const handle of handles.splice(0)) handle.stop();
   for (const connection of hostedConnections.splice(0)) connection.close();
   clearPlatformBinding();

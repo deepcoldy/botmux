@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { openDatabaseSync, type DatabaseSyncLike } from './sqlite-compat.js';
+import { openDatabaseSync, sqliteTransactionIsOpen, type DatabaseSyncLike } from './sqlite-compat.js';
 import { FEEDBACK_SQLITE_SCHEMA_VERSION } from './feedback-tables.js';
 import { feedbackDeliveryContext } from './feedback-extension-store.js';
 import { normalizeFeedbackPolicy, type FeedbackPolicy } from './feedback-policy.js';
@@ -232,20 +232,88 @@ function stableId(prefix: string, ...parts: string[]): string {
   return `${prefix}_${createHash('sha256').update(JSON.stringify(parts)).digest('hex')}`;
 }
 
+function safeRollback(db: DatabaseSyncLike): void {
+  try {
+    const hasTxFlag = typeof db.isTransaction === 'boolean' || typeof db.inTransaction === 'boolean';
+    if (hasTxFlag && !sqliteTransactionIsOpen(db)) return;
+    db.exec('ROLLBACK;');
+  } catch {
+    // Connection may have already unwound or closed; preserve the original error.
+  }
+}
+
+/** Validate and normalize the feedback data directory and verify that neither
+ *  the main SQLite database nor its companion WAL/SHM/journal files are
+ *  symlinks or non-regular files before SQLite opens them. */
+function resolveSafeFeedbackPaths(dataDir: string): { dataDir: string; dbPath: string } {
+  if (typeof dataDir !== 'string' || !dataDir.trim() || dataDir.includes('\0')) {
+    throw new Error('skill_feedback_unsafe_path');
+  }
+  try {
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code !== 'EEXIST' && code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+  }
+  let dirStat;
+  try {
+    dirStat = statSync(dataDir);
+  } catch {
+    throw new Error('skill_feedback_unsafe_path');
+  }
+  if (!dirStat.isDirectory()) {
+    throw new Error('skill_feedback_unsafe_path');
+  }
+  const resolvedDir = realpathSync(dataDir);
+  const dbPath = join(resolvedDir, 'botmux-feedback.sqlite');
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const candidate = `${dbPath}${suffix}`;
+    try {
+      const st = lstatSync(candidate);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error('skill_feedback_unsafe_path');
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw error;
+    }
+  }
+  return { dataDir: resolvedDir, dbPath };
+}
+
 /** Persist only the structural card tail needed to rebuild feedback state. */
 function feedbackCardTemplate(baseCard: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
-  if (!baseCard) return undefined;
-  const card = structuredClone(baseCard) as any;
-  const elements = Array.isArray(card.body?.elements) ? card.body.elements : [];
+  if (!baseCard || typeof baseCard !== 'object') return undefined;
+  const body = (baseCard as { body?: unknown }).body;
+  if (!body || typeof body !== 'object') return undefined;
+  const elements = (body as { elements?: unknown }).elements;
+  if (!Array.isArray(elements)) return undefined;
   const feedbackIndex = elements.findIndex((element: any) => element?.element_id === 'botmux_feedback');
   if (feedbackIndex < 0) return undefined;
-  // The platform already owns the answer body. Keeping only feedback and the
-  // stable footer prevents analytics storage from becoming an answer archive.
-  card.body.elements = elements.slice(feedbackIndex);
-  return card as Record<string, unknown>;
+  // The platform already owns the answer body. Clone only the outer shell and
+  // the feedback tail so large answer elements are never duplicated.
+  const { body: _ignoredBody, ...cardRest } = baseCard;
+  const { elements: _ignoredElements, ...bodyRest } = body as Record<string, unknown>;
+  const card = structuredClone(cardRest) as Record<string, unknown>;
+  const clonedBody = structuredClone(bodyRest) as Record<string, unknown>;
+  clonedBody.elements = structuredClone(elements.slice(feedbackIndex));
+  card.body = clonedBody;
+  return card;
 }
 
 const SCHEMA_VERSION = FEEDBACK_SQLITE_SCHEMA_VERSION;
+
+function readSchemaVersion(db: DatabaseSyncLike): number {
+  const raw = (db.prepare('PRAGMA user_version').get() as { user_version?: unknown } | undefined)?.user_version ?? 0;
+  const version = Number(raw);
+  if (!Number.isSafeInteger(version) || version < 0) {
+    throw new Error(`skill_feedback_schema_invalid:version_${version}`);
+  }
+  if (version > SCHEMA_VERSION) {
+    throw new Error(`skill_feedback_schema_newer:${version}`);
+  }
+  return version;
+}
 
 /** v10: additive nullable native CLI turn identifier on turn_terminals so
  *  turn-terminal backfill stays symmetric even when terminal arrives before
@@ -446,9 +514,8 @@ export class SkillFeedbackStore {
   readonly path: string;
   private readonly db: DatabaseSyncLike;
 
-  private constructor(private readonly dataDir: string, db: DatabaseSyncLike) {
-    mkdirSync(dataDir, { recursive: true });
-    this.path = join(dataDir, 'botmux-feedback.sqlite');
+  private constructor(private readonly dataDir: string, dbPath: string, db: DatabaseSyncLike) {
+    this.path = dbPath;
     this.db = db;
     // Connection init ordering matters under a shared dataDir: busy_timeout MUST
     // be set FIRST so every subsequent lock acquisition (including the WAL-mode
@@ -460,10 +527,7 @@ export class SkillFeedbackStore {
     this.db.exec('PRAGMA busy_timeout=5000;');
     this.db.exec('PRAGMA foreign_keys=ON;');
     this.enableWalWithRetry();
-    const version = Number((this.db.prepare('PRAGMA user_version').get() as any)?.user_version ?? 0);
-    if (version > SCHEMA_VERSION) {
-      throw new Error(`skill_feedback_schema_newer:${version}`);
-    }
+    const version = readSchemaVersion(this.db);
     // Fast path: an already-current DB must NOT enter the migration loop — that
     // would take (and re-take) the write lock only to no-op, turning every plain
     // `botmux send` open into a writer and amplifying the very lock contention
@@ -519,7 +583,7 @@ export class SkillFeedbackStore {
   private migrateStep(from: number, to: number, target: number, sql: string): number {
     let observed = 0;
     this.withImmediateWrite(() => {
-      observed = Number((this.db.prepare('PRAGMA user_version').get() as any)?.user_version ?? 0);
+      observed = readSchemaVersion(this.db);
       if (observed < from || observed > to) return; // another process already advanced past this step
       this.db.exec(sql);
       this.db.exec(`PRAGMA user_version=${target};`);
@@ -570,7 +634,7 @@ export class SkillFeedbackStore {
         this.db.exec('COMMIT;');
         return;
       } catch (error) {
-        try { this.db.exec('ROLLBACK;'); } catch { /* connection may already be unwound */ }
+        safeRollback(this.db);
         if (isSqliteBusyError(error) && attempt < maxAttempts) { sleepShort(attempt); continue; }
         throw error;
       }
@@ -578,13 +642,12 @@ export class SkillFeedbackStore {
   }
 
   static async open(dataDir: string): Promise<SkillFeedbackStore> {
-    const path = join(dataDir, 'botmux-feedback.sqlite');
-    mkdirSync(dataDir, { recursive: true });
+    const { dataDir: resolvedDir, dbPath } = resolveSafeFeedbackPaths(dataDir);
     // Runtime-agnostic open: node:sqlite on Node, bun:sqlite on the compiled
     // binary (node:sqlite is absent under Bun). Same synchronous handle either way.
-    const db = await openDatabaseSync(path);
+    const db = await openDatabaseSync(dbPath);
     try {
-      return new SkillFeedbackStore(dataDir, db);
+      return new SkillFeedbackStore(resolvedDir, dbPath, db);
     } catch (error) {
       db.close();
       throw error;
@@ -684,7 +747,7 @@ export class SkillFeedbackStore {
       this.db.exec('COMMIT');
       return this.mapDelivery(completedRow);
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      safeRollback(this.db);
       throw error;
     }
   }
@@ -696,7 +759,7 @@ export class SkillFeedbackStore {
       this.db.exec('COMMIT');
       return payload;
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      safeRollback(this.db);
       throw error;
     }
   }
@@ -715,11 +778,13 @@ export class SkillFeedbackStore {
    */
   tryRecordTurnTerminal(input: RecordTurnTerminalInput, resolveStatus?: ResolveTurnTerminalStatus): { done: true; payload: TurnCompletionEventPayload | undefined } | { done: false; busy: true } {
     this.db.exec('PRAGMA busy_timeout=0;');
+    let primaryError = false;
     try {
       try {
         this.db.exec('BEGIN IMMEDIATE;');
       } catch (error) {
         if (isSqliteBusyError(error)) return { done: false, busy: true };
+        primaryError = true;
         throw error;
       }
       try {
@@ -728,12 +793,13 @@ export class SkillFeedbackStore {
         this.db.exec('COMMIT');
         return { done: true, payload };
       } catch (error) {
-        try { this.db.exec('ROLLBACK;'); } catch { /* already unwound */ }
+        safeRollback(this.db);
         if (isSqliteBusyError(error)) return { done: false, busy: true };
+        primaryError = true;
         throw error;
       }
     } finally {
-      this.db.exec('PRAGMA busy_timeout=5000;');
+      this.restoreBusyTimeout(primaryError);
     }
   }
 
@@ -820,17 +886,53 @@ export class SkillFeedbackStore {
 
   readFeedbackEventsAfter(input: FeedbackEventCursor): SequencedFeedbackEvent[] {
     validateFeedbackEventCursor(input);
-    if (!this.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='feedback_event_stream_insert'").get()) {
-      this.db.exec('BEGIN IMMEDIATE');
-      try {
-        this.db.exec(SQLITE_FEEDBACK_STREAM_SCHEMA);
-        this.db.exec('COMMIT');
-      } catch (error) { this.db.exec('ROLLBACK'); throw error; }
-    }
+    // This runs on the daemon's 2s extension tick. Do NOT reuse the migration
+    // helper's ten blocking retries here: with busy_timeout=5000 a sustained
+    // cross-process write lock would stall the whole event loop for ~50s.
+    // Try the single install transaction with busy_timeout=0 and skip this
+    // tick on contention; the cursor is not advanced, so the next tick re-reads.
+    if (!this.ensureFeedbackEventStream()) return [];
     const rows = this.db.prepare(`SELECT s.sequence,e.payload_json FROM feedback_event_stream s
       JOIN feedback_events e ON e.event_id=s.event_id WHERE s.sequence>? ORDER BY s.sequence LIMIT ?`)
       .all(input.after, input.limit) as Array<{ sequence: number; payload_json: string }>;
     return rows.map(row => ({ sequence: Number(row.sequence), event: JSON.parse(row.payload_json) as FeedbackEventEnvelope }));
+  }
+
+  /**
+   * Lazily create the feedback_event_stream table/trigger with one
+   * non-blocking transaction and an in-lock re-check. Returns false when the
+   * write lock is unavailable this pass (caller retries on its next tick).
+   * Non-busy errors are thrown after rollback and busy_timeout restoration.
+   */
+  private ensureFeedbackEventStream(): boolean {
+    const hasStreamTrigger = () => Boolean(
+      this.db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='feedback_event_stream_insert'").get(),
+    );
+    if (hasStreamTrigger()) return true;
+    let primaryError = false;
+    let busy = false;
+    this.db.exec('PRAGMA busy_timeout=0;');
+    try {
+      try {
+        this.db.exec('BEGIN IMMEDIATE;');
+      } catch (error) {
+        if (isSqliteBusyError(error)) { busy = true; return false; }
+        primaryError = true;
+        throw error;
+      }
+      try {
+        if (!hasStreamTrigger()) this.db.exec(SQLITE_FEEDBACK_STREAM_SCHEMA);
+        this.db.exec('COMMIT;');
+        return true;
+      } catch (error) {
+        safeRollback(this.db);
+        if (isSqliteBusyError(error)) { busy = true; return false; }
+        primaryError = true;
+        throw error;
+      }
+    } finally {
+      this.restoreBusyTimeout(primaryError || busy);
+    }
   }
   findDeliveryById(deliveryId: string): ReturnType<SkillFeedbackStore['mapDelivery']> | undefined {
     const row = this.db.prepare('SELECT * FROM deliveries WHERE delivery_id=?').get(deliveryId) as DeliveryRow | undefined;
@@ -841,21 +943,55 @@ export class SkillFeedbackStore {
       ORDER BY created_at,rowid`).all(appId, chatId, subjectId) as DeliveryRow[]).map(row => this.mapDelivery(row));
   }
 
+  private mapOutboxRow(row: any) {
+    return {
+      outboxId: row.outbox_id,
+      eventId: row.event_id,
+      destinationId: row.destination_id,
+      destination: JSON.parse(row.destination_json) as FrozenWebhookDestination,
+      status: row.status,
+      attempts: row.attempts,
+      nextAttemptAt: row.next_attempt_at,
+      claimToken: row.claim_token ?? undefined,
+      claimedAt: row.claimed_at ?? undefined,
+      lastHttpStatus: row.last_http_status ?? undefined,
+      lastError: row.last_error ?? undefined,
+      event: JSON.parse(row.payload_json) as FeedbackEventEnvelope,
+    };
+  }
+
   listFeedbackOutbox(): Array<any> {
     return (this.db.prepare(`SELECT o.*,e.payload_json FROM feedback_outbox o JOIN feedback_events e ON e.event_id=o.event_id ORDER BY o.created_at,o.outbox_id`).all() as any[])
-      .map(row => ({ outboxId: row.outbox_id, eventId: row.event_id, destinationId: row.destination_id, destination: JSON.parse(row.destination_json) as FrozenWebhookDestination, status: row.status, attempts: row.attempts, nextAttemptAt: row.next_attempt_at, claimToken: row.claim_token ?? undefined, claimedAt: row.claimed_at ?? undefined, lastHttpStatus: row.last_http_status ?? undefined, lastError: row.last_error ?? undefined, event: JSON.parse(row.payload_json) as FeedbackEventEnvelope }));
+      .map(row => this.mapOutboxRow(row));
   }
 
   claimFeedbackOutbox(input: { now: number; limit: number; claimToken: string }): Array<any> {
+    if (
+      !input
+      || !Number.isFinite(input.now)
+      || !Number.isFinite(input.limit)
+      || typeof input.claimToken !== 'string'
+      || !input.claimToken.trim()
+    ) {
+      throw new Error('feedback_outbox_invalid_input');
+    }
+    const limit = Math.max(1, Math.min(Math.trunc(input.limit), 100));
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const ids = (this.db.prepare(`SELECT outbox_id FROM feedback_outbox WHERE status='pending' AND next_attempt_at<=? ORDER BY next_attempt_at,outbox_id LIMIT ?`).all(input.now, Math.max(1, Math.min(input.limit, 100))) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
-      for (const outboxId of ids) this.db.prepare(`UPDATE feedback_outbox SET status='inflight',attempts=attempts+1,claimed_at=?,claim_token=?,last_error=CASE WHEN last_error LIKE 'webhook_outcome_unknown:%' THEN last_error ELSE 'webhook_claimed_before_request' END WHERE outbox_id=? AND status='pending'`).run(input.now, input.claimToken, outboxId);
+      const ids = (this.db.prepare(`SELECT outbox_id FROM feedback_outbox WHERE status='pending' AND next_attempt_at<=? ORDER BY next_attempt_at,outbox_id LIMIT ?`).all(input.now, limit) as Array<{ outbox_id: string }>).map(row => row.outbox_id);
+      if (ids.length === 0) {
+        this.db.exec('COMMIT');
+        return [];
+      }
+      const claimStmt = this.db.prepare(`UPDATE feedback_outbox SET status='inflight',attempts=attempts+1,claimed_at=?,claim_token=?,last_error=CASE WHEN last_error LIKE 'webhook_outcome_unknown:%' THEN last_error ELSE 'webhook_claimed_before_request' END WHERE outbox_id=? AND status='pending'`);
+      for (const outboxId of ids) claimStmt.run(input.now, input.claimToken, outboxId);
+      const placeholders = ids.map(() => '?').join(',');
+      const claimed = (this.db.prepare(`SELECT o.*,e.payload_json FROM feedback_outbox o JOIN feedback_events e ON e.event_id=o.event_id WHERE o.outbox_id IN (${placeholders}) AND o.claim_token=? ORDER BY o.created_at,o.outbox_id`).all(...ids, input.claimToken) as any[])
+        .map(row => this.mapOutboxRow(row));
       this.db.exec('COMMIT');
-      const wanted = new Set(ids);
-      return this.listFeedbackOutbox().filter(row => wanted.has(row.outboxId) && row.claimToken === input.claimToken);
+      return claimed;
     } catch (error) {
-      try { this.db.exec('ROLLBACK'); } catch { /* BEGIN may have failed before a transaction existed */ }
+      safeRollback(this.db);
       throw error;
     }
   }
@@ -888,7 +1024,11 @@ export class SkillFeedbackStore {
   }
 
   rescheduleFeedbackOutbox(outboxId: string, claimToken: string, input: { now: number; nextAttemptAt: number; error: string; httpStatus?: number; permanent?: boolean }): boolean {
-    return this.db.prepare(`UPDATE feedback_outbox SET status=?,next_attempt_at=?,last_error=CASE WHEN last_error LIKE 'webhook_outcome_unknown:%' THEN last_error ELSE ? END,last_http_status=?,claim_token=NULL,claimed_at=NULL WHERE outbox_id=? AND status='inflight' AND claim_token=?`).run(input.permanent ? 'failed' : 'pending', input.nextAttemptAt, input.error.slice(0, 500), input.httpStatus ?? null, outboxId, claimToken).changes === 1;
+    if (!input || !Number.isFinite(input.nextAttemptAt)) {
+      throw new Error('feedback_outbox_invalid_input');
+    }
+    const errorMessage = String(input.error ?? '').slice(0, 500);
+    return this.db.prepare(`UPDATE feedback_outbox SET status=?,next_attempt_at=?,last_error=CASE WHEN last_error LIKE 'webhook_outcome_unknown:%' THEN last_error ELSE ? END,last_http_status=?,claim_token=NULL,claimed_at=NULL WHERE outbox_id=? AND status='inflight' AND claim_token=?`).run(input.permanent ? 'failed' : 'pending', input.nextAttemptAt, errorMessage, input.httpStatus ?? null, outboxId, claimToken).changes === 1;
   }
   tryRescheduleFeedbackOutbox(outboxId: string, claimToken: string, input: { now: number; nextAttemptAt: number; error: string; httpStatus?: number; permanent?: boolean }): { done: true; changed: boolean } | { done: false; busy: true } {
     return this.withNonblockingBusy(
@@ -898,6 +1038,9 @@ export class SkillFeedbackStore {
   }
 
   resetExpiredFeedbackOutboxClaims(now: number, staleAfterMs: number): number {
+    if (!Number.isFinite(now) || !Number.isFinite(staleAfterMs) || staleAfterMs < 0 || !Number.isFinite(now - staleAfterMs)) {
+      throw new Error('feedback_outbox_invalid_input');
+    }
     return Number(this.db.prepare(`UPDATE feedback_outbox SET status='pending',last_error=CASE WHEN last_error LIKE 'webhook_outcome_unknown:%' THEN last_error WHEN last_error='webhook_claimed_before_request' THEN 'webhook_stopped_before_request' ELSE 'webhook_outcome_unknown:' || COALESCE(claim_token,outbox_id) END,claim_token=NULL,claimed_at=NULL WHERE status='inflight' AND claimed_at<=?`).run(now - staleAfterMs).changes);
   }
   tryResetExpiredFeedbackOutboxClaims(now: number, staleAfterMs: number): { done: true; changed: number } | { done: false; busy: true } {
@@ -907,18 +1050,28 @@ export class SkillFeedbackStore {
     );
   }
 
+  private restoreBusyTimeout(suppressError: boolean): void {
+    try {
+      this.db.exec('PRAGMA busy_timeout=5000;');
+    } catch (error) {
+      if (!suppressError) throw error;
+    }
+  }
+
   /** Borrow busy_timeout=0 for one fully synchronous operation. */
   private withNonblockingBusy<T, R>(operation: () => T, success: (value: T) => R): R | { done: false; busy: true } {
     this.db.exec('PRAGMA busy_timeout=0;');
+    let primaryError = false;
     try {
       try {
         return success(operation());
       } catch (error) {
         if (isSqliteBusyError(error)) return { done: false, busy: true };
+        primaryError = true;
         throw error;
       }
     } finally {
-      this.db.exec('PRAGMA busy_timeout=5000;');
+      this.restoreBusyTimeout(primaryError);
     }
   }
 
@@ -1134,7 +1287,7 @@ export class SkillFeedbackStore {
       this.db.exec('COMMIT');
       return { status: previous ? 'revised' : 'accepted', feedback: this.mapFeedback(row) };
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      safeRollback(this.db);
       const duplicate = this.db.prepare('SELECT * FROM feedback_revisions WHERE callback_key=?').get(input.callbackKey) as unknown as FeedbackRow | undefined;
       if (duplicate) {
         if (duplicate.delivery_id !== delivery.deliveryId || duplicate.operator_subject_id !== input.operatorSubjectId) {

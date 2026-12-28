@@ -4830,6 +4830,17 @@ describe('PUT /api/bot-grant-prefs — grantRequestToOwnerDm (申请卡转投 ow
       expect(await off.json()).toMatchObject({ ok: true, grantRequestToOwnerDm: false });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].grantRequestToOwnerDm).toBeUndefined();
 
+      expect(initial.p2pDeniedReply).toBeNull();
+      for (const [sent, stored] of [['请到群里找我', '请到群里找我'], [null, null]] as const) {
+        const saved = await fetch(`${base}/api/bot-grant-prefs`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ p2pDeniedReply: sent }),
+        });
+        expect(await saved.json()).toMatchObject({ ok: true, p2pDeniedReply: stored });
+        expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).p2pDeniedReply).toBe(stored);
+      }
+
       const bogus = await fetch(`${base}/api/bot-grant-prefs`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },

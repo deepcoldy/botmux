@@ -6451,10 +6451,16 @@ export function __resetTerminalMissingDirThrottleForTest(): void {
  * its own fork-time directory check already ran. Exported so the predicate is
  * testable on both runners without mocking the worker pool.
  */
-export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undefined {
+type TerminalWakeDirectoryInspection =
+  | { status: 'recoverable' }
+  | { status: 'missing-working-dir'; dir: string }
+  | { status: 'unsupported' }
+  | { status: 'unavailable' };
+
+function inspectTerminalWakeWorkingDir(ds: DaemonSession): TerminalWakeDirectoryInspection {
   // Mirror the production live-worker predicate used by the fork path
   // (`!killed && connected !== false`); a disconnected worker is not serving.
-  if (ds.worker && !ds.worker.killed && ds.worker.connected !== false) return undefined;
+  if (ds.worker && !ds.worker.killed && ds.worker.connected !== false) return { status: 'recoverable' };
   let dir: string | undefined;
   try {
     dir = getSessionWorkingDir(ds);
@@ -6462,13 +6468,43 @@ export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undef
       dir = resolveColdDefault(ds, getSessionWorkingDir) ?? dir;
     }
   } catch {
-    // Resolution failure (e.g. bot deregistered mid-shutdown) is ignorance, not
-    // a missing directory: fail open to the pre-gate wake path, which has its
-    // own guards and error collapse. Never turn a passive poll into a new error.
-    return undefined;
+    return { status: 'unavailable' };
   }
-  if (dir && !existsSync(dir)) return dir;
-  return undefined;
+  if (dir && !existsSync(dir)) return { status: 'missing-working-dir', dir };
+  return { status: 'recoverable' };
+}
+
+export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undefined {
+  const inspected = inspectTerminalWakeWorkingDir(ds);
+  // The legacy passive-wake gate deliberately fails open on resolution errors;
+  // its caller retains the fork path's own guards and error collapse.
+  return inspected.status === 'missing-working-dir' ? inspected.dir : undefined;
+}
+
+/** Render-only wakeability check: a missing persistent backend cannot be cold
+ * woken, and an adopted session must not cold-create a replacement pane. The
+ * legacy `terminalWakeMissingWorkingDir` gate intentionally keeps its own
+ * narrower fail-open behavior for passive polls. */
+function persistentBackingRecoveryStatus(
+  ds: DaemonSession,
+): 'recoverable' | 'unsupported' | 'unavailable' {
+  if (!getSessionPersistentBackendType(ds)) return 'unsupported';
+  if (!ds.adoptedFrom && !ds.session.adoptedFrom) return 'recoverable';
+  const target = persistentBackendTargetForSession(ds);
+  if (!target) return 'unsupported';
+  const probe = probePersistentBackendTarget(target);
+  if (probe === 'missing') return 'unsupported';
+  if (probe === 'unknown') return 'unavailable';
+  return 'recoverable';
+}
+
+/** Rendering and explicit wake need a stronger contract than the legacy passive
+ * probe: an unresolvable directory or an impossible adopted cold wake must not
+ * produce a button that cannot work. */
+export function terminalWakeRecoveryStatus(ds: DaemonSession): 'recoverable' | 'missing-working-dir' | 'unsupported' | 'unavailable' {
+  const inspected = inspectTerminalWakeWorkingDir(ds);
+  if (inspected.status !== 'recoverable') return inspected.status;
+  return persistentBackingRecoveryStatus(ds);
 }
 
 /**

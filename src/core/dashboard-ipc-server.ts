@@ -79,7 +79,15 @@ import { REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, 
 import { cliReportsStatuslineQuota } from '../services/statusline-snapshot.js';
 import { resumeSuccessMessage } from './resume-result-message.js';
 import { boardErrorStatus, type BoardCliRequest, type DecisionBoardService } from './decision-board/service.js';
-import { StewardHostService, StewardRequestError } from './steward/service.js';
+import { StewardHostService, StewardRequestError, type StewardLocalDaemon } from './steward/service.js';
+import {
+  MESSAGE_ACK_ID_RE,
+  MESSAGE_ACK_UNION_ID_RE,
+  messageAckRegistry,
+  sameAckOwnerIdentity,
+  type AckOwnerIdentity,
+  type MessageAckView,
+} from './steward/message-ack.js';
 import {
   SUPERAGENT_EXTERNAL_INBOUND_ROUTE,
   SUPERAGENT_IPC_MAX_BYTES,
@@ -532,7 +540,9 @@ import {
   claimOwnerlessProjectSource,
   getProjectAttachmentSource,
   localClaimOwnerlessProjectSource,
+  localConsumeOwnerlessProjectSourceClaim,
   localProjectAttachmentSource,
+  localRollbackOwnerlessProjectSourceClaim,
   projectHumanCallerKey,
   projectSessionOwnerKey,
   projectWorkstreamAttachments,
@@ -551,6 +561,7 @@ import { readProjectAttachmentRecord } from '../services/project-workstream-atta
 import { deriveImportWorkstreamTitle } from '../im/lark/project-import-card.js';
 import {
   configureProjectImportCardHostHooks,
+  isProjectImportClaimAuthorityValid,
   publishOrRefreshProjectImportCard,
   refreshProjectImportCardOnRename,
   refreshProjectImportCardsForChat,
@@ -903,6 +914,7 @@ import {
   type DashboardRowOptions,
   setBotName as setRowsBotName,
   getBotName,
+  liveTraexHomeForDaemonSession,
   type SessionRow,
 } from './dashboard-rows.js';
 import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
@@ -1020,7 +1032,7 @@ import {
   ownerReadDelegationAuditLine,
   type OwnerReadTurnIdentity,
 } from './owner-read-delegation.js';
-import { readBotAdminUnions } from '../services/bot-admin-unions-store.js';
+import { adminListFingerprint, adminOwnerConfigFingerprint, readBotAdminUnions } from '../services/bot-admin-unions-store.js';
 import { capabilityOfTool, bytecloudBrokerEnabled } from './identity-policy.js';
 import { BYTEDCLI_EXEC_ROUTE } from '../cli/bytedcli-exec-protocol.js';
 import { resolveProtectedExecutionPeer } from './bytedcli-protected-loopback.js';
@@ -6237,6 +6249,32 @@ ipcRoute('POST', '/api/project-workstream/source', async (req, res) => {
     : jsonRes(res, 404, { ok: false, error: 'source_session_unavailable' });
 });
 
+/** A source-owning peer revalidates a card click on the coordinator immediately
+ * before committing an ownerless claim. The opaque snapshot never grants new
+ * authority: it must exactly match the coordinator's freshly rebuilt state. */
+ipcRoute('POST', '/api/project-workstream/claim-authority', async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<Record<string, unknown>>(req, 8192).catch(() => undefined);
+  if (!body || body.claimantLarkAppId !== cachedLarkAppId
+    || typeof body.sourceLarkAppId !== 'string' || typeof body.sourceSessionId !== 'string'
+    || typeof body.chatId !== 'string' || typeof body.rootMessageId !== 'string'
+    || typeof body.claimantUnionId !== 'string' || typeof body.claimantOpenId !== 'string'
+    || typeof body.claimAuthoritySnapshot !== 'string' || body.via !== 'topic_card_confirm'
+    || (body.expectedRouteRevision !== undefined && (!Number.isSafeInteger(body.expectedRouteRevision) || Number(body.expectedRouteRevision) < 1))) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_workstream_claim_authority' });
+  }
+  const valid = isProjectImportClaimAuthorityValid({
+    dataDir: config.session.dataDir,
+    coordinatorAppId: body.claimantLarkAppId,
+    chatId: body.chatId,
+    sourceLarkAppId: body.sourceLarkAppId,
+    operatorOpenId: body.claimantOpenId,
+    operatorUnionId: body.claimantUnionId,
+    claimAuthoritySnapshot: body.claimAuthoritySnapshot,
+  });
+  return jsonRes(res, 200, { ok: true, valid });
+});
+
 ipcRoute('POST', '/api/project-workstream/claim-source', async (req, res) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   const body = await readJsonBody<Record<string, unknown>>(req, 8192).catch(() => undefined);
@@ -6245,12 +6283,51 @@ ipcRoute('POST', '/api/project-workstream/claim-source', async (req, res) => {
     || typeof body.claimantUnionId !== 'string' || typeof body.claimantLarkAppId !== 'string'
     || typeof body.claimantOpenId !== 'string'
     || (body.via !== 'human_turn_attach' && body.via !== 'topic_card_confirm')
+    || (body.claimAuthoritySnapshot !== undefined && (typeof body.claimAuthoritySnapshot !== 'string'
+      || !body.claimAuthoritySnapshot || body.claimAuthoritySnapshot.length > 4096))
+    || (body.claimId !== undefined && (typeof body.claimId !== 'string' || !/^[a-f0-9-]{36}$/u.test(body.claimId)))
     || (body.expectedRouteRevision !== undefined && (!Number.isSafeInteger(body.expectedRouteRevision) || Number(body.expectedRouteRevision) < 1))) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_workstream_source' });
   }
   const result = await localClaimOwnerlessProjectSource(body as unknown as ClaimOwnerlessProjectSourceInput);
   if (!result) return jsonRes(res, 404, { ok: false, error: 'source_session_unavailable' });
   return jsonRes(res, result.ok ? 200 : isProjectWorkstreamForbiddenError(result.error) ? 403 : 400, result);
+});
+
+ipcRoute('POST', '/api/project-workstream/rollback-claim', async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<Record<string, unknown>>(req, 8192).catch(() => undefined);
+  if (!body || body.sourceLarkAppId !== cachedLarkAppId || typeof body.sourceSessionId !== 'string'
+    || typeof body.chatId !== 'string' || typeof body.rootMessageId !== 'string'
+    || typeof body.claimantUnionId !== 'string' || typeof body.claimantLarkAppId !== 'string'
+    || typeof body.claimantOpenId !== 'string' || body.via !== 'topic_card_confirm'
+    || typeof body.claimId !== 'string' || !/^[a-f0-9-]{36}$/u.test(body.claimId)
+    || (body.expectedRouteRevision !== undefined && (!Number.isSafeInteger(body.expectedRouteRevision) || Number(body.expectedRouteRevision) < 1))) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_workstream_source' });
+  }
+  const result = await localRollbackOwnerlessProjectSourceClaim(
+    body as unknown as ClaimOwnerlessProjectSourceInput & { claimId: string },
+  );
+  if (!result) return jsonRes(res, 404, { ok: false, error: 'source_session_unavailable' });
+  return jsonRes(res, result.ok ? 200 : 409, result);
+});
+
+ipcRoute('POST', '/api/project-workstream/consume-claim', async (req, res) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  const body = await readJsonBody<Record<string, unknown>>(req, 8192).catch(() => undefined);
+  if (!body || body.sourceLarkAppId !== cachedLarkAppId || typeof body.sourceSessionId !== 'string'
+    || typeof body.chatId !== 'string' || typeof body.rootMessageId !== 'string'
+    || typeof body.claimantUnionId !== 'string' || typeof body.claimantLarkAppId !== 'string'
+    || typeof body.claimantOpenId !== 'string' || body.via !== 'topic_card_confirm'
+    || typeof body.claimId !== 'string' || !/^[a-f0-9-]{36}$/u.test(body.claimId)
+    || (body.expectedRouteRevision !== undefined && (!Number.isSafeInteger(body.expectedRouteRevision) || Number(body.expectedRouteRevision) < 1))) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_workstream_source' });
+  }
+  const result = await localConsumeOwnerlessProjectSourceClaim(
+    body as unknown as ClaimOwnerlessProjectSourceInput & { claimId: string },
+  );
+  if (!result) return jsonRes(res, 404, { ok: false, error: 'source_session_unavailable' });
+  return jsonRes(res, result.ok ? 200 : 409, result);
 });
 
 ipcRoute('POST', '/api/sessions/:sessionId/project-workstream', async (req, res, params) => {
@@ -7783,7 +7860,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (!managedConfig) return { ok: false, reason: 'profile_not_configured' };
     try {
       syncHostedOAuthTransport(managedConfig);
-      const adminSnapshot = readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers);
+      const adminSnapshot = readBotAdminUnions(config.session.dataDir, managedAppId, managedConfig.allowedUsers, {
+        ownerConfig: managedConfig,
+      });
       const rawAllowedUsers = managedConfig.allowedUsers ?? [];
       const explicitOpenId = managedConfig.ownerOpenId;
       const explicitUnionId = managedConfig.ownerUnionId;
@@ -10094,7 +10173,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/project', async (req, res, params) =>
       await refreshProjectImportCardsForChat({
         coordinatorAppId: ds.larkAppId,
         chatId: ds.chatId,
-      }).catch(() => undefined);
+      }, undefined, { drain: true }).catch(() => undefined);
     }
     return jsonRes(res, 200, { ok: true, project });
   } catch (error) {
@@ -11333,6 +11412,16 @@ function findSessionRecord(sessionId: string): Session | undefined {
   return findActiveBySessionId(sessionId)?.session ?? sessionStore.getSession(sessionId);
 }
 
+function insightSessionLaunchFields(session: Pick<Session, 'sessionId' | 'backendType'>): Pick<Session, 'backendType'> & { traeHome?: string } {
+  const active = findActiveBySessionId(session.sessionId);
+  const backendType = active?.initConfig?.backendType ?? session.backendType;
+  const traeHome = active ? liveTraexHomeForDaemonSession(active) : undefined;
+  return {
+    ...(backendType ? { backendType } : {}),
+    ...(traeHome ? { traeHome } : {}),
+  };
+}
+
 /** True when a session-bound IPC route must NOT touch Feishu: the owning bot is
  *  core-only (apiOnly) OR the session is an HTTP virtual chat. Central guard for
  *  every session-write route (chat-rename / write-link-card / resume-notice /
@@ -12272,7 +12361,9 @@ setSessionHistoryLiveObserver(observation => {
 });
 
 const sessionHistoryRouteDeps: SessionHistoryRouteDeps = {
-  readLocalHistory: (session, params) => readLocalSessionHistory(session, params, config.session.dataDir),
+  readLocalHistory: (session, params) => readLocalSessionHistory({
+    ...session, ...insightSessionLaunchFields(session),
+  }, params, config.session.dataDir),
   findSessionRecord: sessionId => findSessionRecord(sessionId),
   resolveAppId: session => session.larkAppId || cachedLarkAppId || undefined,
   isTransportEnabled: (session, appId) => {
@@ -12437,6 +12528,119 @@ async function readStewardLocalMessages(
   }
 }
 
+/**
+ * 本机某个 bot daemon 的 owner 身份（跨 app 只比 union_id；ou_ 仅同 app 可比）。
+ * 小 TTL 缓存避免多 daemon 扇出时每轮同步读 admin-unions 文件。
+ */
+const stewardOwnerIdentityCache = new Map<string, { at: number; generation: string; value: AckOwnerIdentity }>();
+const STEWARD_OWNER_IDENTITY_TTL_MS = 5_000;
+function readStewardDaemonOwnerIdentity(appId: string): AckOwnerIdentity | undefined {
+  const now = Date.now();
+  try {
+    // Each daemon registers only its selected BOTMUX_BOT_INDEX. Peer identity
+    // therefore comes from the shared raw config plus that peer's published
+    // union snapshot; getBot/getOwnerOpenId remain live-registry reads for the
+    // current app only. A peer open_id would not be comparable cross-app anyway.
+    const current = appId === cachedLarkAppId;
+    const bot = current
+      ? getBot(appId).config
+      : loadBotConfigsCached().find(candidate => candidate.larkAppId === appId);
+    if (!bot) return undefined;
+    const openId = current ? getOwnerOpenId(appId) : undefined;
+    // TTL must never span an owner generation. In particular, a warm cache from
+    // owner A must not authenticate a request immediately after switching to B.
+    const generation = JSON.stringify([
+      adminListFingerprint(bot.allowedUsers ?? []),
+      adminOwnerConfigFingerprint(bot),
+      current ? openId ?? null : 'peer',
+    ]);
+    const cached = stewardOwnerIdentityCache.get(appId);
+    if (cached && cached.generation === generation && now - cached.at < STEWARD_OWNER_IDENTITY_TTL_MS) {
+      return cached.value;
+    }
+    const unionId = readBotAdminUnions(config.session.dataDir, appId, bot.allowedUsers, {
+      ownerConfig: bot,
+      currentOwnerOpenId: openId,
+      requireCurrentOwnerOpenId: current,
+    })?.owner;
+    const value: AckOwnerIdentity = {
+      appId,
+      ...(openId ? { openId } : {}),
+      ...(unionId ? { unionId } : {}),
+    };
+    stewardOwnerIdentityCache.set(appId, { at: now, generation, value });
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 同机在线 daemon 及其会话所在 chatId（离线库快照，不额外打 peer IPC）。 */
+async function listStewardLocalDaemons(): Promise<StewardLocalDaemon[]> {
+  const dataDir = config.session.dataDir;
+  const daemons = listOnlineDaemons(dataDir);
+  const chatsByApp = new Map<string, Set<string>>();
+  try {
+    const snapshot = sessionStore.loadAllSessionsSnapshot({
+      dataDir,
+      fallbackAppId: cachedLarkAppId || undefined,
+    });
+    for (const session of snapshot.values()) {
+      if (!session.larkAppId || !session.chatId) continue;
+      let chats = chatsByApp.get(session.larkAppId);
+      if (!chats) {
+        chats = new Set<string>();
+        chatsByApp.set(session.larkAppId, chats);
+      }
+      chats.add(session.chatId);
+    }
+  } catch {
+    // 会话快照只是 chatId 优先定位的提示；发现 daemon 本身不依赖它。
+  }
+  return daemons.map(daemon => ({
+    botAppId: daemon.larkAppId,
+    ipcPort: daemon.ipcPort,
+    ...(daemon.botName ? { botName: daemon.botName } : {}),
+    chatIds: [...(chatsByApp.get(daemon.larkAppId) ?? [])],
+  }));
+}
+
+/**
+ * 读单个 daemon 的回执。任何失败/身份不符都按未命中处理，绝不影响发送成功结论。
+ *
+ * 同进程（管家自身也是目标 bot）直接读内存单例：HTTP 自证的 callerAppId/ou_
+ * 无法被外层机器共享 HMAC 证明，不能用于同 app 判定。跨进程只携带 union_id
+ * （跨 app 唯一稳定的 owner 证据）。
+ */
+async function queryStewardDaemonMessageAck(
+  daemon: StewardLocalDaemon,
+  messageId: string,
+  claim: AckOwnerIdentity,
+): Promise<{ found: boolean; record?: MessageAckView }> {
+  if (daemon.botAppId === cachedLarkAppId) {
+    const ack = messageAckRegistry.get(messageId);
+    return ack ? { found: true, record: ack } : { found: false };
+  }
+  if (!claim.unionId) return { found: false };
+  const params = new URLSearchParams();
+  params.set('messageId', messageId);
+  params.set('ownerUnionId', claim.unionId);
+  const response = await fetchDaemonIpc(
+    daemon.ipcPort,
+    `/api/steward/message-ack?${params.toString()}`,
+    { signal: AbortSignal.timeout(2_500) },
+  );
+  if (!response.ok) return { found: false };
+  const body = await readStewardDaemonJson(response) as {
+    ok?: boolean; botAppId?: string; ack?: unknown;
+  };
+  if (!body || body.ok !== true || body.botAppId !== daemon.botAppId
+    || !body.ack || typeof body.ack !== 'object') {
+    return { found: false };
+  }
+  return { found: true, record: body.ack as MessageAckView };
+}
+
 function readStewardPlatformBinding(): ReturnType<typeof readPlatformBinding> {
   try {
     const bot = cachedLarkAppId ? getBot(cachedLarkAppId).config : undefined;
@@ -12456,13 +12660,18 @@ function productionStewardHostService(): StewardHostService {
       try {
         const bot = getBot(cachedLarkAppId).config;
         const openId = getOwnerOpenId(cachedLarkAppId);
-        const unionId = readBotAdminUnions(config.session.dataDir, cachedLarkAppId, bot.allowedUsers)?.owner;
+        const unionId = readBotAdminUnions(config.session.dataDir, cachedLarkAppId, bot.allowedUsers, {
+          ownerConfig: bot, currentOwnerOpenId: openId, requireCurrentOwnerOpenId: true,
+        })?.owner;
         return openId || unionId ? { ...(openId ? { openId } : {}), ...(unionId ? { unionId } : {}) } : undefined;
       } catch { return undefined; }
     },
     localMachineId: () => readStewardPlatformBinding()?.machineId,
     listLocalSessions: listStewardLocalSessions,
     readLocalSessionMessages: readStewardLocalMessages,
+    listLocalDaemons: listStewardLocalDaemons,
+    readDaemonOwner: readStewardDaemonOwnerIdentity,
+    queryDaemonAck: queryStewardDaemonMessageAck,
     platformCredentialsUrl: () => platformCredentialsUrl({ binding: readStewardPlatformBinding() }),
     platform: {
       sessions: filter => readPlatformOwnerSessions(filter, { binding: readStewardPlatformBinding() }),
@@ -12545,6 +12754,36 @@ ipcRoute('POST', '/api/sessions/:sessionId/steward', async (req, res, params) =>
     req.off('aborted', abortRequest);
     res.off('close', responseClosed);
   }
+});
+
+/**
+ * 管家 send-as-owner 的同机消费回执只读查询。
+ *
+ * 外层 trusted-host HMAC 证明「同机持有 dashboard secret」；handler 内再做同
+ * owner 边界：跨 app 只接受 union_id（ou_ 是 app-scoped，而 query 里的
+ * callerAppId 无法被共享 HMAC 认证，不能作为同 app 证据）。管家查自身 daemon
+ * 走进程内单例，不经本端点。回执只含 ID/状态/阶段码，无正文与隐私字段。
+ */
+ipcRoute('GET', '/api/steward/message-ack', async (req, res) => {
+  if (!cachedLarkAppId) return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  const messageId = url.searchParams.get('messageId') ?? '';
+  if (!MESSAGE_ACK_ID_RE.test(messageId)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_message_id' });
+  }
+  const unionId = url.searchParams.get('ownerUnionId') ?? '';
+  if (!unionId) {
+    return jsonRes(res, 403, { ok: false, error: 'owner_claim_required' });
+  }
+  if (!MESSAGE_ACK_UNION_ID_RE.test(unionId)) {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_owner_union_id' });
+  }
+  const local = readStewardDaemonOwnerIdentity(cachedLarkAppId);
+  if (!local?.unionId || !sameAckOwnerIdentity(local, { unionId })) {
+    return jsonRes(res, 403, { ok: false, error: 'owner_mismatch' });
+  }
+  const ack = messageAckRegistry.get(messageId);
+  return jsonRes(res, 200, { ok: true, botAppId: cachedLarkAppId, ack: ack ?? null });
 });
 
 ipcRoute('POST', '/api/sessions/:sessionId/duty-publication', async (req, res, params) => {
@@ -13162,6 +13401,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/insight', (req, res, params) => {
       cliSessionId: session.cliSessionId,
       cwd: session.workingDir,
       larkAppId: session.larkAppId,
+      ...insightSessionLaunchFields(session),
     }, {
       offset,
       limit,
@@ -13181,6 +13421,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/insight', (req, res, params) => {
       cliSessionId: session.cliSessionId,
       cwd: session.workingDir,
       larkAppId: session.larkAppId,
+      ...insightSessionLaunchFields(session),
     }, { detail });
     jsonRes(res, 200, { ok: true, report });
   } catch (err: any) {
@@ -13201,6 +13442,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/insight/turn/:turnIndex', (req, res, p
       cliSessionId: session.cliSessionId,
       cwd: session.workingDir,
       larkAppId: session.larkAppId,
+      ...insightSessionLaunchFields(session),
     }, parseInt(params.turnIndex, 10) || 0, { offset, limit });
     jsonRes(res, 200, { ok: true, turn });
   } catch (err: any) {
@@ -13226,6 +13468,8 @@ ipcRoute('GET', '/api/insights/summary', async (req, res) => {
       title: row.title,
       botName: row.botName,
       larkAppId: row.larkAppId,
+      ...(session ? insightSessionLaunchFields(session) : {}),
+      ...(row.traeHome ? { traeHome: row.traeHome } : {}),
       status: row.status,
       lastMessageAt: row.lastMessageAt,
     };
@@ -17714,6 +17958,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     autoGrantRequestCards: grantPrefs.autoGrantRequestCards,
     p2pOpen: grantPrefs.p2pOpen,
     grantRequestToOwnerDm: grantPrefs.grantRequestToOwnerDm,
+    p2pDeniedReply: grantPrefs.p2pDeniedReply,
     trustSameOwnerBots: grantPrefs.trustSameOwnerBots,
     grantDelegateBots: grantPrefs.grantDelegateBots,
     allowArbitraryMention: grantPrefs.allowArbitraryMention,
@@ -18293,6 +18538,7 @@ ipcRoute('PUT', '/api/bot-summary-range', requireBoundBot(async (req, res) => {
 //   • autoGrantRequestCards: boolean       — 未授权 @ 被挡住时是否发 grant 申请卡
 //   • p2pOpen: boolean                     — 私聊对话全开（talk-only；管理权仍只认 allowedUsers）
 //   • grantRequestToOwnerDm: boolean       — 无管理员可点卡时申请卡转投 owner 私聊
+//   • p2pDeniedReply: string|null          — 没有对话权限的人私聊时回的一句话（null/空白 = 静默）
 //   • messageQuotaDefaultLimit: number|null — 授权卡访客额度覆盖（null = 卡片内置 3 条）；Oncall 恒不限额、不读它
 //   • grantDefaultDurationMs: number|null   — 新授权默认有限时长（null = 产品默认 1 小时）
 //   • trustSameOwnerBots: boolean          — 信任同一 owner 的同机 Bot（管理命令 + 点名授权）
@@ -18310,6 +18556,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     autoGrantRequestCards?: unknown;
     p2pOpen?: unknown;
     grantRequestToOwnerDm?: unknown;
+    p2pDeniedReply?: unknown;
     messageQuotaDefaultLimit?: unknown;
     grantDefaultDurationMs?: unknown;
     trustSameOwnerBots?: unknown;
@@ -18325,6 +18572,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
     autoGrantRequestCards?: boolean;
     p2pOpen?: boolean;
     grantRequestToOwnerDm?: boolean;
+    p2pDeniedReply?: string | null;
     messageQuotaDefaultLimit?: number | null;
     grantDefaultDurationMs?: number | null;
     trustSameOwnerBots?: boolean;
@@ -18338,6 +18586,7 @@ ipcRoute('PUT', '/api/bot-grant-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.autoGrantRequestCards === 'boolean') patch.autoGrantRequestCards = body.autoGrantRequestCards;
   if (typeof body.p2pOpen === 'boolean') patch.p2pOpen = body.p2pOpen;
   if (typeof body.grantRequestToOwnerDm === 'boolean') patch.grantRequestToOwnerDm = body.grantRequestToOwnerDm;
+  if (body.p2pDeniedReply === null || typeof body.p2pDeniedReply === 'string') patch.p2pDeniedReply = body.p2pDeniedReply;
   if (typeof body.trustSameOwnerBots === 'boolean') patch.trustSameOwnerBots = body.trustSameOwnerBots;
   if (typeof body.allowArbitraryMention === 'boolean') patch.allowArbitraryMention = body.allowArbitraryMention;
   if (typeof body.scheduleCreateByTalkers === 'boolean') patch.scheduleCreateByTalkers = body.scheduleCreateByTalkers;

@@ -17,6 +17,9 @@
  * Run:  bun run vitest run --project unit test/terminal-cold-wake.test.ts
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import type { SessionProbe } from '../src/adapters/backend/types.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -67,7 +70,7 @@ vi.mock('../src/core/worker-pool.js', async (importOriginal) => ({
   }),
 }));
 
-const { ensureTerminalWorkerPort } = await import('../src/core/session-manager.js');
+const { ensureTerminalWorkerPort, terminalWakeMissingWorkingDir, terminalWakeRecoveryStatus } = await import('../src/core/session-manager.js');
 
 function makeDs(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return {
@@ -89,6 +92,57 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('terminalWakeMissingWorkingDir — fresh recovery check', () => {
+  it('observes a worktree being removed without changing the session or directory', () => {
+    const root = mkdtempSync(join(tmpdir(), 'terminal-recovery-check-'));
+    const worktree = join(root, 'worktree');
+    mkdirSync(worktree);
+    const ds = makeDs({ workingDir: worktree });
+    try {
+      expect(terminalWakeMissingWorkingDir(ds)).toBeUndefined();
+      expect(terminalWakeRecoveryStatus(ds)).toBe('recoverable');
+      rmSync(worktree, { recursive: true });
+      expect(terminalWakeMissingWorkingDir(ds)).toBe(worktree);
+      expect(terminalWakeRecoveryStatus(ds)).toBe('missing-working-dir');
+      expect(ds.workingDir).toBe(worktree);
+      expect(ds.session.workingDir).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed for an explicit recovery check when directory resolution throws', () => {
+    const ds = makeDs();
+    Object.defineProperty(ds, 'workingDir', { get: () => { throw new Error('directory lookup failed'); } });
+    expect(terminalWakeRecoveryStatus(ds)).toBe('unavailable');
+    // Keep the legacy passive-wake gate fail-open; only the new page/POST
+    // contract converts this ignorance into a non-actionable status.
+    expect(terminalWakeMissingWorkingDir(ds)).toBeUndefined();
+  });
+
+  it('marks a backend without a persistent target unsupported for cold wake', () => {
+    state.backendType = undefined;
+    const existing = mkdtempSync(join(tmpdir(), 'terminal-no-backend-'));
+    const ds = makeDs({ workingDir: existing });
+    expect(terminalWakeRecoveryStatus(ds)).toBe('unsupported');
+
+    const root = mkdtempSync(join(tmpdir(), 'terminal-no-backend-missing-'));
+    const worktree = join(root, 'worktree');
+    mkdirSync(worktree);
+    rmSync(worktree, { recursive: true });
+    const missingDs = makeDs({ workingDir: worktree });
+    try {
+      // The passive legacy gate still reports the missing directory even
+      // though the stronger page/POST contract hides the wake button.
+      expect(terminalWakeMissingWorkingDir(missingDs)).toBe(worktree);
+      expect(terminalWakeRecoveryStatus(missingDs)).toBe('missing-working-dir');
+    } finally {
+      rmSync(existing, { recursive: true, force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('ensureTerminalWorkerPort — pane probe', () => {
@@ -171,6 +225,16 @@ describe('ensureTerminalWorkerPort — adopted sessions never cold-wake', () => 
     const ds = makeDs({ adoptedFrom: adopted });
     expect(await ensureTerminalWorkerPort(ds)).toBe(47_111);
     expect(state.forkCalls.length).toBe(1);
+  });
+
+  it.each<[SessionProbe, 'unsupported' | 'unavailable' | 'recoverable']>([
+    ['missing', 'unsupported'],
+    ['unknown', 'unavailable'],
+    ['exists', 'recoverable'],
+  ])('recovery status for adopted backing probe=%s is %s', (probe, expected) => {
+    state.probe = probe;
+    const ds = makeDs({ adoptedFrom: adopted });
+    expect(terminalWakeRecoveryStatus(ds)).toBe(expected);
   });
 });
 
