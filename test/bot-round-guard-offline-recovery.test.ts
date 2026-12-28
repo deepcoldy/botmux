@@ -1294,11 +1294,24 @@ describe('Offline co-hosted peer automatic recovery & live re-verification (two-
       text: 'admin interjection on A', mentionBot: false, settleMs: 80,
     });
 
-    // Restart B -> wait for all 5 expected intact controls to replay!
+    // Restart B -> wait for all 5 expected intact controls to replay.
+    // Wait for the EXACT expected IDs (not a bare count>=5), because startup
+    // replay is sequential and the five controls span chats/topics; under
+    // hosted-runner load a count threshold can resolve before the last row
+    // (e.g. the oc_hr2 control) is replayed.
+    const expectedReplayIds = [
+      'om_hr_t2_toB_2',
+      'om_hr_c2_toB_2',
+      'om_hr_main_toB_2',
+      'om_hr_cb_toB_2',
+      'om_hr_unauth_toB_2',
+    ];
     const procB2 = await spawnB();
     const stB2 = await waitFor(
       () => procB2.rpc('get_state', { chatId: 'oc_hr1', rootId: 'om_t1', peerKey: 'ou_a_in_b' }),
-      s => s.processedDeliveries.length >= 5,
+      s => expectedReplayIds.every(id =>
+        (s.processedDeliveries ?? []).some((d: any) => d.messageId === id)),
+      30_000,
     );
     const replayedIds = stB2.processedDeliveries.map((d: any) => d.messageId);
     // Target (oc_hr1, om_t1, A <-> B) MUST have 0 replays and reset bucket!
