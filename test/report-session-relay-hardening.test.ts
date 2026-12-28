@@ -866,7 +866,7 @@ describe('sameReportProvenance strictness', () => {
 });
 
 describe('report-session-relay payload size cap, field normalization, and retry reliability', () => {
-  it('enforces REPORT_SESSION_RELAY_MAX_BYTES in verifyReportRelaySource and prepareAutomaticDispatchReport', () => {
+  it('enforces the byte cap on the HTTP report source while keeping internal automatic reports', () => {
     const registry = makeRegistry();
     const exactContent = 'x'.repeat(REPORT_SESSION_RELAY_MAX_BYTES);
     const overContent = `${exactContent}y`;
@@ -892,6 +892,9 @@ describe('report-session-relay payload size cap, field normalization, and retry 
         bindingSecret: BINDING_SECRET,
       })).toEqual({ ok: false, status: 413, error: 'report_content_too_large' });
 
+      // The zero-injection sink is host-internal and predates the HTTP body
+      // limit; large finals must still reach the orchestrator instead of being
+      // dropped before delivery.
       expect(prepareAutomaticDispatchReport({
         registry,
         bindingSecret: BINDING_SECRET,
@@ -899,7 +902,7 @@ describe('report-session-relay payload size cap, field normalization, and retry 
         sourceSessionId: 'session-source',
         sourceLarkAppId: 'cli_source',
         content,
-      })).toBeUndefined();
+      })).toMatchObject({ ok: true });
     }
 
     expect(prepareAutomaticDispatchReport({

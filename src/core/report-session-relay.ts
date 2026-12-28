@@ -153,8 +153,11 @@ export function prepareAutomaticDispatchReport(input: {
   sourceRouteRevision?: number;
   content: string;
 }): Extract<ReportSessionRelayDecision, { ok: true }> | undefined {
-  if (!input.dispatchRoot || typeof input.content !== 'string' || !input.content.trim()
-    || Buffer.byteLength(input.content, 'utf8') > REPORT_SESSION_RELAY_MAX_BYTES) return undefined;
+  // This is the daemon's internal zero-injection sink, not the untrusted HTTP
+  // route. The route already enforces REPORT_SESSION_RELAY_MAX_BYTES; applying
+  // that cap here would silently discard large final answers that the host can
+  // still deliver through /api/trigger.
+  if (!input.dispatchRoot || typeof input.content !== 'string' || !input.content.trim()) return undefined;
   if (!isPlainRecord(ownRecordValue(input.registry, input.dispatchRoot))) return undefined;
   const resolved = resolveVerifiedDispatchReportTarget({ registry: input.registry,
     secret: input.bindingSecret, dispatchRoot: input.dispatchRoot });
