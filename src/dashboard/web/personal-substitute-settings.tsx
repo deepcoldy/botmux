@@ -33,6 +33,7 @@ export interface PersonalSubstituteBotOption {
   legacyReplyAsOwner: boolean;
   readOnlySupported: boolean;
   guestLaunchSupported?: boolean;
+  sandbox?: string | boolean;
   ownerGroupFollow: { enabled: boolean };
   defaultOwnerTarget?: SubstituteTarget;
 }
@@ -130,6 +131,7 @@ function parseBotOptions(raw: unknown): PersonalSubstituteBotOption[] {
       legacyReplyAsOwner: source.legacyReplyAsOwner === true,
       readOnlySupported: source.readOnlySupported === true,
       ...(typeof source.guestLaunchSupported === 'boolean' ? { guestLaunchSupported: source.guestLaunchSupported } : {}),
+      ...(typeof source.sandbox === 'string' || typeof source.sandbox === 'boolean' ? { sandbox: source.sandbox } : {}),
       ownerGroupFollow: {
         enabled: !!source.ownerGroupFollow
           && typeof source.ownerGroupFollow === 'object'
@@ -756,6 +758,8 @@ export function PersonalSubstituteSettingsEditor(props: {
               ? 'uniqueOwner'
             : candidate.enabled && !hasMatchableTarget
               ? 'targets'
+              : candidate.enabled && candidate.tieredAccessEnabled && selectedBot?.sandbox === 'readonly'
+                ? 'tieredReadonlySandbox'
               : candidate.enabled && candidate.tieredAccessEnabled && unavailable
                 ? 'guestLaunch'
               : candidate.enabled && !candidate.tieredAccessEnabled && candidate.readOnlyTools !== false && selectedBot?.readOnlySupported === false
@@ -1845,6 +1849,7 @@ export function PersonalSubstituteSettingsEditor(props: {
 
       <div className="personal-substitute-validation" data-testid="personal-substitute-validation" data-validation={validation ?? 'valid'} aria-live="polite">
         {validation === 'uniqueOwner' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_unique_owner_required')}</p>}
+        {validation === 'tieredReadonlySandbox' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_tiered_readonly_sandbox_unsupported')}</p>}
         {validation === 'guestLaunch' && <p className="hint-warn-inline">{tr('settings.guestCapability.launch')}</p>}
         {validation === 'presence' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePresenceInvalid', { max: PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES })}</p> : null}
         {validation === 'openIds' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOpenIdsInvalid')}</p> : null}

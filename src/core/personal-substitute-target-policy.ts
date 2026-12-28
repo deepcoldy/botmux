@@ -33,6 +33,11 @@ export function validatePersonalSubstituteTargetBot(
     if (personal.tieredAccessEnabled && !boundOwner(targets)) {
       return { ok: false, error: 'personalSubstitute_unique_owner_required' };
     }
+    // Bot-level read-only and tiered approvals have independent trust models.
+    // Refuse the combination until owner lanes and guest write semantics are unified.
+    if (personal.tieredAccessEnabled && bot.sandbox === 'readonly') {
+      return { ok: false, error: 'personalSubstitute_tiered_readonly_sandbox_unsupported' };
+    }
     // Tiered guest finals are delivered by GuestWorkflow's own outbox.
     if (personal.tieredAccessEnabled) return supportsGuestLaunch(bot) ? { ok: true }
       : { ok: false, error: 'personalSubstitute_guest_launch_unsupported' };

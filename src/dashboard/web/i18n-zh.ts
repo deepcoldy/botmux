@@ -2987,6 +2987,7 @@ export const zh = {
   'settings.personalSubstitutePluginAuthenticated': '账号已登录',
   'settings.personalSubstitutePluginUnauthenticated': '账号未登录',
   'settings.saveError.personalSubstitute_unique_owner_required': '主客分权只允许绑定一位主人。请使用这台机器人所属应用的 Open ID。',
+  'settings.saveError.personalSubstitute_tiered_readonly_sandbox_unsupported': '主客分权暂不能与 Bot 的「只读工具」模式同时启用。请先关闭其中一项；完整共存策略尚未支持。',
   'settings.saveError.personalSubstitute_guest_launch_unsupported': '当前入口或启动配置无法隔离客态。请检查所选模型、登录方式和本地启动配置。',
   'settings.saveError.personalSubstitute_confirm_access_expansion': '保存会放宽访客权限。请核对只读设置并确认后重新保存。',
   'settings.saveError.personalSubstitute_platform_unbound': '请先绑定中心化平台并配置机器凭据。',

@@ -1946,6 +1946,7 @@ interface ResolvedDashboardSettings {
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
       guestLaunchSupported: boolean;
+      sandbox: BotConfig['sandbox'];
       ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
       defaultOwnerTarget?: SubstituteTarget;
@@ -2170,6 +2171,7 @@ function personalSubstituteBotOptions(
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
       guestLaunchSupported: supportsGuestLaunch(bot),
+      sandbox: bot.sandbox,
       ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
     };

@@ -75,7 +75,7 @@ export function supportsGuestLaunch(bot: BotConfig) {
   return !(guestProfile(bot.cliId).strategy === 'unsupported' || !bot.model?.trim() || bot.apiOnly || bot.codexInstancePool || bot.existingAppServer
       || bot.remoteRunner || bot.wrapperCli || bot.cliLaunchMode || bot.credentialsSourceDir
       || bot.codexProfile || bot.triggerUserAuth?.enabled || bot.sandboxNetwork === false || bot.sandboxNetworkPolicy
-      || bot.sandbox === 'scratch' || bot.sandbox === 'oncall' || bot.sandbox === true || bot.readIsolation || bot.startupCommands?.length || Object.keys(bot.env ?? {}).length
+      || bot.sandbox === 'readonly' || bot.sandbox === 'scratch' || bot.sandbox === 'oncall' || bot.sandbox === true || bot.readIsolation || bot.startupCommands?.length || Object.keys(bot.env ?? {}).length
       || (bot.backendType && !['hc', 'tmux', 'herdr', 'zellij', 'zmx'].includes(bot.backendType))
       || !['linux', 'darwin'].includes(process.platform));
 }

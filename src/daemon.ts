@@ -5541,6 +5541,10 @@ function validateBotReadOnlyAdmission(
   ds: DaemonSession | undefined,
   trigger?: RoutingContext['substituteTrigger'],
 ): string | undefined {
+  if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
+      && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled === true) {
+    return 'tiered_readonly_sandbox_unsupported';
+  }
   const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined);
   const routed = ctx.botReadOnly;
   if (!current && !routed) return undefined;
@@ -5750,8 +5754,11 @@ async function rejectSubstituteAdmission(ctx: RoutingContext, reason: string): P
     markIngressAdmitted(ctx);
     return;
   }
+  const reasonDetail = reason === 'tiered_readonly_sandbox_unsupported'
+    ? tr('daemon.substitute_tiered_readonly_sandbox_unsupported', undefined, localeForBot(ctx.larkAppId))
+    : reason;
   await replyMessage(ctx.larkAppId, ctx.messageId,
-    tr('daemon.substitute_policy_rejected', { reason }, localeForBot(ctx.larkAppId)), 'text')
+    tr('daemon.substitute_policy_rejected', { reason: reasonDetail }, localeForBot(ctx.larkAppId)), 'text')
     .catch(error => logger.warn(`[substitute] rejection notice failed: ${error instanceof Error ? error.message : String(error)}`));
   markIngressAdmitted(ctx);
 }
@@ -33298,6 +33305,11 @@ function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | und
   return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
 }
 async function admitTieredTurn(data: any, ctx: RoutingContext, next: () => Promise<void>): Promise<void> {
+  if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
+      && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled === true) {
+    await rejectSubstituteAdmission(ctx, 'tiered_readonly_sandbox_unsupported');
+    return;
+  }
   const sender = data.sender?.sender_id?.open_id;
   let handled;
   try {

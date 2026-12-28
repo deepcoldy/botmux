@@ -2983,6 +2983,7 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.personalSubstitutePluginAuthenticated': 'Account signed in',
   'settings.personalSubstitutePluginUnauthenticated': 'Account not signed in',
   'settings.saveError.personalSubstitute_unique_owner_required': 'Bind exactly one owner using an Open ID issued by the selected bot’s app.',
+  'settings.saveError.personalSubstitute_tiered_readonly_sandbox_unsupported': 'Tiered guest access cannot be combined with the bot’s Read-only tools mode yet. Disable one of the two settings; full coexistence is not currently supported.',
   'settings.saveError.personalSubstitute_guest_launch_unsupported': 'Guest isolation is unavailable. Check the selected model, login method and local launch settings.',
   'settings.saveError.personalSubstitute_confirm_access_expansion': 'Saving would expand guest access. Check the read-only settings and confirm before saving again.',
   'settings.saveError.personalSubstitute_platform_unbound': 'Bind a central platform and configure its machine credential first.',

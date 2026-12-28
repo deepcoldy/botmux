@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { validatePersonalSubstituteTargetBot } from '../src/core/personal-substitute-target-policy.js';
+import { supportsGuestLaunch } from '../src/core/guest-governance/capabilities.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 
@@ -57,6 +58,14 @@ describe('personal substitute target policy', () => {
     for (const cliId of ['codex', 'traex', 'pi', 'opencode', 'antigravity', 'dsh']) {
       expect(validatePersonalSubstituteTargetBot(bot({ cliId, model: 'fixture' }), tiered).ok).toBe(true);
     }
+  });
+
+  it('rejects Bot read-only combined with tiered access without affecting other launch checks', () => {
+    const combo = bot({ sandbox: 'readonly', model: 'fixture' });
+    expect(validatePersonalSubstituteTargetBot(combo, personal({ tieredAccessEnabled: true })))
+      .toEqual({ ok: false, error: 'personalSubstitute_tiered_readonly_sandbox_unsupported' });
+    expect(supportsGuestLaunch(combo)).toBe(false);
+    expect(validatePersonalSubstituteTargetBot(combo, personal()).ok).toBe(true);
   });
 
   it('checks read-only and transcript support independently', () => {

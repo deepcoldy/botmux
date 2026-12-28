@@ -1233,8 +1233,24 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('valid');
   });
 
+  it('blocks Bot read-only and tiered access with a dedicated validation state', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
+      botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', sandbox: 'readonly',
+        readOnlySupported: true, guestLaunchSupported: true }],
+    }));
+    act(() => renderer.root.findByProps({ 'data-action': 'personal-substitute-tiered' }).props.onChange({ currentTarget: { checked: true } }));
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
+      .toBe('tieredReadonlySandbox');
+    expect(save.props.disabled).toBe(true);
+    act(() => save.props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('localizes tiered settings save failures in both supported languages', () => {
-    for (const code of ['unique_owner_required', 'guest_launch_unsupported', 'confirm_access_expansion']) {
+    for (const code of ['unique_owner_required', 'guest_launch_unsupported', 'confirm_access_expansion', 'tiered_readonly_sandbox_unsupported']) {
       const key = 'settings.saveError.personalSubstitute_' + code;
       const zh = createDashboardTranslator('zh')(key);
       const en = createDashboardTranslator('en')(key);
