@@ -240,6 +240,10 @@ vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', re
   // Hot-apply hooks the real setBotAllowedUsers calls after a successful write.
   republishResolvedAllowedUsersDescriptor: vi.fn(),
   scheduleAllowedUsersResolveRetryFromMutation: vi.fn(),
+  publishAllowedUsersResolution: vi.fn((bot: any, resolved: string[], map: Map<string, string>) => {
+    bot.resolvedAllowedUsers = resolved;
+    bot.rawAllowedUserResolution = map;
+  }),
 }));
 
 vi.mock('../src/utils/allowed-users-cache.js', () => ({
