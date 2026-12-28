@@ -403,4 +403,38 @@ describe('页面渲染', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('草稿页 spec 预览不会让继承的 json 覆盖自有 Markdown', async () => {
+    const harness = makeService(baseDir);
+    const created = await harness.service.create(OWNER, { goal: '检查 spec 预览边界' });
+    harness.clarify.reply(`好的。\n<botmux-spec>\n${specMarkdown()}\n</botmux-spec>`);
+    const finalized = await harness.service.finalizeSpec(created.runId, OWNER, {});
+    expect(finalized.ok).toBe(true);
+    const original = await harness.service.view(created.runId);
+    const spec = { ...(original.spec ?? {}) } as Record<string, unknown>;
+    delete spec.json;
+    expect(Object.hasOwn(spec, 'markdown')).toBe(true);
+    const view = { ...original, spec } as WorkflowDraftView;
+    const { V3RunsPage } = await import('../src/dashboard/web/v3-components.js');
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    Object.assign(Object.prototype, {
+      json: { title: 'INHERITED_JSON_TITLE', requirement: 'inherited', nodes: [] },
+    });
+    try {
+      stubBrowser(`#/workflows/drafts/${created.runId}`, (url) => {
+        if (url === '/api/v3/orchestration/initiator') return { ok: true, initiator: OWNER };
+        if (url.startsWith('/api/v3/orchestration/drafts/')) return { ok: true, draft: view };
+        if (url === '/api/v3/orchestration/bots') return { ok: true, bots: [] };
+        return undefined;
+      });
+      await act(async () => { renderer = TestRenderer.create(React.createElement(V3RunsPage)); });
+      await flush();
+      const preview = renderer!.root.find((node) => node.type === 'div' && node.props.className === 'wfd-spec-preview');
+      expect(preview.findAll((node) => node.type === 'h3').map((node) => text(node))).toEqual([view.title]);
+      expect(text(preview)).not.toContain('INHERITED_JSON_TITLE');
+    } finally {
+      if (renderer) act(() => renderer!.unmount());
+      delete (Object.prototype as Record<string, unknown>).json;
+    }
+  });
 });

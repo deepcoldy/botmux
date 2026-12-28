@@ -308,7 +308,7 @@ describe('换编排 Bot', () => {
     // The history: who (each app's own open_id), from / to, when; no first
     // confirmation yet, so no confirmer change.
     expect(after.handoffs).toEqual([{
-      fromAppId: MAIN, toAppId: DOC, at: expect.any(String),
+      fromAppId: MAIN, toAppId: DOC, at: expect.any(String), architectAttempt: 0,
       by: { source: 'dashboard-platform', fromOpenId: ALICE_ON_MAIN.openId, toOpenId: ALICE_ON_DOC.openId, unionId: 'on_alice' },
     }]);
     expect(after.failure).toBeUndefined();
@@ -411,7 +411,7 @@ describe('换编排 Bot', () => {
     // history says from what to what (each open_id under its own app).
     expect(record(runId).specConfirmation?.confirmedByOpenId).toBe(ALICE_ON_DOC.openId);
     expect(after.handoffs?.at(-1)).toMatchObject({
-      fromAppId: MAIN, toAppId: DOC,
+      fromAppId: MAIN, toAppId: DOC, architectAttempt: 1,
       by: { source: 'dashboard-platform', fromOpenId: ALICE_ON_MAIN.openId, toOpenId: ALICE_ON_DOC.openId, unionId: 'on_alice' },
       specConfirmation: { fromOpenId: ALICE_ON_MAIN.openId, toOpenId: ALICE_ON_DOC.openId },
     });

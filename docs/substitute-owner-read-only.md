@@ -33,11 +33,13 @@
 
 新替身只读会话固定使用 transcript 最终答复，因为 Bash 被禁后不能再要求模型执行 `botmux send`。
 
-允许：
+允许（仅 Claude Code；各项仍受会话冻结的六类开关控制）：
 
 - 宿主 `bytedcliBroker.hostReadOnlyMcpTools` 中明确审核的只读 MCP 工具；名单之外不暴露；
+- 当前群/话题锁定的 `botmux_history` / `botmux_quoted` / `botmux_chat_info`；
+- 白名单宿主只读工具 `botmux_lark_read` / `botmux_gh_read` / `botmux_git_read`，以及管理员显式配置的 `botmux_extension_read`；
 - `WebSearch` / `WebFetch`；
-- 既有沙盒边界内的 `Read` / `Grep` / `Glob`。
+- 经宿主机凭据路径与 symlink 检查后的 `Read` / `Grep` / `Glob`。
 
 禁止：文件写工具、`Bash` / shell、写执行和未批准的 MCP。普通 Codex CLI 的执行面无法可靠禁用，因此仍拒绝只读替身。
 
@@ -52,7 +54,7 @@ Claude Code 用 `--disallowed-tools` 与仅含 Botmux gateway 的 strict MCP 配
 只读回合通过 `im.chat.get` 的 `external` 判断目标会话，结果使用带 TTL 的有界内存缓存：
 
 - `external === false`：使用上述完整只读档；
-- 外部群、外部联系人、查询失败或字段未知：按外部处理，裁剪 Lark 桥接及 `open_lark_*` 跨会话读取工具，包括私聊、内部文档和通讯录读取。当前入站消息仍在上下文中，联网只读与文件只读保留。
+- 外部群、外部联系人、查询失败或字段未知：按外部处理，裁剪 Lark 桥接及 `open_lark_*` 跨会话读取工具，同时关闭宿主 `larkRead` / `ghRead` / `extensionsRead`，包括私聊、内部文档、通讯录和宿主 GitHub 查询。当前入站消息仍在上下文中，当前群历史、联网只读与经凭据检查的文件/Git 只读保留。
 
 刷新失败不会复用过期的 internal 证明。若一个会话曾按 internal 快照启动，后续变成 external/unknown，该回合会被拒绝，不能继续使用已含内部读取权限的旧快照。按 external/unknown 启动的会话可以在后续保持较小权限集运行。
 

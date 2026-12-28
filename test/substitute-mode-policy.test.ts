@@ -5,6 +5,7 @@ import {
   substituteReadOnlyMcpTools,
   substituteReadOnlySessionAdmission,
   substituteReadOnlySupportReason,
+  substituteReadOnlyToolOptions,
 } from '../src/core/substitute-mode-policy.js';
 import { createSubstituteChatTrustResolver } from '../src/services/substitute-chat-trust.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from '../src/core/substitute-read-only-runtime.js';
@@ -51,6 +52,8 @@ describe('substitute mode security configuration', () => {
 
   it('rejects runtimes that cannot hard-enforce read-only tools', () => {
     expect(substituteReadOnlySupportReason({ cliId: 'claude-code', backendType: 'tmux' })).toBeUndefined();
+    expect(substituteReadOnlySupportReason({ cliId: 'codex', backendType: 'tmux' })).toBe('cli_unsupported');
+    expect(substituteReadOnlySupportReason({ cliId: 'codex-app', backendType: 'tmux' })).toBeUndefined();
     expect(substituteReadOnlySupportReason({ cliId: 'codex', backendType: 'pty', codexRpcInput: false })).toBe('cli_unsupported');
     expect(substituteReadOnlySupportReason({ cliId: 'opencode' })).toBe('cli_unsupported');
     expect(substituteReadOnlySupportReason({ cliId: 'codex', codexRpcInput: true })).toBe('cli_unsupported');
@@ -99,6 +102,21 @@ describe('substitute read-only MCP policy', () => {
       expect(substituteReadOnlyMcpTools(grants, turn, registry)).toEqual({ reader: ['fixture_read'] });
     },
   );
+  it.each([{ external: true, trust: 'external' as const }, { external: true, trust: 'unknown' as const }])(
+    'crops host Lark, GitHub and extension reads for $trust chats even when legacy config enables them', turn => {
+      expect(substituteReadOnlyToolOptions({
+        workspaceCode: true, chatHistory: true, larkRead: true, ghRead: true, extensionsRead: true, webRead: true,
+      }, turn)).toEqual({
+        workspaceCode: true, chatHistory: true, larkRead: false, ghRead: false, extensionsRead: false, webRead: true,
+      });
+    },
+  );
+
+  it('keeps the administrator-selected host categories for internal chats', () => {
+    expect(substituteReadOnlyToolOptions(undefined, { external: false, trust: 'internal' })).toEqual({
+      workspaceCode: true, chatHistory: true, larkRead: true, ghRead: true, extensionsRead: true, webRead: true,
+    });
+  });
 });
 
 describe('substitute read-only execution and restart lifecycle', () => {

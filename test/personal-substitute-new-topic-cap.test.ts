@@ -101,6 +101,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   isLegacyTemplateCommand,
   mentionOpeningBotConfig: (config: any) => config,
   prepareSubstituteModeAdmission: async () => undefined,
+  validateBotReadOnlyAdmission: () => undefined,
   isTMatesSelection: () => false,
   executeNewTopicSlash: async () => false,
   evaluateBotTalk: () => ({ allowed: true }),

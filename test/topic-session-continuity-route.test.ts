@@ -89,6 +89,7 @@ vi.mock('../src/services/session-store.js', async () => {
     updateSession: mocks.updateSession,
     listSessions: () => [...actual.listSessions(), ...mocks.closedRows],
     listSessionsStrict: () => [...actual.listSessionsStrict(), ...mocks.closedRows],
+    getOwnedSession: (sessionId: string) => mocks.closedRows.find(row => row.sessionId === sessionId) ?? actual.getOwnedSession(sessionId),
   };
 });
 
@@ -126,6 +127,7 @@ import { registerBot, getBot } from '../src/bot-registry.js';
 import {
   __testOnly_activeSessions as activeSessions,
   __testOnly_handleThreadReply as handleThreadReply,
+  __testOnly_handleNewTopic as handleNewTopic,
 } from '../src/daemon.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
@@ -264,14 +266,61 @@ describe('a message in a topic whose session was closed (real route)', () => {
     };
     mocks.closedRows.push(closedRow());
     resumeRegisters();
+    let restoredContinuity: unknown = 'not-captured';
+    mocks.closeSession.mockImplementation(async () => {
+      restoredContinuity = activeSessions.get(sessionKey(ROOT, APP))?.session.continuity;
+      activeSessions.delete(sessionKey(ROOT, APP));
+      return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
+    });
     const { data, ctx } = event('继续', 'human');
     ctx.substituteTrigger = { target: { openId: OWNER }, disclosure: 'prefix' };
     await handleThreadReply(data, ctx);
     expect(mocks.resumeSession).toHaveBeenCalledTimes(1);
+    expect(mocks.closeSession).toHaveBeenCalledWith('sess-old-1');
     expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
     expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(activeSessions.get(sessionKey(ROOT, APP))).toBeUndefined();
+    expect(restoredContinuity).toBeUndefined();
     expect(replies().some(text => text.includes('existing_unrestricted_session'))).toBe(true);
+  });
+
+  it('rolls back a continuity resume when Bot readonly policy changes during the restore await', async () => {
+    mocks.closedRows.push(closedRow());
+    resumeRegisters();
+    const register = mocks.resumeSession.getMockImplementation()!;
+    mocks.resumeSession.mockImplementation(async (sessionId: string) => {
+      const result = await register(sessionId);
+      getBot(APP).config.sandbox = 'readonly';
+      return result;
+    });
+    mocks.closeSession.mockImplementation(async () => {
+      activeSessions.delete(sessionKey(ROOT, APP));
+      return { ok: true, outcome: 'closed', alreadyClosed: false, known: true };
+    });
+    const { data, ctx } = event('继续', 'human');
+    await handleThreadReply(data, ctx);
+    expect(mocks.closeSession).toHaveBeenCalledWith('sess-old-1');
+    expect(activeSessions.get(sessionKey(ROOT, APP))).toBeUndefined();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(replies().some(text => text.includes('bot_readonly_policy_changed'))).toBe(true);
+  });
+
+  it('refuses a new-topic /resume from an unrestricted row on a restricted route', async () => {
+    getBot(APP).config.sandbox = 'readonly';
+    mocks.closedRows.push(closedRow({ rootMessageId: 'om_unrestricted_source', readOnlySessionLane: 'unrestricted' }));
+    const { data, ctx } = event('/resume sess-old-1', 'human');
+    data.sender.sender_id.open_id = LEAD_OPEN_ID;
+    ctx.botReadOnly = { active: true, readOnly: true, lane: 'read-only' };
+    ctx.botReadOnlySender = { openId: LEAD_OPEN_ID, senderType: 'user' };
+    await handleNewTopic(data, ctx);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    const texts = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls].map(call => String(call[2] ?? ''));
+    expect(texts.some(text => text.includes('bot_readonly_session_lane_mismatch'))).toBe(true);
   });
 
   it('picks the most recently closed session of this bot in this topic', async () => {

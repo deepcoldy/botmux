@@ -41,6 +41,7 @@ import {
   parseTurnTimeoutMinInput,
   positiveIntegerOrNull,
   quotaFallbackChainDraft,
+  readOnlyToolSupportForCli,
   reasoningCatalogKey,
   regularGroupMode,
   residualIdText,
@@ -137,6 +138,16 @@ afterEach(async () => {
   }
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe('readOnlyToolSupportForCli', () => {
+  it('does not borrow the allowlist sandbox support matrix', () => {
+    expect(readOnlyToolSupportForCli('claude-code')).toBe('full');
+    expect(readOnlyToolSupportForCli('codex')).toBe('unknown');
+    expect(readOnlyToolSupportForCli('codex-app')).toBe('partial');
+    expect(readOnlyToolSupportForCli('antigravity')).toBe('unknown');
+    expect(readOnlyToolSupportForCli(undefined)).toBe('unknown');
+  });
 });
 
 describe('BotDefaultsSectionVisibility & remote CLI layout behavior', () => {
