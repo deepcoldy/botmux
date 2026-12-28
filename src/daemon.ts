@@ -13592,6 +13592,19 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
       }
       runAsOwner = { kind: 'human', openId: person.openId, unionId: person.unionId };
     }
+    // A host-terminal caller has no session chat type to copy. A task without
+    // one is treated as `group` at fire time, so a p2p target's worker would
+    // see BOTMUX_CHAT_TYPE=group. Resolve the missing type from the target
+    // chat itself; keep the historical default when the lookup is unavailable.
+    if (!hostTask.chatType && hostTask.chatId !== SCHEDULE_PRIVATE_CHAT_ID) {
+      try {
+        const facts = await getChatRoutingFacts(task.larkAppId as string, hostTask.chatId);
+        hostTask.chatType = facts.mode === 'p2p' ? 'p2p' : 'group';
+      } catch (error) {
+        logger.warn(`[scheduler] host create chatType lookup failed for ${hostTask.chatId}: `
+          + `${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     try {
       const created = scheduler.addTask({
         ...hostTask,
