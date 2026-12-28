@@ -135,7 +135,7 @@ import {
 import { restorePendingRepoRuntime } from '../src/core/pending-repo-journal.js';
 import { lastRepoScan } from '../src/core/repo-scan-cache.js';
 import { publishTopicStartCard } from '../src/im/lark/topic-start-card.js';
-import { initWorkerPool, promoteQueuedActivationTail, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
+import { initWorkerPool, promoteQueuedActivationTail, recordTurnExplicitMention, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
 import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { t as tr, localeForBot } from '../src/i18n/index.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
@@ -193,13 +193,14 @@ function newTopicCtx(messageId: string, extra: Record<string, unknown> = {}): an
   };
 }
 
-function silentTerminal(ds: DaemonSession, turnId: string): void {
+function silentTerminal(ds: DaemonSession, turnId: string, dispatchAttempt?: number): void {
   (ds.worker as any).emit('message', {
     type: 'turn_terminal',
     sessionId: ds.session.sessionId,
     turnId,
     status: 'completed',
     outputDisposition: 'nothing_to_send',
+    ...(dispatchAttempt === undefined ? {} : { dispatchAttempt }),
   });
 }
 
@@ -401,14 +402,35 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
         newTopicCtx('om_first_turn_silent_off'),
       );
 
-      silentTerminal(ds, turnId);
+      // Processing-complete signal, not a fixed sleep: every processed
+      // terminal re-marks the silent-idle flag, so clear it before each emit
+      // and wait for the re-mark. The gate decision runs in the same block as
+      // the re-mark, so once the signal fires this emit can no longer send.
+      const silentTerminalProcessed = async (dispatchAttempt?: number): Promise<void> => {
+        ds.silentIdleTurnId = undefined;
+        silentTerminal(ds, turnId, dispatchAttempt);
+        await vi.waitFor(() => expect(ds.silentIdleTurnId).toBe(turnId));
+        // Standard settle of this file's negative assertions: give an
+        // in-flight receipt (if the gate were broken) the window the positive
+        // path needs to land, then require that none did.
+        await new Promise(r => setTimeout(r, 20));
+        expect(receiptTurnIds()).toEqual([]);
+        expect(sessionReplyMock).not.toHaveBeenCalled();
+      };
 
-      // The turn stays silent: no auto receipt, and a replay must not post one either.
-      await new Promise(r => setTimeout(r, 50));
-      silentTerminal(ds, turnId);
-      await new Promise(r => setTimeout(r, 50));
-      expect(receiptTurnIds()).toEqual([]);
-      expect(sessionReplyMock).not.toHaveBeenCalled();
+      // First terminal, mention record armed: the config gate itself keeps
+      // the receipt unposted — the record is consumed, nothing is claimed.
+      await silentTerminalProcessed(1);
+
+      // Duplicate IPC of the same attempt: the record is gone, still nothing.
+      await silentTerminalProcessed(1);
+
+      // dispatchAttempt replay with the mention record re-armed — a
+      // re-dispatch re-runs the daemon's record step, so this terminal DOES
+      // re-enter the receipt publisher: the gate, not record consumption,
+      // must be what keeps the replay silent.
+      recordTurnExplicitMention(ds, turnId, true);
+      await silentTerminalProcessed(2);
     } finally {
       delete getBot(APP).config.silentTurnReceipt;
     }
