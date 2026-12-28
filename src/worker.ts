@@ -32863,6 +32863,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         fallbackKind,
         terminalStatus: removalAbort ? 'failed' : turn.terminalStatus,
         createdOneShotScheduleTaskIds: turn.createdOneShotScheduleTaskIds,
+        finalText: turn.finalText,
       });
     if (antigravityOneShotScheduleWait) oneShotScheduleWaitTurns.add(turn);
     const requiresReply = !turn.isLocal && frozenImReplyTurn(turn.turnId);

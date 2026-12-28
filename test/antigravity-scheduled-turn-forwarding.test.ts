@@ -27,6 +27,7 @@ import {
 } from '../src/services/bridge-scheduled-anchors.js';
 import {
   AntigravityBackgroundReplyPreview,
+  isAntigravityOneShotScheduleWaitPlaceholder,
   shouldSuppressAntigravityOneShotScheduleFallback,
 } from '../src/services/antigravity-background-reply.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -1121,6 +1122,104 @@ describe('Antigravity native scheduled turn forwarding', () => {
 
     expect(h.sent.filter(m => m.type === 'final_output' || m.type === 'absorbed_reply')).toEqual([]);
     expect(preview.peekDeferredPreservedFinals({ turnId: 'om_deferred_then_timer' })).toEqual([]);
+  });
+
+  it('never swallows a real confirmation, conclusion, or substantive deferred preserved final when a one-shot timer is created (P1 fail-open)', () => {
+    // 1. User-facing confirmation without botmux send must fail open and be delivered.
+    const hConfirm = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+    });
+    hConfirm.queue.mark('om_reminder_ack', '45 秒后提醒我查 CI', 1_000);
+    hConfirm.queue.ingest([
+      { uuid: 'u1', timestampMs: 1_001, kind: 'user', text: '45 秒后提醒我查 CI' },
+      { uuid: 'c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-85', scheduledOneShot: true },
+      { uuid: 'f1', timestampMs: 1_003, kind: 'assistant_final', text: '已设置 45 秒提醒，到点会把 CI 结论发给你。' },
+    ]);
+    hConfirm.scope.emitReadyCodexTurns();
+    expect(hConfirm.sent.filter(m => m.type === 'final_output')).toMatchObject([
+      { turnId: 'om_reminder_ack', content: '已设置 45 秒提醒，到点会把 CI 结论发给你。' },
+    ]);
+    expect(hConfirm.emittedTerminals[0][4]).toBeUndefined();
+
+    // 2. A substantive deferred preserved final is preserved (not cleared) even when the turn later yields with a wait placeholder.
+    const preview = new AntigravityBackgroundReplyPreview();
+    const hSubstantive = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+      antigravityBackgroundReplyPreview: preview,
+    });
+    hSubstantive.queue.mark('om_substantive_deferred', '先出初审结论再等 CI', 1_000);
+    hSubstantive.queue.ingest([
+      { uuid: 'u2', timestampMs: 1_001, kind: 'user', text: '先出初审结论再等 CI' },
+      { uuid: 'c2', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-86', scheduledOneShot: true },
+      { uuid: 'f2', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for MR `!23882` CI (45s timer scheduled).' },
+    ]);
+    preview.deferPreservedFinal(
+      { turnId: 'om_substantive_deferred' },
+      { uuid: 'prev-substantive', timestampMs: 1_001, kind: 'assistant_final', text: '初审发现 2 处空指针隐患，已修复并推送，接下来盯 CI。', antigravityBackgroundProgress: true },
+    );
+    hSubstantive.scope.emitReadyCodexTurns();
+    expect(hSubstantive.sent.filter(m => m.type === 'final_output')).toEqual([]);
+    expect(hSubstantive.sent.filter(m => m.type === 'absorbed_reply')).toMatchObject([
+      { answer: '初审发现 2 处空指针隐患，已修复并推送，接下来盯 CI。', antigravityPreservedFinal: true },
+    ]);
+
+    // 3. Direct placeholder classifier spot-checks.
+    expect(isAntigravityOneShotScheduleWaitPlaceholder('Waiting for MR `!23882` CI checks to complete (45s timer scheduled).')).toBe(true);
+    expect(isAntigravityOneShotScheduleWaitPlaceholder('MR `!23882` merged (`a5f7f6f4547e`). Waiting for BFF PPE and Page PPE pipelines to finish (150s timer scheduled).')).toBe(true);
+    expect(isAntigravityOneShotScheduleWaitPlaceholder('等待 CI 完成（已设置 45 秒定时检查）。')).toBe(true);
+    expect(isAntigravityOneShotScheduleWaitPlaceholder('已设置 45 秒提醒，到点会把 CI 结论发给你。')).toBe(false);
+    expect(isAntigravityOneShotScheduleWaitPlaceholder('CI failed with 2 errors (45s timer scheduled).')).toBe(false);
+    expect(isAntigravityOneShotScheduleWaitPlaceholder('需要你确认是否继续合并？（45s timer scheduled）')).toBe(false);
+  });
+
+  it('buffers a one-shot creation that lands one transcript poll before USER_INPUT and attaches it when the owner arrives (P2 cross-poll)', () => {
+    const h = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+    });
+    h.queue.mark('om_cross_poll', '盯 CI', 1_000);
+    // Poll 1: one-shot creation arrives before USER_INPUT (no collecting owner yet).
+    h.queue.ingest([
+      { uuid: 'c_early', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-early', scheduledOneShot: true, logicalStep: 2 },
+    ]);
+    // Poll 2: USER_INPUT and wait placeholder arrive later.
+    h.queue.ingest([
+      { uuid: 'u_late', timestampMs: 1_001, kind: 'user', text: '盯 CI', logicalStep: 0 },
+      { uuid: 'f_late', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(m => m.type === 'final_output')).toEqual([]);
+    expect(h.emittedTerminals).toHaveLength(1);
+    expect(h.emittedTerminals[0][4]).toBe('scheduled_wait');
+    expect(h.queue.scheduledTaskAnchor('cid/task-early')).toBe('om_cross_poll');
+
+    // If the buffered creation was retired before USER_INPUT arrives, it must NOT attach.
+    const hRetired = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+    });
+    hRetired.queue.mark('om_cross_poll_retired', '盯 CI', 2_000);
+    hRetired.queue.ingest([
+      { uuid: 'c_early_r', timestampMs: 2_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-early-r', scheduledOneShot: true, logicalStep: 2 },
+      { uuid: 'r_early_r', timestampMs: 2_002, kind: 'scheduled_task_retired', text: '', scheduledTaskId: 'cid/task-early-r' },
+    ]);
+    hRetired.queue.ingest([
+      { uuid: 'u_late_r', timestampMs: 2_001, kind: 'user', text: '盯 CI', logicalStep: 0 },
+      { uuid: 'f_late_r', timestampMs: 2_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    hRetired.scope.emitReadyCodexTurns();
+    expect(hRetired.sent.filter(m => m.type === 'final_output')).toMatchObject([
+      { turnId: 'om_cross_poll_retired', content: 'Waiting for CI (45s timer scheduled).' },
+    ]);
   });
 
   it('does not suppress apiOnly sessions, mismatched sourceTurnId creations, or failed turns', () => {

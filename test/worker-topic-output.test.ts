@@ -1779,4 +1779,65 @@ describe('explicit reply evidence at the real worker handler', () => {
       ] },
     });
   });
+
+  it('closes original om_* TurnResult and pendingAckReactions exactly once when anchored scheduled-* final_output lands after scheduled_wait', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_hand' }];
+    const store = new TurnResultStore();
+    setTurnResultRuntime(createTurnResultRuntime({ store, enabled: () => true, eligible: () => true, owns: () => true }));
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    ds.workerGeneration = 1;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+
+    // 1. Original om_turn_old yields with scheduled_wait: TurnResult stays not_ready and ✋ stays pending.
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed', outputDisposition: 'scheduled_wait',
+    });
+    await waitFor(() => ds.scheduledWaitTurns?.has('om_turn_old') === true);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toMatchObject({ status: 'not_ready' });
+    expect(ds.pendingAckReactions).toHaveLength(1);
+
+    // 2. Anchored scheduled-* wakeup delivers the final answer -> TurnResult becomes ready and ✋ settles once.
+    const first = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'scheduled-cid/task-1@step-4',
+      replyTurnId: 'om_turn_old',
+      lastUuid: 'scheduled-cid/task-1@step-4',
+      content: 'CI 已绿，MR 已合入。',
+    }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, { mode: 'thread', rootMessageId: 'om_source' }));
+    expect(first.owned).toBe(true);
+    expect(ds.scheduledWaitTurns?.has('om_turn_old')).toBe(false);
+    expect(ds.pendingAckReactions).toEqual([]);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toMatchObject({
+      status: 'ready',
+      result: {
+        execution: { status: 'completed' },
+        output: { status: 'available', content: 'CI 已绿，MR 已合入。' },
+      },
+    });
+
+    // 3. A later scheduled-* wakeup on the same anchor does not re-bind or overwrite om_turn_old's settled result.
+    const second = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'scheduled-cid/task-2@step-8',
+      replyTurnId: 'om_turn_old',
+      lastUuid: 'scheduled-cid/task-2@step-8',
+      content: '第二次无关定时消息',
+    }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, { mode: 'thread', rootMessageId: 'om_source' }));
+    expect(second.owned).toBe(true);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toMatchObject({
+      status: 'ready',
+      result: {
+        output: { status: 'available', content: 'CI 已绿，MR 已合入。' },
+      },
+    });
+  });
 });

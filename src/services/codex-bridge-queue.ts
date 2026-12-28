@@ -485,6 +485,17 @@ export class CodexBridgeQueue {
    *  passing (e.g. 1_000 for RFC3339 1-second timestamps such as agy). */
   private wholeInputTimestampGranularityMs = 1;
   private bufferedUnmatched: CodexBridgeEvent[] = [];
+  /** Bounded buffer for `scheduled_task_created` (`scheduledOneShot: true`)
+   *  events drained in an earlier poll before their owning `USER_INPUT` /
+   *  `scheduled_turn_start` record lands. Claimed once the owning turn starts,
+   *  and pruned immediately if retired before attachment. */
+  private pendingUnownedOneShotCreations: Array<{
+    taskId: string;
+    timestampMs: number;
+    logicalStep?: number;
+    sourceTurnId?: string;
+    sourceSessionId?: string;
+  }> = [];
   private readonly ambiguousSoftNewlineInputs = new WeakSet<NonNullable<CodexBridgeEvent['softNewlineInput']>>();
   /** Drop conflict observed at least once while this input was being ingested.
    * Unlike an ambiguous verdict, this does NOT suppress a later raw-exact retry.
@@ -1881,6 +1892,34 @@ export class CodexBridgeQueue {
     }
   }
 
+  private claimPendingOneShotCreations(turn: CodexPendingTurn, ev: CodexBridgeEvent): void {
+    if (this.pendingUnownedOneShotCreations.length === 0 || turn.finalText !== undefined) return;
+    const minTs = (turn.markTimeMs ?? turn.transcriptStartTimeMs ?? ev.timestampMs) - UNMATCHED_REPLAY_WINDOW_MS;
+    const remaining: typeof this.pendingUnownedOneShotCreations = [];
+    for (const entry of this.pendingUnownedOneShotCreations) {
+      if (entry.timestampMs < minTs) continue;
+      const matched = entry.sourceTurnId
+        ? (turn.sourceTurnId === entry.sourceTurnId
+          && this.sourceSessionsCompatible(turn.sourceSessionId, entry.sourceSessionId))
+        : (entry.logicalStep === undefined || ev.logicalStep === undefined
+          || entry.logicalStep > ev.logicalStep);
+      if (!matched) {
+        remaining.push(entry);
+        continue;
+      }
+      const list = turn.createdOneShotScheduleTaskIds ?? (turn.createdOneShotScheduleTaskIds = []);
+      if (!list.includes(entry.taskId)) list.push(entry.taskId);
+      const anchor = !turn.isLocal
+        ? turn.turnId
+        : (turn.isScheduled ? turn.replyAnchorTurnId : undefined);
+      if (anchor !== undefined && this.scheduledTaskAnchors.get(entry.taskId) === undefined) {
+        this.scheduledTaskAnchors.set(entry.taskId, anchor);
+        try { this.scheduledTaskAnchorObserver?.(entry.taskId, anchor); } catch { /* observer only */ }
+      }
+    }
+    this.pendingUnownedOneShotCreations = remaining;
+  }
+
   /** Refresh queued unstarted submits from the locally-observed terminal edge.
    *  External transcript clocks may be skewed, so lease boundedness must use
    *  this process's clock for both successful and aborted predecessors. Every
@@ -1952,6 +1991,19 @@ export class CodexBridgeQueue {
           const list = owner.createdOneShotScheduleTaskIds
             ?? (owner.createdOneShotScheduleTaskIds = []);
           if (!list.includes(taskId)) list.push(taskId);
+        } else if (!this.pendingUnownedOneShotCreations.some(entry => entry.taskId === taskId)) {
+          this.pendingUnownedOneShotCreations.push({
+            taskId,
+            timestampMs: ev.timestampMs,
+            ...(ev.logicalStep !== undefined ? { logicalStep: ev.logicalStep } : {}),
+            ...(ev.sourceTurnId ? { sourceTurnId: ev.sourceTurnId } : {}),
+            ...(ev.sourceSessionId ? { sourceSessionId: ev.sourceSessionId } : {}),
+          });
+          if (this.pendingUnownedOneShotCreations.length > MAX_BUFFERED_UNMATCHED_EVENTS) {
+            this.pendingUnownedOneShotCreations.splice(
+              0, this.pendingUnownedOneShotCreations.length - MAX_BUFFERED_UNMATCHED_EVENTS,
+            );
+          }
         }
       }
       // Bind ONLY to a turn that positively owns this creation in stream
@@ -1977,6 +2029,11 @@ export class CodexBridgeQueue {
     if (ev.kind === 'scheduled_task_retired') {
       const taskId = ev.scheduledTaskId;
       if (!taskId) return;
+      if (this.pendingUnownedOneShotCreations.length > 0) {
+        this.pendingUnownedOneShotCreations = this.pendingUnownedOneShotCreations.filter(
+          entry => entry.taskId !== taskId,
+        );
+      }
       for (const turn of this.queue) {
         if (turn.finalText !== undefined || !turn.createdOneShotScheduleTaskIds?.length) continue;
         const remaining = turn.createdOneShotScheduleTaskIds.filter(id => id !== taskId);
@@ -2052,6 +2109,7 @@ export class CodexBridgeQueue {
       if (insertAt === -1) this.queue.push(scheduledTurn);
       else this.queue.splice(insertAt, 0, scheduledTurn);
       this.collecting = scheduledTurn;
+      this.claimPendingOneShotCreations(scheduledTurn, ev);
       this.lastLocalTurnId = scheduledTurn.turnId;
       try { this.onLocalTurnStarted?.(scheduledTurn); } catch { /* observer only */ }
       return;
@@ -2391,6 +2449,7 @@ export class CodexBridgeQueue {
         }
         this.inheritAntigravityFoldedChain(next!, ev);
         this.collecting = next!;
+        this.claimPendingOneShotCreations(next!, ev);
         try { this.turnStartObserver?.(next!, { exactUserInputMatch }); } catch { /* observer only */ }
       } else if (willSynthLocal) {
         // Adopt mode local input: user typed in iTerm, no Lark
@@ -2413,6 +2472,7 @@ export class CodexBridgeQueue {
         if (insertAt === -1) this.queue.push(localTurn);
         else this.queue.splice(insertAt, 0, localTurn);
         this.collecting = localTurn;
+        this.claimPendingOneShotCreations(localTurn, ev);
         this.lastLocalTurnId = localTurn.turnId;
         this.rememberNativeUserMessage(ev);
         this.onLocalTurnStarted?.(localTurn);

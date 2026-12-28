@@ -817,6 +817,11 @@ export interface DaemonSession {
     owns?: () => boolean;
     turnId?: string;
   }>;
+  /** Originating turns that yielded with `outputDisposition: 'scheduled_wait'`
+   *  and no explicit final yet, mapped to their `dispatchAttempt`. Consumed once
+   *  when the anchored `scheduled-*` wakeup (or an explicit final) delivers so
+   *  TurnResult and outcome-based reactions close cleanly and never double-fire. */
+  scheduledWaitTurns?: Map<string, number | undefined>;
   /** Card body display mode. Default 'hidden'. When user clicks 显示输出, defaults to 'screenshot'. */
   displayMode?: DisplayMode;
   /** Latest uploaded screenshot image_key for the streaming card. */

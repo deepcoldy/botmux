@@ -19371,16 +19371,25 @@ function requiredReplyDisplayDecision(
 ): { requiresReply: boolean; hasReply: boolean; missing: boolean; pending: boolean; scheduledWait: boolean } {
   const sink = msg.status === 'completed' ? readHistoricalSink(journal, msg.sessionId, msg.turnId) : undefined;
   const requiresReply = sink?.kind === 'im' && sink.answerRequired === true;
-  if (!requiresReply) return { requiresReply: false, hasReply: false, missing: false, pending: false, scheduledWait: false };
-  let hasReply = false;
-  let outputs: OutputDeliveryRecord[] = [];
-  try {
-    hasReply = answerEvidence ? answerEvidence() : !!new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
-      larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
-    })?.messageId;
-  } catch (error) {
-    logger.warn(`required-reply ledger evidence unreadable: ${error instanceof Error ? error.message : String(error)}`);
+  const readHasReply = (): boolean => {
+    try {
+      return answerEvidence ? answerEvidence() : !!new TurnSendLedger(config.session.dataDir).readFinalForAttempt({
+        larkAppId: ds.larkAppId, sessionId: msg.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt,
+      })?.messageId;
+    } catch (error) {
+      logger.warn(`required-reply ledger evidence unreadable: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
+  };
+  if (!requiresReply) {
+    if (msg.status === 'completed' && msg.outputDisposition === 'scheduled_wait') {
+      const hasReply = readHasReply();
+      return { requiresReply: false, hasReply, missing: false, pending: false, scheduledWait: !hasReply };
+    }
+    return { requiresReply: false, hasReply: false, missing: false, pending: false, scheduledWait: false };
   }
+  const hasReply = readHasReply();
+  let outputs: OutputDeliveryRecord[] = [];
   try {
     outputs = journal?.forTurn(msg.sessionId, msg.turnId).filter(record =>
       record.output.dispatchAttempt === msg.dispatchAttempt) ?? [];
@@ -43432,7 +43441,29 @@ function setupWorkerHandlers(
                 releaseOnDeliveredFinal: policy.releaseOnDeliveredFinal,
               }));
             }
-            const binding = turnResultBinding(ds, msg.turnId, msg.dispatchAttempt, workerGeneration);
+            const explicitScheduledWaitOriginTurnId = (() => {
+              if (!ds.scheduledWaitTurns?.size) return undefined;
+              if (ds.scheduledWaitTurns.has(msg.turnId)) return msg.turnId;
+              if (msg.turnId.startsWith('scheduled-')) {
+                const taskId = msg.turnId.slice('scheduled-'.length).split('@step-')[0];
+                const anchor = taskId ? ds.session.cronTaskReplyAnchors?.[taskId]?.turnId ?? undefined : undefined;
+                if (anchor && ds.scheduledWaitTurns.has(anchor)) return anchor;
+              }
+              return undefined;
+            })();
+            const explicitScheduledWaitOriginAttempt = explicitScheduledWaitOriginTurnId !== undefined
+              ? ds.scheduledWaitTurns?.get(explicitScheduledWaitOriginTurnId)
+              : undefined;
+            if (explicitScheduledWaitOriginTurnId !== undefined) {
+              ds.scheduledWaitTurns?.delete(explicitScheduledWaitOriginTurnId);
+              void finishTurnReactions(ds, { turnId: explicitScheduledWaitOriginTurnId, delivered: true, owns: ownsWorkerSession });
+            }
+            const binding = turnResultBinding(
+              ds,
+              explicitScheduledWaitOriginTurnId ?? msg.turnId,
+              explicitScheduledWaitOriginTurnId !== undefined ? explicitScheduledWaitOriginAttempt : msg.dispatchAttempt,
+              workerGeneration,
+            );
             observeTurnResultDelivery(binding, { status: 'unavailable', reason: 'explicit_reply' }, {
               channel: 'im', platform: 'lark',
               // A replay/legacy marker without attachment evidence cannot prove
@@ -45258,6 +45289,17 @@ function setupWorkerHandlers(
             }
           }
         }
+        if (msg.status === 'completed' && msg.outputDisposition === 'scheduled_wait' && !answered()) {
+          const waits = ds.scheduledWaitTurns ?? (ds.scheduledWaitTurns = new Map());
+          waits.set(msg.turnId, msg.dispatchAttempt);
+          while (waits.size > 64) {
+            const oldest = waits.keys().next().value;
+            if (oldest === undefined) break;
+            waits.delete(oldest);
+          }
+        } else if (ds.scheduledWaitTurns?.has(msg.turnId)) {
+          ds.scheduledWaitTurns.delete(msg.turnId);
+        }
         if (!outcomeExcluded && !nonLarkFailureHandled && !ordinaryHttpTerminal && !refusalSwitched
           && !refusalReplayBehindNewerTurn) {
           let delivered = false;
@@ -45280,7 +45322,10 @@ function setupWorkerHandlers(
             // effect. Keep the original ack until it can report an actual result.
             // A blocked turn's reply was the blocker itself: nothing is left to
             // reconcile, so take the ack down without claiming success.
-            if (requiresReply && msg.status === 'completed' && !delivered && !requiredReplyMissing
+            // A scheduled_wait turn keeps its ack until the anchored scheduled-*
+            // wakeup (or explicit final) delivers and settles it once.
+            if ((requiresReply || msg.outputDisposition === 'scheduled_wait')
+              && msg.status === 'completed' && !delivered && !requiredReplyMissing
               && !isTurnBlocked(ds, msg.turnId, msg.dispatchAttempt)) return;
             await finishTurnReactions(ds, {
               turnId: msg.turnId,
@@ -50205,7 +50250,23 @@ function deliverFinalOutput(
         workerGeneration: ds.session.workerGeneration,
       }) : undefined;
   let topicMessageLookup: TopicMessageLookup | undefined;
-  const resultBinding = turnResultBinding(ds, msg.turnId, msg.dispatchAttempt);
+  const scheduledWaitOriginTurnId = msg.turnId.startsWith('scheduled-')
+    && msg.replyTurnId
+    && ds.scheduledWaitTurns?.has(msg.replyTurnId)
+    ? msg.replyTurnId
+    : undefined;
+  const scheduledWaitOriginAttempt = scheduledWaitOriginTurnId !== undefined
+    ? ds.scheduledWaitTurns?.get(scheduledWaitOriginTurnId)
+    : undefined;
+  const settleScheduledWaitOrigin = (delivered: boolean): void => {
+    if (!scheduledWaitOriginTurnId || !ds.scheduledWaitTurns?.delete(scheduledWaitOriginTurnId)) return;
+    void finishTurnReactions(ds, { turnId: scheduledWaitOriginTurnId, delivered, owns: isStillOwned });
+  };
+  const resultBinding = turnResultBinding(
+    ds,
+    scheduledWaitOriginTurnId ?? msg.turnId,
+    scheduledWaitOriginTurnId !== undefined ? scheduledWaitOriginAttempt : msg.dispatchAttempt,
+  );
   const resultTarget = frozenReplyTarget ? { ...frozenReplyTarget } : undefined;
   let finalPublication: { output: TurnResult['output']; receipt: Pick<TurnDeliveryReceipt, 'status' | 'messages' | 'reason'> } | undefined;
   // Legacy outputControl may replay an older frozen body. Capture what actually
@@ -51673,6 +51734,7 @@ function deliverFinalOutput(
         ...(deliveredOverflowMessageId
           ? [{ kind: 'attachment' as const, messageId: deliveredOverflowMessageId }] : []),
       ]), finalPublication?.receipt.reason));
+      settleScheduledWaitOrigin(!msg.turnFailed);
       confirmLinkRefDraft();
       onComplete?.(true, messageId);
     } catch (err: any) {
@@ -51702,6 +51764,7 @@ function deliverFinalOutput(
         const deliveredParts = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'message_withdrawn' },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, 'message_withdrawn'));
+        settleScheduledWaitOrigin(false);
         // Withdrawing one answer is not closing the conversation. Preserve the
         // session and consume only this turn's automatic delivery retry.
         ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
@@ -51734,6 +51797,7 @@ function deliverFinalOutput(
         if (outputControl) outputControl.rejectedReason = permanentReason;
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: permanentReason },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, permanentReason));
+        settleScheduledWaitOrigin(false);
         // Image downgrade already ran above. A remaining card-content or audit
         // rejection is permanent for this payload. Retrying it leaves the
         // Codex runner unacknowledged and restarts the entire retry loop.
@@ -51788,6 +51852,7 @@ function deliverFinalOutput(
         const deliveredParts = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'topic_send_blocked' },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, 'topic_send_blocked'));
+        settleScheduledWaitOrigin(false);
         // The original topic cannot receive a notice. Surface the failure on the
         // existing Dashboard attention channel without changing the send route.
         // Push the needs-you row immediately; the owner-reminder sweep would
@@ -51805,6 +51870,7 @@ function deliverFinalOutput(
         const deliveredParts = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'message_withdrawn' },
           resultReceipt(deliveredParts.length ? 'partial' : 'failed', deliveredParts, 'message_withdrawn'));
+        settleScheduledWaitOrigin(false);
         // A first-attempt withdrawal can settle the native turn. Earlier attempts
         // or delivered fragments still need their own publication reconciliation.
         if (msg.codexAppSettlement && !managedReceiver && !resolveDocCommentTarget(ds, msg.turnId)
@@ -51842,6 +51908,7 @@ function deliverFinalOutput(
           const reason = 'substitute_owner_send_failed';
           observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason },
             resultReceipt(partialResultMessages().length ? 'partial' : 'failed', partialResultMessages(), reason));
+          settleScheduledWaitOrigin(false);
           if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${err.code}`, msg.turnId)) publishAttentionPatch(ds);
           emitSessionLifecycleHook(ds, 'session.requires_attention', {
             reason, message: `Owner bridge send failed: ${err.code}`, turnId: msg.turnId,
@@ -51867,6 +51934,7 @@ function deliverFinalOutput(
         const partialMessages = partialResultMessages();
         observeTurnResultDelivery(resultBinding, { status: 'unavailable', reason: 'delivery_unknown' },
           resultReceipt(partialMessages.length ? 'partial' : 'unknown', partialMessages, 'delivery_unknown'));
+        settleScheduledWaitOrigin(false);
         if (sendReplyFile && raiseDaemonAttention(ds, 'blocked', 'MiniMax reply.md delivery failed', msg.turnId)) {
           publishAttentionPatch(ds);
         }
