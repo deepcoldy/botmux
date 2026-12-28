@@ -212,6 +212,7 @@ import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
 import { canOperate, canOperateBotSender, canRunDaemonCommand, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
+import { liveTraexHomeForDaemonSession } from './dashboard-rows.js';
 import type { SafeInsightReport } from '../services/insight/types.js';
 import { invalidWorkingDirs } from '../utils/working-dir.js';
 import {
@@ -5105,12 +5106,15 @@ export async function handleCommand(
           insightBotCliId = insightAppId ? getBot(insightAppId)?.config?.cliId : undefined;
         } catch { /* unregistered bot id */ }
         const insightCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? insightBotCliId ?? 'unknown';
+        const insightTraeHome = liveTraexHomeForDaemonSession(ds);
         const report = buildSafeInsightReport({
           cliId: insightCliId,
           sessionId: ds.session.sessionId,
           cliSessionId: ds.session.cliSessionId,
           cwd: ds.session.workingDir,
           larkAppId: ds.larkAppId ?? ds.session.larkAppId,
+          ...(ds.session.backendType ? { backendType: ds.session.backendType } : {}),
+          ...(insightTraeHome ? { traeHome: insightTraeHome } : {}),
         }, { detail: 'summary' });
         await sessionReply(rootId, formatInsightCard(report, loc));
         break;

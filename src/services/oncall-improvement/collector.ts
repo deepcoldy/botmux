@@ -57,9 +57,11 @@ function isSessionInScope(session: Session, appId: string, owner: string): boole
   return true;
 }
 
-function sessionConversation(session: Session, from: number, to: number) {
+function sessionConversation(session: Session, from: number, to: number, traeHome?: string) {
   return buildSafeInsightConversation({ sessionId: session.sessionId, larkAppId: session.larkAppId,
-    cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId, cliSessionId: session.cliSessionId, cwd: session.workingDir },
+    cliId: session.cliLaunchSnapshot?.cliId ?? session.cliId, cliSessionId: session.cliSessionId, cwd: session.workingDir,
+    ...(session.backendType ? { backendType: session.backendType } : {}),
+    ...(traeHome ? { traeHome } : {}) },
   { limit: 100, activityWindow: { from, to, contextTurns: 2 } });
 }
 
@@ -297,6 +299,9 @@ export async function collectImprovementEvidence(input: {
   protection: Pick<ProtectedResultStore, 'redactMessage' | 'sessionHasProtection'>;
   selectExpansionChats?: (payload: string) => Promise<unknown[] | undefined>;
   conversation?: typeof sessionConversation;
+  /** Live daemon-attested TraeX homes; persisted-only runs omit this and retain
+   *  the ordinary best-effort current-config fallback. */
+  traeHomes?: ReadonlyMap<string, string>;
   traceBot?: BotConfig;
 }): Promise<{ evidence: Evidence[]; coverage: ImprovementCoverage }> {
   const coverage: ImprovementCoverage = { chatsRead: 0, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false };
@@ -550,7 +555,7 @@ export async function collectImprovementEvidence(input: {
     try {
       if (session.protectedResults === true || input.protection.sessionHasProtection(input.appId, session.sessionId)) { coverage.sessionsSkipped++; continue; }
     } catch { coverage.sessionsSkipped++; continue; }
-    const result = (input.conversation ?? sessionConversation)(session, input.from, input.to);
+    const result = (input.conversation ?? sessionConversation)(session, input.from, input.to, input.traeHomes?.get(session.sessionId));
     if (result.status !== 'ok') { coverage.sessionsSkipped++; continue; }
     if (!result.messages.some(message => (message.turnAtMs ?? 0) >= input.from)) continue;
     coverage.sessionsRead++;

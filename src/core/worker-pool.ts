@@ -228,7 +228,7 @@ import { fileURLToPath } from 'node:url';
 import { ensureSkills, ensureAskSkill, ensurePluginSkills, ensureWhiteboardSkill, ensureChatManagerSkill, removeWorkflowSkills, removeGlobalBotmuxSkills } from '../skills/installer.js';
 import { builtinSkillsOffered, shouldInstallGlobalSkills } from '../skills/injection-mode.js';
 import { whiteboardEnabled } from '../services/whiteboard-store.js';
-import { cliSupportsNativeUsage, resolveSessionTranscriptPath, sessionTraexHome, traexHomeFromSpawn } from '../services/transcript-resolver.js';
+import { cliSupportsNativeUsage, resolveSessionTranscriptPath, traexHomeFromSpawn } from '../services/transcript-resolver.js';
 import { effectiveCodexInstanceBinding, resolveSessionFrozenCodexHome } from '../services/codex-instance-pool.js';
 import { confirmCodexModelLaunch, confirmCodexModelPinApplication, readCodexModelLaunchReceipt, readCodexModelSettingsCursor, refreshCodexModelSelection, recordCodexModelLaunch, resetCodexModelSelection, supportsCodexModelSelection } from '../services/codex-model-selection.js';
 import { mergeStatuslineAndCostIntoCardUsage } from '../services/card-statusline-merge.js';
@@ -1185,7 +1185,9 @@ function readDaemonSessionUsageSnapshot(
       // it a read-isolated bot's transcript is invisible and the card shows no
       // usage even though it exists under BOT_HOME.
       larkAppId,
-      ...(resolvedCliId === 'traex' ? { traeHome: sessionTraexHome(ds.session.sessionId, larkAppId, cwd) } : {}),
+      ...(resolvedCliId === 'traex'
+        ? { traeHome: liveTraexHomeForDaemonSession(ds) }
+        : {}),
       // Reply cards read at the exact turn boundary (fresh); the live streaming
       // card refreshes on every status tick and rides the reader's reparse
       // throttle instead (fresh:false) to stay off the disk.
@@ -1725,7 +1727,7 @@ import {
   publishSessionPreviewCleared,
   takeSessionPreviewTarget,
 } from './session-preview-registry.js';
-import { composeRowFromActive } from './dashboard-rows.js';
+import { composeRowFromActive, liveTraexHomeForDaemonSession } from './dashboard-rows.js';
 import {
   buildChangedSessionUsagePatchForSession,
   buildSessionUsagePatchForSession,
@@ -2088,8 +2090,12 @@ function workerOncallTraceDir(
 ): string | undefined {
   const prior = ds.session.oncallTraceDir;
   const priorRoot = ds.session.oncallTraceRoot;
+  const traeHome = liveTraexHomeForDaemonSession(ds);
   const trace = {
-    bot, session: ds.session, protection: new ProtectedResultStore(config.session.dataDir),
+    bot, session: {
+      ...ds.session,
+      ...(traeHome ? { traeHome } : {}),
+    }, protection: new ProtectedResultStore(config.session.dataDir),
     stillActive: () => sessionStore.getSessionFresh(ds.session.sessionId)?.status === 'active',
     ...launch,
   };
@@ -2130,9 +2136,10 @@ function queueOncallTraceTurn(
   session: Session | undefined,
   turn: Parameters<typeof publishTurnFinished>[1],
   workerlessSessionId?: string,
+  traeHome?: string,
 ): void {
   if (!session?.oncallTraceDir && !workerlessSessionId) return;
-  const captured = session ? { ...session } : undefined;
+  const captured = session ? { ...session, ...(traeHome ? { traeHome } : {}) } : undefined;
   const senderOpenId = turn.senderOpenId ?? (session && turnFinishedSenderOpenId(session, turn.turnId));
   const now = new Date();
   setImmediate(() => {
@@ -2155,17 +2162,20 @@ function queueOncallTraceTurn(
   });
 }
 
-export function queueOncallTraceClose(larkAppId: string | undefined, session?: Session): void {
+export function queueOncallTraceClose(larkAppId: string | undefined, session?: Session, traeHome?: string): void {
   if (!larkAppId || !session?.oncallTraceDir) return;
+  const traceSession: Session & { traeHome?: string } = {
+    ...session, ...(traeHome ? { traeHome } : {}),
+  };
   const now = new Date();
-  const expectedTraceDir = session.oncallTraceDir;
-  const sessionId = session.sessionId;
+  const expectedTraceDir = traceSession.oncallTraceDir;
+  const sessionId = traceSession.sessionId;
   const task = new Promise<void>(resolve => {
     setImmediate(() => {
       try {
         const bot = getBot(larkAppId).config;
         void recordOncallTraceClosedBestEffort({
-          bot, session, reason: 'closed', now,
+          bot, session: traceSession, reason: 'closed', now,
           onFollowupDue: async () => {
             const { collectOncallTraceFollowup } = await import('../services/oncall-trace-runtime.js');
             await collectOncallTraceFollowup(larkAppId, sessionId);
@@ -21486,7 +21496,7 @@ async function closeSessionBody(
   if (wasOpen) {
     notifySessionClose(sessionId, 'closed');
     const after = sessionStore.getOwnedSession(sessionId);
-    queueOncallTraceClose(closeAppId, after ?? ds?.session ?? stored);
+    queueOncallTraceClose(closeAppId, after ?? ds?.session ?? stored, ds ? liveTraexHomeForDaemonSession(ds) : undefined);
     publishClosedSessionPatch(
       sessionId,
       after?.closedAt ? Date.parse(after.closedAt) : undefined,
@@ -36160,7 +36170,7 @@ function setupWorkerHandlers(
                     ...(frozenSender ? { senderOpenId: frozenSender } : {}),
                   };
                   publishTurnFinished(ds, terminal);
-                  if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
+                  if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal, undefined, liveTraexHomeForDaemonSession(ds));
                 }
                 return true;
               } catch (err) {
@@ -39797,6 +39807,13 @@ function setupWorkerHandlers(
         const wasLocalCliOpenReady = isLocalCliOpenReady(ds, { cliId: effectiveCliId });
         const previousNativeId = ds.session.cliSessionId;
         const nativeEpisodeChanged = !!previousNativeId && previousNativeId !== msg.cliSessionId;
+        if (nativeEpisodeChanged && effectiveCliId === 'traex' && !ds.cliReady) {
+          // A replacement can publish its new native id before ready. The old
+          // generation's confirmed home must not be paired with that new id;
+          // live readers fall back to this launch's exact init (or adopted env)
+          // until a fresh ready/restart receipt confirms the replacement.
+          ds.confirmedTraeHome = undefined;
+        }
         // Deferred until after the id assignment + persistence so a card-render
         // throw can never block the core /clear//resume state migration.
         let claudeEffortClearedForEpisode = false;
@@ -44707,7 +44724,7 @@ function setupWorkerHandlers(
           else {
             const terminal = recovery && emptyRequiredReply && !answered() ? { ...msg, status: 'failed' as const } : msg;
             publishTurnFinished(ds, terminal);
-            if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal);
+            if (ds.session.oncallTraceDir) queueOncallTraceTurn(ds.larkAppId, ds.session, terminal, undefined, liveTraexHomeForDaemonSession(ds));
           }
         }
         // A TRAE failed final is allowed to precede its terminal. Now that the

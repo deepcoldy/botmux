@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import type { BackendType } from '../src/adapters/backend/types.js';
 
 // A session launched on a Claude config profile (Session.cliConfigDir) wrote its
 // transcript under that profile; usage / insight readers must look there, and
@@ -15,6 +16,7 @@ const sessions = new Map<string, {
   adoptedFrom?: unknown;
   cliLaunchSnapshot?: unknown;
   projectImportSource?: string;
+  backendType?: BackendType;
 }>();
 vi.mock('../src/services/session-store.js', () => ({
   getSession: (id: string) => sessions.get(id),
@@ -288,11 +290,11 @@ describe('TraeX per-bot TRAE_HOME transcript lookup', () => {
 
     expect(resolveSessionTranscriptPath({
       cliId: 'traex', sessionId: botmuxSid, cliSessionId: nativeSid, larkAppId, cwd,
-    })).toEqual({ path: expected, kind: 'traex' });
+    })).toEqual({ path: expected, kind: 'traex', writableTreeRoot: root });
 
     expect(resolveSessionTranscriptPath({
       cliId: 'traex', sessionId: botmuxSid, larkAppId, cwd,
-    })).toEqual({ path: expected, kind: 'traex' });
+    })).toEqual({ path: expected, kind: 'traex', writableTreeRoot: root });
 
     // Another bot without this isolated TRAE_HOME must not read cli_traex_isolated's rollout.
     expect(resolveSessionTranscriptPath({
@@ -313,7 +315,7 @@ describe('TraeX per-bot TRAE_HOME transcript lookup', () => {
 
     expect(resolveSessionTranscriptPath({
       cliId: 'traex', sessionId: 'bmx-explicit', cliSessionId: nativeSid, larkAppId, cwd, traeHome: explicitHome,
-    })).toEqual({ path: explicitPath, kind: 'traex' });
+    })).toEqual({ path: explicitPath, kind: 'traex', writableTreeRoot: root });
   });
 
   it('keeps adopted and /cli-overridden sessions off bot env.TRAE_HOME', () => {
@@ -330,7 +332,7 @@ describe('TraeX per-bot TRAE_HOME transcript lookup', () => {
 
     expect(resolveSessionTranscriptPath({
       cliId: 'traex', sessionId: 'bmx-adopted', cliSessionId: adoptedNative, larkAppId, cwd,
-    })).toEqual({ path: daemonAdopted, kind: 'traex' });
+    })).toEqual({ path: daemonAdopted, kind: 'traex', writableTreeRoot: root });
 
     const daemonSwitched = writeTraexRollout(daemonHome, switchedNative);
     writeTraexRollout(botHome, switchedNative);
@@ -338,7 +340,7 @@ describe('TraeX per-bot TRAE_HOME transcript lookup', () => {
 
     expect(resolveSessionTranscriptPath({
       cliId: 'traex', sessionId: 'bmx-switched', cliSessionId: switchedNative, larkAppId, cwd,
-    })).toEqual({ path: daemonSwitched, kind: 'traex' });
+    })).toEqual({ path: daemonSwitched, kind: 'traex', writableTreeRoot: root });
   });
 
   it('honors bot envUnset for TRAE_HOME by resolving against child HOME/.trae', () => {
@@ -356,7 +358,90 @@ describe('TraeX per-bot TRAE_HOME transcript lookup', () => {
 
     expect(resolveSessionTranscriptPath({
       cliId: 'traex', sessionId: 'bmx-unset', cliSessionId: nativeSid, larkAppId, cwd,
-    })).toEqual({ path: expected, kind: 'traex' });
+    })).toEqual({ path: expected, kind: 'traex', writableTreeRoot: childHome });
+  });
+
+  it('refuses daemon-host TraeX lookup for an authoritative remote-runner session', () => {
+    const larkAppId = 'cli_traex_remote_runner';
+    const nativeSid = '56565656-5656-4565-8565-565656565656';
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+      env: { TRAE_HOME: botHome },
+    });
+    sessions.set('bmx-remote', { larkAppId, backendType: 'remote-runner' });
+    writeTraexRollout(botHome, nativeSid);
+    const q = { cliId: 'traex' as const, sessionId: 'bmx-remote', cliSessionId: nativeSid, larkAppId, cwd };
+
+    expect(resolveSessionTranscriptPath(q)).toBeNull();
+    sessions.set('bmx-remote', { larkAppId, backendType: 'tmux' });
+    expect(resolveSessionTranscriptPath({ ...q, backendType: 'remote-runner' })).toBeNull();
+
+    const remoteDefaultApp = 'cli_traex_remote_default';
+    registerBot({
+      larkAppId: remoteDefaultApp, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+      backendType: 'remote-runner', env: { TRAE_HOME: botHome },
+    });
+    expect(resolveSessionTranscriptPath({
+      ...q, sessionId: 'bmx-remote-default', larkAppId: remoteDefaultApp,
+    })).toBeNull();
+  });
+
+  it('prefers an explicitly supplied live launch home over later bot config drift', () => {
+    const larkAppId = 'cli_traex_frozen_home';
+    const nativeSid = '78787878-7878-4787-8787-787878787878';
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+      env: { TRAE_HOME: botHome },
+    });
+    sessions.set('bmx-frozen', { larkAppId });
+    const expected = writeTraexRollout(daemonHome, nativeSid);
+    const currentConfigPath = writeTraexRollout(botHome, nativeSid);
+    const q = { cliId: 'traex' as const, sessionId: 'bmx-frozen', cliSessionId: nativeSid, larkAppId, cwd, traeHome: daemonHome };
+
+    expect(resolveSessionTranscriptPath(q)).toEqual({ path: expected, kind: 'traex', writableTreeRoot: root });
+    expect(resolveSessionTranscriptPath({ ...q, traeHome: botHome, fresh: true }))
+      .toEqual({ path: currentConfigPath, kind: 'traex', writableTreeRoot: root });
+  });
+
+  it('rejects an ancestor symlink below a relative derived TRAE_HOME', () => {
+    const larkAppId = 'cli_traex_relative_symlink';
+    const nativeSid = '90909090-9090-4909-8909-909090909090';
+    const outsideHome = join(root, 'outside-home');
+    writeTraexRollout(outsideHome, nativeSid);
+    mkdirSync(join(cwd, '.trae'), { recursive: true });
+    symlinkSync(join(outsideHome, 'cli'), join(cwd, '.trae', 'cli'), 'dir');
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+      env: { TRAE_HOME: '.trae' },
+    });
+    sessions.set('bmx-relative-symlink', { larkAppId });
+
+    expect(resolveSessionTranscriptPath({
+      cliId: 'traex', sessionId: 'bmx-relative-symlink', cliSessionId: nativeSid, larkAppId, cwd,
+    })).toBeNull();
+    expect(resolveSessionTranscriptPath({
+      cliId: 'traex', sessionId: 'bmx-relative-symlink', cliSessionId: nativeSid, larkAppId, cwd,
+      traeHome: '.trae', fresh: true,
+    })).toBeNull();
+  });
+
+  it('keeps a trusted symlinked cwd usable while checking below its real directory', () => {
+    const larkAppId = 'cli_traex_symlinked_cwd';
+    const nativeSid = '12131415-1617-4818-8919-202122232425';
+    const actualCwd = join(root, 'actual-work');
+    const aliasCwd = join(root, 'alias-work');
+    mkdirSync(actualCwd, { recursive: true });
+    symlinkSync(actualCwd, aliasCwd, 'dir');
+    const expected = writeTraexRollout(join(actualCwd, '.trae'), nativeSid);
+    registerBot({
+      larkAppId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+      env: { TRAE_HOME: '.trae' },
+    });
+    sessions.set('bmx-symlinked-cwd', { larkAppId });
+
+    expect(resolveSessionTranscriptPath({
+      cliId: 'traex', sessionId: 'bmx-symlinked-cwd', cliSessionId: nativeSid, larkAppId, cwd: aliasCwd,
+    })).toEqual({ path: expected, kind: 'traex', writableTreeRoot: actualCwd });
   });
 
   it('guards bot-owned TRAE_HOME under <botmuxHome>/bots against symlink escapes', () => {

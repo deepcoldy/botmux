@@ -13,7 +13,7 @@ import { getBot } from '../bot-registry.js';
 import { cotMessageCarriesTurn, handleCotThinkingUpdate, finalizeCotMessage, hasCotMessageForTurn, prepareCotMessageBeforeReply } from '../im/lark/cot-message.js';
 import { normalizeCostDisplay, normalizeUsageDisplay } from '../bot-registry.js';
 import { getSessionUsageSnapshot } from './cost-calculator.js';
-import { sessionTraexHome } from '../services/transcript-resolver.js';
+import { liveTraexHomeForDaemonSession } from './dashboard-rows.js';
 import { withCardRuntimeIdentity } from './card-runtime-identity.js';
 import { controllerForSession } from './session-controller.js';
 import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig } from '../services/model-pricing.js';
@@ -436,7 +436,7 @@ export async function updateTurnReplyCard(
           cliSessionId, cwd,
           larkAppId: ds.larkAppId, fresh: event.kind === 'final' || event.kind === 'terminal',
           ...(resolvedCliId === 'traex'
-            ? { traeHome: sessionTraexHome(ds.session.sessionId, ds.larkAppId, cwd) }
+            ? { traeHome: liveTraexHomeForDaemonSession(ds) }
             : {}),
           pricing: costDisplay !== 'off'
             ? resolveCardPricingConfig(cfg.pricing)
