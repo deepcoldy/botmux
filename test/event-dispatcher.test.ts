@@ -18322,12 +18322,73 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       }
     });
 
+    it('does not let an old ACK provenance retry overwrite a newer plugin takeover', async () => {
+      const messageId = 'om_ack_rebind_generation_fence';
+      const store = new MemoryCardActionProvenanceStore();
+      store.record({ messageId, larkAppId: MY_APP_ID, pluginId: 'plugin-a', source: 'cli-send' });
+      setCardActionProvenanceStoreForTest(store);
+      const originalRecord = store.record.bind(store);
+      const record = vi.spyOn(store, 'record')
+        .mockImplementationOnce(() => { throw new Error('transient SQLITE_BUSY'); })
+        .mockImplementation(originalRecord);
+      vi.useFakeTimers();
+      try {
+        const oldRebind = stageCardResponseRebind({ messageId, larkAppId: MY_APP_ID, pluginId: 'plugin-a' });
+        const newRebind = stageCardResponseRebind({ messageId, larkAppId: MY_APP_ID, pluginId: 'plugin-b' });
+        handlers.handleCardAction
+          .mockResolvedValueOnce({ card: { type: 'raw', data: { ...v2, generation: 'old-a' }, provenanceRebindToken: oldRebind } } as any)
+          .mockResolvedValueOnce({ deferredCard: { type: 'raw', data: { ...v2, generation: 'new-b' }, provenanceRebindToken: newRebind } } as any);
+
+        expect(await click(messageId, {
+          token: 'tok-old-a', action: { value: { action: 'old_ack_rebind' } },
+        })).toEqual({ card: { type: 'raw', data: { ...v2, generation: 'old-a', prepared: true } } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(record).toHaveBeenCalledOnce();
+
+        expect(await click(messageId, {
+          token: 'tok-new-b', action: { value: { action: 'new_takeover' } },
+        })).toEqual({});
+        await vi.advanceTimersByTimeAsync(0);
+        expect(store.get(messageId)?.pluginId).toBe('plugin-b');
+
+        await vi.runAllTimersAsync();
+        expect(store.get(messageId)?.pluginId).toBe('plugin-b');
+        expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+        record.mockRestore();
+        setCardActionProvenanceStoreForTest(undefined);
+      }
+    });
+
     it('leaves a card that cannot be prepared to the later update', async () => {
       mockPrepareClickedCard.mockImplementationOnce(() => { throw new Error('bad card'); });
       handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2 } } as any);
 
       expect(await click('om_unprepared')).toEqual({});
       await vi.waitFor(() => expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledWith(MY_APP_ID, 'token-om_unprepared', v2));
+    });
+
+    it.each(['bare', 'shaped'])('suppresses an older %s card ACK completed after a newer direct ACK', async shape => {
+      const id = `om_stale_fast_${shape}`;
+      let releaseOld!: () => void;
+      handlers.handleCardAction
+        .mockImplementationOnce(() => new Promise(resolve => {
+          const oldCard = { ...v2, generation: 'old-fast' };
+          releaseOld = () => resolve(shape === 'bare' ? oldCard : { card: { type: 'raw', data: oldCard } });
+        }) as any)
+        .mockResolvedValueOnce({ card: { type: 'raw', data: { ...v2, generation: 'new-direct' } } } as any);
+
+      const oldCall = click(id, {
+        token: 'tok-old-fast', action: { value: { action: 'old_fast_pending' } },
+      });
+      expect(await click(id, {
+        token: 'tok-new-direct', action: { value: { action: 'new_direct' } },
+      })).toEqual({ card: { type: 'raw', data: { ...v2, generation: 'new-direct', prepared: true } } });
+
+      releaseOld();
+      expect(await oldCall).toEqual({});
+      expect(mockUpdateInteractiveCardByToken).not.toHaveBeenCalled();
     });
 
     it('updates by token when the handler outlives the ACK', async () => {

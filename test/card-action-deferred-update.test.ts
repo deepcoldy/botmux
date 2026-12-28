@@ -4,9 +4,11 @@ import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { peekCardSnapshotRevision, peekCardSnapshotWriteRevision, recordCardSnapshot, recordResolvedCardSnapshot } from '../src/dashboard/session-history-card-cache.js';
 
-function loadDispatcherSeams(): {
+function loadDispatcherSeams(options: { generationLimit?: number } = {}): {
   shapeCardActionResult: (result: any) => any;
-  patchTimedOutCardActionResult: (appId: string, data: any, shapedResult: any) => Promise<void>;
+  patchTimedOutCardActionResult: (appId: string, data: any, shapedResult: any, clickGeneration?: number) => Promise<void>;
+  claimCardActionResultGeneration: (appId: string, data: any, clickGeneration: number) => void;
+  cardActionResultSuperseded: (appId: string, data: any, clickGeneration: number) => boolean;
   calls: {
     token: ReturnType<typeof vi.fn>;
     patch: ReturnType<typeof vi.fn>;
@@ -57,7 +59,8 @@ function loadDispatcherSeams(): {
     getLarkGatePriorAttemptErrors: (err: unknown) => (err as { gatePriorAttempts?: unknown[] })?.gatePriorAttempts ?? [],
     latestCardUpdates: new Map(),
     latestCardResultGenerations: new Map(),
-    CARD_RESULT_GENERATION_LIMIT: 1_024,
+    latestCardResultGenerationFloor: 0,
+    CARD_RESULT_GENERATION_LIMIT: options.generationLimit ?? 1_024,
     CARD_ACK_REBIND: Symbol('card-ack-rebind'),
     CARD_ACTION_LOCK_RETRY_MS: 20,
     peekCardSnapshotRevision,
@@ -69,9 +72,11 @@ function loadDispatcherSeams(): {
     has: (_target, key) => key !== Symbol.unscopables,
     get: (target, key) => key in target ? target[key as string] : (globalThis as any)[key],
   });
-  const seams = new Function('scope', `with (scope) { ${code}; return { shapeCardActionResult, patchTimedOutCardActionResult }; }`)(proxy) as {
+  const seams = new Function('scope', `with (scope) { ${code}; return { shapeCardActionResult, patchTimedOutCardActionResult, claimCardActionResultGeneration, cardActionResultSuperseded }; }`)(proxy) as {
     shapeCardActionResult: (result: any) => any;
-    patchTimedOutCardActionResult: (appId: string, data: any, shapedResult: any) => Promise<void>;
+    patchTimedOutCardActionResult: (appId: string, data: any, shapedResult: any, clickGeneration?: number) => Promise<void>;
+    claimCardActionResultGeneration: (appId: string, data: any, clickGeneration: number) => void;
+    cardActionResultSuperseded: (appId: string, data: any, clickGeneration: number) => boolean;
   };
   return { ...seams, calls };
 }
@@ -119,6 +124,35 @@ describe('card action deferred update routing', () => {
     await expect(seams.patchTimedOutCardActionResult('app', click, { deferredCard: { type: 'raw', data: card } }))
       .rejects.toThrow('token failed');
     expect(seams.calls.token).toHaveBeenCalled();
+    expect(seams.calls.patch).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when bounded result-generation metadata is evicted', () => {
+    const seams = loadDispatcherSeams({ generationLimit: 2 });
+    const target = { context: { open_message_id: 'om_generation_eviction' } };
+    seams.claimCardActionResultGeneration('app', target, 2);
+    seams.claimCardActionResultGeneration('app', { context: { open_message_id: 'om_other_3' } }, 3);
+    seams.claimCardActionResultGeneration('app', { context: { open_message_id: 'om_other_4' } }, 4);
+
+    expect(seams.cardActionResultSuperseded('app', target, 1)).toBe(true);
+    expect(seams.cardActionResultSuperseded('app', target, 2)).toBe(false);
+    expect(seams.cardActionResultSuperseded('app', {
+      context: { open_message_id: 'om_fresh_5' },
+    }, 5)).toBe(false);
+  });
+
+  it('rolls back a staged rebind when the result is superseded before any update', async () => {
+    const seams = loadDispatcherSeams();
+    const data = { ...click, context: { open_message_id: 'om_superseded_rebind' } };
+    seams.claimCardActionResultGeneration('app', data, 2);
+
+    await expect(seams.patchTimedOutCardActionResult('app', data, {
+      deferredCard: {
+        type: 'raw', data: { schema: '2.0', body: { elements: [] } }, provenanceRebindToken: 'prb_superseded',
+      },
+    }, 1)).rejects.toThrow('superseded');
+    expect((seams.calls as any).rollbackRebind).toHaveBeenCalledWith('prb_superseded');
+    expect(seams.calls.token).not.toHaveBeenCalled();
     expect(seams.calls.patch).not.toHaveBeenCalled();
   });
 
