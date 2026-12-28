@@ -1694,3 +1694,135 @@ describe('queued activation review fixes: detach recovery and evidence provenanc
     expect(h.queuedActivationReceipts.size()).toBe(0);
   });
 });
+
+describe('Claude unknown-command rejection settlement overlap', () => {
+  const rejectedScreen = [
+    '● Earlier turn finished.',
+    '────────────────────────────────────────',
+    '∷ Unknown command: /worktree',
+    '∷ Args from unknown skill: /tmp/example-repo',
+    '────────────────────────────────────────',
+    '❯ ',
+  ].join('\n');
+
+  it('settles a durable dispatchAttempt as failed terminal and sends no IM notice', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_durable', dispatchAttempt: 3, content: '/worktree x' },
+    });
+    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]).toMatchObject({
+      turnId: 'om_durable',
+      status: 'failed',
+      errorCode: 'submit_unknown_command',
+      dispatchAttempt: 3,
+    });
+    // Durable attempts report through the terminal; the user IM notice is skipped.
+    expect(h.notifyMessages()).toHaveLength(0);
+    expect(h.ackMessages()).toHaveLength(1);
+    expect(h.submitFailureChains.size()).toBe(0);
+  });
+
+  it('performs no rejection settlement after the CLI generation changes during the wait', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_stale_gen', content: '/worktree x' },
+    });
+    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    // A restart/reattach replaces the generation and backend while recheck awaits.
+    h.scope.cliSpawnGeneration = 8;
+    h.scope.backend = {};
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages()).toHaveLength(0);
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
+      expect.any(String), expect.anything(), false, true,
+    );
+  });
+
+  it('does not override authoritative structured-transcript success evidence', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_strong', content: '/worktree x' },
+    });
+    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
+      action: { kind: 'suppress-active', evidence: 'structured-transcript' },
+      stale: false,
+    }));
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages().some(m => m.message === 'submitDiag.unknown_command')).toBe(false);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
+      expect.any(String), expect.anything(), false, true,
+    );
+  });
+
+  it('does not override a suppress-confirmed settlement', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_confirmed', content: '/worktree x' },
+    });
+    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
+      action: { kind: 'suppress-confirmed' },
+      stale: false,
+    }));
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.notifyMessages().some(m => m.message === 'submitDiag.unknown_command')).toBe(false);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
+      expect.any(String), expect.anything(), false, true,
+    );
+  });
+
+  it('flushes a successor already buffered in the queue after rejection settles', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_m1', content: '/worktree x' },
+    });
+    h.scope.captureBackendScreen = vi.fn(() => rejectedScreen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    h.scope.pendingMessages.push({ turnId: 'om_m2', content: 'plain follow-up text' });
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    // Drain the microtask flush scheduled by the rejection branch without
+    // advancing to the successor's own 20s recheck timer.
+    await vi.advanceTimersByTimeAsync(0);
+
+    const contents = h.scope.cliAdapter.writeInput.mock.calls.map(c => c[1]);
+    expect(contents).toContain('/worktree x');
+    expect(contents).toContain('plain follow-up text');
+    expect(h.notifyMessages()).toHaveLength(1);
+    expect(h.notifyMessages()[0].message).toBe('submitDiag.unknown_command');
+  });
+});
