@@ -330,6 +330,34 @@ describe('overload card bounding, deduplication, and payload budget', () => {
     expect(parsedState.browsers.length).toBe(restartBtns.length);
   });
 
+  it('bounds the WHOLE card by UTF-8 bytes when labels are multibyte and many rows survive', () => {
+    // 12 rows with 40 CJK chars each inflate UTF-8 bytes ~3x; a char-count state
+    // budget alone leaves the repeated per-button `st` copies over Feishu's 30 KB.
+    const cjkLabel = '中'.repeat(40);
+    const many: OverloadCardBrowser[] = Array.from({ length: 80 }, (_, i) => ({
+      bundleId: `com.${'a'.repeat(30)}.${i}`,
+      label: cjkLabel,
+      memMB: 2000 + i,
+    }));
+    const st = initialOverloadCardState(sampleAction, { stopped: 3, idle: 4 }, 'nonce-80-cjk', many);
+    const json = buildOverloadAlertCard(st, '主'.repeat(80));
+    expect(Buffer.byteLength(json, 'utf8')).toBeLessThan(28_000);
+
+    const card = JSON.parse(json);
+    const btns = card.elements.flatMap((e: any) => (e.tag === 'action' ? e.actions : []));
+    const restartBtns = btns.filter((b: any) => b.value?.action === OVERLOAD_ACTION_RESTART_BROWSER);
+    expect(restartBtns.length).toBeGreaterThan(0);
+    expect(restartBtns.length).toBeLessThanOrEqual(12);
+    const cleanBtn = btns.find((b: any) => b.value?.action === OVERLOAD_ACTION_CLEAN_STOPPED);
+    expect(restartBtns.every((b: any) => b.value.st === cleanBtn.value.st)).toBe(true);
+    const parsedState = JSON.parse(cleanBtn.value.st);
+    expect(parsedState.browsers.length).toBe(restartBtns.length);
+
+    // The failure card appends an extra note; it must stay within budget too.
+    const failJson = buildOverloadBrowserFailureCard(st, cjkLabel, '失败'.repeat(200), '主'.repeat(80));
+    expect(Buffer.byteLength(failJson, 'utf8')).toBeLessThan(28_000);
+  });
+
   it('deduplicates browsers by bundleId and trims worst-case max-length entries within budget', () => {
     const bloated: OverloadCardBrowser[] = [
       { bundleId: 'com.dup.Browser', label: 'First', memMB: 2048 },

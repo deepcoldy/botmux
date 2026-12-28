@@ -705,7 +705,15 @@ const REASON_LABEL: Record<OverloadReason, string> = Object.freeze(
 );
 
 const MAX_CARD_BROWSERS = 12;
-const MAX_CARD_STATE_JSON_LEN = 1_600;
+/**
+ * Whole-card UTF-8 byte budget. Feishu rejects card messages past ~30 KB (see
+ * `TURN_REPLY_CARD_MAX_BYTES` in im/lark/turn-reply-card-size.ts), and the same
+ * serialized `st` is repeated inside every live button value — so the budget is
+ * measured on the full card, not on one state string, and counts bytes rather
+ * than code units (CJK labels expand ~3x). 28 KB leaves room for the request
+ * envelope and the failure-card note.
+ */
+const MAX_CARD_JSON_BYTES = 28_000;
 const MAX_NONCE_LEN = 64;
 const MAX_BUNDLE_ID_LEN = 96;
 const MAX_BROWSER_LABEL_LEN = 40;
@@ -936,17 +944,11 @@ function normalizeCardStateForSerialization(st: OverloadCardState): {
     };
   };
 
-  let bounded = buildBounded(browsers);
-  let serializedState = JSON.stringify(bounded);
-  // Guard against worst-case payload bloat when every browser entry carries
-  // max-length bundleId/label strings: trim tail browsers until one serialized
-  // state fits the per-button budget so the full Feishu card stays well under 30 KB.
-  while (serializedState.length > MAX_CARD_STATE_JSON_LEN && browsers.length > 0) {
-    browsers.pop();
-    bounded = buildBounded(browsers);
-    serializedState = JSON.stringify(bounded);
-  }
-  return { state: bounded, serializedState };
+  // Cap + dedupe only here; the whole-card byte budget in the card builder trims
+  // trailing rows once the repeated per-button state actually exceeds Feishu's
+  // limit (a character-count budget misses multibyte expansion and the copies).
+  const bounded = buildBounded(browsers);
+  return { state: bounded, serializedState: JSON.stringify(bounded) };
 }
 
 /** Seed initial card state from an `entered` action + counts + nonce. */
@@ -991,9 +993,11 @@ interface OverloadCardObject {
   elements: unknown[];
 }
 
-function buildOverloadAlertCardObject(st: OverloadCardState, hostLabel?: string): OverloadCardObject {
-  const { state: bounded, serializedState } = normalizeCardStateForSerialization(st);
-  const safeHost = sanitizePlainText(hostLabel, MAX_HOST_LABEL_LEN);
+function assembleOverloadAlertCard(
+  bounded: OverloadCardState,
+  serializedState: string,
+  safeHost: string,
+): OverloadCardObject {
   const host = safeHost ? `（${safeHost}）` : '';
   const why = formatReasonLabels(bounded.reasons);
 
@@ -1072,6 +1076,48 @@ function buildOverloadAlertCardObject(st: OverloadCardState, hostLabel?: string)
 }
 
 /**
+ * Normalize card state and assemble the card, dropping trailing browser rows
+ * until the FULL serialized payload fits the Feishu byte budget. The same
+ * `st` is copied into every live button, so a single-state character cap is
+ * not enough; re-normalizing the reduced state also keeps `restartedBrowsers`
+ * consistent with the rows that remain. `noteContent` (already escaped) is
+ * appended for the browser-failure card so its extra note is counted too.
+ */
+function buildOverloadAlertCardObject(
+  st: OverloadCardState,
+  hostLabel?: string,
+  noteContent?: string,
+): OverloadCardObject {
+  const safeHost = sanitizePlainText(hostLabel, MAX_HOST_LABEL_LEN);
+  let { state: bounded, serializedState } = normalizeCardStateForSerialization(st);
+
+  const assemble = (): OverloadCardObject => {
+    const card = assembleOverloadAlertCard(bounded, serializedState, safeHost);
+    if (noteContent) {
+      card.elements.push({ tag: 'note', elements: [{ tag: 'lark_md', content: noteContent }] });
+    }
+    return card;
+  };
+
+  let card = assemble();
+  while (
+    Buffer.byteLength(JSON.stringify(card), 'utf8') > MAX_CARD_JSON_BYTES
+    && (bounded.browsers?.length ?? 0) > 0
+  ) {
+    const browsers = bounded.browsers!;
+    const reduced: OverloadCardState = {
+      ...bounded,
+      browsers: browsers.slice(0, browsers.length - 1),
+    };
+    const renormalized = normalizeCardStateForSerialization(reduced);
+    bounded = renormalized.state;
+    serializedState = renormalized.serializedState;
+    card = assemble();
+  }
+  return card;
+}
+
+/**
  * Build the interactive Feishu overload card from card state (returns a JSON
  * string). This one builder renders BOTH the initial alert and every post-click
  * rebuild: it always shows two buttons so clicking one never removes the other.
@@ -1122,12 +1168,8 @@ export function buildOverloadExpiredCard(detail = ''): string {
  * this browser's, whose claim was released for retry) stays clickable.
  */
 export function buildOverloadBrowserFailureCard(st: OverloadCardState, label: string, detail: string, hostLabel?: string): string {
-  const base = buildOverloadAlertCardObject(st, hostLabel);
   const safeLabel = sanitizeLarkMdInline(label, MAX_BROWSER_LABEL_LEN) || '浏览器';
   const safeDetail = sanitizeLarkMdInline(detail, MAX_DETAIL_LEN) || '重启失败';
-  base.elements.push({
-    tag: 'note',
-    elements: [{ tag: 'lark_md', content: `⚠️ **${safeLabel}**：${safeDetail}` }],
-  });
-  return JSON.stringify(base);
+  const noteContent = `⚠️ **${safeLabel}**：${safeDetail}`;
+  return JSON.stringify(buildOverloadAlertCardObject(st, hostLabel, noteContent));
 }
