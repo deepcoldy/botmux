@@ -8,15 +8,20 @@ import { createHash } from 'node:crypto';
 import {
   allocateArchitectAttempt,
   buildArchitectGoal,
+  renderArchitectGoal,
   runArchitect,
 } from '../src/workflows/v3/architect.js';
 import {
+  ASK_HUMAN_ERROR_CODE,
+  GOAL_ASK_FILE,
   GOAL_ENV,
   SPEC_SCHEMA_VERSION,
   type BotSnapshot,
   type Manifest,
   type RunNode,
+  type RunNodeRequest,
 } from '../src/workflows/v3/contract.js';
+import { validateManifest } from '../src/workflows/v3/manifest.js';
 import { createEphemeralPool } from '../src/workflows/v3/ephemeral-pool.js';
 import { hostApproveSpec, hostArchitect, hostNew, hostSpecFinalize, type ArchitectDeps } from '../src/workflows/v3/host.js';
 import { DagValidationError } from '../src/workflows/v3/dag.js';
@@ -102,6 +107,20 @@ describe('buildArchitectGoal', () => {
     expect(goal).toContain('"output": "<stable-output-key>"');
     expect(goal).toContain('Do not emit legacy `select.name` or `select.path`');
     expect(goal).toContain('artifact contract table');
+  });
+
+  it('显式要求两个产物的非空 mime，并区分 manifest 与 DAG 的 schemaVersion', () => {
+    const goal = buildArchitectGoal('/r/spec.md', '/r/spec.json');
+    // 根因：旧提示只说把 manifest 写到某个路径，没提 files[].mime 必填，
+    // 模型漏掉 mime 后整条 manifest 被拒、ok 状态又因 0 个有效文件失败。
+    expect(goal).toMatch(/non-empty `mime`/i);
+    expect(goal).toContain('application/json');
+    expect(goal).toContain('text/markdown');
+    expect(goal).toContain('"kind": "json"');
+    expect(goal).toContain('"kind": "markdown"');
+    // manifest 契约版本是 1；dag.json 的 DAG schema 才是 2，避免模型照抄。
+    expect(goal).toContain('The manifest `schemaVersion` is `1`');
+    expect(goal).toContain('"schemaVersion": 2');
   });
 });
 
@@ -209,6 +228,121 @@ describe('runArchitect', () => {
       expect(res.status).toBe('fail');
       expect(res.dagPath).toBeUndefined();
       expect(res.problems?.join('\n')).toMatch(/must stay inside outputDir|does not exist|bytes mismatch/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  /** Run the real architect runner over a fake worker and capture the
+   *  request plus the two products the worker writes. */
+  async function runCapturingGoal() {
+    const dir = mkdtempSync(join(tmpdir(), 'v3-architect-contract-'));
+    const specPath = join(dir, 'spec.md');
+    const specJsonPath = join(dir, 'spec.json');
+    writeFileSync(specPath, '# Spec');
+    writeFileSync(specJsonPath, '{}');
+    const attempt = allocateArchitectAttempt(dir);
+    let req: RunNodeRequest | undefined;
+    const products: Manifest['files'] = [];
+    const runNode: RunNode = async (request) => {
+      req = request;
+      products.push(
+        writeProduct(request.outputDir, 'dag.json', JSON.stringify({ schemaVersion: 2, runId: 'x', nodes: [] })),
+        writeProduct(request.outputDir, 'architect-notes.md', '# Notes'),
+      );
+      writeManifest(request, {
+        schemaVersion: 1,
+        status: 'ok',
+        summary: 'architect ok',
+        files: products,
+      });
+      return { status: 'ok', manifestPath: request.env[GOAL_ENV.MANIFEST_PATH]! };
+    };
+    const result = await runArchitect({
+      runId: 'r1',
+      runDir: dir,
+      attempt,
+      specPath,
+      specJsonPath,
+      botSnapshot: BOT,
+      runNode,
+    });
+    return { dir, attempt, req: req!, products, result };
+  }
+
+  it('renders the complete manifest contract into goal.txt and req.node.goal', async () => {
+    const { dir, attempt, req, result } = await runCapturingGoal();
+    try {
+      expect(result.status).toBe('ok');
+      const goalFile = readFileSync(join(attempt.attemptDir, 'goal.txt'), 'utf8');
+      // 与 manifest.ts 校验项一一对应的必填字段，以及两个产物的具体 mime。
+      for (const fragment of [
+        '"schemaVersion": 1',
+        '"status": "ok" | "fail"',
+        '"files"',
+        '"name"',
+        '"path"',
+        '"kind"',
+        '"bytes"',
+        '"sha256"',
+        '"mime"',
+        'application/json',
+        'text/markdown',
+        '"kind": "json"',
+        '"kind": "markdown"',
+      ]) {
+        expect(goalFile, fragment).toContain(fragment);
+      }
+      // manifest schemaVersion 恒为 1；dag.json 的 DAG schema 才是 2。
+      expect(goalFile).toContain('"schemaVersion": 2');
+      expect(req.node.goal).toBe(goalFile);
+      // Architect 宿主没有 ask.json 提问卡与答案注入链路，不能把 DAG 节点的
+      // human-ask 协议带进来，否则 worker 提问后只会退回 spec_approved 并在
+      // 下一轮重复提问。
+      expect(goalFile).not.toContain('## Asking a human');
+      expect(goalFile).not.toContain(GOAL_ASK_FILE);
+      expect(goalFile).not.toContain(ASK_HUMAN_ERROR_CODE);
+      expect(goalFile).not.toContain('human-ask escape hatch');
+      expect(goalFile).toContain('record assumptions and open questions');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('renderArchitectGoal omits the human-ask rail while keeping the manifest contract', () => {
+    const goal = renderArchitectGoal(buildArchitectGoal('/r/spec.md', '/r/spec.json'));
+    expect(goal).toContain('"mime"');
+    expect(goal).not.toContain('## Asking a human');
+    expect(goal).not.toContain(GOAL_ASK_FILE);
+    expect(goal).not.toContain(ASK_HUMAN_ERROR_CODE);
+  });
+
+  it('the manifest shape the goal mandates validates, while missing mime is rejected', async () => {
+    const { dir, req, products } = await runCapturingGoal();
+    try {
+      const accepted = await validateManifest(
+        { schemaVersion: 1, status: 'ok', summary: 'ok', files: products },
+        req.outputDir,
+      );
+      expect(accepted.status).toBe('ok');
+      expect(accepted.files.map((file) => [file.path, file.mime])).toEqual([
+        ['dag.json', 'application/json'],
+        ['architect-notes.md', 'text/markdown'],
+      ]);
+
+      // 回归：旧提示未要求 mime，模型写出的这种 manifest 必须被严格拒绝，
+      // 同时还会连带报 status "ok" requires at least one file。
+      const withoutMime = products.map(({ name, path, kind, bytes, sha256 }) => ({
+        name,
+        path,
+        kind,
+        bytes,
+        sha256,
+      }));
+      await expect(validateManifest(
+        { schemaVersion: 1, status: 'ok', summary: 'bad', files: withoutMime },
+        req.outputDir,
+      )).rejects.toThrow(/files\[0\]\.mime must be a non-empty string/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -541,6 +675,63 @@ describe('Architect rerun in one run (#3129)', () => {
       for (const [file, content] of firstRound) {
         expect(readFileSync(join(attempts, '001', file), 'utf8'), file).toBe(content);
       }
+    } finally {
+      rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+});
+
+describe('Architect human-ask rail is not offered without an answer channel', () => {
+  it('host retreats twice without injecting an answer, and the goal never advertises ask.json', async () => {
+    const base = mkdtempSync(join(tmpdir(), 'v3-architect-ask-'));
+    const question = 'Which deployment target is authoritative?';
+    const seen: Array<{ goal: string; inputs: Array<{ from: string; name?: string }> }> = [];
+    try {
+      const { runDir } = toApprovedSpec(base);
+      // Simulate a worker that follows the generic ask protocol even though
+      // the Architect host has no ask card / answer injection.
+      const runNode: RunNode = async (req) => {
+        const inputs = JSON.parse(readFileSync(req.inputsPath, 'utf8')).inputs as Array<{
+          from: string;
+          name?: string;
+        }>;
+        seen.push({ goal: req.node.goal, inputs });
+        writeFileSync(join(req.env[GOAL_ENV.ATTEMPT_DIR]!, GOAL_ASK_FILE), JSON.stringify({ question }));
+        const manifestPath = writeManifest(req, {
+          schemaVersion: 1,
+          status: 'fail',
+          summary: question,
+          error: { code: ASK_HUMAN_ERROR_CODE, message: question, retryable: true },
+          files: [],
+        });
+        return { status: 'ok', manifestPath };
+      };
+      const deps: ArchitectDeps = {
+        runArchitect: (input) => runArchitect({ ...input, runNode }),
+        loadDag: () => {
+          throw new Error('dag validation must not run after a failed manifest');
+        },
+        botSnapshot: BOT,
+        resolveLarkAppSecret: () => 'secret',
+      };
+
+      const first = await hostArchitect(runDir, deps);
+      expect(first).toMatchObject({ ok: false, state: { status: 'spec_approved' } });
+      expect(first.problems).toEqual([`${ASK_HUMAN_ERROR_CODE}: ${question}`]);
+      expect(seen[0]!.goal).not.toContain('## Asking a human');
+      expect(seen[0]!.goal).not.toContain(GOAL_ASK_FILE);
+
+      // The host records the question as a previous problem and re-runs, but
+      // there is still no human-answer input and the prompt still does not
+      // offer the unsupported rail.
+      const second = await hostArchitect(runDir, deps);
+      expect(second).toMatchObject({ ok: false, state: { status: 'spec_approved' } });
+      expect(seen).toHaveLength(2);
+      expect(seen[1]!.inputs.map((entry) => entry.from)).toEqual(['grill', 'grill']);
+      expect(seen[1]!.inputs.some((entry) => entry.from === 'human')).toBe(false);
+      expect(seen[1]!.goal).toContain(question);
+      expect(seen[1]!.goal).not.toContain('## Asking a human');
+      expect(seen[1]!.goal).not.toContain(GOAL_ASK_FILE);
     } finally {
       rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }

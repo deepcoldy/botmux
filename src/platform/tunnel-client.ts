@@ -4,7 +4,10 @@
 import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { hostname, networkInterfaces } from 'node:os';
+import type { Agent } from 'node:http';
+import { HttpsProxyAgent } from 'https-proxy-agent';
 import { WebSocket, type RawData } from 'ws';
+import { describeLarkWsProxy, larkWsAgentFor, resolveLarkWsProxy } from '../im/lark/ws-proxy-agent.js';
 import { setPlatformTeams, setPlatformCompanionOrigins, removePlatformBinding, type PlatformBinding, type PlatformTeam } from './binding.js';
 import { companionFromPlatformPair, isReciprocalSameMachineAlias, platformOriginPairFromTunnelClaims } from './origin-pair.js';
 import {
@@ -126,7 +129,7 @@ export interface TunnelClientOptions {
   /** Only the primary tunnel applies process-wide platform client defaults. */
   applyClientDefaults?: boolean;
   /** Transport construction seam for deterministic protocol tests. */
-  createWebSocket?: (url: string, options: { perMessageDeflate: false }) => WebSocket;
+  createWebSocket?: (url: string, options: { perMessageDeflate: false; agent?: Agent }) => WebSocket;
   /** Optional injected selector; production derives it from the durable binding. */
   originFailover?: PlatformOriginFailover;
   log: (msg: string, extra?: Record<string, unknown>) => void;
@@ -239,7 +242,36 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   const selectorLog = (event: Record<string, unknown>): void => opts.log('双域入口故障转移事件', event);
   let originFailover = opts.originFailover ?? createPlatformOriginFailover(opts.binding, { log: selectorLog });
   const createSocket = opts.createWebSocket
-    ?? ((url: string, options: { perMessageDeflate: false }) => new WebSocket(url, options));
+    ?? ((url: string, options: { perMessageDeflate: false; agent?: Agent }) => new WebSocket(url, options));
+  /** 拨一条连接。Node 的 ws 在 CONNECT 应答前拿不到到代理的那条 TCP，terminate() 关不掉它，
+   *  代理一直不应答就会越积越多，所以 terminate() 时一并中止。 */
+  const dial = (url: string, agent: Agent | undefined): WebSocket => {
+    if (!agent) return createSocket(url, { perMessageDeflate: false });
+    if (!(agent instanceof HttpsProxyAgent)) return createSocket(url, { perMessageDeflate: false, agent });
+    const abort = new AbortController();
+    const sock = createSocket(url, {
+      perMessageDeflate: false,
+      agent: new HttpsProxyAgent(agent.proxy, { ...agent.connectOpts, signal: abort.signal }),
+    });
+    const terminate = sock.terminate.bind(sock);
+    sock.terminate = () => { terminate(); abort.abort(); };
+    return sock;
+  };
+  // 当前控制连接经代理连上时，它的代理和域名；直连为 undefined。数据流跟着它走同一条路。
+  let proxiedControl: { agent: Agent; origin: string } | undefined;
+  /** 环境变量里适用于这个域名的 HTTP(S) CONNECT 代理；没配、被 NO_PROXY 排除或类型不支持时为 undefined。 */
+  const proxyAgentFor = (origin: string): Agent | undefined => {
+    const proxy = resolveLarkWsProxy(origin);
+    if (proxy.kind === 'other') {
+      // SOCKS/PAC 等通用 agent 在 CONNECT 应答前没有可中止的拨号句柄；静默代理会让
+      // terminate/stop 后仍保留底层连接。隧道回退只支持可逐拨号 abort 的 HTTP CONNECT。
+      opts.log('隧道代理仅支持 HTTP CONNECT，跳过该代理并保持直连', { proxy: describeLarkWsProxy(proxy) });
+      return undefined;
+    }
+    const agent = larkWsAgentFor(proxy);
+    if (agent) opts.log('隧道直连没有响应，改走代理', { proxy: describeLarkWsProxy(proxy) });
+    return agent;
+  };
   const noteHandshakeResponse = (
     origin: string,
     status: number | undefined,
@@ -358,13 +390,18 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   // CONTROL_DIAL_PARALLEL 条、谁先握手成功用谁、其余 terminate；一整轮全败才按 backoff 重连。
   // ~60% 单条成功率下，3 条并行一轮成功率 ~94%，把「连不上」窗口从「撞黑洞×退避」压到一轮内。
   // 数据流早已这么做（openDataStream），这里给控制连接补上。
-  function connect(): void {
+  //
+  // 只有代理能出网的机器：直连一整轮没有任何响应，不等退避、立刻经代理补一轮。每次重连都从直连开始，
+  // 所以直连能通的机器不会留在代理上。经代理的成败说明不了域名好坏，不计入双域故障转移。
+  function connect(agent?: Agent): void {
     if (stopped) return;
+    const failover = agent ? null : originFailover;
     const dialOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;
     const base = wsBase(dialOrigin);
     const url = `${base}/tunnel/control?token=${tokenQ}`;
 
     let settled = false; // 本轮已有胜者或已判负
+    let answered = false; // 平台有响应：路是通的，不必改走代理
     let pending = CONTROL_DIAL_PARALLEL;
     const dials = new Set<WebSocket>();
     const dialTimers = new Map<WebSocket, NodeJS.Timeout>();
@@ -392,13 +429,23 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
       if (--pending > 0) return; // 本轮还有在拨的，等它们
       settled = true; // 一整轮都没连上才判负，按 backoff 重连
       dropLosers(null);
-      scheduleReconnect();
+      if (stopped) return;
+      const activeOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;
+      if (activeOrigin !== dialOrigin) {
+        // 故障转移可能在旧域拨号期间完成。旧域选出的代理/NO_PROXY 不能用于新域，
+        // 新域也必须先跑自己的直连轮。
+        connect();
+        return;
+      }
+      const proxyAgent = agent || answered ? undefined : proxyAgentFor(dialOrigin);
+      if (proxyAgent) connect(proxyAgent);
+      else scheduleReconnect();
     };
 
     for (let k = 0; k < CONTROL_DIAL_PARALLEL; k++) {
       // 关掉 permessage-deflate：隧道是裸字节桥，承载的 HTTP 自己会 gzip，WS 层再压一遍既没收益、
       // 又会在经过中心化网关(TLB)时因压缩扩展协商被改写而触发 "RSV1 must be clear" 断流。
-      const sock = createSocket(url, { perMessageDeflate: false });
+      const sock = dial(url, agent);
       dials.add(sock);
       let done = false;
       const timer = setTimeout(() => {
@@ -406,7 +453,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         done = true;
         dials.delete(sock);
         try { sock.terminate(); } catch { /* ignore */ }
-        if (!stopped) void originFailover?.noteTransportFailure(dialOrigin, 'WS_HANDSHAKE_TIMEOUT');
+        if (!stopped) void failover?.noteTransportFailure(dialOrigin, 'WS_HANDSHAKE_TIMEOUT');
         onDialFail();
       }, CONTROL_DIAL_TIMEOUT_MS);
       dialTimers.set(sock, timer);
@@ -417,6 +464,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         clearTimeout(timer);
         if (dialOrigin !== (originFailover?.activeOrigin() ?? opts.binding.platformUrl)) {
           // A verified switch completed while this stale dial was in flight.
+          answered = true;
           try { sock.terminate(); } catch { /* ignore */ }
           onDialFail();
           return;
@@ -429,14 +477,15 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         try { sock.removeAllListeners('open'); } catch { /* ignore */ }
         try { sock.removeAllListeners('error'); } catch { /* ignore */ }
         try { sock.removeAllListeners('unexpected-response'); } catch { /* ignore */ }
-        adoptControl(sock, dialOrigin);
+        adoptControl(sock, dialOrigin, agent);
       });
 
       sock.on('unexpected-response', (_req, res) => {
-        opts.log('隧道握手被拒', { status: res.statusCode });
+        opts.log('隧道握手被拒', { status: res.statusCode, ...(agent ? { viaProxy: true } : {}) });
         if (res.statusCode === 401) opts.log('机器 token 失效，请重新 botmux bind');
         if (done) return;
-        noteHandshakeResponse(dialOrigin, res.statusCode, 'CONTROL');
+        answered = true;
+        if (!agent) noteHandshakeResponse(dialOrigin, res.statusCode, 'CONTROL');
         done = true;
         clearTimeout(timer);
         dials.delete(sock);
@@ -450,7 +499,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         clearTimeout(timer);
         dials.delete(sock);
         try { sock.terminate(); } catch { /* ignore */ }
-        if (!stopped) void originFailover?.noteTransportError(error, dialOrigin);
+        if (!stopped) void failover?.noteTransportError(error, dialOrigin);
         // 建连期错误不逐条刷屏（撞黑洞是常态）；一整轮全败才由 scheduleReconnect 侧体现。
         onDialFail();
       });
@@ -460,7 +509,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         done = true;
         clearTimeout(timer);
         dials.delete(sock);
-        if (code === 1006 && !stopped) void originFailover?.noteTransportFailure(dialOrigin, 'WS_CLOSE_1006');
+        if (code === 1006 && !stopped) void failover?.noteTransportFailure(dialOrigin, 'WS_CLOSE_1006');
         // 建连期 close 可能不伴随 error；仍应把这条拨号计为失败，否则整轮会卡到超时。
         onDialFail();
       });
@@ -470,9 +519,10 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   // 采纳某条已握手成功的控制连接：重置重连退避、挂正式收发 handler、发 register、起心跳。
   let dataEncoding: TunnelDataEncoding = 'binary';
 
-  function adoptControl(sock: WebSocket, controlOrigin: string): void {
+  function adoptControl(sock: WebSocket, controlOrigin: string, agent: Agent | undefined): void {
     ws = sock;
-    if (originFailover) {
+    proxiedControl = agent && { agent, origin: controlOrigin };
+    if (originFailover && !agent) {
       // A successful open alone is not a recovery: repeated short-lived resets
       // must accumulate. Only a stable control connection clears the failures.
       controlStableTimer = setTimeout(() => {
@@ -601,7 +651,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
     sock.on('close', (code) => {
       clearWebhookUserKey(sock);
       clearHostedLarkIdentityKey(sock);
-      if (code === 1006 && !stopped) {
+      if (code === 1006 && !stopped && !agent) {
         void originFailover?.noteTransportFailure(controlOrigin, 'WS_CONTROL_CLOSE_1006');
       }
       cleanupSock();
@@ -731,9 +781,12 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
   function openDataStream(streamId: string): void {
     const encoding = dataEncoding;
     const encQuery = encoding === 'base64' ? '&enc=base64' : '';
-    const streamOrigin = originFailover?.activeOrigin() ?? opts.binding.platformUrl;
+    const { agent, origin } = proxiedControl ?? {};
+    // 代理到得了控制连接的域名，不等于到得了双域里的另一个。
+    const streamOrigin = origin ?? originFailover?.activeOrigin() ?? opts.binding.platformUrl;
     const base = wsBase(streamOrigin);
     const url = `${base}/tunnel/data?token=${tokenQ}&stream=${encodeURIComponent(streamId)}${encQuery}`;
+    const failover = agent ? null : originFailover;
     const startedAt = Date.now();
     let won = false;               // 本 stream 是否已有连接胜出并桥接
     let localBridgeClosed = false; // 本地 dashboard 主动收尾，不算 origin 故障
@@ -785,7 +838,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         // 避免本地端口拒连时提前解除断流、清掉补扫断点。
         onLocalConnect: () => {
           noteDataSuccess();
-          originFailover?.noteSuccess(streamOrigin);
+          failover?.noteSuccess(streamOrigin);
         },
         onLocalConnectError: (error) => {
           const code = error && typeof error === 'object'
@@ -819,7 +872,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
         }
       };
       for (let k = 0; k < DATA_DIAL_PARALLEL; k++) {
-        const data = createSocket(url, { perMessageDeflate: false });
+        const data = dial(url, agent);
         inflight.add(data);
         let done = false;
         let adopted = false;
@@ -829,7 +882,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           recordReason('timeout');
           inflight.delete(data);
           try { data.terminate(); } catch { /* ignore */ }
-          if (!stopped) void originFailover?.noteTransportFailure(streamOrigin, 'WS_DATA_TIMEOUT');
+          if (!stopped) void failover?.noteTransportFailure(streamOrigin, 'WS_DATA_TIMEOUT');
           onFail();
         }, DATA_DIAL_TIMEOUT_MS);
         dataDialTimers.set(data, timer);
@@ -850,7 +903,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           recordReason(typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
             ? `http_${status}`
             : 'http_unknown');
-          noteHandshakeResponse(streamOrigin, status, 'DATA');
+          if (!agent) noteHandshakeResponse(streamOrigin, status, 'DATA');
           inflight.delete(data);
           try { data.terminate(); } catch { /* ignore */ }
           onFail();
@@ -861,13 +914,13 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           clearTimeout(timer);
           recordError(error);
           inflight.delete(data);
-          if (!stopped) void originFailover?.noteTransportError(error, streamOrigin);
+          if (!stopped) void failover?.noteTransportError(error, streamOrigin);
           onFail();
         });
         data.on('close', (code) => {
           if (done) {
             if (adopted && code === 1006 && !stopped && !localBridgeClosed) {
-              void originFailover?.noteTransportFailure(streamOrigin, 'WS_DATA_CLOSE_1006');
+              void failover?.noteTransportFailure(streamOrigin, 'WS_DATA_CLOSE_1006');
             }
             return;
           }
@@ -879,7 +932,7 @@ export function startPlatformTunnelClient(opts: TunnelClientOptions): TunnelClie
           recordReason(typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= 65_535
             ? `close_${code}`
             : 'close_unknown');
-          if (code === 1006 && !stopped) void originFailover?.noteTransportFailure(streamOrigin, 'WS_DATA_CLOSE_1006');
+          if (code === 1006 && !stopped) void failover?.noteTransportFailure(streamOrigin, 'WS_DATA_CLOSE_1006');
           inflight.delete(data);
           onFail();
         });

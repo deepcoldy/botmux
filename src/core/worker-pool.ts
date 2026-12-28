@@ -46718,7 +46718,8 @@ function setupWorkerHandlers(
           const existing = journal.read(snapshot.id);
           const frozen = journal.sink(msg.sessionId, msg.turnId);
           const requiredIm = frozen?.kind === 'im' && frozen.answerRequired ? frozen : undefined;
-          if (!existing && ds.initConfig?.finalOutputHandoff?.frozenImOnly && !requiredIm) throw new Error('output_im_origin_unproven');
+          const antigravityScheduled = effectiveCliId === 'antigravity' && msg.turnId.startsWith('scheduled-');
+          if (!existing && ds.initConfig?.finalOutputHandoff?.frozenImOnly && !requiredIm && !antigravityScheduled) throw new Error('output_im_origin_unproven');
           const record = journal.accept(snapshot, existing?.sink ?? requiredIm ?? freezeOutputSink(ds, msg));
           await runOutput(record);
         } catch (error) { logger.warn(`[${t}] Universal output not acknowledged: ${String(error)}`); }
