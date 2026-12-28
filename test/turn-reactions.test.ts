@@ -49,7 +49,7 @@ vi.mock('../src/core/turn-cli-identity.js', async () => {
   return { ...actual, publishTurnCliIdentity: mocks.publishTurnCliIdentity };
 });
 
-import { getBot, registerBot } from '../src/bot-registry.js';
+import { getBot, parseBotConfigsFromText, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { noteTurnReceived, __testOnly_claimNewDaemonSession as claimNewDaemonSession } from '../src/daemon.js';
@@ -419,6 +419,24 @@ describe('two-phase turn reactions', () => {
     expect(mocks.removeReaction).toHaveBeenCalledWith(APP, 'om_b', 'rid_om_b');
     expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_a', 'DONE');
     expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_b', 'DONE');
+    expect(ds.pendingAckReactions).toEqual([]);
+  });
+
+  it.each(['p2p', 'group'] as const)('Pi %s keeps OnIt only until settlement with suppressDoneReaction', async chatType => {
+    const [bot] = parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 's', cliId: 'pi', disableStreamingCard: true,
+      receivedReactionEmoji: 'OnIt', doneReactionEmoji: 'OK', suppressDoneReaction: true,
+    }]));
+    registerBot(bot);
+    const ds = makeDs({ chatType, scope: chatType === 'group' ? 'thread' : 'chat' });
+    await noteTurnReceived(ds, 'om_a');
+    await noteTurnReceived(ds, 'om_b');
+    expect(mocks.addReaction.mock.calls).toEqual([[APP, 'om_a', 'OnIt'], [APP, 'om_b', 'OnIt']]);
+    await finishTurnReactions(ds, { turnId: 'om_a', delivered: true, owns: () => true });
+    expect(mocks.removeReaction.mock.calls).toEqual([[APP, 'om_a', 'rid_om_a']]);
+    await finishTurnReactions(ds, { turnId: 'om_b', delivered: true, owns: () => true });
+    expect(mocks.removeReaction).toHaveBeenCalledWith(APP, 'om_b', 'rid_om_b');
+    expect(mocks.addReaction).toHaveBeenCalledTimes(2);
     expect(ds.pendingAckReactions).toEqual([]);
   });
 

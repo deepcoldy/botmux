@@ -185,6 +185,7 @@ Questions you tick or fill in and then Submit (multi-select, default picks, a no
 - Per-chat settings win over the bot-level default and only affect that chat. `/card on` only clears the chat-level off; a bot-level off still applies.
 - **`/card` and `/cot` are admin-only (`allowedUsers`)**, status queries included. Lark cards can't show different views to different people, so one change affects everyone in the chat.
 - `silentTurnReactions` also hides Codex App's "follow-up instruction received" receipt.
+- `suppressDoneReaction` Off by default. Set to `true` to remove the received reaction at the end of a turn without adding the default or custom completion reaction. `silentTurnReactions: true` still disables both.
 
 **Quiet preset**: one click in the Dashboard writes "thinking off, status marks silenced, status card off" at once, for chats that just want the conclusion. It is a one-time write; turning the preset off later does **not** revert the three switches, so turn each one back on yourself.
 
