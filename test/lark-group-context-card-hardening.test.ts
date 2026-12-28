@@ -349,15 +349,61 @@ describe('group-context card interactive callback value and user_dsl leak preven
     expect(analyzeLegacyCard(nested)).toBeNull();
     expect(isRuntimeOnlyLegacyCard(nested)).toBe(false);
   });
+
+  it('ignores object-valued user_dsl metadata when classifying purpose and option labels', () => {
+    const marker = '\u2063'.repeat(13);
+    const raw = JSON.stringify({
+      schema: '2.0',
+      user_dsl: { content: marker },
+      body: {
+        elements: [
+          { tag: 'markdown', element_id: 'botmux_turn_status', content: '💭 **处理中**' },
+          { tag: 'markdown', content: 'PRIVATE_LOG' },
+          {
+            tag: 'div',
+            element_id: 'botmux_turn_options_0',
+            user_dsl: { elements: [{ tag: 'markdown', content: 'HIDDEN_OPTION' }] },
+          },
+        ],
+      },
+    });
+    const projected = projectGroupContextCard(raw);
+    expect(projected).toEqual({ kind: 'unresolved' });
+    expect(projected).not.toHaveProperty('content');
+
+    const optionRaw = JSON.stringify({
+      schema: '2.0',
+      body: {
+        elements: [
+          { tag: 'markdown', content: `VISIBLE${marker}` },
+          {
+            tag: 'div',
+            element_id: 'botmux_turn_options_0',
+            value: { tag: 'markdown', content: 'HIDDEN_VALUE' },
+            user_dsl: { elements: [{ tag: 'markdown', content: 'HIDDEN_OPTION' }] },
+          },
+        ],
+      },
+    });
+    const optionProjection = projectGroupContextCard(optionRaw);
+    expect(optionProjection?.kind).toBe('conversation');
+    if (optionProjection?.kind === 'conversation') {
+      expect(optionProjection.content).not.toContain('HIDDEN_OPTION');
+      expect(optionProjection.content).not.toContain('HIDDEN_VALUE');
+    }
+  });
 });
 
 describe('group-context card deep nesting and cyclic reference DoS resilience', () => {
   it('fails closed without throwing RangeError on 2,500-level nested JSON cards', () => {
-    let deep: unknown = { tag: 'markdown', content: 'LEAF' };
-    for (let i = 0; i < 2500; i++) {
-      deep = { tag: 'div', elements: [deep] };
-    }
-    const raw = JSON.stringify({ schema: '2.0', body: { elements: [deep] } });
+    // Build the JSON text iteratively: JSON.stringify itself can overflow V8's
+    // call stack at this depth even though JSON.parse and the card walker are safe.
+    const depth = 2500;
+    let raw = '{"schema":"2.0","body":{"elements":[';
+    for (let i = 0; i < depth; i++) raw += '{"tag":"div","elements":[';
+    raw += '{"tag":"markdown","content":"LEAF"}';
+    for (let i = 0; i < depth; i++) raw += ']}';
+    raw += ']}}';
     expect(() => projectGroupContextCard(raw)).not.toThrow();
     expect(projectGroupContextCard(raw)).toEqual({ kind: 'unresolved' });
 

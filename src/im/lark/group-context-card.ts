@@ -109,7 +109,8 @@ function nodes(
     for (let i = entries.length - 1; i >= 0; i--) {
       const [key, child] = entries[i]!;
       if (DANGEROUS_OBJECT_KEYS.has(key)) continue;
-      if (visibleOnly && (key === 'behaviors' || key === 'value' || key === 'callback' || key === '__botmux_card_text__')) continue;
+      if (key === 'user_dsl'
+        || (visibleOnly && (key === 'behaviors' || key === 'value' || key === 'callback' || key === '__botmux_card_text__'))) continue;
       stack.push({ item: child, depth: depth + 1 });
     }
   }
@@ -478,7 +479,7 @@ function plainAskText(text: string): string {
 /** Visible option text of an options region: legacy buttons, checker rows, one-click rows (their
  * Markdown), a plain option list, or a select's options. */
 function optionLabels(region: CardNode, budget?: TraversalBudget): string[] {
-  const labels = nodes(region, false, budget).flatMap(node => node.tag === 'button' || node.tag === 'checker'
+  const labels = nodes(region, true, budget).flatMap(node => node.tag === 'button' || node.tag === 'checker'
     ? [renderedText(node.text, 0, new WeakSet(), budget)]
     : node.tag === 'markdown' ? [renderedText(node, 0, new WeakSet(), budget)]
       : (node.tag === 'select_static' || node.tag === 'multi_select_static') && Array.isArray(node.options)
