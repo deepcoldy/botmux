@@ -150,7 +150,8 @@ export interface TranscriptPathQuery {
   sessionId: string;
   cliSessionId?: string;
   cwd?: string;
-  /** Host-side TraeX profile for the selected worker, when it differs from the daemon. */
+  /** Host-side TraeX profile for the selected worker, when it differs from the daemon.
+   *  When omitted, TraeX lookups with `larkAppId` derive it via `sessionTraexHome`. */
   traeHome?: string;
   /** Owning bot's Lark app id. Enables the BOT_HOME fallback for sandboxed
    *  (CLI-data-redirected) bots whose transcripts live under
@@ -826,9 +827,13 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return withWritableRoot(path, 'cursor');
     }
     case 'traex': {
-      const traeHome = q.traeHome
-        ? v(isAbsolute(q.traeHome) ? q.traeHome : resolve(q.cwd ?? process.cwd(), q.traeHome))
-        : undefined;
+      const explicitTraeHome = q.traeHome?.trim();
+      const resolvedTraeHome = explicitTraeHome
+        ? (isAbsolute(explicitTraeHome) ? explicitTraeHome : resolve(q.cwd ?? process.cwd(), explicitTraeHome))
+        : q.larkAppId
+          ? sessionTraexHome(q.sessionId, q.larkAppId, q.cwd)
+          : undefined;
+      const traeHome = resolvedTraeHome ? v(resolvedTraeHome) : undefined;
       const path = cachedTranscriptPathLookup(`traex:${q.sessionId}:${q.cliSessionId ?? ''}:${traeHome ?? ''}`, null, () => {
         const mappedSid = q.cliSessionId
           ? undefined
