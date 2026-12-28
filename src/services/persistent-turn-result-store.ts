@@ -55,10 +55,19 @@ export class PersistentTurnResultStore extends TurnResultStore {
     const { execution, source, delivery } = result;
     if (!source) return { status: 'not_found' };
     if (!execution.terminal && execution.phase !== 'reconciling') return { status: 'not_ready' };
+    if (execution.terminal?.status === 'succeeded'
+      && execution.terminal.evidence === 'scheduled_wait'
+      && !delivery
+      && !execution.output) {
+      return { status: 'not_ready' };
+    }
     const output: TurnResult['output'] = execution.output?.availability === 'available'
-      ? { status: 'available', content: execution.output.content, format: 'markdown' }
+      ? { status: 'available', content: execution.output.content, format: 'markdown',
+          ...(delivery?.output.status === 'available' && delivery.output.source ? { source: delivery.output.source } : {}) }
       : execution.output?.availability === 'empty' ? { status: 'empty' }
-        : { status: 'unavailable', reason: 'output_not_observed' };
+        : delivery?.output
+          ? delivery.output
+          : { status: 'unavailable', reason: 'output_not_observed' };
     return { status: 'ready', result: { version: 1, ref, source, resultRevision: result.resultRevision,
       execution: { status: execution.terminal?.status === 'succeeded' ? 'completed' : execution.terminal?.status ?? 'ambiguous',
         ...(execution.terminal?.errorCode ? { errorCode: execution.terminal.errorCode } : {}) },

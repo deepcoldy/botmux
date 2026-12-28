@@ -60,8 +60,15 @@ export function scheduledTurnResultBinding(
   session: DaemonSession,
   turnId: string,
   dispatchAttempt?: number,
+  workerGeneration = session.session.workerGeneration,
 ): TurnResultBinding | undefined {
-  return getTurnResultRuntime()?.binding(session.larkAppId, session.session.sessionId, turnId, dispatchAttempt);
+  return getTurnResultRuntime()?.binding(
+    session.larkAppId,
+    session.session.sessionId,
+    turnId,
+    dispatchAttempt,
+    workerGeneration,
+  );
 }
 
 export function observeTurnResultTerminal(

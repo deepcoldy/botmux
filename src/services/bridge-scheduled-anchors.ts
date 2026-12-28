@@ -30,6 +30,8 @@ export interface ScheduledTaskAnchorRecord {
   /** Lark turn id whose topic this task reports into; null when created from
    *  a local-terminal turn with no Lark context. */
   anchor: string | null;
+  /** Exact originating dispatchAttempt for chained scheduled-wait settlement. */
+  dispatchAttempt?: number;
   createdAtMs: number;
 }
 
@@ -61,6 +63,20 @@ export function readScheduledTaskAnchors(path: string): Map<string, string | und
   return out;
 }
 
+export function readScheduledTaskAnchorAttempts(path: string): Map<string, number | undefined> {
+  const parsed = readAnchorFile(path);
+  const out = new Map<string, number | undefined>();
+  if (!parsed) return out;
+  for (const [taskId, rec] of Object.entries(parsed.tasks)) {
+    if (!taskId || !rec || typeof rec !== 'object') continue;
+    if (rec.anchor !== null && typeof rec.anchor !== 'string') continue;
+    if (typeof rec.dispatchAttempt === 'number' && Number.isSafeInteger(rec.dispatchAttempt) && rec.dispatchAttempt >= 0) {
+      out.set(taskId, rec.dispatchAttempt);
+    }
+  }
+  return out;
+}
+
 /** Persist (or overwrite) one task's anchor. Read-modify-write keeps the
  *  store self-contained so the worker doesn't have to mirror it in memory. */
 export function upsertScheduledTaskAnchor(
@@ -68,12 +84,19 @@ export function upsertScheduledTaskAnchor(
   taskId: string,
   anchor: string | undefined,
   nowMs: number = Date.now(),
+  dispatchAttempt?: number,
 ): void {
   const tasks: Record<string, ScheduledTaskAnchorRecord> = {};
   const existing = readAnchorFile(path); // missing/corrupt → start fresh (corrupt file is quarantined)
   if (existing) Object.assign(tasks, existing.tasks);
 
-  tasks[taskId] = { anchor: anchor ?? null, createdAtMs: nowMs };
+  tasks[taskId] = {
+    anchor: anchor ?? null,
+    ...(typeof dispatchAttempt === 'number' && Number.isSafeInteger(dispatchAttempt) && dispatchAttempt >= 0
+      ? { dispatchAttempt }
+      : {}),
+    createdAtMs: nowMs,
+  };
 
   const entries = Object.entries(tasks)
     .sort((a, b) => a[1].createdAtMs - b[1].createdAtMs);

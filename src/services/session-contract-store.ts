@@ -321,7 +321,8 @@ export class SessionContractStore {
     this.transaction(() => {
       const id = JSON.stringify([turnId, dispatchAttempt ?? null]);
       const previous = this.entity<{ output: TurnResult['output']; receipt: TurnDeliveryReceipt }>(ref, 'result_delivery', id);
-      if (previous?.receipt.status === 'delivered') return;
+      if (previous?.receipt.status === 'delivered'
+        || (previous?.receipt.status === 'suppressed' && receipt.status !== 'delivered')) return;
       this.saveEntity(ref, 'result_delivery', id, receipt.status, { output, receipt });
       const execution = this.executions(ref, turnId, dispatchAttempt)[0];
       if (execution) this.applyInside(ref, { type: 'execution_output', execution: execution.ref,

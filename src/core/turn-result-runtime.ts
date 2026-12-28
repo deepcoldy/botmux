@@ -83,8 +83,18 @@ export function createTurnResultRuntime(deps: TurnResultRuntimeDeps) {
       return lookup;
     },
     /** Resolve an already-bound originating attempt for a scheduled continuation.
-     *  Missing exact metadata declines settlement instead of minting a result. */
-    binding(botId: string, sessionId: string, turnId: string, dispatchAttempt?: number): TurnResultBinding | undefined {
+     *  Missing exact metadata declines settlement instead of minting a result.
+     *  When `currentWorkerGeneration` is provided (from a verified current-worker
+     *  owner after a worker/daemon restart), an existing prior-generation binding
+     *  on the same live session may be rebound to `currentWorkerGeneration` so
+     *  wakeup delivery or cancellation still settles the original TurnResult. */
+    binding(
+      botId: string,
+      sessionId: string,
+      turnId: string,
+      dispatchAttempt?: number,
+      currentWorkerGeneration?: number,
+    ): TurnResultBinding | undefined {
       if (closed || !deps.enabled(botId)) {
         deps.store.clearBot(botId);
         return undefined;
@@ -96,7 +106,17 @@ export function createTurnResultRuntime(deps: TurnResultRuntimeDeps) {
         deps.store.forget(ref);
         return undefined;
       }
-      return deps.owns(binding) ? binding : undefined;
+      if (deps.owns(binding)) return binding;
+      if (currentWorkerGeneration !== undefined
+        && Number.isSafeInteger(currentWorkerGeneration)
+        && currentWorkerGeneration > binding.workerGeneration) {
+        const rebound: TurnResultBinding = { ...binding, workerGeneration: currentWorkerGeneration };
+        if (deps.owns(rebound)) {
+          deps.store.rebindGeneration(binding.ref, binding.source, currentWorkerGeneration);
+          return rebound;
+        }
+      }
+      return undefined;
     },
     readContract(botId: string, sessionId: string, turnId: string, dispatchAttempt?: number) {
       if (closed || !deps.enabled(botId)) return undefined;

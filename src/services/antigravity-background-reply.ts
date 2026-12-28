@@ -780,12 +780,15 @@ const ONE_SHOT_WAIT_FAIL_OPEN = new RegExp([
   '[;；]',
   '\\b(?:fail(?:ed|s|ure)?|error(?:s|ed)?|blocked|denied|rejected|exception|unable|cannot|can\'t)\\b',
   '\\b(?:passed|healthy|succeeded|successful|success|completed|green|done)\\b',
-  '\\b(?:remind|notify|alert)\\s+you\\b|\\blet\\s+you\\s+know\\b',
-  '失败|报错|出错|异常|阻塞|被拒|拒绝|无法|需要你|请你|请确认|请授权|提醒|发给你|通知你|告诉你|已为你|已帮你|结果如下|结论|全部通过|已成功',
+  '\\b(?:i|we)\\s+(?:will|shall|have|am|are|scheduled|set|created|armed)\\b',
+  '\\b(?:i\'ll|i\'ve|i\'m|we\'ll|we\'ve|we\'re|you\'ll|you\'re)\\b',
+  '\\b(?:will|shall)\\s+(?:report|send|reply|post|share|update|notify|remind|alert|ping|message|tell|deliver|follow\\s+up|get\\s+back|check\\s+back|let\\s+you\\s+know)\\b',
+  '\\b(?:remind|notify|alert)\\s+you\\b|\\blet\\s+you\\s+know\\b|\\bfor\\s+you\\b|\\bback\\s+to\\s+you\\b',
+  '失败|报错|出错|异常|阻塞|被拒|拒绝|无法|需要你|请你|请确认|请授权|提醒|发给你|通知你|告诉你|已为你|已帮你|结果如下|结论|全部通过|已成功|我会|我将|稍后汇报|稍后通知|稍后回复|稍后告知|到点会|完成后会|结束后会|再回复|再通知|再告诉|再告知|再汇报|汇报给|发给|给你|为你|帮你',
 ].join('|'), 'i');
 const ONE_SHOT_WAIT_EN_VERB = /\b(?:waiting\s+for|awaiting|checking|polling|monitoring|standing\s+by|sleeping|paused\s+for)\b/i;
 const ONE_SHOT_WAIT_EN_CUE = /\b(?:timer|schedule[d]?|task-\d+|wakeup|wake-up|checks?|complete|finish|build|pipeline|ci|deploy(?:ment)?s?|\d+\s*(?:s|sec|seconds?|m|min|minutes?|h))\b/i;
-const ONE_SHOT_WAIT_EN_ARMED = /\b(?:timer\s+(?:scheduled|armed|set|active)|scheduled\s+(?:a\s+)?\d+\s*(?:s|sec|seconds?|m|min|minutes?)\s+timer)\b/i;
+const ONE_SHOT_WAIT_EN_ARMED = /^(?:a\s+)?(?:\d+\s*(?:s|sec|seconds?|m|min|minutes?)\s+)?timer\s+(?:scheduled|armed|set|active)[.。!]?$/i;
 const ONE_SHOT_WAIT_ZH_VERB = /(?:等待|正在等待|静待|轮询|挂起等待)/;
 const ONE_SHOT_WAIT_ZH_CUE = /(?:定时器|定时检查|定时唤醒|定时轮询|timer|task-\d+|\d+\s*[秒分sm]|完成后|继续检查)/i;
 

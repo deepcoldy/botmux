@@ -1408,6 +1408,14 @@ export interface Session {
    */
   cronTaskReplyAnchors?: Record<string, { turnId: string | null; createdAtMs: number }>;
   /**
+   * Originating IM turns currently yielded on an Antigravity one-shot
+   * `schedule(DurationSeconds)` timer (`outputDisposition: 'scheduled_wait'`).
+   * Persisted so a daemon restart keeps the exact origin `(turnId, dispatchAttempt)`
+   * binding when the anchored `scheduled-*` wakeup, explicit final, or
+   * cancellation arrives in a later generation. Bounded to 64 entries.
+   */
+  scheduledWaitTurns?: Record<string, { dispatchAttempt?: number; updatedAtMs: number }>;
+  /**
    * Durable receiver acknowledgement keyed by the exact inbound Lark
    * message_id. A receipt is written only after the worker has committed that
    * turn to its CLI input queue (or an adopt backend accepted the write).

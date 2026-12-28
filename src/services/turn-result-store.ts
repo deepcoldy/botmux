@@ -178,6 +178,19 @@ export class TurnResultStore {
     return binding ? snapshot(binding) : undefined;
   }
 
+  /** Advance an existing in-memory entry's workerGeneration when a verified
+   *  scheduled continuation settles an originating attempt across a worker
+   *  restart. Never creates a new entry or rebinds to an older generation. */
+  rebindGeneration(ref: TurnResult['ref'], source: TurnResult['source'], workerGeneration: number): boolean {
+    if (!Number.isSafeInteger(workerGeneration) || workerGeneration <= 0) return false;
+    this.prune();
+    const entry = this.entries.get(keyFor(ref));
+    if (!entry || entry.result || !isDeepStrictEqual(entry.binding.source, source)) return false;
+    if (entry.binding.workerGeneration >= workerGeneration) return entry.binding.workerGeneration === workerGeneration;
+    entry.binding = snapshot({ ...entry.binding, workerGeneration });
+    return true;
+  }
+
   forget(ref: TurnResult['ref']): void {
     let key: string;
     try { key = keyFor(ref); } catch { return; }

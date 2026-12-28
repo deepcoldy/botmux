@@ -503,6 +503,7 @@ import {
 } from './services/bridge-turn-journal.js';
 import {
   deleteScheduledTaskAnchor,
+  readScheduledTaskAnchorAttempts,
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
 } from './services/bridge-scheduled-anchors.js';
@@ -3177,7 +3178,8 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'steer_progress' || msg.type === 'queued_activation_submitted'
     || msg.type === 'turn_input_superseded' || msg.type === 'turn_native_anchor'
     || msg.type === 'antigravity_eligibility_recovery'
-    || msg.type === 'antigravity_eligibility_recovery_cancel') {
+    || msg.type === 'antigravity_eligibility_recovery_cancel'
+    || msg.type === 'scheduled_wait_cancelled') {
     delete context.scope.execution;
     delete context.scope.runtime;
     delete context.scope.operationId;
@@ -20291,8 +20293,8 @@ codexBridgeQueue.setTurnStartObserver((turn, evidence) => {
   observeAuthoritativeStructuredTurnStart(turn, evidence);
 });
 codexBridgeQueue.setScheduledTaskAnchorObserver(
-  (taskId, anchor) => {
-    persistScheduledTaskAnchor(taskId, anchor);
+  (taskId, anchor, dispatchAttempt) => {
+    persistScheduledTaskAnchor(taskId, anchor, dispatchAttempt);
     syncCronTaskAnchorsToDaemon();
   },
   (taskId) => {
@@ -21067,11 +21069,15 @@ function scheduledTaskAnchorsFilePath(): string | undefined {
   return join(process.env.SESSION_DATA_DIR, 'turn-marks', `${sessionId}.cron-anchors.json`);
 }
 
-function persistScheduledTaskAnchor(taskId: string, anchor: string | undefined): void {
+function persistScheduledTaskAnchor(
+  taskId: string,
+  anchor: string | undefined,
+  dispatchAttempt?: number,
+): void {
   const path = scheduledTaskAnchorsFilePath();
   if (!path) return;
   try {
-    upsertScheduledTaskAnchor(path, taskId, anchor);
+    upsertScheduledTaskAnchor(path, taskId, anchor, Date.now(), dispatchAttempt);
   } catch (err: any) {
     log(`Scheduled task anchor persist failed (${err.message}) for task ${taskId.substring(0, 8)}`);
   }
@@ -21140,6 +21146,8 @@ function checkpointAntigravityScheduledRecovery(): void {
             fireId,
             ...(turn.scheduledTaskId ? { taskId: turn.scheduledTaskId } : {}),
             ...(turn.replyAnchorTurnId ? { replyAnchorTurnId: turn.replyAnchorTurnId } : {}),
+            ...(turn.replyAnchorDispatchAttempt !== undefined
+              ? { replyAnchorDispatchAttempt: turn.replyAnchorDispatchAttempt } : {}),
             ...(turn.replyContextTurnId ? { replyContextTurnId: turn.replyContextTurnId } : {}),
           },
           markTimeMs: turn.markTimeMs ?? frontier.markTimeMs,
@@ -21292,7 +21300,7 @@ function restoreScheduledTaskAnchorsOnce(target?: 'claude' | 'structured'): void
     if (resolvedTarget === 'claude') {
       bridgeQueue.restoreScheduledTaskAnchors(restored);
     } else {
-      codexBridgeQueue.restoreScheduledTaskAnchors(restored);
+      codexBridgeQueue.restoreScheduledTaskAnchors(restored, readScheduledTaskAnchorAttempts(path));
     }
     log(`Bridge restored ${restored.size} scheduled task anchor(s) from disk`);
   }
@@ -32652,7 +32660,15 @@ function flushRetiredOneShotScheduleOwners(): void {
   if (!sessionId || lastInitConfig?.cliId !== 'antigravity') return;
   for (const candidate of codexBridgeQueue.peekRetiredOneShotScheduleOwners()) {
     const key = oneShotScheduleOriginKey(candidate.turnId, candidate.dispatchAttempt);
-    if (!emittedOneShotScheduleOriginTerminals.has(key)) continue;
+    if (candidate.fromScheduledContinuation) {
+      const originStillQueued = codexBridgeQueue.peek().some(turn =>
+        !turn.isScheduled
+        && turn.turnId === candidate.turnId
+        && turn.dispatchAttempt === candidate.dispatchAttempt);
+      if (originStillQueued) continue;
+    } else if (!emittedOneShotScheduleOriginTerminals.has(key)) {
+      continue;
+    }
     const shouldCancel = shouldSuppressAntigravityOneShotScheduleFallback({
       cliId: lastInitConfig.cliId,
       adoptMode: lastInitConfig.adoptMode,
@@ -33342,11 +33358,6 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     terminalIndex = i;
     const turn = ready[i]!;
     if (turn.isScheduled) continue;
-    if (typeof emittedOneShotScheduleOriginTerminals !== 'undefined') {
-      for (const _taskId of turn.createdOneShotScheduleTaskIds ?? []) {
-        emittedOneShotScheduleOriginTerminals.add(oneShotScheduleOriginKey(turn.turnId, turn.dispatchAttempt));
-      }
-    }
     releaseInputDeliveryQuarantineForStructuredTerminal(
       turn.turnId,
       turn.dispatchAttempt,
@@ -33540,6 +33551,15 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         terminalErrorCode,
         turn.dispatchAttempt,
         outputDisposition,
+      );
+    }
+    // Record terminal publication proof strictly AFTER emitTurnTerminal
+    // succeeds so a failed terminal IPC never lets a queued cancellation
+    // overtake the originating scheduled_wait terminal on the next tick.
+    if (outputDisposition === 'scheduled_wait'
+      && typeof emittedOneShotScheduleOriginTerminals !== 'undefined') {
+      emittedOneShotScheduleOriginTerminals.add(
+        oneShotScheduleOriginKey(turn.turnId, turn.dispatchAttempt),
       );
     }
     // The emit-time notice override already consumed this exact attempt's

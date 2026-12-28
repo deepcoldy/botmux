@@ -22,6 +22,7 @@ import {
 import { bridgeTurnOutcome } from '../src/utils/usage-limit-tracker.js';
 import {
   deleteScheduledTaskAnchor,
+  readScheduledTaskAnchorAttempts,
   readScheduledTaskAnchors,
   upsertScheduledTaskAnchor,
 } from '../src/services/bridge-scheduled-anchors.js';
@@ -104,6 +105,7 @@ function createEmitHarness(opts: {
     LOCAL_TURN_USER_MAX: 1000,
     LOCAL_TURN_ASSISTANT_MAX: 6000,
     log: vi.fn(),
+    readScheduledTaskAnchorAttempts,
     readScheduledTaskAnchors,
     upsertScheduledTaskAnchor,
     deleteScheduledTaskAnchor,
@@ -121,8 +123,8 @@ function createEmitHarness(opts: {
   scope.flushRetiredOneShotScheduleOwners = loadWorkerFunction('flushRetiredOneShotScheduleOwners', scope);
   scope.emitReadyCodexTurns = loadWorkerFunction('emitReadyCodexTurns', scope);
   queue.setScheduledTaskAnchorObserver(
-    (taskId, anchor) => {
-      scope.persistScheduledTaskAnchor(taskId, anchor);
+    (taskId, anchor, dispatchAttempt) => {
+      scope.persistScheduledTaskAnchor(taskId, anchor, dispatchAttempt);
       scope.syncCronTaskAnchorsToDaemon();
     },
     (taskId) => {
@@ -1407,5 +1409,176 @@ describe('Antigravity native scheduled turn forwarding', () => {
       terminalStatus: 'completed',
       createdOneShotScheduleTaskIds: ['cid/task-90'],
     })).toBe(false);
+  });
+
+  it('fails open on English user-facing timer confirmations and promises instead of swallowing them', () => {
+    const confirmations = [
+      'Timer scheduled for 45 seconds. I will report the CI result then.',
+      "I've scheduled a 45s timer and will send the CI result once it finishes.",
+      'Scheduled a 45s timer. Will update you after CI completes.',
+      'Waiting for CI (45s timer scheduled). I will report the result once it finishes.',
+      '已设置 45 秒定时器，稍后汇报结果。',
+    ];
+    for (const text of confirmations) {
+      expect(isAntigravityOneShotScheduleWaitPlaceholder(text)).toBe(false);
+    }
+
+    const h = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+    });
+    const exactReviewText = 'Timer scheduled for 45 seconds. I will report the CI result then.';
+    h.queue.mark('om_en_confirm', 'Check CI in 45s', 1_000, 1);
+    h.queue.ingest([
+      { uuid: 'en-confirm-u', timestampMs: 1_001, kind: 'user', text: 'Check CI in 45s' },
+      { uuid: 'en-confirm-c', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: 'cid/task-en-confirm', scheduledOneShot: true },
+      { uuid: 'en-confirm-f', timestampMs: 1_003, kind: 'assistant_final', text: exactReviewText },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(m => m.type === 'final_output')).toMatchObject([
+      { turnId: 'om_en_confirm', content: exactReviewText },
+    ]);
+    expect(h.emittedTerminals[0]?.[4]).toBeUndefined();
+  });
+
+  it('never emits scheduled_wait_cancelled when scheduled_task_retired lands in a later poll after natural wakeup already drained', () => {
+    const h = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+    });
+    const taskId = 'cid/task-late-retire';
+    h.queue.mark('om_late_retire', '盯 CI', 1_000, 2);
+    // Poll 1: origin enters scheduled_wait and drains.
+    h.queue.ingest([
+      { uuid: 'lr-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'lr-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, scheduledOneShot: true },
+      { uuid: 'lr-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.emittedTerminals).toHaveLength(1);
+    expect(h.emittedTerminals[0][4]).toBe('scheduled_wait');
+
+    // Poll 2: natural wakeup opens and delivers final answer BEFORE scheduled_task_retired arrives.
+    h.queue.ingest([
+      { uuid: 'lr-s1', timestampMs: 2_000, kind: 'scheduled_turn_start', text: '', scheduledTaskId: taskId, scheduledFireId: `${taskId}@step-4` },
+      { uuid: 'lr-f2', timestampMs: 2_005, kind: 'assistant_final', text: 'CI 全部通过。' },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(m => m.type === 'final_output')).toMatchObject([
+      { turnId: `scheduled-${taskId}@step-4`, replyTurnId: 'om_late_retire', content: 'CI 全部通过。' },
+    ]);
+
+    // Poll 3: late scheduled_task_retired lands after the wake turn already drained from the queue.
+    h.queue.ingest([
+      { uuid: 'lr-r1', timestampMs: 2_010, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+    ]);
+    h.scope.emitReadyCodexTurns();
+    expect(h.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
+  });
+
+  it('propagates originating dispatchAttempt through chained scheduled-* turns and across worker restart for cancellation', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bmx-agy-chain-attempt-'));
+    dirs.push(dir);
+    const task1 = 'cid/task-chain-1';
+    const task2 = 'cid/task-chain-2';
+    const h1 = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+      sessionDataDir: dir,
+    });
+    h1.queue.mark('om_chain_origin', '盯 CI', 1_000, 3);
+    h1.queue.ingest([
+      { uuid: 'ch-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'ch-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: task1, scheduledOneShot: true },
+      { uuid: 'ch-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    h1.scope.emitReadyCodexTurns();
+    expect(h1.emittedTerminals[0][4]).toBe('scheduled_wait');
+
+    // Simulate a worker restart before task1 fires: restore anchors + attempts from disk.
+    const h2 = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+      sessionDataDir: dir,
+    });
+    h2.scope.restoreScheduledTaskAnchorsOnce('structured');
+    expect(h2.queue.scheduledTaskAnchor(task1)).toBe('om_chain_origin');
+    expect(h2.queue.scheduledTaskAnchorAttempt(task1)).toBe(3);
+
+    // Chained scheduled-1 wakes up, creates task2, and yields again.
+    h2.queue.ingest([
+      { uuid: 'ch-s1', timestampMs: 2_000, kind: 'scheduled_turn_start', text: '', scheduledTaskId: task1, scheduledFireId: `${task1}@step-4` },
+      { uuid: 'ch-r1', timestampMs: 2_001, kind: 'scheduled_task_retired', text: '', scheduledTaskId: task1 },
+      { uuid: 'ch-c2', timestampMs: 2_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: task2, scheduledOneShot: true },
+      { uuid: 'ch-f2', timestampMs: 2_003, kind: 'assistant_final', text: 'Waiting for Build Check (90s timer scheduled).' },
+    ]);
+    expect(h2.queue.scheduledTaskAnchor(task2)).toBe('om_chain_origin');
+    expect(h2.queue.scheduledTaskAnchorAttempt(task2)).toBe(3);
+    h2.scope.emitReadyCodexTurns();
+    expect(h2.sent.filter(m => m.type === 'final_output')).toEqual([]);
+    expect(h2.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toEqual([]);
+
+    // task2 is cancelled before firing -> emits scheduled_wait_cancelled with exact origin turnId & dispatchAttempt 3.
+    h2.queue.ingest([
+      { uuid: 'ch-r2', timestampMs: 3_000, kind: 'scheduled_task_retired', text: '', scheduledTaskId: task2 },
+    ]);
+    h2.scope.emitReadyCodexTurns();
+    expect(h2.sent.filter(m => m.type === 'scheduled_wait_cancelled')).toMatchObject([
+      { turnId: 'om_chain_origin', dispatchAttempt: 3 },
+    ]);
+  });
+
+  it('orders turn_terminal strictly before scheduled_wait_cancelled when the first terminal IPC attempt fails', () => {
+    const h = createEmitHarness({
+      zeroPrompt: false,
+      replyDelivery: 'send',
+      followUpReply: false,
+      frozenImReplyTurn: () => true,
+    });
+    const order: string[] = [];
+    let failOnce = true;
+    h.scope.emitTurnTerminal = vi.fn((...args: any[]) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('ipc_disconnected');
+      }
+      h.emittedTerminals.push(args);
+      order.push(`terminal:${args[0]}:${args[4]}`);
+    });
+    h.scope.send = vi.fn((msg: any) => {
+      h.sent.push(msg);
+      if (msg.type === 'scheduled_wait_cancelled') {
+        order.push(`cancel:${msg.turnId}:${msg.dispatchAttempt ?? ''}`);
+      }
+    });
+
+    const taskId = 'cid/task-ipc-order';
+    h.queue.mark('om_ipc_order', '盯 CI', 1_000, 4);
+    h.queue.ingest([
+      { uuid: 'io-u1', timestampMs: 1_001, kind: 'user', text: '盯 CI' },
+      { uuid: 'io-c1', timestampMs: 1_002, kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, scheduledOneShot: true },
+      { uuid: 'io-f1', timestampMs: 1_003, kind: 'assistant_final', text: 'Waiting for CI (45s timer scheduled).' },
+    ]);
+    expect(() => h.scope.emitReadyCodexTurns()).toThrow('ipc_disconnected');
+    expect(order).toEqual([]);
+
+    // Timer retires while the failed terminal is waiting to retry.
+    h.queue.ingest([
+      { uuid: 'io-r1', timestampMs: 1_004, kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId },
+    ]);
+    // Retry must emit turn_terminal (scheduled_wait) FIRST, then scheduled_wait_cancelled AFTER.
+    h.scope.emitReadyCodexTurns();
+    expect(order).toEqual([
+      'terminal:om_ipc_order:scheduled_wait',
+      'cancel:om_ipc_order:4',
+    ]);
   });
 });
