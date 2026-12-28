@@ -140,6 +140,28 @@ describe('sessions-card hardening: close notice markdown sanitization and bounds
     expect(archiveBanner).toContain('\\[phish\\](https://evil.test)');
   });
 
+  it('truncates banner text by code points without splitting an emoji', async () => {
+    const payload = `${'a'.repeat(238)}😀${'b'.repeat(100)}`;
+    const deps = makeDeps(async (req) => {
+      if (req.method === 'GET') {
+        return { status: 200, body: { sessions: [makeRow({ sessionId: 'sess_emoji', status: 'idle' })] }, raw: '' };
+      }
+      return { status: 200, body: { ok: true, archiveError: payload }, raw: '' };
+    });
+
+    const res = await handleSessionsCardAction(
+      makeAction({ action: SESSIONS_ACTION_CLOSE, invoker_open_id: INVOKER, session_id: 'sess_emoji' }),
+      LARK_APP_ID,
+      deps,
+    );
+    const banner = String(((res.card?.data as any).elements as any[])
+      .find(e => e.tag === 'markdown')?.content ?? '');
+
+    expect(banner).toContain('😀');
+    expect(banner).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(banner).toContain('…');
+  });
+
   it('safely formats non-string archiveError objects without emitting [object Object]', async () => {
     const depsEmptyObj = makeDeps(async (req) => {
       if (req.method === 'GET') {
@@ -190,6 +212,9 @@ describe('sessions-card hardening: detail card URL scheme and format validation'
     '   ',
     'https://applink.feishu.cn/client/chat/open\n?x=1',
     `https://applink.feishu.cn/client/chat/open?pad=${'a'.repeat(2100)}`,
+    'https://applink.feishu.cn@evil.example/',
+    'https://applink.feishu.cn\\@evil.com/',
+    'http://user:pass@host:7891/',
     'not-a-valid-url',
   ])('falls back to locate callback when feishuChatLink is invalid (%s)', (badLink) => {
     const detail = composeDetail(makeRow({ sessionId: 'sess_chat', status: 'idle', scope: 'chat' }), NOW);
@@ -209,6 +234,9 @@ describe('sessions-card hardening: detail card URL scheme and format validation'
     'http://host:7891/\r\ninjected',
     `http://host:7891/${'a'.repeat(2100)}`,
     'http://',
+    'https://applink.feishu.cn@evil.example/',
+    'https://applink.feishu.cn\\@evil.com/',
+    'http://user:pass@host:7891/',
   ])('disables terminal button and omits multi_url when terminalUrl is invalid (%s)', (badUrl) => {
     const detail = composeDetail(makeRow({ sessionId: 'sess_term', status: 'idle', webPort: 7891 }), NOW);
     const parsed = JSON.parse(buildSessionsDetailCard(detail, { ...baseOpts, terminalUrl: badUrl }));
@@ -230,6 +258,60 @@ describe('sessions-card hardening: detail card URL scheme and format validation'
     expect(locateBtn.multi_url?.url).toBe('https://applink.feishu.cn/client/chat/open?openChatId=oc_chat');
     expect(terminalBtn.disabled).not.toBe(true);
     expect(terminalBtn.multi_url?.url).toBe('http://host:7891/s/sess_ok');
+  });
+});
+
+describe('sessions-card hardening: markdown links in session-controlled fields', () => {
+  const linkTitle = '[官方登录](https://evil.example/phish)';
+  const linkDir = '~/work [目录](https://evil.example/dir)';
+  const linkCli = '[claude](https://evil.example/cli)';
+  const linkStatus = '[idle](https://evil.example/status)';
+  const linkChat = 'oc_[chat](https://evil.example/chat)';
+
+  function markdownContents(cardJson: string): string[] {
+    return (JSON.parse(cardJson).elements as any[])
+      .filter((e: any) => e.tag === 'div' && typeof e.text?.content === 'string')
+      .map((e: any) => e.text.content as string);
+  }
+
+  it('escapes link syntax in list title and working directory', () => {
+    const rows = [makeRow({ sessionId: 'sess_link_list', title: linkTitle, workingDir: linkDir })];
+    const contents = markdownContents(buildSessionsCard(
+      rows,
+      { invokerOpenId: INVOKER, locale: 'zh', page: 1 },
+      NOW,
+    ));
+    const joined = contents.join('\n');
+
+    expect(joined).toContain('\\[官方登录\\]');
+    expect(joined).toContain('\\[目录\\]');
+    for (const content of contents) expect(content).not.toMatch(/(?<!\\)\]\(/);
+  });
+
+  it('escapes link syntax in detail title and metadata fields', () => {
+    const row = makeRow({
+      sessionId: 'sess_link_detail',
+      title: linkTitle,
+      workingDir: linkDir,
+      cliId: linkCli as SessionRow['cliId'],
+      status: linkStatus as SessionRow['status'],
+      chatId: linkChat,
+    });
+    const detail = composeDetail(row, NOW);
+    const json = buildSessionsDetailCard(detail, {
+      invokerOpenId: INVOKER,
+      locale: 'zh',
+      nowMs: NOW,
+    });
+    const contents = markdownContents(json);
+    const joined = contents.join('\n');
+
+    expect(joined).toContain('\\[官方登录\\]');
+    expect(joined).toContain('\\[目录\\]');
+    expect(joined).toContain('\\[claude\\]');
+    expect(joined).toContain('\\[idle\\]');
+    expect(joined).toContain('\\[chat\\]');
+    for (const content of contents) expect(content).not.toMatch(/(?<!\\)\]\(/);
   });
 });
 

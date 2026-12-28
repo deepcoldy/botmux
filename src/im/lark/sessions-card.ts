@@ -105,7 +105,11 @@ function sanitizeHttpUrl(raw: string | null | undefined): string | null {
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
   if (!parsed.hostname) return null;
-  return trimmed;
+  // Reject userinfo phishing (https://trusted@evil.example) and backslash
+  // authority confusion before handing the raw URL to Feishu's parser.
+  if (parsed.username !== '' || parsed.password !== '') return null;
+  if (trimmed.includes('\\')) return null;
+  return parsed.href;
 }
 
 function extractNoticeRawText(raw: unknown): string {
@@ -122,6 +126,15 @@ function extractNoticeRawText(raw: unknown): string {
 }
 
 /**
+ * Escape user-controlled text in lark_md fields. The shared escaper blocks
+ * tags and emphasis; also neutralize `[`/`]` so `[label](url)` cannot become a
+ * clickable Markdown link in session titles, paths, statuses, and IDs.
+ */
+function escapeSessionMarkdown(text: string): string {
+  return escapeLarkMd(text).replace(/([[\]])/g, '\\$1');
+}
+
+/**
  * Sanitize untrusted/upstream text before interpolating into a `markdown` card
  * banner: avoids `[object Object]`, collapses control chars/newlines, bounds
  * length, escapes Lark HTML/markdown controls, and neutralizes `[label](url)`
@@ -133,10 +146,11 @@ function sanitizeCardNoticeText(raw: unknown, maxLen = MAX_NOTICE_TEXT_LEN): str
     .trim();
   const base = collapsed.length > 0 ? collapsed : 'unknown';
   const limit = Number.isFinite(maxLen) && maxLen >= 1 ? Math.floor(maxLen) : MAX_NOTICE_TEXT_LEN;
-  const truncated = base.length > limit
-    ? `${base.slice(0, Math.max(1, limit - 1))}…`
+  const chars = Array.from(base);
+  const truncated = chars.length > limit
+    ? `${chars.slice(0, Math.max(1, limit - 1)).join('')}…`
     : base;
-  return escapeLarkMd(truncated).replace(/([[\]])/g, '\\$1');
+  return escapeSessionMarkdown(truncated);
 }
 
 function normalizeReasonText(raw: string): string {
@@ -465,8 +479,8 @@ function renderRow(entry: SessionRowDto, _locale: Locale): unknown {
     text: {
       tag: 'lark_md',
       content:
-        `${icon} **${escapeLarkMd(entry.primary)}**` +
-        (entry.secondary ? `\n<font color="grey">${escapeLarkMd(entry.secondary)}</font>` : ''),
+        `${icon} **${escapeSessionMarkdown(entry.primary)}**` +
+        (entry.secondary ? `\n<font color="grey">${escapeSessionMarkdown(entry.secondary)}</font>` : ''),
     },
   };
 }
@@ -511,8 +525,8 @@ export function buildSessionsDetailCard(
     text: {
       tag: 'lark_md',
       content:
-        `${icon} **${escapeLarkMd(detail.title)}**` +
-        `\n\`${escapeLarkMd(detail.sessionId)}\``,
+        `${icon} **${escapeSessionMarkdown(detail.title)}**` +
+        `\n\`${escapeSessionMarkdown(detail.sessionId)}\``,
     },
   });
 
@@ -523,14 +537,14 @@ export function buildSessionsDetailCard(
   infoLines.push(
     t(
       'card.dashboard.sessions.detail.status_label',
-      { status: escapeLarkMd(displayStatusLabel(detail.status, opts.locale)) },
+      { status: escapeSessionMarkdown(displayStatusLabel(detail.status, opts.locale)) },
       opts.locale,
     ),
   );
   infoLines.push(
     t(
       'card.dashboard.sessions.detail.cli_label',
-      { cli: escapeLarkMd(detail.cliId) },
+      { cli: escapeSessionMarkdown(detail.cliId) },
       opts.locale,
     ),
   );
@@ -538,7 +552,7 @@ export function buildSessionsDetailCard(
     infoLines.push(
       t(
         'card.dashboard.sessions.detail.workingdir_label',
-        { dir: escapeLarkMd(detail.workingDir) },
+        { dir: escapeSessionMarkdown(detail.workingDir) },
         opts.locale,
       ),
     );
@@ -546,7 +560,7 @@ export function buildSessionsDetailCard(
   infoLines.push(
     t(
       'card.dashboard.sessions.detail.chat_label',
-      { chat: escapeLarkMd(detail.chatId) },
+      { chat: escapeSessionMarkdown(detail.chatId) },
       opts.locale,
     ),
   );
