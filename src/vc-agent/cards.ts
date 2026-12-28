@@ -128,6 +128,10 @@ const MIN_SYNC_INTERVAL_MS = 1_000;
 const MAX_SYNC_INTERVAL_MS = 3_600_000;
 const PRESET_SYNC_INTERVAL_MS = new Set([15_000, 30_000, 60_000, 90_000]);
 const REDACTED_PLACEHOLDER = '[REDACTED]';
+// Internal token used while sequential redaction rules run, so a later rule
+// cannot re-match the rendered [REDACTED] placeholder and leave a dangling
+// bracket; restored to REDACTED_PLACEHOLDER as the final step.
+const REDACT_SENTINEL = '__BOTMUX_REDACTED_9f3a7c__';
 const MISSING_BINDING_NOTICE = '**提示**：绑定上下文缺失，已隐藏操作按钮。';
 
 // Shared credential field names for the JSON and quoted key-value regexes.
@@ -138,6 +142,8 @@ const SENSITIVE_KEY_ALTERNATION = [
   'tenant_access_token', 'user_access_token', 'api_key', 'apikey', 'secret_key',
   'secret', 'token', 'password', 'passwd', 'private_key', 'cookie',
   'authorization', 'session_key',
+  // Query/header-style names that may appear without a quoted JSON key.
+  'pwd', 'sig', 'signature', 'auth', 'credential',
   'appSecret', 'clientSecret', 'accessToken', 'refreshToken', 'idToken',
   'tenantAccessToken', 'userAccessToken', 'apiKey', 'secretKey', 'sessionKey',
   'privateKey',
@@ -289,7 +295,7 @@ function redactPemPrivateKeys(text: string): string {
       cursor = headerEnd + 5;
       continue;
     }
-    result += text.slice(cursor, startIdx) + REDACTED_PLACEHOLDER;
+    result += text.slice(cursor, startIdx) + REDACT_SENTINEL;
     const endMarker = header.replace('-----BEGIN ', '-----END ');
     const endIdx = text.indexOf(endMarker, headerEnd + 5);
     if (endIdx !== -1) {
@@ -319,52 +325,60 @@ function redactCardSecrets(text: string): string {
   if (!text) return '';
   let out = redactPemPrivateKeys(text);
   // HTTP Cookie / Set-Cookie headers
-  out = out.replace(/\b((?:set-)?cookie)\s*:\s*[^\r\n]+/gi, `$1: ${REDACTED_PLACEHOLDER}`);
+  out = out.replace(/\b((?:set-)?cookie)\s*:\s*[^\r\n]+/gi, `$1: ${REDACT_SENTINEL}`);
   // Authorization / Proxy-Authorization / X-Api-Key headers. Header values can
   // carry several parameters (e.g. Digest username=..., response=...); redact
   // the whole value up to end of line instead of only the first token.
   out = out.replace(
     /\b((?:proxy-)?authorization|x-api-key)\s*:\s*[^\r\n]*/gi,
-    `$1: ${REDACTED_PLACEHOLDER}`,
+    `$1: ${REDACT_SENTINEL}`,
   );
   // Standalone Bearer / Basic credentials
-  out = out.replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED_PLACEHOLDER}`);
+  out = out.replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACT_SENTINEL}`);
   // Embedded URL credentials (scheme://user:pass@host)
   out = out.replace(
     /\b([a-z][a-z0-9+.-]{1,15}:\/\/)([^\s/@:]+):([^\s/@]+)@/gi,
-    `$1${REDACTED_PLACEHOLDER}@`,
+    `$1${REDACT_SENTINEL}@`,
   );
-  // Sensitive URL query parameters
-  out = out.replace(
-    /([?&](?:access_token|refresh_token|id_token|token|secret|app_secret|client_secret|api_key|apikey|password|passwd|pwd|sig|signature|auth|credential|session_key)=)[^&\s#'"<>)]+/gi,
-    `$1${REDACTED_PLACEHOLDER}`,
+
+  const keyAlt = SENSITIVE_KEY_ALTERNATION;
+  // Sensitive URL query parameters.
+  const queryRe = new RegExp(
+    String.raw`([?&](?:${keyAlt})=)[^&\s#'"<>)]+`,
+    'gi',
   );
+  out = out.replace(queryRe, `$1${REDACT_SENTINEL}`);
   // JSON-shaped sensitive fields. Delimiter-aware and linear: the escape
   // branch starts with a backslash while the ordinary-char branch excludes
-  // backslash, so the alternatives never overlap (avoids exponential
-  // backtracking on an unterminated value full of backslashes).
+  // backslash, so the alternatives never overlap (no exponential backtracking
+  // on an unterminated value full of backslashes).
   const jsonSensitiveRe = new RegExp(
-    String.raw`((["'])(?:${SENSITIVE_KEY_ALTERNATION})\2\s*:\s*(["']))(?:\\.|(?!\3)[^\\\r\n])*\3`,
+    String.raw`((["'])(?:${keyAlt})\2\s*:\s*(["']))(?:\\.|(?!\3)[^\\\r\n])*\3`,
     'gi',
   );
-  out = out.replace(jsonSensitiveRe, `$1${REDACTED_PLACEHOLDER}$3`);
+  out = out.replace(jsonSensitiveRe, `$1${REDACT_SENTINEL}$3`);
   // Quoted key-value sensitive fields (k="v" / k='v'), same linear structure.
   const quotedKvRe = new RegExp(
-    String.raw`\b((?:${SENSITIVE_KEY_ALTERNATION})\s*[=:]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n])*\2`,
+    String.raw`\b((?:${keyAlt})\s*[=:]\s*)(["'])(?:\\.|(?!\2)[^\\\r\n])*\2`,
     'gi',
   );
-  out = out.replace(quotedKvRe, `$1${REDACTED_PLACEHOLDER}`);
-  // Bare key=value / key:value fields. Keep in sync with SENSITIVE_KEY_ALTERNATION.
-  const bareKvRe = /\b((?:app_secret|client_secret|access_token|refresh_token|id_token|tenant_access_token|user_access_token|api_key|apikey|secret_key|secret|token|password|passwd|private_key|cookie|authorization|session_key|appSecret|clientSecret|accessToken|refreshToken|idToken|tenantAccessToken|userAccessToken|apiKey|secretKey|sessionKey|privateKey)\s*[=:]\s*)[^\s,;'"`<>)\]}]+/gi;
-  out = out.replace(bareKvRe, `$1${REDACTED_PLACEHOLDER}`);
+  out = out.replace(quotedKvRe, `$1${REDACT_SENTINEL}`);
+  // Bare key=value / key:value fields. The value class may include ']' so a
+  // sentinel/placeholder is consumed whole rather than leaving a dangling
+  // bracket; the sentinel itself is restored only after every rule has run.
+  const bareKvRe = new RegExp(
+    String.raw`\b((?:${keyAlt})\s*[=:]\s*)[^\s,;'"` + '`' + `<>(){}]+`,
+    'gi',
+  );
+  out = out.replace(bareKvRe, `$1${REDACT_SENTINEL}`);
   // Feishu tenant/user access tokens (t-... / u-...)
-  out = out.replace(/\b(?:t|u)-[A-Za-z0-9._-]{16,}\b/g, REDACTED_PLACEHOLDER);
+  out = out.replace(/\b(?:t|u)-[A-Za-z0-9._-]{16,}\b/g, REDACT_SENTINEL);
   // Common API keys & JWTs
   out = out.replace(
     /\b(?:sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g,
-    REDACTED_PLACEHOLDER,
+    REDACT_SENTINEL,
   );
-  return out;
+  return out.split(REDACT_SENTINEL).join(REDACTED_PLACEHOLDER);
 }
 
 function formatCardError(raw: unknown, opts?: { singleLine?: boolean; maxLen?: number }): string {
@@ -1114,8 +1128,7 @@ function consumerProfileDisplayElements(
       nonce,
     }),
   });
-  const effectiveIntervalMs = normalizeSyncIntervalMs(input.stagedIntervalMs)
-    ?? normalizeSyncIntervalMs(input.syncIntervalMs);
+  const effectiveIntervalMs = consumerIntervalControlMs(input);
   return [
     ...consumerToggleGrid(toggles),
     {
@@ -1196,6 +1209,15 @@ function consumerIntervalCustomDefault(input: VcMeetingConsumerCardInput): strin
   // 默认, and prefill would make an untouched submit apply the old value.
   const raw = input.stagedIntervalMs !== undefined ? input.stagedIntervalMs : input.syncIntervalMs;
   return consumerSyncIntervalCustomDefault(raw);
+}
+
+function consumerIntervalControlMs(input: VcMeetingConsumerCardInput): number | undefined {
+  // Same staged-awareness for the preset select: an explicit invalid staged
+  // value must not highlight a committed preset while the status line shows 默认.
+  if (input.stagedIntervalMs !== undefined) {
+    return normalizeSyncIntervalMs(input.stagedIntervalMs);
+  }
+  return normalizeSyncIntervalMs(input.syncIntervalMs);
 }
 
 function consumerStatusBody(
@@ -1367,8 +1389,7 @@ export function buildVcMeetingConsumerCard(input: VcMeetingConsumerCardInput): s
   const allCandidates = isProfileConsumerCard(input) ? [] : normalizeCandidates(input.candidates);
   const visibleCandidates = allCandidates.slice(0, MAX_LEGACY_CANDIDATES);
   const omittedCandidatesCount = Math.max(0, allCandidates.length - visibleCandidates.length);
-  const effectiveIntervalMs = normalizeSyncIntervalMs(input.stagedIntervalMs)
-    ?? normalizeSyncIntervalMs(input.syncIntervalMs);
+  const effectiveIntervalMs = consumerIntervalControlMs(input);
 
   const { template, title, body } = consumerStatusBody(input, {
     meeting,

@@ -392,6 +392,32 @@ describe('VC Agent card hardening: secret redaction across all card builders', (
     expect(() => JSON.parse(raw)).not.toThrow();
   }, 10_000);
 
+  it('covers query-only sensitive names across JSON and key-value rules', () => {
+    const cases: Array<[string, string]> = [
+      ['pwd=hunter293741', 'hunter293741'],
+      ['{"pwd":"hunter293742"}', 'hunter293742'],
+      ['{"signature":"sig93743"}', 'sig93743'],
+      ['credential=cred93744', 'cred93744'],
+      ['{"auth":"auth93747"}', 'auth93747'],
+    ];
+    for (const [error, secret] of cases) {
+      const md = unescapeMarkdown(allMarkdownText(JSON.parse(
+        buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error }),
+      )));
+      expect(md, error).not.toContain(secret);
+      expect(md).toContain('[REDACTED]');
+    }
+  });
+
+  it('does not re-process the redaction placeholder into a dangling bracket', () => {
+    const error = 'Authorization: Bearer eyJabcdefghijklmnopqrstuvwxyz1234567890';
+    const raw = buildVcMeetingConfirmCard({ status: 'failed', meeting: { id: 'm1' }, targetOpenId: 'ou_1', nonce: 'n1', error });
+    const md = allMarkdownText(JSON.parse(raw));
+    expect(md).toContain('Authorization: [REDACTED]');
+    expect(md).not.toContain('[REDACTED]\\]');
+    expect(unescapeMarkdown(md)).not.toContain('[REDACTED]]');
+  });
+
   it('redacts the whole multi-parameter Authorization header value', () => {
     const error = 'Authorization: Digest username="alice", response="0123456789abcdef", nonce="abcdef"';
     const md = unescapeMarkdown(allMarkdownText(JSON.parse(
@@ -909,9 +935,12 @@ describe('VC Agent card hardening: dirty-data resilience, deduplication, and syn
       candidates: [{ larkAppId: 'cli_a', label: 'A' }],
       defaultMode: 'listenOnly',
       stagedIntervalMs: 0,
-      syncIntervalMs: 45_000,
+      syncIntervalMs: 30_000,
     }));
     expect(allMarkdownText(card)).toContain('**同步间隔**：默认');
     expect(collectElementsByTag(card, 'input')[0].default_value).toBe('');
+    // The preset select must not highlight the committed 30s option either.
+    const intervalSelect = collectElementsByTag(card, 'select_static')[1];
+    expect(intervalSelect.initial_option).toBeUndefined();
   });
 });
