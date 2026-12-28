@@ -10,6 +10,7 @@ import {
   durableReplicaControlKey,
   durableReplicaPoolEnvConfig,
   evaluateReplicaClaimGate,
+  extractReplicaIdFromNodeKey,
   normalizeReplicaId,
   resolveReplicaIdFromEnv,
   selectTargetReplica,
@@ -35,24 +36,47 @@ describe('durable replica pool hardening', () => {
       });
       expect(envSkipped).toBe('pod-good-1');
 
-      // Force fallback path by ensuring every env candidate is invalid and checking
-      // that invalid fallbackPrefix falls back to a safe normalized replica ID.
+      // Force the terminal fallback by making every candidate, including
+      // hostname(), invalid. An invalid fallbackPrefix must not leak into the
+      // returned id; the safe replica-<pid> fallback is used instead.
+      const invalidHostname = () => 'bad host';
       const withInvalidPrefix = resolveReplicaIdFromEnv(
         { BOTMUX_REPLICA_ID: 'bad:', MY_POD_NAME: 'bad::', HOSTNAME: 'bad host' },
         'bad::prefix',
+        invalidHostname,
       );
+      expect(withInvalidPrefix).toBe(`replica-${process.pid}`);
       expect(normalizeReplicaId(withInvalidPrefix)).toBe(withInvalidPrefix);
-      expect(withInvalidPrefix.endsWith(':')).toBe(false);
-      expect(withInvalidPrefix.includes('::')).toBe(false);
 
-      // Even if hostname() itself is skipped via a wrapper scenario, explicitly test
-      // spaces/empty fallback prefixes via a minimal check: if hostname() is valid it
-      // may win, otherwise fallback must still pass normalizeReplicaId.
-      const safeEnvFallback = resolveReplicaIdFromEnv(
+      const blankPrefix = resolveReplicaIdFromEnv(
         { BOTMUX_REPLICA_ID: 'x:', MY_POD_NAME: 'y::z', HOSTNAME: 'z:' },
         '   ',
+        invalidHostname,
       );
-      expect(normalizeReplicaId(safeEnvFallback)).toBe(safeEnvFallback);
+      expect(blankPrefix).toBe(`replica-${process.pid}`);
+      expect(normalizeReplicaId(blankPrefix)).toBe(blankPrefix);
+
+      // A valid fallback prefix keeps the historical <prefix>-<pid> shape.
+      const validPrefix = resolveReplicaIdFromEnv(
+        { BOTMUX_REPLICA_ID: '', MY_POD_NAME: '', HOSTNAME: '' },
+        'dashboard',
+        invalidHostname,
+      );
+      expect(validPrefix).toBe(`dashboard-${process.pid}`);
+    });
+
+    it('parses replica ids from node keys by suffix, including app id "host" and legacy colons', () => {
+      const nodeKey = (rest: string) => `${DURABLE_REPLICA_POOL_NODE_PREFIX}${rest}`;
+      expect(extractReplicaIdFromNodeKey(nodeKey('us-east:pod-1::host'))).toBe('us-east:pod-1');
+      expect(extractReplicaIdFromNodeKey(nodeKey('pod-a::bot::cli_a'))).toBe('pod-a');
+      // A bot whose app id is literally "host" must not be mistaken for a host key.
+      expect(extractReplicaIdFromNodeKey(nodeKey('pod-a::bot::host'))).toBe('pod-a');
+      // Legacy rolling-upgrade keys with a trailing-colon replica id.
+      expect(extractReplicaIdFromNodeKey(nodeKey('pod-a:::host'))).toBe('pod-a:');
+      expect(extractReplicaIdFromNodeKey(nodeKey('pod-a:::bot::cli_a'))).toBe('pod-a:');
+      // Malformed keys do not resolve to an owner.
+      expect(extractReplicaIdFromNodeKey(nodeKey('pod-a::'))).toBeUndefined();
+      expect(extractReplicaIdFromNodeKey('not-a-node-key')).toBeUndefined();
     });
 
     it('isolates legacy trailing-colon node keys from adjacent replica control GC', async () => {

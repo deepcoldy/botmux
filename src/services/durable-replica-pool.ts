@@ -255,12 +255,13 @@ function parseOptionalEnvInt(
 export function resolveReplicaIdFromEnv(
   env: NodeJS.ProcessEnv = process.env,
   fallbackPrefix = 'replica',
+  hostnameImpl: () => string = hostname,
 ): string {
   const candidates = [
     env.BOTMUX_REPLICA_ID,
     env.MY_POD_NAME,
     env.HOSTNAME,
-    hostname(),
+    hostnameImpl(),
     `${fallbackPrefix}-${process.pid}`,
   ];
   for (const candidate of candidates) {
@@ -356,13 +357,17 @@ export function durableReplicaControlKey(replicaId: string): string {
   return `${DURABLE_REPLICA_POOL_CONTROL_PREFIX}${normalizeReplicaId(replicaId)}`;
 }
 
-function extractReplicaIdFromNodeKey(stateKey: string): string | undefined {
+export function extractReplicaIdFromNodeKey(stateKey: string): string | undefined {
   if (!stateKey.startsWith(DURABLE_REPLICA_POOL_NODE_PREFIX)) return undefined;
   const rest = stateKey.slice(DURABLE_REPLICA_POOL_NODE_PREFIX.length);
   let candidate: string | undefined;
   if (rest.endsWith('::host')) {
     candidate = rest.slice(0, -'::host'.length);
-  } else {
+  }
+  // A bot key whose app id is literally "host" also ends with "::host"
+  // (for example <replica>::bot::host); the host-suffix slice then leaves a
+  // segment containing "::", so fall back to bot-suffix parsing.
+  if (candidate === undefined || !isLegacyReplicaIdKeySegment(candidate)) {
     const botSep = rest.lastIndexOf('::bot::');
     if (botSep <= 0) return undefined;
     candidate = rest.slice(0, botSep);
