@@ -19,7 +19,7 @@ import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedMode
 import { bytedcliLoopbackServices, managedSessionLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
-import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason, substituteReadOnlyToolOptions } from './core/substitute-mode-policy.js';
 import { executeSubstituteSessionReadTool } from './core/substitute-session-read.js';
 import { substituteReadOnlyAttachmentsRoot } from './core/substitute-read-only-files.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
@@ -383,6 +383,7 @@ import { ClaudeSwitchConfirmGuard, claudeSwitchKindForCommand, type ClaudeSwitch
 import { applyCodexEffortMenu, hasEmptyCodexComposer, parseCodexEffortMenu } from './utils/codex-effort-menu.js';
 import { detectCodexChoiceModal } from './utils/codex-choice-modal.js';
 import { sandboxBoolValue, resolveSpawnNetworkShape, envSandboxMode } from './adapters/cli/sandbox-mode.js';
+import { fileSandboxOnlyMode } from './adapters/cli/file-sandbox-mode.js';
 import {
   ClaudeBtwCaptureGuard,
   claudeBtwOverlayVisible,
@@ -910,7 +911,7 @@ import {
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, cliKeepsExactResumeAcrossRestarts, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
-import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
+import { classifyPiInstallUpdatedNotice, parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
 import { resolveCodexUpgradeCommand } from './services/codex-upgrade-target.js';
@@ -2588,7 +2589,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         && config.bypassCodexHookTrust
         && (cfg.cliId === 'codex'
           ? rpcAdapter.supportsInvisiblePromptHook === true
-          : probeTraexHookTrustSupport(cliBin).status !== 'unsupported'),
+          : probeTraexHookTrustSupport(cliBin, { cwd: cfg.workingDir }).status !== 'unsupported'),
       appServerConfig: cfg.cliId === 'traex'
         ? [traexNativeSubagentHookConfig(nativeSubagentRuntimeHookCommand())]
         : undefined,
@@ -4655,6 +4656,10 @@ function refreshCliPluginGeneration(
     replacesPriorGeneration: cfg.resume === true,
     hostMcpEnabled: !(cfg.bytedcliContainment || cfg.substituteReadOnly),
     hostReadOnlyMcpTools: readOnlyMcpToolsForInit(cfg, generationGlobal),
+    ...(cfg.substituteReadOnly ? {
+      readOnlyTools: substituteReadOnlyToolOptions(cfg.readOnlyTools, cfg.substituteReadOnly),
+      ...(cfg.readOnlyExtensions ? { readOnlyExtensions: cfg.readOnlyExtensions } : {}),
+    } : {}),
     protectedMcpPolicy: cfg.substituteReadOnly ? undefined : cfg.protectedMcpPolicy,
     promptInjection: cfg.promptInjection,
     compactCatalog: cfg.cliId === 'traex'
@@ -4988,7 +4993,8 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
   const strictConfig = strictInit && (strictInit.bytedcliContainment || strictInit.substituteReadOnly)
     ? { hostReadOnlyMcpTools: readOnlyMcpToolsForInit(strictInit, readGlobalConfig({ fresh: true })) }
     : undefined;
-  if (strictConfig) assertHostRestrictedMcpRuntime(readSessionMcpRuntimeManifest(sessionId, config.session.dataDir), strictConfig.hostReadOnlyMcpTools, strictInit?.substituteReadOnly ? undefined : strictInit?.protectedMcpPolicy);
+  const strictManifest = strictConfig ? readSessionMcpRuntimeManifest(sessionId, config.session.dataDir) : undefined;
+  if (strictConfig) assertHostRestrictedMcpRuntime(strictManifest, strictConfig.hostReadOnlyMcpTools, strictInit?.substituteReadOnly ? undefined : strictInit?.protectedMcpPolicy);
   const ownerSendSignature = createLiveOwnerSendSignatureProvider({
     loadBot: () => {
       const current = lastInitConfig;
@@ -5005,6 +5011,11 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
     refreshTrustedTurnIdentity: refreshGatewayInternalTaskIdentity,
     ...(strictConfig ? { readOnly: {
       tools: strictConfig.hostReadOnlyMcpTools ?? {},
+      ...(strictInit?.substituteReadOnly ? {
+        readOnlyTools: substituteReadOnlyToolOptions(strictManifest?.readOnlyTools ?? strictInit.readOnlyTools, strictInit.substituteReadOnly),
+        readOnlyExtensions: strictManifest?.readOnlyExtensions ?? strictInit.readOnlyExtensions ?? [],
+        workspaceDir: strictInit.workingDir,
+      } : {}),
       authorize: (pluginId: string, toolName: string, identity: GatewayTrustedTurnIdentity): boolean => {
         try {
           const cfg = lastInitConfig;
@@ -40961,17 +40972,20 @@ function maybeReportPiInstallChange(data: string): void {
   const notice = parsePiInstallUpdatedNotice(piInstallChangeScanTail);
   if (!notice) return;
   piInstallChangeScanTail = '';
-  const installedVersion = cliAdapter?.resolvedBin ? readPiInstallVersion(cliAdapter.resolvedBin) : undefined;
-  if (installedVersion === notice.runningVersion) {
+  const installedVersion = cliAdapter?.resolvedBin
+    ? readPiInstallVersion(cliAdapter.resolvedBin, { cwd: lastInitConfig?.workingDir })
+    : undefined;
+  const decision = classifyPiInstallUpdatedNotice(cliAdapter?.resolvedBin ?? '', installedVersion, notice);
+  if (decision.action === 'ignore') {
     log(`Pi update warning names ${notice.runningVersion} as running, which is what is installed — not this process; ignoring`);
     return;
   }
   piInstallChangeReported = true;
-  log(`Pi was updated under this process (running ${notice.runningVersion}, installed ${installedVersion ?? notice.installedVersion})`);
+  log(`Pi was updated under this process (running ${notice.runningVersion}, installed ${decision.installedVersion})`);
   send({
     type: 'cli_install_changed',
     runningVersion: notice.runningVersion,
-    installedVersion: installedVersion ?? notice.installedVersion,
+    installedVersion: decision.installedVersion,
   });
 }
 
@@ -52497,6 +52511,7 @@ async function spawnCliBody(
   let effectiveCliPathOverride = cfg.cliPathOverride;
   const createAdapter = () => createCliAdapterSync(effectiveCliId, effectiveCliPathOverride, {
     configDir: cfg.cliConfigDir, antigravityTransport: agyTransport, doubaoTransport: dbTransport,
+    inspection: { cwd: cfg.workingDir, env: { ...process.env, ...harnessEnv } },
   });
   cliAdapter = createAdapter();
   let waitedForMissingCli = false;
@@ -53254,22 +53269,23 @@ async function spawnCliBody(
     readIsolation: cfg.readIsolation === true,
     envValue: process.env.BOTMUX_SANDBOX,
   });
-  if (cfg.sharedServer && sandboxMode !== 'off') {
+  const fileSandboxMode = fileSandboxOnlyMode(sandboxMode);
+  if (cfg.sharedServer && fileSandboxMode !== 'off') {
     throw new Error(`Antigravity shared server attachment cannot run under sandbox (${sandboxMode}) or readIsolation`);
   }
   if (cfg.bytedcliContainment) {
     assertBytedcliLaunchSupported({ platform: process.platform, backendType: effectiveBackendType,
-      cliId: cfg.cliId, sandbox: sandboxMode, adopt: cfg.adoptMode, wrapperCli: cfg.wrapperCli,
+      cliId: cfg.cliId, sandbox: fileSandboxMode, adopt: cfg.adoptMode, wrapperCli: cfg.wrapperCli,
       rpc: cfg.codexRpcInput, externalAppServer: cfg.existingAppServerEndpoint ?? cfg.sharedServer?.serverFile, launchMode: cfg.cliLaunchMode,
       sharedAuthentication: cfg.cliId === 'codex'
         ? cfg.codexAuthSync !== 'isolated' && cfg.cliInstanceBinding?.authMode !== 'isolated'
         : !cfg.credentialsSourceDir });
     cfg.envPolicy = { mode: 'strict' };
   }
-  if (riffRemoteBackend && sandboxMode !== 'off') {
+  if (riffRemoteBackend && fileSandboxMode !== 'off') {
     log(`Sandbox flag set (${sandboxMode}) but backend is ${effectiveBackendType} (remote sandbox, no local process) — local sandbox bypassed`);
   }
-  if (effectiveBackendType === 'mojo' && !remoteBackendFullyOffBox && sandboxMode !== 'off') {
+  if (effectiveBackendType === 'mojo' && !remoteBackendFullyOffBox && fileSandboxMode !== 'off') {
     // Loud on purpose: this is the combination where a mojo bot DOES execute
     // locally, so the local sandbox stays on rather than being skipped.
     log('mojo runs tools locally (cloud not enabled, or localDaemon set) — keeping the local sandbox engaged');
@@ -53277,7 +53293,7 @@ async function spawnCliBody(
   const effectiveNetworkError = networkPolicySupportError({
     platform: process.platform,
     backendType: effectiveBackendType,
-    sandbox: sandboxMode,
+    sandbox: fileSandboxMode,
     adopt: cfg.adoptMode,
     existingEndpoint: cfg.existingAppServerEndpoint ?? cfg.sharedServer?.serverFile,
     policy: effectiveSandboxNetworkPolicy,
@@ -53294,7 +53310,10 @@ async function spawnCliBody(
     sandboxNetworkPolicy: effectiveSandboxNetworkPolicy,
   });
   const scratchRequested = sandboxMode === 'scratch';
-  const sandboxRequested = sandboxMode !== 'off';
+  const sandboxRequested = fileSandboxMode !== 'off';
+  if (cfg.substituteReadOnly && runtimePlugin) {
+    throw new Error('Runtime plugin cannot prove the read-only tool contract; launch refused');
+  }
   if (cliAdapter.executesOutsideWorker) {
     // Provisioning always supplies a policy with the internal FD redaction.
     const mcp = cfg.protectedMcpPolicy;
@@ -53305,7 +53324,7 @@ async function spawnCliBody(
       throw new Error(`${cliAdapter.id} cannot enforce the worker's execution isolation in its external host`);
     }
   }
-  if (runtimePluginSandboxConflict(runtimePlugin !== undefined, sandboxMode)) {
+  if (runtimePluginSandboxConflict(runtimePlugin !== undefined, fileSandboxMode)) {
     // Two execution layers around one CLI conflict (mounts, env, process
     // tree). Refuse rather than silently drop either isolation.
     throw new Error(`Runtime plugin cannot be combined with the built-in sandbox (${sandboxMode}); launch refused`);
@@ -53332,7 +53351,7 @@ async function spawnCliBody(
   if (cfg.replyDelivery === 'transcript'
       && !(isCodexAppCliId(cfg.cliId) && cfg.substituteReadOnly)
       && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
-        sandbox: sandboxMode,
+        sandbox: fileSandboxMode,
         env: cfg.env,
         ...openCodeTranscriptEnvironment(process.env, cfg),
       })) {
@@ -53362,7 +53381,7 @@ async function spawnCliBody(
   // backend whose final-harvest path is unsupported (antigravity × zmx).
   if (cfg.promptInjection === 'none' && !supportsZeroPromptInjection(cfg.cliId, {
     backendType: effectiveBackendType,
-    sandbox: sandboxMode,
+    sandbox: fileSandboxMode,
     env: cfg.env,
     readIsolation: cfg.readIsolation === true,
     codexRpcInput: cfg.codexRpcInput === true,
@@ -55594,7 +55613,7 @@ async function spawnCliBody(
   const launchAdditionalDirs = (() => {
     if (scratchRequested) return [];
     const legacyMapped = migrateLegacySandboxFields({
-      sandbox: cfg.sandbox,
+      sandbox: fileSandboxMode,
       readIsolation: cfg.readIsolation,
       sandboxReadonlyPaths: cfg.sandboxReadonlyPaths,
       sandboxHidePaths: cfg.sandboxHidePaths,
@@ -55741,6 +55760,7 @@ async function spawnCliBody(
     mcpGatewayActive: !!sessionMcpGatewayHost && !cfg.adoptMode,
     solo: cfg.solo,
     substituteReadOnly: !!cfg.substituteReadOnly,
+    readOnlyTools: cfg.readOnlyTools,
     leadOnly: cfg.leadOnly,
     locale: cfg.locale,
     model: ttadkGateway ? undefined : cfg.model,
@@ -56025,7 +56045,7 @@ async function spawnCliBody(
     loopbackShared: spawnNetworkShape.loopbackShared,
   });
   if (cfg.bytedcliContainment) assertBytedcliLaunchSupported({ platform: process.platform,
-    backendType: effectiveBackendType, cliId: cfg.cliId, sandbox: sandboxMode,
+    backendType: effectiveBackendType, cliId: cfg.cliId, sandbox: fileSandboxMode,
     hostMcpRuntime: mcpRuntimeManifest, hostMcpEntries: mcpRuntimeManifest?.entries.length,
     hostReadOnlyMcpTools: cfg.bytedcliContainment.hostReadOnlyMcpTools,
     protectedMcpPolicy: cfg.protectedMcpPolicy,
@@ -56063,7 +56083,7 @@ async function spawnCliBody(
     // OS-enforced. Logged rather than enforced: refusing to run would push
     // operators away from a change that helps either way, and implying
     // isolation we do not have would be worse than both.
-    const protection = tokenStoreProtection(sandboxMode);
+    const protection = tokenStoreProtection(fileSandboxMode);
     if (protection.advisory) log(`[trigger-user-auth] NOTE ${protection.advisory}`);
     // An MCP server with its own app credentials never execs a wrapped CLI, so
     // this policy does not reach it: the agent can still act under an identity
@@ -56940,7 +56960,7 @@ async function spawnCliBody(
     // session/config's legacy fields mapped through the SAME lossless mapping
     // the startup migration uses.
     const legacyMapped = migrateLegacySandboxFields({
-      sandbox: cfg.sandbox,
+      sandbox: fileSandboxMode,
       readIsolation: cfg.readIsolation,
       sandboxReadonlyPaths: cfg.sandboxReadonlyPaths,
       sandboxHidePaths: cfg.sandboxHidePaths,

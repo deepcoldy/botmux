@@ -18,9 +18,10 @@ import { join } from 'node:path';
 import { WorkflowDraftError, WorkflowDraftService } from '../src/workflows/v3/draft-service.js';
 import { listWorkflowDrafts, readWorkflowDraft, writeWorkflowDraft } from '../src/workflows/v3/draft-store.js';
 import { readRunEnvelope } from '../src/workflows/v3/run-envelope.js';
-import { readGrillState } from '../src/workflows/v3/grill-state.js';
+import { readGrillState, writeGrillState } from '../src/workflows/v3/grill-state.js';
 import { readJournal } from '../src/workflows/v3/journal.js';
 import { launchGroupName, launchMarker } from '../src/workflows/v3/draft-launch.js';
+import { launchControls } from '../src/dashboard/web/workflow-draft-model.js';
 import {
   ALICE, BOTS, DEFAULT_PROJECT, DOC, MAIN, OWNER, PI, SKETCHES, STEWARD,
   architectSettled, makeService, specMarkdown,
@@ -300,7 +301,7 @@ describe('断点续做: crash after each step, then 「继续」', () => {
     });
   }
 
-  it('run.json written but its record lost: 「继续」 re-records the same run and starts it', async () => {
+  it.each(['dag_approved', 'dag_ready'] as const)('run.json written but its record lost (grill=%s): 「继续」 re-records the same run and starts it', async (grillStatus) => {
     const { h, launch } = setup();
     const runId = await confirmed(h);
     launch.failNext('startRun', new Error('boom'));
@@ -312,17 +313,70 @@ describe('断点续做: crash after each step, then 「继续」', () => {
     const record = readWorkflowDraft(join(base, runId))!;
     delete record.launch!.commit;
     writeWorkflowDraft(join(base, runId), record);
+    if (grillStatus === 'dag_ready') {
+      // The other half of the crash window: run.json exists, but hostApproveDag
+      // has not moved the grill yet. The real start must still replay safely.
+      writeGrillState(join(base, runId), { ...readGrillState(join(base, runId))!, status: 'dag_ready' });
+    }
     expect(listWorkflowDrafts(base).map((d) => [d.runId, d.phase])).toEqual([[runId, 'launching']]);
     // Only the launch may go on now.
     expect(await code(h.service.reviseSpec(runId, OWNER))).toBe('run_committed');
     expect(await code(h.service.abandon(runId, OWNER))).toBe('run_committed');
 
     const next = restart(h);
+    const replay = await next.view(runId);
+    expect(replay).toMatchObject({
+      phase: 'launching',
+      grillStatus,
+      flowConfirmation: { valid: grillStatus === 'dag_approved' ? false : true },
+      launch: { runCommitted: true },
+    });
+    // The view deliberately cannot reconfirm in dag_approved: the UI must keep
+    // the server's already-authorized, idempotent commit replay reachable.
+    expect(launchControls(replay, true)).toMatchObject({ canContinue: true, needsReconfirm: false, canAbandon: false });
     await next.continueLaunch(runId, OWNER);
     expect((await settled(next, runId)).phase).toBe('started');
     expect(readFileSync(join(base, runId, 'run.json'), 'utf-8')).toBe(runJson);
     expect(readWorkflowDraft(join(base, runId))!.launch!.commit).toBeDefined();
     expect(launch.count('createGroup')).toBe(1);
+  });
+
+  it('runCommitted replay survives legal CLI config drift without re-confirming a create-once envelope', async () => {
+    const bots = FLEET.map((bot) => ({ ...bot }));
+    const launch = fakeLaunch(base);
+    launch.setOnline(ONLINE);
+    const h = makeService(base, { loadBots: () => bots, launch: launch.deps });
+    h.setOnline(ONLINE);
+    const runId = await confirmed(h);
+    const runDir = join(base, runId);
+    const grillBeforeCommit = readGrillState(runDir)!;
+    launch.failNext('startRun', new Error('boom'));
+    await h.service.launch(runId, OWNER, {});
+    await settled(h.service, runId);
+    const runJson = readFileSync(join(runDir, 'run.json'), 'utf-8');
+
+    // Crash after publishing run.json but before hostApproveDag and its record.
+    const record = readWorkflowDraft(runDir)!;
+    delete record.launch!.commit;
+    delete record.launch!.error;
+    writeWorkflowDraft(runDir, record);
+    writeGrillState(runDir, grillBeforeCommit);
+    // A legal administrator edit while stopped must not rewrite the frozen run.
+    bots.find((bot) => bot.larkAppId === DOC)!.cliId = 'codex';
+
+    const next = restart(h);
+    const replay = await next.view(runId);
+    expect(replay).toMatchObject({
+      phase: 'launching',
+      grillStatus: 'dag_ready',
+      flowConfirmation: { valid: false },
+      launch: { runCommitted: true },
+    });
+    expect(listWorkflowDrafts(base).find((draft) => draft.runId === runId)?.phase).toBe('launching');
+    expect(launchControls(replay, true)).toMatchObject({ canContinue: true, canAbandon: false, needsReconfirm: false });
+    await next.continueLaunch(runId, OWNER);
+    expect((await settled(next, runId)).phase).toBe('started');
+    expect(readFileSync(join(runDir, 'run.json'), 'utf-8')).toBe(runJson);
   });
 
   it('the group was built and its record lost, then its name was changed: listed as a possible orphan, a new group built', async () => {

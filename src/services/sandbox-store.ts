@@ -5,6 +5,10 @@
  * `botCfg.sandbox` in forkWorker). Pure opt-in; absent = off (legacy behaviour).
  */
 import { rmwBotEntry } from './config-store.js';
+import {
+  effectiveReadOnlyToolOptions,
+  type ReadOnlyToolOptions,
+} from '../core/read-only-tool-options.js';
 import { getBot } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -27,6 +31,11 @@ export function getBotSandboxMode(larkAppId: string): SandboxMode {
   try { return normalizeSandboxMode(getBot(larkAppId).config.sandbox); } catch { return 'off'; }
 }
 
+export function getBotReadOnlyTools(larkAppId: string): ReadOnlyToolOptions {
+  try { return effectiveReadOnlyToolOptions(getBot(larkAppId).config.readOnlyTools); }
+  catch { return effectiveReadOnlyToolOptions(undefined); }
+}
+
 /** Back-compat boolean view (oncall/scratch both count as sandboxed). */
 export function getBotSandbox(larkAppId: string): boolean {
   return getBotSandboxMode(larkAppId) !== 'off';
@@ -39,7 +48,8 @@ export async function updateBotSandboxMode(
   larkAppId: string,
   mode: SandboxMode,
   scratch?: { storage?: 'tmpfs' | 'disk'; tmpfsSizeMb?: number; denyPaths?: string[] },
-): Promise<{ ok: true; sandbox: SandboxMode } | { ok: false; reason: string }> {
+  readOnlyTools?: ReadOnlyToolOptions,
+): Promise<{ ok: true; sandbox: SandboxMode; readOnlyTools: ReadOnlyToolOptions } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
 
@@ -51,6 +61,9 @@ export async function updateBotSandboxMode(
   const denyPaths = Array.isArray(scratch?.denyPaths)
     ? [...new Set(scratch!.denyPaths.filter((p): p is string => typeof p === 'string' && !!p.trim()).map(p => p.trim()))]
     : undefined;
+  const nextReadOnlyTools = mode === 'readonly'
+    ? effectiveReadOnlyToolOptions(readOnlyTools ?? bot.config.readOnlyTools)
+    : effectiveReadOnlyToolOptions(bot.config.readOnlyTools);
 
   const r = await rmwBotEntry<SandboxMode>(larkAppId, (entry) => {
     if (mode === 'off') {
@@ -58,6 +71,7 @@ export async function updateBotSandboxMode(
     } else {
       entry.sandbox = mode;
     }
+    if (mode === 'readonly') entry.readOnlyTools = nextReadOnlyTools;
     if (mode === 'scratch') {
       entry.scratchStorage = storage;
       if (tmpfsSizeMb) entry.scratchTmpfsSizeMb = tmpfsSizeMb;
@@ -76,6 +90,7 @@ export async function updateBotSandboxMode(
   const cfg = bot.config;
   if (mode === 'off') delete cfg.sandbox;
   else cfg.sandbox = mode;
+  if (mode === 'readonly') cfg.readOnlyTools = nextReadOnlyTools;
   if (mode === 'scratch') {
     cfg.scratchStorage = storage;
     if (tmpfsSizeMb) cfg.scratchTmpfsSizeMb = tmpfsSizeMb;
@@ -88,7 +103,7 @@ export async function updateBotSandboxMode(
     delete cfg.scratchDenyPaths;
   }
   logger.info(`[sandbox:${larkAppId}] sandbox mode → ${mode}`);
-  return { ok: true, sandbox: mode };
+  return { ok: true, sandbox: mode, readOnlyTools: nextReadOnlyTools };
 }
 
 /** Back-compat boolean toggle (used by the old dashboard route). */

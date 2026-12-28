@@ -3510,7 +3510,7 @@ function plannedSandboxFromSession(
 ): BotConfig['sandbox'] {
   if (session?.sandbox !== undefined) {
     if (session.sandbox === true || session.sandbox === 'oncall') return 'oncall';
-    return session.sandbox === 'scratch' ? 'scratch' : 'off';
+    return session.sandbox === 'scratch' || session.sandbox === 'readonly' ? session.sandbox : 'off';
   }
   if (session?.pendingForkSession === true) return 'off';
   return botConfig.sandbox;
@@ -5409,7 +5409,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       // as an ordinary session, NOT an adopt row. Doing the conversion here (not
       // via a worker-pool side-effect after announceSessionRow) keeps daemon
       // orchestration state consistent.
-      let adoptBotCfg: { sandbox?: boolean | 'off' | 'oncall' | 'scratch'; readIsolation?: boolean; apiOnly?: boolean } = {};
+      let adoptBotCfg: { sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch'; readIsolation?: boolean; apiOnly?: boolean } = {};
       try { adoptBotCfg = getBot(session.larkAppId ?? '').config; } catch { /* unknown bot → only the frozen decision matters */ }
       if (adoptSandboxBlocked(adoptBotCfg, session)) {
         logger.warn(`[${session.sessionId.substring(0, 8)}] isolated/no-transport session persisted as adopt — converting to cold-start (a sandbox / apiOnly bot can't wrap a live external CLI)`);

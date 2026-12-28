@@ -189,7 +189,7 @@ describe('runtime plugin persistent-pane wiring', () => {
   // 源码结构护栏(K2)：插件与内置文件沙盒互斥的判定抽成了纯函数（有行为测试），这里钉住 worker
   // 确实调用它，防止重构时把 fail-closed 互斥检查丢掉。
   it('routes the plugin/sandbox mutex through the tested pure predicate', () => {
-    expect(worker).toContain('runtimePluginSandboxConflict(runtimePlugin !== undefined, sandboxMode)');
+    expect(worker).toContain('runtimePluginSandboxConflict(runtimePlugin !== undefined, fileSandboxMode)');
     const mutex = worker.indexOf('runtimePluginSandboxConflict(');
     expect(mutex).toBeGreaterThan(-1);
     expect(worker.slice(mutex, mutex + 420)).toContain('Runtime plugin cannot be combined with the built-in sandbox');
