@@ -34,6 +34,7 @@ import {
   readExactUpTo,
   recoverCursorAllocatedFollowUps,
   resetCursorTranscriptCache,
+  scanCursorAdoptPreambleEvents,
 } from '../src/services/cursor-transcript.js';
 
 function line(obj: unknown): string {
@@ -356,6 +357,44 @@ describe('bounded chunked drain, oversized line skipping, and pendingTail cap', 
     expect(rPartial.newOffset).toBe(validBytes);
     expect(Buffer.byteLength(rPartial.pendingTail, 'utf8')).toBeLessThanOrEqual(CURSOR_MAX_PENDING_TAIL_BYTES);
     expect(rPartial.pendingTail).not.toContain('\uFFFD');
+  });
+});
+
+describe('bounded full-history scan for the adopt preamble', () => {
+  it('finds the latest completed turn beyond 4 MiB while returning only the folded pair', () => {
+    const transcript = join(dir, 'adopt-preamble-large.jsonl');
+    const earlierTurns = Array.from({ length: 128 }, (_, i) =>
+      line(userMsg(`early question ${i}`)) + line(assistantFinal(`early answer ${i}`))).join('');
+    const filler = line({
+      role: 'assistant',
+      message: {
+        content: [
+          { type: 'text', text: 'x'.repeat(32 * 1024) },
+          { type: 'tool_use', name: 'Read', input: {} },
+        ],
+      },
+    }).repeat(Math.ceil((CURSOR_MAX_DRAIN_BYTES + 128 * 1024) / (32 * 1024)));
+    writeFileSync(transcript,
+      earlierTurns + filler + line(userMsg('LATEST_QUESTION')) + line(assistantFinal('LATEST_ANSWER')) + FOOTER_OK);
+    expect(statSync(transcript).size).toBeGreaterThan(CURSOR_MAX_DRAIN_BYTES);
+
+    const events = scanCursorAdoptPreambleEvents(transcript);
+    expect(events.map(event => [event.kind, event.text])).toEqual([
+      ['user', 'LATEST_QUESTION'],
+      ['assistant_final', 'LATEST_ANSWER'],
+    ]);
+  });
+
+  it('keeps the earlier usable answer across an unanswered tail and an empty failed EOF footer', () => {
+    const transcript = join(dir, 'adopt-preamble-fold-semantics.jsonl');
+    const usable = line(userMsg('usable question')) + line(assistantFinal('usable answer'));
+    const failedFooter = line({ type: 'turn_ended', status: 'error', error: 'provider failed' }).trimEnd();
+    writeFileSync(transcript, usable + line(userMsg('unanswered question')) + failedFooter);
+
+    expect(scanCursorAdoptPreambleEvents(transcript).map(event => [event.kind, event.text])).toEqual([
+      ['user', 'usable question'],
+      ['assistant_final', 'usable answer'],
+    ]);
   });
 });
 

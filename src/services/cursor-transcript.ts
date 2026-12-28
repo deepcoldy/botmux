@@ -1181,6 +1181,34 @@ export function drainCursorTranscript(
   return { events, newOffset, pendingTail };
 }
 
+/**
+ * Scan the whole transcript for the `/adopt` preamble without retaining its
+ * full event history. Ordinary drains stay bounded to one window; this adapter
+ * folds every window before moving to the next and keeps only the latest
+ * displayable completed turn. The returned zero or two events preserve
+ * extractLastCodexTurn's pairing semantics, including skipping an unanswered
+ * tail or an empty failed final after an earlier usable answer.
+ */
+export function scanCursorAdoptPreambleEvents(path: string): CodexBridgeEvent[] {
+  let offset = 0;
+  let latestUser: CodexBridgeEvent | undefined;
+  let latestTurn: { user: CodexBridgeEvent; assistant: CodexBridgeEvent } | undefined;
+  while (true) {
+    const batch = drainCursorTranscript(path, offset, { adoptMode: true });
+    for (const event of batch.events) {
+      if (event.kind === 'user') {
+        latestUser = event;
+      } else if (event.kind === 'assistant_final' && latestUser
+        && (event.text || event.terminalStatus !== 'failed')) {
+        latestTurn = { user: latestUser, assistant: event };
+      }
+    }
+    if (batch.newOffset === offset) break;
+    offset = batch.newOffset;
+  }
+  return latestTurn ? [latestTurn.user, latestTurn.assistant] : [];
+}
+
 export function recoverCursorAllocatedFollowUps(
   identity: CursorAllocatedTranscript,
   pending: readonly {
