@@ -22,6 +22,20 @@ import type { Brand } from '../im/lark/lark-hosts.js';
 const USER_SCOPES: ReadonlySet<string> = new Set(
   (scopeManifest as { scopes?: { user?: string[] } }).scopes?.user ?? [],
 );
+const TENANT_SCOPES: ReadonlySet<string> = new Set(
+  (scopeManifest as { scopes?: { tenant?: string[] } }).scopes?.tenant ?? [],
+);
+
+/**
+ * Scope that exists only in the user bucket (never tenant), e.g.
+ * `im:feed_group_v1:*` which the feed-group feature authorizes with a user
+ * OAuth token. Readback that distinguishes grant identity must accept these as
+ * `scope_type: 'user'`; every other scope botmux checks is a bot/tenant grant
+ * (names present in both buckets are still consumed under tenant identity).
+ */
+export function isUserOnlyScope(name: string): boolean {
+  return USER_SCOPES.has(name) && !TENANT_SCOPES.has(name);
+}
 
 /** 用 User Token 下载消息里的图片/文件需要的权限。 */
 export const RESOURCE_DOWNLOAD_OAUTH_SCOPES: readonly string[] = ['im:resource'];

@@ -169,6 +169,59 @@ describe('tenant scope readback isolation', () => {
     expect(missingNames).not.toContain('im:chat.members:read');
     expect(missingNames).not.toContain('contact:user.base:readonly');
   });
+
+  it('accepts user-bucket feed-group scopes as granted instead of missingOptional', async () => {
+    requestMock.mockResolvedValueOnce({
+      code: 0,
+      data: {
+        scopes: [
+          { scope_name: 'im:feed_group_v1:read', grant_status: 2, scope_type: 'user' },
+          { scope_name: 'im:feed_group_v1:write', grant_status: 1, scope_type: 'user' },
+          // A user-typed grant must NOT satisfy a tenant-critical bot scope.
+          { scope_name: 'im:message', grant_status: 2, scope_type: 'user' },
+        ],
+      },
+    });
+
+    const result = await checkRequiredScopes('cli_valid', 'secret', 'feishu');
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    expect(result.granted).toContain('im:feed_group_v1:read');
+    expect(result.granted).toContain('im:feed_group_v1:write');
+    const optionalNames = result.missingOptional.map(s => s.name);
+    expect(optionalNames).not.toContain('im:feed_group_v1:read');
+    expect(optionalNames).not.toContain('im:feed_group_v1:write');
+    expect(result.missingCritical.map(s => s.name)).toContain('im:message');
+  });
+
+  it('trims whitespace around scope names in both readback shapes', async () => {
+    fetchMock
+      .mockResolvedValueOnce({ status: 200, json: async () => ({ code: 0, tenant_access_token: 't' }) })
+      .mockResolvedValueOnce({
+        status: 200,
+        json: async () => ({
+          code: 0,
+          data: { app: { scopes: [{ scope: ' im:chat.members:read ', token_types: ['tenant'] }] } },
+        }),
+      });
+    const appInfo = await readCriticalScopesFromApplicationInfo('cli_x', 'sec');
+    expect(appInfo.ok).toBe(true);
+    if (appInfo.ok) {
+      expect(appInfo.granted).toContain('im:chat.members:read');
+      expect(appInfo.granted).not.toContain(' im:chat.members:read ');
+    }
+
+    requestMock.mockResolvedValueOnce({
+      code: 0,
+      data: { scopes: [{ scope_name: ' im:chat.members:read ', grant_status: 1, scope_type: 'tenant' }] },
+    });
+    const scopeList = await checkRequiredScopes('cli_x', 'sec');
+    expect(scopeList.ok).toBe(true);
+    if (scopeList.ok) {
+      expect(scopeList.granted).toContain('im:chat.members:read');
+    }
+  });
 });
 
 describe('appId path and URL boundary hardening', () => {
@@ -195,11 +248,64 @@ describe('appId path and URL boundary hardening', () => {
     expect(parsedHome.search).toBe('');
     expect(parsedHome.hash).toBe('');
 
-    // Literal dot segments are percent-encoded instead of emitting raw /./ or /../
-    expect(buildScopeDeepLink('.', 'im:message', 'feishu')).toContain('/app/%2E/auth?');
-    expect(buildScopeDeepLink('..', 'im:message', 'feishu')).toContain('/app/%2E%2E/auth?');
-    expect(buildEventSubDeepLink('..', 'feishu')).toContain('/app/%2E%2E/dev-config/event-sub');
-    expect(buildAppHomeDeepLink('..', 'feishu')).toBe('https://open.feishu.cn/app/%2E%2E');
+    // Literal dot segments must not survive URL dot-segment normalization:
+    // a single-layer %2E is decoded back to '.' by new URL() and escapes /app/.
+    const dotCases: Array<[string, string]> = [
+      ['.', '/app/%252E'],
+      ['..', '/app/%252E%252E'],
+    ];
+    for (const [appId, homePath] of dotCases) {
+      const home = new URL(buildAppHomeDeepLink(appId, 'feishu'));
+      expect(home.pathname).toBe(homePath);
+
+      const scope = new URL(buildScopeDeepLink(appId, 'im:message', 'feishu'));
+      expect(scope.pathname).toBe(`${homePath}/auth`);
+      expect(scope.searchParams.get('q')).toBe('im:message');
+
+      const event = new URL(buildEventSubDeepLink(appId, 'feishu'));
+      expect(event.pathname).toBe(`${homePath}/dev-config/event-sub`);
+    }
+    expect(new URL(buildAppHomeDeepLink('..')).pathname).not.toBe('/');
+    expect(new URL(buildScopeDeepLink('..', 'im:message')).pathname).not.toBe('/auth');
+    expect(new URL(buildEventSubDeepLink('..')).pathname).not.toBe('/dev-config/event-sub');
+  });
+
+  it('keeps every malicious segment inside /app after URL parsing', () => {
+    const payloads = [
+      '../evil?x=1#frag',
+      '..',
+      '.',
+      'cli_x/other',
+      'cli_x\\other',
+      'cli_x?lang=en',
+      'cli_x#frag',
+      'cli_x%2Fother',
+      'cli_x\r\n',
+      'cli_x\x00',
+    ];
+    for (const appId of payloads) {
+      for (const link of [
+        buildAppHomeDeepLink(appId),
+        buildScopeDeepLink(appId, 'im:message'),
+        buildEventSubDeepLink(appId),
+      ]) {
+        const url = new URL(link);
+        expect(url.pathname.startsWith('/app/')).toBe(true);
+        expect(url.hash).toBe('');
+      }
+    }
+  });
+
+  it('does not throw on ill-formed Unicode appId and still stays inside /app', () => {
+    const bad = '\uD800';
+    for (const link of [
+      buildAppHomeDeepLink(bad),
+      buildScopeDeepLink(bad, 'im:message'),
+      buildEventSubDeepLink(bad),
+    ]) {
+      const url = new URL(link);
+      expect(url.pathname.startsWith('/app/')).toBe(true);
+    }
   });
 
   it.each([
@@ -337,6 +443,26 @@ describe('appSecret redaction across all error paths', () => {
     expect(applyCode.status).toBe('error');
     expect(applyCode.msg).not.toContain(rawSecret);
     expect(applyCode.msg).toContain('[REDACTED]');
+  });
+
+  it('redacts mixed-case percent-encoded secrets across multiple escapes', async () => {
+    const mixedCaseEncoded = 's3cr3t%2fval%2Bwith%3dspecial%26chars';
+    expect(decodeURIComponent(mixedCaseEncoded)).toBe(rawSecret);
+    fetchMock.mockRejectedValueOnce(new Error(`upstream echo: ${mixedCaseEncoded}`));
+    const res = await validateCredentials('cli_x', rawSecret);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.message).not.toContain(mixedCaseEncoded);
+      expect(res.message).not.toContain(rawSecret);
+      expect(res.message).toContain('[REDACTED]');
+    }
+  });
+
+  it('does not throw redaction itself when secret contains an unpaired surrogate', async () => {
+    fetchMock.mockRejectedValueOnce(new Error('network down'));
+    const res = await validateCredentials('cli_x', '\uD800');
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(typeof res.message).toBe('string');
   });
 });
 

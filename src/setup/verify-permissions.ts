@@ -24,7 +24,11 @@ import {
   createLarkRequestExecutor,
   type LarkRequestTransportOptions,
 } from '../im/lark/hosted/request-executor.js';
-import { LARK_UNSUPPORTED_IMPORT_SCOPES, scopeImportFileNameForBrand } from '../utils/lark-scope-catalog.js';
+import {
+  LARK_UNSUPPORTED_IMPORT_SCOPES,
+  isUserOnlyScope,
+  scopeImportFileNameForBrand,
+} from '../utils/lark-scope-catalog.js';
 import { DOC_COMMENT_OAUTH_SCOPES } from '../utils/user-token.js';
 
 // Brand 的单一事实源在 im/lark/lark-hosts.ts；这里 re-export 保持既有导入路径可用。
@@ -297,9 +301,22 @@ export interface RemainingStep {
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function encodePathSegmentStrict(segment: string): string {
-  if (segment === '.') return '%2E';
-  if (segment === '..') return '%2E%2E';
-  return encodeURIComponent(segment);
+  let encoded: string;
+  try {
+    encoded = encodeURIComponent(segment);
+  } catch {
+    // 未配对 surrogate 等畸形 Unicode 会让 encodeURIComponent 抛 URIError；
+    // 回退到固定安全段，保证深链仍在 /app/<segment>/... 内且不把异常抛给通知链路。
+    return 'invalid-app-id';
+  }
+  // WHATWG URL 在 dot-segment 归一化时会先解码单层百分号编码：字面 '.' / '..'
+  // 编成 %2E / %2E%2E 后，new URL().pathname 仍会把它们还原成 '.' / '..'，
+  // 使 /app/%2E%2E/auth 逃逸成 /auth。这里对恰好是 . / .. 的段再编码一层
+  // （%252E），解析后的 pathname 才会保留为普通段。
+  if (encoded === '.' || encoded === '..') {
+    return encoded.replace(/\./g, '%252E');
+  }
+  return encoded;
 }
 
 function isValidAppIdSegment(appId: string): boolean {
@@ -313,13 +330,21 @@ function isValidAppIdSegment(appId: string): boolean {
 function redactSecret(text: string, secret: string): string {
   if (!text || !secret) return text;
   let out = text;
-  const encoded = encodeURIComponent(secret);
-  if (encoded !== secret) {
-    out = out.split(encoded).join('[REDACTED]');
-    const encodedLower = encoded.replace(/%[0-9A-F]{2}/g, hex => hex.toLowerCase());
-    if (encodedLower !== encoded && encodedLower !== secret) {
-      out = out.split(encodedLower).join('[REDACTED]');
-    }
+  let encoded: string | undefined;
+  try {
+    encoded = encodeURIComponent(secret);
+  } catch {
+    // 畸形 secret（如未配对 surrogate）无法编码；原文替换仍可完成，不能让
+    // 脱敏函数自己抛 URIError 而吞掉原始错误。
+    encoded = undefined;
+  }
+  if (encoded && encoded !== secret) {
+    // Percent-encoding 的 hex 大小写不敏感：逐个 escape 放宽到 [0-9A-Fa-f]，
+    // 覆盖全大写、全小写及任意混合大小写形式（如 %2f 与 %2B 交错）。
+    const pattern = encoded
+      .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      .replace(/%[0-9A-F]{2}/g, '%[0-9A-Fa-f]{2}');
+    out = out.replace(new RegExp(pattern, 'g'), '[REDACTED]');
   }
   return out.split(secret).join('[REDACTED]');
 }
@@ -398,17 +423,20 @@ function isInvalidCredentialPayload(
 
 function extractTenantApplicationScope(entry: unknown): string | undefined {
   if (typeof entry === 'string') {
-    return entry.trim().length > 0 ? entry : undefined;
+    const trimmed = entry.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
   }
   if (!entry || typeof entry !== 'object') return undefined;
   const record = entry as { scope?: unknown; token_types?: unknown };
-  if (typeof record.scope !== 'string' || record.scope.trim().length === 0) return undefined;
+  if (typeof record.scope !== 'string') return undefined;
+  const scopeName = record.scope.trim();
+  if (scopeName.length === 0) return undefined;
   if ('token_types' in record && record.token_types !== undefined) {
     if (!Array.isArray(record.token_types) || !record.token_types.includes('tenant')) {
       return undefined;
     }
   }
-  return record.scope;
+  return scopeName;
 }
 
 export function buildScopeDeepLink(appId: string, scopeName: string, brand: Brand = 'feishu'): string {
@@ -811,9 +839,18 @@ export async function checkRequiredScopes(
     if (!s || typeof s !== 'object') continue;
     const item = s as { scope_name?: unknown; grant_status?: unknown; scope_type?: unknown };
     if (item.grant_status !== 1 && item.grant_status !== 2) continue;
-    if (typeof item.scope_name !== 'string' || item.scope_name.trim().length === 0) continue;
-    if ('scope_type' in item && item.scope_type !== undefined && item.scope_type !== 'tenant') continue;
-    grantedSet.add(item.scope_name);
+    if (typeof item.scope_name !== 'string') continue;
+    const scopeName = item.scope_name.trim();
+    if (scopeName.length === 0) continue;
+    // 不能对所有条目套用同一条 tenant 规则：im:feed_group_v1:* 在 manifest 中
+    // 只属于 user 桶（标签能力走用户 OAuth），其 user 授权必须被承认；其余
+    // botmux 校验项按 bot/tenant 身份要求 tenant。scope_type 字段缺失的旧载荷
+    // 形态保持放行，避免接口省略该字段时把已开通权限误报为缺失。
+    if ('scope_type' in item && item.scope_type !== undefined) {
+      const expectedScopeType = isUserOnlyScope(scopeName) ? 'user' : 'tenant';
+      if (item.scope_type !== expectedScopeType) continue;
+    }
+    grantedSet.add(scopeName);
   }
   const grantedNames = [...grantedSet];
 
