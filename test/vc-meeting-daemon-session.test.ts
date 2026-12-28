@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import { parseVcMeetingPushEvent, VC_BOT_MEETING_INVITED_EVENT } from '../src/vc-agent/push-source.js';
-import { listChatMemberDisplays, addUsersToChatByOpenId } from '../src/services/groups-store.js';
+import { listChatMemberDisplays, addUsersToChatByOpenId, getChatOwner } from '../src/services/groups-store.js';
 
 const sentMessages = vi.hoisted(() => [] as Array<{ receiveId: string; msgType: string; content: string; uuid?: string }>);
 const patchedMessages = vi.hoisted(() => [] as Array<{ messageId: string; content: string }>);
@@ -2926,6 +2926,142 @@ describe('VC meeting daemon session lifecycle', () => {
     expect(transferGroupOwnerCalls).toHaveLength(1);
     expect(chatOwnerState.owner).toBe('ou_inviter');
     expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(true);
+  });
+
+  it('blocks listener content flush while provisioning is pending', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerPolicy: { rawMessages: true },
+      },
+    });
+    recordVcMeetingRuntimeSession(config.session.dataDir, {
+      larkAppId: APP_ID,
+      meeting: { id: 'm_joined_969696969', meetingNo: '969696969', topic: 'Pending flush' },
+      listenerChatId: 'oc_pending_flush',
+      listenerChatCreatedForMeeting: true,
+      listenerChatProvisioningPending: true,
+      listenerChatProvisioningPlan: {
+        userOpenIds: ['ou_inviter', TARGET_OPEN_ID],
+        transferOwnerTo: 'ou_inviter',
+        notifyOwnerOpenId: 'ou_inviter',
+      },
+      selectedAgents: [],
+    }, Date.now());
+    __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_activity',
+      eventType: 'vc.bot.meeting_activity_v1',
+      eventId: 'evt_pending_flush_chat',
+      meeting: { id: 'm_joined_969696969', meetingNo: '969696969', topic: 'Pending flush' },
+      raw: {
+        event: {
+          meeting_activity_items: [{
+            activity_event_type: 'chat_received',
+            meeting: { id: 'm_joined_969696969', meeting_no: '969696969', topic: 'Pending flush' },
+            chat_received_items: [{
+              message_id: 'msg_pending_flush',
+              sender: { open_id: 'ou_inviter', user_name: 'Inviter' },
+              text: 'hello',
+            }],
+          }],
+        },
+      },
+    });
+
+    const result = await __vcMeetingAgentTest.flushListener(APP_ID, 'm_joined_969696969');
+    expect(result.sent).toBe(0);
+    expect(sentMessages.some(message => message.receiveId === 'oc_pending_flush')).toBe(false);
+  });
+
+  it('keeps pending when ownerMode none has no currently allowed plan targets', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+      },
+    });
+    recordVcMeetingRuntimeSession(config.session.dataDir, {
+      larkAppId: APP_ID,
+      meeting: { id: 'm_joined_959595959', meetingNo: '959595959', topic: 'Blocked only target' },
+      listenerChatId: 'oc_blocked_only',
+      listenerChatCreatedForMeeting: true,
+      listenerChatProvisioningPending: true,
+      listenerChatProvisioningPlan: { userOpenIds: ['ou_inviter'] },
+      selectedAgents: [],
+    }, Date.now());
+    getBot(APP_ID).resolvedBlockedUsers = ['ou_inviter'];
+    __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      eventId: 'evt_blocked_only_retry',
+      meeting: { id: 'm_joined_959595959', meetingNo: '959595959', topic: 'Blocked only target' },
+    });
+
+    expect(groupCreateCalls).toHaveLength(0);
+    expect(transferGroupOwnerCalls).toHaveLength(0);
+    expect(sentMessages.some(message => message.receiveId === 'oc_blocked_only')).toBe(false);
+    getBot(APP_ID).resolvedBlockedUsers = [];
+  });
+
+  it('rechecks blocklist after the owner read before transferring ownership', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerChatPolicy: { invitees: ['inviter', 'bot_owner'], ownerMode: 'inviter' },
+      },
+    });
+    const invite = () => __vcMeetingAgentTest.handlePush(parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event_id: `evt_owner_read_race_${Date.now()}_${groupCreateCalls.length}`,
+        meeting: { id: 'm_joined_918181818', meeting_no: '918181818', topic: 'Owner read race' },
+        inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+        invite_time: String(Date.now()),
+      },
+    }));
+
+    groupCreateTransferFailures.count = 1;
+    await invite();
+    vi.mocked(getChatOwner).mockImplementationOnce(async () => {
+      getBot(APP_ID).resolvedBlockedUsers = ['ou_inviter'];
+      return 'ou_bot_owner';
+    });
+
+    await invite();
+    expect(transferGroupOwnerCalls).toHaveLength(0);
+    expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(false);
+    getBot(APP_ID).resolvedBlockedUsers = [];
   });
 
   it('rechecks blocklist before retry writes and skips the blocked owner', async () => {

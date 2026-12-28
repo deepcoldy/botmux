@@ -18688,6 +18688,9 @@ async function reconcileVcMeetingListenerChatProvisioning(
   if (targets.transferOwnerTo && !ownerId) {
     throw new Error('listener group owner target is blocked or unavailable');
   }
+  if (targets.userOpenIds.length > 0 && allowedUserOpenIds.length === 0) {
+    throw new Error('listener group targets are blocked or unavailable');
+  }
 
   const missingUserIds = allowedUserOpenIds.filter(id => !memberIds.has(id));
   if (missingUserIds.length > 0) {
@@ -18714,11 +18717,17 @@ async function reconcileVcMeetingListenerChatProvisioning(
       throw new Error('listener group owner target became blocked');
     }
     const currentOwner = await getChatOwner(larkAppId, chatId);
-    if (currentOwner !== recheckedOwnerId) {
+    // The owner read is another await window; recheck the veto immediately
+    // before the transfer write.
+    const recheckedOwnerAfterRead = vcMeetingUnblockedOpenId(larkAppId, ownerId);
+    if (!recheckedOwnerAfterRead) {
+      throw new Error('listener group owner target became blocked');
+    }
+    if (currentOwner !== recheckedOwnerAfterRead) {
       const transferred = await transferGroupOwner({
         creatorLarkAppId: larkAppId,
         chatId,
-        ownerId: recheckedOwnerId,
+        ownerId: recheckedOwnerAfterRead,
       });
       if (!transferred.ownerTransferredTo) {
         throw new Error(`listener group owner transfer failed: ${transferred.transferError ?? 'unknown error'}`);
@@ -19164,7 +19173,9 @@ async function patchVcMeetingConsumerCard(
 
 function vcMeetingApproverOpenIds(session: VcMeetingDaemonSession, cfg: VcMeetingAgentConfig): Set<string> {
   const ids = new Set<string>();
+  const provisioningPending = session.listenerChatProvisioningPending === true;
   for (const grant of activeVcMeetingInviters(effectiveVcMeetingAgentConfig(session.larkAppId) ?? {}, session.inviterManagers, session.ended)) {
+    if (provisioningPending) continue;
     if (!getBot(session.larkAppId).resolvedBlockedUsers.includes(grant.openId)) ids.add(grant.openId);
   }
   if (session.state.attentionTargetOpenId) ids.add(session.state.attentionTargetOpenId);
@@ -19188,7 +19199,9 @@ function vcMeetingInstructionSourceOpenIds(session: VcMeetingDaemonSession, cfg:
 
 function vcMeetingApproverUnionIds(session: VcMeetingDaemonSession, cfg: VcMeetingAgentConfig): Set<string> {
   const ids = new Set<string>();
+  const provisioningPending = session.listenerChatProvisioningPending === true;
   for (const grant of activeVcMeetingInviters(effectiveVcMeetingAgentConfig(session.larkAppId) ?? {}, session.inviterManagers, session.ended)) {
+    if (provisioningPending) continue;
     if (grant.unionId && !getBot(session.larkAppId).resolvedBlockedUsers.includes(grant.openId)) ids.add(grant.unionId);
   }
   for (const openId of vcMeetingApproverOpenIds(session, cfg)) {
@@ -23748,6 +23761,7 @@ async function injectVcMeetingConsumerSession(
 ): Promise<VcMeetingConsumerInjectResult> {
   const session = vcMeetingSessions.get(key) ?? vcMeetingClosingConsumerSessions.get(key)?.session;
   if (!session) return { ok: true, injected: 0 };
+  if (session.listenerChatProvisioningPending === true) return { ok: true, injected: 0 };
   // The dedicated Q&A pipeline and a manually enabled general consumer may
   // share the same chat-scoped Agent session. Do not type-ahead a consumer
   // turn while Q&A owns that session, otherwise final-output attribution can
@@ -25533,6 +25547,9 @@ async function flushVcMeetingListenerSession(
 ): Promise<VcMeetingListenerFlushResult> {
   const session = vcMeetingSessions.get(key);
   if (!session) return { ok: true, sent: 0 };
+  // Incomplete member/owner provisioning must not publish meeting content to
+  // a group that may still lack the intended recipients. Items remain queued.
+  if (session.listenerChatProvisioningPending === true) return { ok: true, sent: 0 };
   if (session.flushPromise) {
     if (!opts.final) return session.flushPromise;
     await session.flushPromise;
