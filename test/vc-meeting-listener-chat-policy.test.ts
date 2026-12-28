@@ -32,6 +32,16 @@ describe('vc-meeting-listener-chat-policy', () => {
     ).toEqual({ userOpenIds: [] });
   });
 
+  it('keeps bot ownership rather than selecting an invited actor when bot owner is unavailable', () => {
+    const policy = resolveVcMeetingListenerChatPolicy({
+      invitees: ['inviter'],
+      ownerMode: 'bot_owner',
+    });
+    expect(
+      resolveVcMeetingListenerChatTargets(policy, { inviterOpenId: 'ou_inviter' }),
+    ).toEqual({ userOpenIds: ['ou_inviter'] });
+  });
+
   it('falls back only when an explicit non-default invitee role is selected', () => {
     const policy = resolveVcMeetingListenerChatPolicy({
       invitees: ['meeting_host'],

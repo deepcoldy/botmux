@@ -2795,6 +2795,135 @@ describe('VC meeting daemon session lifecycle', () => {
     });
   });
 
+  it('reconciles a restored pending chat without a new invite event', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+      },
+    });
+    recordVcMeetingRuntimeSession(config.session.dataDir, {
+      larkAppId: APP_ID,
+      meeting: { id: 'm_joined_909090909', meetingNo: '909090909', topic: 'Restart no invite' },
+      listenerChatId: 'oc_restart_no_invite',
+      listenerChatCreatedForMeeting: true,
+      listenerChatProvisioningPending: true,
+      listenerChatProvisioningPlan: {
+        userOpenIds: ['ou_inviter', TARGET_OPEN_ID],
+        transferOwnerTo: 'ou_inviter',
+      },
+      selectedAgents: [],
+    }, Date.now());
+    __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+
+    await waitForAsyncCondition(() => transferGroupOwnerCalls.length === 1);
+    expect(groupCreateCalls).toHaveLength(0);
+    expect(chatOwnerState.owner).toBe('ou_inviter');
+  });
+
+  it('flushes queued content during meeting close after pending reconciliation', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerPolicy: { rawMessages: true },
+      },
+    });
+    recordVcMeetingRuntimeSession(config.session.dataDir, {
+      larkAppId: APP_ID,
+      meeting: { id: 'm_joined_808080808', meetingNo: '808080808', topic: 'Close pending' },
+      listenerChatId: 'oc_close_pending',
+      listenerChatCreatedForMeeting: true,
+      listenerChatProvisioningPending: true,
+      listenerChatProvisioningPlan: {
+        userOpenIds: ['ou_inviter', TARGET_OPEN_ID],
+        transferOwnerTo: 'ou_inviter',
+      },
+      selectedAgents: [],
+    }, Date.now());
+    __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_activity',
+      eventType: 'vc.bot.meeting_activity_v1',
+      eventId: 'evt_close_pending_chat',
+      meeting: { id: 'm_joined_808080808', meetingNo: '808080808', topic: 'Close pending' },
+      raw: {
+        event: {
+          meeting_activity_items: [{
+            activity_event_type: 'chat_received',
+            meeting: { id: 'm_joined_808080808', meeting_no: '808080808', topic: 'Close pending' },
+            chat_received_items: [{
+              message_id: 'msg_close_pending',
+              sender: { open_id: 'ou_inviter', user_name: 'Inviter' },
+              text: 'close pending content',
+            }],
+          }],
+        },
+      },
+    });
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_ended',
+      eventType: 'vc.bot.meeting_ended_v1',
+      eventId: 'evt_close_pending_end',
+      meeting: { id: 'm_joined_808080808', meetingNo: '808080808', topic: 'Close pending' },
+      raw: {},
+    });
+
+    expect(sentMessages.some(message => message.receiveId === 'oc_close_pending'
+      && JSON.parse(message.content).text.includes('close pending content'))).toBe(true);
+    expect(listVcMeetingRuntimeSessions(config.session.dataDir, APP_ID, Date.now() + 1000)
+      .some(record => record.meeting.id === 'm_joined_808080808')).toBe(false);
+  });
+
+  it('notifies the listener chat when ownerless provisioning fails', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Ownerless Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        listenerChatPolicy: { invitees: ['inviter'], ownerMode: 'inviter' },
+      },
+    });
+    groupCreateTransferFailures.count = 1;
+
+    await __vcMeetingAgentTest.handlePush(parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event_id: 'evt_ownerless_failure_chat',
+        meeting: { id: 'm_joined_707070707', meeting_no: '707070707', topic: 'Ownerless failure' },
+        inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+        invite_time: String(Date.now()),
+      },
+    }));
+
+    expect(sentMessages.some(message => message.receiveId === 'oc_listener_1'
+      && JSON.parse(message.content).text.includes('owner transfer failed'))).toBe(true);
+  });
+
   it('keeps the legacy fail-closed boundary for an ownerless default policy', async () => {
     registerBot({
       larkAppId: APP_ID,
@@ -2882,6 +3011,16 @@ describe('VC meeting daemon session lifecycle', () => {
       });
       expect(ctx.meeting.hostOpenId).toBe(expected);
     }
+  });
+
+  it('ignores host identifiers that are not app-scoped open_ids', () => {
+    const ctx = parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: { event: { meeting: { id: 'm_invalid_host', host_user_id: 'u_123' } } },
+    });
+    expect(ctx.meeting.hostOpenId).toBeUndefined();
   });
 
   it('restores the pending provisioning plan and reconciles after restart without inviter data', async () => {
@@ -3102,6 +3241,47 @@ describe('VC meeting daemon session lifecycle', () => {
     expect(transferGroupOwnerCalls).toHaveLength(0);
     expect(inviterAdds).not.toContain('ou_inviter');
     expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(false);
+    getBot(APP_ID).resolvedBlockedUsers = [];
+  });
+
+  it('rechecks blocklist after initial creation and does not declare success', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerChatPolicy: { invitees: ['inviter', 'bot_owner'], ownerMode: 'inviter' },
+      },
+    });
+    const invite = () => __vcMeetingAgentTest.handlePush(parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event_id: `evt_initial_block_${Date.now()}`,
+        meeting: { id: 'm_joined_606060606', meeting_no: '606060606', topic: 'Initial block race' },
+        inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+        invite_time: String(Date.now()),
+      },
+    }));
+
+    groupCreateHolds.count = 1;
+    const started = invite();
+    await waitForAsyncCondition(() => groupCreateHolds.resolvers.length === 1);
+    getBot(APP_ID).resolvedBlockedUsers = ['ou_inviter'];
+    groupCreateHolds.resolvers.shift()!();
+    await started;
+
+    expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(false);
+    const record = listVcMeetingRuntimeSessions(config.session.dataDir, APP_ID, Date.now() + 1000)
+      .find(item => item.meeting.id === 'm_joined_606060606');
+    expect(record?.listenerChatProvisioningPending).toBe(true);
     getBot(APP_ID).resolvedBlockedUsers = [];
   });
 

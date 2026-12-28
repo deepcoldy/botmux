@@ -3285,6 +3285,7 @@ type VcMeetingDaemonSession = {
   /** Dedicated meeting chat needs member/owner reconciliation on retry. */
   listenerChatProvisioningPending?: boolean;
   listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
+  listenerChatProvisioningPromise?: Promise<void>;
   inviterMembershipPromise?: Promise<void>;
   /** True after this listener bot's own participant_left event. Generic
    * activity must not infer presence again; only an explicit own join or a
@@ -4037,20 +4038,28 @@ function notifyVcMeetingInviteFailure(
     session.inviteFailureNotified = true;
   }
   const target = vcMeetingTargetOpenId(larkAppId, cfg);
-  if (!target) return;
   const title = vcMeetingTitle(meeting);
-  void sendUserMessage(
-    larkAppId,
-    target,
-    `⚠️ 机器人未能加入会议「${title}」。\n\n原因：${errorText}\n\n`
-    + '请到 dashboard 检查该会议 bot 的 lark-cli profile / appSecret / VC 权限后重新邀请。',
-    'text',
-  ).catch((err) => {
-    logger.warn(
-      `[vc-agent] invite failure notice failed meeting=${meeting.id || '?'}: `
-      + `${err instanceof Error ? err.message : String(err)}`,
-    );
-  });
+  const message = `⚠️ 机器人未能加入会议「${title}」。\n\n原因：${errorText}\n\n`
+    + '请到 dashboard 检查该会议 bot 的 lark-cli profile / appSecret / VC 权限后重新邀请。';
+  if (target) {
+    void sendUserMessage(larkAppId, target, message, 'text').catch((err) => {
+      logger.warn(
+        `[vc-agent] invite failure notice failed meeting=${meeting.id || '?'}: `
+        + `${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+    return;
+  }
+  const fallbackChatId = session?.listenerChatId;
+  if (fallbackChatId) {
+    void sendMessage(larkAppId, fallbackChatId, message, 'text',
+      `vc_invite_failure_${meeting.id.slice(-12) || createHash('sha1').update(errorText).digest('hex').slice(0, 12)}`).catch((err) => {
+      logger.warn(
+        `[vc-agent] invite failure chat notice failed meeting=${meeting.id || '?'}: `
+        + `${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  }
 }
 
 function vcMeetingConsumerBotOnline(larkAppId: string): boolean {
@@ -17690,7 +17699,9 @@ function restoreVcMeetingRuntimeSessionRecord(
     removeVcMeetingRuntimeSession(config.session.dataDir, larkAppId, record.meeting.id);
     return;
   }
-  if (hasRecentVcMeetingEndedTombstone(key) && !hasDurableClose) {
+  if (hasRecentVcMeetingEndedTombstone(key)
+    && !hasDurableClose
+    && record.listenerChatProvisioningPending !== true) {
     removeVcMeetingRuntimeSession(config.session.dataDir, larkAppId, record.meeting.id);
     return;
   }
@@ -17908,6 +17919,29 @@ function restoreVcMeetingRuntimeSessionRecord(
     session.consumerSelectionNonce = undefined;
     session.consumerSelectionExpiresAt = undefined;
     session.consumerRestoreSelectionCardRequired = true;
+  }
+  if (session.listenerChatProvisioningPending === true) {
+    void (async () => {
+      try {
+        if (!session.listenerChatProvisioningPlan) {
+          throw new Error('listener provisioning plan is missing');
+        }
+        await reconcileVcMeetingListenerChatProvisioning(
+          larkAppId,
+          session.listenerChatId ?? '',
+          session.listenerChatProvisioningPlan,
+          session,
+          cfg,
+        );
+        await flushVcMeetingListenerSession(key, cfg).catch(() => undefined);
+        await injectVcMeetingConsumerSession(key, cfg, { force: true }).catch(() => undefined);
+      } catch (err) {
+        logger.warn(
+          `[vc-agent] restored listener provisioning retry failed meeting=${record.meeting.id}: `
+          + `${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    })();
   }
   scheduleVcMeetingListenerFlush(key, cfg);
   scheduleVcMeetingRestoreImmediateTick(key, cfg);
@@ -18668,7 +18702,30 @@ async function synchronizeVcMeetingInviters(session: VcMeetingDaemonSession, cfg
   try { await work; } finally { session.inviterMembershipPromise = undefined; }
 }
 
-async function reconcileVcMeetingListenerChatProvisioning(
+function reconcileVcMeetingListenerChatProvisioning(
+  larkAppId: string,
+  chatId: string,
+  targets: VcMeetingListenerChatTargets,
+  session: VcMeetingDaemonSession,
+  cfg: VcMeetingAgentConfig,
+): Promise<void> {
+  if (session.listenerChatProvisioningPromise) {
+    return session.listenerChatProvisioningPromise;
+  }
+  const promise = reconcileVcMeetingListenerChatProvisioningOnce(
+    larkAppId,
+    chatId,
+    targets,
+    session,
+    cfg,
+  ).finally(() => {
+    session.listenerChatProvisioningPromise = undefined;
+  });
+  session.listenerChatProvisioningPromise = promise;
+  return promise;
+}
+
+async function reconcileVcMeetingListenerChatProvisioningOnce(
   larkAppId: string,
   chatId: string,
   targets: VcMeetingListenerChatTargets,
@@ -18788,6 +18845,14 @@ async function ensureVcMeetingListenerChat(
     transferOwnerTo: targets.transferOwnerTo,
     notifyOwnerOpenId: targets.notifyOwnerOpenId,
   });
+  const blockedDuringCreation = targets.userOpenIds.some(
+    openId => !vcMeetingUnblockedOpenId(larkAppId, openId),
+  );
+  if (blockedDuringCreation) {
+    session.listenerChatProvisioningPending = true;
+    persistVcMeetingRuntimeSession(session, cfg);
+    throw new Error('listener group target became blocked during creation');
+  }
   const invitedCount = targets.userOpenIds.filter(id => !result.invalidUserIds.includes(id)).length;
   const ownerTransferFailed = !!targets.transferOwnerTo
     && result.ownerTransferredTo !== targets.transferOwnerTo;
@@ -25310,6 +25375,22 @@ async function restoreVcMeetingMonitoringAfterObservedJoin(
   session.listenerPresenceChangedAtMs = occurredAtMs ?? Date.now();
   session.listenerPresenceStale = false;
   session.joined = true;
+  if (session.listenerChatProvisioningPending === true) {
+    try {
+      if (!session.listenerChatProvisioningPlan) throw new Error('missing provisioning plan');
+      await reconcileVcMeetingListenerChatProvisioning(
+        session.larkAppId,
+        session.listenerChatId ?? '',
+        session.listenerChatProvisioningPlan,
+        session,
+        cfg,
+      );
+    } catch (err) {
+      session.monitoringStarted = false;
+      logger.warn(`[vc-agent] observed join provisioning reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+  }
   session.monitoringStarted = true;
   persistVcMeetingRuntimeSession(session, cfg);
   scheduleVcMeetingListenerFlush(key, cfg);
@@ -25376,7 +25457,8 @@ async function startVcMeetingMonitoring(input: {
     && input.session.monitoringStarted
     && input.session.joined
     && !input.session.listenerPresenceStale
-    && input.session.listenerChatId) {
+    && input.session.listenerChatId
+    && input.session.listenerChatProvisioningPending !== true) {
     return {
       ok: true,
       meeting: input.session.state.meeting,
@@ -26200,6 +26282,34 @@ async function closeVcMeetingDaemonSession(key: string, cfg: VcMeetingAgentConfi
   await expireVcMeetingOutputRequestsOnClose(session);
   if (session.flushPromise) await session.flushPromise;
   if (session.consumerInjectPromise) await session.consumerInjectPromise;
+  if (session.listenerChatProvisioningPending === true) {
+    try {
+      if (!session.listenerChatProvisioningPlan) {
+        throw new Error('listener provisioning plan is missing');
+      }
+      await reconcileVcMeetingListenerChatProvisioning(
+        session.larkAppId,
+        session.listenerChatId ?? '',
+        session.listenerChatProvisioningPlan,
+        session,
+        cfg,
+      );
+    } catch (err) {
+      logger.warn(`[vc-agent] close retained pending listener provisioning: ${err instanceof Error ? err.message : String(err)}`);
+      if (session.listenerChatId) {
+        await sendMessage(
+          session.larkAppId,
+          session.listenerChatId,
+          `⚠️ 会议监听群补建未完成，暂未发送会议内容：${err instanceof Error ? err.message : String(err)}`,
+          'text',
+          `vc_close_provisioning_${session.state.meeting.id.slice(-12)}`,
+        ).catch(() => undefined);
+      }
+      // Keep the runtime record and in-memory session for restart/retry; do
+      // not treat zero-send as a successful final flush and delete state.
+      return;
+    }
+  }
   await Promise.allSettled(
     Object.values(session.consumerMemberStates)
       .map(state => state.injectPromise)

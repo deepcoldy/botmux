@@ -191,7 +191,9 @@ export function resolveVcMeetingListenerChatTargets(
       transferOwnerTo = undefined;
       break;
     case 'bot_owner':
-      transferOwnerTo = botOwner ?? userOpenIds[0];
+      // Do not substitute an invited meeting actor when the configured Bot
+      // Owner identity is unavailable. The bot remains owner instead.
+      transferOwnerTo = botOwner;
       break;
     case 'inviter':
       transferOwnerTo = inviter ?? host ?? userOpenIds[0];

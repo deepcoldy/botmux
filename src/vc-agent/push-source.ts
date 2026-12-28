@@ -32,15 +32,17 @@ function firstString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+function isOpenId(value: unknown): value is string {
+  return typeof value === 'string' && /^ou_[A-Za-z0-9_-]+$/.test(value.trim());
+}
+
 function actorOpenId(value: unknown): string | undefined {
-  if (typeof value === 'string') return firstString(value);
+  if (typeof value === 'string') return isOpenId(value) ? value.trim() : undefined;
   if (!isRecord(value)) return undefined;
-  return firstString(
-    getPath(value, 'open_id'),
-    getPath(value, 'openId'),
-    getPath(value, 'id.open_id'),
-    getPath(value, 'id.openId'),
-  );
+  const direct = getPath(value, 'open_id') ?? getPath(value, 'openId');
+  if (isOpenId(direct)) return direct.trim();
+  const nested = getPath(value, 'id.open_id') ?? getPath(value, 'id.openId');
+  return isOpenId(nested) ? nested.trim() : undefined;
 }
 
 function parseTimeMs(...values: unknown[]): number | undefined {
@@ -98,12 +100,12 @@ function meetingRefFromPush(data: unknown): VcMeetingRef {
   const hostOpenId = actorOpenId(getPath(meeting, 'host_user'))
     ?? actorOpenId(getPath(meeting, 'hostUser'))
     ?? actorOpenId(getPath(meeting, 'host'))
-    ?? firstString(
+    ?? actorOpenId(firstString(
       getPath(meeting, 'host_open_id'),
       getPath(meeting, 'hostOpenId'),
       getPath(meeting, 'host_user_id'),
       getPath(meeting, 'hostUserId'),
-    );
+    ));
   const hostName = firstString(
     getPath(meeting, 'host_user.user_name'),
     getPath(meeting, 'host_user.userName'),
