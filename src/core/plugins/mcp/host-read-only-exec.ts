@@ -46,6 +46,7 @@ export type ReadOnlyExecFile = (
 ) => Promise<{ stdout: string; stderr: string }>;
 
 type Validation = { ok: true; args: string[] } | { ok: false; reason: string };
+type GitValidation = { ok: true; args: string[]; revisions: string[] } | { ok: false; reason: string };
 type Failure = { ok: false; reason: string };
 
 const LARK_READ_COMMANDS = new Set([
@@ -230,13 +231,14 @@ function gitPathIsSafe(repo: string, path: string, homeDir: string): string | un
   return undefined;
 }
 
-export function validateGitReadArgs(input: readonly string[], repo: string, homeDir: string): Validation {
+export function validateGitReadArgs(input: readonly string[], repo: string, homeDir: string): GitValidation {
   const args = safeRawArgs(input);
   if (!args) return denied('git 参数必须是非空、有限长度的字符串数组');
   const command = args[0];
   if (!GIT_READ_COMMANDS.has(command)) return denied('git 子命令不在宿主只读白名单内');
   let afterSeparator = false;
   let fileForBlame: string | undefined;
+  const positionals: string[] = [];
   for (let index = 1; index < args.length; index++) {
     const arg = args[index];
     if (arg === '--') { afterSeparator = true; continue; }
@@ -254,18 +256,23 @@ export function validateGitReadArgs(input: readonly string[], repo: string, home
       }
       continue;
     }
-    const objectPath = arg.includes(':') ? arg.slice(arg.indexOf(':') + 1) : undefined;
-    if (objectPath !== undefined) {
+    if (!afterSeparator && arg.includes(':')) {
+      const objectPath = arg.slice(arg.indexOf(':') + 1);
       if (!objectPath || objectPath.startsWith('/') || objectPath.split('/').includes('..')) {
         return denied('Git 对象路径不得指向凭据文件或逃逸仓库');
       }
       const reason = gitPathIsSafe(repo, objectPath, homeDir);
       if (reason) return denied(reason);
+      if (command === 'blame') fileForBlame = arg;
+      continue;
     }
-    if (afterSeparator) {
+    if (afterSeparator || command === 'status' || command === 'ls-files') {
       const reason = gitPathIsSafe(repo, arg, homeDir);
       if (reason) return denied(reason);
-    } else if (command === 'blame') fileForBlame = arg;
+      continue;
+    }
+    if (command === 'blame') fileForBlame = arg;
+    positionals.push(arg);
   }
   if (command === 'branch' || command === 'tag') {
     // Positional names can create/delete refs depending on the other flags;
@@ -280,7 +287,10 @@ export function validateGitReadArgs(input: readonly string[], repo: string, home
     const reason = gitPathIsSafe(repo, fileForBlame, homeDir);
     if (reason) return denied(reason);
   }
-  return { ok: true, args };
+  const revisions = command === 'blame'
+    ? positionals.slice(0, -1)
+    : ['show', 'log', 'diff'].includes(command) ? positionals : [];
+  return { ok: true, args, revisions };
 }
 
 export function redactReadOnlyOutput(input: string): string {
@@ -354,6 +364,36 @@ function safeEnvironment(kind: 'git' | 'gh' | 'lark' | 'extension', pinnedWorktr
 }
 
 type GitFilterDiscovery = { ok: true; drivers: string[] } | { ok: false; output: string };
+
+/** A rev:path is already constrained by path policy. Bare revisions need a
+ * server-side type check: showing a blob (including an abbreviated SHA or a tag
+ * peeled to one) bypasses every filename-based patch guard. */
+async function rejectBlobGitRevisions(
+  revisions: readonly string[],
+  repo: string,
+  context: ReadOnlyExecContext,
+): Promise<string | undefined> {
+  const run = context.exec ?? defaultExec;
+  for (const revision of revisions) {
+    try {
+      const result = await run('git', [
+        '--no-optional-locks', '--no-pager', '-C', repo, 'cat-file', '-t', `${revision}^{}`,
+      ], {
+        cwd: repo,
+        env: safeEnvironment('git', repo),
+        timeout: EXEC_TIMEOUT_MS,
+        maxBuffer: 512 * 1024,
+        shell: false,
+      });
+      const type = result.stdout.trim();
+      if (type === 'blob') return 'Git 裸 blob 读取无法绑定到安全源码路径，已拒绝';
+      if (type !== 'commit' && type !== 'tree') return 'Git 对象类型无法证明不含裸 blob，已拒绝';
+    } catch {
+      return '无法核实 Git 对象类型，已按只读策略拒绝执行';
+    }
+  }
+  return undefined;
+}
 
 /** Git config itself never runs attribute filters. Enumerate the effective
  * local/include filter drivers first, then override every executable form in
@@ -485,6 +525,8 @@ export async function runBotmuxGitRead(
   const [command, ...rest] = validation.args;
   const filterDiscovery = await discoverGitFilterDrivers(repoDecision.path, { ...context, cwd: repoDecision.path });
   if (!filterDiscovery.ok) return { ok: false, output: filterDiscovery.output };
+  const revisionError = await rejectBlobGitRevisions(validation.revisions, repoDecision.path, { ...context, cwd: repoDecision.path });
+  if (revisionError) return { ok: false, output: revisionError };
   const diffGuard = ['log', 'show', 'diff', 'blame'].includes(command)
     ? ['--no-ext-diff', '--no-textconv'] : [];
   const result = await execute(

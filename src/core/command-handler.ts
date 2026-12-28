@@ -2830,6 +2830,24 @@ function resumeResultMessage(
   }
 }
 
+/** Restore first (remote providers may already have started), then enforce the
+ * current lane. A rejected restoration is closed before any success notice. */
+async function resumeSessionWithReadOnlyFence(
+  sessionId: string,
+  activeSessions: Map<string, DaemonSession>,
+  deps: CommandHandlerDeps,
+): Promise<Awaited<ReturnType<typeof resumeSession>>> {
+  const result = await resumeSession(sessionId, activeSessions);
+  if (!result.ok || !deps.revalidateReadOnly) return result;
+  const rejection = deps.revalidateReadOnly(result.ds);
+  if (!rejection) return result;
+  const closeResult = await closeWorkerPoolSession(sessionId);
+  if (!closeResult.ok) {
+    logger.warn(`[${sessionId.substring(0, 8)}] readonly resume rollback failed after ${rejection}: ${closeResult.error}`);
+  }
+  return { ok: false, error: 'resume_reconciliation_required' };
+}
+
 /** principal lane 的影子车道行：可见锚点与源会话相同，但路由身份是虚拟车道锚点。
  *  /resume 走普通锚点恢复，既不会水合车道授权也不会设 runtimeRoutingAnchor，不能用于这类行。 */
 function isPrincipalLaneShadowRow(s: import('../types.js').Session): boolean {
@@ -8350,7 +8368,7 @@ export async function handleCommand(
             }
             return;
           }
-          const result = await resumeSession(session.sessionId, activeSessions);
+          const result = await resumeSessionWithReadOnlyFence(session.sessionId, activeSessions, deps);
           const notice = resumeResultMessage(result, loc, true);
           if (notice) await sessionReply(rootId, notice);
         };
@@ -8428,7 +8446,7 @@ export async function handleCommand(
               break;
             }
 
-            const result = await resumeSession(managedTarget.sessionId, activeSessions);
+            const result = await resumeSessionWithReadOnlyFence(managedTarget.sessionId, activeSessions, deps);
             const notice = resumeResultMessage(result, loc, true);
             if (notice) await sessionReply(rootId, notice);
             break;

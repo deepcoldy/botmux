@@ -24752,6 +24752,10 @@ export async function transferSession(
   const ds = findActiveBySessionId(sessionId);
   if (!ds || ds.session.status !== 'active') return { ok: false, error: 'session_not_active' };
   const sourceSession = ds.session;
+  const readOnlyMarker = sourceSession.substituteReadOnly;
+  if (sourceSession.chatId !== targetChatId && readOnlyMarker?.source === 'im-user-bridge' && !readOnlyMarker.external) {
+    return { ok: false, error: 'cross_chat_bridge_trust_unproven' };
+  }
   const sourceLifecycleIdentity = JSON.stringify({
     sessionId: sourceSession.sessionId,
     cliId: sourceSession.cliId,

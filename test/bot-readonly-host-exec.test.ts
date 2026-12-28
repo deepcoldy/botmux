@@ -32,6 +32,7 @@ function successfulExec(output = 'ok') {
   const calls: { file: string; args: readonly string[]; shell: boolean; env: NodeJS.ProcessEnv }[] = [];
   const exec: ReadOnlyExecFile = async (file, args, options) => {
     calls.push({ file, args, shell: options.shell, env: options.env });
+    if (args.includes('cat-file')) return { stdout: 'commit\n', stderr: '' };
     return { stdout: output, stderr: '' };
   };
   return { exec, calls };
@@ -96,7 +97,7 @@ describe('botmux_git_read policy', () => {
     ['show', '--line-prefix=X', 'HEAD'], ['show', '--color-words', 'HEAD'],
     ['diff', '--no-index', 'a', 'b'], ['branch', 'new-ref'], ['branch', '-D', 'old-ref'],
     ['tag', 'v1'], ['tag', '-d', 'v1'], ['show', 'HEAD:.env'], ['show', 'HEAD:.envrc'],
-    ['show', 'HEAD:.git/config'],
+    ['show', 'HEAD:.git/config'], ['ls-files', '--stage', '.env'], ['status', '--short', '.env'],
     ['diff', '--', '../../.env'], ['blame', '.env'], ['status', '--unknown-flag'],
   ])('rejects Git injection, writes and credential paths: %j', (...args) => {
     const f = workspace();
@@ -125,12 +126,13 @@ describe('botmux_git_read policy', () => {
       homeDir: f.home, cwd: f.root, exec,
     });
     expect(allowed).toMatchObject({ ok: true });
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
     expect(calls[0].args).toEqual(['--no-optional-locks', '--no-pager', '-C', f.repo, 'config', '--local', '--includes', '--name-only', '--null', '--get-regexp', '^filter\\.']);
-    expect(calls[1].file).toBe('git');
-    expect(calls[1].args).toEqual(['--no-optional-locks', '--no-pager', '--work-tree', f.repo, '-C', f.repo, 'show', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD']);
-    expect(calls[1].shell).toBe(false);
-    expect(calls[1].env).toMatchObject({
+    expect(calls[1].args).toEqual(['--no-optional-locks', '--no-pager', '-C', f.repo, 'cat-file', '-t', 'HEAD^{}']);
+    expect(calls[2].file).toBe('git');
+    expect(calls[2].args).toEqual(['--no-optional-locks', '--no-pager', '--work-tree', f.repo, '-C', f.repo, 'show', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD']);
+    expect(calls[2].shell).toBe(false);
+    expect(calls[2].env).toMatchObject({
       GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_PAGER: 'cat',
       GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
       GIT_CONFIG_KEY_1: 'core.worktree', GIT_CONFIG_VALUE_1: f.repo,
@@ -280,6 +282,13 @@ describe('real Git workspace and local-config containment', () => {
     writeFileSync(join(repo, '.env'), 'TOKEN=MUST_NOT_LEAK\n');
     execFileSync('git', ['-C', repo, 'add', '.env']);
     execFileSync('git', ['-C', repo, 'commit', '--quiet', '-m', 'protected']);
+    const blobSha = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD:.env'], { encoding: 'utf8' }).trim();
+    for (const args of [['ls-files', '--stage', '.env'], ['show', blobSha], ['show', blobSha.slice(0, 12)]]) {
+      const blob = await runBotmuxGitRead({ repo, args }, { homeDir: f.home, cwd: workspaceRoot });
+      expect(blob.ok).toBe(false);
+      expect(blob.output).not.toContain('MUST_NOT_LEAK');
+    }
+
     const prefixed = await runBotmuxGitRead({ repo, args: ['show', '--line-prefix=X', 'HEAD'] }, {
       homeDir: f.home, cwd: workspaceRoot,
     });

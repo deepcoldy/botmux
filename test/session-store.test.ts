@@ -135,6 +135,7 @@ import {
   recordMessageProvenance,
   readTrustedMessageProvenance,
 } from '../src/services/session-store.js';
+import { lanePrincipalKey } from '../src/core/principal-lane-routing.js';
 import { settlePrincipalLaneOutboundProvenance } from '../src/core/principal-lane-outbound-provenance.js';
 import { topicResumeBlockReason } from '../src/core/topic-session-continuity.js';
 import { recordBridgeReplyMarker } from '../src/services/bridge-reply-marker.js';
@@ -1146,6 +1147,20 @@ describe('principal lane durable store', () => {
     expect(created.session).not.toHaveProperty('substituteReadOnly');
     expect(ensureShadowPrincipalLane({ sourceSessionId: source.sessionId, identity, now: '2026-09-19T08:05:00.000Z' }))
       .toMatchObject({ status: 'ready', created: false, session: { readOnlySessionLane: 'unrestricted' } });
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, 'source')).resolves
+      .toMatchObject({ status: 'ready', session: { ownerOpenId: 'ou_owner', readOnlySessionLane: 'unrestricted' } });
+    const aliasDb = new DatabaseSync(join(tempDir, 'session-stores', appId, 'sessions.db'));
+    try {
+      aliasDb.prepare('DELETE FROM principal_lane_aliases WHERE source_session_id = ? AND lane_id = ? AND alias_key = ?')
+        .run(source.sessionId, 'source', lanePrincipalKey({ senderType: 'user', kind: 'app_open', larkAppId: appId, openId: 'ou_owner' }));
+    } finally { aliasDb.close(); }
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_owner' },
+      now: '2026-09-19T08:06:00.000Z',
+    }).status).toBe('ready');
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, 'source')).resolves
+      .toMatchObject({ status: 'ready', session: { ownerOpenId: 'ou_owner', readOnlySessionLane: 'unrestricted' } });
     await expect(hydratePrincipalLaneForIngress(source.sessionId, created.lane.laneId)).resolves
       .toMatchObject({ status: 'ready', session: { readOnlySessionLane: 'unrestricted' } });
   });
@@ -1907,7 +1922,7 @@ describe('principal lane durable store', () => {
     try {
       expect((verify.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
       expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_workspace_members')
         .get() as { n: number }).n).toBe(1);
       verify.exec('DROP TRIGGER fail_shadow_lane;');
@@ -1927,7 +1942,7 @@ describe('principal lane durable store', () => {
     try {
       expect((verify.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
       expect((verify.prepare('SELECT COUNT(*) AS n FROM principal_workspace_members')
         .get() as { n: number }).n).toBe(1);
       expect((verify.prepare(
@@ -2077,7 +2092,7 @@ describe('principal lane durable store', () => {
     try {
       expect((db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
       expect((db.prepare(
         'SELECT phase FROM principal_lane_sources WHERE source_session_id = ?',
       ).get(source.sessionId) as { phase: string }).phase).toBe('active');
@@ -2144,7 +2159,7 @@ describe('principal lane durable store', () => {
     try {
       expect((db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
       expect((db.prepare(
         'SELECT phase FROM principal_lane_sources WHERE source_session_id = ?',
       ).get(source.sessionId) as { phase: string }).phase).toBe('active');
@@ -2186,7 +2201,7 @@ describe('principal lane durable store', () => {
     try {
       expect((db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n).toBe(1);
       expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lanes').get() as { n: number }).n).toBe(1);
-      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(1);
+      expect((db.prepare('SELECT COUNT(*) AS n FROM principal_lane_aliases').get() as { n: number }).n).toBe(2);
     } finally { db.close(); }
   });
 

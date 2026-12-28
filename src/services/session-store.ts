@@ -5331,6 +5331,7 @@ export function ensurePrincipalLaneSource(args: {
         if (!parsedLane.ok || sourceLaneMismatch) quarantinePrincipalLane(store, args.sourceSessionId);
         return { status: 'quarantined', reason };
       }
+      upsertPrincipalLaneSourceOpenAlias(store, sourceSession, parsedLane.value.binding.principalKey, now);
       return { status: 'ready', source: parsedSource.value, lane: parsedLane.value.binding };
     }
 
@@ -5454,6 +5455,7 @@ export function ensurePrincipalLaneSource(args: {
     ).run(
       sourceSession.sessionId, lane.principalKey, lane.laneId, lane.principalKey, now, now,
     );
+    upsertPrincipalLaneSourceOpenAlias(store, sourceSession, lane.principalKey, now);
     nextSession = {
       ...sourceSession,
       principalLane: lane,
@@ -6162,6 +6164,20 @@ function upsertPrincipalLaneAlias(
     + 'lane_id = excluded.lane_id, canonical_principal_key = excluded.canonical_principal_key, '
     + 'updated_at = excluded.updated_at',
   ).run(sourceSessionId, aliasKey, laneId, canonicalPrincipalKey, now, now);
+}
+
+function upsertPrincipalLaneSourceOpenAlias(
+  store: OwnSqliteStore,
+  sourceSession: Session,
+  canonicalPrincipalKey: string,
+  now: string,
+): void {
+  if (!sourceSession.ownerOpenId) return;
+  const aliasKey = lanePrincipalKey({
+    senderType: 'user', kind: 'app_open', larkAppId: sourceSession.larkAppId ?? currentAppId!, openId: sourceSession.ownerOpenId,
+  });
+  if (aliasKey === canonicalPrincipalKey) return;
+  upsertPrincipalLaneAlias(store, sourceSession.sessionId, aliasKey, 'source', canonicalPrincipalKey, now);
 }
 
 function persistPrincipalLaneIdentityConflict(
