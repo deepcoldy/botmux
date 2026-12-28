@@ -8,7 +8,6 @@ import { logger } from '../src/utils/logger.js';
 import {
   isPiQualifiedModel,
   piSettingsPath,
-  readPiDefaultProvider,
   resolvePiModel,
 } from '../src/adapters/cli/pi-model.js';
 
@@ -50,14 +49,23 @@ describe('pi model qualification', () => {
 
   it('reads defaultProvider from settings.json', () => {
     const home = makeHome({ defaultProvider: 'team-gateway', defaultModel: 'grok-4.6' });
-    expect(readPiDefaultProvider(home)).toBe('team-gateway');
+    expect(resolvePiModel('grok-4.6', home)).toEqual({
+      kind: 'prefixed',
+      flag: 'team-gateway/grok-4.6',
+      provider: 'team-gateway',
+      settingsPath: join(home, '.pi', 'agent', 'settings.json'),
+    });
     expect(piSettingsPath(home)).toBe(join(home, '.pi', 'agent', 'settings.json'));
   });
 
   it('prefers PI_CODING_AGENT_DIR over ~/.pi (process env)', () => {
     const home = makeHome({ defaultProvider: 'ignored' });
     process.env.PI_CODING_AGENT_DIR = overlayDir(home, { defaultProvider: 'tako' });
-    expect(readPiDefaultProvider({ homeDir: home })).toBe('tako');
+    expect(resolvePiModel('grok-4.6', { homeDir: home })).toMatchObject({
+      kind: 'prefixed',
+      provider: 'tako',
+      settingsPath: join(process.env.PI_CODING_AGENT_DIR, 'settings.json'),
+    });
     expect(piSettingsPath({ homeDir: home })).toBe(join(process.env.PI_CODING_AGENT_DIR, 'settings.json'));
   });
 
