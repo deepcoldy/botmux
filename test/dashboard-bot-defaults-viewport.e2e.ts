@@ -15,6 +15,7 @@ let server: Server;
 let browser: Browser;
 let origin: string;
 const screenshotDir = process.env.BOTMUX_ADVANCED_TOOLS_SCREENSHOT_DIR;
+const readonlyScreenshotDir = process.env.BOTMUX_READONLY_TOOLS_SCREENSHOT_DIR;
 
 beforeAll(async () => {
   const bundle = await build({entryPoints: ['test/fixtures/bot-defaults-layout-browser.tsx'], bundle: true, write: false, format: 'iife', platform: 'browser', jsx: 'automatic', loader: {'.css': 'empty'}, logLevel: 'silent'});
@@ -26,6 +27,7 @@ beforeAll(async () => {
   origin = `http://127.0.0.1:${(server.address() as {port: number}).port}`;
   browser = await chromium.launch({headless: true});
   if (screenshotDir) mkdirSync(screenshotDir, {recursive: true});
+  if (readonlyScreenshotDir) mkdirSync(readonlyScreenshotDir, {recursive: true});
 }, 60_000);
 
 afterAll(async () => {
@@ -33,7 +35,7 @@ afterAll(async () => {
   await new Promise<void>(done => server ? server.close(() => done()) : done());
 });
 
-async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false, advancedTools = false) {
+async function openPage(width = 1280, height = 720, provider = 'lark', startOnOverview = false, legacyOwner = false, advancedTools = false, sandboxScene?: 'readonly' | 'advice') {
   const page = await browser.newPage({viewport: {width, height}, reducedMotion: 'reduce'});
   const errors: string[] = [];
   const writes: string[] = [];
@@ -64,6 +66,26 @@ async function openPage(width = 1280, height = 720, provider = 'lark', startOnOv
         defaultOncall: { enabled: false, traceDir: '/workspace/project-traces', traceScope: 'all_chats' },
       } : bot) };
     }
+    if (sandboxScene && path === '/api/bots') {
+      const snapshot = body as { bots: Array<Record<string, unknown>> };
+      const readonly = sandboxScene === 'readonly';
+      body = { ...snapshot, bots: snapshot.bots.map(bot => bot.larkAppId === 'cli_project' ? {
+        ...bot,
+        sandbox: readonly,
+        sandboxMode: readonly ? 'readonly' : 'off',
+        effectiveSandboxMode: readonly ? 'readonly' : 'off',
+        readOnlyTools: {
+          workspaceCode: true, chatHistory: true, larkRead: true,
+          ghRead: true, extensionsRead: true, webRead: true,
+        },
+        localSandboxApplies: true,
+        sandboxCapable: true,
+        sandboxNetworkPolicyPlatform: 'linux',
+        oncallSharedChatCount: readonly ? 0 : 2,
+        allowedUsersCount: readonly ? 1 : 2,
+        allowedChatGroupsCount: 0,
+      } : bot) };
+    }
     await route.fulfill({status: 200, contentType: 'application/json', body: JSON.stringify(body)}).catch(() => {});
   });
   page.setDefaultTimeout(8000);
@@ -78,8 +100,8 @@ async function setTheme(page: Page, theme: 'light' | 'dark') {
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
 }
 
-async function capture(page: Page, name: string, selector?: string) {
-  if (!screenshotDir) return;
+async function capture(page: Page, name: string, selector?: string, outputDir: string | undefined = screenshotDir) {
+  if (!outputDir) return;
   if (selector) {
     const target = page.locator(selector);
     await target.scrollIntoViewIfNeeded();
@@ -89,11 +111,45 @@ async function capture(page: Page, name: string, selector?: string) {
       await page.setViewportSize({width: viewport.width, height: Math.ceil(box.height + 80)});
       await target.scrollIntoViewIfNeeded();
     }
-    await target.screenshot({path: join(screenshotDir, `${name}.png`), animations: 'disabled'});
-  } else await page.screenshot({path: join(screenshotDir, `${name}.png`), fullPage: true, animations: 'disabled'});
+    await target.screenshot({path: join(outputDir, `${name}.png`), animations: 'disabled'});
+  } else await page.screenshot({path: join(outputDir, `${name}.png`), fullPage: true, animations: 'disabled'});
 }
 
 describe('Bot configuration viewport', () => {
+  it('renders readonly tools in both themes, keeps 390px overflow-free, and recommends readonly for shared off bots', async () => {
+    for (const width of [1440, 390]) {
+      const {page, errors} = await openPage(width, width === 390 ? 844 : 1000, 'lark', true, false, false, 'readonly');
+      try {
+        await page.locator('#bd-tab-security').click();
+        const section = page.locator('.bd-section[data-sandbox-mode="readonly"]');
+        await section.waitFor({state: 'visible'});
+        await expect.poll(() => section.locator('.bd-seg-btn').count()).toBe(4);
+        await expect.poll(() => section.locator('input[data-readonly-tool]').count()).toBe(6);
+        expect(await section.locator('input[data-readonly-tool]').evaluateAll(inputs =>
+          inputs.every(input => (input as HTMLInputElement).checked))).toBe(true);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
+        if (width === 1440) {
+          for (const theme of ['light', 'dark'] as const) {
+            await setTheme(page, theme);
+            await capture(page, `bot-readonly-tools-${theme}`, '.bd-section[data-sandbox-mode="readonly"]', readonlyScreenshotDir);
+          }
+        }
+        expect(errors).toEqual([]);
+      } finally { await page.close(); }
+    }
+
+    const {page, errors} = await openPage(1440, 1000, 'lark', true, false, false, 'advice');
+    try {
+      await page.locator('#bd-tab-security').click();
+      const section = page.locator('.bd-section[data-sandbox-mode="off"]');
+      await section.locator('[data-shared-sandbox-advice]').waitFor({state: 'visible'});
+      expect(await section.locator('[data-shared-sandbox-advice]').textContent()).toContain('只读工具');
+      await setTheme(page, 'light');
+      await capture(page, 'bot-readonly-tools-advice', '.bd-section[data-sandbox-mode="off"]', readonlyScreenshotDir);
+      expect(errors).toEqual([]);
+    } finally { await page.close(); }
+  });
+
   it('renders the fused header and the overview grids in both themes at 1600×960', async () => {
     const {page, errors} = await openPage(1600, 960, 'lark', true);
     try {

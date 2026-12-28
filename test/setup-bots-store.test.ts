@@ -29,6 +29,20 @@ afterEach(() => {
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
+describe('readOnlyTools setup validation', () => {
+  const entry = { larkAppId: 'cli_readonly', larkAppSecret: 'synthetic', cliId: 'claude-code', sandbox: 'readonly' };
+  it('accepts an explicit all-off preset', () => {
+    expect(validateBotConfigEntries([{ ...entry, readOnlyTools: {
+      workspaceCode: false, chatHistory: false, larkRead: false,
+      ghRead: false, extensionsRead: false, webRead: false,
+    } }])).toEqual({ ok: true, count: 1 });
+  });
+  it('rejects unknown keys and non-boolean values instead of silently widening the preset', () => {
+    expect(validateBotConfigEntries([{ ...entry, readOnlyTools: { bash: true } }])).toMatchObject({ ok: false });
+    expect(validateBotConfigEntries([{ ...entry, readOnlyTools: { webRead: 'yes' } }])).toMatchObject({ ok: false });
+  });
+});
+
 describe('protectedResultTools setup validation', () => {
   const entry = { larkAppId: 'cli_protected', larkAppSecret: 'synthetic', sandbox: true, protectedResults: true };
   it('accepts the same explicit tool map as the daemon parser', () => {

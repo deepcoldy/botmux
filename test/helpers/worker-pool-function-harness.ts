@@ -48,6 +48,7 @@ import { isProviderRecoveryCli } from '../../src/services/provider-recovery-poli
 import { hasStructuredBridgeTurnTerminal } from '../../src/services/turn-terminal-capability.js';
 import { ordinaryTurnRecoveryArmed } from '../../src/services/ordinary-turn-recovery.js';
 import { sessionCardSandboxMode } from '../../src/adapters/cli/sandbox-mode.js';
+import { fileSandboxOnlyMode } from '../../src/adapters/cli/file-sandbox-mode.js';
 import { scheduledSessionRun, scheduledSessionRunWithEvidence, settleScheduledSessionRun } from '../../src/core/scheduled-send.js';
 import { scheduledResultDeliveryForTurn } from '../../src/core/schedule-result-delivery.js';
 import { hasPendingSessionTurns } from '../../src/core/session-turn-queue.js';
@@ -231,6 +232,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'hasStructuredBridgeTurnTerminal') return hasStructuredBridgeTurnTerminal;
   if (key === 'ordinaryTurnRecoveryArmed') return ordinaryTurnRecoveryArmed;
   if (key === 'sessionCardSandboxMode') return sessionCardSandboxMode;
+  if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
   // The absorbed_reply success path retires a card commentary note once the
   // same text is delivered standalone. Source-sliced delivery harnesses use
   // minimal ds fixtures without commentary state; no-op the helper here (the

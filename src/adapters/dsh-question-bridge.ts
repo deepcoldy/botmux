@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { TURN_IDLE_PROTOCOL_VERSION } from '../utils/turn-idle-report.js';
@@ -93,22 +93,42 @@ function resolvePackageExportEntry(pkgRoot: string): string {
   return 'lib/types/index.js';
 }
 
+function resolveContainedEntry(pkgRoot: string, relativeOrEntry: string): string | null {
+  try {
+    const realPkgRoot = realpathSync(pkgRoot);
+    if (!statSync(realPkgRoot).isDirectory()) return null;
+    const candidate = resolve(pkgRoot, relativeOrEntry);
+    const realEntry = realpathSync(candidate);
+    if (!statSync(realEntry).isFile()) return null;
+    const rel = relative(realPkgRoot, realEntry);
+    if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      return null;
+    }
+    return realEntry;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveOriginalDshTuiEntryUrl(
   profileDir: string = defaultDshTuiProfileDir(homedir()),
 ): string | null {
   try {
     const directPkgPath = join(profileDir, 'node_modules', '@deepseek-harness-tui', 'dsh-tui', 'package.json');
     if (existsSync(directPkgPath)) {
-      const entry = resolve(dirname(directPkgPath), resolvePackageExportEntry(dirname(directPkgPath)));
-      return existsSync(entry) ? pathToFileURL(canonicalPath(entry)).href : null;
+      const pkgRoot = dirname(directPkgPath);
+      const entry = resolveContainedEntry(pkgRoot, resolvePackageExportEntry(pkgRoot));
+      return entry ? pathToFileURL(entry).href : null;
     }
     const requireFromProfile = createRequire(join(profileDir, 'package.json'));
     const publicEntry = requireFromProfile.resolve('@deepseek-harness-tui/dsh-tui');
     const pkgRoot = findPackageRootFromEntry(publicEntry);
-    if (!pkgRoot) return existsSync(publicEntry) ? pathToFileURL(canonicalPath(publicEntry)).href : null;
-    const entry = resolve(pkgRoot, resolvePackageExportEntry(pkgRoot));
-    if (!existsSync(entry)) return null;
-    return pathToFileURL(canonicalPath(entry)).href;
+    if (!pkgRoot) return null;
+    const containedPublic = resolveContainedEntry(pkgRoot, publicEntry);
+    if (!containedPublic) return null;
+    const entry = resolveContainedEntry(pkgRoot, resolvePackageExportEntry(pkgRoot));
+    if (!entry) return null;
+    return pathToFileURL(entry).href;
   } catch {
     return null;
   }
@@ -119,8 +139,15 @@ function buildRuntimeBridgeSnippet(parts: HookCommandParts, runtime: DshBridgeCl
 const CMD = ${jsonLiteral(parts.cmd)};
 const ARGS = ${jsonLiteral([...parts.args])};
 const RUNTIME = ${jsonLiteral(runtime === 'dsh-tui' ? 'tui' : 'official')};
+const DEFAULT_ASK_TIMEOUT_MS = 3_600_000;
+const MAX_ASK_TIMEOUT_MS = 86_400_000;
+const KILL_ESCALATION_MS = 500;
+const MAX_STDIN_BYTES = 1024 * 1024;
 const MAX_STDOUT_BYTES = 1024 * 1024;
 const MAX_LABEL_LENGTH = 200;
+const MAX_QUESTIONS = 50;
+const MAX_OPTIONS_PER_QUESTION = 100;
+const MAX_CUSTOM_ANSWER_LENGTH = 65_536;
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -138,9 +165,11 @@ function bridgeError(code, message) {
 }
 
 function timeoutMs() {
-  const raw = process.env.BOTMUX_DSH_ASK_TIMEOUT_MS || process.env.BOTMUX_ASK_TIMEOUT_MS || '3600000';
-  const n = Number.parseInt(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : 3600000;
+  const raw = (process.env.BOTMUX_DSH_ASK_TIMEOUT_MS || process.env.BOTMUX_ASK_TIMEOUT_MS || '').trim();
+  if (!/^\\d+$/.test(raw)) return DEFAULT_ASK_TIMEOUT_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return DEFAULT_ASK_TIMEOUT_MS;
+  return Math.min(Math.trunc(n), MAX_ASK_TIMEOUT_MS);
 }
 
 function runHook(payload, signal) {
@@ -151,10 +180,44 @@ function runHook(payload, signal) {
       resolve({ ok: false, reason: 'payload-serialize-error', detail: String(error && error.message || error) });
       return;
     }
+    // Cancellation must win over payload-size rejection: an already-aborted
+    // request reports ASK_ABORTED even if its serialized body is oversized.
+    if (signal && signal.aborted) {
+      resolve({ ok: false, reason: 'aborted', detail: 'ask_user_question was aborted' });
+      return;
+    }
+    if (Buffer.byteLength(input, 'utf8') > MAX_STDIN_BYTES) {
+      resolve({ ok: false, reason: 'stdin-overflow', detail: 'botmux hook stdin exceeded 1MiB' });
+      return;
+    }
+    const effectiveTimeoutMs = timeoutMs();
+    const chunks = [];
+    let outBytes = 0;
     let settled = false;
-    let out = '';
     let child;
     let timer;
+    let killTimer;
+    const clearKillTimer = () => {
+      if (!killTimer) return;
+      clearTimeout(killTimer);
+      killTimer = undefined;
+    };
+    const terminateChild = () => {
+      if (!child) return;
+      try { child.stdin && child.stdin.destroy(); } catch {}
+      try { child.stdout && child.stdout.destroy(); } catch {}
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      try { child.kill('SIGTERM'); } catch {}
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
+          if (child && child.exitCode === null && child.signalCode === null) {
+            try { child.kill('SIGKILL'); } catch {}
+          }
+        }, KILL_ESCALATION_MS);
+        if (typeof killTimer.unref === 'function') killTimer.unref();
+      }
+    };
     const done = (result) => {
       if (settled) return;
       settled = true;
@@ -163,13 +226,14 @@ function runHook(payload, signal) {
       resolve(result);
     };
     const onAbort = () => {
-      try { child && child.kill(); } catch {}
+      chunks.length = 0;
+      terminateChild();
       done({ ok: false, reason: 'aborted', detail: 'ask_user_question was aborted' });
     };
     try {
       child = spawn(CMD, ARGS, {
         stdio: ['pipe', 'pipe', 'ignore'],
-        env: { ...process.env, BOTMUX_ASK_TIMEOUT_MS: String(timeoutMs()) },
+        env: { ...process.env, BOTMUX_ASK_TIMEOUT_MS: String(effectiveTimeoutMs) },
       });
     } catch (error) {
       done({ ok: false, reason: 'spawn-error', detail: String(error && error.message || error) });
@@ -178,22 +242,41 @@ function runHook(payload, signal) {
     if (signal && signal.aborted) return onAbort();
     try { signal && signal.addEventListener && signal.addEventListener('abort', onAbort, { once: true }); } catch {}
     timer = setTimeout(() => {
-      try { child.kill(); } catch {}
+      chunks.length = 0;
+      terminateChild();
       done({ ok: false, reason: 'timeout', detail: 'botmux hook timed out' });
-    }, timeoutMs() + 100);
+    }, effectiveTimeoutMs + 100);
     if (typeof timer.unref === 'function') timer.unref();
     child.stdout.on('data', (d) => {
-      out += d.toString('utf8');
-      if (Buffer.byteLength(out, 'utf8') > MAX_STDOUT_BYTES) {
-        try { child.kill(); } catch {}
+      if (settled) return;
+      const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+      outBytes += buf.length;
+      if (outBytes > MAX_STDOUT_BYTES) {
+        chunks.length = 0;
+        terminateChild();
         done({ ok: false, reason: 'stdout-overflow', detail: 'botmux hook stdout exceeded 1MiB' });
+        return;
       }
+      chunks.push(buf);
     });
-    child.on('error', (error) => done({ ok: false, reason: 'child-error', detail: String(error && error.message || error) }));
+    child.on('exit', clearKillTimer);
+    child.on('error', (error) => {
+      clearKillTimer();
+      chunks.length = 0;
+      done({ ok: false, reason: 'child-error', detail: String(error && error.message || error) });
+    });
     child.on('close', (code) => {
-      if (code !== 0) done({ ok: false, reason: 'nonzero-exit', detail: 'botmux hook exited ' + code });
-      else if (!out.trim()) done({ ok: false, reason: 'passthrough', detail: 'botmux hook returned empty stdout' });
-      else done({ ok: true, text: out.trim() });
+      clearKillTimer();
+      if (settled) return;
+      if (code !== 0) {
+        chunks.length = 0;
+        done({ ok: false, reason: 'nonzero-exit', detail: 'botmux hook exited ' + code });
+        return;
+      }
+      const text = Buffer.concat(chunks, outBytes).toString('utf8').trim();
+      chunks.length = 0;
+      if (!text) done({ ok: false, reason: 'passthrough', detail: 'botmux hook returned empty stdout' });
+      else done({ ok: true, text });
     });
     // A hook that exits (or is killed) before reading stdin makes the write below
     // fail ASYNCHRONOUSLY with EPIPE. Unhandled, that stream 'error' is thrown at
@@ -202,7 +285,8 @@ function runHook(payload, signal) {
     child.stdin.on('error', () => {});
     try { child.stdin.end(input); }
     catch (error) {
-      try { child.kill(); } catch {}
+      chunks.length = 0;
+      terminateChild();
       done({ ok: false, reason: 'stdin-error', detail: String(error && error.message || error) });
     }
   });
@@ -228,13 +312,20 @@ function classifyRequest(request) {
   if (!isRecord(request) || !Array.isArray(request.questions) || request.questions.length === 0) {
     return { ok: false, reason: 'missing questions' };
   }
+  if (request.questions.length > MAX_QUESTIONS) {
+    return { ok: false, reason: 'too many questions' };
+  }
+  const questionIds = new Set();
   for (let i = 0; i < request.questions.length; i++) {
     const q = request.questions[i];
     if (!isRecord(q)) return { ok: false, reason: 'question ' + (i + 1) + ' is malformed' };
     if (typeof q.id !== 'string' || !q.id.trim()) return { ok: false, reason: 'question ' + (i + 1) + ' has invalid id' };
+    if (questionIds.has(q.id)) return { ok: false, reason: 'question ' + (i + 1) + ' has duplicate id' };
+    questionIds.add(q.id);
     if (typeof q.question !== 'string' || !q.question.trim()) return { ok: false, reason: 'question ' + (i + 1) + ' has invalid text' };
     if (isRecord(q.intent) && q.intent.kind === 'plan-review') return { ok: false, reason: 'plan-review is not supported by botmux bridge' };
     if (!Array.isArray(q.options) || q.options.length < 2) return { ok: false, reason: 'question ' + (i + 1) + ' has fewer than two options' };
+    if (q.options.length > MAX_OPTIONS_PER_QUESTION) return { ok: false, reason: 'question ' + (i + 1) + ' has too many options' };
     const labels = new Set();
     for (const opt of q.options) {
       if (!isRecord(opt) || !isValidLabel(opt.label)) return { ok: false, reason: 'question ' + (i + 1) + ' has invalid option label' };
@@ -273,10 +364,29 @@ function validateAnswer(value, request) {
       throw new Error('answer ' + (i + 1) + ' selected must be string[]');
     }
     const allowed = new Set(q.options.map((opt) => opt.label));
+    const seenSelected = new Set();
     for (const selected of answer.selected) {
       if (!allowed.has(selected)) throw new Error('answer ' + (i + 1) + ' selected unknown option');
+      if (seenSelected.has(selected)) throw new Error('answer ' + (i + 1) + ' contains duplicate selection');
+      seenSelected.add(selected);
     }
-    if (answer.custom !== undefined && typeof answer.custom !== 'string') throw new Error('answer ' + (i + 1) + ' custom must be string');
+    const isMultiSelect = q.multiSelect === true || q.multi_select === true;
+    if (!isMultiSelect && answer.selected.length > 1) {
+      throw new Error('answer ' + (i + 1) + ' selected multiple options for single-select question');
+    }
+    if (answer.custom !== undefined) {
+      if (typeof answer.custom !== 'string') throw new Error('answer ' + (i + 1) + ' custom must be string');
+      if (answer.custom.length > MAX_CUSTOM_ANSWER_LENGTH) throw new Error('answer ' + (i + 1) + ' custom answer is too long');
+    }
+    const hasCustom = typeof answer.custom === 'string' && answer.custom.trim().length > 0;
+    // An empty selection is only valid for multi-select questions: the ask
+    // broker deliberately allows confirming an empty all-multi answer (and
+    // per-question empty slots in a mixed batch), and the DSH question store
+    // accepts selected: [] as a real answer. Single-select questions must
+    // select one option or supply custom text.
+    if (!isMultiSelect && answer.selected.length === 0 && !hasCustom) {
+      throw new Error('answer ' + (i + 1) + ' must select an option or provide custom text');
+    }
     answers.push({ id: answer.id, selected: [...answer.selected], ...(answer.custom !== undefined ? { custom: answer.custom } : {}) });
   }
   return { answers };
@@ -419,12 +529,61 @@ const BOTMUX_BIRTH_STAMP_FUTURE_TOLERANCE_MS = 60_000;
 const BOTMUX_SIGNAL_LOG_DIR = ${jsonLiteral(READY_SIGNAL_LOG_DIR_NAME)};
 const BOTMUX_SIGNAL_LOG_MAX_BYTES = ${READY_SIGNAL_LOG_MAX_BYTES};
 const BOTMUX_SIGNAL_LOG_MAX_KEYS = 32;
+const BOTMUX_MAX_STATUS_JSON_BYTES = 256 * 1024;
+const BOTMUX_MAX_TRACKED_AGENT_SESSIONS = 64;
 
 let botmuxReadySignalled = false;
 let botmuxReadyPollTimer;
 let botmuxInjectSessionId;
 let botmuxIdleSeq = 0;
 const botmuxLoggedSignalEvents = new Set();
+
+function isValidBotmuxSessionId(value) {
+  return typeof value === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(value)
+    && !value.includes('..');
+}
+
+/** Read at most expectedSize+1 bytes from an fd whose size was just fstat'd.
+ *  A short read means the file was truncated after fstat; reading the extra
+ *  byte means it grew afterwards. Either mismatch fails closed, so a
+ *  concurrent writer cannot pull more than the size cap into memory or
+ *  JSON.parse. */
+function readBoundedJsonFd(fd, expectedSize) {
+  if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0
+    || expectedSize > BOTMUX_MAX_STATUS_JSON_BYTES) {
+    return undefined;
+  }
+  const buffer = Buffer.allocUnsafe(expectedSize + 1);
+  let bytesRead;
+  try {
+    bytesRead = readSync(fd, buffer, 0, expectedSize + 1, 0);
+  } catch {
+    return undefined;
+  }
+  if (bytesRead !== expectedSize) return undefined;
+  try {
+    return JSON.parse(buffer.toString('utf8', 0, bytesRead));
+  } catch {
+    return undefined;
+  }
+}
+
+function readBoundedRegularJsonFile(filePath) {
+  let fd;
+  try {
+    fd = openSync(filePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const st = fstatSync(fd);
+    if (!st.isFile()) return undefined;
+    return readBoundedJsonFd(fd, st.size);
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
 
 function botmuxStatusCommand(envKey) {
   const raw = process.env[envKey];
@@ -438,20 +597,31 @@ function botmuxStatusCommand(envKey) {
  *  truncated IN PLACE once it reaches BOTMUX_SIGNAL_LOG_MAX_BYTES — a session
  *  that restarts its TUI many times would otherwise grow one file without
  *  bound. In-place truncation (not replace) keeps the inode, which matters
- *  because the sandbox binds exactly this file. */
+ *  because the sandbox binds exactly this file. Uses a single O_NOFOLLOW fd
+ *  so symlink targets and non-regular files are never truncated or written. */
 function botmuxLogSignalEvent(event, fields) {
   const dataDir = process.env.SESSION_DATA_DIR;
   const sessionId = process.env.BOTMUX_SESSION_ID;
-  if (!dataDir || !sessionId) return;
+  if (!dataDir || !isValidBotmuxSessionId(sessionId)) return;
   const key = event + ':' + (fields?.sessionId ?? '') + ':' + String(fields?.startedAt ?? fields?.reason ?? '');
   if (botmuxLoggedSignalEvents.has(key) || botmuxLoggedSignalEvents.size >= BOTMUX_SIGNAL_LOG_MAX_KEYS) return;
   botmuxLoggedSignalEvents.add(key);
   const path = join(dataDir, BOTMUX_SIGNAL_LOG_DIR, sessionId + '.log');
+  const flags = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0);
+  let fd;
   try {
-    const existing = statSync(path, { throwIfNoEntry: false });
-    if (existing && existing.size >= BOTMUX_SIGNAL_LOG_MAX_BYTES) truncateSync(path, 0);
-    appendFileSync(path, JSON.stringify({ at: Date.now(), event, ...fields }) + '\\n', { mode: 0o600 });
+    fd = openSync(path, flags, 0o600);
+    const st = fstatSync(fd);
+    if (!st.isFile()) return;
+    if (st.size >= BOTMUX_SIGNAL_LOG_MAX_BYTES) ftruncateSync(fd, 0);
+    const line = Buffer.from(JSON.stringify({ at: Date.now(), event, ...fields }) + '\\n', 'utf8');
+    writeSync(fd, line, 0, line.length);
   } catch { /* diagnostics must never break the TUI boot */ }
+  finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
 }
 
 /** FAIL-CLOSED birth check on a record's start instant.
@@ -489,11 +659,20 @@ function botmuxRecordRejection(entry) {
  *  republishes on restart) the newest wins. */
 function readBotmuxInjectRecord() {
   try {
-    const parsed = JSON.parse(readFileSync(join(homedir(), '.dsh-tui', 'inject', 'servers.json'), 'utf8'));
+    const parsed = readBoundedRegularJsonFile(join(homedir(), '.dsh-tui', 'inject', 'servers.json'));
     if (!Array.isArray(parsed)) return undefined;
     const mine = [];
     for (const entry of parsed) {
-      if (!entry || entry.pid !== process.pid || typeof entry.sessionId !== 'string') continue;
+      if (!entry || entry.pid !== process.pid) continue;
+      if (typeof entry.sessionId !== 'string' || entry.sessionId.trim().length === 0 || entry.sessionId.length > 256) {
+        botmuxLogSignalEvent('inject-record-rejected', {
+          reason: 'invalid-sessionId',
+          pid: entry.pid,
+          sessionId: typeof entry.sessionId === 'string' ? entry.sessionId.slice(0, 64) : '',
+          startedAt: typeof entry.startedAt === 'number' ? entry.startedAt : null,
+        });
+        continue;
+      }
       const rejection = botmuxRecordRejection(entry);
       if (rejection) {
         botmuxLogSignalEvent('inject-record-rejected', {
@@ -544,16 +723,41 @@ function spawnBotmuxStatusCommand(command, payload, outcome) {
   };
   let child;
   let timedOut = false;
+  let killTimer;
+  const clearKillTimer = () => {
+    if (!killTimer) return;
+    clearTimeout(killTimer);
+    killTimer = undefined;
+  };
   try {
     child = spawn(command, { shell: true, detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
   } catch (error) {
     logOutcome('error', { reason: 'spawn-threw', detail: String(error && error.message || error) });
     return;
   }
+  const killDetached = (sig) => {
+    if (child.pid) {
+      try {
+        process.kill(-child.pid, sig);
+        return;
+      } catch {}
+    }
+    try { child.kill(sig); } catch {}
+  };
+  const terminateDetached = () => {
+    killDetached('SIGTERM');
+    if (!killTimer) {
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        killDetached('SIGKILL');
+      }, KILL_ESCALATION_MS);
+      if (typeof killTimer.unref === 'function') killTimer.unref();
+    }
+  };
   const timer = setTimeout(() => {
     timedOut = true;
     logOutcome('timeout', { reason: 'still-running-at-timeout' });
-    try { child.kill(); } catch {}
+    terminateDetached();
   }, BOTMUX_STATUS_SIGNAL_TIMEOUT_MS);
   if (typeof timer.unref === 'function') timer.unref();
   // 'spawn' is the only positive evidence a fire-and-forget exec can offer: the
@@ -561,6 +765,7 @@ function spawnBotmuxStatusCommand(command, payload, outcome) {
   child.on('spawn', () => logOutcome('spawned', { pid: child.pid }));
   child.on('error', (error) => {
     clearTimeout(timer);
+    clearKillTimer();
     logOutcome('error', {
       reason: String(error && error.code || 'spawn-error'),
       detail: String(error && error.message || error),
@@ -568,19 +773,18 @@ function spawnBotmuxStatusCommand(command, payload, outcome) {
   });
   child.on('exit', (code, signal) => {
     clearTimeout(timer);
+    if (!timedOut) clearKillTimer();
     logOutcome('exit', {
       code: typeof code === 'number' ? code : null,
       signal: signal ?? null,
       timedOut,
     });
   });
-  try { child.stdin.end(JSON.stringify(payload)); }
-  catch { try { child.kill(); } catch {} }
-  // A command that exits before reading stdin closes the pipe, and the write
-  // above then fails ASYNCHRONOUSLY — an unhandled stream 'error' would take the
-  // whole TUI down (EPIPE), which is the one thing this fire-and-forget path
-  // promises never to do. The child's own 'error' above is a different event.
+  // Register stdin error handler BEFORE writing: a command that exits before
+  // reading stdin closes the pipe, and the write below can fail with EPIPE.
   try { child.stdin.on('error', () => {}); } catch {}
+  try { child.stdin.end(JSON.stringify(payload)); }
+  catch { terminateDetached(); }
   try { child.unref(); } catch {}
 }
 
@@ -647,17 +851,14 @@ function botmuxFrozenTurnIdentity(rawTurnId, rawAttempt, rawCapability) {
 function readBotmuxRelayTurnIdentity() {
   const relayDir = process.env.BOTMUX_SEND_RELAY;
   if (!relayDir) return undefined;
-  try {
-    const parsed = JSON.parse(readFileSync(join(relayDir, BOTMUX_RELAY_CAPABILITY_FILE), 'utf8'));
-    if (!parsed || typeof parsed !== 'object') return undefined;
-    if (typeof parsed.sessionId === 'string' && parsed.sessionId !== process.env.BOTMUX_SESSION_ID) {
-      return undefined;
-    }
-    const token = typeof parsed.capability === 'string' ? parsed.capability : parsed.token;
-    return botmuxFrozenTurnIdentity(parsed.turnId, parsed.dispatchAttempt, token);
-  } catch {
+  const parsed = readBoundedRegularJsonFile(join(relayDir, BOTMUX_RELAY_CAPABILITY_FILE));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const expectedSessionId = process.env.BOTMUX_SESSION_ID;
+  if (expectedSessionId && (typeof parsed.sessionId !== 'string' || parsed.sessionId !== expectedSessionId)) {
     return undefined;
   }
+  const token = typeof parsed.capability === 'string' ? parsed.capability : parsed.token;
+  return botmuxFrozenTurnIdentity(parsed.turnId, parsed.dispatchAttempt, token);
 }
 
 /** The turn/attempt pair the worker published for the turn now executing
@@ -665,16 +866,12 @@ function readBotmuxRelayTurnIdentity() {
 function readBotmuxPublishedTurnIdentity() {
   const dataDir = process.env.SESSION_DATA_DIR;
   const sessionId = process.env.BOTMUX_SESSION_ID;
-  if (!dataDir || !sessionId || !/^[A-Za-z0-9._-]{1,200}$/.test(sessionId)) return undefined;
-  try {
-    const parsed = JSON.parse(
-      readFileSync(join(dataDir, 'cli-identity', sessionId + '.bin', '.data', 'turn.json'), 'utf8'),
-    );
-    if (!parsed || typeof parsed !== 'object') return undefined;
-    return botmuxFrozenTurnIdentity(parsed.turnId, parsed.dispatchAttempt, undefined);
-  } catch {
-    return undefined;
-  }
+  if (!dataDir || !isValidBotmuxSessionId(sessionId)) return undefined;
+  const parsed = readBoundedRegularJsonFile(
+    join(dataDir, 'cli-identity', sessionId + '.bin', '.data', 'turn.json'),
+  );
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  return botmuxFrozenTurnIdentity(parsed.turnId, parsed.dispatchAttempt, undefined);
 }
 
 /** Read the identity AT THE EVENT. Called synchronously from the agent/status
@@ -703,6 +900,7 @@ function reportBotmuxTurnIdle(identity) {
 }
 
 function installBotmuxStatusChannel(ctx) {
+  stopBotmuxReadyPoll();
   const startedAt = Date.now();
   pollBotmuxReady(startedAt);
   if (!botmuxReadySignalled) {
@@ -713,23 +911,43 @@ function installBotmuxStatusChannel(ctx) {
     }
   }
   if (typeof ctx.on !== 'function') return;
-  let previousStatus;
+  const previousStatusBySession = new Map();
   try {
-    ctx.on('agent/status', ({ agent, status } = {}) => {
-      const wasIdle = previousStatus === 'idle';
-      previousStatus = status;
+    const disposeStatus = ctx.on('agent/status', ({ agent, status } = {}) => {
+      const agentSessionId = agent && agent.session && typeof agent.session.id === 'string' && agent.session.id.trim().length > 0
+        ? agent.session.id
+        : undefined;
+      if (!agentSessionId || typeof status !== 'string') return;
+      const prev = previousStatusBySession.get(agentSessionId);
+      if (previousStatusBySession.has(agentSessionId)) {
+        previousStatusBySession.delete(agentSessionId);
+      } else if (previousStatusBySession.size >= BOTMUX_MAX_TRACKED_AGENT_SESSIONS) {
+        for (const candidateKey of previousStatusBySession.keys()) {
+          if (candidateKey !== botmuxInjectSessionId) {
+            previousStatusBySession.delete(candidateKey);
+            break;
+          }
+        }
+        if (previousStatusBySession.size >= BOTMUX_MAX_TRACKED_AGENT_SESSIONS) {
+          const oldest = previousStatusBySession.keys().next().value;
+          if (oldest !== undefined) previousStatusBySession.delete(oldest);
+        }
+      }
+      previousStatusBySession.set(agentSessionId, status);
       // dsh-agent-loop emits only when the status actually changed, so this is
       // exactly one report per finished turn (the loop starts out idle and
       // emits nothing at boot).
-      if (status !== 'idle' || wasIdle) return;
-      const identity = readBotmuxFrozenDispatchIdentity();
+      if (status !== 'idle' || prev === 'idle') return;
       const boundSessionId = botmuxBindInjectSession();
-      const agentSessionId = agent && agent.session && agent.session.id;
       // Bind to the agent that owns THIS process's TUI: a sibling session
       // mounted in the same process must not settle our turn.
-      if (!agentSessionId || agentSessionId !== boundSessionId) return;
+      if (!boundSessionId || agentSessionId !== boundSessionId) return;
+      const identity = readBotmuxFrozenDispatchIdentity();
       reportBotmuxTurnIdle(identity);
     });
+    if (typeof disposeStatus === 'function' && typeof ctx.effect === 'function') {
+      try { ctx.effect(() => disposeStatus, 'botmux-dsh-tui-status-channel.agent-status'); } catch {}
+    }
   } catch {
     // Event registration is best-effort; readiness keeps working without it.
   }
@@ -740,36 +958,180 @@ function installBotmuxStatusChannel(ctx) {
 function buildDshTuiWrapperPlugin(parts: HookCommandParts, originalDshTuiUrl: string): string {
   return `// botmux generated dsh-tui question wrapper v${BRIDGE_VERSION}
 import { spawn } from 'node:child_process';
-import { appendFileSync, readFileSync, statSync, truncateSync } from 'node:fs';
+import { closeSync, constants, fstatSync, ftruncateSync, openSync, readSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import * as original from ${jsonLiteral(originalDshTuiUrl)};
 ${buildRuntimeBridgeSnippet(parts, 'dsh-tui')}
 ${buildDshTuiStatusSnippet()}
+export { readBoundedJsonFd };
 export const name = original.name;
 export const inject = original.inject;
 export const Config = original.Config;
+const MAX_JS_EXPR_LENGTH = 512;
+const MAX_JS_EXPR_DEPTH = 16;
 function rawService(service) {
   return service && service[Symbol.for('cordis.original')] || service;
 }
 function isJsExpression(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) && typeof value.__jsExpr === 'string';
+  return value !== null
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && Object.prototype.hasOwnProperty.call(value, '__jsExpr')
+    && typeof value.__jsExpr === 'string';
 }
 function isConfigObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
-function evaluateJsExpression(ctx, value) {
-  return Function('ctx', 'with (ctx) { return eval(' + JSON.stringify(value.__jsExpr) + '); }')(ctx);
+function tokenizeJsExpression(expr) {
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (ch === ' ' || ch === '\\t' || ch === '\\n' || ch === '\\r') {
+      i += 1;
+      continue;
+    }
+    if (ch === '(' || ch === ')') {
+      tokens.push({ type: ch });
+      i += 1;
+      continue;
+    }
+    if (ch === '?' && expr[i + 1] === '?') {
+      tokens.push({ type: 'op', value: '??' });
+      i += 2;
+      continue;
+    }
+    if (ch === '|' && expr[i + 1] === '|') {
+      tokens.push({ type: 'op', value: '||' });
+      i += 2;
+      continue;
+    }
+    if (ch === '\\'' || ch === '"') {
+      const quote = ch;
+      i += 1;
+      let str = '';
+      let closed = false;
+      while (i < expr.length) {
+        const c = expr[i];
+        if (c === '\\n' || c === '\\r') {
+          throw new Error('unterminated string literal in __jsExpr');
+        }
+        if (c === '\\\\') {
+          i += 1;
+          if (i >= expr.length) throw new Error('unterminated escape in __jsExpr');
+          const esc = expr[i];
+          if (esc === '\\\\') str += '\\\\';
+          else if (esc === '\\'') str += '\\'';
+          else if (esc === '"') str += '"';
+          else if (esc === 'n') str += '\\n';
+          else if (esc === 'r') str += '\\r';
+          else if (esc === 't') str += '\\t';
+          else if (esc === '0') str += '\\0';
+          else throw new Error('unsupported escape sequence in __jsExpr');
+          i += 1;
+          continue;
+        }
+        if (c === quote) {
+          closed = true;
+          i += 1;
+          break;
+        }
+        str += c;
+        i += 1;
+      }
+      if (!closed) throw new Error('unterminated string literal in __jsExpr');
+      tokens.push({ type: 'literal', value: str });
+      continue;
+    }
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch === '_') {
+      const start = i;
+      while (i < expr.length) {
+        const c = expr[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c === '_' || c === '.') {
+          i += 1;
+        } else {
+          break;
+        }
+      }
+      const word = expr.slice(start, i);
+      if (word === 'undefined') tokens.push({ type: 'literal', value: undefined });
+      else if (word === 'null') tokens.push({ type: 'literal', value: null });
+      else if (word === 'true') tokens.push({ type: 'literal', value: true });
+      else if (word === 'false') tokens.push({ type: 'literal', value: false });
+      else {
+        const match = /^process\\.env\\.([A-Za-z_][A-Za-z0-9_]*)$/.exec(word);
+        if (!match) throw new Error('unsupported identifier in __jsExpr: ' + word);
+        tokens.push({ type: 'env', name: match[1] });
+      }
+      continue;
+    }
+    throw new Error('unsupported syntax in __jsExpr');
+  }
+  return tokens;
 }
-function resolveDshTuiConfigExpressions(ctx, value) {
+function evaluateJsExpression(value) {
+  const expr = value.__jsExpr;
+  if (typeof expr !== 'string' || expr.length === 0 || expr.length > MAX_JS_EXPR_LENGTH) {
+    throw new Error('invalid __jsExpr length');
+  }
+  const tokens = tokenizeJsExpression(expr);
+  if (tokens.length === 0) throw new Error('empty __jsExpr');
+  let pos = 0;
+  function parseExpr(depth) {
+    if (depth > MAX_JS_EXPR_DEPTH) throw new Error('__jsExpr nesting too deep');
+    let result = parsePrimary(depth);
+    let activeOp;
+    while (pos < tokens.length && tokens[pos].type === 'op') {
+      const op = tokens[pos].value;
+      if (activeOp && activeOp !== op) {
+        throw new Error('cannot mix ?? and || without parentheses in __jsExpr');
+      }
+      activeOp = op;
+      pos += 1;
+      const rhs = parsePrimary(depth);
+      if (op === '??') result = result !== null && result !== undefined ? result : rhs;
+      else result = result || rhs;
+    }
+    return result;
+  }
+  function parsePrimary(depth) {
+    const tok = tokens[pos];
+    if (!tok) throw new Error('unexpected end of __jsExpr');
+    if (tok.type === '(') {
+      pos += 1;
+      const inner = parseExpr(depth + 1);
+      if (!tokens[pos] || tokens[pos].type !== ')') {
+        throw new Error('missing closing parenthesis in __jsExpr');
+      }
+      pos += 1;
+      return inner;
+    }
+    if (tok.type === 'literal') {
+      pos += 1;
+      return tok.value;
+    }
+    if (tok.type === 'env') {
+      pos += 1;
+      return Object.prototype.hasOwnProperty.call(process.env, tok.name)
+        ? process.env[tok.name]
+        : undefined;
+    }
+    throw new Error('unexpected token in __jsExpr');
+  }
+  const evaluated = parseExpr(0);
+  if (pos !== tokens.length) throw new Error('unexpected trailing tokens in __jsExpr');
+  return evaluated;
+}
+function resolveDshTuiConfigExpressions(value) {
   if (!isJsExpression(value)) return value;
-  return evaluateJsExpression(ctx, value);
+  return evaluateJsExpression(value);
 }
-function materializeDshTuiConfig(ctx, config) {
+function materializeDshTuiConfig(config) {
   if (!isConfigObject(config)) return config;
-  const workspace = resolveDshTuiConfigExpressions(ctx, config.workspace);
-  const preset = resolveDshTuiConfigExpressions(ctx, config.preset);
-  const sessionId = resolveDshTuiConfigExpressions(ctx, config.sessionId);
+  const workspace = resolveDshTuiConfigExpressions(config.workspace);
+  const preset = resolveDshTuiConfigExpressions(config.preset);
+  const sessionId = resolveDshTuiConfigExpressions(config.sessionId);
   if (Object.is(workspace, config.workspace) && Object.is(preset, config.preset) && Object.is(sessionId, config.sessionId)) {
     return config;
   }
@@ -781,8 +1143,8 @@ function originalDshTuiConfig(ctx, wrapperConfig) {
     const entry = [...ctx.loader.entries()].find((candidate) => candidate.options && candidate.options.id === 'dsh-tui');
     if (entry && entry.options && entry.options.config !== undefined) originalConfig = entry.options.config;
   } catch {}
-  if (originalConfig !== undefined) return materializeDshTuiConfig(ctx, originalConfig);
-  if (isConfigObject(wrapperConfig) && Object.keys(wrapperConfig).length > 0) return materializeDshTuiConfig(ctx, wrapperConfig);
+  if (originalConfig !== undefined) return materializeDshTuiConfig(originalConfig);
+  if (isConfigObject(wrapperConfig) && Object.keys(wrapperConfig).length > 0) return materializeDshTuiConfig(wrapperConfig);
   throw new Error('botmux dsh-tui wrapper could not find original dsh-tui config');
 }
 function wrapLegacyProvider(service) {
@@ -791,23 +1153,26 @@ function wrapLegacyProvider(service) {
   const own = Object.getOwnPropertyDescriptor(target, 'registerProvider');
   const originalRegister = target.registerProvider.bind(target);
   let used = false;
+  let restored = false;
+  const wrappedRegister = (nativeProvider) => {
+    if (used) return originalRegister(nativeProvider);
+    const composite = {
+      ask: async (request) => bridgeAsk(request, () => nativeProvider.ask(request)),
+    };
+    const result = originalRegister(composite);
+    used = true;
+    return result;
+  };
   const restore = () => {
+    if (restored) return;
+    restored = true;
     try {
+      if (target.registerProvider !== wrappedRegister) return;
       if (own) Object.defineProperty(target, 'registerProvider', own);
       else delete target.registerProvider;
     } catch {}
   };
-  target.registerProvider = (nativeProvider) => {
-    if (used) return originalRegister(nativeProvider);
-    used = true;
-    const composite = {
-      ask: async (request) => {
-        try { return await bridgeAsk(request, () => nativeProvider.ask(request)); }
-        catch (error) { throw error; }
-      },
-    };
-    return originalRegister(composite);
-  };
+  target.registerProvider = wrappedRegister;
   return restore;
 }
 export async function apply(ctx, config) {

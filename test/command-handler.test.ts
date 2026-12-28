@@ -14206,6 +14206,33 @@ describe('handleCommand', () => {
       expect(reply).not.toContain('tmux pane');
     });
 
+    it.each(['/adopt', '/resume'])('%s closes the exact restoration when readonly revalidation fails', async command => {
+      const scratch = makeDaemonSession({
+        hasHistory: false,
+        session: makeSession({ sessionId: 'scratch-session', cliId: undefined }),
+      });
+      const restored = makeDaemonSession({
+        session: makeSession({
+          sessionId: 'ad24e30d-25fa-4450-8e84-9e108cb74c92',
+          status: 'active', cliId: 'claude-code', cliSessionId: 'ad24e30d-25fa-4450-8e84-9e108cb74c92',
+        }),
+      });
+      const closed = { ...restored.session, status: 'closed' as const, rootMessageId: ROOT_ID };
+      vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+      vi.mocked(resumeSession).mockResolvedValueOnce({ ok: true, ds: restored });
+      const deps = {
+        ...makeDeps(command === '/adopt' ? scratch : undefined),
+        revalidateReadOnly: vi.fn(() => 'bot_readonly_session_lane_mismatch'),
+      };
+
+      await handleCommand(command, ROOT_ID, makeLarkMessage(`${command} ${closed.sessionId}`), deps, LARK_APP_ID);
+
+      expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+      expect(closeWorkerPoolSession).toHaveBeenCalledWith(closed.sessionId);
+      const replies = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls.map(call => String(call[1]));
+      expect(replies.every(reply => !reply.includes('会话已恢复'))).toBe(true);
+    });
+
     it('/adopt <id> suppresses the ordinary resume receipt when the bot opted in', async () => {
       const previousGetBot = vi.mocked(getBot).getMockImplementation()!;
       vi.mocked(getBot).mockImplementation(((id?: string) => {
