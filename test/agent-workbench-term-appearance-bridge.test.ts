@@ -326,7 +326,7 @@ describe('终端页字号按容器宽度自适应', () => {
       const calls: string[] = [];
       let pending: (() => void) | null = null;
       const onViewportResize = new Function(
-        'setTimeout', 'clearTimeout', '_wbApplyAutoFontSize', 'fit', 'sendResize', 'fixedSize',
+        'setTimeout', 'clearTimeout', '_wbApplyAutoFontSize', 'fit', 'sendResize', 'fixedSize', '_settleBottom',
         `var _rzT=0;${extractTerminalPageFunction('onViewportResize')}\nreturn onViewportResize;`,
       )(
         (callback: () => void) => { pending = callback; return 1; },
@@ -335,14 +335,15 @@ describe('终端页字号按容器宽度自适应', () => {
         { fit: () => { calls.push('fit'); } },
         () => { calls.push('send'); },
         fixedSize,
+        () => { calls.push('bottom'); },
       ) as () => void;
       for (let burst = 0; burst < 3; burst += 1) onViewportResize();
       expect(calls, '防抖期内什么都不做').toEqual([]);
       (pending as (() => void) | null)?.();
       return calls;
     };
-    expect(run(false)).toEqual(['font', 'fit', 'send']);
-    expect(run(true)).toEqual(['font', 'send']);
+    expect(run(false)).toEqual(['font', 'fit', 'send', 'bottom']);
+    expect(run(true)).toEqual(['font', 'send', 'bottom']);
   });
 
   it('只动画布渲染：字号换档后网格没变就不向后端外发 resize（共享 pty 的列数不被镜像改写）', () => {

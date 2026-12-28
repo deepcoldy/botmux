@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /** Long-lived Botmux framed stdin bridge around Qoder CLI's native ACP sessions. */
-import { resolve } from 'node:path';
+import { lstatSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { MinimaxTurnBudget, parseMinimaxTurnTimeout } from './services/minimax-turn-budget.js';
 import { writeMinimaxFinal } from './services/minimax-final-control.js';
@@ -37,7 +39,9 @@ import type { QoderConfigResult, QoderModeResult } from './types.js';
 import { QoderCotCollector, batchQoderCotEntries } from './services/qoder-cot.js';
 import { bindQoderTurnBudget, createQoderUserInputHandler } from './services/qoder-user-input.js';
 import {
+  QODER_VISION_MAX_IMAGE_BYTES,
   QODER_VISION_MAX_IMAGES,
+  QODER_VISION_MAX_TOTAL_BYTES,
   loadQoderLocalImages,
   parseQoderLocalImagePaths,
 } from './services/qoder-vision.js';
@@ -46,6 +50,15 @@ import { isIgnorableStreamError } from './utils/stdio-epipe-guard.js';
 const FRAME_PREFIX = '::botmux-qodercli:';
 const MAX_INPUT_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_MCP_SERVERS_JSON_BYTES = 64 * 1024;
+const SHUTDOWN_HARD_TIMEOUT_MS = 8_000;
+const ALLOWED_IMAGE_MIME_TYPES = new Set<string>([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+]);
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const MAX_IMAGE_URI_CHARS = 2048;
 const VALID_PERMISSION_MODES = new Set<string>(['default', 'acceptEdits', 'auto', 'dontAsk', 'yolo']);
 
 const output = new RunnerControlWriter();
@@ -398,6 +411,11 @@ interface TurnSlot {
    *  rejection/collateral cancel can then find it promoted to head, but it is
    *  still safe to requeue exactly once. */
   readonly wasPipelined: boolean;
+  /** True once `session.runTurn()` has actually been invoked for this slot.
+   *  A slot still awaiting pre-turn image capability open() has not reached
+   *  the ACP wire yet and must be aborted directly even if `session.cancel()`
+   *  signalled a sibling turn. */
+  dispatchedToSession: boolean;
   activated: boolean;
   /** Any ACP update or interaction is execution evidence: a later error must
    *  fail closed rather than replay potentially side-effecting work. */
@@ -451,8 +469,11 @@ let cancellingAll = false;
 let pipelineDisabledForConnection = false;
 let startupForkPending = forkSessionFlag;
 let startupForkAbort: AbortController | undefined;
+const shutdownController = new AbortController();
 let closing = false;
 let shutdownExiting = false;
+let shutdownForceRequested = false;
+let shutdownHardTimer: ReturnType<typeof setTimeout> | undefined;
 let configUpdateTail: Promise<void> = Promise.resolve();
 let deferredConfig: DeferredQoderConfig | undefined;
 let applyingConfig: DeferredQoderConfig | undefined;
@@ -490,11 +511,47 @@ function finishDisplay(): void {
   displayLineStart = true;
 }
 
-function finalizeShutdown(): void {
+function restoreStdinRawMode(): void {
+  try {
+    if (process.stdin.isTTY && typeof process.stdin.setRawMode === 'function') {
+      process.stdin.setRawMode(false);
+    }
+  } catch {
+    // Ignore EIO/EBADF when the controlling TTY has already detached.
+  }
+}
+
+function finalizeShutdown(force = false): void {
+  if (force) {
+    if (shutdownForceRequested) return;
+    shutdownForceRequested = true;
+    shutdownExiting = true;
+    if (shutdownHardTimer) {
+      clearTimeout(shutdownHardTimer);
+      shutdownHardTimer = undefined;
+    }
+    void session.close(false).catch(() => {}).finally(() => {
+      restoreStdinRawMode();
+      process.exit(0);
+    });
+    return;
+  }
   // Idempotent across overlapping SIGTERM/SIGHUP/stdin-EOF events.
   if (shutdownExiting) return;
   shutdownExiting = true;
-  void session.close(true).finally(() => process.exit(0));
+  shutdownHardTimer = setTimeout(() => {
+    shutdownHardTimer = undefined;
+    finalizeShutdown(true);
+  }, SHUTDOWN_HARD_TIMEOUT_MS);
+  shutdownHardTimer.unref?.();
+  void session.close(true).catch(() => {}).finally(() => {
+    if (shutdownHardTimer) {
+      clearTimeout(shutdownHardTimer);
+      shutdownHardTimer = undefined;
+    }
+    restoreStdinRawMode();
+    process.exit(0);
+  });
 }
 
 function emitOrBuffer(slot: TurnSlot, fn: () => void): void {
@@ -654,11 +711,14 @@ function cancelActiveTurns(): void {
     }
   }
   const signalled = session.cancel();
-  if (!signalled) {
-    for (const slot of inFlight) {
-      if (slot.settled === undefined && !slot.controller.signal.aborted) {
-        slot.controller.abort('cancelled');
-      }
+  for (const slot of inFlight) {
+    if (slot.settled !== undefined || slot.controller.signal.aborted) continue;
+    // Even when `session.cancel()` signalled an already-dispatched turn, any
+    // slot that has not yet reached `session.runTurn()` (e.g. awaiting pre-turn
+    // `session.open()` for localImages) must still be aborted directly so it
+    // never proceeds to dispatch a real `session/prompt` after cancellation.
+    if (!signalled || !slot.dispatchedToSession) {
+      slot.controller.abort('cancelled');
     }
   }
   // An awaiting placeholder has no promise left whose finally could drive the
@@ -793,6 +853,7 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
     turn,
     controller,
     wasPipelined,
+    dispatchedToSession: false,
     activated: false,
     executionEvidence: false,
     ...(recovery ? { recoveryState: 'retrying' as const } : {}),
@@ -865,7 +926,7 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
       let imageCapable: boolean | undefined;
       if (session.isConnected()) {
         imageCapable = session.supportsImagePrompt();
-      } else {
+      } else if (!closing && !slot.interrupted && !controller.signal.aborted) {
         try {
           await session.open(controller.signal);
           if (session.isConnected()) imageCapable = session.supportsImagePrompt();
@@ -873,25 +934,70 @@ function launchSlot(turn: QueuedTurn, recovery?: { placeholder: TurnSlot }): voi
           imageCapable = undefined;
         }
       }
-      if (!controller.signal.aborted && !closing) {
+      if (!controller.signal.aborted && !slot.interrupted && !closing) {
         if (imageCapable === false) {
           output.error('[qoder-vision] WARN skipping local images: qodercli did not advertise promptCapabilities.image; using text path\n');
         } else {
+          const warnVision = (warning: string) => {
+            output.error(`[qoder-vision] WARN ${warning}\n`);
+          };
+          const contained = filterContainedLocalImages(turn.localImages, warnVision);
           const remainingSlots = Math.max(0, QODER_VISION_MAX_IMAGES - (turn.images?.length ?? 0));
-          const loaded = loadQoderLocalImages(turn.localImages, {
-            maxImages: remainingSlots,
-            onWarning(warning) {
-              output.error(`[qoder-vision] WARN ${warning}\n`);
-            },
-          });
-          if (loaded.length > 0) {
-            turn.images = [...(turn.images ?? []), ...loaded];
+          const existingBytes = (turn.images ?? []).reduce((sum, img) => sum + decodedBase64ByteLength(img.data), 0);
+          const remainingBytes = Math.max(0, QODER_VISION_MAX_TOTAL_BYTES - existingBytes);
+          if (contained.length > 0 && remainingSlots > 0 && remainingBytes > 0) {
+            const loaded = loadQoderLocalImages(contained, {
+              maxImages: remainingSlots,
+              maxTotalBytes: remainingBytes,
+              onWarning: warnVision,
+            });
+            if (loaded.length > 0) {
+              turn.images = [...(turn.images ?? []), ...loaded];
+            }
           }
         }
       }
       turn.localImages = undefined;
     }
 
+    if (closing || slot.interrupted || controller.signal.aborted) {
+      if (slot.cot && slot.cotGen !== undefined) slot.cot.abort(slot.cotGen);
+      slot.budget?.dispose();
+      slot.budget = undefined;
+      slot.budgetInteractionHandler = undefined;
+      slot.pendingOutputs.length = 0;
+      if (slot.settled === undefined) {
+        if (closing) {
+          slot.settled = {
+            content: '',
+            startedAtMs: slot.startedAtMs,
+            completedAtMs: Date.now(),
+          };
+        } else {
+          const errorCode = slot.interrupted
+            ? 'cancelled'
+            : controller.signal.reason === 'turn_budget_exhausted'
+              ? 'turn_budget_exhausted'
+              : 'cancelled';
+          const message = errorCode === 'turn_budget_exhausted'
+            ? `Qoder CLI 单轮总预算已耗尽（${timeoutMs}ms）。模型输出和工具进度不会重置此预算；可在机器人设置中调大或清空单轮总预算后重新拉起会话。`
+            : 'Qoder CLI 本轮执行已中断。';
+          slot.settled = {
+            content: message,
+            errorCode,
+            startedAtMs: slot.startedAtMs,
+            completedAtMs: Date.now(),
+            displayMessage: message,
+          };
+        }
+      }
+      if (inFlight.includes(slot)) {
+        flushSettledInFlightHead();
+      }
+      return;
+    }
+
+    slot.dispatchedToSession = true;
     return session.runTurn({
       ...buildTurnPromptBlocks(turn),
     onActivated() {
@@ -1221,27 +1327,311 @@ function parseFrameDispatchAttempt(value: Record<string, unknown>): number | und
   return undefined;
 }
 
+function safeLocalImageLabel(filePath: string): string {
+  const name = basename(filePath).replace(/[\x00-\x1f\x7f]/g, '');
+  return name.slice(0, 128) || '<image>';
+}
+
+function isPathStrictlyWithinRoot(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  if (!rel || rel === '.' || rel === '..') return false;
+  if (rel.startsWith(`..${sep}`) || rel.startsWith('../') || rel.startsWith('..\\')) return false;
+  if (isAbsolute(rel)) return false;
+  return true;
+}
+
+function resolveAllowedLocalImageRoots(): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const addRoot = (raw: string | undefined) => {
+    const trimmed = raw?.trim();
+    if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return;
+    try {
+      const canonical = realpathSync(resolve(trimmed));
+      if (!seen.has(canonical)) {
+        seen.add(canonical);
+        roots.push(canonical);
+      }
+    } catch {
+      // Non-existent or inaccessible root cannot contain readable images; fail closed.
+    }
+  };
+
+  const explicitRaw = process.env.BOTMUX_QODER_ALLOWED_IMAGE_ROOTS;
+  if (explicitRaw !== undefined && explicitRaw.trim() !== '') {
+    for (const part of explicitRaw.split(delimiter)) {
+      addRoot(part);
+    }
+    return roots;
+  }
+
+  addRoot(cwd);
+  for (const dir of addDirs) addRoot(dir);
+  // botmux injects SESSION_DATA_DIR into the worker/pane; downloaded Lark
+  // attachments live under `<SESSION_DATA_DIR>/attachments` and
+  // `<SESSION_DATA_DIR>/host-attachments`. BOTMUX_SESSION_DIR is an explicit
+  // operator override for a custom session root.
+  const sessionDir = process.env.BOTMUX_SESSION_DIR?.trim()
+    || process.env.SESSION_DATA_DIR?.trim();
+  if (sessionDir) addRoot(sessionDir);
+
+  const rawSandbox = process.env.BOTMUX_SANDBOX?.trim().toLowerCase();
+  const readIsolated = process.env.BOTMUX_READ_ISOLATION === '1'
+    || (rawSandbox !== undefined && rawSandbox !== '' && rawSandbox !== 'off' && rawSandbox !== '0' && rawSandbox !== 'false');
+  if (!(readIsolated && sessionDir)) {
+    addRoot(tmpdir());
+  }
+  return roots;
+}
+
+function filterContainedLocalImages(
+  paths: readonly string[],
+  onWarning?: (message: string) => void,
+): string[] {
+  if (paths.length === 0) return [];
+  const allowedRoots = resolveAllowedLocalImageRoots();
+  const accepted: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawPath of paths) {
+    const filePath = rawPath.trim();
+    const label = safeLocalImageLabel(filePath);
+    if (
+      !filePath
+      || /[\x00-\x1f\x7f]/.test(filePath)
+      || !isAbsolute(filePath)
+      || filePath.endsWith('/')
+      || filePath.endsWith('\\')
+    ) {
+      onWarning?.(`skipping ${label}: invalid local image path`);
+      continue;
+    }
+    const leaf = basename(filePath);
+    if (!leaf || leaf === '.' || leaf === '..') {
+      onWarning?.(`skipping ${label}: invalid local image leaf`);
+      continue;
+    }
+
+    let leafStat;
+    try {
+      leafStat = lstatSync(filePath);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      onWarning?.(`skipping ${label}: cannot inspect (${code ?? (err instanceof Error ? err.message : String(err))})`);
+      continue;
+    }
+    if (leafStat.isSymbolicLink()) {
+      onWarning?.(`skipping ${label}: symlink refused`);
+      continue;
+    }
+
+    let parentReal: string;
+    try {
+      parentReal = realpathSync(dirname(filePath));
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      onWarning?.(`skipping ${label}: cannot resolve parent directory (${code ?? (err instanceof Error ? err.message : String(err))})`);
+      continue;
+    }
+
+    const canonicalTarget = join(parentReal, leaf);
+    if (!allowedRoots.some(root => isPathStrictlyWithinRoot(root, canonicalTarget))) {
+      onWarning?.(`skipping ${label}: path outside allowed image roots`);
+      continue;
+    }
+
+    if (seen.has(canonicalTarget)) continue;
+    seen.add(canonicalTarget);
+    accepted.push(canonicalTarget);
+  }
+  return accepted;
+}
+
+function isPrivateOrReservedIpv4(a: number, b: number, c: number, d: number): boolean {
+  if (a === 0) return true;
+  if (a === 10) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && c === 0) return true;
+  if (a === 192 && b === 0 && c === 2) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true;
+  void d;
+  return false;
+}
+
+function parseIpv4Octets(host: string): [number, number, number, number] | undefined {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return undefined;
+  const octets = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])] as const;
+  if (octets.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return undefined;
+  return [octets[0], octets[1], octets[2], octets[3]];
+}
+
+function expandIpv6Words(raw: string): number[] | undefined {
+  let addr = raw.toLowerCase();
+  const zoneIdx = addr.indexOf('%');
+  if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx);
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const octets = parseIpv4Octets(addr.slice(lastColon + 1));
+    if (!octets) return undefined;
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return undefined;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return undefined;
+  const parts = halves.length === 1 ? left : [...left, ...Array<string>(missing).fill('0'), ...right];
+  const words: number[] = [];
+  for (const part of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) return undefined;
+    words.push(parseInt(part, 16));
+  }
+  return words.length === 8 ? words : undefined;
+}
+
+function isPrivateOrReservedIpv6(host: string): boolean {
+  const words = expandIpv6Words(host);
+  if (!words) return true;
+  if (words.every(w => w === 0)) return true;
+  if (words.slice(0, 7).every(w => w === 0) && words[7] === 1) return true;
+  const isIpv4Mapped = words.slice(0, 5).every(w => w === 0) && words[5] === 0xffff;
+  const isIpv4Compat = words.slice(0, 6).every(w => w === 0);
+  const isNat64 = words[0] === 0x0064 && words[1] === 0xff9b && words.slice(2, 6).every(w => w === 0);
+  if (isIpv4Mapped || isIpv4Compat || isNat64) {
+    const a = (words[6]! >> 8) & 0xff;
+    const b = words[6]! & 0xff;
+    const c = (words[7]! >> 8) & 0xff;
+    const d = words[7]! & 0xff;
+    if (isPrivateOrReservedIpv4(a, b, c, d)) return true;
+  }
+  if ((words[0]! & 0xfe00) === 0xfc00) return true;
+  if ((words[0]! & 0xffc0) === 0xfe80) return true;
+  if ((words[0]! & 0xffc0) === 0xfec0) return true;
+  if ((words[0]! & 0xff00) === 0xff00) return true;
+  if (words[0] === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return true;
+  if (words[0] === 0x2001 && words[1] === 0x0db8) return true;
+  return false;
+}
+
+function isSafeImageUri(rawUri: string): boolean {
+  if (!rawUri || rawUri.length > MAX_IMAGE_URI_CHARS || /[\x00-\x1f\x7f]/.test(rawUri)) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUri);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+  if (parsed.username || parsed.password) return false;
+
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host) return false;
+
+  if (host.startsWith('[') && host.endsWith(']')) {
+    return !isPrivateOrReservedIpv6(host.slice(1, -1));
+  }
+  if (host.includes(':')) {
+    return !isPrivateOrReservedIpv6(host);
+  }
+
+  const ipv4 = parseIpv4Octets(host);
+  if (ipv4) {
+    return !isPrivateOrReservedIpv4(ipv4[0], ipv4[1], ipv4[2], ipv4[3]);
+  }
+
+  if (
+    host === 'localhost'
+    || host.endsWith('.localhost')
+    || host.endsWith('.local')
+    || host.endsWith('.internal')
+    || host.endsWith('.home.arpa')
+    || host === 'metadata'
+    || host === 'instance-data'
+    || !host.includes('.')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function decodedBase64ByteLength(b64: string): number {
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return (b64.length / 4) * 3 - padding;
+}
+
 function parseImages(raw: unknown): QoderImagePromptBlock[] | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw)) throw new Error('invalid images');
+  if (raw.length > QODER_VISION_MAX_IMAGES) throw new Error('too many images');
+  const maxBase64Chars = Math.ceil(QODER_VISION_MAX_IMAGE_BYTES / 3) * 4;
   const images: QoderImagePromptBlock[] = [];
+  let totalDecodedBytes = 0;
   for (const item of raw) {
-    if (
-      !item
-      || typeof item !== 'object'
-      || Array.isArray(item)
-      || typeof (item as Record<string, unknown>).mimeType !== 'string'
-      || !(item as Record<string, string>).mimeType.trim()
-      || typeof (item as Record<string, unknown>).data !== 'string'
-    ) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
       throw new Error('invalid image entry');
     }
     const entry = item as Record<string, unknown>;
+    if (typeof entry.mimeType !== 'string' || /[\x00-\x1f\x7f]/.test(entry.mimeType)) {
+      throw new Error('invalid image mimeType');
+    }
+    const mimeType = entry.mimeType.trim().toLowerCase();
+    if (!ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
+      throw new Error('unsupported image mimeType');
+    }
+    if (typeof entry.data !== 'string') {
+      throw new Error('invalid image data');
+    }
+    const data = entry.data;
+    if (
+      data.length === 0
+      || data.length > maxBase64Chars
+      || data.length % 4 !== 0
+      || /[\x00-\x1f\x7f]/.test(data)
+      || !STRICT_BASE64_RE.test(data)
+    ) {
+      throw new Error('invalid image base64 data');
+    }
+    const decodedBytes = decodedBase64ByteLength(data);
+    if (decodedBytes <= 0 || decodedBytes > QODER_VISION_MAX_IMAGE_BYTES) {
+      throw new Error('image data size out of bounds');
+    }
+    totalDecodedBytes += decodedBytes;
+    if (totalDecodedBytes > QODER_VISION_MAX_TOTAL_BYTES) {
+      throw new Error('total image data size exceeds limit');
+    }
+
+    let safeUri: string | undefined;
+    if (entry.uri !== undefined) {
+      if (typeof entry.uri !== 'string' || /[\x00-\x1f\x7f]/.test(entry.uri)) {
+        throw new Error('invalid image uri');
+      }
+      const trimmedUri = entry.uri.trim();
+      if (trimmedUri.length > 0) {
+        if (!isSafeImageUri(trimmedUri)) {
+          throw new Error('unsafe image uri');
+        }
+        safeUri = trimmedUri;
+      }
+    }
+
     images.push({
       type: 'image',
-      mimeType: (entry.mimeType as string).trim(),
-      data: entry.data as string,
-      ...(typeof entry.uri === 'string' && entry.uri.trim() ? { uri: entry.uri.trim() } : {}),
+      mimeType,
+      data,
+      ...(safeUri ? { uri: safeUri } : {}),
     });
   }
   return images.length > 0 ? images : undefined;
@@ -1300,6 +1690,8 @@ async function rollbackQoderRuntime(input: {
   restoreModelEffort?: boolean;
   restoreMode?: boolean;
 }): Promise<'succeeded' | 'failed'> {
+  const signal = shutdownController.signal;
+  if (closing || signal.aborted) return 'failed';
   let failed = false;
   const restoreModelEffort = input.restoreModelEffort !== false;
   const restoreMode = input.restoreMode === true;
@@ -1313,8 +1705,9 @@ async function rollbackQoderRuntime(input: {
       if (restoreMode) {
         session.setDesiredMode(input.previousModeId);
       }
-      await session.open();
+      await session.open(signal);
     } catch { return 'failed'; }
+    if (closing || signal.aborted) return 'failed';
   }
   if (restoreModelEffort) {
     // Compare observed state rather than trusting only a successful RPC return:
@@ -1323,13 +1716,15 @@ async function rollbackQoderRuntime(input: {
     if (session.getState().currentModelId !== input.previousModelId) {
       if (!input.previousModelId) failed = true;
       else {
-        try { await session.setModel(input.previousModelId); } catch { failed = true; }
+        try { await session.setModel(input.previousModelId, signal); } catch { failed = true; }
+        if (closing || signal.aborted) return 'failed';
       }
     }
     if (session.getState().currentReasoningEffort !== input.previousEffort) {
       if (!input.previousEffort) failed = true;
       else {
-        try { await session.setConfigOption('reasoning_effort', input.previousEffort); } catch { failed = true; }
+        try { await session.setConfigOption('reasoning_effort', input.previousEffort, signal); } catch { failed = true; }
+        if (closing || signal.aborted) return 'failed';
       }
     }
     emitObservedEffortFromState(session.getState());
@@ -1340,7 +1735,8 @@ async function rollbackQoderRuntime(input: {
         session.setDesiredMode(undefined);
         failed = true;
       } else {
-        try { await session.setMode(input.previousModeId); } catch { failed = true; }
+        try { await session.setMode(input.previousModeId, signal); } catch { failed = true; }
+        if (closing || signal.aborted) return 'failed';
       }
     } else {
       session.setDesiredMode(input.previousModeId);
@@ -1408,6 +1804,7 @@ function captureModeControlSnapshot(requestId: string, previousModeId?: string):
 }
 
 function emitQoderResult(kind: 'effort_result' | 'config_result' | 'mode_result', payload: Record<string, unknown>): void {
+  if (closing) return;
   output.marker(kind, payload);
   if (payload.deferredFinal === true || payload.status !== 'future_only') {
     controlCancels.delete(String(payload.requestId));
@@ -1416,6 +1813,7 @@ function emitQoderResult(kind: 'effort_result' | 'config_result' | 'mode_result'
 }
 
 function cancelQoderControl(requestId: string): void {
+  if (closing) return;
   const controller = controlCancels.get(requestId);
   controller?.abort('qoder_control_cancel');
   if (deferredConfig?.requestId === requestId) {
@@ -1448,6 +1846,7 @@ function cancelQoderControl(requestId: string): void {
   if (snapshot) {
     controlSnapshots.delete(requestId);
     configUpdateTail = configUpdateTail.catch(() => {}).then(async () => {
+      if (closing) return;
       if (snapshot.kind === 'mode') {
         const rollback = await rollbackQoderRuntime({
           previousModeId: snapshot.previousModeId,
@@ -1577,11 +1976,13 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
       // opens the previous configuration, then applies and validates this patch
       // through the same acknowledged RPC path as a warm switch.
       if (!session.isConnected()) await session.open(controller.signal);
+      if (closing) return;
       const stateBefore = session.getState();
       previousModelId = stateBefore.currentModelId;
       previousEffort = stateBefore.currentReasoningEffort;
       captureControlSnapshot(patch.requestId, previousModelId, previousEffort);
       if (patch.cancelled || controller.signal.aborted) {
+        if (closing) return;
         const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
         emitDeferredConfigResult(patch, {
           status: 'error', reason: 'Qoder control cancelled.', rollback,
@@ -1592,6 +1993,7 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
       let currentState = stateBefore;
       if (patch.model && patch.model !== stateBefore.currentModelId) {
         currentState = await session.setModel(patch.model, controller.signal);
+        if (closing) return;
       }
       if (patch.effort) {
         const builtin = (patch.model ?? currentState.currentModelId)
@@ -1603,6 +2005,7 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
         const check = validateQoderCommandEffort(patch.effort, liveSupported);
         if (!check.ok) {
           if (!patch.effortOptional) {
+            if (closing) return;
             const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
             emitDeferredConfigResult(patch, {
               status: 'invalid', choices: check.supported, reason: check.reason, rollback,
@@ -1613,7 +2016,9 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
         } else {
           try {
             currentState = await session.setConfigOption('reasoning_effort', check.normalized, controller.signal);
+            if (closing) return;
           } catch (error) {
+            if (closing) return;
             if (!patch.effortOptional || !isRpcInvalidError(error)) {
               const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
               emitDeferredConfigResult(patch, {
@@ -1627,6 +2032,7 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
           }
         }
       }
+      if (closing) return;
       const observed = observedQoderConfigFields();
       emitDeferredConfigResult(patch, {
         status: 'applied',
@@ -1636,12 +2042,15 @@ async function applyDeferredConfigIfNeeded(): Promise<void> {
         ...observed,
       });
     } catch (error) {
+      if (closing) return;
       const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
       emitDeferredConfigResult(patch, {
         status: isRpcInvalidError(error) ? 'invalid' : 'error',
         reason: error instanceof Error ? error.message : String(error), rollback,
         ...observedQoderConfigFields(),
       });
+    } finally {
+      if (applyingConfig === patch) applyingConfig = undefined;
     }
   }
 }
@@ -1655,10 +2064,12 @@ async function applyDeferredModeIfNeeded(): Promise<void> {
     let previousModeId: string | undefined;
     try {
       if (!session.isConnected()) await session.open(controller.signal);
+      if (closing) return;
       const stateBefore = session.getState();
       previousModeId = stateBefore.currentModeId ?? observedModeId;
       captureModeControlSnapshot(patch.requestId, previousModeId);
       if (patch.cancelled || controller.signal.aborted) {
+        if (closing) return;
         const rollback = await rollbackQoderRuntime({
           previousModeId,
           restoreModelEffort: false,
@@ -1673,10 +2084,12 @@ async function applyDeferredModeIfNeeded(): Promise<void> {
       let nextState = stateBefore;
       if (patch.mode !== stateBefore.currentModeId) {
         nextState = await session.setMode(patch.mode, controller.signal);
+        if (closing) return;
       } else {
         session.setDesiredMode(patch.mode);
       }
       if (patch.cancelled || controller.signal.aborted) {
+        if (closing) return;
         const rollback = await rollbackQoderRuntime({
           previousModeId,
           restoreModelEffort: false,
@@ -1699,6 +2112,7 @@ async function applyDeferredModeIfNeeded(): Promise<void> {
         ...observed,
       });
     } catch (error) {
+      if (closing) return;
       const cancelled = patch.cancelled || controller.signal.aborted;
       const rollback = await rollbackQoderRuntime({
         previousModeId,
@@ -1712,6 +2126,8 @@ async function applyDeferredModeIfNeeded(): Promise<void> {
         rollback,
         ...observedQoderModeFields(),
       });
+    } finally {
+      if (applyingMode === patch) applyingMode = undefined;
     }
   }
 }
@@ -1739,11 +2155,13 @@ async function handleModeCommand(requestId: string, rawMode: string, awaitApplyW
     return;
   }
   const targetMode = trimmedMode as QoderAcpModeId;
-  if (!session.isConnected() && awaitApplyWhenCold && !isRunnerBusy()) {
+  if (!session.isConnected() && awaitApplyWhenCold && !isRunnerBusy() && !startupForkPending) {
     const previousModeId = session.getState().currentModeId ?? observedModeId ?? session.getDesiredConfig().modeId;
     try {
       await session.open(controller.signal);
+      if (closing) return;
     } catch (error) {
+      if (closing) return;
       const cancelled = controller.signal.aborted;
       const rollback = await rollbackQoderRuntime({
         previousModeId,
@@ -1761,7 +2179,7 @@ async function handleModeCommand(requestId: string, rawMode: string, awaitApplyW
       return;
     }
   }
-  if (!session.isConnected() || isRunnerBusy()) {
+  if (!session.isConnected() || isRunnerBusy() || startupForkPending) {
     queueDeferredMode(requestId, targetMode);
     emitQoderResult('mode_result', {
       requestId,
@@ -1786,10 +2204,12 @@ async function handleModeCommand(requestId: string, rawMode: string, awaitApplyW
     let nextState = stateBefore;
     if (targetMode !== stateBefore.currentModeId) {
       nextState = await session.setMode(targetMode, controller.signal);
+      if (closing) return;
     } else {
       session.setDesiredMode(targetMode);
     }
     if (controller.signal.aborted) {
+      if (closing) return;
       const rollback = await rollbackQoderRuntime({
         previousModeId,
         restoreModelEffort: false,
@@ -1816,6 +2236,7 @@ async function handleModeCommand(requestId: string, rawMode: string, awaitApplyW
       ...observed,
     });
   } catch (error) {
+    if (closing) return;
     const cancelled = controller.signal.aborted;
     const rollback = await rollbackQoderRuntime({
       previousModeId,
@@ -1854,12 +2275,14 @@ async function handleEffortCommand(requestId: string, rawEffort: string, awaitAp
   const stateBefore = session.getState();
   let previousModelId = stateBefore.currentModelId;
   let previousEffort = stateBefore.currentReasoningEffort;
-  if (!session.isConnected() && awaitApplyWhenCold && !isRunnerBusy()) {
+  if (!session.isConnected() && awaitApplyWhenCold && !isRunnerBusy() && !startupForkPending) {
     try {
       // An attached task is the only turn that could drain a cold deferred
       // patch. Open it here so confirmation precedes daemon-side submission.
       await session.open(controller.signal);
+      if (closing) return;
     } catch (error) {
+      if (closing) return;
       const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
       emitQoderResult('effort_result', {
         requestId,
@@ -1875,7 +2298,7 @@ async function handleEffortCommand(requestId: string, rawEffort: string, awaitAp
   previousModelId = openedState.currentModelId;
   previousEffort = openedState.currentReasoningEffort;
   captureControlSnapshot(requestId, previousModelId, previousEffort);
-  if (awaitApplyWhenCold && deferredConfig && !isRunnerBusy()) {
+  if (awaitApplyWhenCold && deferredConfig && !isRunnerBusy() && !startupForkPending) {
     // A cold deferred intent from a previous command must never execute before
     // this attached task. Register the newest intent first, then settle it now
     // instead of taking the immediate effort-only branch.
@@ -1888,7 +2311,7 @@ async function handleEffortCommand(requestId: string, rawEffort: string, awaitAp
     await applyDeferredConfigIfNeeded();
     return;
   }
-  if (!session.isConnected() || isRunnerBusy()) {
+  if (!session.isConnected() || isRunnerBusy() || startupForkPending) {
     queueDeferredConfig(requestId, {
       ...(applyingConfig?.model !== undefined || deferredConfig?.model !== undefined
         ? { model: applyingConfig?.model ?? deferredConfig!.model }
@@ -1901,9 +2324,11 @@ async function handleEffortCommand(requestId: string, rawEffort: string, awaitAp
   }
   try {
     const nextState = await session.setConfigOption('reasoning_effort', check.normalized, controller.signal);
+    if (closing) return;
     emitObservedEffortFromState(nextState);
     emitQoderResult('effort_result', { requestId, status: 'applied' });
   } catch (error) {
+    if (closing) return;
     const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
     emitQoderResult('effort_result', {
       requestId,
@@ -1952,7 +2377,7 @@ async function handleConfigCommand(
       });
       return;
     }
-    if (!session.isConnected() || isRunnerBusy()) {
+    if (!session.isConnected() || isRunnerBusy() || startupForkPending) {
       queueDeferredConfig(requestId, {
         ...(applyingConfig?.model !== undefined || deferredConfig?.model !== undefined
           ? { model: applyingConfig?.model ?? deferredConfig!.model }
@@ -1973,6 +2398,7 @@ async function handleConfigCommand(
     captureControlSnapshot(requestId, previousModelId, previousEffort);
     try {
       const nextState = await session.setConfigOption('reasoning_effort', check.normalized, controller.signal);
+      if (closing) return;
       const observedEffort = emitObservedEffortFromState(nextState);
       emitQoderResult('config_result', {
         requestId,
@@ -1982,6 +2408,7 @@ async function handleConfigCommand(
         choices: nextState.availableReasoningEfforts.map(opt => opt.value),
       });
     } catch (error) {
+      if (closing) return;
       const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
       emitQoderResult('config_result', {
         requestId,
@@ -2026,7 +2453,7 @@ async function handleConfigCommand(
     }
   }
 
-  if (!session.isConnected() || isRunnerBusy()) {
+  if (!session.isConnected() || isRunnerBusy() || startupForkPending) {
     let normalizedEffort: string | undefined;
     if (effectiveHasEffort) {
       const check = validateQoderCommandEffort(rawEffort!, builtin?.verifiedReasoningEfforts);
@@ -2071,6 +2498,7 @@ async function handleConfigCommand(
     let afterModelState = stateBefore;
     if (resolvedModelId !== previousModelId) {
       afterModelState = await session.setModel(resolvedModelId, controller.signal);
+      if (closing) return;
     }
     if (effectiveHasEffort) {
       const liveSupported = afterModelState.configOptions.length > 0
@@ -2079,6 +2507,7 @@ async function handleConfigCommand(
       const effortCheck = validateQoderCommandEffort(rawEffort!, liveSupported);
       if (!effortCheck.ok) {
         if (!effortOptional) {
+          if (closing) return;
           const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
           emitQoderResult('config_result', {
             requestId,
@@ -2093,6 +2522,7 @@ async function handleConfigCommand(
       } else {
         try {
           const afterEffortState = await session.setConfigOption('reasoning_effort', effortCheck.normalized, controller.signal);
+          if (closing) return;
           const observedEffort = emitObservedEffortFromState(afterEffortState);
           emitQoderResult('config_result', {
             requestId,
@@ -2103,6 +2533,7 @@ async function handleConfigCommand(
           });
           return;
         } catch (effortError) {
+          if (closing) return;
           if (!effortOptional || !isRpcInvalidError(effortError)) {
             const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
             emitQoderResult('config_result', {
@@ -2119,6 +2550,7 @@ async function handleConfigCommand(
       }
     }
 
+    if (closing) return;
     const observedEffort = emitObservedEffortFromState(afterModelState);
     emitQoderResult('config_result', {
       requestId,
@@ -2128,6 +2560,7 @@ async function handleConfigCommand(
       choices: afterModelState.availableReasoningEfforts.map(opt => opt.value),
     });
   } catch (error) {
+    if (closing) return;
     const rollback = await rollbackQoderRuntime({ previousModelId, previousEffort });
     emitQoderResult('config_result', {
       requestId,
@@ -2137,6 +2570,28 @@ async function handleConfigCommand(
       ...observedQoderConfigFields(),
     });
   }
+}
+
+/** Settle a prompt frame rejected before admission so its caller does not wait
+ *  for a final that can no longer be produced. Frames without a validated
+ *  turnId keep the historical log-only behavior. */
+function rejectPromptFrame(
+  turnId: string | undefined,
+  dispatchAttempt: number | undefined,
+  reason: string,
+): void {
+  output.line('[Qoder CLI] invalid input frame');
+  output.error(`[qoder-vision] WARN rejected prompt frame: ${reason}\n`);
+  if (!turnId) return;
+  const now = Date.now();
+  writeMinimaxFinal(output, {
+    content: '图片或输入参数未通过校验，本轮未发送给 Qoder CLI。',
+    errorCode: 'execution_failed',
+    startedAtMs: now,
+    completedAtMs: now,
+    turnId,
+    ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+  });
 }
 
 function receiveLine(line: string): void {
@@ -2255,8 +2710,21 @@ function receiveLine(line: string): void {
       return;
     }
     if (frame.type === 'prompt') {
-      if (typeof frame.text !== 'string') throw new Error('invalid prompt frame');
-      const images = parseImages(frame.images);
+      if (typeof frame.text !== 'string') {
+        rejectPromptFrame(turnId, dispatchAttempt, 'invalid prompt text');
+        return;
+      }
+      let images: QoderImagePromptBlock[] | undefined;
+      try {
+        images = parseImages(frame.images);
+      } catch (error) {
+        rejectPromptFrame(
+          turnId,
+          dispatchAttempt,
+          error instanceof Error ? error.message : 'invalid images',
+        );
+        return;
+      }
       const localImages = parseQoderLocalImagePaths(frame.localImages, warning => {
         output.error(`[qoder-vision] WARN ${warning}\n`);
       });
@@ -2296,8 +2764,13 @@ function receiveLine(line: string): void {
  *  gracefully close the ACP session once in-flight turns unwind. */
 function close(): void {
   closing = true;
+  if (!shutdownController.signal.aborted) {
+    shutdownController.abort('closing');
+  }
   queue.length = 0;
   cancelledLocalQueue.length = 0;
+  deferredConfig = undefined;
+  deferredMode = undefined;
   for (const controller of controlCancels.values()) controller.abort('closing');
   // Awaiting placeholders own no live promise or retry. Discard them during
   // shutdown so they cannot keep isRunnerBusy true forever; real executions
@@ -2313,11 +2786,13 @@ function close(): void {
   }
   startupForkAbort?.abort('closing');
   flushSettledInFlightHead();
-  if (!isRunnerBusy() && !startupForkPending) finalizeShutdown();
+  if (!isRunnerBusy() && !startupForkPending) finalizeShutdown(false);
 }
 
-// Swallow broken-pipe / closed-PTY writes (EPIPE/EIO) and enter graceful shutdown.
-for (const stream of [process.stdout, process.stderr]) {
+// Swallow broken-pipe / closed-PTY I/O errors (EPIPE/EIO) across all stdio
+// streams and enter graceful shutdown so a lost PTY never crashes on stdin EIO
+// and leaks an orphaned qodercli subprocess.
+for (const stream of [process.stdin, process.stdout, process.stderr]) {
   stream.on('error', (err: NodeJS.ErrnoException) => {
     if (isIgnorableStreamError(err) || err.code === 'EIO') {
       close();
@@ -2327,8 +2802,17 @@ for (const stream of [process.stdout, process.stderr]) {
   });
 }
 
-process.on('SIGTERM', close);
-process.on('SIGHUP', close);
+function onTerminationSignal(): void {
+  if (closing) {
+    finalizeShutdown(true);
+    return;
+  }
+  close();
+}
+
+process.on('exit', restoreStdinRawMode);
+process.on('SIGTERM', onTerminationSignal);
+process.on('SIGHUP', onTerminationSignal);
 // SIGINT while busy cancels active/queued turns (keeping the runner alive for
 // follow-up messages); SIGINT while idle exits cleanly.
 process.on('SIGINT', () => {
@@ -2415,7 +2899,10 @@ if (forkSessionFlag) {
       closing = true;
       shutdownExiting = true;
       queue.length = 0;
-      void session.close(false).finally(() => process.exit(1));
+      void session.close(false).finally(() => {
+        restoreStdinRawMode();
+        process.exit(1);
+      });
       return;
     }
     output.line('Qoder CLI runner ready (qodercli ACP).');
@@ -2438,7 +2925,10 @@ if (forkSessionFlag) {
     closing = true;
     shutdownExiting = true;
     queue.length = 0;
-    void session.close(false).finally(() => process.exit(1));
+    void session.close(false).finally(() => {
+      restoreStdinRawMode();
+      process.exit(1);
+    });
   });
 } else {
   if (nativeSessionId) output.marker('thread', { threadId: nativeSessionId });
