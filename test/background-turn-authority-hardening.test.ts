@@ -921,3 +921,79 @@ describe('background-turn authority — raw-input supersede production wiring', 
     expect(hold.phase()).toBe('IDLE');
   });
 });
+
+describe('BackgroundTurnAuthorityHold — envelope nesting, anchoring and queue boundaries', () => {
+  const malformedNested = `<task-notification><task-id>bg_owned</task-id><status>completed</status><result>
+<task-notification><task-id>bg_foreign</task-id><status>completed</status><result>x</result></task-notification>`;
+
+  const idlessBlock = `<task-notification><task-id>bg_owned</task-id><status>completed</status></task-notification>
+<task-notification><status>completed</status><result>orphan</result></task-notification>`;
+
+  const literalNotificationInResult = `<task-notification><task-id>bg_owned</task-id><status>completed</status><result>stdout example: <task-notification><task-id>example</task-id></task-notification></result></task-notification>`;
+
+  it('fails closed on a malformed nested envelope whose foreign id is hidden inside an unclosed result', () => {
+    const { hold, pairer } = setupHeldTurn('om_nested', ['bg_owned']);
+    const tr = applyClaudeTranscriptEventToAuthorityHold(
+      hold, systemUserNotice(malformedNested, T0 + 400), pairer, T0 + 400,
+    );
+    expect(tr).toEqual({
+      action: 'revoke',
+      turn: { turnId: 'om_nested' },
+      reason: 'foreign_task_notification',
+    });
+    expect(hold.phase()).toBe('IDLE');
+  });
+
+  it('rejects an ID-less block riding an owned block on both delivered and absorbed paths', () => {
+    const sUser = setupHeldTurn('om_idless_user', ['bg_owned']);
+    expect(applyClaudeTranscriptEventToAuthorityHold(
+      sUser.hold, systemUserNotice(idlessBlock, T0 + 400), sUser.pairer, T0 + 400,
+    )).toEqual({
+      action: 'revoke',
+      turn: { turnId: 'om_idless_user' },
+      reason: 'foreign_task_notification',
+    });
+
+    const sAtt = setupHeldTurn('om_idless_att', ['bg_owned']);
+    expect(applyClaudeTranscriptEventToAuthorityHold(
+      sAtt.hold, systemAttachmentNotice(idlessBlock, T0 + 400), sAtt.pairer, T0 + 400,
+    )).toEqual({
+      action: 'revoke',
+      turn: { turnId: 'om_idless_att' },
+      reason: 'foreign_task_notification',
+    });
+  });
+
+  it('ignores queue-operation content with ordinary prefix text instead of settling the embedded task', () => {
+    const { hold, pairer } = setupHeldTurn('om_queue_mixed', ['bg_owned']);
+    const payload = `ordinary prefix\n${noticeXml('bg_owned', 'killed')}`;
+    const tr = applyClaudeTranscriptEventToAuthorityHold(
+      hold, queueOperationRaw('enqueue', payload, T0 + 300), pairer, T0 + 300,
+    );
+    expect(tr).toEqual({ action: 'none' });
+    expect(hold.phase()).toBe('HELD_WAITING_BG');
+  });
+
+  it('accepts a complete notification literal inside a legitimate result body without mixed-content revocation', () => {
+    const { hold, pairer } = setupHeldTurn('om_result_literal', ['bg_owned']);
+    expect(extractTaskNotificationMeta(literalNotificationInResult).taskIds).toEqual(['bg_owned']);
+    const tr = applyClaudeTranscriptEventToAuthorityHold(
+      hold, systemUserNotice(literalNotificationInResult, T0 + 400), pairer, T0 + 400,
+    );
+    expect(tr).toEqual({ action: 'entered_wake_active', turn: { turnId: 'om_result_literal' } });
+  });
+
+  it('keeps concatenated well-formed envelopes independent after result bodies', () => {
+    const combined = `${noticeXml('bg_owned', 'completed', 'A')}\n${noticeXml('bg_foreign', 'completed', 'B')}`;
+    const meta = extractTaskNotificationMeta(combined);
+    expect(meta.taskIds).toEqual(['bg_owned', 'bg_foreign']);
+    const { hold, pairer } = setupHeldTurn('om_concat_results', ['bg_owned']);
+    expect(applyClaudeTranscriptEventToAuthorityHold(
+      hold, systemUserNotice(combined, T0 + 400), pairer, T0 + 400,
+    )).toEqual({
+      action: 'revoke',
+      turn: { turnId: 'om_concat_results' },
+      reason: 'foreign_task_notification',
+    });
+  });
+});

@@ -890,6 +890,57 @@ function parseSingleTaskNotificationBlock(blockText: string): ParsedTaskNotifica
   };
 }
 
+/** Find the close tag of the envelope starting at `contentStart`, treating
+ *  `<result>...</result>` bodies as opaque: a complete `<task-notification>`
+ *  example inside a result must not close the outer envelope. Result nesting is
+ *  balanced with a depth counter so literal result tags in the output are also
+ *  handled. Any structural ambiguity (a nested envelope open outside a result
+ *  body, an unmatched result close, or a missing envelope close) reports
+ *  `malformed`; callers fail closed for delivered notices and ignore malformed
+ *  queue operations. */
+function findEnvelopeClose(lower: string, contentStart: number): { closeEnd: number; malformed: boolean } {
+  const tags = [
+    TASK_NOTIFICATION_OPEN_TAG,
+    TASK_NOTIFICATION_CLOSE_TAG,
+    TASK_RESULT_OPEN_TAG,
+    TASK_RESULT_CLOSE_TAG,
+  ];
+  let cursor = contentStart;
+  let resultDepth = 0;
+  let malformed = false;
+
+  while (cursor < lower.length) {
+    let nextPos = -1;
+    let tag = '';
+    for (const candidate of tags) {
+      const idx = lower.indexOf(candidate, cursor);
+      if (idx !== -1 && (nextPos === -1 || idx < nextPos)) {
+        nextPos = idx;
+        tag = candidate;
+      }
+    }
+    if (nextPos === -1) break;
+    cursor = nextPos + tag.length;
+
+    if (tag === TASK_RESULT_OPEN_TAG) {
+      resultDepth++;
+    } else if (tag === TASK_RESULT_CLOSE_TAG) {
+      if (resultDepth > 0) resultDepth--;
+      else malformed = true;
+    } else if (tag === TASK_NOTIFICATION_OPEN_TAG) {
+      // An envelope nested outside an opaque result body is ambiguous. Inside
+      // a result body the tag is example/output text and is ignored.
+      if (resultDepth === 0) malformed = true;
+    } else if (resultDepth === 0) {
+      return { closeEnd: cursor, malformed };
+    }
+    // A task-notification close while resultDepth > 0 belongs to result output.
+  }
+
+  // No envelope close was found (or it remained inside an unclosed result).
+  return { closeEnd: lower.length, malformed: true };
+}
+
 function parseTaskNotificationEnvelope(text: string): ParsedTaskNotificationEnvelope {
   const lower = text.toLowerCase();
   const blocks: ParsedTaskNotificationMeta[] = [];
@@ -906,31 +957,10 @@ function parseTaskNotificationEnvelope(text: string): ParsedTaskNotificationEnve
       hasMixedContent = true;
     }
     const contentStart = openIdx + TASK_NOTIFICATION_OPEN_TAG.length;
-    const closeIdx = lower.indexOf(TASK_NOTIFICATION_CLOSE_TAG, contentStart);
-    if (closeIdx === -1) {
-      hasMixedContent = true;
-      blocks.push(parseSingleTaskNotificationBlock(text.slice(openIdx)));
-      cursor = text.length;
-      break;
-    }
-    const nextOpenIdx = lower.indexOf(TASK_NOTIFICATION_OPEN_TAG, contentStart);
-    if (nextOpenIdx !== -1 && nextOpenIdx < closeIdx) {
-      const resultOpen = lower.indexOf(TASK_RESULT_OPEN_TAG, contentStart);
-      const resultClose = resultOpen !== -1 && resultOpen < closeIdx
-        ? lower.lastIndexOf(TASK_RESULT_CLOSE_TAG, closeIdx)
-        : -1;
-      const insideResult = resultOpen !== -1 && resultOpen < nextOpenIdx
-        && (resultClose === -1 || nextOpenIdx < resultClose);
-      if (!insideResult) {
-        hasMixedContent = true;
-        blocks.push(parseSingleTaskNotificationBlock(text.slice(openIdx, nextOpenIdx)));
-        cursor = nextOpenIdx;
-        continue;
-      }
-    }
-    const blockEnd = closeIdx + TASK_NOTIFICATION_CLOSE_TAG.length;
-    blocks.push(parseSingleTaskNotificationBlock(text.slice(openIdx, blockEnd)));
-    cursor = blockEnd;
+    const { closeEnd, malformed } = findEnvelopeClose(lower, contentStart);
+    if (malformed) hasMixedContent = true;
+    blocks.push(parseSingleTaskNotificationBlock(text.slice(openIdx, closeEnd)));
+    cursor = closeEnd;
   }
 
   return { blocks, hasMixedContent };
@@ -1113,6 +1143,10 @@ export function applyClaudeTranscriptEventToAuthorityHold(
     if (!content.toLowerCase().includes(TASK_NOTIFICATION_OPEN_TAG)) return { action: 'none' };
     const envelope = parseTaskNotificationEnvelope(content);
     if (envelope.blocks.length === 0) return { action: 'none' };
+    // Embedded XML inside ordinary queued text, or malformed/unbalanced
+    // envelopes, carry no system settlement semantics; ignore the operation
+    // rather than settling or dropping pending wakes.
+    if (envelope.hasMixedContent) return { action: 'none' };
     if (ev.operation === 'enqueue') {
       let result: BackgroundAuthorityTransition = { action: 'none' };
       for (const block of envelope.blocks) {
@@ -1168,10 +1202,13 @@ export function applyClaudeTranscriptEventToAuthorityHold(
     const blocks = deliveredUserNotice.envelope.blocks;
     const taskIds = blocks.flatMap(b => b.taskIds);
     const allTerminal = blocks.length > 0 && blocks.every(b => b.hasTerminalStatus || b.isMonitorExpiry);
+    // Every envelope block must anchor to at least one task id; an ID-less
+    // block is unanchored content and must not ride an owned block's wake.
+    const allBlocksAnchored = blocks.length > 0 && blocks.every(b => b.taskIds.length > 0);
     const verifiedSystemWake = ev.promptSource === 'system'
       && (ev.turnOrigin === undefined || ev.turnOrigin === 'task_notification')
       && !deliveredUserNotice.hasMixedContent
-      && blocks.length > 0
+      && allBlocksAnchored
       && atMs !== undefined
       && Number.isFinite(atMs)
       && atMs >= hold.liveFloorMs();
@@ -1199,9 +1236,10 @@ export function applyClaudeTranscriptEventToAuthorityHold(
     const blocks = absorbedNotice.envelope.blocks;
     const taskIds = blocks.flatMap(b => b.taskIds);
     const allTerminal = blocks.length > 0 && blocks.every(b => b.hasTerminalStatus || b.isMonitorExpiry);
+    const allBlocksAnchored = blocks.length > 0 && blocks.every(b => b.taskIds.length > 0);
     const verifiedSystemWake = ev.attachment?.commandMode === 'task-notification'
       && !absorbedNotice.hasMixedContent
-      && blocks.length > 0
+      && allBlocksAnchored
       && atMs !== undefined
       && Number.isFinite(atMs)
       && atMs >= hold.liveFloorMs();
