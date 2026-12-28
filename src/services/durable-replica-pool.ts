@@ -1451,7 +1451,7 @@ export function createDurableReplicaPoolRegistry(input: {
                 ? durableReplicaNodePrefixForReplica(effectiveReplicaId)
                 : `${DURABLE_REPLICA_POOL_NODE_PREFIX}${effectiveReplicaId}::`;
               let afterKey: string | undefined;
-              let hasMatchingNode = false;
+              let hasBlockingNode = false;
               let verifiedExhausted = false;
               for (let page = 0; page < maxPages; page += 1) {
                 if (page > 0 && !(await ensureGcLeaseCurrent())) return 'aborted';
@@ -1460,13 +1460,18 @@ export function createDurableReplicaPoolRegistry(input: {
                   ...(afterKey ? { afterStateKey: afterKey } : {}),
                   limit: pageLimit,
                 });
-                if (
-                  existingNodes.records.some(
-                    r => r.stateKey.startsWith(nodePrefix)
-                      && extractReplicaIdFromNodeKey(r.stateKey) === effectiveReplicaId,
-                  )
-                ) {
-                  hasMatchingNode = true;
+                // A record explicitly owned by another replica (for example a
+                // legacy trailing-colon id sharing this raw prefix) may be
+                // ignored. A record whose owner cannot be parsed (future
+                // component/version keys during rolling upgrades) is unknown
+                // and must fail closed rather than be treated as absent.
+                const blockingNode = existingNodes.records.find(r => {
+                  if (!r.stateKey.startsWith(nodePrefix)) return false;
+                  const owner = extractReplicaIdFromNodeKey(r.stateKey);
+                  return owner === undefined || owner === effectiveReplicaId;
+                });
+                if (blockingNode) {
+                  hasBlockingNode = true;
                   break;
                 }
                 if (!existingNodes.nextStateKey) {
@@ -1478,7 +1483,7 @@ export function createDurableReplicaPoolRegistry(input: {
                 }
                 afterKey = existingNodes.nextStateKey;
               }
-              if (hasMatchingNode || !verifiedExhausted) {
+              if (hasBlockingNode || !verifiedExhausted) {
                 skippedConflict += 1;
                 return 'skipped';
               }

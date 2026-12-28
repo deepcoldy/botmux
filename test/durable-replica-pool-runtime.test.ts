@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
-import { createDurableReplicaPoolRegistry } from '../src/services/durable-replica-pool.js';
+import { createDurableReplicaPoolRegistry, DURABLE_REPLICA_POOL_GC_LEASE_KEY } from '../src/services/durable-replica-pool.js';
 import { durableLarkMessageEvent } from '../src/services/durable-inbox-shadow.js';
 import { startDurableInboxPrimaryConsumer } from '../src/services/durable-inbox-primary-consumer.js';
 import { setDurablePrimaryInboxClaimsPaused } from '../src/services/durable-lark-primary-runtime.js';
@@ -802,6 +802,79 @@ describe('durable replica pool runtime', () => {
     const self = snap.replicas.find(r => r.replicaId === 'pod-self');
     expect(self?.bots.map(b => b.larkAppId)).toEqual(['cli_new']);
     expect(await seeder.readControl('pod-self')).toMatchObject({ mode: 'serving' });
+
+    await runtime.stop(2_000);
+    await store.close();
+  });
+
+  it('persists GC resume cursors returned after gc_lease_lost so the next pass continues', async () => {
+    let now = 10_000;
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+    const seeder = createDurableReplicaPoolRegistry({ store, ownerId: 'seeder', now: () => now, ttlMs: 10_000 });
+    for (const id of ['pod-a-stale', 'pod-b-stale', 'pod-c-stale']) {
+      await seeder.publishBotNode({
+        replicaId: id,
+        larkAppId: 'cli_gc',
+        status: 'serving',
+        claimPausedReason: 'none',
+        activeSessions: 0,
+        activeTurns: 0,
+        startedAt: 1_000,
+        appliedControlGeneration: 0,
+      });
+    }
+    now = 100_000;
+
+    const listAfterKeys: Array<string | undefined> = [];
+    let deletedCount = 0;
+    const wrappedStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      listAuxiliaryStates: async (input: Parameters<typeof store.listAuxiliaryStates>[0]) => {
+        listAfterKeys.push(input.afterStateKey);
+        return store.listAuxiliaryStates(input);
+      },
+      deleteAuxiliaryState: async (input: Parameters<typeof store.deleteAuxiliaryState>[0]) => {
+        const out = await store.deleteAuxiliaryState(input);
+        if (out.kind === 'deleted') {
+          deletedCount += 1;
+          // Advance local clock past the GC lease renewal threshold so the
+          // next ensureGcLeaseCurrent attempts a renew.
+          now += 20_000;
+        }
+        return out;
+      },
+      renewSessionLease: async (input: Parameters<typeof store.renewSessionLease>[0]) => {
+        if (input.lease.sessionKey === DURABLE_REPLICA_POOL_GC_LEASE_KEY && deletedCount >= 1) {
+          return { kind: 'stale' as const };
+        }
+        return store.renewSessionLease(input);
+      },
+    });
+
+    const runtime = startDurableReplicaPoolRuntime({
+      store: wrappedStore,
+      ownerId: 'live-daemon',
+      replicaId: 'pod-self',
+      larkAppId: 'cli_gc',
+      heartbeatMs: 60_000,
+      ttlMs: 90_000,
+      nodeRetentionMs: 10_000,
+      controlRetentionMs: 10_000,
+      gcIntervalMs: 999_999_999,
+      now: () => now,
+      sampleMetrics: () => ({ activeSessions: 0, activeTurns: 0 }),
+      onClaimGateChange: () => {},
+    });
+    await runtime.ready;
+
+    const first = await runtime.pruneNow();
+    expect(first.abortedReason).toBe('gc_lease_lost');
+    expect(first.nextNodeStateKey).toBeTruthy();
+
+    listAfterKeys.length = 0;
+    await runtime.pruneNow();
+    // The runtime must carry the returned cursor into the next pass rather
+    // than restarting the node prefix from the beginning.
+    expect(listAfterKeys[0]).toBe(first.nextNodeStateKey);
 
     await runtime.stop(2_000);
     await store.close();

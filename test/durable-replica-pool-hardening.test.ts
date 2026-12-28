@@ -129,6 +129,37 @@ describe('durable replica pool hardening', () => {
       await store.close();
     });
 
+    it('fails closed when a same-prefix node key has an unparseable owner (future component)', async () => {
+      let now = 10_000;
+      const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
+      const reg = createDurableReplicaPoolRegistry({ store, ownerId: 'gc-op', now: () => now, ttlMs: 10_000 });
+      await reg.setControlMode({ replicaId: 'pod-a', mode: 'draining', reason: 'keep me' });
+
+      // Rolling-upgrade key from a future component ("worker") that this reader
+      // cannot parse. Its owner segment is real but extractReplicaIdFromNodeKey
+      // does not recognize the suffix, so it must be treated as an unknown
+      // owner and block control deletion rather than being ignored.
+      const futureKey = `${DURABLE_REPLICA_POOL_NODE_PREFIX}pod-a::worker::cli_a`;
+      const lease = await store.acquireSessionLease({ sessionKey: futureKey, ownerId: 'future', leaseDurationMs: 5_000 });
+      if (lease.kind !== 'acquired') throw new Error('expected lease');
+      await store.writeAuxiliaryState({
+        lease: lease.lease,
+        expectedRevision: null,
+        value: { version: 2, type: 'botmux.replica-pool.node', replicaId: 'pod-a', component: 'worker' },
+      });
+      await store.releaseSessionLease(lease.lease);
+
+      now = 200_000;
+      const res = await reg.pruneStaleRecords({
+        nodeRetentionMs: 1_000_000,
+        controlRetentionMs: 10_000,
+      });
+      expect(res).toMatchObject({ deletedControls: 0, skippedConflict: 1 });
+      expect(await reg.readControl('pod-a')).toBeDefined();
+      expect(await store.readAuxiliaryState(futureKey)).toBeDefined();
+      await store.close();
+    });
+
     it('still protects a live pod-a control when a legacy pod-a:::host sorts ahead of pod-a::bot::cli_a', async () => {
       let now = 10_000;
       const store = new SqliteDurableCoordinationStore(':memory:', { now: () => now });
