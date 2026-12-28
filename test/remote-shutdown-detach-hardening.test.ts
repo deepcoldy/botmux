@@ -143,17 +143,61 @@ describe('Remote shutdown detach hardening', () => {
       expect(f.ds.worker).toBeNull();
     });
 
-    it('treats worker.send returning false during prepare as an unfenced pre-fence refusal', async () => {
-      const f = createFixture('task-parent', () => false);
+    it('waits for a backpressured prepare that was queued when worker.send returns false', async () => {
+      const f = createFixture('task-parent', (worker, message) => {
+        if (message.type === 'remote_shutdown_prepare') {
+          queueMicrotask(() => worker.emit('message', {
+            type: 'remote_shutdown_result',
+            requestId: message.requestId,
+            phase: 'prepare',
+            ok: true,
+            taskId: 'task-child',
+          }));
+          // Node reports backpressure with false although this message is queued.
+          return false;
+        }
+        return true;
+      });
 
       const result = await prepareRemoteSessionForShutdown(f.ds, { drainTimeoutMs: 5_000 });
       expect(result).toMatchObject({
-        ok: false,
-        fence: 'none',
-        error: 'remote_shutdown_prepare_send_failed',
+        ok: true,
+        fence: 'prepared',
+        taskId: 'task-child',
       });
+      expect(f.ds.remoteShutdownState).toMatchObject({
+        phase: 'prepared',
+        requestId: result.requestId,
+      });
+    });
+
+    it('waits for a backpressured abort ACK instead of losing admission restoration', async () => {
+      const f = createFixture('task-parent', (worker, message) => {
+        if (message.type === 'remote_shutdown_prepare') {
+          queueMicrotask(() => worker.emit('message', {
+            type: 'remote_shutdown_result',
+            requestId: message.requestId,
+            phase: 'prepare',
+            ok: true,
+            taskId: 'task-child',
+          }));
+        } else if (message.type === 'remote_shutdown_abort') {
+          queueMicrotask(() => worker.emit('message', {
+            type: 'remote_shutdown_result',
+            requestId: message.requestId,
+            phase: 'abort',
+            ok: true,
+            taskId: 'task-child',
+          }));
+          return false;
+        }
+        return true;
+      });
+      const prepared = asPrepared(await prepareRemoteSessionForShutdown(f.ds));
+
+      const result = await abortPreparedRemoteShutdown(f.ds, prepared, { abortTimeoutMs: 5_000 });
+      expect(result).toEqual({ ok: true, taskId: 'task-child' });
       expect(f.ds.remoteShutdownState).toBeUndefined();
-      expect(f.ds.worker).toBe(f.worker);
     });
 
     it('treats worker.connected === false during prepare as an unfenced pre-fence refusal without sending IPC', async () => {
@@ -454,7 +498,7 @@ describe('Remote shutdown detach hardening', () => {
       expect(f.ds.remoteShutdownState).toMatchObject({ phase: 'preparing' });
     });
 
-    it('retains the fence if worker exits or explicit close starts before abort ACK is applied', async () => {
+    it('retains the fence on worker exit but applies a successful abort ACK during explicit close', async () => {
       const fExited = createFixture('task-parent', (worker, message) => {
         if (message.type === 'remote_shutdown_prepare') {
           queueMicrotask(() => worker.emit('message', {
@@ -510,14 +554,17 @@ describe('Remote shutdown detach hardening', () => {
         }
       });
       const preparedClosed = asPrepared(await prepareRemoteSessionForShutdown(fClosed.ds));
-      await expect(abortPreparedRemoteShutdown(fClosed.ds, preparedClosed)).resolves.toMatchObject({
-        ok: false,
-        error: 'explicit_close_in_progress',
+      await expect(abortPreparedRemoteShutdown(fClosed.ds, preparedClosed)).resolves.toEqual({
+        ok: true,
+        taskId: 'task-child',
       });
-      expect(fClosed.ds.remoteShutdownState).toMatchObject({
-        phase: 'prepared',
-        requestId: preparedClosed.requestId,
-      });
+      expect(fClosed.ds.remoteShutdownState).toBeUndefined();
+      expect(fClosed.ds.remoteCloseState).toMatchObject({ requestId: 'close-abort' });
+
+      // Once the independent close rollback finishes, the same daemon session is reusable.
+      fClosed.ds.remoteCloseState = undefined;
+      const reprepared = asPrepared(await prepareRemoteSessionForShutdown(fClosed.ds));
+      expect(reprepared.taskId).toBe('task-child');
     });
   });
 
@@ -650,7 +697,7 @@ describe('Remote shutdown detach hardening', () => {
       });
     });
 
-    it('clamps oversized >32-bit drainTimeoutMs so setTimeout does not overflow to 1ms', async () => {
+    it('accepts the maximum safe 32-bit drain timeout without overflowing the outer timer', async () => {
       const f = createFixture('task-parent', (worker, message) => {
         if (message.type === 'remote_shutdown_prepare') {
           setTimeout(() => {
@@ -666,13 +713,42 @@ describe('Remote shutdown detach hardening', () => {
       });
 
       const result = await prepareRemoteSessionForShutdown(f.ds, {
-        drainTimeoutMs: 3_000_000_000,
+        drainTimeoutMs: 2_147_483_647,
       });
       expect(result).toMatchObject({
         ok: true,
         fence: 'prepared',
         taskId: 'task-after-32bit-clamp',
       });
+    });
+
+    it.each([
+      ['drainTimeoutMs', { drainTimeoutMs: 3_000_000_000 }],
+      ['finalOutputDrainTimeoutMs', { finalOutputDrainTimeoutMs: 3_000_000_000 }],
+      ['abortTimeoutMs', { abortTimeoutMs: 3_000_000_000 }],
+    ])('rejects oversized >32-bit %s before snapshot, IPC, or any drain timer', async (_label, opts) => {
+      const snapshotSpy = vi.spyOn(sessionStore, 'getActiveRemoteShutdownSnapshotsBatch');
+      const f = createFixture('task-parent', (worker, message) => {
+        if (message.type === 'remote_shutdown_prepare') {
+          queueMicrotask(() => worker.emit('message', {
+            type: 'remote_shutdown_result',
+            requestId: message.requestId,
+            phase: 'prepare',
+            ok: true,
+            taskId: 'task-child',
+          }));
+        }
+      });
+
+      const result = await prepareRemoteSessionForShutdown(f.ds, opts);
+      expect(result).toMatchObject({
+        ok: false,
+        fence: 'none',
+        error: 'invalid_shutdown_clock_or_budget',
+      });
+      expect(snapshotSpy).not.toHaveBeenCalled();
+      expect(f.messages).toEqual([]);
+      expect(f.ds.remoteShutdownState).toBeUndefined();
     });
   });
 
@@ -767,6 +843,175 @@ describe('Remote shutdown detach hardening', () => {
       });
       expect(f.messages.map(m => m.type)).toEqual(['remote_shutdown_prepare']);
       expect(f.ds.remoteShutdownState).toMatchObject({ phase: 'prepared' });
+    });
+
+    it('resamples the deadline after the durable snapshot before sending prepare IPC', async () => {
+      let now = 0;
+      const f = createFixture('task-parent', (worker, message) => {
+        if (message.type === 'remote_shutdown_prepare') {
+          queueMicrotask(() => worker.emit('message', {
+            type: 'remote_shutdown_result',
+            requestId: message.requestId,
+            phase: 'prepare',
+            ok: true,
+            taskId: 'task-child',
+          }));
+        }
+      });
+      const originalSnapshot = sessionStore.getActiveRemoteShutdownSnapshotsBatch;
+      vi.spyOn(sessionStore, 'getActiveRemoteShutdownSnapshotsBatch').mockImplementation(ids => {
+        const snapshot = originalSnapshot(ids);
+        now = 13_000;
+        return snapshot;
+      });
+
+      const result = await prepareRemoteSessionForShutdown(f.ds, {
+        deadlineMs: 13_000,
+        now: () => now,
+      });
+      expect(result).toMatchObject({
+        ok: false,
+        fence: 'none',
+        error: 'insufficient_abort_budget_before_fence',
+      });
+      expect(f.messages).toEqual([]);
+      expect(f.ds.remoteShutdownState).toBeUndefined();
+    });
+
+    it('rolls back a workerless prepared session locally after the IPC deadline', async () => {
+      const f = createFixture('task-parent');
+      f.ds.worker = null;
+      const prepared = asPrepared(await prepareRemoteSessionForShutdown(f.ds));
+
+      const result = await abortPreparedRemoteShutdown(f.ds, prepared, {
+        deadlineMs: 5_000,
+        now: () => 5_000,
+      });
+      expect(result).toEqual({ ok: true, taskId: 'task-parent' });
+      expect(f.ds.remoteShutdownState).toBeUndefined();
+      expect(f.messages).toEqual([]);
+    });
+
+    it('rolls back a fleet workerless prepared session locally after the IPC deadline', async () => {
+      const f = createFixture('task-parent');
+      f.ds.worker = null;
+      const prepared = asPrepared(await prepareRemoteSessionForShutdown(f.ds));
+
+      const [entry] = await abortRemoteShutdownFleet([{ ds: f.ds, result: prepared }], {
+        deadlineMs: 5_000,
+        now: () => 5_000,
+      });
+      expect(entry.result).toEqual({ ok: true, taskId: 'task-parent' });
+      expect(f.ds.remoteShutdownState).toBeUndefined();
+      expect(f.messages).toEqual([]);
+    });
+
+    it('rolls back a verified exited worker locally after the IPC deadline', async () => {
+      const f = createFixture('task-parent', (worker, message) => {
+        if (message.type === 'remote_shutdown_prepare') {
+          queueMicrotask(() => worker.emit('message', {
+            type: 'remote_shutdown_result',
+            requestId: message.requestId,
+            phase: 'prepare',
+            ok: true,
+            taskId: 'task-child',
+          }));
+        }
+      });
+      const prepared = asPrepared(await prepareRemoteSessionForShutdown(f.ds));
+      expect(persistPreparedRemoteShutdown(f.ds, prepared)).toEqual({ ok: true });
+      f.worker.exitCode = 0;
+      f.ds.worker = null;
+
+      const result = await abortPreparedRemoteShutdown(f.ds, prepared, {
+        deadlineMs: 5_000,
+        now: () => 5_000,
+      });
+      expect(result).toEqual({ ok: true, taskId: 'task-child' });
+      expect(f.ds.remoteShutdownState).toBeUndefined();
+      expect(f.messages.map(m => m.type)).toEqual(['remote_shutdown_prepare']);
+    });
+
+    it('resamples the single-session deadline after preflight before durable persistence', async () => {
+      const f = createFixture('task-parent', (worker, message) => {
+        if (message.type === 'remote_shutdown_prepare') {
+          queueMicrotask(() => worker.emit('message', {
+            type: 'remote_shutdown_result',
+            requestId: message.requestId,
+            phase: 'prepare',
+            ok: true,
+            taskId: 'task-child',
+          }));
+        }
+      });
+      const prepared = asPrepared(await prepareRemoteSessionForShutdown(f.ds));
+      const persistSpy = vi.spyOn(sessionStore, 'persistActiveRemoteLineageExact');
+      let clockReads = 0;
+
+      const result = persistPreparedRemoteShutdown(f.ds, prepared, {
+        deadlineMs: 100,
+        now: () => clockReads++ === 0 ? 0 : 100,
+      });
+      expect(result).toMatchObject({
+        ok: false,
+        error: 'shutdown_deadline_elapsed_before_persist',
+        rollbackDisposition: 'abort_safe',
+      });
+      expect(persistSpy).not.toHaveBeenCalled();
+      expect(prepared.lineageVerified).toBe(false);
+    });
+
+    it('resamples the fleet deadline after preflight before durable batch persistence', async () => {
+      const f = createFixture('task-parent', (worker, message) => {
+        if (message.type === 'remote_shutdown_prepare') {
+          queueMicrotask(() => worker.emit('message', {
+            type: 'remote_shutdown_result',
+            requestId: message.requestId,
+            phase: 'prepare',
+            ok: true,
+            taskId: 'task-child',
+          }));
+        }
+      });
+      const prepared = asPrepared(await prepareRemoteSessionForShutdown(f.ds));
+      const batchSpy = vi.spyOn(sessionStore, 'persistActiveRemoteLineagesExactBatch');
+      let clockReads = 0;
+
+      const result = persistPreparedRemoteShutdownFleet([{ ds: f.ds, result: prepared }], {
+        deadlineMs: 100,
+        now: () => clockReads++ === 0 ? 0 : 100,
+      });
+      expect(result).toMatchObject({
+        ok: false,
+        error: 'Remote fleet lineage batch failed (prewrite_io): shutdown deadline elapsed',
+        rollbackDisposition: 'abort_safe',
+        retainFencedSessionIds: [],
+      });
+      expect(batchSpy).not.toHaveBeenCalled();
+      expect(prepared.lineageVerified).toBe(false);
+    });
+
+    it('does not strand a workerless detach when the snapshot consumes the deadline', async () => {
+      let now = 0;
+      const f = createFixture('task-parent');
+      f.ds.worker = null;
+      const originalSnapshot = sessionStore.getActiveRemoteShutdownSnapshotsBatch;
+      vi.spyOn(sessionStore, 'getActiveRemoteShutdownSnapshotsBatch').mockImplementation(ids => {
+        const snapshot = originalSnapshot(ids);
+        now = 13_000;
+        return snapshot;
+      });
+
+      const outcome = await detachRemoteWorkerForShutdown(f.ds, {
+        deadlineMs: 13_000,
+        now: () => now,
+      });
+      expect(outcome).toMatchObject({
+        ok: false,
+        error: 'insufficient_abort_budget_before_fence',
+      });
+      expect(f.ds.remoteShutdownState).toBeUndefined();
+      expect(f.messages).toEqual([]);
     });
 
     it('bounds abortPreparedRemoteShutdown wait by remaining deadline budget', async () => {

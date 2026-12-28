@@ -200,11 +200,15 @@ function isValidOptionalDeadlineMs(deadlineMs: number | undefined): boolean {
 }
 
 function isValidOptionalPositiveTimeoutMs(timeoutMs: number | undefined): boolean {
-  return timeoutMs === undefined || (Number.isFinite(timeoutMs) && timeoutMs > 0);
+  return timeoutMs === undefined || (Number.isFinite(timeoutMs)
+    && timeoutMs > 0
+    && timeoutMs <= MAX_SAFE_TIMER_MS);
 }
 
 function isValidOptionalNonNegativeTimeoutMs(timeoutMs: number | undefined): boolean {
-  return timeoutMs === undefined || (Number.isFinite(timeoutMs) && timeoutMs >= 0);
+  return timeoutMs === undefined || (Number.isFinite(timeoutMs)
+    && timeoutMs >= 0
+    && timeoutMs <= MAX_SAFE_TIMER_MS);
 }
 
 function readFiniteNow(now: () => number): number | null {
@@ -239,7 +243,22 @@ function findDuplicateSessionIds(sessionIds: readonly string[]): string[] {
   return duplicates;
 }
 
-function send(worker: ChildProcess, message: DaemonToWorker): boolean {
+/** A phase request can still be queued when send() reports backpressure with
+ * false. Keep its response/exit/disconnect listeners until an authoritative
+ * outcome instead of inventing a pre-fence refusal or dropping a successful ACK. */
+function sendPhaseRequest(worker: ChildProcess, message: DaemonToWorker): boolean {
+  if (worker.connected === false) return false;
+  try {
+    worker.send(message);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Commit has no result ACK. Retirement remains safe when a backpressured commit
+ * cannot be confirmed, so preserve the direct SIGTERM fallback for this path. */
+function sendCommit(worker: ChildProcess, message: DaemonToWorker): boolean {
   if (worker.connected === false) return false;
   try {
     const accepted = worker.send(message);
@@ -332,7 +351,7 @@ function requestPhase(
           requestId,
           ...(backendOperationTimeoutMs !== undefined ? { operationTimeoutMs: backendOperationTimeoutMs } : {}),
         };
-    if (!send(worker, message)) {
+    if (!sendPhaseRequest(worker, message)) {
       finish({ ok: false, taskId: null, error: `remote_shutdown_${phase}_send_failed` });
     }
   });
@@ -439,13 +458,6 @@ async function abortWorkerPreparation(
         error: 'worker_exited_before_admission_restore',
       };
     }
-    if (ds.remoteCloseState) {
-      return {
-        ok: false,
-        taskId: result.taskId,
-        error: 'explicit_close_in_progress',
-      };
-    }
     if (ds.remoteShutdownState?.requestId !== requestId) {
       return {
         ok: false,
@@ -461,6 +473,9 @@ async function abortWorkerPreparation(
           + `actual=${result.taskId ?? 'none'}`,
       };
     }
+    // remoteCloseState is an independent fence with its own rollback/commit
+    // lifecycle. This exact ACK proves shutdown admission was restored, so close
+    // activity must not strand the shutdown fence after the worker forgot it.
     ds.remoteShutdownState = undefined;
   }
   return result;
@@ -554,8 +569,15 @@ export async function prepareRemoteSessionForShutdown(
   const abortReserveMs = options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds);
   let drainTimeoutMs = options.drainTimeoutMs ?? REMOTE_SHUTDOWN_DRAIN_TIMEOUT_MS;
   if (options.deadlineMs !== undefined) {
+    // The durable snapshot and owner checks above may consume the remaining
+    // budget. Sample again at the actual pre-IPC decision instead of using the
+    // function-entry clock after they complete.
+    const nowBeforeFence = readFiniteNow(now);
+    if (nowBeforeFence === null) {
+      return unfencedRefusal(ds, 'invalid_shutdown_clock_or_budget');
+    }
     const availableDrainMs = options.deadlineMs
-      - nowBeforePrepare
+      - nowBeforeFence
       - REMOTE_SHUTDOWN_BATCH_PERSIST_TIMEOUT_MS
       - abortReserveMs
       - operationTimeoutMs;
@@ -1023,11 +1045,23 @@ export function persistPreparedRemoteShutdownFleet(
     };
   }
 
+  const nowBeforeWrite = readFiniteNow(now);
+  if (nowBeforeWrite === null) {
+    const allSessionIds = entries.map(({ ds }) => ds.session.sessionId);
+    return {
+      ok: false,
+      taskId: null,
+      error: 'invalid_shutdown_clock_or_budget',
+      rollbackDisposition: 'retain_fence',
+      sessionIds: allSessionIds,
+      retainFencedSessionIds: allSessionIds,
+    };
+  }
   const configuredPersistTimeout = options.persistTimeoutMs
     ?? REMOTE_SHUTDOWN_BATCH_PERSIST_TIMEOUT_MS;
   const remaining = options.deadlineMs === undefined
     ? configuredPersistTimeout
-    : Math.max(0, options.deadlineMs - nowBeforePersist);
+    : Math.max(0, options.deadlineMs - nowBeforeWrite);
   if (remaining <= 0) {
     return {
       ok: false,
@@ -1151,7 +1185,17 @@ export function persistPreparedRemoteShutdown(
   const validation = validatePreparedRemoteShutdownForPersistence(ds, prepared);
   if (!validation.ok) return validation;
 
-  if (options.deadlineMs !== undefined && nowBeforePersist >= options.deadlineMs) {
+  const nowBeforeWrite = readFiniteNow(now);
+  if (nowBeforeWrite === null) {
+    return {
+      ok: false,
+      requestId: prepared.requestId,
+      taskId: prepared.taskId,
+      error: 'invalid_shutdown_clock_or_budget',
+      rollbackDisposition: 'retain_fence',
+    };
+  }
+  if (options.deadlineMs !== undefined && nowBeforeWrite >= options.deadlineMs) {
     return {
       ok: false,
       requestId: prepared.requestId,
@@ -1273,8 +1317,9 @@ export function canAbortVerifiedExitedRemotePreparation(
     && ds.remoteShutdownState?.requestId === prepared.requestId;
 }
 
-/** Roll back one prepared participant. State clears only after the exact worker
- * ACKs admission restoration; timeout/late ACK remains deliberately fail-closed. */
+/** Roll back one prepared participant. A live exact worker must ACK admission
+ * restoration; workerless and verified-exited ownership checks can instead roll
+ * back locally. Deadline budget gates only rollback that actually needs IPC. */
 export async function abortPreparedRemoteShutdown(
   ds: DaemonSession,
   prepared: PreparedRemoteShutdown,
@@ -1293,6 +1338,27 @@ export async function abortPreparedRemoteShutdown(
   if (nowMs === null) {
     return { ok: false, taskId: prepared.taskId, error: 'invalid_shutdown_clock_or_budget' };
   }
+  if (ds.remoteShutdownState?.requestId !== prepared.requestId) {
+    return { ok: false, taskId: prepared.taskId, error: 'shutdown_prepare_ownership_lost' };
+  }
+  if (!prepared.worker) {
+    if (ds.worker) {
+      return { ok: false, taskId: prepared.taskId, error: 'new_worker_generation' };
+    }
+    clearWorkerlessShutdownState(ds, prepared.requestId);
+    return { ok: true, taskId: prepared.taskId };
+  }
+  if (workerHasExited(prepared.worker)) {
+    return abortWorkerPreparation(
+      ds,
+      prepared.worker,
+      prepared.requestId,
+      options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds),
+      prepared.lineageVerified,
+      { taskId: prepared.taskId },
+    );
+  }
+
   const configuredTimeout = options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds);
   const remaining = options.deadlineMs === undefined
     ? configuredTimeout
@@ -1304,16 +1370,6 @@ export async function abortPreparedRemoteShutdown(
       taskId: prepared.taskId,
       error: 'shutdown_deadline_elapsed_before_abort',
     };
-  }
-  if (ds.remoteShutdownState?.requestId !== prepared.requestId) {
-    return { ok: false, taskId: prepared.taskId, error: 'shutdown_prepare_ownership_lost' };
-  }
-  if (!prepared.worker) {
-    if (ds.worker) {
-      return { ok: false, taskId: prepared.taskId, error: 'new_worker_generation' };
-    }
-    clearWorkerlessShutdownState(ds, prepared.requestId);
-    return { ok: true, taskId: prepared.taskId };
   }
   return abortWorkerPreparation(
     ds,
@@ -1399,6 +1455,17 @@ export async function abortRemoteShutdownFleet(
         },
       };
     }
+    if (participant.ok) {
+      // Delegate prepared participants to the single-session policy so local
+      // workerless/verified-exited rollback is never blocked by an IPC deadline.
+      const result = await abortPreparedRemoteShutdown(ds, participant, {
+        abortTimeoutMs: options.abortTimeoutMs,
+        deadlineMs: options.deadlineMs,
+        now,
+      });
+      return { ds, participant, result };
+    }
+
     const configuredTimeout = options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds);
     const nowMs = readFiniteNow(now);
     if (nowMs === null) {
@@ -1427,9 +1494,7 @@ export async function abortRemoteShutdownFleet(
         },
       };
     }
-    const result = participant.ok
-      ? await abortPreparedRemoteShutdown(ds, participant, { abortTimeoutMs: timeoutMs })
-      : await abortPossiblyFencedRemoteShutdown(ds, participant, timeoutMs);
+    const result = await abortPossiblyFencedRemoteShutdown(ds, participant, timeoutMs);
     return { ds, participant, result };
   }));
 }
@@ -1450,7 +1515,7 @@ export function commitPreparedRemoteShutdown(
     clearWorkerlessShutdownState(ds, prepared.requestId);
     return true;
   }
-  if (!send(prepared.worker, { type: 'remote_shutdown_commit', requestId: prepared.requestId })) {
+  if (!sendCommit(prepared.worker, { type: 'remote_shutdown_commit', requestId: prepared.requestId })) {
     // Lineage is already durably fresh-verified. Direct retirement is safe even
     // if the final IPC channel closed between validation and send.
     try { prepared.worker.kill('SIGTERM'); } catch { /* already exited */ }

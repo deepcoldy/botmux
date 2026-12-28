@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { waitAllWithin, trackProducerQuiet, trackProcessExited, type ProducerHandle } from '../src/core/producer-quiescence.ts';
@@ -10,6 +10,7 @@ import { waitAllWithin, trackProducerQuiet, trackProcessExited, type ProducerHan
 
 const kids: ChildProcess[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const k of kids.splice(0)) { try { k.kill('SIGKILL'); } catch { /* */ } }
 });
 
@@ -200,5 +201,23 @@ describe('waitAllWithin', () => {
   it('true immediately for an empty set; false for a zero/past budget', async () => {
     expect(await waitAllWithin([], Date.now() + 100)).toBe(true);
     expect(await waitAllWithin([new Promise(() => { /* never */ })], Date.now() - 1)).toBe(false);
+  });
+
+  it('clamps the actual timer when wall-clock rollback grows a maximum safe budget', async () => {
+    const maxSafeTimerMs = 2_147_483_647;
+    let settle!: () => void;
+    const pending = new Promise<void>(resolve => { settle = resolve; });
+    const timeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+
+    // deadline - now = 2_147_483_648 after a 1ms wall-clock rollback.
+    const waiting = waitAllWithin([pending], maxSafeTimerMs, () => -1);
+    settle();
+    await expect(waiting).resolves.toBe(true);
+
+    const delays = timeoutSpy.mock.calls
+      .map(call => call[1])
+      .filter((delay): delay is number => typeof delay === 'number');
+    expect(delays).toContain(maxSafeTimerMs);
+    expect(delays).not.toContain(maxSafeTimerMs + 1);
   });
 });
