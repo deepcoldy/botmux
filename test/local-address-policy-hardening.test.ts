@@ -210,6 +210,7 @@ describe('local-address-policy hardening', () => {
       'http:/192.168.1.50:8800/s/1?viewToken=SINGLE_TOK',
       'http:/[fd00::1]:8800/s/1?viewToken=SINGLE_TOK',
       'http:\\192.168.1.50:8800/s/1?viewToken=SINGLE_TOK',
+      'file:/etc/passwd',
     ])('redacts single-slash/backslash special-scheme private URLs: %s', url => {
       const out = redactLocalEndpointSpans(`open ${url} now`, '[internal]');
       expect(out).toBe('open [internal] now');
@@ -269,6 +270,43 @@ describe('local-address-policy hardening', () => {
       expect(out).toContain('[ref]: ./example-in-code.md');
       expect(out).not.toContain('./real-secret.md');
     });
+
+    it.each([
+      '- [ref]: ./internal-plan.md',
+      '1. [ref]: ./internal-plan.md',
+      '> - [ref]: ./internal-plan.md',
+      '  - [ref]: ./internal-plan.md',
+    ])('removes reference definitions inside list items: %s', def => {
+      const input = `See [plan][ref]\n\n${def}\n\nKeep this line`;
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toContain('./internal-plan.md');
+      expect(out).toContain('Keep this line');
+    });
+
+    it('removes multi-line list-item definitions together with their title', () => {
+      const input = 'See [plan][ref]\n\n- [ref]:\n  ./internal-plan.md\n  "secret title"\n\nKeep this line';
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).not.toContain('./internal-plan.md');
+      expect(out).not.toContain('secret title');
+      expect(out).toContain('Keep this line');
+    });
+
+    it('keeps reference-like lines inside list-item fenced code blocks', () => {
+      const input = 'See [plan][ref]\n\n- ```md\n[ref]: ./code-in-list.md\n```\n\n[ref]: ./real-secret.md\n';
+      const out = sanitizeLocalAddressText(input, { unavailableLinkLabel: ' [blocked]' });
+      expect(out).toContain('[ref]: ./code-in-list.md');
+      expect(out).not.toContain('./real-secret.md');
+    });
+  });
+
+  describe('nested URL extraction stays linear on long unbroken tokens', () => {
+    it('leaves a long public URL path intact without quadratic backtracking', () => {
+      const url = 'http://example.com/' + 'a'.repeat(100_000);
+      const started = Date.now();
+      const out = sanitizeLocalAddressText(url, { internalFileLabel: '[F]' });
+      expect(out).toBe(url);
+      expect(Date.now() - started).toBeLessThan(2000);
+    }, 30_000);
   });
 
   describe('empty hostPaths safety and bare *.localhost prose redaction', () => {

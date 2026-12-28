@@ -343,7 +343,11 @@ function localServiceUrl(value: string, ctx: Context, failClosedOnMalformed = fa
 // Remote wrappers (Lark's open-in-client link, login redirects) carry their
 // target in the query, path or fragment; a local target makes the link local.
 const LOCAL_NESTED_SCHEME = /(?:^|[?&=#/,;(\s])(?:file:(?:(?:[a-z][:|])?[\\/]|\.{1,2}[\\/])|(?:vscode(?:-insiders)?|vscode-remote|cursor|idea|jetbrains|subl|atom|skill):[\\/])/i;
-const NESTED_URL_RE = /(?:(?:https?|wss?|ftp):[/\\]+|[a-z][a-z0-9+.-]*:\/\/)(?:[^\s/?#&"'<>\\,;)\]@]*@)?(?:\[[^\]\s"'<>\\]+\]|[^\s/?#&"'<>\\,;)\]@:]+)(?::\d*)?|(?:^|[?&=#,;(\s])(\/\/(?:[^\s/?#&"'<>\\,;)\]@]*@)?(?:\[[^\]\s"'<>\\]+\]|[a-z0-9%][^\s/?#&"'<>\\,;)\]@:]*)(?::\d*)?)/gi;
+// Scheme starts only at a scheme/non-word boundary: without it the engine
+// retries the greedy scheme token at every position inside a long colonless
+// word (e.g. a 100k-char URL path), which is quadratic. Nested URLs follow
+// delimiters such as `=`, `&`, `#`, `/`, `(` or whitespace, all allowed.
+const NESTED_URL_RE = /(?<![A-Za-z0-9+.-])(?:(?:https?|wss?|ftp):[/\\]+|[a-z][a-z0-9+.-]*:\/\/)(?:[^\s/?#&"'<>\\,;)\]@]*@)?(?:\[[^\]\s"'<>\\]+\]|[^\s/?#&"'<>\\,;)\]@:]+)(?::\d*)?|(?:^|[?&=#,;(\s])(\/\/(?:[^\s/?#&"'<>\\,;)\]@]*@)?(?:\[[^\]\s"'<>\\]+\]|[a-z0-9%][^\s/?#&"'<>\\,;)\]@:]*)(?::\d*)?)/gi;
 
 function extractNestedUrlCandidates(target: string, skipOuterAtZero = false): string[] {
   const candidates: string[] = [];
@@ -609,7 +613,9 @@ function isLineStartRefDefOrFenced(input: string, start: number, fencedRanges: r
   }
   const lineStart = input.lastIndexOf('\n', start - 1) + 1;
   const prefix = input.slice(lineStart, start);
-  return /^(?: {0,3}> ?)* {0,3}$/.test(prefix);
+  // Reference definitions may sit inside a list item (`- [label]: …`,
+  // `1. [label]: …`), optionally under a blockquote.
+  return /^(?: {0,3}> ?)*(?: {0,3}(?:[-*+]|\d{1,9}[.)])[ \t]+)? {0,3}$/.test(prefix);
 }
 
 function collectFencedCodeRanges(input: string): Array<[number, number]> {
@@ -619,6 +625,7 @@ function collectFencedCodeRanges(input: string): Array<[number, number]> {
   let fence: { char: '`' | '~'; length: number; quoteDepth: number; start: number } | undefined;
   for (const line of lines) {
     const { depth: quoteDepth, rest } = parseQuotePrefix(line.content);
+    const content = stripListMarker(rest);
     if (fence) {
       if (quoteDepth < fence.quoteDepth) {
         ranges.push([fence.start, line.start]);
@@ -634,7 +641,7 @@ function collectFencedCodeRanges(input: string): Array<[number, number]> {
         continue;
       }
     }
-    const openFence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
+    const openFence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
     if (openFence && (openFence[1]![0] === '~' || !openFence[2]!.includes('`'))) {
       fence = {
         char: openFence[1]![0] as '`' | '~',
@@ -844,6 +851,13 @@ function parseQuotePrefix(line: string): { depth: number; rest: string } {
   return { depth, rest: line.slice(prefix.length) };
 }
 
+/** Remove one CommonMark list-item marker (`- `, `* `, `1. `, `1) `) after
+ * blockquote prefixes have been stripped. Up to three leading spaces keep
+ * top-level/nested lists recognized while four spaces stay indented code. */
+function stripListMarker(line: string): string {
+  return line.replace(/^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)/, '');
+}
+
 function stripQuotePrefixUpTo(line: string, maxDepth: number): string {
   let pos = 0;
   for (let d = 0; d < maxDepth; d++) {
@@ -896,6 +910,7 @@ function removeLocalReferenceDefinitions(
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!;
     const { depth: quoteDepth, rest } = parseQuotePrefix(line.content);
+    const content = stripListMarker(rest);
 
     if (fence) {
       if (quoteDepth < fence.quoteDepth) {
@@ -912,7 +927,7 @@ function removeLocalReferenceDefinitions(
       }
     }
 
-    const openFence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rest);
+    const openFence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
     if (openFence && (openFence[1]![0] === '~' || !openFence[2]!.includes('`'))) {
       fence = {
         char: openFence[1]![0] as '`' | '~',
@@ -926,12 +941,12 @@ function removeLocalReferenceDefinitions(
     let defEndLine = i;
     let label: string | undefined;
     let afterColon: string | undefined;
-    const single = /^ {0,3}\[((?:\\.|[^[\]\\\n])+)\]:(.*)$/.exec(rest);
+    const single = /^ {0,3}\[((?:\\.|[^[\]\\\n])+)\]:(.*)$/.exec(content);
     if (single) {
       label = single[1]!;
       afterColon = single[2]!;
-    } else if (/^ {0,3}\[(?:\\.|[^[\]\\\n])*$/.test(rest)) {
-      let acc = rest.replace(/^ {0,3}\[/, '');
+    } else if (/^ {0,3}\[(?:\\.|[^[\]\\\n])*$/.test(content)) {
+      let acc = content.replace(/^ {0,3}\[/, '');
       for (let j = i + 1; j < lines.length && j < i + 8; j++) {
         const cont = stripQuotePrefixUpTo(lines[j]!.content, quoteDepth);
         if (cont.trim() === '') break;
@@ -1208,7 +1223,7 @@ export function isLocalAddressUrl(value: string, localHosts?: readonly string[])
 // protocol-relative `//…`. The URL class keeps bracket IPv6 authorities
 // (`http://[fd00::1]:8800/…`), dotted-mapped IPv6 (`[::ffff:192.168.1.1]`) and
 // parentheses/brackets in a path or query (`/s/(x)?viewToken=…`) in one match.
-const ENDPOINT_URL_PART = '(?<![\\w.])(?:(?:[a-z][a-z0-9+.-]*:)?//|(?:https?|wss?|ftp):[/\\\\]+)[^\\s<>"\'`，。、；！？]+';
+const ENDPOINT_URL_PART = '(?<![\\w.])(?:(?:[a-z][a-z0-9+.-]*:)?//|(?:https?|wss?|ftp|file):[/\\\\]+)[^\\s<>"\'`，。、；！？]+';
 const ENDPOINT_BARE_PART = [
   // A host authority never starts right after `/` (that is a path segment, and
   // URL-like spans are already consumed by the alternative above).
@@ -1309,7 +1324,7 @@ export function redactLocalEndpointSpans(text: string, replacement: string): str
   return text.replace(ENDPOINT_RE, whole => {
     const { core, tail } = splitTrailingProse(whole);
     if (!core) return whole;
-    const isUrl = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|wss?|ftp):[/\\]|\/\/)/i.test(core);
+    const isUrl = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:https?|wss?|ftp|file):[/\\]|\/\/)/i.test(core);
     const local = isUrl ? isLocalAddressUrl(core) : bareEndpointIsLocal(core);
     return local ? `${replacement}${tail}` : whole;
   });
