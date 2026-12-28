@@ -86,7 +86,7 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { realpathSync, readlinkSync, readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, realpathSync, readlinkSync, readdirSync, readFileSync } from 'node:fs';
 import { join, basename, dirname } from 'node:path';
 import type { ProcSnapshot } from './worker-pool.js';
 import { listProcesses } from './worker-pool.js';
@@ -113,6 +113,13 @@ export interface SocketBinding {
   path: string;
 }
 
+/** Minimal lstat result needed to validate socket directory and file safety boundaries. */
+export interface SocketBoundaryStat {
+  isSymbolicLink(): boolean;
+  isDirectory(): boolean;
+  uid: number;
+}
+
 type SocketName = string | undefined;
 
 /** Result of a reachable-owner probe against one tmux socket. */
@@ -121,7 +128,7 @@ type OwnerProbe =
   | { kind: 'down' }
   | { kind: 'unknown' };
 
-interface ReaperSeam {
+export interface ReaperSeam {
   /** Live process table. Defaults to the shared {@link listProcesses}. */
   procs?: ProcSnapshot[];
   /** Pid → bound unix-socket pathnames. Defaults: /proc/net/unix, lsof. */
@@ -138,11 +145,20 @@ interface ReaperSeam {
   isAlive?: (pid: number) => boolean;
   /** Wait used by the post-SIGTERM bounded wait. Defaults to a synchronous sleep. */
   sleep?: (ms: number) => void;
+  /** Monotonic clock (ms) used to bound the post-SIGTERM wait and guard against clock rollback. Defaults to performance.now(). */
+  nowMs?: () => number;
   /** Second owner-pid probe for the TOCTOU guard. Tests inject it; defaults to a
    *  fresh `tmux display-message` probe on the same socket. */
   reProbeReachableServerPid?: (socketName: SocketName) => number | null;
   /** First owner-pid probe. Tests inject it; defaults to a live tmux probe. */
   probeReachableServerPid?: (socketName: SocketName) => number | null;
+  /**
+   * Final live identity re-verification immediately before SIGTERM. Returning
+   * false (or throwing) withholds the signal to prevent PID-reuse mis-kills.
+   * When omitted on the real production path (`procs` not injected), the reaper
+   * verifies live botmux argv and captured start-time ticks automatically.
+   */
+  verifyCandidateBeforeKill?: (pid: number) => boolean;
   /**
    * Per-socket reachable-owner probe for the orchestrator: 'reachable' carries
    * the pid; 'down' means tmux authoritatively answered "no server" (a bootstrap
@@ -158,27 +174,116 @@ interface ReaperSeam {
    *  tests so the recovery-before-bootstrap branch is exercisable without a
    *  real tmux server. */
   listeningServerPids?: (socketPath: string, platform: NodeJS.Platform) => number[] | null;
-  /** Process start-time order used by the recovery branch (defaults to procStartTicks). */
+  /** Process start-time order used by the recovery branch and pre-kill verification (defaults to procStartTicks). */
   startTicks?: (pid: number) => number | null;
   /**
-   * Live botmux-argv fingerprint for the SIGUSR1 recovery branch. Defaults to a
-   * fresh /proc (Linux) or ps (macOS) read per pid — NOT the startup `procs`
-   * snapshot, whose stale argv could be paired with a reused pid's new birth
-   * identity. Tests inject it to stay deterministic.
+   * Live botmux-argv fingerprint for the SIGUSR1 recovery branch and pre-kill
+   * verification. Defaults to a fresh /proc (Linux) or ps (macOS) read per pid
+   * — NOT the startup `procs` snapshot, whose stale argv could be paired with
+   * a reused pid's new birth identity. Tests inject it to stay deterministic.
    */
   isBotmuxListener?: (pid: number) => boolean;
   /** Socket-file presence check used by the recovery branch (defaults to lstatSync). */
   socketFilePresent?: () => boolean | null;
   /** SIGUSR1 send used by the recovery branch (defaults to process.kill). */
   recreateSocket?: (pid: number) => void;
+  /** Filesystem lstat seam for socket-directory / socket-path symlink & uid ownership checks. Defaults to lstatSync. */
+  lstat?: (path: string) => SocketBoundaryStat;
+  /** Filesystem realpath seam for resolving the socket root directory only. Defaults to realpathSync. */
+  realpath?: (path: string) => string;
   env?: NodeJS.ProcessEnv;
   uid?: number;
   platform?: NodeJS.Platform;
 }
 
-/** argv[0] of a process is the tmux binary. */
+const VALID_REAPER_SOCKET_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
+const BOTMUX_SESSION_NAME_RE = /^(?:bmx(?:-diag)?-[0-9a-f]{8}|bmx-reap-bootstrap-\d+)$/;
+const TMUX_GLOBAL_VALUE_FLAGS = new Set(['c', 'f', 'L', 'S', 'T']);
+const TMUX_GLOBAL_BOOL_FLAGS = new Set(['2', 'C', 'D', 'l', 'N', 'u', 'V', 'v']);
+const TMUX_NEW_SESSION_VALUE_FLAGS = new Set(['c', 'e', 'f', 'F', 'n', 's', 't', 'x', 'y']);
+const TMUX_NEW_SESSION_BOOL_FLAGS = new Set(['A', 'd', 'D', 'E', 'P', 'X']);
+const TMUX_FORMAT_VAR_RE = /^#\{[A-Za-z0-9_:]+\}$/;
+
+/**
+ * Strictly validate a target PID before signalling or recording it from kernel
+ * censuses: rejects 0 (current process group), negative PIDs (-1 = all user
+ * processes), PID 1 (init/launchd), non-integers, and our own PID.
+ */
+export function isValidTargetPid(pid: number): boolean {
+  return Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid;
+}
+
+/**
+ * Validate and normalize a tmux socket name for the reaper.
+ * - `undefined`, whitespace-only strings, and `'default'` normalize to
+ *   `undefined` (the default tmux server).
+ * - Other names must match `/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/` and must not
+ *   contain `..`, path separators, NUL/newline bytes, or leading `-` options.
+ * - Invalid names return `null` so callers fail closed and drop them.
+ */
+export function normalizeReaperSocketName(name: string | undefined): string | undefined | null {
+  if (name === undefined) return undefined;
+  if (typeof name !== 'string') return null;
+  if (/[\0\r\n]/.test(name)) return null;
+  const trimmed = name.trim();
+  if (!trimmed || trimmed === 'default') return undefined;
+  if (trimmed.includes('..') || !VALID_REAPER_SOCKET_NAME_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+/** argv[0] of a process is the tmux binary (tolerates leading whitespace from ps). */
 function isTmuxBinary(cmd: string): boolean {
-  return basename(cmd.split(/\s+/, 1)[0] ?? '') === 'tmux';
+  const trimmed = cmd.trimStart();
+  if (!trimmed) return false;
+  let end = 0;
+  while (end < trimmed.length && !/\s/.test(trimmed[end]!)) end += 1;
+  return basename(trimmed.slice(0, end)) === 'tmux';
+}
+
+/** Linear O(n) shell-quote-aware tokenizer for process command lines. */
+function tokenizeCommandLine(cmd: string): string[] {
+  const tokens: string[] = [];
+  const n = cmd.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && (cmd[i] === ' ' || cmd[i] === '\t' || cmd[i] === '\n' || cmd[i] === '\r' || cmd[i] === '\0')) {
+      i += 1;
+    }
+    if (i >= n) break;
+    let token = '';
+    let quote: '"' | "'" | null = null;
+    while (i < n) {
+      const ch = cmd[i]!;
+      if (quote !== null) {
+        if (ch === quote) {
+          quote = null;
+          i += 1;
+        } else if (quote === '"' && ch === '\\' && i + 1 < n) {
+          token += cmd[i + 1]!;
+          i += 2;
+        } else {
+          token += ch;
+          i += 1;
+        }
+      } else {
+        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\0') {
+          break;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+          i += 1;
+        } else if (ch === '\\' && i + 1 < n) {
+          token += cmd[i + 1]!;
+          i += 2;
+        } else {
+          token += ch;
+          i += 1;
+        }
+      }
+    }
+    tokens.push(token);
+  }
+  return tokens;
 }
 
 /**
@@ -192,65 +297,217 @@ function isTmuxBinary(cmd: string): boolean {
  * change the server argv), so without this alternative a server the reaper
  * booted would be unreapable after the next socket displacement.
  *
- * The fingerprint is socket-agnostic: it must match no matter which socket the
- * booting `new-session` targeted (default / `-L botmux` / a recorded name).
+ * The fingerprint is socket-agnostic and parsed with a linear O(n) option
+ * scanner that stops at `--` or the first positional shell-command argument so
+ * user commands or flag values mentioning `-s bmx-…` can never spoof ownership.
  */
 export function argvCarriesBotmuxSession(cmd: string): boolean {
-  // Require the `new-session` subcommand: a bare `-s` also belongs to grep,
-  // tmux's own `kill-session -s`, etc., which must not match.
-  return /(?:^|\s)new-session\b.*\s-s\s+(?:bmx(?:-diag)?-[0-9a-f]{8}|bmx-reap-bootstrap-\d+)(?:\s|$)/s.test(cmd);
+  const tokens = tokenizeCommandLine(cmd);
+  if (tokens.length === 0) return false;
+
+  // Locate the `new-session` subcommand after argv[0] and optional tmux global
+  // options, or directly at tokens[0] when a caller passes subcommand argv.
+  let i = 0;
+  if (tokens[0] !== 'new-session') {
+    i = 1;
+    while (i < tokens.length) {
+      const tok = tokens[i]!;
+      if (tok === 'new-session') break;
+      if (tok === '--' || !tok.startsWith('-') || tok.length === 1) return false;
+      for (let j = 1; j < tok.length; j += 1) {
+        const flag = tok[j]!;
+        if (TMUX_GLOBAL_VALUE_FLAGS.has(flag)) {
+          if (j === tok.length - 1) {
+            i += 1;
+            if (i >= tokens.length) return false;
+          }
+          break;
+        }
+        if (!TMUX_GLOBAL_BOOL_FLAGS.has(flag)) return false;
+      }
+      i += 1;
+    }
+  }
+  if (i >= tokens.length || tokens[i] !== 'new-session') return false;
+  i += 1;
+
+  let sessionName: string | null = null;
+  while (i < tokens.length) {
+    const tok = tokens[i]!;
+    if (tok === '--') break;
+    if (!tok.startsWith('-') || tok.length === 1 || tok.startsWith('--')) break;
+
+    let unknownFlag = false;
+    for (let j = 1; j < tok.length; j += 1) {
+      const flag = tok[j]!;
+      if (TMUX_NEW_SESSION_VALUE_FLAGS.has(flag)) {
+        let value: string;
+        if (j < tok.length - 1) {
+          value = tok.slice(j + 1);
+        } else {
+          i += 1;
+          if (i >= tokens.length) return false;
+          value = tokens[i]!;
+        }
+        if (flag === 's') {
+          if (sessionName !== null) return false;
+          sessionName = value;
+        } else if (flag === 'F' && j === tok.length - 1) {
+          // Flattened /proc/<pid>/cmdline or ps output splits multi-field
+          // `-F "#{pid} #{session_id} ..."` into adjacent `#{...}` tokens.
+          while (i + 1 < tokens.length && TMUX_FORMAT_VAR_RE.test(tokens[i + 1]!)) {
+            i += 1;
+          }
+        }
+        break;
+      }
+      if (!TMUX_NEW_SESSION_BOOL_FLAGS.has(flag)) {
+        unknownFlag = true;
+        break;
+      }
+    }
+    if (unknownFlag) break;
+    i += 1;
+  }
+
+  return sessionName !== null && BOTMUX_SESSION_NAME_RE.test(sessionName);
 }
 
 /** Filesystem pathname of a tmux server socket (undefined name = default).
  *  The root follows tmux's own resolution (a $TMUX_TMPDIR that is not an
  *  existing directory falls back to /tmp) so the reaper looks at the socket
- *  the server really listens on. */
+ *  the server really listens on. Invalid socket names are rejected. */
 export function defaultSocketPath(
   env: NodeJS.ProcessEnv,
   uid: number,
   socketName?: string,
 ): string {
-  return tmuxSocketPathIn(resolveTmuxSocketRoot(env), uid, socketName);
+  const normalized = normalizeReaperSocketName(socketName);
+  if (normalized === null) {
+    throw new Error(`invalid tmux socket name: ${JSON.stringify(socketName)}`);
+  }
+  return tmuxSocketPathIn(resolveTmuxSocketRoot(env), uid, normalized);
 }
 
 /**
- * Every pathname a listener on `socketPath` might be reported under. macOS
- * /tmp is a symlink to /private/tmp: tmux's bind(2) resolves it, so lsof
- * reports the REAL path. realpath on the socket FILE itself fails with
- * EOPNOTSUPP on macOS (it is not a regular file), so the parent DIRECTORY is
- * canonicalized. On Linux /tmp is real and the two spellings coincide.
+ * Every pathname a listener on `socketPath` (`<root>/tmux-<uid>/<name>`) might
+ * be reported under. Only the `socketRoot` layer is canonicalized via
+ * `realpath`:
+ *   • never follows a symlink at `tmux-<uid>` (prevents symlink hijacking into
+ *     another user's or foreign directory);
+ *   • still resolves `/tmp` → `/private/tmp` on macOS even when `tmux-<uid>`
+ *     itself was cleaned (ENOENT), preventing missed orphan matches.
  */
-function socketPathSpellings(socketPath: string): Set<string> {
+export function socketPathSpellings(
+  socketPath: string,
+  resolveRealpath: (path: string) => string = realpathSync,
+): Set<string> {
+  const out = new Set<string>([socketPath]);
+  const socketDir = dirname(socketPath);
+  const socketRoot = dirname(socketDir);
+  const uidDirName = basename(socketDir);
+  const sockBase = basename(socketPath);
   try {
-    const real = join(realpathSync(dirname(socketPath)), basename(socketPath));
-    return new Set([socketPath, real]);
+    const realRoot = resolveRealpath(socketRoot);
+    out.add(join(realRoot, uidDirName, sockBase));
   } catch {
-    return new Set([socketPath]);
+    // Keep original spelling when root cannot be resolved.
   }
+  return out;
+}
+
+/**
+ * Validate that `<root>/tmux-<uid>` and `<root>/tmux-<uid>/<name>` are safe to
+ * operate on: if the per-uid directory exists it must be a real directory
+ * (not a symlink) owned by `expectedUid`; if the socket path exists it must
+ * not be a symlink and must be owned by `expectedUid`. Missing paths (ENOENT)
+ * are allowed so normal ENOENT recovery and synthetic unit tests proceed.
+ */
+function verifySocketBoundary(
+  socketPath: string,
+  expectedUid: number,
+  lstat: (path: string) => SocketBoundaryStat,
+): { ok: true } | { ok: false; reason: string } {
+  const socketDir = dirname(socketPath);
+  let dirExists = false;
+  try {
+    const dirStat = lstat(socketDir);
+    if (dirStat.isSymbolicLink()) {
+      return { ok: false, reason: `socket directory ${socketDir} is a symlink` };
+    }
+    if (!dirStat.isDirectory()) {
+      return { ok: false, reason: `socket directory ${socketDir} is not a directory` };
+    }
+    if (dirStat.uid !== expectedUid) {
+      return { ok: false, reason: `socket directory ${socketDir} uid ${dirStat.uid} does not match expected uid ${expectedUid}` };
+    }
+    dirExists = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      return { ok: false, reason: `failed to lstat socket directory ${socketDir}: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  if (dirExists) {
+    try {
+      const sockStat = lstat(socketPath);
+      if (sockStat.isSymbolicLink()) {
+        return { ok: false, reason: `socket path ${socketPath} is a symlink` };
+      }
+      if (sockStat.uid !== expectedUid) {
+        return { ok: false, reason: `socket path ${socketPath} uid ${sockStat.uid} does not match expected uid ${expectedUid}` };
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        return { ok: false, reason: `failed to lstat socket path ${socketPath}: ${err instanceof Error ? err.message : String(err)}` };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+const PROC_NET_UNIX_ROW_RE = /^\s*(\S+)\s+(\S+)\s+(\S+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+(\d+)[ \t]+(.+)$/;
+
+/**
+ * Parse Linux `/proc/net/unix` and return `inode -> absolute socket path` for
+ * LISTENING `SOCK_STREAM` sockets only (`Type === 0001`, `Flags === 00010000`,
+ * `St === 01`). Preserves spaces in socket paths and strips trailing `\r`.
+ */
+export function parseProcNetUnixListeningInodes(content: string): Map<string, string> {
+  const inodeToPath = new Map<string, string>();
+  for (const rawLine of content.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    const match = PROC_NET_UNIX_ROW_RE.exec(line);
+    if (!match) continue;
+    const flags = match[4]!.toUpperCase();
+    const type = match[5]!;
+    const state = match[6]!;
+    const inode = match[7]!;
+    const path = match[8]!;
+    if (type !== '0001' || flags !== '00010000' || state !== '01') continue;
+    if (!path.startsWith('/')) continue;
+    inodeToPath.set(inode, path);
+  }
+  return inodeToPath;
 }
 
 /**
  * Linux: map pids to unix socket PATHNAMES they LISTEN on, via
  * /proc/net/unix (inode → pathname) + /proc/<pid>/fd/* (pid → inode).
- * Connected client endpoints have an empty Path column and never appear.
- * A listener whose socket file was unlinked KEEPS its original bound pathname
- * in /proc/net/unix (no "(deleted)" suffix on this kernel family) — this is
- * what makes a displaced server visible to the census at all.
+ * Only LISTENING SOCK_STREAM sockets are included; connected client endpoints
+ * are filtered out. A listener whose socket file was unlinked KEEPS its
+ * original bound pathname in /proc/net/unix — this is what makes a displaced
+ * server visible to the census at all.
  */
 function linuxSocketBindings(): SocketBinding[] {
-  const rows = readFileSync('/proc/net/unix', 'utf8').split('\n').slice(1);
-  const inodeToPath = new Map<string, string>();
-  for (const line of rows) {
-    const cols = line.trimStart().split(/\s+/);
-    // Num RefCount Protocol Flags Type St Inode Path
-    const path = cols[7];
-    const inode = cols[6];
-    if (path && inode) inodeToPath.set(inode, path);
-  }
+  const inodeToPath = parseProcNetUnixListeningInodes(readFileSync('/proc/net/unix', 'utf8'));
+  if (inodeToPath.size === 0) return [];
   const bindings: SocketBinding[] = [];
   for (const entry of readdirSync('/proc')) {
     if (!/^\d+$/.test(entry)) continue;
     const pid = Number(entry);
+    if (!isValidTargetPid(pid)) continue;
     let fds: string[];
     try { fds = readdirSync(`/proc/${entry}/fd`); } catch { continue; }
     for (const fd of fds) {
@@ -258,7 +515,7 @@ function linuxSocketBindings(): SocketBinding[] {
       try { target = readlinkSync(`/proc/${entry}/fd/${fd}`); } catch { continue; }
       const m = /^socket:\[(\d+)\]$/.exec(target);
       if (!m) continue;
-      const path = inodeToPath.get(m[1]);
+      const path = inodeToPath.get(m[1]!);
       if (path) bindings.push({ pid, path });
     }
   }
@@ -269,15 +526,23 @@ function linuxSocketBindings(): SocketBinding[] {
  * macOS / other Unix: parse one `lsof -U -F pcn` dump. Records are `p<pid>`
  * then per-open-file lines (`f…`, `t…`, `n<name>`). A bound unix server
  * socket renders its absolute pathname; a connected client end renders
- * `->0x…`, which is filtered out. After unlink the listener KEEPS its
- * original bound pathname (verified on macOS 15 / tmux 3.6a).
+ * `->0x…`, which is filtered out. Malformed or non-target PID records reset
+ * the active PID to `null` so no subsequent `n` lines can inherit a stale or
+ * invalid PID (such as 0, -1, 1, or process.pid).
  */
 export function parseLsofSocketBindings(stdout: string): SocketBinding[] {
   const bindings: SocketBinding[] = [];
   let pid: number | null = null;
-  for (const line of stdout.split('\n')) {
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
     if (line.startsWith('p')) {
-      pid = Number(line.slice(1));
+      const pidText = line.slice(1);
+      if (/^\d+$/.test(pidText)) {
+        const parsed = Number(pidText);
+        pid = isValidTargetPid(parsed) ? parsed : null;
+      } else {
+        pid = null;
+      }
     } else if (line.startsWith('n') && pid !== null) {
       const path = line.slice(1);
       if (path.startsWith('/')) bindings.push({ pid, path });
@@ -286,12 +551,24 @@ export function parseLsofSocketBindings(stdout: string): SocketBinding[] {
   return bindings;
 }
 
+const MAC_LSOF_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
 function macSocketBindings(): SocketBinding[] {
   // lsof ships at /usr/sbin on macOS and is not present in some minimal Linux
   // images; it is only invoked on darwin here. Bound the call so a wedged
   // lsof can never block daemon startup (fail closed → reap nothing).
-  const r = spawnSync('lsof', ['-U', '-F', 'pcn'], { encoding: 'utf8', timeout: 10_000 });
-  if (r.status !== 0 || !r.stdout) return [];
+  const r = spawnSync('lsof', ['-U', '-F', 'pcn'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+    maxBuffer: MAC_LSOF_MAX_BUFFER_BYTES,
+  });
+  if (r.error || r.status !== 0 || !r.stdout) {
+    const detail = r.error
+      ? r.error.message
+      : `status=${String(r.status)} signal=${String(r.signal)}`;
+    logger.warn(`[tmux-reaper] lsof socket census failed, skipping reap: ${detail}`);
+    return [];
+  }
   return parseLsofSocketBindings(r.stdout);
 }
 
@@ -353,7 +630,7 @@ function probeOwnerOnSocket(socketName: SocketName): OwnerProbe {
       timeout: 3000,
     });
     const pid = Number(out.trim());
-    return Number.isInteger(pid) && pid > 0 ? { kind: 'reachable', pid } : { kind: 'unknown' };
+    return isValidTargetPid(pid) ? { kind: 'reachable', pid } : { kind: 'unknown' };
   } catch (e: unknown) {
     return classifyReaperOwnerProbeError(e);
   }
@@ -412,6 +689,67 @@ function removeBootstrap(socketName: SocketName, sessionName: string): void {
  */
 const SERVER_EXIT_WAIT_TIMEOUT_MS = 3000;
 const SERVER_EXIT_WAIT_POLL_MS = 100;
+const SERVER_EXIT_WAIT_TOTAL_BUDGET_MS = 10_000;
+
+/**
+ * Build a live pre-kill identity verifier from start-time ticks captured when
+ * the process table was snapshotted. Verifies both that the PID still carries a
+ * live botmux argv and that its process start identity has not changed (blocking
+ * PID-reuse mis-kills).
+ */
+export function createLiveCandidateVerifier(
+  snapshotStartTicks: ReadonlyMap<number, number | null>,
+  isBotmuxListener: (pid: number) => boolean,
+  startTicks: (pid: number) => number | null,
+): (pid: number) => boolean {
+  return (pid: number): boolean => {
+    if (!isValidTargetPid(pid)) return false;
+    const expectedTicks = snapshotStartTicks.get(pid);
+    if (expectedTicks === undefined || expectedTicks === null || !Number.isFinite(expectedTicks)) {
+      return false;
+    }
+    if (!isBotmuxListener(pid)) return false;
+    const currentTicks = startTicks(pid);
+    return currentTicks !== null && Number.isFinite(currentTicks) && currentTicks === expectedTicks;
+  };
+}
+
+function buildProductionCandidateVerifier(
+  procs: ProcSnapshot[],
+  platform: NodeJS.Platform,
+  opts: Pick<ReaperSeam, 'startTicks' | 'isBotmuxListener'>,
+): (pid: number) => boolean {
+  const startTicksFn = opts.startTicks ?? ((pid: number) => procStartTicks(pid, platform));
+  const isBotmuxFn = opts.isBotmuxListener ?? ((pid: number) => procIsBotmuxListener(pid, platform));
+  const snapshotStartTicks = new Map<number, number | null>();
+  for (const proc of procs) {
+    if (!isValidTargetPid(proc.pid)) continue;
+    if (!isTmuxBinary(proc.cmd) || !argvCarriesBotmuxSession(proc.cmd)) continue;
+    try {
+      snapshotStartTicks.set(proc.pid, startTicksFn(proc.pid));
+    } catch {
+      snapshotStartTicks.set(proc.pid, null);
+    }
+  }
+  return createLiveCandidateVerifier(snapshotStartTicks, isBotmuxFn, startTicksFn);
+}
+
+function safeNowMs(nowMs: () => number): number {
+  try {
+    return nowMs();
+  } catch {
+    return Number.NaN;
+  }
+}
+
+function safeReProbe(reProbe: () => number | null, socketName: SocketName): number | null {
+  try {
+    return reProbe();
+  } catch (err) {
+    logger.warn(`[tmux-reaper] owner re-probe failed on ${socketName ?? 'default'}: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
 
 /**
  * Core single-socket reap: given the reachable owner pid, terminate every
@@ -428,39 +766,75 @@ function reapSocketOrphans(opts: {
   kill: (pid: number, signal: NodeJS.Signals) => void;
   isAlive: (pid: number) => boolean;
   sleep: (ms: number) => void;
+  nowMs: () => number;
+  waitBudget: { usedMs: number };
   reProbe: () => number | null;
+  verifyCandidateBeforeKill?: (pid: number) => boolean;
   socketPathForLog: string;
 }): number {
-  const { socketName, liveOwnerPid, socketPaths, bindings, procs, socketPathForLog } = opts;
-  const procByPid = new Map(procs.map(p => [p.pid, p]));
+  const { socketName, liveOwnerPid, socketPaths, bindings, procs, socketPathForLog, waitBudget } = opts;
+  if (!isValidTargetPid(liveOwnerPid)) return 0;
 
-  const candidatePids = new Set<number>();
+  const procByPid = new Map<number, ProcSnapshot>();
+  for (const p of procs) {
+    if (isValidTargetPid(p.pid)) procByPid.set(p.pid, p);
+  }
+
+  const candidatePids: number[] = [];
+  const seenCandidates = new Set<number>();
   for (const b of bindings) {
     if (!socketPaths.has(b.path)) continue;
+    if (!isValidTargetPid(b.pid)) continue;
     if (b.pid === liveOwnerPid) continue;
+    if (seenCandidates.has(b.pid)) continue;
     const proc = procByPid.get(b.pid);
-    if (proc && isTmuxBinary(proc.cmd)) candidatePids.add(b.pid);
+    if (proc && isTmuxBinary(proc.cmd) && argvCarriesBotmuxSession(proc.cmd)) {
+      seenCandidates.add(b.pid);
+      candidatePids.push(b.pid);
+    }
   }
-  if (candidatePids.size === 0) return 0;
+  if (candidatePids.length === 0) return 0;
 
   // TOCTOU guard: the reachable owner could have died (and a fresh server
   // rebound) between the pid probe and the socket census. If its identity
   // changed, the candidates are no longer trustworthy — leave everything for
   // the next startup rather than risk a wrong kill.
-  const ownerNow = opts.reProbe();
+  const ownerNow = safeReProbe(opts.reProbe, socketName);
   if (ownerNow !== liveOwnerPid) {
     logger.warn(`[tmux-reaper] reachable server changed during reap on ${socketName ?? 'default'} (${liveOwnerPid} → ${ownerNow}); skipping this pass`);
     return 0;
   }
 
   let reaped = 0;
-  for (const pid of candidatePids) {
-    const proc = procByPid.get(pid)!;
+  for (let idx = 0; idx < candidatePids.length; idx += 1) {
+    const pid = candidatePids[idx]!;
+    if (!isValidTargetPid(pid)) continue;
 
-    // Botmux fingerprint: the server's booting argv. A user-booted server that
-    // later hosts attached bmx panes is deliberately NOT fingerprinted —
-    // killing it on a shared socket would kill the user's sessions too.
-    if (!argvCarriesBotmuxSession(proc.cmd)) continue;
+    // Multi-candidate TOCTOU guard: after the first candidate (especially after
+    // a post-SIGTERM teardown wait), re-verify that the reachable owner has not
+    // changed or switched to this candidate before signalling.
+    if (idx > 0) {
+      const currentOwner = safeReProbe(opts.reProbe, socketName);
+      if (currentOwner !== liveOwnerPid || pid === currentOwner) {
+        logger.warn(`[tmux-reaper] reachable server changed during multi-candidate reap on ${socketName ?? 'default'} (${liveOwnerPid} → ${currentOwner}); aborting remaining candidates`);
+        break;
+      }
+    }
+
+    // Live identity re-verification right before SIGTERM to block PID-reuse mis-kills.
+    if (opts.verifyCandidateBeforeKill) {
+      let verified = false;
+      try {
+        verified = Boolean(opts.verifyCandidateBeforeKill(pid));
+      } catch (err) {
+        logger.warn(`[tmux-reaper] pre-kill identity verification failed for pid=${pid}: ${err instanceof Error ? err.message : String(err)}`);
+        verified = false;
+      }
+      if (!verified) {
+        logger.warn(`[tmux-reaper] skipping SIGTERM for pid=${pid} on ${socketName ?? 'default'}: live identity verification failed`);
+        continue;
+      }
+    }
 
     let signaled: 'term' | 'esrch' | 'error' = 'term';
     try {
@@ -487,16 +861,48 @@ function reapSocketOrphans(opts: {
     // Bounded wait for the orderly teardown before restore cold-resumes managed
     // CLIs (a pane ignoring SIGHUP can survive its server, in which case the
     // lock is not released here; recovery's session-scope teardown is the
-    // independent backstop).
-    let alive = opts.isAlive(pid);
+    // independent backstop). Protected by monotonic clock clamping and both a
+    // per-candidate timeout and a pass-wide total wait budget.
+    const probeAlive = (): { alive: boolean; errored: boolean } => {
+      try {
+        return { alive: Boolean(opts.isAlive(pid)), errored: false };
+      } catch (err) {
+        logger.warn(`[tmux-reaper] liveness probe failed for pid=${pid}; treating as alive (fail-closed): ${err instanceof Error ? err.message : String(err)}`);
+        return { alive: true, errored: true };
+      }
+    };
+
+    let check = probeAlive();
     let waited = 0;
-    while (alive && waited < SERVER_EXIT_WAIT_TIMEOUT_MS) {
-      opts.sleep(SERVER_EXIT_WAIT_POLL_MS);
-      waited += SERVER_EXIT_WAIT_POLL_MS;
-      alive = opts.isAlive(pid);
+    while (
+      check.alive
+      && !check.errored
+      && waited < SERVER_EXIT_WAIT_TIMEOUT_MS
+      && waitBudget.usedMs < SERVER_EXIT_WAIT_TOTAL_BUDGET_MS
+    ) {
+      const remainingCandidate = SERVER_EXIT_WAIT_TIMEOUT_MS - waited;
+      const remainingTotal = SERVER_EXIT_WAIT_TOTAL_BUDGET_MS - waitBudget.usedMs;
+      const stepMs = Math.min(SERVER_EXIT_WAIT_POLL_MS, remainingCandidate, remainingTotal);
+      if (stepMs <= 0) break;
+
+      const before = safeNowMs(opts.nowMs);
+      try {
+        opts.sleep(stepMs);
+      } catch (err) {
+        logger.warn(`[tmux-reaper] sleep failed while waiting for pid=${pid} exit: ${err instanceof Error ? err.message : String(err)}`);
+        break;
+      }
+      const after = safeNowMs(opts.nowMs);
+      const clockDelta = Number.isFinite(before) && Number.isFinite(after)
+        ? Math.max(0, after - before)
+        : 0;
+      const elapsed = Math.max(stepMs, clockDelta);
+      waited += elapsed;
+      waitBudget.usedMs += elapsed;
+      check = probeAlive();
     }
-    if (alive) {
-      logger.warn(`[tmux-reaper] orphaned tmux server pid=${pid} still alive ${SERVER_EXIT_WAIT_TIMEOUT_MS}ms after SIGTERM; leaving it for this pass (restore may contend on its CLI locks; session-scope teardown is the backstop)`);
+    if (check.alive) {
+      logger.warn(`[tmux-reaper] orphaned tmux server pid=${pid} still alive after bounded post-SIGTERM wait; leaving it for this pass (restore may contend on its CLI locks; session-scope teardown is the backstop)`);
       continue;
     }
     reaped += 1;
@@ -518,36 +924,62 @@ export function reapOrphanTmuxServers(opts: ReaperSeam = {}): number {
   const uid = opts.uid ?? (typeof process.getuid === 'function' ? process.getuid() : -1);
   if (uid < 0) return 0;
 
-  const liveOwnerPid = opts.reachableServerPid !== undefined
-    ? opts.reachableServerPid
-    : (opts.probeReachableServerPid ?? reachableTmuxServerPid)(undefined);
-  if (liveOwnerPid === null || liveOwnerPid === undefined) return 0;
+  try {
+    const socketRoot = resolveTmuxSocketRoot(env);
+    const socketPath = tmuxSocketPathIn(socketRoot, uid, undefined);
+    const expectedDir = join(socketRoot, `tmux-${uid}`);
+    if (dirname(socketPath) !== expectedDir || basename(socketPath) !== 'default') {
+      logger.warn(`[tmux-reaper] default socket path ${socketPath} escaped expected boundary ${expectedDir}; skipping reap`);
+      return 0;
+    }
 
-  const socketPath = defaultSocketPath(env, uid, undefined);
-  const bindings = opts.socketBindings ?? defaultSocketBindings(platform);
-  if (bindings.length === 0) return 0;
-  const procs = opts.procs ?? listProcesses();
-  const kill = opts.kill ?? ((pid, signal) => { process.kill(pid, signal); });
-  const isAlive = opts.isAlive ?? defaultIsAlive;
-  const sleep = opts.sleep ?? defaultSleep;
+    const lstat = opts.lstat ?? lstatSync;
+    const boundary = verifySocketBoundary(socketPath, uid, lstat);
+    if (!boundary.ok) {
+      logger.warn(`[tmux-reaper] ${boundary.reason}; skipping reap`);
+      return 0;
+    }
 
-  return reapSocketOrphans({
-    socketName: undefined,
-    liveOwnerPid,
-    socketPaths: socketPathSpellings(socketPath),
-    bindings,
-    procs,
-    kill,
-    isAlive,
-    sleep,
-    socketPathForLog: socketPath,
-    reProbe: () => {
-      if (opts.reachableServerPid === undefined || opts.reProbeReachableServerPid !== undefined) {
-        return (opts.reProbeReachableServerPid ?? reachableTmuxServerPid)(undefined);
-      }
-      return liveOwnerPid;
-    },
-  });
+    const liveOwnerPid = opts.reachableServerPid !== undefined
+      ? opts.reachableServerPid
+      : (opts.probeReachableServerPid ?? reachableTmuxServerPid)(undefined);
+    if (liveOwnerPid === null || liveOwnerPid === undefined || !isValidTargetPid(liveOwnerPid)) return 0;
+
+    const bindings = opts.socketBindings ?? defaultSocketBindings(platform);
+    if (bindings.length === 0) return 0;
+    const procs = opts.procs ?? listProcesses();
+    const kill = opts.kill ?? ((pid, signal) => { process.kill(pid, signal); });
+    const isAlive = opts.isAlive ?? defaultIsAlive;
+    const sleep = opts.sleep ?? defaultSleep;
+    const nowMs = opts.nowMs ?? defaultNowMs;
+    const realpath = opts.realpath ?? realpathSync;
+    const verifyCandidateBeforeKill = opts.verifyCandidateBeforeKill
+      ?? (opts.procs === undefined ? buildProductionCandidateVerifier(procs, platform, opts) : undefined);
+
+    return reapSocketOrphans({
+      socketName: undefined,
+      liveOwnerPid,
+      socketPaths: socketPathSpellings(socketPath, realpath),
+      bindings,
+      procs,
+      kill,
+      isAlive,
+      sleep,
+      nowMs,
+      waitBudget: { usedMs: 0 },
+      verifyCandidateBeforeKill,
+      socketPathForLog: socketPath,
+      reProbe: () => {
+        if (opts.reachableServerPid === undefined || opts.reProbeReachableServerPid !== undefined) {
+          return (opts.reProbeReachableServerPid ?? reachableTmuxServerPid)(undefined);
+        }
+        return liveOwnerPid;
+      },
+    });
+  } catch (err) {
+    logger.warn(`[tmux-reaper] single-socket reap failed; skipping to protect daemon startup: ${err instanceof Error ? err.message : String(err)}`);
+    return 0;
+  }
 }
 
 function defaultIsAlive(pid: number): boolean {
@@ -562,20 +994,42 @@ function defaultSleep(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+function defaultNowMs(): number {
+  return performance.now();
+}
+
+function normalizeAndDedupeSocketNames(
+  names: Iterable<string | undefined>,
+  sourceLabel: string,
+): Array<string | undefined> {
+  const out: Array<string | undefined> = [];
+  for (const raw of names) {
+    const normalized = normalizeReaperSocketName(raw);
+    if (normalized === null) {
+      logger.warn(`[tmux-reaper] ignoring invalid socket name from ${sourceLabel}: ${JSON.stringify(raw)}`);
+      continue;
+    }
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
 /**
  * Sockets the daemon walks at startup: every socket a persisted ACTIVE tmux
  * session is frozen to, plus the default socket (legacy / #2107-prior records
  * and /adopt) and the current preferred managed socket (new sessions).
+ * Normalizes blank/`'default'` to `undefined`, drops invalid names, and dedupes.
  */
 export function reaperCandidateSocketNames(
   recordedSocketNames: Iterable<string | undefined>,
   env: NodeJS.ProcessEnv = process.env,
 ): Array<string | undefined> {
-  const out: Array<string | undefined> = [];
-  const push = (name: string | undefined) => { if (!out.includes(name)) out.push(name); };
-  for (const name of recordedSocketNames) push(name);
-  for (const name of managedTmuxCandidateSockets(undefined, preferredManagedTmuxSocket(env))) push(name);
-  return out;
+  const combined: Array<string | undefined> = [];
+  for (const name of recordedSocketNames) combined.push(name);
+  for (const name of managedTmuxCandidateSockets(undefined, preferredManagedTmuxSocket(env))) {
+    combined.push(name);
+  }
+  return normalizeAndDedupeSocketNames(combined, 'candidate-list');
 }
 
 /**
@@ -583,15 +1037,16 @@ export function reaperCandidateSocketNames(
  *
  * For each candidate socket (default + dedicated + any per-session frozen
  * name):
- *   1. kernel census of listeners bound to its pathname — NONE ⇒ skip without
+ *   1. normalize & validate socket name + directory/symlink boundary;
+ *   2. kernel census of listeners bound to its pathname — NONE ⇒ skip without
  *      probing or booting anything (census-first, no shared-server churn);
- *   2. probe the reachable owner (`tmux -L <name> display-message`);
+ *   3. probe the reachable owner (`tmux -L <name> display-message`);
  *      • reachable → reap displaced listeners against it;
  *      • tmux-authoritative "down" WITH a listener present ⇒ a displaced,
- *        unreachable server exists: boot a disposable per-pid-named bootstrap
- *        session to pin a fresh reachable owner (a bare `tmux start-server`
- *        cannot pin: exit-empty=on kills it on client disconnect), re-probe,
- *        reap, then remove the bootstrap;
+ *        unreachable server exists: attempt non-forking SIGUSR1 recovery when
+ *        generation order is provable, else fail closed on census/ordering
+ *        uncertainty, and only fall back to a disposable bootstrap session
+ *        when no recoverable generation remains (or SIGUSR1 leaves it down);
  *      • unknown (timeout / spawn failure) ⇒ skip this socket.
  *
  * `socketNames` defaults to the production candidate set; tests inject a seam
@@ -607,16 +1062,32 @@ export function ensureServerThenReapOrphanTmuxServers(
   const uid = opts.uid ?? (typeof process.getuid === 'function' ? process.getuid() : -1);
   if (uid < 0) return 0;
 
-  const socketNames = opts.socketNames
-    ?? reaperCandidateSocketNames([], env);
-  const bindings = opts.socketBindings ?? defaultSocketBindings(platform);
-  const procs = opts.procs ?? listProcesses();
+  let socketNames: Array<string | undefined>;
+  let bindings: SocketBinding[];
+  let procs: ProcSnapshot[];
+  try {
+    socketNames = opts.socketNames !== undefined
+      ? normalizeAndDedupeSocketNames(opts.socketNames, 'socketNames')
+      : reaperCandidateSocketNames([], env);
+    bindings = opts.socketBindings ?? defaultSocketBindings(platform);
+    procs = opts.procs ?? listProcesses();
+  } catch (err) {
+    logger.warn(`[tmux-reaper] startup census/process snapshot failed; skipping reap to protect daemon startup: ${err instanceof Error ? err.message : String(err)}`);
+    return 0;
+  }
+
   const probeOwner = opts.probeOwner ?? probeOwnerOnSocket;
   const bootstrap = opts.bootstrap ?? bootstrapOwner;
   const cleanupBootstrap = opts.cleanupBootstrap ?? removeBootstrap;
   const kill = opts.kill ?? ((pid, signal) => { process.kill(pid, signal); });
   const isAlive = opts.isAlive ?? defaultIsAlive;
   const sleep = opts.sleep ?? defaultSleep;
+  const nowMs = opts.nowMs ?? defaultNowMs;
+  const lstat = opts.lstat ?? lstatSync;
+  const realpath = opts.realpath ?? realpathSync;
+  const verifyCandidateBeforeKill = opts.verifyCandidateBeforeKill
+    ?? (opts.procs === undefined ? buildProductionCandidateVerifier(procs, platform, opts) : undefined);
+  const waitBudget = { usedMs: 0 };
 
   let total = 0;
   for (const socketName of socketNames) {
@@ -625,10 +1096,34 @@ export function ensureServerThenReapOrphanTmuxServers(
     // a seam/probe throw) must be contained here and move to the next socket,
     // never escape to the daemon's top-level catch and exit the process.
     let bootstrappedSession: string | null = null;
+    const cleanupBootstrapOnce = (): void => {
+      const session = bootstrappedSession;
+      if (!session) return;
+      bootstrappedSession = null;
+      try {
+        cleanupBootstrap(socketName, session);
+      } catch (cleanupErr) {
+        logger.warn(`[tmux-reaper] bootstrap cleanup failed on ${socketName ?? 'default'}: ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
+      }
+    };
+
     try {
-      const socketPath = defaultSocketPath(env, uid, socketName);
-      const socketPaths = socketPathSpellings(socketPath);
-      const listeners = bindings.filter(b => socketPaths.has(b.path));
+      const socketRoot = resolveTmuxSocketRoot(env);
+      const socketPath = tmuxSocketPathIn(socketRoot, uid, socketName);
+      const expectedDir = join(socketRoot, `tmux-${uid}`);
+      if (dirname(socketPath) !== expectedDir || basename(socketPath) !== (socketName ?? 'default')) {
+        logger.warn(`[tmux-reaper] socket path ${socketPath} escaped expected boundary ${expectedDir}; skipping this socket`);
+        continue;
+      }
+
+      const boundary = verifySocketBoundary(socketPath, uid, lstat);
+      if (!boundary.ok) {
+        logger.warn(`[tmux-reaper] ${boundary.reason}; skipping this socket`);
+        continue;
+      }
+
+      const socketPaths = socketPathSpellings(socketPath, realpath);
+      const listeners = bindings.filter(b => socketPaths.has(b.path) && isValidTargetPid(b.pid));
 
       // Census-first: nothing bound on this pathname ⇒ no server to identify and
       // no orphan to reap. Never boot a server here — on the default socket that
@@ -653,10 +1148,22 @@ export function ensureServerThenReapOrphanTmuxServers(
         // older displaced generations are reaped below against the recovered
         // owner.
         if (platform === 'linux' || platform === 'darwin') {
-          const censusPids = opts.listeningServerPids
+          const rawCensusPids = opts.listeningServerPids
             ?? (opts.socketBindings !== undefined ? () => listeners.map(b => b.pid) : listeningServersOnPath);
+          const normalizedCensusPids = (path: string, plat: NodeJS.Platform): number[] | null => {
+            const raw = rawCensusPids(path, plat);
+            if (raw === null) return null;
+            return [...new Set(raw.filter(isValidTargetPid))];
+          };
           const startTicks = opts.startTicks ?? ((pid: number) => procStartTicks(pid, platform));
-          const liveListeners = censusPids(socketPath, platform) ?? [];
+          const liveListeners = normalizedCensusPids(socketPath, platform);
+          // Census failure (`null`) must fail closed and skip this socket — never
+          // collapse `null` to `[]` and fall into the destructive bootstrap + reap
+          // fallback against live servers.
+          if (liveListeners === null) {
+            logger.warn(`[tmux-reaper] live listener census unreadable on ${socketName ?? 'default'}; skipping this socket (fail-closed)`);
+            continue;
+          }
           // Fingerprint the CURRENT process on every recovery check. The
           // `procs` snapshot above is taken once before the socket loop; a pid
           // reused by a non-botmux listener after that snapshot would otherwise
@@ -666,12 +1173,12 @@ export function ensureServerThenReapOrphanTmuxServers(
             ?? ((pid: number) => procIsBotmuxListener(pid, platform));
           // Darwin cannot order generations by wall-clock birth ids, and a
           // fingerprint read failure is collapsed to false by the boolean
-          // reader, so with more than one RAW listener the generation-uniqueness
-          // proof is unavailable (one candidate may be an unreadable newer
-          // generation). Skip the whole socket this pass — no SIGUSR1, no
-          // bootstrap, no reap — rather than recover the wrong generation and
-          // let the orphan path SIGTERM the newer one. The worker boot gate
-          // independently fails closed to its bounded wait.
+          // reader, so with more than one RAW listener (after PID dedup) the
+          // generation-uniqueness proof is unavailable (one candidate may be an
+          // unreadable newer generation). Skip the whole socket this pass — no
+          // SIGUSR1, no bootstrap, no reap — rather than recover the wrong
+          // generation and let the orphan path SIGTERM the newer one. The
+          // worker boot gate independently fails closed to its bounded wait.
           if (platform === 'darwin' && liveListeners.length !== 1) {
             logger.warn(`[tmux-reaper] Darwin socket ${socketName ?? 'default'} census reports ${liveListeners.length} listener(s); generation uniqueness cannot be proven (wall-clock birth ids or unreadable fingerprint); skipping this socket this pass`);
             continue;
@@ -679,10 +1186,22 @@ export function ensureServerThenReapOrphanTmuxServers(
           const recoverPid = newestBotmuxListener(liveListeners, isBotmux, startTicks, {
             requireUnique: platform === 'darwin',
           });
+          if (platform === 'linux' && recoverPid === null && liveListeners.length >= 2) {
+            // Multiple botmux listeners on Linux whose start ticks are missing
+            // or tied: generation order is unproven, so fail closed rather than
+            // falling through to bootstrap + SIGTERM against the newest server.
+            const liveBotmuxCount = liveListeners.filter(pid => {
+              try { return isBotmux(pid); } catch { return false; }
+            }).length;
+            if (liveBotmuxCount >= 2) {
+              logger.warn(`[tmux-reaper] Linux socket ${socketName ?? 'default'} has ${liveBotmuxCount} botmux listeners with unproven generation order (missing or tied start ticks); skipping this socket (fail-closed)`);
+              continue;
+            }
+          }
           if (recoverPid !== null) {
             const expectedStartTicks = startTicks(recoverPid);
             const recovered = recoverNewestBotmuxSocket(socketPath, platform, recoverPid, {
-              listeningServerPids: censusPids,
+              listeningServerPids: normalizedCensusPids,
               socketFilePresent: opts.socketFilePresent,
               isBotmuxListener: isBotmux,
               startTicks,
@@ -692,7 +1211,7 @@ export function ensureServerThenReapOrphanTmuxServers(
             });
             if (recovered) {
               // Give the server a beat to re-bind, then see if it now answers.
-              sleep(200);
+              try { sleep(200); } catch { /* best-effort settle wait */ }
               const afterRecovery = probeOwner(socketName);
               if (afterRecovery.kind === 'reachable') {
                 owner = afterRecovery;
@@ -718,16 +1237,23 @@ export function ensureServerThenReapOrphanTmuxServers(
         if (owner.kind === 'down') {
           // Recovery unavailable/failed: pin a fresh owner with a bootstrap
           // session (original behaviour, behind the opt-in reaper switch).
-          bootstrappedSession = `${BOOTSTRAP_PREFIX}${process.pid}`;
-          if (!bootstrap(socketName, bootstrappedSession)) continue;
+          const candidateBootstrap = `${BOOTSTRAP_PREFIX}${process.pid}`;
+          if (!bootstrap(socketName, candidateBootstrap)) continue;
+          bootstrappedSession = candidateBootstrap;
           const reProbed = probeOwner(socketName);
-          if (reProbed.kind !== 'reachable') {
-            cleanupBootstrap(socketName, bootstrappedSession);
+          if (reProbed.kind !== 'reachable' || !isValidTargetPid(reProbed.pid)) {
+            cleanupBootstrapOnce();
             logger.warn(`[tmux-reaper] fresh owner unreachable after bootstrap on ${socketName ?? 'default'}; skipping this socket`);
             continue;
           }
           owner = reProbed;
         }
+      }
+
+      if (!isValidTargetPid(owner.pid)) {
+        cleanupBootstrapOnce();
+        logger.warn(`[tmux-reaper] reachable owner pid=${owner.pid} on ${socketName ?? 'default'} is invalid; skipping this socket`);
+        continue;
       }
 
       try {
@@ -740,6 +1266,9 @@ export function ensureServerThenReapOrphanTmuxServers(
           kill,
           isAlive,
           sleep,
+          nowMs,
+          waitBudget,
+          verifyCandidateBeforeKill,
           socketPathForLog: socketPath,
           reProbe: () => {
             const r = probeOwner(socketName);
@@ -747,13 +1276,11 @@ export function ensureServerThenReapOrphanTmuxServers(
           },
         });
       } finally {
-        if (bootstrappedSession) cleanupBootstrap(socketName, bootstrappedSession);
+        cleanupBootstrapOnce();
       }
     } catch (err) {
       logger.warn(`[tmux-reaper] per-socket pass failed on ${socketName ?? 'default'}; skipping this socket to protect daemon startup: ${err instanceof Error ? err.message : String(err)}`);
-      if (bootstrappedSession) {
-        try { cleanupBootstrap(socketName, bootstrappedSession); } catch { /* best-effort cleanup */ }
-      }
+      cleanupBootstrapOnce();
     }
   }
   if (total > 0) {
