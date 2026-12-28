@@ -53,6 +53,7 @@ function loadDispatcherSeams(): {
     logger: { warn: calls.warn },
     extractLarkErrorShape: (err: unknown) => ({ message: err instanceof Error ? err.message : String(err) }),
     latestCardUpdates: new Map(),
+    CARD_ACK_REBIND: Symbol('card-ack-rebind'),
     CARD_ACTION_LOCK_RETRY_MS: 20,
     peekCardSnapshotRevision,
     peekCardSnapshotWriteRevision,

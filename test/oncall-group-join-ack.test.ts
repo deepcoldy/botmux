@@ -62,6 +62,7 @@ function loadAckDispatcher(): typeof dispatcher {
     cardActionInFlight: new Set<string>(),
     latestCardUpdates: new Map(),
     cardActionClickGeneration: 0,
+    CARD_ACK_REBIND: Symbol('card-ack-rebind'),
     CARD_ACTION_TIMEOUT: Symbol('timeout'),
     eventIdForKey: () => undefined,
     cardActionKey: () => 'synthetic-click',

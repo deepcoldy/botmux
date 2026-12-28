@@ -18263,11 +18263,32 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
         handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2, provenanceRebindToken } } as any);
 
         expect(await click(messageId)).toEqual(inAck ? { card: { type: 'raw', data: { ...v2, prepared: true } } } : {});
-        // Another plugin keeps the card until Lark confirms the update.
-        expect(store.get(messageId)?.pluginId).toBe(inAck ? 'plugin-b' : 'plugin-a');
+        // A direct ACK returns before its persistence task. Another plugin keeps
+        // the card until Lark confirms the deferred update.
+        expect(store.get(messageId)?.pluginId).toBe(inAck ? owner : 'plugin-a');
         await vi.waitFor(() => expect(store.get(messageId)?.pluginId).toBe('plugin-b'));
         expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledTimes(inAck ? 0 : 1);
       } finally {
+        setCardActionProvenanceStoreForTest(undefined);
+      }
+    });
+
+    it('does not turn an ACK card back into a token update when post-ACK persistence fails', async () => {
+      const messageId = 'om_ack_rebind_write_failure';
+      const store = new MemoryCardActionProvenanceStore();
+      setCardActionProvenanceStoreForTest(store);
+      const record = vi.spyOn(store, 'record').mockImplementation(() => { throw new Error('provenance write blocked'); });
+      try {
+        const provenanceRebindToken = stageCardResponseRebind({ messageId, larkAppId: MY_APP_ID, pluginId: 'plugin-b' });
+        handlers.handleCardAction.mockResolvedValue({ card: { type: 'raw', data: v2, provenanceRebindToken } } as any);
+
+        const answer = await click(messageId);
+        await new Promise(resolve => setTimeout(resolve, 5));
+        expect(answer).toEqual({ card: { type: 'raw', data: { ...v2, prepared: true } } });
+        expect(record).toHaveBeenCalledOnce();
+        expect(mockUpdateInteractiveCardByToken).not.toHaveBeenCalled();
+      } finally {
+        record.mockRestore();
         setCardActionProvenanceStoreForTest(undefined);
       }
     });

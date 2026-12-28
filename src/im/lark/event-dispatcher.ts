@@ -1873,6 +1873,7 @@ const cardActionInFlight = new Set<string>();
  *  Click order prevents a late timeout fallback from displacing a newer retry. */
 const latestCardUpdates = new Map<string, { id: symbol; clickGeneration: number }>();
 let cardActionClickGeneration = 0;
+const CARD_ACK_REBIND = Symbol('card-ack-rebind');
 const CARD_IN_ACK_MAX_MS = 1_500;
 const CARD_ACTION_LOCK_RETRY_MS = 1_000;
 
@@ -1986,7 +1987,7 @@ function cardInAck(larkAppId: string, data: any, result: any, elapsedMs: number)
       ...(result.toast ? { toast: result.toast } : {}),
       card: { ...envelope, data: prepareClickedCard(larkAppId, card.data) },
     };
-    commitStagedCardRebind(rebindToken);
+    if (rebindToken !== undefined) Object.defineProperty(answer, CARD_ACK_REBIND, { value: rebindToken });
     return answer;
   } catch (err) {
     // The click itself succeeded; the later update tries again and reports what is wrong.
@@ -2115,7 +2116,9 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
   // resolves; roll back (keep the old owner) on any failure or no-update.
   const rebindToken = typeof (card as { provenanceRebindToken?: unknown })?.provenanceRebindToken === 'string'
     ? (card as { provenanceRebindToken: string }).provenanceRebindToken
-    : undefined;
+    : typeof shapedResult?.[CARD_ACK_REBIND] === 'string'
+      ? shapedResult[CARD_ACK_REBIND] as string
+      : undefined;
   const token = cardActionToken(data);
   // The Lark update itself is the only condition that justifies discarding the
   // staged rebind. Update failures roll the stage back (old owner stays).
@@ -2319,6 +2322,18 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
     const updateKey = `${larkAppId}:${cardActionMessageId(data)}`;
     const inFlight = latestCardUpdates.get(updateKey);
     if (!inFlight || inFlight.clickGeneration <= clickGeneration) latestCardUpdates.delete(updateKey);
+  }
+  const ackRebindToken = result?.[CARD_ACK_REBIND] as string | undefined;
+  if (ackRebindToken) {
+    // DatabaseSync can wait on another process's write lock. Run only after this
+    // callback's promise has resolved so persistence cannot consume Lark's ACK budget.
+    setTimeout(() => {
+      try {
+        commitStagedCardRebind(ackRebindToken);
+      } catch (err) {
+        logger.warn(`[card-action] failed to commit ACK card rebind: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }, 0);
   }
   return result;
 }
