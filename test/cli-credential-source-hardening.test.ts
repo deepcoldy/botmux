@@ -299,6 +299,57 @@ describe('symlink and intermediate directory confinement', () => {
     expect(readdirSync(claudeDir)).toEqual([]);
     expect(existsSync(join(claudeDir, '.credentials.json'))).toBe(false);
   });
+
+  it('refuses the credential write when the dir is swapped during keychain purge', () => {
+    const sourceDir = makeTempDir();
+    mkdirSync(join(sourceDir, 'claude'));
+    writeFileSync(join(sourceDir, 'claude', '.credentials.json'), VALID_CRED);
+    writeFileSync(join(sourceDir, 'claude', '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'b@b' } }));
+
+    const botRoot = makeTempDir();
+    const claudeDir = join(botRoot, 'claude');
+    mkdirSync(claudeDir);
+    writeFileSync(join(claudeDir, '.credentials.json'), VALID_CRED);
+    const statePath = join(claudeDir, '.claude.json');
+    writeFileSync(statePath, JSON.stringify({ projects: { '/safe': {} } }));
+    const state = planClaudeAccountStateReconciliation(statePath, sourceDir);
+
+    const replacementDir = join(botRoot, 'claude-replacement');
+    mkdirSync(replacementDir);
+    let swappedDuringDelete = false;
+
+    expect(() => provisionClaudeCredentialSourceForColdSpawn({
+      willReattachPersistent: false,
+      sourceDir,
+      sourceFiles: { '.credentials.json': VALID_CRED },
+      state,
+      claudeDataDir: claudeDir,
+      provisionLock: join(botRoot, 'locks', 'bot.provision'),
+      sandboxRequested: false,
+      larkAppId: 'cli_test',
+      log: () => {},
+      keychain: {
+        platform: 'darwin',
+        run: (args) => {
+          // Preflight entry check passes; swap the directory while the purge
+          // is running (on the first mutating delete).
+          if (args[0] === 'delete-generic-password' && !swappedDuringDelete) {
+            swappedDuringDelete = true;
+            renameSync(claudeDir, join(botRoot, 'claude-original'));
+            renameSync(replacementDir, claudeDir);
+            return { status: 44 };
+          }
+          if (args[0] === 'find-generic-password') return { status: 0, stdout: JSON.stringify({ mcpOAuth: {} }) };
+          return { status: 44 };
+        },
+      },
+    })).toThrow(/changed since preflight/);
+
+    expect(swappedDuringDelete).toBe(true);
+    // The atomic write must not re-baseline onto the replacement directory.
+    expect(readdirSync(claudeDir)).toEqual([]);
+    expect(existsSync(join(claudeDir, '.credentials.json'))).toBe(false);
+  });
 });
 
 describe('stamp path confinement, symlink defense, and path control-character rejection', () => {
@@ -741,6 +792,26 @@ describe('atomic write mode hardening and cold-provision filename validation', (
 
     // Best-effort cleanup failure (e.g. unwritable parent after open is impossible, so check cleanup leaves no error masking).
     chmodSync(occupiedDir, 0o700);
+  });
+
+  it('keeps the success path on a writable but unreadable (0300) parent directory', () => {
+    // Root bypasses discretionary access checks, so only exercise this as a
+    // non-privileged user (the CI runner). Opening the parent O_RDONLY for the
+    // best-effort cleanup fd must not break create/write/rename under wx-only.
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+    if (uid === 0) return;
+    const root = makeTempDir();
+    const parent = join(root, 'claude');
+    mkdirSync(parent);
+    const dst = join(parent, '.credentials.json');
+    chmodSync(parent, 0o300);
+    try {
+      writeFileAtomic0600(dst, 'ok');
+      expect(readFileSync(dst, 'utf-8')).toBe('ok');
+      expect(lstatSync(dst).mode & 0o777).toBe(0o600);
+    } finally {
+      chmodSync(parent, 0o700);
+    }
   });
 
   it('refuses publish and removes a temp renamed into the replacement directory', () => {

@@ -406,6 +406,9 @@ export interface ClaudeAccountStateReconciliation {
   readonly sourceIdentity: string;
   /** Whether the actual state carried an API-key login at preflight time. */
   readonly hasPrimaryApiKey: boolean;
+  /** Parent directory identity captured at preflight; undefined when the state
+   *  directory did not exist yet (no baseline to pin). */
+  readonly dirIdentity?: { dev: number; ino: number };
   /** Fail before any credential/keychain mutation if the state directory was
    *  replaced after planning. */
   verifyStateDir(): void;
@@ -487,6 +490,9 @@ export function planClaudeAccountStateReconciliation(statePath: string, sourceDi
   return {
     sourceIdentity: JSON.stringify(srcAccount ?? null),
     hasPrimaryApiKey,
+    dirIdentity: stateDirIdentity
+      ? { dev: stateDirIdentity.dev, ino: stateDirIdentity.ino }
+      : undefined,
     verifyStateDir: () => {
       assertStateDirUnchanged(assertRealDirectory(stateDir, 'write credentials'));
     },
@@ -628,6 +634,10 @@ export function writeCredentialSourceStamp(dataDir: string, sessionId: string, s
  *  Production callers never supply it. */
 export interface WriteFileAtomic0600Hooks {
   afterTempClosed?: () => void;
+  /** Parent directory identity pinned by a prior preflight. The write refuses
+   *  before creating anything if the path no longer resolves to that inode, so
+   *  a swap during a long keychain purge cannot publish into the replacement. */
+  expectedDirIdentity?: { dev: number; ino: number };
 }
 
 /** Write `body` to `path` via a fresh 0600 temp file + rename: never follows
@@ -639,12 +649,23 @@ export function writeFileAtomic0600(
 ): void {
   const parent = dirname(path);
   const before = assertRealDirectory(parent);
-  // Pin the original directory inode so cleanup still reaches the temp file
-  // after the directory is renamed aside or replaced by a symlink.
-  const parentFd = openSync(
-    parent,
-    constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_DIRECTORY ?? 0),
-  );
+  if (hooks?.expectedDirIdentity
+    && (before.dev !== hooks.expectedDirIdentity.dev
+      || before.ino !== hooks.expectedDirIdentity.ino)) {
+    throw new Error(`refusing to write credentials: ${parent} changed since preflight`);
+  }
+  // Pin the original directory inode so cleanup can still reach the temp file
+  // after the directory is renamed aside. Best-effort: a writable but unreadable
+  // directory (e.g. mode 0300) must keep the normal create/write/rename path.
+  let parentFd: number | undefined;
+  try {
+    parentFd = openSync(
+      parent,
+      constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_DIRECTORY ?? 0),
+    );
+  } catch {
+    parentFd = undefined;
+  }
   let tempStat: Stats | undefined;
   try {
     const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
@@ -667,12 +688,15 @@ export function writeFileAtomic0600(
     renameSync(tmp, path);
   } catch (e) {
     if (tempStat) {
-      // Clean the temp by inode regardless of a swap or rename: first the
-      // original directory inode via the held fd (covers a renamed-aside dir),
-      // then the path-named directory when it is still a real directory (covers
-      // a temp moved/renamed into the replacement directory). Symlinked parents
-      // are never traversed by path; the fd scan still covers the original inode.
-      cleanupTempByInode(fdDirectoryPaths(parentFd), tempStat);
+      // Clean the temp by inode within the two directories the swap touches:
+      // the original directory inode via the held fd (covers a renamed-aside
+      // dir) and the path-named directory when it is still a real directory
+      // (covers a temp moved/renamed into the replacement dir). Symlinked
+      // parents are never traversed by path. This does not follow a file that
+      // an active writer moved to an arbitrary third directory; guaranteeing
+      // that needs a trusted staging dir or fd-relative unlinkat, neither of
+      // which the Node/Bun fs surface exposes portably.
+      if (parentFd !== undefined) cleanupTempByInode(fdDirectoryPaths(parentFd), tempStat);
       try {
         assertRealDirectory(parent);
         cleanupTempByInode([parent], tempStat);
@@ -682,7 +706,7 @@ export function writeFileAtomic0600(
     }
     throw e;
   } finally {
-    closeSync(parentFd);
+    if (parentFd !== undefined) closeSync(parentFd);
   }
 }
 
@@ -1106,7 +1130,11 @@ export function provisionClaudeCredentialSourceForColdSpawn(
     for (const [name, raw] of sourceEntries) {
       const merged = name === '.credentials.json' ? mergePreservedClaudeCredentialKeys(raw, keychainPreserved) : raw;
       const body = opts.stripRefreshTokenInCopy && name === '.credentials.json' ? stripRefreshToken(merged) : merged;
-      writeFileAtomic0600(join(opts.claudeDataDir, name), `${body}\n`);
+      // Pin the preflight directory identity so a swap during the keychain
+      // purge cannot make the atomic write re-baseline onto the replacement dir.
+      writeFileAtomic0600(join(opts.claudeDataDir, name), `${body}\n`, {
+        expectedDirIdentity: opts.state.dirIdentity,
+      });
     }
     // Deliberately after the credential write: fields read from a partly
     // deleted item survive a purge refusal. State is NOT reconciled on this
