@@ -393,19 +393,30 @@ For how the AI discovers and uses these commands, see [Skill + CLI](/en/skill-cl
 
 ### Create a group that starts working, or a topic group {#create-group}
 
-`botmux create-group` runs from a host terminal or inside a session; there is no switch to turn on:
+`botmux create-group` runs from a host terminal or inside a session; there is no switch to turn on. In an ordinary multi-bot group, the creator mentions the target:
 
 ```bash
 botmux create-group --bot reviewer-a --bot reviewer-b --name "PR #123 review" \
   --chat-mode topic \
-  --kickoff-bot ou_xxx --kickoff-prompt "Please review PR #123"
+  --kickoff-bot reviewer-b --kickoff-prompt "Please review PR #123"
+```
+
+For a steward creating a separate task group, isolated worktree, and long opening brief, use one native command (a single-Bot group infers its only target):
+
+```bash
+botmux create-group --bot <worker> --name "<task>" \
+  --worktree <repo> --kickoff-prompt-file <task-file> \
+  --kickoff-as-owner --json-status
 ```
 
 - `--bot`: at least one, repeatable. Prefer the bot's display name or full AppID. **The first one is the creator.**
 - `--chat-mode topic`: create a topic group (each top-level message is its own topic); `group` or leaving it out makes a regular group. The group type can only be chosen at creation and cannot be changed later.
-- `--kickoff-bot` + `--kickoff-prompt`: once the group exists, the creator @mentions that bot with this prompt so it starts working right away (for example, a PR review). Give both together. `--kickoff-bot` is that bot's open_id (look it up with `botmux bots list` in a session); it must be in the `--bot` list and cannot be the first one.
-- `--working-dir <path>`: binds the new group to this directory for every bot that joined, so new topics skip the repo picker.
-- `--json-status`: prints a structured status line after the chatId. With or without it, the command exits non-zero when a requested kickoff wasn't sent.
+- `--kickoff-bot` + `--kickoff-prompt`: once the group exists, the creator @mentions that bot with the brief. Targets accept a display name, cliId, open_id or larkAppId with the same resolution rules as `--bot`; omit the target with exactly one local bot. A creator cannot wake itself with its own message; add `--kickoff-as-owner` for that single-Bot task group.
+- `--kickoff-prompt-file <path|->`: read a UTF-8 long brief from a file, or stdin with `-`. It is mutually exclusive with `--kickoff-prompt`; empty, malformed UTF-8 and oversized input fail before creation.
+- `--kickoff-as-owner`: send as the owner from a capable steward session, using the real credential grant to preflight `im:message.send_as_user` plus the `im:chat.members:read` needed for a safe bot mention. Before creation, normalize the authenticated session owner's union_id into the creator app's open_id; sending requires that owner to join and receive group ownership. A confirmed single-Bot chat omits `@`; multiple or uncertain membership uses the live `/bot/v3/info` name fetched with the target app's own credentials (the cache is only a discovery hint, and a name change before send aborts the kickoff). Failure never falls back to a creator self-message.
+- `--working-dir <path>`: bind the new group to this directory for every joined local bot, so new topics skip the repo picker.
+- `--worktree <repo>`: create, register, and bind an isolated worktree for only the kickoff target (or the creator without kickoff). It is mutually exclusive with `--working-dir` / `--cwd` / `--dir`; `--worktree-branch` and `--worktree-base` select the branch and base. A pre-chat creation failure rolls back the clean worktree. Claim phases are journaled in the ownership record for crash recovery, and rollback never path-deletes a human replacement. Once chatId exists the worktree is retained.
+- `--json-status`: print a structured status line after the chatId. With `--worktree` it adds `worktreePath` / `worktreeBranch` / `worktreeBound` / `worktreeBindingError`; without it those fields stay absent. A required binding failure suppresses kickoff and returns `success:false` with non-zero exit; reuse the existing chatId rather than creating another group. A requested but unsent kickoff also exits non-zero.
 
 See `botmux create-group --help` for every flag, including cross-machine team groups (`--team` / `--agent`).
 

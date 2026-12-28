@@ -330,7 +330,6 @@ function ownerPlatformTextPayload(
  * nodes. The ordinary body keeps text/at nodes, preserving literal newlines and
  * preventing body prose from being reinterpreted as Markdown. */
 function ownerPlatformContent(
-  input: OwnerPlatformSendInput,
   parts: OwnerSendSignatureParts,
   mentions: readonly ResolvedMention[],
   inlineMentions: readonly InlineMention[],
@@ -359,6 +358,73 @@ function ownerPlatformContent(
   const signature = ownerSignatureWithBot(parts.signature, signatureBot, true);
   content.push([{ tag: 'md', text: signature.split('\n').map(line => `> ${line}`).join('\n') }]);
   return { msg_type: 'post', content: JSON.stringify({ zh_cn: { content } }) };
+}
+
+type OwnerPlatformRequestResult =
+  | { ok: true; body: Record<string, unknown> }
+  | { ok: false; code: 'text_too_large' };
+
+/** Build and size the exact provider request. Shared by the real POST and the
+ * no-send preflight so nested JSON escaping cannot drift between the two. */
+function buildOwnerPlatformRequest(
+  input: Pick<OwnerPlatformSendInput, 'target' | 'clientRequestId'>,
+  contentParts: OwnerSendSignatureParts,
+  resolved: readonly ResolvedMention[],
+  inlineMentions: readonly InlineMention[],
+  signatureBot?: SignatureBot,
+): OwnerPlatformRequestResult {
+  const uuid = ownerPlatformMessageUuid(input.clientRequestId);
+  const replying = input.target.replyToMessageId !== undefined;
+  const buildRequestBody = (payloadValue: { msg_type: 'text' | 'post'; content: string }) => replying
+    ? { ...payloadValue, reply_in_thread: input.target.replyInThread === true, uuid }
+    : { receive_id: input.target.chatId, ...payloadValue, uuid };
+  let payload = ownerPlatformContent(contentParts, resolved, inlineMentions, signatureBot);
+  let body = buildRequestBody(payload);
+  if (payload.msg_type === 'post' && Buffer.byteLength(JSON.stringify(body), 'utf8') > POST_REQUEST_MAX_BYTES) {
+    // Feishu caps post requests at 30 KB while text requests allow 150 KB.
+    payload = ownerPlatformTextPayload(contentParts, resolved, inlineMentions, signatureBot);
+    body = buildRequestBody(payload);
+  }
+  return Buffer.byteLength(JSON.stringify(body), 'utf8') > TEXT_REQUEST_MAX_BYTES
+    ? { ok: false, code: 'text_too_large' }
+    : { ok: true, body };
+}
+
+const MAX_OPEN_ID_PLACEHOLDER = `ou_${'x'.repeat(125)}`;
+const MAX_UNION_ID_PLACEHOLDER = `on_${'x'.repeat(125)}`;
+const MAX_USER_ID_PLACEHOLDER = 'x'.repeat(128);
+const MAX_CHAT_ID_PLACEHOLDER = `oc_${'x'.repeat(128)}`;
+
+/** Conservative no-I/O size/mention preflight for Steward's neutralized text.
+ * Unknown provider-side bot/open_id mappings use the longest legal IDs. */
+export function checkOwnerPlatformTextRequest(
+  input: Pick<OwnerPlatformSendInput, 'target' | 'text' | 'ownerSendSignature' | 'mentions' | 'clientRequestId'>,
+): { ok: true } | { ok: false; code: 'text_too_large' | 'invalid_mentions' } {
+  const resolved: ResolvedMention[] = [];
+  for (const mention of input.mentions ?? []) {
+    const identities = [mention.openId, mention.unionId, mention.userId, mention.botName]
+      .filter(value => value !== undefined);
+    if (identities.length !== 1 || typeof mention.name !== 'string' || !mention.name) {
+      return { ok: false, code: 'invalid_mentions' };
+    }
+    if (mention.botName !== undefined && !normalizedBotName(mention.botName)) {
+      return { ok: false, code: 'invalid_mentions' };
+    }
+    resolved.push({
+      id: mention.botName !== undefined ? MAX_OPEN_ID_PLACEHOLDER
+        : mention.openId !== undefined || mention.unionId !== undefined ? MAX_UNION_ID_PLACEHOLDER
+          : MAX_USER_ID_PLACEHOLDER,
+      name: mention.name,
+    });
+  }
+  const parts = splitOwnerSendSignature(input.text, input.ownerSendSignature);
+  const result = buildOwnerPlatformRequest({
+    target: input.target.replyToMessageId !== undefined
+      ? input.target
+      : { chatId: MAX_CHAT_ID_PLACEHOLDER },
+    clientRequestId: input.clientRequestId,
+  }, parts, resolved, []);
+  return result.ok ? { ok: true } : result;
 }
 
 /** Send with one request-owned cancellation and an overall deadline below the
@@ -411,6 +477,63 @@ export async function sendOwnerTextViaPlatform(
   }
 }
 
+export type OwnerPlatformGrantInput = Pick<OwnerPlatformSendInput,
+  'bot' | 'owner' | 'sessionId' | 'mentions' | 'signal' | 'beforeGrant'>;
+export type OwnerPlatformGrantOutcome =
+  | { ok: true; grant: Extract<CredentialGrantResult, { ok: true }>['value'] }
+  | Extract<OwnerPlatformSendOutcome, { ok: false }>;
+
+/** Shared by a real owner send and create-group's pre-creation authorization
+ * check. It resolves the exact owner and requests the exact scope set, but has
+ * no provider-message side effect. The returned credential never crosses the
+ * Steward IPC/CLI boundary. */
+export async function requestOwnerPlatformGrant(
+  input: OwnerPlatformGrantInput,
+  overrides: Partial<OwnerPlatformSendDeps> = {},
+): Promise<OwnerPlatformGrantOutcome> {
+  const resolveOpenId = (openId: string): Promise<string | null> =>
+    (overrides.resolveUnionId ?? defaultResolveUnionId)(input.bot.larkAppId, openId, input.signal);
+  let unionId = input.owner?.unionId;
+  if (!unionId && input.owner?.openId) {
+    try {
+      unionId = await resolveOpenId(input.owner.openId) ?? undefined;
+    } catch {
+      return { ok: false, code: 'owner_identity_unavailable', providerAttempted: false };
+    }
+  }
+  if (!unionId || !UNION_ID_RE.test(unionId)) {
+    return { ok: false, code: 'owner_union_id_required', providerAttempted: false };
+  }
+  try {
+    input.beforeGrant?.();
+  } catch (error) {
+    return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false };
+  }
+
+  let grant: CredentialGrantResult;
+  try {
+    grant = await (overrides.requestGrant ?? requestCredentialGrant)({
+      tool: 'lark-cli',
+      unionId,
+      appId: input.bot.larkAppId,
+      sessionId: input.sessionId,
+      requiredScopes: input.mentions?.some(mention => mention.botName !== undefined)
+        ? [...SEND_AS_USER_OAUTH_SCOPES, 'im:chat.members:read']
+        : [...SEND_AS_USER_OAUTH_SCOPES],
+      ...(input.bot.larkTransport?.mode === 'hosted' && input.bot.larkTransport.platformUrl
+        ? { platformUrl: input.bot.larkTransport.platformUrl }
+        : {}),
+    }, { ...(input.signal ? { signal: input.signal } : {}) });
+  } catch {
+    return { ok: false, code: 'credential_grant_unavailable', providerAttempted: false };
+  }
+  if (!grant.ok) return grantFailure(grant);
+  if (grant.value.expiresAt <= Date.now()) {
+    return { ok: false, code: 'credential_expired', providerAttempted: false };
+  }
+  return { ok: true, grant: grant.value };
+}
+
 /** Send one text or signed rich-post message with a short-lived owner token. The
  * Lark POST is the point of no return: every result after it stays
  * provider-attempted. Neither grant variables nor provider response details are
@@ -451,10 +574,11 @@ async function sendOwnerTextViaPlatformInner(
       if (identities.length !== 1 || !botName || typeof mention.name !== 'string' || !mention.name) {
         return { ok: false, code: 'invalid_mentions', providerAttempted: false };
       }
-      // A placeholder keeps human and bot mentions in caller order. Every slot is
-      // replaced from the single platform-view bot listing before payload build.
+      // A longest-valid-ID placeholder keeps the pre-grant size check
+      // conservative. Every slot is replaced from the platform-view roster
+      // before the exact provider body is rebuilt.
       botMentions.push({ index: mentions.length, botName, name: mention.name });
-      mentions.push({ id: '', name: mention.name });
+      mentions.push({ id: MAX_OPEN_ID_PLACEHOLDER, name: mention.name });
       continue;
     }
     const resolved = await resolveMention(mention, resolveOpenId);
@@ -470,7 +594,6 @@ async function sendOwnerTextViaPlatformInner(
     : { ok: true as const, value: [] as InlineMention[] };
   if (!inlineMentions.ok) return { ok: false, code: inlineMentions.code, providerAttempted: false };
 
-  const uuid = ownerPlatformMessageUuid(input.clientRequestId);
   const replying = input.target.replyToMessageId !== undefined;
   if (replying && !input.target.replyToMessageId) {
     return { ok: false, code: 'reply_target_missing', providerAttempted: false };
@@ -481,81 +604,20 @@ async function sendOwnerTextViaPlatformInner(
     : `${origin}/open-apis/im/v1/messages?receive_id_type=chat_id`;
   let signatureBot: SignatureBot | undefined;
   const needsSignatureBot = !!input.personalPost && contentParts.signature.includes('@{{bot}}');
-  const buildRequestBody = (payloadValue: { msg_type: 'text' | 'post'; content: string }) => replying
-    ? {
-        ...payloadValue,
-        reply_in_thread: input.target.replyInThread === true,
-        uuid,
-      }
-    : {
-        receive_id: input.target.chatId,
-        ...payloadValue,
-        uuid,
-      };
-  const prepareRequest = (resolved: readonly ResolvedMention[]):
-    | { ok: true; body: Record<string, unknown> }
-    | { ok: false; code: 'text_too_large' } => {
-    let payload = ownerPlatformContent(input, contentParts, resolved, inlineMentions.value, signatureBot);
-    let body = buildRequestBody(payload);
-    if (payload.msg_type === 'post'
-        && Buffer.byteLength(JSON.stringify(body), 'utf8') > POST_REQUEST_MAX_BYTES) {
-      // Feishu caps post requests at 30 KB while text requests allow 150 KB. Keep
-      // delivery for long bodies by using the plain-text signature form.
-      payload = ownerPlatformTextPayload(contentParts, resolved, inlineMentions.value, signatureBot);
-      body = buildRequestBody(payload);
-    }
-    return Buffer.byteLength(JSON.stringify(body), 'utf8') > TEXT_REQUEST_MAX_BYTES
-      ? { ok: false, code: 'text_too_large' }
-      : { ok: true, body };
-  };
-  // Preflight without unknown bot IDs rejects obvious oversize before grant.
-  // The exact provider body is rebuilt and checked again after bot resolution.
+  const prepareRequest = (resolved: readonly ResolvedMention[]) =>
+    buildOwnerPlatformRequest(input, contentParts, resolved, inlineMentions.value, signatureBot);
+  // Conservative preflight uses longest-valid unknown bot IDs; the exact
+  // provider body is rebuilt and checked again after bot resolution.
   const preflight = prepareRequest(mentions);
   if (!preflight.ok) return { ok: false, code: preflight.code, providerAttempted: false };
   const prepared = botMentions.length || needsSignatureBot ? undefined : preflight;
 
-  let unionId = input.owner?.unionId;
-  if (!unionId && input.owner?.openId) {
-    try {
-      unionId = await resolveOpenId(input.owner.openId) ?? undefined;
-    } catch {
-      return { ok: false, code: 'owner_identity_unavailable', providerAttempted: false };
-    }
-  }
-  if (!unionId || !UNION_ID_RE.test(unionId)) {
-    return { ok: false, code: 'owner_union_id_required', providerAttempted: false };
-  }
-  // Identity lookups above may yield while live authority changes. Keep the
-  // early fence, and prove the same owner/session again immediately before the
-  // credential side effect as well as before the provider POST.
-  try {
-    input.beforeGrant?.();
-  } catch (error) {
-    return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false };
-  }
-
-  let grant: CredentialGrantResult;
-  try {
-    grant = await (overrides.requestGrant ?? requestCredentialGrant)({
-      tool: 'lark-cli',
-      unionId,
-      appId: input.bot.larkAppId,
-      sessionId: input.sessionId,
-      requiredScopes: botMentions.length
-        ? [...SEND_AS_USER_OAUTH_SCOPES, 'im:chat.members:read']
-        : [...SEND_AS_USER_OAUTH_SCOPES],
-      ...(input.bot.larkTransport?.mode === 'hosted' && input.bot.larkTransport.platformUrl
-        ? { platformUrl: input.bot.larkTransport.platformUrl }
-        : {}),
-    }, { ...(input.signal ? { signal: input.signal } : {}) });
-  } catch {
-    return { ok: false, code: 'credential_grant_unavailable', providerAttempted: false };
-  }
-  if (!grant.ok) return grantFailure(grant);
-  const token = grant.value.variables.LARKSUITE_CLI_USER_ACCESS_TOKEN;
-  if (grant.value.expiresAt <= Date.now()) {
-    return { ok: false, code: 'credential_expired', providerAttempted: false };
-  }
+  // Identity lookups and authority revalidation live in the shared grant path,
+  // which applies the exact scopes this request needs.
+  const granted = await requestOwnerPlatformGrant(input, overrides);
+  if (!granted.ok) return granted;
+  const grant = granted.grant;
+  const token = grant.variables.LARKSUITE_CLI_USER_ACCESS_TOKEN;
 
   const timeoutMs = input.timeoutMs ?? 10_000;
   const get = (getUrl: string): Promise<{ status: number; json: unknown }> => {
@@ -581,7 +643,7 @@ async function sendOwnerTextViaPlatformInner(
 
   if (needsSignatureBot) {
     signatureBot = await resolveSignatureBot(
-      input.bot.larkAppId, input.target.chatId, origin, grant.value, input.signal, get,
+      input.bot.larkAppId, input.target.chatId, origin, grant, input.signal, get,
     );
   }
 

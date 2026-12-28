@@ -84,6 +84,27 @@ describe('createRepoWorktree', () => {
     expect(git(res.path, 'rev-parse', 'HEAD')).toBe(newer);
   });
 
+  it('branches a new worktree from an explicit base ref instead of origin/HEAD', async () => {
+    const upstream = makeUpstream('upstream');
+    const repo = makeClone(upstream, 'proj');
+    git(repo, 'commit', '--allow-empty', '-m', 'local release base');
+    const localHead = git(repo, 'rev-parse', 'HEAD');
+    expect(localHead).not.toBe(git(repo, 'rev-parse', 'origin/master'));
+
+    const res = await createRepoWorktree(repo, { slug: 'custom base', baseRef: 'HEAD' });
+
+    expect(res.baseRef).toBe('HEAD');
+    expect(res.branch).toBe('wt/custom-base');
+    expect(git(res.path, 'rev-parse', 'HEAD')).toBe(localHead);
+  });
+
+  it('rejects an option-like explicit base without creating a worktree', async () => {
+    const upstream = makeUpstream('upstream');
+    const repo = makeClone(upstream, 'proj');
+    await expect(createRepoWorktree(repo, { slug: 'bad base', baseRef: '--help' })).rejects.toThrow();
+    expect(existsSync(join(tempRoot, 'proj-wt-bad-base'))).toBe(false);
+  });
+
   it('auto-increments to wt/2 when wt/1 is taken', async () => {
     const upstream = makeUpstream('upstream');
     const repo = makeClone(upstream, 'proj');
