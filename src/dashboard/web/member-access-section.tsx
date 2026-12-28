@@ -388,6 +388,8 @@ export function MemberAccessSection(props: {
       const body = await r.json().catch(() => ({}));
       if (r.ok && body.ok) {
         toast(grant ? tr('grantAdmin.wholeGrantOk') : tr('grantAdmin.wholeRevokeOk'), { kind: 'success' });
+      } else if (body.error === 'would_open_bot') {
+        toast(tr('grantAdmin.wouldOpenBot'), { kind: 'warning' });
       } else {
         toast(`${tr('grantAdmin.wholeFailed')}: ${body.error ?? r.status}`, { kind: 'error' });
       }

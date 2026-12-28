@@ -273,6 +273,7 @@ import {
   resolveVcMeetingConsumerProfiles,
   setResolvedAllowedUsersRepublishHook,
   setAllowedUsersResolveRetryHook,
+  publishAllowedUsersResolution,
   vcMeetingAgentConfigActive,
   botAcceptsSlashFromBots,
   getLoadedConfigPath,
@@ -8277,10 +8278,21 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1, hasPer
       // (the mutation path already wrote through, and if it needs a retry it
       // schedules its own).
       const fingerprint = JSON.stringify(configured);
+      const resolutionGeneration = bot.allowedUsersResolutionGeneration ?? 0;
       try {
         const resolveResult = await resolveAllowedUsersWithMap(larkAppId, configured);
         let liveBot: BotState;
         try { liveBot = getBot(larkAppId); } catch { return; }
+        // Raw content can go A→B→A while a revoke and a newer reconfiguration
+        // complete. A stale retry must be discarded on ANY newer publication or
+        // registry replacement, before it can touch runtime/cache/descriptor.
+        if (liveBot !== bot
+          || (liveBot.allowedUsersResolutionGeneration ?? 0) !== resolutionGeneration) {
+          logger.info(
+            `[${larkAppId}] allowedUsers resolve retry #${attempt} discarded: resolution generation changed during resolve`,
+          );
+          return;
+        }
         if (JSON.stringify(liveBot.config.allowedUsers ?? []) !== fingerprint) {
           logger.info(
             `[${larkAppId}] allowedUsers resolve retry #${attempt} discarded: config changed during resolve`,
@@ -8292,8 +8304,7 @@ function scheduleAllowedUsersResolveRetry(larkAppId: string, attempt = 1, hasPer
           previousResolvedMap: readAllowedUsersCache(larkAppId),
           resolveResult,
         });
-        liveBot.resolvedAllowedUsers = applied.resolved;
-        liveBot.rawAllowedUserResolution = applied.map;
+        publishAllowedUsersResolution(liveBot, applied.resolved, applied.map);
         // Persist the recovered map + republish the descriptor so the dashboard
         // (create-group creator picker) and the next boot both see the healed
         // open_ids — otherwise a successful retry only heals in-memory state.
@@ -42452,6 +42463,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       }
     };
     let appliedGlobalConfig = readGlobalConfig();
+    let identityReloadPending = false;
     for (const scope of DURABLE_CONFIG_SCOPES) {
       const path = scopePaths[scope];
       if (!path) continue;
@@ -42475,11 +42487,23 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 syncStewardBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
               }
               if (changed.changedKeys.includes('allowedUsers') || changed.changedKeys.includes('blockedUsers')) {
+                identityReloadPending = true;
+              }
+              // hotReloadBotConfigSnapshot has already applied the raw config. If
+              // a previous attempt was superseded, changedKeys can be empty on the
+              // retry, so keep this pending bit until resolution actually commits.
+              if (identityReloadPending) {
                 const live = getBot(cfg.larkAppId);
+                const resolutionGeneration = live.allowedUsersResolutionGeneration ?? 0;
                 const allowed = await resolveIdentityEntriesForReload(latest.allowedUsers ?? []);
                 const blocked = await resolveIdentityEntriesForReload(latest.blockedUsers ?? []);
-                live.resolvedAllowedUsers = allowed.applied.resolved;
-                live.rawAllowedUserResolution = allowed.applied.map;
+                const current = getBot(cfg.larkAppId);
+                if (current !== live
+                  || (current.allowedUsersResolutionGeneration ?? 0) !== resolutionGeneration) {
+                  logger.info(`[${cfg.larkAppId}] allowedUsers hot reload superseded during resolve; keeping the watcher revision for retry`);
+                  throw new Error('allowed_users_resolution_superseded');
+                }
+                publishAllowedUsersResolution(live, allowed.applied.resolved, allowed.applied.map);
                 live.resolvedBlockedUsers = blocked.applied.resolved;
                 const mergedMap = new Map<string, string>([
                   ...allowed.applied.map,
@@ -42498,6 +42522,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                 if (blocked.applied.failed) {
                   logger.warn(`[durable-config:${cfg.larkAppId}] hot reload resolved blockedUsers in degraded mode`);
                 }
+                identityReloadPending = false;
               }
               logger.info(
                 `[durable-config:${cfg.larkAppId}] applied bots generation; changed=${changed.changedKeys.join(',') || '(none)'}`,
@@ -44771,8 +44796,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             previousResolvedMap,
             resolveResult,
           });
-          bot.resolvedAllowedUsers = applied.resolved;
-          bot.rawAllowedUserResolution = applied.map;
+          publishAllowedUsersResolution(bot, applied.resolved, applied.map);
           // Persist the fresh/recovered map so the next boot (and a clean
           // restart, which deletes the descriptor) can fall back per-entry.
           // Prune definitively-gone entries + keys no longer configured.
@@ -44801,8 +44825,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             previousResolvedMap,
             resolveResult: { resolved: [], map: new Map(), errored: true, entryStatus: throwStatus },
           });
-          bot.resolvedAllowedUsers = applied.resolved;
-          bot.rawAllowedUserResolution = applied.map;
+          publishAllowedUsersResolution(bot, applied.resolved, applied.map);
           if (applied.usedFallback) {
             writeAllowedUsersCache(cfg.larkAppId, applied.map, { retainKeys: resolveCacheRetainKeys });
           }

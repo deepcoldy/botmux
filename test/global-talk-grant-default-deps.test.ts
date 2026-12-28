@@ -15,11 +15,11 @@ afterEach(() => {
 });
 
 describe('listGlobalTalkGrants production default deps (real config projection)', () => {
-  it('maps quota/expiry and hides expired entries from the live bot config', () => {
+  it('maps quota/expiry and hides expired and malformed entries from the live bot config', () => {
     const now = Date.now();
     mockedGetBot.mockReturnValue({
       config: {
-        globalGrants: ['ou_active', 'ou_expired', 'ou_permanent'],
+        globalGrants: ['ou_active', 'ou_expired', 'ou_permanent', 'ou_nan', 'ou_infinite', 'ou_invalid'],
         quotaState: {
           'global:ou_active': { limit: 5, used: 2 },
           'global:ou_expired': { limit: 3, used: 3 },
@@ -27,6 +27,9 @@ describe('listGlobalTalkGrants production default deps (real config projection)'
         grantExpiryState: {
           'global:ou_active': { expiresAt: now + 60_000 },
           'global:ou_expired': { expiresAt: now - 1_000 },
+          'global:ou_nan': { expiresAt: Number.NaN },
+          'global:ou_infinite': { expiresAt: Number.POSITIVE_INFINITY },
+          'global:ou_invalid': { expiresAt: 'bad' },
         },
       },
     } as any);
@@ -45,6 +48,9 @@ describe('listGlobalTalkGrants production default deps (real config projection)'
     });
     expect(byId.get('ou_permanent')).toEqual({ openId: 'ou_permanent' });
     expect(byId.has('ou_expired')).toBe(false);
+    expect(byId.has('ou_nan')).toBe(false);
+    expect(byId.has('ou_infinite')).toBe(false);
+    expect(byId.has('ou_invalid')).toBe(false);
   });
 
   it('returns 404 bot_not_registered when the receiver bot is unknown', () => {

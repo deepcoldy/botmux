@@ -24,6 +24,7 @@ type RouterState = {
   membersByApp: Record<string, GroupMemberDisplay[]>;
   blockedByApp: Record<string, { raw: string[]; resolved: string[] }>;
   grantResult: { status: number; body: any };
+  chatGroupResult: { status: number; body: any };
   calls: FetchCall[];
 };
 
@@ -80,7 +81,7 @@ function installFetch(state: RouterState): void {
       return jsonResponse(state.grantResult.status, state.grantResult.body);
     }
     if (target.endsWith('/chat-group-grant') && method === 'PUT') {
-      return jsonResponse(200, { ok: true, created: true });
+      return jsonResponse(state.chatGroupResult.status, state.chatGroupResult.body);
     }
     return jsonResponse(404, { ok: false, error: 'unexpected_route' });
   }) as any;
@@ -136,6 +137,7 @@ function makeState(overrides?: Partial<RouterState>): RouterState {
         }],
       },
     },
+    chatGroupResult: { status: 200, body: { ok: true, created: true } },
     calls: [],
     ...overrides,
   };
@@ -524,6 +526,23 @@ describe('MemberAccessSection', () => {
     ]);
     expect(toast).toHaveBeenCalledWith('grantAdmin.wholeGrantOk', expect.any(Object));
     expect(toast).toHaveBeenCalledWith('grantAdmin.wholeRevokeOk', expect.any(Object));
+  });
+
+  it('uses the last-anchor warning for a rejected whole-chat revoke', async () => {
+    const state = makeState({
+      chatGroupResult: { status: 400, body: { ok: false, error: 'would_open_bot' } },
+    });
+    installFetch(state);
+    const renderer = renderSection();
+    await open(renderer);
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'whole-revoke' }).props.onClick();
+    });
+    await settle();
+
+    expect(toast).toHaveBeenCalledWith('grantAdmin.wouldOpenBot', { kind: 'warning' });
+    expect(vi.mocked(toast).mock.calls.flat().join(' ')).not.toContain('would_open_bot');
   });
 
   it('reloads every namespace when switching bot viewpoint (never reuses ou_ across apps)', async () => {

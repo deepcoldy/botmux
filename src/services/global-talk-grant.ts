@@ -109,7 +109,7 @@ const defaultDeps: GlobalTalkGrantDeps = {
     for (const openId of ids) {
       const key = globalQuotaKey(openId);
       const expiresAt = getGrantExpiresAt(larkAppId, key);
-      if (expiresAt !== undefined && expiresAt <= now) continue;
+      if (expiresAt !== undefined && (!Number.isFinite(expiresAt) || expiresAt <= now)) continue;
       const quotaRec = quotaState[key];
       const quota = quotaRec && typeof quotaRec.limit === 'number' && typeof quotaRec.used === 'number'
         ? { limit: quotaRec.limit, used: quotaRec.used }

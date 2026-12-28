@@ -13505,6 +13505,7 @@ import {
   DEFAULT_COST_DISPLAY,
   resolveBotPricingOverrides,
   parseBotPricingEnv,
+  publishAllowedUsersResolution,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
 import { replyFooterPresentation, withoutReplyFooterContextSharing, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
@@ -19331,8 +19332,7 @@ async function cmdSend(
             const applied = applyAllowedUsersResolve({ rawEntries: raw,
               previousResolvedMap: readAllowedUsersResolveCache(dataDir, appId),
               resolveResult: await resolveAllowedUsersWithMap(appId, raw) });
-            bot.resolvedAllowedUsers = applied.resolved;
-            bot.rawAllowedUserResolution = applied.map;
+            publishAllowedUsersResolution(bot, applied.resolved, applied.map);
           }
           const owner = getOwnerOpenId(appId);
           if (owner) allowedHumanOpenIds.add(owner);

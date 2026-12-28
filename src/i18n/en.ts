@@ -567,6 +567,7 @@ export const messages: Record<string, string> = {
   'cmd.revoke.chat_done': '✅ Revoked the whole-chat talk grant for this chat.',
   'cmd.revoke.chat_none': 'ℹ️ This chat has no whole-chat talk grant.',
   'cmd.revoke.chat_failed': '⚠️ Revoke failed: {reason}',
+  'cmd.revoke.chat_would_open': '⚠️ Revoke failed: this is the last restriction anchor. Removing it would open talk and administration to everyone. Blocked; add an admin or another grant list first.',
   'cmd.revoke.done': "Revoked {name}'s access (scope: {scope}).",
   'cmd.revoke.would_open': '⚠️ Revoke failed: that user is the last global allowed user / owner; revoking would open the bot to everyone. Blocked.',
   'cmd.revoke.failed': '⚠️ Revoke failed: {reason}',
@@ -582,6 +583,7 @@ export const messages: Record<string, string> = {
   'cmd.revoke.source_failed': "⚠️ {name}: failed to revoke the source-DM grant ({reason}); they may still talk in this session group. Revoked scope: {scope}. Retry or handle it in the source DM.",
   'cmd.revoke.multi_source_failed': "⚠️ {name} — source-DM grant revocation failed ({reason}); they may still talk. Revoked scope: {scope}",
   'cmd.revoke.reason_would_open': 'last global allowed user / owner; revoking would open the bot to everyone',
+  'cmd.revoke.reason_identity_unresolved': 'some email / union_id entries cannot be resolved, so remaining aliases cannot be ruled out; no authorization was changed. Retry after the contact API recovers',
 
   // /invite (pull an out-of-chat bot into this chat, owner only)
   'cmd.invite.owner_only': '⚠️ Only a bot admin can use /invite.',

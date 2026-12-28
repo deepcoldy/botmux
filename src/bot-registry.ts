@@ -3260,6 +3260,8 @@ export interface BotState {
   resolvedAllowedUsers: string[];
   /** raw allowedUsers 条目 → 解析后的 open_id。供 /revoke 反查并删除 email 形式的 raw 条目。 */
   rawAllowedUserResolution: Map<string, string>;
+  /** Monotonic publication generation, including A→B→A map-content changes. */
+  allowedUsersResolutionGeneration: number;
   /** blockedUsers 原始条目解析后的本 app open_id（纯否决腿，启动期 best-effort 解析，
    *  缺省 [] = 不否决任何人）。与 resolvedAllowedUsers 共用同一 sidecar 缓存。 */
   resolvedBlockedUsers: string[];
@@ -3528,6 +3530,7 @@ export function registerBot(cfg: BotConfig): BotState {
     uploadClient,
     resolvedAllowedUsers: [...(cfg.allowedUsers ?? [])],
     rawAllowedUserResolution: new Map(),
+    allowedUsersResolutionGeneration: 0,
     resolvedBlockedUsers: [],
   };
   // p2pOpen 是一次显式的权限边界声明（进入限制态），但它只授 talk。没有 allowedUsers 就
@@ -4015,6 +4018,21 @@ export function durableImRepliesEnabled(larkAppId: string): boolean {
 export function resolveReplyDelivery(larkAppId: string): 'send' | 'transcript' | undefined {
   const v = bots.get(larkAppId)?.config.replyDelivery;
   return v === 'transcript' || v === 'send' ? v : undefined;
+}
+
+/**
+ * Publish a runtime allowedUsers resolution as one generation. Callers must use
+ * this instead of assigning the two fields separately so an in-flight revoke
+ * can reject stale preflight evidence even after an A→B→A content transition.
+ */
+export function publishAllowedUsersResolution(
+  bot: BotState,
+  resolved: string[],
+  map: Map<string, string>,
+): void {
+  bot.resolvedAllowedUsers = resolved;
+  bot.rawAllowedUserResolution = map;
+  bot.allowedUsersResolutionGeneration = (bot.allowedUsersResolutionGeneration ?? 0) + 1;
 }
 
 /** Admins = only resolved allowedUsers, matching `/botconfig`'s fail-closed permission model. */

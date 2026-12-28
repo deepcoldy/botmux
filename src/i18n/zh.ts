@@ -569,6 +569,7 @@ export const messages: Record<string, string> = {
   'cmd.revoke.chat_done': '✅ 已撤销本群整群对话授权。',
   'cmd.revoke.chat_none': 'ℹ️ 本群当前没有整群对话授权。',
   'cmd.revoke.chat_failed': '⚠️ 撤销失败：{reason}',
+  'cmd.revoke.chat_would_open': '⚠️ 撤销失败：这是最后一个权限限制名单，撤销后机器人会对所有人开放对话和管理操作，已阻止。请先添加管理员或其他授权名单。',
   'cmd.revoke.done': '已撤销 {name} 的权限（范围：{scope}）。',
   'cmd.revoke.would_open': '⚠️ 撤销失败：该用户是最后一个全局授权用户 / owner，撤销会让机器人对所有人开放，已阻止。',
   'cmd.revoke.failed': '⚠️ 撤销失败：{reason}',
@@ -584,6 +585,7 @@ export const messages: Record<string, string> = {
   'cmd.revoke.source_failed': '⚠️ {name}：来源私聊授权撤销失败（{reason}），ta 在本会话群可能仍可发言；本次已撤销范围：{scope}。请重试，或到来源私聊处理。',
   'cmd.revoke.multi_source_failed': '⚠️ {name} —— 来源私聊授权撤销失败（{reason}），可能仍可发言；已撤销范围：{scope}',
   'cmd.revoke.reason_would_open': '最后一个全局授权用户 / owner，撤销会让机器人对所有人开放',
+  'cmd.revoke.reason_identity_unresolved': '部分邮箱 / union_id 条目暂时无法解析，无法确认是否仍有该用户的其他别名；本次未修改任何授权。请待通讯录恢复后重试',
 
   // /invite（把群外 bot 拉进本群，owner 专用）
   'cmd.invite.owner_only': '⚠️ 仅 Bot 管理员可以使用 /invite。',

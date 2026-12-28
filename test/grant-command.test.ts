@@ -31,7 +31,7 @@ vi.mock('../src/services/observed-bots-store.js', async (importOriginal) => {
 });
 
 // 可按 chatId 注入来源 DM 撤销失败（故障注入），其余调用走真实实现。
-const revokeFailChat = vi.hoisted(() => ({ chatId: '' }));
+const revokeFailChat = vi.hoisted(() => ({ chatId: '', reason: 'would_open_bot' }));
 vi.mock('../src/services/grant-store.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/services/grant-store.js')>();
   return {
@@ -39,7 +39,7 @@ vi.mock('../src/services/grant-store.js', async (importOriginal) => {
     revokeGrant: vi.fn(async (...args: Parameters<typeof actual.revokeGrant>) => {
       const [, chatId] = args;
       if (revokeFailChat.chatId && chatId === revokeFailChat.chatId) {
-        return { ok: false as const, reason: 'would_open_bot' as const };
+        return { ok: false as const, reason: revokeFailChat.reason };
       }
       return actual.revokeGrant(...args);
     }),
@@ -71,6 +71,7 @@ beforeEach(() => {
   listChatUserMembersMock.mockReset().mockResolvedValue([]);
   listObservedMock.mockReset().mockReturnValue([]);
   revokeFailChat.chatId = '';
+  revokeFailChat.reason = 'would_open_bot';
   resetTriggered();
   _resetGrantExecutionForTest();
 });
@@ -1336,6 +1337,22 @@ describe('tryHandleGrantCommand whole-chat grant (@bot /grant, no target)', () =
     expect(failureNotice).not.toContain('message content too long');
   });
 
+  it('owner: "/grant list" hides malformed-expiry grants that the talk gate rejects', async () => {
+    await addChatGrant('b2', 'oc_room', 'ou_bad_chat');
+    await addGlobalGrant('b2', 'ou_bad_global');
+    const cfg = getBot('b2').config;
+    cfg.grantExpiryState ??= {};
+    cfg.grantExpiryState!['chat:oc_room:ou_bad_chat'] = { expiresAt: Number.NaN };
+    cfg.grantExpiryState!['global:ou_bad_global'] = { expiresAt: Number.POSITIVE_INFINITY };
+
+    const summary = await formatGrantListSummary('b2', 'oc_room', 'zh');
+    expect(evaluateTalk('b2', 'oc_room', 'ou_bad_chat').allowed).toBe(false);
+    expect(evaluateTalk('b2', 'oc_other', 'ou_bad_global').allowed).toBe(false);
+    expect(summary).not.toContain('ou_bad_chat');
+    expect(summary).not.toContain('ou_bad_global');
+    expect(summary).not.toContain('Infinity');
+  });
+
   it('non-owner: "/grant list" is rejected with owner_only and does not leak grants', async () => {
     await addChatGrant('b2', 'oc_room', 'ou_secret_user');
     const handled = await tryHandleGrantCommand('b2', bareMsg('/grant list'), 'ou_intruder');
@@ -1359,6 +1376,42 @@ describe('tryHandleGrantCommand whole-chat grant (@bot /grant, no target)', () =
     const handled = await tryHandleGrantCommand('b2', { ...bareMsg('/revoke'), message_id: 'om_revoke' }, 'ou_owner');
     expect(handled).toBe(true);
     expect(getBot('b2').config.allowedChatGroups ?? []).toEqual([]);
+  });
+
+  it('owner: a rejected last-anchor whole-chat revoke returns localized guidance', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: 'b2', larkAppSecret: 's', cliId: 'claude-code',
+      allowedUsers: [], allowedChatGroups: ['oc_room'],
+    }]), 'utf-8');
+    const bot = getBot('b2');
+    bot.config.allowedUsers = [];
+    bot.config.allowedChatGroups = ['oc_room'];
+    bot.resolvedAllowedUsers = ['ou_owner'];
+
+    expect(await tryHandleGrantCommand('b2', bareMsg('/revoke'), 'ou_owner')).toBe(true);
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    expect(content).toBe(t('cmd.revoke.chat_would_open', undefined, 'zh'));
+    expect(String(content)).not.toContain('would_open_bot');
+    expect(bot.config.allowedChatGroups).toEqual(['oc_room']);
+  });
+
+  it('owner: an unresolved-alias targeted revoke explains that nothing was changed', async () => {
+    revokeFailChat.chatId = 'oc_room';
+    revokeFailChat.reason = 'identity_unresolved';
+    const msg = {
+      ...bareMsg('/revoke @_user_2'),
+      message_id: 'om_identity_unresolved',
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'Bot' },
+        { key: '@_user_2', id: { open_id: 'ou_target' }, name: 'Target' },
+      ],
+    };
+    expect(await tryHandleGrantCommand('b2', msg, 'ou_owner')).toBe(true);
+    const [, , content] = replyMock.mock.calls.at(-1)!;
+    expect(content).toBe(t('cmd.revoke.failed', {
+      reason: t('cmd.revoke.reason_identity_unresolved', undefined, 'zh'),
+    }, 'zh'));
+    expect(String(content)).not.toContain('identity_unresolved');
   });
 
   it('does not replay a whole-chat grant after a later revoke', async () => {

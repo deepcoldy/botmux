@@ -17,9 +17,16 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
+const resolveAllowedUsersWithMapMock = vi.hoisted(() => vi.fn());
+vi.mock('../src/im/lark/client.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/im/lark/client.js')>()),
+  resolveAllowedUsersWithMap: resolveAllowedUsersWithMapMock,
+}));
+
 import * as registry from '../src/bot-registry.js';
 import * as grantStateStore from '../src/services/grant-state-store.js';
 import * as grantStore from '../src/services/grant-store.js';
+import { setBotAllowedUsers } from '../src/services/bot-config-store.js';
 import { grantStateDbPath } from '../src/services/grant-state-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { evaluateTalk, canOperate } from '../src/im/lark/event-dispatcher.js';
@@ -42,6 +49,30 @@ function writeConfig(entry: Record<string, unknown>) {
 
 function readConfig(): any {
   return JSON.parse(readFileSync(configPath, 'utf-8'))[0];
+}
+
+function stubAllowedUsersResolver(mapping: Record<string, string>, beforeResolve?: () => void) {
+  resolveAllowedUsersWithMapMock.mockImplementation(async (_larkAppId: string, raw: string[]) => {
+    beforeResolve?.();
+    const map = new Map<string, string>();
+    const entryStatus = new Map<string, 'resolved' | 'transient'>();
+    for (const entry of raw) {
+      const resolved = mapping[entry] ?? (entry.startsWith('ou_') ? entry : undefined);
+      if (resolved) {
+        map.set(entry, resolved);
+        entryStatus.set(entry, 'resolved');
+      } else {
+        entryStatus.set(entry, 'transient');
+      }
+    }
+    return {
+      resolved: [...new Set(raw.map(entry => map.get(entry)).filter((id): id is string => id !== undefined))],
+      map,
+      errored: [...entryStatus.values()].includes('transient'),
+      entryStatus,
+      definitiveMisses: [],
+    };
+  });
 }
 
 function readGrants(): any {
@@ -72,6 +103,7 @@ beforeEach(() => {
   vi.stubEnv('BOTS_CONFIG', configPath);
   vi.stubEnv('SESSION_DATA_DIR', dir);
   vi.stubEnv('BOTMUX_OWNER_OPEN_ID', '');
+  stubAllowedUsersResolver({});
 });
 
 afterEach(() => {
@@ -286,6 +318,25 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store hardening [%s]', (k
       expect(readGrants().grantExpiryState).toEqual({ [qk]: { expiresAt: now - 10 } });
       expect(canOperate('a1', 'oc_x', 'ou_stranger')).toBe(false);
     });
+
+    it.each(consumers)('$name uses the transaction-time clock when expiry passes while acquiring the lock', async (consumer) => {
+      const now = 1_700_000_000_000;
+      const qk = 'chat:oc_1:ou_g';
+      writeConfig({
+        allowedUsers: ['ou_owner'],
+        chatGrants: { oc_1: ['ou_g'] },
+        quotaState: { [qk]: { limit: 5, used: 1 } },
+        grantExpiryState: { [qk]: { expiresAt: now + 50 } },
+      });
+      await resetAndLoad(kind);
+
+      // First sample is before the lock wait; the transaction observes the second.
+      vi.spyOn(Date, 'now').mockReturnValueOnce(now).mockReturnValue(now + 50);
+      const receiptId = consumer.makeReceiptId('c');
+      expect((await consumer.chargeChat(receiptId, qk)).allow).toBe(false);
+      expect(readGrants().quotaState[qk]).toEqual({ limit: 5, used: 1 });
+      expect(readGrants().dispatchLaunchQuotaReceipts[receiptId]).toMatchObject({ allow: false });
+    });
   });
 
   describe('revokeGrant monotonic multi-alias removal and locked snapshot checks', () => {
@@ -336,6 +387,151 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store hardening [%s]', (k
       expect(canOperate('a1', 'oc_1', 'ou_owner')).toBe(true);
     });
 
+    it('fails closed without partial writes when an alias is unresolved and the sidecar is cold, then revokes after resolution recovers', async () => {
+      writeConfig({
+        allowedUsers: ['ou_owner', 'guest@x.com'],
+        chatGrants: { oc_1: ['ou_guest'] },
+        globalGrants: ['ou_guest'],
+      });
+      await resetAndLoad(kind);
+      const bot = registry.getBot('a1');
+      bot.resolvedAllowedUsers = ['ou_owner'];
+      bot.rawAllowedUserResolution = new Map([['ou_owner', 'ou_owner']]);
+
+      const unresolved = await grantStore.revokeGrant('a1', 'oc_1', 'ou_guest');
+      expect(unresolved).toEqual({ ok: false, reason: 'identity_unresolved' });
+      expect(readConfig().allowedUsers).toEqual(['ou_owner', 'guest@x.com']);
+      expect(readGrants().chatGrants).toEqual({ oc_1: ['ou_guest'] });
+      expect(readGrants().globalGrants).toEqual(['ou_guest']);
+
+      stubAllowedUsersResolver({ 'guest@x.com': 'ou_guest' });
+      const resolved = await grantStore.revokeGrant('a1', 'oc_1', 'ou_guest');
+      expect(resolved).toEqual({ ok: true, removed: { chat: true, global: true, globalTalk: true } });
+      expect(readConfig().allowedUsers).toEqual(['ou_owner']);
+      expect(readGrants().chatGrants).toBeUndefined();
+      expect(readGrants().globalGrants).toBeUndefined();
+      await resetAndLoad(kind);
+      expect(canOperate('a1', 'oc_1', 'ou_guest')).toBe(false);
+      expect(evaluateTalk('a1', 'oc_1', 'ou_guest').allowed).toBe(false);
+    });
+
+    it('uses the sidecar to revoke an alias during a transient contact outage', async () => {
+      writeConfig({ allowedUsers: ['ou_owner', 'guest@x.com'] });
+      await resetAndLoad(kind);
+      const bot = registry.getBot('a1');
+      bot.resolvedAllowedUsers = ['ou_owner'];
+      bot.rawAllowedUserResolution = new Map([['ou_owner', 'ou_owner']]);
+      writeAllowedUsersResolveCache(dataDir, 'a1', { map: { 'guest@x.com': 'ou_guest' } });
+
+      const res = await grantStore.revokeGrant('a1', 'oc_1', 'ou_guest');
+      expect(res).toEqual({ ok: true, removed: { chat: false, global: true, globalTalk: false } });
+      expect(readConfig().allowedUsers).toEqual(['ou_owner']);
+      expect(readAllowedUsersResolveCache(dataDir, 'a1')['guest@x.com']).toBeUndefined();
+    });
+
+    it('rejects without partial writes when an unresolved alias appears on disk during pre-lock resolution', async () => {
+      writeConfig({
+        allowedUsers: ['ou_owner', 'guest@x.com'],
+        chatGrants: { oc_1: ['ou_guest'] },
+      });
+      await resetAndLoad(kind);
+      const bot = registry.getBot('a1');
+      bot.resolvedAllowedUsers = ['ou_owner'];
+      bot.rawAllowedUserResolution = new Map([['ou_owner', 'ou_owner']]);
+      stubAllowedUsersResolver({ 'guest@x.com': 'ou_guest' }, () => {
+        writeConfig({
+          allowedUsers: ['ou_owner', 'guest@x.com', 'new@x.com'],
+          chatGrants: { oc_1: ['ou_guest'] },
+        });
+      });
+
+      const res = await grantStore.revokeGrant('a1', 'oc_1', 'ou_guest');
+      expect(res).toEqual({ ok: false, reason: 'identity_unresolved' });
+      expect(readConfig().allowedUsers).toEqual(['ou_owner', 'guest@x.com', 'new@x.com']);
+      expect(readGrants().chatGrants).toEqual({ oc_1: ['ou_guest'] });
+    });
+
+    it('discards stale preflight evidence when live resolution changes while the resolver is in flight', async () => {
+      writeConfig({
+        allowedUsers: ['ou_owner', 'shared@x.com'],
+        chatGrants: { oc_1: ['ou_target'] },
+      });
+      await resetAndLoad(kind);
+      const bot = registry.getBot('a1');
+      bot.resolvedAllowedUsers = ['ou_owner'];
+      bot.rawAllowedUserResolution = new Map([['ou_owner', 'ou_owner']]);
+      stubAllowedUsersResolver({ 'shared@x.com': 'ou_other' }, () => {
+        // A newer set/retry completes first with fresher evidence for the same raw.
+        registry.publishAllowedUsersResolution(bot, ['ou_owner', 'ou_target'], new Map([
+          ['ou_owner', 'ou_owner'],
+          ['shared@x.com', 'ou_target'],
+        ]));
+        writeAllowedUsersResolveCache(dataDir, 'a1', { map: { 'shared@x.com': 'ou_target' } });
+      });
+
+      const stale = await grantStore.revokeGrant('a1', 'oc_1', 'ou_target');
+      expect(stale).toEqual({ ok: false, reason: 'identity_unresolved' });
+      expect(readConfig().allowedUsers).toEqual(['ou_owner', 'shared@x.com']);
+      expect(readGrants().chatGrants).toEqual({ oc_1: ['ou_target'] });
+      expect(readAllowedUsersResolveCache(dataDir, 'a1')['shared@x.com']).toBe('ou_target');
+
+      const retry = await grantStore.revokeGrant('a1', 'oc_1', 'ou_target');
+      expect(retry).toEqual({ ok: true, removed: { chat: true, global: true, globalTalk: false } });
+      expect(readConfig().allowedUsers).toEqual(['ou_owner']);
+      expect(readGrants().chatGrants).toBeUndefined();
+      expect(readAllowedUsersResolveCache(dataDir, 'a1')['shared@x.com']).toBeUndefined();
+      await resetAndLoad(kind);
+      expect(canOperate('a1', 'oc_1', 'ou_target')).toBe(false);
+    });
+
+    it('rejects stale preflight evidence after an A→B→A publication whose sidecar retains the target', async () => {
+      writeConfig({
+        allowedUsers: ['ou_owner', 'shared@x.com'],
+        chatGrants: { oc_1: ['ou_target'] },
+      });
+      await resetAndLoad(kind);
+      const bot = registry.getBot('a1');
+      bot.resolvedAllowedUsers = ['ou_owner'];
+      bot.rawAllowedUserResolution = new Map([['ou_owner', 'ou_owner']]);
+
+      let finishOldResolve: ((value: any) => void) | undefined;
+      resolveAllowedUsersWithMapMock.mockImplementationOnce(() => new Promise(resolve => {
+        finishOldResolve = resolve;
+      }));
+      const pendingRevoke = grantStore.revokeGrant('a1', 'oc_1', 'ou_target');
+      expect(finishOldResolve).toBeTypeOf('function');
+
+      // B: a newer human write proves shared@x.com is the revoke target.
+      stubAllowedUsersResolver({ 'shared@x.com': 'ou_target' });
+      expect((await setBotAllowedUsers('a1', ['ou_owner', 'shared@x.com'], 'ou_owner')).ok).toBe(true);
+      // A again: a degraded write restores the original live map content, but
+      // the canonical transient cache merge deliberately retains B's mapping.
+      stubAllowedUsersResolver({});
+      expect((await setBotAllowedUsers('a1', ['ou_owner', 'shared@x.com'], 'ou_owner')).ok).toBe(true);
+      expect([...bot.rawAllowedUserResolution.entries()]).toEqual([['ou_owner', 'ou_owner']]);
+      expect(readAllowedUsersResolveCache(dataDir, 'a1')['shared@x.com']).toBe('ou_target');
+
+      finishOldResolve!({
+        resolved: ['ou_owner', 'ou_other'],
+        map: new Map([['ou_owner', 'ou_owner'], ['shared@x.com', 'ou_other']]),
+        errored: false,
+        entryStatus: new Map([['ou_owner', 'resolved'], ['shared@x.com', 'resolved']]),
+        definitiveMisses: [],
+      });
+      const stale = await pendingRevoke;
+      expect(stale).toEqual({ ok: false, reason: 'identity_unresolved' });
+      expect(readConfig().allowedUsers).toEqual(['ou_owner', 'shared@x.com']);
+      expect(readGrants().chatGrants).toEqual({ oc_1: ['ou_target'] });
+      expect(readAllowedUsersResolveCache(dataDir, 'a1')['shared@x.com']).toBe('ou_target');
+
+      const retry = await grantStore.revokeGrant('a1', 'oc_1', 'ou_target');
+      expect(retry).toEqual({ ok: true, removed: { chat: true, global: true, globalTalk: false } });
+      expect(readConfig().allowedUsers).toEqual(['ou_owner']);
+      expect(readAllowedUsersResolveCache(dataDir, 'a1')['shared@x.com']).toBeUndefined();
+      await resetAndLoad(kind);
+      expect(canOperate('a1', 'oc_1', 'ou_target')).toBe(false);
+    });
+
     it('removes a disk-only allowedUsers entry added concurrently before acquiring the lock', async () => {
       writeConfig({ allowedUsers: ['ou_owner'] });
       await resetAndLoad(kind);
@@ -362,6 +558,29 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store hardening [%s]', (k
       const res = await grantStore.revokeGrant('a1', 'oc_1', 'ou_target');
       expect(res).toEqual({ ok: false, reason: 'would_open_bot' });
       expect(readConfig().allowedUsers).toEqual(['ou_admin', 'ou_target']);
+      expect(readGrants().chatGrants).toEqual({ oc_1: ['ou_target'] });
+    });
+
+    it('refuses revoking a user promoted through a resolved ownerUnionId on disk before the lock', async () => {
+      writeConfig({ allowedUsers: ['ou_admin', 'ou_target'], chatGrants: { oc_1: ['ou_target'] } });
+      await resetAndLoad(kind);
+      const bot = registry.getBot('a1');
+      bot.resolvedAllowedUsers = ['ou_admin', 'ou_target'];
+      bot.rawAllowedUserResolution = new Map([
+        ['ou_admin', 'ou_admin'],
+        ['ou_target', 'ou_target'],
+        ['on_target', 'ou_target'],
+      ]);
+      writeConfig({
+        ownerUnionId: 'on_target',
+        allowedUsers: ['ou_admin', 'on_target'],
+        chatGrants: { oc_1: ['ou_target'] },
+      });
+
+      const res = await grantStore.revokeGrant('a1', 'oc_1', 'ou_target');
+      expect(res).toEqual({ ok: false, reason: 'would_open_bot' });
+      expect(readConfig().ownerUnionId).toBe('on_target');
+      expect(readConfig().allowedUsers).toEqual(['ou_admin', 'on_target']);
       expect(readGrants().chatGrants).toEqual({ oc_1: ['ou_target'] });
     });
 
@@ -501,6 +720,20 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store hardening [%s]', (k
       })).rejects.toThrow();
       await expect(grantStore.consumeQuota('a1', '__proto__')).rejects.toThrow();
     });
+
+    it('rejects an empty collaboration quotaKey instead of writing an unmetered allow receipt', async () => {
+      writeConfig({ allowedUsers: ['ou_owner'] });
+      await resetAndLoad(kind);
+      const receiptIds = [`adm_${'e'.repeat(64)}`, `kick_${'e'.repeat(64)}`];
+
+      await expect(grantStore.consumeCollabAdmissionOnce({
+        larkAppId: 'a1', receiptId: receiptIds[0], quotaKey: '', sourceOpenId: 'ou_guest', reason: 'chatGrant',
+      })).rejects.toThrow();
+      await expect(grantStore.consumeCollabKickoffOnce({
+        larkAppId: 'a1', receiptId: receiptIds[1], quotaKey: '', sourceOpenId: 'ou_guest', reason: 'chatGrant',
+      })).rejects.toThrow();
+      expect(readGrants().dispatchLaunchQuotaReceipts).toBeUndefined();
+    });
   });
 
   describe('NaN / non-finite clock and malformed expiredGrant fail-closed', () => {
@@ -535,6 +768,33 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store hardening [%s]', (k
         'chat:oc_1:ou_live': { expiresAt: future },
         'global:ou_global_live': { expiresAt: future },
       });
+    });
+
+    it('denies chat and global grants with malformed non-finite expiry instead of treating them as permanent', async () => {
+      writeConfig({
+        allowedUsers: ['ou_owner'],
+        chatGrants: { oc_1: ['ou_bad'] },
+        globalGrants: ['ou_bad'],
+      });
+      await resetAndLoad(kind);
+      const bot = registry.getBot('a1');
+      for (const expiresAt of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        bot.config.grantExpiryState = {
+          'chat:oc_1:ou_bad': { expiresAt },
+          'global:ou_bad': { expiresAt },
+        };
+        expect(evaluateTalk('a1', 'oc_1', 'ou_bad').allowed).toBe(false);
+        expect(evaluateTalk('a1', 'oc_other', 'ou_bad').allowed).toBe(false);
+      }
+    });
+
+    it('rejects an invalid explicit defaultLimit instead of silently making the grant untracked', async () => {
+      writeConfig({ allowedUsers: ['ou_owner'] });
+      await resetAndLoad(kind);
+      for (const defaultLimit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+        await expect(grantStore.consumeQuota('a1', 'chat:oc_1:ou_g', defaultLimit)).rejects.toThrow();
+      }
+      expect(readGrants().quotaState).toBeUndefined();
     });
 
     it('fails closed in consumeQuota on malformed chat expiredGrant without chatId or with NaN clock', async () => {

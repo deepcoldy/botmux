@@ -4,14 +4,16 @@
  * 授权状态的每次读改写都是一个事务（mutateGrantState），内存缓存按提交的操作回放同步；
  * /revoke 跨 allowedUsers 与授权两类数据，走 mutateBotEntryAndGrantState。
  */
-import { getBot, getOwnerOpenId } from '../bot-registry.js';
+import { getBot, getOwnerOpenId, publishAllowedUsersResolution } from '../bot-registry.js';
 import { republishResolvedAllowedUsersDescriptor } from '../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../core/bot-allowlist.js';
 import { rmwBotEntry } from './config-store.js';
 import { mutateBotEntryAndGrantState, mutateGrantState } from './grant-state-store.js';
 import { objectGrantTx, parseGrantKey, type GrantTx } from './grant-state.js';
 import { config } from '../config.js';
-import { writeAllowedUsersResolveCache } from '../utils/allowed-users-cache.js';
+import { resolveAllowedUsersWithMap, type EntryResolveStatus } from '../im/lark/client.js';
+import { applyAllowedUsersResolve } from '../utils/allowed-users-apply.js';
+import { readAllowedUsersResolveCache, writeAllowedUsersResolveCache } from '../utils/allowed-users-cache.js';
 import { logger } from '../utils/logger.js';
 
 type Fail = { ok: false; reason: string };
@@ -66,8 +68,11 @@ export function getGrantExpiresAt(larkAppId: string, grantKey: string): number |
   if (typeof grantKey !== 'string' || !grantKey || isPrototypeKey(grantKey)) return undefined;
   const map = getBot(larkAppId).config.grantExpiryState;
   if (!map || !Object.prototype.hasOwnProperty.call(map, grantKey)) return undefined;
-  const rec = map[grantKey];
-  return typeof rec?.expiresAt === 'number' && Number.isFinite(rec.expiresAt) ? rec.expiresAt : undefined;
+  const expiresAt = map[grantKey]?.expiresAt;
+  // Missing key = permanent. A present but malformed record must NOT collapse
+  // to undefined: NaN makes every `expiresAt > now` / `now < expiresAt` check
+  // fail closed and keeps isUnmeteredGrantKey from treating it as permanent.
+  return typeof expiresAt === 'number' && Number.isFinite(expiresAt) ? expiresAt : Number.NaN;
 }
 
 type GlobalRemovalTxResult = { removed: boolean; changed: boolean; wouldOpenBot: boolean };
@@ -125,15 +130,73 @@ function removeGlobalGrantTx(
 function rawEntriesForOpenId(
   bot: ReturnType<typeof getBot>,
   openId: string,
-  diskAllowedUsers?: readonly string[],
+  diskAllowedUsers: readonly string[] = bot.config.allowedUsers ?? [],
+  resolution: ReadonlyMap<string, string> = bot.rawAllowedUserResolution,
 ): string[] {
   const matched = new Set<string>();
-  for (const [raw, resolved] of bot.rawAllowedUserResolution.entries()) {
-    if (resolved === openId) matched.add(raw);
+  const configured = new Set(diskAllowedUsers);
+  for (const raw of configured) {
+    if (raw === openId || resolution.get(raw) === openId) matched.add(raw);
   }
-  if (bot.config.allowedUsers?.includes(openId)) matched.add(openId);
-  if (diskAllowedUsers?.includes(openId)) matched.add(openId);
   return [...matched];
+}
+
+/**
+ * Resolve every configured alias before a manual revoke. A raw entry without
+ * either fresh or last-known-good mapping evidence is not proof that it belongs
+ * to somebody else: reporting success would let it regain access on the next
+ * healthy resolve. Callers must fail the whole revoke instead of partially
+ * deleting grants while leaving such an alias behind.
+ */
+async function resolveRawEntriesForRevoke(
+  larkAppId: string,
+  bot: ReturnType<typeof getBot>,
+): Promise<{ rawEntries: string[]; map: Map<string, string>; unresolved: string[]; liveGeneration: number }> {
+  const liveGeneration = bot.allowedUsersResolutionGeneration ?? 0;
+  const rawEntries = [...(bot.config.allowedUsers ?? [])];
+  const cached = readAllowedUsersResolveCache(config.session.dataDir, larkAppId);
+  const previousResolvedMap: Record<string, string> = { ...cached };
+  for (const [raw, resolved] of bot.rawAllowedUserResolution) previousResolvedMap[raw] = resolved;
+
+  const known = new Map<string, string>();
+  for (const raw of rawEntries) {
+    const resolved = bot.rawAllowedUserResolution.get(raw)
+      ?? (raw.startsWith('ou_') ? raw : cached[raw]);
+    if (resolved) known.set(raw, resolved);
+  }
+  if (rawEntries.some(raw => !known.has(raw))) {
+    let applied: ReturnType<typeof applyAllowedUsersResolve>;
+    try {
+      const resolveResult = await resolveAllowedUsersWithMap(larkAppId, rawEntries);
+      applied = applyAllowedUsersResolve({ rawEntries, previousResolvedMap, resolveResult });
+    } catch {
+      // Client construction / an unexpected resolver throw is an outage, not a
+      // per-entry verdict. Reuse the canonical transient/cache merge rather
+      // than treating the unresolved raw entries as belonging to other users.
+      const map = new Map<string, string>();
+      const entryStatus = new Map<string, EntryResolveStatus>();
+      for (const raw of rawEntries) {
+        if (raw.startsWith('ou_')) {
+          map.set(raw, raw);
+          entryStatus.set(raw, 'resolved');
+        } else {
+          entryStatus.set(raw, 'transient');
+        }
+      }
+      applied = applyAllowedUsersResolve({
+        rawEntries,
+        previousResolvedMap,
+        resolveResult: { resolved: [...map.values()], map, errored: true, entryStatus },
+      });
+    }
+    return {
+      rawEntries,
+      map: applied.map,
+      unresolved: rawEntries.filter(raw => !raw.startsWith('ou_') && !applied.map.has(raw)),
+      liveGeneration,
+    };
+  }
+  return { rawEntries, map: known, unresolved: [], liveGeneration };
 }
 
 /** 移除目标后运行时 open_id 集合（R2#3：按 resolved 判，不看 raw 长度）。 */
@@ -365,8 +428,11 @@ export async function consumeQuota(
       throw new Error('consumeQuota missing or invalid expiredGrant.chatId');
     }
   }
+  if (defaultLimit !== undefined && !isValidQuotaArg(defaultLimit)) {
+    throw new Error('consumeQuota invalid defaultLimit');
+  }
   type Res = { tracked: boolean; allow: boolean; exhausted: boolean; used: number; limit: number };
-  const initLimitRaw = typeof defaultLimit === 'number' && Number.isSafeInteger(defaultLimit) && defaultLimit > 0 ? defaultLimit : 0;
+  const initLimitRaw = defaultLimit ?? 0;
   const now = expiredGrant?.now ?? Date.now();
   if (!Number.isFinite(now)) {
     throw new Error('consumeQuota invalid clock');
@@ -504,13 +570,15 @@ export async function consumeDispatchLaunchQuotaOnce(
   if (typeof quotaKey !== 'string' || !quotaKey || isPrototypeKey(quotaKey)) {
     throw new Error('dispatch launch quota invalid quotaKey');
   }
-  const nowMs = Date.now();
-  const chargedAt = new Date(nowMs).toISOString();
   const r = await mutateBotEntryAndGrantState<{ allow: boolean }>(larkAppId, (entry, tx) => {
     const existing = tx.receiptGet(receiptId);
     if (existing && typeof existing.allow === 'boolean') {
       return { entryChanged: false, grantsChanged: false, result: { allow: existing.allow } };
     }
+    // Expiry must be checked against the transaction attempt, not the time before
+    // a potentially contended bots.json / SQLite lock wait.
+    const nowMs = Date.now();
+    const chargedAt = new Date(nowMs).toISOString();
     const target: ScopedGrantChargeTarget | undefined = grantChatId !== undefined
       ? (quotaKey === chatQuotaKey(grantChatId, sourceOpenId)
         ? { scope: 'chat', chatId: grantChatId, openId: sourceOpenId }
@@ -535,11 +603,9 @@ async function consumeCollabScopedQuotaOnce(
   if (typeof receiptId !== 'string' || !receiptId || isPrototypeKey(receiptId)) {
     throw new Error(`${errorPrefix} invalid receiptId`);
   }
-  if (quotaKey !== undefined && (typeof quotaKey !== 'string' || isPrototypeKey(quotaKey))) {
+  if (quotaKey !== undefined && (typeof quotaKey !== 'string' || !quotaKey || isPrototypeKey(quotaKey))) {
     throw new Error(`${errorPrefix} invalid quotaKey`);
   }
-  const nowMs = Date.now();
-  const chargedAt = new Date(nowMs).toISOString();
   const r = await mutateBotEntryAndGrantState<{ allow: boolean; used: number; chargedAt: string; reason?: string; quotaKey?: string }>(larkAppId, (entry, tx) => {
     const existing = tx.receiptGet(receiptId);
     if (existing && typeof existing.allow === 'boolean') {
@@ -550,8 +616,10 @@ async function consumeCollabScopedQuotaOnce(
         result: { allow: existing.allow, used: existing.used ?? 0, chargedAt: existing.chargedAt, reason: existing.reason, quotaKey: existing.quotaKey },
       };
     }
-    // 免额度：无 quotaKey → 直接放行，写 used=0 回执。
-    if (!quotaKey) {
+    const nowMs = Date.now();
+    const chargedAt = new Date(nowMs).toISOString();
+    // 免额度：只有缺省 quotaKey 才直接放行；空串在入口已拒绝。
+    if (quotaKey === undefined) {
       tx.receiptSet(receiptId, { allow: true, chargedAt, used: 0, reason, quotaKey: undefined });
       return { entryChanged: false, grantsChanged: true, result: { allow: true, used: 0, chargedAt, reason, quotaKey: undefined } };
     }
@@ -716,20 +784,50 @@ export async function revokeGrant(
   // #2：owner 本人不可撤。
   if (openId === getOwnerOpenId(larkAppId)) return { ok: false, reason: 'would_open_bot' };
 
-  const initialRawEntries = rawEntriesForOpenId(bot, openId);
+  const revokeResolution = await resolveRawEntriesForRevoke(larkAppId, bot);
+  if (revokeResolution.unresolved.length > 0) return { ok: false, reason: 'identity_unresolved' };
+
+  const initialRawEntries = rawEntriesForOpenId(
+    bot, openId, revokeResolution.rawEntries, revokeResolution.map,
+  );
   // R2#3：进程内 resolved 视角的早判（含未解析 email 兜底），失败给即时反馈。
   if (initialRawEntries.length > 0 && resolvedAfterRemoval(larkAppId, openId).length === 0) {
     return { ok: false, reason: 'would_open_bot' };
   }
 
   type Res = { chat: boolean; global: boolean; globalTalk: boolean; removedRawEntries: string[] };
-  const r = await mutateBotEntryAndGrantState<Res | { guard: 'would_open_bot' }>(larkAppId, (entry, tx) => {
-    // 锁内复核最新磁盘 ownerOpenId，防止并发刚将目标设为 owner 时仍被撤销。
-    if (typeof entry.ownerOpenId === 'string' && entry.ownerOpenId === openId) {
-      return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
+  const r = await mutateBotEntryAndGrantState<Res | { guard: 'would_open_bot' | 'identity_unresolved' }>(larkAppId, (entry, tx) => {
+    const lockedBot = getBot(larkAppId);
+    // A newer set/retry may have published another mapping while our resolver was
+    // in flight. Generations are monotonic (including A→B→A content changes), and
+    // a replaced registry object is never the same evidence generation.
+    if (lockedBot !== bot
+      || (lockedBot.allowedUsersResolutionGeneration ?? 0) !== revokeResolution.liveGeneration) {
+      return { entryChanged: false, grantsChanged: false, result: { guard: 'identity_unresolved' as const } };
     }
     const rawList: string[] = Array.isArray(entry.allowedUsers) ? entry.allowedUsers : [];
-    const candidateRaws = rawEntriesForOpenId(bot, openId, rawList);
+    // Fresh pre-lock evidence is valid only while the live generation stays
+    // unchanged. Concurrent mappings can fill newly-added raw entries.
+    const preflightRaws = new Set(revokeResolution.rawEntries);
+    const resolution = new Map(revokeResolution.map);
+    for (const raw of rawList) {
+      if (raw.startsWith('ou_')) resolution.set(raw, raw);
+      else if (!preflightRaws.has(raw)) {
+        const live = lockedBot.rawAllowedUserResolution.get(raw);
+        if (live) resolution.set(raw, live);
+      }
+    }
+    // 锁内复核最新磁盘 ownerOpenId / 已解析 ownerUnionId，防止并发刚将目标设为 owner 时仍被撤销。
+    const ownerByUnion = typeof entry.ownerUnionId === 'string'
+      ? resolution.get(entry.ownerUnionId) ?? lockedBot.rawAllowedUserResolution.get(entry.ownerUnionId)
+      : undefined;
+    if ((typeof entry.ownerOpenId === 'string' && entry.ownerOpenId === openId) || ownerByUnion === openId) {
+      return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
+    }
+    if (rawList.some(raw => !raw.startsWith('ou_') && !resolution.has(raw))) {
+      return { entryChanged: false, grantsChanged: false, result: { guard: 'identity_unresolved' as const } };
+    }
+    const candidateRaws = rawEntriesForOpenId(lockedBot, openId, rawList, resolution);
     const candidateSet = new Set(candidateRaws);
     const removedRawEntries = rawList.filter((u: string) => candidateSet.has(u));
     const willRemoveGlobal = removedRawEntries.length > 0;
@@ -738,7 +836,7 @@ export async function revokeGrant(
     if (willRemoveGlobal && remainingRaw.length === 0) {
       return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
     }
-    if (willRemoveGlobal && bot.resolvedAllowedUsers.includes(openId) && resolvedAfterRemoval(larkAppId, openId).length === 0) {
+    if (willRemoveGlobal && lockedBot.resolvedAllowedUsers.includes(openId) && resolvedAfterRemoval(larkAppId, openId).length === 0) {
       return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
     }
     // 若同时要移除 allowedUsers，则传入扣除后的磁盘快照给 globalGrants 末锚点守卫。
@@ -767,19 +865,26 @@ export async function revokeGrant(
   if ('guard' in r.result) return { ok: false, reason: r.result.guard };
 
   // 授权侧的内存缓存已按提交的操作回放；这里只同步 allowedUsers 这一支。
+  // The registry entry may have been replaced while contact resolution was in
+  // flight; apply the committed removal to the currently registered live bot.
+  let committedBot = bot;
+  try { committedBot = getBot(larkAppId); } catch { /* bot torn down after commit */ }
   if (r.result.global) {
     const removedUnique = [...new Set(r.result.removedRawEntries)];
+    const nextResolution = new Map(committedBot.rawAllowedUserResolution);
     if (removedUnique.length > 0) {
       const removedSet = new Set(removedUnique);
-      bot.config.allowedUsers = (bot.config.allowedUsers ?? []).filter(u => !removedSet.has(u));
-      for (const raw of removedUnique) {
-        bot.rawAllowedUserResolution.delete(raw);
-      }
+      committedBot.config.allowedUsers = (committedBot.config.allowedUsers ?? []).filter(u => !removedSet.has(u));
+      for (const raw of removedUnique) nextResolution.delete(raw);
     }
-    for (const [raw, resolved] of [...bot.rawAllowedUserResolution.entries()]) {
-      if (resolved === openId) bot.rawAllowedUserResolution.delete(raw);
+    for (const [raw, resolved] of nextResolution) {
+      if (resolved === openId) nextResolution.delete(raw);
     }
-    bot.resolvedAllowedUsers = bot.resolvedAllowedUsers.filter(u => u !== openId);
+    publishAllowedUsersResolution(
+      committedBot,
+      committedBot.resolvedAllowedUsers.filter(u => u !== openId),
+      nextResolution,
+    );
     // Keep the last-known-good sidecar + dashboard descriptor in lockstep with
     // the revoke. Drop every revoked raw key from the cache (retainKeys = the
     // post-revoke config) so a later restart during an API blip cannot revive
@@ -792,10 +897,10 @@ export async function revokeGrant(
       writeAllowedUsersResolveCache(config.session.dataDir, larkAppId, {
         map: {},
         deleteEntries: removedUnique,
-        retainKeys: [...new Set([...(bot.config.allowedUsers ?? []), ...(bot.config.blockedUsers ?? [])])],
+        retainKeys: [...new Set([...(committedBot.config.allowedUsers ?? []), ...(committedBot.config.blockedUsers ?? [])])],
       });
     }
-    republishResolvedAllowedUsersDescriptor(larkAppId, bot.resolvedAllowedUsers);
+    republishResolvedAllowedUsersDescriptor(larkAppId, committedBot.resolvedAllowedUsers);
   }
   const removed = { chat: r.result.chat, global: r.result.global, globalTalk: r.result.globalTalk };
   logger.info(`[grant:${larkAppId}] revoke chat=${chatId} ${openId} removed=${JSON.stringify(removed)}`);

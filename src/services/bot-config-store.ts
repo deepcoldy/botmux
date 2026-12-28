@@ -42,7 +42,7 @@ import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
 import { mermaidLimits, validMermaidLimit } from './reply-mermaid-settings.js';
-import { getBot, getOwnerOpenId, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
+import { getBot, getOwnerOpenId, loadBotConfigsCached, publishAllowedUsersResolution, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
 import { MAX_TURN_INACTIVITY_TIMEOUT_MS } from './turn-inactivity-watchdog.js';
 import { syncStewardBoardSyncHooks } from '../adapters/hook-installer.js';
 import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
@@ -1609,8 +1609,7 @@ export async function setBotAllowedUsers(
   if (!r.ok) return { ok: false, reason: r.reason };
 
   bot.config.allowedUsers = rawEntries;
-  bot.resolvedAllowedUsers = resolved;
-  bot.rawAllowedUserResolution = map;
+  publishAllowedUsersResolution(bot, resolved, map);
   // Keep the last-known-good sidecar + dashboard descriptor in lockstep with the
   // live allowlist. Without this, a hot `set allowedUsers` (e.g. owner switches
   // from email to on_ while contact API is healthy) leaves the new raw key out

@@ -22,7 +22,7 @@ import {
   openPendingMultiIfCurrent,
   type GrantRequestPreparation,
 } from './grant-pending.js';
-import { revokeGrant, addAllowedChatGroup, removeAllowedChatGroup, chatQuotaKey, globalQuotaKey } from '../../services/grant-store.js';
+import { revokeGrant, addAllowedChatGroup, removeAllowedChatGroup, chatQuotaKey, globalQuotaKey, getGrantExpiresAt } from '../../services/grant-store.js';
 import { replyMessage, getUserProfile, findChatUserMember, listChatUserMembers } from './client.js';
 import { getSessionGroup } from '../../services/session-groups-store.js';
 import { truncateUtf16WellFormed } from '../../utils/unicode.js';
@@ -178,7 +178,6 @@ export async function formatGrantListSummary(
   const botConfig = getBot(larkAppId).config;
   const wholeChatEnabled = Boolean(chatId && botConfig.allowedChatGroups?.includes(chatId));
   const quotaState = botConfig.quotaState ?? {};
-  const expiryState = botConfig.grantExpiryState ?? {};
 
   type ActiveGrantRow = { openId: string; quota?: { limit: number; used: number }; expiresAt?: number; sourceDm?: boolean };
   const collectActive = (ids: readonly string[], keyOf: (openId: string) => string): ActiveGrantRow[] => {
@@ -188,8 +187,8 @@ export async function formatGrantListSummary(
       if (!openId || seen.has(openId)) continue;
       seen.add(openId);
       const key = keyOf(openId);
-      const expiresAt = expiryState[key]?.expiresAt;
-      if (typeof expiresAt === 'number' && expiresAt <= now) continue;
+      const expiresAt = getGrantExpiresAt(larkAppId, key);
+      if (expiresAt !== undefined && (!Number.isFinite(expiresAt) || expiresAt <= now)) continue;
       rows.push({ openId, quota: quotaState[key], expiresAt });
     }
     return rows;
@@ -416,6 +415,9 @@ export async function tryHandleGrantCommand(
   if (!isBotMentioned(larkAppId, message, senderOpenId)) return true;
 
   const loc = localeForBot(larkAppId);
+  const revokeReasonText = (reason: string): string => reason === 'identity_unresolved'
+    ? t('cmd.revoke.reason_identity_unresolved', undefined, loc)
+    : reason;
   const messageId = message.message_id;
   const chatId = message.chat_id;
 
@@ -502,7 +504,9 @@ export async function tryHandleGrantCommand(
     } else {
       const r = await removeAllowedChatGroup(larkAppId, chatId);
       txt = !r.ok
-        ? t('cmd.revoke.chat_failed', { reason: r.reason }, loc)
+        ? r.reason === 'would_open_bot'
+          ? t('cmd.revoke.chat_would_open', undefined, loc)
+          : t('cmd.revoke.chat_failed', { reason: r.reason }, loc)
         : r.removed ? t('cmd.revoke.chat_done', undefined, loc) : t('cmd.revoke.chat_none', undefined, loc);
     }
     await replyMessage(larkAppId, messageId, txt)
@@ -521,11 +525,11 @@ export async function tryHandleGrantCommand(
         if (targets.length === 1) {
           lines.push(r.reason === 'would_open_bot'
             ? t('cmd.revoke.would_open', undefined, loc)
-            : t('cmd.revoke.failed', { reason: r.reason }, loc));
+            : t('cmd.revoke.failed', { reason: revokeReasonText(r.reason) }, loc));
         } else {
           lines.push(r.reason === 'would_open_bot'
             ? t('cmd.revoke.multi_would_open', { name: tgt.name }, loc)
-            : t('cmd.revoke.multi_failed', { name: tgt.name, reason: r.reason }, loc));
+            : t('cmd.revoke.multi_failed', { name: tgt.name, reason: revokeReasonText(r.reason) }, loc));
         }
         continue;
       }
@@ -552,7 +556,7 @@ export async function tryHandleGrantCommand(
         // 来源撤销失败时不能只报当前群结果：来源授权残留会让群主继续在会话群发言。
         const reasonText = sourceErrorReason === 'would_open_bot'
           ? t('cmd.revoke.reason_would_open', undefined, loc)
-          : sourceErrorReason;
+          : revokeReasonText(sourceErrorReason);
         lines.push(targets.length === 1
           ? t('cmd.revoke.source_failed', { name: tgt.name, scope, reason: reasonText }, loc)
           : t('cmd.revoke.multi_source_failed', { name: tgt.name, scope, reason: reasonText }, loc));
