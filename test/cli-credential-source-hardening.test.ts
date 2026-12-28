@@ -181,6 +181,35 @@ describe('symlink and intermediate directory confinement', () => {
     expect(existsSync(join(stateDir, '.claude.json'))).toBe(false);
   });
 
+  it('binds the commit state write to the preflight identity after the latest read', () => {
+    const sourceDir = makeTempDir();
+    mkdirSync(join(sourceDir, 'claude'));
+    writeFileSync(join(sourceDir, 'claude', '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'b@b' } }));
+
+    const botRoot = makeTempDir();
+    const stateDir = join(botRoot, 'claude');
+    mkdirSync(stateDir);
+    const statePath = join(stateDir, '.claude.json');
+    writeFileSync(statePath, JSON.stringify({ projects: { '/safe': {} } }));
+
+    const replacementDir = join(botRoot, 'claude-replacement');
+    mkdirSync(replacementDir);
+
+    const plan = planClaudeAccountStateReconciliation(statePath, sourceDir, {
+      afterLatestStateRead: () => {
+        // Swap after commit's own identity check and latest-state read, right
+        // before the atomic write.
+        renameSync(stateDir, join(botRoot, 'claude-original'));
+        renameSync(replacementDir, stateDir);
+      },
+    });
+
+    expect(() => plan.commit()).toThrow(/changed since preflight/);
+    // The state write must not re-baseline onto the replacement directory.
+    expect(readdirSync(stateDir)).toEqual([]);
+    expect(existsSync(join(stateDir, '.claude.json'))).toBe(false);
+  });
+
   it('refuses cold spawn when sandboxed .credentials.json is a symlink to a host JSON file', () => {
     const sourceDir = makeTempDir();
     mkdirSync(join(sourceDir, 'claude'));
@@ -814,6 +843,29 @@ describe('atomic write mode hardening and cold-provision filename validation', (
     }
   });
 
+  it('unlinks the known temp path directly when rename fails in a wx-only (0300) dir', () => {
+    const root = makeTempDir();
+    const parent = join(root, 'claude');
+    mkdirSync(parent);
+    // Existing non-empty directory target makes rename of the temp file fail.
+    const occupied = join(parent, 'target-dir');
+    mkdirSync(join(occupied, 'child'), { recursive: true });
+    chmodSync(parent, 0o300);
+    try {
+      let code: string | undefined;
+      try {
+        writeFileAtomic0600(occupied, 'secret-token');
+      } catch (e) {
+        code = (e as NodeJS.ErrnoException).code;
+      }
+      expect(['ENOTEMPTY', 'EISDIR', 'EEXIST']).toContain(code);
+      // Direct unlink by the known temp name needs only wx, not readdir.
+      expect(readdirSync(parent).filter((n) => n.includes('.tmp-'))).toEqual([]);
+    } finally {
+      chmodSync(parent, 0o700);
+    }
+  });
+
   it('refuses publish and removes a temp renamed into the replacement directory', () => {
     const root = makeTempDir();
     const parent = join(root, 'claude');
@@ -886,5 +938,36 @@ describe('atomic write mode hardening and cold-provision filename validation', (
     // Cleanup must not unlink through the swapped symlink: the target survives.
     expect(existsSync(foreignTarget)).toBe(true);
     expect(readFileSync(foreignTarget, 'utf-8')).toBe('keep');
+  });
+
+  it('fails closed (ELOOP) when the parent becomes a symlink before the fd open', () => {
+    const root = makeTempDir();
+    const parent = join(root, 'claude');
+    mkdirSync(parent);
+    const dst = join(parent, '.credentials.json');
+    const external = join(root, 'external');
+    mkdirSync(external);
+
+    let swapped = false;
+    let code: string | undefined;
+    try {
+      writeFileAtomic0600(dst, 'secret-token', {
+        beforeParentOpen: () => {
+          // Swap the real directory for a symlink after identity validation.
+          rmSync(parent, { recursive: true, force: true });
+          symlinkSync(external, parent);
+          swapped = true;
+        },
+      });
+    } catch (e) {
+      code = (e as NodeJS.ErrnoException).code;
+    }
+
+    expect(swapped).toBe(true);
+    // The symlink/open failure must be rethrown, not swallowed as an EACCES-style
+    // permission fallback; no temp file may be created through the symlink.
+    expect(['ELOOP', 'ENOTDIR']).toContain(code);
+    expect(readdirSync(external)).toEqual([]);
+    expect(existsSync(join(external, '.credentials.json'))).toBe(false);
   });
 });

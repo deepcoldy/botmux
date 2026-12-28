@@ -418,7 +418,17 @@ export interface ClaudeAccountStateReconciliation {
   commit(): void;
 }
 
-export function planClaudeAccountStateReconciliation(statePath: string, sourceDir: string): ClaudeAccountStateReconciliation {
+/** Test seam for deterministic TOCTOU verification inside commit(). */
+export interface ClaudeAccountStateReconciliationHooks {
+  /** Invoked after the latest state is read and before the atomic write. */
+  afterLatestStateRead?: () => void;
+}
+
+export function planClaudeAccountStateReconciliation(
+  statePath: string,
+  sourceDir: string,
+  hooks: ClaudeAccountStateReconciliationHooks = {},
+): ClaudeAccountStateReconciliation {
   const layout = CREDENTIAL_SOURCE_LAYOUTS.claude;
   const srcSubdir = join(sourceDir, layout.subdir);
   const srcPath = join(srcSubdir, '.claude.json');
@@ -510,7 +520,14 @@ export function planClaudeAccountStateReconciliation(statePath: string, sourceDi
         // leaves it unreadable, publish the validated snapshot instead of
         // introducing a new refusal after the keychain has been purged.
       }
-      writeFileAtomic0600(statePath, latestBody);
+      hooks.afterLatestStateRead?.();
+      // Bind the state write to the same preflight directory identity; a swap
+      // after the latest read must not re-baseline onto the replacement dir.
+      writeFileAtomic0600(statePath, latestBody, {
+        expectedDirIdentity: stateDirIdentity
+          ? { dev: stateDirIdentity.dev, ino: stateDirIdentity.ino }
+          : undefined,
+      });
     },
   };
 }
@@ -634,6 +651,8 @@ export function writeCredentialSourceStamp(dataDir: string, sessionId: string, s
  *  Production callers never supply it. */
 export interface WriteFileAtomic0600Hooks {
   afterTempClosed?: () => void;
+  /** Test seam after identity validation but before opening the parent fd. */
+  beforeParentOpen?: () => void;
   /** Parent directory identity pinned by a prior preflight. The write refuses
    *  before creating anything if the path no longer resolves to that inode, so
    *  a swap during a long keychain purge cannot publish into the replacement. */
@@ -655,22 +674,43 @@ export function writeFileAtomic0600(
     throw new Error(`refusing to write credentials: ${parent} changed since preflight`);
   }
   // Pin the original directory inode so cleanup can still reach the temp file
-  // after the directory is renamed aside. Best-effort: a writable but unreadable
-  // directory (e.g. mode 0300) must keep the normal create/write/rename path.
+  // after the directory is renamed aside. Opening O_RDONLY needs read
+  // permission: degrade ONLY for EACCES/EPERM on a directory whose identity is
+  // unchanged (a wx-only 0300 dir), keeping the normal create/write/rename path.
+  // A symlink/ENOENT/identity swap (ELOOP etc.) must fail closed before any temp
+  // is created — never swallow it and write through the swapped path.
+  hooks?.beforeParentOpen?.();
   let parentFd: number | undefined;
   try {
     parentFd = openSync(
       parent,
       constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_DIRECTORY ?? 0),
     );
-  } catch {
-    parentFd = undefined;
+  } catch (openErr) {
+    const code = (openErr as NodeJS.ErrnoException).code;
+    if (code === 'EACCES' || code === 'EPERM') {
+      let current: Stats;
+      try {
+        current = lstatSync(parent);
+      } catch {
+        throw openErr;
+      }
+      const identityUnchanged = !current.isSymbolicLink()
+        && current.isDirectory()
+        && current.dev === before.dev
+        && current.ino === before.ino;
+      if (!identityUnchanged) throw openErr;
+      parentFd = undefined;
+    } else {
+      throw openErr;
+    }
   }
   let tempStat: Stats | undefined;
+  let tmpPath: string | undefined;
   try {
-    const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+    tmpPath = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
     // O_EXCL creation with 0600 (umask can only narrow it): always private.
-    const fd = openSync(tmp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     tempStat = fstatSync(fd);
     try {
       writeFileSync(fd, body); // loops until the whole buffer is written
@@ -685,24 +725,28 @@ export function writeFileAtomic0600(
     if (before.dev !== after.dev || before.ino !== after.ino) {
       throw new Error(`refusing to write credentials: ${parent} changed during atomic write`);
     }
-    renameSync(tmp, path);
+    renameSync(tmpPath, path);
   } catch (e) {
-    if (tempStat) {
-      // Clean the temp by inode within the two directories the swap touches:
-      // the original directory inode via the held fd (covers a renamed-aside
-      // dir) and the path-named directory when it is still a real directory
-      // (covers a temp moved/renamed into the replacement dir). Symlinked
-      // parents are never traversed by path. This does not follow a file that
-      // an active writer moved to an arbitrary third directory; guaranteeing
-      // that needs a trusted staging dir or fd-relative unlinkat, neither of
-      // which the Node/Bun fs surface exposes portably.
+    // Cleanup depends on whether the parent identity is unchanged.
+    let current: Stats | undefined;
+    try {
+      current = assertRealDirectory(parent);
+    } catch {
+      current = undefined;
+    }
+    if (tempStat && current && before.dev === current.dev && before.ino === current.ino && tmpPath) {
+      // Same directory: direct unlink of the known O_EXCL temp path needs only
+      // write+execute, so it also works on a wx-only (0300) directory where
+      // readdir-based scanning would fail with EACCES.
+      rmSync(tmpPath, { force: true });
+    } else if (tempStat) {
+      // Parent was replaced or became a symlink. Scan the original directory
+      // inode via the held fd (renamed-aside dir) and the current real parent
+      // (temp moved/renamed into the replacement). Never traverse a symlink by
+      // path. An active writer moving the file to an arbitrary third directory
+      // is outside this contract (see cleanupTempByInode).
       if (parentFd !== undefined) cleanupTempByInode(fdDirectoryPaths(parentFd), tempStat);
-      try {
-        assertRealDirectory(parent);
-        cleanupTempByInode([parent], tempStat);
-      } catch {
-        // Parent is a symlink/missing: do not unlink through that path.
-      }
+      if (current) cleanupTempByInode([parent], tempStat);
     }
     throw e;
   } finally {
