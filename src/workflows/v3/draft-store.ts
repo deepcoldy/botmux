@@ -465,6 +465,9 @@ const handoffHistorySchema = z.object({
   toAppId: appIdSchema,
   token: z.string().regex(/^[0-9a-f-]{36}$/),
   at: iso,
+  /** Architect attempt existing at this accept boundary; 0 means none.
+   *  Absent only in history written before this identity boundary existed. */
+  architectAttempt: z.number().int().min(0).optional(),
   by: z.object({
     source: initiatorSchema.shape.source,
     fromOpenId: openId,
@@ -673,10 +676,13 @@ export function workflowDraftPhase(
   grill: Pick<GrillState, 'status'>,
   draft: Pick<WorkflowDraftRecord, 'abandonedAt' | 'architect' | 'flowConfirmation' | 'launch'> & Partial<Pick<WorkflowDraftRecord, 'template' | 'nodeBots'>>,
   flowConfirmationValid?: boolean,
+  runCommitted = false,
 ): WorkflowDraftPhase {
   if (draft.abandonedAt) return 'abandoned';
   if (draft.launch?.start) return 'started';
-  if (draft.launch && (draft.launch.commit || grill.status === 'dag_approved')) return 'launching';
+  // run.json is the create-once commit. Once it exists, later mutable config
+  // or confirmation projection drift must not move recovery back to dag_ready.
+  if (draft.launch && (draft.launch.commit || runCommitted || grill.status === 'dag_approved')) return 'launching';
   if (draft.architect?.state === 'running' || grill.status === 'architect_running') return 'architect_running';
   const byStatus: Record<GrillStatus, WorkflowDraftPhase> = {
     grilling: 'clarifying',
@@ -755,7 +761,12 @@ export function summarizeWorkflowDraft(runDir: string, now: Date = new Date()): 
     goal: draft.goal,
     orchestratorAppId: draft.orchestratorAppId,
     initiator: draft.initiator,
-    phase: workflowDraftPhase(grill, draft, flowConfirmationMatchesFiles(grill, draft)),
+    phase: workflowDraftPhase(
+      grill,
+      draft,
+      flowConfirmationMatchesFiles(grill, draft),
+      existsSync(join(runDir, V3_RUN_ENVELOPE_FILE)),
+    ),
     grillStatus: grill.status,
     createdAt: draft.createdAt,
     updatedAt,

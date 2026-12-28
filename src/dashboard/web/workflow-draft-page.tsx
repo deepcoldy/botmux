@@ -71,7 +71,7 @@ import {
   orchestratorOptionStates,
   sameDraftInitiator,
   specEditorText,
-  specPreview,
+  specPreviewForDraft,
   turnDisplayText,
   workflowDraftHref,
   workflowEntryMode,
@@ -633,7 +633,9 @@ export function WorkflowDraftPage(props: { runId: string }): React.JSX.Element {
   };
   const ended = view.phase === 'abandoned' || view.phase === 'committed' || view.phase === 'started';
   // A running launch step or a written run.json: only 「继续」 (the daemon refuses abandon).
-  const abandonable = !ended && !view.launch?.running && !view.launch?.commit;
+  // Use the same model as the launch panel so a half-written commit cannot
+  // leave the heading offering an operation the daemon must reject.
+  const abandonable = !ended && (!view.launch || launchControls(view, isInitiator).canAbandon);
 
   const abandon = async () => {
     const message = view.launch?.chat ? tr('workflow.draft.launch.abandonConfirm') : tr('workflow.draft.abandonConfirm');
@@ -1113,7 +1115,7 @@ function SpecPanel(props: {
     };
   }, [dirty, tr]);
   const finalized = view.phase !== 'clarifying';
-  const preview = finalized && view.spec?.json ? specPreview({ json: view.spec.json }) : specPreview({ markdown: text });
+  const preview = specPreviewForDraft(view, text);
   const problems = props.problems ?? (view.phase === 'clarifying' ? view.problems : undefined);
   const canEdit = props.canWrite && (view.phase === 'clarifying' || view.phase === 'spec_ready') && !props.busy;
 

@@ -109,7 +109,7 @@ button:disabled{cursor:wait}
 }
 </style>
 </head>
-<body>
+<body data-botmux-terminal-status="${kind}">
 <main>
   <div class="brand">BOTMUX TERMINAL</div>
   <div class="rule"></div>

@@ -612,6 +612,9 @@ export interface WorkflowDraftLaunchView {
   migrate?: WorkflowDraftLaunch['migrate'];
   check?: WorkflowDraftLaunch['check'];
   grantedBots: string[];
+  /** run.json exists, including a crash before its commit record or grill
+   *  transition. Used for operation availability; replay still validates it. */
+  runCommitted?: boolean;
   commit?: WorkflowDraftLaunch['commit'];
   start?: WorkflowDraftLaunch['start'];
   error?: WorkflowDraftLaunch['error'];
@@ -2669,6 +2672,11 @@ export class WorkflowDraftService {
           toAppId: this.deps.appId,
           token,
           at,
+          // Persist the attempt identity at the ownership boundary. Wall-clock
+          // values from different daemons cannot prove which side an old
+          // Architect attempt belongs to; the monotonically increasing attempt
+          // number can. Zero also covers handoffs before the first attempt.
+          architectAttempt: draft.architect?.attempt ?? 0,
           by: {
             source: initiator.source,
             fromOpenId: previous.openId,
@@ -4784,7 +4792,12 @@ export class WorkflowDraftService {
     } catch { /* the next 「放弃」 updates the card again (same content) */ }
   }
 
-  private launchView(draft: WorkflowDraftRecord, targets: string[] | undefined, running: boolean): WorkflowDraftLaunchView {
+  private launchView(
+    draft: WorkflowDraftRecord,
+    targets: string[] | undefined,
+    running: boolean,
+    runCommitted: boolean,
+  ): WorkflowDraftLaunchView {
     const launch = draft.launch!;
     let nextStep: WorkflowDraftLaunchView['nextStep'];
     if (launch.commit || launch.start) nextStep = nextLaunchStep(launch, { flowRevision: 0, targets: [] });
@@ -4793,6 +4806,7 @@ export class WorkflowDraftService {
     return {
       state: launch.state === 'running' && !running ? 'paused' : launch.state,
       running,
+      runCommitted,
       nextStep,
       attempt: launch.attempt,
       groupName: launch.groupName,
@@ -4919,6 +4933,7 @@ export class WorkflowDraftService {
     let title = draft.goal.replace(/\s+/g, ' ').trim().slice(0, 200);
     if (specJson && typeof (specJson as { title?: unknown }).title === 'string') title = (specJson as { title: string }).title;
     const updatedAt = draft.updatedAt > grill.updatedAt ? draft.updatedAt : grill.updatedAt;
+    const launchRunCommitted = !!draft.launch && existsSync(join(runDir, V3_RUN_ENVELOPE_FILE));
     return {
       runId,
       version: draft.version,
@@ -4927,7 +4942,7 @@ export class WorkflowDraftService {
       initiator: draft.initiator,
       goal: draft.goal,
       title,
-      phase: workflowDraftPhase(grill, draft, phaseReady),
+      phase: workflowDraftPhase(grill, draft, phaseReady, launchRunCommitted),
       grillStatus: grill.status,
       ...(grill.problems?.length ? { problems: grill.problems.map(maskFailureText) } : {}),
       createdAt: draft.createdAt,
@@ -4966,7 +4981,14 @@ export class WorkflowDraftService {
       ...(flow ? { flow } : {}),
       ...(flowError ? { flowError } : {}),
       ...(draft.flowConfirmation ? { flowConfirmation: { ...draft.flowConfirmation, valid: confirmationValid } } : {}),
-      ...(draft.launch ? { launch: this.launchView(draft, flowTargetsOf(flow), snapshot.launchRunning) } : {}),
+      ...(draft.launch ? {
+        launch: this.launchView(
+          draft,
+          flowTargetsOf(flow),
+          snapshot.launchRunning,
+          launchRunCommitted,
+        ),
+      } : {}),
       ...(draft.template ? { template: {
         ...draft.template,
         needsConfirmation: workflowTemplateRunNeedsConfirmation(draft),

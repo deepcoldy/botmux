@@ -52,6 +52,18 @@ import {
   WorkbenchTermStyleSegment,
   useWorkbenchAppearance,
 } from './agent-workbench-appearance-menu.js';
+import {
+  buildTerminalFrameKey,
+  initialTerminalConnectionWatchState,
+  nextTerminalReconnectNonce,
+  postWorkbenchTermReconnect,
+  readTerminalDomConnectionStatus,
+  readTerminalStatusMessage,
+  terminalConnectionWatchReducer,
+  terminalDisconnectAlert,
+  terminalDisconnectBanner,
+  type TerminalConnectionState,
+} from './agent-workbench-pane-reconnect.js';
 import { useDashboardLocale, useT } from './react-hooks.js';
 import { t } from './ui.js';
 
@@ -264,6 +276,81 @@ function useTerminalFrameWriteReport(params: {
   }, [enabled, frameKey]);
 
   return enabled ? state : { write: 'unknown', live: false };
+}
+
+/**
+ * 终端面板实时连接感知（桌面与触屏共用）：同时监听终端 iframe 上抛的 postMessage
+ * 状态/写权限事件与同源 #status / #boot-error 轮询，在断线/重连/异常时给出非遮挡
+ * 顶条提示，恢复 connected 后自动收起。
+ */
+function useTerminalConnectionWatch(params: {
+  enabled: boolean;
+  /** 会话切换、控制权换代或链接换代时重置；手动重连（reconnectNonce 递增）不重置，
+   *  以便重连中提示平滑保持到新连接建立。 */
+  resetKey: string;
+  frameKey: string;
+  frame(): HTMLIFrameElement | null;
+  read(): TerminalConnectionState;
+}): {
+  status: TerminalConnectionState;
+  onFrameLoad: () => void;
+  markReconnecting: () => void;
+} {
+  const { enabled, frameKey, resetKey } = params;
+  const [state, dispatch] = useReducer(
+    terminalConnectionWatchReducer,
+    undefined,
+    initialTerminalConnectionWatchState,
+  );
+  const [loadedFrameKey, setLoadedFrameKey] = useState<string | null>(null);
+  const frameRef = useRef(params.frame);
+  const readRef = useRef(params.read);
+  useEffect(() => {
+    frameRef.current = params.frame;
+    readRef.current = params.read;
+  });
+
+  useEffect(() => {
+    dispatch({ type: 'reset' });
+    setLoadedFrameKey(null);
+  }, [resetKey]);
+
+  useEffect(() => {
+    if (!enabled || typeof window === 'undefined' || !window.addEventListener) return undefined;
+    const onMessage = (event: { data?: unknown; source?: unknown }) => {
+      const source = frameRef.current()?.contentWindow;
+      if (!source || event.source !== source) return;
+      const reportedStatus = readTerminalStatusMessage(event.data);
+      if (reportedStatus !== null) {
+        dispatch({ type: 'message-status', status: reportedStatus });
+        return;
+      }
+      const reportedWrite = readTerminalWriteReport(event.data);
+      if (reportedWrite !== null) {
+        dispatch({ type: 'message-write', write: reportedWrite });
+      }
+    };
+    window.addEventListener('message', onMessage as EventListener);
+    return () => window.removeEventListener('message', onMessage as EventListener);
+  }, [enabled, frameKey]);
+
+  useEffect(() => {
+    if (!enabled || loadedFrameKey !== frameKey) return undefined;
+    dispatch({ type: 'poll', status: readRef.current() });
+    const timer = setInterval(() => {
+      dispatch({ type: 'poll', status: readRef.current() });
+    }, FRAME_STATUS_POLL_MS);
+    return () => clearInterval(timer);
+  }, [enabled, frameKey, loadedFrameKey]);
+
+  const onFrameLoad = useCallback(() => setLoadedFrameKey(frameKey), [frameKey]);
+  const markReconnecting = useCallback(() => dispatch({ type: 'manual-reconnect' }), []);
+
+  return {
+    status: enabled ? state.status : 'unknown',
+    onFrameLoad,
+    markReconnecting,
+  };
 }
 
 function browserHref(): string | undefined {
@@ -682,6 +769,11 @@ function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
   }, [model.mayWrite, sessionId]);
 
   const frameRef = useRef<HTMLIFrameElement | null>(null);
+  /** 手动原地重连 nonce：点击时递增以重建当前 iframe，不主动变更选中会话或调用 takeover / release。 */
+  const [reconnectNonce, setReconnectNonce] = useState(0);
+  useEffect(() => {
+    setReconnectNonce(0);
+  }, [sessionId]);
   /**
    * 链接换代计数。短时 viewToken 到期前会**换一条链接**，那是一条全新的连接、全新的
    * 授权；不把它算进 iframe / watcher 的 key，React 就会复用同一块 iframe 与同一个
@@ -694,7 +786,8 @@ function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
     if (lastFrameUrl.current !== undefined) linkGeneration.current += 1;
     lastFrameUrl.current = frameUrl;
   }
-  const frameKey = `${sessionId}-${model.frameGeneration}-l${linkGeneration.current}`;
+  const baseFrameKey = buildTerminalFrameKey(sessionId, model.frameGeneration, linkGeneration.current, 0);
+  const frameKey = buildTerminalFrameKey(sessionId, model.frameGeneration, linkGeneration.current, reconnectNonce);
   const readFrameStatus = props.readFrameStatus ?? readTerminalFrameStatus;
   const frameWatch = useTerminalFrameWatch({
     enabled: touch,
@@ -735,10 +828,6 @@ function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
     postWorkbenchTermAppearance(frameRef.current, frameUrl, appearance.termStyle, skin, browserHref());
   }, [appearance.termStyle, frameUrl, skin]);
   useEffect(() => { pushTermAppearance(); }, [pushTermAppearance]);
-  const onFrameLoad = useCallback(() => {
-    frameWatch.onFrameLoad?.();
-    pushTermAppearance();
-  }, [frameWatch, pushTermAppearance]);
 
   const control = model.authoritative;
   const busy = terminalControlBusy(model);
@@ -791,6 +880,45 @@ function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
   const withheldWhileChecking = model.phase === 'loading' && leaseCapableChannel;
   const frameWithheld = masked || withheldWhileChecking;
 
+  const customReadFrameStatus = props.readFrameStatus;
+  const connectionWatch = useTerminalConnectionWatch({
+    enabled: !externalTerminalUrl && !!frameUrl && !frameWithheld,
+    resetKey: baseFrameKey,
+    frameKey,
+    frame: () => frameRef.current,
+    read: () => (customReadFrameStatus
+      ? customReadFrameStatus(frameRef.current)
+      : readTerminalDomConnectionStatus(frameRef.current)),
+  });
+  const onWatchFrameLoad = frameWatch.onFrameLoad;
+  const onConnectionFrameLoad = connectionWatch.onFrameLoad;
+  const markReconnecting = connectionWatch.markReconnecting;
+  const onFrameLoad = useCallback(() => {
+    onWatchFrameLoad?.();
+    onConnectionFrameLoad();
+    pushTermAppearance();
+  }, [onConnectionFrameLoad, onWatchFrameLoad, pushTermAppearance]);
+
+  const locationOrigin = props.location?.origin;
+  const handleReconnectTerminal = useCallback(() => {
+    postWorkbenchTermReconnect(frameRef.current, frameUrl, browserHref() ?? locationOrigin);
+    markReconnecting();
+    setReconnectNonce(nextTerminalReconnectNonce);
+  }, [frameUrl, locationOrigin, markReconnecting]);
+
+  // blocked 覆盖层只提供「新标签页打开」，不能因此撤掉这里唯一的原地重连入口。
+  // 提示条位于覆盖层之外，持续连接失败时两者可以并存，恢复 connected 后一起收起。
+  const disconnectAlert = !frameWithheld
+    ? terminalDisconnectAlert(connectionWatch.status)
+    : null;
+  const disconnectBanner = disconnectAlert
+    ? terminalDisconnectBanner(disconnectAlert, dashboardLocale)
+    : null;
+  const canvasStyle = workbenchTermCanvasStyle(appearance.termStyle, skin) as CSSProperties;
+  const paneStyle: CSSProperties = disconnectBanner
+    ? { ...canvasStyle, gridTemplateRows: 'minmax(34px, auto) auto auto minmax(0, 1fr)' }
+    : canvasStyle;
+
   // 把徽标看到的这份结论原样回执给外层。回执的是**渲染出来的模式**（含触屏那层
   // 覆盖），不是接口原始读数——外层拿它决定行内按钮的开关语义，两边看到的必须是
   // 同一个「用户眼里的模式」。sessionId 一并带上：面板换会话是重挂，回执路上不该
@@ -810,7 +938,7 @@ function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
       className={`wb-pane wb-terminal-pane ${workbenchTermContainerClass(appearance.termStyle)}`}
       // 外壳那圈安全边距的底色 = 这一刻真正渲染出来的 xterm 底色（同一个
       // workbenchTermTheme 也在往 iframe 里推），经典渲染下才不会露出一圈更黑的边。
-      style={workbenchTermCanvasStyle(appearance.termStyle, skin) as CSSProperties}
+      style={paneStyle}
       aria-label={tr('workbench.terminal.paneAria')}
     >
       <header className="wb-pane-titlebar">
@@ -862,6 +990,51 @@ function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
                           : props.authenticated ? tr('workbench.terminal.feedback.readonlyNoPermission')
                             : tr('workbench.terminal.feedback.readonlyUnauth')}
       </div>
+      {disconnectBanner ? (
+        <div
+          className="wb-terminal-disconnect-bar"
+          data-connection-status={disconnectBanner.status}
+          data-severity={disconnectBanner.severity}
+          role="alert"
+          aria-live="assertive"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            padding: '5px 10px',
+            background: disconnectBanner.surfaceVar,
+            color: disconnectBanner.colorVar,
+            borderBottom: `1px solid ${disconnectBanner.borderColor}`,
+            fontSize: '12px',
+            lineHeight: 1.4,
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+            <span aria-hidden="true" style={{ fontWeight: 700 }}>{disconnectBanner.glyph}</span>
+            <span>{disconnectBanner.message}</span>
+          </span>
+          <button
+            type="button"
+            className="wb-terminal-reconnect-btn"
+            onClick={handleReconnectTerminal}
+            style={{
+              flex: '0 0 auto',
+              padding: '2px 10px',
+              borderRadius: '4px',
+              border: `1px solid ${disconnectBanner.colorVar}`,
+              background: 'transparent',
+              color: disconnectBanner.colorVar,
+              fontSize: '11px',
+              fontWeight: 600,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {disconnectBanner.actionLabel}
+          </button>
+        </div>
+      ) : null}
       <div className="wb-pane-frame-shell">
         {externalTerminalUrl ? (
           <div className="wb-pane-empty">
@@ -883,6 +1056,7 @@ function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
                 ref={frameRef}
                 className="wb-pane-frame"
                 src={frameUrl}
+                data-reconnect-nonce={reconnectNonce}
                 title={tr('workbench.terminal.iframeTitle', { title: workbenchSessionTitle(props.session) })}
                 allow="clipboard-read; clipboard-write"
                 referrerPolicy="no-referrer"
