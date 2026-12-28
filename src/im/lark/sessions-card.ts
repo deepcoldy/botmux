@@ -109,6 +109,7 @@ function sanitizeHttpUrl(raw: string | null | undefined): string | null {
   // authority confusion before handing the raw URL to Feishu's parser.
   if (parsed.username !== '' || parsed.password !== '') return null;
   if (trimmed.includes('\\')) return null;
+  if (parsed.href.length > MAX_CARD_URL_LEN) return null;
   return parsed.href;
 }
 
@@ -609,12 +610,14 @@ export function buildSessionsDetailCard(
   //    on matrix to stay matrix-driven.
   const locateEnabled = detail.actions.locate.enabled === true;
   const safeFeishuChatLink = sanitizeHttpUrl(opts.feishuChatLink);
+  const chatLocateLinkUnavailable =
+    detail.actions.locateMode === 'openChat' && safeFeishuChatLink === null;
   const locateButton: Record<string, unknown> = {
     tag: 'button',
     text: { tag: 'plain_text', content: t('card.dashboard.sessions.btn.locate', undefined, opts.locale) },
     type: 'default',
   };
-  if (locateEnabled) {
+  if (locateEnabled && !chatLocateLinkUnavailable) {
     if (detail.actions.locateMode === 'openChat' && safeFeishuChatLink !== null) {
       // chat-scope: jump straight into the group via multi_url. No callback.
       locateButton.multi_url = {
@@ -624,8 +627,8 @@ export function buildSessionsDetailCard(
         ios_url: safeFeishuChatLink,
       };
     } else {
-      // thread-scope (default) OR chat-scope missing/invalid link: POST to
-      // Route B locate which sends a @mention into the original topic.
+      // thread-scope: POST to Route B locate which sends a @mention into the
+      // original topic. Chat-scope without a valid direct link is disabled below.
       locateButton.value = {
         action: SESSIONS_ACTION_LOCATE,
         invoker_open_id: opts.invokerOpenId,
@@ -635,6 +638,9 @@ export function buildSessionsDetailCard(
     }
   } else {
     locateButton.disabled = true;
+    if (chatLocateLinkUnavailable) {
+      reasonNotes.push({ key: 'card.dashboard.sessions.locate.disabled.invalid_link' });
+    }
   }
 
   // 2) Open Terminal button. multi_url-based — no callback.

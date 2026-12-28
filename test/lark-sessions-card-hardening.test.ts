@@ -208,6 +208,7 @@ describe('sessions-card hardening: detail card URL scheme and format validation'
   it.each([
     'javascript:alert(1)',
     'file:///etc/passwd',
+    'file://example.com/etc/passwd',
     'data:text/html,<script>alert(1)</script>',
     '   ',
     'https://applink.feishu.cn/client/chat/open\n?x=1',
@@ -215,20 +216,35 @@ describe('sessions-card hardening: detail card URL scheme and format validation'
     'https://applink.feishu.cn@evil.example/',
     'https://applink.feishu.cn\\@evil.com/',
     'http://user:pass@host:7891/',
+    `https://example.com/${'中'.repeat(300)}`,
     'not-a-valid-url',
-  ])('falls back to locate callback when feishuChatLink is invalid (%s)', (badLink) => {
+  ])('disables chat-scope locate without a valid direct link (%s)', (badLink) => {
     const detail = composeDetail(makeRow({ sessionId: 'sess_chat', status: 'idle', scope: 'chat' }), NOW);
     const parsed = JSON.parse(buildSessionsDetailCard(detail, { ...baseOpts, feishuChatLink: badLink }));
     const locateBtn = findActionButtons(parsed)[0];
 
+    expect(locateBtn.disabled).toBe(true);
     expect(locateBtn.multi_url).toBeUndefined();
-    expect(locateBtn.value?.action).toBe(SESSIONS_ACTION_LOCATE);
-    expect(locateBtn.value?.session_id).toBe('sess_chat');
+    expect(locateBtn.value).toBeUndefined();
+    expect(JSON.stringify(parsed)).toContain('群聊链接无效');
+  });
+
+  it('keeps thread-scope locate callback when chat link is invalid or absent', () => {
+    const detail = composeDetail(makeRow({ sessionId: 'sess_thread', status: 'idle', scope: 'thread' }), NOW);
+    for (const feishuChatLink of ['not-a-valid-url', undefined]) {
+      const parsed = JSON.parse(buildSessionsDetailCard(detail, { ...baseOpts, feishuChatLink }));
+      const locateBtn = findActionButtons(parsed)[0];
+      expect(locateBtn.disabled).toBeUndefined();
+      expect(locateBtn.multi_url).toBeUndefined();
+      expect(locateBtn.value?.action).toBe(SESSIONS_ACTION_LOCATE);
+      expect(locateBtn.value?.session_id).toBe('sess_thread');
+    }
   });
 
   it.each([
     'javascript:evil()',
     'file:///etc/passwd',
+    'file://example.com/etc/passwd',
     'data:text/plain,hello',
     '   ',
     'http://host:7891/\r\ninjected',
@@ -237,6 +253,7 @@ describe('sessions-card hardening: detail card URL scheme and format validation'
     'https://applink.feishu.cn@evil.example/',
     'https://applink.feishu.cn\\@evil.com/',
     'http://user:pass@host:7891/',
+    `https://example.com/${'中'.repeat(300)}`,
   ])('disables terminal button and omits multi_url when terminalUrl is invalid (%s)', (badUrl) => {
     const detail = composeDetail(makeRow({ sessionId: 'sess_term', status: 'idle', webPort: 7891 }), NOW);
     const parsed = JSON.parse(buildSessionsDetailCard(detail, { ...baseOpts, terminalUrl: badUrl }));
@@ -244,6 +261,16 @@ describe('sessions-card hardening: detail card URL scheme and format validation'
 
     expect(terminalBtn.disabled).toBe(true);
     expect(terminalBtn.multi_url).toBeUndefined();
+  });
+
+  it('disables chat-scope locate when the direct link is absent', () => {
+    const detail = composeDetail(makeRow({ sessionId: 'sess_chat_missing', status: 'idle', scope: 'chat' }), NOW);
+    const parsed = JSON.parse(buildSessionsDetailCard(detail, { ...baseOpts }));
+    const locateBtn = findActionButtons(parsed)[0];
+
+    expect(locateBtn.disabled).toBe(true);
+    expect(locateBtn.multi_url).toBeUndefined();
+    expect(locateBtn.value).toBeUndefined();
   });
 
   it('keeps valid https/http URLs on locate and terminal buttons', () => {

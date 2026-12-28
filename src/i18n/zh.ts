@@ -2893,6 +2893,7 @@ export const messages: Record<string, string> = {
   'card.dashboard.sessions.btn.terminal': '🌐 终端',
   'card.dashboard.sessions.btn.resume': '▶ 恢复',
   'card.dashboard.sessions.locate.success': '📬 已在原话题发送定位标记。',
+  'card.dashboard.sessions.locate.disabled.invalid_link': '群聊链接无效，无法直接打开会话',
   'card.dashboard.sessions.locate_failed': '⚠️ 定位失败：{reason}',
   'card.dashboard.sessions.resume_failed': '⚠️ 恢复失败：{reason}',
   'card.dashboard.sessions.confirm.resume.title': '确认恢复会话？',
