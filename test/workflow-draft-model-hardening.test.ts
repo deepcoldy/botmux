@@ -15,8 +15,10 @@ import {
   readProjectOptions,
   readWorkflowSwitches,
   specPreview,
+  specPreviewForDraft,
 } from '../src/dashboard/web/workflow-draft-model.js';
 import { buildGraphLayout } from '../src/dashboard/web/v3-model.js';
+import { parseLaunchExtraMembers } from '../src/workflows/v3/draft-launch.js';
 import type { V3Dag, V3Node } from '../src/workflows/v3/dag.js';
 import type { WorkflowDraftView } from '../src/workflows/v3/draft-service.js';
 
@@ -32,6 +34,8 @@ const POLLUTED_KEYS = [
   'name',
   'branch',
   'type',
+  'json',
+  'markdown',
   'title',
   'requirement',
   'acceptance',
@@ -41,6 +45,7 @@ const POLLUTED_KEYS = [
   'goal',
   'risk_gate',
   'assignee',
+  'spec',
 ] as const;
 
 afterEach(() => {
@@ -227,6 +232,37 @@ describe('原型链污染防护与纯对象解析边界', () => {
     });
   });
 
+  it('specPreview 的 json / markdown 入口也只读自有属性', () => {
+    expect(withProtoPollution(
+      { json: { title: 'inherited-json', requirement: 'inherited', nodes: [] } },
+      () => specPreview({}),
+    )).toBeUndefined();
+    expect(withProtoPollution(
+      { markdown: '```json\n{"title":"inherited-markdown","nodes":[]}\n```' },
+      () => specPreview({}),
+    )).toBeUndefined();
+    expect(specPreview(Object.create({ json: { title: 'inherited', nodes: [] } }))).toBeUndefined();
+
+    expect(specPreview({ json: { title: 'own-json', nodes: [] } })?.title).toBe('own-json');
+    expect(specPreview({ markdown: '```json\n{"title":"own-markdown","nodes":[]}\n```' })?.title).toBe('own-markdown');
+  });
+
+  it('specPreviewForDraft 在选择 JSON 分支前阻断继承 spec / json', () => {
+    const markdown = '```json\n{"title":"own-markdown","nodes":[]}\n```';
+    const view = {
+      phase: 'spec_ready',
+      spec: { markdown, sha256: 'sha256:own' },
+    } as Parameters<typeof specPreviewForDraft>[0];
+    expect(withProtoPollution(
+      { json: { title: 'inherited-json', nodes: [] } },
+      () => specPreviewForDraft(view, markdown),
+    )?.title).toBe('own-markdown');
+    expect(withProtoPollution(
+      { spec: { json: { title: 'inherited-spec', nodes: [] } } },
+      () => specPreviewForDraft({ phase: 'spec_ready' }, markdown),
+    )?.title).toBe('own-markdown');
+  });
+
   it('DRAFT_PHASE_KEY 为无原型链的冻结查找表', () => {
     expect(Object.getPrototypeOf(DRAFT_PHASE_KEY)).toBeNull();
     expect(Object.isFrozen(DRAFT_PHASE_KEY)).toBe(true);
@@ -296,7 +332,8 @@ describe('图环防护、嵌套循环路径完整性与不可变投影', () => {
     expect(cyclicSummary.gates).toHaveLength(1);
     expect(cyclicSummary.gates[0]!.nodeId).toBe('loopA');
 
-    // Deep nesting past MAX_LOOP_DEPTH must terminate without stack overflow.
+    // Well beyond any reasonable UI nesting: must terminate without pinning
+    // the production depth knob to its current value.
     let current: V3Node = {
       id: 'leaf',
       type: 'goal',
@@ -304,7 +341,7 @@ describe('图环防护、嵌套循环路径完整性与不可变投影', () => {
       inputs: [],
       humanGate: { stage: 'before', prompt: 'too deep' },
     } as unknown as V3Node;
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 20000; i++) {
       current = {
         id: `L${i}`,
         type: 'loop',
@@ -314,7 +351,6 @@ describe('图环防护、嵌套循环路径完整性与不可变投影', () => {
       } as unknown as V3Node;
     }
     expect(() => flowSummarySections(makeFlow([current]))).not.toThrow();
-    expect(flowSummarySections(makeFlow([current])).gates).toEqual([]);
 
     // Defensive copy: mutating returned arrays/objects must not mutate source flow.
     const originalOptions = ['ship', 'hold'];
@@ -461,6 +497,18 @@ describe('路由与成员输入边界收紧', () => {
       `${'a'.repeat(65)}@example.com`,
     ]);
   });
+
+  it('合法 IDN 的 punycode 邮箱与 daemon 解析保持一致', () => {
+    const email = 'user@example.xn--fiqs8s';
+    const frontend = parseLaunchMembersInput(email);
+    expect(frontend).toEqual({ members: [email], invalid: [], openIds: [] });
+    expect(parseLaunchExtraMembers(frontend.members, 20)).toEqual({
+      ok: true,
+      members: [email],
+      emails: [email],
+      unionIds: [],
+    });
+  });
 });
 
 describe('状态机 fail-closed 与熔断边界', () => {
@@ -490,7 +538,7 @@ describe('状态机 fail-closed 与熔断边界', () => {
     // launch.start present even if state/phase lags -> terminal, not idle.
     expect(
       launchControls(
-        { phase: 'launching', flowRevision: 2, launch: { ...baseLaunch, start: { at: '2026-11-07T00:00:00.000Z' } } as never },
+        { phase: 'launching', grillStatus: 'dag_approved', flowRevision: 2, launch: { ...baseLaunch, start: { at: '2026-11-07T00:00:00.000Z' } } as never },
         true,
       ),
     ).toEqual({
@@ -504,12 +552,12 @@ describe('状态机 fail-closed 与熔断边界', () => {
 
     // view.phase === 'started' -> terminal.
     expect(
-      launchControls({ phase: 'started', flowRevision: 2, launch: baseLaunch }, true),
+      launchControls({ phase: 'started', grillStatus: 'dag_approved', flowRevision: 2, launch: baseLaunch }, true),
     ).toMatchObject({ canContinue: false, canAbandon: false, needsReconfirm: false, canSwapBots: false });
 
     // view.phase === 'abandoned' -> terminal including canResendSummary = false.
     expect(
-      launchControls({ phase: 'abandoned', flowRevision: 2, launch: baseLaunch }, true),
+      launchControls({ phase: 'abandoned', grillStatus: 'dag_ready', flowRevision: 2, launch: baseLaunch }, true),
     ).toEqual({
       canContinue: false,
       canAbandon: false,
@@ -524,6 +572,7 @@ describe('状态机 fail-closed 与熔断边界', () => {
       launchControls(
         {
           phase: 'launching',
+          grillStatus: 'dag_ready',
           flowRevision: 2,
           flowConfirmation: { valid: false } as WorkflowDraftView['flowConfirmation'],
           launch: baseLaunch,
@@ -531,6 +580,41 @@ describe('状态机 fail-closed 与熔断边界', () => {
         true,
       ),
     ).toMatchObject({ canContinue: false, needsReconfirm: true, canAbandon: true });
+  });
+
+  it('launchControls 保留 dag_approved 下已授权 commit 的安全 replay 入口', () => {
+    const launch = {
+      running: false,
+      state: 'paused',
+      nextStep: 'unknown',
+    } as unknown as NonNullable<WorkflowDraftView['launch']>;
+    expect(launchControls({
+      phase: 'launching',
+      grillStatus: 'dag_approved',
+      flowRevision: 2,
+      flowConfirmation: { valid: false } as WorkflowDraftView['flowConfirmation'],
+      launch,
+    }, true)).toMatchObject({ canContinue: true, needsReconfirm: false, canAbandon: false });
+
+    // Without the durable authorized state, the same invalid confirmation stays closed.
+    expect(launchControls({
+      phase: 'launching',
+      grillStatus: 'dag_ready',
+      flowRevision: 2,
+      flowConfirmation: { valid: false } as WorkflowDraftView['flowConfirmation'],
+      launch,
+    }, true)).toMatchObject({ canContinue: false, needsReconfirm: true });
+
+    // run.json may exist one persistence step before dag_approved. Even when
+    // mutable config makes today's confirmation invalid, replay stays reachable
+    // while the contradictory abandon action remains hidden.
+    expect(launchControls({
+      phase: 'launching',
+      grillStatus: 'dag_ready',
+      flowRevision: 2,
+      flowConfirmation: { valid: false } as WorkflowDraftView['flowConfirmation'],
+      launch: { ...launch, runCommitted: true },
+    }, true)).toMatchObject({ canContinue: true, needsReconfirm: false, canAbandon: false });
   });
 
   it('currentLaunchProblems 拒绝非有限 flowRevision 并返回防御性拷贝', () => {
@@ -601,15 +685,15 @@ describe('状态机 fail-closed 与熔断边界', () => {
   });
 });
 
-describe('跨时区与乱序交接列表下的失败归因', () => {
+describe('交接尝试边界下的失败归因', () => {
   const baseView = {
     phase: 'awaiting_architect' as const,
     orchestratorAppId: 'cli_new',
     clarify: { state: 'active' as const, pending: false, turns: [] },
   };
 
-  it('按真实 UTC 毫秒比较跨时区偏移与毫秒精度差异，并取交接记录最大有效时间', () => {
-    // 13:20+08:00 === 05:20Z < 05:30Z -> old bot's failure, must be suppressed.
+  it('按持久化 attempt 边界区分旧失败与当前 Bot 的新失败', () => {
+    // Attempt 1 exists at the handoff boundary: it is the old bot's failure.
     expect(
       draftFailureOf({
         ...baseView,
@@ -621,11 +705,11 @@ describe('跨时区与乱序交接列表下的失败归因', () => {
           problems: ['worker reported terminal failure: provider_rate_limited'],
           elapsedMs: 60_000,
         },
-        handoffs: [{ fromAppId: 'cli_old', toAppId: 'cli_new', at: '2026-11-07T05:30:00.000Z' }],
+        handoffs: [{ fromAppId: 'cli_old', toAppId: 'cli_new', at: '2026-11-07T05:30:00.000Z', architectAttempt: 1 }],
       } as Parameters<typeof draftFailureOf>[0]),
     ).toBeUndefined();
 
-    // 05:40Z > 13:30+08:00 (05:30Z) -> new bot's own failure, must be shown.
+    // Attempt 2 exceeds boundary 1: this is the current bot's own failure.
     expect(
       draftFailureOf({
         ...baseView,
@@ -637,11 +721,11 @@ describe('跨时区与乱序交接列表下的失败归因', () => {
           problems: ['worker reported terminal failure: provider_rate_limited'],
           elapsedMs: 60_000,
         },
-        handoffs: [{ fromAppId: 'cli_old', toAppId: 'cli_new', at: '2026-11-07T13:30:00.000+08:00' }],
+        handoffs: [{ fromAppId: 'cli_old', toAppId: 'cli_new', at: '2026-11-07T13:30:00.000+08:00', architectAttempt: 1 }],
       } as Parameters<typeof draftFailureOf>[0]),
     ).toMatchObject({ larkAppId: 'cli_new', step: 'architect', code: 'provider_rate_limited' });
 
-    // Millisecond precision difference: same instant ("...00Z" vs "...00.000Z") -> <= holds, suppressed.
+    // The same attempt remains old regardless of timestamp formatting.
     expect(
       draftFailureOf({
         ...baseView,
@@ -653,11 +737,13 @@ describe('跨时区与乱序交接列表下的失败归因', () => {
           problems: ['timeout'],
           elapsedMs: 60_000,
         },
-        handoffs: [{ fromAppId: 'cli_old', toAppId: 'cli_new', at: '2026-11-07T05:30:00.000Z' }],
+        handoffs: [{ fromAppId: 'cli_old', toAppId: 'cli_new', at: '2026-11-07T05:30:00.000Z', architectAttempt: 1 }],
       } as Parameters<typeof draftFailureOf>[0]),
     ).toBeUndefined();
 
-    // Unsorted handoffs list: latest valid timestamp (06:00Z) wins over trailing older entry (05:00Z).
+    // Fully legacy history has no attempt identity. Even with contradictory
+    // clocks, stay quiet rather than guessing that the old attempt belongs to
+    // the current bot.
     expect(
       draftFailureOf({
         ...baseView,
@@ -675,5 +761,46 @@ describe('跨时区与乱序交接列表下的失败归因', () => {
         ],
       } as Parameters<typeof draftFailureOf>[0]),
     ).toBeUndefined();
+  });
+
+  it('有持久化 attempt 边界时不再用 wall-clock 推断 Architect 归属', () => {
+    const architect = {
+      state: 'failed' as const,
+      attempt: 2,
+      startedAt: '2026-11-07T05:30:00.000Z',
+      finishedAt: '2026-11-07T05:31:00.000Z',
+      problems: ['worker reported terminal failure: provider_rate_limited'],
+      elapsedMs: 60_000,
+    };
+    const handoffs = [
+      { fromAppId: 'cli_a', toAppId: 'cli_b', at: '2026-11-07T06:00:00.000Z', architectAttempt: 2 },
+      { fromAppId: 'cli_b', toAppId: 'cli_new', at: '2026-11-07T05:00:00.000Z', architectAttempt: 2 },
+    ];
+    // Attempt 2 predates the latest accept: suppress it even though its clock
+    // is later than that accept's timestamp.
+    expect(draftFailureOf({ ...baseView, architect, handoffs } as Parameters<typeof draftFailureOf>[0])).toBeUndefined();
+
+    // Attempt 3 is new: show it even if the local clock moved behind the
+    // handoff timestamp. Attempt identity, not wall-clock order, decides.
+    expect(draftFailureOf({
+      ...baseView,
+      architect: { ...architect, attempt: 3, startedAt: '2026-11-07T04:00:00.000Z', finishedAt: '2026-11-07T04:01:00.000Z' },
+      handoffs,
+    } as Parameters<typeof draftFailureOf>[0])).toMatchObject({
+      larkAppId: 'cli_new', step: 'architect', code: 'provider_rate_limited', legacy: true,
+    });
+
+    // Mixed-version history: dropping the latest boundary must not discard the
+    // earlier durable fact or fall back to misleading wall-clock attribution.
+    expect(draftFailureOf({
+      ...baseView,
+      architect,
+      handoffs: [handoffs[0]!, { ...handoffs[1]!, architectAttempt: undefined }],
+    } as Parameters<typeof draftFailureOf>[0])).toBeUndefined();
+    expect(draftFailureOf({
+      ...baseView,
+      architect,
+      handoffs: handoffs.map((entry) => ({ ...entry, architectAttempt: undefined })),
+    } as Parameters<typeof draftFailureOf>[0])).toBeUndefined();
   });
 });

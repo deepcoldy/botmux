@@ -29,14 +29,14 @@ const DANGEROUS_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_LOOP_DEPTH = 64;
 const EMAIL_LOCAL_RE = /^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}$/;
 const EMAIL_LABEL_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
-const EMAIL_TLD_RE = /^[A-Za-z]{2,63}$/;
+const EMAIL_TLD_RE = /^(?:[A-Za-z]{2,63}|xn--[A-Za-z0-9-]{2,59})$/i;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function own(record: Record<string, unknown>, key: string): unknown {
-  return Object.hasOwn(record, key) ? record[key] : undefined;
+function own(record: object, key: string): unknown {
+  return Object.hasOwn(record, key) ? (record as Record<string, unknown>)[key] : undefined;
 }
 
 function safeJsonParse(raw: string): unknown {
@@ -45,12 +45,6 @@ function safeJsonParse(raw: string): unknown {
 
 function isSafeProjectPath(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0 && !CONTROL_CHAR_RE.test(value);
-}
-
-function parseIsoMs(value: string | undefined): number | undefined {
-  if (typeof value !== 'string' || value.trim().length === 0) return undefined;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? ms : undefined;
 }
 
 function decodeSegmentStrict(raw: string): string | null {
@@ -324,7 +318,7 @@ export interface DraftSections {
 }
 
 export function draftSections(
-  view: Pick<WorkflowDraftView, 'phase' | 'clarify' | 'spec'> & { launch?: { commit?: unknown }; template?: unknown; copy?: unknown; flowConfirmation?: { valid: boolean } },
+  view: Pick<WorkflowDraftView, 'phase' | 'clarify' | 'spec'> & { launch?: { commit?: unknown; runCommitted?: unknown }; template?: unknown; copy?: unknown; flowConfirmation?: { valid: boolean } },
 ): DraftSections {
   const phase = view.phase;
   const past = (list: WorkflowDraftPhase[]) => list.includes(phase);
@@ -343,7 +337,7 @@ export function draftSections(
   }
   return {
     template: false,
-    saveTemplate: !!view.flowConfirmation?.valid && (phase === 'flow_confirmed' || phase === 'launching') && !view.launch?.commit,
+    saveTemplate: !!view.flowConfirmation?.valid && (phase === 'flow_confirmed' || phase === 'launching') && !view.launch?.commit && !view.launch?.runCommitted,
     copy: !!view.copy,
     // A copy has no clarify session until one is opened (「按新目标重新编排」,
     // 「继续」, or back to clarifying): no empty chat panel before that.
@@ -468,7 +462,7 @@ export function currentLaunchProblems(view: Pick<WorkflowDraftView, 'launch' | '
 }
 
 export function launchControls(
-  view: Pick<WorkflowDraftView, 'phase' | 'launch' | 'flowConfirmation' | 'flowRevision'>,
+  view: Pick<WorkflowDraftView, 'phase' | 'grillStatus' | 'launch' | 'flowConfirmation' | 'flowRevision'>,
   isInitiator: boolean,
 ): { canContinue: boolean; canAbandon: boolean; needsReconfirm: boolean; canSwapBots: boolean; canResendRoot: boolean; canResendSummary: boolean } {
   const launch = view.launch;
@@ -476,13 +470,17 @@ export function launchControls(
   const abandoned = launch.state === 'abandoned' || view.phase === 'abandoned';
   const started = launch.state === 'started' || !!launch.start || view.phase === 'started';
   const idle = !launch.running && !abandoned && !started;
-  const confirmationInvalid = !launch.commit && view.flowConfirmation?.valid === false;
+  // An existing run.json is a create-once commit even if the process died
+  // before hostApproveDag or the commit record. The server validates that exact
+  // envelope on replay; mutable config drift must not demand a new approval.
+  const commitReplay = !launch.commit && (view.grillStatus === 'dag_approved' || launch.runCommitted === true);
+  const confirmationInvalid = !launch.commit && !commitReplay && view.flowConfirmation?.valid === false;
   // A bot swapped at step 5 voids the second confirmation: confirm the flow
   // first (the flow panel), then 「继续」.
-  const needsReconfirm = idle && !launch.commit && (view.phase === 'dag_ready' || confirmationInvalid);
+  const needsReconfirm = idle && !launch.commit && !commitReplay && (view.phase === 'dag_ready' || confirmationInvalid);
   return {
     canContinue: isInitiator && idle && view.phase === 'launching' && !confirmationInvalid,
-    canAbandon: isInitiator && idle && !launch.commit,
+    canAbandon: isInitiator && idle && !launch.commit && !commitReplay && launch.runCommitted !== true,
     needsReconfirm,
     canSwapBots: isInitiator && idle && !launch.commit && currentLaunchProblems(view).length > 0,
     // Stopped because the root card could not be confirmed past Feishu's
@@ -596,9 +594,10 @@ const str = (value: unknown): string => typeof value === 'string' ? value : '';
 
 /** 从 spec.json 或 spec.md 里唯一的 ```json 块读预览；读不出来返回 undefined。 */
 export function specPreview(source: { json?: unknown; markdown?: string }): SpecPreview | undefined {
-  let raw = source.json;
-  if (raw === undefined && typeof source.markdown === 'string' && source.markdown) {
-    const blocks = [...source.markdown.matchAll(/```json\s*\n([\s\S]*?)\n```/g)];
+  let raw = own(source, 'json');
+  const markdown = own(source, 'markdown');
+  if (raw === undefined && typeof markdown === 'string' && markdown) {
+    const blocks = [...markdown.matchAll(/```json\s*\n([\s\S]*?)\n```/g)];
     if (blocks.length !== 1) return undefined;
     try { raw = safeJsonParse(blocks[0]![1]!); } catch { return undefined; }
   }
@@ -625,6 +624,18 @@ export function specPreview(source: { json?: unknown; markdown?: string }): Spec
       };
     }),
   };
+}
+
+/** 已定稿时优先读自有 spec.json，否则读编辑器里的 Markdown；继承值不参与选择。 */
+export function specPreviewForDraft(
+  view: Pick<WorkflowDraftView, 'phase' | 'spec'>,
+  markdown: string,
+): SpecPreview | undefined {
+  const spec = own(view, 'spec');
+  const json = isPlainRecord(spec) ? own(spec, 'json') : undefined;
+  return own(view, 'phase') !== 'clarifying' && json
+    ? specPreview({ json })
+    : specPreview({ markdown });
 }
 
 // ─── 流程图（§4.4）───────────────────────────────────────────────────────
@@ -907,21 +918,15 @@ export function draftFailureOf(
     const state = view.architect?.state;
     if (state !== 'failed' && state !== 'timed_out') return undefined;
     const handoffs = view.handoffs ?? [];
-    if (handoffs.length > 0) {
-      let latestHandoffMs: number | undefined;
-      for (const entry of handoffs) {
-        const ms = parseIsoMs(entry.at);
-        if (ms !== undefined && (latestHandoffMs === undefined || ms > latestHandoffMs)) {
-          latestHandoffMs = ms;
-        }
-      }
-      const architectStartedMs = parseIsoMs(view.architect!.startedAt);
-      if (architectStartedMs !== undefined && latestHandoffMs !== undefined) {
-        if (architectStartedMs <= latestHandoffMs) return undefined;
-      } else {
-        const movedAt = handoffs.at(-1)?.at;
-        if (movedAt && view.architect!.startedAt <= movedAt) return undefined;
-      }
+    const lastHandoff = handoffs.at(-1);
+    if (lastHandoff) {
+      // Wall-clock values from different daemons cannot establish attempt
+      // ownership. New history carries the attempt existing at accept time;
+      // only a later attempt belongs to the current orchestrator. If the last
+      // handoff predates that boundary, ownership is ambiguous: stay quiet
+      // rather than attributing an old failure to the current bot.
+      if (lastHandoff.architectAttempt === undefined) return undefined;
+      if (view.architect!.attempt <= lastHandoff.architectAttempt) return undefined;
     }
     const problems = view.architect?.problems ?? [];
     const code = problems.map((problem) => extractFailureCode(problem)).find((found) => !!found);
