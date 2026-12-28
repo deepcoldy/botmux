@@ -55,6 +55,12 @@ describe('socket name resolution', () => {
     expect(tmuxCommand('botmux')).toBe('tmux -L botmux');
   });
 
+  it('uses -S and shell-quotes the command prefix for an absolute socket path', () => {
+    const socketPath = "/tmp/pr6665-o'clock/socket";
+    expect(tmuxSocketArgs(socketPath)).toEqual(['-S', socketPath]);
+    expect(tmuxCommand(socketPath)).toBe("tmux -S '/tmp/pr6665-o'\\''clock/socket'");
+  });
+
   it('builds an explicit -S path when a strict root is present', () => {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
     expect(tmuxSocketArgs('botmux', '/tmp')).toEqual(['-S', `${realpathSync('/tmp')}/tmux-${uid}/botmux`]);
