@@ -393,6 +393,27 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     expect(receiptTurnIds()).toEqual([turnId]);
   });
 
+  it('posts no receipt when the bot config disables silentTurnReceipt', async () => {
+    getBot(APP).config.silentTurnReceipt = false;
+    try {
+      const { ds, turnId } = await startFirstTurn(
+        newTopicEvent('om_first_turn_silent_off', { mentionBot: true }),
+        newTopicCtx('om_first_turn_silent_off'),
+      );
+
+      silentTerminal(ds, turnId);
+
+      // The turn stays silent: no auto receipt, and a replay must not post one either.
+      await new Promise(r => setTimeout(r, 50));
+      silentTerminal(ds, turnId);
+      await new Promise(r => setTimeout(r, 50));
+      expect(receiptTurnIds()).toEqual([]);
+      expect(sessionReplyMock).not.toHaveBeenCalled();
+    } finally {
+      delete getBot(APP).config.silentTurnReceipt;
+    }
+  });
+
   it('keys the receipt on the forked turn id when it differs from the inbound message id', async () => {
     // Session-group birth re-enters with the in-group intro as the reply anchor:
     // the first turn runs as that id while messageId stays the original message.
