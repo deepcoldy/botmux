@@ -24,7 +24,7 @@ export async function exportInternalTaskUsage(input:{dataDir:string;appId:string
  const waits=new InternalParentWaitStore(input.dataDir).list(()=>warnings.push('corrupt_wait_record')).filter(w=>w.parentTaskId===input.parentTaskId&&w.turn.larkAppId===input.appId);
  const native=(id:string,appId:string)=>{try{const s=(input.getSession??sessionStore.getSession)(id);return s?.larkAppId===appId?s.cliSessionId??null:null;}catch{warnings.push('native_session_lookup_unavailable');return null;}};
  const associations:Association[]=[{role:'parent',appId:input.appId,sessionId:origin.sessionId,nativeSessionId:native(origin.sessionId,input.appId)??waits[0]?.execution.nativeSessionId??null,deployment:'local'}];
- for(const execution of input.runtime.executionFacts(input.parentTaskId)){
+ for(const execution of input.runtime.inspectExecutionFacts(input.parentTaskId)){
   // Historical producers may have moved or been disabled. Never infer a
   // local binding from a failed lookup or discard unrelated observations.
   let deployment:Association['deployment'];
@@ -59,7 +59,7 @@ export async function exportInternalTaskUsage(input:{dataDir:string;appId:string
    observedLedgerDeltas:a.deployment!=='local'?(a.hostUsage?.observed??null):observed(samples.filter(s=>s.bot===a.appId&&s.sessionId===a.sessionId)),
    coverage:a.deployment==='unknown'?'deployment_unknown':a.deployment==='remote'?(a.hostUsage?'remote_host_observation_only':'remote_host_summary_not_received'):a.sessionId?'ledger_observation_only':'execution_session_not_created'})),
   nativeWaitBindings:waits.map(w=>({planRevision:w.planRevision,turn:w.turn,execution:w.execution,phase:w.phase,wake:w.wake,preparedAt:w.preparedAt,terminalAt:w.terminalAt,delivery:w.delivery})),
-  executionTimeline:input.runtime.executionFacts(input.parentTaskId).map(e=>({taskId:e.taskId,attempt:e.attempt,planRevision:e.revision,producerAppId:e.producerId,attemptedAt:e.attemptedAt??null,offeredAt:e.offeredAt??null,lastActivityAt:e.lastActivityAt??null,timedOutAt:e.timedOutAt??null})),
+  executionTimeline:input.runtime.inspectExecutionFacts(input.parentTaskId).map(e=>({taskId:e.taskId,attempt:e.attempt,planRevision:e.revision,producerAppId:e.producerId,attemptedAt:e.attemptedAt??null,offeredAt:e.offeredAt??null,lastActivityAt:e.lastActivityAt??null,timedOutAt:e.timedOutAt??null})),
   observedTotals:combined,totalCoverage:'partial_observations_only',coverage,warnings};
 }
 

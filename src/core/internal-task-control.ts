@@ -163,7 +163,7 @@ export class InternalTaskControl {
       if (parent.origin.userOpenId !== caller.userOpenId || parent.origin.appId !== caller.appId
         || parent.origin.sessionId !== caller.sessionId) throw new Error('internal_parent_owner_mismatch');
       this.recover(parent);
-      if (command.action === 'status' || command.action === 'park' || command.action === 'usage') return { parentTaskId, state: this.runtime.snapshot(parentTaskId), origin: parent.origin, executionFacts: this.runtime.executionFacts(parentTaskId), deadPending: parent.deadPending ?? [] };
+      if (command.action === 'status' || command.action === 'park' || command.action === 'usage') return { parentTaskId, state: this.runtime.inspectSnapshot(parentTaskId), origin: parent.origin, executionFacts: this.runtime.inspectExecutionFacts(parentTaskId), deadPending: parent.deadPending ?? [] };
       if (command.action === 'accept-result') return {parentTaskId, state:this.runtime.resolveCompletedFact(parentTaskId,command.taskId,command.expectedVersion,command.factDigest,command.evidence,command.requestId)};
       if (command.action === 'bind-block-ask') {
         const state=this.runtime.snapshot(parentTaskId),task=state?.tasks[command.taskId],block=task?.blocks?.[command.blockId];

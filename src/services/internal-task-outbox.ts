@@ -66,7 +66,7 @@ export class InternalTaskOutbox {
         if(!force&&due>now)continue;let failed=false,capacityBlocked=false;
         try{
           this.options.runtime.expireExecutions(parentTaskId,now);
-          for(const action of this.options.runtime.pendingActions(parentTaskId)){
+          for(const action of this.options.runtime.pendingOutboxActions(parentTaskId)){
             try{if(await this.deliver(action)===false)capacityBlocked=true;}catch(error){failed=true;this.options.onError?.(parentTaskId,error);}
           }
           const next=this.options.runtime.nextMaintenanceAt(parentTaskId,this.now());
@@ -82,7 +82,7 @@ export class InternalTaskOutbox {
   }
   private async deliver(action: InternalAction): Promise<void|false> {
     const { runtime, transport, control } = this.options;
-    const current = () => runtime.pendingActions(action.parentTaskId).some(a => a.id === action.id);
+    const current = () => runtime.pendingOutboxActions(action.parentTaskId).some(a => a.id === action.id);
     if (!current()) return;
     if (action.kind === 'wake_review') {
       await this.options.wake(action);
@@ -95,9 +95,27 @@ export class InternalTaskOutbox {
       try {
         runtime.checkOperationClaim(action);
         const agent=control.registry.list().find(a=>a.appId===task.contract.producerId);
-        if(!agent||!control.capacity.acquire(this.options.appId,action,agent))return false;
-        runtime.markDispatchStarted(action.parentTaskId, action.id);
-        runtime.claimOperation(action);
+        if(!agent)return false;
+        const acquired=control.capacity.withReservationLock(this.options.appId,action,()=>{
+          if(!control.capacity.acquire(this.options.appId,action,agent))return false;
+          let rollbackReservation=true;
+          try {
+            runtime.claimOperation(action);
+            runtime.markDispatchStarted(action.parentTaskId, action.id);
+            rollbackReservation=false;
+            return true;
+          } catch (error) {
+            // A claim/preparation failure before any lifecycle record must not
+            // consume a no-TTL slot. Preserve the original claim failure if the
+            // rollback proof also fails; the reservation then remains fenced.
+            if(rollbackReservation){
+              try{control.capacity.releaseReservation(this.options.appId,action);}
+              catch(releaseError){if(error instanceof Error&&error.cause===undefined)error.cause=releaseError;}
+            }
+            throw error;
+          }
+        });
+        if(!acquired)return false;
       }
       catch (error) {
         if (error instanceof Error && error.message === 'operation_reconciliation_required' && current()) {

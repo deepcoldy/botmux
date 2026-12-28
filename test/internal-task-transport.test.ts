@@ -435,6 +435,58 @@ describe('durable worker controls', () => {
     for(let i=0;i<8;i++){vi.setSystemTime(1_000_000+i*600_000);await sender.retransmitUnconfirmed();}
     expect(provider.write.mock.calls.filter(([w])=>w.content.includes('never_received'))).toHaveLength(6);
   });
+  it('isolates currentness failures per redelivery without charging unevaluated retry rounds', async () => {
+    vi.useFakeTimers();vi.setSystemTime(60_000);const root=directory(),provider=wireProvider();
+    const transport=new InternalTaskTransport(root,config,provider);
+    const bad={...envelope('CANCEL'),eventId:'bad-cancel'},healthy={...envelope(),eventId:'healthy-offer'};
+    await transport.sendEnvelope(bad);await transport.sendEnvelope(healthy);
+    let badChecks=0,healthyChecks=0;
+    for(let i=0;i<6;i++){
+      vi.setSystemTime(90_001+i*300_001);
+      await expect(transport.retransmitUnconfirmed(16,e=>{if(e.eventId==='bad-cancel'){badChecks++;throw new Error('read-only recovery');}healthyChecks++;return true;})).rejects.toThrow('read-only recovery');
+    }
+    expect(badChecks).toBe(6);expect(healthyChecks).toBe(5);
+    expect(provider.write.mock.calls.filter(([w])=>w.content.includes('bad-cancel'))).toHaveLength(1);
+    expect(provider.write.mock.calls.filter(([w])=>w.content.includes('healthy-offer'))).toHaveLength(6);
+    expect(transport.nextRedeliveryAt()).toBeDefined();
+  });
+  it('bounds permanently stale predicates without charging a physical redelivery', async () => {
+    vi.useFakeTimers();vi.setSystemTime(60_000);const root=directory(),provider=wireProvider(),transport=new InternalTaskTransport(root,config,provider);
+    await transport.sendEnvelope(envelope());
+    for(const at of[90_001,150_002,270_003,510_004,810_005]){vi.setSystemTime(at);await transport.retransmitUnconfirmed(16,()=>false);}
+    expect(provider.write).toHaveBeenCalledTimes(1);expect(transport.nextRedeliveryAt()).toBeUndefined();
+  });
+  it('bounds repeated final-fence false results without writing an unused receipt timestamp', async () => {
+    vi.useFakeTimers();vi.setSystemTime(60_000);const root=directory();let providerInvocations=0,physicalSends=0;
+    const provider={write:vi.fn(async(input:InternalTaskWireWrite)=>{providerInvocations++;if(input.isCurrent&&!input.isCurrent())throw new Error('internal_envelope_cancelled_at_send');physicalSends++;return'om_receipt';})};
+    const transport=new InternalTaskTransport(root,config,provider);await transport.sendEnvelope(envelope());
+    let checks=0;const alternating=()=>++checks%2===1;
+    for(const at of[90_001,150_002,270_003,510_004,810_005]){vi.setSystemTime(at);await expect(transport.retransmitUnconfirmed(16,alternating)).rejects.toThrow('internal_envelope_cancelled_at_send');}
+    expect(providerInvocations).toBe(6);expect(physicalSends).toBe(1);expect(transport.nextRedeliveryAt()).toBeUndefined();
+    vi.setSystemTime(900_006);await transport.retransmitUnconfirmed(16,()=>true);
+    expect(physicalSends).toBe(1);expect(providerInvocations).toBe(6);
+  });
+  it('rolls back final predicate exceptions and their unused writes for recovery beyond the receipt window', async () => {
+    const errorMessage='read-only recovery required';
+    vi.useFakeTimers();vi.setSystemTime(60_000);const root=directory();let providerInvocations=0,physicalSends=0;
+    const provider={write:vi.fn(async(input:InternalTaskWireWrite)=>{providerInvocations++;if(input.isCurrent&&!input.isCurrent())throw new Error('internal_envelope_cancelled_at_send');physicalSends++;return'om_receipt';})};
+    const transport=new InternalTaskTransport(root,config,provider);await transport.sendEnvelope(envelope());
+    let checks=0;const alternating=()=>{if(++checks%2===0)throw new Error(errorMessage);return true;};
+    for(let i=0;i<5;i++){vi.setSystemTime(90_001+i*30_001);await expect(transport.retransmitUnconfirmed(16,alternating)).rejects.toThrow(errorMessage);}
+    expect(providerInvocations).toBe(6);expect(physicalSends).toBe(1);expect(transport.nextRedeliveryAt()).toBeDefined();
+    vi.setSystemTime(4_111_001);await transport.retransmitUnconfirmed(16,()=>true);
+    expect(physicalSends).toBe(2);expect(providerInvocations).toBe(7);
+  });
+  it('uses a fresh monotonic defer timestamp after a slow healthy write and reports the predicate error', async () => {
+    let now=60_000,delayHealthy=false;
+    const provider={write:vi.fn(async(input:InternalTaskWireWrite)=>{if(delayHealthy&&input.content.includes('healthy-offer'))now+=30_000;return'om_receipt';})};
+    const root=directory(),transport=new InternalTaskTransport(root,config,provider,()=>now);
+    const healthy={...envelope(),eventId:'healthy-offer'},bad={...envelope('CANCEL'),eventId:'blocked-cancel'};
+    await transport.sendEnvelope(healthy);now=61_000;await transport.sendEnvelope(bad);
+    delayHealthy=true;now=91_001;
+    await expect(transport.retransmitUnconfirmed(16,e=>{if(e.eventId==='blocked-cancel')throw new Error('blocked predicate');return true;})).rejects.toThrow('blocked predicate');
+    expect(transport.nextRedeliveryAt()).toBe(151_001);
+  });
   it('a lost receipt is regenerated on physical redelivery without receipt loops', () => {
     vi.useFakeTimers();vi.setSystemTime(60_000);const inbox=new InternalTaskWorkerInbox(directory(),'cli_remote'),offer=envelope(),fp=internalTaskFingerprint(offer);
     inbox.queueReceipt(offer,fp);const first=inbox.pendingReports()[0];inbox.reportSent(first.eventId);

@@ -214,9 +214,9 @@ describe('symlink, directory, non-regular file, and size hardening', () => {
     // 2. Dangling symlink.
     symlinkSync(join(dir, 'nope.json'), join(receiverDir, `${sha256('dangling-parent')}.json`));
 
-    // 3. Oversized regular file (> 16 MiB).
+    // 3. Beyond the hard 64 MiB recovery-read ceiling, isolate the entry.
     const hugeParentPath = join(receiverDir, `${sha256('huge-parent')}.json`);
-    writeFileSync(hugeParentPath, ' '.repeat(16 * 1024 * 1024 + 64));
+    writeFileSync(hugeParentPath, ' '.repeat(64 * 1024 * 1024 + 64));
 
     // 4. POSIX FIFO named pipe (if mkfifo is available) must never block event loop.
     if (process.platform !== 'win32') {
@@ -230,6 +230,123 @@ describe('symlink, directory, non-regular file, and size hardening', () => {
     expect(() => store.snapshot('huge-parent')).toThrow(/maximum size/i);
     const ready = store.listReadyParents();
     expect(ready.map(entry => entry.parentTaskId)).toEqual(['good-parent']);
+  });
+});
+
+describe('write ceilings and legacy recovery reads', () => {
+  it('rejects an oversized mutation before rename and preserves the last readable document and readiness', () => {
+    const { dir, store } = setupSingleTask();
+    const docPath = parentDocPath(dir, 'main', 'parent-1');
+    const result = (output: string) => ({ outcome: 'completed' as const, evidence: ['receipt'], output, sideEffect: 'none' as const });
+    expect(store.acceptReport(makeEnvelope({
+      eventId: 'large-but-writable',
+      payload: result('x'.repeat(7 * 1024 * 1024)),
+    }), 'a'.repeat(64))).toBe('processed');
+    const before = readFileSync(docPath, 'utf8');
+    expect(Buffer.byteLength(before, 'utf8')).toBeLessThan(16 * 1024 * 1024);
+
+    expect(() => store.acceptReport(makeEnvelope({
+      eventId: 'cumulative-growth-rejected',
+      payload: result('y'.repeat(2 * 1024 * 1024)),
+      seq: 2,
+    }), 'b'.repeat(64))).toThrow(/mutation rejected and previous document preserved/);
+
+    expect(readFileSync(docPath, 'utf8')).toBe(before);
+    expect(store.snapshot('parent-1')?.tasks['task-a']?.status).toBe('completed');
+    expect(store.listReadyParents().map(entry => entry.parentTaskId)).toContain('parent-1');
+  });
+
+  it('persists delivery and watchdog records inside the lifecycle band without reopening ordinary dispatch', () => {
+    const { dir, store } = setupSingleTask();
+    const docPath = parentDocPath(dir, 'main', 'parent-1');
+    const offer = store.pendingActions('parent-1').find(action => action.kind === 'offer')!;
+    store.markDispatchStarted('parent-1', offer.id);
+    store.markOfferAttempted('parent-1', offer.id);
+
+    const document = JSON.parse(readFileSync(docPath, 'utf8'));
+    const withEmptyPadding = JSON.stringify({ ...document, lifecyclePadding: '' });
+    const targetBytes = 16 * 1024 * 1024 - 16;
+    document.lifecyclePadding = 'x'.repeat(targetBytes - Buffer.byteLength(withEmptyPadding, 'utf8'));
+    writeFileSync(docPath, JSON.stringify(document), 'utf8');
+    expect(Buffer.byteLength(readFileSync(docPath, 'utf8'))).toBe(targetBytes);
+
+    store.markActionDelivered('parent-1', offer.id);
+    const deliveredBytes = Buffer.byteLength(readFileSync(docPath, 'utf8'));
+    expect(deliveredBytes).toBeGreaterThan(16 * 1024 * 1024);
+    expect(deliveredBytes).toBeLessThan(17 * 1024 * 1024);
+    expect(store.pendingOutboxActions('parent-1')).toEqual([]);
+    const deadline = store.nextMaintenanceAt('parent-1', 10_000, 1_000)!;
+    expect(deadline).toBeGreaterThan(10_000);
+    expect(() => store.pendingActions('parent-1')).toThrow(/read-only recovery required/);
+
+    expect(store.expireExecutions('parent-1', deadline, 1_000)).toBe(1);
+    const watchdogCancel = store.pendingOutboxActions('parent-1').find(action => action.kind === 'cancel');
+    expect(watchdogCancel).toBeDefined();
+    expect(store.nextMaintenanceAt('parent-1', deadline, 1_000)).toBe(deadline);
+    store.markActionDelivered('parent-1', watchdogCancel!.id);
+    expect(store.pendingOutboxActions('parent-1')).toEqual([]);
+    expect(store.nextMaintenanceAt('parent-1', deadline, 1_000)).toBeUndefined();
+    expect(store.inspectSnapshot('parent-1')?.tasks['task-a']?.status).toBe('failed');
+    expect(Buffer.byteLength(readFileSync(docPath, 'utf8'))).toBeLessThan(17 * 1024 * 1024);
+  });
+
+  it('allows bounded inspection of a legacy recovery-band document but blocks dispatch and mutations', () => {
+    const { dir, store } = setupSingleTask();
+    const docPath = parentDocPath(dir, 'main', 'parent-1');
+    const legacy = JSON.parse(readFileSync(docPath, 'utf8'));
+    legacy.executions['["task-a",1,1]'].facts.push({
+      eventKey: 'legacy-large-fact', fingerprint: 'a'.repeat(64), digest: 'b'.repeat(64), outcome: 'completed',
+      result: { evidence: ['legacy receipt'], output: 'x'.repeat(17 * 1024 * 1024), sideEffect: 'none' },
+    });
+    writeFileSync(docPath, JSON.stringify(legacy), 'utf8');
+    const preserved = readFileSync(docPath, 'utf8');
+    expect(Buffer.byteLength(preserved, 'utf8')).toBeGreaterThan(16 * 1024 * 1024);
+    expect(Buffer.byteLength(preserved, 'utf8')).toBeLessThan(64 * 1024 * 1024);
+
+    const restarted = new InternalTaskRuntimeStore(dir, 'main');
+    expect(() => restarted.snapshot('parent-1')).toThrow(/read-only recovery required/);
+    expect(() => restarted.executionFacts('parent-1')).toThrow(/read-only recovery required/);
+    expect(restarted.inspectSnapshot('parent-1')?.tasks['task-a']?.status).toBe('offered');
+    expect(restarted.inspectExecutionFacts('parent-1')[0]?.facts).toHaveLength(1);
+    expect(restarted.readyEpoch('parent-1')).toBeGreaterThan(0);
+    expect(restarted.listReadyParents().map(entry => entry.parentTaskId)).toContain('parent-1');
+    expect(() => restarted.pendingActions('parent-1')).toThrow(/read-only recovery required/);
+    expect(() => restarted.nextMaintenanceAt('parent-1')).toThrow(/read-only recovery required/);
+    expect(() => restarted.transition({ kind: 'park', eventId: 'park-recovery', parentTaskId: 'parent-1', planRevision: 1 })).toThrow(/read-only recovery required/);
+    expect(() => restarted.acceptReport(makeEnvelope({ eventId: 'new-recovery-report' }), 'c'.repeat(64))).toThrow(/mutation rejected and previous document preserved/);
+    expect(readFileSync(docPath, 'utf8')).toBe(preserved);
+    expect(store.listReadyParents().map(entry => entry.parentTaskId)).toContain('parent-1');
+  });
+
+  it('rejects an oversized prospective claim in both check and reserve paths without replacing the barrier', () => {
+    const { dir, store, contract } = setupSingleTask();
+    const offer1 = store.pendingActions('parent-1').find(action => action.kind === 'offer')!;
+    store.claimOperation(offer1);
+    expect(store.acceptReport(makeEnvelope({
+      eventId: 'settle-revision-1',
+      payload: { outcome: 'completed', evidence: ['no effect'], output: 'done', sideEffect: 'none' },
+    }), 'd'.repeat(64))).toBe('processed');
+    store.transition({
+      kind: 'plan', eventId: 'plan-2', parentTaskId: 'parent-1', planRevision: 2,
+      tasks: [{ ...contract, inputDigest: 'input-digest-2' }],
+    });
+    const offer2 = store.pendingActions('parent-1').find(action => action.kind === 'offer')!;
+
+    const barrierPath = operationClaimPath(dir, 'main', contract.operationId);
+    const authority = JSON.parse(readFileSync(barrierPath, 'utf8'));
+    const oldClaim = authority.claims[0];
+    const repetitions = Math.ceil((2 * 1024 * 1024) / Buffer.byteLength(JSON.stringify(oldClaim), 'utf8')) + 1;
+    writeFileSync(barrierPath, JSON.stringify({
+      format: 1, operationId: contract.operationId,
+      claims: Array.from({ length: repetitions }, () => oldClaim),
+    }), 'utf8');
+    const preserved = readFileSync(barrierPath, 'utf8');
+    expect(Buffer.byteLength(preserved, 'utf8')).toBeGreaterThan(2 * 1024 * 1024);
+    expect(Buffer.byteLength(preserved, 'utf8')).toBeLessThan(8 * 1024 * 1024);
+
+    expect(() => store.checkOperationClaim(offer2)).toThrow(/claim rejected and previous barrier preserved/);
+    expect(() => store.claimOperation(offer2)).toThrow(/claim rejected and previous barrier preserved/);
+    expect(readFileSync(barrierPath, 'utf8')).toBe(preserved);
   });
 });
 
@@ -436,6 +553,41 @@ describe('ledger and state-machine transaction consistency', () => {
     // Downstream op:b cascaded into reconciledOperations must also have its ledger entry promoted to 'unknown'.
     expect(afterExpire.state.reconciledOperations).toEqual(expect.arrayContaining(['op:a', 'op:b']));
     expect(afterExpire.operations['op:b']).toEqual({ status: 'unknown', executions: [] });
+  });
+
+  it('does not rewrite a historical no-effect operation when an independent execution expires', () => {
+    const taskA = makeContract({ taskId: 'task-a', operationId: 'op:a' });
+    const taskB = makeContract({ taskId: 'task-b', operationId: 'op:b' });
+    const dir = makeTempDir();
+    const store = new InternalTaskRuntimeStore(dir, 'main');
+    store.transition({
+      kind: 'plan', eventId: 'plan-1', parentTaskId: 'parent-1', planRevision: 1,
+      tasks: [taskA, taskB],
+    });
+    store.bindExecutionRoute('parent-1', 'task-a', 1, 1, { producerId: 'worker-1', chatId: 'chat-1', rootId: 'root-a' });
+    store.bindExecutionRoute('parent-1', 'task-b', 1, 1, { producerId: 'worker-1', chatId: 'chat-1', rootId: 'root-b' });
+    store.transition({
+      kind: 'reconcile', eventId: 'reconcile-a', parentTaskId: 'parent-1', planRevision: 1,
+      operationId: 'op:a', reason: 'manual intervention',
+    });
+    expect(store.acceptReport(makeEnvelope({
+      eventId: 'late-a-none', executionRootId: 'root-a',
+      payload: { outcome: 'failed', evidence: ['no write occurred'], output: null, sideEffect: 'none' },
+    }), 'e'.repeat(64))).toBe('processed');
+    const offerB = store.pendingActions('parent-1').find(action => action.kind === 'offer' && action.taskId === 'task-b')!;
+    store.markActionDelivered('parent-1', offerB.id);
+
+    const docPath = parentDocPath(dir, 'main', 'parent-1');
+    const before = JSON.parse(readFileSync(docPath, 'utf8'));
+    expect(before.operations['op:a'].status).toBe('none');
+    expect(before.state.reconciledOperations).toEqual(['op:a']);
+
+    expect(store.expireExecutions('parent-1', Date.now() + 60_000, 1_000)).toBe(1);
+    const after = JSON.parse(readFileSync(docPath, 'utf8'));
+    expect(after.operations['op:a'].status).toBe('none');
+    expect(after.operations['op:b'].status).toBe('unknown');
+    expect(after.state.tasks['task-a']).toEqual(before.state.tasks['task-a']);
+    expect(after.executions['["task-a",1,1]'].facts).toEqual(before.executions['["task-a",1,1]'].facts);
   });
 });
 

@@ -4,6 +4,7 @@ export interface InternalTaskReportAttribution {originalEventKey?:string;origina
 export interface InternalTaskReportConsumer {
   acceptReport(envelope:InternalTaskEnvelope,fingerprint:string,options?:InternalTaskReportAttribution):'processed'|'duplicate'|'deferred'|'rejected';
   hasProcessedReport?(envelope:InternalTaskEnvelope,fingerprint:string,options?:InternalTaskReportAttribution):boolean;
+  assertWritable?(parentTaskId:string):void;
   listReadyParents?():Array<{parentTaskId:string;epoch:number}>;
 }
 export interface InternalTaskControlConsumer {
@@ -79,8 +80,14 @@ export class InternalTaskConsumer {
         const accept=async()=>{
           if(isControl&&controls)return controls.acceptControl(claim.envelope,claim.fingerprint);
           if(runtime.hasProcessedReport?.(claim.envelope,claim.fingerprint,attribution))return 'duplicate' as const;
-          const hydrated=this.options.hydrateReport && !claim.conflictOriginalKey ? await this.options.hydrateReport(claim.envelope) : claim.envelope;
-          return runtime.acceptReport(hydrated,claim.fingerprint,attribution);
+          if(this.options.hydrateReport&&!claim.conflictOriginalKey){
+            // Preserve the duplicate fast path, but never download artifacts for
+            // a fresh report whose runtime is already in read-only recovery.
+            runtime.assertWritable?.(attribution.originalIdentity?.parentTaskId??attribution.originalParentTaskId??claim.envelope.parentTaskId);
+            const hydrated=await this.options.hydrateReport(claim.envelope);
+            return runtime.acceptReport(hydrated,claim.fingerprint,attribution);
+          }
+          return runtime.acceptReport(claim.envelope,claim.fingerprint,attribution);
         };
         const recordedControl=()=>isControl&&controls?controls.hasProcessedControl(claim.envelope,claim.fingerprint):runtime.hasProcessedReport?.(claim.envelope,claim.fingerprint,attribution)??false;
         if(claim.reconcileOnly){

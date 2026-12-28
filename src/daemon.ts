@@ -45288,6 +45288,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           }
           try { await transport.retransmitUnconfirmed(16,envelope=>{
             if(envelope.kind==='CONFIRMATION')return isCurrentInternalConfirmation(envelope,internalTaskResources().runtime.snapshot(envelope.parentTaskId));
+            if(envelope.kind==='CANCEL'){internalTaskResources().runtime.assertCancellationWritable(envelope.parentTaskId);return true;}
             if(envelope.kind!=='OFFER')return true;
             const state=internalTaskResources().runtime.snapshot(envelope.parentTaskId),task=state?.tasks[envelope.taskId];
             return state?.phase!=='cancelled' && !!task && task.executionRevision===envelope.planRevision && task.attempt===envelope.attempt

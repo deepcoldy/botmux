@@ -20,6 +20,22 @@ it('does not repeatedly retry permanently rejected reports on each arrival',asyn
   consumer.notifyReady('parent',1);await vi.advanceTimersByTimeAsync(1);expect(acceptReport).toHaveBeenCalledTimes(100);
  } finally {consumer.stop();}
 });
+it('checks runtime writability before every fresh hydration without downloading on recovery retries',async()=>{
+ vi.useFakeTimers();const inbox=fixture(),assertWritable=vi.fn(()=>{throw new Error('read-only recovery required');});
+ const hasProcessedReport=vi.fn(()=>false),hydrateReport=vi.fn(async(value)=>value),acceptReport=vi.fn(()=> 'processed' as const);
+ const consumer=new InternalTaskConsumer({getResources:()=>({inbox,runtime:{acceptReport,hasProcessedReport,assertWritable}}),hydrateReport,baseDelayMs:100,maxDelayMs:100,maxAttempts:2});consumer.start();
+ try {
+  inbox.accept(envelope,'a'.repeat(64));await vi.advanceTimersByTimeAsync(1);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(assertWritable).toHaveBeenCalledTimes(2);expect(hydrateReport).not.toHaveBeenCalled();expect(acceptReport).not.toHaveBeenCalled();
+  expect(inbox.receipt(envelope)?.status).toBe('suspended');
+ }finally{consumer.stop();}
+});
+it('keeps the duplicate fast path ahead of the hydration writability preflight',async()=>{
+ vi.useFakeTimers();const inbox=fixture(),assertWritable=vi.fn(()=>{throw new Error('must not run');});
+ const consumer=new InternalTaskConsumer({getResources:()=>({inbox,runtime:{acceptReport:vi.fn(()=> 'processed' as const),hasProcessedReport:()=>true,assertWritable}}),hydrateReport:vi.fn(async(value)=>value)});consumer.start();
+ try {inbox.accept(envelope,'a'.repeat(64));await vi.advanceTimersByTimeAsync(1);expect(inbox.receipt(envelope)?.status).toBe('processed');expect(assertWritable).not.toHaveBeenCalled();}finally{consumer.stop();}
+});
 it('receiving does not execute the report consumer before the background timer',async()=>{
  vi.useFakeTimers();const inbox=fixture(),acceptReport=vi.fn(()=> 'processed' as const);
  const consumer=new InternalTaskConsumer({getResources:()=>({inbox,runtime:{acceptReport}})});consumer.start();

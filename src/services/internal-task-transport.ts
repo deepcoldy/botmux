@@ -207,19 +207,60 @@ export class InternalTaskTransport {
     const now=this.now();
     const due=this.store.transaction(db=>{
       const rows=db.prepare('SELECT id,envelope,round,last_at FROM deliveries WHERE received_at IS NULL AND round<5 AND last_at+CASE round WHEN 0 THEN 30000 WHEN 1 THEN 60000 WHEN 2 THEN 120000 WHEN 3 THEN 240000 ELSE 300000 END<=? ORDER BY last_at LIMIT ?').all(now,limit) as Array<{id:string;envelope:string;round:number;last_at:number}>;
-      const selected=rows.filter(r=>now-r.last_at>=Math.min(300_000,30_000*2**r.round));
-      for(const r of selected)db.prepare('UPDATE deliveries SET round=round+1,last_at=? WHERE id=? AND round=?').run(now,r.id,r.round);
-      return selected;
+      return rows.filter(r=>now-r.last_at>=Math.min(300_000,30_000*2**r.round));
     });
+    const deferWithoutRound=(row:{id:string;round:number})=>{
+      const at=this.now();
+      this.store.transaction(db=>{
+        // A row evaluated as blocked/stale gets a fresh monotonic backoff, not
+        // an attempt charge or a timestamp inherited from a slow earlier write.
+        db.prepare('UPDATE deliveries SET last_at=MAX(last_at,?) WHERE id=? AND round=? AND received_at IS NULL').run(at,row.id,row.round);
+      });
+    };
+    const deferStaleWithoutSend=(row:{id:string;round:number})=>{
+      const at=this.now();
+      this.store.transaction(db=>{
+        // A plain false is stale evidence, not a recovery exception. Preserve
+        // the bounded five-evaluation terminal state without a physical send.
+        db.prepare('UPDATE deliveries SET round=round+1,last_at=MAX(last_at,?) WHERE id=? AND round=? AND received_at IS NULL').run(at,row.id,row.round);
+      });
+    };
     let firstError:unknown;
     for(const row of due){
       let e:InternalTaskEnvelope;
       try{e=JSON.parse(row.envelope);if(!isInternalTaskEnvelope(e))throw new Error('invalid delivery');}
       catch{this.store.transaction(db=>{db.prepare('UPDATE deliveries SET round=5 WHERE id=?').run(row.id);db.prepare("INSERT OR IGNORE INTO worker_quarantine VALUES('delivery',?,'corrupt_delivery')").run(row.id);});firstError??=new Error('internal_delivery_quarantined');continue;}
       const peer=this.config.peers.find(p=>p.appId===e.targetAppId);
-      if(!peer||!canSend(e))continue;
+      if(!peer){deferStaleWithoutSend(row);continue;}
+      let allowed=false,predicateFailed=false;
+      try{allowed=canSend(e);}catch(error){predicateFailed=true;firstError??=error;/* One recovering parent must not abort healthy rows. */}
+      if(predicateFailed){deferWithoutRound(row);continue;}
+      if(!allowed){deferStaleWithoutSend(row);continue;}
+      const claimedAt=this.now();
+      const claimed=this.store.transaction(db=>db.prepare('UPDATE deliveries SET round=round+1,last_at=MAX(last_at,?) WHERE id=? AND round=? AND received_at IS NULL').run(claimedAt,row.id,row.round).changes===1);
+      if(!claimed)continue;
       const body=JSON.stringify(e).replace(/</g,'\\u003c');
-      try { await this.write(JSON.stringify(['redelivery',row.id,row.round+1]),{appId:this.config.appId,chatId:e.executionChatId,rootId:e.executionRootId,messageType:'text',content:`<at user_id="${peer.openId}"></at> ${INTERNAL_TASK_PREFIX}${body}`},()=>canSend(e)); } catch(error){firstError??=error;}
+      let finalPredicateFailed=false,finalPredicateFalse=false;
+      const finalCurrent=()=>{try{const current=canSend(e);if(!current)finalPredicateFalse=true;return current;}catch(error){finalPredicateFailed=true;throw error;}};
+      const writeId=JSON.stringify(['redelivery',row.id,row.round+1]);
+      try { await this.write(writeId,{appId:this.config.appId,chatId:e.executionChatId,rootId:e.executionRootId,messageType:'text',content:`<at user_id="${peer.openId}"></at> ${INTERNAL_TASK_PREFIX}${body}`},finalCurrent); }
+      catch(error){
+        if(finalPredicateFailed){
+          // A proven pre-write predicate exception never consumed an attempt.
+          // Roll back our delivery claim and its unused write timestamp together.
+          const at=this.now();
+          this.store.transaction(db=>{
+            const rolledBack=db.prepare('UPDATE deliveries SET round=?,last_at=MAX(last_at,?) WHERE id=? AND round=? AND received_at IS NULL').run(row.round,at,row.id,row.round+1).changes===1;
+            if(rolledBack)db.prepare('DELETE FROM writes WHERE id=? AND message_id IS NULL').run(writeId);
+          });
+        }else if(finalPredicateFalse&&error instanceof Error&&error.message==='internal_envelope_cancelled_at_send'){
+          // A final false is a bounded stale evaluation: keep the claimed round,
+          // but remove the unused write so it cannot age into receipt uncertainty.
+          this.store.transaction(db=>{db.prepare('DELETE FROM writes WHERE id=? AND message_id IS NULL').run(writeId);});
+        }
+        // Uncertain provider/receipt failures keep both their charge and first_at.
+        firstError??=error;
+      }
     }
     if(firstError)throw firstError;
     return due.length;

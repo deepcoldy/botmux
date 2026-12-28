@@ -62,6 +62,34 @@ export class InternalTaskCapacity {
       if(!slots.some(s=>key(s)===key(slot)))slots.push(slot);
     }});
   }
+  /** Serialize acquire/claim/preparation/rollback for one logical action across
+   * dispatchers. A failed claimant can never roll back a later owner's lease. */
+  withReservationLock<T>(appId:string,action:InternalAction,fn:()=>T):T{
+    const identity=JSON.stringify([appId,action.parentTaskId,action.taskId,action.planRevision,action.attempt]);
+    const suffix=createHash('sha256').update(identity).digest('hex');
+    return withFileLockSync(`${this.path}.reservation-${suffix}`,fn);
+  }
+  /** Roll back a reservation only from the withReservationLock critical section,
+   * and only while no dispatch-preparation or external attempt can be proven.
+   * Once any lifecycle timestamp exists, fail closed and retain the no-TTL slot
+   * for the ordinary watchdog/reconciliation path. */
+  releaseReservation(appId:string,action:InternalAction):void{
+    withFileLockSync(this.path,()=>{
+      const doc=existsSync(this.path)?JSON.parse(readFileSync(this.path,'utf8')):{format:1,slots:[]};
+      if(doc.format!==1||!Array.isArray(doc.slots))throw new Error('corrupt_internal_capacity');
+      const desired:Slot={appId,parent:action.parentTaskId,task:action.taskId!,revision:action.planRevision,attempt:action.attempt!,agent:'',reserved:true};
+      const existing=(doc.slots as Slot[]).find(s=>key(s)===key(desired));if(!existing?.reserved)return;
+      let execution:ReturnType<InternalTaskRuntimeStore['executionFacts']>[number]|undefined;
+      try{
+        const runtime=new InternalTaskRuntimeStore(this.dataDir,appId);
+        execution=runtime.inspectExecutionFacts(action.parentTaskId).find(e=>e.taskId===desired.task&&e.revision===desired.revision&&e.attempt===desired.attempt);
+      }catch(error){throw new Error('internal_capacity_release_unverified',{cause:error});}
+      if(!execution)throw new Error('internal_capacity_release_unverified');
+      if(execution.dispatchStartedAt!==undefined||execution.attemptedAt!==undefined||execution.offeredAt!==undefined)throw new Error('internal_capacity_release_after_dispatch');
+      existing.reserved=false;
+      atomicWriteFileSync(this.path,JSON.stringify({format:1,slots:doc.slots})+'\n',{durable:true,mode:0o600,followTargetSymlink:false});
+    });
+  }
   acquire(appId:string,action:InternalAction,agent:InternalAgentView):boolean{
     return this.transact((slots,view)=>{
       const desired:Slot={appId,parent:action.parentTaskId,task:action.taskId!,revision:action.planRevision,attempt:action.attempt!,agent:agent.appId,reserved:true};

@@ -45,7 +45,7 @@ describe('independent active-index transaction attacks',()=>{
   vi.useFakeTimers();vi.setSystemTime(1000);let notify!:(id:string)=>void,release!:()=>void;
   const actions:any[]=[{id:'a',kind:'wake_review',parentTaskId:'p',planRevision:1}],delivered:string[]=[];
   const runtime={onReady:(fn:any)=>{notify=fn;return()=>{};},listReadyParents:vi.fn(()=>[{parentTaskId:'p'}]),nextMaintenanceAt:()=>actions.length?Date.now():undefined,
-   expireExecutions:()=>{},pendingActions:()=>[...actions],markActionDelivered:(_p:string,id:string)=>{actions.splice(actions.findIndex(a=>a.id===id),1);delivered.push(id);}};
+   expireExecutions:()=>{},pendingOutboxActions:()=>[...actions],markActionDelivered:(_p:string,id:string)=>{actions.splice(actions.findIndex(a=>a.id===id),1);delivered.push(id);}};
   const wake=vi.fn().mockImplementationOnce(()=>new Promise<void>(r=>release=r)).mockResolvedValue(undefined);
   const control={registry:new InternalAgentRegistry([],{hostId:'host',isLocalApp:()=>false}),capacity:new InternalTaskCapacity(fixture().dir,'host')};
   const driver=new InternalTaskOutbox({appId:'main',runtime:runtime as any,control:control as any,transport:{} as any,prepareOffer:async()=>({}),wake});stops.push(()=>driver.stop());driver.start();await vi.advanceTimersByTimeAsync(1);

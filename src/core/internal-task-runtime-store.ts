@@ -36,11 +36,19 @@ interface RuntimeDocument {
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
 const executionKey = (taskId: string, revision: number, attempt: number) => JSON.stringify([taskId, revision, attempt]);
 const own = <T>(map: Record<string, T>, key: string): T | undefined => Object.hasOwn(map, key) ? map[key] : undefined;
-const MAX_RUNTIME_DOCUMENT_BYTES = 16 * 1024 * 1024;
-const MAX_OPERATION_AUTHORITY_BYTES = 2 * 1024 * 1024;
+const MAX_RUNTIME_DOCUMENT_WRITE_BYTES = 16 * 1024 * 1024;
+const MAX_RUNTIME_LIFECYCLE_BYTES = 17 * 1024 * 1024;
+const MAX_RUNTIME_DOCUMENT_RECOVERY_BYTES = 64 * 1024 * 1024;
+const MAX_OPERATION_AUTHORITY_WRITE_BYTES = 2 * 1024 * 1024;
+const MAX_OPERATION_AUTHORITY_RECOVERY_BYTES = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const CORRUPT_RUNTIME_ERROR = 'unsupported/corrupt internal task runtime; refusing authority reset';
 const CORRUPT_OPERATION_ERROR = 'corrupt operation authority';
+const RUNTIME_RECOVERY_REQUIRED_ERROR = 'internal task runtime exceeds 16 MiB write limit; read-only recovery required before mutations';
+const RUNTIME_WRITE_LIMIT_ERROR = 'internal task runtime exceeds 16 MiB write limit; mutation rejected and previous document preserved';
+const RUNTIME_LIFECYCLE_WRITE_LIMIT_ERROR = 'internal task runtime exceeds 17 MiB lifecycle limit; delivery/watchdog record rejected and previous document preserved';
+const OPERATION_AUTHORITY_WRITE_LIMIT_ERROR = 'operation authority exceeds 2 MiB write limit; claim rejected and previous barrier preserved';
+const runtimeDocumentBytes = new WeakMap<RuntimeDocument, number>();
 const VALID_PHASES = new Set(['active', 'waiting', 'review', 'cancelled']);
 const VALID_TASK_STATUSES = new Set(['pending', 'offered', 'running', 'completed', 'failed', 'cancelled']);
 const VALID_ACTION_KINDS = new Set(['offer', 'cancel', 'wake_review']);
@@ -137,6 +145,10 @@ function readRegularFileNoFollowSync(filePath: string, maxBytes: number): string
   } finally {
     closeSync(fd);
   }
+}
+
+function assertWriteSize(serialized: string, maxBytes: number, errorMessage: string): void {
+  if (Buffer.byteLength(serialized, 'utf8') > maxBytes) throw new Error(errorMessage);
 }
 
 // JSON.parse yields ordinary objects, but a planner-supplied stable key may be
@@ -395,14 +407,30 @@ export class InternalTaskRuntimeStore {
     this.assertStoreDirectories();
     return join(this.directory, `${digest(parentTaskId)}.json`);
   }
-  private read(parentTaskId: string): RuntimeDocument | undefined {
+  private read(parentTaskId: string, access: 'mutation' | 'lifecycle' | 'inspect' = 'mutation'): RuntimeDocument | undefined {
     const path = this.path(parentTaskId);
-    const raw = readRegularFileNoFollowSync(path, MAX_RUNTIME_DOCUMENT_BYTES);
+    const raw = readRegularFileNoFollowSync(path, MAX_RUNTIME_DOCUMENT_RECOVERY_BYTES);
     if (raw === undefined) return undefined;
-    return parseValidatedRuntimeDocument(raw, parentTaskId);
+    const bytes = Buffer.byteLength(raw, 'utf8');
+    // Legacy writers had no size ceiling. Keep a bounded inspection window for
+    // those documents, but never let one drive new dispatch or ordinary writes.
+    const limit = access === 'lifecycle' ? MAX_RUNTIME_LIFECYCLE_BYTES : MAX_RUNTIME_DOCUMENT_WRITE_BYTES;
+    if (access !== 'inspect' && bytes > limit) throw new Error(RUNTIME_RECOVERY_REQUIRED_ERROR);
+    const document = parseValidatedRuntimeDocument(raw, parentTaskId);
+    runtimeDocumentBytes.set(document, bytes);
+    return document;
   }
-  private write(document: RuntimeDocument): void {
-    atomicWriteFileSync(this.path(document.state.parentTaskId), `${JSON.stringify(document)}\n`, {
+  private requiresRecovery(document: RuntimeDocument): boolean {
+    return (runtimeDocumentBytes.get(document) ?? 0) > MAX_RUNTIME_DOCUMENT_WRITE_BYTES;
+  }
+  private write(document: RuntimeDocument, access: 'mutation' | 'lifecycle' = 'mutation'): void {
+    const serialized = `${JSON.stringify(document)}\n`;
+    // Reject before creating the temp file: the last readable document must
+    // survive every oversized mutation, including cumulative small reports.
+    const lifecycle = access === 'lifecycle';
+    assertWriteSize(serialized, lifecycle ? MAX_RUNTIME_LIFECYCLE_BYTES : MAX_RUNTIME_DOCUMENT_WRITE_BYTES,
+      lifecycle ? RUNTIME_LIFECYCLE_WRITE_LIMIT_ERROR : RUNTIME_WRITE_LIMIT_ERROR);
+    atomicWriteFileSync(this.path(document.state.parentTaskId), serialized, {
       durable: true,
       mode: 0o600,
       followTargetSymlink: false,
@@ -469,7 +497,7 @@ export class InternalTaskRuntimeStore {
     });
     this.ready(parentTaskId);
   }
-  readyEpoch(parentTaskId: string): number { return this.read(parentTaskId)?.readyEpoch ?? 0; }
+  readyEpoch(parentTaskId: string): number { return this.read(parentTaskId, 'inspect')?.readyEpoch ?? 0; }
   listReadyParents(): Array<{ parentTaskId: string; epoch: number }> {
     this.assertStoreDirectories();
     const result: Array<{ parentTaskId: string; epoch: number }> = [];
@@ -477,7 +505,7 @@ export class InternalTaskRuntimeStore {
       // Isolate a corrupt parent; it must not grant a readiness epoch or stop
       // recovery of another task. Its pending reports retain their own errors.
       try {
-        const raw = readRegularFileNoFollowSync(join(this.directory, file), MAX_RUNTIME_DOCUMENT_BYTES);
+        const raw = readRegularFileNoFollowSync(join(this.directory, file), MAX_RUNTIME_DOCUMENT_RECOVERY_BYTES);
         if (raw === undefined) continue;
         const value = JSON.parse(raw) as unknown;
         // Every persisted transition/bind bumps readyEpoch from 0, so a
@@ -498,9 +526,17 @@ export class InternalTaskRuntimeStore {
     }
     return result;
   }
+  /** Operational preflight for artifact hydration or transport redelivery. */
+  assertWritable(parentTaskId: string): void { this.read(parentTaskId); }
+  /** Cancellation may finish only inside the bounded delivery/watchdog band. */
+  assertCancellationWritable(parentTaskId: string): void { this.read(parentTaskId, 'lifecycle'); }
   snapshot(parentTaskId: string): InternalTaskState | undefined { return this.read(parentTaskId)?.state; }
+  /** Status-only inspection; never accepted as dispatch or identity authority. */
+  inspectSnapshot(parentTaskId: string): InternalTaskState | undefined { return this.read(parentTaskId, 'inspect')?.state; }
   /** Read-only host reconciliation evidence; never used as authority from a worker. */
   executionFacts(parentTaskId: string): ExecutionRecord[] { return Object.values(this.read(parentTaskId)?.executions ?? {}); }
+  /** Status-only inspection; operational callers must use executionFacts(). */
+  inspectExecutionFacts(parentTaskId: string): ExecutionRecord[] { return Object.values(this.read(parentTaskId, 'inspect')?.executions ?? {}); }
   /** Explicit main-agent acceptance of an EXISTING successful execution fact.
    * No claimed 'none' can erase an unknown write or authorize another attempt.
    * expectedVersion protects replan/late-fact races; evidence is retained for audit. */
@@ -560,11 +596,30 @@ export class InternalTaskRuntimeStore {
     const document = this.read(parentTaskId);
     return document ? this.pendingActionsFromDocument(document) : [];
   }
+  private outboxActionsFromDocument(document: RuntimeDocument): { actions: InternalAction[]; blocked: boolean } {
+    const all = this.pendingActionsFromDocument(document);
+    if (!this.requiresRecovery(document)) return { actions: all, blocked: false };
+    // Recovery never starts new business work. A timeout that has already been
+    // committed inside the lifecycle band may still stop its worker and record
+    // that cancellation's delivery; all other pending intents remain blocked.
+    const actions = all.filter(action => {
+      if (action.kind !== 'cancel' || !action.taskId || !action.attempt) return false;
+      const execution = own(document.executions, executionKey(action.taskId, action.planRevision, action.attempt));
+      return execution?.timedOutAt !== undefined;
+    });
+    return { actions, blocked: actions.length !== all.length };
+  }
+  /** Outbox-only view: delivered watchdog work may continue inside the reserved
+   * lifecycle band, but a recovery document never starts another external action. */
+  pendingOutboxActions(parentTaskId: string): InternalAction[] {
+    const document = this.read(parentTaskId, 'lifecycle');
+    return document ? this.outboxActionsFromDocument(document).actions : [];
+  }
   /** Nearest program deadline; completed history has no high-frequency work. */
   nextMaintenanceAt(parentTaskId:string,now=Date.now(),idleTimeoutMs=EXECUTION_IDLE_MS):number|undefined {
-    const document=this.read(parentTaskId);if(!document)return;
-    if(this.pendingActionsFromDocument(document).length)return now;
-    if(document.state.phase==='cancelled')return;
+    const document=this.read(parentTaskId, 'lifecycle');if(!document)return;
+    const pending=this.outboxActionsFromDocument(document);
+    if(pending.actions.length)return now;
     let deadline:number|undefined;
     for(const task of Object.values(document.state.tasks)){
       if(!['offered','running'].includes(task.status)||Object.keys(task.blocks??{}).length)continue;
@@ -573,6 +628,9 @@ export class InternalTaskRuntimeStore {
       if(!e||e.timedOutAt!==undefined||activity===undefined)continue;
       const at=activity+idleTimeoutMs;deadline=deadline===undefined?at:Math.min(deadline,at);
     }
+    // Blocked new intents must not hide an already-live execution's watchdog.
+    // Surface recovery only when no lifecycle deadline remains to be scheduled.
+    if(deadline===undefined&&pending.blocked)throw new Error(RUNTIME_RECOVERY_REQUIRED_ERROR);
     return deadline;
   }
   /** Local preparation started; distinct from attempting any external OFFER. */
@@ -595,7 +653,7 @@ export class InternalTaskRuntimeStore {
   }
   markActionDelivered(parentTaskId: string, actionId: string): void {
     withFileLockSync(this.path(parentTaskId), () => {
-      const document = this.read(parentTaskId), row = document?.outbox.find(entry => entry.action.id === actionId);
+      const document = this.read(parentTaskId, 'lifecycle'), row = document?.outbox.find(entry => entry.action.id === actionId);
       if (!document || !row) throw new Error('unknown internal action');
       if (!row.delivered) {
         row.delivered = true;
@@ -603,7 +661,7 @@ export class InternalTaskRuntimeStore {
           const execution = own(document.executions, executionKey(row.action.taskId!, row.action.planRevision, row.action.attempt!));
           if (execution) execution.offeredAt ??= Date.now();
         }
-        this.write(document);
+        this.write(document, 'lifecycle');
       }
     });
   }
@@ -645,7 +703,7 @@ export class InternalTaskRuntimeStore {
     const binding: OperationClaimBinding = { parentTaskId: action.parentTaskId, taskId, revision: action.planRevision, attempt, producerId: execution.producerId };
     withFileLockSync(path, () => {
       let claims: OperationClaimBinding[] = [];
-      const raw = readRegularFileNoFollowSync(path, MAX_OPERATION_AUTHORITY_BYTES);
+      const raw = readRegularFileNoFollowSync(path, MAX_OPERATION_AUTHORITY_RECOVERY_BYTES);
       if (raw !== undefined) {
         claims = parseValidatedOperationAuthority(raw, execution.operationId);
         if (claims.some(old => canonicalJson(old) === canonicalJson(binding))) return;
@@ -665,8 +723,12 @@ export class InternalTaskRuntimeStore {
           }
         }
       }
+      const serialized = `${JSON.stringify({ format: 1, operationId: execution.operationId, claims: [...claims, binding] })}\n`;
+      // A read-only precheck must reject an unwritable prospective claim before
+      // the outbox consumes capacity or dispatch-preparation liveness state.
+      assertWriteSize(serialized, MAX_OPERATION_AUTHORITY_WRITE_BYTES, OPERATION_AUTHORITY_WRITE_LIMIT_ERROR);
       if(!reserve)return;
-      atomicWriteFileSync(path, `${JSON.stringify({ format: 1, operationId: execution.operationId, claims: [...claims, binding] })}\n`,
+      atomicWriteFileSync(path, serialized,
         { durable: true, mode: 0o600, followTargetSymlink: false, preRename: assertSafeWriteTarget });
     });
     });
@@ -677,7 +739,7 @@ export class InternalTaskRuntimeStore {
   expireExecutions(parentTaskId: string, now = Date.now(), idleTimeoutMs = EXECUTION_IDLE_MS): number {
     if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1) throw new Error('invalid execution timeout');
     const expired = withFileLockSync(this.path(parentTaskId), () => {
-      const document = this.read(parentTaskId); if (!document || document.state.phase === 'cancelled') return 0;
+      const document = this.read(parentTaskId, 'lifecycle'); if (!document || document.state.phase === 'cancelled') return 0;
       let count = 0;
       for (const task of Object.values(document.state.tasks)) {
         if ((task.status !== 'offered' && task.status !== 'running') || Object.keys(task.blocks ?? {}).length > 0) continue;
@@ -694,11 +756,14 @@ export class InternalTaskRuntimeStore {
         const opRecord = own(document.operations, execution.operationId);
         if (!opRecord) throw new Error(CORRUPT_RUNTIME_ERROR);
         if (opRecord.status !== 'conflict') opRecord.status = 'unknown';
+        const previouslyReconciled = new Set(document.state.reconciledOperations);
         for (const action of this.reconcile(document, execution.operationId, 'execution liveness expired; effects unknown', eventId)) {
           if (!document.outbox.some(row => row.action.id === action.id)) document.outbox.push({ action, delivered: false });
         }
         for (const opId of document.state.reconciledOperations) {
-          if (opId === execution.operationId) continue;
+          // Only this timeout's newly cascaded downstream operations advance.
+          // Historical entries may have subsequently gained no-effect evidence.
+          if (opId === execution.operationId || previouslyReconciled.has(opId)) continue;
           const downstreamOp = own(document.operations, opId);
           if (!downstreamOp) {
             document.operations[opId] = { status: 'unknown', executions: [] };
@@ -708,7 +773,7 @@ export class InternalTaskRuntimeStore {
         }
         count++;
       }
-      if (count) { document.readyEpoch++; this.write(document); }
+      if (count) { document.readyEpoch++; this.write(document, 'lifecycle'); }
       return count;
     });
     if (expired) this.ready(parentTaskId);
@@ -722,7 +787,7 @@ export class InternalTaskRuntimeStore {
   }
   hasProcessedReport(envelope:InternalTaskEnvelope,fingerprint:string,options:ReportAttribution={}):boolean {
     if(!isInternalTaskEnvelope(envelope)||envelope.targetAppId!==this.receiverAppId||!/^[a-f0-9]{64}$/.test(fingerprint))return false;
-    const document=this.read(options.originalIdentity?.parentTaskId??options.originalParentTaskId??envelope.parentTaskId);if(!document)return false;
+    const document=this.read(options.originalIdentity?.parentTaskId??options.originalParentTaskId??envelope.parentTaskId, 'inspect');if(!document)return false;
     const key=internalTaskEventKey(envelope);
     if(options.originalEventKey && options.originalEventKey!==key)return false;
     if(options.originalEventKey && own(document.unattributedConflicts??{},digest(canonicalJson([key,fingerprint]))))return true;
@@ -782,7 +847,9 @@ export class InternalTaskRuntimeStore {
     if(options.originalEventKey && options.originalEventKey!==internalTaskEventKey(envelope))return 'rejected';
     let changed = false;
     const outcome = withFileLockSync(this.path(parentTaskId), () => {
-      const document = this.read(parentTaskId);
+      // Inspection permits duplicate reconciliation on legacy recovery-band
+      // documents; any actual mutation still passes through write()'s hard gate.
+      const document = this.read(parentTaskId, 'inspect');
       if (!document) return 'deferred';
       const originalExecution=this.findExecutionByEvent(document,options.originalEventKey??internalTaskEventKey(envelope));
       const execution = id?own(document.executions,executionKey(id.taskId,id.planRevision,id.attempt)):originalExecution??(options.originalEventKey?undefined:own(document.executions,executionKey(envelope.taskId,envelope.planRevision,envelope.attempt)));
