@@ -43,9 +43,11 @@ import {
   invalidateBotRoundGuardStore,
   isBotRoundHeldMessageStaleIfTracked,
   isVerifiedBotRoundPeerKey,
+  normalizeBotRoundReplayOutcome,
   recheckBotRoundAdmittedTurnBeforeDispatchIfTracked,
   releaseBotRoundAdmittedTurnIfTracked,
   resetBotRoundTopicOnHumanMessageIfTracked,
+  type BotRoundReplayOutcome,
   type BotRoundTurnLiveness,
   type PairHumanResetRecord,
 } from '../../services/bot-round-guard.js';
@@ -55,6 +57,12 @@ import {
   buildBotRoundRejectedNoticeText,
   type BotRoundStandaloneRejectReason,
 } from './bot-round-confirm-card.js';
+import {
+  registerBotRoundStandaloneRuntime,
+  scheduleBotRoundOnlineRecovery,
+  stopBotRoundOnlineRecovery,
+  unregisterBotRoundOnlineRecoveryTarget,
+} from './bot-round-retry-scheduler.js';
 import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admission.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { isSuperAgentDmConversationMode } from '../../core/superagent/model.js';
@@ -5012,6 +5020,14 @@ export async function admitBotRoundGuardIfNeeded(input: {
             input.onOutcome?.({ kind: 'retry', reason: 'bot_round_pause_notice_missing_receipt' });
             return false;
           }
+          if (!isHistoricalBackfill) {
+            scheduleBotRoundOnlineRecovery({
+              appId: input.larkAppId,
+              dataDir: config.session.dataDir,
+              ownerId: input.ownerId,
+              isPairResetAuthorized: checkPairReset,
+            });
+          }
         }
       } catch (err) {
         logger.warn(`[bot-round:${input.larkAppId}] pause notice failed: ${err}`);
@@ -5019,6 +5035,14 @@ export async function admitBotRoundGuardIfNeeded(input: {
         if (input.primary) {
           input.onOutcome?.({ kind: 'retry', reason: 'bot_round_pause_notice_send_failed' });
           return false;
+        }
+        if (!isHistoricalBackfill) {
+          scheduleBotRoundOnlineRecovery({
+            appId: input.larkAppId,
+            dataDir: config.session.dataDir,
+            ownerId: input.ownerId,
+            isPairResetAuthorized: checkPairReset,
+          });
         }
       }
     }
@@ -5109,12 +5133,28 @@ export async function admitBotRoundGuardIfNeeded(input: {
       input.onOutcome?.({ kind: 'retry', reason: 'bot_round_confirm_card_missing_receipt' });
       return false;
     }
+    if (!isHistoricalBackfill) {
+      scheduleBotRoundOnlineRecovery({
+        appId: input.larkAppId,
+        dataDir: config.session.dataDir,
+        ownerId: input.ownerId,
+        isPairResetAuthorized: checkPairReset,
+      });
+    }
   } catch (err) {
     logger.warn(`[bot-round:${input.larkAppId}] confirm card send failed (retained pending for recovery): ${err}`);
     store.markPendingCardSendFailed(input.larkAppId, input.chatId, result.topicKey, effectivePeerKey, result.nonce);
     if (input.primary) {
       input.onOutcome?.({ kind: 'retry', reason: 'bot_round_confirm_card_send_failed' });
       return false;
+    }
+    if (!isHistoricalBackfill) {
+      scheduleBotRoundOnlineRecovery({
+        appId: input.larkAppId,
+        dataDir: config.session.dataDir,
+        ownerId: input.ownerId,
+        isPairResetAuthorized: checkPairReset,
+      });
     }
   }
   if (!(await emitConfirmNewOverflowOutcome())) {
@@ -8030,11 +8070,11 @@ export interface EventHandlers {
     data: any,
     input: { larkAppId: string; messageId: string },
   ) => Promise<void>;
-  /** Replay an approved bot-round held message (primary enqueues into Durable Inbox; standalone awaits delivery). */
+  /** Replay an approved bot-round held message (primary enqueues into Durable Inbox; standalone awaits delivery and returns explicit admission outcome). */
   resumeBotRoundMessage?: (
     data: any,
     input: { larkAppId: string; messageId: string },
-  ) => Promise<void>;
+  ) => Promise<BotRoundReplayOutcome>;
   /** Live check whether a previously admitted bot-round turn is active, confirmed terminated, or unknown/preprocessing. */
   isBotRoundTurnActive?: (appId: string, triggerMessageId: string) => boolean | BotRoundTurnLiveness;
   /** Triggered when an admitted bot-round turn releases without admission/reply while burst triggers are deferred. */
@@ -9937,7 +9977,24 @@ export function createLarkEventDispatcherRuntime(
     source?: 'edit',
     internalChecked = false,
     awaitBotDispatch = false,
+    botRoundReplayOut?: { outcome?: BotRoundReplayOutcome },
   ): Promise<DurableLarkCanonicalHandlerResult | void> {
+    const classifyRoundGuardNonAdmitForReplay = (outcome: BotRoundGuardOutcome | undefined): BotRoundReplayOutcome => {
+      if (!outcome) return { kind: 'retry', reason: 'bot_round_guard_outcome_unknown' };
+      if (
+        outcome.kind === 'retry'
+        || outcome.reason === 'bot_round_storage_unavailable'
+        || outcome.reason === 'bot_round_storage_corrupt'
+        || outcome.reason === 'bot_round_confirm_queue_full'
+        || outcome.reason === 'bot_round_in_flight_queue_full'
+      ) {
+        return { kind: 'retry', reason: outcome.reason };
+      }
+      return { kind: 'invalidated', reason: outcome.reason };
+    };
+    const setReplayOutcome = (outcome: BotRoundReplayOutcome): void => {
+      if (botRoundReplayOut) botRoundReplayOut.outcome = outcome;
+    };
     let pairedForwardSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
     let pairedForwardSeedDispatched = false;
     let stalePendingSeed: ForwardFollowupSeed<PendingForwardTopicPayload> | undefined;
@@ -9949,7 +10006,10 @@ export function createLarkEventDispatcherRuntime(
       data = normalizeInboundTextEvent(redactProtectedLarkEvent(data, config.session.dataDir));
       let message = data.message;
       const sender = data.sender;
-      if (!message) return;
+      if (!message) {
+        setReplayOutcome({ kind: 'invalidated', reason: 'missing_message' });
+        return;
+      }
       const pendingInternal = internalChecked ? undefined : internalTaskIngress(data);
       const result = pendingInternal && await pendingInternal;
       if (result) {
@@ -10277,6 +10337,7 @@ export function createLarkEventDispatcherRuntime(
         // branch, and a native body mention fails open in the detector.
         if (isBotMentioned(larkAppId, message, senderOpenId) && isFooterOnlyBotCardMention(message)) {
           logger.info(`[${larkAppId}] Ignoring bot card with only a signed reply-footer mention msg=${messageId.substring(0, 12)}`);
+          setReplayOutcome({ kind: 'invalidated', reason: 'footer_only_bot_card' });
           return primary ? { kind: 'ignored', reason: 'bot card contains only a reply-footer mention' } : undefined;
         }
         // 机器人大厅：bot 消息只用于身份登记（上面已学 sender union / mentions
@@ -10285,6 +10346,7 @@ export function createLarkEventDispatcherRuntime(
         // 人类经隐藏入口进大厅后 @ bot 仍正常应答。
         if (isPlatformHallChat(config.session.dataDir, chatId)) {
           logger.debug(`[${larkAppId}] hall bot message swallowed after learning (chat=${chatId.substring(0, 12)})`);
+          setReplayOutcome({ kind: 'invalidated', reason: 'platform_hall_chat' });
           return;
         }
         // Fail-closed stale replay fence BEFORE listeners, schedules, delegated
@@ -10312,6 +10374,10 @@ export function createLarkEventDispatcherRuntime(
           } catch (err) {
             logger.warn(`[bot-round:${larkAppId}] stale replay check failed (fail closed): ${err}`);
             invalidateBotRoundGuardStore(config.session.dataDir);
+            const storageReason = isPermanentBotRoundStorageError(err)
+              ? 'bot_round_storage_corrupt'
+              : 'bot_round_storage_unavailable';
+            setReplayOutcome({ kind: 'retry', reason: storageReason });
             return primary
               ? (isPermanentBotRoundStorageError(err)
                 ? { kind: 'ignored', reason: 'bot_round_storage_corrupt' }
@@ -10323,6 +10389,7 @@ export function createLarkEventDispatcherRuntime(
               `[bot-round:${larkAppId}] dropped stale replayed bot msg=${messageId.substring(0, 12)} `
               + `after authorized human reset`,
             );
+            setReplayOutcome({ kind: 'invalidated', reason: 'bot_round_stale_after_human_reset' });
             return primary
               ? { kind: 'ignored', reason: 'bot_round_stale_after_human_reset' }
               : undefined;
@@ -10358,6 +10425,24 @@ export function createLarkEventDispatcherRuntime(
             }
             return await dispatchPrimaryMessage(listenerPayload, primary);
           }
+          if (botRoundReplayOut) {
+            listenerPayload.ctx.ingressAdmission ??= { admitted: false };
+            try {
+              await dispatchHumanMessage(listenerPayload);
+              if (listenerPayload.ctx.ingressAdmission?.admitted === true) {
+                setReplayOutcome({ kind: 'admitted', reason: 'bot_message_listener' });
+              } else {
+                setReplayOutcome({
+                  kind: 'retry',
+                  reason: listenerPayload.ctx.ingressAdmission?.retryReason || 'bot_listener_not_admitted',
+                });
+              }
+            } catch (err) {
+              setReplayOutcome({ kind: 'retry', reason: err instanceof Error ? err.message : String(err) });
+              logger.error(`Error handling bot message listener event: ${err}`);
+            }
+            return;
+          }
           const dispatch = dispatchHumanMessage(listenerPayload)
             .catch(err => logger.error(`Error handling bot message listener event: ${err}`));
           if (!botMessageListener.preflight) await dispatch;
@@ -10392,6 +10477,7 @@ export function createLarkEventDispatcherRuntime(
               `[schedule-message-trigger:${larkAppId}] bot message handed to scheduled task(s) `
               + `chat=${chatId.substring(0, 12)} msg=${messageId.substring(0, 12)}`,
             );
+            setReplayOutcome({ kind: 'admitted', reason: 'schedule_message_trigger' });
             return primary
               ? { kind: 'ignored', reason: 'handed to a message-triggered scheduled task' }
               : undefined;
@@ -10412,6 +10498,7 @@ export function createLarkEventDispatcherRuntime(
             `[substitute:${larkAppId}] ${substituteRoute.reason} — dropping bot @App ID target message ` +
             `msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
           );
+          setReplayOutcome({ kind: 'invalidated', reason: 'substitute_dropped' });
           return;
         }
         const substituteTrigger = substituteRoute?.kind === 'trigger' ? substituteRoute.trigger : undefined;
@@ -10497,6 +10584,10 @@ export function createLarkEventDispatcherRuntime(
                 learnSameOwnerSiblingCrossRef(config.session.dataDir, larkAppId, senderOpenId, senderUnionId);
               }
               if (!seedBotTalk.allowed) {
+                setReplayOutcome({
+                  kind: 'invalidated',
+                  reason: seedBotTalk.reason === 'blocked' ? 'bot_sender_blocked' : 'bot_sender_not_allowed',
+                });
                 // 黑名单 bot 静默吞掉：不自动开工、不发授权卡、不做 sibling 自愈。
                 if (seedBotTalk.reason === 'blocked') return;
                 if (primary) return ignoredUnsupportedPrimarySideEffect('grant request cards');
@@ -10540,6 +10631,7 @@ export function createLarkEventDispatcherRuntime(
                   onOutcome: o => { roundGuardOutcome = o; },
                 });
                 if (!roundAdmitted) {
+                  setReplayOutcome(classifyRoundGuardNonAdmitForReplay(roundGuardOutcome));
                   if (primary) {
                     return roundGuardOutcome?.kind === 'retry'
                       ? { kind: 'retry', reason: roundGuardOutcome.reason, ...(roundGuardOutcome.progressToken ? { progressToken: roundGuardOutcome.progressToken } : {}) }
@@ -10554,21 +10646,22 @@ export function createLarkEventDispatcherRuntime(
               );
               const seedCtx: RoutingContext = {
                 ...hostedRoutingTurnSource(), chatId, messageId, chatType, larkAppId, scope: seedScope, anchor: seedAnchor,
+                ...(botRoundReplayOut ? { ingressAdmission: { admitted: false } } : {}),
                 ...ingressGapDeliveryContext(data, message),
               };
               const seedPayload = { data, ctx: seedCtx, ownsSession: false };
-              const seedStillValidBeforeDispatch = (): boolean => {
-                if (!roundGuardChecked) return true;
+              const seedStillValidBeforeDispatch = (): 'valid' | 'stale' | 'storage_error' => {
+                if (!roundGuardChecked) return 'valid';
                 try {
                   return recheckBotRoundAdmittedTurnBeforeDispatchIfTracked(config.session.dataDir, {
                     appId: larkAppId,
                     triggerMessageId: messageId,
                     isPairResetAuthorized: isPairResetAuthorizedLive,
-                  });
+                  }) ? 'valid' : 'stale';
                 } catch (err) {
                   logger.warn(`[bot-round:${larkAppId}] pre-dispatch stale check failed (fail closed): ${err}`);
                   invalidateBotRoundGuardStore(config.session.dataDir);
-                  return false;
+                  return 'storage_error';
                 }
               };
               if (primary) {
@@ -10578,9 +10671,12 @@ export function createLarkEventDispatcherRuntime(
                   if (roundGuardChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
                   return primaryResult(seedCtx, primary);
                 }
-                if (!seedStillValidBeforeDispatch()) {
-                  logger.info(`[bot-round:${larkAppId}] dropped stale replayed bot seed msg=${messageId.substring(0, 12)} before dispatch`);
-                  return { kind: 'ignored', reason: 'bot_round_stale_after_human_reset' };
+                const preSeedCheck = seedStillValidBeforeDispatch();
+                if (preSeedCheck !== 'valid') {
+                  logger.info(`[bot-round:${larkAppId}] dropped stale replayed bot seed msg=${messageId.substring(0, 12)} before dispatch (${preSeedCheck})`);
+                  return preSeedCheck === 'storage_error'
+                    ? { kind: 'retry', reason: 'bot_round_storage_unavailable' }
+                    : { kind: 'ignored', reason: 'bot_round_stale_after_human_reset' };
                 }
                 try {
                   await dispatchHumanMessage({
@@ -10597,17 +10693,28 @@ export function createLarkEventDispatcherRuntime(
                 }
                 return res;
               }
-              if (!seedStillValidBeforeDispatch()) {
-                logger.info(`[bot-round:${larkAppId}] dropped stale replayed bot seed msg=${messageId.substring(0, 12)} before dispatch`);
+              const preSeedCheck = seedStillValidBeforeDispatch();
+              if (preSeedCheck !== 'valid') {
+                logger.info(`[bot-round:${larkAppId}] dropped stale replayed bot seed msg=${messageId.substring(0, 12)} before dispatch (${preSeedCheck})`);
+                setReplayOutcome(preSeedCheck === 'storage_error'
+                  ? { kind: 'retry', reason: 'bot_round_storage_unavailable' }
+                  : { kind: 'invalidated', reason: 'bot_round_stale_after_human_reset' });
                 return;
               }
               try {
                 await dispatchHumanMessage(seedPayload);
-                if (roundGuardChecked && seedCtx.ingressAdmission?.admitted === false) {
+                const seedAdmitted = seedCtx.ingressAdmission?.admitted === true;
+                if (roundGuardChecked && (seedCtx.ingressAdmission?.admitted === false || (botRoundReplayOut && !seedAdmitted))) {
                   releaseBotRoundAdmittedTurnAndDrain(messageId);
+                }
+                if (botRoundReplayOut) {
+                  setReplayOutcome(seedAdmitted
+                    ? { kind: 'admitted', reason: 'auto_topic_admitted' }
+                    : { kind: 'retry', reason: seedCtx.ingressAdmission?.retryReason || 'bot_seed_not_admitted' });
                 }
               } catch (err) {
                 if (roundGuardChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
+                setReplayOutcome({ kind: 'retry', reason: err instanceof Error ? err.message : String(err) });
                 if (awaitBotDispatch) throw err;
                 logger.error(`Error auto-starting on foreign-bot new topic: ${err}`);
               }
@@ -10620,6 +10727,7 @@ export function createLarkEventDispatcherRuntime(
               );
             }
           }
+          setReplayOutcome({ kind: 'invalidated', reason: 'bot_not_mentioned_or_auto_topic_disabled' });
           return;
         }
         const decision = substituteDecision ?? await decideRoutingWithSource(larkAppId, message, sender?.sender_id?.open_id, primary?.context.chatModeAttempt);
@@ -10688,7 +10796,10 @@ export function createLarkEventDispatcherRuntime(
           : null;
         if (botCrossChatFollowUp) {
           // 跨群提前返回也计入 ingress-gap 上限；实时跨群及 source-only 的既有路径不变。
-          if (data.__durableRecovery?.ingressGap === true && !admitBotMessageWithLoopBreaker(false)) return;
+          if (data.__durableRecovery?.ingressGap === true && !admitBotMessageWithLoopBreaker(false)) {
+            setReplayOutcome({ kind: 'invalidated', reason: 'bot_loop_breaker_dropped' });
+            return;
+          }
           let crossRoundOutcome: BotRoundGuardOutcome | undefined;
           let crossRoundChecked = false;
           if (!data.__durableRecovery || data.__durableRecovery.ingressGap === true) {
@@ -10719,6 +10830,7 @@ export function createLarkEventDispatcherRuntime(
               onOutcome: o => { crossRoundOutcome = o; },
             });
             if (!roundAdmitted) {
+              setReplayOutcome(classifyRoundGuardNonAdmitForReplay(crossRoundOutcome));
               if (primary) {
                 return crossRoundOutcome?.kind === 'retry'
                   ? { kind: 'retry', reason: crossRoundOutcome.reason, ...(crossRoundOutcome.progressToken ? { progressToken: crossRoundOutcome.progressToken } : {}) }
@@ -10744,36 +10856,47 @@ export function createLarkEventDispatcherRuntime(
             chatType: 'group',
             larkAppId,
             crossChatThreadFollowUp: botCrossChatFollowUp,
+            ...(botRoundReplayOut ? { ingressAdmission: { admitted: false } } : {}),
             ...ingressGapDeliveryContext(data, message),
           };
           const targetAnchor = routedCtx.runtimeRoutingAnchor ?? routedCtx.anchor;
-          let crossStaleDropped = false;
+          const crossPreDrop: { state: 'none' | 'stale' | 'storage_error' } = { state: 'none' };
           const runCrossChatDispatch = async () => {
             if (crossRoundChecked) {
-              let stillValid = false;
+              let preState: 'valid' | 'stale' | 'storage_error' = 'storage_error';
               try {
-                stillValid = recheckBotRoundAdmittedTurnBeforeDispatchIfTracked(config.session.dataDir, {
+                preState = recheckBotRoundAdmittedTurnBeforeDispatchIfTracked(config.session.dataDir, {
                   appId: larkAppId,
                   triggerMessageId: messageId,
                   isPairResetAuthorized: isPairResetAuthorizedLive,
-                });
+                }) ? 'valid' : 'stale';
               } catch (err) {
                 logger.warn(`[bot-round:${larkAppId}] pre-dispatch stale check failed (fail closed): ${err}`);
                 invalidateBotRoundGuardStore(config.session.dataDir);
               }
-              if (!stillValid) {
-                crossStaleDropped = true;
-                logger.info(`[bot-round:${larkAppId}] dropped stale replayed cross-chat bot msg=${messageId.substring(0, 12)} before dispatch`);
+              if (preState !== 'valid') {
+                crossPreDrop.state = preState;
+                logger.info(`[bot-round:${larkAppId}] dropped stale replayed cross-chat bot msg=${messageId.substring(0, 12)} before dispatch (${preState})`);
+                setReplayOutcome(preState === 'storage_error'
+                  ? { kind: 'retry', reason: 'bot_round_storage_unavailable' }
+                  : { kind: 'invalidated', reason: 'bot_round_stale_after_human_reset' });
                 return;
               }
             }
             try {
               await handlers.handleThreadReply(data, routedCtx);
-              if (crossRoundChecked && routedCtx.ingressAdmission?.admitted === false) {
+              const crossAdmitted = routedCtx.ingressAdmission?.admitted === true;
+              if (crossRoundChecked && (routedCtx.ingressAdmission?.admitted === false || (botRoundReplayOut && !crossAdmitted))) {
                 releaseBotRoundAdmittedTurnAndDrain(messageId);
+              }
+              if (botRoundReplayOut) {
+                setReplayOutcome(crossAdmitted
+                  ? { kind: 'admitted', reason: 'cross_chat_admitted' }
+                  : { kind: 'retry', reason: routedCtx.ingressAdmission?.retryReason || 'bot_cross_chat_not_admitted' });
               }
             } catch (err) {
               if (crossRoundChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
+              setReplayOutcome({ kind: 'retry', reason: err instanceof Error ? err.message : String(err) });
               throw err;
             }
           };
@@ -10784,7 +10907,10 @@ export function createLarkEventDispatcherRuntime(
               return primaryResult(routedCtx, primary);
             }
             await serializeByAnchor(targetAnchor, runCrossChatDispatch, 0);
-            if (crossStaleDropped) {
+            if (crossPreDrop.state === 'storage_error') {
+              return { kind: 'retry', reason: 'bot_round_storage_unavailable' };
+            }
+            if (crossPreDrop.state === 'stale') {
               return { kind: 'ignored', reason: 'bot_round_stale_after_human_reset' };
             }
             const res = primaryResult(routedCtx, primary);
@@ -10871,6 +10997,10 @@ export function createLarkEventDispatcherRuntime(
         // authorization. Keep rejection here so existing ownership/fold probes
         // and grant-card context remain byte-for-byte on the legacy path.
         if (!botTalk.allowed && !siblingAuthorized) {
+          setReplayOutcome({
+            kind: 'invalidated',
+            reason: botTalk.reason === 'blocked' ? 'bot_sender_blocked' : 'bot_sender_not_allowed',
+          });
           if (botTalk.reason === 'blocked') return;
           const reason = siblingResolutionFailure?.reason ?? 'identity_unavailable';
           logger.info(`Foreign bot @mention not a known sibling (${reason}); sending grant request card`);
@@ -10891,7 +11021,10 @@ export function createLarkEventDispatcherRuntime(
         // 直接 @ 纳入同一上限，只带 source 的 durable recovery 保持既有豁免。
         if (!substituteTrigger && (!data.__durableRecovery || data.__durableRecovery.ingressGap === true)
             && isBotMentioned(larkAppId, message, sender?.sender_id?.open_id)
-            && !admitBotMessageWithLoopBreaker(data.__durableRecovery?.ingressGap !== true)) return;
+            && !admitBotMessageWithLoopBreaker(data.__durableRecovery?.ingressGap !== true)) {
+          setReplayOutcome({ kind: 'invalidated', reason: 'bot_loop_breaker_dropped' });
+          return;
+        }
         // 无人自动往返软治理放在硬熔断之后：独立于 BotLoopBreaker，不影响授权本身，
         // 按 (接收 Bot × 群 × 话题 × 发送方) 计数有效完整往返并在第 N+1 轮前弹卡或暂停。
         // 注意：普通群主时间线的引用回复也会带 root_id（但无 thread_id），必须用
@@ -10929,6 +11062,7 @@ export function createLarkEventDispatcherRuntime(
             onOutcome: o => { directRoundOutcome = o; },
           });
           if (!roundAdmitted) {
+            setReplayOutcome(classifyRoundGuardNonAdmitForReplay(directRoundOutcome));
             if (primary) {
               return directRoundOutcome?.kind === 'retry'
                 ? { kind: 'retry', reason: directRoundOutcome.reason, ...(directRoundOutcome.progressToken ? { progressToken: directRoundOutcome.progressToken } : {}) }
@@ -10957,16 +11091,18 @@ export function createLarkEventDispatcherRuntime(
             ? rootlessTopicRecovery!.messageRootId
             : undefined),
           substituteTrigger,
+          ...(botRoundReplayOut ? { ingressAdmission: { admitted: false } } : {}),
           ...ingressGapDeliveryContext(data, message),
         };
         // Only substitute turns add a post-wait check; ordinary direct mentions
         // retain their existing delivery path and downstream permission gates.
-        let directStaleDropped = false;
+        const directPreDrop: { state: 'none' | 'stale' | 'storage_error' } = { state: 'none' };
         const deliverBotMessage = async () => {
           if (substituteRoute?.kind === 'trigger') {
             const currentTalk = evaluateBotTalk(larkAppId, chatId, senderOpenId, senderUnionId, sender.sender_id?.app_id);
             if (currentTalk.reason === 'blocked' || (!currentTalk.allowed && !siblingAuthorized)) {
               logger.info(`[substitute:${larkAppId}] sender lost talk access while queued msg=${messageId.substring(0, 12)}`);
+              setReplayOutcome({ kind: 'invalidated', reason: 'substitute_sender_revoked' });
               return;
             }
             const current = decideSubstituteMessageRoute({
@@ -10975,35 +11111,46 @@ export function createLarkEventDispatcherRuntime(
             }, substituteRoute.chatMode);
             if (current.kind !== 'trigger') {
               logger.info(`[substitute:${larkAppId}] App ID route changed while queued (${current.kind}) msg=${messageId.substring(0, 12)}`);
+              setReplayOutcome({ kind: 'invalidated', reason: 'substitute_route_changed' });
               return;
             }
             routedCtx.substituteTrigger = current.trigger;
           }
           if (directRoundChecked) {
-            let stillValid = false;
+            let preState: 'valid' | 'stale' | 'storage_error' = 'storage_error';
             try {
-              stillValid = recheckBotRoundAdmittedTurnBeforeDispatchIfTracked(config.session.dataDir, {
+              preState = recheckBotRoundAdmittedTurnBeforeDispatchIfTracked(config.session.dataDir, {
                 appId: larkAppId,
                 triggerMessageId: messageId,
                 isPairResetAuthorized: isPairResetAuthorizedLive,
-              });
+              }) ? 'valid' : 'stale';
             } catch (err) {
               logger.warn(`[bot-round:${larkAppId}] pre-dispatch stale check failed (fail closed): ${err}`);
               invalidateBotRoundGuardStore(config.session.dataDir);
             }
-            if (!stillValid) {
-              directStaleDropped = true;
-              logger.info(`[bot-round:${larkAppId}] dropped stale replayed bot msg=${messageId.substring(0, 12)} before dispatch`);
+            if (preState !== 'valid') {
+              directPreDrop.state = preState;
+              logger.info(`[bot-round:${larkAppId}] dropped stale replayed bot msg=${messageId.substring(0, 12)} before dispatch (${preState})`);
+              setReplayOutcome(preState === 'storage_error'
+                ? { kind: 'retry', reason: 'bot_round_storage_unavailable' }
+                : { kind: 'invalidated', reason: 'bot_round_stale_after_human_reset' });
               return;
             }
           }
           try {
             await handlers.handleThreadReply(data, routedCtx);
-            if (directRoundChecked && routedCtx.ingressAdmission?.admitted === false) {
+            const directAdmitted = routedCtx.ingressAdmission?.admitted === true;
+            if (directRoundChecked && (routedCtx.ingressAdmission?.admitted === false || (botRoundReplayOut && !directAdmitted))) {
               releaseBotRoundAdmittedTurnAndDrain(messageId);
+            }
+            if (botRoundReplayOut) {
+              setReplayOutcome(directAdmitted
+                ? { kind: 'admitted', reason: 'direct_mention_admitted' }
+                : { kind: 'retry', reason: routedCtx.ingressAdmission?.retryReason || 'bot_direct_not_admitted' });
             }
           } catch (err) {
             if (directRoundChecked) releaseBotRoundAdmittedTurnAndDrain(messageId);
+            setReplayOutcome({ kind: 'retry', reason: err instanceof Error ? err.message : String(err) });
             throw err;
           }
         };
@@ -11014,7 +11161,10 @@ export function createLarkEventDispatcherRuntime(
             return primaryResult(routedCtx, primary);
           }
           await serializeByAnchor(ctx.anchor, deliverBotMessage, 0);
-          if (directStaleDropped) {
+          if (directPreDrop.state === 'storage_error') {
+            return { kind: 'retry', reason: 'bot_round_storage_unavailable' };
+          }
+          if (directPreDrop.state === 'stale') {
             return { kind: 'ignored', reason: 'bot_round_stale_after_human_reset' };
           }
           const res = primaryResult(routedCtx, primary);
@@ -12900,6 +13050,12 @@ export function createLarkEventDispatcherRuntime(
       processMessageFailed = true;
       logger.error(`Error handling message event: ${err}`);
       if (primary) throw err;
+      if (botRoundReplayOut) {
+        botRoundReplayOut.outcome = {
+          kind: 'retry',
+          reason: err instanceof Error ? err.message : String(err),
+        };
+      }
     } finally {
       if (processMessageFailed) personalDedupClaim?.release();
       else if (!personalDedupClaimHandedOff) personalDedupClaim?.complete();
@@ -12973,26 +13129,51 @@ export function createLarkEventDispatcherRuntime(
   }
   handlers.resumeExternalAuthorizedMessage = resumeExternalAuthorizedMessage;
 
+  let botRoundRuntimeClosed = false;
+
   async function resumeBotRoundMessage(
     data: any,
     input: { larkAppId: string; messageId: string },
-  ): Promise<void> {
+  ): Promise<BotRoundReplayOutcome> {
     const partitionKey = rawMessageIngressAnchor(larkAppId, data?.message);
     if (runtimeOptions.enqueuePrimary) {
       // Deterministic eventId makes retries after enqueue idempotent in the
       // Durable Inbox while preserving full primary ownership, dedup & auth.
-      await runtimeOptions.enqueuePrimary({
+      const enqueued = await runtimeOptions.enqueuePrimary({
         eventId: `im.message.receive_v1:bot-round-resume:${input.larkAppId}:${input.messageId}`,
         partitionKey,
         data,
       });
-      return;
+      if (enqueued === false) {
+        return { kind: 'retry', reason: 'durable_primary_enqueue_rejected' };
+      }
+      return { kind: 'admitted', reason: 'enqueued_primary' };
     }
+    const replayOut: { outcome?: BotRoundReplayOutcome } = {};
     await runOutsideHostedIngress(() =>
-      serializeByAnchor(partitionKey, () => processMessageEvent(data, undefined, undefined, undefined, false, true)),
+      serializeByAnchor(partitionKey, () => processMessageEvent(data, undefined, undefined, undefined, false, true, replayOut)),
     );
+    return normalizeBotRoundReplayOutcome(replayOut.outcome);
   }
   handlers.resumeBotRoundMessage = resumeBotRoundMessage;
+
+  if (!runtimeOptions.enqueuePrimary) {
+    registerBotRoundStandaloneRuntime({
+      appId: larkAppId,
+      dataDir: config.session.dataDir,
+      isReady: () => !botRoundRuntimeClosed,
+      replayMessageEvent: resumeBotRoundMessage,
+      isTurnActive: handlers.isBotRoundTurnActive
+        ? id => handlers.isBotRoundTurnActive!(larkAppId, id)
+        : undefined,
+      isPairResetAuthorized: reset => isBotRoundHumanAuthorizedOnReceiver({
+        appId: reset.targetAppId,
+        chatId: reset.chatId,
+        humanUnionId: reset.humanUnionId,
+        dataDir: config.session.dataDir,
+      }),
+    });
+  }
 
   // 群成员可能在应用通讯录可见范围外（41050）。只从本条消息取真人发送者身份，
   // 不使用编辑操作者或话题根的身份；消息接口未返回 union_id 时沿用通讯录查询。
@@ -14244,6 +14425,9 @@ export function createLarkEventDispatcherRuntime(
     // Test seam (#6123): assert failed/settled seed births release their marker.
     __testOnlySeedBirthSize: () => seedBirthTails.size,
     close: () => {
+      botRoundRuntimeClosed = true;
+      unregisterBotRoundOnlineRecoveryTarget(larkAppId, config.session.dataDir);
+      stopBotRoundOnlineRecovery(larkAppId, config.session.dataDir);
       primaryRecovery?.controller.abort(new Error('Lark event dispatcher closed'));
       primaryRecovery = undefined;
       primaryLeadershipSignal = undefined;

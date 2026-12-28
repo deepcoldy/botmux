@@ -25,10 +25,12 @@ import {
   BOT_ROUND_MAX_HELD_MESSAGES,
   BOT_ROUND_MAX_HELD_PAYLOAD_BYTES,
   getBotRoundGuardStore,
+  normalizeBotRoundReplayOutcome,
   type ApprovedHeldMessageDecision,
   type ApprovedHeldMessageMeta,
   type BotRoundConfirmAction,
   type BotRoundGuardStore,
+  type BotRoundReplayOutcome,
   type CoHostedPeerPolicy,
   type PairHumanResetRecord,
 } from '../../services/bot-round-guard.js';
@@ -246,21 +248,24 @@ export interface BotRoundCardActionDeps {
   isPairResetAuthorized?(reset: PairHumanResetRecord): boolean;
   /** Optional deterministic owner liveness check for tests. */
   isOwnerAlive?(ownerId: string, pid: number | null): boolean;
-  /** Optional hook when excess unapproved overflow remains under `unlimited` mode so a follow-up confirm card can be emitted. */
+  /** Optional hook when excess unapproved overflow remains so a follow-up confirm card can be emitted once idle. */
   onLocalOverflowNeedsCard?(input: { appId: string; chatId: string; topicKey: string; peerKey: string }): void | Promise<void>;
+  /** Optional hook when local approved replay fails transiently so bounded online backoff retry is scheduled. */
+  onLocalReplayRetryNeeded?(): void;
   /** Optional cross-daemon trigger to wake a co-hosted peer bot to lease & replay its approved held rows. */
   notifyPeerReplay?(peerAppId: string, nonce: string): PeerReplayNotifyOutcome | void | Promise<PeerReplayNotifyOutcome | void>;
   /**
    * Deliver one approved held message durably.
-   * For `handleBotRoundConfirmCardActionAsync`, returning a Promise causes the
-   * row's SQLite ACK (`DELETE`) to wait until delivery resolves; throwing or
-   * rejecting releases the lease so the row survives for retry / restart recovery.
+   * For `handleBotRoundConfirmCardActionAsync`, returning an explicit
+   * `BotRoundReplayOutcome` (`admitted` / `invalidated` / `retry`) controls
+   * SQLite ACK (`DELETE`) fail-closed: unknown (`void`), `retry`, or thrown
+   * failures release the lease so the row survives for retry / restart recovery.
    */
   replayHeldMessage?(
     payload: unknown,
     larkAppId: string,
     meta?: { messageId: string },
-  ): void | Promise<void>;
+  ): BotRoundReplayOutcome | void | Promise<BotRoundReplayOutcome | void>;
   localeForBot?: (larkAppId: string) => Locale;
   now?: () => number;
   ownerId?: string;
@@ -491,8 +496,9 @@ export async function handleBotRoundConfirmCardActionAsync(
     targetAppId: string,
     targetNonce: string,
     validateRow?: (meta: ApprovedHeldMessageMeta) => ApprovedHeldMessageDecision,
-  ): Promise<number> => {
+  ): Promise<{ deferred: number; enqueuedPrimary: number }> => {
     let deferred = 0;
+    let enqueuedPrimary = 0;
     const attemptedKeys = new Set<string>();
     for (;;) {
       const leased = store.leaseApprovedHeldMessages(targetAppId, targetNonce, {
@@ -527,26 +533,55 @@ export async function handleBotRoundConfirmCardActionAsync(
           store.ackApprovedHeldMessage(targetAppId, item.nonce, item.messageId, item.claimToken);
           continue;
         }
-        await deps.replayHeldMessage!(item.payload, targetAppId, { messageId: item.messageId });
-        store.ackApprovedHeldMessage(targetAppId, item.nonce, item.messageId, item.claimToken);
+        const rawOutcome = await deps.replayHeldMessage!(item.payload, targetAppId, { messageId: item.messageId });
+        const outcome = normalizeBotRoundReplayOutcome(rawOutcome);
+        let staleAfterCallback = false;
+        try {
+          staleAfterCallback = store.isHeldMessageInvalidatedByHumanReset({
+            appId: targetAppId,
+            messageId: item.messageId,
+            chatId: item.meta.chatId,
+            isPairResetAuthorized: deps.isPairResetAuthorized,
+            now: nowFn(),
+          });
+        } catch (postErr) {
+          if (outcome.kind !== 'admitted') throw postErr;
+        }
+        if (outcome.kind === 'admitted' || outcome.kind === 'invalidated' || staleAfterCallback) {
+          store.ackApprovedHeldMessage(targetAppId, item.nonce, item.messageId, item.claimToken);
+          if (outcome.kind === 'admitted' && outcome.reason === 'enqueued_primary' && !staleAfterCallback) {
+            enqueuedPrimary += 1;
+          }
+        } else {
+          store.releaseApprovedHeldMessageClaim(targetAppId, item.nonce, item.messageId, item.claimToken);
+          deferred += 1;
+        }
       } catch {
-        store.releaseApprovedHeldMessageClaim(targetAppId, item.nonce, item.messageId, item.claimToken);
+        try {
+          store.releaseApprovedHeldMessageClaim(targetAppId, item.nonce, item.messageId, item.claimToken);
+        } catch { /* retain durable row if store momentarily unavailable */ }
         deferred += 1;
       } finally {
         clearInterval(renewTimer);
         store.endApprovedDelivery(targetAppId, item.nonce, item.messageId, item.claimToken);
       }
     }
-    return deferred;
+    return { deferred, enqueuedPrimary };
   };
 
   let localDeferredCount = 0;
+  let localEnqueuedPrimaryCount = 0;
   if (result.localNonce) {
     if (!deps.replayHeldMessage) {
       localDeferredCount = result.localHeldCount;
     } else {
-      localDeferredCount = await deliverSingleNonce(larkAppId, result.localNonce, deps.validateLocalReplayRow);
+      const localDelivery = await deliverSingleNonce(larkAppId, result.localNonce, deps.validateLocalReplayRow);
+      localDeferredCount = localDelivery.deferred;
+      localEnqueuedPrimaryCount = localDelivery.enqueuedPrimary;
     }
+  }
+  if (localDeferredCount > 0) {
+    deps.onLocalReplayRetryNeeded?.();
   }
 
   let peerDeferredCount = 0;
@@ -560,15 +595,22 @@ export async function handleBotRoundConfirmCardActionAsync(
           peerDeferredCount += 1;
         }
       } else if (deps.replayHeldMessage) {
-        peerDeferredCount += await deliverSingleNonce(target.appId, target.nonce);
+        peerDeferredCount += (await deliverSingleNonce(target.appId, target.nonce)).deferred;
       }
     }
   }
 
-  // If excess unapproved overflow remains under `unlimited` mode (where
-  // `recordEffectiveReply` won't fire for the replayed message), surface the
-  // follow-up confirm card for explicit human confirmation/stop without auto-replaying.
-  if (result.localOverflowCount > 0 && currentPolicyMode === 'unlimited' && deps.onLocalOverflowNeedsCard) {
+  // If excess unapproved overflow remains:
+  //  - Under `unlimited`, always surface the follow-up confirm card immediately.
+  //  - Under `confirm`, trigger drain unless approved rows were just enqueued into
+  //    Durable Inbox (`localEnqueuedPrimaryCount > 0`), where the primary consumer
+  //    will admit/complete/release them and trigger drain in turn without emitting
+  //    a premature Card #2 ahead of the just-approved primary event.
+  if (
+    result.localOverflowCount > 0
+    && deps.onLocalOverflowNeedsCard
+    && (currentPolicyMode === 'unlimited' || localEnqueuedPrimaryCount === 0)
+  ) {
     try {
       await deps.onLocalOverflowNeedsCard({ appId: larkAppId, chatId, topicKey, peerKey });
     } catch { /* overflow remains durably persisted for startup/next recovery */ }

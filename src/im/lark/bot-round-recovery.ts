@@ -7,29 +7,67 @@
  * `enqueuePrimary` with deterministic event IDs) and single-process standalone
  * mode (awaiting `processMessageEvent` before ACKing the SQLite outbox row).
  */
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { getBot } from '../../bot-registry.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
 import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
-import { localeForBot } from '../../i18n/index.js';
 import {
   BOT_ROUND_CLAIM_LEASE_MS,
+  BOT_ROUND_GUARD_DB_FILENAME,
   collectBotRoundActiveTurnIds,
   getBotRoundGuardStore,
+  invalidateBotRoundGuardStore,
+  normalizeBotRoundReplayOutcome,
   type ApprovedHeldMessageDecision,
   type ApprovedHeldMessageMeta,
   type BotRoundGuardStore,
+  type BotRoundReplayOutcome,
   type BotRoundSessionProbeTarget,
   type BotRoundTurnLiveness,
   type PairHumanResetRecord,
-  type PendingOutboundNotification,
 } from '../../services/bot-round-guard.js';
 import { getSessionGroup } from '../../services/session-groups-store.js';
 import { logger } from '../../utils/logger.js';
-import { buildBotRoundConfirmCard, buildBotRoundPauseNoticeText } from './bot-round-confirm-card.js';
-import { replyMessage } from './client.js';
+import type { replyMessage } from './client.js';
+import {
+  BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS,
+  BOT_ROUND_ONLINE_RETRY_MAX_ATTEMPTS,
+  BOT_ROUND_ONLINE_RETRY_MAX_DELAY_MS,
+  computeBotRoundOnlineRetryDelayMs,
+  deliverBotRoundOutboundNotification,
+  getBotRoundOnlineRetryPendingCountForTest,
+  registerBotRoundOnlineRecoveryTarget,
+  registerBotRoundStandaloneRuntime,
+  scheduleBotRoundOnlineRecovery,
+  setBotRoundFullRecoveryFactory,
+  stopAllBotRoundOnlineRecovery,
+  stopBotRoundOnlineRecovery,
+  unregisterBotRoundOnlineRecoveryTarget,
+  type BotRoundOnlineRecoveryTickResult,
+  type DeliverOutboundNotificationDeps,
+} from './bot-round-retry-scheduler.js';
 import { evaluateBotTalk, isBotRoundHumanAuthorizedOnReceiver } from './event-dispatcher.js';
 
-export { collectBotRoundActiveTurnIds, isBotRoundHumanAuthorizedOnReceiver, type BotRoundSessionProbeTarget };
+export {
+  BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS,
+  BOT_ROUND_ONLINE_RETRY_MAX_ATTEMPTS,
+  BOT_ROUND_ONLINE_RETRY_MAX_DELAY_MS,
+  collectBotRoundActiveTurnIds,
+  computeBotRoundOnlineRetryDelayMs,
+  deliverBotRoundOutboundNotification,
+  getBotRoundOnlineRetryPendingCountForTest,
+  isBotRoundHumanAuthorizedOnReceiver,
+  registerBotRoundOnlineRecoveryTarget,
+  registerBotRoundStandaloneRuntime,
+  scheduleBotRoundOnlineRecovery,
+  stopAllBotRoundOnlineRecovery,
+  stopBotRoundOnlineRecovery,
+  unregisterBotRoundOnlineRecoveryTarget,
+  type BotRoundOnlineRecoveryTickResult,
+  type BotRoundSessionProbeTarget,
+  type DeliverOutboundNotificationDeps,
+};
 
 /**
  * Tri-state runtime liveness probe for an admitted bot-round turn.
@@ -185,19 +223,26 @@ export interface RecoverApprovedBotRoundHeldMessagesInput {
   /** Must return true only when the receiver can genuinely accept/dispatch replayed messages. */
   isReady: () => boolean;
   /**
-   * Deliver one approved held message durably.
+   * Deliver one approved held message durably and return an explicit admission
+   * outcome (`admitted` / `invalidated` / `retry`).
    * Rows are leased ONE at a time with active delivery fencing and heartbeat
-   * lease renewal; ACK (`DELETE`) runs ONLY after this callback resolves.
+   * lease renewal; ACK (`DELETE`) runs ONLY for confirmed `admitted` or
+   * deterministic `invalidated` results (unknown / `void` / `retry` / thrown
+   * failures ALWAYS release the claim and retain the row for retry!).
    */
   replayMessageEvent: (
     payload: unknown,
     meta: { larkAppId: string; messageId: string },
-  ) => void | Promise<void>;
+  ) => BotRoundReplayOutcome | void | Promise<BotRoundReplayOutcome | void>;
+  reply?: typeof replyMessage;
   now?: number | (() => number);
   ownerId?: string;
   leaseMs?: number;
+  isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
   isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
   isPairResetAuthorized?: (reset: PairHumanResetRecord) => boolean;
+  /** Internal flag set by the online retry scheduler to avoid resetting its backoff counter. */
+  suppressOnlineRetrySchedule?: boolean;
 }
 
 export interface RecoverApprovedBotRoundHeldMessagesResult {
@@ -237,7 +282,7 @@ export async function recoverApprovedBotRoundHeldMessages(
     }));
 
   const attemptedKeys = new Set<string>();
-  const replayedBuckets = new Map<string, { chatId: string; topicKey: string; peerKey: string }>();
+  const settledBuckets = new Map<string, { chatId: string; topicKey: string; peerKey: string; enqueuedPrimary: boolean }>();
   let claimed = 0;
   let replayed = 0;
   let failed = 0;
@@ -269,6 +314,17 @@ export async function recoverApprovedBotRoundHeldMessages(
     }, renewIntervalMs);
     renewTimer.unref?.();
 
+    const recordSettledBucket = (enqueuedPrimary = false) => {
+      const key = `${item.meta.chatId}\0${item.meta.topicKey}\0${item.meta.peerKey}`;
+      const prev = settledBuckets.get(key);
+      settledBuckets.set(key, {
+        chatId: item.meta.chatId,
+        topicKey: item.meta.topicKey,
+        peerKey: item.meta.peerKey,
+        enqueuedPrimary: Boolean(prev?.enqueuedPrimary || enqueuedPrimary),
+      });
+    };
+
     try {
       const staleBeforeCallback = store.isHeldMessageInvalidatedByHumanReset({
         appId: input.appId,
@@ -279,30 +335,53 @@ export async function recoverApprovedBotRoundHeldMessages(
       });
       if (staleBeforeCallback) {
         store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
+        recordSettledBucket();
         continue;
       }
-      await input.replayMessageEvent(item.payload, {
+      const rawOutcome = await input.replayMessageEvent(item.payload, {
         larkAppId: input.appId,
         messageId: item.messageId,
       });
-      const staleAfterCallback = store.isHeldMessageInvalidatedByHumanReset({
-        appId: input.appId,
-        messageId: item.messageId,
-        chatId: item.meta.chatId,
-        isPairResetAuthorized: checkPairReset,
-        now: nowFn(),
-      });
-      const acked = store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
-      if (acked && !staleAfterCallback) {
-        replayed += 1;
-        replayedBuckets.set(`${item.meta.chatId}\0${item.meta.topicKey}\0${item.meta.peerKey}`, {
+      const outcome = normalizeBotRoundReplayOutcome(rawOutcome);
+      let staleAfterCallback = false;
+      try {
+        staleAfterCallback = store.isHeldMessageInvalidatedByHumanReset({
+          appId: input.appId,
+          messageId: item.messageId,
           chatId: item.meta.chatId,
-          topicKey: item.meta.topicKey,
-          peerKey: item.meta.peerKey,
+          isPairResetAuthorized: checkPairReset,
+          now: nowFn(),
         });
+      } catch (postCheckErr) {
+        if (outcome.kind !== 'admitted') throw postCheckErr;
+        logger.warn(`[bot-round:${input.appId}] post-admit stale check failed: ${postCheckErr}`);
+      }
+
+      if (outcome.kind === 'admitted') {
+        const acked = store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
+        recordSettledBucket(outcome.reason === 'enqueued_primary' && !staleAfterCallback);
+        if (acked && !staleAfterCallback) {
+          replayed += 1;
+        }
+      } else if (outcome.kind === 'invalidated' || staleAfterCallback) {
+        store.ackApprovedHeldMessage(input.appId, item.nonce, item.messageId, item.claimToken);
+        recordSettledBucket();
+        logger.info(
+          `[bot-round:${input.appId}] discarded invalidated approved held msg=${item.messageId.substring(0, 12)} `
+          + `(reason=${staleAfterCallback ? 'human_reset' : outcome.reason})`,
+        );
+      } else {
+        store.releaseApprovedHeldMessageClaim(input.appId, item.nonce, item.messageId, item.claimToken);
+        failed += 1;
+        logger.warn(
+          `[bot-round:${input.appId}] approved held message replay not admitted `
+          + `(reason=${outcome.reason}; retained for retry)`,
+        );
       }
     } catch (err) {
-      store.releaseApprovedHeldMessageClaim(input.appId, item.nonce, item.messageId, item.claimToken);
+      try {
+        store.releaseApprovedHeldMessageClaim(input.appId, item.nonce, item.messageId, item.claimToken);
+      } catch { /* retain durable row if store momentarily unavailable */ }
       failed += 1;
       logger.warn(
         `[bot-round:${input.appId}] approved held message replay failed (retained for retry): `
@@ -314,24 +393,23 @@ export async function recoverApprovedBotRoundHeldMessages(
     }
   }
 
-  // If this receiver is now in `unlimited` mode (hot-switched from `confirm`)
-  // and still has preserved unapproved `confirm_overflow` rows on a bucket that
-  // just replayed an approved slice, immediately surface the next confirm card
-  // so qualified humans can confirm or stop those overflow rows without waiting
-  // for a daemon restart.
-  if (replayedBuckets.size > 0) {
+  // If unapproved `confirm_overflow` rows remain on any bucket we just settled
+  // (under EITHER `confirm` or `unlimited` mode!), run `drainDeferredBotRoundInFlight`:
+  // while any approved row or in-flight turn is still active it safely stays
+  // `still_waiting`, and once idle (including under remaining budget or after an
+  // approved row was invalidated/dropped) it immediately surfaces the follow-up
+  // confirm card without requiring new traffic or a daemon restart.
+  if (settledBuckets.size > 0) {
     let botCfg: ReturnType<typeof getBot>['config'] | undefined;
     try {
       botCfg = getBot(input.appId).config;
     } catch { /* standalone unit test without bot registry */ }
     if (botCfg) {
-      for (const b of replayedBuckets.values()) {
+      for (const b of settledBuckets.values()) {
         const mode = resolveGroupChatPolicy(botCfg, b.chatId).botRounds.effective.mode;
+        if (b.enqueuedPrimary && mode !== 'unlimited') continue;
         const rootIdForTopic = b.topicKey === `chat:${b.chatId}` ? undefined : b.topicKey;
-        if (
-          mode === 'unlimited'
-          && store.countConfirmOverflowMessages(input.appId, b.chatId, rootIdForTopic, b.peerKey) > 0
-        ) {
+        if (store.countConfirmOverflowMessages(input.appId, b.chatId, rootIdForTopic, b.peerKey) > 0) {
           await drainDeferredBotRoundInFlight({
             appId: input.appId,
             dataDir: input.dataDir,
@@ -341,84 +419,44 @@ export async function recoverApprovedBotRoundHeldMessages(
             store,
             isReady: input.isReady,
             replayMessageEvent: input.replayMessageEvent,
+            reply: input.reply,
             now: nowFn(),
             ownerId: input.ownerId,
+            isTurnActive: input.isTurnActive,
             isOwnerAlive: input.isOwnerAlive,
+            suppressOnlineRetrySchedule: input.suppressOnlineRetrySchedule,
           });
         }
       }
     }
   }
-  return { ready: true, claimed, replayed, failed };
-}
 
-export interface DeliverOutboundNotificationDeps {
-  appId: string;
-  store: BotRoundGuardStore;
-  notification: PendingOutboundNotification;
-  reply?: typeof replyMessage;
-}
-
-/**
- * Deliver a claimed confirm card or pause notice with a deterministic Feishu
- * idempotency UUID, marking `'sent'` on success and `'pending'` (retryable)
- * on failure without discarding held payloads.
- */
-export async function deliverBotRoundOutboundNotification(
-  deps: DeliverOutboundNotificationDeps,
-): Promise<boolean> {
-  const sendReply = deps.reply ?? replyMessage;
-  const n = deps.notification;
-  if (n.kind === 'confirm_card') {
-    const cardJson = buildBotRoundConfirmCard({
-      appId: deps.appId,
-      chatId: n.chatId,
-      topicKey: n.topicKey,
-      peerKey: n.peerKey,
-      peerName: n.peerName,
-      nonce: n.nonce,
-      completedRounds: n.completedRounds,
-      budgetRounds: n.budgetRounds,
-      continueStep: n.continueStep,
-      heldCount: n.heldCount,
-      locale: localeForBot(deps.appId),
+  if (failed > 0 && !input.suppressOnlineRetrySchedule) {
+    scheduleBotRoundOnlineRecovery({
+      appId: input.appId,
+      dataDir: input.dataDir,
+      isReady: input.isReady,
+      ownerId: input.ownerId,
+      reply: input.reply,
+      now: input.now,
+      isOwnerAlive: input.isOwnerAlive,
+      isTurnActive: input.isTurnActive,
+      isPairResetAuthorized: checkPairReset,
+      runTick: opts => runOnlineBotRoundRecoveryPass({
+        appId: opts.appId,
+        dataDir: opts.dataDir,
+        isReady: input.isReady,
+        replayMessageEvent: input.replayMessageEvent,
+        reply: opts.reply ?? input.reply,
+        now: opts.now,
+        ownerId: opts.ownerId ?? input.ownerId,
+        isTurnActive: opts.isTurnActive ?? input.isTurnActive,
+        isOwnerAlive: opts.isOwnerAlive ?? input.isOwnerAlive,
+        isPairResetAuthorized: opts.isPairResetAuthorized ?? checkPairReset,
+      }),
     });
-    const uuid = `bot-round-card:${deps.appId}:${n.nonce}`;
-    try {
-      const cardMsgId = await sendReply(deps.appId, n.targetMessageId, cardJson, 'interactive', n.replyInThread, uuid);
-      if (cardMsgId) {
-        deps.store.attachPendingCardMessageId(deps.appId, n.chatId, n.topicKey, n.peerKey, n.nonce, cardMsgId);
-        return true;
-      }
-      deps.store.markPendingCardSendFailed(deps.appId, n.chatId, n.topicKey, n.peerKey, n.nonce);
-      return false;
-    } catch (err) {
-      logger.warn(`[bot-round:${deps.appId}] confirm card send failed (kept pending for recovery): ${err}`);
-      deps.store.markPendingCardSendFailed(deps.appId, n.chatId, n.topicKey, n.peerKey, n.nonce);
-      return false;
-    }
   }
-
-  const notice = buildBotRoundPauseNoticeText({
-    peerName: n.peerName,
-    peerKey: n.peerKey,
-    limit: n.limit,
-    locale: localeForBot(deps.appId),
-  });
-  const uuid = `bot-round-pause:${deps.appId}:${n.chatId}:${n.topicKey}:${n.peerKey}:${n.pauseSeq}`;
-  const fence = { pauseSeq: n.pauseSeq, ownerId: n.ownerId, token: n.pauseNoticeToken };
-  try {
-    const receiptId = await sendReply(deps.appId, n.targetMessageId, notice, 'text', n.replyInThread, uuid);
-    if (typeof receiptId === 'string' && receiptId.trim().length > 0) {
-      return deps.store.markPauseNoticeSent(deps.appId, n.chatId, n.topicKey, n.peerKey, fence);
-    }
-    deps.store.rollbackPauseNotice(deps.appId, n.chatId, n.topicKey, n.peerKey, fence);
-    return false;
-  } catch (err) {
-    logger.warn(`[bot-round:${deps.appId}] pause notice send failed (kept pending for recovery): ${err}`);
-    deps.store.rollbackPauseNotice(deps.appId, n.chatId, n.topicKey, n.peerKey, fence);
-    return false;
-  }
+  return { ready: true, claimed, replayed, failed };
 }
 
 export interface DrainDeferredBotRoundInFlightInput {
@@ -432,12 +470,13 @@ export interface DrainDeferredBotRoundInFlightInput {
   replayMessageEvent: (
     payload: unknown,
     meta: { larkAppId: string; messageId: string },
-  ) => void | Promise<void>;
+  ) => BotRoundReplayOutcome | void | Promise<BotRoundReplayOutcome | void>;
   reply?: typeof replyMessage;
   now?: number;
   ownerId?: string;
   isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
   isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
+  suppressOnlineRetrySchedule?: boolean;
 }
 
 /**
@@ -476,9 +515,12 @@ export async function drainDeferredBotRoundInFlight(
       store,
       isReady: input.isReady,
       replayMessageEvent: input.replayMessageEvent,
+      reply: input.reply,
       now: input.now,
       ownerId: input.ownerId,
+      isTurnActive: input.isTurnActive,
       isOwnerAlive: input.isOwnerAlive,
+      suppressOnlineRetrySchedule: input.suppressOnlineRetrySchedule,
     });
     return { replayed: rec.replayed, notificationsSent: 0 };
   }
@@ -489,10 +531,190 @@ export async function drainDeferredBotRoundInFlight(
       notification: promoted,
       reply: input.reply,
     });
+    if (!ok && !input.suppressOnlineRetrySchedule) {
+      scheduleBotRoundOnlineRecovery({
+        appId: input.appId,
+        dataDir: input.dataDir,
+        isReady: input.isReady,
+        ownerId: input.ownerId,
+        reply: input.reply,
+        now: input.now,
+        isOwnerAlive: input.isOwnerAlive,
+        isTurnActive: input.isTurnActive,
+        runTick: opts => runOnlineBotRoundRecoveryPass({
+          appId: opts.appId,
+          dataDir: opts.dataDir,
+          isReady: input.isReady,
+          replayMessageEvent: input.replayMessageEvent,
+          reply: opts.reply ?? input.reply,
+          now: opts.now,
+          ownerId: opts.ownerId ?? input.ownerId,
+          isTurnActive: opts.isTurnActive ?? input.isTurnActive,
+          isOwnerAlive: opts.isOwnerAlive ?? input.isOwnerAlive,
+          isPairResetAuthorized: opts.isPairResetAuthorized,
+        }),
+      });
+    }
     return { replayed: 0, notificationsSent: ok ? 1 : 0 };
   }
   return { replayed: 0, notificationsSent: 0 };
 }
+
+export interface RunOnlineBotRoundRecoveryPassInput {
+  appId: string;
+  dataDir: string;
+  store?: BotRoundGuardStore;
+  isReady: () => boolean;
+  replayMessageEvent: (
+    payload: unknown,
+    meta: { larkAppId: string; messageId: string },
+  ) => BotRoundReplayOutcome | void | Promise<BotRoundReplayOutcome | void>;
+  reply?: typeof replyMessage;
+  now?: number;
+  ownerId?: string;
+  isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
+  isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
+  isPairResetAuthorized?: (reset: PairHumanResetRecord) => boolean;
+}
+
+/**
+ * Single non-destructive online recovery pass invoked by the bounded backoff
+ * scheduler (without touching live in-flight turns): reconciles authorized
+ * pair resets, retries pending confirm cards / pause notices, retries
+ * unreleased approved rows, and drains idle deferred/confirm-overflow buckets.
+ */
+export async function runOnlineBotRoundRecoveryPass(
+  input: RunOnlineBotRoundRecoveryPassInput,
+): Promise<BotRoundOnlineRecoveryTickResult> {
+  if (!input.isReady()) {
+    return { anyFailed: true, pendingRemaining: true, replayed: 0, failed: 1, notificationsSent: 0 };
+  }
+  if (!input.store && !existsSync(join(input.dataDir, BOT_ROUND_GUARD_DB_FILENAME))) {
+    return { anyFailed: false, pendingRemaining: false, replayed: 0, failed: 0, notificationsSent: 0 };
+  }
+  let store: BotRoundGuardStore;
+  try {
+    store = input.store ?? getBotRoundGuardStore(input.dataDir);
+  } catch (err) {
+    logger.warn(`[bot-round:${input.appId}] online recovery store open failed: ${err}`);
+    invalidateBotRoundGuardStore(input.dataDir);
+    return { anyFailed: true, pendingRemaining: true, replayed: 0, failed: 1, notificationsSent: 0 };
+  }
+
+  const checkPairReset = input.isPairResetAuthorized
+    ?? (reset => isBotRoundHumanAuthorizedOnReceiver({
+      appId: reset.targetAppId,
+      chatId: reset.chatId,
+      humanUnionId: reset.humanUnionId,
+      dataDir: input.dataDir,
+    }));
+
+  try {
+    store.reconcileAuthorizedPairResets({
+      appId: input.appId,
+      isPairResetAuthorized: checkPairReset,
+      now: input.now,
+    });
+
+    let notificationsSent = 0;
+    let notificationsFailed = 0;
+    const pendingOutbound = store.claimPendingOutboundNotifications({
+      appId: input.appId,
+      ownerId: input.ownerId,
+      now: input.now,
+      isOwnerAlive: input.isOwnerAlive,
+      getPolicyMode: chatId => {
+        try {
+          return resolveGroupChatPolicy(getBot(input.appId).config, chatId).botRounds.effective.mode;
+        } catch {
+          return undefined;
+        }
+      },
+      getPolicyMaxRounds: chatId => {
+        try {
+          return resolveGroupChatPolicy(getBot(input.appId).config, chatId).botRounds.effective.maxRounds;
+        } catch {
+          return undefined;
+        }
+      },
+    });
+    for (const notification of pendingOutbound) {
+      const ok = await deliverBotRoundOutboundNotification({
+        appId: input.appId,
+        store,
+        notification,
+        reply: input.reply,
+      });
+      if (ok) notificationsSent += 1;
+      else notificationsFailed += 1;
+    }
+
+    const rec = await recoverApprovedBotRoundHeldMessages({
+      appId: input.appId,
+      dataDir: input.dataDir,
+      store,
+      isReady: input.isReady,
+      replayMessageEvent: input.replayMessageEvent,
+      reply: input.reply,
+      now: input.now,
+      ownerId: input.ownerId,
+      isTurnActive: input.isTurnActive,
+      isOwnerAlive: input.isOwnerAlive,
+      isPairResetAuthorized: checkPairReset,
+      suppressOnlineRetrySchedule: true,
+    });
+
+    let replayed = rec.replayed;
+    const buckets = store.listDeferredAndOverflowBuckets(input.appId);
+    for (const b of buckets) {
+      const drained = await drainDeferredBotRoundInFlight({
+        appId: input.appId,
+        dataDir: input.dataDir,
+        chatId: b.chatId,
+        topicKey: b.topicKey,
+        peerKey: b.peerKey,
+        store,
+        isReady: input.isReady,
+        replayMessageEvent: input.replayMessageEvent,
+        reply: input.reply,
+        now: input.now,
+        ownerId: input.ownerId,
+        isTurnActive: input.isTurnActive,
+        isOwnerAlive: input.isOwnerAlive,
+        suppressOnlineRetrySchedule: true,
+      });
+      replayed += drained.replayed;
+      notificationsSent += drained.notificationsSent;
+    }
+
+    const totalFailed = rec.failed + notificationsFailed;
+    const pendingRemaining = store.hasRetryablePendingWork(input.appId);
+    return {
+      anyFailed: totalFailed > 0,
+      pendingRemaining,
+      replayed,
+      failed: totalFailed,
+      notificationsSent,
+    };
+  } catch (err) {
+    logger.warn(`[bot-round:${input.appId}] online recovery pass failed: ${err}`);
+    invalidateBotRoundGuardStore(input.dataDir);
+    return { anyFailed: true, pendingRemaining: true, replayed: 0, failed: 1, notificationsSent: 0 };
+  }
+}
+
+setBotRoundFullRecoveryFactory(reg => opts => runOnlineBotRoundRecoveryPass({
+  appId: opts.appId,
+  dataDir: opts.dataDir,
+  isReady: reg.isReady,
+  replayMessageEvent: reg.replayMessageEvent,
+  reply: opts.reply ?? reg.reply,
+  now: opts.now,
+  ownerId: opts.ownerId ?? reg.ownerId,
+  isTurnActive: opts.isTurnActive ?? reg.isTurnActive,
+  isOwnerAlive: opts.isOwnerAlive ?? reg.isOwnerAlive,
+  isPairResetAuthorized: opts.isPairResetAuthorized ?? reg.isPairResetAuthorized,
+}));
 
 export interface RecoverPendingBotRoundStateOnStartupInput {
   appId: string;
@@ -502,12 +724,13 @@ export interface RecoverPendingBotRoundStateOnStartupInput {
   replayMessageEvent: (
     payload: unknown,
     meta: { larkAppId: string; messageId: string },
-  ) => void | Promise<void>;
+  ) => BotRoundReplayOutcome | void | Promise<BotRoundReplayOutcome | void>;
   reply?: typeof replyMessage;
   now?: number;
   ownerId?: string;
   isTurnActive?: (triggerMessageId: string) => boolean | BotRoundTurnLiveness;
   isOwnerAlive?: (ownerId: string, pid: number | null) => boolean;
+  suppressOnlineRetrySchedule?: boolean;
 }
 
 export interface RecoverPendingBotRoundStateOnStartupResult {
@@ -584,6 +807,7 @@ export async function recoverPendingBotRoundStateOnStartup(
       }
     },
   });
+  let notificationsFailed = 0;
   for (const notification of pendingOutbound) {
     const ok = await deliverBotRoundOutboundNotification({
       appId: input.appId,
@@ -592,6 +816,7 @@ export async function recoverPendingBotRoundStateOnStartup(
       reply: input.reply,
     });
     if (ok) notificationsSent += 1;
+    else notificationsFailed += 1;
   }
 
   // 3) Recover all already-approved held messages (both local and co-hosted peer)
@@ -602,10 +827,13 @@ export async function recoverPendingBotRoundStateOnStartup(
     store,
     isReady: input.isReady,
     replayMessageEvent: input.replayMessageEvent,
+    reply: input.reply,
     now: input.now,
     ownerId: input.ownerId,
+    isTurnActive: input.isTurnActive,
     isOwnerAlive: input.isOwnerAlive,
     isPairResetAuthorized: checkPairReset,
+    suppressOnlineRetrySchedule: true,
   });
   replayed += rec.replayed;
 
@@ -625,9 +853,36 @@ export async function recoverPendingBotRoundStateOnStartup(
       ownerId: input.ownerId,
       isTurnActive: input.isTurnActive,
       isOwnerAlive: input.isOwnerAlive,
+      suppressOnlineRetrySchedule: true,
     });
     replayed += drained.replayed;
     notificationsSent += drained.notificationsSent;
+  }
+
+  if ((rec.failed > 0 || notificationsFailed > 0 || store.hasRetryablePendingWork(input.appId)) && !input.suppressOnlineRetrySchedule) {
+    scheduleBotRoundOnlineRecovery({
+      appId: input.appId,
+      dataDir: input.dataDir,
+      isReady: input.isReady,
+      ownerId: input.ownerId,
+      reply: input.reply,
+      now: input.now,
+      isOwnerAlive: input.isOwnerAlive,
+      isTurnActive: input.isTurnActive,
+      isPairResetAuthorized: checkPairReset,
+      runTick: opts => runOnlineBotRoundRecoveryPass({
+        appId: opts.appId,
+        dataDir: opts.dataDir,
+        isReady: input.isReady,
+        replayMessageEvent: input.replayMessageEvent,
+        reply: opts.reply ?? input.reply,
+        now: opts.now,
+        ownerId: opts.ownerId ?? input.ownerId,
+        isTurnActive: opts.isTurnActive ?? input.isTurnActive,
+        isOwnerAlive: opts.isOwnerAlive ?? input.isOwnerAlive,
+        isPairResetAuthorized: opts.isPairResetAuthorized ?? checkPairReset,
+      }),
+    });
   }
 
   return {

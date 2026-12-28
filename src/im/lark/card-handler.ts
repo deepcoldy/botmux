@@ -70,11 +70,13 @@ import { isBotAdmin } from './grant-owner.js';
 import { hasConfiguredGroupFreeTalk, resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import { readBotAdminUnions } from '../../services/bot-admin-unions-store.js';
 import { handleBotRoundConfirmCardActionAsync, isBotRoundConfirmAction } from './bot-round-confirm-card.js';
+import type { BotRoundReplayOutcome } from '../../services/bot-round-guard.js';
 import {
   drainDeferredBotRoundInFlight,
   evaluateApprovedBotRoundReplayRow,
   isBotRoundHumanAuthorizedOnReceiver,
   recoverApprovedBotRoundHeldMessages,
+  scheduleBotRoundOnlineRecovery,
 } from './bot-round-recovery.js';
 import type { CoHostedPeerPolicy } from '../../services/bot-round-guard.js';
 import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
@@ -292,8 +294,11 @@ export interface CardHandlerDeps {
   externalAuthorizationCardAction?: (data: CardActionData, larkAppId: string) => Promise<any>;
   /** 授权成功后重放之前被拦截的消息，让用户无需再 @ 一遍。 */
   replayGrantedMessage?: (data: any, larkAppId: string) => void;
-  /** Durable/awaitable bot-round held message replay (primary enqueues into Durable Inbox; standalone awaits processMessageEvent). */
-  resumeBotRoundMessage?: (data: any, input: { larkAppId: string; messageId: string }) => Promise<void>;
+  /** Durable/awaitable bot-round held message replay (primary enqueues into Durable Inbox; standalone awaits processMessageEvent and returns explicit admission outcome). */
+  resumeBotRoundMessage?: (
+    data: any,
+    input: { larkAppId: string; messageId: string },
+  ) => Promise<BotRoundReplayOutcome | void>;
   /** Returns true when `larkAppId` owns a live in-process message dispatcher (for local vs IPC peer replay). */
   canReplayLocally?: (larkAppId: string) => boolean;
   /** 把 passthrough 命令（如 /compact）透传到仍存活的会话。由 daemon 接线到
@@ -3240,7 +3245,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         const localReplayFn = deps.resumeBotRoundMessage
           ? (payload: unknown, meta: { larkAppId: string; messageId: string }) => deps.resumeBotRoundMessage!(payload, meta)
           : deps.replayGrantedMessage
-            ? (payload: unknown) => deps.replayGrantedMessage!(payload, targetAppId)
+            ? (payload: unknown): BotRoundReplayOutcome => {
+                deps.replayGrantedMessage!(payload, targetAppId);
+                return { kind: 'admitted', reason: 'legacy_replay_granted' };
+              }
             : undefined;
         if (!localReplayFn) return;
         await drainDeferredBotRoundInFlight({
@@ -3253,12 +3261,21 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           replayMessageEvent: localReplayFn,
         });
       },
+      onLocalReplayRetryNeeded: () => {
+        scheduleBotRoundOnlineRecovery({
+          appId: larkAppId,
+          dataDir: config.session.dataDir,
+        });
+      },
       notifyPeerReplay: async (peerAppId, nonce) => {
         // Same-process (tests or multi-bot process): validate, lease, durably replay, and ACK directly.
         const localReplayFn = deps.resumeBotRoundMessage
           ? (payload: unknown, meta: { larkAppId: string; messageId: string }) => deps.resumeBotRoundMessage!(payload, meta)
           : deps.replayGrantedMessage
-            ? (payload: unknown) => deps.replayGrantedMessage!(payload, peerAppId)
+            ? (payload: unknown): BotRoundReplayOutcome => {
+                deps.replayGrantedMessage!(payload, peerAppId);
+                return { kind: 'admitted', reason: 'legacy_replay_granted' };
+              }
             : undefined;
         if (deps.canReplayLocally?.(peerAppId) && localReplayFn) {
           const rec = await recoverApprovedBotRoundHeldMessages({
@@ -3302,7 +3319,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
             larkAppId: targetAppId,
             messageId: meta?.messageId ?? String((payload as any)?.message?.message_id ?? ''),
           })
-        : deps.replayGrantedMessage,
+        : deps.replayGrantedMessage
+          ? (payload, targetAppId): BotRoundReplayOutcome => {
+              deps.replayGrantedMessage!(payload, targetAppId);
+              return { kind: 'admitted', reason: 'legacy_replay_granted' };
+            }
+          : undefined,
     });
   }
   // ─── 群内授权卡片动作（限制提交 + grant/revoke，talk-only）──────────────────

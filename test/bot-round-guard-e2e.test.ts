@@ -22,7 +22,11 @@ const sentReplies = vi.hoisted(() => [] as Array<{
 }>);
 const replyControl = vi.hoisted(() => ({
   failNext: false,
+  failRemaining: 0,
+  alwaysFail: false,
   returnEmptyNext: false,
+  returnEmptyRemaining: 0,
+  callCount: 0,
   seq: 0,
 }));
 
@@ -66,9 +70,21 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => {
   return {
     ...actual,
     replyMessage: vi.fn(async (appId: string, messageId: string, content: string, msgType = 'text', replyInThread = false, uuid?: string) => {
+      replyControl.callCount += 1;
+      if (replyControl.alwaysFail) {
+        throw new Error('simulated_feishu_persistent_error');
+      }
+      if (replyControl.failRemaining > 0) {
+        replyControl.failRemaining -= 1;
+        throw new Error('simulated_feishu_network_error');
+      }
       if (replyControl.failNext) {
         replyControl.failNext = false;
         throw new Error('simulated_feishu_network_error');
+      }
+      if (replyControl.returnEmptyRemaining > 0) {
+        replyControl.returnEmptyRemaining -= 1;
+        return undefined;
       }
       sentReplies.push({ appId, messageId, content, msgType, replyInThread, uuid });
       if (replyControl.returnEmptyNext) {
@@ -89,9 +105,14 @@ import {
 } from '../src/im/lark/event-dispatcher.js';
 import { handleCardAction, type CardHandlerDeps } from '../src/im/lark/card-handler.js';
 import {
+  BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS,
+  BOT_ROUND_ONLINE_RETRY_MAX_ATTEMPTS,
+  computeBotRoundOnlineRetryDelayMs,
   drainDeferredBotRoundInFlight,
+  getBotRoundOnlineRetryPendingCountForTest,
   recoverApprovedBotRoundHeldMessages,
   recoverPendingBotRoundStateOnStartup,
+  stopBotRoundOnlineRecovery,
 } from '../src/im/lark/bot-round-recovery.js';
 import {
   BOT_ROUND_CONTINUE_ACTION,
@@ -130,7 +151,11 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
     __resetBotRoundGuardStoresForTest();
     sentReplies.length = 0;
     replyControl.failNext = false;
+    replyControl.failRemaining = 0;
+    replyControl.alwaysFail = false;
     replyControl.returnEmptyNext = false;
+    replyControl.returnEmptyRemaining = 0;
+    replyControl.callCount = 0;
     replyControl.seq = 0;
   });
 
@@ -479,7 +504,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
         sessionReply: vi.fn(async () => 'om_x'),
         lastRepoScan: new Map(),
         resumeBotRoundMessage: async (payload: unknown, meta: { larkAppId: string; messageId: string }) => {
-          await handlers.resumeBotRoundMessage(payload, meta);
+          return await handlers.resumeBotRoundMessage(payload, meta);
         },
         replayGrantedMessage: vi.fn(),
       } as unknown as CardHandlerDeps;
@@ -689,6 +714,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
       lastRepoScan: new Map(),
       resumeBotRoundMessage: async (_payload: unknown, meta: { larkAppId: string; messageId: string }) => {
         replayedIds.push(meta.messageId);
+        return { kind: 'admitted' as const };
       },
       replayGrantedMessage: vi.fn(),
     } as unknown as CardHandlerDeps;
@@ -1099,7 +1125,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
         sessionReply: async () => 'om_unused',
         lastRepoScan: new Map(),
         canReplayLocally: () => true,
-        resumeBotRoundMessage: async (payload: any) => { replayedIds.push(payload.message.message_id); },
+        resumeBotRoundMessage: async (payload: any) => { replayedIds.push(payload.message.message_id); return { kind: 'admitted' as const }; },
       } as unknown as CardHandlerDeps;
       const res = await handleCardAction({
         operator: { open_id: 'ou_admin', union_id: 'on_admin' },
@@ -1373,7 +1399,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
           getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
             appId: 'cli_e2e_i1a', chatId, rootId: 'om_t_std', humanUnionId: 'on_admin', now: 10_003,
           });
-          await rtStd.handlers.resumeBotRoundMessage(payload, meta);
+          return await rtStd.handlers.resumeBotRoundMessage(payload, meta);
         },
       });
       expect(recStd).toEqual({ ready: true, claimed: 1, replayed: 0, failed: 0 });
@@ -1393,7 +1419,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
         isReady: () => true,
         now: 20_003,
         replayMessageEvent: async (payload, meta) => {
-          await rtPri.handlers.resumeBotRoundMessage(payload, meta);
+          return await rtPri.handlers.resumeBotRoundMessage(payload, meta);
         },
       });
       expect(recPri.replayed).toBe(1);
@@ -1425,7 +1451,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
           getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
             appId: 'cli_e2e_i1a', chatId, rootId: 'om_t_unauth', humanUnionId: 'on_guest_not_on_b', now: 30_003,
           });
-          await rtB.handlers.resumeBotRoundMessage(payload, meta);
+          return await rtB.handlers.resumeBotRoundMessage(payload, meta);
         },
       });
       expect(dispatched.filter(d => d.messageId === sUnauth.messageId)).toHaveLength(1);
@@ -1442,7 +1468,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
           getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
             appId: 'cli_e2e_i1a', chatId, rootId: 'om_t_pair_b', humanUnionId: 'on_admin', now: 40_003,
           });
-          await rtB.handlers.resumeBotRoundMessage(payload, meta);
+          return await rtB.handlers.resumeBotRoundMessage(payload, meta);
         },
       });
       expect(recPairB.replayed).toBe(0);
@@ -1460,7 +1486,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
           getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
             appId: 'cli_e2e_i1b', chatId, rootId: 'om_t_pair_a', humanUnionId: 'on_admin', now: 50_003,
           });
-          await rtStd.handlers.resumeBotRoundMessage(payload, meta);
+          return await rtStd.handlers.resumeBotRoundMessage(payload, meta);
         },
       });
       expect(recPairA.replayed).toBe(0);
@@ -1485,7 +1511,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
           appId: 'cli_e2e_i1a', dataDir: tempDir, nonce: sConc.nonce, isReady: () => true, now: 70_003,
           replayMessageEvent: async (payload, meta) => {
             await Promise.resolve();
-            await rtStd.handlers.resumeBotRoundMessage(payload, meta);
+            return await rtStd.handlers.resumeBotRoundMessage(payload, meta);
           },
         }),
         Promise.resolve().then(() => getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
@@ -1614,7 +1640,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
       sessionReply: async () => 'om_unused',
       lastRepoScan: new Map(),
       canReplayLocally: () => true,
-      resumeBotRoundMessage: async (payload: any) => { replayedIds.push(payload.message.message_id); },
+      resumeBotRoundMessage: async (payload: any) => { replayedIds.push(payload.message.message_id); return { kind: 'admitted' as const }; },
     } as unknown as CardHandlerDeps;
     await handleCardAction({
       operator: { open_id: 'ou_admin', union_id: 'on_admin' },
@@ -1801,7 +1827,7 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
       sessionReply: async () => 'om_unused',
       lastRepoScan: new Map(),
       canReplayLocally: () => true,
-      resumeBotRoundMessage: async (payload: any) => { replayed.push(payload.message.message_id); },
+      resumeBotRoundMessage: async (payload: any) => { replayed.push(payload.message.message_id); return { kind: 'admitted' as const }; },
     } as unknown as CardHandlerDeps, 'cli_e2e_std3');
     expect(replayed).toEqual(['om_s3c_h1', 'om_s3c_h2', 'om_s3c_h3', 'om_s3c_h4', 'om_s3c_h5']);
 
@@ -1967,6 +1993,552 @@ describe('End-to-end runtime integration: event-dispatcher <-> BotRoundGuardStor
       expect(sentReplies).toHaveLength(repliesBeforeEcho);
     } finally {
       rtCheck.close();
+    }
+  });
+
+  it('Review 6525994533 Item 1 E2E: standalone replay never ACKs/deletes on storage failure, explicit non-admission, unknown outcome, or throw; recovers strictly once and rejects expired/revoked/stopped/human-reset', async () => {
+    setupBot('cli_e2e_6525_1', {
+      allowedUsers: ['ou_admin'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+    });
+    getBot('cli_e2e_6525_1').botOpenId = 'ou_self_6525_1';
+
+    const chatId = 'oc_e2e_6525_1';
+    const peer = 'cli_peer_6525_1';
+    const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+    const makePayload = (rootId: string, msgId: string, ts: number) => ({
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_6525_1', app_id: peer } },
+      message: {
+        message_id: msgId, chat_id: chatId, chat_type: 'group', root_id: rootId, thread_id: `omt_${rootId}`,
+        message_type: 'text', content: JSON.stringify({ text: `@_user_1 ${msgId}` }),
+        mentions: [{ key: '@_user_1', id: { open_id: 'ou_self_6525_1' }, name: 'cli_e2e_6525_1' }],
+        create_time: String(ts),
+      },
+    });
+    const seedApproved = (rootId: string, prefix: string) => {
+      const now = Date.now();
+      const s = getBotRoundGuardStore(tempDir);
+      s.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_1', chatId, rootId, peerKey: peer, peerAppId: peer, messageId: `${prefix}_m1`, policy: p1, now: now - 100 });
+      s.recordEffectiveReply({ appId: 'cli_e2e_6525_1', triggerMessageId: `${prefix}_m1`, replyMessageId: `${prefix}_r1`, now: now - 90 });
+      const payload = makePayload(rootId, `${prefix}_m2`, now - 80);
+      const ev = s.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_1', chatId, rootId, peerKey: peer, peerAppId: peer, messageId: `${prefix}_m2`, policy: p1, payload, now: now - 80 });
+      if (ev.decision !== 'confirm_new') throw new Error(`unexpected ${ev.decision}`);
+      s.attachPendingCardMessageId('cli_e2e_6525_1', chatId, ev.topicKey, ev.peerKey, ev.nonce, `${prefix}_card`);
+      s.resolveConfirmAction({
+        appId: 'cli_e2e_6525_1', chatId, topicKey: ev.topicKey, peerKey: ev.peerKey, nonce: ev.nonce,
+        action: 'continue', cardMessageId: `${prefix}_card`, currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1,
+        operatorUnionId: 'on_admin', now: now - 70,
+      });
+      return { nonce: ev.nonce, messageId: `${prefix}_m2` };
+    };
+
+    let handlerBehavior: 'admit' | 'non_admit' | 'unknown' | 'throw' = 'admit';
+    const dispatched: string[] = [];
+    const handlers: any = {
+      handleNewTopic: async () => {},
+      handleThreadReply: async (data: any, ctx: any) => {
+        if (handlerBehavior === 'throw') throw new Error('simulated_worker_dispatch_error');
+        if (handlerBehavior === 'non_admit') {
+          if (ctx) ctx.ingressAdmission = { ...(ctx.ingressAdmission ?? {}), admitted: false };
+          return;
+        }
+        if (handlerBehavior === 'unknown') return;
+        if (ctx) ctx.ingressAdmission = { ...(ctx.ingressAdmission ?? {}), admitted: true };
+        dispatched.push(String(data?.message?.message_id ?? ''));
+      },
+      handleReaction: async () => {},
+      handleCardAction: async () => ({}),
+      handleBotAddedToChat: async () => {},
+      handleChatDisbanded: async () => {},
+      handleMessageRecalled: async () => {},
+      handleMessageUpdated: async () => {},
+      isSessionOwner: () => false,
+      getSessionChatId: () => undefined,
+    };
+    const rt = createLarkEventDispatcherRuntime('cli_e2e_6525_1', 'sec', handlers, 'feishu');
+    try {
+      // 1) Storage open failure during standalone admission -> retained, 0 dispatches -> heals & dispatches ONCE!
+      const sStorage = seedApproved('om_t_st', 'om_st');
+      const badDir = join(tempDir, 'bad_db_dir');
+      mkdirSync(join(badDir, BOT_ROUND_GUARD_DB_FILENAME), { recursive: true });
+      const origDir = tempDir;
+      const recStorageFail = await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_6525_1', dataDir: origDir, nonce: sStorage.nonce,
+        isReady: () => true, suppressOnlineRetrySchedule: true,
+        replayMessageEvent: async (payload, meta) => {
+          tempDir = badDir;
+          try {
+            return await handlers.resumeBotRoundMessage(payload, meta);
+          } finally {
+            tempDir = origDir;
+          }
+        },
+      });
+      expect(recStorageFail).toEqual({ ready: true, claimed: 1, replayed: 0, failed: 1 });
+      expect(dispatched).toEqual([]);
+      expect(getBotRoundGuardStore(tempDir).countHeldMessages('cli_e2e_6525_1', sStorage.nonce)).toBe(1);
+
+      // Simulate restart after storage recovers -> dispatches strictly ONCE!
+      __resetBotRoundGuardStoresForTest();
+      const recStorageHealed = await recoverPendingBotRoundStateOnStartup({
+        appId: 'cli_e2e_6525_1', dataDir: tempDir,
+        isReady: () => true, suppressOnlineRetrySchedule: true,
+        replayMessageEvent: (payload, meta) => handlers.resumeBotRoundMessage(payload, meta),
+      });
+      expect(recStorageHealed.replayed).toBe(1);
+      expect(dispatched).toEqual([sStorage.messageId]);
+      expect(getBotRoundGuardStore(tempDir).countHeldMessages('cli_e2e_6525_1', sStorage.nonce)).toBe(0);
+
+      // 2) Explicit non-admission, unknown return, and thrown handler error ALL retain row & release in-flight slot!
+      const sRetry = seedApproved('om_t_rt', 'om_rt');
+      for (const beh of ['non_admit', 'unknown', 'throw'] as const) {
+        handlerBehavior = beh;
+        const r = await recoverApprovedBotRoundHeldMessages({
+          appId: 'cli_e2e_6525_1', dataDir: tempDir, nonce: sRetry.nonce,
+          isReady: () => true, suppressOnlineRetrySchedule: true,
+          replayMessageEvent: (payload, meta) => handlers.resumeBotRoundMessage(payload, meta),
+        });
+        expect(r).toEqual({ ready: true, claimed: 1, replayed: 0, failed: 1 });
+        expect(getBotRoundGuardStore(tempDir).countHeldMessages('cli_e2e_6525_1', sRetry.nonce)).toBe(1);
+        expect(getBotRoundGuardStore(tempDir).countInFlightTurns('cli_e2e_6525_1', chatId, 'om_t_rt', peer)).toBe(0);
+      }
+      handlerBehavior = 'admit';
+      const rOk = await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_6525_1', dataDir: tempDir, nonce: sRetry.nonce,
+        isReady: () => true, suppressOnlineRetrySchedule: true,
+        replayMessageEvent: (payload, meta) => handlers.resumeBotRoundMessage(payload, meta),
+      });
+      expect(rOk).toEqual({ ready: true, claimed: 1, replayed: 1, failed: 0 });
+      expect(dispatched.filter(id => id === sRetry.messageId)).toHaveLength(1);
+      expect(getBotRoundGuardStore(tempDir).countHeldMessages('cli_e2e_6525_1', sRetry.nonce)).toBe(0);
+
+      // 3) Negative controls: revoked sender, human reset, and stopped topic MUST NOT dispatch!
+      const sHuman = seedApproved('om_t_hr', 'om_hr');
+      getBotRoundGuardStore(tempDir).resetTopicOnHumanMessage({
+        appId: 'cli_e2e_6525_1', chatId, rootId: 'om_t_hr', humanUnionId: 'on_admin',
+      });
+      const rHr = await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_6525_1', dataDir: tempDir, nonce: sHuman.nonce,
+        isReady: () => true, suppressOnlineRetrySchedule: true,
+        replayMessageEvent: (payload, meta) => handlers.resumeBotRoundMessage(payload, meta),
+      });
+      expect(rHr.replayed).toBe(0);
+      expect(dispatched.filter(id => id === sHuman.messageId)).toHaveLength(0);
+
+      const sRevoked = seedApproved('om_t_rv', 'om_rv');
+      getBot('cli_e2e_6525_1').config.blockedUsers = ['ou_peer_6525_1'];
+      getBot('cli_e2e_6525_1').resolvedBlockedUsers = ['ou_peer_6525_1'];
+      const rRv = await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_6525_1', dataDir: tempDir, nonce: sRevoked.nonce,
+        isReady: () => true, suppressOnlineRetrySchedule: true,
+        replayMessageEvent: (payload, meta) => handlers.resumeBotRoundMessage(payload, meta),
+      });
+      expect(rRv).toEqual({ ready: true, claimed: 0, replayed: 0, failed: 0 });
+      expect(dispatched.filter(id => id === sRevoked.messageId)).toHaveLength(0);
+      expect(getBotRoundGuardStore(tempDir).countHeldMessages('cli_e2e_6525_1', sRevoked.nonce)).toBe(0);
+    } finally {
+      rt.close();
+    }
+  });
+
+  it('Review 6525994533 Item 2 E2E: under-budget confirm_overflow after unanswered turn release or restart immediately gets explicit confirm card with zero new traffic, FIFO order, no budget inflation, and duplicate-click safety', async () => {
+    setupBot('cli_e2e_6525_2', {
+      allowedUsers: ['ou_admin'],
+      groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 2 } },
+    });
+    getBot('cli_e2e_6525_2').botOpenId = 'ou_self_6525_2';
+
+    const chatId = 'oc_e2e_6525_2';
+    const rootId = 'om_root_6525_2';
+    const peer = 'cli_peer_6525_2';
+    const makeEv = (msgId: string) => ({
+      sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_6525_2', app_id: peer } },
+      message: {
+        message_id: msgId, chat_id: chatId, chat_type: 'group', root_id: rootId, thread_id: `omt_${rootId}`,
+        message_type: 'text', content: JSON.stringify({ text: `@_user_1 ${msgId}` }),
+        mentions: [{ key: '@_user_1', id: { open_id: 'ou_self_6525_2' }, name: 'cli_e2e_6525_2' }],
+      },
+    });
+    const store = getBotRoundGuardStore(tempDir);
+
+    // Reach 2/2 limit
+    for (let i = 1; i <= 2; i++) {
+      expect(await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_2', chatId, chatType: 'group', rootId, peerKey: peer,
+        messageId: `om_i2_r${i}`, data: makeEv(`om_i2_r${i}`), primary: false, replyInThread: true,
+      })).toBe(true);
+      store.recordEffectiveReply({ appId: 'cli_e2e_6525_2', triggerMessageId: `om_i2_r${i}`, replyMessageId: `om_i2_rep${i}` });
+    }
+    // Hold 4 messages [M3, M4, M5, M6] -> emits Card #1
+    for (const id of ['om_i2_m3', 'om_i2_m4', 'om_i2_m5', 'om_i2_m6']) {
+      expect(await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_2', chatId, chatType: 'group', rootId, peerKey: peer,
+        messageId: id, data: makeEv(id), primary: false, replyInThread: true,
+      })).toBe(false);
+    }
+    expect(sentReplies).toHaveLength(1);
+    const card1 = JSON.parse(sentReplies[0]!.content);
+    const card1Continue = card1.elements[1].actions.find((a: any) => a.value?.action === BOT_ROUND_CONTINUE_ACTION);
+
+    const replayed: string[] = [];
+    const replayAndAdmit = async (payload: any) => {
+      const msgId = String(payload?.message?.message_id ?? '');
+      replayed.push(msgId);
+      const ok = await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_2', chatId, chatType: 'group', rootId, peerKey: peer,
+        messageId: msgId, data: payload, primary: false, replyInThread: true,
+      });
+      return ok ? { kind: 'admitted' as const } : { kind: 'retry' as const, reason: 'not_admitted' };
+    };
+    const cardDeps = {
+      activeSessions: new Map(),
+      sessionReply: async () => 'om_unused',
+      lastRepoScan: new Map(),
+      canReplayLocally: () => true,
+      resumeBotRoundMessage: replayAndAdmit,
+    } as unknown as CardHandlerDeps;
+
+    // Click Continue (+2) on Card #1 -> approves & admits ONLY M3, M4; preserves [M5, M6] in confirm_overflow; NO premature Card #2 while in-flight!
+    const click1 = await handleCardAction({
+      operator: { open_id: 'ou_admin', union_id: 'on_admin' },
+      context: { open_chat_id: chatId, open_message_id: 'om_sent_card_1' },
+      open_message_id: 'om_sent_card_1',
+      action: { value: card1Continue.value },
+    }, cardDeps, 'cli_e2e_6525_2');
+    expect(click1.header.template).toBe('green');
+    expect(replayed).toEqual(['om_i2_m3', 'om_i2_m4']);
+    expect(sentReplies).toHaveLength(1);
+
+    // M3 completes (`3/4`), M4 releases without reply -> remaining budget 1, ZERO new traffic!
+    store.recordEffectiveReply({ appId: 'cli_e2e_6525_2', triggerMessageId: 'om_i2_m3', replyMessageId: 'om_i2_rep3' });
+    const rel4 = store.releaseAdmittedTurn({ appId: 'cli_e2e_6525_2', triggerMessageId: 'om_i2_m4' });
+    expect(rel4.hasDeferredInFlight).toBe(true);
+
+    // Drain immediately emits Confirm Card #2 targeting M5 (FIFO!) with zero auto-replay!
+    const d2 = await drainDeferredBotRoundInFlight({
+      appId: 'cli_e2e_6525_2', dataDir: tempDir, chatId, topicKey: rootId, peerKey: peer,
+      isReady: () => true, replayMessageEvent: replayAndAdmit,
+    });
+    expect(d2).toEqual({ replayed: 0, notificationsSent: 1 });
+    expect(sentReplies).toHaveLength(2);
+    expect(sentReplies[1]!.messageId).toBe('om_i2_m5');
+    expect(replayed).toEqual(['om_i2_m3', 'om_i2_m4']); // M5 & M6 NOT auto-dispatched!
+
+    // Clicking Continue on Card #2 -> approves ONLY M5 (remaining budget 1, NO budget inflation!), keeps M6 in confirm_overflow!
+    const card2 = JSON.parse(sentReplies[1]!.content);
+    const card2Continue = card2.elements[1].actions.find((a: any) => a.value?.action === BOT_ROUND_CONTINUE_ACTION);
+    const click2 = await handleCardAction({
+      operator: { open_id: 'ou_admin', union_id: 'on_admin' },
+      context: { open_chat_id: chatId, open_message_id: 'om_sent_card_2' },
+      open_message_id: 'om_sent_card_2',
+      action: { value: card2Continue.value },
+    }, cardDeps, 'cli_e2e_6525_2');
+    expect(click2.header.template).toBe('green');
+    expect(replayed).toEqual(['om_i2_m3', 'om_i2_m4', 'om_i2_m5']);
+    expect(store.inspectBucket('cli_e2e_6525_2', chatId, rootId, peer)?.budgetRounds).toBe(4);
+    // Duplicate click on Card #2 -> error toast, zero duplicate replay!
+    const dupClick2 = await handleCardAction({
+      operator: { open_id: 'ou_admin', union_id: 'on_admin' },
+      context: { open_chat_id: chatId, open_message_id: 'om_sent_card_2' },
+      open_message_id: 'om_sent_card_2',
+      action: { value: card2Continue.value },
+    }, cardDeps, 'cli_e2e_6525_2');
+    expect(dupClick2).toMatchObject({ toast: { type: 'error' } });
+    expect(replayed).toEqual(['om_i2_m3', 'om_i2_m4', 'om_i2_m5']);
+
+    // Restart with M5 released without reply & ZERO new traffic -> startup recovery surfaces Card #3 for M6!
+    store.releaseAdmittedTurn({ appId: 'cli_e2e_6525_2', triggerMessageId: 'om_i2_m5' });
+    __resetBotRoundGuardStoresForTest();
+    const boot = await recoverPendingBotRoundStateOnStartup({
+      appId: 'cli_e2e_6525_2', dataDir: tempDir,
+      isReady: () => true, replayMessageEvent: replayAndAdmit,
+    });
+    expect(boot.notificationsSent).toBe(1);
+    expect(sentReplies).toHaveLength(3);
+    expect(sentReplies[2]!.messageId).toBe('om_i2_m6');
+  });
+
+  it('Review 6525994533 Item 3 E2E: standalone confirm card, pause notice, and replay transient failures retry online with bounded backoff and zero new traffic, respect invalidation/close/primary/peer isolation', async () => {
+    vi.useFakeTimers();
+    try {
+      setupBot('cli_e2e_6525_3c', {
+        allowedUsers: ['ou_admin'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+      });
+      setupBot('cli_e2e_6525_3p', {
+        allowedUsers: ['ou_admin'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'pause', maxRounds: 1 } },
+      });
+      setupBot('cli_e2e_6525_3r', {
+        allowedUsers: ['ou_admin'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+      });
+      setupBot('cli_e2e_6525_3pri', {
+        allowedUsers: ['ou_admin'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+      });
+      for (const id of ['cli_e2e_6525_3c', 'cli_e2e_6525_3p', 'cli_e2e_6525_3r', 'cli_e2e_6525_3pri']) {
+        getBot(id).botOpenId = `ou_self_${id}`;
+      }
+
+      const chatId = 'oc_e2e_6525_3';
+      const peer = 'cli_peer_6525_3';
+      const makeEv = (appId: string, rootId: string, msgId: string) => ({
+        sender: { sender_type: 'app', sender_id: { open_id: 'ou_peer_6525_3', app_id: peer } },
+        message: {
+          message_id: msgId, chat_id: chatId, chat_type: 'group', root_id: rootId, thread_id: `omt_${rootId}`,
+          message_type: 'text', content: JSON.stringify({ text: `@_user_1 ${msgId}` }),
+          mentions: [{ key: '@_user_1', id: { open_id: `ou_self_${appId}` }, name: appId }],
+        },
+      });
+      const store = getBotRoundGuardStore(tempDir);
+
+      // 1) Standalone confirm card transient failure -> recovers strictly ONCE at +2s with ZERO new messages!
+      expect(await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_3c', chatId, chatType: 'group', rootId: 'om_t3c', peerKey: peer,
+        messageId: 'om_3c_1', data: makeEv('cli_e2e_6525_3c', 'om_t3c', 'om_3c_1'), primary: false, replyInThread: true,
+      })).toBe(true);
+      store.recordEffectiveReply({ appId: 'cli_e2e_6525_3c', triggerMessageId: 'om_3c_1', replyMessageId: 'om_3c_r1' });
+      replyControl.failRemaining = 1;
+      expect(await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_3c', chatId, chatType: 'group', rootId: 'om_t3c', peerKey: peer,
+        messageId: 'om_3c_2', data: makeEv('cli_e2e_6525_3c', 'om_t3c', 'om_3c_2'), primary: false, replyInThread: true,
+      })).toBe(false);
+      expect(sentReplies).toHaveLength(0);
+      expect(store.inspectBucket('cli_e2e_6525_3c', chatId, 'om_t3c', peer)?.pendingCardState).toBe('pending');
+      expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3c', tempDir)).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS - 1);
+      expect(sentReplies).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sentReplies).toHaveLength(1);
+      expect(sentReplies[0]!.msgType).toBe('interactive');
+      expect(sentReplies[0]!.messageId).toBe('om_3c_2');
+      expect(store.inspectBucket('cli_e2e_6525_3c', chatId, 'om_t3c', peer)?.pendingCardState).toBe('sent');
+      expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3c', tempDir)).toBe(0);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(sentReplies).toHaveLength(1); // strictly ONCE!
+
+      // 2) Standalone pause notice empty-receipt + throw -> recovers strictly ONCE at +2s + +4s with ZERO new messages!
+      expect(await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_3p', chatId, chatType: 'group', rootId: 'om_t3p', peerKey: peer,
+        messageId: 'om_3p_1', data: makeEv('cli_e2e_6525_3p', 'om_t3p', 'om_3p_1'), primary: false, replyInThread: true,
+      })).toBe(true);
+      store.recordEffectiveReply({ appId: 'cli_e2e_6525_3p', triggerMessageId: 'om_3p_1', replyMessageId: 'om_3p_r1' });
+      replyControl.returnEmptyRemaining = 1;
+      replyControl.failRemaining = 1;
+      expect(await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_3p', chatId, chatType: 'group', rootId: 'om_t3p', peerKey: peer,
+        messageId: 'om_3p_2', data: makeEv('cli_e2e_6525_3p', 'om_t3p', 'om_3p_2'), primary: false, replyInThread: true,
+      })).toBe(false);
+      expect(sentReplies).toHaveLength(1);
+      expect(store.inspectBucket('cli_e2e_6525_3p', chatId, 'om_t3p', peer)?.pauseNoticeState).toBe('pending');
+      await vi.advanceTimersByTimeAsync(computeBotRoundOnlineRetryDelayMs(0)); // retry 1 -> empty receipt
+      expect(sentReplies).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(computeBotRoundOnlineRetryDelayMs(1)); // retry 2 -> succeeds!
+      expect(sentReplies).toHaveLength(2);
+      expect(sentReplies[1]!.msgType).toBe('text');
+      expect(sentReplies[1]!.messageId).toBe('om_3p_2');
+      expect(store.inspectBucket('cli_e2e_6525_3p', chatId, 'om_t3p', peer)?.pauseNoticeState).toBe('sent');
+      expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3p', tempDir)).toBe(0);
+
+      // 3) Standalone approved replay transient failure -> recovers strictly ONCE at +2s with ZERO new messages!
+      let failOnce = true;
+      const replayedOnline: string[] = [];
+      const h3r: any = {
+        handleNewTopic: async () => {},
+        handleThreadReply: async (data: any, ctx: any) => {
+          if (failOnce) {
+            failOnce = false;
+            if (ctx) ctx.ingressAdmission = { ...(ctx.ingressAdmission ?? {}), admitted: false };
+            return;
+          }
+          if (ctx) ctx.ingressAdmission = { ...(ctx.ingressAdmission ?? {}), admitted: true };
+          replayedOnline.push(String(data?.message?.message_id ?? ''));
+        },
+        handleReaction: async () => {}, handleCardAction: async () => ({}),
+        handleBotAddedToChat: async () => {}, handleChatDisbanded: async () => {},
+        handleMessageRecalled: async () => {}, handleMessageUpdated: async () => {},
+        isSessionOwner: () => false, getSessionChatId: () => undefined,
+      };
+      const rt3r = createLarkEventDispatcherRuntime('cli_e2e_6525_3r', 'sec', h3r, 'feishu');
+      try {
+        const p1 = { mode: 'confirm' as const, maxRounds: 1 };
+        store.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_3r', chatId, rootId: 'om_t3r', peerKey: peer, peerAppId: peer, messageId: 'om_3r_1', policy: p1 });
+        store.recordEffectiveReply({ appId: 'cli_e2e_6525_3r', triggerMessageId: 'om_3r_1', replyMessageId: 'om_3r_rep1' });
+        const ev3r = store.evaluateInboundBotTrigger({
+          appId: 'cli_e2e_6525_3r', chatId, rootId: 'om_t3r', peerKey: peer, peerAppId: peer,
+          messageId: 'om_3r_2', policy: p1, payload: makeEv('cli_e2e_6525_3r', 'om_t3r', 'om_3r_2'),
+        });
+        if (ev3r.decision !== 'confirm_new') throw new Error('expected confirm_new');
+        store.attachPendingCardMessageId('cli_e2e_6525_3r', chatId, ev3r.topicKey, ev3r.peerKey, ev3r.nonce, 'om_card_3r');
+        store.resolveConfirmAction({
+          appId: 'cli_e2e_6525_3r', chatId, topicKey: ev3r.topicKey, peerKey: ev3r.peerKey, nonce: ev3r.nonce,
+          action: 'continue', cardMessageId: 'om_card_3r', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1,
+          operatorUnionId: 'on_admin',
+        });
+        const recFail = await recoverApprovedBotRoundHeldMessages({
+          appId: 'cli_e2e_6525_3r', dataDir: tempDir, nonce: ev3r.nonce,
+          isReady: () => true,
+          replayMessageEvent: (payload, meta) => h3r.resumeBotRoundMessage(payload, meta),
+        });
+        expect(recFail).toEqual({ ready: true, claimed: 1, replayed: 0, failed: 1 });
+        expect(replayedOnline).toEqual([]);
+        await vi.advanceTimersByTimeAsync(BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS);
+        expect(replayedOnline).toEqual(['om_3r_2']);
+        expect(store.countHeldMessages('cli_e2e_6525_3r', ev3r.nonce)).toBe(0);
+        expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3r', tempDir)).toBe(0);
+
+        // 4) Close / human-reset cancellation: MUST send ZERO cards after human reset or runtime.close()!
+        store.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_3r', chatId, rootId: 'om_t3_hr', peerKey: peer, peerAppId: peer, messageId: 'om_3hr_1', policy: p1 });
+        store.recordEffectiveReply({ appId: 'cli_e2e_6525_3r', triggerMessageId: 'om_3hr_1', replyMessageId: 'om_3hr_rep1' });
+        replyControl.failRemaining = 1;
+        await admitBotRoundGuardIfNeeded({
+          larkAppId: 'cli_e2e_6525_3r', chatId, chatType: 'group', rootId: 'om_t3_hr', peerKey: peer,
+          messageId: 'om_3hr_2', data: makeEv('cli_e2e_6525_3r', 'om_t3_hr', 'om_3hr_2'), primary: false, replyInThread: true,
+        });
+        store.resetTopicOnHumanMessage({ appId: 'cli_e2e_6525_3r', chatId, rootId: 'om_t3_hr', humanUnionId: 'on_admin' });
+        const repliesBeforeResetTick = sentReplies.length;
+        await vi.advanceTimersByTimeAsync(BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS);
+        expect(sentReplies).toHaveLength(repliesBeforeResetTick); // 0 sends after human reset!
+
+        // runtime.close() cancels scheduled retry timer immediately!
+        store.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_3r', chatId, rootId: 'om_t3_cl', peerKey: peer, peerAppId: peer, messageId: 'om_3cl_1', policy: p1 });
+        store.recordEffectiveReply({ appId: 'cli_e2e_6525_3r', triggerMessageId: 'om_3cl_1', replyMessageId: 'om_3cl_rep1' });
+        replyControl.failRemaining = 1;
+        await admitBotRoundGuardIfNeeded({
+          larkAppId: 'cli_e2e_6525_3r', chatId, chatType: 'group', rootId: 'om_t3_cl', peerKey: peer,
+          messageId: 'om_3cl_2', data: makeEv('cli_e2e_6525_3r', 'om_t3_cl', 'om_3cl_2'), primary: false, replyInThread: true,
+        });
+        expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3r', tempDir)).toBe(1);
+        rt3r.close();
+        expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3r', tempDir)).toBe(0);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(sentReplies).toHaveLength(repliesBeforeResetTick); // 0 sends after close!
+      } finally {
+        rt3r.close();
+      }
+
+      // 5) Persistent failure on standalone confirm card -> bounded at MAX_ATTEMPTS with ZERO busy-loop!
+      store.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_3c', chatId, rootId: 'om_t3_persist', peerKey: peer, peerAppId: peer, messageId: 'om_3ps_1', policy: { mode: 'confirm', maxRounds: 1 } });
+      store.recordEffectiveReply({ appId: 'cli_e2e_6525_3c', triggerMessageId: 'om_3ps_1', replyMessageId: 'om_3ps_r1' });
+      replyControl.alwaysFail = true;
+      const callsBeforePersist = replyControl.callCount;
+      await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_3c', chatId, chatType: 'group', rootId: 'om_t3_persist', peerKey: peer,
+        messageId: 'om_3ps_2', data: makeEv('cli_e2e_6525_3c', 'om_t3_persist', 'om_3ps_2'), primary: false, replyInThread: true,
+      });
+      for (let i = 0; i < BOT_ROUND_ONLINE_RETRY_MAX_ATTEMPTS; i++) {
+        await vi.advanceTimersByTimeAsync(computeBotRoundOnlineRetryDelayMs(i));
+      }
+      expect(replyControl.callCount - callsBeforePersist).toBe(1 + BOT_ROUND_ONLINE_RETRY_MAX_ATTEMPTS);
+      expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3c', tempDir)).toBe(0);
+      await vi.advanceTimersByTimeAsync(10 * 60 * 60 * 1000);
+      expect(replyControl.callCount - callsBeforePersist).toBe(1 + BOT_ROUND_ONLINE_RETRY_MAX_ATTEMPTS);
+      replyControl.alwaysFail = false;
+
+      // 6) Primary mode isolation: primary failure returns retry to Durable Inbox and schedules ZERO standalone timers!
+      store.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_3pri', chatId, rootId: 'om_t3_pri', peerKey: peer, peerAppId: peer, messageId: 'om_3pri_1', policy: { mode: 'confirm', maxRounds: 1 } });
+      store.recordEffectiveReply({ appId: 'cli_e2e_6525_3pri', triggerMessageId: 'om_3pri_1', replyMessageId: 'om_3pri_r1' });
+      replyControl.failRemaining = 1;
+      let priOut: unknown;
+      await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_3pri', chatId, chatType: 'group', rootId: 'om_t3_pri', peerKey: peer,
+        messageId: 'om_3pri_2', data: makeEv('cli_e2e_6525_3pri', 'om_t3_pri', 'om_3pri_2'), primary: true, replyInThread: true,
+        onOutcome: o => { priOut = o; },
+      });
+      expect(priOut).toEqual({ kind: 'retry', reason: 'bot_round_confirm_card_send_failed' });
+      expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3pri', tempDir)).toBe(0);
+
+      // 7) Co-hosted peer coalescing & per-bot isolation + sender revocation before replay retry:
+      //    - Bot A fails to send confirm card for pair (A <-> B) on topic om_t3_peer, then Bot B sends an active card
+      //      BEFORE Bot A's +2s timer fires -> Bot A transitions to 'coalesced' and sends ZERO duplicate cards!
+      //    - Stopping Bot A's scheduler does NOT cancel Bot B's independent retry timer on another topic!
+      setupBot('cli_e2e_6525_3a', {
+        allowedUsers: ['ou_admin'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+      });
+      setupBot('cli_e2e_6525_3b', {
+        allowedUsers: ['ou_admin'],
+        groupChatPolicy: { humans: 'restricted', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 1 } },
+      });
+      getBot('cli_e2e_6525_3a').botOpenId = 'ou_self_3a';
+      getBot('cli_e2e_6525_3b').botOpenId = 'ou_self_3b';
+
+      const p1Pair = { mode: 'confirm' as const, maxRounds: 1 };
+      store.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_3a', chatId, rootId: 'om_t3_peer', peerKey: 'cli_e2e_6525_3b', peerAppId: 'cli_e2e_6525_3b', messageId: 'om_3pa_1', policy: p1Pair });
+      store.recordEffectiveReply({ appId: 'cli_e2e_6525_3a', triggerMessageId: 'om_3pa_1', replyMessageId: 'om_3pa_r1' });
+      replyControl.failRemaining = 1;
+      await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_3a', chatId, chatType: 'group', rootId: 'om_t3_peer',
+        peerKey: 'cli_e2e_6525_3b', peerAppId: 'cli_e2e_6525_3b',
+        messageId: 'om_3pa_2', data: makeEv('cli_e2e_6525_3a', 'om_t3_peer', 'om_3pa_2'), primary: false, replyInThread: true,
+      });
+      expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3a', tempDir)).toBe(1);
+
+      // Co-hosted peer B now completes 1/1 and sends its own active confirm card for (B <-> A) on the SAME topic!
+      store.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_3b', chatId, rootId: 'om_t3_peer', peerKey: 'cli_e2e_6525_3a', peerAppId: 'cli_e2e_6525_3a', messageId: 'om_3pb_1', policy: p1Pair });
+      store.recordEffectiveReply({ appId: 'cli_e2e_6525_3b', triggerMessageId: 'om_3pb_1', replyMessageId: 'om_3pb_r1' });
+      await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_3b', chatId, chatType: 'group', rootId: 'om_t3_peer',
+        peerKey: 'cli_e2e_6525_3a', peerAppId: 'cli_e2e_6525_3a',
+        messageId: 'om_3pb_2', data: makeEv('cli_e2e_6525_3b', 'om_t3_peer', 'om_3pb_2'), primary: false, replyInThread: true,
+      });
+      const repliesAfterPeerBCard = sentReplies.length;
+      // Bot A's retry fires at +2s -> sees peer B's active sent card -> coalesces with ZERO duplicate card!
+      await vi.advanceTimersByTimeAsync(BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS);
+      expect(sentReplies).toHaveLength(repliesAfterPeerBCard);
+      expect(store.inspectBucket('cli_e2e_6525_3a', chatId, 'om_t3_peer', 'cli_e2e_6525_3b')?.pendingCardState).toBe('coalesced');
+
+      // Per-bot scheduler isolation: Bot B fails on another topic; stopping Bot A MUST NOT cancel Bot B's retry!
+      store.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_3b', chatId, rootId: 'om_t3_iso', peerKey: peer, peerAppId: peer, messageId: 'om_3iso_1', policy: p1Pair });
+      store.recordEffectiveReply({ appId: 'cli_e2e_6525_3b', triggerMessageId: 'om_3iso_1', replyMessageId: 'om_3iso_r1' });
+      replyControl.failRemaining = 1;
+      await admitBotRoundGuardIfNeeded({
+        larkAppId: 'cli_e2e_6525_3b', chatId, chatType: 'group', rootId: 'om_t3_iso', peerKey: peer,
+        messageId: 'om_3iso_2', data: makeEv('cli_e2e_6525_3b', 'om_t3_iso', 'om_3iso_2'), primary: false, replyInThread: true,
+      });
+      stopBotRoundOnlineRecovery('cli_e2e_6525_3a', tempDir);
+      expect(getBotRoundOnlineRetryPendingCountForTest('cli_e2e_6525_3b', tempDir)).toBe(1);
+      await vi.advanceTimersByTimeAsync(BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS);
+      expect(sentReplies).toHaveLength(repliesAfterPeerBCard + 1);
+      expect(sentReplies.at(-1)!.appId).toBe('cli_e2e_6525_3b');
+      expect(sentReplies.at(-1)!.messageId).toBe('om_3iso_2');
+
+      // Sender revocation before replay backoff fires -> timer fires with ZERO dispatches and purges row!
+      store.evaluateInboundBotTrigger({ appId: 'cli_e2e_6525_3b', chatId, rootId: 'om_t3_rev', peerKey: peer, peerAppId: peer, messageId: 'om_3rev_1', policy: p1Pair });
+      store.recordEffectiveReply({ appId: 'cli_e2e_6525_3b', triggerMessageId: 'om_3rev_1', replyMessageId: 'om_3rev_r1' });
+      const evRev = store.evaluateInboundBotTrigger({
+        appId: 'cli_e2e_6525_3b', chatId, rootId: 'om_t3_rev', peerKey: peer, peerAppId: peer,
+        messageId: 'om_3rev_2', policy: p1Pair, payload: makeEv('cli_e2e_6525_3b', 'om_t3_rev', 'om_3rev_2'),
+      });
+      if (evRev.decision !== 'confirm_new') throw new Error('expected confirm_new');
+      store.attachPendingCardMessageId('cli_e2e_6525_3b', chatId, evRev.topicKey, evRev.peerKey, evRev.nonce, 'om_card_3rev');
+      store.resolveConfirmAction({
+        appId: 'cli_e2e_6525_3b', chatId, topicKey: evRev.topicKey, peerKey: evRev.peerKey, nonce: evRev.nonce,
+        action: 'continue', cardMessageId: 'om_card_3rev', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 1,
+        operatorUnionId: 'on_admin',
+      });
+      let revDispatches = 0;
+      await recoverApprovedBotRoundHeldMessages({
+        appId: 'cli_e2e_6525_3b', dataDir: tempDir, nonce: evRev.nonce,
+        isReady: () => true,
+        replayMessageEvent: async () => {
+          revDispatches += 1;
+          return revDispatches === 1 ? { kind: 'retry', reason: 'transient' } : { kind: 'admitted' };
+        },
+      });
+      expect(revDispatches).toBe(1);
+      // Revoke sender BEFORE the +2s retry tick fires!
+      getBot('cli_e2e_6525_3b').config.blockedUsers = ['ou_peer_6525_3'];
+      getBot('cli_e2e_6525_3b').resolvedBlockedUsers = ['ou_peer_6525_3'];
+      await vi.advanceTimersByTimeAsync(BOT_ROUND_ONLINE_RETRY_BASE_DELAY_MS);
+      expect(revDispatches).toBe(1); // ZERO dispatches after revocation!
+      expect(store.countHeldMessages('cli_e2e_6525_3b', evRev.nonce)).toBe(0);
+      stopBotRoundOnlineRecovery('cli_e2e_6525_3c', tempDir);
+      stopBotRoundOnlineRecovery('cli_e2e_6525_3b', tempDir);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

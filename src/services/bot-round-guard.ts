@@ -59,6 +59,36 @@ export const BOT_ROUND_NOTIFY_LEASE_MS = 30_000; // 30s
 /** Lease window / heartbeat renewal cadence for an approved held message delivery attempt. */
 export const BOT_ROUND_CLAIM_LEASE_MS = 30_000; // 30s
 
+/**
+ * Explicit outcome returned by a bot-round replay callback (`resumeBotRoundMessage`
+ * or `replayMessageEvent`). Fail-closed: `undefined` or unrecognized return shapes
+ * normalize to `{ kind: 'retry', reason: 'replay_outcome_unknown' }` so recovery
+ * NEVER deletes the sole persisted approved message on unknown or failed admission.
+ */
+export type BotRoundReplayOutcome =
+  | { kind: 'admitted'; reason?: string }
+  | { kind: 'invalidated'; reason: string }
+  | { kind: 'retry'; reason: string };
+
+/** Normalize any raw replay callback return value into a fail-closed `BotRoundReplayOutcome`. */
+export function normalizeBotRoundReplayOutcome(raw: unknown): BotRoundReplayOutcome {
+  if (raw && typeof raw === 'object') {
+    const kind = (raw as { kind?: unknown }).kind;
+    const rawReason = (raw as { reason?: unknown }).reason;
+    const reason = typeof rawReason === 'string' && rawReason.trim() ? rawReason.trim() : undefined;
+    if (kind === 'admitted') {
+      return reason ? { kind: 'admitted', reason } : { kind: 'admitted' };
+    }
+    if (kind === 'invalidated') {
+      return { kind: 'invalidated', reason: reason ?? 'invalidated' };
+    }
+    if (kind === 'retry') {
+      return { kind: 'retry', reason: reason ?? 'retryable_failure' };
+    }
+  }
+  return { kind: 'retry', reason: 'replay_outcome_unknown' };
+}
+
 const DEFAULT_PROCESS_OWNER_ID = `proc:${process.pid}:${randomUUID()}`;
 const OWNER_PID_RE = /^proc:(\d+):/;
 const SAFE_TOKEN = /^[A-Za-z0-9_.:-]{1,160}$/;
@@ -1844,6 +1874,70 @@ export class BotRoundGuardStore {
     return Boolean(row);
   }
 
+  private hasApprovedHeldRowsForBucket(
+    appId: string,
+    chatId: string,
+    topicKey: string,
+    peerKey: string,
+    now: number,
+  ): boolean {
+    const row = this.stmt(`
+      SELECT 1 FROM bot_round_held_messages h
+      WHERE h.app_id = ? AND h.chat_id = ? AND h.topic_key = ? AND h.peer_key = ?
+        AND h.approved = 1
+        AND (? - h.held_at) < ?
+        AND NOT EXISTS (
+          SELECT 1 FROM bot_round_completed_turns c
+          WHERE c.app_id = h.app_id AND c.trigger_message_id = h.message_id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM bot_round_admitted_turns a
+          WHERE a.app_id = h.app_id AND a.trigger_message_id = h.message_id AND a.state IN ('completed', 'released')
+        )
+      LIMIT 1
+    `).get(appId, chatId, topicKey, peerKey, now, BOT_ROUND_PENDING_TTL_MS);
+    return Boolean(row);
+  }
+
+  /** Read-only list of buckets holding unapproved `in_flight` or `confirm_overflow` rows for `appId`. */
+  listDeferredAndOverflowBuckets(appId: string): Array<{ chatId: string; topicKey: string; peerKey: string }> {
+    const a = safeToken(appId);
+    const rows = this.stmt(`
+      SELECT DISTINCT chat_id, topic_key, peer_key
+      FROM bot_round_held_messages
+      WHERE app_id = ? AND approved = 0 AND wait_kind IN ('in_flight', 'confirm_overflow')
+    `).all(a) as Array<{ chat_id?: unknown; topic_key?: unknown; peer_key?: unknown }>;
+    return rows.map(r => ({
+      chatId: String(r.chat_id ?? ''),
+      topicKey: String(r.topic_key ?? ''),
+      peerKey: String(r.peer_key ?? ''),
+    })).filter(b => b.chatId && b.topicKey && b.peerKey);
+  }
+
+  /**
+   * Read-only check whether `appId` currently has retryable pending outbound
+   * notifications (confirm cards or pause notices) or unreleased approved rows.
+   */
+  hasRetryablePendingWork(appId: string): boolean {
+    const a = safeToken(appId);
+    const pendingOutbound = this.stmt(`
+      SELECT 1 FROM bot_round_buckets
+      WHERE app_id = ?
+        AND (
+          (pending_nonce IS NOT NULL AND pending_card_state = 'pending')
+          OR (stopped_until_human = 1 AND pause_notice_state = 'pending')
+        )
+      LIMIT 1
+    `).get(a);
+    if (pendingOutbound) return true;
+    const pendingApproved = this.stmt(`
+      SELECT 1 FROM bot_round_held_messages
+      WHERE app_id = ? AND approved = 1 AND claim_token IS NULL
+      LIMIT 1
+    `).get(a);
+    return Boolean(pendingApproved);
+  }
+
   private findAuthorizedPairResetAfter(
     sourceAppId: string | null,
     targetAppId: string,
@@ -2339,8 +2433,12 @@ export class BotRoundGuardStore {
 
       const effectiveBudget = resolveEffectiveBotRoundBudget(bucket, input.policy);
       const inFlight = this.countActiveInFlight(appId, chatId, topicKey, peerKey, bucket, now, input);
+      // Never let a new inbound trigger jump ahead of an open unapproved confirm
+      // card on this bucket (e.g. an under-budget confirm card surfaced for
+      // preserved `confirm_overflow` rows): hold it in FIFO order onto the open card.
+      const hasOpenConfirmCard = input.policy.mode === 'confirm' && bucket.pendingNonce !== null;
 
-      if (bucket.completedRounds + inFlight < effectiveBudget) {
+      if (!hasOpenConfirmCard && bucket.completedRounds + inFlight < effectiveBudget) {
         recordAdmitted();
         bucket.updatedAt = now;
         this.upsertBucket(bucket);
@@ -2356,7 +2454,7 @@ export class BotRoundGuardStore {
       // Burst protection: completed rounds are still below budget, but active
       // in-flight turns already reserve the remaining slots. Hold durably so
       // concurrent triggers never overshoot N and never emit a premature 0/N card.
-      if (bucket.completedRounds < effectiveBudget) {
+      if (!hasOpenConfirmCard && bucket.completedRounds < effectiveBudget) {
         const held = this.holdMessageForNonce(
           appId,
           deferredInFlightNonce(topicKey, peerKey),
@@ -2822,11 +2920,14 @@ export class BotRoundGuardStore {
                     bucket.pendingCardTargetMessageId = targetMessageId;
                     bucket.updatedAt = now;
                     this.upsertBucket(bucket);
-                    const continueStep = input.getPolicyMaxRounds?.(bucket.chatId) ?? bucket.pendingMaxRounds ?? BOT_ROUND_DEFAULT_MAX_ROUNDS;
+                    const livePolicyMax = input.getPolicyMaxRounds?.(bucket.chatId) ?? bucket.pendingMaxRounds ?? BOT_ROUND_DEFAULT_MAX_ROUNDS;
                     const effectiveBudget = resolveEffectiveBotRoundBudget(bucket, {
                       mode: liveMode ?? 'confirm',
-                      maxRounds: continueStep,
+                      maxRounds: livePolicyMax,
                     });
+                    const continueStep = bucket.completedRounds < effectiveBudget
+                      ? Math.max(1, Math.min(livePolicyMax, effectiveBudget - bucket.completedRounds))
+                      : livePolicyMax;
                     out.push({
                       kind: 'confirm_card',
                       chatId: bucket.chatId,
@@ -2940,7 +3041,8 @@ export class BotRoundGuardStore {
         SET state = 'released', settled_at = ?
         WHERE app_id = ? AND trigger_message_id = ? AND state = 'in_flight'
       `).run(now, appId, triggerMessageId);
-      const hasDeferredInFlight = this.hasDeferredInFlightRows(appId, topicKey, peerKey);
+      const hasDeferredInFlight = this.hasDeferredInFlightRows(appId, topicKey, peerKey)
+        || this.hasConfirmOverflowRows(appId, topicKey, peerKey);
       return { released: true, chatId, topicKey, peerKey, hasDeferredInFlight };
     });
   }
@@ -3118,8 +3220,19 @@ export class BotRoundGuardStore {
         return { kind: 'replay', nonce: replayNonce, count: rowsToPromote.length };
       };
 
-      const emitConfirmCardForQueued = (effectiveBudget: number, first: QueuedRow): PromoteDeferredInFlightResult => {
-        const continueStep = bucket.pendingMaxRounds ?? (input.policy.maxRounds || BOT_ROUND_DEFAULT_MAX_ROUNDS);
+      const emitConfirmCardForQueued = (
+        effectiveBudget: number,
+        first: QueuedRow,
+        continueStepOverride?: number,
+      ): PromoteDeferredInFlightResult => {
+        if (
+          bucket.pendingNonce !== null
+          && bucket.pendingCreatedAt !== null
+          && now - bucket.pendingCreatedAt >= BOT_ROUND_PENDING_TTL_MS
+        ) {
+          this.clearPendingOnBucket(appId, bucket);
+        }
+        const continueStep = continueStepOverride ?? bucket.pendingMaxRounds ?? (input.policy.maxRounds || BOT_ROUND_DEFAULT_MAX_ROUNDS);
         if (bucket.pendingNonce !== null) {
           this.absorbDeferredInFlightIntoNonce(appId, chatId, topicKey, peerKey, bucket.pendingNonce, bucket, now);
           bucket.updatedAt = now;
@@ -3179,17 +3292,35 @@ export class BotRoundGuardStore {
 
       const effectiveBudget = resolveEffectiveBotRoundBudget(bucket, input.policy);
       const inFlight = this.countActiveInFlight(appId, chatId, topicKey, peerKey, bucket, now, input);
+      const hasApprovedForBucket = this.hasApprovedHeldRowsForBucket(appId, chatId, topicKey, peerKey, now);
+      let promoteUnderBudgetOverflowToPause = false;
       if (bucket.completedRounds + inFlight < effectiveBudget) {
         // Only `in_flight` burst rows can take free budget slots; `confirm_overflow`
-        // rows MUST wait for explicit human confirmation!
+        // rows MUST NEVER auto-replay without explicit human confirmation!
         if (validInFlight.length > 0) {
           const slots = Math.max(1, effectiveBudget - (bucket.completedRounds + inFlight));
           return promoteInFlightForReplay(validInFlight.slice(0, slots));
         }
-        return { kind: 'still_waiting' };
+        // When ONLY unapproved `confirm_overflow` rows remain, NO turn is active
+        // in-flight, and NO approved rows on this bucket are still pending replay,
+        // surface an explicit confirmation card (or honor live `pause`) even while
+        // `completedRounds < effectiveBudget`, so excess overflow messages are
+        // never stranded waiting for brand-new traffic to exhaust the remaining budget.
+        if (validOverflow.length > 0 && inFlight === 0 && !hasApprovedForBucket) {
+          if (input.policy.mode === 'pause') {
+            promoteUnderBudgetOverflowToPause = true;
+          } else {
+            const liveMaxRounds = input.policy.maxRounds || BOT_ROUND_DEFAULT_MAX_ROUNDS;
+            const remainingBudget = Math.max(1, effectiveBudget - bucket.completedRounds);
+            const underBudgetStep = Math.min(liveMaxRounds, remainingBudget);
+            return emitConfirmCardForQueued(effectiveBudget, validOverflow[0]!, underBudgetStep);
+          }
+        } else {
+          return { kind: 'still_waiting' };
+        }
       }
 
-      if (bucket.completedRounds < effectiveBudget) {
+      if (!promoteUnderBudgetOverflowToPause && bucket.completedRounds < effectiveBudget) {
         return { kind: 'still_waiting' };
       }
 
@@ -3674,6 +3805,8 @@ export class BotRoundGuardStore {
       }
 
       const step = bucket.pendingMaxRounds ?? BOT_ROUND_DEFAULT_MAX_ROUNDS;
+      const livePolicyMax = input.currentPolicyMaxRounds ?? step;
+      const effectiveContinueStep = Math.max(1, Math.min(step, livePolicyMax));
       const peerName = bucket.pendingPeerName ?? undefined;
       const approvedByUnionId = typeof input.operatorUnionId === 'string' && input.operatorUnionId.trim()
         ? input.operatorUnionId.trim()
@@ -3698,7 +3831,7 @@ export class BotRoundGuardStore {
           ORDER BY seq ASC
         `).all(appId, input.nonce) as Array<{ message_id?: unknown }>;
         const orderedIds = localIds.map(r => String(r.message_id ?? '')).filter(Boolean);
-        const cap = input.action === 'continue' ? Math.max(1, step) : BOT_ROUND_MAX_HELD_MESSAGES;
+        const cap = input.action === 'continue' ? effectiveContinueStep : BOT_ROUND_MAX_HELD_MESSAGES;
         const keepLocalIds = orderedIds.slice(0, cap);
         const overflowLocalIds = orderedIds.slice(cap);
 
@@ -3840,13 +3973,16 @@ export class BotRoundGuardStore {
       };
 
       if (input.action === 'continue') {
-        const livePolicyMax = input.currentPolicyMaxRounds ?? step;
         const currentEffective = resolveEffectiveBotRoundBudget(bucket, {
           mode: input.currentPolicyMode ?? 'confirm',
           maxRounds: livePolicyMax,
         });
-        const base = Math.max(bucket.completedRounds, currentEffective);
-        const newBudget = base + step;
+        // When continuing on an under-budget overflow card (`completedRounds < currentEffective`),
+        // consume the remaining budget instead of inflating it past the current limit;
+        // when at or over budget, add the live configured step (`completedRounds + livePolicyMax`).
+        const newBudget = bucket.completedRounds < currentEffective
+          ? Math.max(currentEffective, bucket.completedRounds + effectiveContinueStep)
+          : bucket.completedRounds + livePolicyMax;
         if (input.currentPolicyMode !== 'unlimited') {
           bucket.budgetRounds = newBudget;
           bucket.budgetPolicyMaxRounds = livePolicyMax;
@@ -3860,7 +3996,7 @@ export class BotRoundGuardStore {
           action: 'continue',
           completedRounds: bucket.completedRounds,
           newBudget,
-          continueStep: step,
+          continueStep: effectiveContinueStep,
           peerName,
           ...(localHeldCount > 0 ? { localNonce: input.nonce } : {}),
           localHeldCount,
@@ -4577,7 +4713,17 @@ export function collectBotRoundActiveTurnIds(ds: BotRoundSessionProbeTarget): st
   return [...activeIds];
 }
 
+const storeResetHooks = new Set<() => void>();
+
+/** Register a lightweight cleanup hook invoked by `__resetBotRoundGuardStoresForTest()`. */
+export function registerBotRoundStoreResetHook(hook: () => void): void {
+  storeResetHooks.add(hook);
+}
+
 export function __resetBotRoundGuardStoresForTest(): void {
+  for (const hook of storeResetHooks) {
+    try { hook(); } catch { /* ignore */ }
+  }
   for (const store of storesByDir.values()) {
     try { store.close(); } catch { /* ignore */ }
   }

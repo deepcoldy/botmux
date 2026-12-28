@@ -221,7 +221,11 @@ async function main(): Promise<void> {
       : true
   );
 
-  const dispatchReplayForNode = async (payload: unknown, meta: { larkAppId: string; messageId: string }, recordTarget: 'ipc' | 'local'): Promise<void> => {
+  const dispatchReplayForNode = async (
+    payload: unknown,
+    meta: { larkAppId: string; messageId: string },
+    recordTarget: 'ipc' | 'local',
+  ): Promise<{ kind: 'admitted' | 'invalidated' | 'retry'; reason?: string }> => {
     if (recordTarget === 'ipc') {
       ipcReplays.push({ appId: meta.larkAppId, pid: process.pid, payload });
     } else {
@@ -241,11 +245,11 @@ async function main(): Promise<void> {
     if (fullDispatcherMode) {
       const h = botHandlers.get(meta.larkAppId);
       if (h?.resumeBotRoundMessage) {
-        await h.resumeBotRoundMessage(payload, meta);
-      } else {
-        h?.replayMessageEvent?.(payload);
+        return await h.resumeBotRoundMessage(payload, meta);
       }
+      h?.replayMessageEvent?.(payload);
     }
+    return { kind: 'admitted', reason: 'node_replay_admitted' };
   };
 
   const recoverForNode = async (targetAppId: string, nonce?: string) => {
@@ -453,7 +457,7 @@ async function main(): Promise<void> {
     // Strictly force cross-process loopback IPC for every sibling bot!
     canReplayLocally: (targetAppId: string) => targetAppId === appId,
     resumeBotRoundMessage: async (payload: unknown, meta: { larkAppId: string; messageId: string }) => {
-      await dispatchReplayForNode(payload, meta, 'local');
+      return await dispatchReplayForNode(payload, meta, 'local');
     },
     replayGrantedMessage: (payload: unknown, targetAppId: string) => {
       localReplays.push({ appId: targetAppId, pid: process.pid, payload });

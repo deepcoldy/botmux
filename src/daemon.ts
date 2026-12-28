@@ -82,6 +82,7 @@ import {
   probeBotRoundTurnLiveness,
   recoverApprovedBotRoundHeldMessages,
   recoverPendingBotRoundStateOnStartup,
+  stopBotRoundOnlineRecovery,
 } from './im/lark/bot-round-recovery.js';
 import { createBotAdminUnionsPublisher, readBotAdminUnions } from './services/bot-admin-unions-store.js';
 import { DecisionBoardService } from './core/decision-board/service.js';
@@ -10942,7 +10943,7 @@ const cardDeps: CardHandlerDeps = {
     if (!handlers?.resumeBotRoundMessage) {
       throw new Error(`resumeBotRoundMessage: handler not ready for ${input.larkAppId}`);
     }
-    await handlers.resumeBotRoundMessage(data, input);
+    return await handlers.resumeBotRoundMessage(data, input);
   },
   canReplayLocally: (larkAppId) => Boolean(
     botHandlers.get(larkAppId)?.resumeBotRoundMessage ?? botHandlers.get(larkAppId)?.replayMessageEvent,
@@ -46111,6 +46112,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // messages) in BOTH durable-primary and standalone modes once identity
   // resolution, session restore, and `handlers.resumeBotRoundMessage` are ready.
   if (!cfg.apiOnly) {
+    stopInternalTaskConsumers.push(() => {
+      stopBotRoundOnlineRecovery(cfg.larkAppId, config.session.dataDir);
+    });
     const recovered = await recoverPendingBotRoundStateOnStartup({
       appId: cfg.larkAppId,
       dataDir: config.session.dataDir,
