@@ -961,6 +961,11 @@ export async function migrateLegacyDashboardGateways(deps: LegacyGatewayMigratio
     if (identification.status === 'verified') candidate.core = identification.core;
     else if (identification.status === 'untrusted') candidate.coreBlocked = true;
     if (!candidate.core && candidate.job.journaledCore) candidate.core = candidate.job.journaledCore;
+    // A previous run found the descriptor blocked and persisted that evidence.
+    // A later live re-entry must not let ENOENT/absent erase it: only a verified
+    // replacement core (candidate.core above) is independent evidence that can
+    // clear the marker.
+    if (!candidate.core && candidate.job.journalBlocked) candidate.coreBlocked = true;
     // An unusable core reference in the existing journal is the only evidence
     // that a core may still run. Rewriting the journal here would erase it into
     // a trusted-looking core-less record, so leave the file untouched until a

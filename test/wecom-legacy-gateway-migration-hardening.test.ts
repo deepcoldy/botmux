@@ -1085,6 +1085,54 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     expect(third.orphansStopped).toEqual([]);
   });
 
+  it('inherits blocked evidence on live re-entry after the gateway survived the first run', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'blocked-live-reentry');
+    // First run: the gateway survives even SIGKILL, so the job is retained.
+    f.world.spawn(100, { start: 'g100', onTerm: 'ignore', unkillable: true });
+    f.world.spawn(101, { start: 'c101', ppid: 100, onTerm: 'ignore' });
+    const descriptor = writeCoreDescriptor(conn.stateDir, 'local_blocked-live-reentry', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+    const external = join(f.root, 'external-descriptor.json');
+    writeFileSync(external, readFileSync(descriptor, 'utf8'));
+    rmSync(descriptor);
+    symlinkSync(external, descriptor);
+    const jobPath = writeJob(f, conn.configId, { pid: 100, processStart: 'g100' });
+
+    const first = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(100)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(first.remaining).toEqual([conn.configId]);
+    expect(JSON.parse(readFileSync(jobPath, 'utf8')).migration.coreBlocked).toBe(true);
+
+    // The blocked descriptor is removed; on re-entry the gateway now exits on SIGTERM.
+    rmSync(descriptor);
+    Object.assign(f.world.procs.get(100)!, { onTerm: 'exit', unkillable: false });
+    const second = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(100)!.alive).toBe(false);
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(second.remaining).toEqual([conn.configId]);
+    expect(second.migrated).toEqual([]);
+    expect(second.forgotten).toEqual([]);
+    // The persisted evidence must survive the live re-entry journal rewrite.
+    expect(JSON.parse(readFileSync(jobPath, 'utf8')).migration.coreBlocked).toBe(true);
+
+    // A valid replacement descriptor provides independent evidence and resolves it.
+    writeCoreDescriptor(conn.stateDir, 'local_blocked-live-reentry', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+    const third = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(false);
+    expect(existsSync(jobPath)).toBe(false);
+    expect(third.migrated).toEqual([conn.configId]);
+  });
+
   it('keeps the job after graceful SIGTERM even when the gateway took its core down but the descriptor is blocked', async () => {
     const f = makeFixture();
     const conn = addConnection(f, 'live-graceful-blocked-descriptor');
