@@ -3,19 +3,36 @@ import { StewardHostService } from '../src/core/steward/service.js';
 import { runStewardCommand } from '../src/cli/steward-command.js';
 import {
   createGroupOwnerKickoffRequestId,
+  fetchCreateGroupOwnerTargetName,
   preflightCreateGroupOwnerKickoff,
   sendCreateGroupOwnerKickoff,
 } from '../src/cli/create-group-owner-kickoff.js';
 
 describe('create-group owner kickoff protocol', () => {
   it('preflights the exact prompt and structured bot mention without sending', async () => {
-    const post = vi.fn(async () => Response.json({ ok: true, authorized: true }));
+    const post = vi.fn(async () => Response.json({ ok: true, authorized: true, ownerUnionId: 'on_owner' }));
     await expect(preflightCreateGroupOwnerKickoff({ prompt: 'task body', targetBotName: 'Worker' }, { post }))
-      .resolves.toEqual({ ok: true });
+      .resolves.toEqual({ ok: true, ownerUnionId: 'on_owner' });
     expect(post).toHaveBeenCalledWith({
       action: 'check-send-as-owner', text: 'task body',
       mentions: [{ botName: 'Worker', name: 'Worker' }],
     });
+  });
+
+  it('uses the target app live profile instead of a stale cached display name', async () => {
+    const fetchProfile = vi.fn(async () => ({ openId: 'ou_target_live', name: 'WorkerRenamed' }));
+    await expect(fetchCreateGroupOwnerTargetName('cli_target', { fetchProfile })).resolves.toBe('WorkerRenamed');
+    expect(fetchProfile).toHaveBeenCalledWith('cli_target');
+    await expect(fetchCreateGroupOwnerTargetName('cli_target', {
+      fetchProfile: async () => ({ openId: 'ou_target_live', name: '' }),
+    })).rejects.toThrow('target_bot_display_name_unavailable');
+  });
+
+  it('requires the authenticated owner union id from preflight', async () => {
+    const result = await preflightCreateGroupOwnerKickoff({ prompt: 'body' }, {
+      post: async () => Response.json({ ok: true, authorized: true }),
+    });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining('owner_union_id_required') });
   });
 
   it('fails closed and sanitizes non-Steward/unauthorized preflight responses', async () => {

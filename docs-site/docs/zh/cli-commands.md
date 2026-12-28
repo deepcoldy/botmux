@@ -418,10 +418,10 @@ botmux create-group --bot <接活Bot> --name "<任务>" \
 - `--chat-mode topic`：直接建成话题群（每条顶层消息自成一个话题）；`group` 或不写就是普通群。群形态只在建群那一刻能定，之后改不了。
 - `--kickoff-bot` + `--kickoff-prompt`：建群成功后，由 creator @ 这个 Bot 发出正文。目标可用显示名、cliId、open_id 或 larkAppId，解析规则与 `--bot` 一致；只有一个本机 Bot 时可省略。creator 不能靠自发唤醒自己，这种单 Bot 任务群要加 `--kickoff-as-owner`。
 - `--kickoff-prompt-file <路径|->`：读取 UTF-8 长任务文件，`-` 表示 stdin；与 `--kickoff-prompt` 互斥，空、非 UTF-8 或超长输入在建群前拒绝。
-- `--kickoff-as-owner`：在具备能力的管家会话里以 owner 身份发送，建群前通过真实 credential grant 预检 `im:message.send_as_user` 与安全 `@` 所需的 `im:chat.members:read`。回读确认单 Bot 时不带 `@`，多 Bot 或成员数不确定时按目标显示名 `@`（需 bots-info.json 里有准确显示名）；失败不会降级成 creator 自发。
+- `--kickoff-as-owner`：在具备能力的管家会话里以 owner 身份发送，建群前通过真实 credential grant 预检 `im:message.send_as_user` 与安全 `@` 所需的 `im:chat.members:read`，并把认证 session owner 的 union_id 转换为 creator 视角 open_id；只有该 owner 入群并成功受让群主后才发送。回读确认单 Bot 时不带 `@`，多 Bot 或成员数不确定时使用目标 app 自身 `/bot/v3/info` 的实时显示名 `@`（缓存名只作发现提示，发送前名字变化会停止发送）；失败不会降级成 creator 自发。
 - `--working-dir <路径>`：把新群给所有入群本机 Bot 绑定到这个目录，开话题时不再弹选仓卡片。
 - `--worktree <仓库路径>`：新建、登记并绑定隔离 worktree，只绑定 kickoff 目标（无 kickoff 时为 creator）；与 `--working-dir` / `--cwd` / `--dir` 互斥。可用 `--worktree-branch` 和 `--worktree-base` 指定分支与基点。未产生 chatId 的建群失败会回滚干净 worktree；已有 chatId 则保留。
-- `--json-status`：在输出的 chatId 后追加一行结构化状态；使用 `--worktree` 时含 `worktreePath` / `worktreeBranch`，否则字段缺省。不管带不带它，指定了 kickoff 却没发出去时命令都以非零退出。
+- `--json-status`：在输出的 chatId 后追加一行结构化状态；使用 `--worktree` 时含 `worktreePath` / `worktreeBranch` / `worktreeBound` / `worktreeBindingError`，否则这些字段缺省。目标 worktree 绑定失败时不发送 kickoff，`success:false` 并非零退出；已有 chatId 时必须复用该群，不能重建。指定 kickoff 但没发出去同样非零退出。
 
 完整参数见 `botmux create-group --help`，跨机器的团队建群（`--team` / `--agent`）也在里面。
 

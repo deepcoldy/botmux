@@ -9,9 +9,9 @@
  * runs inside the daemon's event loop.
  */
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -1452,6 +1452,90 @@ export async function removeRepoWorktree(repo: string, worktreePath: string): Pr
 export async function removeCleanWorktree(repo: string, worktreePath: string): Promise<void> {
   await git(['worktree', 'remove', worktreePath], repo, 30_000);
   logger.info(`[git-worktree] removed clean worktree ${worktreePath}`);
+}
+
+export interface AtomicCleanWorktreeRemovalExpectation {
+  /** Identity captured before registration. ctime is checked at pin time; after
+   * the atomic move, the pinned descriptor + dev/ino prove the same directory. */
+  identity: { dev: number; ino: number; ctimeMs: number };
+  branch: string;
+}
+
+/**
+ * Atomically claim a linked checkout before deleting it. A path-only
+ * lstat/branch check is not sufficient: a human can switch or replace the path
+ * after the check but before `git worktree remove`.
+ *
+ * The open descriptor pins the original inode (so it cannot be reused while
+ * this operation runs). `git worktree move` atomically claims the current path
+ * into an unpredictable sibling and updates Git's two-way registration. The
+ * moved directory must be the pinned inode and expected branch; a final
+ * dev/ino read guards the remove itself. Every failure after a successful move
+ * tries to restore the original path, including dirty/locked checkouts. A
+ * human-created path at the original name is never overwritten: Git refuses
+ * the restore and the error names both retained locations.
+ */
+export async function removeCleanWorktreeAtomically(
+  repo: string,
+  worktreePath: string,
+  expected: AtomicCleanWorktreeRemovalExpectation,
+): Promise<void> {
+  const target = resolve(worktreePath);
+  const claim = join(dirname(target), `.${basename(target)}.botmux-rollback-${randomUUID()}`);
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+  const fd = openSync(target, flags);
+  let moved = false;
+  const identity = (stat: { dev: number; ino: number; ctimeMs: number; isDirectory(): boolean }) => {
+    if (!stat.isDirectory()) throw new WorktreePathError(`not a directory: ${target}`, target);
+    return { dev: stat.dev, ino: stat.ino, ctimeMs: stat.ctimeMs };
+  };
+  try {
+    const pinned = identity(fstatSync(fd));
+    if (pinned.dev !== expected.identity.dev || pinned.ino !== expected.identity.ino
+      || pinned.ctimeMs !== expected.identity.ctimeMs) {
+      throw new WorktreePathError(`worktree identity changed before atomic claim: ${target}`, target);
+    }
+    await git(['worktree', 'move', target, claim], repo, 30_000);
+    moved = true;
+    const pinnedAfterMove = identity(fstatSync(fd));
+    const claimed = identity(lstatSync(claim));
+    if (pinnedAfterMove.dev !== expected.identity.dev || pinnedAfterMove.ino !== expected.identity.ino
+      || claimed.dev !== pinnedAfterMove.dev || claimed.ino !== pinnedAfterMove.ino) {
+      throw new WorktreePathError(`worktree path was replaced during atomic claim: ${target}`, [target, claim]);
+    }
+    const branch = await readWorktreeCurrentBranch(claim);
+    if (branch !== expected.branch) {
+      throw new WorktreePathError(`worktree branch changed before rollback (expected ${expected.branch}): ${target}`, [target, claim]);
+    }
+    // No await between this final inode comparison and spawning Git's remove.
+    // The human's original pathname has already moved; this closes replacements
+    // of the random claim as well as every pre-claim interleaving.
+    const finalClaim = identity(lstatSync(claim));
+    if (finalClaim.dev !== pinnedAfterMove.dev || finalClaim.ino !== pinnedAfterMove.ino) {
+      throw new WorktreePathError(`claimed worktree was replaced before remove: ${claim}`, [target, claim]);
+    }
+    await git(['worktree', 'remove', claim], repo, 30_000);
+    moved = false;
+    logger.info(`[git-worktree] atomically claimed and removed clean worktree ${target}`);
+  } catch (error) {
+    // Git may have renamed the directory before a later metadata write failed.
+    // Detect that half-completed move on disk instead of trusting only the
+    // awaited success flag; the random claim cannot predate this invocation.
+    if (moved || existsSync(claim)) {
+      try {
+        await git(['worktree', 'move', '--force', claim, target], repo, 30_000);
+        moved = false;
+      } catch (restoreError) {
+        throw new WorktreePathError(
+          `${error instanceof Error ? error.message : String(error)}；回滚目录已保留，但无法恢复原名: ${claim} -> ${target}；${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+          [target, claim],
+        );
+      }
+    }
+    throw error;
+  } finally {
+    try { closeSync(fd); } catch { /* the descriptor does not affect the deletion verdict */ }
+  }
 }
 
 /**

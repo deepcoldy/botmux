@@ -356,7 +356,7 @@ export class StewardHostService {
     }, this.deps.sendOverrides);
     if (!granted.ok) return sendFailure(granted, this.deps.platformCredentialsUrl());
     assertAuthority();
-    return { authorized: true };
+    return { authorized: true, ownerUnionId: granted.grant.unionId };
   }
 
   private async sendAsOwner(request: StewardSendRequest, ctx: StewardRequestContext): Promise<Record<string, unknown>> {

@@ -17,8 +17,25 @@ export function createGroupOwnerKickoffMention(targetBotName?: string): OwnerKic
 }
 
 export type OwnerKickoffPreflightResult =
-  | { ok: true }
+  | { ok: true; ownerUnionId: string }
   | { ok: false; error: string };
+
+/** Resolve the display name from the target app's own live credentials. The
+ * cached bots-info name is only a discovery hint, never the @ identity. */
+export async function fetchCreateGroupOwnerTargetName(
+  targetLarkAppId: string,
+  deps: { fetchProfile(appId: string): Promise<{ openId: string; name?: string }> },
+): Promise<string> {
+  const profile = await deps.fetchProfile(targetLarkAppId);
+  if (!/^ou_[A-Za-z0-9_-]{1,160}$/.test(profile.openId)) {
+    throw new Error('target_bot_identity_unavailable');
+  }
+  const name = profile.name?.trim() ?? '';
+  if (!name || name.length > 200 || /[\r\n\0]/.test(name)) {
+    throw new Error('target_bot_display_name_unavailable');
+  }
+  return name;
+}
 
 export async function preflightCreateGroupOwnerKickoff(
   input: { prompt: string; targetBotName?: string },
@@ -31,9 +48,15 @@ export async function preflightCreateGroupOwnerKickoff(
       mentions: createGroupOwnerKickoffMention(input.targetBotName),
     });
     const body = await response.json().catch(() => ({})) as Record<string, unknown>;
-    if (response.ok && body.ok === true && body.authorized === true) return { ok: true };
-    const code = typeof body.error === 'string' && /^[a-z][a-z0-9_:-]{0,127}$/.test(body.error)
-      ? body.error : `http_${response.status}`;
+    const ownerUnionId = typeof body.ownerUnionId === 'string' ? body.ownerUnionId : '';
+    if (response.ok && body.ok === true && body.authorized === true
+      && /^on_[A-Za-z0-9_-]{1,125}$/.test(ownerUnionId)) {
+      return { ok: true, ownerUnionId };
+    }
+    const authenticatedButOwnerless = response.ok && body.ok === true && body.authorized === true;
+    const code = authenticatedButOwnerless ? 'owner_union_id_required'
+      : typeof body.error === 'string' && /^[a-z][a-z0-9_:-]{0,127}$/.test(body.error)
+        ? body.error : `http_${response.status}`;
     const authorizeUrl = typeof body.authorizeUrl === 'string' ? `\n授权页：${body.authorizeUrl}` : '';
     return {
       ok: false,

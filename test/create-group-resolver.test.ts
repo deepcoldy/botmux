@@ -519,9 +519,15 @@ describe('createGroupCompletionStatus', () => {
     expect(legacy).not.toHaveProperty('worktreePath');
     expect(legacy).not.toHaveProperty('worktreeBranch');
     expect(createGroupCompletionStatus({
-      ...base, worktree: { path: '/tmp/repo-wt-task', branch: 'wt/task' },
+      ...base, worktree: { path: '/tmp/repo-wt-task', branch: 'wt/task', bound: true, bindingError: null },
     })).toMatchObject({
-      success: true, worktreePath: '/tmp/repo-wt-task', worktreeBranch: 'wt/task',
+      success: true, worktreePath: '/tmp/repo-wt-task', worktreeBranch: 'wt/task', worktreeBound: true,
+    });
+    expect(createGroupCompletionStatus({
+      ...base,
+      worktree: { path: '/tmp/repo-wt-task', branch: 'wt/task', bound: false, bindingError: 'write failed' },
+    })).toMatchObject({
+      success: false, worktreeBound: false, worktreeBindingError: 'write failed', chatCreated: true,
     });
   });
 

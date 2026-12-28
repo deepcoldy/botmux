@@ -11,6 +11,7 @@ import {
   mainWorktreeFor,
   readWorktreeCurrentBranch,
   removeCleanWorktree,
+  removeCleanWorktreeAtomically,
   resolveDeletedWorktreeOrigin,
   slugFromWorktreeText,
   withWorktreeTargetLock,
@@ -46,6 +47,7 @@ export interface CreateGroupWorktreeDeps {
   create: typeof createRepoWorktree;
   record: typeof recordCreatedWorktree;
   remove: typeof removeCleanWorktree;
+  removeClaimed: typeof removeCleanWorktreeAtomically;
   deleteRecord(dir: string): boolean;
   validBranch(name: string): Promise<boolean>;
   identify(dir: string): { dev: number; ino: number; ctimeMs: number };
@@ -59,6 +61,7 @@ const defaultDeps: CreateGroupWorktreeDeps = {
   create: createRepoWorktree,
   record: recordCreatedWorktree,
   remove: removeCleanWorktree,
+  removeClaimed: removeCleanWorktreeAtomically,
   deleteRecord: dir => deleteBotmuxWorktree(config.session.dataDir, dir),
   validBranch: isValidBranchName,
   identify: dir => {
@@ -74,8 +77,9 @@ const defaultDeps: CreateGroupWorktreeDeps = {
 
 export async function prepareCreateGroupWorktree(
   input: CreateGroupWorktreeInput,
-  deps: CreateGroupWorktreeDeps = defaultDeps,
+  overrides: Partial<CreateGroupWorktreeDeps> = {},
 ): Promise<PreparedCreateGroupWorktree> {
+  const deps: CreateGroupWorktreeDeps = { ...defaultDeps, ...overrides };
   const rawRepo = input.repoPath.trim();
   if (!rawRepo) throw new Error('--worktree 不能为空。');
   const validation = validateWorkingDir(rawRepo);
@@ -108,11 +112,24 @@ export async function prepareCreateGroupWorktree(
   }
   const prepared = { repoPath, mainRepoPath, creation, identity };
   try {
-    const record = await deps.record(input.larkAppId, creation);
-    if (!creation.reused && !record) throw new Error('worktree_registration_failed');
-    if (record && (record.dev !== identity.dev || record.ino !== identity.ino)) {
-      throw new Error('worktree_identity_changed_during_registration');
-    }
+    await deps.withTargetLock(creation.path, async () => {
+      const record = await deps.record(input.larkAppId, creation);
+      if (!creation.reused && !record) throw new Error('worktree_registration_failed');
+      if (record && (record.dev !== identity.dev || record.ino !== identity.ino)) {
+        throw new Error('worktree_identity_changed_during_registration');
+      }
+      // The record's dev/ino came from another pre-write lstat. Re-read the
+      // live path after the durable store write, including ctime and branch,
+      // before allowing any chat/binding side effect.
+      const current = deps.identify(creation.path);
+      if (current.dev !== identity.dev || current.ino !== identity.ino || current.ctimeMs !== identity.ctimeMs) {
+        throw new Error('worktree_identity_changed_after_registration');
+      }
+      const currentBranch = await deps.currentBranch(creation.path);
+      if (currentBranch !== creation.branch) {
+        throw new Error(`worktree_branch_changed_after_registration: expected ${creation.branch}`);
+      }
+    });
   } catch (error) {
     // Unlike session-start best-effort recording, this command promises a
     // registered cleanup card. Fail before chat creation and roll back only the
@@ -130,8 +147,9 @@ export async function prepareCreateGroupWorktree(
  * original directory is gone (or already absent). */
 export async function rollbackCreateGroupWorktree(
   prepared: PreparedCreateGroupWorktree,
-  deps: CreateGroupWorktreeDeps = defaultDeps,
+  overrides: Partial<CreateGroupWorktreeDeps> = {},
 ): Promise<{ removed: boolean; error?: string }> {
+  const deps: CreateGroupWorktreeDeps = { ...defaultDeps, ...overrides };
   const { creation, repoPath, mainRepoPath, identity } = prepared;
   if (creation.reused) return { removed: false };
   const deleteRecord = (): { removed: true; error?: string } => {
@@ -179,7 +197,7 @@ export async function rollbackCreateGroupWorktree(
         return { removed: false, error: `worktree 分支已变化或无法确认（预期 ${creation.branch}），保留: ${creation.path}` };
       }
       try {
-        await deps.remove(repoPath, creation.path);
+        await deps.removeClaimed(repoPath, creation.path, { identity, branch: creation.branch });
       } catch (error) {
         return {
           removed: false,

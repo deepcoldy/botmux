@@ -89,7 +89,7 @@ async function runWithFakeStewardIpc(args: string[], authorized = true, extraEnv
       if (body.action === 'check-send-as-owner') {
         res.writeHead(authorized ? 200 : 403, { 'content-type': 'application/json' });
         res.end(JSON.stringify(authorized
-          ? { ok: true, authorized: true }
+          ? { ok: true, authorized: true, ownerUnionId: 'on_owner' }
           : { ok: false, error: 'owner_not_authorized', authorizeUrl: 'https://platform.example/authorize' }));
         return;
       }
@@ -106,6 +106,8 @@ async function runWithFakeStewardIpc(args: string[], authorized = true, extraEnv
   await once(server, 'listening');
   const port = (server.address() as AddressInfo).port;
   const sessionId = '11111111-2222-3333-4444-555555555555';
+  const kickoffBotIndex = args.indexOf('--kickoff-bot');
+  const defaultLiveBotName = kickoffBotIndex >= 0 && [WORKER, 'Worker'].includes(args[kickoffBotIndex + 1] ?? '') ? 'Worker' : 'Creator';
   const bots = JSON.parse(readFileSync(botsPath, 'utf8'));
   bots.find((bot: any) => bot.larkAppId === CREATOR).steward = { enabled: true, chatId: 'oc_steward' };
   writeFileSync(botsPath, JSON.stringify(bots));
@@ -116,7 +118,7 @@ async function runWithFakeStewardIpc(args: string[], authorized = true, extraEnv
   } });
   const child = spawnTsScript(FIXTURE, ['create-group', ...args], {
     env: {
-      ...baseEnv, ...extraEnv, BOTMUX_SESSION_ID: sessionId, BOTMUX_LARK_APP_ID: CREATOR,
+      ...baseEnv, BOTMUX_TEST_LIVE_BOT_NAME: defaultLiveBotName, ...extraEnv, BOTMUX_SESSION_ID: sessionId, BOTMUX_LARK_APP_ID: CREATOR,
       BOTMUX_DAEMON_IPC_PORT: String(port),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -179,6 +181,33 @@ describe('create-group native task CLI', () => {
     expect(result.status, String(result.stderr)).toBe(0);
     expect(JSON.parse(String(result.stdout).trim().split('\n')[1]!)).toMatchObject({
       kickoffAccepted: true, worktreeBranch: 'wt/stdin-stdin',
+    });
+  }, 40_000);
+
+  it('does not kick off or report success when the required worktree binding fails', () => {
+    const result = run([
+      '--bot', 'Creator', '--bot', 'Worker', '--name', 'Binding Failure', '--worktree', repo,
+      '--kickoff-bot', 'Worker', '--kickoff-prompt', 'must stay isolated', '--json-status',
+    ], { BOTMUX_TEST_TAMPER_BOTS_AFTER_CREATE: '1', BOTMUX_TEST_CAPTURE_SEND: '1' });
+    expect(result.status).toBe(1);
+    expect(String(result.stderr)).not.toContain('CAPTURE_SEND=');
+    expect(JSON.parse(String(result.stdout).trim().split('\n')[1]!)).toMatchObject({
+      success: false, chatCreated: true, worktreeBound: false,
+      kickoffAccepted: false, kickoffError: expect.stringContaining('worktree_binding_failed'),
+    });
+    expect(existsSync(join(tempRoot, 'repo-wt-binding-failure'))).toBe(true);
+  }, 40_000);
+
+  it('gates owner kickoff on the required worktree binding too', async () => {
+    const result = await runWithFakeStewardIpc([
+      '--bot', 'Creator', '--name', 'Owner Binding Failure', '--worktree', repo,
+      '--kickoff-prompt', 'must stay isolated', '--kickoff-as-owner', '--json-status',
+    ], true, { BOTMUX_TEST_TAMPER_BOTS_AFTER_CREATE: '1' });
+    expect(result.status).toBe(1);
+    expect(result.requests.map(request => request.action)).toEqual(['check-send-as-owner']);
+    expect(JSON.parse(result.stdout.trim().split('\n')[1]!)).toMatchObject({
+      success: false, worktreeBound: false, kickoffAccepted: false,
+      kickoffError: expect.stringContaining('worktree_binding_failed'),
     });
   }, 40_000);
 
@@ -266,10 +295,14 @@ describe('create-group native task CLI', () => {
   });
 
   it('runs single-Bot owner kickoff without @ and with an inferred target', async () => {
+    const configured = JSON.parse(readFileSync(botsPath, 'utf8'));
+    configured.find((bot: any) => bot.larkAppId === CREATOR).allowedUsers = ['ou_different_allowed_user'];
+    writeFileSync(botsPath, JSON.stringify(configured));
+    const flowPath = join(tempRoot, 'owner-flow.jsonl');
     const result = await runWithFakeStewardIpc([
       '--bot', 'Creator', '--name', 'Owner Single', '--worktree', repo,
       '--kickoff-prompt', 'owner task body', '--kickoff-as-owner', '--json-status',
-    ], true, { BOTMUX_TEST_BOT_COUNT: '1' });
+    ], true, { BOTMUX_TEST_BOT_COUNT: '1', BOTMUX_TEST_GROUP_FLOW_FILE: flowPath });
     expect(result.status, result.stderr).toBe(0);
     expect(result.requests.map(request => request.action)).toEqual(['check-send-as-owner', 'send-as-owner']);
     // Preflight includes the known mention to validate the maximum final size;
@@ -284,7 +317,14 @@ describe('create-group native task CLI', () => {
     expect(JSON.parse(result.stdout.trim().split('\n')[1]!)).toMatchObject({
       success: true, kickoffAccepted: true, kickoffMessageId: 'om_owner_kickoff',
       worktreePath: join(tempRoot, 'repo-wt-owner-single'), worktreeBranch: 'wt/owner-single',
+      worktreeBound: true, worktreeBindingError: null,
     });
+    const flow = readFileSync(flowPath, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const create = flow.find(row => row.method === 'POST' && row.path.endsWith('/im/v1/chats'));
+    expect(create.body.user_id_list).toEqual(['ou_owner']);
+    expect(create.body.user_id_list).not.toContain('ou_different_allowed_user');
+    const transfer = flow.find(row => row.method === 'PUT' && /\/im\/v1\/chats\/[^/]+$/.test(row.path));
+    expect(transfer.body).toMatchObject({ owner_id: 'ou_owner' });
   }, 40_000);
 
   it('uses a structured @ when the post-invite bot count is unknown', async () => {
@@ -314,6 +354,44 @@ describe('create-group native task CLI', () => {
     });
     // No creator @-kickoff went through Feishu's bot message endpoint.
     expect(result.stderr).not.toContain('CAPTURE_SEND=');
+  }, 40_000);
+
+  it('uses the target app live name when the cached bots-info name is stale', async () => {
+    const result = await runWithFakeStewardIpc([
+      '--bot', 'Creator', '--bot', 'Worker', '--worktree', repo,
+      '--kickoff-bot', 'Worker', '--kickoff-prompt', 'live name body', '--kickoff-as-owner', '--json-status',
+    ], true, { BOTMUX_TEST_LIVE_BOT_NAME: 'WorkerRenamed' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests[0]).toMatchObject({
+      mentions: [{ botName: 'WorkerRenamed', name: 'WorkerRenamed' }],
+    });
+    expect(result.requests[1]).toMatchObject({
+      action: 'send-as-owner', mentions: [{ botName: 'WorkerRenamed', name: 'WorkerRenamed' }],
+    });
+  }, 40_000);
+
+  it('does not send when the target live name changes during creation', async () => {
+    const result = await runWithFakeStewardIpc([
+      '--bot', 'Creator', '--bot', 'Worker', '--worktree', repo,
+      '--kickoff-bot', 'Worker', '--kickoff-prompt', 'rename race body', '--kickoff-as-owner', '--json-status',
+    ], true, { BOTMUX_TEST_LIVE_BOT_NAME: 'Worker|WorkerChangedAgain' });
+    expect(result.status).toBe(1);
+    expect(result.requests.map(request => request.action)).toEqual(['check-send-as-owner']);
+    expect(JSON.parse(result.stdout.trim().split('\n')[1]!)).toMatchObject({
+      success: false, chatCreated: true, worktreeBound: true,
+      kickoffError: 'kickoff_bot_display_name_changed_during_create',
+    });
+  }, 40_000);
+
+  it('fails before chat/worktree when the creator cannot resolve the session owner union', async () => {
+    const result = await runWithFakeStewardIpc([
+      '--bot', 'Creator', '--name', 'Owner Unresolved', '--worktree', repo,
+      '--kickoff-prompt', 'body', '--kickoff-as-owner', '--json-status',
+    ], true, { BOTMUX_TEST_OWNER_UNRESOLVED: '1' });
+    expect(result.status).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.requests.map(request => request.action)).toEqual(['check-send-as-owner']);
+    expect(existsSync(join(tempRoot, 'repo-wt-owner-unresolved'))).toBe(false);
   }, 40_000);
 
   it('does not create a chat/worktree when the daemon denies owner authorization', async () => {

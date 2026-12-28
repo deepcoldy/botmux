@@ -67,11 +67,13 @@ export interface CreateGroupCompletionStatus {
   /** Opt-in fields: omitted for callers that did not request --worktree. */
   worktreePath?: string;
   worktreeBranch?: string;
+  worktreeBound?: boolean;
+  worktreeBindingError?: string | null;
 }
 
-/** Build the machine-readable terminal status for create-group. Success means
- * an explicitly requested kickoff (if any) was sent. `collaborationReady` reports
- * whether the best-effort bot-to-bot grants were written: a miss there is a
+/** Build the machine-readable terminal status for create-group. Success requires
+ * both an explicitly requested kickoff (if any) and a requested worktree binding.
+ * `collaborationReady` reports whether the best-effort bot-to-bot grants were written: a miss there is a
  * warning, and must not make callers that retry on failure create a second
  * group. `shareLink` / `shareLinkError` are best-effort metadata and likewise
  * do not flip `success` to false. */
@@ -83,12 +85,13 @@ export function createGroupCompletionStatus(input: {
   kickoffRequested: boolean;
   kickoffMessageId: string | null;
   kickoffError: string | null;
-  worktree?: { path: string; branch: string };
+  worktree?: { path: string; branch: string; bound: boolean; bindingError: string | null };
 }): CreateGroupCompletionStatus {
   const kickoffAccepted = !input.kickoffRequested
     || (!!input.kickoffMessageId && !input.kickoffError);
+  const worktreeAccepted = !input.worktree || input.worktree.bound;
   return {
-    success: kickoffAccepted,
+    success: kickoffAccepted && worktreeAccepted,
     chatCreated: true,
     chatId: input.chatId,
     shareLink: input.shareLink ?? null,
@@ -101,6 +104,8 @@ export function createGroupCompletionStatus(input: {
     ...(input.worktree ? {
       worktreePath: input.worktree.path,
       worktreeBranch: input.worktree.branch,
+      worktreeBound: input.worktree.bound,
+      worktreeBindingError: input.worktree.bindingError,
     } : {}),
   };
 }

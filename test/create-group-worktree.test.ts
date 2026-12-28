@@ -8,28 +8,34 @@ import {
   rollbackCreateGroupWorktree,
   type CreateGroupWorktreeDeps,
 } from '../src/cli/create-group-worktree.js';
-import { findBotmuxWorktreeFor } from '../src/services/botmux-worktree-store.js';
-import { createRepoWorktree, removeCleanWorktree } from '../src/services/git-worktree.js';
+import { findBotmuxWorktreeFor, recordCreatedWorktree } from '../src/services/botmux-worktree-store.js';
+import { createRepoWorktree, readWorktreeCurrentBranch, removeCleanWorktree } from '../src/services/git-worktree.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 
 function fakeDeps(): CreateGroupWorktreeDeps {
-  return {
-    create: vi.fn(async (_repo, opts) => ({
-      path: '/tmp/repo-wt-task', branch: opts?.branch ?? 'wt/task', baseRef: opts?.baseRef ?? 'origin/master',
-    })),
+  let currentBranch = 'wt/task';
+  const deps: CreateGroupWorktreeDeps = {
+    create: vi.fn(async (_repo, opts) => {
+      currentBranch = opts?.branch ?? 'wt/task';
+      return {
+        path: '/tmp/repo-wt-task', branch: currentBranch, baseRef: opts?.baseRef ?? 'origin/master',
+      };
+    }),
     record: vi.fn(async (app, creation) => ({
       dir: creation.path, main: '/tmp/repo', branch: creation.branch,
       dev: 11, ino: 12, ...(app ? { larkAppId: app } : {}), createdAt: 1,
     })),
     remove: vi.fn(async () => {}),
+    removeClaimed: vi.fn(async (repo, path) => { await deps.remove(repo, path); }),
     deleteRecord: vi.fn(() => true),
     validBranch: vi.fn(async () => true),
     identify: vi.fn(() => ({ dev: 11, ino: 12, ctimeMs: 34 })),
-    currentBranch: vi.fn(async () => 'wt/task'),
+    currentBranch: vi.fn(async () => currentBranch),
     mainWorktree: vi.fn(async () => '/tmp/repo'),
     deletedOrigin: vi.fn(async () => null),
     withTargetLock: async <T>(_path: string, fn: () => Promise<T>) => fn(),
   };
+  return deps;
 }
 
 let tempRoot: string;
@@ -142,6 +148,82 @@ describe('create-group worktree lifecycle', () => {
       .rejects.toThrow('worktree_identity_changed_during_registration');
     expect(deps.remove).toHaveBeenCalledWith(tempRoot, '/tmp/repo-wt-task');
     expect(deps.deleteRecord).toHaveBeenCalledWith('/tmp/repo-wt-task');
+  });
+
+  it('closes the branch-check to remove interleaving with an atomic claim', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    vi.stubEnv('SESSION_DATA_DIR', join(tempRoot, 'data'));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    execFileSync('git', ['-C', repo, 'branch', 'wt/human']);
+    let intervened = false;
+    const outcome = await rollbackCreateGroupWorktree(prepared, {
+      currentBranch: async path => {
+        const observed = await readWorktreeCurrentBranch(path);
+        if (!intervened) {
+          intervened = true;
+          execFileSync('git', ['-C', path, 'switch', 'wt/human']);
+        }
+        return observed;
+      },
+    });
+    expect(outcome.removed).toBe(false);
+    expect(existsSync(prepared.creation.path)).toBe(true);
+    expect(await readWorktreeCurrentBranch(prepared.creation.path)).toBe('wt/human');
+  });
+
+  it('does not delete a same-branch replacement after the outer identity check', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    vi.stubEnv('SESSION_DATA_DIR', join(tempRoot, 'data'));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    let intervened = false;
+    const outcome = await rollbackCreateGroupWorktree(prepared, {
+      currentBranch: async path => {
+        const observed = await readWorktreeCurrentBranch(path);
+        if (!intervened) {
+          intervened = true;
+          await removeCleanWorktree(repo, path);
+          // Bypass Botmux's target lock just like an external human process.
+          execFileSync('git', ['-C', repo, 'worktree', 'add', path, prepared.creation.branch]);
+        }
+        return observed;
+      },
+    });
+    expect(outcome.removed).toBe(false);
+    expect(existsSync(prepared.creation.path)).toBe(true);
+    expect(await readWorktreeCurrentBranch(prepared.creation.path)).toBe(prepared.creation.branch);
+    expect(findBotmuxWorktreeFor(join(tempRoot, 'data'), prepared.creation.path)).toBeDefined();
+  });
+
+  it('re-reads identity and branch after the durable registration write', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    execFileSync('git', ['-C', repo, 'branch', 'wt/human']);
+    vi.stubEnv('SESSION_DATA_DIR', join(tempRoot, 'data'));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    let replacedPath = '';
+    await expect(prepareCreateGroupWorktree({
+      repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker',
+    }, {
+      record: async (appId, creation) => {
+        const record = await recordCreatedWorktree(appId, creation);
+        replacedPath = creation.path;
+        await removeCleanWorktree(repo, creation.path);
+        execFileSync('git', ['-C', repo, 'worktree', 'add', creation.path, 'wt/human']);
+        return record;
+      },
+    })).rejects.toThrow('worktree_identity_changed_after_registration');
+    expect(existsSync(replacedPath)).toBe(true);
+    expect(await readWorktreeCurrentBranch(replacedPath)).toBe('wt/human');
   });
 
   it('refuses to remove a replacement worktree created at the same path after human intervention', async () => {

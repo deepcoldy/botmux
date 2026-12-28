@@ -76,7 +76,7 @@ describe('Steward platform owner send', () => {
     const f = fixture();
     await expect(f.service.handle({
       action: 'check-send-as-owner', text: 'body', mentions: [],
-    }, f.ctx)).resolves.toEqual({ authorized: true });
+    }, f.ctx)).resolves.toEqual({ authorized: true, ownerUnionId: 'on_owner' });
     expect(f.requestGrant).toHaveBeenCalledWith({
       tool: 'lark-cli', unionId: 'on_owner', appId: 'cli_steward', sessionId: 'sess_steward',
       requiredScopes: ['im:message.send_as_user'],
