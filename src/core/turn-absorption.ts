@@ -62,15 +62,26 @@ export function sameChatReplyDestination(
 }
 
 /** Whether two turns in a private-reply session belong to the exact same human
- *  recipient. Missing sender metadata fails closed (false). */
+ *  recipient. Prefers the exact inbound requester (`requesterOpenId` /
+ *  `replyTargets[turnId].senderOpenId`) and refuses to treat a third-party
+ *  quoted author (`replyTargetSenderOpenId` paired with a foreign `quoteTargetId`)
+ *  as the requester. Missing sender metadata fails closed (false). */
 export function samePrivateReplySender(
   ds: Pick<DaemonSession, 'session'>,
   hostTurnId: string,
   memberTurnId: string,
 ): boolean {
-  const senderOf = (turnId: string): string | undefined =>
-    ds.session.replyTargets?.[turnId]?.senderOpenId
-    ?? ds.session.turnReplyContexts?.[turnId]?.replyTargetSenderOpenId;
+  const senderOf = (turnId: string): string | undefined => {
+    const ctx = ds.session.turnReplyContexts?.[turnId];
+    if (ctx?.requesterOpenId) return ctx.requesterOpenId;
+    const replyTargetSender = ds.session.replyTargets?.[turnId]?.senderOpenId;
+    if (replyTargetSender) return replyTargetSender;
+    const isForeignQuote = ctx?.quoteTargetId !== undefined
+      && ctx.quoteTargetId !== turnId
+      && (ctx.sourceMessageId === undefined || ctx.quoteTargetId !== ctx.sourceMessageId);
+    if (isForeignQuote) return undefined;
+    return ctx?.replyTargetSenderOpenId;
+  };
   const hostSender = senderOf(hostTurnId);
   const memberSender = senderOf(memberTurnId);
   return !!hostSender && !!memberSender && hostSender === memberSender;

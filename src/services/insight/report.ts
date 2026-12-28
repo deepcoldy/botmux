@@ -5,6 +5,7 @@ import { resolveSessionTranscriptPath, type ResolvedTranscriptPath } from '../tr
 import { isReadPhase, isWritePhase, isInteractiveWaitTool } from './classify.js';
 import { buildSubagentLanes } from './subagent-reader.js';
 import { parseAntigravityInsight } from './antigravity-span-reader.js';
+import { parseAgentsViewInsight } from './agentsview-reader.js';
 import { parseClaudeInsight } from './claude-span-reader.js';
 import { parseCodexInsight } from './codex-span-reader.js';
 import { parseQoderInsight } from './qoder-span-reader.js';
@@ -1069,17 +1070,23 @@ function resolveAndParseForPrompt(
   readerOpts: InsightReaderOptions,
   resolution?: { resolved: ResolvedTranscriptPath | null },
 ): { parsed: InsightParseResult; kind: string } | { error: 'unsupported_cli' | 'transcript_missing' | 'parse_error' } {
-  if (q.cliId && !SUPPORTED_CLI_IDS.has(q.cliId)) return { error: 'unsupported_cli' };
+  const tryAgentsViewFallback = (
+    fallbackError: 'unsupported_cli' | 'transcript_missing' | 'parse_error',
+  ): { parsed: InsightParseResult; kind: string } | { error: 'unsupported_cli' | 'transcript_missing' | 'parse_error' } => {
+    const av = parseAgentsViewInsight(q, readerOpts);
+    return av ? { parsed: av, kind: 'agentsview' } : { error: fallbackError };
+  };
+  if (q.cliId && !SUPPORTED_CLI_IDS.has(q.cliId)) return tryAgentsViewFallback('unsupported_cli');
   const resolved = resolution ? resolution.resolved : resolveSessionTranscriptPath(q);
-  if (!resolved) return { error: 'transcript_missing' };
-  if (!isSupportedTranscriptKind(resolved.kind)) return { error: 'unsupported_cli' };
-  if (!existsSync(resolved.path)) return { error: 'transcript_missing' };
+  if (!resolved) return tryAgentsViewFallback('transcript_missing');
+  if (!isSupportedTranscriptKind(resolved.kind)) return tryAgentsViewFallback('unsupported_cli');
+  if (!existsSync(resolved.path)) return tryAgentsViewFallback('transcript_missing');
   try {
     const parsed = parseForKind(resolved.kind, resolved.path, {
       ...readerOpts,
       ...(resolved.writableTreeRoot ? { writableTreeRoot: resolved.writableTreeRoot } : {}),
     });
-    if (!parsed) return { error: 'unsupported_cli' };
+    if (!parsed) return tryAgentsViewFallback('unsupported_cli');
     return { parsed, kind: resolved.kind };
   } catch {
     return { error: 'parse_error' };
@@ -1176,19 +1183,35 @@ export function buildSafeInsightConversation(
 export function buildSafeInsightReport(q: InsightReportQuery, opts: BuildInsightReportOptions = {}): SafeInsightReport {
   const detail = opts.detail ?? 'summary';
   const parsedAt = (opts.now?.() ?? new Date()).toISOString();
-  if (q.cliId && !SUPPORTED_CLI_IDS.has(q.cliId)) return unsupported(q, detail, parsedAt, 'unsupported_cli');
-  const resolved = resolveSessionTranscriptPath(q);
-  if (!resolved) return unsupported(q, detail, parsedAt, 'transcript_missing');
-  if (!isSupportedTranscriptKind(resolved.kind)) return unsupported(q, detail, parsedAt, 'unsupported_cli');
-  if (!existsSync(resolved.path)) return unsupported(q, detail, parsedAt, 'transcript_missing');
+  let parsed: InsightParseResult | undefined;
+  let resolved: ResolvedTranscriptPath | null = null;
+  let fallbackError: 'unsupported_cli' | 'transcript_missing' | 'parse_error' = 'transcript_missing';
 
-  let parsed: InsightParseResult;
-  try {
-    const maybe = cachedParseForKind(resolved.kind, resolved.path, resolved.writableTreeRoot);
-    if (!maybe) return unsupported(q, detail, parsedAt, 'unsupported_cli');
-    parsed = maybe;
-  } catch {
-    return unsupported(q, detail, parsedAt, 'parse_error');
+  if (q.cliId && !SUPPORTED_CLI_IDS.has(q.cliId)) {
+    fallbackError = 'unsupported_cli';
+  } else {
+    resolved = resolveSessionTranscriptPath(q);
+    if (!resolved) {
+      fallbackError = 'transcript_missing';
+    } else if (!isSupportedTranscriptKind(resolved.kind)) {
+      fallbackError = 'unsupported_cli';
+    } else if (!existsSync(resolved.path)) {
+      fallbackError = 'transcript_missing';
+    } else {
+      try {
+        const maybe = cachedParseForKind(resolved.kind, resolved.path, resolved.writableTreeRoot);
+        if (maybe) parsed = maybe;
+        else fallbackError = 'unsupported_cli';
+      } catch {
+        return unsupported(q, detail, parsedAt, 'parse_error');
+      }
+    }
+  }
+
+  if (!parsed) {
+    const avParsed = parseAgentsViewInsight(q);
+    if (!avParsed) return unsupported(q, detail, parsedAt, fallbackError);
+    parsed = avParsed;
   }
 
   const slowThresholdMs = opts.slowThresholdMs ?? DEFAULT_SLOW_THRESHOLD_MS;
@@ -1238,10 +1261,10 @@ export function buildSafeInsightReport(q: InsightReportQuery, opts: BuildInsight
     // Delegated sub-agents (Claude only) — one extra file parse each, so detail-mode only.
     // Route through the shared parse cache so repeated detail fetches don't re-read
     // unchanged sub-agent transcripts.
-    if (resolved.kind === 'claude') {
+    if (resolved?.kind === 'claude') {
       const lanes = buildSubagentLanes(
         resolved.path,
-        p => cachedParseForKind('claude', p, resolved.writableTreeRoot),
+        p => cachedParseForKind('claude', p, resolved!.writableTreeRoot),
         { writableTreeRoot: resolved.writableTreeRoot },
       );
       if (lanes.length) report.subagents = lanes;

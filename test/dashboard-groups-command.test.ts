@@ -139,6 +139,28 @@ describe('handleDashboardGroups (command path)', () => {
     expect(topicCalls[0][1]).toContain('oops');
   });
 
+  it.each([
+    { label: 'error-shaped body', body: { ok: false, error: 'db_down' }, reason: 'db_down' },
+    { label: 'null chat', body: { chats: [null], bots: [] }, reason: 'invalid_response' },
+    { label: 'null memberBots', body: { chats: [{ chatId: 'oc_bad', memberBots: null }], bots: [] }, reason: 'invalid_response' },
+  ])('200 $label → topic list_failed and no DM', async ({ body, reason }) => {
+    const deps = makeDeps();
+    const dm = captureDM();
+    const createClient = vi.fn(() => ({
+      request: async () => ({ status: 200, body, raw: '' }),
+    } as any));
+
+    await handleDashboardGroups(
+      makeMessage(), '', 'om_root', 'oc_test', deps, LARK_APP_ID, OWNER,
+      { createClient, sendUserMessage: dm.sendUserMessage, locale: 'zh' },
+    );
+
+    expect(dm.calls.length).toBe(0);
+    const topicCalls = (deps.sessionReply as any).mock.calls;
+    expect(topicCalls.length).toBe(1);
+    expect(topicCalls[0][1]).toContain(reason);
+  });
+
   it('DM send failure → topic dm_failed with reason', async () => {
     const deps = makeDeps();
     const createClient = vi.fn(() => ({
