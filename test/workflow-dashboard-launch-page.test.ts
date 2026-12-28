@@ -34,16 +34,21 @@ const FLEET = [...BOTS, { larkAppId: REVIEW, larkAppSecret: 's-rv', name: 'revie
 const ONLINE = [MAIN, DOC, REVIEW, STEWARD, PI];
 
 let base: string;
-beforeEach(() => { base = mkdtempSync(join(tmpdir(), 'wfd-launch-page-')); });
+let otherBase: string;
+beforeEach(() => {
+  base = mkdtempSync(join(tmpdir(), 'wfd-launch-page-'));
+  otherBase = mkdtempSync(join(tmpdir(), 'wfd-launch-page-other-'));
+});
 afterEach(() => {
   vi.unstubAllGlobals();
   rmSync(base, { recursive: true, force: true });
+  rmSync(otherBase, { recursive: true, force: true });
 });
 
-function setup() {
-  const launch = fakeLaunch(base);
+function setup(baseDir: string = base) {
+  const launch = fakeLaunch(baseDir);
   launch.setOnline(ONLINE);
-  const h = makeService(base, { loadBots: () => FLEET, launch: launch.deps });
+  const h = makeService(baseDir, { loadBots: () => FLEET, launch: launch.deps });
   h.setOnline(ONLINE);
   return { h, launch };
 }
@@ -111,7 +116,7 @@ describe('拉群进度的状态（真实视图）', () => {
     expect(launchStepRows(running.launch!).find((row) => row.status === 'running')?.key).toBe('root');
     expect(launchControls(running, true)).toEqual({ canContinue: false, canAbandon: false, needsReconfirm: false, canSwapBots: false, canResendRoot: false, canResendSummary: false });
 
-    const { h: h2 } = setup();
+    const { h: h2 } = setup(otherBase);
     const other = await confirmed(h2);
     await h2.service.launch(other, OWNER, {});
     const started = await settled(h2, other);
