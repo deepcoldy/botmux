@@ -84,11 +84,21 @@ describe('vc meeting runtime store', () => {
       listenerChatId: 'oc_one',
       listenerChatCreatedForMeeting: true,
       listenerChatProvisioningPending: true,
+      listenerChatProvisioningPlan: {
+        userOpenIds: ['ou_inviter', 'ou_owner'],
+        transferOwnerTo: 'ou_inviter',
+        notifyOwnerOpenId: 'ou_inviter',
+      },
     };
     recordVcMeetingRuntimeSession(dir, input, 2000);
     expect(listVcMeetingRuntimeSessions(dir, 'cli_listener', 2001)[0]).toMatchObject({
       listenerChatCreatedForMeeting: true,
       listenerChatProvisioningPending: true,
+      listenerChatProvisioningPlan: {
+        userOpenIds: ['ou_inviter', 'ou_owner'],
+        transferOwnerTo: 'ou_inviter',
+        notifyOwnerOpenId: 'ou_inviter',
+      },
     });
 
     recordVcMeetingRuntimeSession(dir, { ...input, listenerChatProvisioningPending: false }, 2002);

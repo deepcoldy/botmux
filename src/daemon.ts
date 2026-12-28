@@ -3284,6 +3284,7 @@ type VcMeetingDaemonSession = {
   listenerChatCreatedForMeeting?: boolean;
   /** Dedicated meeting chat needs member/owner reconciliation on retry. */
   listenerChatProvisioningPending?: boolean;
+  listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
   inviterMembershipPromise?: Promise<void>;
   /** True after this listener bot's own participant_left event. Generic
    * activity must not infer presence again; only an explicit own join or a
@@ -17565,6 +17566,9 @@ function persistVcMeetingRuntimeSession(session: VcMeetingDaemonSession, cfg: Vc
     inviterManagers: session.inviterManagers,
     listenerChatCreatedForMeeting: session.listenerChatCreatedForMeeting,
     listenerChatProvisioningPending: session.listenerChatProvisioningPending === true,
+    ...(session.listenerChatProvisioningPlan
+      ? { listenerChatProvisioningPlan: session.listenerChatProvisioningPlan }
+      : {}),
     ...(session.consumerMode ? { consumerMode: session.consumerMode } : {}),
     ...(vcMeetingSessionUsesProfileMembers(session, cfg)
       ? { selectedAgents: session.selectedAgents }
@@ -17713,7 +17717,9 @@ function restoreVcMeetingRuntimeSessionRecord(
     && record.consumerMode === 'agent'
     && record.selectedAgentAppId === preparation.agentAppId;
   session.joined = record.listenerPresenceStale !== true;
-  session.monitoringStarted = true;
+  // Pending chat provisioning must run through ensure() again even though the
+  // runtime record otherwise represents an already-started monitoring session.
+  session.monitoringStarted = record.listenerChatProvisioningPending !== true;
   session.listenerPresenceStale = record.listenerPresenceStale === true;
   session.listenerPresenceChangedAtMs = record.listenerPresenceChangedAtMs;
   session.listenerPresenceGeneration = record.listenerPresenceGeneration;
@@ -17722,6 +17728,7 @@ function restoreVcMeetingRuntimeSessionRecord(
   session.inviterManagers = record.inviterManagers;
   session.listenerChatCreatedForMeeting = record.listenerChatCreatedForMeeting;
   session.listenerChatProvisioningPending = record.listenerChatProvisioningPending === true;
+  session.listenerChatProvisioningPlan = record.listenerChatProvisioningPlan;
   session.listenerChatId = record.listenerChatId;
   session.state.notificationChatId = record.listenerChatId;
   if (record.attentionTargetOpenId) session.state.attentionTargetOpenId = record.attentionTargetOpenId;
@@ -18670,7 +18677,19 @@ async function reconcileVcMeetingListenerChatProvisioning(
 ): Promise<void> {
   const members = await listChatMemberDisplays(larkAppId, chatId);
   const memberIds = new Set(members.map(member => member.openId));
-  const missingUserIds = targets.userOpenIds.filter(id => !memberIds.has(id));
+
+  // Recheck the veto after the asynchronous member read and before any write.
+  const allowedUserOpenIds = targets.userOpenIds
+    .map(openId => vcMeetingUnblockedOpenId(larkAppId, openId))
+    .filter((openId): openId is string => Boolean(openId));
+  const ownerId = targets.transferOwnerTo
+    ? vcMeetingUnblockedOpenId(larkAppId, targets.transferOwnerTo)
+    : undefined;
+  if (targets.transferOwnerTo && !ownerId) {
+    throw new Error('listener group owner target is blocked or unavailable');
+  }
+
+  const missingUserIds = allowedUserOpenIds.filter(id => !memberIds.has(id));
   if (missingUserIds.length > 0) {
     const added = await addUsersToChatByOpenId(larkAppId, chatId, missingUserIds);
     const invalidUserIds = missingUserIds.filter(id => added.invalidUserIds.includes(id));
@@ -18679,11 +18698,28 @@ async function reconcileVcMeetingListenerChatProvisioning(
     }
   }
 
-  const ownerId = targets.transferOwnerTo;
+  // Acceptance from the invite API is not proof of membership. Read back and
+  // verify before treating provisioning as complete.
+  const verifiedMembers = await listChatMemberDisplays(larkAppId, chatId);
+  const verifiedMemberIds = new Set(verifiedMembers.map(member => member.openId));
+  const missingAfterReadback = allowedUserOpenIds.filter(id => !verifiedMemberIds.has(id));
+  if (missingAfterReadback.length > 0) {
+    throw new Error(`listener group members were not verified (${missingAfterReadback.join(', ')})`);
+  }
+
   if (ownerId) {
+    // Recheck the veto after the asynchronous member read/add window.
+    const recheckedOwnerId = vcMeetingUnblockedOpenId(larkAppId, ownerId);
+    if (!recheckedOwnerId) {
+      throw new Error('listener group owner target became blocked');
+    }
     const currentOwner = await getChatOwner(larkAppId, chatId);
-    if (currentOwner !== ownerId) {
-      const transferred = await transferGroupOwner({ creatorLarkAppId: larkAppId, chatId, ownerId });
+    if (currentOwner !== recheckedOwnerId) {
+      const transferred = await transferGroupOwner({
+        creatorLarkAppId: larkAppId,
+        chatId,
+        ownerId: recheckedOwnerId,
+      });
       if (!transferred.ownerTransferredTo) {
         throw new Error(`listener group owner transfer failed: ${transferred.transferError ?? 'unknown error'}`);
       }
@@ -18709,12 +18745,25 @@ async function ensureVcMeetingListenerChat(
     // chats must never gain members or have ownership changed by this path.
     if (session.listenerChatCreatedForMeeting === true
       && session.listenerChatProvisioningPending === true) {
-      await reconcileVcMeetingListenerChatProvisioning(larkAppId, existing, targets, session, cfg);
+      if (!session.listenerChatProvisioningPlan) {
+        throw new Error('listener group provisioning plan is missing');
+      }
+      await reconcileVcMeetingListenerChatProvisioning(
+        larkAppId,
+        existing,
+        session.listenerChatProvisioningPlan,
+        session,
+        cfg,
+      );
     }
     return existing;
   }
   const rawName = `会议监听-${meeting.topic?.trim() || meeting.meetingNo || meeting.id.slice(-8)}`;
   const name = rawName.length > 60 ? rawName.slice(0, 60) : rawName;
+  // Persist the intended plan before the first Lark write whose result may be
+  // unknown (chat creation, member invite, or owner transfer).
+  session.listenerChatProvisioningPending = true;
+  session.listenerChatProvisioningPlan = targets;
   const result = await createGroupWithBots({
     creatorLarkAppId: larkAppId,
     larkAppIds: [],

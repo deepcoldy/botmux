@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import { parseVcMeetingPushEvent, VC_BOT_MEETING_INVITED_EVENT } from '../src/vc-agent/push-source.js';
-import { listChatMemberDisplays } from '../src/services/groups-store.js';
+import { listChatMemberDisplays, addUsersToChatByOpenId } from '../src/services/groups-store.js';
 
 const sentMessages = vi.hoisted(() => [] as Array<{ receiveId: string; msgType: string; content: string; uuid?: string }>);
 const patchedMessages = vi.hoisted(() => [] as Array<{ messageId: string; content: string }>);
@@ -2864,6 +2864,145 @@ describe('VC meeting daemon session lifecycle', () => {
     expect(transferGroupOwnerCalls).toHaveLength(1);
     expect(chatOwnerState.owner).toBe('ou_inviter');
     expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(true);
+  });
+
+  it('parses host_open_id across nested, flat, snake and camelCase shapes', () => {
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ host_user: { user_name: 'Host' }, host: { open_id: 'ou_host_flat' } }, 'ou_host_flat'],
+      [{ host_user_id: 'ou_host_id' }, 'ou_host_id'],
+      [{ host_user: { openId: 'ou_host_camel' } }, 'ou_host_camel'],
+      [{ host_user: { id: { open_id: 'ou_host_nested' } } }, 'ou_host_nested'],
+    ];
+    for (const [meeting, expected] of cases) {
+      const ctx = parseVcMeetingPushEvent({
+        larkAppId: APP_ID,
+        kind: 'meeting_invited',
+        eventType: VC_BOT_MEETING_INVITED_EVENT,
+        data: { event: { meeting: { id: 'm_host_shape', ...meeting } } },
+      });
+      expect(ctx.meeting.hostOpenId).toBe(expected);
+    }
+  });
+
+  it('restores the pending provisioning plan and reconciles after restart without inviter data', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerChatPolicy: { invitees: ['inviter'], ownerMode: 'inviter' },
+      },
+    });
+    recordVcMeetingRuntimeSession(config.session.dataDir, {
+      larkAppId: APP_ID,
+      meeting: { id: 'm_joined_979797979', meetingNo: '979797979', topic: 'Restart pending' },
+      listenerChatId: 'oc_restart_pending',
+      listenerChatCreatedForMeeting: true,
+      listenerChatProvisioningPending: true,
+      listenerChatProvisioningPlan: {
+        userOpenIds: ['ou_inviter', TARGET_OPEN_ID],
+        transferOwnerTo: 'ou_inviter',
+        notifyOwnerOpenId: 'ou_inviter',
+      },
+      selectedAgents: [],
+    }, Date.now());
+    __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+
+    await __vcMeetingAgentTest.handlePush({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      eventId: 'evt_restart_pending',
+      meeting: { id: 'm_joined_979797979', meetingNo: '979797979', topic: 'Restart pending' },
+    });
+
+    expect(groupCreateCalls).toHaveLength(0);
+    expect(transferGroupOwnerCalls).toHaveLength(1);
+    expect(chatOwnerState.owner).toBe('ou_inviter');
+    expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(true);
+  });
+
+  it('rechecks blocklist before retry writes and skips the blocked owner', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerChatPolicy: { invitees: ['inviter', 'bot_owner'], ownerMode: 'inviter' },
+      },
+    });
+    const invite = () => __vcMeetingAgentTest.handlePush(parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event_id: `evt_block_race_${Date.now()}_${groupCreateCalls.length}`,
+        meeting: { id: 'm_joined_989898989', meeting_no: '989898989', topic: 'Block race' },
+        inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+        invite_time: String(Date.now()),
+      },
+    }));
+
+    groupCreateTransferFailures.count = 1;
+    await invite();
+    vi.mocked(listChatMemberDisplays).mockImplementationOnce(async () => {
+      getBot(APP_ID).resolvedBlockedUsers = ['ou_inviter'];
+      return [];
+    });
+
+    await invite();
+    expect(transferGroupOwnerCalls).toHaveLength(0);
+    expect(inviterAdds).not.toContain('ou_inviter');
+    expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(false);
+    getBot(APP_ID).resolvedBlockedUsers = [];
+  });
+
+  it('does not clear provisioning pending when accepted invites do not appear in readback', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      name: 'Meeting Bot',
+      cliId: 'claude-code',
+      workingDir: process.cwd(),
+      allowedUsers: [TARGET_OPEN_ID],
+      vcMeetingAgent: {
+        enabled: true,
+        larkCliProfile: APP_ID,
+        attentionTargetOpenId: TARGET_OPEN_ID,
+        listenerChatPolicy: { invitees: ['inviter', 'bot_owner'], ownerMode: 'inviter' },
+      },
+    });
+    const invite = () => __vcMeetingAgentTest.handlePush(parseVcMeetingPushEvent({
+      larkAppId: APP_ID,
+      kind: 'meeting_invited',
+      eventType: VC_BOT_MEETING_INVITED_EVENT,
+      data: {
+        event_id: `evt_readback_${Date.now()}_${groupCreateCalls.length}`,
+        meeting: { id: 'm_joined_999999999', meeting_no: '999999999', topic: 'Readback race' },
+        inviter: { id: { open_id: 'ou_inviter' }, user_type: 1 },
+        invite_time: String(Date.now()),
+      },
+    }));
+
+    groupCreateTransferFailures.count = 1;
+    await invite();
+    vi.mocked(addUsersToChatByOpenId).mockImplementationOnce(async () => ({ invalidUserIds: [] }));
+
+    await invite();
+    expect(transferGroupOwnerCalls).toHaveLength(0);
+    expect(sentMessages.some(message => message.content.includes('会议监听已开始'))).toBe(false);
   });
 
   it('does not reconcile a configured fixed listener chat', async () => {

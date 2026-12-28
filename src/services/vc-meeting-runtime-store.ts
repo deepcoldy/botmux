@@ -1,4 +1,5 @@
 import { normalizeVcMeetingListenerPolicy, resolveVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './vc-meeting-listener-policy.js';
+import type { VcMeetingListenerChatTargets } from './vc-meeting-listener-chat-policy.js';
 import { isVcMeetingInviterGrant, type VcMeetingInviterGrant } from './vc-meeting-inviter-policy.js';
 import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -89,6 +90,7 @@ export interface VcMeetingRuntimeSessionRecord {
   inviterManagers?: VcMeetingInviterGrant[];
   listenerChatCreatedForMeeting?: boolean;
   listenerChatProvisioningPending?: boolean;
+  listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
   consumerMode?: 'pending' | 'listenOnly' | 'agent';
   selectedAgents: VcMeetingRuntimeSelectedAgent[];
   /** @deprecated Derived only when selectedAgents contains exactly one entry. */
@@ -539,6 +541,17 @@ function isCanonicalStoredIdList(value: unknown): value is string[] {
     && normalized.every((id, index) => id === value[index]);
 }
 
+function isValidProvisioningPlan(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const plan = value as Record<string, unknown>;
+  if (!Array.isArray(plan.userOpenIds)
+    || plan.userOpenIds.some(id => typeof id !== 'string' || !id.trim())) return false;
+  for (const key of ['transferOwnerTo', 'notifyOwnerOpenId'] as const) {
+    if (plan[key] !== undefined && (typeof plan[key] !== 'string' || !plan[key].trim())) return false;
+  }
+  return true;
+}
+
 function hasValidCurrentOptionalFields(r: Record<string, unknown>): boolean {
   if (hasOwnField(r, 'consumerMode')
     && r.consumerMode !== 'pending'
@@ -578,6 +591,7 @@ function hasValidCurrentOptionalFields(r: Record<string, unknown>): boolean {
     || !r.inviterManagers.every(isVcMeetingInviterGrant))) return false;
   if (hasOwnField(r, 'listenerChatCreatedForMeeting') && typeof r.listenerChatCreatedForMeeting !== 'boolean') return false;
   if (hasOwnField(r, 'listenerChatProvisioningPending') && typeof r.listenerChatProvisioningPending !== 'boolean') return false;
+  if (hasOwnField(r, 'listenerChatProvisioningPlan') && !isValidProvisioningPlan(r.listenerChatProvisioningPlan)) return false;
   for (const key of ['temporaryInstructionOpenIds', 'temporaryInstructionUnionIds'] as const) {
     if (hasOwnField(r, key) && !isCanonicalStoredIdList(r[key])) return false;
   }
@@ -651,6 +665,18 @@ function normalizeRecord(value: unknown): VcMeetingRuntimeSessionRecord | undefi
     ...(r.listenerChatCreatedForMeeting === true ? { listenerChatCreatedForMeeting: true } : {}),
     ...(typeof r.listenerChatProvisioningPending === 'boolean'
       ? { listenerChatProvisioningPending: r.listenerChatProvisioningPending }
+      : {}),
+    ...(isValidProvisioningPlan(r.listenerChatProvisioningPlan)
+      ? (() => {
+          const plan = r.listenerChatProvisioningPlan as VcMeetingListenerChatTargets;
+          return {
+            listenerChatProvisioningPlan: {
+              userOpenIds: [...plan.userOpenIds],
+              ...(typeof plan.transferOwnerTo === 'string' ? { transferOwnerTo: plan.transferOwnerTo } : {}),
+              ...(typeof plan.notifyOwnerOpenId === 'string' ? { notifyOwnerOpenId: plan.notifyOwnerOpenId } : {}),
+            },
+          };
+        })()
       : {}),
     ...(typeof r.attentionTargetOpenId === 'string' && r.attentionTargetOpenId.trim()
       ? { attentionTargetOpenId: r.attentionTargetOpenId.trim() }
@@ -885,6 +911,7 @@ export function recordVcMeetingRuntimeSession(
     inviterManagers?: VcMeetingInviterGrant[];
     listenerChatCreatedForMeeting?: boolean;
     listenerChatProvisioningPending?: boolean;
+  listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
     consumerMode?: 'pending' | 'listenOnly' | 'agent';
     selectedAgents?: VcMeetingRuntimeSelectedAgent[];
     /** @deprecated Use selectedAgents. Accepted for the P0 daemon writer. */
@@ -957,6 +984,11 @@ export function recordVcMeetingRuntimeSession(
         ? { listenerChatProvisioningPending: input.listenerChatProvisioningPending }
         : (prior?.listenerChatProvisioningPending !== undefined
           ? { listenerChatProvisioningPending: prior.listenerChatProvisioningPending }
+          : {})),
+      ...(input.listenerChatProvisioningPlan !== undefined
+        ? { listenerChatProvisioningPlan: input.listenerChatProvisioningPlan }
+        : (prior?.listenerChatProvisioningPlan !== undefined
+          ? { listenerChatProvisioningPlan: prior.listenerChatProvisioningPlan }
           : {})),
       ...(input.attentionTargetOpenId ? { attentionTargetOpenId: input.attentionTargetOpenId } : {}),
       ...(input.consumerMode ? { consumerMode: input.consumerMode } : {}),
