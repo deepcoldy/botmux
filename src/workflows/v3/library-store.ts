@@ -7,9 +7,18 @@
  * are immutable, content-addressed, and installed without replacement.
  */
 
-import { constants as fsConstants, promises as fs, readFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  promises as fs,
+  readSync,
+  realpathSync,
+} from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 
 import { atomicWriteFile } from '../../utils/atomic-write.js';
 import {
@@ -39,6 +48,15 @@ import {
 const LIBRARY_DIR = 'workflow-library';
 const METADATA_FILE = 'metadata.json';
 const REVISIONS_DIR = 'revisions';
+const READ_CHUNK_BYTES = 64 * 1024;
+
+export const MAX_SAVED_WORKFLOW_METADATA_BYTES = 256 * 1024;
+export const MAX_SAVED_WORKFLOW_REVISION_BYTES = 4 * 1024 * 1024;
+
+const DANGEROUS_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ALLOWED_STORED_REVISION_KEYS = new Set([
+  'contentHash', 'payload', 'revisionId', 'schemaVersion',
+]);
 
 export class SavedWorkflowNotFoundError extends Error {
   constructor(public readonly workflowId: string) {
@@ -119,8 +137,424 @@ export interface SavedWorkflowListResult {
 }
 
 export function workflowLibraryRoot(dataDir: string): string {
-  if (!dataDir) throw new Error('dataDir is required');
+  if (typeof dataDir !== 'string' || dataDir.trim() === '') {
+    throw new Error('dataDir is required');
+  }
+  if (dataDir.includes('\0')) {
+    throw new Error('Invalid dataDir: contains NUL byte');
+  }
   return join(dataDir, LIBRARY_DIR);
+}
+
+function isWithinRealRoot(realRoot: string, candidateRealPath: string): boolean {
+  if (candidateRealPath === realRoot) return true;
+  const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
+  return candidateRealPath.startsWith(prefix);
+}
+
+interface SafeManagedPathOptions {
+  leafFile?: string;
+  allowMissing?: boolean;
+  allowMissingLeaf?: boolean;
+}
+
+/**
+ * Validate only managed path segments underneath `dataDir` (`workflow-library`,
+ * `<workflowId>`, `revisions`, and optional leaf file). Ancestors of `dataDir`
+ * itself are intentionally never rejected (e.g. macOS `/var -> /private/var`),
+ * while every managed segment is lstat-checked against symlinks and non-expected
+ * file types and bounded inside `realpath(dataDir)`.
+ */
+async function assertSafeManagedPath(
+  dataDir: string,
+  dirSegments: readonly string[],
+  options: SafeManagedPathOptions = {},
+): Promise<{ exists: boolean }> {
+  workflowLibraryRoot(dataDir);
+  let realDataDir: string;
+  try {
+    realDataDir = await fs.realpath(dataDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT' && options.allowMissing) {
+      return { exists: false };
+    }
+    throw err;
+  }
+
+  let current = dataDir;
+  for (const segment of dirSegments) {
+    current = join(current, segment);
+    let stat;
+    try {
+      stat = await fs.lstat(current);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' && options.allowMissing) return { exists: false };
+      if (code === 'ENOTDIR') {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow path '${segment}' has unsafe directory topology`,
+        );
+      }
+      throw err;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow path '${segment}' has unsafe directory topology`,
+      );
+    }
+  }
+
+  const realDir = await fs.realpath(current);
+  if (!isWithinRealRoot(realDataDir, realDir)) {
+    throw new SavedWorkflowConflictError('Saved Workflow directory escapes dataDir');
+  }
+
+  if (options.leafFile !== undefined) {
+    const leafPath = join(current, options.leafFile);
+    try {
+      const leafStat = await fs.lstat(leafPath);
+      if (leafStat.isSymbolicLink() || !leafStat.isFile()) {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow file '${options.leafFile}' has unsafe file topology`,
+        );
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        if (options.allowMissing || options.allowMissingLeaf) return { exists: false };
+        throw err;
+      }
+      if (code === 'ENOTDIR') {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow file '${options.leafFile}' has unsafe file topology`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  return { exists: true };
+}
+
+function assertSafeManagedPathSync(
+  dataDir: string,
+  dirSegments: readonly string[],
+  options: SafeManagedPathOptions = {},
+): { exists: boolean } {
+  workflowLibraryRoot(dataDir);
+  let realDataDir: string;
+  try {
+    realDataDir = realpathSync(dataDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT' && options.allowMissing) {
+      return { exists: false };
+    }
+    throw err;
+  }
+
+  let current = dataDir;
+  for (const segment of dirSegments) {
+    current = join(current, segment);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' && options.allowMissing) return { exists: false };
+      if (code === 'ENOTDIR') {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow path '${segment}' has unsafe directory topology`,
+        );
+      }
+      throw err;
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow path '${segment}' has unsafe directory topology`,
+      );
+    }
+  }
+
+  const realDir = realpathSync(current);
+  if (!isWithinRealRoot(realDataDir, realDir)) {
+    throw new SavedWorkflowConflictError('Saved Workflow directory escapes dataDir');
+  }
+
+  if (options.leafFile !== undefined) {
+    const leafPath = join(current, options.leafFile);
+    try {
+      const leafStat = lstatSync(leafPath);
+      if (leafStat.isSymbolicLink() || !leafStat.isFile()) {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow file '${options.leafFile}' has unsafe file topology`,
+        );
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        if (options.allowMissing || options.allowMissingLeaf) return { exists: false };
+        throw err;
+      }
+      if (code === 'ENOTDIR') {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow file '${options.leafFile}' has unsafe file topology`,
+        );
+      }
+      throw err;
+    }
+  }
+
+  return { exists: true };
+}
+
+function safeReadOpenFlags(): number {
+  const noFollow = process.platform === 'win32' ? 0 : (fsConstants.O_NOFOLLOW ?? 0);
+  const nonBlock = process.platform === 'win32' ? 0 : (fsConstants.O_NONBLOCK ?? 0);
+  return fsConstants.O_RDONLY | noFollow | nonBlock;
+}
+
+function isUnsafeOpenTopologyCode(code: string | undefined): boolean {
+  return code === 'ELOOP' || code === 'ENXIO' || code === 'EISDIR' || code === 'ENOTDIR';
+}
+
+async function readHandleBounded(
+  handle: fs.FileHandle,
+  maxBytes: number,
+  expectedSize: number,
+  label: string,
+): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const limit = maxBytes + 1;
+  const initialChunk = Math.min(READ_CHUNK_BYTES, Math.max(expectedSize + 1, 4096));
+  while (total < limit) {
+    const toRead = Math.min(chunks.length === 0 ? initialChunk : READ_CHUNK_BYTES, limit - total);
+    const buf = Buffer.allocUnsafe(toRead);
+    const { bytesRead } = await handle.read(buf, 0, toRead, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow ${label} exceeds maximum size of ${maxBytes} bytes`,
+      );
+    }
+    chunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+function readFdBoundedSync(
+  fd: number,
+  maxBytes: number,
+  expectedSize: number,
+  label: string,
+): string {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const limit = maxBytes + 1;
+  const initialChunk = Math.min(READ_CHUNK_BYTES, Math.max(expectedSize + 1, 4096));
+  while (total < limit) {
+    const toRead = Math.min(chunks.length === 0 ? initialChunk : READ_CHUNK_BYTES, limit - total);
+    const buf = Buffer.allocUnsafe(toRead);
+    const bytesRead = readSync(fd, buf, 0, toRead, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > maxBytes) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow ${label} exceeds maximum size of ${maxBytes} bytes`,
+      );
+    }
+    chunks.push(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+  }
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+async function readBoundedRegularFile(
+  path: string,
+  maxBytes: number,
+  label: string,
+  notFoundError: () => Error,
+): Promise<string> {
+  let before;
+  try {
+    before = await fs.lstat(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') throw notFoundError();
+    if (code === 'ENOTDIR') {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe file topology`);
+    }
+    throw err;
+  }
+  if (!before.isFile() || before.isSymbolicLink()) {
+    throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe file topology`);
+  }
+  if (before.size > maxBytes) {
+    throw new SavedWorkflowConflictError(
+      `Saved Workflow ${label} exceeds maximum size of ${maxBytes} bytes`,
+    );
+  }
+
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(path, safeReadOpenFlags());
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') throw notFoundError();
+    if (isUnsafeOpenTopologyCode(code)) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe file topology`);
+    }
+    throw err;
+  }
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} changed or is not a regular file`);
+    }
+    if (opened.size > maxBytes) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow ${label} exceeds maximum size of ${maxBytes} bytes`,
+      );
+    }
+    return await readHandleBounded(handle, maxBytes, opened.size, label);
+  } finally {
+    await handle.close();
+  }
+}
+
+function readBoundedRegularFileSync(
+  path: string,
+  maxBytes: number,
+  label: string,
+  notFoundError: () => Error,
+): string {
+  let before;
+  try {
+    before = lstatSync(path);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') throw notFoundError();
+    if (code === 'ENOTDIR') {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe file topology`);
+    }
+    throw err;
+  }
+  if (!before.isFile() || before.isSymbolicLink()) {
+    throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe file topology`);
+  }
+  if (before.size > maxBytes) {
+    throw new SavedWorkflowConflictError(
+      `Saved Workflow ${label} exceeds maximum size of ${maxBytes} bytes`,
+    );
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(path, safeReadOpenFlags());
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') throw notFoundError();
+    if (isUnsafeOpenTopologyCode(code)) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe file topology`);
+    }
+    throw err;
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} changed or is not a regular file`);
+    }
+    if (opened.size > maxBytes) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow ${label} exceeds maximum size of ${maxBytes} bytes`,
+      );
+    }
+    return readFdBoundedSync(fd, maxBytes, opened.size, label);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function parseSafeJson(raw: string, label: string): unknown {
+  return JSON.parse(raw, (key, value) => {
+    if (DANGEROUS_OBJECT_KEYS.has(key)) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow ${label} contains forbidden key ${JSON.stringify(key)}`,
+      );
+    }
+    return value;
+  });
+}
+
+function assertNoDangerousKeys(
+  value: unknown,
+  label: string,
+  seen: Set<object> = new Set(),
+): void {
+  if (typeof value !== 'object' || value === null) return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      assertNoDangerousKeys(item, label, seen);
+    }
+    return;
+  }
+  for (const key of Object.getOwnPropertyNames(value)) {
+    if (DANGEROUS_OBJECT_KEYS.has(key)) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow ${label} contains forbidden key ${JSON.stringify(key)}`,
+      );
+    }
+    assertNoDangerousKeys((value as Record<string, unknown>)[key], label, seen);
+  }
+}
+
+function assertAllowedStoredRevisionTopLevelKeys(raw: unknown, label: string): void {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return;
+  for (const key of Object.keys(raw)) {
+    if (!ALLOWED_STORED_REVISION_KEYS.has(key)) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow ${label} has unsupported top-level field ${JSON.stringify(key)}`,
+      );
+    }
+  }
+}
+
+function assertValidDate(value: Date, label: string): number {
+  if (!(value instanceof Date) || !Number.isFinite(value.getTime())) {
+    throw new SavedWorkflowConflictError(`${label} must be a valid Date`);
+  }
+  return value.getTime();
+}
+
+function resolveCreateTimestamp(now: Date | undefined): string {
+  if (now === undefined) return new Date().toISOString();
+  return new Date(assertValidDate(now, 'now')).toISOString();
+}
+
+function resolveMutationTimestamp(
+  now: Date | undefined,
+  metadata: Pick<SavedWorkflowMetadata, 'workflowId' | 'createdAt' | 'updatedAt'>,
+): string {
+  const createdMs = Date.parse(metadata.createdAt);
+  const updatedMs = Date.parse(metadata.updatedAt);
+  const floorMs = Math.max(
+    Number.isFinite(createdMs) ? createdMs : -Infinity,
+    Number.isFinite(updatedMs) ? updatedMs : -Infinity,
+  );
+  if (now !== undefined) {
+    const explicitMs = assertValidDate(now, 'now');
+    if (Number.isFinite(floorMs) && explicitMs < floorMs) {
+      throw new SavedWorkflowConflictError(
+        `Saved workflow '${metadata.workflowId}' timestamp cannot move backwards`,
+      );
+    }
+    return new Date(explicitMs).toISOString();
+  }
+  const currentMs = Date.now();
+  const effectiveMs = Number.isFinite(floorMs) ? Math.max(currentMs, floorMs) : currentMs;
+  return new Date(effectiveMs).toISOString();
 }
 
 export function savedWorkflowDir(dataDir: string, workflowId: string): string {
@@ -145,13 +579,19 @@ function savedWorkflowMutationLockTarget(dataDir: string, workflowId: string): s
  * exists. Lock order is always stable -> legacy metadata; no new caller takes
  * the reverse order.
  */
-function withExistingSavedWorkflowMutationLock<T>(
+async function withExistingSavedWorkflowMutationLock<T>(
   dataDir: string,
   workflowId: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  return withFileLock(savedWorkflowMutationLockTarget(dataDir, workflowId), () =>
-    withFileLock(savedWorkflowMetadataPath(dataDir, workflowId), fn));
+  assertWorkflowId(workflowId);
+  const rootCheck = await assertSafeManagedPath(dataDir, [LIBRARY_DIR], { allowMissing: true });
+  if (!rootCheck.exists) throw new SavedWorkflowNotFoundError(workflowId);
+  return withFileLock(savedWorkflowMutationLockTarget(dataDir, workflowId), async () => {
+    const dirCheck = await assertSafeManagedPath(dataDir, [LIBRARY_DIR, workflowId], { allowMissing: true });
+    if (!dirCheck.exists) throw new SavedWorkflowNotFoundError(workflowId);
+    return withFileLock(savedWorkflowMetadataPath(dataDir, workflowId), fn);
+  });
 }
 
 export function savedWorkflowRevisionPath(dataDir: string, workflowId: string, revisionId: string): string {
@@ -171,8 +611,19 @@ function assertRevisionId(revisionId: string): void {
   }
 }
 
-function sameOwner(a: SavedWorkflowOwner | undefined, b: SavedWorkflowOwner): boolean {
-  return !!a && a.openId === b.openId && a.larkAppId === b.larkAppId;
+function readOwnNonEmptyString(obj: unknown, key: string): string | undefined {
+  if (typeof obj !== 'object' || obj === null) return undefined;
+  if (!Object.hasOwn(obj, key)) return undefined;
+  const value = (obj as Record<string, unknown>)[key];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function sameOwner(a: SavedWorkflowOwner | undefined, b: SavedWorkflowOwner | undefined): boolean {
+  const aOpenId = readOwnNonEmptyString(a, 'openId');
+  const aAppId = readOwnNonEmptyString(a, 'larkAppId');
+  const bOpenId = readOwnNonEmptyString(b, 'openId');
+  const bAppId = readOwnNonEmptyString(b, 'larkAppId');
+  return aOpenId !== undefined && aAppId !== undefined && aOpenId === bOpenId && aAppId === bAppId;
 }
 
 function assertOwner(metadata: SavedWorkflowMetadata, actor: SavedWorkflowOwner): void {
@@ -217,6 +668,8 @@ function exactLibraryBytes(input: CreateOrRecoverExactSavedWorkflowInput): {
   revisionBytes: string;
   loadedRevision: LoadedSavedWorkflowRevision;
 } {
+  assertNoDangerousKeys(input.expectedMetadata, 'expectedMetadata');
+  assertNoDangerousKeys(input.expectedRevision, 'expectedRevision');
   const metadata = validateSavedWorkflowMetadata(input.expectedMetadata);
   if (canonicalJsonStringify(metadata) !== canonicalJsonStringify(input.expectedMetadata)) {
     throw new SavedWorkflowConflictError('Expected Saved Workflow metadata is not canonical');
@@ -271,7 +724,11 @@ async function assertExactPrivateDirectory(path: string, label: string): Promise
   }
 }
 
-async function readPrivateFileBytes(path: string, label: string): Promise<string> {
+async function readPrivateFileBytes(
+  path: string,
+  label: string,
+  maxBytes: number,
+): Promise<string> {
   let before;
   try {
     before = await fs.lstat(path);
@@ -287,14 +744,35 @@ async function readPrivateFileBytes(path: string, label: string): Promise<string
   ) {
     throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe file topology or permissions`);
   }
-  const noFollow = fsConstants.O_NOFOLLOW ?? 0;
-  const handle = await fs.open(path, fsConstants.O_RDONLY | noFollow);
+  if (before.size > maxBytes) {
+    throw new SavedWorkflowConflictError(
+      `Saved Workflow ${label} exceeds maximum size of ${maxBytes} bytes`,
+    );
+  }
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(path, safeReadOpenFlags());
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} is missing`);
+    }
+    if (isUnsafeOpenTopologyCode(code)) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe file topology or permissions`);
+    }
+    throw error;
+  }
   try {
     const opened = await handle.stat();
     if (opened.dev !== before.dev || opened.ino !== before.ino || !opened.isFile()) {
       throw new SavedWorkflowConflictError(`Saved Workflow ${label} changed while being verified`);
     }
-    const bytes = await handle.readFile({ encoding: 'utf8' });
+    if (opened.size > maxBytes) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow ${label} exceeds maximum size of ${maxBytes} bytes`,
+      );
+    }
+    const bytes = await readHandleBounded(handle, maxBytes, opened.size, label);
     const after = await handle.stat();
     const finalPath = await fs.lstat(path);
     if (
@@ -313,8 +791,13 @@ async function readPrivateFileBytes(path: string, label: string): Promise<string
   }
 }
 
-async function readExactPrivateFile(path: string, expected: string, label: string): Promise<void> {
-  if (await readPrivateFileBytes(path, label) !== expected) {
+async function readExactPrivateFile(
+  path: string,
+  expected: string,
+  label: string,
+  maxBytes: number,
+): Promise<void> {
+  if (await readPrivateFileBytes(path, label, maxBytes) !== expected) {
     throw new SavedWorkflowConflictError(`Saved Workflow ${label} bytes do not match the expected object`);
   }
 }
@@ -324,6 +807,7 @@ async function assertExactSavedWorkflowDirectory(
   expected: ReturnType<typeof exactLibraryBytes>,
 ): Promise<void> {
   const workflowId = expected.metadata.workflowId;
+  await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
   const dir = savedWorkflowDir(dataDir, workflowId);
   const revisionsDir = join(dir, REVISIONS_DIR);
   await assertExactPrivateDirectory(dir, workflowId);
@@ -341,11 +825,13 @@ async function assertExactSavedWorkflowDirectory(
     savedWorkflowMetadataPath(dataDir, workflowId),
     expected.metadataBytes,
     `${workflowId}/${METADATA_FILE}`,
+    MAX_SAVED_WORKFLOW_METADATA_BYTES,
   );
   await readExactPrivateFile(
     savedWorkflowRevisionPath(dataDir, workflowId, expected.revision.revisionId),
     expected.revisionBytes,
     `${workflowId}/${REVISIONS_DIR}/${revisionName}`,
+    MAX_SAVED_WORKFLOW_REVISION_BYTES,
   );
 }
 
@@ -368,9 +854,11 @@ export async function createOrRecoverExactSavedWorkflow(
   const workflowId = expected.metadata.workflowId;
   const root = workflowLibraryRoot(dataDir);
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
   fsyncDirectorySyncPortable(dataDir);
   const lockTarget = savedWorkflowMutationLockTarget(dataDir, workflowId);
   return withFileLock(lockTarget, async () => {
+    await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
     try {
       await assertExactSavedWorkflowDirectory(dataDir, expected);
       // A prior process may have renamed the final directory and crashed
@@ -415,7 +903,15 @@ export async function createOrRecoverExactSavedWorkflow(
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
-      await fs.rename(stage, savedWorkflowDir(dataDir, workflowId));
+      try {
+        await fs.rename(stage, savedWorkflowDir(dataDir, workflowId));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EEXIST' || code === 'ENOTEMPTY' || code === 'ENOTDIR') {
+          throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' already exists incompletely`);
+        }
+        throw error;
+      }
       stageOwned = false;
       fsyncDirectorySyncPortable(root);
       await assertExactSavedWorkflowDirectory(dataDir, expected);
@@ -475,10 +971,11 @@ export async function verifyExactSavedWorkflowOrigin(
     const metadataBytes = await readPrivateFileBytes(
       savedWorkflowMetadataPath(dataDir, workflowId),
       `${workflowId}/${METADATA_FILE}`,
+      MAX_SAVED_WORKFLOW_METADATA_BYTES,
     );
     let metadata: SavedWorkflowMetadata;
     try {
-      metadata = validateSavedWorkflowMetadata(JSON.parse(metadataBytes));
+      metadata = validateSavedWorkflowMetadata(parseSafeJson(metadataBytes, `${workflowId}/${METADATA_FILE}`));
     } catch {
       throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' metadata is invalid`);
     }
@@ -498,18 +995,21 @@ export async function verifyExactSavedWorkflowOrigin(
         throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' has an invalid revision entry`);
       }
       const path = savedWorkflowRevisionPath(dataDir, workflowId, revisionId);
+      const revLabel = `${workflowId}/${REVISIONS_DIR}/${name}`;
       if (name === expectedName) {
         await readExactPrivateFile(
           path,
           expected.revisionBytes,
-          `${workflowId}/${REVISIONS_DIR}/${name}`,
+          revLabel,
+          MAX_SAVED_WORKFLOW_REVISION_BYTES,
         );
         loadedRevisions.push(expected.loadedRevision);
         continue;
       }
-      const bytes = await readPrivateFileBytes(path, `${workflowId}/${REVISIONS_DIR}/${name}`);
+      const bytes = await readPrivateFileBytes(path, revLabel, MAX_SAVED_WORKFLOW_REVISION_BYTES);
       try {
-        const parsed = JSON.parse(bytes) as unknown;
+        const parsed = parseSafeJson(bytes, revLabel);
+        assertAllowedStoredRevisionTopLevelKeys(parsed, revLabel);
         const loaded = loadSavedWorkflowRevision(parsed, { workflowId, revisionId });
         const canonical = isWrittenSavedWorkflowRevisionSchema((parsed as StoredSavedWorkflowRevision).schemaVersion)
           ? buildSavedWorkflowRevision(loaded.payload)
@@ -522,23 +1022,36 @@ export async function verifyExactSavedWorkflowOrigin(
         throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' has an invalid revision`);
       }
     }
+    const minVersion = expected.loadedRevision.payload.humanVersion;
+    if (!Number.isSafeInteger(minVersion) || minVersion < 1) {
+      throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' revision lineage is invalid`);
+    }
     const expectedOwner = canonicalJsonStringify(expected.metadata.owner);
     const versions = new Map<number, StoredSavedWorkflowRevision>();
+    let actualMin = Infinity;
+    let actualMax = -Infinity;
     for (const revision of loadedRevisions) {
-      if (canonicalJsonStringify(revision.payload.createdBy) !== expectedOwner ||
-          versions.has(revision.payload.humanVersion)) {
+      const version = revision.payload.humanVersion;
+      if (
+        !Number.isSafeInteger(version) ||
+        version < 1 ||
+        canonicalJsonStringify(revision.payload.createdBy) !== expectedOwner ||
+        versions.has(version)
+      ) {
         throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' revision lineage is invalid`);
       }
-      versions.set(revision.payload.humanVersion, revision);
+      versions.set(version, revision);
+      if (version < actualMin) actualMin = version;
+      if (version > actualMax) actualMax = version;
     }
-    const minVersion = expected.loadedRevision.payload.humanVersion;
-    const maxVersion = Math.max(...versions.keys());
-    for (let version = minVersion; version <= maxVersion; version++) {
-      if (!versions.has(version)) {
-        throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' revision lineage is incomplete`);
-      }
+    if (
+      versions.size === 0 ||
+      actualMin !== minVersion ||
+      actualMax - minVersion + 1 !== versions.size
+    ) {
+      throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' revision lineage is incomplete`);
     }
-    const latest = versions.get(maxVersion)!;
+    const latest = versions.get(actualMax)!;
     const stableMetadata =
       metadata.workflowId === expected.metadata.workflowId &&
       metadata.displayName === expected.metadata.displayName &&
@@ -572,10 +1085,19 @@ export async function createSavedWorkflow(
 ): Promise<SavedWorkflowWriteResult> {
   const workflowId = input.workflowId ?? mintSavedWorkflowId();
   assertWorkflowId(workflowId);
-  const now = (input.now ?? new Date()).toISOString();
+  assertNoDangerousKeys(input.owner, 'owner');
+  assertNoDangerousKeys(input.scope, 'scope');
+  assertNoDangerousKeys(input.revision, 'revision');
+  const ownerOpenId = readOwnNonEmptyString(input.owner, 'openId');
+  const ownerAppId = readOwnNonEmptyString(input.owner, 'larkAppId');
+  const owner: SavedWorkflowOwner = {
+    openId: ownerOpenId ?? '',
+    larkAppId: ownerAppId ?? '',
+  };
+  const now = resolveCreateTimestamp(input.now);
   assertCurrentDagAuthoringVersion(input.revision);
   const stored = buildSavedWorkflowRevision(
-    buildRevisionPayload(workflowId, 1, now, input.owner, input.revision),
+    buildRevisionPayload(workflowId, 1, now, owner, input.revision),
   );
   const publish = input.publish !== false;
   const metadata = validateSavedWorkflowMetadata({
@@ -583,7 +1105,7 @@ export async function createSavedWorkflow(
     workflowId,
     displayName: input.displayName,
     aliases: input.aliases ?? [],
-    owner: input.owner,
+    owner,
     scope: input.scope,
     status: publish ? 'active' : 'draft',
     latestRevision: stored.revisionId,
@@ -595,10 +1117,15 @@ export async function createSavedWorkflow(
   const root = workflowLibraryRoot(dataDir);
   const dir = savedWorkflowDir(dataDir, workflowId);
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
   fsyncDirectorySyncPortable(dataDir);
   return withFileLock(savedWorkflowMutationLockTarget(dataDir, workflowId), async () => {
+    await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
+    let dirOwned = false;
     try {
       await fs.mkdir(dir, { mode: 0o700 });
+      dirOwned = true;
+      await fs.chmod(dir, 0o700);
       fsyncDirectorySyncPortable(root);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -608,14 +1135,21 @@ export async function createSavedWorkflow(
     }
 
     try {
-      await fs.mkdir(join(dir, REVISIONS_DIR), { mode: 0o700 });
+      const revisionsDir = join(dir, REVISIONS_DIR);
+      await fs.mkdir(revisionsDir, { mode: 0o700 });
+      await fs.chmod(revisionsDir, 0o700);
       fsyncDirectorySyncPortable(dir);
       await writeImmutableRevision(dataDir, workflowId, stored);
       await writeMetadata(dataDir, metadata);
     } catch (err) {
       // The id was newly allocated by this call. A failed create is not visible
-      // through metadata, so remove its private partial directory best-effort.
-      try { await fs.rm(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+      // through metadata, so remove its verified owned partial directory best-effort.
+      if (dirOwned) {
+        try {
+          await assertSafeManagedPath(dataDir, [LIBRARY_DIR, workflowId]);
+          await fs.rm(dir, { recursive: true, force: true });
+        } catch { /* best effort */ }
+      }
       throw err;
     }
 
@@ -628,27 +1162,31 @@ export async function readSavedWorkflowMetadata(
   workflowId: string,
 ): Promise<SavedWorkflowMetadata> {
   const path = savedWorkflowMetadataPath(dataDir, workflowId);
-  let raw: string;
-  try {
-    raw = await fs.readFile(path, 'utf-8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new SavedWorkflowNotFoundError(workflowId);
-    throw err;
-  }
-  return validateSavedWorkflowMetadata(JSON.parse(raw));
+  const check = await assertSafeManagedPath(dataDir, [LIBRARY_DIR, workflowId], { allowMissing: true });
+  if (!check.exists) throw new SavedWorkflowNotFoundError(workflowId);
+  const label = `${workflowId}/${METADATA_FILE}`;
+  const raw = await readBoundedRegularFile(
+    path,
+    MAX_SAVED_WORKFLOW_METADATA_BYTES,
+    label,
+    () => new SavedWorkflowNotFoundError(workflowId),
+  );
+  return validateSavedWorkflowMetadata(parseSafeJson(raw, label));
 }
 
 /** Synchronous metadata read, for a re-check inside a synchronous lock. */
 export function readSavedWorkflowMetadataSync(dataDir: string, workflowId: string): SavedWorkflowMetadata {
   const path = savedWorkflowMetadataPath(dataDir, workflowId);
-  let raw: string;
-  try {
-    raw = readFileSync(path, 'utf-8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new SavedWorkflowNotFoundError(workflowId);
-    throw err;
-  }
-  return validateSavedWorkflowMetadata(JSON.parse(raw));
+  const check = assertSafeManagedPathSync(dataDir, [LIBRARY_DIR, workflowId], { allowMissing: true });
+  if (!check.exists) throw new SavedWorkflowNotFoundError(workflowId);
+  const label = `${workflowId}/${METADATA_FILE}`;
+  const raw = readBoundedRegularFileSync(
+    path,
+    MAX_SAVED_WORKFLOW_METADATA_BYTES,
+    label,
+    () => new SavedWorkflowNotFoundError(workflowId),
+  );
+  return validateSavedWorkflowMetadata(parseSafeJson(raw, label));
 }
 
 export async function readSavedWorkflowRevision(
@@ -657,16 +1195,22 @@ export async function readSavedWorkflowRevision(
   revisionId: string,
 ): Promise<LoadedSavedWorkflowRevision> {
   const path = savedWorkflowRevisionPath(dataDir, workflowId, revisionId);
-  let raw: string;
-  try {
-    raw = await fs.readFile(path, 'utf-8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new SavedWorkflowNotFoundError(`${workflowId}@${revisionId}`);
-    }
-    throw err;
-  }
-  return loadSavedWorkflowRevision(JSON.parse(raw), { workflowId, revisionId });
+  const check = await assertSafeManagedPath(
+    dataDir,
+    [LIBRARY_DIR, workflowId, REVISIONS_DIR],
+    { allowMissing: true },
+  );
+  if (!check.exists) throw new SavedWorkflowNotFoundError(`${workflowId}@${revisionId}`);
+  const label = `${workflowId}/${REVISIONS_DIR}/${revisionId}.json`;
+  const raw = await readBoundedRegularFile(
+    path,
+    MAX_SAVED_WORKFLOW_REVISION_BYTES,
+    label,
+    () => new SavedWorkflowNotFoundError(`${workflowId}@${revisionId}`),
+  );
+  const parsed = parseSafeJson(raw, label);
+  assertAllowedStoredRevisionTopLevelKeys(parsed, label);
+  return loadSavedWorkflowRevision(parsed, { workflowId, revisionId });
 }
 
 export async function loadCurrentSavedWorkflow(
@@ -689,30 +1233,42 @@ export async function appendSavedWorkflowRevision(
   workflowId: string,
   input: AppendSavedWorkflowRevisionInput,
 ): Promise<SavedWorkflowWriteResult> {
+  assertNoDangerousKeys(input.actor, 'actor');
+  assertNoDangerousKeys(input.revision, 'revision');
+  if (input.now !== undefined) assertValidDate(input.now, 'now');
   return withExistingSavedWorkflowMutationLock(dataDir, workflowId, async () => {
     const metadata = await readSavedWorkflowMetadata(dataDir, workflowId);
     assertOwner(metadata, input.actor);
     if (metadata.status === 'archived') {
       throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' is archived`);
     }
-    if (input.expectedLatestRevision && metadata.latestRevision !== input.expectedLatestRevision) {
+    if (input.expectedLatestRevision !== undefined && metadata.latestRevision !== input.expectedLatestRevision) {
       throw new SavedWorkflowConflictError(
         `Saved workflow '${workflowId}' changed: expected latest ${input.expectedLatestRevision}, got ${metadata.latestRevision}`,
       );
     }
-    const previous = await readSavedWorkflowRevision(dataDir, workflowId, metadata.latestRevision);
-    const now = (input.now ?? new Date()).toISOString();
+    const now = resolveMutationTimestamp(input.now, metadata);
     assertCurrentDagAuthoringVersion(input.revision);
+    const previous = await readSavedWorkflowRevision(dataDir, workflowId, metadata.latestRevision);
+    const prevVersion = previous.payload.humanVersion;
+    if (!Number.isSafeInteger(prevVersion) || prevVersion < 1 || prevVersion >= Number.MAX_SAFE_INTEGER) {
+      throw new SavedWorkflowConflictError(
+        `Saved workflow '${workflowId}' humanVersion exceeds safe integer range`,
+      );
+    }
+    const actor: SavedWorkflowOwner = {
+      openId: readOwnNonEmptyString(input.actor, 'openId')!,
+      larkAppId: readOwnNonEmptyString(input.actor, 'larkAppId')!,
+    };
     const stored = buildSavedWorkflowRevision(
       buildRevisionPayload(
         workflowId,
-        previous.payload.humanVersion + 1,
+        prevVersion + 1,
         now,
-        input.actor,
+        actor,
         input.revision,
       ),
     );
-    await writeImmutableRevision(dataDir, workflowId, stored);
     const publish = input.publish === true;
     const next = validateSavedWorkflowMetadata({
       ...metadata,
@@ -721,6 +1277,7 @@ export async function appendSavedWorkflowRevision(
       status: publish || metadata.publishedRevision ? 'active' : 'draft',
       updatedAt: now,
     });
+    await writeImmutableRevision(dataDir, workflowId, stored);
     await writeMetadata(dataDir, next);
     return { metadata: next, revision: loadedFromStored(stored) };
   });
@@ -732,22 +1289,25 @@ export async function publishLatestSavedWorkflow(
   workflowId: string,
   input: { actor: SavedWorkflowOwner; expectedLatestRevision?: string; now?: Date },
 ): Promise<SavedWorkflowMetadata> {
+  assertNoDangerousKeys(input.actor, 'actor');
+  if (input.now !== undefined) assertValidDate(input.now, 'now');
   return withExistingSavedWorkflowMutationLock(dataDir, workflowId, async () => {
     const metadata = await readSavedWorkflowMetadata(dataDir, workflowId);
     assertOwner(metadata, input.actor);
     if (metadata.status === 'archived') throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' is archived`);
-    if (input.expectedLatestRevision && input.expectedLatestRevision !== metadata.latestRevision) {
+    if (input.expectedLatestRevision !== undefined && input.expectedLatestRevision !== metadata.latestRevision) {
       throw new SavedWorkflowConflictError(
         `Saved workflow '${workflowId}' changed: expected latest ${input.expectedLatestRevision}, got ${metadata.latestRevision}`,
       );
     }
+    const now = resolveMutationTimestamp(input.now, metadata);
     // Validate the target before exposing it as runnable.
     await readSavedWorkflowRevision(dataDir, workflowId, metadata.latestRevision);
     const next = validateSavedWorkflowMetadata({
       ...metadata,
       status: 'active',
       publishedRevision: metadata.latestRevision,
-      updatedAt: (input.now ?? new Date()).toISOString(),
+      updatedAt: now,
     });
     await writeMetadata(dataDir, next);
     return next;
@@ -759,18 +1319,27 @@ export async function listSavedWorkflows(
   opts: ListSavedWorkflowOptions = {},
 ): Promise<SavedWorkflowListResult> {
   const root = workflowLibraryRoot(dataDir);
-  let names: string[];
+  const rootCheck = await assertSafeManagedPath(dataDir, [LIBRARY_DIR], { allowMissing: true });
+  if (!rootCheck.exists) return { entries: [], invalid: [] };
+  let dirents;
   try {
-    names = await fs.readdir(root);
+    dirents = await fs.readdir(root, { withFileTypes: true });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { entries: [], invalid: [] };
     throw err;
   }
+  dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const entries: SavedWorkflowMetadata[] = [];
   const invalid: Array<{ workflowId: string; error: string }> = [];
-  for (const workflowId of names.sort()) {
+  for (const dirent of dirents) {
+    const workflowId = dirent.name;
     if (!SAVED_WORKFLOW_ID_RE.test(workflowId)) continue;
     try {
+      if (dirent.isSymbolicLink() || !dirent.isDirectory()) {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow '${workflowId}' has unsafe directory topology`,
+        );
+      }
       const metadata = await readSavedWorkflowMetadata(dataDir, workflowId);
       if (!isVisible(metadata, opts)) continue;
       entries.push(metadata);
@@ -785,12 +1354,21 @@ export async function listSavedWorkflows(
 function isVisible(metadata: SavedWorkflowMetadata, opts: ListSavedWorkflowOptions): boolean {
   // Every saved workflow is namespaced by the app that created it. `global`
   // means global to that bot/app, not global to every bot sharing dataDir.
-  if (!opts.actor || metadata.owner.larkAppId !== opts.actor.larkAppId) return false;
-  if (metadata.status === 'archived' && opts.includeArchived !== true) return false;
-  if (metadata.scope.kind === 'chat' && metadata.scope.chatId !== opts.chatId) return false;
+  const actor = Object.hasOwn(opts, 'actor') ? opts.actor : undefined;
+  const actorAppId = readOwnNonEmptyString(actor, 'larkAppId');
+  const ownerAppId = readOwnNonEmptyString(metadata.owner, 'larkAppId');
+  if (!actorAppId || !ownerAppId || ownerAppId !== actorAppId) return false;
+  const includeArchived = Object.hasOwn(opts, 'includeArchived') ? opts.includeArchived === true : false;
+  if (metadata.status === 'archived' && !includeArchived) return false;
+  if (metadata.scope.kind === 'chat') {
+    const optChatId = readOwnNonEmptyString(opts, 'chatId');
+    const scopeChatId = readOwnNonEmptyString(metadata.scope, 'chatId');
+    if (!optChatId || !scopeChatId || scopeChatId !== optChatId) return false;
+  }
   if (metadata.status === 'draft') {
-    if (opts.includeDrafts === false) return false;
-    if (!sameOwner(opts.actor, metadata.owner)) return false;
+    const includeDrafts = Object.hasOwn(opts, 'includeDrafts') ? opts.includeDrafts : undefined;
+    if (includeDrafts === false) return false;
+    if (!sameOwner(actor, metadata.owner)) return false;
   }
   return true;
 }
@@ -802,18 +1380,30 @@ export async function listSavedWorkflowRevisions(
   workflowId: string,
 ): Promise<LoadedSavedWorkflowRevision[]> {
   const dir = join(savedWorkflowDir(dataDir, workflowId), REVISIONS_DIR);
-  let names: string[];
+  const check = await assertSafeManagedPath(
+    dataDir,
+    [LIBRARY_DIR, workflowId, REVISIONS_DIR],
+    { allowMissing: true },
+  );
+  if (!check.exists) throw new SavedWorkflowNotFoundError(workflowId);
+  let dirents;
   try {
-    names = await fs.readdir(dir);
+    dirents = await fs.readdir(dir, { withFileTypes: true });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw new SavedWorkflowNotFoundError(workflowId);
     throw err;
   }
   const out: LoadedSavedWorkflowRevision[] = [];
-  for (const name of names) {
+  for (const dirent of dirents) {
+    const name = dirent.name;
     if (!name.endsWith('.json')) continue;
     const revisionId = name.slice(0, -'.json'.length);
     if (!SAVED_WORKFLOW_REVISION_ID_RE.test(revisionId)) continue;
+    if (dirent.isSymbolicLink() || !dirent.isFile()) {
+      throw new SavedWorkflowConflictError(
+        `Saved Workflow '${workflowId}' revision '${revisionId}' has unsafe file topology`,
+      );
+    }
     out.push(await readSavedWorkflowRevision(dataDir, workflowId, revisionId));
   }
   return out.sort((a, b) => a.payload.humanVersion - b.payload.humanVersion || a.revisionId.localeCompare(b.revisionId));
@@ -826,18 +1416,27 @@ export async function listSavedWorkflowRevisions(
  */
 export async function listSavedWorkflowCatalog(dataDir: string): Promise<SavedWorkflowListResult> {
   const root = workflowLibraryRoot(dataDir);
-  let names: string[];
+  const rootCheck = await assertSafeManagedPath(dataDir, [LIBRARY_DIR], { allowMissing: true });
+  if (!rootCheck.exists) return { entries: [], invalid: [] };
+  let dirents;
   try {
-    names = await fs.readdir(root);
+    dirents = await fs.readdir(root, { withFileTypes: true });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { entries: [], invalid: [] };
     throw err;
   }
+  dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const entries: SavedWorkflowMetadata[] = [];
   const invalid: Array<{ workflowId: string; error: string }> = [];
-  for (const workflowId of names.sort()) {
+  for (const dirent of dirents) {
+    const workflowId = dirent.name;
     if (!SAVED_WORKFLOW_ID_RE.test(workflowId)) continue;
     try {
+      if (dirent.isSymbolicLink() || !dirent.isDirectory()) {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow '${workflowId}' has unsafe directory topology`,
+        );
+      }
       const metadata = await readSavedWorkflowMetadata(dataDir, workflowId);
       if (metadata.status !== 'archived') entries.push(metadata);
     } catch (err) {
@@ -850,13 +1449,33 @@ export async function listSavedWorkflowCatalog(dataDir: string): Promise<SavedWo
 
 async function writeMetadata(dataDir: string, metadata: SavedWorkflowMetadata): Promise<void> {
   const normalized = validateSavedWorkflowMetadata(metadata);
+  await assertSafeManagedPath(dataDir, [LIBRARY_DIR, normalized.workflowId], {
+    leafFile: METADATA_FILE,
+    allowMissingLeaf: true,
+  });
+  const target = savedWorkflowMetadataPath(dataDir, normalized.workflowId);
   await atomicWriteFile(
-    savedWorkflowMetadataPath(dataDir, normalized.workflowId),
+    target,
     `${canonicalJsonStringify(normalized)}\n`,
-    { mode: 0o600 },
+    {
+      mode: 0o600,
+      followTargetSymlink: false,
+      durable: true,
+      preRename: (resolvedTarget) => {
+        try {
+          const stat = lstatSync(resolvedTarget);
+          if (stat.isSymbolicLink() || !stat.isFile()) {
+            throw new SavedWorkflowConflictError(
+              `Saved Workflow ${normalized.workflowId}/${METADATA_FILE} has unsafe file topology`,
+            );
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
+      },
+    },
   );
-  const path = savedWorkflowMetadataPath(dataDir, normalized.workflowId);
-  fsyncRegularFileSync(path);
+  fsyncRegularFileSync(target);
   fsyncDirectorySyncPortable(savedWorkflowDir(dataDir, normalized.workflowId));
 }
 
@@ -871,6 +1490,7 @@ async function writeImmutableRevision(
   workflowId: string,
   revision: StoredSavedWorkflowRevision,
 ): Promise<void> {
+  await assertSafeManagedPath(dataDir, [LIBRARY_DIR, workflowId, REVISIONS_DIR]);
   const target = savedWorkflowRevisionPath(dataDir, workflowId, revision.revisionId);
   const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const encoded = `${canonicalJsonStringify(revision)}\n`;
@@ -882,7 +1502,11 @@ async function writeImmutableRevision(
       await fs.link(tmp, target);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      const existing = await fs.readFile(target, 'utf-8');
+      const existing = await readPrivateFileBytes(
+        target,
+        `${workflowId}/${REVISIONS_DIR}/${revision.revisionId}.json`,
+        MAX_SAVED_WORKFLOW_REVISION_BYTES,
+      );
       if (existing !== encoded) {
         throw new SavedWorkflowConflictError(
           `Immutable revision ${revision.revisionId} already exists with different content`,
