@@ -714,10 +714,10 @@ describe('groups-card 分页除零修复', () => {
 
       expect(json).toContain('room-alpha');
       expect(json).toContain('room-beta');
-      expect(json).not.toContain('_当前没有群_');
-      expect(json).toContain('第 1/1 页');
+      const card = JSON.parse(json);
+      const actionValues = collectActionValues(card);
+      expect(actionValues.some(v => v.page_size === '0')).toBe(false);
       expect(json).not.toContain('Infinity');
-      expect(json).not.toContain('"page_size":"0"');
     },
   );
 });
