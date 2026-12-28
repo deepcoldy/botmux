@@ -44361,6 +44361,16 @@ function scheduleSubmitFailureNotify(
     /** argv finalizer exclusively owns native persist/bridge/catalog settlement. */
     deferNativeSessionSettlement?: boolean;
   },
+  /**
+   * Screen text captured immediately before the write that this chain watches.
+   * Used to tell a new local "Unknown command" rejection from a same-name
+   * rejection left on screen by an earlier attempt. `null` (default for
+   * callers without a baseline) fails closed in the diagnosis.
+   */
+  preWriteScreenBaseline: string | null = null,
+  /** Viewport geometry captured with the baseline. Occurrence-only evidence is
+   * accepted only when the current viewport has the same dimensions. */
+  preWriteViewportSize: { cols: number; rows: number } | null = null,
 ): SubmitFailureChainKey | undefined {
   const preview = buildSubmitMessagePreview(msg);
   const emitDurableTerminal = (errorCode: string): void => {
@@ -44398,6 +44408,25 @@ function scheduleSubmitFailureNotify(
   const firstGenerationWriteAtSchedule = cliGenerationTurnWrites === 1;
   const evidenceTurnId = turnIdentity?.turnId ?? bridgeTurnId;
   const allowStandaloneSendMarker = cliGenerationTurnWrites <= 1;
+  // queuedActivationToken identifies the daemon's current queued head, not
+  // necessarily the session's opening message: after the first turn completes,
+  // promoting the next tail mints a fresh token. Prefer the token/turn identity
+  // from this spawn, with the generation write count covering an empty-start
+  // worker whose first message arrives over IPC.
+  const isInitActivationToken = !!lastInitConfig?.queuedActivationToken
+    && turnIdentity?.queuedActivationToken === lastInitConfig.queuedActivationToken;
+  const isInitTurnIdentity = !!lastInitConfig?.turnId
+    && turnIdentity?.turnId === lastInitConfig.turnId;
+  const isOpeningActivationTurn = !!turnIdentity?.queuedActivationToken
+    && !lastInitConfig?.resume
+    && !lastInitConfig?.adoptMode
+    && (
+      isInitActivationToken
+      || isInitTurnIdentity
+      || !!options?.argvStartGate
+      || (firstGenerationWriteAtSchedule && !lastInitConfig?.prompt?.trim())
+    );
+  const activationTurnHasReceiptTarget = !!recheck || !!evidenceTurnId;
   // A successful botmux send can precede writeInput's submitted:false return.
   // Anchor to the literal write, not to the end of adapter receipt polling.
   const activityBaselineMs = inputDeliveryEvidence.writeStartedAtMs({
@@ -44518,6 +44547,11 @@ function scheduleSubmitFailureNotify(
   let activeSilenceExtra = 0;
   let busySilenceExtra = 0;
   let composerSubmitRescued = false;
+  // Once a rejection is observed while the adapter reports maybeQueued, latch
+  // its identity for this chain: a later recheck with maybeQueued false (or a
+  // recheck error) must not promote the same stale rejection into a terminal.
+  // A changed rejection identity (a new attributable rejection) clears it.
+  let queuedRejectionLatch: string | undefined;
   // With botmux's SessionStart hook armed, that signal and the transcript are
   // the only arbiters (see decideSessionStartGatedSubmitWarning).
   const sessionStartGated = readyGate.isArmed;
@@ -44567,6 +44601,116 @@ function scheduleSubmitFailureNotify(
       log(`Deferred recheck threw (${err?.message ?? err}); falling through to warning.`);
     }
     const { action, cliSessionId } = settlement;
+    // Classify the visible screen before the weak-activity/busy wait branches:
+    // a local slash-command rejection is decisive evidence and must not be
+    // delayed by repeated "CLI is still active" rechecks.
+    let submitDiagnosisScreen = '';
+    if (effectiveBackendType !== 'zmx') {
+      try {
+        submitDiagnosisScreen = backend
+          ? captureBackendScreen(backend, { preserveFormatting: lastInitConfig?.cliId === 'traex' })
+          : (lastAnalyzerSnapshot || renderer?.rawSnapshot() || '');
+      } catch { submitDiagnosisScreen = ''; }
+    }
+    let currentViewportSize: { cols: number; rows: number } | null = null;
+    try { currentViewportSize = backend?.getPaneSize?.() ?? null; } catch { currentViewportSize = null; }
+    let submitDiagnosis = diagnoseBackendSubmitFailure({
+      backendType: effectiveBackendType,
+      capturedScreenText: submitDiagnosisScreen,
+      cliId: lastInitConfig?.cliId,
+      submittedInput: msg,
+      baselineScreen: preWriteScreenBaseline,
+      baselineViewportSize: preWriteViewportSize,
+      currentViewportSize,
+      lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
+        ? 0 : lastPtyActivityAtMs,
+    });
+    // A same-name rejection can coexist with the adapter reporting the input
+    // queued in the running turn. Latch the exact rejection block (including its
+    // occurrence) while no dequeue is observed: a later recheck with maybeQueued
+    // false (or a recheck error) must not promote that stale block into a terminal.
+    // A different/new rejection block is an attributable transition and clears it.
+    // Dequeue alone never clears an existing latch: it may belong to a peer item.
+    // A rejection first seen after dequeue has no latch yet and can settle below.
+    const rejectionSignature = submitDiagnosis.reason === 'unknown_command'
+      ? (submitDiagnosis.rejectionKey ?? submitDiagnosis.command ?? '')
+      : undefined;
+    if (submitDiagnosis.reason === 'unknown_command') {
+      if (settlement.maybeQueued === true && settlement.queueDequeueAtMs === undefined) {
+        queuedRejectionLatch = rejectionSignature;
+        submitDiagnosis = { ...submitDiagnosis, reason: 'unknown', matched: 'unknown_command:maybe_queued' };
+      } else if (queuedRejectionLatch !== undefined) {
+        if (rejectionSignature !== undefined && rejectionSignature !== queuedRejectionLatch) {
+          queuedRejectionLatch = undefined;
+        } else {
+          submitDiagnosis = { ...submitDiagnosis, reason: 'unknown', matched: 'unknown_command:queued_latched' };
+        }
+      }
+    }
+    // An owned dequeue ends the queue hold, not the latch itself: an unchanged
+    // rejection now falls back to generic unconfirmed, never definite failure.
+    const queueHoldActive = settlement.maybeQueued === true
+      || (queuedRejectionLatch !== undefined
+        && (settlement.queueDequeueAtMs === undefined || settlement.recheckError !== undefined));
+    const strongSuccessEvidence = action.kind === 'suppress-active'
+      && (action.evidence === 'structured-transcript' || action.evidence === 'botmux-send');
+    if (submitDiagnosis.reason === 'unknown_command'
+      && action.kind !== 'suppress-confirmed'
+      && !strongSuccessEvidence) {
+      if (turnIdentity?.queuedActivationToken
+        && typeof queuedActivationReceipts.isSettled === 'function'
+        && queuedActivationReceipts.isSettled(turnIdentity.queuedActivationToken)) {
+        // The independent observer already confirmed this activation while the
+        // deferred screen recheck was in flight. A late unknown-command match
+        // must not turn that success into a failure or drop its bridge mark.
+        log(`Discarded unknown-command settlement for already-settled activation ${turnIdentity.queuedActivationToken.substring(0, 8)}`);
+        submitFailureChains.cancel(chainKey);
+        return;
+      }
+      // The CLI rejected the slash command locally and will not append a normal
+      // user record. Do not retain the receipt mark or wait through the generic
+      // confirmation window: settle the exact activation/bridge ownership and
+      // let the queued head advance immediately.
+      log(`Submit failure diagnosis: ${submitDiagnosis.reason} (${submitDiagnosis.evidence}, command=${submitDiagnosis.command}) preview="${preview}"`);
+      submitFailureChains.cancel(chainKey);
+      if (retainQuarantinedReceipt && quarantineAtSchedule) {
+        releaseInputDeliveryQuarantine(quarantineAtSchedule, 'unknown slash command rejected locally', { redriveTerminal: true });
+      }
+      dropFailedBridgeMark(bridgeTurnId, turnIdentity?.dispatchAttempt, false, true);
+      redriveRejectedStructuredReady();
+      if (turnIdentity?.queuedActivationToken) {
+        unconfirmedQueuedActivations.delete(turnIdentity.queuedActivationToken);
+        acknowledgeQueuedActivationToken(turnIdentity.queuedActivationToken);
+      }
+      if (turnIdentity?.turnId && turnIdentity.dispatchAttempt !== undefined) {
+        emitTurnTerminal(
+          turnIdentity.turnId,
+          'failed',
+          'submit_unknown_command',
+          turnIdentity.dispatchAttempt,
+          // A local unknown command never started a turn. Do not offer a
+          // continuation/retry that would create new model work.
+          undefined,
+          false,
+        );
+      }
+      if (turnIdentity?.dispatchAttempt === undefined) {
+        send({
+          type: 'user_notify',
+          kind: 'input_not_submitted',
+          turnId: turnIdentity?.turnId ?? currentBotmuxTurnId,
+          message: t('submitDiag.unknown_command', {
+            cliName: cliName(),
+            command: submitDiagnosis.command ?? '',
+            preview,
+          }),
+        });
+      }
+      void Promise.resolve().then(() => flushPending()).catch(err => {
+        log(`Flush after unknown-command rejection failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+      return;
+    }
 
     switch (action.kind) {
       case 'suppress-confirmed':
@@ -44764,24 +44908,6 @@ function scheduleSubmitFailureNotify(
         break;
     }
 
-    // 发卡前现场分类（submitDiag）：ZMX 屏幕历史非权威，不读屏；其余用当前
-    // viewport + PTY 活跃度分类。纯判定见 services/submit-failure-diagnosis.ts。
-    let submitDiagnosisScreen = '';
-    if (effectiveBackendType !== 'zmx') {
-      try {
-        submitDiagnosisScreen = backend
-          ? captureBackendScreen(backend, { preserveFormatting: lastInitConfig?.cliId === 'traex' })
-          : (lastAnalyzerSnapshot || renderer?.rawSnapshot() || '');
-      } catch { submitDiagnosisScreen = ''; }
-    }
-    const submitDiagnosis = diagnoseBackendSubmitFailure({
-      backendType: effectiveBackendType,
-      capturedScreenText: submitDiagnosisScreen,
-      cliId: lastInitConfig?.cliId,
-      submittedInput: msg,
-      lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
-        ? 0 : lastPtyActivityAtMs,
-    });
     // A retained (quarantined) draft can stop being submittable without any
     // receipt: the user cleared it in the Web terminal, or typed and sent
     // something else. Once two rechecks in a row (20s apart, receipt still
@@ -44964,7 +45090,7 @@ function scheduleSubmitFailureNotify(
     // Claude 把回合中途送入的消息记成不带正文的 enqueue，正文要等本轮结束才落盘
     // （实测 5–10 分钟）。放在草稿补按之后：输入框里看得见的草稿优先按未提交处理。
     // 这只推迟结论，不算确认；上限与 bridge 对排队消息的保留时长一致。
-    if (settlement.maybeQueued && shouldWaitForCliQueue({
+    if (queueHoldActive && shouldWaitForCliQueue({
       diagnosisReason: submitDiagnosis.reason,
       waitedMs: Date.now() - activityBaselineMs,
       maxWaitMs: CLI_QUEUE_HOLD_MAX_MS,
@@ -45198,18 +45324,27 @@ function scheduleSubmitFailureNotify(
         message: t(
           effectiveBackendType === 'zmx'
             ? 'worker.submit_unconfirmed_zmx'
-            : turnIdentity?.queuedActivationToken && (recheck || evidenceTurnId)
-              ? 'worker.activation_submit_unconfirmed'
-              : submitDiagnosis.reason === 'logged_out'
-                ? 'submitDiag.logged_out'
-                : submitDiagnosis.reason === 'session_locked'
-                  ? 'submitDiag.session_locked'
-                  : submitDiagnosis.reason === 'interactive_menu'
-                    ? 'submitDiag.interactive_menu'
-                    : submitDiagnosis.reason === 'draft_parked'
-                      // Later input is held behind this exact draft: say so.
-                      ? (quarantineAtSchedule && !pendingInputGone ? 'submitDiag.draft_parked_held' : 'submitDiag.draft_parked')
-                      : 'worker.submit_unconfirmed',
+            : submitDiagnosis.reason === 'logged_out'
+              ? 'submitDiag.logged_out'
+              : submitDiagnosis.reason === 'session_locked'
+                ? 'submitDiag.session_locked'
+                : submitDiagnosis.reason === 'interactive_menu'
+                  ? 'submitDiag.interactive_menu'
+                  : submitDiagnosis.reason === 'draft_parked'
+                    // Later input is held behind this exact draft: say so.
+                    ? (quarantineAtSchedule && !pendingInputGone
+                      ? 'submitDiag.draft_parked_held'
+                      // An activation/queued token still owns the receipt; tell
+                      // the user not to resend from Feishu (that would enqueue
+                      // a duplicate) and to submit/clear in the terminal.
+                      : turnIdentity?.queuedActivationToken && activationTurnHasReceiptTarget
+                        ? 'submitDiag.draft_parked_activation'
+                        : 'submitDiag.draft_parked')
+                    : isOpeningActivationTurn && activationTurnHasReceiptTarget
+                      ? 'worker.activation_submit_unconfirmed'
+                      : turnIdentity?.queuedActivationToken && activationTurnHasReceiptTarget
+                        ? 'worker.queued_submit_unconfirmed'
+                        : 'worker.submit_unconfirmed',
           {
             cliName: cliName(),
             secs: Math.round(SUBMIT_DEFERRED_RECHECK_MS / 1000),
@@ -48079,6 +48214,11 @@ async function flushPending(): Promise<void> {
         log(`Discarded stale writeInput continuation turn=${item.turnId ?? '-'} attempt=${item.dispatchAttempt ?? '-'} generation=${writeGeneration} disposition=${disposition}`);
       };
       let result: Awaited<ReturnType<typeof writeAdapter.writeInput>> | undefined;
+      // Screen captured immediately before this item's write; passed to the
+      // deferred submit-failure chain to distinguish a new local
+      // "Unknown command" rejection from a leftover same-name one.
+      let writeScreenBaseline: string | null = null;
+      let writeViewportSize: { cols: number; rows: number } | null = null;
       // An unconfirmed quarantinable write keeps its exact pre-start identity
       // until armInputDeliveryQuarantine() below. settleSubmission() otherwise
       // clears it before redriveRejectedStructuredReady(), whose synchronous
@@ -48418,7 +48558,28 @@ async function flushPending(): Promise<void> {
                 // active turn or written marks preparation commits.
                 if (!deferredQueueOwned) prepareNormalWrite();
               } : () => {},
-              () => writeAdapter.writeInput(
+              () => {
+                // Snapshot the screen before the keystrokes so a local
+                // "Unknown command" rejection already visible for an earlier
+                // attempt is not attributed to this write's deferred chain.
+                if (lastInitConfig?.cliId === 'claude-code') {
+                  try {
+                    const captured = effectiveBackendType === 'zmx'
+                      ? ''
+                      : captureBackendScreen(writeBackend, { preserveFormatting: false });
+                    // An empty viewport means capture is unavailable (TMUX read
+                    // failure / HC before first paint), not a proven-empty
+                    // screen; fail closed rather than treating it as a baseline.
+                    // Control-only captures (alt-screen/clear escapes) likewise
+                    // carry no visible evidence and must not become a baseline.
+                    writeScreenBaseline = captured && stripAnsiScreenText(captured).trim() ? captured : null;
+                    writeViewportSize = writeBackend.getPaneSize?.() ?? null;
+                  } catch {
+                    writeScreenBaseline = null;
+                    writeViewportSize = null;
+                  }
+                }
+                return writeAdapter.writeInput(
               frozenInputHandle,
               msg,
               {
@@ -48510,7 +48671,8 @@ async function flushPending(): Promise<void> {
                 ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
                 ...(submitGuard ? { submitGuard } : {}),
               },
-            ), recordScheduledHold),
+                );
+              }, recordScheduledHold),
             settleVerifiableSubmissionForJournal,
             (isScheduledWrite || writeAdapter.writeInputDefersPreparation === true || reattachSteerFence)
               ? undefined : prepareNormalWrite,
@@ -49465,6 +49627,9 @@ async function flushPending(): Promise<void> {
                   { redriveTerminal: true },
                 );
               },
+              undefined,
+              writeScreenBaseline,
+              writeViewportSize,
             );
             if (result.failureReason && item.queuedActivationToken && !codexAppSafeNonSubmission) {
               // The thread was just told this input was not written; follow-ups

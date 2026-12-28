@@ -3436,6 +3436,7 @@ export const messages: Record<string, string> = {
   'worker.session_rename_release_timeout': '⚠️ {cliName} 的会话改名超过 {seconds} 秒仍未留下可核实的执行记录。排队消息现在按正常投递规则继续发送；原生会话标题可能没有更新，请打开 Web 终端检查。',
   'worker.session_rename_hold_timeout': '⚠️ {cliName} 的会话改名超过 {seconds} 秒仍未确认，当前仍有未提交的改名命令、对话框或草稿。为避免消息被写进标题、弹窗或草稿，排队消息继续暂扣，且不会自动再按回车。\n请打开 Web 终端处理对应的命令、对话框或草稿；无法恢复时发送 /restart，排队消息会保留。',
   'worker.activation_submit_unconfirmed': '⚠️ 首条消息的提交尚未确认\n阶段：输入提交\n错误码：submit_unconfirmed\nBotMux 尚未在{transcriptLabel}确认 {cliName} 收到首条消息；它可能仍在执行或已经执行。后续消息会等待这条确认。\n请打开 Web 终端核对原输入与执行状态；若原输入仍未提交，请在终端完成提交。BotMux 会继续观察原提交回执，确认到达后自动释放队列。\n此时在飞书重发只会继续排队。若终端无法恢复，请关闭该会话后重新开始。\n原消息：{preview}',
+  'worker.queued_submit_unconfirmed': '⚠️ 后续排队消息的提交尚未确认\n阶段：输入提交\n错误码：submit_unconfirmed\nBotMux 尚未在{transcriptLabel}确认 {cliName} 已接收这条在更早对话轮次之后排队的消息；它可能仍在执行或已经执行。\n请打开 Web 终端核对输入与执行状态；若原输入仍未提交，请在终端完成提交。BotMux 会继续观察原提交回执，确认到达后自动释放队列。\n此时在飞书重发只会继续排队。\n原消息：{preview}',
   'worker.startup_command_dialog_pending': '⚠️ 启动命令 {command} 正在等待确认\n{cliName} 执行它时弹出了确认框，BotMux 不会替你选择；首条消息已暂存在队列中，尚未提交。\n请打开 Web 终端，在确认框里选择是否切换。选择之后，BotMux 会自动投递暂存的消息。',
   'worker.startup_command_unconfirmed': '⚠️ 启动命令 {command} 尚未确认执行\n{cliName} 在 {secs} 秒内没有留下执行记录，首条消息已暂存在队列中，尚未提交，避免和命令拼在一起。\n请打开 Web 终端查看：命令若仍停在输入框里，按回车执行即可。确认执行后，BotMux 会自动投递暂存的消息。',
   'worker.startup_command_skipped': '⚠️ 启动命令 {command} 未确认执行，已跳过并继续投递排队消息\n{cliName} 的输入框已恢复空闲，BotMux 不再阻塞你的消息；如需生效该启动命令，可在后续手动发送 {command}。',
@@ -3696,7 +3697,9 @@ export const messages: Record<string, string> = {
   'submitDiag.interactive_menu': '⚠️ 消息没有进入模型：{cliName} 停在等待键盘选择的界面\n阶段：输入提交\n错误码：submit_unconfirmed\n终端当前停在需要键盘选择的界面（更新、数据迁移、hooks review 或确认框等），这条消息没有进入模型。\n请打开 Web 终端完成选择，或按 Esc 取消该界面后再重发；BotMux 不会替你做选择。\n原消息：{preview}',
   'submitDiag.draft_parked': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n消息正文仍停在输入框，提交尚未成功。\n请打开 Web 终端按 Enter 提交；若确认不需要执行，再回到飞书重发。\n原消息：{preview}',
   'submitDiag.draft_parked_held': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n消息正文仍停在输入框，提交尚未成功；在它被提交或清空之前，后续消息先暂存，不会贴进输入框。\n请打开 Web 终端：要执行就按 Enter 提交，回复照常转发到这里；不需要就清空输入框，暂存的后续消息随后发出。不要在飞书重发这一条，否则可能执行两次。\n原消息：{preview}',
+  'submitDiag.draft_parked_activation': '⚠️ 消息已粘贴但没有提交：正文停在 {cliName} 输入框\n阶段：输入提交\n错误码：submit_unconfirmed\n这是会话激活/排队消息，BotMux 仍在等待它的提交回执；在 Web 终端提交成功前，后续消息会继续排队。不要在飞书重发这一条，否则可能重复执行。请打开 Web 终端，确认正文仍在输入框后按 Enter 提交；BotMux 收到回执后会自动继续排队消息。\n原消息：{preview}',
   'submitDiag.session_locked': '⚠️ 会话被占用，消息提交未确认：{cliName}\n阶段：输入提交\n错误码：submit_unconfirmed\n当前会话的写锁被另一进程持有。请先确认是哪份会话正在使用它（终端可能显示 Owner PID），正常退出该会话后按 R 重试。\nBotMux 不会终止占用进程或自动重发这条未确认消息；请先核对会话记录，避免重复执行。\n原消息：{preview}',
+  'submitDiag.unknown_command': '⚠️ 消息未发起新一轮对话：{cliName} 不识别命令 {command}\n阶段：输入提交\n错误码：unknown_command\n{cliName} 已在终端本地拒绝该斜杠命令，BotMux 忽略了这条输入；它没有进入模型，也不会产生新的对话轮次。\n无需等待确认或重启，队列中的后续消息会继续处理。如需使用 BotMux 内置命令，请发送 /help。\n原消息：{preview}',
   // ─── schedulePos: 定时任务「本任务专属话题」执行位置（opt-in 任务级隔离） ─────
   'schedulePos.positionNote': '执行位置：本任务专属话题（首次触发时自动创建；同一任务之后每次触发都在该话题内继续，不同任务各自独立、互不串扰；仅支持单个群聊）',
   'schedulePos.cardDeliveryTask': '专属话题（本任务独立）',
