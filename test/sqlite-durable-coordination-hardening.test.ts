@@ -742,6 +742,48 @@ describe('SqliteDurableCoordinationStore hardening', () => {
       },
     );
 
+    it.each(['DURABLE_COORDINATION_META', 'Durable_Coordination_Meta'])(
+      'rejects a case-variant meta table %s before running any DDL',
+      (tableName) => {
+        const dir = makeTempDir();
+        const dbPath = join(dir, `case-variant-${tableName}.db`);
+        const unsupportedVersion = SQLITE_DURABLE_COORDINATION_SCHEMA_VERSION + 1;
+
+        const setup = openDatabaseSyncOrThrow(dbPath);
+        setup.exec(`
+          CREATE TABLE "${tableName}" (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            schema_version INTEGER NOT NULL
+          );
+        `);
+        setup.prepare(
+          `INSERT INTO "${tableName}"(singleton, schema_version) VALUES(1, ?)`,
+        ).run(unsupportedVersion);
+        setup.close();
+
+        // SQLite identifiers are case-insensitive: the pre-DDL existence check
+        // must match the meta table regardless of its stored name casing.
+        expect(() => new SqliteDurableCoordinationStore(dbPath))
+          .toThrow(`unsupported durable coordination schema version ${unsupportedVersion}`);
+
+        const inspect = openDatabaseSyncOrThrow(dbPath);
+        inspect.exec('PRAGMA busy_timeout = 0;');
+        const mode = inspect.prepare('PRAGMA journal_mode = DELETE;').get() as { journal_mode: string };
+        expect(mode.journal_mode.toLowerCase()).toBe('delete');
+
+        const tables = (inspect.prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        ).all() as { name: string }[]).map(row => row.name);
+        expect(tables).toEqual([tableName]);
+
+        const stored = inspect.prepare(
+          `SELECT schema_version FROM "${tableName}" WHERE singleton = 1`,
+        ).get() as { schema_version: number };
+        expect(Number(stored.schema_version)).toBe(unsupportedVersion);
+        inspect.close();
+      },
+    );
+
     it('cleans up the SQLite handle when opening a corrupt database file fails', async () => {
       const dir = makeTempDir();
       const dbPath = join(dir, 'corrupt.db');

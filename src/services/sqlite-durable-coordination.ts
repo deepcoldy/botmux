@@ -451,7 +451,8 @@ export class SqliteDurableCoordinationStore implements DurableCoordinationStore 
         // database created by an incompatible/newer version fails closed with
         // zero DDL/DML side effects.
         const metaExists = this.db.prepare(
-          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'durable_coordination_meta'",
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+          + "AND name COLLATE NOCASE = 'durable_coordination_meta'",
         ).get();
         let schemaVersion: number | undefined;
         if (metaExists) {
