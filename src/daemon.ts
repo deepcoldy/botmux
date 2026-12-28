@@ -3292,6 +3292,7 @@ type VcMeetingDaemonSession = {
   closeRetryTimer?: ReturnType<typeof setTimeout>;
   provisioningRetryTimer?: ReturnType<typeof setTimeout>;
   provisioningRetryAttempts?: number;
+  provisioningObservedJoinPending?: boolean;
   closePromise?: Promise<void>;
   inviterMembershipPromise?: Promise<void>;
   /** True after this listener bot's own participant_left event. Generic
@@ -25505,6 +25506,7 @@ async function restoreVcMeetingMonitoringAfterObservedJoin(
     } catch (err) {
       session.listenerPresenceStale = previousStale;
       session.joined = previousJoined;
+      session.provisioningObservedJoinPending = true;
       session.monitoringStarted = true;
       session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
       scheduleVcMeetingProvisioningRetry(key, cfg, session.provisioningRetryAttempts);
@@ -25513,12 +25515,8 @@ async function restoreVcMeetingMonitoringAfterObservedJoin(
       return;
     }
   }
-  session.monitoringStarted = true;
-  persistVcMeetingRuntimeSession(session, cfg);
-  scheduleVcMeetingListenerFlush(key, cfg);
-  void maybeStartVcMeetingRealtimeVoice(session.larkAppId, session, cfg);
-  await resolveVcMeetingListenerRejoinCard(session, cfg, 'rejoined');
-  logger.info(`[vc-agent] listener monitoring restored from own join event meeting=${session.state.meeting.id}`);
+  session.provisioningObservedJoinPending = false;
+  await completeObservedVcMeetingJoin(key, session, cfg);
 }
 
 /**
@@ -26379,6 +26377,21 @@ function beginVcMeetingDaemonCloseIntent(
 const VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as const;
 const VC_MEETING_LISTENER_CLOSE_MAX_ATTEMPTS = VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS.length;
 
+async function completeObservedVcMeetingJoin(
+  key: string,
+  session: VcMeetingDaemonSession,
+  cfg: VcMeetingAgentConfig,
+): Promise<void> {
+  session.listenerPresenceStale = false;
+  session.joined = true;
+  session.monitoringStarted = true;
+  persistVcMeetingRuntimeSession(session, cfg);
+  scheduleVcMeetingListenerFlush(key, cfg);
+  void maybeStartVcMeetingRealtimeVoice(session.larkAppId, session, cfg);
+  await resolveVcMeetingListenerRejoinCard(session, cfg, 'rejoined');
+  logger.info(`[vc-agent] listener monitoring restored from observed join retry meeting=${session.state.meeting.id}`);
+}
+
 async function completeActiveVcMeetingProvisioning(
   key: string,
   session: VcMeetingDaemonSession,
@@ -26404,8 +26417,14 @@ function scheduleVcMeetingProvisioningRetry(key: string, cfg: VcMeetingAgentConf
       session.listenerChatProvisioningPlan ?? { userOpenIds: [] },
       cfg,
       session,
-    ).then(() => completeActiveVcMeetingProvisioning(key, session, cfg))
-      .catch((err) => {
+    ).then(async () => {
+      if (session.provisioningObservedJoinPending) {
+        await completeObservedVcMeetingJoin(key, session, cfg);
+        session.provisioningObservedJoinPending = false;
+      } else {
+        await completeActiveVcMeetingProvisioning(key, session, cfg);
+      }
+    }).catch((err) => {
         session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
         scheduleVcMeetingProvisioningRetry(key, cfg, session.provisioningRetryAttempts);
         logger.warn(`[vc-agent] provisioning retry failed ${key}: ${errorMessage(err)}`);
