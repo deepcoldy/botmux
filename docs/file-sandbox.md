@@ -5,7 +5,7 @@ BotMux 有**两种 OS 文件沙盒和一种工具权限模式**，统一为四�
 | 模式 | 目标 | 可读 | 写 | 平台 |
 |---|---|---|---|---|
 | `off` | — | 全部 | 直达宿主 | 全 |
-| `readonly` | **只读工具**：Oncall / 多人共享群的零路径配置默认项 | 勾选的宿主只读工具 + 凭据屏蔽后的代码/Web | CLI 写入、Bash、委派均禁止 | Claude Code；Codex / Codex App 为部分能力 |
+| `readonly` | **只读工具**：Oncall / 多人共享群的零路径配置默认项 | 勾选的宿主只读工具 + 凭据屏蔽后的代码/Web | CLI 写入、Bash、委派均禁止 | Claude Code 完整支持；Codex App 仅隔离回答 |
 | `oncall`（缺省沙盒） | **保密**：分享给半受信任的人 | deny-by-default 白名单 | 白名单内直达宿主、即时落盘 | Linux + macOS |
 | `scratch`（2026-09 新增） | **完整可弃**：owner 自己的一次性草稿环境 | 整个真实文件系统 | Linux：全部进 COW upper 宿主永不变；mac：$HOME/项目写进 APFS 克隆副本，系统路径只读 | Linux + macOS |
 
@@ -17,7 +17,7 @@ BotMux 有**两种 OS 文件沙盒和一种工具权限模式**，统一为四�
 
 - dashboard：bot 默认设置面板「文件沙盒」四选一分段控件（关闭 / 只读工具 / 白名单隔离 / scratch 一次性），scratch 下可选存储（内存即焚 / 磁盘可跨重启续跑）。
 - `bots.json`：`"sandbox": true`（=oncall，向后兼容）、`"sandbox": "readonly"`、`"sandbox": "oncall"`、`"sandbox": "scratch"`、省略/`false`/`"off"`。
-- 环境变量：`BOTMUX_SANDBOX=1`（=oncall，向后兼容）、`BOTMUX_SANDBOX=scratch`；未识别取值**报错拒绝启动**（绝不静默关沙盒）。
+- 环境变量：`BOTMUX_SANDBOX=1`（=oncall，向后兼容）、`BOTMUX_SANDBOX=scratch`；未识别取值**报错拒绝启动**（绝不静默关沙盒）。`readonly` 目前只能通过 Dashboard / `bots.json` 按 Bot 配置，`BOTMUX_SANDBOX=readonly` 也属于非法值并拒绝启动。
 - 优先级：`BOTMUX_SANDBOX` 为 `1`/`oncall`/`scratch` > 旧字段 `readIsolation: true`（= oncall）> bot 自己的 `sandbox`。未设、空、`0`、`false` 都是「不强制」，按 bot 配置走，**不会关掉 bot 自己开的沙盒**——这个变量只能全局强制开，不能全局关。
 
 scratch 专属字段（均可选）：
@@ -62,13 +62,13 @@ scratch 专属字段（均可选）：
 | `larkRead` | `botmux_lark_read`：以宿主固定 Bot 身份运行只读 lark-cli 文档/Wiki/表格/Base/云盘/搜索/日历/群查询 | 工具移除；未知命令、写操作、raw API、身份/profile 切换、输出路径默认拒绝 |
 | `ghRead` | `botmux_gh_read`：白名单 GitHub issue/PR/release/run/repo/search 只读查询 | 工具移除；merge/create/edit/auth/secret/variable/api/JQ/template 等默认拒绝 |
 | `extensionsRead` | 管理员审核的插件只读 MCP + 配置驱动的 `botmux_extension_read` | 管理员插件只读项与扩展内置工具全部裁掉 |
-| `webRead` | `WebFetch` / `WebSearch`（保留既有内网地址 SSRF 防护） | Claude `--disallowed-tools` 与默认拒绝守卫双层关闭；Codex 显式 `web_search="disabled"` |
+| `webRead` | `WebFetch` / `WebSearch`（保留既有内网地址 SSRF 防护） | Claude `--disallowed-tools` 与默认拒绝守卫双层关闭；Codex App 本身不加载浏览器 |
 
 安全边界：
 
-- **Claude Code 完整支持**：进程级 `--setting-sources ''`、严格托管 MCP、默认拒绝 PreToolUse 插件和 `--disallowed-tools` 同时生效；不继承用户 hooks/Skills。`~/.botmux`（当前会话受控附件目录除外）、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker`、`~/.config/gh`、`~/.lark-cli`、`~/.claude*`、`~/.codex`、常见 rc/凭据文件，以及任意位置的 `.env*`、`*.pem`、`*.key`、`credentials.json` 等均由词法 + `realpath` 检查。宽 Grep/Glob 会预检可能命中的条目；遇到受保护条目会要求缩小路径或使用明确的源码 glob，不凭 prompt 自觉。
-- **Codex 部分能力**：原生 `--sandbox read-only --ask-for-approval never`，只挂托管 MCP；`webRead` 可显式关闭。Codex App 保持原生隔离线程的部分能力。它们不宣称与 Claude 的宿主机凭据路径硬屏蔽或六类工具完整性等价。
-- **其它 CLI**：无法证明只读约束时准入失败，不会静默放行。wrapper、RPC remote、共享 server、adopt 等无法证明边界的组合同样拒绝。
+- **Claude Code 完整支持**：进程级 `--setting-sources ''`、严格托管 MCP、默认拒绝 PreToolUse 插件和 `--disallowed-tools` 同时生效；不继承用户 hooks/Skills。`~/.botmux`（当前会话受控附件目录除外）、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.kube`、`~/.docker`、`~/.config/gh`、`~/.config/glab-cli`、`~/.lark-cli*`、lark-cli 的 Linux/macOS 数据存储、bytedcli/Meego 凭据目录、`~/.claude*`、`~/.codex`、常见 rc/凭据文件，以及任意位置的 `.env*`、`.envrc`、`*.pem`、`*.key`、`credentials.json` 等均由词法 + `realpath` 检查；`/proc`、`/sys` 整体拒绝，避免经进程 environ/argv/fd/mem 读取 provider 凭据。宽 Grep/Glob 会预检可能命中的条目；遇到受保护条目会要求缩小路径或使用明确的源码 glob，不凭 prompt 自觉。
+- **Codex App 部分能力**：仅使用原生 `isolatedDynamicTools` 临时线程，不加载内置工具、MCP、浏览器或项目指令；六类开关不表示逐项开放宿主读取。普通 Codex CLI 的 `read-only` 仍允许 shell 读取凭据，且 `mcp_servers={}` 会与宿主配置 deep-merge，不能形成隔离边界，因此普通 Codex 不支持受限会话；非 owner 的 readonly 准入失败，owner 的 unrestricted 车道不受影响。
+- **其它 CLI**：无法证明只读约束时准入失败，不会静默放行。wrapper、RPC remote、共享 server、adopt、dispatch-launch 等无法证明边界或缺少受限出生事务的组合同样拒绝。
 - 所有宿主命令均使用 `execFile` 参数数组（`shell:false`）、白名单参数、canonical 路径、超时和输出字节上限；Git 禁止 `-c`、外部 diff/textconv、输出文件和写/远程操作，敏感文件 patch 整体拦截。lark-cli / gh 未安装时返回明确的不可用信息，输出先脱敏再截断。
 
 管理员可额外声明只读扩展。可执行文件必须是绝对路径（拒绝 shell/通用解释器），operation 只映射固定 argv prefix；模型只能追加少量位置 ID，不能传 flag、可执行文件或工作目录。管理员必须逐条核实这些 operation 确实无写副作用：

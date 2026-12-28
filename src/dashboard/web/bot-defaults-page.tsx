@@ -10092,6 +10092,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   // 切到 readonly / oncall / scratch 前先弹一次确认；取消即不保存。
   // 切回关闭、或在当前模式内调整子选项不弹。
   async function selectMode(next: SandboxMode): Promise<void> {
+    if (next === 'readonly' && readOnlySupport === 'unknown') return;
     if (next !== 'off' && next !== selected) {
       const modeLabel = tr(next === 'readonly' ? 'botDefaults.sandboxModeReadonly'
         : next === 'scratch' ? 'botDefaults.sandboxModeScratch' : 'botDefaults.sandboxModeOncall');
@@ -10135,6 +10136,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
         disabled={busy}
         scratchSupported={scratchSupported}
         allowReadonly={allowReadonly}
+        readonlySupported={readOnlySupport !== 'unknown'}
         onSelect={m => void selectMode(m)}
       />
       {override ? (
@@ -10173,7 +10175,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
                   type="checkbox"
                   data-readonly-tool={key}
                   checked={readOnlyTools[key]}
-                  disabled={busy}
+                  disabled={busy || readOnlySupport === 'unknown'}
                   onChange={event => void save('readonly', storage, { ...readOnlyTools, [key]: event.currentTarget.checked })}
                 />
                 <span>{tr(READ_ONLY_TOOL_LABEL_KEYS[key])}</span>
@@ -10258,6 +10260,9 @@ export function SharedBotSandboxAdvice(props: { bot: BotDefaultsRow }) {
     platform: bot.sandboxNetworkPolicyPlatform ?? undefined,
   });
   if (!advice) return null;
+  const recommendedMode = readOnlyToolSupportForCli(bot.cliId) !== 'unknown'
+    ? 'readonly'
+    : advice.cliSupport === 'verified' ? 'oncall' : null;
   const name = (id: string) => lookupCliDisplayName(id) ?? id;
   const cli = name(bot.cliId ?? '');
   // Literal tr() calls on purpose: the dashboard-i18n structural test only
@@ -10285,10 +10290,15 @@ export function SharedBotSandboxAdvice(props: { bot: BotDefaultsRow }) {
   // verified list folds away.
   return (
     <div className="bd-section-note bd-warn bd-shared-sandbox-advice" role="note" data-shared-sandbox-advice={advice.cliSupport}>
-      <p><strong>⚠️ {tr('botDefaults.sharedSandboxTitle')}</strong></p>
+      <p><strong>⚠️ {tr(recommendedMode === 'readonly' ? 'botDefaults.sharedSandboxTitle'
+        : recommendedMode === 'oncall' ? 'botDefaults.sharedSandboxTitleOncall' : 'botDefaults.sharedSandboxTitleGeneric')}</strong></p>
       <p>{tr('botDefaults.sharedSandboxAdvice')}</p>
       <p>{tr('botDefaults.sharedSandboxReasons', { reasons: advice.reasons.map(reasonText).join(tr('agents.listSep')) })}</p>
-      <p>{tr('botDefaults.sharedSandboxAction', { mode: tr('botDefaults.sandboxModeReadonly') })}</p>
+      {recommendedMode ? (
+        <p>{tr('botDefaults.sharedSandboxAction', {
+          mode: tr(recommendedMode === 'readonly' ? 'botDefaults.sandboxModeReadonly' : 'botDefaults.sandboxModeOncall'),
+        })}</p>
+      ) : null}
       <p>{cliLine}</p>
       {!backendBlocked && (
         <details>
@@ -10307,6 +10317,7 @@ export function SandboxModeFields(props: {
   disabled?: boolean;
   scratchSupported?: boolean;
   allowReadonly?: boolean;
+  readonlySupported?: boolean;
   onSelect(mode: SandboxMode): void;
 }) {
   const tr = useT();
@@ -10316,7 +10327,9 @@ export function SandboxModeFields(props: {
       className={`bd-seg-btn${props.mode === m ? ' bd-seg-btn-active' : ''}`}
       data-action={`sandbox-mode-${m}`}
       aria-pressed={props.mode === m}
-      disabled={props.disabled || (m === 'scratch' && props.scratchSupported === false)}
+      disabled={props.disabled
+        || (m === 'scratch' && props.scratchSupported === false)
+        || (m === 'readonly' && props.readonlySupported === false)}
       onClick={() => props.onSelect(m)}
     >
       {label}

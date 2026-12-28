@@ -31,18 +31,6 @@ import { codexTranscriptCloseable, prepareCodexTranscriptInput, settleCodexInput
 import { codexCwdTrustOverrideArgs } from './codex-family-trust.js';
 import { userPromptHookCommand } from '../hook-command.js';
 import { codexVersionAtLeast, parseCodexVersion } from './codex-app-turn.js';
-import { botmuxGatewayServerConfig } from '../../core/plugins/mcp/gateway-installer.js';
-import { effectiveReadOnlyToolOptions } from '../../core/read-only-tool-options.js';
-
-function codexInlineToml(value: unknown): string {
-  if (typeof value === 'string') return JSON.stringify(value);
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-  if (Array.isArray(value)) return `[${value.map(codexInlineToml).join(',')}]`;
-  if (value && typeof value === 'object') {
-    return `{${Object.entries(value).map(([key, item]) => `${JSON.stringify(key)}=${codexInlineToml(item)}`).join(',')}}`;
-  }
-  throw new Error('unsupported Codex inline TOML value');
-}
 
 /** First codex-cli release that emits OSC 7501 program status (see the
  *  adapter's supportsProgramStatus note). */
@@ -438,10 +426,11 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       };
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, resumeInWorkingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection, substituteReadOnly, readOnlyTools }) {
-      if (substituteReadOnly && (remoteWsUrl || remoteThreadId || codexProfile)) {
-        throw new Error('Codex read-only tools do not support RPC remote threads or profiles');
-      }
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, quietResume, forkSession, workingDir, resumeInWorkingDir, model, modelProviderBaseUrlOverride, reasoningEffort, serviceTier, codexProfile, disableCliBypass, bypassHookTrust, hideRateLimitModelNudge, readIsolation, remoteWsUrl, remoteThreadId, sharedThreadDefaults, shellSubprocessEnv, promptInjection, substituteReadOnly }) {
+      // Native read-only still permits shell credential reads, and Codex deep-
+      // merges mcp_servers overrides with config.toml. No argv-only boundary is
+      // sufficient; Codex App's isolated dynamic-tool thread is the supported lane.
+      if (substituteReadOnly) throw new Error('Codex CLI does not support read-only tools; use Claude Code or Codex App');
       if (promptInjection === 'none') {
         assertNoGlobalBotmuxSkills(join(dataHome(), 'skills'));
       }
@@ -511,13 +500,6 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
         // disable) — expressing "approvals bypassed, hook-trust review kept". Still
         // ANDed with `!disableCliBypass`: a restricted bot never gets it regardless.
         ...(!substituteReadOnly && !disableCliBypass && bypassHookTrust ? ['--dangerously-bypass-hook-trust'] : []),
-        ...(substituteReadOnly ? ['--sandbox', 'read-only', '--ask-for-approval', 'never'] : []),
-        ...(substituteReadOnly && effectiveReadOnlyToolOptions(readOnlyTools).webRead
-          ? ['--search'] : substituteReadOnly ? ['-c', 'web_search="disabled"'] : []),
-        ...(substituteReadOnly ? [
-          '-c', 'mcp_servers={}',
-          '-c', `mcp_servers.botmux=${codexInlineToml(botmuxGatewayServerConfig())}`,
-        ] : []),
         '--no-alt-screen',
         '-c',
         `shell_environment_policy.set.BOTMUX_SESSION_ID=${JSON.stringify(shellSubprocessEnv?.BOTMUX_SESSION_ID ?? sessionId)}`,

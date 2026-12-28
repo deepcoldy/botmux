@@ -24,6 +24,18 @@ describe('Bot readonly bots.json contract', () => {
     expect(() => parseBotConfigsFromText(JSON.stringify(config({ sandbox: 'readonly', readOnlyTools: { bash: true } })))).toThrow(/readOnlyTools\.bash/);
     expect(() => parseBotConfigsFromText(JSON.stringify(config({ readOnlyExtensions: [{ name: 'reader', executable: '/bin/sh', commands: { lookup: ['-c'] } }] })))).toThrow(/shell|interpreter/);
     expect(validateBotConfigEntries(config({ sandbox: 'readonly', readOnlyTools: { webRead: 'yes' } })).ok).toBe(false);
+    for (const readOnlyExtensions of [
+      'not-an-array',
+      [{ name: 'reader', executable: '/bin/sh', commands: { lookup: ['-c'] } }],
+      [{ name: 'reader', executable: '/opt/reader', commands: { 'not valid': ['lookup'] } }],
+      [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup'] }, unexpected: true }],
+    ]) {
+      expect(validateBotConfigEntries(config({ sandbox: 'readonly', readOnlyExtensions })).ok).toBe(false);
+    }
+    expect(validateBotConfigEntries(config({
+      sandbox: 'readonly',
+      readOnlyExtensions: [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup', '--read-only'] } }],
+    })).ok).toBe(true);
     expect(validateBotConfigEntries(config({ sandbox: 'readonly', readOnlyTools: { webRead: false } })).ok).toBe(true);
   });
 });

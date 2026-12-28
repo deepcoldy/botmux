@@ -1,3 +1,6 @@
+import { effectiveReadOnlyToolOptions } from './read-only-tool-options.js';
+import type { Session } from '../types.js';
+
 export type ReadOnlySessionLane = 'unrestricted' | 'read-only';
 
 export interface BotReadOnlyTurnDecision {
@@ -59,4 +62,22 @@ export function freezeBotReadOnlySessionPolicy(
     session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
     session.substituteTranscriptDelivery = true;
   }
+}
+
+/** Worker launch consumes only durable session authority. In particular, a
+ * legacy row without extension metadata has an empty grant; live Bot config is
+ * deliberately absent from this interface so later additions cannot leak in. */
+export function frozenReadOnlyWorkerInitFields(
+  session: Pick<Session, 'substituteReadOnly' | 'readOnlyTools' | 'readOnlyExtensions'>,
+): {
+  substituteReadOnly: NonNullable<Session['substituteReadOnly']>;
+  readOnlyTools: ReturnType<typeof effectiveReadOnlyToolOptions>;
+  readOnlyExtensions: NonNullable<Session['readOnlyExtensions']>;
+} | undefined {
+  if (!session.substituteReadOnly) return undefined;
+  return {
+    substituteReadOnly: structuredClone(session.substituteReadOnly),
+    readOnlyTools: effectiveReadOnlyToolOptions(session.readOnlyTools),
+    readOnlyExtensions: structuredClone(session.readOnlyExtensions ?? []),
+  };
 }

@@ -62,7 +62,8 @@ import type {
   SubstituteTrigger,
 } from '../types.js';
 import { freezeSubstituteSessionPolicy } from '../core/substitute-mode-policy.js';
-import { freezeBotReadOnlySessionPolicy } from '../core/bot-read-only-admission.js';
+import { botReadOnlyTurnDecision, freezeBotReadOnlySessionPolicy } from '../core/bot-read-only-admission.js';
+import { getStrictOwnerOpenId } from '../bot-registry.js';
 import { effectiveReadOnlyToolOptions } from '../core/read-only-tool-options.js';
 import {
   decideLegacySourceMigration,
@@ -3058,8 +3059,11 @@ function buildNewSession(
     if (models && Object.keys(models).length) session.groupDefaultModels = structuredClone(models);
   }
   const inheritedReadOnlyLane = intent.inherit?.readOnlySessionLane;
-  if (inheritedReadOnlyLane !== undefined) {
-    session.readOnlySessionLane = inheritedReadOnlyLane;
+  if (inheritedReadOnlyLane !== undefined || intent.inherit?.substituteReadOnly) {
+    // Legacy personal-substitute rows can carry only the marker. Persist the
+    // complete restricted policy in the FIRST row write; a later launch-config
+    // copy is too late if the process crashes between the two writes.
+    session.readOnlySessionLane = inheritedReadOnlyLane ?? 'read-only';
     session.substituteReadOnly = intent.inherit!.substituteReadOnly
       ? structuredClone(intent.inherit!.substituteReadOnly) : undefined;
     session.readOnlyTools = intent.inherit!.readOnlyTools
@@ -3074,7 +3078,7 @@ function buildNewSession(
     freezeBotReadOnlySessionPolicy(session, botReadOnly);
     if (botReadOnly && bot?.sandbox === 'readonly') {
       session.readOnlyTools = effectiveReadOnlyToolOptions(bot.readOnlyTools);
-      if (bot.readOnlyExtensions) session.readOnlyExtensions = structuredClone(bot.readOnlyExtensions);
+      session.readOnlyExtensions = structuredClone(bot.readOnlyExtensions ?? []);
     }
   }
   freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
@@ -3236,11 +3240,15 @@ export function createDispatchLaunchSession(input: {
   chatType: 'group' | 'p2p';
   workingDir: string;
   larkAppId: string;
+  sandbox: import('../bot-registry.js').BotConfig['sandbox'];
   requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | null;
   effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | null;
   createdAt: string;
   expiresAt: string;
 }): Session {
+  if (input.sandbox === 'readonly') {
+    throw new Error('dispatch launch does not support readonly sandbox sessions');
+  }
   loadForWrite();
   const session: Session = {
     sessionId: randomUUID(), dispatchLaunchId: input.dispatchId, chatId: input.chatId,
@@ -5773,6 +5781,7 @@ const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'qoderMode', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
   'sandbox', 'sandboxPaths', 'sandboxHidePaths',
+  'readOnlyTools', 'readOnlyExtensions',
   'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',
   'protectedHttpEgressPolicy', 'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
 ] as const satisfies readonly (keyof Session)[];
@@ -5783,6 +5792,61 @@ function copyPrincipalLaneRuntimeConfig(source: Session, target: Session): void 
   for (const key of PRINCIPAL_LANE_RUNTIME_KEYS) {
     if (sourceRecord[key] !== undefined) targetRecord[key] = structuredClone(sourceRecord[key]);
   }
+}
+
+function principalLaneReadOnlyDecision(source: Session, targetOpenId: string | undefined) {
+  return botReadOnlyTurnDecision({
+    sandbox: source.sandbox,
+    strictOwnerOpenId: getStrictOwnerOpenId(source.larkAppId ?? currentAppId!),
+    senderOpenId: targetOpenId,
+    senderType: 'user',
+  });
+}
+
+/** A shadow belongs to its target principal, not to the source owner's lane.
+ * Tool snapshots may be copied, but owner exemption and bridge provenance must
+ * be derived or preserved explicitly. */
+function applyPrincipalLaneReadOnlyPolicy(source: Session, target: Session, targetOpenId: string | undefined): void {
+  const sourceMarker = source.substituteReadOnly;
+  if (sourceMarker?.external) {
+    target.readOnlySessionLane = 'read-only';
+    target.substituteReadOnly = structuredClone(sourceMarker);
+    target.substituteTranscriptDelivery = source.substituteTranscriptDelivery;
+  } else {
+    const decision = principalLaneReadOnlyDecision(source, targetOpenId);
+    if (decision) freezeBotReadOnlySessionPolicy(target, decision);
+    else if (sourceMarker) {
+      target.readOnlySessionLane = 'read-only';
+      target.substituteReadOnly = structuredClone(sourceMarker);
+      target.substituteTranscriptDelivery = source.substituteTranscriptDelivery;
+    }
+  }
+  if (target.substituteReadOnly) {
+    target.readOnlyTools ??= effectiveReadOnlyToolOptions(undefined);
+    target.readOnlyExtensions ??= [];
+  }
+}
+
+function principalLaneReadOnlyPolicyMatches(source: Session, child: Session, targetOpenId: string | undefined): boolean {
+  const sourceMarker = source.substituteReadOnly;
+  if (sourceMarker?.external) {
+    return child.readOnlySessionLane === 'read-only'
+      && child.substituteReadOnly?.external === true
+      && child.substituteReadOnly.trust === sourceMarker.trust
+      && child.substituteReadOnly.source === sourceMarker.source;
+  }
+  const decision = principalLaneReadOnlyDecision(source, targetOpenId);
+  if (decision) {
+    return child.readOnlySessionLane === decision.lane
+      && (decision.readOnly ? !!child.substituteReadOnly : !child.substituteReadOnly);
+  }
+  if (sourceMarker) {
+    return child.readOnlySessionLane === 'read-only'
+      && child.substituteReadOnly?.external === sourceMarker.external
+      && child.substituteReadOnly.trust === sourceMarker.trust
+      && child.substituteReadOnly.source === sourceMarker.source;
+  }
+  return child.readOnlySessionLane !== 'read-only' && !child.substituteReadOnly;
 }
 
 function buildShadowPrincipalSession(args: {
@@ -5817,6 +5881,7 @@ function buildShadowPrincipalSession(args: {
     principalLane: args.lane,
   };
   copyPrincipalLaneRuntimeConfig(args.source, session);
+  applyPrincipalLaneReadOnlyPolicy(args.source, session, args.evidence.openId);
   return session;
 }
 
@@ -6403,6 +6468,10 @@ export function ensureShadowPrincipalLane(args: {
         quarantinePrincipalLane(store, args.sourceSessionId, laneId);
         return { status: 'quarantined', reason: 'lane_session_mismatch' };
       }
+      if (!principalLaneReadOnlyPolicyMatches(sourceSession, child, evidence.openId)) {
+        quarantinePrincipalLane(store, args.sourceSessionId, laneId);
+        return { status: 'quarantined', reason: 'lane_readonly_policy_mismatch' };
+      }
       const workspace = validatePrincipalLaneWorkspace(
         store, sourceState.value, parsed.value, child,
       );
@@ -6809,6 +6878,23 @@ function readPrincipalLaneHydrationSnapshot(
       : undefined;
   if (!childDisplay || !samePrincipalDisplayTarget(childDisplay, displayTarget)) {
     return { status: 'quarantined', reason: 'lane_session_display_mismatch' };
+  }
+  let targetOpenId = parsedLane.value.binding.principal.kind === 'app_open'
+    ? parsedLane.value.binding.principal.openId : undefined;
+  if (!targetOpenId && child.ownerOpenId) {
+    // Canonical union principals retain their app-scoped open-id as a separate
+    // alias. Require that durable alias instead of trusting ownerOpenId alone.
+    const aliasKey = lanePrincipalKey({
+      senderType: 'user', kind: 'app_open', larkAppId: appId, openId: child.ownerOpenId,
+    });
+    const alias = store.db.prepare(
+      'SELECT 1 AS hit FROM principal_lane_aliases '
+      + 'WHERE source_session_id = ? AND lane_id = ? AND alias_key = ? AND canonical_principal_key = ? LIMIT 1',
+    ).get(sourceSessionId, laneId, aliasKey, parsedLane.value.binding.principalKey) as { hit: number } | undefined;
+    if (alias) targetOpenId = child.ownerOpenId;
+  }
+  if (!principalLaneReadOnlyPolicyMatches(sourceSession, child, targetOpenId)) {
+    return { status: 'quarantined', reason: 'lane_readonly_policy_mismatch' };
   }
   if (child.status !== 'active') return { status: 'retry', reason: 'lane_not_active' };
   const workspace = validatePrincipalLaneWorkspace(store, parsedSource.value, parsedLane.value, child);

@@ -143,7 +143,7 @@ afterEach(async () => {
 describe('readOnlyToolSupportForCli', () => {
   it('does not borrow the allowlist sandbox support matrix', () => {
     expect(readOnlyToolSupportForCli('claude-code')).toBe('full');
-    expect(readOnlyToolSupportForCli('codex')).toBe('partial');
+    expect(readOnlyToolSupportForCli('codex')).toBe('unknown');
     expect(readOnlyToolSupportForCli('codex-app')).toBe('partial');
     expect(readOnlyToolSupportForCli('antigravity')).toBe('unknown');
     expect(readOnlyToolSupportForCli(undefined)).toBe('unknown');

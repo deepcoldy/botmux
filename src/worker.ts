@@ -19,8 +19,7 @@ import { isModelRemovalAbort, modelRemovalReceiptKey, shouldInterruptRemovedMode
 import { bytedcliLoopbackServices, managedSessionLoopbackServices } from './core/bytedcli-protected-loopback.js';
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
-import { effectiveReadOnlyToolOptions } from './core/read-only-tool-options.js';
-import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason, substituteReadOnlyToolOptions } from './core/substitute-mode-policy.js';
 import { executeSubstituteSessionReadTool } from './core/substitute-session-read.js';
 import { substituteReadOnlyAttachmentsRoot } from './core/substitute-read-only-files.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
@@ -4658,7 +4657,7 @@ function refreshCliPluginGeneration(
     hostMcpEnabled: !(cfg.bytedcliContainment || cfg.substituteReadOnly),
     hostReadOnlyMcpTools: readOnlyMcpToolsForInit(cfg, generationGlobal),
     ...(cfg.substituteReadOnly ? {
-      readOnlyTools: effectiveReadOnlyToolOptions(cfg.readOnlyTools),
+      readOnlyTools: substituteReadOnlyToolOptions(cfg.readOnlyTools, cfg.substituteReadOnly),
       ...(cfg.readOnlyExtensions ? { readOnlyExtensions: cfg.readOnlyExtensions } : {}),
     } : {}),
     protectedMcpPolicy: cfg.substituteReadOnly ? undefined : cfg.protectedMcpPolicy,
@@ -5013,7 +5012,7 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
     ...(strictConfig ? { readOnly: {
       tools: strictConfig.hostReadOnlyMcpTools ?? {},
       ...(strictInit?.substituteReadOnly ? {
-        readOnlyTools: strictManifest?.readOnlyTools ?? effectiveReadOnlyToolOptions(strictInit.readOnlyTools),
+        readOnlyTools: substituteReadOnlyToolOptions(strictManifest?.readOnlyTools ?? strictInit.readOnlyTools, strictInit.substituteReadOnly),
         readOnlyExtensions: strictManifest?.readOnlyExtensions ?? strictInit.readOnlyExtensions ?? [],
         workspaceDir: strictInit.workingDir,
       } : {}),

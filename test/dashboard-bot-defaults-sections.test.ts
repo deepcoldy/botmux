@@ -682,6 +682,16 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallProfileChip', () => 
     expect(blocked).toContain('当前会话后端不支持文件沙盒');
     expect(blocked).toContain('在下方选「只读工具」');
     expect(blocked).not.toContain('<details');
+
+    for (const cliId of ['codex', 'opencode']) {
+      const fallback = render({ cliId });
+      expect(fallback).toContain('建议开启白名单隔离');
+      expect(fallback).toContain('在下方选「白名单隔离」');
+      expect(fallback).not.toContain('在下方选「只读工具」');
+    }
+    const unknown = render({ cliId: 'unregistered-cli' });
+    expect(unknown).toContain('共享 Bot 需要隔离宿主机凭据');
+    expect(unknown).not.toContain('开启：在下方选');
   });
 
   it('SharedBotSandboxAdvice keeps credential-risk copy, enable guidance, and verified state for group-chat reasons', () => {

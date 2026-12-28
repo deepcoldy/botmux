@@ -5,9 +5,9 @@ import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { installLocalPlugin } from '../src/core/plugins/install.js';
+import { prepareCliPluginGeneration } from '../src/core/plugins/cli-generation.js';
 import { PluginMcpGateway, type GatewayTrustedTurnIdentity } from '../src/core/plugins/mcp/gateway.js';
 import {
-  refreshSessionMcpRuntimeManifest,
   readSessionMcpRuntimeManifest,
   sessionMcpRuntimeHostOnlyPaths,
   sessionMcpRuntimeManifestPath,
@@ -24,6 +24,7 @@ import {
   HOST_GIT_READ_TOOL,
   HOST_LARK_READ_TOOL,
 } from '../src/core/plugins/mcp/runtime-options.js';
+import { substituteReadOnlyToolOptions } from '../src/core/substitute-mode-policy.js';
 
 const execMocks = vi.hoisted(() => ({
   git: vi.fn(),
@@ -79,10 +80,26 @@ function installReader() {
 }
 
 function snapshot(readOnlyTools: ReadOnlyToolOptions) {
-  return refreshSessionMcpRuntimeManifest({
-    sessionId: 'readonly-options', pluginIds: ['reader'], hostMcpEnabled: false,
-    hostReadOnlyMcpTools: { reader: ['echo'] }, readOnlyTools, readOnlyExtensions: extensions, dataDir,
+  // Exercise the same generation boundary as worker launch. Dropping either
+  // option here must fail both the persisted manifest and Gateway tests below.
+  prepareCliPluginGeneration({
+    sessionId: 'readonly-options',
+    bot: { larkAppId: 'readonly-options', plugins: ['reader'] },
+    global: { plugins: [] },
+    dataDir,
+    cliId: 'codex',
+    adapter: { id: 'codex' } as import('../src/adapters/cli/types.js').CliAdapter,
+    workingDir: workspace,
+    prompt: '',
+    replacesPriorGeneration: false,
+    hostMcpEnabled: false,
+    hostReadOnlyMcpTools: { reader: ['echo'] },
+    readOnlyTools,
+    readOnlyExtensions: extensions,
   });
+  const manifest = readSessionMcpRuntimeManifest('readonly-options', dataDir);
+  if (!manifest) throw new Error('expected readonly runtime manifest');
+  return manifest;
 }
 
 async function connect(readOnlyTools: ReadOnlyToolOptions) {
@@ -279,5 +296,23 @@ describe('read-only built-in MCP tools', () => {
     expect(context.cwd).toBe(workspace);
     expect(Object.isFrozen(context.extensions)).toBe(true);
     expect(Object.isFrozen(context.extensions[0].commands.lookup)).toBe(true);
+  });
+
+  it('crops legacy external substitute host reads from both listing and direct execution', async () => {
+    const c = await connect(substituteReadOnlyToolOptions(options(), { external: true, trust: 'external' }));
+    const names = (await c.listTools()).tools.map(tool => tool.name);
+    for (const tool of [HOST_LARK_READ_TOOL, HOST_GH_READ_TOOL, HOST_EXTENSION_READ_TOOL, 'echo']) {
+      expect(names).not.toContain(tool);
+    }
+    for (const [tool, mockName, args] of [
+      [HOST_LARK_READ_TOOL, 'lark', { args: ['docs', '+search', '--keyword', 'private'] }],
+      [HOST_GH_READ_TOOL, 'gh', { args: ['repo', 'view'] }],
+      [HOST_EXTENSION_READ_TOOL, 'extension', { extension: 'fixture-reader', operation: 'lookup' }],
+    ] as const) {
+      await expect(c.callTool({ name: tool, arguments: args })).rejects.toThrow(/disabled|turn/i);
+      expect(execMocks[mockName]).not.toHaveBeenCalled();
+    }
+    expect(names).toContain(HOST_GIT_READ_TOOL);
+    expect(names).toEqual(expect.arrayContaining([...HOST_SESSION_READ_TOOL_NAMES]));
   });
 });

@@ -289,7 +289,7 @@ describe('SandboxSection — readonly tool options', () => {
       return { body: { ok: true, sandbox: true, mode: 'readonly', readOnlyTools: body.readOnlyTools } };
     };
     const view = mount(React.createElement(SandboxSection, {
-      bot: bot({ sandboxMode: 'readonly' }), patchBot: vi.fn(), allowReadonly: true,
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'readonly' }), patchBot: vi.fn(), allowReadonly: true,
     }));
     confirmMock.mockClear();
     for (const key of READ_ONLY_TOOL_KEYS) await setTool(view, key, false);
@@ -304,14 +304,14 @@ describe('SandboxSection — readonly tool options', () => {
     responder = () => ({ status: 400, body: { ok: false, error: 'readonly_failed' } });
     const patchBot = vi.fn();
     const off = mount(React.createElement(SandboxSection, {
-      bot: bot({ sandboxMode: 'off' }), patchBot, allowReadonly: true,
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'off' }), patchBot, allowReadonly: true,
     }));
     await click(off, 'sandbox-mode-readonly');
     expect(off.root.findByProps({ 'data-action': 'sandbox-mode-off' }).props['aria-pressed']).toBe(true);
     expect(off.root.findAllByProps({ 'data-readonly-tools': true })).toHaveLength(0);
 
     const selected = mount(React.createElement(SandboxSection, {
-      bot: bot({ sandboxMode: 'readonly' }), patchBot, allowReadonly: true,
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'readonly' }), patchBot, allowReadonly: true,
     }));
     await setTool(selected, 'webRead', false);
     expect(options(selected)).toEqual(DEFAULT_READ_ONLY_TOOLS);
@@ -324,13 +324,31 @@ describe('SandboxSection — readonly tool options', () => {
     responder = () => ({ body: { ok: true, sandbox: false, mode: 'off', readOnlyTools: saved } });
     const patchBot = vi.fn();
     const view = mount(React.createElement(SandboxSection, {
-      bot: bot({ sandboxMode: 'readonly', readOnlyTools: saved }), patchBot, allowReadonly: true,
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'readonly', readOnlyTools: saved }), patchBot, allowReadonly: true,
     }));
     await click(view, 'sandbox-mode-off');
     expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({ mode: 'off' });
     expect(patchBot).toHaveBeenCalledWith('app_a', expect.objectContaining({
       sandboxMode: 'off', readOnlyTools: saved,
     }));
+  });
+  it('disables readonly for unsupported CLIs without allowing a mode or category write', async () => {
+    const off = mount(React.createElement(SandboxSection, {
+      bot: bot({ cliId: 'opencode', sandboxMode: 'off' }), patchBot: vi.fn(), allowReadonly: true,
+    }));
+    const modeButton = off.root.findByProps({ 'data-action': 'sandbox-mode-readonly' });
+    expect(modeButton.props.disabled).toBe(true);
+    await click(off, 'sandbox-mode-readonly');
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(sandboxPuts()).toHaveLength(0);
+
+    const selected = mount(React.createElement(SandboxSection, {
+      bot: bot({ cliId: 'opencode', sandboxMode: 'readonly' }), patchBot: vi.fn(), allowReadonly: true,
+    }));
+    for (const key of READ_ONLY_TOOL_KEYS) {
+      expect(selected.root.findByProps({ 'data-readonly-tool': key }).props.disabled).toBe(true);
+    }
+    expect(selected.root.findByProps({ 'data-action': 'sandbox-mode-off' }).props.disabled).not.toBe(true);
   });
 });
 
@@ -510,6 +528,14 @@ describe('SandboxDriftChip', () => {
     const chip = view.root.findByProps({ 'data-sandbox-drift': '' });
     const swapped = mount(React.createElement(SandboxDriftChip, { row: { sandboxDrift: { session: 'off', current: 'scratch' } } }));
     expect(chip.props.title).not.toBe(swapped.root.findByProps({ 'data-sandbox-drift': '' }).props.title);
+    for (const drift of [{ session: 'readonly', current: 'off' }, { session: 'off', current: 'readonly' }]) {
+      const readonlyChip = mount(React.createElement(SandboxDriftChip, { row: { sandboxDrift: drift } }));
+      const title = readonlyChip.root.findByProps({ 'data-sandbox-drift': '' }).props.title;
+      expect(title).toContain(t('botDefaults.sandboxModeReadonly'));
+      expect(title).not.toBe(t('sessions.sandboxDrift', {
+        session: t('botDefaults.sandboxModeOff'), current: t('botDefaults.sandboxModeOff'),
+      }));
+    }
   });
 });
 

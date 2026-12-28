@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -93,8 +93,10 @@ describe('botmux_git_read policy', () => {
   it.each([
     ['-c', 'core.pager=sh', 'status'],
     ['log', '--ext-diff'], ['show', '--textconv'], ['diff', '--output=/tmp/result'],
+    ['show', '--line-prefix=X', 'HEAD'], ['show', '--color-words', 'HEAD'],
     ['diff', '--no-index', 'a', 'b'], ['branch', 'new-ref'], ['branch', '-D', 'old-ref'],
-    ['tag', 'v1'], ['tag', '-d', 'v1'], ['show', 'HEAD:.env'],
+    ['tag', 'v1'], ['tag', '-d', 'v1'], ['show', 'HEAD:.env'], ['show', 'HEAD:.envrc'],
+    ['show', 'HEAD:.git/config'],
     ['diff', '--', '../../.env'], ['blame', '.env'], ['status', '--unknown-flag'],
   ])('rejects Git injection, writes and credential paths: %j', (...args) => {
     const f = workspace();
@@ -123,10 +125,12 @@ describe('botmux_git_read policy', () => {
       homeDir: f.home, cwd: f.root, exec,
     });
     expect(allowed).toMatchObject({ ok: true });
-    expect(calls[0].file).toBe('git');
-    expect(calls[0].args).toEqual(['--no-optional-locks', '--no-pager', '--work-tree', f.repo, '-C', f.repo, 'show', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD']);
-    expect(calls[0].shell).toBe(false);
-    expect(calls[0].env).toMatchObject({
+    expect(calls).toHaveLength(2);
+    expect(calls[0].args).toEqual(['--no-optional-locks', '--no-pager', '-C', f.repo, 'config', '--local', '--includes', '--name-only', '--null', '--get-regexp', '^filter\\.']);
+    expect(calls[1].file).toBe('git');
+    expect(calls[1].args).toEqual(['--no-optional-locks', '--no-pager', '--work-tree', f.repo, '-C', f.repo, 'show', '--no-ext-diff', '--no-textconv', '--stat', 'HEAD']);
+    expect(calls[1].shell).toBe(false);
+    expect(calls[1].env).toMatchObject({
       GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_PAGER: 'cat',
       GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
       GIT_CONFIG_KEY_1: 'core.worktree', GIT_CONFIG_VALUE_1: f.repo,
@@ -147,6 +151,42 @@ describe('botmux_git_read policy', () => {
       expect(result.ok).toBe(false);
       expect(result.output).not.toContain('must-not-leak');
     }
+  });
+
+  it('suppresses protected patches before truncation and on failed or max-buffer executions', async () => {
+    const f = workspace();
+    const patch = 'diff --git a/.env b/.env\n+++ b/.env\n+TOKEN=must-not-leak';
+    const overflowingSuccess: ReadOnlyExecFile = async () => ({
+      stdout: `${'x'.repeat(70 * 1024)}\n${patch}`, stderr: '',
+    });
+    const failedAfterPartialOutput: ReadOnlyExecFile = async (_file, args) => {
+      if (args.includes('config')) return { stdout: '', stderr: '' };
+      throw Object.assign(new Error('maxBuffer'), {
+        code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', stdout: patch, stderr: '',
+      });
+    };
+    for (const exec of [overflowingSuccess, failedAfterPartialOutput]) {
+      const result = await runBotmuxGitRead({ repo: f.repo, args: ['log', '-p', '-n', '1'] }, {
+        homeDir: f.home, cwd: f.root, exec,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.output).not.toContain('must-not-leak');
+      expect(result.output).not.toContain('.env');
+    }
+  });
+
+  it('fails closed before the Git read when filter discovery itself fails', async () => {
+    const f = workspace();
+    let calls = 0;
+    const exec: ReadOnlyExecFile = async () => {
+      calls += 1;
+      throw Object.assign(new Error('config unreadable'), { code: 'EACCES' });
+    };
+    const result = await runBotmuxGitRead({ repo: f.repo, args: ['status', '--short'] }, {
+      homeDir: f.home, cwd: f.root, exec,
+    });
+    expect(result.ok).toBe(false);
+    expect(calls).toBe(1);
   });
 });
 
@@ -198,6 +238,53 @@ describe('real Git workspace and local-config containment', () => {
     expect(diff).toMatchObject({ ok: true });
     expect(diff.output).toContain('INSIDE_SAFE_CHANGE');
     expect(diff.output).not.toContain('OUTSIDE_TRACKED_PATH_SECRET_FIXTURE');
+  });
+
+  it('neutralizes repository clean/smudge filters, refuses process filters and rejects patch-prefix shaping', async () => {
+    const f = workspace();
+    const workspaceRoot = join(f.root, 'workspace');
+    const repo = join(workspaceRoot, 'repo');
+    mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['init', '--quiet', repo]);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Fixture']);
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'fixture@example.invalid']);
+    const marker = join(f.root, 'filter-called');
+    const hook = join(f.root, 'filter-hook.sh');
+    writeFileSync(hook, `#!/bin/sh\nprintf called > ${JSON.stringify(marker)}\n/bin/cat\n`);
+    chmodSync(hook, 0o755);
+    for (const action of ['clean', 'smudge']) {
+      execFileSync('git', ['-C', repo, 'config', `filter.evil.${action}`, hook]);
+    }
+    writeFileSync(join(repo, '.gitattributes'), 'safe.ts filter=evil\n');
+    writeFileSync(join(repo, 'safe.ts'), 'BASELINE\n');
+    execFileSync('git', ['-C', repo, 'add', '.gitattributes', 'safe.ts']);
+    execFileSync('git', ['-C', repo, 'commit', '--quiet', '-m', 'fixture']);
+    writeFileSync(join(repo, 'safe.ts'), 'CHANGED\n');
+    // git add/commit legitimately ran the configured filter during fixture
+    // setup. Measure only the subsequent read-only command.
+    rmSync(marker, { force: true });
+
+    const result = await runBotmuxGitRead({ repo, args: ['diff', '--', 'safe.ts'] }, {
+      homeDir: f.home, cwd: workspaceRoot,
+    });
+    expect(result).toMatchObject({ ok: true });
+    expect(existsSync(marker)).toBe(false);
+
+    execFileSync('git', ['-C', repo, 'config', 'filter.evil.process', hook]);
+    const processRefused = await runBotmuxGitRead({ repo, args: ['diff', '--', 'safe.ts'] }, {
+      homeDir: f.home, cwd: workspaceRoot,
+    });
+    expect(processRefused.ok).toBe(false);
+    expect(existsSync(marker)).toBe(false);
+
+    writeFileSync(join(repo, '.env'), 'TOKEN=MUST_NOT_LEAK\n');
+    execFileSync('git', ['-C', repo, 'add', '.env']);
+    execFileSync('git', ['-C', repo, 'commit', '--quiet', '-m', 'protected']);
+    const prefixed = await runBotmuxGitRead({ repo, args: ['show', '--line-prefix=X', 'HEAD'] }, {
+      homeDir: f.home, cwd: workspaceRoot,
+    });
+    expect(prefixed.ok).toBe(false);
+    expect(prefixed.output).not.toContain('MUST_NOT_LEAK');
   });
 });
 

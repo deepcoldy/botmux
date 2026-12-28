@@ -18,6 +18,7 @@ import { dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { readCodexModelLaunchReceipt, recordCodexModelLaunch, refreshCodexModelSelection, spawnWithCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { resolveSessionLaunchModel } from '../src/core/session-model.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { inheritSessionLaunchConfiguration } from '../src/core/session-launch-inheritance.js';
 import { buildFollowUpCliInput } from '../src/core/session-manager.js';
 
@@ -963,7 +964,12 @@ describe('principal lane durable store', () => {
     source.model = 'gpt-5';
     source.reasoningEffort = 'high';
     source.cliConfigDir = '~/.claude-api';
-    source.sandbox = true;
+    source.sandbox = 'readonly';
+    source.readOnlySessionLane = 'read-only';
+    source.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+    source.substituteTranscriptDelivery = true;
+    source.readOnlyTools = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false };
+    source.readOnlyExtensions = [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup'] } }];
     source.sandboxPaths = { readWrite: [tempDir], readOnly: ['/tmp/read-only'] };
     source.mojoIdentity = { controlPlane: 'host', endpoint: 'https://runtime.example' } as any;
     source.persistentBackendTarget = { type: 'tmux', name: 'source-pane' } as any;
@@ -1019,7 +1025,12 @@ describe('principal lane durable store', () => {
         model: 'gpt-5',
         reasoningEffort: 'high',
         cliConfigDir: '~/.claude-api',
-        sandbox: true,
+        sandbox: 'readonly',
+        readOnlySessionLane: 'read-only',
+        substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+        substituteTranscriptDelivery: true,
+        readOnlyTools: { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false },
+        readOnlyExtensions: [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup'] } }],
         mojoIdentity: { controlPlane: 'host', endpoint: 'https://runtime.example' },
       },
     });
@@ -1037,6 +1048,18 @@ describe('principal lane durable store', () => {
     expect(first.session.xpiSharedCwdAdmissionGroupId).toBeUndefined();
     expect((first.session as any).liveCardMessageId).toBeUndefined();
     expect((first.session as any).schedule).toBeUndefined();
+    source.readOnlyTools!.workspaceCode = true;
+    source.readOnlyExtensions![0]!.commands.lookup = ['rewritten'];
+    source.substituteReadOnly!.external = true;
+    expect(first.session.readOnlyTools!.workspaceCode).toBe(false);
+    expect(first.session.readOnlyExtensions![0]!.commands.lookup).toEqual(['lookup']);
+    expect(first.session.substituteReadOnly!.external).toBe(false);
+    expect(getSessionFresh(first.session.sessionId)).toMatchObject({
+      readOnlySessionLane: 'read-only',
+      readOnlyTools: { workspaceCode: false },
+      readOnlyExtensions: [{ commands: { lookup: ['lookup'] } }],
+      substituteReadOnly: { external: false },
+    });
 
     const second = ensureShadowPrincipalLane({
       sourceSessionId: source.sessionId,
@@ -1063,6 +1086,100 @@ describe('principal lane durable store', () => {
         'SELECT COUNT(*) AS n FROM principal_workspace_members WHERE source_session_id = ?',
       ).get(source.sessionId) as { n: number }).n).toBe(2);
     } finally { db.close(); }
+  });
+
+  it('derives a shadow’s readonly lane from the target principal, not the source owner', () => {
+    const source = sourceSession('root-shadow-target', 'on_source', 'ou_source');
+    source.sandbox = 'readonly';
+    source.readOnlySessionLane = 'unrestricted';
+    source.readOnlyTools = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false };
+    source.readOnlyExtensions = [];
+    updateSession(source);
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' },
+      now,
+    }).status).toBe('ready');
+    const created = ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId,
+      identity: { larkAppId: appId, unionId: 'on_member', openId: 'ou_member' },
+      now: '2026-09-19T08:03:00.000Z',
+    });
+    expect(created).toMatchObject({
+      status: 'ready',
+      session: {
+        readOnlySessionLane: 'read-only',
+        substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+        substituteTranscriptDelivery: true,
+        readOnlyTools: { workspaceCode: false },
+        readOnlyExtensions: [],
+      },
+    });
+  });
+
+  it('keeps a union+open owner shadow unrestricted through create, reuse and hydration', async () => {
+    registerBot({
+      larkAppId: appId, larkAppSecret: 'fixture-only', cliId: 'claude-code', sandbox: 'readonly',
+      allowedUsers: ['ou_owner'], ownerOpenId: 'ou_owner', ownerUnionId: 'on_owner',
+    } as any);
+    getBot(appId).resolvedAllowedUsers = ['ou_owner'];
+    getBot(appId).rawAllowedUserResolution.set('on_owner', 'ou_owner');
+    getBot(appId).rawAllowedUserResolution.set('ou_owner', 'ou_owner');
+    const source = sourceSession('root-shadow-owner', 'on_owner', 'ou_owner');
+    source.sandbox = 'readonly';
+    source.readOnlySessionLane = 'unrestricted';
+    delete source.substituteReadOnly;
+    delete source.substituteTranscriptDelivery;
+    updateSession(source);
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_owner' },
+      now,
+    }).status).toBe('ready');
+    const identity = { larkAppId: appId, unionId: 'on_owner', openId: 'ou_owner' };
+    const created = ensureShadowPrincipalLane({ sourceSessionId: source.sessionId, identity, now: '2026-09-19T08:04:00.000Z' });
+    expect(created).toMatchObject({
+      status: 'ready',
+      session: { ownerOpenId: 'ou_owner', readOnlySessionLane: 'unrestricted' },
+    });
+    if (created.status !== 'ready') throw new Error('expected owner shadow');
+    expect(created.session).not.toHaveProperty('substituteReadOnly');
+    expect(ensureShadowPrincipalLane({ sourceSessionId: source.sessionId, identity, now: '2026-09-19T08:05:00.000Z' }))
+      .toMatchObject({ status: 'ready', created: false, session: { readOnlySessionLane: 'unrestricted' } });
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, created.lane.laneId)).resolves
+      .toMatchObject({ status: 'ready', session: { readOnlySessionLane: 'unrestricted' } });
+  });
+
+  it('quarantines a legacy readonly shadow instead of reusing or hydrating it without policy', async () => {
+    const source = sourceSession('root-shadow-legacy', 'on_source', 'ou_source');
+    source.sandbox = 'readonly';
+    updateSession(source);
+    expect(ensurePrincipalLaneSource({
+      sourceSessionId: source.sessionId,
+      caller: { senderType: 'user', kind: 'union', unionId: 'on_source' },
+      now,
+    }).status).toBe('ready');
+    const created = ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId,
+      identity: { larkAppId: appId, unionId: 'on_member', openId: 'ou_member' },
+      now: '2026-09-19T08:04:00.000Z',
+    });
+    if (created.status !== 'ready') throw new Error('expected initial shadow');
+    const legacy = created.session;
+    delete legacy.readOnlySessionLane;
+    delete legacy.substituteReadOnly;
+    delete legacy.substituteTranscriptDelivery;
+    delete legacy.readOnlyTools;
+    delete legacy.readOnlyExtensions;
+    updateSession(legacy);
+
+    await expect(hydratePrincipalLaneForIngress(source.sessionId, created.lane.laneId)).resolves
+      .toMatchObject({ status: 'quarantined', reason: 'lane_readonly_policy_mismatch' });
+    expect(ensureShadowPrincipalLane({
+      sourceSessionId: source.sessionId,
+      identity: { larkAppId: appId, unionId: 'on_member', openId: 'ou_member' },
+      now: '2026-09-19T08:05:00.000Z',
+    })).toMatchObject({ status: 'quarantined', reason: 'lane_readonly_policy_mismatch' });
   });
 
   it('freezes network and protected egress policies in shadow lanes and restores them without the XPI ingress flag', () => {

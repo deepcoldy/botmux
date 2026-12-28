@@ -119,6 +119,7 @@ describe('chat deletion creation fence', () => {
         chatType: 'group',
         workingDir: '/tmp/project',
         larkAppId: 'test-app',
+        sandbox: undefined,
         requestedOverride: null,
         effectiveOverride: null,
         createdAt: new Date().toISOString(),
@@ -126,6 +127,24 @@ describe('chat deletion creation fence', () => {
       })).toThrow(ChatDeletionInProgressError);
       expect(store.listSessionsStrict().filter(session => session.chatId === 'chat-dispatch')).toEqual([]);
     } finally { guard!.abort(); }
+  });
+
+  it('refuses a readonly dispatch before publishing any session row', () => {
+    expect(() => store.createDispatchLaunchSession({
+      dispatchId: 'dispatch-readonly',
+      chatId: 'chat-dispatch-readonly',
+      rootMessageId: 'root-dispatch-readonly',
+      title: 'refused readonly dispatch',
+      chatType: 'group',
+      workingDir: '/tmp/project',
+      larkAppId: 'test-app',
+      sandbox: 'readonly',
+      requestedOverride: null,
+      effectiveOverride: null,
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    })).toThrow('does not support readonly');
+    expect(store.listSessionsStrict().filter(session => session.chatId === 'chat-dispatch-readonly')).toEqual([]);
   });
 
   it('fences an active row moving into a deleted target chat', () => {

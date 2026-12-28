@@ -1,5 +1,6 @@
 import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../utils/codex-app-steerable.js';
 import { effectiveReadOnlyToolOptions } from './read-only-tool-options.js';
+import { frozenReadOnlyWorkerInitFields } from './bot-read-only-admission.js';
 import { recordInternalWorkerOutputException } from '../services/internal-task-output-policy.js';
 import { hasInternalTaskWorkerSession } from '../services/internal-task-transport.js';
 import { InternalParentWaitStore } from './internal-parent-wait.js';
@@ -25283,6 +25284,9 @@ type ForkSessionOptions = {
   senderIsBot?: boolean;
   expectedSourceCliSessionId?: string;
   checkSourceMessage?: () => Promise<'source_withdrawn' | 'source_check_failed' | undefined>;
+  /** Re-run the invoking route's current Bot/owner admission under the fork
+   * commit lock. A stale unrestricted routing proof must not mint a child. */
+  revalidateReadOnly?: (source: DaemonSession) => string | undefined;
   /** Owner to stamp on the CHILD session. Defaults to the source's owner
    *  (the common case: forker === source owner, so this is a no-op).
    *  Set it when an admin forks someone else's session — otherwise the child
@@ -25344,6 +25348,8 @@ export async function forkSession(
   const revalidate = (): string | undefined => {
     if (findActiveBySessionId(sessionId) !== ds || ds.session.status !== 'active') return 'session_not_active';
     if (opts?.expectedSourceCliSessionId && ds.session.cliSessionId !== opts.expectedSourceCliSessionId) return 'source_changed';
+    const readOnlyError = opts?.revalidateReadOnly?.(ds);
+    if (readOnlyError) return readOnlyError;
     return isForkSourceBusy(ds) ? 'worker_busy' : undefined;
   };
   return forkFromSource(ds, targetChatId, targetRootMessageId, targetChatType, targetScope, opts, revalidate);
@@ -25399,7 +25405,7 @@ export async function forkClosedSession(
     if (latest.workspaceRetirement) return 'workspace_retired';
     if (latest.status !== 'closed') return 'not_closed';
     source.session = latest;
-    return undefined;
+    return opts?.revalidateReadOnly?.(source);
   };
   return forkFromSource(source, targetChatId, targetRootMessageId, targetChatType, targetScope, opts, revalidate);
 }
@@ -25525,6 +25531,14 @@ async function forkFromSource(
       if (changed) return { ok: false, error: changed };
       if (ds.session.cliSessionId !== lockedCliSessionId) return { ok: false, error: 'source_changed' };
       if (ds.session.existingAppServerEndpoint !== sourceEndpoint) return { ok: false, error: 'source_changed' };
+    }
+
+    // Bridge provenance is scoped to its authenticated source chat. Cold launch
+    // deliberately trusts that evidence without a new Lark lookup, so it must
+    // never carry internal authority into a different chat's fork/resume.
+    const readOnlyMarker = ds.session.substituteReadOnly;
+    if (ds.session.chatId !== targetChatId && readOnlyMarker?.source === 'im-user-bridge' && !readOnlyMarker.external) {
+      return { ok: false, error: 'cross_chat_bridge_trust_unproven' };
     }
 
     // ── Mint the child session row (new botmux sessionId) ──
@@ -29474,9 +29488,7 @@ export function freezeSessionSandboxDecision(
     ds.session.sandbox = resolved === 'scratch' || resolved === 'readonly' ? resolved : resolved === 'oncall' ? true : false;
     if (resolved === 'readonly') {
       ds.session.readOnlyTools ??= effectiveReadOnlyToolOptions(botCfg.readOnlyTools);
-      if (botCfg.readOnlyExtensions && ds.session.readOnlyExtensions === undefined) {
-        ds.session.readOnlyExtensions = structuredClone(botCfg.readOnlyExtensions);
-      }
+      ds.session.readOnlyExtensions ??= structuredClone(botCfg.readOnlyExtensions ?? []);
     }
     ds.session.sandboxPaths = botCfg.sandboxPaths;
     ds.session.sandboxHidePaths = botCfg.sandboxHidePaths ?? [];
@@ -32587,12 +32599,7 @@ function forkWorkerPrepared(
     // wrap at spawn. Absent → the worker installs nothing and PATH is untouched.
     ...(botCfg.triggerUserAuth ? { triggerUserAuth: botCfg.triggerUserAuth } : {}),
     ...(bytedcliContainment ? { bytedcliContainment } : {}),
-    ...(ds.session.substituteReadOnly ? {
-      substituteReadOnly: structuredClone(ds.session.substituteReadOnly),
-      readOnlyTools: effectiveReadOnlyToolOptions(ds.session.readOnlyTools ?? botCfg.readOnlyTools),
-      ...(ds.session.readOnlyExtensions ?? botCfg.readOnlyExtensions
-        ? { readOnlyExtensions: structuredClone(ds.session.readOnlyExtensions ?? botCfg.readOnlyExtensions!) } : {}),
-    } : {}),
+    ...(frozenReadOnlyWorkerInitFields(ds.session) ?? {}),
     larkToolBinding: botCfg.larkToolBinding !== false,
     // Startup commands run on every fresh spawn (incl. resume) so session-only
     // settings like `/effort ultracode` are re-established. Adopt sessions are

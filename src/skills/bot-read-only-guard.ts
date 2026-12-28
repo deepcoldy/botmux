@@ -106,9 +106,16 @@ function globRegExp(pattern: string): RegExp | undefined {
       if (end < 0) return undefined;
       const content = pattern.slice(index + 1, end);
       if (!/^!?[A-Za-z0-9_.-]+$/.test(content)) return undefined;
-      source += `[${content}]`;
+      // Glob negated classes use `!`; JavaScript RegExp uses `^`. Copying `!`
+      // literally can make the precheck miss a protected file that Claude matches.
+      source += content.startsWith('!') ? `[^${content.slice(1)}/]` : `[${content}]`;
       index = end;
-    } else if ('\\.^$|+()'.includes(char)) source += `\\${char}`;
+    } else if (char === '(' || char === ')') {
+      // Extglob groups such as `@(.env)` are valid Claude patterns. They are
+      // outside this matcher's subset, so fail closed instead of treating the
+      // parentheses as literals and missing the protected entry.
+      return undefined;
+    } else if ('\\.^$|+'.includes(char)) source += `\\${char}`;
     else source += char;
   }
   try { return new RegExp(`^${basenameOnly ? '(?:.*/)?' : ''}${source}$`); }

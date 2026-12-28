@@ -129,7 +129,7 @@ const GIT_VALUE_FLAGS = new Set([
   '--max-count', '-n', '--skip', '--since', '--until', '--after', '--before', '--author', '--committer',
   '--grep', '--format', '--pretty', '--date', '--abbrev', '--unified', '-U', '--inter-hunk-context',
   '--diff-algorithm', '--find-renames', '-M', '--find-copies', '-C', '--diff-filter', '--relative',
-  '--line-prefix', '--default', '--exclude', '--exclude-pattern', '--ignore-matching-lines', '-I',
+  '--default', '--exclude', '--exclude-pattern', '--ignore-matching-lines', '-I',
 ]);
 const GIT_BOOL_FLAGS = new Set([
   '--help', '-h', '--short', '-s', '--branch', '-b', '--porcelain', '--long', '--ignored', '--no-color',
@@ -142,7 +142,7 @@ const GIT_BOOL_FLAGS = new Set([
   '--is-inside-git-dir', '--is-bare-repository', '--verify', '--quiet', '--cached', '--others', '--modified',
   '--deleted', '--stage', '--unmerged', '--killed', '--directory', '--empty-directory', '--eol', '--full-name',
   '--recurse-submodules', '--ignore-submodules', '--no-recurse-submodules', '--ignore-space-change', '-b',
-  '--ignore-all-space', '-w', '--ignore-blank-lines', '--function-context', '-W', '--word-diff', '--color-words',
+  '--ignore-all-space', '-w', '--ignore-blank-lines', '--function-context', '-W', '--word-diff',
   '--follow', '--show-email', '--show-name', '--show-number', '--line-porcelain', '--porcelain', '--incremental',
 ]);
 const GIT_ALWAYS_DENIED = new Set([
@@ -256,9 +256,11 @@ export function validateGitReadArgs(input: readonly string[], repo: string, home
     }
     const objectPath = arg.includes(':') ? arg.slice(arg.indexOf(':') + 1) : undefined;
     if (objectPath !== undefined) {
-      if (!objectPath || objectPath.startsWith('/') || objectPath.split('/').includes('..') || isCredentialFilename(objectPath)) {
+      if (!objectPath || objectPath.startsWith('/') || objectPath.split('/').includes('..')) {
         return denied('Git 对象路径不得指向凭据文件或逃逸仓库');
       }
+      const reason = gitPathIsSafe(repo, objectPath, homeDir);
+      if (reason) return denied(reason);
     }
     if (afterSeparator) {
       const reason = gitPathIsSafe(repo, arg, homeDir);
@@ -311,7 +313,7 @@ async function defaultExec(file: string, args: readonly string[], options: ReadO
   });
 }
 
-function safeEnvironment(kind: 'git' | 'gh' | 'lark' | 'extension', pinnedWorktree?: string): NodeJS.ProcessEnv {
+function safeEnvironment(kind: 'git' | 'gh' | 'lark' | 'extension', pinnedWorktree?: string, filterDrivers: readonly string[] = []): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: '1', PAGER: 'cat', TERM: 'dumb' };
   delete env.GIT_EXTERNAL_DIFF;
   delete env.GIT_DIFF_OPTS;
@@ -336,6 +338,10 @@ function safeEnvironment(kind: 'git' | 'gh' | 'lark' | 'extension', pinnedWorktr
       ['core.pager', 'cat'],
       ['diff.external', ''],
       ['core.attributesFile', '/dev/null'],
+      ...filterDrivers.flatMap(driver => [
+        ['filter.' + driver + '.clean', '/bin/cat'] as const,
+        ['filter.' + driver + '.smudge', '/bin/cat'] as const,
+      ]),
     ];
     env.GIT_CONFIG_COUNT = String(pinnedConfig.length);
     pinnedConfig.forEach(([key, value], index) => {
@@ -347,26 +353,79 @@ function safeEnvironment(kind: 'git' | 'gh' | 'lark' | 'extension', pinnedWorktr
   return env;
 }
 
+type GitFilterDiscovery = { ok: true; drivers: string[] } | { ok: false; output: string };
+
+/** Git config itself never runs attribute filters. Enumerate the effective
+ * local/include filter drivers first, then override every executable form in
+ * the actual read child. Unknown or failed discovery is a hard refusal. */
+async function discoverGitFilterDrivers(
+  repo: string,
+  context: ReadOnlyExecContext,
+): Promise<GitFilterDiscovery> {
+  const run = context.exec ?? defaultExec;
+  try {
+    const result = await run('git', [
+      '--no-optional-locks', '--no-pager', '-C', repo,
+      'config', '--local', '--includes', '--name-only', '--null', '--get-regexp', '^filter\\.',
+    ], {
+      cwd: repo,
+      env: safeEnvironment('git', repo),
+      timeout: EXEC_TIMEOUT_MS,
+      maxBuffer: 512 * 1024,
+      shell: false,
+    });
+    const drivers = new Set<string>();
+    for (const key of result.stdout.split('\0').filter(Boolean)) {
+      const parts = key.split('.');
+      const action = parts.at(-1)?.toLowerCase();
+      if (parts[0]?.toLowerCase() !== 'filter' || !action || !['clean', 'smudge', 'process'].includes(action)) continue;
+      if (action === 'process') {
+        return { ok: false, output: 'Git filter.process 需要执行外部协议进程，只读模式拒绝该仓库' };
+      }
+      const driver = parts.slice(1, -1).join('.');
+      if (!driver || /[\r\n\0=]/.test(driver) || Buffer.byteLength(driver) > 256) {
+        return { ok: false, output: 'Git filter 配置包含无法安全固定的 driver，已拒绝读取' };
+      }
+      drivers.add(driver);
+    }
+    return { ok: true, drivers: [...drivers] };
+  } catch (rawError) {
+    const error = rawError as { code?: string | number; stdout?: string; stderr?: string };
+    // git config --get-regexp uses status 1 for "no matches". That is a valid
+    // empty filter set, not evidence that the repository is unreadable.
+    if (error.code === 1 && !error.stdout && !error.stderr) return { ok: true, drivers: [] };
+    return { ok: false, output: '无法核实 Git filter 配置，已按只读策略拒绝执行' };
+  }
+}
+
 async function execute(
   file: string,
   args: readonly string[],
   kind: 'git' | 'gh' | 'lark' | 'extension',
   context: ReadOnlyExecContext,
   pinnedWorktree?: string,
+  guardSensitiveDiff = false,
+  filterDrivers: readonly string[] = [],
 ): Promise<ReadOnlyCommandResult> {
   const run = context.exec ?? defaultExec;
   try {
     const result = await run(file, args, {
       cwd: context.cwd,
-      env: safeEnvironment(kind, pinnedWorktree),
+      env: safeEnvironment(kind, pinnedWorktree, filterDrivers),
       timeout: EXEC_TIMEOUT_MS,
       maxBuffer: 512 * 1024,
       shell: false,
     });
+    if (guardSensitiveDiff && sensitiveDiffOutput(`${result.stdout}\n${result.stderr}`)) {
+      return { ok: false, output: 'Git 输出包含受保护凭据文件的差异，已整体拦截；请改为明确的安全源码路径' };
+    }
     const limited = limitedOutput(result.stdout, result.stderr);
     return { ok: true, ...limited };
   } catch (rawError) {
     const error = rawError as NodeJS.ErrnoException & { stdout?: string; stderr?: string; killed?: boolean };
+    if (guardSensitiveDiff && sensitiveDiffOutput(`${error.stdout ?? ''}\n${error.stderr ?? ''}`)) {
+      return { ok: false, output: 'Git 输出包含受保护凭据文件的差异，已整体拦截；请改为明确的安全源码路径' };
+    }
     const limited = limitedOutput(error.stdout ?? '', error.stderr ?? '');
     const unavailable = error.code === 'ENOENT';
     const detail = unavailable
@@ -424,6 +483,8 @@ export async function runBotmuxGitRead(
   const validation = validateGitReadArgs(input.args, repoDecision.path, context.homeDir);
   if (!validation.ok) return { ok: false, output: validation.reason };
   const [command, ...rest] = validation.args;
+  const filterDiscovery = await discoverGitFilterDrivers(repoDecision.path, { ...context, cwd: repoDecision.path });
+  if (!filterDiscovery.ok) return { ok: false, output: filterDiscovery.output };
   const diffGuard = ['log', 'show', 'diff', 'blame'].includes(command)
     ? ['--no-ext-diff', '--no-textconv'] : [];
   const result = await execute(
@@ -432,10 +493,9 @@ export async function runBotmuxGitRead(
     'git',
     { ...context, cwd: repoDecision.path },
     repoDecision.path,
+    true,
+    filterDiscovery.drivers,
   );
-  if (result.ok && sensitiveDiffOutput(result.output)) {
-    return { ok: false, output: 'Git 输出包含受保护凭据文件的差异，已整体拦截；请改为明确的安全源码路径' };
-  }
   return result;
 }
 

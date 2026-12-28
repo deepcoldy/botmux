@@ -9553,6 +9553,8 @@ function commandDepsForInvocation(input: {
   runtimeRoutingAnchor?: string;
   /** Sender identity already resolved by the route, including cross-ref peer bots. */
   senderIsBot: boolean;
+  /** Current-route readonly admission, rechecked at fork commit time. */
+  revalidateReadOnly?: CommandHandlerDeps['revalidateReadOnly'];
 }): CommandHandlerDeps {
   const replyTarget = resolveInboundReplyTarget({
     scope: input.scope,
@@ -9570,6 +9572,7 @@ function commandDepsForInvocation(input: {
       },
     } : {}),
     invocationReplyTarget: replyTarget,
+    revalidateReadOnly: input.revalidateReadOnly,
     deliverCliCommand: (ds, command, message) => {
       // Same refusal as a routed passthrough: a raw command must not overtake
       // an ordinary message that is still being submitted.
@@ -34875,6 +34878,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       replyRootId,
       runtimeRoutingAnchor: ctx.runtimeRoutingAnchor,
       senderIsBot: isForeignBotSender,
+      revalidateReadOnly: source => validateBotReadOnlyAdmission(ctx, source, substituteTrigger),
     });
     const restrictedText = grantRestrictedSlashCommandText(larkAppId, chatId, senderOpenId, cmd);
     if (restrictedText) {
@@ -37178,16 +37182,6 @@ async function handleThreadReplyAdmittedInner(
     }
     return mentionSnapshot;
   };
-  // 斜杠命令执行段已搬到 executeThreadSlash（输入全部显式）；true = 已处理。
-  if (await executeThreadSlash({
-    ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent,
-    routingChatId: ctxChatId, chatType: ctxChatType, chatId: threadChatId,
-    senderOpenId: threadSenderOpenId, senderUnionId: threadSenderUnionId, teamTrustUnionId: threadTeamTrustUnionId,
-    teamTrustAppId: threadTeamTrustAppId,
-    isBotSenderType, isForeignBotSender: isForeignBot, substituteTrigger, getThreadSender, getOpeningSnapshot, trustedCaller: threadTrustedCaller,
-    botSteerRequested,
-  })) return;
-
   // 自定义回复拦截：该话题有未结的 ask 时，把这条文字当答案，走 submitCustomReply
   // settle 掉 ask（替代选项语义），不再当作新一轮指令喂给 CLI。此时发起 ask 的 CLI
   // 正阻塞等结果，回什么都得先等 ask 结束，故无副作用。仅拦截纯文字（slash 命令 /
@@ -37338,6 +37332,16 @@ async function handleThreadReplyAdmittedInner(
     const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
+  // Slash commands can create/fork sessions. Execute them only after the live
+  // Bot/owner admission and substitute trust checks, never with stale lane proof.
+  if (await executeThreadSlash({
+    ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent,
+    routingChatId: ctxChatId, chatType: ctxChatType, chatId: threadChatId,
+    senderOpenId: threadSenderOpenId, senderUnionId: threadSenderUnionId, teamTrustUnionId: threadTeamTrustUnionId,
+    teamTrustAppId: threadTeamTrustAppId,
+    isBotSenderType, isForeignBotSender: isForeignBot, substituteTrigger, getThreadSender, getOpeningSnapshot, trustedCaller: threadTrustedCaller,
+    botSteerRequested,
+  })) return;
   let pendingTopicContinuity: Omit<TopicContinuityRecord, 'at'> | undefined;
   let announceFreshTopicSession = false;
   if (!workflowGate && effortSessionIsCurrent && !effortSessionIsCurrent()) return;
@@ -37626,6 +37630,7 @@ async function handleThreadReplyAdmittedInner(
   if (primaryCoordination && botSessionDirective.mode) {
     logger.info(`[${larkAppId}] topic ${anchor.substring(0, 12)}: @session ${botSessionDirective.mode} ignored in durable primary mode`);
   }
+  let continuityResume: { sessionId: string; finalize: () => Promise<void> } | undefined;
   if (scope === 'thread' && ctxChatId && !workflowHandoff && !ctx.completionProposalContinuation && !primaryCoordination) {
     const continuityLocale = localeForBot(larkAppId);
     const announceContinuity = (text: string) => sessionReply(anchor, text, 'text', larkAppId).catch(err => {
@@ -37682,10 +37687,18 @@ async function handleThreadReplyAdmittedInner(
         } else {
           const resumed = await resumeSession(previous.sessionId, activeSessions);
           if (resumed.ok) {
-            resumed.ds.session.continuity = { mode: 'resumed', previousSessionId: previous.sessionId, at: new Date().toISOString() };
-            sessionStore.updateSession(resumed.ds.session);
-            logger.info(`[${larkAppId}] topic ${anchor.substring(0, 12)}: resumed closed session ${previous.sessionId.substring(0, 8)} for incoming message`);
-            await announceContinuity(tr('daemon.topic_continuity.resumed', { id: previous.sessionId.substring(0, 8) }, continuityLocale));
+            // A resume can start a remote provider before the post-resume policy
+            // check. Defer every success side effect until that check passes so
+            // rejection can close exactly this restoration, never an older active ds.
+            continuityResume = {
+              sessionId: resumed.ds.session.sessionId,
+              finalize: async () => {
+                resumed.ds.session.continuity = { mode: 'resumed', previousSessionId: previous.sessionId, at: new Date().toISOString() };
+                sessionStore.updateSession(resumed.ds.session);
+                logger.info(`[${larkAppId}] topic ${anchor.substring(0, 12)}: resumed closed session ${previous.sessionId.substring(0, 8)} for incoming message`);
+                await announceContinuity(tr('daemon.topic_continuity.resumed', { id: previous.sessionId.substring(0, 8) }, continuityLocale));
+              },
+            };
           } else {
             pendingTopicContinuity = { mode: 'fresh-after-close', previousSessionId: previous.sessionId, reason: resumed.error };
             announceFreshTopicSession = true;
@@ -37699,15 +37712,32 @@ async function handleThreadReplyAdmittedInner(
     dsPre = activeSessions.get(runtimeSessionKey);
   }
 
+  const rejectPostContinuityAdmission = async (rejection: string): Promise<void> => {
+    if (continuityResume) {
+      const closeResult = await closeSessionHelper(continuityResume.sessionId);
+      if (!closeResult.ok) {
+        // Never continue into fresh/start after an unconfirmed rollback. The
+        // rejected lane remains isolated from this and subsequent inbound turns.
+        logger.error(`[${larkAppId}] failed to roll back rejected continuity resume ${continuityResume.sessionId}: ${closeResult.error}`);
+      }
+      continuityResume = undefined;
+    }
+    await rejectSubstituteAdmission(ctx, rejection);
+  };
   const resumedBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
-  if (resumedBotReadOnlyRejection) { await rejectSubstituteAdmission(ctx, resumedBotReadOnlyRejection); return; }
+  if (resumedBotReadOnlyRejection) { await rejectPostContinuityAdmission(resumedBotReadOnlyRejection); return; }
   if (dsPre?.session.substituteReadOnly) {
     const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
-    if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
+    if (rejection) { await rejectPostContinuityAdmission(rejection); return; }
   }
   if (substituteTrigger && dsPre) {
     const rejection = validateExistingSubstituteSession(dsPre, substituteTrigger);
-    if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
+    if (rejection) { await rejectPostContinuityAdmission(rejection); return; }
+  }
+  if (continuityResume) {
+    const finalized = continuityResume;
+    continuityResume = undefined;
+    await finalized.finalize();
   }
 
   const ds = dsPre;
@@ -40505,6 +40535,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       replyRootId,
       runtimeRoutingAnchor: ctx.runtimeRoutingAnchor,
       senderIsBot: isForeignBotSender,
+      revalidateReadOnly: source => validateBotReadOnlyAdmission(ctx, source, substituteTrigger),
     });
     invocationDeps.submitEffortTask = async (ds, message, text) => {
       const committed = !!ctx.durablePrimaryDispatch && hasDurablePrimaryInputCommit(ds, message.messageId);
@@ -40864,6 +40895,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         const session = sessionStore.createSession(chatId, anchor, cmdContent.substring(0, 50), chatType, undefined, {
           source: cmd === '/adopt' ? 'external' : 'ordinary-feishu',
           ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
+          botReadOnly: ctx.botReadOnly,
           substituteTrigger,
           creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
             trustedCallerForTurn(larkAppId, senderOpenId, data?.sender?.sender_id?.union_id, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId),
@@ -44271,6 +44303,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           dispatchId: operation.dispatchId, chatId: operation.chatId, rootMessageId,
           title: operation.kickoff.payload.title, chatType: admission.chatType ?? 'group',
           workingDir: admission.workingDir, larkAppId: cfg.larkAppId,
+          sandbox: getBot(cfg.larkAppId).config.sandbox,
           requestedOverride: operation.requestedOverride,
           effectiveOverride: operation.effectiveOverride,
           createdAt: operation.createdAt,

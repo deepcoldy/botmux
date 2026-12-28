@@ -4,6 +4,7 @@ import {
   botReadOnlySessionRoutingAnchor,
   botReadOnlyTurnDecision,
   freezeBotReadOnlySessionPolicy,
+  frozenReadOnlyWorkerInitFields,
 } from '../src/core/bot-read-only-admission.js';
 import { runtimeSessionAnchorId } from '../src/core/types.js';
 
@@ -54,5 +55,28 @@ describe('Bot readonly owner admission and process lanes', () => {
     const ownerSession: Parameters<typeof freezeBotReadOnlySessionPolicy>[0] = {};
     freezeBotReadOnlySessionPolicy(ownerSession, { active: true, readOnly: false, lane: 'unrestricted', ownerOpenId: owner });
     expect(ownerSession).toEqual({ readOnlySessionLane: 'unrestricted' });
+  });
+
+  it('uses a legacy restricted row’s frozen empty extension grant and detaches worker snapshots', () => {
+    const legacy = {
+      substituteReadOnly: { schemaVersion: 1 as const, external: false, trust: 'internal' as const },
+    };
+    const frozen = frozenReadOnlyWorkerInitFields(legacy)!;
+    expect(frozen.readOnlyTools).toEqual({
+      workspaceCode: true, chatHistory: true, larkRead: true, ghRead: true, extensionsRead: true, webRead: true,
+    });
+    expect(frozen.readOnlyExtensions).toEqual([]);
+    frozen.substituteReadOnly.external = true;
+    expect(legacy.substituteReadOnly.external).toBe(false);
+
+    const configured = {
+      ...legacy,
+      readOnlyTools: { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false },
+      readOnlyExtensions: [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup'] } }],
+    };
+    const detached = frozenReadOnlyWorkerInitFields(configured)!;
+    detached.readOnlyExtensions[0]!.commands.lookup = ['rewritten'];
+    expect(configured.readOnlyExtensions[0]!.commands.lookup).toEqual(['lookup']);
+    expect(frozenReadOnlyWorkerInitFields({})).toBeUndefined();
   });
 });

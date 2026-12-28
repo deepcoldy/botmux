@@ -1148,6 +1148,8 @@ export interface CommandHandlerDeps {
   /** Re-run the daemon's CURRENT route authorization at queued execution time.
    * Missing policy wiring fails closed rather than reviving a revoked fork. */
   canRunQueuedFork?: (source: DaemonSession, message: LarkMessage) => boolean;
+  /** Revalidate this invocation's readonly lane when a fork is about to commit. */
+  revalidateReadOnly?: (source: DaemonSession) => string | undefined;
   prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined;
   submitQueuedMessage?: (ds: DaemonSession, message: LarkMessage, text: string, replyTarget?: FrozenSessionReplyTarget) => Promise<boolean>;
   /** Task text attached to a successful native effort change uses normal input delivery. */
@@ -8324,6 +8326,7 @@ export async function handleCommand(
                 turnId: message.messageId,
                 senderOpenId: message.senderId,
                 senderIsBot,
+                revalidateReadOnly: deps.revalidateReadOnly,
                 childOwnerOpenId: senderIsBot ? undefined : message.senderId,
               },
             );
@@ -10038,6 +10041,7 @@ export async function handleCommand(
         if (!createsGroup) {
           const result = await startForkSubtopicSession(argsLine, ds, message, forkAppId, forkChildOwnerOpenId, {
             attempt: queuedFork?.attempt ?? 0, expectedSourceCliSessionId, recheckCommand: Boolean(queuedFork),
+            revalidateReadOnly: deps.revalidateReadOnly,
           });
           if (!result.ok) {
             if (result.error === 'worker_busy' && !result.orphanTopic) {
@@ -10180,6 +10184,7 @@ export async function handleCommand(
           forkTaskText: forkGroupName,
           childOwnerOpenId: forkChildOwnerOpenId,
           expectedSourceCliSessionId,
+          revalidateReadOnly: deps.revalidateReadOnly,
           ...(queuedFork ? { checkSourceMessage: () => checkForkSourceMessage(forkAppId, message.messageId) } : {}),
         }).catch((error: unknown) => {
           logger.warn(`[${logTag}] /fork --create: fork into ${forkChatId} threw: ${String(error)}`);
@@ -11987,7 +11992,12 @@ export async function startForkSubtopicSession(
   /** Owner for the child session; omit to inherit the parent's. Set by the
    *  `/fork` handler when an admin forks someone else's session. */
   childOwnerOpenId?: string,
-  options?: { attempt: number; expectedSourceCliSessionId?: string; recheckCommand: boolean },
+  options?: {
+    attempt: number;
+    expectedSourceCliSessionId?: string;
+    recheckCommand: boolean;
+    revalidateReadOnly?: (source: DaemonSession) => string | undefined;
+  },
 ): Promise<ForkSubtopicResult> {
   const appId = parentDs.larkAppId ?? larkAppId;
   if (!appId) return { ok: false, error: 'missing_lark_app_id', orphanTopic: false };
@@ -12217,6 +12227,7 @@ export async function startForkSubtopicSession(
         senderIsBot,
         childOwnerOpenId,
         expectedSourceCliSessionId,
+        revalidateReadOnly: options?.revalidateReadOnly,
         ...(options?.recheckCommand ? { checkSourceMessage: () => checkForkSourceMessage(appId, message.messageId) } : {}),
         buildInitialPrompt: childSessionId => buildNewTopicCliInput(
           `${childIntro}\n\n${taskText}`,

@@ -14,6 +14,7 @@ function fixture() {
   }
   writeFileSync(join(work, 'src', 'index.ts'), 'export const ok = true;\n');
   writeFileSync(join(work, '.env'), 'TOKEN=fixture-only\n');
+  writeFileSync(join(work, '.envrc'), 'export TOKEN=fixture-only\n');
   writeFileSync(join(home, '.ssh', 'id_rsa'), 'fixture-only\n');
   writeFileSync(join(home, '.botmux', 'bots.json'), '{}\n');
   writeFileSync(join(home, '.config', 'gh', 'hosts.yml'), 'fixture-only\n');
@@ -36,7 +37,33 @@ describe('Bot readonly credential path policy', () => {
       join(f.home, '.claude.json'),
       join(f.home, '.claude-workspace', 'settings.json'),
       join(f.home, '.codex', 'auth.json'),
+      join(f.home, '.lark-cli-bots', 'cli_app', 'config.json'),
+      join(f.home, '.local', 'share', 'lark-cli', 'appsecret.enc'),
+      join(f.home, 'Library', 'Application Support', 'lark-cli', 'appsecret.enc'),
+      join(f.home, '.config', 'glab-cli', 'config.yml'),
+      join(f.home, '.cargo', 'credentials.toml'),
+      join(f.home, '.m2', 'settings.xml'),
+      join(f.home, '.local', 'share', 'bytedcli', 'data', 'sso_session.json'),
+      join(f.home, '.config', 'bytedcli', 'config.json'),
+      join(f.home, '.meegle', 'session.json'),
+      join(f.home, '.kimi-code', 'oauth', 'token.json'),
+      join(f.home, '.gemini', 'oauth_creds.json'),
+      join(f.home, '.config', 'opencode', 'auth.json'),
+      join(f.home, '.local', 'share', 'opencode', 'auth.json'),
+      join(f.home, '.cursor', 'auth.json'),
+      join(f.home, '.qoder', '.auth', 'token.json'),
+      join(f.home, '.atomcode', 'auth.json'),
+      join(f.home, '.codebuddy', 'auth.json'),
+      join(f.home, '.grok', 'auth.json'),
+      join(f.home, '.omp', 'agent', 'auth.json'),
+      join(f.home, '.pi', 'agent', 'auth.json'),
       join(f.work, '.env'),
+      join(f.work, '.envrc'),
+      '/proc/self/environ',
+      '/proc/self/cmdline',
+      '/proc/1/mem',
+      '/proc/1/fd/3',
+      '/sys/kernel/security/keys',
       join(f.work, '.ENV.production'),
       join(f.work, 'innocent-name'),
       join(f.work, 'key-link'),

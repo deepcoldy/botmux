@@ -696,7 +696,7 @@ export type ReadOnlyToolSupport = 'full' | 'partial' | 'unknown';
  * allowlist file-sandbox matrix, which proves a different security boundary. */
 export function readOnlyToolSupportForCli(cliId: string | null | undefined): ReadOnlyToolSupport {
   if (cliId === 'claude-code') return 'full';
-  if (cliId === 'codex' || cliId === 'codex-app') return 'partial';
+  if (cliId === 'codex-app') return 'partial';
   return 'unknown';
 }
 

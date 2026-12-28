@@ -1208,7 +1208,7 @@ export function loadWorkerMessageHandler(name: string, scope: Record<string, unk
       if (key === 'deserializeTraexModelLoadSnapshot') return deserializeTraexModelLoadSnapshot;
       // PR #4811 Codex Home pin in extracted IPC cases (contract/init paths).
       if (key === 'envSandboxMode') return envSandboxMode;
-    if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
+      if (key === 'fileSandboxOnlyMode') return fileSandboxOnlyMode;
       if (key === 'validateCodexConfigHome') return validateCodexConfigHome;
     // sessionTmpRoot is pinned in the init handler; the AST-extracted function
     // cannot see worker.ts's module import, so wire the real setter (Bun shard

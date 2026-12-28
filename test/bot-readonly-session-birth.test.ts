@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BotConfig } from '../src/bot-registry.js';
+import { frozenReadOnlyWorkerInitFields } from '../src/core/bot-read-only-admission.js';
 
 const APP_ID = 'local_readonly_birth';
 const ALL_OFF = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false } as const;
@@ -69,6 +70,18 @@ describe('Bot readonly session birth persistence', () => {
     expect(restored).not.toHaveProperty('substituteTranscriptDelivery');
   });
 
+  it('freezes an empty extension grant instead of inheriting later live additions', () => {
+    const withoutExtensions = botConfig();
+    delete withoutExtensions.readOnlyExtensions;
+    registry.registerBot(withoutExtensions);
+    const created = store.createSession('oc_chat', 'om_empty_extensions', 'member task', 'group', 'thread', { source: 'ordinary-feishu' });
+    registry.getBot(APP_ID).config.readOnlyExtensions = [
+      { name: 'later', executable: '/opt/later', commands: { lookup: ['lookup'] } },
+    ];
+    store.init(APP_ID);
+    expect(store.getSessionFresh(created.sessionId)?.readOnlyExtensions).toEqual([]);
+  });
+
   it('persists the source lane and exact snapshots in a fork child’s first row', () => {
     const source = store.createSession('oc_chat', 'om_source', 'owner source', 'group', 'thread', {
       source: 'ordinary-feishu',
@@ -82,5 +95,26 @@ describe('Bot readonly session birth persistence', () => {
     expect(restored).toMatchObject({ readOnlySessionLane: 'unrestricted', readOnlyTools: ALL_OFF });
     expect(restored).not.toHaveProperty('substituteReadOnly');
     expect(restored.readOnlyExtensions).toEqual(source.readOnlyExtensions);
+  });
+
+  it('persists a legacy marker-only source’s complete policy in the child’s first row', () => {
+    const legacy = store.createSession('oc_chat', 'om_legacy_marker', 'legacy restricted', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      botReadOnly: { active: true, readOnly: true, lane: 'read-only' },
+    });
+    delete legacy.readOnlySessionLane;
+    const child = store.createSession('oc_other', 'om_legacy_child', 'legacy child', 'group', 'thread', {
+      source: 'fork', inherit: legacy,
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(child.sessionId)!;
+    expect(restored).toMatchObject({
+      readOnlySessionLane: 'read-only',
+      substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+      substituteTranscriptDelivery: true,
+      readOnlyTools: ALL_OFF,
+    });
+    expect(restored.readOnlyExtensions).toEqual(legacy.readOnlyExtensions);
+    expect(frozenReadOnlyWorkerInitFields(restored)).toBeDefined();
   });
 });

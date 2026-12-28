@@ -20,9 +20,23 @@ export interface ReadOnlyCredentialPathDecision {
 }
 
 const HOME_DIRECTORIES = [
-  '.botmux', '.ssh', '.aws', '.gnupg', '.kube', '.docker', '.codex', '.lark-cli',
+  '.botmux', '.ssh', '.aws', '.azure', '.gnupg', '.kube', '.docker', '.codex', '.lark-cli',
+  '.lark-cli-bots', '.local/share/lark-cli', 'Library/Application Support/lark-cli',
+  '.config/glab-cli', '.config/gcloud', '.config/op', '.config/1Password', '.1password',
+  '.password-store', '.local/share/bytedcli', '.config/bytedcli', '.config/codebase',
+  '.codebase', '.bits', '.bits-cli', '.config/bitscli', '.meegle',
+  '.relay', '.seed', '.claude-runtime', 'Library/Keychains',
+  '.kimi-code', '.gemini', '.config/opencode', '.local/share/opencode', '.cursor', '.qoder',
+  '.atomcode', '.codebuddy', '.codem', '.kiro', '.zcode', '.reasonix', '.ebsd', '.mojo',
+  '.grok', '.omp/agent', '.pi/agent', '.doubao-cli', '.local/share/doubao_cli',
+  '.config/mimocode', '.local/share/mimocode', '.local/state/mimocode', '.cache/mimocode',
 ] as const;
-const HOME_FILES = ['.npmrc', '.netrc', '.pypirc', '.git-credentials'] as const;
+const SYSTEM_DIRECTORIES = ['/proc', '/sys'] as const;
+const HOME_FILES = [
+  '.npmrc', '.netrc', '.pypirc', '.git-credentials',
+  '.cargo/credentials', '.cargo/credentials.toml', '.gem/credentials',
+  '.m2/settings.xml', '.m2/settings-security.xml', '.gradle/gradle.properties',
+] as const;
 const PRIVATE_KEY_NAMES = new Set(['id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519']);
 
 export function isPathWithin(root: string, candidate: string): boolean {
@@ -37,6 +51,7 @@ export function isCredentialFilename(path: string): boolean {
   const name = basename(path).toLowerCase();
   return name === '.env'
     || name.startsWith('.env.')
+    || name === '.envrc'
     || name === 'credentials.json'
     || name === '.git-credentials'
     || name === '.npmrc'
@@ -121,6 +136,12 @@ export function evaluateReadOnlyCredentialPath(
   const candidates = new Set([lexical, canonical.path]);
 
   for (const candidate of candidates) {
+    // Process environments, argv, memory and descriptor links can contain the
+    // managed CLI's provider credentials. Kernel control trees are not source
+    // code either; deny both lexically and after procfs symlink resolution.
+    if (SYSTEM_DIRECTORIES.some(root => isPathWithin(root, candidate))) {
+      return { allow: false, path: canonical.path, reason: '只读工具模式禁止读取进程与内核凭据面' };
+    }
     if (isCredentialFilename(candidate) || repositoryCredentialConfig(candidate)) {
       return { allow: false, path: canonical.path, reason: '只读工具模式禁止读取凭据文件' };
     }

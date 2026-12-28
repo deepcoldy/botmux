@@ -20,6 +20,7 @@ function fixture() {
   mkdirSync(dataDir, { recursive: true });
   writeFileSync(join(work, 'src', 'main.ts'), 'export const ok = true;\n');
   writeFileSync(join(work, '.env'), 'TOKEN=fixture-only\n');
+  writeFileSync(join(work, 'credentials.json'), '{"token":"fixture-only"}\n');
   writeFileSync(join(home, '.ssh', 'id_rsa'), 'fixture-only\n');
   writeFileSync(join(dataDir, 'bots.json'), '{}\n');
   const env = { ...process.env, HOME: home, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: 'session-current' };
@@ -35,11 +36,27 @@ describe('Bot read-only default-deny PreToolUse guard', () => {
     expect(isBotReadOnlyToolCallAllowed(read(join(f.work, 'src', 'main.ts')), options, f.env)).toBe(true);
     expect(isBotReadOnlyToolCallAllowed(read(join(f.dataDir, 'bots.json')), options, f.env)).toBe(false);
     expect(isBotReadOnlyToolCallAllowed(read(join(f.home, '.ssh', 'id_rsa')), options, f.env)).toBe(false);
+    for (const file_path of [
+      join(f.home, '.kimi-code', 'oauth', 'token.json'),
+      join(f.home, '.gemini', 'oauth_creds.json'),
+      join(f.home, '.config', 'opencode', 'auth.json'),
+      join(f.home, '.cursor', 'auth.json'),
+      join(f.home, '.qoder', '.auth', 'token.json'),
+    ]) expect(isBotReadOnlyToolCallAllowed(read(file_path), options, f.env)).toBe(false);
     expect(isBotReadOnlyToolCallAllowed(read(join(f.work, '.env')), options, f.env)).toBe(false);
 
     const grep = (glob?: string) => ({ tool_name: 'Grep', tool_input: { path: f.work, pattern: 'fixture', ...(glob ? { glob } : {}) }, cwd: f.work });
     expect(isBotReadOnlyToolCallAllowed(grep(), options, f.env)).toBe(false);
     expect(isBotReadOnlyToolCallAllowed(grep('*.ts'), options, f.env)).toBe(true);
+    expect(isBotReadOnlyToolCallAllowed(grep('[!x]redentials.json'), options, f.env)).toBe(false);
+    for (const pattern of ['@(.env)', '@(credentials.json)']) {
+      expect(isBotReadOnlyToolCallAllowed({
+        tool_name: 'Glob', tool_input: { path: f.work, pattern }, cwd: f.work,
+      }, options, f.env)).toBe(false);
+    }
+    expect(isBotReadOnlyToolCallAllowed({
+      tool_name: 'Glob', tool_input: { path: f.work, pattern: '[!x]redentials.json' }, cwd: f.work,
+    }, options, f.env)).toBe(false);
     expect(isBotReadOnlyToolCallAllowed({ tool_name: 'Glob', tool_input: { path: f.work, pattern: '**/*' }, cwd: f.work }, options, f.env)).toBe(false);
     expect(isBotReadOnlyToolCallAllowed({ tool_name: 'Glob', tool_input: { path: f.work, pattern: 'src/**/*.ts' }, cwd: f.work }, options, f.env)).toBe(true);
   });
@@ -89,9 +106,16 @@ describe('Bot read-only default-deny PreToolUse guard', () => {
     expect(invoke({ tool_name: 'Read', tool_input: { file_path: join(f.work, '.env') }, cwd: f.work }).status).toBe(2);
     expect(invoke({ tool_name: 'Grep', tool_input: { path: f.work, pattern: 'fixture' }, cwd: f.work }).status).toBe(2);
     expect(invoke({ tool_name: 'Grep', tool_input: { path: f.work, pattern: 'fixture', glob: '*.ts' }, cwd: f.work }).status).toBe(0);
+    expect(invoke({ tool_name: 'Grep', tool_input: { path: f.work, pattern: 'fixture', glob: '[!x]redentials.json' }, cwd: f.work }).status).toBe(2);
+    expect(invoke({ tool_name: 'Glob', tool_input: { path: f.work, pattern: '[!x]redentials.json' }, cwd: f.work }).status).toBe(2);
+    expect(invoke({ tool_name: 'Glob', tool_input: { path: f.work, pattern: '@(credentials.json)' }, cwd: f.work }).status).toBe(2);
+    if (process.platform === 'linux') {
+      expect(invoke({ tool_name: 'Read', tool_input: { file_path: '/proc/self/environ' }, cwd: f.work }).status).toBe(2);
+      expect(invoke({ tool_name: 'Read', tool_input: { file_path: '/proc/self/cmdline' }, cwd: f.work }).status).toBe(2);
+    }
     expect(invoke({ tool_name: 'TodoWrite', tool_input: {} }).status).toBe(2);
     expect(invoke({ tool_name: 'WebSearch', tool_input: { query: 'docs' } }, '1', '0').status).toBe(2);
-  }, 120_000);
+  }, 180_000);
 
   it('materializes a session-scoped wildcard guard plugin with category flags', () => {
     const f = fixture();

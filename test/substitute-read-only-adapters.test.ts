@@ -108,26 +108,16 @@ describe('substitute read-only CLI enforcement', () => {
     expect(hooks.hooks.PreToolUse[0].hooks[0].command.endsWith(' 0 0')).toBe(true);
   });
 
-  it('uses Codex native read-only execution and only the managed MCP server', () => {
-    const args = createCodexAdapter('/usr/bin/codex').buildArgs({ ...BASE, substituteReadOnly: true });
-    expect(flag(args, '--sandbox')).toBe('read-only');
-    expect(flag(args, '--ask-for-approval')).toBe('never');
-    expect(args).toContain('--search');
-    expect(args).not.toContain('--dangerously-bypass-approvals-and-sandbox');
-    expect(args).not.toContain('--dangerously-bypass-hook-trust');
-    expect(args).toContain('mcp_servers={}');
-    expect(args.some(arg => arg.startsWith('mcp_servers.botmux=') && arg.includes('"command"'))).toBe(true);
-  });
-
-  it('disables Codex web search explicitly and rejects unprovable launch shapes', () => {
-    const args = createCodexAdapter('/usr/bin/codex').buildArgs({
-      ...BASE,
-      substituteReadOnly: true,
-      readOnlyTools: { workspaceCode: true, chatHistory: true, larkRead: true, ghRead: true, extensionsRead: true, webRead: false },
-    });
-    expect(args).toContain('web_search="disabled"');
-    expect(args).not.toContain('--search');
-    expect(() => createCodexAdapter('/usr/bin/codex').buildArgs({ ...BASE, substituteReadOnly: true, codexProfile: 'personal' })).toThrow();
-    expect(() => createCodexAdapter('/usr/bin/codex').buildArgs({ ...BASE, substituteReadOnly: true, remoteWsUrl: 'ws://127.0.0.1', remoteThreadId: 'thread' })).toThrow();
+  it('fails closed for every ordinary Codex readonly launch shape', () => {
+    const adapter = createCodexAdapter('/usr/bin/codex');
+    expect(adapter.buildArgs({ ...BASE, substituteReadOnly: false })).toEqual(adapter.buildArgs({ ...BASE }));
+    for (const input of [
+      { ...BASE, substituteReadOnly: true },
+      { ...BASE, substituteReadOnly: true, readOnlyTools: { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false } },
+      { ...BASE, substituteReadOnly: true, codexProfile: 'personal' },
+      { ...BASE, substituteReadOnly: true, remoteWsUrl: 'ws://127.0.0.1', remoteThreadId: 'thread' },
+    ]) {
+      expect(() => adapter.buildArgs(input)).toThrow('does not support read-only tools');
+    }
   });
 });
