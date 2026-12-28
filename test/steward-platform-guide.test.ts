@@ -156,6 +156,17 @@ describe('Steward guide platform capability', () => {
     expect(unsupported).toContain('botmux send --chat-id');
   });
 
+  it.each(['zh', 'en'] as const)('documents --wait-ack as an additive receipt without resend semantics (%s)', locale => {
+    const guide = composeStewardGuide(
+      stewardConfig('-- signed'), locale, 'ou_owner',
+      { ownerSendPlatformSupported: true },
+    );
+    expect(guide).toContain('--wait-ack');
+    expect(guide).toContain('--wait-ack-timeout');
+    expect(guide).toContain(locale === 'zh' ? '500–30000' : '500–30000');
+    expect(guide).toContain(locale === 'zh' ? '切勿因回执不确定而重发' : 'never resend on ack uncertainty');
+  });
+
   it('does not invent owner-send guidance for a disabled bot or an orphaned signature', () => {
     for (const locale of ['zh', 'en'] as const) {
       const disabled = composeStewardGuide(

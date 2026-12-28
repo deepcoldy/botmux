@@ -28172,7 +28172,9 @@ export function sendWorkerInput(
     const request = capacityRequestFor(ds, payload, turnId, 'input');
     request.dispatchAttempt = opts.dispatchAttempt;
     request.id = JSON.stringify([request.turnId, request.dispatchAttempt ?? null]);
-    request.inputOptions = { ...opts };
+    request.inputOptions = Object.fromEntries(
+      Object.entries(opts).filter(([, value]) => typeof value !== 'function'),
+    ) as typeof request.inputOptions;
     const admission = capacityAdmissionFor(ds, request);
     if (admission?.kind === 'rejected') return false;
     if (admission?.kind === 'dispatch' && ds.adoptedFrom
@@ -28184,7 +28186,12 @@ export function sendWorkerInput(
       resume: ds.hasHistory, turnId: request.turnId, dispatchAttempt: opts.dispatchAttempt,
       atMostOnce: opts.atMostOnce, trustedCaller: opts.trustedCaller,
     }, { executionCapacityReceipt: { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch } });
-    if (admission) return true;
+    if (admission) {
+      // Waiting/queued admission owns the input durably but it has not reached
+      // a worker: report deferral so callers do not treat true as consumed.
+      opts.onDeferred?.('capacity_waiting');
+      return true;
+    }
   }
   return sendWorkerInputUnmetered(ds, payload, turnId, opts);
 }
@@ -28224,8 +28231,9 @@ function sendWorkerInputUnmetered(
     purgeUndersizedImages?: true;
     purgeToolImages?: true;
     trustedCaller?: TrustedCaller;
-    /** A live-worker send can still cross only the durable-tail boundary. */
-    onDeferred?: () => void;
+    /** A live-worker send can still cross only the durable-tail boundary, or
+     *  enter an execution-capacity waiting queue. reason is an optional ack code. */
+    onDeferred?: (reason?: string) => void;
     /** Queue behind a running turn instead of folding into it (type-ahead):
      *  the input must start as a turn of its own. */
     queueAfterActiveTurn?: true;
@@ -28293,13 +28301,18 @@ function sendWorkerInputUnmetered(
     const request = capacityRequestFor(ds, payload, turnId, 'input');
     request.dispatchAttempt = opts.dispatchAttempt;
     request.id = JSON.stringify([request.turnId, request.dispatchAttempt ?? null]);
-    request.inputOptions = { ...opts };
+    request.inputOptions = Object.fromEntries(
+      Object.entries(opts).filter(([, value]) => typeof value !== 'function'),
+    ) as typeof request.inputOptions;
     const admission = capacityAdmissionFor(ds, request, bot.config);
     if (admission?.kind === 'rejected') {
       logger.warn(`[${tag(ds)}] Execution capacity input rejected: ${admission.reason}`);
       return false;
     }
-    if (admission && admission.kind !== 'dispatch') return true;
+    if (admission && admission.kind !== 'dispatch') {
+      opts.onDeferred?.('capacity_waiting');
+      return true;
+    }
     if (admission?.kind === 'dispatch') {
       executionCapacityReceipt = { token: admission.token, requestId: request.id, ownerEpoch: admission.ownerEpoch };
       localCapacityReceipt = executionCapacityReceipt;
