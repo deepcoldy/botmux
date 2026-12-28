@@ -423,6 +423,8 @@ To add community plugins or switch model providers, edit that profile's `cordis.
 - `- insert: [...]` **adds** plugins;
 - a bare `- id: X` (no `insert`) overrides the config of an **existing** plugin and is silently skipped if the id doesn't exist.
 
+**Upgrading or rolling back dsh 0.3/0.4**: A newly started runner aligns the JSON-RPC server, protocol and ask-user packages in the generated default profile to `dsh --version`, using `pnpm` and a reachable package registry. Custom profiles and community plugins are not automatically upgraded; for example, use a compatible `dsh-live-compact` release such as `1.3.5` with dsh 0.4.
+
 **How the model is chosen**: botmux takes `agent-default-model` from the composed profile; explicit values in the legacy `$DSH_HOME/settings.yaml` win while that file exists; with neither, it uses `deepseek-official` / `deepseek-v4-flash`. A bot `model` only overrides the model name; the provider still comes from the config above.
 
 **Other points:**

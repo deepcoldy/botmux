@@ -46,9 +46,29 @@ const scenario = process.env.FAKE_DSH_SCENARIO ?? 'happy';
 let finalText = process.env.FAKE_DSH_FINAL_TEXT ?? '你好，我是 dsh。';
 const logPath = process.env.FAKE_DSH_LOG;
 
+if (process.argv[2] === '--version') {
+  if (process.env.FAKE_DSH_VERSION) console.log(process.env.FAKE_DSH_VERSION);
+  process.exit(process.env.FAKE_DSH_VERSION ? 0 : 1);
+}
 if (process.argv[2] === 'plugin') {
-  if (logPath) appendFileSync(logPath, JSON.stringify({ plugin: process.argv.slice(2) }) + '\n');
-  process.exit(0);
+  const args = process.argv.slice(2);
+  if (logPath) appendFileSync(logPath, JSON.stringify({ plugin: args }) + '\n');
+  if (args.includes('--save-exact') && !process.env.FAKE_DSH_SKIP_INSTALL) {
+    const profile = join(process.env.DSH_HOME, 'profiles', args[2]);
+    const manifestPath = join(profile, 'package.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    for (const spec of args.slice(args.indexOf('--save-exact') + 1)) {
+      const at = spec.lastIndexOf('@');
+      const name = spec.slice(0, at);
+      const version = spec.slice(at + 1);
+      manifest.dependencies[name] = version;
+      const dir = join(profile, 'node_modules', name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'package.json'), JSON.stringify({ name, version }));
+    }
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+  }
+  process.exit(Number(process.env.FAKE_DSH_INSTALL_EXIT ?? 0));
 }
 const storeDir = process.env.FAKE_DSH_STORE;
 const nativeFile = id => join(storeDir, encodeURIComponent(id) + '.json');
