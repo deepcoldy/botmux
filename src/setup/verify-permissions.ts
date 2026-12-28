@@ -129,7 +129,9 @@ export const CONTACT_USER_ID_LOOKUP_SCOPE: RequiredScope = {
  * 的分流一致：`ou_` 原样保留、`on_` 单条查询，其余条目都按邮箱或手机号批量查询。
  */
 export function identityEntryNeedsUserIdLookup(entry: string): boolean {
-  return entry.trim() !== '' && !entry.startsWith('ou_') && !entry.startsWith('on_');
+  if (typeof entry !== 'string') return false;
+  const trimmed = entry.trim();
+  return trimmed !== '' && !trimmed.startsWith('ou_') && !trimmed.startsWith('on_');
 }
 
 /**
@@ -292,16 +294,133 @@ export interface RemainingStep {
   url: string;
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+function encodePathSegmentStrict(segment: string): string {
+  if (segment === '.') return '%2E';
+  if (segment === '..') return '%2E%2E';
+  return encodeURIComponent(segment);
+}
+
+function isValidAppIdSegment(appId: string): boolean {
+  if (typeof appId !== 'string' || appId.length === 0 || /\s/.test(appId)) return false;
+  if (/^(?:\.|%2e){1,2}$/i.test(appId)) return false;
+  if (/[\/\\?#\x00-\x1f\x7f]/.test(appId)) return false;
+  if (/%2f|%5c/i.test(appId)) return false;
+  return true;
+}
+
+function redactSecret(text: string, secret: string): string {
+  if (!text || !secret) return text;
+  let out = text;
+  const encoded = encodeURIComponent(secret);
+  if (encoded !== secret) {
+    out = out.split(encoded).join('[REDACTED]');
+    const encodedLower = encoded.replace(/%[0-9A-F]{2}/g, hex => hex.toLowerCase());
+    if (encodedLower !== encoded && encodedLower !== secret) {
+      out = out.split(encodedLower).join('[REDACTED]');
+    }
+  }
+  return out.split(secret).join('[REDACTED]');
+}
+
+function redactOptionalSecret(text: unknown, secret: string): string | undefined {
+  if (typeof text !== 'string') return undefined;
+  return redactSecret(text, secret);
+}
+
+function normalizeBudgetMs(raw: number | undefined, fallbackMs: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return fallbackMs;
+  }
+  return Math.min(Math.max(1, Math.floor(raw)), MAX_TIMEOUT_MS);
+}
+
+interface TimeoutAbortScope {
+  signal: AbortSignal;
+  isTimedOut: () => boolean;
+  cleanup: () => void;
+}
+
+function createTimeoutAbortScope(budgetMs: number, signal?: AbortSignal): TimeoutAbortScope {
+  const controller = new AbortController();
+  let timedOut = false;
+  let cleaned = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const onAbort = () => controller.abort();
+
+  if (signal?.aborted) {
+    controller.abort();
+  } else {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, budgetMs);
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    if (signal) {
+      signal.removeEventListener('abort', onAbort);
+    }
+  };
+
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    cleanup,
+  };
+}
+
+function isInvalidCredentialPayload(
+  body: { code?: unknown; error?: unknown } | null | undefined,
+  hasClientAssertion: boolean,
+): boolean {
+  if (!body || typeof body !== 'object') return false;
+  if (body.code === 10003 || body.code === 10012 || body.code === 99991663) {
+    return true;
+  }
+  return hasClientAssertion && (
+    body.code === 401
+    || body.code === 403
+    || body.error === 'invalid_client'
+    || body.error === 'unauthorized_client'
+  );
+}
+
+function extractTenantApplicationScope(entry: unknown): string | undefined {
+  if (typeof entry === 'string') {
+    return entry.trim().length > 0 ? entry : undefined;
+  }
+  if (!entry || typeof entry !== 'object') return undefined;
+  const record = entry as { scope?: unknown; token_types?: unknown };
+  if (typeof record.scope !== 'string' || record.scope.trim().length === 0) return undefined;
+  if ('token_types' in record && record.token_types !== undefined) {
+    if (!Array.isArray(record.token_types) || !record.token_types.includes('tenant')) {
+      return undefined;
+    }
+  }
+  return record.scope;
+}
+
 export function buildScopeDeepLink(appId: string, scopeName: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).console}/app/${appId}/auth?q=${encodeURIComponent(scopeName)}&op_from=openapi&token_type=tenant`;
+  return `${larkHosts(brand).console}/app/${encodePathSegmentStrict(appId)}/auth?q=${encodeURIComponent(scopeName)}&op_from=openapi&token_type=tenant`;
 }
 
 export function buildEventSubDeepLink(appId: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).console}/app/${appId}/dev-config/event-sub`;
+  return `${larkHosts(brand).console}/app/${encodePathSegmentStrict(appId)}/dev-config/event-sub`;
 }
 
 export function buildAppHomeDeepLink(appId: string, brand: Brand = 'feishu'): string {
-  return `${larkHosts(brand).console}/app/${appId}`;
+  return `${larkHosts(brand).console}/app/${encodePathSegmentStrict(appId)}`;
 }
 
 // ─── Credential validation ─────────────────────────────────────────────────
@@ -326,7 +445,10 @@ export async function validateCredentials(
   brand: Brand = 'feishu',
   opts: { budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig } & LarkRequestTransportOptions = {},
 ): Promise<CredentialValidation> {
-  const budgetMs = opts.budgetMs ?? 10_000;
+  const budgetMs = normalizeBudgetMs(opts.budgetMs, 10_000);
+  if (opts.signal?.aborted) {
+    return { ok: false, error: 'network', message: '请求已取消' };
+  }
   const hosted = opts.larkTransport?.mode === 'hosted';
   const executor = createLarkRequestExecutor({
     appId, appSecret, brand,
@@ -337,12 +459,7 @@ export async function validateCredentials(
   });
 
   // 自家 AbortController 控制总超时; 同时把上层传进来的 signal 也接上.
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), budgetMs);
-  if (opts.signal) {
-    if (opts.signal.aborted) ac.abort();
-    else opts.signal.addEventListener('abort', () => ac.abort(), { once: true });
-  }
+  const abortScope = createTimeoutAbortScope(budgetMs, opts.signal);
 
   let body: any;
   let directToken: string | undefined;
@@ -352,45 +469,56 @@ export async function validateCredentials(
       // Hosted setup proves reachability and Bot identity through the proxy. It
       // never submits appSecret and never returns even an opaque SDK token here.
       body = await executor.requestJson({
-        path: '/open-apis/bot/v3/info/', signal: ac.signal, timeoutMs: budgetMs,
+        path: '/open-apis/bot/v3/info/', signal: abortScope.signal, timeoutMs: budgetMs,
       });
       if (body?.code === 0) {
-        clearTimeout(timer);
         return { ok: true, credentialKind: 'hosted' };
       }
     } else {
-      const credential = await executor.readDirectCredential({ signal: ac.signal, timeoutMs: budgetMs });
+      const credential = await executor.readDirectCredential({ signal: abortScope.signal, timeoutMs: budgetMs });
       body = credential.body;
       directToken = credential.token;
       tokenExpiresIn = credential.tokenExpiresIn;
     }
   } catch (err: any) {
-    clearTimeout(timer);
-    const isAbort = err?.name === 'AbortError' || ac.signal.aborted;
+    const isAbort = err?.name === 'AbortError' || abortScope.signal.aborted;
     if (hosted) {
       const classified = classifyLarkRequestError(err);
       const invalid = classified.status === 401 || classified.status === 403;
       return {
         ok: false,
         error: invalid ? 'invalid_credentials' : 'network',
-        message: classified.proxyError
-          ? `hosted proxy error: ${classified.proxyError}`
-          : isAbort ? `请求超时 (> ${budgetMs}ms)` : `hosted request failed: ${err?.code ?? err?.message ?? 'unknown'}`,
+        message: redactSecret(
+          classified.proxyError
+            ? `hosted proxy error: ${classified.proxyError}`
+            : isAbort
+              ? (abortScope.isTimedOut() ? `请求超时 (> ${budgetMs}ms)` : '请求已取消')
+              : `hosted request failed: ${err?.code ?? err?.message ?? 'unknown'}`,
+          appSecret,
+        ),
       };
     }
     // JSON 解析错 (非 abort) 归 unknown, 保留旧行为
     if (!isAbort && err instanceof SyntaxError) {
-      return { ok: false, error: 'unknown', message: `HTTP ${(err as any)?.httpStatus ?? '?'} 响应非 JSON` };
+      return {
+        ok: false,
+        error: 'unknown',
+        message: redactSecret(`HTTP ${(err as any)?.httpStatus ?? '?'} 响应非 JSON`, appSecret),
+      };
     }
     return {
       ok: false,
       error: 'network',
-      message: isAbort
-        ? `请求超时 (> ${budgetMs}ms)`
-        : `网络错误: ${err?.code ?? err?.message ?? 'unknown'}`,
+      message: redactSecret(
+        isAbort
+          ? (abortScope.isTimedOut() ? `请求超时 (> ${budgetMs}ms)` : '请求已取消')
+          : `网络错误: ${err?.code ?? err?.message ?? 'unknown'}`,
+        appSecret,
+      ),
     };
+  } finally {
+    abortScope.cleanup();
   }
-  clearTimeout(timer);
 
   if (!hosted && typeof directToken === 'string') {
     return { ok: true, tenantAccessToken: directToken, tokenExpiresIn };
@@ -401,21 +529,22 @@ export async function validateCredentials(
   // 10014: 应用未发布
   // 99991663: app_secret invalid
   // OAuth client_assertion 鉴权失败: invalid_client / unauthorized_client / 401 / 403
-  if (
-    body?.code === 10003
-    || body?.code === 10012
-    || body?.code === 99991663
-    || (opts.clientAssertion && (
-      body?.code === 401
-      || body?.code === 403
-      || body?.error === 'invalid_client'
-      || body?.error === 'unauthorized_client'
-    ))
-  ) {
-    return { ok: false, error: 'invalid_credentials', message: `凭证无效 (code=${body?.code ?? '?'}): ${body?.msg ?? body?.error_description ?? body?.error ?? ''}` };
+  if (isInvalidCredentialPayload(body, Boolean(opts.clientAssertion))) {
+    return {
+      ok: false,
+      error: 'invalid_credentials',
+      message: redactSecret(
+        `凭证无效 (code=${body?.code ?? '?'}): ${body?.msg ?? body?.error_description ?? body?.error ?? ''}`,
+        appSecret,
+      ),
+    };
   }
 
-  return { ok: false, error: 'unknown', message: `code=${body?.code ?? '?'} msg=${body?.msg ?? ''}` };
+  return {
+    ok: false,
+    error: 'unknown',
+    message: redactSecret(`code=${body?.code ?? '?'} msg=${body?.msg ?? ''}`, appSecret),
+  };
 }
 
 /**
@@ -428,8 +557,16 @@ export async function readCriticalScopesFromApplicationInfo(
   appId: string,
   appSecret: string,
   brand: Brand = 'feishu',
-  opts: { budgetMs?: number; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig } & LarkRequestTransportOptions = {},
+  opts: { budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string; clientAssertion?: LarkClientAssertionConfig } & LarkRequestTransportOptions = {},
 ): Promise<CriticalScopeReadbackResult> {
+  if (!isValidAppIdSegment(appId)) {
+    return { ok: false, error: 'invalid_credentials', message: 'invalid appId' };
+  }
+  const budgetMs = normalizeBudgetMs(opts.budgetMs, 10_000);
+  if (opts.signal?.aborted) {
+    return { ok: false, error: 'network', message: 'scope readback aborted' };
+  }
+  const hosted = opts.larkTransport?.mode === 'hosted';
   const executor = createLarkRequestExecutor({
     appId, appSecret, brand,
     openApiBaseUrl: opts.openApiBaseUrl,
@@ -437,21 +574,28 @@ export async function readCriticalScopesFromApplicationInfo(
     larkTransport: opts.larkTransport,
     hostedTransport: opts.hostedTransport,
   });
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), opts.budgetMs ?? 10_000);
+  const abortScope = createTimeoutAbortScope(budgetMs, opts.signal);
   try {
-    const prepared = await executor.prepare({ signal: ac.signal, timeoutMs: opts.budgetMs ?? 10_000 });
-    if (!prepared.ok) {
-      return {
-        ok: false,
-        error: 'invalid_credentials',
-        message: `tenant_access_token failed: code=${prepared.code ?? '?'} msg=${prepared.msg ?? ''}`,
-      };
+    if (!hosted) {
+      const credential = await executor.readDirectCredential({ signal: abortScope.signal, timeoutMs: budgetMs });
+      if (!credential.token) {
+        const invalid = isInvalidCredentialPayload(credential.body, Boolean(opts.clientAssertion));
+        const detail = credential.body?.msg ?? credential.body?.error_description ?? credential.body?.error ?? '';
+        return {
+          ok: false,
+          error: invalid ? 'invalid_credentials' : 'unknown',
+          message: redactSecret(
+            `tenant_access_token failed: code=${credential.body?.code ?? '?'} msg=${detail}`,
+            appSecret,
+          ),
+        };
+      }
     }
     const infoData = await executor.requestJson<any>({
       path: `/open-apis/application/v6/applications/${encodeURIComponent(appId)}`,
       params: { lang: 'zh_cn' },
-      signal: ac.signal,
+      signal: abortScope.signal,
+      timeoutMs: budgetMs,
     });
     if (infoData?.code === 99991672) {
       return { ok: false, error: 'need_self_manage', message: 'missing application:application:self_manage' };
@@ -460,30 +604,71 @@ export async function readCriticalScopesFromApplicationInfo(
       return {
         ok: false,
         error: 'unknown',
-        message: `application info failed: code=${infoData?.code ?? '?'} msg=${infoData?.msg ?? ''}`,
+        message: redactSecret(
+          `application info failed: code=${infoData?.code ?? '?'} msg=${infoData?.msg ?? ''}`,
+          appSecret,
+        ),
       };
     }
-    const scopesRaw: any[] = infoData.data?.app?.scopes
-      ?? infoData.data?.application?.scopes
-      ?? infoData.data?.scopes
-      ?? [];
-    const granted = [...new Set(
-      scopesRaw.map(scope => typeof scope === 'string' ? scope : scope?.scope).filter(Boolean) as string[],
-    )];
-    const grantedSet = new Set(granted);
+    const rawScopesCandidate = infoData?.data?.app?.scopes
+      ?? infoData?.data?.application?.scopes
+      ?? infoData?.data?.scopes;
+    if (rawScopesCandidate !== undefined && rawScopesCandidate !== null && !Array.isArray(rawScopesCandidate)) {
+      return {
+        ok: false,
+        error: 'unknown',
+        message: 'malformed scopes payload',
+      };
+    }
+    const scopesRaw: unknown[] = rawScopesCandidate ?? [];
+    const grantedSet = new Set<string>();
+    for (const entry of scopesRaw) {
+      const scopeName = extractTenantApplicationScope(entry);
+      if (scopeName !== undefined) grantedSet.add(scopeName);
+    }
+    const granted = [...grantedSet];
     return {
       ok: true,
       granted,
       missingCritical: BOTMUX_REQUIRED_SCOPES.filter(scope => scope.critical && !grantedSet.has(scope.name)),
     };
   } catch (err: any) {
+    const isAbort = err?.name === 'AbortError' || abortScope.signal.aborted;
+    if (hosted) {
+      const classified = classifyLarkRequestError(err);
+      const invalid = classified.status === 401 || classified.status === 403;
+      return {
+        ok: false,
+        error: invalid ? 'invalid_credentials' : 'network',
+        message: redactSecret(
+          classified.proxyError
+            ? `hosted proxy error: ${classified.proxyError}`
+            : isAbort
+              ? (abortScope.isTimedOut() ? `scope readback timeout (> ${budgetMs}ms)` : 'scope readback aborted')
+              : `hosted scope readback failed: ${err?.code ?? err?.message ?? 'unknown'}`,
+          appSecret,
+        ),
+      };
+    }
+    if (!isAbort && err instanceof SyntaxError) {
+      return {
+        ok: false,
+        error: 'unknown',
+        message: redactSecret(`HTTP ${(err as any)?.httpStatus ?? '?'} 响应非 JSON`, appSecret),
+      };
+    }
     return {
       ok: false,
       error: 'network',
-      message: ac.signal.aborted ? 'scope readback timeout' : `scope readback failed: ${err?.message ?? String(err)}`,
+      message: redactSecret(
+        isAbort
+          ? (abortScope.isTimedOut() ? 'scope readback timeout' : 'scope readback aborted')
+          : `scope readback failed: ${err?.message ?? String(err)}`,
+        appSecret,
+      ),
     };
   } finally {
-    clearTimeout(timer);
+    abortScope.cleanup();
   }
 }
 
@@ -533,12 +718,23 @@ export async function checkRequiredScopes(
   appSecret: string,
   brand: Brand = 'feishu',
   openApiBaseUrl?: string,
-  transport: LarkRequestTransportOptions = {},
+  transport: LarkRequestTransportOptions & { budgetMs?: number; signal?: AbortSignal } = {},
 ): Promise<ScopeCheckResult> {
+  const budgetMs = normalizeBudgetMs(transport.budgetMs, 10_000);
+  if (transport.signal?.aborted) {
+    return { ok: false, error: 'network', message: 'scope.list 调用已取消' };
+  }
   const executor = createLarkRequestExecutor({
-    appId, appSecret, brand, openApiBaseUrl, ...transport,
+    appId,
+    appSecret,
+    brand,
+    openApiBaseUrl,
+    larkTransport: transport.larkTransport,
+    hostedTransport: transport.hostedTransport,
   });
 
+  const abortScope = createTimeoutAbortScope(budgetMs, transport.signal);
+  let onScopeAbort: (() => void) | undefined;
   let resp: any;
   try {
     // Route through client.request() (GET empty-body guard) instead of the
@@ -546,11 +742,45 @@ export async function checkRequiredScopes(
     // trips gateway 411s — same root cause as the IM read fixes. Inlined here
     // (rather than importing larkGet) to keep setup code decoupled from the
     // runtime IM client module. Resolves to { code, msg, data }, unchanged.
-    resp = await executor.withClient(client => (client as any).request({
-      method: 'GET', url: '/open-apis/application/v6/scopes',
+    const callPromise = executor.withClient(client => (client as any).request({
+      method: 'GET',
+      url: '/open-apis/application/v6/scopes',
+      timeout: budgetMs,
+      signal: abortScope.signal,
     }));
+    void callPromise.catch(() => {});
+    const abortPromise = new Promise<never>((_, reject) => {
+      onScopeAbort = () => {
+        const err = new Error(abortScope.isTimedOut() ? `timeout (> ${budgetMs}ms)` : 'aborted') as Error & { name: string };
+        err.name = 'AbortError';
+        reject(err);
+      };
+      if (abortScope.signal.aborted) {
+        onScopeAbort();
+      } else {
+        abortScope.signal.addEventListener('abort', onScopeAbort, { once: true });
+      }
+    });
+    resp = await Promise.race([callPromise, abortPromise]);
   } catch (err: any) {
-    return { ok: false, error: 'network', message: `scope.list 调用失败: ${err?.code ?? err?.message ?? 'unknown'}` };
+    const isAbort = err?.name === 'AbortError' || abortScope.signal.aborted;
+    if (isAbort) {
+      return {
+        ok: false,
+        error: 'network',
+        message: abortScope.isTimedOut()
+          ? `scope.list 调用超时 (> ${budgetMs}ms)`
+          : 'scope.list 调用已取消',
+      };
+    }
+    return {
+      ok: false,
+      error: 'network',
+      message: redactSecret(`scope.list 调用失败: ${err?.code ?? err?.message ?? 'unknown'}`, appSecret),
+    };
+  } finally {
+    if (onScopeAbort) abortScope.signal.removeEventListener('abort', onScopeAbort);
+    abortScope.cleanup();
   }
 
   // SDK 失败时不抛, 返回 { code, msg }
@@ -562,18 +792,33 @@ export async function checkRequiredScopes(
     };
   }
   if (resp?.code !== 0) {
-    return { ok: false, error: 'unknown', message: `code=${resp?.code ?? '?'} msg=${resp?.msg ?? ''}` };
+    return {
+      ok: false,
+      error: 'unknown',
+      message: redactSecret(`code=${resp?.code ?? '?'} msg=${resp?.msg ?? ''}`, appSecret),
+    };
   }
 
-  const scopes = resp?.data?.scopes ?? [];
+  const rawScopes = resp?.data?.scopes;
+  if (rawScopes !== undefined && rawScopes !== null && !Array.isArray(rawScopes)) {
+    return { ok: false, error: 'unknown', message: 'malformed scopes payload' };
+  }
+  const scopes: unknown[] = rawScopes ?? [];
   // grant_status 1 与 2 都算 granted —— Lark 国际版真机实证: 已开通 scope 返回 1
   // 且 API 直调可用 (见函数头注释). 只认 2 会把已开通的 scope 误报成 missing.
-  const grantedNames: string[] = scopes
-    .filter((s: any) => (s?.grant_status === 1 || s?.grant_status === 2) && typeof s?.scope_name === 'string')
-    .map((s: any) => s.scope_name);
+  const grantedSet = new Set<string>();
+  for (const s of scopes) {
+    if (!s || typeof s !== 'object') continue;
+    const item = s as { scope_name?: unknown; grant_status?: unknown; scope_type?: unknown };
+    if (item.grant_status !== 1 && item.grant_status !== 2) continue;
+    if (typeof item.scope_name !== 'string' || item.scope_name.trim().length === 0) continue;
+    if ('scope_type' in item && item.scope_type !== undefined && item.scope_type !== 'tenant') continue;
+    grantedSet.add(item.scope_name);
+  }
+  const grantedNames = [...grantedSet];
 
-  const missingCritical = BOTMUX_REQUIRED_SCOPES.filter(s => s.critical && !grantedNames.includes(s.name));
-  const missingOptional = BOTMUX_REQUIRED_SCOPES.filter(s => !s.critical && !grantedNames.includes(s.name));
+  const missingCritical = BOTMUX_REQUIRED_SCOPES.filter(s => s.critical && !grantedSet.has(s.name));
+  const missingOptional = BOTMUX_REQUIRED_SCOPES.filter(s => !s.critical && !grantedSet.has(s.name));
 
   return { ok: true, granted: grantedNames, missingCritical, missingOptional };
 }
@@ -619,7 +864,10 @@ export async function applyScopesUnverified(
   opts: { brand?: Brand; budgetMs?: number; signal?: AbortSignal; openApiBaseUrl?: string } & LarkRequestTransportOptions = {},
 ): Promise<ApplyScopesResult> {
   const brand = opts.brand ?? 'feishu';
-  const budgetMs = opts.budgetMs ?? 15_000;
+  const budgetMs = normalizeBudgetMs(opts.budgetMs, 15_000);
+  if (opts.signal?.aborted) {
+    return { status: 'timeout', msg: 'aborted' };
+  }
   const executor = createLarkRequestExecutor({
     appId, appSecret, brand,
     openApiBaseUrl: opts.openApiBaseUrl,
@@ -627,23 +875,27 @@ export async function applyScopesUnverified(
     hostedTransport: opts.hostedTransport,
   });
 
+  const abortScope = createTimeoutAbortScope(budgetMs, opts.signal);
+  let onScopeAbort: (() => void) | undefined;
   const timeout = new Promise<ApplyScopesResult>((resolve) => {
-    const timer = setTimeout(() => resolve({ status: 'timeout', msg: `> ${budgetMs}ms` }), budgetMs);
-    opts.signal?.addEventListener(
-      'abort',
-      () => {
-        clearTimeout(timer);
-        resolve({ status: 'timeout', msg: 'aborted' });
-      },
-      { once: true },
-    );
+    onScopeAbort = () => {
+      resolve({
+        status: 'timeout',
+        msg: abortScope.isTimedOut() ? `> ${budgetMs}ms` : 'aborted',
+      });
+    };
+    if (abortScope.signal.aborted) {
+      onScopeAbort();
+    } else {
+      abortScope.signal.addEventListener('abort', onScopeAbort, { once: true });
+    }
   });
 
   const call = (async (): Promise<ApplyScopesResult> => {
     try {
       const resp: any = await executor.withClient(client => client.application.scope.apply());
       const code = resp?.code;
-      const msg = resp?.msg;
+      const msg = redactOptionalSecret(resp?.msg, appSecret);
       if (code === 0) return { status: 'submitted', code, msg };
       if (code === 212001) return { status: 'super_scope_only', code, msg };
       if (code === 212002) return { status: 'nothing_to_apply', code, msg };
@@ -651,11 +903,19 @@ export async function applyScopesUnverified(
       if (code === 212004) return { status: 'already_applied', code, msg };
       return { status: 'error', code, msg };
     } catch (err: any) {
-      return { status: 'error', msg: err?.code ?? err?.message ?? 'unknown' };
+      return {
+        status: 'error',
+        msg: redactSecret(String(err?.code ?? err?.message ?? 'unknown'), appSecret),
+      };
     }
   })();
 
-  return Promise.race([call, timeout]);
+  try {
+    return await Promise.race([call, timeout]);
+  } finally {
+    if (onScopeAbort) abortScope.signal.removeEventListener('abort', onScopeAbort);
+    abortScope.cleanup();
+  }
 }
 
 // ─── Remaining-steps printer ──────────────────────────────────────────────
@@ -705,10 +965,34 @@ export function buildRemainingSteps(appId: string, brand: Brand = 'feishu'): Rem
  * 就有值；缓存没命中（例如 dashboard 在没跑过自动化的上下文里落 remainingSteps）
  * 就回落到 loopback 单条 —— 保守但绝不炸。
  */
+function sanitizeRedirectUrls(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    if (/[\r\n\x00-\x1f\x7f]/.test(item)) continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      valid.push(trimmed);
+    }
+  }
+  return valid;
+}
+
 function remainingStepRedirectUrls(): string[] {
   try {
-    const urls = loadedCollectBotmuxRedirectUrls?.();
-    if (urls && urls.length > 0) return urls;
+    const urls = sanitizeRedirectUrls(loadedCollectBotmuxRedirectUrls?.());
+    if (urls.length > 0) return urls;
   } catch { /* 配置读不动：回落到最核心的那一条 */ }
   return [DEFAULT_BOTMUX_REDIRECT_URL];
 }
