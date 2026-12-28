@@ -46,6 +46,12 @@ import {
   normalizeScratchStorage,
   type SandboxMode,
 } from './adapters/cli/sandbox-mode.js';
+import {
+  normalizeReadOnlyExtensions,
+  normalizeReadOnlyToolOptions,
+  type ReadOnlyExtensionConfig,
+  type ReadOnlyToolOptions,
+} from './core/read-only-tool-options.js';
 import type { BackendType, HerdrBackendConfig } from './adapters/backend/types.js';
 import { normalizeHerdrBackendConfig, normalizeHerdrIdlePollMaxMs, MIN_HERDR_IDLE_POLL_MAX_MS, MAX_HERDR_IDLE_POLL_MAX_MS, DEFAULT_HERDR_IDLE_POLL_MAX_MS } from './adapters/backend/types.js';
 import { normalizeMojoConfig, type MojoConfig } from './adapters/backend/mojo-types.js';
@@ -2112,6 +2118,9 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   sessionKeyProof?: boolean;
   /**
    * Local file sandbox selection.
+   *   "readonly" — non-owner turns use managed read-only tools, deterministic
+   *     host credential masks and CLI write denial without a bwrap/Seatbelt
+   *     wrapper. Owner turns use a separate unrestricted session lane.
    *   true/"oncall" — per-session deny-by-default three-tier whitelist
    *     (Linux bwrap + macOS Seatbelt, identical semantics; see
    *     adapters/cli/fs-policy.ts): the agent can read/write the project + its
@@ -2127,7 +2136,14 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * (testing/global); unset/0/false means no force and never turns this off
    * (see resolveSandboxMode).
    */
-  sandbox?: boolean | 'oncall' | 'scratch' | 'off';
+  sandbox?: boolean | 'readonly' | 'oncall' | 'scratch' | 'off';
+  /** Six flat read-only tool categories. Missing/partial objects default each
+   * category to true; explicit false values are preserved. Kept when the mode
+   * changes so returning to readonly does not erase the administrator's choices. */
+  readOnlyTools?: ReadOnlyToolOptions;
+  /** Optional administrator-reviewed host CLI read extensions. Not editable by
+   * chat users or exposed as a general-purpose shell. */
+  readOnlyExtensions?: ReadOnlyExtensionConfig[];
   /**
    * Scratch-mode upper storage (ignored by the other modes). "tmpfs" (default):
    * the upper lives in RAM and dies with the machine; "disk": it survives a
@@ -5289,6 +5305,14 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
+    let readOnlyTools: ReadOnlyToolOptions | undefined;
+    let readOnlyExtensions: ReadOnlyExtensionConfig[] | undefined;
+    try {
+      readOnlyTools = normalizeReadOnlyToolOptions(entry.readOnlyTools);
+      readOnlyExtensions = normalizeReadOnlyExtensions(entry.readOnlyExtensions);
+    } catch (e) {
+      throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
+    }
     const scratchStorage = entry.scratchStorage !== undefined
       ? normalizeScratchStorage(entry.scratchStorage)
       : undefined;
@@ -6020,8 +6044,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
       sessionKeyProof: entry.sessionKeyProof,
       // Wire representation stays backwards compatible: oncall = legacy `true`;
-      // only scratch is a string; off serializes as false.
-      sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' ? 'scratch' : false,
+      // readonly/scratch use their explicit strings; off serializes as false.
+      sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' || sandboxMode === 'readonly' ? sandboxMode : false,
+      readOnlyTools,
+      readOnlyExtensions,
       scratchStorage,
       scratchTmpfsSizeMb,
       scratchDenyPaths,
