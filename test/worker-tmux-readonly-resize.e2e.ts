@@ -68,6 +68,7 @@ describe('worker tmux Web Terminal resize ownership', () => {
     writeFileSync(fakeCli, `#!/usr/bin/env node
 function draw() {
   const c = process.stdout.columns || 160, r = process.stdout.rows || 50;
+  if (c === 160) { process.stdout.write('NORMAL-SEED'); return; }
   process.stdout.write('\\x1b[?1049h\\x1b[H\\x1b[2JGRID-' + c + 'x' + r + '-' + 'W'.repeat(c));
 }
 process.stdin.setRawMode?.(true);
@@ -127,6 +128,8 @@ setInterval(() => {}, 1_000);
     const ready = await readyPromise;
     await waitFor(() => paneSize(tmuxSession) === '160x50', `initial pane size: ${paneSize(tmuxSession)}`);
 
+    await waitFor(() => execFileSync('tmux', [...workerTmuxArgs(), 'capture-pane', '-p', '-t', tmuxSession],
+      { encoding: 'utf8' }).includes('NORMAL-SEED'), 'normal screen was not ready');
     const readFrames: string[] = [];
     const readSocket = await openSocket(
       `ws://127.0.0.1:${ready.port}/?viewToken=${encodeURIComponent(ready.viewToken!)}`,
@@ -136,6 +139,8 @@ setInterval(() => {}, 1_000);
       () => readFrames.join('').includes('\x1b]1989;160;50\x07'),
       `read-only initial grid pin missing: ${JSON.stringify(readFrames)}`,
     );
+    await waitFor(() => readFrames.some(frame => frame.startsWith('\x1b]1989;history;0\x07') && frame.includes('NORMAL-SEED')),
+      'normal tmux history must replace the old buffer');
     readSocket.send(JSON.stringify({ type: 'resize', cols: 60, rows: 56 }));
     await new Promise<void>(resolveDelay => setTimeout(resolveDelay, 250));
     expect(paneSize(tmuxSession)).toBe('160x50');

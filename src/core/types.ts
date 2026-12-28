@@ -1,5 +1,6 @@
 import type { TurnSpeaker } from './turn-speakers.js';
 import { personalSubstituteSessionRoutingAnchor } from './personal-substitute-session-lane.js';
+import { botReadOnlySessionRoutingAnchor } from './bot-read-only-admission.js';
 import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
 import type { ChildProcess } from 'node:child_process';
 import type {
@@ -592,6 +593,7 @@ export interface DaemonSession {
     codexAppInputGateFrozen?: true;
   };
   pendingAttachments?: LarkAttachment[];
+  pendingAttachmentRefusals?: import('./session-manager.js').ResourceDownloadRefusal[];
   pendingInlineMention?: true;          // Opening post directly addressed this bot in its inline at nodes.
   pendingMentions?: LarkMention[];    // @mentions from initial message, used when building prompt after repo selection
   pendingSubstituteTrigger?: import('../types.js').SubstituteTrigger;
@@ -1904,9 +1906,10 @@ export function storedSessionAnchorId(
  * and validated before it can be installed on DaemonSession.
  * This function never returns a visible Lark destination for a personal lane. */
 export function storedRuntimeSessionAnchorId(
-  session: Pick<Session, 'scope' | 'chatId' | 'rootMessageId' | 'deferredScheduleRun' | 'personalSubstituteSessionLane'>,
+  session: Pick<Session, 'scope' | 'chatId' | 'rootMessageId' | 'deferredScheduleRun' | 'personalSubstituteSessionLane' | 'readOnlySessionLane'>,
 ): string {
   const visibleAnchor = storedSessionAnchorId(session);
+  if (session.readOnlySessionLane) return botReadOnlySessionRoutingAnchor(visibleAnchor, session.readOnlySessionLane);
   return session.personalSubstituteSessionLane
     ? personalSubstituteSessionRoutingAnchor(visibleAnchor, session.personalSubstituteSessionLane)
     : visibleAnchor;
@@ -1929,9 +1932,11 @@ export function runtimeSessionAnchorId(
   ds: Pick<DaemonSession, 'runtimeRoutingAnchor' | 'session' | 'scope' | 'chatId'>,
 ): string {
   const visibleAnchor = sessionAnchorId(ds);
-  return ds.runtimeRoutingAnchor ?? (ds.session.personalSubstituteSessionLane
-    ? personalSubstituteSessionRoutingAnchor(visibleAnchor, ds.session.personalSubstituteSessionLane)
-    : visibleAnchor);
+  return ds.runtimeRoutingAnchor ?? (ds.session.readOnlySessionLane
+    ? botReadOnlySessionRoutingAnchor(visibleAnchor, ds.session.readOnlySessionLane)
+    : ds.session.personalSubstituteSessionLane
+      ? personalSubstituteSessionRoutingAnchor(visibleAnchor, ds.session.personalSubstituteSessionLane)
+      : visibleAnchor);
 }
 
 /** Storage key for the daemon-owned activeSessions map. A validated principal

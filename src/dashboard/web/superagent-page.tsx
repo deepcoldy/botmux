@@ -20,6 +20,7 @@ import { useHistoryStickToBottom } from './session-history/useHistoryStickToBott
 import type { HistoryReaction } from './session-history/types.js';
 import {
   SUPERAGENT_SUBSCRIPTION_KINDS,
+  isSuperAgentSubscriptionKind,
   isTicketActiveStatus,
   type SuperAgentEventStatus,
   type SuperAgentRoutingPath,
@@ -38,6 +39,105 @@ import {
 
 type StatusFilter = 'active' | 'all' | 'closed';
 
+const ASCII_CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const AUTH_FAILURE_STATUS_RE = /(?:^|[\s:(\[])(?:http\s*)?(401|403)(?:$|[\s:)\],.;-])/i;
+const AUTH_FAILURE_KEYWORD_RE = /\b(?:unauthorized|forbidden|unauthenticated|auth_required|authentication_required|not_authenticated|access_denied)\b|authentication\s+required|not\s+authenticated/i;
+
+export const MAX_SUBSCRIPTION_CHAT_ID_LEN = 128;
+export const MAX_SUBSCRIPTION_REF_ID_LEN = 256;
+
+export type SubscriptionValidationResult =
+  | { ok: true; kind: SuperAgentSubscriptionKind; chatId: string; refId: string }
+  | { ok: false; error: string };
+
+/**
+ * 仅放行显式 http/https 且无控制字符与 userinfo 凭据段的外链 URL（fail-closed）。
+ */
+export function sanitizeExternalJumpUrl(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  if (ASCII_CONTROL_RE.test(raw)) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.href;
+}
+
+/**
+ * 识别 401/403 及鉴权失效错误，用于触发页面 fail-closed 敏感态清空。
+ */
+export function isAuthFailureError(err: unknown): boolean {
+  if (!err) return false;
+  if (typeof err === 'string') {
+    return AUTH_FAILURE_STATUS_RE.test(err) || AUTH_FAILURE_KEYWORD_RE.test(err);
+  }
+  if (typeof err === 'object') {
+    const record = err as {
+      status?: unknown;
+      statusCode?: unknown;
+      code?: unknown;
+      message?: unknown;
+      error?: unknown;
+    };
+    if (record.status === 401 || record.status === 403 || record.statusCode === 401 || record.statusCode === 403) {
+      return true;
+    }
+    for (const candidate of [record.message, record.error, record.code]) {
+      if (typeof candidate === 'string' && (AUTH_FAILURE_STATUS_RE.test(candidate) || AUTH_FAILURE_KEYWORD_RE.test(candidate))) {
+        return true;
+      }
+    }
+    if (err instanceof Error) {
+      return AUTH_FAILURE_STATUS_RE.test(err.message) || AUTH_FAILURE_KEYWORD_RE.test(err.message);
+    }
+  }
+  return false;
+}
+
+/**
+ * 校验订阅表单输入（运行时枚举白名单、长度边界、禁止控制字符与空白）。
+ */
+export function validateSubscriptionInput(input: {
+  kind: string;
+  chatId: string;
+  refId: string;
+}): SubscriptionValidationResult {
+  if (!isSuperAgentSubscriptionKind(input.kind)) {
+    return { ok: false, error: '无效的订阅类型' };
+  }
+  if (typeof input.chatId !== 'string' || typeof input.refId !== 'string') {
+    return { ok: false, error: 'Chat ID 与 Ref ID 不能为空' };
+  }
+  if (ASCII_CONTROL_RE.test(input.chatId) || ASCII_CONTROL_RE.test(input.refId)) {
+    return { ok: false, error: 'Chat ID 或 Ref ID 包含非法控制字符' };
+  }
+  const chatId = input.chatId.trim();
+  const refId = input.refId.trim();
+  if (!chatId || !refId) {
+    return { ok: false, error: 'Chat ID 与 Ref ID 不能为空' };
+  }
+  if (chatId.length > MAX_SUBSCRIPTION_CHAT_ID_LEN) {
+    return { ok: false, error: `Chat ID 长度不能超过 ${MAX_SUBSCRIPTION_CHAT_ID_LEN} 个字符` };
+  }
+  if (refId.length > MAX_SUBSCRIPTION_REF_ID_LEN) {
+    return { ok: false, error: `Ref ID 长度不能超过 ${MAX_SUBSCRIPTION_REF_ID_LEN} 个字符` };
+  }
+  if (/\s/.test(chatId) || /\s/.test(refId)) {
+    return { ok: false, error: 'Chat ID 或 Ref ID 不能包含空白字符' };
+  }
+  return { ok: true, kind: input.kind, chatId, refId };
+}
+
+export function ticketCompositeKey(routerAppId: string, ticketId: string): string {
+  return `${routerAppId}:${ticketId}`;
+}
+
 function TicketConversationPane(props: {
   sessionId?: string;
   ticketId: string;
@@ -52,49 +152,53 @@ function TicketConversationPane(props: {
     updateHistoryReactions,
     refreshHistoryModal,
   } = useSessionHistoryState();
+  // 严格按当前工单 sessionId 过滤共享历史状态，避免切换工单瞬间或挂起窗口串漏上一工单会话内容。
+  const activeState = sessionId && state?.sessionId === sessionId ? state : null;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const { initialPinCompleteRef, initialPinVersion, releaseStickiness } = useHistoryStickToBottom({
     containerRef: scrollRef,
-    sessionId: state?.sessionId,
-    openGeneration: state?.openGeneration,
-    active: Boolean(sessionId),
-    messages: state?.messages ?? [],
+    sessionId: activeState?.sessionId,
+    openGeneration: activeState?.openGeneration,
+    active: Boolean(activeState),
+    messages: activeState?.messages ?? [],
   });
 
   useEffect(() => {
     if (sessionId) openHistoryById(sessionId);
     else closeHistoryModal();
+    return () => {
+      closeHistoryModal();
+    };
   }, [sessionId, openHistoryById, closeHistoryModal]);
 
-  useEffect(() => () => closeHistoryModal(), [closeHistoryModal]);
-
   const handleLoadMore = useCallback(() => {
+    if (!activeState) return;
     releaseStickiness();
     loadMoreSessionHistory();
-  }, [loadMoreSessionHistory, releaseStickiness]);
+  }, [activeState, loadMoreSessionHistory, releaseStickiness]);
 
   const refresh = useCallback((): Promise<void> => (
     sessionId ? refreshHistoryModal(sessionId) : Promise.resolve()
   ), [sessionId, refreshHistoryModal]);
 
   const handleReactionsChange = useCallback((messageId: string, reactions: HistoryReaction[]) => {
-    if (state?.sessionId) updateHistoryReactions(state.sessionId, messageId, reactions);
-  }, [state?.sessionId, updateHistoryReactions]);
+    if (activeState?.sessionId) updateHistoryReactions(activeState.sessionId, messageId, reactions);
+  }, [activeState?.sessionId, updateHistoryReactions]);
 
   return (
     <div className="sa-history-section">
       <div className="sa-history-head">
         <div className="sa-history-head-left">
           <h3>{tr('superAgent.conversationTitle')}</h3>
-          {state && !state.loading && state.messages.length > 0 ? (
-            <span className="sa-chip">{state.messages.length}</span>
+          {activeState && !activeState.loading && activeState.messages.length > 0 ? (
+            <span className="sa-chip">{activeState.messages.length}</span>
           ) : null}
         </div>
         {sessionId ? (
           <button
             type="button"
             className="sa-mini-btn"
-            disabled={state?.loading}
+            disabled={!activeState || activeState.loading}
             onClick={() => { void refresh(); }}
           >
             {tr('superAgent.conversationRefresh')}
@@ -105,27 +209,33 @@ function TicketConversationPane(props: {
       <div className="sa-history-body" ref={scrollRef}>
         {!sessionId ? (
           <div className="sa-history-state">{tr('superAgent.conversationNoSession')}</div>
-        ) : !state || state.loading ? (
+        ) : !activeState || activeState.loading ? (
           <div className="sa-history-state">{tr('superAgent.conversationLoading')}</div>
-        ) : state.error ? (
+        ) : activeState.accessError ? (
           <div className="sa-history-state is-error">
-            <span>{tr('superAgent.conversationLoadFailed')}：{state.error}</span>
+            <span>
+              {tr('superAgent.conversationLoadFailed')}：{activeState.accessError.kind === 'forbidden' ? '403' : '401'}
+            </span>
+          </div>
+        ) : activeState.error ? (
+          <div className="sa-history-state is-error">
+            <span>{tr('superAgent.conversationLoadFailed')}：{activeState.error}</span>
             <button type="button" className="sa-mini-btn" onClick={() => { void refresh(); }}>
               {tr('superAgent.conversationRetry')}
             </button>
           </div>
-        ) : state.messages.length === 0 ? (
+        ) : activeState.messages.length === 0 ? (
           <div className="sa-history-state">{tr('superAgent.conversationEmpty')}</div>
         ) : (
           <FeishuHistoryView
-            sessionId={state.sessionId}
-            messages={state.messages}
-            ownerOpenId={state.ownerOpenId}
-            scope={state.scope}
-            hasMore={state.hasMore}
-            loadingMore={state.loadingMore}
-            loadMoreFailed={state.loadMoreFailed}
-            onLoadMore={state.hasMore ? handleLoadMore : undefined}
+            sessionId={activeState.sessionId}
+            messages={activeState.messages}
+            ownerOpenId={activeState.ownerOpenId}
+            scope={activeState.scope}
+            hasMore={activeState.hasMore}
+            loadingMore={activeState.loadingMore}
+            loadMoreFailed={activeState.loadMoreFailed}
+            onLoadMore={activeState.hasMore ? handleLoadMore : undefined}
             scrollContainerRef={scrollRef}
             initialPinCompleteRef={initialPinCompleteRef}
             initialPinVersion={initialPinVersion}
@@ -138,9 +248,10 @@ function TicketConversationPane(props: {
   );
 }
 
-function formatTime(ms: number | undefined): string {
-  if (!ms || !Number.isFinite(ms)) return '-';
+export function formatTime(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '-';
   const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '-';
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
@@ -235,6 +346,7 @@ function isSelected(ticket: SuperAgentDashboardTicket, selection: { routerAppId:
 function SuperAgentPage() {
   const tr = useT();
   const [data, setData] = useState<SuperAgentOverviewResponse | null>(null);
+  const [knownBots, setKnownBots] = useState<SuperAgentOverviewResponse['bots']>([]);
   const [selectedAppId, setSelectedAppId] = useState<string>('');
   const [ticketSelection, setTicketSelection] = useState<{ routerAppId: string; ticketId: string; pinned?: true } | null>(null);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('active');
@@ -246,9 +358,14 @@ function SuperAgentPage() {
   const [chatNames, setChatNames] = useState<Map<string, string>>(() => new Map());
   const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [summaryExpanded, setSummaryExpanded] = useState(false);
-  // 概览请求代际：切换 Bot 后旧请求（可能因飞书原文回补而延迟）不得覆盖新选择，
-  // 否则页面会显示 A 的工单却用 B 的 appId 发起关闭/订阅，造成跨 Bot 误改。
+  // 生命周期与请求/变更代际守卫：防止卸载后写态、切换 Bot 后旧变更回写以及同 tick 并发重入。
+  const mountedRef = useRef(true);
+  const selectedAppIdRef = useRef('');
+  const activeTicketKeyRef = useRef<string | null>(null);
+  const busyRef = useRef(false);
   const loadGenRef = useRef(0);
+  const mutationGenRef = useRef(0);
+  const authClearedRef = useRef(false);
 
   // 新增订阅表单状态（高级调试抽屉内）
   const [subKind, setSubKind] = useState<SuperAgentSubscriptionKind>('thread');
@@ -256,10 +373,42 @@ function SuperAgentPage() {
   const [subRefId, setSubRefId] = useState('');
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadGenRef.current += 1;
+      mutationGenRef.current += 1;
+      busyRef.current = false;
+    };
+  }, []);
+
+  const clearAuthSensitiveState = useCallback(() => {
+    authClearedRef.current = true;
+    loadGenRef.current += 1;
+    mutationGenRef.current += 1;
+    busyRef.current = false;
+    selectedAppIdRef.current = '';
+    activeTicketKeyRef.current = null;
+    setData(null);
+    setKnownBots([]);
+    setSelectedAppId('');
+    setTicketSelection(null);
+    setChatNames(new Map());
+    setGroupsLoaded(false);
+    setNotice(null);
+    setBusy(false);
+    setLoading(false);
+    setSummaryExpanded(false);
+    setSubKind('thread');
+    setSubChatId('');
+    setSubRefId('');
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
     void loadGroups()
       .then(({ groups }) => {
-        if (cancelled) return;
+        if (cancelled || !mountedRef.current || authClearedRef.current) return;
         const map = new Map<string, string>();
         for (const g of groups) {
           if (g.chatId && g.name) map.set(g.chatId, g.name);
@@ -275,18 +424,25 @@ function SuperAgentPage() {
 
   const load = useCallback(async (appIdOverride?: string) => {
     const gen = ++loadGenRef.current;
+    const requestedAppId = appIdOverride !== undefined
+      ? appIdOverride
+      : (selectedAppIdRef.current || undefined);
     setError(null);
     try {
       const resp = await fetchSuperAgentOverview({
-        appId: appIdOverride ?? (selectedAppId || undefined),
+        appId: requestedAppId || undefined,
         includeClosed: true,
         eventLimit: 50,
       });
-      // 已有更新的请求（典型：快速切换 Bot）发出时，丢弃本次过期响应。
-      if (gen !== loadGenRef.current) return;
+      // 已有更新的请求（典型：快速切换 Bot）发出或组件已卸载时，丢弃本次过期响应。
+      if (!mountedRef.current || gen !== loadGenRef.current) return;
+      authClearedRef.current = false;
       setData(resp);
-      if (resp.selectedAppId && resp.selectedAppId !== selectedAppId) {
-        setSelectedAppId(resp.selectedAppId);
+      setKnownBots(resp.bots);
+      const nextAppId = resp.selectedAppId ?? '';
+      if (nextAppId && nextAppId !== selectedAppIdRef.current) {
+        selectedAppIdRef.current = nextAppId;
+        setSelectedAppId(nextAppId);
       }
       setTicketSelection(prev => {
         if (prev && resp.tickets.some(t => isSelected(t, prev))) return prev;
@@ -294,12 +450,15 @@ function SuperAgentPage() {
         return first ? { routerAppId: first.routerAppId, ticketId: first.ticketId } : null;
       });
     } catch (err) {
-      if (gen !== loadGenRef.current) return;
+      if (!mountedRef.current || gen !== loadGenRef.current) return;
+      if (isAuthFailureError(err)) {
+        clearAuthSensitiveState();
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (gen === loadGenRef.current) setLoading(false);
+      if (mountedRef.current && gen === loadGenRef.current) setLoading(false);
     }
-  }, [selectedAppId]);
+  }, [clearAuthSensitiveState]);
 
   useEffect(() => {
     void load();
@@ -332,6 +491,7 @@ function SuperAgentPage() {
       ?? filteredTickets[0],
     [data, filteredTickets, ticketSelection],
   );
+  activeTicketKeyRef.current = activeTicket ? ticketCompositeKey(activeTicket.routerAppId, activeTicket.ticketId) : null;
 
   // A pinned ticket stays in the detail pane outside the current filter (recent-event jump, or the
   // ticket just marked done/closed/reopened) until the user changes the filter again.
@@ -349,18 +509,20 @@ function SuperAgentPage() {
     setSubRefId('');
   }, [activeTicket?.routerAppId, activeTicket?.ticketId]);
 
+  const botOptions = data?.bots ?? knownBots;
+
   const botNameMap = useMemo(() => {
     const map = new Map<string, string>();
-    for (const b of data?.bots ?? []) {
+    for (const b of botOptions) {
       map.set(b.larkAppId, b.botName);
     }
     return map;
-  }, [data?.bots]);
+  }, [botOptions]);
 
   const ticketTitleMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const t of data?.tickets ?? []) {
-      map.set(t.ticketId, t.title);
+      map.set(ticketCompositeKey(t.routerAppId, t.ticketId), t.title);
     }
     return map;
   }, [data?.tickets]);
@@ -385,24 +547,46 @@ function SuperAgentPage() {
     return data.events.filter(ev => ev.routerAppId === activeTicket.routerAppId && ev.ticketId === activeTicket.ticketId);
   }, [activeTicket, data?.events]);
 
-  const runMutation = async (fn: () => Promise<void>, okMsg: string) => {
+  const runMutation = async (
+    fn: () => Promise<void>,
+    okMsg: string,
+    opts?: { targetAppId?: string; onSuccess?: () => void },
+  ) => {
+    if (busyRef.current) return;
+    const targetAppId = opts?.targetAppId ?? (selectedAppIdRef.current || data?.selectedAppId || '');
+    const mGen = ++mutationGenRef.current;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       await fn();
+      if (!mountedRef.current || mGen !== mutationGenRef.current) return;
+      if (targetAppId && selectedAppIdRef.current && selectedAppIdRef.current !== targetAppId) return;
+      opts?.onSuccess?.();
       setNotice(okMsg);
-      await load(selectedAppId || data?.selectedAppId || undefined);
+      await load(targetAppId || undefined);
     } catch (err) {
+      if (!mountedRef.current || mGen !== mutationGenRef.current) return;
+      if (isAuthFailureError(err)) {
+        clearAuthSensitiveState();
+        setError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+      if (targetAppId && selectedAppIdRef.current && selectedAppIdRef.current !== targetAppId) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (mountedRef.current && mGen === mutationGenRef.current) {
+        busyRef.current = false;
+        setBusy(false);
+      }
     }
   };
 
   const effectiveAppId = selectedAppId || data?.selectedAppId || '';
+  const safeJumpUrl = activeTicket ? sanitizeExternalJumpUrl(activeTicket.jumpUrl) : null;
 
-  if (loading && !data) {
+  if (loading && !data && knownBots.length === 0) {
     return <LoadingState label={tr('superAgent.loading')} />;
   }
 
@@ -414,21 +598,27 @@ function SuperAgentPage() {
           <p className="sa-subtitle">{tr('superAgent.pageSubtitle')}</p>
         </div>
         <div className="sa-header-actions">
-          {data && data.bots.length > 0 ? (
+          {botOptions.length > 0 ? (
             <select
               className="sa-bot-select"
               aria-label={tr('superAgent.selectBot')}
               value={effectiveAppId}
               onChange={e => {
                 const next = e.currentTarget.value;
+                selectedAppIdRef.current = next;
+                mutationGenRef.current += 1;
+                busyRef.current = false;
                 setSelectedAppId(next);
-                unpinTicket();
+                setTicketSelection(null);
                 setData(null);
+                setError(null);
+                setNotice(null);
+                setBusy(false);
                 setLoading(true);
                 void load(next);
               }}
             >
-              {data.bots.map(b => (
+              {botOptions.map(b => (
                 <option key={b.larkAppId} value={b.larkAppId}>
                   {b.botName} {b.superAgent?.enabled ? '● Super-Agent' : '(未开启)'}
                 </option>
@@ -560,12 +750,12 @@ function SuperAgentPage() {
           ) : (
             <ul className="sa-ticket-list">
               {filteredTickets.map(ticket => {
-                const isSelected = activeTicket?.ticketId === ticket.ticketId;
+                const selected = isSelected(ticket, activeTicket ?? null);
                 const activeSubCount = ticket.subscriptions.filter(s => s.active).length;
                 return (
                   <li
-                    key={ticket.ticketId}
-                    className={`sa-ticket-item${isSelected ? ' is-selected' : ''}`}
+                    key={ticketCompositeKey(ticket.routerAppId, ticket.ticketId)}
+                    className={`sa-ticket-item${selected ? ' is-selected' : ''}`}
                     onClick={() => setTicketSelection({ routerAppId: ticket.routerAppId, ticketId: ticket.ticketId })}
                   >
                     <div className="sa-ticket-row-top">
@@ -617,9 +807,9 @@ function SuperAgentPage() {
                   </p>
                 </div>
                 {/* Remount per ticket: a press that started on the previous ticket must not land on this one. */}
-                <div className="sa-detail-actions" key={`${activeTicket.routerAppId}:${activeTicket.ticketId}`}>
-                  {activeTicket.jumpUrl ? (
-                    <a className="sa-link-btn" href={activeTicket.jumpUrl} target="_blank" rel="noreferrer">
+                <div className="sa-detail-actions" key={ticketCompositeKey(activeTicket.routerAppId, activeTicket.ticketId)}>
+                  {safeJumpUrl ? (
+                    <a className="sa-link-btn" href={safeJumpUrl} target="_blank" rel="noopener noreferrer">
                       🔗 {tr('superAgent.openFeishuThread')}
                     </a>
                   ) : null}
@@ -635,10 +825,12 @@ function SuperAgentPage() {
                         className="secondary"
                         disabled={busy}
                         onClick={() => {
+                          if (busyRef.current) return;
                           pinTicket(activeTicket.routerAppId, activeTicket.ticketId);
                           void runMutation(
                             () => closeSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId, { status: 'done' }).then(() => {}),
                             `${activeTicket.ticketId} 已标记完成`,
+                            { targetAppId: activeTicket.routerAppId },
                           );
                         }}
                       >
@@ -649,10 +841,12 @@ function SuperAgentPage() {
                         className="secondary"
                         disabled={busy}
                         onClick={() => {
+                          if (busyRef.current) return;
                           pinTicket(activeTicket.routerAppId, activeTicket.ticketId);
                           void runMutation(
                             () => closeSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId, { status: 'closed' }).then(() => {}),
                             `${activeTicket.ticketId} 已关闭`,
+                            { targetAppId: activeTicket.routerAppId },
                           );
                         }}
                       >
@@ -665,10 +859,12 @@ function SuperAgentPage() {
                       className="primary"
                       disabled={busy}
                       onClick={() => {
+                        if (busyRef.current) return;
                         pinTicket(activeTicket.routerAppId, activeTicket.ticketId);
                         void runMutation(
                           () => reopenSuperAgentTicket(activeTicket.routerAppId, activeTicket.ticketId).then(() => {}),
                           `${activeTicket.ticketId} 已重新打开`,
+                          { targetAppId: activeTicket.routerAppId },
                         );
                       }}
                     >
@@ -704,7 +900,7 @@ function SuperAgentPage() {
               />
 
               {activeTicketEvents.length > 0 ? (
-                <details className="sa-debug-details" key={`events-${activeTicket.ticketId}`}>
+                <details className="sa-debug-details" key={`events-${ticketCompositeKey(activeTicket.routerAppId, activeTicket.ticketId)}`}>
                   <summary>
                     {tr('superAgent.ticketEventsTitle')}（{activeTicketEvents.length}）
                   </summary>
@@ -738,7 +934,7 @@ function SuperAgentPage() {
                 </details>
               ) : null}
 
-              <details className="sa-debug-details" key={`subs-${activeTicket.ticketId}`}>
+              <details className="sa-debug-details" key={`subs-${ticketCompositeKey(activeTicket.routerAppId, activeTicket.ticketId)}`}>
                 <summary>
                   {tr('superAgent.subscriptionsDebugTitle')}（{activeTicket.subscriptions.length}）
                 </summary>
@@ -784,6 +980,7 @@ function SuperAgentPage() {
                                       refId: sub.refId,
                                     }).then(() => {}),
                                     `已退订 ${sub.kind}:${sub.refId}`,
+                                    { targetAppId: activeTicket.routerAppId },
                                   )}
                                 >
                                   {tr('superAgent.unsubscribe')}
@@ -800,25 +997,50 @@ function SuperAgentPage() {
                     className="sa-sub-form"
                     onSubmit={e => {
                       e.preventDefault();
-                      const chatId = subChatId.trim() || activeTicket.originChatId;
-                      const refId = subRefId.trim();
-                      if (!chatId || !refId) return;
+                      if (busy || busyRef.current) return;
+                      const rawChatId = subChatId.length > 0
+                        ? (ASCII_CONTROL_RE.test(subChatId) ? subChatId : (subChatId.trim() || activeTicket.originChatId || ''))
+                        : (activeTicket.originChatId ?? '');
+                      const validated = validateSubscriptionInput({
+                        kind: subKind,
+                        chatId: rawChatId,
+                        refId: subRefId,
+                      });
+                      if (!validated.ok) {
+                        setNotice(null);
+                        setError(validated.error);
+                        return;
+                      }
+                      const targetRouterAppId = activeTicket.routerAppId;
+                      const targetTicketId = activeTicket.ticketId;
+                      const submittedKey = ticketCompositeKey(targetRouterAppId, targetTicketId);
                       void runMutation(
                         async () => {
-                          await addSuperAgentSubscription(activeTicket.routerAppId, activeTicket.ticketId, {
-                            kind: subKind,
-                            chatId,
-                            refId,
+                          await addSuperAgentSubscription(targetRouterAppId, targetTicketId, {
+                            kind: validated.kind,
+                            chatId: validated.chatId,
+                            refId: validated.refId,
                           });
-                          setSubRefId('');
                         },
-                        `已为 ${activeTicket.ticketId} 添加订阅`,
+                        `已为 ${targetTicketId} 添加订阅`,
+                        {
+                          targetAppId: targetRouterAppId,
+                          onSuccess: () => {
+                            if (activeTicketKeyRef.current === submittedKey) {
+                              setSubRefId('');
+                              setSubChatId('');
+                            }
+                          },
+                        },
                       );
                     }}
                   >
                     <select
                       value={subKind}
-                      onChange={e => setSubKind(e.currentTarget.value as SuperAgentSubscriptionKind)}
+                      onChange={e => {
+                        const next = e.currentTarget.value;
+                        if (isSuperAgentSubscriptionKind(next)) setSubKind(next);
+                      }}
                     >
                       {SUPERAGENT_SUBSCRIPTION_KINDS.map(k => (
                         <option key={k} value={k}>{subscriptionKindLabel(k, tr)}</option>
@@ -826,12 +1048,14 @@ function SuperAgentPage() {
                     </select>
                     <input
                       type="text"
+                      maxLength={MAX_SUBSCRIPTION_CHAT_ID_LEN}
                       placeholder={`Chat ID（默认 ${activeTicket.originChatId}）`}
                       value={subChatId}
                       onChange={e => setSubChatId(e.currentTarget.value)}
                     />
                     <input
                       type="text"
+                      maxLength={MAX_SUBSCRIPTION_REF_ID_LEN}
                       placeholder="Ref ID（om_... 或外部键）"
                       value={subRefId}
                       onChange={e => setSubRefId(e.currentTarget.value)}
@@ -868,7 +1092,9 @@ function SuperAgentPage() {
             </thead>
             <tbody>
               {data.events.map(ev => {
-                const ticketTitle = ev.ticketId ? ticketTitleMap.get(ev.ticketId) : undefined;
+                const ticketTitle = ev.ticketId
+                  ? ticketTitleMap.get(ticketCompositeKey(ev.routerAppId, ev.ticketId))
+                  : undefined;
                 const fallbackMsg = `${tr('superAgent.sourceMsgFallback')} ${displayChat(ev.sourceChatId, { isOrigin: true })}`;
                 return (
                   <tr key={ev.eventId}>

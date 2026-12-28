@@ -309,6 +309,30 @@ describe('Architect background task', () => {
     await architectSettled(h.service, runId);
   });
 
+  it('编排中换 Bot 的权限与状态拒绝不等待 host 锁', async () => {
+    const h = makeService(base);
+    h.architect.mode = 'hang';
+    const runId = await specReady(h);
+    await h.service.approveSpec(runId, OWNER);
+    await h.service.startArchitect(runId, OWNER);
+    const started = Date.now();
+    let timerElapsed: number | undefined;
+    const timer = setTimeout(() => { timerElapsed = Date.now() - started; }, 50);
+    try {
+      const unauthorized = await code(h.service.setNodeBot(runId, ALICE, 'write', { larkAppId: MAIN }));
+      const owner = await code(h.service.setNodeBot(runId, OWNER, 'write', { larkAppId: MAIN }));
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(unauthorized).toBe('not_initiator');
+      expect(owner).toBe('architect_running');
+      expect(timerElapsed).toBeLessThan(250);
+      expect(Date.now() - started).toBeLessThan(250);
+    } finally {
+      clearTimeout(timer);
+      await h.service.cancelArchitect(runId, OWNER);
+      await architectSettled(h.service, runId);
+    }
+  });
+
   it('cancel → back to 待编排 as cancelled', async () => {
     const h = makeService(base);
     h.architect.mode = 'hang';

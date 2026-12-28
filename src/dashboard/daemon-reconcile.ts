@@ -7,6 +7,7 @@ import { logger } from '../utils/logger.js';
 export type DaemonSnapshot = { sessions: any[]; schedules: any[] };
 export type SnapshotFetcher = (port: number, signal: AbortSignal) => Promise<DaemonSnapshot>;
 export type SessionSnapshotFetcher = (port: number, signal: AbortSignal) => Promise<{ sessions: any[] }>;
+export type ScheduleSnapshotFetcher = (port: number, signal: AbortSignal) => Promise<{ schedules: any[] }>;
 
 const defaultFetchSessions: SessionSnapshotFetcher = async (port, signal) => {
   const response = await fetchDaemonIpc(port, '/api/sessions', { signal });
@@ -25,6 +26,42 @@ const defaultFetchSnapshot: SnapshotFetcher = async (port, signal) => {
   const sch = await schRes.json() as { schedules: any[] };
   return { sessions: s.sessions ?? [], schedules: sch.schedules ?? [] };
 };
+
+const defaultFetchSchedules: ScheduleSnapshotFetcher = async (port, signal) => {
+  const response = await fetchDaemonIpc(port, '/api/schedules', { signal });
+  if (!response.ok) throw new Error(`daemon schedule snapshot returned HTTP ${response.status}`);
+  const body = await response.json() as { schedules?: unknown };
+  if (!Array.isArray(body.schedules)) throw new Error('daemon schedule snapshot has invalid shape');
+  return { schedules: body.schedules };
+};
+
+/**
+ * Refresh only one daemon's schedule projection. Unlike sessions, schedules
+ * have no SSE replay, so this barrier is still required on the initial stream
+ * establishment even when the pre-subscribe sessions hydrate lets us skip the
+ * duplicate sessions fetch. The subscription signal supplies the same epoch
+ * arbitration as the full snapshot path.
+ */
+export async function reconcileDaemonSchedules(
+  d: DaemonInfo,
+  agg: Aggregator,
+  signal: AbortSignal,
+  fetchSchedules: ScheduleSnapshotFetcher = defaultFetchSchedules,
+): Promise<any[] | undefined> {
+  try {
+    const snapshot = await fetchSchedules(
+      d.ipcPort,
+      AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+    );
+    if (signal.aborted) return undefined;
+    agg.hydrateSchedules(d.larkAppId, snapshot.schedules);
+    return snapshot.schedules;
+  } catch (e: any) {
+    if (signal.aborted) return undefined;
+    logger.warn(`[dashboard] reconcile schedules ${d.larkAppId}: ${e?.message ?? e}`);
+    return undefined;
+  }
+}
 
 /**
  * Refresh only one daemon's Session projection. The standalone Dashboard uses

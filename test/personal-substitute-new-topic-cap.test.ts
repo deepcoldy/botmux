@@ -47,7 +47,7 @@ async function admittedEvent(text: string, eventId: string) {
 
 const noop = () => {};
 const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
-  needle: 'const promptContent = zeroPromptInjectionForBot(larkAppId)',
+  needle: 'const promptContent = newTopicRefusalHint',
   returnSource: '{ content, promptContent, cmdContent, parsedContent: parsed.content, forcePrompt: forceTopic?.prompt }',
 }, {
   config: { session: { dataDir: '/tmp/personal-bridge-new-topic-test' }, daemon: { backendType: 'tmux' } },
@@ -101,6 +101,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   isLegacyTemplateCommand,
   mentionOpeningBotConfig: (config: any) => config,
   prepareSubstituteModeAdmission: async () => undefined,
+  validateBotReadOnlyAdmission: () => undefined,
   isTMatesSelection: () => false,
   executeNewTopicSlash: async () => false,
   evaluateBotTalk: () => ({ allowed: true }),
@@ -111,6 +112,9 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   tryDispatchSuperAgentInbound: async () => false,
   resolveAssistantSpawn: () => ({ kind: 'default' }),
   downloadResources: async () => ({ attachments: [], needLogin: false }),
+  notifyDaemonResourceDownloadRefusal: async () => false,
+  formatAttachmentRefusalsHint: () => '',
+  formatZeroPromptAttachmentRefusals: () => '',
   groupContextBlocksHistory: () => false,
   zeroPromptInjectionForBot: () => false,
   buildQuoteHint: () => '',

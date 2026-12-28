@@ -24,8 +24,8 @@
 
 import { createHash } from 'node:crypto';
 import { groupContextRepresentationsMatch, sameGroupContextPlatformVersion, groupContextMentionIdentities, type GroupContextMentionRef } from './group-context-content.js';
-import { chmodSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, lstatSync, mkdirSync, realpathSync, type Stats } from 'node:fs';
+import { isAbsolute, join, relative } from 'node:path';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
@@ -161,11 +161,20 @@ const MAX_LIST_LIMIT = 2000;
 /** 每多少次插入做一次自动淘汰检查（淘汰本身也会按阈值判断，这里只是省掉每次都 COUNT）。 */
 const AUTO_PRUNE_EVERY = 64;
 const SCHEMA_VERSION = 5;
+/** 进程内最多同时保活的 SQLite 句柄数（LRU 淘汰关闭旧句柄，防多 app 场景 FD 泄漏）。 */
+const MAX_OPEN_HANDLES = 32;
+/** 单句柄按群追踪自动淘汰计数的有界 LRU 容量。 */
+const MAX_AUTO_PRUNE_CHATS = 512;
+/** 单条记录写入上限（fail-closed，防磁盘膨胀与翻页 OOM）。 */
+const MAX_TEXT_LENGTH = 256 * 1024;
+const MAX_ID_LENGTH = 512;
+const MAX_RESOURCE_REFS = 256;
+const MAX_MENTIONS = 256;
 
 interface AppHandle {
   db: DatabaseSyncLike;
   path: string;
-  insertsSinceAutoPrune: number;
+  insertsSinceAutoPruneByChat: Map<string, number>;
 }
 
 const handles = new Map<string, AppHandle>();
@@ -191,24 +200,110 @@ function fileTokenFor(larkAppId: string): string {
  */
 const BUSY_TIMEOUT_MS = 250;
 
+function lstatIfExists(targetPath: string): Stats | undefined {
+  try {
+    return lstatSync(targetPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return undefined;
+    throw err;
+  }
+}
+
+function isStrictSubpath(parentReal: string, childReal: string): boolean {
+  const rel = relative(parentReal, childReal);
+  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel);
+}
+
+function assertSafeRegularFileIfExists(filePath: string, expectedDirReal: string, label: string): boolean {
+  const stat = lstatIfExists(filePath);
+  if (!stat) return false;
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(`group-context: unsafe ${label} path (must be a regular file, not a symlink): ${filePath}`);
+  }
+  const realFile = realpathSync(filePath);
+  if (!isStrictSubpath(expectedDirReal, realFile)) {
+    throw new Error(`group-context: ${label} path escapes store directory: ${filePath}`);
+  }
+  return true;
+}
+
+function assertSafeStorePaths(dataDir: string, dir: string, dbPath: string): string {
+  const dirStat = lstatIfExists(dir);
+  if (dirStat) {
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+      throw new Error(`group-context: unsafe store directory (must be a real directory, not a symlink): ${dir}`);
+    }
+  } else {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const createdStat = lstatSync(dir);
+    if (createdStat.isSymbolicLink() || !createdStat.isDirectory()) {
+      throw new Error(`group-context: unsafe store directory after creation: ${dir}`);
+    }
+  }
+  const realDataDir = realpathSync(dataDir);
+  const realDir = realpathSync(dir);
+  if (!isStrictSubpath(realDataDir, realDir)) {
+    throw new Error(`group-context: store directory escapes dataDir: ${dir}`);
+  }
+  if (process.platform !== 'win32') {
+    chmodSync(dir, 0o700);
+  }
+  assertSafeRegularFileIfExists(dbPath, realDir, 'database');
+  assertSafeRegularFileIfExists(`${dbPath}-wal`, realDir, 'database WAL');
+  assertSafeRegularFileIfExists(`${dbPath}-shm`, realDir, 'database SHM');
+  return realDir;
+}
+
+function tightenFileModeIfPresent(filePath: string, realDir: string, label: string): void {
+  const exists = assertSafeRegularFileIfExists(filePath, realDir, label);
+  if (exists && process.platform !== 'win32') {
+    chmodSync(filePath, 0o600);
+  }
+}
+
 function open(larkAppId: string): AppHandle {
+  const dataDir = config.session.dataDir;
+  const dir = join(dataDir, 'group-context');
+  const path = join(dir, `${fileTokenFor(larkAppId)}.sqlite`);
   const existing = handles.get(larkAppId);
-  if (existing) return existing;
-  const path = groupContextDbPath(larkAppId);
-  // 群正文是私密数据：目录 0700、主文件 0600（在 WAL 初始化前收紧，-wal/-shm 由 SQLite
-  // 按主文件权限创建），和交付 ledger / 设置文件的私有权限一致，别落成默认 0644。
-  mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
+  if (existing) {
+    if (existing.path === path) {
+      // 刷新 LRU 位置
+      handles.delete(larkAppId);
+      handles.set(larkAppId, existing);
+      return existing;
+    }
+    handles.delete(larkAppId);
+    try { existing.db.close(); } catch { /* ignore */ }
+  }
+  // 群正文是私密数据：打开前校验目录、主库及 -wal/-shm 副文件均非软链且不逃逸 dataDir，
+  // 目录强制 0700、主文件与副文件 0600，绝不跟随软链覆写或修改外部文件权限。
+  const realDir = assertSafeStorePaths(dataDir, dir, path);
   const db = openDatabaseSyncOrThrow(path);
-  try { chmodSync(path, 0o600); } catch (err) {
-    logger.warn(`[group-context-store] chmod 0600 failed for ${path}: ${err}`);
+  try {
+    tightenFileModeIfPresent(path, realDir, 'database');
+    // busy_timeout 先于一切（含 WAL 切换的写锁）。
+    db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS};`);
+    try { db.exec('PRAGMA journal_mode=WAL;'); } catch (err) {
+      logger.warn(`[group-context-store] WAL unavailable for ${path}: ${err}`);
+    }
+    migrate(db);
+    tightenFileModeIfPresent(`${path}-wal`, realDir, 'database WAL');
+    tightenFileModeIfPresent(`${path}-shm`, realDir, 'database SHM');
+  } catch (err) {
+    try { db.close(); } catch { /* ignore */ }
+    throw err;
   }
-  // busy_timeout 先于一切（含 WAL 切换的写锁）。
-  db.exec(`PRAGMA busy_timeout=${BUSY_TIMEOUT_MS};`);
-  try { db.exec('PRAGMA journal_mode=WAL;'); } catch (err) {
-    logger.warn(`[group-context-store] WAL unavailable for ${path}: ${err}`);
+  while (handles.size >= MAX_OPEN_HANDLES) {
+    const oldestKey = handles.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = handles.get(oldestKey);
+    handles.delete(oldestKey);
+    if (evicted) {
+      try { evicted.db.close(); } catch { /* ignore */ }
+    }
   }
-  migrate(db);
-  const handle: AppHandle = { db, path, insertsSinceAutoPrune: 0 };
+  const handle: AppHandle = { db, path, insertsSinceAutoPruneByChat: new Map() };
   handles.set(larkAppId, handle);
   return handle;
 }
@@ -305,18 +400,32 @@ function migrate(db: DatabaseSyncLike): void {
   }
 }
 
-function contentHash(input: Pick<GroupContextMessageInput, 'text' | 'rawText' | 'mentions' | 'msgType' | 'resourceRefs' | 'deleted'>): string {
+const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+
+function contentHash(input: {
+  text?: string;
+  rawText?: string;
+  mentions?: readonly GroupContextMentionRef[];
+  msgType?: string;
+  resourceRefs?: readonly GroupContextResourceRef[];
+  deleted?: boolean;
+}): string {
+  const msgType = typeof input.msgType === 'string' ? input.msgType : 'unknown';
+  const body = typeof input.rawText === 'string'
+    ? input.rawText
+    : (typeof input.text === 'string' ? input.text : '');
+  const resourceRefs = Array.isArray(input.resourceRefs) ? input.resourceRefs : [];
   const h = createHash('sha1');
-  h.update(input.msgType);
+  h.update(msgType);
   h.update('\u0000');
   // The platform body with placeholders is the identity; the resolved display
   // text is a rendering of it. Mention identities are part of the content: the
   // same body addressed to a different target is a different message.
-  h.update(input.rawText ?? input.text);
+  h.update(body);
   h.update('\u0000');
-  h.update(JSON.stringify(input.resourceRefs ?? []));
+  h.update(JSON.stringify(resourceRefs));
   h.update('\u0000');
-  h.update(JSON.stringify(groupContextMentionIdentities(input.mentions, input.rawText, input.msgType)));
+  h.update(JSON.stringify(groupContextMentionIdentities(input.mentions, input.rawText, msgType)));
   h.update('\u0000');
   h.update(input.deleted ? '1' : '0');
   return h.digest('hex');
@@ -324,29 +433,132 @@ function contentHash(input: Pick<GroupContextMessageInput, 'text' | 'rawText' | 
 
 function requireNonEmpty(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`group-context: ${field} is required`);
+  if (value.length > MAX_ID_LENGTH) {
+    throw new RangeError(`group-context: ${field} exceeds max length (${MAX_ID_LENGTH})`);
+  }
   return value;
+}
+
+function assertBoundedString(value: unknown, field: string, maxLen: number): void {
+  if (value === undefined) return;
+  if (typeof value !== 'string') {
+    throw new TypeError(`group-context: ${field} must be a string`);
+  }
+  if (value.length > maxLen) {
+    throw new RangeError(`group-context: ${field} exceeds max length (${maxLen})`);
+  }
+}
+
+function assertAppIdBounded(larkAppId: string): void {
+  if (typeof larkAppId !== 'string') {
+    throw new TypeError('group-context: larkAppId must be a string');
+  }
+  if (larkAppId.length > MAX_ID_LENGTH) {
+    throw new RangeError(`group-context: larkAppId exceeds max length (${MAX_ID_LENGTH})`);
+  }
+}
+
+/** 白名单重建 resourceRefs 纯对象数组，彻底剥离 __proto__/constructor/prototype 等非白名单键。 */
+function sanitizeResourceRefs(value: unknown, strict = false): GroupContextResourceRef[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    if (strict) throw new TypeError('group-context: resourceRefs must be an array');
+    return [];
+  }
+  if (strict && value.length > MAX_RESOURCE_REFS) {
+    throw new RangeError(`group-context: resourceRefs exceeds max count (${MAX_RESOURCE_REFS})`);
+  }
+  const limit = strict ? value.length : Math.min(value.length, MAX_RESOURCE_REFS);
+  const out: GroupContextResourceRef[] = [];
+  for (let i = 0; i < limit; i++) {
+    const item = value[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (!hasOwn(rec, 'type') || !hasOwn(rec, 'key')) continue;
+    const type = rec.type;
+    const key = rec.key;
+    if (typeof type !== 'string' || typeof key !== 'string') continue;
+    if (strict && (type.length > MAX_ID_LENGTH || key.length > MAX_ID_LENGTH)) {
+      throw new RangeError(`group-context: resourceRef field exceeds max length (${MAX_ID_LENGTH})`);
+    }
+    const clean: GroupContextResourceRef = { type, key };
+    if (hasOwn(rec, 'name') && typeof rec.name === 'string') {
+      if (strict && rec.name.length > MAX_ID_LENGTH) {
+        throw new RangeError(`group-context: resourceRef.name exceeds max length (${MAX_ID_LENGTH})`);
+      }
+      clean.name = rec.name;
+    }
+    out.push(clean);
+  }
+  return out;
+}
+
+/** 白名单重建 mentions 纯对象数组，彻底剥离 __proto__/constructor/prototype 等非白名单键。 */
+function sanitizeMentions(value: unknown, strict = false): GroupContextMentionRef[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    if (strict) throw new TypeError('group-context: mentions must be an array');
+    return undefined;
+  }
+  if (strict && value.length > MAX_MENTIONS) {
+    throw new RangeError(`group-context: mentions exceeds max count (${MAX_MENTIONS})`);
+  }
+  const limit = strict ? value.length : Math.min(value.length, MAX_MENTIONS);
+  const out: GroupContextMentionRef[] = [];
+  for (let i = 0; i < limit; i++) {
+    const item = value[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (!hasOwn(rec, 'key') || !hasOwn(rec, 'name')) continue;
+    const key = rec.key;
+    const name = rec.name;
+    if (typeof key !== 'string' || typeof name !== 'string') continue;
+    if (strict && (key.length > MAX_ID_LENGTH || name.length > MAX_ID_LENGTH)) {
+      throw new RangeError(`group-context: mention field exceeds max length (${MAX_ID_LENGTH})`);
+    }
+    const clean: GroupContextMentionRef = { key, name };
+    for (const field of ['openId', 'appId', 'userId', 'unionId'] as const) {
+      if (hasOwn(rec, field) && typeof rec[field] === 'string' && rec[field].length > 0) {
+        const str = rec[field] as string;
+        if (strict && str.length > MAX_ID_LENGTH) {
+          throw new RangeError(`group-context: mention.${field} exceeds max length (${MAX_ID_LENGTH})`);
+        }
+        clean[field] = str;
+      }
+    }
+    out.push(clean);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseResourceRefs(value: unknown): GroupContextResourceRef[] {
+  if (typeof value !== 'string' || !value) return [];
+  try {
+    return sanitizeResourceRefs(JSON.parse(value), false);
+  } catch {
+    return [];
+  }
 }
 
 function parseMentions(value: unknown): GroupContextMentionRef[] | undefined {
   if (typeof value !== 'string' || !value) return undefined;
   try {
-    const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed)) return undefined;
-    const out = parsed.filter((m): m is GroupContextMentionRef => !!m && typeof m === 'object'
-      && typeof (m as GroupContextMentionRef).key === 'string' && typeof (m as GroupContextMentionRef).name === 'string');
-    return out.length ? out : undefined;
-  } catch { return undefined; }
+    return sanitizeMentions(JSON.parse(value), false);
+  } catch {
+    return undefined;
+  }
 }
 
 function serializeMentions(mentions: readonly GroupContextMentionRef[] | undefined): string | null {
-  if (!mentions?.length) return null;
-  return JSON.stringify(mentions.map(m => ({ key: m.key, name: m.name,
-    ...(m.openId ? { openId: m.openId } : {}), ...(m.appId ? { appId: m.appId } : {}), ...(m.userId ? { userId: m.userId } : {}), ...(m.unionId ? { unionId: m.unionId } : {}) })));
+  const clean = sanitizeMentions(mentions, false);
+  if (!clean?.length) return null;
+  return JSON.stringify(clean);
 }
 
 function rowToRecord(row: any, latestRevision: number): GroupContextMessageRecord {
-  let resourceRefs: GroupContextResourceRef[] = [];
-  try { resourceRefs = JSON.parse(row.resource_refs ?? '[]'); } catch { resourceRefs = []; }
+  const resourceRefs = parseResourceRefs(row.resource_refs);
+  const mentions = parseMentions(row.mentions);
+  const cardContentVersion = normalizeCardContentVersion(row.card_content_version);
   return {
     seq: Number(row.seq),
     revision: Number(row.revision),
@@ -361,25 +573,52 @@ function rowToRecord(row: any, latestRevision: number): GroupContextMessageRecor
     senderName: row.sender_name ?? undefined,
     msgType: row.msg_type,
     text: row.text,
-    createTime: Number(row.create_time),
-    updateTime: row.update_time == null ? undefined : Number(row.update_time),
-    cardContentVersion: normalizeCardContentVersion(row.card_content_version),
-    cardObservedAt: normalizeCardContentVersion(row.card_content_version) === 1 ? normalizeVersion(row.card_observed_at) : undefined,
+    createTime: normalizeNonNegativeInt(row.create_time, 0),
+    updateTime: row.update_time == null ? undefined : normalizeVersion(row.update_time),
+    cardContentVersion,
+    cardObservedAt: cardContentVersion === 1 ? normalizeVersion(row.card_observed_at) : undefined,
     resourceRefs,
-    ...(parseMentions(row.mentions) ? { mentions: parseMentions(row.mentions) } : {}),
+    ...(mentions ? { mentions } : {}),
     ...(typeof row.raw_text === 'string' ? { rawText: row.raw_text } : {}),
     sourceAppId: row.source_app_id,
     deleted: Number(row.deleted) === 1,
-    deletedAt: row.deleted_at == null ? undefined : Number(row.deleted_at),
+    deletedAt: normalizeOptionalNonNegativeInt(row.deleted_at),
     isLatest: Number(row.revision) === latestRevision,
-    observedAt: Number(row.observed_at),
+    observedAt: normalizeNonNegativeInt(row.observed_at, 0),
   };
 }
 
-/** 平台版本号：只接受正数毫秒时间戳，其它一律当「未知」。 */
+/** 仅接受有限安全整数。 */
+function normalizeFiniteInt(value: unknown): number | undefined {
+  if (typeof value !== 'number' && typeof value !== 'string') return undefined;
+  if (typeof value === 'string' && value.trim() === '') return undefined;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return undefined;
+  const t = Math.trunc(n);
+  return Number.isSafeInteger(t) ? t : undefined;
+}
+
+/** 仅接受有限非负安全整数；非法值回退 fallback。 */
+function normalizeNonNegativeInt(value: unknown, fallback: number): number {
+  const n = normalizeFiniteInt(value);
+  return n !== undefined && n >= 0 ? n : fallback;
+}
+
+/** 可选时间戳：仅接受有限非负安全整数，其余一律视为空。 */
+function normalizeOptionalNonNegativeInt(value: unknown): number | undefined {
+  if (value === undefined || value === null) return undefined;
+  const n = normalizeFiniteInt(value);
+  return n !== undefined && n >= 0 ? n : undefined;
+}
+
+function normalizeNow(value: unknown): number {
+  return normalizeNonNegativeInt(value, Date.now());
+}
+
+/** 平台版本号：只接受正数有限安全毫秒时间戳，其它一律当「未知」。 */
 function normalizeVersion(value: unknown): number | undefined {
-  const n = Math.trunc(Number(value));
-  return Number.isFinite(n) && n > 0 ? n : undefined;
+  const n = normalizeFiniteInt(value);
+  return n !== undefined && n > 0 ? n : undefined;
 }
 
 function normalizeConversationScope(value: unknown): GroupContextConversationScope | undefined {
@@ -390,10 +629,11 @@ function normalizeCardContentVersion(value: unknown): number | undefined {
   return value === 1 ? value : undefined;
 }
 
-/** 只补元数据，不改正文、不改 seq；正文投影标记只能来自同正文且未过期的观察。 */
+/** 只补元数据，不改正文、不改 seq；正文投影标记与版本号推进只能来自同正文且未删除、未过期的观察。 */
 function enrichLatestRow(db: DatabaseSyncLike, prev: any, incoming: GroupContextMessageInput, sameCurrentContent: boolean): void {
   const sets: string[] = [];
   const params: unknown[] = [];
+  const prevDeleted = Number(prev.deleted) === 1;
   const fill = (col: string, current: unknown, next: unknown) => {
     if ((current == null || current === '') && typeof next === 'string' && next.length > 0) {
       sets.push(`${col} = ?`);
@@ -401,27 +641,27 @@ function enrichLatestRow(db: DatabaseSyncLike, prev: any, incoming: GroupContext
     }
   };
   fill('sender_name', prev.sender_name, incoming.senderName);
-  if (sameCurrentContent) {
+  if (sameCurrentContent && !prevDeleted) {
     fill('root_id', prev.root_id, incoming.rootId);
     fill('thread_id', prev.thread_id, incoming.threadId);
     fill('parent_id', prev.parent_id, incoming.parentId);
     fill('conversation_scope', prev.conversation_scope, normalizeConversationScope(incoming.conversationScope));
   }
-  // 版本号只补空缺或往前推，绝不回退（同正文而版本更新 = 平台记了一次无文本变化的编辑）。
+  // 版本号只补空缺或往前推，绝不回退，且绝不向 tombstone 写入 update_time。
   const incomingVersion = normalizeVersion(incoming.updateTime);
   const prevVersion = normalizeVersion(prev.update_time);
-  if (incomingVersion !== undefined && (prevVersion === undefined || incomingVersion > prevVersion)) {
+  if (sameCurrentContent && !prevDeleted && incomingVersion !== undefined && (prevVersion === undefined || incomingVersion > prevVersion)) {
     sets.push('update_time = ?');
     params.push(incomingVersion);
   }
   const cardContentVersion = normalizeCardContentVersion(incoming.cardContentVersion);
-  if (sameCurrentContent && normalizeCardContentVersion(prev.card_content_version) === undefined && cardContentVersion !== undefined) {
+  if (sameCurrentContent && !prevDeleted && normalizeCardContentVersion(prev.card_content_version) === undefined && cardContentVersion !== undefined) {
     sets.push('card_content_version = ?');
     params.push(cardContentVersion);
   }
   const cardObservedAt = cardContentVersion === 1 ? normalizeVersion(incoming.cardObservedAt) : undefined;
   const previousCardObservedAt = normalizeVersion(prev.card_observed_at);
-  if (sameCurrentContent && cardObservedAt !== undefined
+  if (sameCurrentContent && !prevDeleted && cardObservedAt !== undefined
       && (previousCardObservedAt === undefined || cardObservedAt < previousCardObservedAt)) {
     sets.push('card_observed_at = ?');
     params.push(cardObservedAt);
@@ -463,6 +703,35 @@ function knownConversationMetadata(db: DatabaseSyncLike, prev: any | undefined):
   return known;
 }
 
+function recordInsertAndMaybeAutoPrune(
+  handle: AppHandle,
+  larkAppId: string,
+  chatId: string,
+  retention: RetentionOptions,
+  now: number,
+): void {
+  const prevCount = handle.insertsSinceAutoPruneByChat.get(chatId) ?? 0;
+  const nextCount = prevCount + 1;
+  handle.insertsSinceAutoPruneByChat.delete(chatId);
+  handle.insertsSinceAutoPruneByChat.set(chatId, nextCount);
+  while (handle.insertsSinceAutoPruneByChat.size > MAX_AUTO_PRUNE_CHATS) {
+    const oldestChat = handle.insertsSinceAutoPruneByChat.keys().next().value;
+    if (oldestChat === undefined) break;
+    handle.insertsSinceAutoPruneByChat.delete(oldestChat);
+  }
+  const hasExplicitMaxRows = typeof retention.maxRows === 'number'
+    && Number.isFinite(retention.maxRows)
+    && Math.trunc(retention.maxRows) >= 1;
+  if (nextCount >= AUTO_PRUNE_EVERY || hasExplicitMaxRows) {
+    try {
+      pruneGroupContext(larkAppId, chatId, { ...retention, now });
+      handle.insertsSinceAutoPruneByChat.set(chatId, 0);
+    } catch (err) {
+      logger.warn(`[group-context-store] auto prune failed app=${larkAppId} chat=${chatId}: ${err}`);
+    }
+  }
+}
+
 /**
  * 写入一条观察到的消息。同 messageId 同正文 → 不分配新 seq（inserted=false）；
  * 正文/附件/删除状态变化 → 新 revision + 新 seq。
@@ -472,72 +741,119 @@ export function upsertGroupContextMessage(
   message: GroupContextMessageInput,
   retention: RetentionOptions = {},
 ): UpsertResult {
+  assertAppIdBounded(larkAppId);
   const messageId = requireNonEmpty(message.messageId, 'messageId');
   const chatId = requireNonEmpty(message.chatId, 'chatId');
+  assertBoundedString(message.rootId, 'rootId', MAX_ID_LENGTH);
+  assertBoundedString(message.threadId, 'threadId', MAX_ID_LENGTH);
+  assertBoundedString(message.parentId, 'parentId', MAX_ID_LENGTH);
+  assertBoundedString(message.senderId, 'senderId', MAX_ID_LENGTH);
+  assertBoundedString(message.senderName, 'senderName', MAX_ID_LENGTH);
+  assertBoundedString(message.msgType, 'msgType', MAX_ID_LENGTH);
+  assertBoundedString(message.sourceAppId, 'sourceAppId', MAX_ID_LENGTH);
+  assertBoundedString(message.text, 'text', MAX_TEXT_LENGTH);
+  assertBoundedString(message.rawText, 'rawText', MAX_TEXT_LENGTH);
+
+  const sanitizedResourceRefs = sanitizeResourceRefs(message.resourceRefs, true);
+  const sanitizedMentions = sanitizeMentions(message.mentions, true);
+  const msgType = typeof message.msgType === 'string' && message.msgType.length > 0 ? message.msgType : 'unknown';
+  const text = typeof message.text === 'string' ? message.text : '';
+  const rawText = typeof message.rawText === 'string' ? message.rawText : undefined;
+  const createTime = normalizeNonNegativeInt(message.createTime, 0);
+  const deletedAt = normalizeOptionalNonNegativeInt(message.deletedAt);
+  const now = normalizeNow(retention.now);
+  const serializedResourceRefs = JSON.stringify(sanitizedResourceRefs);
+
   const handle = open(larkAppId);
   const { db } = handle;
-  const hash = contentHash(message);
-  const now = retention.now ?? Date.now();
+  const hash = contentHash({
+    msgType,
+    text,
+    rawText,
+    mentions: sanitizedMentions,
+    resourceRefs: sanitizedResourceRefs,
+    deleted: message.deleted,
+  });
 
   db.exec('BEGIN IMMEDIATE;');
   try {
     const prev = latestRow(db, chatId, messageId);
+    const prevDeleted = !!prev && Number(prev.deleted) === 1;
     const knownConversation = knownConversationMetadata(db, prev);
     const incomingVersion = normalizeVersion(message.updateTime);
     const prevVersion = prev ? normalizeVersion(prev.update_time) : undefined;
     // 版本新旧只约束「正文」。撤回（deleted=true）压过任何正文版本：撤回事件本身不带编辑时间，
-    // markGroupContextMessageDeleted 复制的是读到的旧版本号，若此时另一 writer 刚写入更新的
-    // 正文，按版本拒绝就会把撤回弄丢。tombstone 一旦写入即终态（上面的 b 分支守住）。
+    // 若此时另一 writer 刚写入更新的正文，按版本拒绝就会把撤回弄丢。真实 tombstone 一旦写入即终态；
+    // 未见原消息的空占位仅允许后续 deleted 历史追加一次真实内容。
     const staleVersion = !message.deleted
       && incomingVersion !== undefined && prevVersion !== undefined && incomingVersion < prevVersion;
     // 同一平台版本（create_time 与 update_time 都相同）、附件与删除状态相同，正文只差
     // `@名字` 的呈现形式（实时事件把 @_user_N 解析成 @名字，history 回读则整个丢掉）——
     // 这是同一条消息的两种表示，不是用户编辑；真实编辑必然带新的 update_time。
     const prevMentions = parseMentions(prev?.mentions);
-    const representationalDuplicate = !!prev && !message.deleted && Number(prev.deleted) === 0
+    const prevResourceRefs = prev ? parseResourceRefs(prev.resource_refs) : [];
+    const prevResourceRefsJson = JSON.stringify(prevResourceRefs);
+    // 空占位只证明「撤回曾到达」，不证明正文为空。senderName 的单独补全不改变占位身份；
+    // 仅 rev0 可能是未见原消息的占位：真实空内容活消息 recall 后的 rev1 仍是终态。
+    // deleted 历史只要携带 senderId/text/refs/mentions 任一项真实内容，就走正常 insert 追加一次。
+    // 必须绕过整个去重分支：仅 senderId 有内容时 content_hash 可能与空占位完全相同。
+    const backfillPlaceholderTombstone = !!prev && prevDeleted
+      && Number(prev.revision) === 0
+      && String(prev.sender_id ?? '') === ''
+      && String(prev.text ?? '') === ''
+      && prevResourceRefs.length === 0
+      && !prevMentions?.length
+      && message.deleted === true
+      && (Boolean(message.senderId) || text.length > 0 || sanitizedResourceRefs.length > 0 || Boolean(sanitizedMentions?.length));
+    const representationalDuplicate = !!prev && !message.deleted && !prevDeleted
       && prev.content_hash !== hash
-      && prev.msg_type === (message.msgType ?? 'unknown')
-      && Number(prev.create_time) === Math.trunc(Number(message.createTime) || 0)
-      && sameGroupContextPlatformVersion(Math.trunc(Number(message.createTime) || 0), prevVersion, incomingVersion)
-      && JSON.stringify(message.resourceRefs ?? []) === String(prev.resource_refs ?? '[]')
+      && prev.msg_type === msgType
+      && normalizeNonNegativeInt(prev.create_time, 0) === createTime
+      && sameGroupContextPlatformVersion(createTime, prevVersion, incomingVersion)
+      && serializedResourceRefs === prevResourceRefsJson
       && groupContextRepresentationsMatch(
         { msgType: String(prev.msg_type), text: String(prev.text ?? ''), mentions: prevMentions, ...(typeof prev.raw_text === 'string' ? { rawText: prev.raw_text } : {}) },
-        { msgType: message.msgType, text: message.text ?? '', mentions: message.mentions, ...(message.rawText !== undefined ? { rawText: message.rawText } : {}) });
-    if (prev && (prev.content_hash === hash || representationalDuplicate || (Number(prev.deleted) === 1 && !message.deleted) || staleVersion)) {
+        { msgType, text, mentions: sanitizedMentions, ...(rawText !== undefined ? { rawText } : {}) });
+    if (prev && !backfillPlaceholderTombstone && (prev.content_hash === hash || representationalDuplicate || prevDeleted || staleVersion)) {
       // 三种情况都不分配新 seq：
       //  a) 同正文重复（飞书重推 / history 回填与实时事件重叠）；
-      //  b) 已有 tombstone，又来了一条「未删除」形态（history 旧数据、乱序到达的原消息）——
-      //     撤回是终态，绝不被旧数据复活；
+      //  b) 已有 tombstone（空占位收到带真实内容的 deleted 历史时除外），撤回终态不被复活或派生冗余 revision；
       //  c) 双方都带平台 update_time 且来的这条更旧（乱序编辑 / 过期回填）——拒绝回退正文。
       //     任一方没有版本号就无法消歧，不走这里，按到达顺序追加（不伪造版本）。
       // 但 history 回填可能带来实时事件缺的元数据（senderName、root/thread/parent），
       // 原地补全到最新 revision 上，不制造无意义 revision。
+      const sameCurrentContent = !prevDeleted && (prev.content_hash === hash || representationalDuplicate) && !staleVersion;
       enrichLatestRow(db, prev, {
         ...message,
         conversationScope: knownConversation.conversationScope ?? message.conversationScope,
         rootId: message.rootId || knownConversation.rootId,
         threadId: message.threadId || knownConversation.threadId,
         parentId: message.parentId || knownConversation.parentId,
-      }, (prev.content_hash === hash || representationalDuplicate) && !staleVersion);
+      }, sameCurrentContent);
       // 保留带结构化 mentions 的那份表示（信息更完整），原地替换，不分配新 seq / revision；
       // 同身份只是显示名变了（@Alice → @Alice Example）也只刷新显示文本。原文与身份
       // 一起进 content_hash，所以不会把不同目标的同名 @ 当成同一条。
-      if (representationalDuplicate && message.mentions?.length) {
+      if (!staleVersion && !prevDeleted && representationalDuplicate && sanitizedMentions?.length) {
         db.prepare('UPDATE messages SET text = ?, content_hash = ?, mentions = ?, raw_text = COALESCE(?, raw_text) WHERE chat_id = ? AND message_id = ? AND revision = ?')
-          .run(message.text ?? '', hash, serializeMentions(message.mentions), message.rawText ?? null, chatId, messageId, Number(prev.revision));
-      } else if (representationalDuplicate && message.rawText !== undefined && typeof prev.raw_text !== 'string') {
+          .run(text, hash, serializeMentions(sanitizedMentions), rawText ?? null, chatId, messageId, Number(prev.revision));
+      } else if (!staleVersion && !prevDeleted && representationalDuplicate && rawText !== undefined && typeof prev.raw_text !== 'string') {
         db.prepare('UPDATE messages SET raw_text = ? WHERE chat_id = ? AND message_id = ? AND revision = ?')
-          .run(message.rawText, chatId, messageId, Number(prev.revision));
-      } else if (prev.content_hash === hash && message.mentions?.length && (message.text !== String(prev.text ?? '') || !prevMentions)) {
+          .run(rawText, chatId, messageId, Number(prev.revision));
+      } else if (!staleVersion && !prevDeleted && prev.content_hash === hash && sanitizedMentions?.length && (text !== String(prev.text ?? '') || !prevMentions)) {
         // Same body and identities (the hash covers both): only the rendering of
         // the display names differs, so refresh the rendering in place.
         db.prepare('UPDATE messages SET text = ?, mentions = ? WHERE chat_id = ? AND message_id = ? AND revision = ?')
-          .run(message.text ?? '', serializeMentions(message.mentions), chatId, messageId, Number(prev.revision));
+          .run(text, serializeMentions(sanitizedMentions), chatId, messageId, Number(prev.revision));
       }
       db.exec('COMMIT;');
       return { seq: Number(prev.seq), revision: Number(prev.revision), inserted: false };
     }
     const revision = prev ? Number(prev.revision) + 1 : 0;
+    // history 通常不带 recallTime。占位回填必须继承已观察到的撤回时间，否则较旧 createTime 会让
+    // 容量淘汰先删真实 tombstone、独留可再次回填的空占位；相同有效时间下 seq 顺序会先淘汰旧占位。
+    const persistedDeletedAt = deletedAt ?? (backfillPlaceholderTombstone
+      ? normalizeOptionalNonNegativeInt(prev?.deleted_at)
+      : undefined);
     const res = db.prepare(`
       INSERT INTO messages (
         chat_id, message_id, revision, root_id, thread_id, parent_id, conversation_scope,
@@ -549,22 +865,16 @@ export function upsertGroupContextMessage(
       message.rootId || knownConversation.rootId || null, message.threadId || knownConversation.threadId || null, message.parentId || knownConversation.parentId || null,
       knownConversation.conversationScope ?? normalizeConversationScope(message.conversationScope) ?? null,
       message.senderId ?? '', message.senderType ?? 'unknown', message.senderName ?? null,
-      message.msgType ?? 'unknown', message.text ?? '', Math.trunc(Number(message.createTime) || 0),
+      msgType, text, createTime,
       incomingVersion ?? null,
       normalizeCardContentVersion(message.cardContentVersion) ?? null,
       message.cardContentVersion === 1 ? normalizeVersion(message.cardObservedAt) ?? null : null,
-      JSON.stringify(message.resourceRefs ?? []), serializeMentions(message.mentions), message.rawText ?? null, message.sourceAppId ?? larkAppId,
-      message.deleted ? 1 : 0, message.deletedAt ?? null, hash, now,
+      serializedResourceRefs, serializeMentions(sanitizedMentions), rawText ?? null, message.sourceAppId ?? larkAppId,
+      message.deleted ? 1 : 0, persistedDeletedAt ?? null, hash, now,
     );
     db.exec('COMMIT;');
     const seq = Number(res.lastInsertRowid);
-    handle.insertsSinceAutoPrune += 1;
-    if (handle.insertsSinceAutoPrune >= AUTO_PRUNE_EVERY || retention.maxRows !== undefined) {
-      handle.insertsSinceAutoPrune = 0;
-      try { pruneGroupContext(larkAppId, chatId, { ...retention, now }); } catch (err) {
-        logger.warn(`[group-context-store] auto prune failed app=${larkAppId} chat=${chatId}: ${err}`);
-      }
-    }
+    recordInsertAndMaybeAutoPrune(handle, larkAppId, chatId, retention, now);
     return { seq, revision, inserted: true };
   } catch (err) {
     try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
@@ -572,31 +882,74 @@ export function upsertGroupContextMessage(
   }
 }
 
-/** 撤回 / 删除：追加 tombstone revision。从未观察到的消息写入占位 tombstone。 */
+/** 撤回 / 删除：在单个 BEGIN IMMEDIATE 事务内原子读取最新 revision 并追加 tombstone revision。从未观察到的消息写入占位 tombstone。 */
 export function markGroupContextMessageDeleted(
   larkAppId: string,
   chatId: string,
   messageId: string,
   opts: { deletedAt?: number; sourceAppId?: string } = {},
 ): UpsertResult {
+  assertAppIdBounded(larkAppId);
   requireNonEmpty(messageId, 'messageId');
   requireNonEmpty(chatId, 'chatId');
-  const { db } = open(larkAppId);
-  const prev = latestRow(db, chatId, messageId);
-  const base: GroupContextMessageInput = prev
-    ? { ...rowToRecord(prev, Number(prev.revision)) }
-    : {
-      messageId, chatId, senderId: '', senderType: 'unknown', msgType: 'unknown', text: '',
-      createTime: opts.deletedAt ?? Date.now(), resourceRefs: [], sourceAppId: opts.sourceAppId ?? larkAppId,
-    };
-  // 不带上读到的 updateTime：撤回没有自己的编辑版本，复制旧快照只会在并发写入时被当成
-  //「过期正文」。版本号留空，tombstone 行的 update_time 为 NULL（= 未知版本）。
-  const { updateTime: _ignored, ...withoutVersion } = base;
-  return upsertGroupContextMessage(larkAppId, {
-    ...withoutVersion,
-    deleted: true,
-    deletedAt: opts.deletedAt ?? base.deletedAt ?? Date.now(),
-  });
+  assertBoundedString(opts.sourceAppId, 'sourceAppId', MAX_ID_LENGTH);
+
+  const handle = open(larkAppId);
+  const { db } = handle;
+  const now = Date.now();
+
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const prev = latestRow(db, chatId, messageId);
+    if (prev && Number(prev.deleted) === 1) {
+      db.exec('COMMIT;');
+      return { seq: Number(prev.seq), revision: Number(prev.revision), inserted: false };
+    }
+    const knownConversation = knownConversationMetadata(db, prev);
+    const prevDeletedAt = prev ? normalizeOptionalNonNegativeInt(prev.deleted_at) : undefined;
+    const deletedAt = normalizeOptionalNonNegativeInt(opts.deletedAt) ?? prevDeletedAt ?? now;
+    const resourceRefs = prev ? parseResourceRefs(prev.resource_refs) : [];
+    const mentions = prev ? parseMentions(prev.mentions) : undefined;
+    const rawText = prev && typeof prev.raw_text === 'string' ? prev.raw_text : undefined;
+    const text = prev ? String(prev.text ?? '') : '';
+    const msgType = prev ? String(prev.msg_type ?? 'unknown') : 'unknown';
+    const senderId = prev ? String(prev.sender_id ?? '') : '';
+    const senderType = prev ? String(prev.sender_type ?? 'unknown') : 'unknown';
+    const senderName = prev?.sender_name ?? null;
+    const createTime = prev ? normalizeNonNegativeInt(prev.create_time, 0) : deletedAt;
+    const cardContentVersion = prev ? normalizeCardContentVersion(prev.card_content_version) : undefined;
+    const cardObservedAt = cardContentVersion === 1 ? normalizeVersion(prev?.card_observed_at) : undefined;
+    const sourceAppId = prev ? String(prev.source_app_id ?? larkAppId) : (opts.sourceAppId ?? larkAppId);
+    const hash = contentHash({ msgType, text, rawText, mentions, resourceRefs, deleted: true });
+    const revision = prev ? Number(prev.revision) + 1 : 0;
+
+    // 不带上读到的 updateTime：撤回没有自己的编辑版本，tombstone 行的 update_time 保持 NULL。
+    const res = db.prepare(`
+      INSERT INTO messages (
+        chat_id, message_id, revision, root_id, thread_id, parent_id, conversation_scope,
+        sender_id, sender_type, sender_name, msg_type, text, create_time, update_time, card_content_version, card_observed_at,
+        resource_refs, mentions, raw_text, source_app_id, deleted, deleted_at, content_hash, observed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      chatId, messageId, revision,
+      knownConversation.rootId ?? null, knownConversation.threadId ?? null, knownConversation.parentId ?? null,
+      knownConversation.conversationScope ?? null,
+      senderId, senderType, senderName,
+      msgType, text, createTime,
+      null,
+      cardContentVersion ?? null,
+      cardObservedAt ?? null,
+      JSON.stringify(resourceRefs), serializeMentions(mentions), rawText ?? null, sourceAppId,
+      1, deletedAt, hash, now,
+    );
+    db.exec('COMMIT;');
+    const seq = Number(res.lastInsertRowid);
+    recordInsertAndMaybeAutoPrune(handle, larkAppId, chatId, {}, now);
+    return { seq, revision, inserted: true };
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 function chatMeta(db: DatabaseSyncLike, chatId: string): { prunedThroughSeq: number; prunedCount: number } {
@@ -607,36 +960,55 @@ function chatMeta(db: DatabaseSyncLike, chatId: string): { prunedThroughSeq: num
   };
 }
 
+function withReadTransaction<T>(db: DatabaseSyncLike, fn: () => T): T {
+  db.exec('BEGIN DEFERRED;');
+  try {
+    const result = fn();
+    db.exec('COMMIT;');
+    return result;
+  } catch (err) {
+    try { db.exec('ROLLBACK;'); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
 export function listGroupContextMessages(larkAppId: string, chatId: string, opts: ListOptions = {}): ListResult {
+  assertAppIdBounded(larkAppId);
   requireNonEmpty(chatId, 'chatId');
   const { db } = open(larkAppId);
-  const afterSeq = Math.max(0, Math.trunc(Number(opts.afterSeq) || 0));
-  let limit = Math.trunc(Number(opts.limit) || 0);
-  if (limit <= 0) limit = DEFAULT_LIST_LIMIT;
+  const parsedAfterSeq = normalizeFiniteInt(opts.afterSeq);
+  const afterSeq = parsedAfterSeq !== undefined && parsedAfterSeq > 0 ? parsedAfterSeq : 0;
+  const parsedLimit = normalizeFiniteInt(opts.limit);
+  let limit = parsedLimit !== undefined && parsedLimit > 0 ? parsedLimit : DEFAULT_LIST_LIMIT;
   if (limit > MAX_LIST_LIMIT) limit = MAX_LIST_LIMIT;
 
   const where: string[] = ['m.chat_id = ?', 'm.seq > ?'];
   const params: unknown[] = [chatId, afterSeq];
-  if (opts.throughSeq !== undefined) { where.push('m.seq <= ?'); params.push(Math.trunc(Number(opts.throughSeq) || 0)); }
-  if (opts.beforeCreateTime !== undefined) { where.push('m.create_time < ?'); params.push(Math.trunc(Number(opts.beforeCreateTime) || 0)); }
+  const throughSeqFilter = normalizeFiniteInt(opts.throughSeq);
+  if (throughSeqFilter !== undefined) { where.push('m.seq <= ?'); params.push(throughSeqFilter); }
+  const beforeCreateTimeFilter = normalizeFiniteInt(opts.beforeCreateTime);
+  if (beforeCreateTimeFilter !== undefined) { where.push('m.create_time < ?'); params.push(beforeCreateTimeFilter); }
   if (opts.rootId !== undefined) { where.push('m.root_id = ?'); params.push(opts.rootId); }
 
-  const rows = db.prepare(`
-    SELECT m.*, (
-      SELECT MAX(revision) FROM messages x WHERE x.chat_id = m.chat_id AND x.message_id = m.message_id
-    ) AS latest_revision
-    FROM messages m
-    WHERE ${where.join(' AND ')}
-    ORDER BY m.seq ASC
-    LIMIT ?
-  `).all(...params, limit + 1) as any[];
+  const { rows, meta } = withReadTransaction(db, () => {
+    const selectedRows = db.prepare(`
+      SELECT m.*, (
+        SELECT MAX(revision) FROM messages x WHERE x.chat_id = m.chat_id AND x.message_id = m.message_id
+      ) AS latest_revision
+      FROM messages m
+      WHERE ${where.join(' AND ')}
+      ORDER BY m.seq ASC
+      LIMIT ?
+    `).all(...params, limit + 1) as any[];
+    const snapshotMeta = chatMeta(db, chatId);
+    return { rows: selectedRows, meta: snapshotMeta };
+  });
 
   const hasMore = rows.length > limit;
   const page = hasMore ? rows.slice(0, limit) : rows;
   const messages = page.map(r => rowToRecord(r, Number(r.latest_revision)));
   const throughSeq = messages.length > 0 ? messages[messages.length - 1].seq : afterSeq;
 
-  const meta = chatMeta(db, chatId);
   const retentionGap = meta.prunedCount > 0 && afterSeq < meta.prunedThroughSeq
     ? { prunedThroughSeq: meta.prunedThroughSeq, prunedCount: meta.prunedCount }
     : undefined;
@@ -645,18 +1017,23 @@ export function listGroupContextMessages(larkAppId: string, chatId: string, opts
 }
 
 export function getGroupContextHead(larkAppId: string, chatId: string): GroupContextHead {
+  assertAppIdBounded(larkAppId);
   requireNonEmpty(chatId, 'chatId');
   const { db } = open(larkAppId);
-  const row = db.prepare(
-    'SELECT MAX(seq) AS head_seq, MIN(seq) AS oldest_seq, COUNT(*) AS cnt, MAX(create_time) AS newest_ctime FROM messages WHERE chat_id = ?',
-  ).get(chatId) as any;
-  const meta = chatMeta(db, chatId);
+  const { row, meta } = withReadTransaction(db, () => {
+    const summaryRow = db.prepare(
+      'SELECT MAX(seq) AS head_seq, MIN(seq) AS oldest_seq, COUNT(*) AS cnt, MAX(create_time) AS newest_ctime FROM messages WHERE chat_id = ?',
+    ).get(chatId) as any;
+    const snapshotMeta = chatMeta(db, chatId);
+    return { row: summaryRow, meta: snapshotMeta };
+  });
   const count = Number(row?.cnt ?? 0);
+  const newestCtime = row?.newest_ctime != null ? normalizeOptionalNonNegativeInt(row.newest_ctime) : undefined;
   return {
     headSeq: Number(row?.head_seq ?? 0),
     count,
     oldestSeq: Number(row?.oldest_seq ?? 0),
-    newestCreateTime: count > 0 && row?.newest_ctime != null ? Number(row.newest_ctime) : undefined,
+    newestCreateTime: count > 0 ? newestCtime : undefined,
     prunedThroughSeq: meta.prunedThroughSeq,
     prunedCount: meta.prunedCount,
   };
@@ -664,6 +1041,7 @@ export function getGroupContextHead(larkAppId: string, chatId: string): GroupCon
 
 /** 最新 revision；没有记录返回 undefined。 */
 export function getGroupContextMessage(larkAppId: string, chatId: string, messageId: string): GroupContextMessageRecord | undefined {
+  assertAppIdBounded(larkAppId);
   requireNonEmpty(chatId, 'chatId');
   requireNonEmpty(messageId, 'messageId');
   const { db } = open(larkAppId);
@@ -684,12 +1062,19 @@ const EFFECTIVE_TIME_SQL = 'MAX(create_time, COALESCE(update_time, 0), COALESCE(
  * <= 它的区间**可能**不完整，不表示更小的序号全没了。
  */
 export function pruneGroupContext(larkAppId: string, chatId: string, opts: RetentionOptions = {}): PruneResult {
+  assertAppIdBounded(larkAppId);
   requireNonEmpty(chatId, 'chatId');
   const { db } = open(larkAppId);
-  const now = opts.now ?? Date.now();
-  const maxAgeMs = opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
-  const maxRows = Math.max(1, Math.trunc(opts.maxRows ?? DEFAULT_MAX_ROWS));
-  const cutoffTime = now - maxAgeMs;
+  const now = normalizeNow(opts.now);
+  const rawMaxAgeMs = opts.maxAgeMs;
+  const maxAgeMs = typeof rawMaxAgeMs === 'number' && Number.isFinite(rawMaxAgeMs) && rawMaxAgeMs >= 0
+    ? Math.trunc(rawMaxAgeMs)
+    : DEFAULT_MAX_AGE_MS;
+  const rawMaxRows = opts.maxRows;
+  const maxRows = typeof rawMaxRows === 'number' && Number.isFinite(rawMaxRows) && Math.trunc(rawMaxRows) >= 1
+    ? Math.trunc(rawMaxRows)
+    : DEFAULT_MAX_ROWS;
+  const cutoffTime = maxAgeMs >= now ? 0 : now - maxAgeMs;
 
   db.exec('BEGIN IMMEDIATE;');
   try {

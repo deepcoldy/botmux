@@ -70,6 +70,7 @@ export function hasBufferedPendingOpening(ds: DaemonSession): boolean {
   return (ds.pendingPrompt?.trim().length ?? 0) > 0
     || ds.pendingCodexAppText !== undefined
     || (ds.pendingAttachments?.length ?? 0) > 0
+    || (ds.pendingAttachmentRefusals?.length ?? 0) > 0
     || !!ds.pendingRawInput
     || !!ds.pendingFollowUpInput
     || (ds.pendingFollowUps?.length ?? 0) > 0
@@ -371,6 +372,7 @@ function clearBufferedPendingOpeningFields(
   ds.pendingCodexAppApplicationContext = undefined;
   ds.pendingCodexAppMessageContext = undefined;
   ds.pendingAttachments = undefined;
+  ds.pendingAttachmentRefusals = undefined;
   ds.pendingInlineMention = undefined;
   ds.pendingMentions = undefined;
   ds.pendingSubstituteTrigger = undefined;
@@ -427,6 +429,7 @@ export function commitPendingOpeningCancellation(
     queuedPrompt: ds.session.queuedPrompt,
     queuedCodexAppText: ds.session.queuedCodexAppText,
     queuedCodexAppMessageContext: ds.session.queuedCodexAppMessageContext,
+    queuedAttachmentRefusals: ds.session.queuedAttachmentRefusals,
     pendingRepoSetup: ds.session.pendingRepoSetup,
     cancelledActivationTurnIds: ds.session.cancelledActivationTurnIds
       ? [...ds.session.cancelledActivationTurnIds]
@@ -447,6 +450,7 @@ export function commitPendingOpeningCancellation(
   ds.session.queuedPrompt = undefined;
   ds.session.queuedCodexAppText = undefined;
   ds.session.queuedCodexAppMessageContext = undefined;
+  ds.session.queuedAttachmentRefusals = undefined;
   // Keep stripped auto_worktree metadata on disk while worktreeCreating is still
   // running (or whenever a legitimate tail remains) so a crash before worktree
   // completion cannot lose worktree/sandbox isolation or strand queued tail turns.
@@ -479,6 +483,7 @@ export function commitPendingOpeningCancellation(
     ds.session.queuedPrompt = priorSession.queuedPrompt;
     ds.session.queuedCodexAppText = priorSession.queuedCodexAppText;
     ds.session.queuedCodexAppMessageContext = priorSession.queuedCodexAppMessageContext;
+    ds.session.queuedAttachmentRefusals = priorSession.queuedAttachmentRefusals;
     ds.session.pendingRepoSetup = priorSession.pendingRepoSetup;
     ds.session.cancelledActivationTurnIds = priorSession.cancelledActivationTurnIds;
     ds.session.cancelledPreparationTurnIds = priorSession.cancelledPreparationTurnIds;
@@ -670,6 +675,7 @@ async function buildPromotedOpeningCliInput(
       acceptedInput: source?.acceptedInput,
       codexAppApplicationContext: source?.codexAppApplicationContext,
       codexAppMessageContext: source?.codexAppMessageContext,
+      ...(source?.attachmentRefusals?.length ? { attachmentRefusals: source.attachmentRefusals } : {}),
       linkRefMode: prior.linkRefs?.mode,
       linkRefSourceType: source?.linkRefSourceType,
       trustedCaller: prior.trustedCaller,
@@ -965,6 +971,7 @@ export async function settleCancelledPendingOpeningInCommit(
       queuedPrompt: ds.session.queuedPrompt,
       queuedCodexAppText: ds.session.queuedCodexAppText,
       queuedCodexAppMessageContext: ds.session.queuedCodexAppMessageContext,
+      queuedAttachmentRefusals: ds.session.queuedAttachmentRefusals,
       pendingRepoSetup: ds.session.pendingRepoSetup,
       cancelledActivationTurnIds: ds.session.cancelledActivationTurnIds
         ? [...ds.session.cancelledActivationTurnIds]
@@ -990,6 +997,7 @@ export async function settleCancelledPendingOpeningInCommit(
     ds.session.queuedPrompt = undefined;
     ds.session.queuedCodexAppText = undefined;
     ds.session.queuedCodexAppMessageContext = undefined;
+    ds.session.queuedAttachmentRefusals = undefined;
     if (!ds.adoptedFrom) ds.session.initialUserTurnPending = true;
 
     try {
@@ -1002,6 +1010,7 @@ export async function settleCancelledPendingOpeningInCommit(
       ds.session.queuedPrompt = priorSession.queuedPrompt;
       ds.session.queuedCodexAppText = priorSession.queuedCodexAppText;
       ds.session.queuedCodexAppMessageContext = priorSession.queuedCodexAppMessageContext;
+      ds.session.queuedAttachmentRefusals = priorSession.queuedAttachmentRefusals;
       ds.session.pendingRepoSetup = priorSession.pendingRepoSetup;
       ds.session.cancelledActivationTurnIds = priorSession.cancelledActivationTurnIds;
       ds.session.cancelledPreparationTurnIds = priorSession.cancelledPreparationTurnIds;

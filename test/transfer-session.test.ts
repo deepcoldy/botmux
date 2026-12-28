@@ -232,6 +232,19 @@ describe('transferSession', () => {
     setActiveSessionsRegistry(registry);
   });
 
+  it('refuses to relay bridge-internal provenance across chats without mutating the source', async () => {
+    const ds = makeDs();
+    ds.session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal', source: 'im-user-bridge' };
+    ds.session.readOnlySessionLane = 'read-only';
+    registry.set(sessionKey('om_source_root', 'cli_app_test'), ds);
+    const before = JSON.stringify(ds.session);
+    const result = await callTransfer(ds.session.sessionId, 'oc_target', 'om_target');
+    expect(result).toEqual({ ok: false, error: 'cross_chat_bridge_trust_unproven' });
+    expect(forkWorkerSpy).not.toHaveBeenCalled();
+    expect(detachWorkerSpy).not.toHaveBeenCalled();
+    expect(JSON.stringify(ds.session)).toBe(before);
+  });
+
   it.each([true, false])('reports the provider result of the closed-card PATCH (delivered: %s)', async delivered => {
     const ds = makeDs();
     registry.set(sessionKey(ds.session.rootMessageId, ds.larkAppId), ds);
