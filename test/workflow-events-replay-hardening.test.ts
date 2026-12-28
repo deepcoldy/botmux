@@ -446,6 +446,121 @@ describe('replay hardening — terminal monotonicity, loop closeout, and cancel 
     expect(snap.danglingWaitResolutions).toEqual([]);
   });
 
+  it('fans node cancel out only to open activities owned by that node', () => {
+    const events = [
+      makeRunCreated(),
+      // Cancel before the activity exists: it is not applied retroactively.
+      makeEvent(2, 'cancelRequested', {
+        target: { kind: 'node', nodeId: 'n-before' },
+        reason: 'before activity',
+        by: 'ops',
+      }),
+      makeEvent(3, 'attemptCreated', {
+        nodeId: 'n-before',
+        activityId: 'a0',
+        attemptId: 'at0',
+        attemptNumber: 1,
+        inputRef: makeOutputRef(),
+      }),
+      makeEvent(4, 'attemptCreated', {
+        nodeId: 'n1',
+        activityId: 'a1',
+        attemptId: 'at1',
+        attemptNumber: 1,
+        inputRef: makeOutputRef(),
+      }),
+      makeEvent(5, 'attemptCreated', {
+        nodeId: 'n2',
+        activityId: 'a2',
+        attemptId: 'at2',
+        attemptNumber: 1,
+        inputRef: makeOutputRef(),
+      }),
+      makeEvent(6, 'activitySucceeded', {
+        activityId: 'a2',
+        attemptId: 'at2',
+        outputRef: makeOutputRef(SHA_B),
+      }),
+      makeEvent(7, 'nodeSucceeded', { nodeId: 'n2', lastActivityId: 'a2' }),
+      // Late cancel after the node reached terminal state must not resurrect it.
+      makeEvent(8, 'cancelRequested', {
+        target: { kind: 'node', nodeId: 'n2' },
+        reason: 'late',
+        by: 'ops',
+      }),
+      makeEvent(9, 'cancelRequested', {
+        target: { kind: 'node', nodeId: 'n1' },
+        reason: 'cancel n1',
+        by: 'ops',
+      }),
+      makeEvent(10, 'attemptCreated', {
+        nodeId: 'n3',
+        activityId: 'a3',
+        attemptId: 'at3',
+        attemptNumber: 1,
+        inputRef: makeOutputRef(),
+      }),
+      makeEvent(11, 'cancelRequested', {
+        target: { kind: 'node', nodeId: 'n3' },
+        reason: 'cancel n3',
+        by: 'ops',
+      }),
+    ];
+
+    const snap = replay(events);
+    const cancelOf = (activityId: string) =>
+      snap.activities.get(activityId)?.attempts[0]?.cancelRequest;
+
+    expect(cancelOf('a0')).toBeUndefined();
+    expect(cancelOf('a1')?.cancelOriginEventId).toBe(`${RUN_ID}-9`);
+    expect(cancelOf('a2')).toBeUndefined();
+    expect(cancelOf('a3')?.cancelOriginEventId).toBe(`${RUN_ID}-11`);
+    expect(snap.danglingCancels).toEqual(['a1', 'a3']);
+    expect(snap.cancelledNodeIntents.get('n1')?.cancelOriginEventId).toBe(`${RUN_ID}-9`);
+    expect(snap.cancelledNodeIntents.get('n3')?.cancelOriginEventId).toBe(`${RUN_ID}-11`);
+    expect(snap.cancelledNodeIntents.has('n2')).toBe(false);
+    expect(snap.cancelledNodeIntents.has('n-before')).toBe(true);
+  });
+
+  it('moves the node cancel index when a later attempt changes owner node', () => {
+    const events = [
+      makeRunCreated(),
+      makeEvent(2, 'attemptCreated', {
+        nodeId: 'n1',
+        activityId: 'a1',
+        attemptId: 'at1',
+        attemptNumber: 1,
+        inputRef: makeOutputRef(),
+      }),
+      makeEvent(3, 'attemptCreated', {
+        nodeId: 'n2',
+        activityId: 'a1',
+        attemptId: 'at2',
+        attemptNumber: 2,
+        inputRef: makeOutputRef(),
+      }),
+      makeEvent(4, 'cancelRequested', {
+        target: { kind: 'node', nodeId: 'n1' },
+        reason: 'old owner',
+        by: 'ops',
+      }),
+      makeEvent(5, 'cancelRequested', {
+        target: { kind: 'node', nodeId: 'n2' },
+        reason: 'current owner',
+        by: 'ops',
+      }),
+    ];
+
+    const snap = replay(events);
+    const activity = snap.activities.get('a1')!;
+    expect(activity.currentAttemptId).toBe('at2');
+    expect(activity.attempts[0]?.cancelRequest).toBeUndefined();
+    expect(activity.attempts[1]?.cancelRequest?.cancelOriginEventId).toBe(`${RUN_ID}-5`);
+    expect(snap.danglingCancels).toEqual(['a1']);
+    expect(snap.cancelledNodeIntents.has('n1')).toBe(true);
+    expect(snap.cancelledNodeIntents.has('n2')).toBe(true);
+  });
+
   it('clears cancelledRunIntent and cancelledNodeIntents when entities reach any terminal state', () => {
     const events = [
       makeRunCreated(),
