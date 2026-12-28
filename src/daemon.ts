@@ -17768,9 +17768,6 @@ function restoreVcMeetingRuntimeSessionRecord(
   session.listenerClosePending = record.listenerClosePending === true;
   session.listenerCloseAttempts = record.listenerCloseAttempts ?? 0;
   session.listenerCloseRetryAtMs = record.listenerCloseNextRetryAtMs;
-  if (session.listenerClosePending && session.listenerCloseRetryAtMs && session.listenerCloseRetryAtMs > Date.now()) {
-    scheduleVcMeetingListenerCloseRetry(key, cfg, session.listenerCloseAttempts);
-  }
   session.listenerChatId = record.listenerChatId;
   session.state.notificationChatId = record.listenerChatId;
   if (record.attentionTargetOpenId) session.state.attentionTargetOpenId = record.attentionTargetOpenId;
@@ -17957,6 +17954,11 @@ function restoreVcMeetingRuntimeSessionRecord(
     void (async () => {
       try {
         if (session.listenerClosePending === true) {
+          if (session.listenerCloseRetryAtMs
+            && session.listenerCloseRetryAtMs > Date.now()) {
+            scheduleVcMeetingListenerCloseRetry(key, cfg, session.listenerCloseAttempts ?? 1);
+            return;
+          }
           await closeVcMeetingDaemonSession(key, cfg);
           return;
         }
@@ -25737,6 +25739,11 @@ async function startVcMeetingMonitoring(input: {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       logger.warn(`[vc-agent] ${input.source} start failed meeting=${meeting.id}: ${message}`);
+      if (session.listenerChatProvisioningPending === true
+        && session.listenerClosePending !== true) {
+        session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
+        scheduleVcMeetingProvisioningRetry(currentKey, input.cfg, session.provisioningRetryAttempts);
+      }
       return { ok: false, meeting, key: currentKey, error: message };
     }
   })();
@@ -26441,6 +26448,7 @@ function scheduleVcMeetingListenerCloseRetry(key: string, cfg: VcMeetingAgentCon
     Math.min(attempt - 1, VC_MEETING_LISTENER_CLOSE_MAX_ATTEMPTS - 1)
   ];
   session.listenerCloseRetryAtMs = Date.now() + delayMs;
+  persistVcMeetingRuntimeSession(session, cfg);
   session.closeRetryTimer = setTimeout(() => {
     void closeVcMeetingDaemonSession(key, cfg).catch((err) => {
       logger.warn(`[vc-agent] listener close retry failed ${key}: ${errorMessage(err)}`);
@@ -27387,8 +27395,22 @@ async function handleVcMeetingPush(ctx: VcMeetingPushContext): Promise<void> {
     deleteVcMeetingPendingInvite(key);
     if (!vcMeetingSessions.has(key)) {
       markVcMeetingEnded(key);
-      removeVcMeetingRuntimeSession(config.session.dataDir, ctx.larkAppId, ctx.meeting.id);
-      logger.info(`[vc-agent] ended recorded for untracked meeting=${ctx.meeting.id} bot=${ctx.larkAppId}`);
+      let preserveForCloseRecovery = false;
+      try {
+        const record = listVcMeetingRuntimeSessions(config.session.dataDir, ctx.larkAppId)
+          .find(item => item.meeting.id === ctx.meeting.id);
+        preserveForCloseRecovery = !!record
+          && (record.listenerClosePending === true
+            || record.listenerChatProvisioningPending === true);
+      } catch (err) {
+        logger.warn(`[vc-agent] untracked end could not read runtime recovery state: ${errorMessage(err)}`);
+        preserveForCloseRecovery = true;
+      }
+      if (!preserveForCloseRecovery) {
+        removeVcMeetingRuntimeSession(config.session.dataDir, ctx.larkAppId, ctx.meeting.id);
+      } else {
+        logger.info(`[vc-agent] ended recorded for untracked meeting=${ctx.meeting.id}; preserving pending recovery record`);
+      }
       return;
     }
     await closeVcMeetingDaemonSession(key, cfg);
