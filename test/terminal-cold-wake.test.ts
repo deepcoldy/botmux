@@ -210,6 +210,16 @@ describe('ensureTerminalWorkerPort — adopted sessions never cold-wake', () => 
     expect(await ensureTerminalWorkerPort(ds)).toBe(47_111);
     expect(state.forkCalls.length).toBe(1);
   });
+
+  it.each<[SessionProbe, 'unsupported' | 'unavailable' | 'recoverable']>([
+    ['missing', 'unsupported'],
+    ['unknown', 'unavailable'],
+    ['exists', 'recoverable'],
+  ])('recovery status for adopted backing probe=%s is %s', (probe, expected) => {
+    state.probe = probe;
+    const ds = makeDs({ adoptedFrom: adopted });
+    expect(terminalWakeRecoveryStatus(ds)).toBe(expected);
+  });
 });
 
 describe('ensureTerminalWorkerPort — the cold path gets its own budget', () => {

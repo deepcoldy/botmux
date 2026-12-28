@@ -235,10 +235,7 @@ function isTerminalDocumentRequest(
   } catch {
     return false;
   }
-  if (pathname === '/' || pathname.endsWith('/')) return true;
   if (pathname.startsWith('/api/')) return false;
-  const lastSegment = pathname.slice(pathname.lastIndexOf('/') + 1);
-  if (/\.[a-z0-9]{1,8}$/i.test(lastSegment)) return false;
 
   const fetchDest = headers['sec-fetch-dest'];
   if (fetchDest !== undefined) {
@@ -250,6 +247,10 @@ function isTerminalDocumentRequest(
     const value = Array.isArray(accept) ? accept[0] : accept;
     if (value && !value.includes('text/html') && !value.includes('*/*')) return false;
   }
+
+  if (pathname === '/' || pathname.endsWith('/')) return true;
+  const lastSegment = pathname.slice(pathname.lastIndexOf('/') + 1);
+  if (/\.[a-z0-9]{1,8}$/i.test(lastSegment)) return false;
   return true;
 }
 

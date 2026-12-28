@@ -6485,10 +6485,29 @@ export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undef
   return inspected.status === 'missing-working-dir' ? inspected.dir : undefined;
 }
 
+/** Adopted sessions must not cold-create a replacement pane: only an existing
+ * backing can be re-attached. Mirror that gate for the wake form so a missing
+ * adopted pane never offers a button the real wake path cannot fulfill. */
+function adoptedBackingRecoveryStatus(
+  ds: DaemonSession,
+): 'recoverable' | 'unsupported' | 'unavailable' {
+  if (!ds.adoptedFrom && !ds.session.adoptedFrom) return 'recoverable';
+  if (!getSessionPersistentBackendType(ds)) return 'unsupported';
+  const target = persistentBackendTargetForSession(ds);
+  if (!target) return 'unsupported';
+  const probe = probePersistentBackendTarget(target);
+  if (probe === 'missing') return 'unsupported';
+  if (probe === 'unknown') return 'unavailable';
+  return 'recoverable';
+}
+
 /** Rendering and explicit wake need a stronger contract than the legacy passive
- * probe: an unresolvable directory must not produce a button that cannot work. */
+ * probe: an unresolvable directory or an impossible adopted cold wake must not
+ * produce a button that cannot work. */
 export function terminalWakeRecoveryStatus(ds: DaemonSession): 'recoverable' | 'missing-working-dir' | 'unsupported' | 'unavailable' {
-  return inspectTerminalWakeWorkingDir(ds).status;
+  const inspected = inspectTerminalWakeWorkingDir(ds);
+  if (inspected.status !== 'recoverable') return inspected.status;
+  return adoptedBackingRecoveryStatus(ds);
 }
 
 /**

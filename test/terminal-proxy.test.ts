@@ -1,6 +1,6 @@
 // test/terminal-proxy.test.ts
 import { describe, it, expect, afterEach } from 'vitest';
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, request as httpRequest, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
 import { parseTarget, startTerminalProxy, type TerminalProxyHandle } from '../src/core/terminal-proxy.js';
@@ -714,7 +714,7 @@ describe('terminal proxy — suspended reason and recovery', () => {
     expect(wakes).toBe(1);
   });
 
-  it.each(['/xterm.js', '/api/state'] as const)(
+  it.each(['/xterm.js', '/api/state', '/api/'] as const)(
     'keeps the strict error status for non-document GET %s',
     async (path) => {
       proxy = await startTerminalProxy({
@@ -748,5 +748,34 @@ describe('terminal proxy — suspended reason and recovery', () => {
     const response = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/nested/page?token=write`);
     expect(response.status).toBe(200);
     expect(await response.text()).toContain('<form');
+  });
+
+  it('does not let a trailing slash override a non-document fetch destination', async () => {
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      ensureWorkerPort: async () => undefined,
+      resolveSessionState: () => 'unavailable',
+      authorizeWake: () => 'suspended',
+      resolveSuspendedStatus: () => ({ reason: 'idle_timeout', recovery: 'recoverable' }),
+    });
+    const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({
+        host: '127.0.0.1',
+        port: proxy!.port,
+        path: '/s/s1/nested/',
+        method: 'GET',
+        headers: { 'sec-fetch-dest': 'script' },
+      }, res => {
+        const chunks: Buffer[] = [];
+        res.on('data', chunk => chunks.push(chunk as Buffer));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    expect(response.status).toBe(503);
+    expect(response.body).toContain('data-botmux-terminal-status="suspended"');
   });
 });
