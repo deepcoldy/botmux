@@ -8,19 +8,24 @@
  */
 
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
+  fchmodSync,
   fstatSync,
   lstatSync,
   openSync,
   promises as fs,
   readSync,
   realpathSync,
+  statSync,
+  type Dirent,
+  type Stats,
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { join, sep } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 
-import { atomicWriteFile } from '../../utils/atomic-write.js';
+import { atomicWriteFile, atomicWriteFileAtSync } from '../../utils/atomic-write.js';
 import {
   fsyncDirectorySyncPortable,
   fsyncRegularFileSync,
@@ -152,6 +157,165 @@ function isWithinRealRoot(realRoot: string, candidateRealPath: string): boolean 
   return candidateRealPath.startsWith(prefix);
 }
 
+interface ManagedDirectoryAnchor {
+  /** Open on POSIX; Windows cannot open directories through Node's fs API. */
+  fd?: number;
+  /** Linux: /proc/self/fd/<fd>. Other platforms: canonical directory path. */
+  path: string;
+  realPath: string;
+  stats: Stats;
+  pinned: boolean;
+}
+
+function sameInode(left: Pick<Stats, 'dev' | 'ino'>, right: Pick<Stats, 'dev' | 'ino'>): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function directoryOpenFlags(): number {
+  return fsConstants.O_RDONLY
+    | (fsConstants.O_DIRECTORY ?? 0)
+    | (fsConstants.O_NOFOLLOW ?? 0)
+    | (fsConstants.O_NONBLOCK ?? 0);
+}
+
+/**
+ * Node exposes no portable linkat/unlinkat. Linux therefore keeps every leaf
+ * operation beneath /proc/self/fd/<dirfd>. On other POSIX platforms require an
+ * ancestor chain that an unrelated user cannot replace and re-check the pinned
+ * inode around each mutation; this is the same conservative fallback used by
+ * the host credential store rather than silently pretending /dev/fd supports
+ * child lookup.
+ */
+function assertNonReplaceableAncestorChain(canonicalPath: string): void {
+  if (process.platform === 'win32' || !process.getuid) return;
+  const uid = process.getuid();
+  const trustedOwner = (owner: number): boolean => owner === uid || owner === 0;
+  let childPath = canonicalPath;
+  let childStats = statSync(childPath);
+  while (true) {
+    const ancestorPath = dirname(childPath);
+    if (ancestorPath === childPath) return;
+    const ancestorStats = statSync(ancestorPath);
+    if (!ancestorStats.isDirectory()) {
+      throw new SavedWorkflowConflictError('Saved Workflow ancestor is not a directory');
+    }
+    const untrustedOwnerCanWrite = !trustedOwner(ancestorStats.uid)
+      && (ancestorStats.mode & 0o200) !== 0;
+    const groupOrOtherCanWrite = (ancestorStats.mode & 0o022) !== 0;
+    if (untrustedOwnerCanWrite || groupOrOtherCanWrite) {
+      const stickyProtectsChild = (ancestorStats.mode & 0o1000) !== 0
+        && trustedOwner(ancestorStats.uid)
+        && trustedOwner(childStats.uid);
+      if (!stickyProtectsChild) {
+        throw new SavedWorkflowConflictError(
+          'Saved Workflow directory has a replaceable ancestor; descriptor-safe writes are unavailable',
+        );
+      }
+    }
+    childPath = ancestorPath;
+    childStats = ancestorStats;
+  }
+}
+
+function openManagedDirectoryAnchor(path: string, label: string): ManagedDirectoryAnchor {
+  const before = lstatSync(path);
+  if (before.isSymbolicLink() || !before.isDirectory()) {
+    throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe directory topology`);
+  }
+  const realPath = realpathSync(path);
+  const canonical = statSync(realPath);
+  if (!canonical.isDirectory() || !sameInode(before, canonical)) {
+    throw new SavedWorkflowConflictError(`Saved Workflow ${label} changed while being opened`);
+  }
+
+  if (process.platform === 'win32') {
+    return { path: realPath, realPath, stats: canonical, pinned: false };
+  }
+
+  let fd: number;
+  try {
+    fd = openSync(path, directoryOpenFlags());
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ELOOP' || code === 'ENOTDIR' || code === 'EISDIR') {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} has unsafe directory topology`);
+    }
+    throw error;
+  }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isDirectory() || !sameInode(before, opened) || !sameInode(canonical, opened)) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} changed while being opened`);
+    }
+    if (process.platform === 'linux') {
+      const anchoredPath = join('/proc/self/fd', String(fd));
+      let anchored: Stats;
+      try {
+        anchored = statSync(anchoredPath);
+      } catch (error) {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow ${label} requires a procfs directory anchor: ${(error as Error).message}`,
+        );
+      }
+      if (!anchored.isDirectory() || !sameInode(opened, anchored)) {
+        throw new SavedWorkflowConflictError(`Saved Workflow ${label} directory anchor is inconsistent`);
+      }
+      return { fd, path: anchoredPath, realPath, stats: opened, pinned: true };
+    }
+    assertNonReplaceableAncestorChain(realPath);
+    return { fd, path: realPath, realPath, stats: opened, pinned: false };
+  } catch (error) {
+    try { closeSync(fd); } catch { /* best effort */ }
+    throw error;
+  }
+}
+
+function closeManagedDirectoryAnchor(anchor: ManagedDirectoryAnchor | undefined): void {
+  if (anchor?.fd === undefined) return;
+  try { closeSync(anchor.fd); } catch { /* best effort */ }
+  anchor.fd = undefined;
+}
+
+function assertManagedDirectoryStillNamed(anchor: ManagedDirectoryAnchor): void {
+  // The descriptor pins the write target; the named-path identity check also
+  // prevents acknowledging a commit that an attacker has hidden by swapping
+  // the managed pathname after the descriptor was opened.
+  let current: Stats;
+  try {
+    current = lstatSync(anchor.realPath);
+  } catch (error) {
+    throw new SavedWorkflowConflictError(
+      `Saved Workflow directory changed during a write: ${(error as Error).message}`,
+    );
+  }
+  if (current.isSymbolicLink() || !current.isDirectory() || !sameInode(anchor.stats, current)) {
+    throw new SavedWorkflowConflictError('Saved Workflow directory changed during a write');
+  }
+}
+
+function chmodManagedDirectory(anchor: ManagedDirectoryAnchor): void {
+  if (anchor.fd !== undefined) fchmodSync(anchor.fd, 0o700);
+  else chmodSync(anchor.path, 0o700);
+}
+
+async function mkdirManagedDirectory(
+  parent: ManagedDirectoryAnchor,
+  name: string,
+  label: string,
+): Promise<ManagedDirectoryAnchor> {
+  assertManagedDirectoryStillNamed(parent);
+  await fs.mkdir(join(parent.path, name), { mode: 0o700 });
+  const child = openManagedDirectoryAnchor(join(parent.path, name), label);
+  try {
+    chmodManagedDirectory(child);
+    assertManagedDirectoryStillNamed(parent);
+    return child;
+  } catch (error) {
+    closeManagedDirectoryAnchor(child);
+    throw error;
+  }
+}
+
 interface SafeManagedPathOptions {
   leafFile?: string;
   allowMissing?: boolean;
@@ -204,7 +368,22 @@ async function assertSafeManagedPath(
     }
   }
 
-  const realDir = await fs.realpath(current);
+  let realDir: string;
+  try {
+    realDir = await fs.realpath(current);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' && options.allowMissing) {
+      try {
+        await fs.lstat(current);
+      } catch (lstatError) {
+        if ((lstatError as NodeJS.ErrnoException).code === 'ENOENT') return { exists: false };
+        throw lstatError;
+      }
+      throw new SavedWorkflowConflictError('Saved Workflow directory changed during path validation');
+    }
+    throw err;
+  }
   if (!isWithinRealRoot(realDataDir, realDir)) {
     throw new SavedWorkflowConflictError('Saved Workflow directory escapes dataDir');
   }
@@ -275,7 +454,22 @@ function assertSafeManagedPathSync(
     }
   }
 
-  const realDir = realpathSync(current);
+  let realDir: string;
+  try {
+    realDir = realpathSync(current);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' && options.allowMissing) {
+      try {
+        lstatSync(current);
+      } catch (lstatError) {
+        if ((lstatError as NodeJS.ErrnoException).code === 'ENOENT') return { exists: false };
+        throw lstatError;
+      }
+      throw new SavedWorkflowConflictError('Saved Workflow directory changed during path validation');
+    }
+    throw err;
+  }
   if (!isWithinRealRoot(realDataDir, realDir)) {
     throw new SavedWorkflowConflictError('Saved Workflow directory escapes dataDir');
   }
@@ -476,27 +670,35 @@ function readBoundedRegularFileSync(
 }
 
 function parseSafeJson(raw: string, label: string): unknown {
-  return JSON.parse(raw, (key, value) => {
-    if (DANGEROUS_OBJECT_KEYS.has(key)) {
-      throw new SavedWorkflowConflictError(
-        `Saved Workflow ${label} contains forbidden key ${JSON.stringify(key)}`,
-      );
-    }
-    return value;
-  });
+  const parsed: unknown = JSON.parse(raw);
+  assertNoDangerousKeys(parsed, label);
+  return parsed;
+}
+
+function isSavedWorkflowParamDefaultPath(path: readonly string[]): boolean {
+  if (path.length === 3) return path[0] === 'inputs' && path[2] === 'default';
+  return path.length === 4 && path[0] === 'payload' && path[1] === 'inputs' && path[3] === 'default';
 }
 
 function assertNoDangerousKeys(
   value: unknown,
   label: string,
   seen: Set<object> = new Set(),
+  path: readonly string[] = [],
 ): void {
   if (typeof value !== 'object' || value === null) return;
   if (seen.has(value)) return;
   seen.add(value);
   if (Array.isArray(value)) {
-    for (const item of value) {
-      assertNoDangerousKeys(item, label, seen);
+    for (const key of Object.getOwnPropertyNames(value)) {
+      if (DANGEROUS_OBJECT_KEYS.has(key)) {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow ${label} contains forbidden key ${JSON.stringify(key)}`,
+        );
+      }
+    }
+    for (const [index, item] of value.entries()) {
+      assertNoDangerousKeys(item, label, seen, [...path, String(index)]);
     }
     return;
   }
@@ -506,8 +708,45 @@ function assertNoDangerousKeys(
         `Saved Workflow ${label} contains forbidden key ${JSON.stringify(key)}`,
       );
     }
-    assertNoDangerousKeys((value as Record<string, unknown>)[key], label, seen);
+    const childPath = [...path, key];
+    // Parameter defaults are arbitrary JSON *data*, not structural authority.
+    // Preserve historical values verbatim; parameter names and all surrounding
+    // structure remain guarded, and inputPath merge segments have their own
+    // existing __proto__/prototype/constructor denylist in library-params.ts.
+    if (isSavedWorkflowParamDefaultPath(childPath)) continue;
+    assertNoDangerousKeys((value as Record<string, unknown>)[key], label, seen, childPath);
   }
+}
+
+function assertEncodedSize(encoded: string, maxBytes: number, label: string): void {
+  const bytes = Buffer.byteLength(encoded, 'utf8');
+  if (bytes > maxBytes) {
+    throw new SavedWorkflowConflictError(
+      `Saved Workflow ${label} exceeds maximum size of ${maxBytes} bytes`,
+    );
+  }
+}
+
+interface EncodedSavedWorkflowMetadata {
+  metadata: SavedWorkflowMetadata;
+  bytes: string;
+}
+
+function encodeSavedWorkflowMetadata(metadata: SavedWorkflowMetadata): EncodedSavedWorkflowMetadata {
+  const normalized = validateSavedWorkflowMetadata(metadata);
+  const bytes = `${canonicalJsonStringify(normalized)}\n`;
+  assertEncodedSize(bytes, MAX_SAVED_WORKFLOW_METADATA_BYTES, `${normalized.workflowId}/${METADATA_FILE}`);
+  return { metadata: normalized, bytes };
+}
+
+function encodeSavedWorkflowRevision(revision: StoredSavedWorkflowRevision): string {
+  const bytes = `${canonicalJsonStringify(revision)}\n`;
+  assertEncodedSize(
+    bytes,
+    MAX_SAVED_WORKFLOW_REVISION_BYTES,
+    `${(revision.payload as SavedWorkflowRevisionPayloadV1).workflowId}/${REVISIONS_DIR}/${revision.revisionId}.json`,
+  );
+  return bytes;
 }
 
 function assertAllowedStoredRevisionTopLevelKeys(raw: unknown, label: string): void {
@@ -566,32 +805,39 @@ export function savedWorkflowMetadataPath(dataDir: string, workflowId: string): 
   return join(savedWorkflowDir(dataDir, workflowId), METADATA_FILE);
 }
 
-/** Stable lock outside the not-yet-created workflow directory. */
-function savedWorkflowMutationLockTarget(dataDir: string, workflowId: string): string {
-  assertWorkflowId(workflowId);
-  return join(workflowLibraryRoot(dataDir), `.mutation-${workflowId}`);
-}
-
 /**
  * Existing workflows take both the stable library lock and the pre-v3.1
  * metadata lock. This preserves mutual exclusion during a coordinated rolling
  * upgrade while keeping the stable lock available before a workflow directory
  * exists. Lock order is always stable -> legacy metadata; no new caller takes
- * the reverse order.
+ * the reverse order. Both lock paths stay beneath pinned directory anchors so
+ * a path swap cannot redirect lock creation outside the managed tree.
  */
 async function withExistingSavedWorkflowMutationLock<T>(
   dataDir: string,
   workflowId: string,
-  fn: () => Promise<T>,
+  fn: (workflow: ManagedDirectoryAnchor) => Promise<T>,
 ): Promise<T> {
   assertWorkflowId(workflowId);
   const rootCheck = await assertSafeManagedPath(dataDir, [LIBRARY_DIR], { allowMissing: true });
   if (!rootCheck.exists) throw new SavedWorkflowNotFoundError(workflowId);
-  return withFileLock(savedWorkflowMutationLockTarget(dataDir, workflowId), async () => {
-    const dirCheck = await assertSafeManagedPath(dataDir, [LIBRARY_DIR, workflowId], { allowMissing: true });
-    if (!dirCheck.exists) throw new SavedWorkflowNotFoundError(workflowId);
-    return withFileLock(savedWorkflowMetadataPath(dataDir, workflowId), fn);
-  });
+  const root = openManagedDirectoryAnchor(workflowLibraryRoot(dataDir), LIBRARY_DIR);
+  try {
+    assertManagedDirectoryStillNamed(root);
+    return await withFileLock(join(root.path, `.mutation-${workflowId}`), async () => {
+      const dirCheck = await assertSafeManagedPath(dataDir, [LIBRARY_DIR, workflowId], { allowMissing: true });
+      if (!dirCheck.exists) throw new SavedWorkflowNotFoundError(workflowId);
+      const workflow = openManagedDirectoryAnchor(savedWorkflowDir(dataDir, workflowId), workflowId);
+      try {
+        assertManagedDirectoryStillNamed(workflow);
+        return await withFileLock(join(workflow.path, METADATA_FILE), () => fn(workflow));
+      } finally {
+        closeManagedDirectoryAnchor(workflow);
+      }
+    });
+  } finally {
+    closeManagedDirectoryAnchor(root);
+  }
 }
 
 export function savedWorkflowRevisionPath(dataDir: string, workflowId: string, revisionId: string): string {
@@ -684,6 +930,9 @@ function exactLibraryBytes(input: CreateOrRecoverExactSavedWorkflowInput): {
     workflowId: metadata.workflowId,
     revisionId: input.expectedRevision.revisionId,
   });
+  if (!Number.isSafeInteger(loadedRevision.payload.humanVersion) || loadedRevision.payload.humanVersion < 1) {
+    throw new SavedWorkflowConflictError('Expected Saved Workflow humanVersion exceeds safe integer range');
+  }
   const rebuiltRevision = isWrittenSavedWorkflowRevisionSchema(input.expectedRevision.schemaVersion)
     ? buildSavedWorkflowRevision(loadedRevision.payload)
     : input.expectedRevision;
@@ -696,11 +945,19 @@ function exactLibraryBytes(input: CreateOrRecoverExactSavedWorkflowInput): {
   ) {
     throw new SavedWorkflowConflictError('Expected Saved Workflow metadata/revision pointers do not match');
   }
+  const metadataBytes = `${canonicalJsonStringify(metadata)}\n`;
+  const revisionBytes = `${canonicalJsonStringify(input.expectedRevision)}\n`;
+  assertEncodedSize(metadataBytes, MAX_SAVED_WORKFLOW_METADATA_BYTES, `${metadata.workflowId}/${METADATA_FILE}`);
+  assertEncodedSize(
+    revisionBytes,
+    MAX_SAVED_WORKFLOW_REVISION_BYTES,
+    `${metadata.workflowId}/${REVISIONS_DIR}/${loadedRevision.revisionId}.json`,
+  );
   return {
     metadata,
     revision: input.expectedRevision,
-    metadataBytes: `${canonicalJsonStringify(metadata)}\n`,
-    revisionBytes: `${canonicalJsonStringify(input.expectedRevision)}\n`,
+    metadataBytes,
+    revisionBytes,
     loadedRevision,
   };
 }
@@ -852,76 +1109,106 @@ export async function createOrRecoverExactSavedWorkflow(
 ): Promise<ExactSavedWorkflowWriteResult> {
   const expected = exactLibraryBytes(input);
   const workflowId = expected.metadata.workflowId;
-  const root = workflowLibraryRoot(dataDir);
-  await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  const rootPath = workflowLibraryRoot(dataDir);
+  await fs.mkdir(rootPath, { recursive: true, mode: 0o700 });
   await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
-  fsyncDirectorySyncPortable(dataDir);
-  const lockTarget = savedWorkflowMutationLockTarget(dataDir, workflowId);
-  return withFileLock(lockTarget, async () => {
-    await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
-    try {
-      await assertExactSavedWorkflowDirectory(dataDir, expected);
-      // A prior process may have renamed the final directory and crashed
-      // before fsyncing the library root. Recovery must close that durability
-      // window before it reports the exact object as committed.
-      fsyncRegularFileSync(savedWorkflowMetadataPath(dataDir, workflowId));
-      fsyncRegularFileSync(savedWorkflowRevisionPath(
-        dataDir, workflowId, expected.revision.revisionId,
-      ));
-      fsyncDirectorySyncPortable(join(savedWorkflowDir(dataDir, workflowId), REVISIONS_DIR));
-      fsyncDirectorySyncPortable(savedWorkflowDir(dataDir, workflowId));
-      fsyncDirectorySyncPortable(root);
-      return { metadata: expected.metadata, revision: expected.loadedRevision, created: false };
-    } catch (error) {
-      if (!(error instanceof SavedWorkflowNotFoundError)) throw error;
-      if (input.createIfMissing === false) throw error;
-    }
-
-    const stage = join(root, `.staging-exact-${workflowId}-${randomUUID()}`);
-    const stagedRevisions = join(stage, REVISIONS_DIR);
-    let stageOwned = false;
-    try {
-      await fs.mkdir(stage, { mode: 0o700 });
-      stageOwned = true;
-      await fs.chmod(stage, 0o700);
-      await fs.mkdir(stagedRevisions, { mode: 0o700 });
-      await fs.chmod(stagedRevisions, 0o700);
-      await writePrivateStagedFile(join(stage, METADATA_FILE), expected.metadataBytes);
-      await writePrivateStagedFile(
-        join(stagedRevisions, `${expected.revision.revisionId}.json`),
-        expected.revisionBytes,
-      );
-      fsyncDirectorySyncPortable(stagedRevisions);
-      fsyncDirectorySyncPortable(stage);
-
-      // The workflow-specific lock serializes cooperating publishers. Refuse
-      // any pre-existing final path; in particular, never rm or adopt a
-      // foreign partial directory.
+  const root = openManagedDirectoryAnchor(rootPath, LIBRARY_DIR);
+  try {
+    fsyncDirectorySyncPortable(dataDir);
+    return await withFileLock(join(root.path, `.mutation-${workflowId}`), async () => {
+      await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
+      assertManagedDirectoryStillNamed(root);
       try {
-        await fs.lstat(savedWorkflowDir(dataDir, workflowId));
-        throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' already exists incompletely`);
+        await assertExactSavedWorkflowDirectory(dataDir, expected);
+        // A prior process may have renamed the final directory and crashed
+        // before fsyncing the library root. Recovery must close that durability
+        // window before it reports the exact object as committed.
+        fsyncRegularFileSync(savedWorkflowMetadataPath(dataDir, workflowId));
+        fsyncRegularFileSync(savedWorkflowRevisionPath(
+          dataDir, workflowId, expected.revision.revisionId,
+        ));
+        fsyncDirectorySyncPortable(join(savedWorkflowDir(dataDir, workflowId), REVISIONS_DIR));
+        fsyncDirectorySyncPortable(savedWorkflowDir(dataDir, workflowId));
+        fsyncDirectorySyncPortable(root.path);
+        return { metadata: expected.metadata, revision: expected.loadedRevision, created: false };
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        if (!(error instanceof SavedWorkflowNotFoundError)) throw error;
+        if (input.createIfMissing === false) throw error;
       }
+
+      const stageName = `.staging-exact-${workflowId}-${randomUUID()}`;
+      const stage = join(root.path, stageName);
+      let stageOwned = false;
+      let stageStats: Stats | undefined;
+      let stageAnchor: ManagedDirectoryAnchor | undefined;
+      let stagedRevisions: ManagedDirectoryAnchor | undefined;
       try {
-        await fs.rename(stage, savedWorkflowDir(dataDir, workflowId));
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === 'EEXIST' || code === 'ENOTEMPTY' || code === 'ENOTDIR') {
-          throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' already exists incompletely`);
+        await fs.mkdir(stage, { mode: 0o700 });
+        stageOwned = true;
+        stageStats = lstatSync(stage);
+        stageAnchor = openManagedDirectoryAnchor(stage, stageName);
+        chmodManagedDirectory(stageAnchor);
+        stagedRevisions = await mkdirManagedDirectory(
+          stageAnchor,
+          REVISIONS_DIR,
+          `${stageName}/${REVISIONS_DIR}`,
+        );
+        await writePrivateStagedFile(join(stageAnchor.path, METADATA_FILE), expected.metadataBytes);
+        await writePrivateStagedFile(
+          join(stagedRevisions.path, `${expected.revision.revisionId}.json`),
+          expected.revisionBytes,
+        );
+        fsyncDirectorySyncPortable(stagedRevisions.path);
+        fsyncDirectorySyncPortable(stageAnchor.path);
+        if (process.platform === 'win32') {
+          closeManagedDirectoryAnchor(stagedRevisions);
+          closeManagedDirectoryAnchor(stageAnchor);
         }
-        throw error;
+
+        // The workflow-specific lock serializes cooperating publishers. Refuse
+        // any pre-existing final path; in particular, never rm or adopt a
+        // foreign partial directory.
+        assertManagedDirectoryStillNamed(root);
+        const finalPath = join(root.path, workflowId);
+        try {
+          await fs.lstat(finalPath);
+          throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' already exists incompletely`);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+        try {
+          await fs.rename(stage, finalPath);
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'EEXIST' || code === 'ENOTEMPTY' || code === 'ENOTDIR') {
+            throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' already exists incompletely`);
+          }
+          throw error;
+        }
+        stageOwned = false;
+        fsyncDirectorySyncPortable(root.path);
+        await assertExactSavedWorkflowDirectory(dataDir, expected);
+        return { metadata: expected.metadata, revision: expected.loadedRevision, created: true };
+      } finally {
+        if (stageOwned) {
+          closeManagedDirectoryAnchor(stagedRevisions);
+          closeManagedDirectoryAnchor(stageAnchor);
+          try {
+            if (stageStats) {
+              const current = await fs.lstat(stage);
+              if (!current.isSymbolicLink() && current.isDirectory() && sameInode(stageStats, current)) {
+                await fs.rm(stage, { recursive: true, force: true });
+              }
+            }
+          } catch { /* best effort: owned staging only */ }
+        }
+        closeManagedDirectoryAnchor(stagedRevisions);
+        closeManagedDirectoryAnchor(stageAnchor);
       }
-      stageOwned = false;
-      fsyncDirectorySyncPortable(root);
-      await assertExactSavedWorkflowDirectory(dataDir, expected);
-      return { metadata: expected.metadata, revision: expected.loadedRevision, created: true };
-    } finally {
-      if (stageOwned) {
-        try { await fs.rm(stage, { recursive: true, force: true }); } catch { /* owned staging only */ }
-      }
-    }
-  });
+    });
+  } finally {
+    closeManagedDirectoryAnchor(root);
+  }
 }
 
 /**
@@ -1099,6 +1386,7 @@ export async function createSavedWorkflow(
   const stored = buildSavedWorkflowRevision(
     buildRevisionPayload(workflowId, 1, now, owner, input.revision),
   );
+  const revisionBytes = encodeSavedWorkflowRevision(stored);
   const publish = input.publish !== false;
   const metadata = validateSavedWorkflowMetadata({
     schemaVersion: SAVED_WORKFLOW_METADATA_SCHEMA_VERSION,
@@ -1113,48 +1401,63 @@ export async function createSavedWorkflow(
     createdAt: now,
     updatedAt: now,
   });
+  const encodedMetadata = encodeSavedWorkflowMetadata(metadata);
 
-  const root = workflowLibraryRoot(dataDir);
-  const dir = savedWorkflowDir(dataDir, workflowId);
-  await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  const rootPath = workflowLibraryRoot(dataDir);
+  await fs.mkdir(rootPath, { recursive: true, mode: 0o700 });
   await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
-  fsyncDirectorySyncPortable(dataDir);
-  return withFileLock(savedWorkflowMutationLockTarget(dataDir, workflowId), async () => {
-    await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
-    let dirOwned = false;
-    try {
-      await fs.mkdir(dir, { mode: 0o700 });
-      dirOwned = true;
-      await fs.chmod(dir, 0o700);
-      fsyncDirectorySyncPortable(root);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
-        throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' already exists`);
+  const root = openManagedDirectoryAnchor(rootPath, LIBRARY_DIR);
+  try {
+    fsyncDirectorySyncPortable(dataDir);
+    return await withFileLock(join(root.path, `.mutation-${workflowId}`), async () => {
+      await assertSafeManagedPath(dataDir, [LIBRARY_DIR]);
+      assertManagedDirectoryStillNamed(root);
+      const dir = join(root.path, workflowId);
+      let dirOwned = false;
+      let dirStats: Stats | undefined;
+      let workflow: ManagedDirectoryAnchor | undefined;
+      let revisions: ManagedDirectoryAnchor | undefined;
+      try {
+        await fs.mkdir(dir, { mode: 0o700 });
+        dirOwned = true;
+        dirStats = lstatSync(dir);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+          throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' already exists`);
+        }
+        throw err;
       }
-      throw err;
-    }
 
-    try {
-      const revisionsDir = join(dir, REVISIONS_DIR);
-      await fs.mkdir(revisionsDir, { mode: 0o700 });
-      await fs.chmod(revisionsDir, 0o700);
-      fsyncDirectorySyncPortable(dir);
-      await writeImmutableRevision(dataDir, workflowId, stored);
-      await writeMetadata(dataDir, metadata);
-    } catch (err) {
-      // The id was newly allocated by this call. A failed create is not visible
-      // through metadata, so remove its verified owned partial directory best-effort.
-      if (dirOwned) {
-        try {
-          await assertSafeManagedPath(dataDir, [LIBRARY_DIR, workflowId]);
-          await fs.rm(dir, { recursive: true, force: true });
-        } catch { /* best effort */ }
+      try {
+        workflow = openManagedDirectoryAnchor(dir, workflowId);
+        chmodManagedDirectory(workflow);
+        fsyncDirectorySyncPortable(root.path);
+        revisions = await mkdirManagedDirectory(workflow, REVISIONS_DIR, `${workflowId}/${REVISIONS_DIR}`);
+        fsyncDirectorySyncPortable(workflow.path);
+        const installedRevision = await writeImmutableRevisionAt(revisions, workflowId, stored, revisionBytes);
+        await writeMetadataAt(workflow, encodedMetadata, installedRevision);
+        return { metadata, revision: loadedFromStored(stored) };
+      } catch (err) {
+        closeManagedDirectoryAnchor(revisions);
+        closeManagedDirectoryAnchor(workflow);
+        // Remove only the still-identical directory allocated by this call.
+        if (dirOwned && dirStats) {
+          try {
+            const current = await fs.lstat(dir);
+            if (!current.isSymbolicLink() && current.isDirectory() && sameInode(dirStats, current)) {
+              await fs.rm(dir, { recursive: true, force: true });
+            }
+          } catch { /* best effort */ }
+        }
+        throw err;
+      } finally {
+        closeManagedDirectoryAnchor(revisions);
+        closeManagedDirectoryAnchor(workflow);
       }
-      throw err;
-    }
-
-    return { metadata, revision: loadedFromStored(stored) };
-  });
+    });
+  } finally {
+    closeManagedDirectoryAnchor(root);
+  }
 }
 
 export async function readSavedWorkflowMetadata(
@@ -1236,7 +1539,7 @@ export async function appendSavedWorkflowRevision(
   assertNoDangerousKeys(input.actor, 'actor');
   assertNoDangerousKeys(input.revision, 'revision');
   if (input.now !== undefined) assertValidDate(input.now, 'now');
-  return withExistingSavedWorkflowMutationLock(dataDir, workflowId, async () => {
+  return withExistingSavedWorkflowMutationLock(dataDir, workflowId, async (workflow) => {
     const metadata = await readSavedWorkflowMetadata(dataDir, workflowId);
     assertOwner(metadata, input.actor);
     if (metadata.status === 'archived') {
@@ -1277,9 +1580,20 @@ export async function appendSavedWorkflowRevision(
       status: publish || metadata.publishedRevision ? 'active' : 'draft',
       updatedAt: now,
     });
-    await writeImmutableRevision(dataDir, workflowId, stored);
-    await writeMetadata(dataDir, next);
-    return { metadata: next, revision: loadedFromStored(stored) };
+    // Preflight both objects before either can become an orphan or advance a pointer.
+    const revisionBytes = encodeSavedWorkflowRevision(stored);
+    const encodedMetadata = encodeSavedWorkflowMetadata(next);
+    const revisions = openManagedDirectoryAnchor(
+      join(workflow.path, REVISIONS_DIR),
+      `${workflowId}/${REVISIONS_DIR}`,
+    );
+    try {
+      const installedRevision = await writeImmutableRevisionAt(revisions, workflowId, stored, revisionBytes);
+      await writeMetadataAt(workflow, encodedMetadata, installedRevision);
+      return { metadata: next, revision: loadedFromStored(stored) };
+    } finally {
+      closeManagedDirectoryAnchor(revisions);
+    }
   });
 }
 
@@ -1291,7 +1605,7 @@ export async function publishLatestSavedWorkflow(
 ): Promise<SavedWorkflowMetadata> {
   assertNoDangerousKeys(input.actor, 'actor');
   if (input.now !== undefined) assertValidDate(input.now, 'now');
-  return withExistingSavedWorkflowMutationLock(dataDir, workflowId, async () => {
+  return withExistingSavedWorkflowMutationLock(dataDir, workflowId, async (workflow) => {
     const metadata = await readSavedWorkflowMetadata(dataDir, workflowId);
     assertOwner(metadata, input.actor);
     if (metadata.status === 'archived') throw new SavedWorkflowConflictError(`Saved workflow '${workflowId}' is archived`);
@@ -1309,9 +1623,18 @@ export async function publishLatestSavedWorkflow(
       publishedRevision: metadata.latestRevision,
       updatedAt: now,
     });
-    await writeMetadata(dataDir, next);
+    const encodedMetadata = encodeSavedWorkflowMetadata(next);
+    await writeMetadataAt(workflow, encodedMetadata);
     return next;
   });
+}
+
+function hasUnknownDirentType(dirent: Dirent): boolean {
+  return !(
+    dirent.isFile() || dirent.isDirectory() || dirent.isSymbolicLink() ||
+    dirent.isBlockDevice?.() || dirent.isCharacterDevice?.() ||
+    dirent.isFIFO?.() || dirent.isSocket?.()
+  );
 }
 
 export async function listSavedWorkflows(
@@ -1335,7 +1658,7 @@ export async function listSavedWorkflows(
     const workflowId = dirent.name;
     if (!SAVED_WORKFLOW_ID_RE.test(workflowId)) continue;
     try {
-      if (dirent.isSymbolicLink() || !dirent.isDirectory()) {
+      if (dirent.isSymbolicLink() || (!dirent.isDirectory() && !hasUnknownDirentType(dirent))) {
         throw new SavedWorkflowConflictError(
           `Saved Workflow '${workflowId}' has unsafe directory topology`,
         );
@@ -1399,7 +1722,7 @@ export async function listSavedWorkflowRevisions(
     if (!name.endsWith('.json')) continue;
     const revisionId = name.slice(0, -'.json'.length);
     if (!SAVED_WORKFLOW_REVISION_ID_RE.test(revisionId)) continue;
-    if (dirent.isSymbolicLink() || !dirent.isFile()) {
+    if (dirent.isSymbolicLink() || (!dirent.isFile() && !hasUnknownDirentType(dirent))) {
       throw new SavedWorkflowConflictError(
         `Saved Workflow '${workflowId}' revision '${revisionId}' has unsafe file topology`,
       );
@@ -1432,7 +1755,7 @@ export async function listSavedWorkflowCatalog(dataDir: string): Promise<SavedWo
     const workflowId = dirent.name;
     if (!SAVED_WORKFLOW_ID_RE.test(workflowId)) continue;
     try {
-      if (dirent.isSymbolicLink() || !dirent.isDirectory()) {
+      if (dirent.isSymbolicLink() || (!dirent.isDirectory() && !hasUnknownDirentType(dirent))) {
         throw new SavedWorkflowConflictError(
           `Saved Workflow '${workflowId}' has unsafe directory topology`,
         );
@@ -1447,53 +1770,170 @@ export async function listSavedWorkflowCatalog(dataDir: string): Promise<SavedWo
   return { entries, invalid };
 }
 
-async function writeMetadata(dataDir: string, metadata: SavedWorkflowMetadata): Promise<void> {
-  const normalized = validateSavedWorkflowMetadata(metadata);
-  await assertSafeManagedPath(dataDir, [LIBRARY_DIR, normalized.workflowId], {
-    leafFile: METADATA_FILE,
-    allowMissingLeaf: true,
-  });
-  const target = savedWorkflowMetadataPath(dataDir, normalized.workflowId);
-  await atomicWriteFile(
-    target,
-    `${canonicalJsonStringify(normalized)}\n`,
-    {
+interface VerifiedRevisionTarget {
+  path: string;
+  stats: Stats;
+}
+
+function assertVerifiedRevisionTargetStillPrivate(target: VerifiedRevisionTarget): void {
+  const current = lstatSync(target.path);
+  if (
+    current.isSymbolicLink() || !current.isFile() || !exactMode(current, 0o600) ||
+    (process.platform !== 'win32' && current.nlink !== 1) ||
+    !sameInode(target.stats, current) ||
+    current.size !== target.stats.size ||
+    current.mtimeMs !== target.stats.mtimeMs ||
+    current.ctimeMs !== target.stats.ctimeMs
+  ) {
+    throw new SavedWorkflowConflictError('Saved Workflow revision changed before metadata commit');
+  }
+}
+
+async function writeMetadataAt(
+  workflow: ManagedDirectoryAnchor,
+  encoded: EncodedSavedWorkflowMetadata,
+  revisionTarget?: VerifiedRevisionTarget,
+): Promise<void> {
+  const workflowId = encoded.metadata.workflowId;
+  const target = join(workflow.path, METADATA_FILE);
+  const preRename = (resolvedTarget: string): void => {
+    assertManagedDirectoryStillNamed(workflow);
+    if (revisionTarget) assertVerifiedRevisionTargetStillPrivate(revisionTarget);
+    try {
+      const stat = lstatSync(resolvedTarget);
+      if (stat.isSymbolicLink() || !stat.isFile()) {
+        throw new SavedWorkflowConflictError(
+          `Saved Workflow ${workflowId}/${METADATA_FILE} has unsafe file topology`,
+        );
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+  };
+  assertManagedDirectoryStillNamed(workflow);
+  if (workflow.pinned && workflow.fd !== undefined) {
+    atomicWriteFileAtSync(workflow.fd, METADATA_FILE, encoded.bytes, {
       mode: 0o600,
       followTargetSymlink: false,
       durable: true,
-      preRename: (resolvedTarget) => {
-        try {
-          const stat = lstatSync(resolvedTarget);
-          if (stat.isSymbolicLink() || !stat.isFile()) {
-            throw new SavedWorkflowConflictError(
-              `Saved Workflow ${normalized.workflowId}/${METADATA_FILE} has unsafe file topology`,
-            );
-          }
-        } catch (err) {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-        }
-      },
-    },
-  );
+      preRename,
+    });
+  } else {
+    await atomicWriteFile(target, encoded.bytes, {
+      mode: 0o600,
+      followTargetSymlink: false,
+      durable: true,
+      preRename,
+    });
+  }
+  assertManagedDirectoryStillNamed(workflow);
   fsyncRegularFileSync(target);
-  fsyncDirectorySyncPortable(savedWorkflowDir(dataDir, normalized.workflowId));
+  fsyncDirectorySyncPortable(workflow.path);
+}
+
+interface OwnedRevisionTemp {
+  path: string;
+  stats: Stats;
+  linkedToTarget: boolean;
 }
 
 /**
- * Install a completed sibling temp file via hard-link. `link` is atomic and
- * refuses replacement, unlike rename(2). The workflow mutation lock
- * serializes normal writers; EEXIST comparison keeps retries idempotent and
- * detects tamper.
+ * Recover owned post-link and pre-link temp states. A same-inode temp is the
+ * post-link remnant; a private nlink=1 temp with the expected bytes is an
+ * unlinked pre-link remnant. Different-inode multiply linked entries, wrong
+ * bytes, loose modes and foreign names remain fatal.
  */
-async function writeImmutableRevision(
-  dataDir: string,
+async function recoverOwnedRevisionTemps(
+  revisions: ManagedDirectoryAnchor,
+  target: string,
+  currentTmpName: string,
+  revisionFile: string,
+  encoded: string,
+  workflowId: string,
+): Promise<void> {
+  const targetStat = await fs.lstat(target);
+  if (targetStat.isSymbolicLink() || !targetStat.isFile()) return;
+  const escapedRevisionFile = revisionFile.replaceAll('.', '\\.');
+  const tmpPattern = new RegExp(
+    `^${escapedRevisionFile}\\.[0-9]+\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.tmp$`,
+  );
+  const names = (await fs.readdir(revisions.path)).sort();
+  const owned: OwnedRevisionTemp[] = [];
+  for (const name of names) {
+    if (name === currentTmpName || !tmpPattern.test(name)) continue;
+    const path = join(revisions.path, name);
+    const label = `${workflowId}/${REVISIONS_DIR}/${name}`;
+    const stat = await fs.lstat(path);
+    if (stat.isSymbolicLink() || !stat.isFile() || !exactMode(stat, 0o600)) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} is not an owned crash remnant`);
+    }
+    const linkedToTarget = sameInode(targetStat, stat);
+    if (
+      process.platform !== 'win32' &&
+      ((linkedToTarget && targetStat.nlink === 1) || (!linkedToTarget && stat.nlink !== 1))
+    ) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} is an unexplained hard-link remnant`);
+    }
+    if (!linkedToTarget) {
+      // A differently-inode nlink=1 temp never influenced the installed target.
+      // It may be a legitimately truncated pre-link write, so its bytes are not
+      // evidence of target integrity and must not permanently block recovery.
+      const after = await fs.lstat(path);
+      if (!sameInode(stat, after) || !exactMode(after, 0o600)) {
+        throw new SavedWorkflowConflictError(`Saved Workflow ${label} changed during recovery`);
+      }
+      owned.push({ path, stats: after, linkedToTarget: false });
+      continue;
+    }
+    // Only same-inode/post-link remnants are authoritative for the target's bytes.
+    const bytes = await readBoundedRegularFile(
+      path,
+      MAX_SAVED_WORKFLOW_REVISION_BYTES,
+      label,
+      () => new SavedWorkflowConflictError(`Saved Workflow ${label} changed during recovery`),
+    );
+    if (bytes !== encoded) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} is not the expected crash remnant`);
+    }
+    const after = await fs.lstat(path);
+    if (!sameInode(stat, after) || !exactMode(after, 0o600)) {
+      throw new SavedWorkflowConflictError(`Saved Workflow ${label} changed during recovery`);
+    }
+    owned.push({ path, stats: after, linkedToTarget: true });
+  }
+  for (const candidate of owned) {
+    const current = await fs.lstat(candidate.path);
+    const linkedNow = sameInode(targetStat, current);
+    if (
+      !sameInode(candidate.stats, current) || !exactMode(current, 0o600) ||
+      (process.platform !== 'win32' && (
+        linkedNow !== candidate.linkedToTarget ||
+        (linkedNow ? current.nlink < 2 : current.nlink !== 1)
+      ))
+    ) {
+      throw new SavedWorkflowConflictError('Saved Workflow crash remnant changed before cleanup');
+    }
+    await fs.unlink(candidate.path);
+  }
+}
+
+/**
+ * Install and verify a completed sibling temp file via hard-link beneath a
+ * pinned parent. Every successful path ends with private-byte verification;
+ * metadata receives a final synchronous identity guard before its rename.
+ */
+async function writeImmutableRevisionAt(
+  revisions: ManagedDirectoryAnchor,
   workflowId: string,
   revision: StoredSavedWorkflowRevision,
-): Promise<void> {
-  await assertSafeManagedPath(dataDir, [LIBRARY_DIR, workflowId, REVISIONS_DIR]);
-  const target = savedWorkflowRevisionPath(dataDir, workflowId, revision.revisionId);
-  const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
-  const encoded = `${canonicalJsonStringify(revision)}\n`;
+  encoded: string,
+): Promise<VerifiedRevisionTarget> {
+  assertManagedDirectoryStillNamed(revisions);
+  const revisionFile = `${revision.revisionId}.json`;
+  const target = join(revisions.path, revisionFile);
+  const tmpName = `${revisionFile}.${process.pid}.${randomUUID()}.tmp`;
+  const tmp = join(revisions.path, tmpName);
+  let operationError: unknown;
   try {
     await fs.writeFile(tmp, encoded, { flag: 'wx', mode: 0o600 });
     await fs.chmod(tmp, 0o600);
@@ -1502,25 +1942,33 @@ async function writeImmutableRevision(
       await fs.link(tmp, target);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      const existing = await readPrivateFileBytes(
-        target,
-        `${workflowId}/${REVISIONS_DIR}/${revision.revisionId}.json`,
-        MAX_SAVED_WORKFLOW_REVISION_BYTES,
-      );
-      if (existing !== encoded) {
-        throw new SavedWorkflowConflictError(
-          `Immutable revision ${revision.revisionId} already exists with different content`,
-        );
-      }
     }
+    await recoverOwnedRevisionTemps(revisions, target, tmpName, revisionFile, encoded, workflowId);
+  } catch (err) {
+    operationError = err;
+    throw err;
   } finally {
-    try { await fs.unlink(tmp); } catch { /* best effort */ }
+    try {
+      await fs.unlink(tmp);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT' && operationError === undefined) throw err;
+    }
   }
 
-  // Defense-in-depth: ensure the installed target is readable before a
-  // metadata pointer can expose it. access() also catches a failed link on odd
-  // filesystems before the pointer update.
+  assertManagedDirectoryStillNamed(revisions);
   await fs.access(target, fsConstants.R_OK);
+  const installed = await readPrivateFileBytes(
+    target,
+    `${workflowId}/${REVISIONS_DIR}/${revisionFile}`,
+    MAX_SAVED_WORKFLOW_REVISION_BYTES,
+  );
+  if (installed !== encoded) {
+    throw new SavedWorkflowConflictError(
+      `Immutable revision ${revision.revisionId} already exists with different content`,
+    );
+  }
   fsyncRegularFileSync(target);
-  fsyncDirectorySyncPortable(join(savedWorkflowDir(dataDir, workflowId), REVISIONS_DIR));
+  fsyncDirectorySyncPortable(revisions.path);
+  assertManagedDirectoryStillNamed(revisions);
+  return { path: target, stats: await fs.lstat(target) };
 }

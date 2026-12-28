@@ -1,12 +1,15 @@
 import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   chmodSync,
   linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  promises as fsPromises,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -15,12 +18,13 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   MAX_SAVED_WORKFLOW_METADATA_BYTES,
   MAX_SAVED_WORKFLOW_REVISION_BYTES,
   SavedWorkflowConflictError,
+  SavedWorkflowNotFoundError,
   SavedWorkflowPermissionError,
   appendSavedWorkflowRevision,
   createOrRecoverExactSavedWorkflow,
@@ -112,6 +116,83 @@ function buildCanonicalRevision(
   });
 }
 
+const EXACT_TIME = '2026-08-01T00:00:00.000Z';
+
+function exactMetadataFor(
+  workflowId: string,
+  revision: StoredSavedWorkflowRevision,
+): SavedWorkflowMetadata {
+  return {
+    schemaVersion: SAVED_WORKFLOW_METADATA_SCHEMA_VERSION,
+    workflowId,
+    displayName: 'boundary',
+    aliases: [],
+    owner: OWNER,
+    scope: { kind: 'global' },
+    status: 'active',
+    latestRevision: revision.revisionId,
+    publishedRevision: revision.revisionId,
+    createdAt: EXACT_TIME,
+    updatedAt: EXACT_TIME,
+  };
+}
+
+function encodedSize(value: unknown): number {
+  return Buffer.byteLength(`${canonicalJsonStringify(value)}\n`, 'utf8');
+}
+
+function exactMetadataAtSize(
+  workflowId: string,
+  revision: StoredSavedWorkflowRevision,
+  targetBytes: number,
+): SavedWorkflowMetadata {
+  const base = exactMetadataFor(workflowId, revision);
+  const fixed = Array.from(
+    { length: 2400 },
+    (_, index) => `a${String(index).padStart(4, '0')}${'x'.repeat(115)}`,
+  );
+  let low = 0;
+  let high = fixed.length;
+  while (low <= high) {
+    const count = Math.floor((low + high) / 2);
+    const aliases = fixed.slice(0, count);
+    const remaining = targetBytes - encodedSize({ ...base, aliases });
+    const lastLength = remaining - 3; // comma + two quotes + string bytes
+    if (lastLength < 1) {
+      high = count - 1;
+      continue;
+    }
+    if (lastLength > 128) {
+      low = count + 1;
+      continue;
+    }
+    const candidate = { ...base, aliases: [...aliases, 'z'.repeat(lastLength)] };
+    if (encodedSize(candidate) === targetBytes) return candidate;
+    throw new Error(`metadata size arithmetic drifted at ${lastLength}`);
+  }
+  throw new Error(`cannot construct metadata at ${targetBytes} bytes`);
+}
+
+function buildRevisionAtSize(workflowId: string, targetBytes: number): StoredSavedWorkflowRevision {
+  let low = 1;
+  let high = targetBytes;
+  while (low <= high) {
+    const length = Math.floor((low + high) / 2);
+    const revision = buildCanonicalRevision(
+      workflowId,
+      1,
+      EXACT_TIME,
+      'boundary',
+      'r'.repeat(length),
+    );
+    const size = encodedSize(revision);
+    if (size === targetBytes) return revision;
+    if (size < targetBytes) low = length + 1;
+    else high = length - 1;
+  }
+  throw new Error(`cannot construct revision at ${targetBytes} bytes`);
+}
+
 let workspaceDir: string;
 let dataDir: string;
 let outsideDir: string;
@@ -125,6 +206,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(workspaceDir, { recursive: true, force: true });
 });
 
@@ -937,5 +1019,479 @@ describe('v3 library-store hardening: verifyExactSavedWorkflowOrigin lineage DoS
     });
     expect(verified.metadata.latestRevision).toBe(v3.revision.revisionId);
     expect(verified.revision.revisionId).toBe(created.revision.revisionId);
+  });
+});
+
+describe('v3 library-store follow-up: descriptor-anchored writes', () => {
+  it.skipIf(process.platform === 'win32')('does not follow a revisions symlink swapped in before tmp write or advance metadata', async () => {
+    const created = await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: '锚定写',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    });
+    const workflowDir = savedWorkflowDir(dataDir, IDS.one);
+    const revisionsDir = join(workflowDir, 'revisions');
+    const originalRevisions = join(workflowDir, 'revisions-original');
+    const external = join(outsideDir, 'escaped-revisions');
+    mkdirSync(external, { recursive: true });
+    const expected = buildCanonicalRevision(IDS.one, 2, '2026-08-01T01:00:00.000Z', 'v2', 'run-2');
+    const originalWrite = fsPromises.writeFile.bind(fsPromises);
+    let swapped = false;
+    vi.spyOn(fsPromises, 'writeFile').mockImplementation(async (path: any, ...rest: any[]) => {
+      if (!swapped && String(path).endsWith('.tmp')) {
+        swapped = true;
+        renameSync(revisionsDir, originalRevisions);
+        symlinkSync(external, revisionsDir);
+      }
+      return (originalWrite as any)(path, ...rest);
+    });
+
+    await expect(appendSavedWorkflowRevision(dataDir, IDS.one, {
+      actor: OWNER,
+      expectedLatestRevision: created.metadata.latestRevision,
+      revision: revisionDraft('v2', 'run-2'),
+      publish: true,
+      now: new Date('2026-08-01T01:00:00.000Z'),
+    })).rejects.toBeInstanceOf(SavedWorkflowConflictError);
+
+    expect(swapped).toBe(true);
+    expect(readdirSync(external)).toEqual([]);
+    expect(readFileSync(join(originalRevisions, `${expected.revisionId}.json`), 'utf8'))
+      .toBe(`${canonicalJsonStringify(expected)}\n`);
+    expect((await readSavedWorkflowMetadata(dataDir, IDS.one)).latestRevision)
+      .toBe(created.metadata.latestRevision);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps exact staging and final rename inside the pinned library root during a root swap', async () => {
+    const expectedRevision = buildCanonicalRevision(IDS.one, 1, EXACT_TIME, 'exact');
+    const expectedMetadata = exactMetadataFor(IDS.one, expectedRevision);
+    const root = workflowLibraryRoot(dataDir);
+    const originalRoot = join(dataDir, 'library-original');
+    const external = join(outsideDir, 'escaped-library');
+    mkdirSync(external, { recursive: true });
+    const originalWrite = fsPromises.writeFile.bind(fsPromises);
+    let swapped = false;
+    vi.spyOn(fsPromises, 'writeFile').mockImplementation(async (path: any, ...rest: any[]) => {
+      if (!swapped && String(path).endsWith('/metadata.json')) {
+        swapped = true;
+        renameSync(root, originalRoot);
+        symlinkSync(external, root);
+      }
+      return (originalWrite as any)(path, ...rest);
+    });
+
+    await expect(createOrRecoverExactSavedWorkflow(dataDir, {
+      expectedMetadata,
+      expectedRevision,
+    })).rejects.toBeInstanceOf(SavedWorkflowConflictError);
+
+    expect(swapped).toBe(true);
+    expect(readdirSync(external)).toEqual([]);
+    // The root identity check refuses the final rename; owned staging has
+    // already been cleaned, and no final workflow directory was committed.
+    expect(readdirSync(originalRoot)).not.toContain(IDS.one);
+  });
+});
+
+describe('v3 library-store follow-up: preflight encoded write limits', () => {
+  it('rejects oversized create and append before creating a directory, orphan revision, or pointer update', async () => {
+    const aliases = Array.from(
+      { length: 2600 },
+      (_, index) => `alias-${String(index).padStart(5, '0')}-${'a'.repeat(110)}`,
+    );
+    await expect(createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: '超限元数据',
+      aliases,
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    })).rejects.toThrow(/exceeds maximum size/);
+    expect(readdirSync(dataDir)).toEqual([]);
+
+    const created = await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: '不留下孤儿',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    });
+    const revisionsDir = join(savedWorkflowDir(dataDir, IDS.one), 'revisions');
+    const before = readdirSync(revisionsDir).sort();
+    const oversized = revisionDraft('oversized', 'run-big');
+    oversized.inputs = {
+      big: { type: 'string', description: 'x'.repeat(MAX_SAVED_WORKFLOW_REVISION_BYTES + 1024) },
+    };
+    await expect(appendSavedWorkflowRevision(dataDir, IDS.one, {
+      actor: OWNER,
+      expectedLatestRevision: created.metadata.latestRevision,
+      revision: oversized,
+      publish: true,
+      now: new Date('2026-08-01T01:00:00.000Z'),
+    })).rejects.toThrow(/exceeds maximum size/);
+    expect(readdirSync(revisionsDir).sort()).toEqual(before);
+    const metadata = await readSavedWorkflowMetadata(dataDir, IDS.one);
+    expect(metadata.latestRevision).toBe(created.metadata.latestRevision);
+    expect(metadata.publishedRevision).toBe(created.metadata.publishedRevision);
+  });
+
+  it('accepts metadata exactly at cap and rejects cap+1 before exact create', async () => {
+    const atCapRevision = buildCanonicalRevision(IDS.one, 1, EXACT_TIME, 'small');
+    const atCapMetadata = exactMetadataAtSize(IDS.one, atCapRevision, MAX_SAVED_WORKFLOW_METADATA_BYTES);
+    expect(encodedSize(atCapMetadata)).toBe(MAX_SAVED_WORKFLOW_METADATA_BYTES);
+    await createOrRecoverExactSavedWorkflow(dataDir, {
+      expectedMetadata: atCapMetadata,
+      expectedRevision: atCapRevision,
+    });
+    await expect(verifyExactSavedWorkflowOrigin(dataDir, {
+      expectedMetadata: atCapMetadata,
+      expectedRevision: atCapRevision,
+      createIfMissing: false,
+    })).resolves.toMatchObject({ metadata: { workflowId: IDS.one } });
+
+    const overRevision = buildCanonicalRevision(IDS.two, 1, EXACT_TIME, 'small');
+    const overMetadata = exactMetadataAtSize(IDS.two, overRevision, MAX_SAVED_WORKFLOW_METADATA_BYTES + 1);
+    expect(encodedSize(overMetadata)).toBe(MAX_SAVED_WORKFLOW_METADATA_BYTES + 1);
+    await expect(createOrRecoverExactSavedWorkflow(dataDir, {
+      expectedMetadata: overMetadata,
+      expectedRevision: overRevision,
+    })).rejects.toThrow(/exceeds maximum size/);
+    expect(() => lstatSync(savedWorkflowDir(dataDir, IDS.two))).toThrow(/ENOENT/);
+  });
+
+  it('accepts a revision exactly at cap and rejects cap+1 before exact create', async () => {
+    const atCapRevision = buildRevisionAtSize(IDS.one, MAX_SAVED_WORKFLOW_REVISION_BYTES);
+    expect(encodedSize(atCapRevision)).toBe(MAX_SAVED_WORKFLOW_REVISION_BYTES);
+    await createOrRecoverExactSavedWorkflow(dataDir, {
+      expectedMetadata: exactMetadataFor(IDS.one, atCapRevision),
+      expectedRevision: atCapRevision,
+    });
+    await expect(verifyExactSavedWorkflowOrigin(dataDir, {
+      expectedMetadata: exactMetadataFor(IDS.one, atCapRevision),
+      expectedRevision: atCapRevision,
+      createIfMissing: false,
+    })).resolves.toMatchObject({ metadata: { workflowId: IDS.one } });
+
+    const overRevision = buildRevisionAtSize(IDS.two, MAX_SAVED_WORKFLOW_REVISION_BYTES + 1);
+    expect(encodedSize(overRevision)).toBe(MAX_SAVED_WORKFLOW_REVISION_BYTES + 1);
+    await expect(createOrRecoverExactSavedWorkflow(dataDir, {
+      expectedMetadata: exactMetadataFor(IDS.two, overRevision),
+      expectedRevision: overRevision,
+    })).rejects.toThrow(/exceeds maximum size/);
+    expect(() => lstatSync(savedWorkflowDir(dataDir, IDS.two))).toThrow(/ENOENT/);
+  });
+});
+
+describe('v3 library-store follow-up: owned crash remnant recovery', () => {
+  it.skipIf(process.platform === 'win32')('cleans byte-identical owned linked and pre-link temps before enforcing nlink=1', async () => {
+    const created = await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: '崩溃恢复',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    });
+    const expected = buildCanonicalRevision(IDS.one, 2, '2026-08-01T01:00:00.000Z', 'v2', 'run-2');
+    const target = savedWorkflowRevisionPath(dataDir, IDS.one, expected.revisionId);
+    const leftover = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    const preLinkLeftover = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    const encoded = `${canonicalJsonStringify(expected)}\n`;
+    writeFileSync(leftover, encoded, { mode: 0o600 });
+    chmodSync(leftover, 0o600);
+    linkSync(leftover, target);
+    writeFileSync(preLinkLeftover, encoded, { mode: 0o600 });
+    chmodSync(preLinkLeftover, 0o600);
+    expect(lstatSync(target).nlink).toBe(2);
+    expect(lstatSync(preLinkLeftover).nlink).toBe(1);
+
+    const recovered = await appendSavedWorkflowRevision(dataDir, IDS.one, {
+      actor: OWNER,
+      expectedLatestRevision: created.metadata.latestRevision,
+      revision: revisionDraft('v2', 'run-2'),
+      publish: true,
+      now: new Date('2026-08-01T01:00:00.000Z'),
+    });
+    expect(recovered.revision.revisionId).toBe(expected.revisionId);
+    expect(recovered.metadata.latestRevision).toBe(expected.revisionId);
+    expect(lstatSync(target).nlink).toBe(1);
+    expect(() => lstatSync(leftover)).toThrow(/ENOENT/);
+    expect(() => lstatSync(preLinkLeftover)).toThrow(/ENOENT/);
+    expect(readdirSync(join(savedWorkflowDir(dataDir, IDS.one), 'revisions')).sort())
+      .toEqual([created.revision.revisionId, expected.revisionId].map((id) => `${id}.json`).sort());
+  });
+
+  it.skipIf(process.platform === 'win32')('cleans a validated pre-link temp after a successful install', async () => {
+    const created = await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: 'pre-link 恢复',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    });
+    const expected = buildCanonicalRevision(IDS.one, 2, '2026-08-01T01:00:00.000Z', 'v2', 'run-2');
+    const target = savedWorkflowRevisionPath(dataDir, IDS.one, expected.revisionId);
+    const preLinkLeftover = `${target}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(preLinkLeftover, `${canonicalJsonStringify(expected)}\n`, { mode: 0o600 });
+    chmodSync(preLinkLeftover, 0o600);
+    expect(lstatSync(preLinkLeftover).nlink).toBe(1);
+
+    const recovered = await appendSavedWorkflowRevision(dataDir, IDS.one, {
+      actor: OWNER,
+      expectedLatestRevision: created.metadata.latestRevision,
+      revision: revisionDraft('v2', 'run-2'),
+      publish: true,
+      now: new Date('2026-08-01T01:00:00.000Z'),
+    });
+    expect(recovered.metadata.latestRevision).toBe(expected.revisionId);
+    expect(() => lstatSync(preLinkLeftover)).toThrow(/ENOENT/);
+    expect(lstatSync(target).nlink).toBe(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('cleans truncated private pre-link temps with and without a linked target', async () => {
+    const created = await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: '半写恢复',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    });
+    const originRevision = JSON.parse(readFileSync(
+      savedWorkflowRevisionPath(dataDir, IDS.one, created.revision.revisionId),
+      'utf8',
+    )) as StoredSavedWorkflowRevision;
+
+    const v2 = buildCanonicalRevision(IDS.one, 2, '2026-08-01T01:00:00.000Z', 'v2', 'run-2');
+    const v2Target = savedWorkflowRevisionPath(dataDir, IDS.one, v2.revisionId);
+    const v2Encoded = `${canonicalJsonStringify(v2)}\n`;
+    const v2Partial = `${v2Target}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(v2Partial, v2Encoded.slice(0, Math.floor(v2Encoded.length / 2)), { mode: 0o600 });
+    chmodSync(v2Partial, 0o600);
+    const v2Recovered = await appendSavedWorkflowRevision(dataDir, IDS.one, {
+      actor: OWNER,
+      expectedLatestRevision: created.metadata.latestRevision,
+      revision: revisionDraft('v2', 'run-2'),
+      publish: true,
+      now: new Date('2026-08-01T01:00:00.000Z'),
+    });
+    expect(v2Recovered.metadata.latestRevision).toBe(v2.revisionId);
+    expect(() => lstatSync(v2Partial)).toThrow(/ENOENT/);
+    expect(lstatSync(v2Target).nlink).toBe(1);
+
+    const v3 = buildCanonicalRevision(IDS.one, 3, '2026-08-01T02:00:00.000Z', 'v3', 'run-3');
+    const v3Target = savedWorkflowRevisionPath(dataDir, IDS.one, v3.revisionId);
+    const v3Encoded = `${canonicalJsonStringify(v3)}\n`;
+    const v3Linked = `${v3Target}.${process.pid}.${randomUUID()}.tmp`;
+    const v3Partial = `${v3Target}.${process.pid}.${randomUUID()}.tmp`;
+    writeFileSync(v3Linked, v3Encoded, { mode: 0o600 });
+    chmodSync(v3Linked, 0o600);
+    linkSync(v3Linked, v3Target);
+    writeFileSync(v3Partial, v3Encoded.slice(0, Math.floor(v3Encoded.length / 2)), { mode: 0o600 });
+    chmodSync(v3Partial, 0o600);
+    expect(lstatSync(v3Target).nlink).toBe(2);
+    const v3Recovered = await appendSavedWorkflowRevision(dataDir, IDS.one, {
+      actor: OWNER,
+      expectedLatestRevision: v2.revisionId,
+      revision: revisionDraft('v3', 'run-3'),
+      publish: true,
+      now: new Date('2026-08-01T02:00:00.000Z'),
+    });
+    expect(v3Recovered.metadata.latestRevision).toBe(v3.revisionId);
+    expect(() => lstatSync(v3Linked)).toThrow(/ENOENT/);
+    expect(() => lstatSync(v3Partial)).toThrow(/ENOENT/);
+    expect(lstatSync(v3Target).nlink).toBe(1);
+    await expect(verifyExactSavedWorkflowOrigin(dataDir, {
+      expectedMetadata: created.metadata,
+      expectedRevision: originRevision,
+      createIfMissing: false,
+    })).resolves.toMatchObject({ metadata: { latestRevision: v3.revisionId } });
+  });
+
+  it.skipIf(process.platform === 'win32')('rejects a foreign hardlink added after successful link without advancing metadata', async () => {
+    const created = await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: 'link 后硬链',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    });
+    const expected = buildCanonicalRevision(IDS.one, 2, '2026-08-01T01:00:00.000Z', 'v2', 'run-2');
+    const target = savedWorkflowRevisionPath(dataDir, IDS.one, expected.revisionId);
+    const outsideAlias = join(outsideDir, 'foreign-alias.json');
+    const originalLink = fsPromises.link.bind(fsPromises);
+    let injected = false;
+    vi.spyOn(fsPromises, 'link').mockImplementation(async (existing: any, newPath: any) => {
+      const result = await originalLink(existing, newPath);
+      if (!injected && String(newPath).endsWith(`${expected.revisionId}.json`)) {
+        injected = true;
+        linkSync(target, outsideAlias);
+      }
+      return result;
+    });
+
+    await expect(appendSavedWorkflowRevision(dataDir, IDS.one, {
+      actor: OWNER,
+      expectedLatestRevision: created.metadata.latestRevision,
+      revision: revisionDraft('v2', 'run-2'),
+      publish: true,
+      now: new Date('2026-08-01T01:00:00.000Z'),
+    })).rejects.toBeInstanceOf(SavedWorkflowConflictError);
+    expect(injected).toBe(true);
+    expect(lstatSync(target).nlink).toBe(2);
+    expect(lstatSync(outsideAlias).ino).toBe(lstatSync(target).ino);
+    expect((await readSavedWorkflowMetadata(dataDir, IDS.one)).latestRevision)
+      .toBe(created.metadata.latestRevision);
+  });
+
+  it.skipIf(process.platform === 'win32')('fails a temp unlink error and recovers it on the next deterministic retry', async () => {
+    const created = await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: 'unlink 失败恢复',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    });
+    const expected = buildCanonicalRevision(IDS.one, 2, '2026-08-01T01:00:00.000Z', 'v2', 'run-2');
+    const target = savedWorkflowRevisionPath(dataDir, IDS.one, expected.revisionId);
+    const originalUnlink = fsPromises.unlink.bind(fsPromises);
+    let failOnce = true;
+    vi.spyOn(fsPromises, 'unlink').mockImplementation(async (path: any) => {
+      if (failOnce && String(path).endsWith('.tmp')) {
+        failOnce = false;
+        const error = new Error('injected unlink EIO') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      }
+      return (originalUnlink as any)(path);
+    });
+    const input = {
+      actor: OWNER,
+      expectedLatestRevision: created.metadata.latestRevision,
+      revision: revisionDraft('v2', 'run-2'),
+      publish: true,
+      now: new Date('2026-08-01T01:00:00.000Z'),
+    };
+    await expect(appendSavedWorkflowRevision(dataDir, IDS.one, input))
+      .rejects.toThrow(/injected unlink EIO/);
+    expect(lstatSync(target).nlink).toBe(2);
+    expect((await readSavedWorkflowMetadata(dataDir, IDS.one)).latestRevision)
+      .toBe(created.metadata.latestRevision);
+
+    const recovered = await appendSavedWorkflowRevision(dataDir, IDS.one, input);
+    expect(recovered.metadata.latestRevision).toBe(expected.revisionId);
+    expect(lstatSync(target).nlink).toBe(1);
+  });
+});
+
+describe('v3 library-store follow-up: JSON data and dirent compatibility', () => {
+  it('preserves constructor/prototype/__proto__ inside ordinary JSON defaults without polluting globals', async () => {
+    const defaultValue = JSON.parse(`{
+      "constructor": {"nested": "ordinary"},
+      "prototype": {"nested": "ordinary"},
+      "__proto__": {"nested": "ordinary"},
+      "safe": 1
+    }`);
+    const revision = revisionDraft('json-default');
+    revision.inputs = { config: { type: 'object', default: defaultValue } };
+    const created = await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: '历史 JSON 默认值',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision,
+      now: new Date(EXACT_TIME),
+    });
+    const loaded = await readSavedWorkflowRevision(dataDir, IDS.one, created.revision.revisionId);
+    const storedDefault = loaded.payload.inputs.config.default as Record<string, unknown>;
+    for (const key of ['constructor', 'prototype', '__proto__']) {
+      expect(Object.hasOwn(storedDefault, key)).toBe(true);
+    }
+    expect(storedDefault.safe).toBe(1);
+    expect(({} as Record<string, unknown>).nested).toBeUndefined();
+    const canonical = buildSavedWorkflowRevision(loaded.payload);
+    expect(canonical.revisionId).toBe(created.revision.revisionId);
+    expect(readFileSync(savedWorkflowRevisionPath(dataDir, IDS.one, created.revision.revisionId), 'utf8'))
+      .toBe(`${canonicalJsonStringify(canonical)}\n`);
+  });
+
+  it('falls back to managed-path lstat checks for unknown dirent types', async () => {
+    const created = await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: 'unknown dirent',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    });
+    const realReaddir = fsPromises.readdir.bind(fsPromises);
+    vi.spyOn(fsPromises, 'readdir').mockImplementation(async (path: any, options?: any) => {
+      const entries = await (realReaddir as any)(path, options);
+      if (!options?.withFileTypes) return entries;
+      return entries.map((entry: any) => ({
+        name: entry.name,
+        isSymbolicLink: () => false,
+        isDirectory: () => false,
+        isFile: () => false,
+      }));
+    });
+
+    const listed = await listSavedWorkflows(dataDir, { actor: OWNER });
+    expect(listed.entries.map((entry) => entry.workflowId)).toEqual([IDS.one]);
+    expect(listed.invalid).toEqual([]);
+    const catalog = await listSavedWorkflowCatalog(dataDir);
+    expect(catalog.entries.map((entry) => entry.workflowId)).toEqual([IDS.one]);
+    expect(catalog.invalid).toEqual([]);
+    const revisions = await listSavedWorkflowRevisions(dataDir, IDS.one);
+    expect(revisions.map((entry) => entry.revisionId)).toEqual([created.revision.revisionId]);
+    expect((await readSavedWorkflowMetadata(dataDir, IDS.one)).workflowId).toBe(IDS.one);
+  });
+});
+
+describe('v3 library-store follow-up: P3 validation edges', () => {
+  it('rejects unsafe exact humanVersion before creating the final directory', async () => {
+    const revision = buildCanonicalRevision(
+      IDS.one,
+      Number.MAX_SAFE_INTEGER + 1,
+      EXACT_TIME,
+      'unsafe-version',
+    );
+    await expect(createOrRecoverExactSavedWorkflow(dataDir, {
+      expectedMetadata: exactMetadataFor(IDS.one, revision),
+      expectedRevision: revision,
+    })).rejects.toThrow(/safe integer range/);
+    expect(() => lstatSync(savedWorkflowDir(dataDir, IDS.one))).toThrow(/ENOENT/);
+  });
+
+  it('maps a workflow directory disappearing before final realpath to typed not-found', async () => {
+    await createSavedWorkflow(dataDir, {
+      workflowId: IDS.one,
+      displayName: 'realpath race',
+      owner: OWNER,
+      scope: { kind: 'global' },
+      revision: revisionDraft('v1'),
+      now: new Date(EXACT_TIME),
+    });
+    const workflowDir = savedWorkflowDir(dataDir, IDS.one);
+    const originalRealpath = fsPromises.realpath.bind(fsPromises);
+    let removed = false;
+    vi.spyOn(fsPromises, 'realpath').mockImplementation(async (path: any) => {
+      if (!removed && String(path) === workflowDir) {
+        removed = true;
+        rmSync(workflowDir, { recursive: true, force: true });
+      }
+      return (originalRealpath as any)(path);
+    });
+    await expect(readSavedWorkflowMetadata(dataDir, IDS.one))
+      .rejects.toBeInstanceOf(SavedWorkflowNotFoundError);
+    expect(removed).toBe(true);
   });
 });
