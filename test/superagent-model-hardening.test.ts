@@ -159,6 +159,11 @@ describe('路由面判定 ID 归一化与 chatType 严格边界', () => {
     expect(isGlobalRouterSurface(allChatsCfg, 'oc_global', undefined, { isOwner: true })).toBe(false);
     expect(isGlobalRouterSurface(allChatsCfg, 'oc_any', 'channel' as unknown as 'group', { isOwner: true })).toBe(false);
 
+    // 私聊面也要求非空 chatId，缺失/纯空白不得作为全局入口面放行。
+    expect(isGlobalRouterSurface(allChatsCfg, '', 'p2p', { isOwner: true })).toBe(false);
+    expect(isGlobalRouterSurface(allChatsCfg, '   ', 'p2p', { isOwner: true })).toBe(false);
+    expect(isGlobalRouterSurface(allChatsCfg, undefined, 'p2p', { isOwner: true })).toBe(false);
+
     expect(isExternalAllChatsGroup(allChatsCfg, 'oc_ext', undefined)).toBe(false);
     expect(isExternalAllChatsGroup(allChatsCfg, 'oc_ext', 'p2p')).toBe(false);
     expect(isExternalAllChatsGroup(allChatsCfg, 'oc_ext', 'unknown' as unknown as 'group')).toBe(false);
@@ -238,6 +243,26 @@ describe('truncateMarkdown 防 O(N²) DoS、围栏精确闭合与 HTML 块回退
     expect(listOut.endsWith('  ```\n\n…')).toBe(true);
     expect(isTrailingEllipsisParagraph(mdHtml, listOut)).toBe(true);
     expect(isTrailingEllipsisParagraph(mdDefault, listOut)).toBe(true);
+  });
+
+  it('Tab 分隔的列表标记按 CommonMark 四列 Tab stop 计算闭合缩进，正文不塌缩', () => {
+    // `-`/`1.` 后用 Tab 时内容列在第 4 列，闭合围栏需 4 空格缩进；旧实现固定按
+    // 2/3 空格生成闭合符，解析器不承认，保守回退把整段正文丢弃成 `\n\n…`。
+    const cases = [
+      '-\t```ts\n    ',
+      '1.\t```ts\n    ',
+      '> -\t```ts\n>     ',
+    ];
+    for (const prefix of cases) {
+      const src = `${prefix}${'x'.repeat(18_000)}`;
+      const out = truncateMarkdown(src, 12_000);
+
+      expect(out.length).toBeLessThanOrEqual(12_000);
+      expect(out.length).toBeGreaterThan(10_000);
+      expect(out).toContain('x'.repeat(50));
+      expect(isTrailingEllipsisParagraph(mdHtml, out)).toBe(true);
+      expect(isTrailingEllipsisParagraph(mdDefault, out)).toBe(true);
+    }
   });
 
   it('未闭合 HTML 块（<!-- / <pre> 及列表内嵌套）一步回退，不阻塞事件循环、不吞噬省略号且完整保留块前正文', () => {

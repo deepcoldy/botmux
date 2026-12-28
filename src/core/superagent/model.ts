@@ -339,6 +339,8 @@ export function isTicketBoundToWorker(
 }
 
 const MAX_SAFE_TICKET_SEQ_DIGITS = 16;
+/** 建单/寻址共享的工单序号安全上限（SQLite INTEGER 经 JS Number 读取）。 */
+export const MAX_SAFE_TICKET_SEQ = Number.MAX_SAFE_INTEGER;
 
 function parseSafeTicketSeq(digits: string | undefined): string | null {
   if (typeof digits !== 'string' || digits.length === 0 || digits.length > MAX_SAFE_TICKET_SEQ_DIGITS) {
@@ -428,6 +430,7 @@ export function isGlobalRouterSurface(
     return false;
   }
   if (chatType === 'p2p') {
+    if (!normalizedChatId) return false;
     if (config.includeDm === false) return false;
     // 默认白名单 bot 的私聊只可能来自 allowedUsers/授权者；一旦私聊对所有人开放
     // （p2pOpen / 无白名单 open），就必须确认是已认证 Owner/管理员。
@@ -898,49 +901,74 @@ const MAX_SANE_FENCE_MARKER = 10_000;
 /**
  * 解析开围栏行，提取围栏标记与可直接用于闭合行的前导缩进/容器前缀：
  * - 支持顶层缩进（`   ```ts`）
- * - 支持引用前缀（`> ```ts`）与列表项首行（`- ```ts`、`1. ```ts`）
- *   其中列表标记会被等宽空格替换，引用标记保留。
+ * - 支持引用前缀（`> ```ts`）与列表项首行（`- ```ts`、`1. ```ts`，含 Tab 分隔）
+ * - 列表标记被等宽空格替换；Tab 按 CommonMark 四列 Tab stop 展开为空格；
+ *   引用前缀先剥离再按引用内容列计算，避免 `> -\t` 这类结构算错缩进导致闭合不被承认。
  */
 function parseFenceOpenLine(line: string): { closePrefix: string; marker: string } | null {
+  // 第一阶段：消费前导空白与引用前缀（`>` 链），quotePrefix 用空格/`>` 原样重建。
   let pos = 0;
-  let closePrefix = '';
+  let col = 0;
+  let quotePrefix = '';
+  const advanceAbsolute = (ch: string): void => {
+    pos += 1;
+    col = ch === '\t' ? (Math.floor(col / 4) + 1) * 4 : col + 1;
+  };
+  while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) {
+    const startCol = col;
+    advanceAbsolute(line[pos]!);
+    quotePrefix += ' '.repeat(col - startCol);
+  }
+  while (line[pos] === '>') {
+    quotePrefix += '>';
+    pos += 1;
+    col += 1;
+    // CommonMark 引用标记后最多跟一个空格；保留为单个空格前缀。
+    if (line[pos] === ' ') {
+      quotePrefix += ' ';
+      pos += 1;
+      col += 1;
+    }
+  }
+
+  // 第二阶段：引用内容列从 0 重新计算（Tab stop 相对剥离引用前缀后的内容）。
+  let contentCol = 0;
+  const advanceContent = (ch: string): void => {
+    pos += 1;
+    contentCol = ch === '\t' ? (Math.floor(contentCol / 4) + 1) * 4 : contentCol + 1;
+  };
+  let indentPrefix = '';
   while (pos < line.length) {
-    const wsStart = pos;
-    while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) pos += 1;
-    const ws = line.slice(wsStart, pos);
+    const wsStartCol = contentCol;
+    while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) {
+      advanceContent(line[pos]!);
+    }
+    indentPrefix += ' '.repeat(contentCol - wsStartCol);
 
     if (line[pos] === '`' || line[pos] === '~') {
       const ch = line[pos]!;
       let end = pos;
       while (end < line.length && line[end] === ch) end += 1;
       if (end - pos >= 3) {
-        return { closePrefix: closePrefix + ws, marker: line.slice(pos, end) };
+        return { closePrefix: quotePrefix + indentPrefix, marker: line.slice(pos, end) };
       }
       return null;
     }
 
-    if (line[pos] === '>') {
-      pos += 1;
-      let after = '';
-      if (line[pos] === ' ') {
-        pos += 1;
-        after = ' ';
-      }
-      closePrefix += `${ws}>${after}`;
-      continue;
-    }
-
-    if ((line[pos] === '-' || line[pos] === '+' || line[pos] === '*') && (line[pos + 1] === ' ' || line[pos + 1] === '\t')) {
-      closePrefix += `${ws}  `;
-      pos += 2;
+    const markerStartCol = contentCol;
+    if ((line[pos] === '-' || line[pos] === '+' || line[pos] === '*')
+      && (line[pos + 1] === ' ' || line[pos + 1] === '\t')) {
+      advanceContent(line[pos]!); // 列表标记字符
+      advanceContent(line[pos]!); // 分隔空白（空格/Tab），Tab 按列展开
+      indentPrefix += ' '.repeat(contentCol - markerStartCol);
       continue;
     }
 
     const olMatch = /^([0-9]{1,9}[.)])([ \t])/.exec(line.slice(pos));
     if (olMatch) {
-      const consumed = olMatch[0]!.length;
-      closePrefix += `${ws}${' '.repeat(consumed)}`;
-      pos += consumed;
+      const consumed = olMatch[0]!;
+      for (const ch of consumed) advanceContent(ch);
+      indentPrefix += ' '.repeat(contentCol - markerStartCol);
       continue;
     }
 
