@@ -729,3 +729,86 @@ describe('BackgroundTurnAuthorityHold — wake bounds, WAKE_PENDING recovery & L
     ]);
   });
 });
+
+describe('BackgroundTurnAuthorityHold — mixed terminal/non-terminal multi-block settlement', () => {
+  it('settles terminal blocks of a mixed-status delivered wake with wakes=false and keeps the live task owned', () => {
+    const { hold, pairer } = setupHeldTurn('om_mixed_user', ['b1', 'b2']);
+    const content = [
+      { type: 'text', text: noticeXml('b1', 'completed') },
+      { type: 'text', text: noticeXml('b2', 'running') },
+    ];
+    expect(applyClaudeTranscriptEventToAuthorityHold(
+      hold, systemUserNotice(content, T0 + 400), pairer, T0 + 400,
+    )).toEqual({ action: 'entered_wake_active', turn: { turnId: 'om_mixed_user' } });
+
+    // Wake ends while b2 is still live -> back to idle hold, b1 must have been settled.
+    expect(applyClaudeTranscriptEventToAuthorityHold(
+      hold, turnDuration(T0 + 600), pairer, T0 + 600,
+    )).toEqual({ action: 'entered_idle_hold', turn: { turnId: 'om_mixed_user' } });
+
+    // Stopping the remaining live task must release immediately: b1 was already
+    // removed, so the owned set drains; a missing settlement would leave b1 stuck.
+    expect(applyClaudeTranscriptEventToAuthorityHold(
+      hold, taskStopEvent('b2', T0 + 700), pairer, T0 + 700,
+    )).toEqual({
+      action: 'revoke',
+      turn: { turnId: 'om_mixed_user' },
+      reason: 'all_tasks_settled',
+    });
+  });
+
+  it('settles terminal blocks of a mixed-status absorbed notice while HELD without adding pending wakes', () => {
+    const { hold, pairer } = setupHeldTurn('om_mixed_att', ['b1', 'b2']);
+    const content = [
+      { type: 'text', text: noticeXml('b1', 'killed') },
+      { type: 'text', text: noticeXml('b2', 'running') },
+    ];
+    expect(applyClaudeTranscriptEventToAuthorityHold(
+      hold, systemAttachmentNotice(content, T0 + 400), pairer, T0 + 400,
+    )).toEqual({ action: 'none' });
+    expect(hold.phase()).toBe('HELD_WAITING_BG');
+
+    // The killed block settles with wakes=false, so no pending wake is created;
+    // stopping b2 drains the owned set and releases.
+    expect(applyClaudeTranscriptEventToAuthorityHold(
+      hold, taskStopEvent('b2', T0 + 500), pairer, T0 + 500,
+    )).toEqual({
+      action: 'revoke',
+      turn: { turnId: 'om_mixed_att' },
+      reason: 'all_tasks_settled',
+    });
+  });
+
+  it('summarizes differing block statuses without hiding any task id or terminal completeness', () => {
+    const completedFailed = extractTaskNotificationMeta(
+      `${noticeXml('a', 'completed')}\n${noticeXml('b', 'failed')}`,
+    );
+    expect(completedFailed.taskIds).toEqual(['a', 'b']);
+    expect(completedFailed.hasTerminalStatus).toBe(true);
+    expect(completedFailed.status).toBe('completed');
+
+    const killedCompleted = extractTaskNotificationMeta(
+      `${noticeXml('a', 'killed')}\n${noticeXml('b', 'completed')}`,
+    );
+    expect(killedCompleted.taskIds).toEqual(['a', 'b']);
+    expect(killedCompleted.hasTerminalStatus).toBe(true);
+    expect(killedCompleted.status).toBeUndefined();
+  });
+
+  it('falls back to the default TTL when maxHoldDurationMs is non-finite', () => {
+    const hold = new BackgroundTurnAuthorityHold({ maxHoldDurationMs: Number.NaN });
+    const pairer = new LegacyAgentAckPairer();
+    hold.reset(T0);
+    startHumanTurn(hold, 'om_nan_ttl');
+    applyClaudeTranscriptEventToAuthorityHold(hold, launchBash('b1', T0 + 100), pairer, T0 + 100);
+    applyClaudeTranscriptEventToAuthorityHold(hold, turnDuration(T0 + 200), pairer, T0 + 200);
+    expect(hold.phase()).toBe('HELD_WAITING_BG');
+
+    expect(hold.onTick(T0 + 200 + 30 * 60 * 1000 - 1).action).toBe('none');
+    expect(hold.onTick(T0 + 200 + 30 * 60 * 1000)).toEqual({
+      action: 'revoke',
+      turn: { turnId: 'om_nan_ttl' },
+      reason: 'hold_ttl_exceeded',
+    });
+  });
+});
