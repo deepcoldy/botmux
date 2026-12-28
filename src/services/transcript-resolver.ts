@@ -870,10 +870,14 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
         const mappedSid = q.cliSessionId
           ? undefined
           : traeHome
-            ? findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite'), lookupOpts)
+            ? (lookupOpts
+              ? findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite'), lookupOpts)
+              : findTraexSessionIdByBotmuxSessionId(q.sessionId, join(traeHome, 'cli', 'state_5.sqlite')))
             : findTraexSessionIdByBotmuxSessionId(q.sessionId);
         const traexSid = q.cliSessionId || mappedSid || q.sessionId;
-        const rollout = findTraexRolloutBySessionId(traexSid, traeHome, lookupOpts);
+        const rollout = lookupOpts
+          ? findTraexRolloutBySessionId(traexSid, traeHome, lookupOpts)
+          : findTraexRolloutBySessionId(traexSid, traeHome);
         return traeHome ? rollout ?? null : foundWrap(rollout, v);
       }, { retryMiss: q.fresh, refreshHit: q.fresh });
       return withWritableRoot(path, 'traex', noFollowRoot);
