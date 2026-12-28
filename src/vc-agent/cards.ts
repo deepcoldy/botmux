@@ -170,8 +170,9 @@ function stripUnsafeControls(text: string, opts?: { singleLine?: boolean }): str
 
 function defangUrls(text: string): string {
   return text
-    .replace(/\b(https?|lark|feishu|ftp|ftps|ws|wss|file|mailto|tel|ssh|git):\/\//gi, '$1[:]//')
-    .replace(/\b(javascript|vbscript|data|file|blob|about):/gi, '$1[:]');
+    .replace(/\b(https?|lark|feishu|ftp|ftps|ws|wss|file|ssh|git):\/\//gi, '$1[:]//')
+    // mailto:/tel: 等无 "//" 的协议必须放在无斜杠分支，否则上一条永远匹配不到。
+    .replace(/\b(javascript|vbscript|data|file|blob|about|mailto|tel):/gi, '$1[:]');
 }
 
 function escapeMdLineBlocks(text: string): string {
@@ -1057,11 +1058,15 @@ function consumerSyncIntervalLabel(ms: unknown): string {
 
 const CONSUMER_SYNC_INTERVAL_INPUT_NAME = 'vc_meeting_custom_interval_seconds';
 const CONSUMER_ACTIVATION_CONTEXT_INPUT_NAME = 'vc_meeting_activation_context';
+// 与 daemon 的自定义间隔服务端校验（10-3600 秒）保持一致；卡片展示允许更宽的
+// 已配置值，但不能把服务端会拒绝的值预填进自定义输入，否则点「确认」会被拦下。
+const MIN_CUSTOM_SYNC_INTERVAL_MS = 10_000;
 
 function consumerSyncIntervalCustomDefault(ms: unknown): string {
   const normalized = normalizeSyncIntervalMs(ms);
   if (normalized === undefined) return '';
   if (PRESET_SYNC_INTERVAL_MS.has(normalized)) return '';
+  if (normalized < MIN_CUSTOM_SYNC_INTERVAL_MS) return '';
   return String(Math.round(normalized / 1000));
 }
 

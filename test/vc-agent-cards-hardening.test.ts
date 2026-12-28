@@ -59,7 +59,7 @@ describe('VC Agent card hardening: Markdown, URL, inline code, and control isola
       requestId: 'req_1',
       nonce: 'nonce_1',
       agentLabel: 'meeting-notes-bot',
-      content: 'Visit http://phish.test or feishu://open/x or javascript:alert(1) or data:text/html,hi or file:///etc/passwd',
+      content: 'Visit http://phish.test or feishu://open/x or javascript:alert(1) or data:text/html,hi or file:///etc/passwd or mailto:victim@example.com or tel:+1234567890',
       reason: 'hub removal rejected: boom and chat:missing:r1',
     });
     const card = JSON.parse(raw);
@@ -80,6 +80,10 @@ describe('VC Agent card hardening: Markdown, URL, inline code, and control isola
     expect(md).toContain('javascript[:]alert\\(1\\)');
     expect(md).toContain('data[:]text/html,hi');
     expect(md).toContain('file[:]///etc/passwd');
+    expect(md).toContain('mailto[:]victim@example.com');
+    expect(md).toContain('tel[:]+1234567890');
+    expect(md).not.toContain('mailto:victim@example.com');
+    expect(md).not.toContain('tel:+1234567890');
 
     // Normal colon phrases & mid-word hyphens stay intact
     expect(md).toContain('hub removal rejected: boom');
@@ -673,5 +677,34 @@ describe('VC Agent card hardening: dirty-data resilience, deduplication, and syn
     expect(allMarkdownText(customCard)).toContain('**同步间隔**：45 秒（待确认）');
     expect(collectElementsByTag(customCard, 'select_static')[1].initial_option).toBeUndefined();
     expect(collectElementsByTag(customCard, 'input')[0].default_value).toBe('45');
+  });
+
+  it('keeps sub-10s committed config visible but does not prefill a server-rejected custom value', () => {
+    // flushIntervalMs (bots.json) accepts any positive integer; the card status
+    // line may still show the real interval, but the custom input must only
+    // prefill values the daemon accepts (10-3600 seconds), otherwise submitting
+    // the untouched form would be rejected and block confirmation.
+    const lowConfigCard = JSON.parse(buildVcMeetingConsumerCard({
+      status: 'pending',
+      meeting: { id: 'm1' },
+      nonce: 'n1',
+      candidates: [{ larkAppId: 'cli_a', label: 'A' }],
+      defaultMode: 'listenOnly',
+      syncIntervalMs: 5_000,
+    }));
+    expect(allMarkdownText(lowConfigCard)).toContain('**同步间隔**：5 秒');
+    expect(collectElementsByTag(lowConfigCard, 'select_static')[1].initial_option).toBeUndefined();
+    expect(collectElementsByTag(lowConfigCard, 'input')[0].default_value).toBe('');
+
+    const tenSecondCard = JSON.parse(buildVcMeetingConsumerCard({
+      status: 'pending',
+      meeting: { id: 'm1' },
+      nonce: 'n1',
+      candidates: [{ larkAppId: 'cli_a', label: 'A' }],
+      defaultMode: 'listenOnly',
+      syncIntervalMs: 10_000,
+    }));
+    expect(allMarkdownText(tenSecondCard)).toContain('**同步间隔**：10 秒');
+    expect(collectElementsByTag(tenSecondCard, 'input')[0].default_value).toBe('10');
   });
 });
