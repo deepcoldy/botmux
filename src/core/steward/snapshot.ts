@@ -91,6 +91,8 @@ export interface StewardSnapshotSession {
   turnState: string;
   lastActivityAt?: number;
   matched?: false;
+  /** The session index was capped, so absence from it does not prove nonexistence. */
+  indexTruncated?: true;
   messagePreview?: StewardSnapshotMessagePreview;
   messagePreviewOmitted?: boolean;
   messageError?: string;
@@ -115,6 +117,8 @@ export interface StewardSnapshotItem {
   chatId?: string;
   pendingDecisions: number;
   sessions: StewardSnapshotSession[];
+  /** The session index was capped; this item's chat/thread links may have matches outside it. */
+  sessionIndexTruncated?: boolean;
   prs?: StewardSnapshotPr[];
 }
 
@@ -129,6 +133,8 @@ export interface StewardSnapshotDocument {
   machineId?: string;
   partial?: boolean;
   degraded?: string;
+  /** True when the session index supplied by the reader was itself capped. */
+  sessionIndexTruncated?: boolean;
   overview: StewardSnapshotOverview;
   items: StewardSnapshotItem[];
   truncated: {
@@ -136,6 +142,8 @@ export interface StewardSnapshotDocument {
     sessions: number;
     messagePreviews: number;
     prLookups: number;
+    /** Items whose chat/thread/session links may be incomplete because the index was capped. */
+    sessionIndexItems: number;
   };
 }
 
@@ -144,6 +152,8 @@ export interface StewardSnapshotSessionsResult {
   partial?: boolean;
   degraded?: string;
   sessions: readonly StewardSessionSummary[];
+  /** The reader capped the session list; absence of a linked session is not proof it is gone. */
+  truncated?: boolean;
 }
 
 export interface StewardSnapshotMessagesResult {
@@ -345,6 +355,7 @@ export async function buildStewardSnapshot(
   const filtered = open.filter(item => request.view === 'all' || item.state === request.view);
   const sessionResult = await withinReadBudget(() => io.sessions(request.allMachines));
   const allSessions = sessionResult.sessions;
+  const indexTruncated = sessionResult.truncated === true;
   const bySessionId = new Map<string, StewardSessionSummary[]>();
   const byChatId = new Map<string, StewardSessionSummary[]>();
   const byThread = new Map<string, StewardSessionSummary[]>();
@@ -365,15 +376,26 @@ export async function buildStewardSnapshot(
       const projected = projectSession(session);
       matchesByKey.set(sessionKey(projected), projected);
     };
+    let hasSessionLink = false;
     for (const link of item.links) {
       if (link.kind === 'session') {
+        hasSessionLink = true;
         const hits = bySessionId.get(link.ref) ?? [];
         if (!hits.length) {
-          matchesByKey.set(`\0${link.ref}`, { sessionId: link.ref, turnState: 'not_found', matched: false });
+          // A capped index cannot distinguish "deleted" from "outside the window".
+          // Never assert not_found in that case; keep the link visible as unresolved.
+          matchesByKey.set(`\0${link.ref}`, {
+            sessionId: link.ref,
+            turnState: indexTruncated ? 'unknown' : 'not_found',
+            matched: false,
+            ...(indexTruncated ? { indexTruncated: true as const } : {}),
+          });
         } else for (const hit of hits) add(hit);
       } else if (link.kind === 'chat') {
+        hasSessionLink = true;
         for (const session of byChatId.get(link.ref) ?? []) add(session);
       } else if (link.kind === 'thread') {
+        hasSessionLink = true;
         const [chatId, threadId] = link.ref.split('/');
         for (const session of byThread.get(`${chatId}\0${threadId}`) ?? []) add(session);
       }
@@ -393,6 +415,7 @@ export async function buildStewardSnapshot(
       ...(() => { const chat = effectivePrimaryChat(item.links, item.primaryChat); return chat ? { chatId: chat.ref } : {}; })(),
       pendingDecisions: item.pendingDecisions,
       sessions: [],
+      ...(indexTruncated && hasSessionLink ? { sessionIndexTruncated: true } : {}),
     };
     return {
       output,
@@ -408,11 +431,15 @@ export async function buildStewardSnapshot(
     sessions: 0,
     messagePreviews: 0,
     prLookups: 0,
+    sessionIndexItems: 0,
   };
   for (const entry of selected) {
     entry.output.sessions = entry.matches.slice(0, STEWARD_SNAPSHOT_MAX_SESSIONS_PER_ITEM);
     truncated.sessions += Math.max(0, entry.matches.length - entry.output.sessions.length);
   }
+  truncated.sessionIndexItems = indexTruncated
+    ? selected.filter(entry => entry.output.sessionIndexTruncated === true).length
+    : 0;
 
   const prRefs = [...new Set(selected.flatMap(entry => entry.prRefs))];
   const queriedPrRefs = prRefs.slice(0, STEWARD_SNAPSHOT_MAX_PR_READS);
@@ -491,6 +518,7 @@ export async function buildStewardSnapshot(
     ...(sessionResult.machineId ? { machineId: sessionResult.machineId } : {}),
     ...(sessionResult.partial === true ? { partial: true } : {}),
     ...(sessionResult.degraded ? { degraded: sessionResult.degraded } : {}),
+    ...(indexTruncated ? { sessionIndexTruncated: true } : {}),
     overview,
     items: selected.map(entry => entry.output),
     truncated,
@@ -540,18 +568,21 @@ export function formatStewardSnapshot(document: StewardSnapshotDocument): string
         oneLine(session.turnState),
         session.machineId ? `machine=${oneLine(session.machineId)}` : '',
         session.lastActivityAt !== undefined ? `last=${iso(session.lastActivityAt)}` : '',
-        session.matched === false ? '未匹配到实时会话' : '',
+        session.matched === false
+          ? (session.indexTruncated ? '会话索引不完整，未确认该会话是否仍存在' : '未匹配到实时会话')
+          : '',
         session.messagePreviewOmitted ? '预览因上限省略' : '',
         session.messageError ? `消息读取失败=${session.messageError}` : '',
       ].filter(Boolean);
       lines.push(`  ${identity} ${details.join(' · ')}`);
       if (session.messagePreview) lines.push(`    最新: ${session.messagePreview.text}`);
     }
+    if (item.sessionIndexTruncated) lines.push('  会话索引不完整：关联群/话题可能还有未列出的会话');
     if (item.prs?.length) lines.push(`  PR ${item.prs.map(pr => `${pr.ref}=${pr.state}`).join(' · ')}`);
   }
   const t = document.truncated;
-  if (t.items || t.sessions || t.messagePreviews || t.prLookups) {
-    lines.push(`上限省略: items=${t.items} sessions=${t.sessions} previews=${t.messagePreviews} prLookups=${t.prLookups}`);
+  if (t.items || t.sessions || t.messagePreviews || t.prLookups || t.sessionIndexItems) {
+    lines.push(`上限省略: items=${t.items} sessions=${t.sessions} previews=${t.messagePreviews} prLookups=${t.prLookups} sessionIndexItems=${t.sessionIndexItems}`);
   }
   return `${lines.join('\n')}\n`;
 }

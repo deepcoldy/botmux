@@ -217,6 +217,65 @@ describe('botmux steward snapshot', () => {
     expect(f.readLocalSessionMessages).toHaveBeenCalled();
   });
 
+  it('resolves linked sessions beyond the interactive 500-row page instead of false not_found', async () => {
+    const sessions = Array.from({ length: 500 }, (_, index) =>
+      session(`s_new_${index}`, { chatId: `oc_new_${index}`, lastActivityAt: NOW - index * 60_000 }));
+    const old = session('s_old_working', { chatId: 'oc_old', threadId: 'omt_old', status: 'working', lastActivityAt: NOW - 100 * HOUR });
+    sessions.push(old);
+    const items = [
+      item(1, { links: [{ kind: 'session', ref: 's_old_working' }] }),
+      item(2, { links: [{ kind: 'chat', ref: 'oc_old' }] }),
+      item(3, { links: [{ kind: 'thread', ref: 'oc_old/omt_old' }] }),
+    ];
+    const f = fixture({ items, sessions });
+    const result = await snapshot(f.service, { messagePreviewChars: 0 });
+    expect(result.sessionIndexTruncated).toBeUndefined();
+    expect(result.truncated.sessionIndexItems).toBe(0);
+    expect(result.items.map(row => row.sessions[0]?.sessionId)).toEqual(['s_old_working', 's_old_working', 's_old_working']);
+    expect(result.items.every(row => row.sessions[0]?.turnState === 'working')).toBe(true);
+    expect(result.items.every(row => row.sessionIndexTruncated === undefined)).toBe(true);
+  });
+
+  it('resolves linked sessions beyond the page across machines', async () => {
+    const remoteSessions = Array.from({ length: 500 }, (_, index) =>
+      session(`r_new_${index}`, { chatId: `oc_rnew_${index}`, lastActivityAt: NOW - index * 60_000 }));
+    const old = session('r_old_working', { chatId: 'oc_rold', status: 'working', lastActivityAt: NOW - 100 * HOUR });
+    remoteSessions.push(old);
+    const items = [
+      item(1, { links: [{ kind: 'chat', ref: 'oc_rold' }] }),
+      item(2, { links: [{ kind: 'session', ref: 'r_old_working' }] }),
+    ];
+    const f = fixture({ items, sessions: [] });
+    f.platformSessions.mockResolvedValue({
+      ok: true,
+      value: { machines: [{ machineId: 'machine_remote', online: true, sessions: remoteSessions }] },
+    });
+    const result = await snapshot(f.service, { allMachines: true, messagePreviewChars: 0 });
+    expect(result.items.map(row => row.sessions[0]?.sessionId)).toEqual(['r_old_working', 'r_old_working']);
+    expect(result.items[0]?.sessions[0]?.machineId).toBe('machine_remote');
+    expect(result.sessionIndexTruncated).toBeUndefined();
+  });
+
+  it('marks links unresolved when the session index itself is capped instead of claiming not_found', async () => {
+    const items = [item(1, { links: [
+      { kind: 'session', ref: 's_missing' },
+      { kind: 'chat', ref: 'oc_old' },
+      { kind: 'thread', ref: 'oc_old/omt_old' },
+    ] })];
+    const result = await buildStewardSnapshot(
+      { view: 'all', staleHours: 72, allMachines: false, includePr: false, messagePreviewChars: 0 },
+      { items, pendingDecisions: [] },
+      { sessions: async () => ({ sessions: [], truncated: true }), messages: async () => ({ messages: [] }) },
+      NOW,
+    );
+    expect(result.sessionIndexTruncated).toBe(true);
+    expect(result.truncated.sessionIndexItems).toBe(1);
+    expect(result.items[0]?.sessionIndexTruncated).toBe(true);
+    const placeholder = result.items[0]?.sessions[0];
+    expect(placeholder).toMatchObject({ sessionId: 's_missing', turnState: 'unknown', matched: false, indexTruncated: true });
+    expect(placeholder?.turnState).not.toBe('not_found');
+  });
+
   it('reads a linked remote session through its owning machine, never a local substitute', async () => {
     const remote = session('sess_remote', { botAppId: 'cli_remote', botName: 'Remote', chatId: 'oc_remote', status: 'closed' });
     const f = fixture({ items: [item(1, { links: [{ kind: 'session', ref: 'sess_remote' }] })], sessions: [] });
@@ -272,6 +331,7 @@ describe('botmux steward snapshot', () => {
       sessions: STEWARD_SNAPSHOT_MAX_ITEMS,
       messagePreviews: STEWARD_SNAPSHOT_MAX_ITEMS * STEWARD_SNAPSHOT_MAX_SESSIONS_PER_ITEM - STEWARD_SNAPSHOT_MAX_MESSAGE_READS,
       prLookups: 10,
+      sessionIndexItems: 0,
     });
     expect(result.items.at(-1)?.prs).toEqual([{ ref: `owner/repo#${STEWARD_SNAPSHOT_MAX_ITEMS}`, state: 'not_checked' }]);
     expect(Buffer.byteLength(JSON.stringify(result), 'utf8')).toBeLessThanOrEqual(STEWARD_SNAPSHOT_MAX_BYTES);
