@@ -859,7 +859,9 @@ describe('atomic write mode hardening and cold-provision filename validation', (
         code = (e as NodeJS.ErrnoException).code;
       }
       expect(['ENOTEMPTY', 'EISDIR', 'EEXIST']).toContain(code);
-      // Direct unlink by the known temp name needs only wx, not readdir.
+      // Restore read permission before readdir assertions (the write itself
+      // only needed wx and already cleaned the temp via direct unlink).
+      chmodSync(parent, 0o700);
       expect(readdirSync(parent).filter((n) => n.includes('.tmp-'))).toEqual([]);
     } finally {
       chmodSync(parent, 0o700);
@@ -915,6 +917,32 @@ describe('atomic write mode hardening and cold-provision filename validation', (
     expect(readdirSync(parent)).toEqual([]);
     // The held directory fd cleanup reaches the temp in the moved-aside dir.
     expect(readdirSync(parentMoved)).toEqual([]);
+  });
+
+  it('removes a temp renamed within the same parent after the publish rename fails', () => {
+    const root = makeTempDir();
+    const parent = join(root, 'claude');
+    mkdirSync(parent);
+    const dst = join(parent, '.credentials.json');
+
+    let code: string | undefined;
+    try {
+      writeFileAtomic0600(dst, 'secret-token', {
+        afterTempClosed: () => {
+          // Rename the temp inside the unchanged parent; the later publish
+          // rename then fails ENOENT on the original temp path.
+          const tmpName = readdirSync(parent).find((n) => n.includes('.tmp-'));
+          renameSync(join(parent, tmpName!), join(parent, 'renamed-secret'));
+        },
+      });
+    } catch (e) {
+      code = (e as NodeJS.ErrnoException).code;
+    }
+
+    expect(code).toBe('ENOENT');
+    expect(existsSync(dst)).toBe(false);
+    // Inode scan removes the renamed temp; nothing secret remains.
+    expect(readdirSync(parent)).toEqual([]);
   });
 
   it('does not unlink a foreign file when the swapped parent holds a replaced temp inode', () => {

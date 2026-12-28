@@ -727,26 +727,37 @@ export function writeFileAtomic0600(
     }
     renameSync(tmpPath, path);
   } catch (e) {
-    // Cleanup depends on whether the parent identity is unchanged.
-    let current: Stats | undefined;
+    // Best-effort cleanup: a cleanup failure must never mask the original
+    // write/rename error, so all cleanup is wrapped.
     try {
-      current = assertRealDirectory(parent);
+      let current: Stats | undefined;
+      try {
+        current = assertRealDirectory(parent);
+      } catch {
+        current = undefined;
+      }
+      if (tempStat) {
+        const sameDir = !!current
+          && before.dev === current.dev
+          && before.ino === current.ino;
+        if (sameDir && tmpPath) {
+          // Direct unlink of the known O_EXCL temp path needs only wx, so it
+          // works on a wx-only (0300) dir even when readdir is EACCES. If the
+          // name was replaced by a non-empty directory this may throw; swallow
+          // and fall through to the inode scan.
+          try { rmSync(tmpPath, { force: true }); } catch { /* best effort */ }
+        }
+        // Inode scan removes the file under ANY name in the directories the swap
+        // touches: the original inode via the held fd (renamed-aside dir) and
+        // the current real parent (same-dir rename or replacement dir). It
+        // internally no-ops on an unreadable dir or symlinked parent. An active
+        // writer moving the file to an arbitrary third directory is outside
+        // this contract (needs trusted staging / fd-relative unlinkat).
+        if (parentFd !== undefined) cleanupTempByInode(fdDirectoryPaths(parentFd), tempStat);
+        if (current) cleanupTempByInode([parent], tempStat);
+      }
     } catch {
-      current = undefined;
-    }
-    if (tempStat && current && before.dev === current.dev && before.ino === current.ino && tmpPath) {
-      // Same directory: direct unlink of the known O_EXCL temp path needs only
-      // write+execute, so it also works on a wx-only (0300) directory where
-      // readdir-based scanning would fail with EACCES.
-      rmSync(tmpPath, { force: true });
-    } else if (tempStat) {
-      // Parent was replaced or became a symlink. Scan the original directory
-      // inode via the held fd (renamed-aside dir) and the current real parent
-      // (temp moved/renamed into the replacement). Never traverse a symlink by
-      // path. An active writer moving the file to an arbitrary third directory
-      // is outside this contract (see cleanupTempByInode).
-      if (parentFd !== undefined) cleanupTempByInode(fdDirectoryPaths(parentFd), tempStat);
-      if (current) cleanupTempByInode([parent], tempStat);
+      // Cleanup is best-effort; always rethrow the original error below.
     }
     throw e;
   } finally {
