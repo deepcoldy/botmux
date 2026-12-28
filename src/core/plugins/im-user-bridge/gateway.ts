@@ -1220,7 +1220,18 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       };
     }
 
-    const initialTarget = resolveTarget(pluginId);
+    // The injected resolver is expected to encode every failure as a Result,
+    // but a thrown error must still produce a pre-provider failure outcome
+    // (providerAttempted:false) instead of escaping send as an unknown error.
+    const resolveSendTarget = (): PluginLoopbackTargetResult => {
+      try {
+        return resolveTarget(pluginId);
+      } catch {
+        return { ok: false, status: 503, error: 'plugin_service_unavailable' };
+      }
+    };
+
+    const initialTarget = resolveSendTarget();
     if (!initialTarget.ok) {
       return {
         ok: false,
@@ -1228,6 +1239,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
         code: initialTarget.error,
         message: '用户身份桥接服务不可用',
         pluginId,
+        providerAttempted: false,
       };
     }
 
@@ -1264,7 +1276,7 @@ export function createImUserBridgeGateway(options: ImUserBridgeGatewayOptions = 
       // Refresh runtime target after the async authority fence so a stopped,
       // restarted, or token-rotated plugin never receives stale credentials
       // on an obsolete loopback port.
-      const refreshedTarget = resolveTarget(pluginId);
+      const refreshedTarget = resolveSendTarget();
       if (!refreshedTarget.ok) {
         return {
           ok: false,

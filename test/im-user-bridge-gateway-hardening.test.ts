@@ -722,4 +722,50 @@ describe('imUserBridge gateway plugin identity whitelist isolation and beforeSen
     expect(offlineRes).toMatchObject({ ok: false, status: 503, code: 'plugin_service_offline' });
     expect(beforeSendSpy).not.toHaveBeenCalled();
   });
+
+  it('returns a pre-provider 503 outcome when resolveTarget throws before or after beforeSend', async () => {
+    const request = vi.fn(async () => jsonResponse({ ok: true, platform: 'lark', messageId: 'om_never' }));
+
+    // Thrown resolver on the initial preflight resolution.
+    const initialThrowingGateway = makeGateway(request, {
+      resolveTarget: () => {
+        throw new Error('resolver boom');
+      },
+    });
+    const initialRes = await initialThrowingGateway.send('lark', BASE_SEND, {
+      enabledPluginIds: ['bridge-a'],
+      bridgePluginId: 'bridge-a',
+    });
+    expect(initialRes).toMatchObject({
+      ok: false,
+      status: 503,
+      code: 'plugin_service_unavailable',
+      pluginId: 'bridge-a',
+      providerAttempted: false,
+    });
+
+    // Thrown resolver on the post-fence refresh (after beforeSend completed).
+    let resolveCalls = 0;
+    const postFenceThrowingGateway = makeGateway(request, {
+      resolveTarget: () => {
+        resolveCalls += 1;
+        if (resolveCalls === 2) throw new Error('resolver boom after fence');
+        return makeTarget();
+      },
+    });
+    const postFenceRes = await postFenceThrowingGateway.send('lark', BASE_SEND, {
+      enabledPluginIds: ['bridge-a'],
+      bridgePluginId: 'bridge-a',
+      beforeSend: async () => {},
+    });
+    expect(postFenceRes).toMatchObject({
+      ok: false,
+      status: 503,
+      code: 'plugin_service_unavailable',
+      pluginId: 'bridge-a',
+      providerAttempted: false,
+    });
+    expect(resolveCalls).toBe(2);
+    expect(request).not.toHaveBeenCalled();
+  });
 });
