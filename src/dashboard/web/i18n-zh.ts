@@ -1924,6 +1924,7 @@ export const zh = {
   'connectors.errGroupName': '请填写新群名称',
   'connectors.errGroupNameTemplate': '新群名称模板只能使用 {{source}}、{{dedupKey}}、{{requestId}} 或安全 JSON 路径。',
   'connectors.errTopicMessage': '请填写自定义触发提示',
+  'connectors.errTopicMessageTooLong': '触发提示不能超过 {max} 个字符，请缩短后重试。',
   'connectors.errTopicExtractors': '字段提取器必须是合法的 JSON',
   'connectors.creating': '创建中…',
   'connectors.saving': '保存中…',
