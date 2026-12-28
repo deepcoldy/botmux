@@ -2,13 +2,14 @@ import { vi } from 'vitest';
 import { ActiveTurnAuthority } from '../../src/core/active-turn-authority.js';
 import { TraexRetiredOwnerIdleGate } from '../../src/core/traex-retired-owner-idle.js';
 import { CodexBridgeQueue } from '../../src/services/codex-bridge-queue.js';
+import { CLI_QUEUE_HOLD_MAX_MS } from '../../src/services/bridge-turn-queue.js';
 import { InputDeliveryEvidenceTracker } from '../../src/services/input-delivery-evidence.js';
 import { createSubmitFailureChainController } from '../../src/services/submit-failure-chain.js';
 import { createQueuedActivationReceiptObserver } from '../../src/services/queued-activation-receipts.js';
 import { combineSubmitCurrentFences, decideSubmitConfirmationAction, settleDeferredSubmitConfirmation } from '../../src/services/submit-confirmation.js';
 import { screenMayShowCredential } from '../../src/core/cli-startup-blocker.js';
 import { buildSubmitMessagePreview } from '../../src/services/submit-notification.js';
-import { diagnoseSubmitFailure } from '../../src/services/submit-failure-diagnosis.js';
+import { diagnoseSubmitFailure, shouldWaitForCliQueue } from '../../src/services/submit-failure-diagnosis.js';
 import { CodexAppFlushPromptReplay } from '../../src/utils/codex-app-turn-liveness.js';
 import { CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS } from '../../src/utils/codex-app-control.js';
 import { loadWorkerFunction } from './worker-function-harness.js';
@@ -122,7 +123,8 @@ export function workerSubmitHarness() {
     expireHeldInputBeforeReceivedTurn: vi.fn(),
     inputDeliveryEvidence, submitFailureChains, SUBMIT_DEFERRED_RECHECK_MS: 20_000,
     unconfirmedQueuedActivations: new Map<string, unknown>(),
-    screenMayShowCredential, diagnoseSubmitFailure,
+    screenMayShowCredential, diagnoseSubmitFailure, shouldWaitForCliQueue,
+    CLI_QUEUE_HOLD_MAX_MS,
     SUBMIT_DEFERRED_RECHECK_MAX_ATTEMPTS: 2, unscopedSubmitFailureChainSequence: 0,
     combineSubmitCurrentFences,
     decideSubmitConfirmationAction,

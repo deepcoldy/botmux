@@ -44545,6 +44545,11 @@ function scheduleSubmitFailureNotify(
   let activeSilenceExtra = 0;
   let busySilenceExtra = 0;
   let composerSubmitRescued = false;
+  // Once a rejection is observed while the adapter reports maybeQueued, latch
+  // its identity for this chain: a later recheck with maybeQueued false (or a
+  // recheck error) must not promote the same stale rejection into a terminal.
+  // A changed rejection identity (a new attributable rejection) clears it.
+  let queuedRejectionLatch: string | undefined;
   // With botmux's SessionStart hook armed, that signal and the transcript are
   // the only arbiters (see decideSessionStartGatedSubmitWarning).
   const sessionStartGated = readyGate.isArmed;
@@ -44614,13 +44619,27 @@ function scheduleSubmitFailureNotify(
       lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
         ? 0 : lastPtyActivityAtMs,
     });
-    // The adapter reports this input as queued in the running turn's queue, so
-    // a same-name rejection left on screen is not decisive evidence. Downgrade
-    // to the non-decisive `unknown` reason so the CLI-queue hold below (and its
-    // bounded rechecks) owns the wait instead of emitting a terminal at 20s.
-    if (submitDiagnosis.reason === 'unknown_command' && settlement.maybeQueued === true) {
-      submitDiagnosis = { ...submitDiagnosis, reason: 'unknown', matched: 'unknown_command:maybe_queued' };
+    // A same-name rejection can coexist with the adapter reporting the input
+    // queued in the running turn. Latch that rejection identity for the chain:
+    // while queued (or after maybeQueued flips false / a recheck errors), the
+    // stale rejection stays non-decisive and the CLI-queue hold owns waiting.
+    // A changed command identity is a new rejection transition and clears it.
+    const rejectionSignature = submitDiagnosis.reason === 'unknown_command'
+      ? (submitDiagnosis.command ?? '')
+      : undefined;
+    if (submitDiagnosis.reason === 'unknown_command') {
+      if (settlement.maybeQueued === true) {
+        queuedRejectionLatch = rejectionSignature;
+        submitDiagnosis = { ...submitDiagnosis, reason: 'unknown', matched: 'unknown_command:maybe_queued' };
+      } else if (queuedRejectionLatch !== undefined) {
+        if (rejectionSignature !== undefined && rejectionSignature !== queuedRejectionLatch) {
+          queuedRejectionLatch = undefined;
+        } else {
+          submitDiagnosis = { ...submitDiagnosis, reason: 'unknown', matched: 'unknown_command:queued_latched' };
+        }
+      }
     }
+    const queueHoldActive = settlement.maybeQueued === true || queuedRejectionLatch !== undefined;
     const strongSuccessEvidence = action.kind === 'suppress-active'
       && (action.evidence === 'structured-transcript' || action.evidence === 'botmux-send');
     if (submitDiagnosis.reason === 'unknown_command'
@@ -45045,7 +45064,7 @@ function scheduleSubmitFailureNotify(
     // Claude 把回合中途送入的消息记成不带正文的 enqueue，正文要等本轮结束才落盘
     // （实测 5–10 分钟）。放在草稿补按之后：输入框里看得见的草稿优先按未提交处理。
     // 这只推迟结论，不算确认；上限与 bridge 对排队消息的保留时长一致。
-    if (settlement.maybeQueued && shouldWaitForCliQueue({
+    if (queueHoldActive && shouldWaitForCliQueue({
       diagnosisReason: submitDiagnosis.reason,
       waitedMs: Date.now() - activityBaselineMs,
       maxWaitMs: CLI_QUEUE_HOLD_MAX_MS,

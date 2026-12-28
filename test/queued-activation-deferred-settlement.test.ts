@@ -1834,7 +1834,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     expect(h.ackMessages()).toHaveLength(0);
   });
 
-  it('vetoes unknown-command settlement when the adapter reports the input queued', async () => {
+  it('latches the queued rejection across a later maybeQueued=false recheck', async () => {
     vi.useFakeTimers();
     const h = createActivationSubmitHarness({
       cliId: 'claude-code',
@@ -1849,23 +1849,67 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     ].join('\n');
     modelWriteScreens(h, fooScreen, CLEAN_WRITE_BASELINE);
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
-    h.scope.settleDeferredSubmitConfirmation = vi.fn(async () => ({
+    const settle = vi.fn(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      stale: false,
+    }));
+    settle.mockImplementationOnce(async () => ({
       action: { kind: 'suppress-active', evidence: 'pty-output' },
       maybeQueued: true,
       stale: false,
     }));
+    h.scope.settleDeferredSubmitConfirmation = settle;
 
     await h.flush();
     await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
 
-    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
-      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
-    // The queued-hold downgrade must not emit the ordinary terminal at 20s;
-    // the bounded CLI-queue chain stays armed.
-    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type))
-      .not.toContain('turn_terminal');
+    // Second recheck flips maybeQueued to false while the screen is unchanged.
+    await vi.advanceTimersByTimeAsync(20_000);
+    const types = h.scope.send.mock.calls.map(([m]: [any]) => m?.type);
+    expect(types).not.toContain('turn_terminal');
+    expect(types.filter(t => t === 'queued_activation_submitted')).toHaveLength(0);
     expect(h.submitFailureChains.size()).toBe(1);
+    // The bridge mark must remain for the queued input.
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
+      expect.any(String), expect.anything(), false, true,
+    );
+  });
+
+  it('keeps the latch when a later recheck reports an error', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_queued_throw', dispatchAttempt: 8, content: '/foo' },
+    });
+    const fooScreen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, fooScreen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    const settle = vi.fn(async () => ({
+      action: { kind: 'notify-stuck' },
+      stale: false,
+      recheckError: new Error('adapter recheck failed'),
+    }));
+    settle.mockImplementationOnce(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      maybeQueued: true,
+      stale: false,
+    }));
+    h.scope.settleDeferredSubmitConfirmation = settle;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
     expect(h.ackMessages()).toHaveLength(0);
+    expect(h.submitFailureChains.size()).toBe(1);
   });
 
   it('uses activation-aware draft copy when an activation receipt is still pending', async () => {
