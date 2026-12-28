@@ -894,14 +894,16 @@ export async function revokeGrant(
   // flight; apply the committed removal to the currently registered live bot.
   let committedBot = bot;
   try { committedBot = getBot(larkAppId); } catch { /* bot torn down after commit */ }
-  if (r.result.global) {
-    const removedUnique = [...new Set(r.result.removedRawEntries)];
+  const removedUnique = [...new Set(r.result.removedRawEntries)];
+  const definitiveUnresolved = [...new Set(revokeResolution.definitiveUnresolved)];
+  const resolutionEntriesToDelete = [...new Set([...removedUnique, ...definitiveUnresolved])];
+  if (r.result.global || definitiveUnresolved.length > 0) {
     const nextResolution = new Map(committedBot.rawAllowedUserResolution);
-    if (removedUnique.length > 0) {
+    if (r.result.global) {
       const removedSet = new Set(removedUnique);
       committedBot.config.allowedUsers = (committedBot.config.allowedUsers ?? []).filter(u => !removedSet.has(u));
-      for (const raw of removedUnique) nextResolution.delete(raw);
     }
+    for (const raw of resolutionEntriesToDelete) nextResolution.delete(raw);
     for (const [raw, resolved] of nextResolution) {
       if (resolved === openId) nextResolution.delete(raw);
     }
@@ -911,17 +913,17 @@ export async function revokeGrant(
       nextResolution,
     );
     // Keep the last-known-good sidecar + dashboard descriptor in lockstep with
-    // the revoke. Drop every revoked raw key from the cache (retainKeys = the
-    // post-revoke config) so a later restart during an API blip cannot revive
-    // the just-revoked user from a stale cache. republish so create-group's
-    // creator picker doesn't keep offering the removed open_id.
+    // the revoke. Drop every revoked raw key and any definitively-invalid stale
+    // mapping from the cache (retainKeys = the current config) so a later
+    // transient resolve cannot revive the just-revoked user from stale cache.
+    // republish so create-group's creator picker doesn't keep offering it.
     // retainKeys 必须并上 blockedUsers：sidecar 与黑名单共用，/revoke 写回不得
     // 把黑名单的 raw→ou_ 缓存剪掉（否则 contact API 降级期重启会让 email/on_
     // 形式的黑名单条目解析为空而漏拦，P1c）。
-    if (removedUnique.length > 0) {
+    if (resolutionEntriesToDelete.length > 0) {
       writeAllowedUsersResolveCache(config.session.dataDir, larkAppId, {
         map: {},
-        deleteEntries: removedUnique,
+        deleteEntries: resolutionEntriesToDelete,
         retainKeys: [...new Set([...(committedBot.config.allowedUsers ?? []), ...(committedBot.config.blockedUsers ?? [])])],
       });
     }

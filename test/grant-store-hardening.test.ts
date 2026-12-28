@@ -420,6 +420,51 @@ describe.each(['bots-json', 'sqlite'] as const)('grant-store hardening [%s]', (k
       expect(readGrants().chatGrants).toBeUndefined();
     });
 
+    it('cleans a stale sidecar mapping for a definitive-miss alias even without removing allowedUsers', async () => {
+      writeConfig({
+        allowedUsers: ['ou_owner', 'left@x.com', 'unknown@x.com'],
+        chatGrants: { oc_1: ['ou_guest'] },
+      });
+      await resetAndLoad(kind);
+      const bot = registry.getBot('a1');
+      bot.resolvedAllowedUsers = ['ou_owner'];
+      bot.rawAllowedUserResolution = new Map([['ou_owner', 'ou_owner']]);
+      writeAllowedUsersResolveCache(dataDir, 'a1', {
+        map: { 'left@x.com': 'ou_guest' },
+      });
+      resolveAllowedUsersWithMapMock.mockImplementationOnce(async (_appId, raw) => {
+        const map = new Map<string, string>([['ou_owner', 'ou_owner']]);
+        const entryStatus = new Map<string, 'resolved' | 'definitive'>([
+          ['ou_owner', 'resolved'],
+          ['left@x.com', 'definitive'],
+          ['unknown@x.com', 'definitive'],
+        ]);
+        for (const entry of raw) {
+          if (!map.has(entry)) entryStatus.set(entry, 'definitive');
+        }
+        return {
+          resolved: ['ou_owner'],
+          map,
+          errored: false,
+          entryStatus,
+          definitiveMisses: ['left@x.com', 'unknown@x.com'],
+        };
+      });
+
+      const revoked = await grantStore.revokeGrant('a1', 'oc_1', 'ou_guest');
+      expect(revoked).toEqual({ ok: true, removed: { chat: true, global: false, globalTalk: false } });
+      expect(readAllowedUsersResolveCache(dataDir, 'a1')['left@x.com']).toBeUndefined();
+
+      // A later transient degradation must not resurrect the target from stale cache.
+      const refreshed = await setBotAllowedUsers(
+        'a1',
+        ['ou_owner', 'left@x.com', 'unknown@x.com'],
+        'ou_owner',
+      );
+      expect(refreshed.ok).toBe(true);
+      expect(canOperate('a1', 'oc_1', 'ou_guest')).toBe(false);
+    });
+
     it('fails closed without partial writes when an alias is unresolved and the sidecar is cold, then revokes after resolution recovers', async () => {
       writeConfig({
         allowedUsers: ['ou_owner', 'guest@x.com'],
