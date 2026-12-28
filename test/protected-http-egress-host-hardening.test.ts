@@ -7,9 +7,11 @@ import { createConnection, createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const fsMockHooks = vi.hoisted(() => ({
   onBeforeRename: undefined as ((oldPath: string, newPath: string) => void) | undefined,
+  onBeforeRm: undefined as ((path: string) => void) | undefined,
 }));
 
 const httpsMockState = vi.hoisted(() => ({
@@ -40,6 +42,10 @@ vi.mock('node:fs', async importOriginal => {
     renameSync: (oldPath: Parameters<typeof actual.renameSync>[0], newPath: Parameters<typeof actual.renameSync>[1]) => {
       fsMockHooks.onBeforeRename?.(String(oldPath), String(newPath));
       return actual.renameSync(oldPath, newPath);
+    },
+    rmSync: (path: Parameters<typeof actual.rmSync>[0], options: Parameters<typeof actual.rmSync>[1]) => {
+      fsMockHooks.onBeforeRm?.(String(path));
+      return actual.rmSync(path, options);
     },
   };
 });
@@ -125,6 +131,7 @@ describe('protected HTTP egress host security hardening', () => {
 
   afterEach(async () => {
     fsMockHooks.onBeforeRename = undefined;
+    fsMockHooks.onBeforeRm = undefined;
     httpsMockState.handler = undefined;
     vi.restoreAllMocks();
     await Promise.allSettled(cleanups.splice(0).reverse().map(cleanup => cleanup()));
@@ -168,6 +175,57 @@ describe('protected HTTP egress host security hardening', () => {
       'x-botmux-egress-auth': auth,
       'x-botmux-egress-policy': policy.id,
       'x-botmux-egress-target': '0',
+    };
+  }
+
+  function waitForPathSync(path: string, timeoutMs: number): boolean {
+    const deadline = Date.now() + timeoutMs;
+    while (!existsSync(path) && Date.now() < deadline) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+    return existsSync(path);
+  }
+
+  /** A real second process contends for the production auth lock. On an
+   * unlocked implementation it publishes before the parent's destructive
+   * syscall; with the fix it can publish only after the parent releases. */
+  function startSuccessorPublisher(authPath: string, label: string) {
+    const readyPath = `${authPath}.${label}.ready`;
+    const donePath = `${authPath}.${label}.done`;
+    const successor = `${label}-successor-token\n`;
+    const child = spawnTsEvalWithRepoImports(`
+      import { writeFileSync } from 'node:fs';
+      import { withFileLockSync } from './src/utils/file-lock.js';
+      writeFileSync(process.env.READY_PATH, 'ready');
+      withFileLockSync(process.env.AUTH_PATH, () => {
+        writeFileSync(process.env.AUTH_PATH, process.env.SUCCESSOR_TOKEN);
+        writeFileSync(process.env.DONE_PATH, 'done');
+      });
+    `, {
+      env: { ...process.env, READY_PATH: readyPath, DONE_PATH: donePath,
+        AUTH_PATH: authPath, SUCCESSOR_TOKEN: successor },
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr?.on('data', chunk => { stderr += String(chunk); });
+    cleanups.push(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    });
+    if (!waitForPathSync(readyPath, 5_000)) {
+      child.kill('SIGTERM');
+      throw new Error(`successor publisher did not become ready: ${stderr}`);
+    }
+    const publishedBeforeBoundary = waitForPathSync(donePath, 300);
+    return {
+      async finish() {
+        if (child.exitCode === null && child.signalCode === null) {
+          await new Promise<void>(resolve => child.once('exit', () => resolve()));
+        }
+        expect({ code: child.exitCode, signal: child.signalCode }, stderr)
+          .toEqual({ code: 0, signal: null });
+        expect(readFileSync(authPath, 'utf8')).toBe(successor);
+        expect(publishedBeforeBoundary).toBe(false);
+      },
     };
   }
 
@@ -900,6 +958,52 @@ describe('protected HTTP egress host security hardening', () => {
       expect(readFileSync(authPath, 'utf8')).toBe('concurrent-successor-token\n');
     });
 
+    it.skipIf(process.platform === 'win32')('serializes successor publication at the initial token rotation boundary', async () => {
+      const { host: activeHost, socketDir } = await startHost({
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-active') }),
+      });
+      const authPath = protectedHttpEgressAuthTokenPath(activeHost.socketPath);
+      let successor: ReturnType<typeof startSuccessorPublisher> | undefined;
+      fsMockHooks.onBeforeRename = (_oldPath, newPath) => {
+        if (newPath === authPath && !successor) successor = startSuccessorPublisher(authPath, 'initial-rotation');
+      };
+
+      const replacement = await startSessionProtectedHttpEgressHost({
+        socketDir,
+        policy,
+        policyDigest: protectedHttpEgressPolicyDigest(policy),
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-replacement') }),
+      });
+      cleanups.push(() => replacement.close());
+      expect(successor).toBeDefined();
+      await successor!.finish();
+    });
+
+    it.skipIf(process.platform === 'win32')('serializes successor publication at the rollback rename boundary', async () => {
+      const { host: activeHost, socketDir } = await startHost({
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-active') }),
+      });
+      const authPath = protectedHttpEgressAuthTokenPath(activeHost.socketPath);
+      let authPublishCount = 0;
+      let successor: ReturnType<typeof startSuccessorPublisher> | undefined;
+      fsMockHooks.onBeforeRename = (_oldPath, newPath) => {
+        if (newPath === activeHost.socketPath) throw new Error('EIO socket rename');
+        if (newPath === authPath) {
+          authPublishCount += 1;
+          if (authPublishCount === 2) successor = startSuccessorPublisher(authPath, 'rollback-rename');
+        }
+      };
+
+      await expect(startSessionProtectedHttpEgressHost({
+        socketDir,
+        policy,
+        policyDigest: protectedHttpEgressPolicyDigest(policy),
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-failed') }),
+      })).rejects.toThrow('EIO socket rename');
+      expect(successor).toBeDefined();
+      await successor!.finish();
+    });
+
     it.skipIf(process.platform === 'win32')('removes the new auth file when first-generation socket publish fails', async () => {
       const socketDir = makeSocketDir('egress-first-rename-');
       const socketPath = join(socketDir, 'e.sock');
@@ -916,6 +1020,41 @@ describe('protected HTTP egress host security hardening', () => {
       })).rejects.toThrow('EIO socket rename');
 
       expect(existsSync(authPath)).toBe(false);
+    });
+
+    it.skipIf(process.platform === 'win32')('serializes successor publication at the first-generation rollback rm boundary', async () => {
+      const socketDir = makeSocketDir('egress-first-rename-race-');
+      const socketPath = join(socketDir, 'e.sock');
+      const authPath = protectedHttpEgressAuthTokenPath(socketPath);
+      let successor: ReturnType<typeof startSuccessorPublisher> | undefined;
+      fsMockHooks.onBeforeRename = (_oldPath, newPath) => {
+        if (newPath === socketPath) throw new Error('EIO socket rename');
+      };
+      fsMockHooks.onBeforeRm = path => {
+        if (path === authPath && !successor) successor = startSuccessorPublisher(authPath, 'first-rollback-rm');
+      };
+
+      await expect(startSessionProtectedHttpEgressHost({
+        socketDir,
+        policy,
+        policyDigest: protectedHttpEgressPolicyDigest(policy),
+        forward: async () => ({ status: 200, headers: {}, body: Buffer.from('from-failed') }),
+      })).rejects.toThrow('EIO socket rename');
+      expect(successor).toBeDefined();
+      await successor!.finish();
+    });
+
+    it.skipIf(process.platform === 'win32')('serializes successor publication at the late-close rm boundary', async () => {
+      const { host } = await startHost();
+      const authPath = protectedHttpEgressAuthTokenPath(host.socketPath);
+      let successor: ReturnType<typeof startSuccessorPublisher> | undefined;
+      fsMockHooks.onBeforeRm = path => {
+        if (path === authPath && !successor) successor = startSuccessorPublisher(authPath, 'late-close-rm');
+      };
+
+      await host.close();
+      expect(successor).toBeDefined();
+      await successor!.finish();
     });
 
     it.skipIf(process.platform === 'win32')('enforces 0600 permissions on both auth temp file and listen socket before renameSync publishes them', async () => {

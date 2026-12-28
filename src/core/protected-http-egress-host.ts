@@ -22,6 +22,7 @@ import {
 } from './protected-loopback-attestation.js';
 import type { ProcessIdentity } from './current-actor-attestation.js';
 import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './plugins/mcp/socket-dir.js';
+import { withFileLockSync } from '../utils/file-lock.js';
 
 export const PROTECTED_HTTP_EGRESS_SOCKET_ENV = 'BOTMUX_PROTECTED_EGRESS_SOCKET';
 export const PROTECTED_HTTP_EGRESS_PROTOCOL_ENV = 'BOTMUX_PROTECTED_EGRESS_PROTOCOL';
@@ -596,6 +597,15 @@ function logPath(path: string): string {
   return path.split('?', 1)[0];
 }
 
+/** Serialize token ownership checks and destructive writes across worker
+ * processes. Startup holds this same lock through socket publication, so the
+ * predecessor snapshot cannot go stale before the new generation is live. */
+function withEgressAuthLock<T>(socketPath: string, fn: () => T): T {
+  const finalPath = protectedHttpEgressAuthTokenPath(socketPath);
+  ensurePrivateGatewayDir(dirname(finalPath));
+  return withFileLockSync(finalPath, fn);
+}
+
 function readEgressAuthTokenFile(finalPath: string): string | undefined {
   try {
     return readFileSync(finalPath, 'utf8');
@@ -617,6 +627,7 @@ function publishEgressAuthToken(finalPath: string, content: string): void {
   }
 }
 
+/** Caller must hold the auth lock through the matching socket publication. */
 function rotateEgressAuthToken(socketPath: string): { token: string; previous: string | undefined } {
   const token = randomBytes(32).toString('base64url');
   const finalPath = protectedHttpEgressAuthTokenPath(socketPath);
@@ -626,7 +637,8 @@ function rotateEgressAuthToken(socketPath: string): { token: string; previous: s
   return { token, previous };
 }
 
-/** Restore the predecessor token only when this generation still owns the file. */
+/** Restore the predecessor token only when this generation still owns the file.
+ * Caller must hold the auth lock acquired before reading the predecessor. */
 function restoreEgressAuthToken(
   socketPath: string,
   token: string,
@@ -644,13 +656,15 @@ function restoreEgressAuthToken(
 
 /** A late close must not remove authentication already rotated by a successor. */
 function removeOwnedEgressAuthToken(socketPath: string, token: string): void {
-  const path = protectedHttpEgressAuthTokenPath(socketPath);
-  try {
-    if (!lstatSync(path).isFile() || readFileSync(path, 'utf8').trim() !== token) return;
-    rmSync(path, { force: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
+  withEgressAuthLock(socketPath, () => {
+    const path = protectedHttpEgressAuthTokenPath(socketPath);
+    try {
+      if (!lstatSync(path).isFile() || readFileSync(path, 'utf8').trim() !== token) return;
+      rmSync(path, { force: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  });
 }
 
 function defaultForwarder(
@@ -1432,27 +1446,35 @@ export async function startSessionProtectedHttpEgressHost(
     const onListening = () => {
       server.off('error', onInitialError);
       let rotatedToken: string | undefined;
+      let restoreError: unknown;
       try {
-        const stat = lstatSync(listenPath);
-        chmodSync(listenPath, 0o600);
-        const rotated = rotateEgressAuthToken(socketPath);
-        authToken = rotated.token;
-        previousAuthToken = rotated.previous;
-        rotatedToken = rotated.token;
-        renameSync(listenPath, socketPath);
-        ownedSocket = { dev: stat.dev, ino: stat.ino };
+        withEgressAuthLock(socketPath, () => {
+          try {
+            const stat = lstatSync(listenPath);
+            chmodSync(listenPath, 0o600);
+            const rotated = rotateEgressAuthToken(socketPath);
+            authToken = rotated.token;
+            previousAuthToken = rotated.previous;
+            rotatedToken = rotated.token;
+            renameSync(listenPath, socketPath);
+            ownedSocket = { dev: stat.dev, ino: stat.ino };
+          } catch (error) {
+            if (rotatedToken !== undefined) {
+              try {
+                restoreEgressAuthToken(socketPath, rotatedToken, previousAuthToken);
+              } catch (error) {
+                restoreError = error;
+              }
+              // The failed generation must not delete or overwrite the restored
+              // token during cleanupPaths().
+              authToken = undefined;
+            }
+            throw error;
+          }
+        });
         resolve();
       } catch (error) {
-        if (rotatedToken !== undefined) {
-          try {
-            restoreEgressAuthToken(socketPath, rotatedToken, previousAuthToken);
-          } catch (restoreError) {
-            reportError(restoreError);
-          }
-          // The failed generation must not delete or overwrite the restored
-          // token during cleanupPaths().
-          authToken = undefined;
-        }
+        if (restoreError !== undefined) reportError(restoreError);
         reject(error);
       }
     };
