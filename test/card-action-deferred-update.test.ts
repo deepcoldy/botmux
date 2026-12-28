@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
+import { peekCardSnapshotRevision } from '../src/dashboard/session-history-card-cache.js';
 
 function loadDispatcherSeams(): {
   shapeCardActionResult: (result: any) => any;
@@ -28,6 +29,7 @@ function loadDispatcherSeams(): {
     'cardActionOperatorOpenId',
     'delayedUpdateCardFromRaw',
     'cardActionPatchErrorDetail',
+    'updateClickedCardByToken',
   ];
   const printer = ts.createPrinter();
   const declarations = names.map(name => {
@@ -50,6 +52,9 @@ function loadDispatcherSeams(): {
     updateMessage: calls.patch,
     logger: { warn: calls.warn },
     extractLarkErrorShape: (err: unknown) => ({ message: err instanceof Error ? err.message : String(err) }),
+    latestCardUpdates: new Map(),
+    CARD_ACTION_LOCK_RETRY_MS: 20,
+    peekCardSnapshotRevision,
     commitStagedCardRebind: calls.commitRebind,
     rollbackStagedCardRebind: calls.rollbackRebind,
   };
@@ -108,6 +113,41 @@ describe('card action deferred update routing', () => {
       .rejects.toThrow('token failed');
     expect(seams.calls.token).toHaveBeenCalled();
     expect(seams.calls.patch).not.toHaveBeenCalled();
+  });
+
+  it('retries once when Lark still holds the click lock, then commits the rebind', async () => {
+    const seams = loadDispatcherSeams();
+    seams.calls.token.mockRejectedValueOnce(new Error('msg: [card action is lock], code: 11310'));
+    const card = { schema: '2.0', body: { elements: [] } };
+    await seams.patchTimedOutCardActionResult('app', click, {
+      deferredCard: { type: 'raw', data: card, provenanceRebindToken: 'prb_lock' },
+    });
+    expect(seams.calls.token.mock.calls).toEqual([['app', 'callback-token', card], ['app', 'callback-token', card]]);
+    expect((seams.calls as any).commitRebind).toHaveBeenCalledWith('prb_lock');
+    expect((seams.calls as any).rollbackRebind).not.toHaveBeenCalled();
+  });
+
+  it('gives up after the second lock refusal, and never retries another 11310', async () => {
+    for (const [message, attempts] of [['msg: [card action is lock], code: 11310', 2], ['code: 11310 name duplicate', 1]] as const) {
+      const seams = loadDispatcherSeams();
+      seams.calls.token.mockRejectedValue(new Error(message));
+      await expect(seams.patchTimedOutCardActionResult('app', click, {
+        deferredCard: { type: 'raw', data: { schema: '2.0', body: { elements: [] } } },
+      })).rejects.toThrow('11310');
+      expect(seams.calls.token).toHaveBeenCalledTimes(attempts);
+    }
+  });
+
+  it('drops the retry when a later click has already updated the card', async () => {
+    const seams = loadDispatcherSeams();
+    seams.calls.token.mockRejectedValueOnce(new Error('msg: [card action is lock], code: 11310'));
+    const update = (token: string, title: string) => seams.patchTimedOutCardActionResult('app', { ...click, token }, {
+      deferredCard: { type: 'raw', data: { schema: '2.0', title } },
+    });
+    const first = expect(update('t1', 'old')).rejects.toThrow('card action is lock');
+    await update('t2', 'new').catch(() => undefined);
+    await first;
+    expect(seams.calls.token.mock.calls.map(([, token]) => token)).toEqual(['t1', 't2']);
   });
 
   it('commits a staged cross-plugin rebind only after the token update succeeds (P2-4)', async () => {

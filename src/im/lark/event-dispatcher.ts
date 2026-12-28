@@ -249,6 +249,7 @@ import {
 } from '../../services/bot-loop-breaker.js';
 import { resolveBotLoopBreaker } from '../../core/bot-loop-breaker-config.js';
 import { readGlobalConfig } from '../../global-config.js';
+import { peekCardSnapshotRevision } from '../../dashboard/session-history-card-cache.js';
 import { observeSessionHistoryLive } from '../../dashboard/session-history-live-bridge.js';
 
 function vcMeetingEventPayloadForLog(data: any): string {
@@ -1868,6 +1869,9 @@ export function rawMessageIngressAnchor(larkAppId: string, message: any): string
 // `/botconfig` update takes effect without reconnecting the dispatcher.
 const CARD_ACTION_TIMEOUT = Symbol('card-action-timeout');
 const cardActionInFlight = new Set<string>();
+/** The newest update still under way for a clicked card, by app and message. */
+const latestCardUpdates = new Map<string, symbol>();
+const CARD_ACTION_LOCK_RETRY_MS = 1_000;
 
 function cardActionMessageId(data: any): string | undefined {
   return data?.context?.open_message_id ?? data?.open_message_id ?? data?.message_id;
@@ -1980,6 +1984,31 @@ function serializeRawCardForPatch(cardData: any): string | undefined {
   return typeof cardData === 'string' ? cardData : JSON.stringify(cardData);
 }
 
+/** Lark keeps the card locked until the click's ACK reaches it, and refuses updates
+ *  until then. We only know when we returned the ACK, not when it arrived (a hosted
+ *  bot's goes through the platform first), so wait a moment and use the token's
+ *  second and last update, unless something newer has reached the card meanwhile:
+ *  a later click, or a background write (which moves the snapshot revision). */
+async function updateClickedCardByToken(larkAppId: string, data: any, token: string, card: Record<string, unknown>): Promise<void> {
+  const messageId = cardActionMessageId(data);
+  const key = `${larkAppId}:${messageId ?? token}`;
+  const revision = messageId && peekCardSnapshotRevision(messageId);
+  const attempt = Symbol(key);
+  latestCardUpdates.set(key, attempt);
+  try {
+    await updateInteractiveCardByToken(larkAppId, token, card);
+  } catch (err) {
+    // 11310 also covers invalid cards; only the lock clears by itself.
+    if (!cardActionPatchErrorDetail(err).includes('card action is lock')) throw err;
+    await new Promise(resolve => setTimeout(resolve, CARD_ACTION_LOCK_RETRY_MS));
+    if (latestCardUpdates.get(key) !== attempt) throw err;
+    if (messageId && peekCardSnapshotRevision(messageId) !== revision) throw err;
+    await updateInteractiveCardByToken(larkAppId, token, card);
+  } finally {
+    if (latestCardUpdates.get(key) === attempt) latestCardUpdates.delete(key);
+  }
+}
+
 function cardActionPatchErrorDetail(err: unknown): string {
   const shape = extractLarkErrorShape(err);
   const responseData = (err as any)?.response?.data;
@@ -2050,7 +2079,7 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
     if (token) {
       const delayedCard = delayedUpdateCardFromRaw(raw, cardActionOperatorOpenId(data));
       if (delayedCard) {
-        await updateInteractiveCardByToken(larkAppId, token, delayedCard);
+        await updateClickedCardByToken(larkAppId, data, token, delayedCard);
       } else {
         await patchMessageCard();
       }
@@ -2245,6 +2274,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
 export function __resetEventClaimsForTest(): void {
   eventClaims.clear();
   cardActionInFlight.clear();
+  latestCardUpdates.clear();
   // The message path now dedupes via the persistent seen-message store; clear its
   // in-memory cache too so cases reusing the same message_id don't suppress each other.
   _resetSeenMessagesForTest();

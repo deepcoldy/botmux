@@ -413,6 +413,7 @@ vi.mock('../src/im/lark/transport/resilient-ws-client.js', () => ({
 import { __resetAnchorQueues } from '../src/utils/anchor-serializer.js';
 import { clearVisibleThreadMessages, getVisibleThreadMessage } from '../src/im/lark/visible-thread-fallback.js';
 import { threadPositionCache } from '../src/im/lark/thread-position-cache.js';
+import { recordCardSnapshot } from '../src/dashboard/session-history-card-cache.js';
 import { __pollMessageListenersOnceForTest, __recoverDurablePrimaryIngressOnceForTest, __resetListenerCircuitsForTest, __setListenerClockForTest, __resetMessageListenerPollCursorForTest, __resetEventClaimsForTest, __resetChatStatsForTest, canOperate, canTalk, createLarkEventDispatcherRuntime, decideRouting, ensureBotOpenId, getGroupStats, isBotMentioned, learnSameOwnerSiblingCrossRef, maybeApplyForceTopicOverride, mentionsAnotherInChatMember, mentionsAnotherMember, markForwardFollowupsSessionsReady, primaryIngressRecoveryScope, rawMessageIngressAnchor, pendingAskTakesTopicTextReply, startLarkEventDispatcher, substitutePostCaption, updateBotOpenIdCrossRef, writeBotInfoFile, type EventHandlers } from '../src/im/lark/event-dispatcher.js';
 import * as secretaryV2Command from '../src/secretary-v2/command.js';
 import { resetAssistantMultiUserNoticesForTest } from '../src/im/lark/assistant-command.js';
@@ -18206,6 +18207,41 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       'text',
     );
     expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['retries a locked card one second later', undefined, 2],
+    ['keeps a background write made while waiting for the lock', JSON.stringify({ schema: '2.0', body: { elements: [] } }), 1],
+    ['keeps a background write too large for the snapshot cache', JSON.stringify({ schema: '2.0', pad: 'x'.repeat(300_000) }), 1],
+  ])('%s', async (_name, backgroundCard, updates) => {
+    const messageId = `om_locked_card_${updates}_${backgroundCard?.length ?? 0}`;
+    const card = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'clicked' }] } };
+    const afterCardPatch = vi.fn();
+    handlers.handleCardAction.mockResolvedValue({ deferredCard: { type: 'raw', data: card }, afterCardPatch } as any);
+    // Lark answers HTTP 400; the reason is only in the response body.
+    mockUpdateInteractiveCardByToken.mockRejectedValueOnce(Object.assign(new Error('Request failed with status code 400'), {
+      response: { status: 400, data: { code: 11310, msg: 'msg: [card action is lock], code: 11310' } },
+    }));
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        token: 'locked-token',
+        action: { value: { action: 'custom_locked' } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: messageId },
+      });
+      await vi.advanceTimersByTimeAsync(999);
+      await call;
+      expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledTimes(1);
+      if (backgroundCard) recordCardSnapshot(messageId, backgroundCard);
+      await vi.advanceTimersByTimeAsync(1_000);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledTimes(updates);
+    expect(afterCardPatch).toHaveBeenCalledWith(updates === 2);
   });
 
   it('hot-applies the bot-level card action ACK cutoff without reconnecting', async () => {

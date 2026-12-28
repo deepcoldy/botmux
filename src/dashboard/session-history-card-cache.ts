@@ -455,10 +455,10 @@ export class SessionHistoryCardCache {
     const resolvedId = this.resolveMessageId(cardId, messageId);
     if (!resolvedId) return false;
     const entry = this.getEntry(resolvedId);
-    if (!entry) return false;
-    if (!mutator(entry.card)) {
-      // Element mutation missed in local tree — drop the now-divergent snapshot so
-      // history falls back to live message.get instead of serving stale card content.
+    if (!entry || !mutator(entry.card)) {
+      // The card changed but the local tree cannot show how (never cached, or the
+      // element is missing). Drop any divergent snapshot so history falls back to
+      // live message.get, and move the revision so in-flight readers notice.
       this.invalidate(resolvedId);
       return false;
     }
