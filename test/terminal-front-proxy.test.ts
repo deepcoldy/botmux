@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import { PassThrough, type Duplex } from 'node:stream';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -26,6 +26,7 @@ import {
   TERMINAL_CONTROL_HEADER,
   TERMINAL_VIEW_FORWARD_HEADER,
 } from '../src/dashboard/terminal-front-proxy.js';
+import { startTerminalProxy } from '../src/core/terminal-proxy.js';
 import {
   mintTerminalViewCapability,
   terminalViewCapabilityAuthSession,
@@ -63,7 +64,7 @@ function close(server: Server): Promise<void> {
 }
 
 describe('central terminal front proxy boundary', () => {
-  it('routes a live v3 worker with viewToken, preserves 403, then returns 404 after settle', async () => {
+  it('routes a live v3 worker with viewToken, then fails closed or renders not-found by actor after settle', async () => {
     const runsDir = mkdtempSync(join(tmpdir(), 'v3-front-proxy-'));
     const runId = 'front-proxy-run';
     const runDir = join(runsDir, runId);
@@ -90,9 +91,12 @@ describe('central terminal front proxy boundary', () => {
       sessionInfo: { sessionId: 'sess-v3', webPort: workerPort, viewToken: 'boot-view' },
     });
 
+    let signedIn = false;
     const proxy = createTerminalFrontProxy({
       resolvePort: sessionId => liveV3TerminalPortForSession(runsDir, sessionId),
-      resolveActor: () => null,
+      resolveActor: () => signedIn ? {
+        userId: 'viewer', authSessionId: 'viewer-login', expiresAt: Date.now() + 60_000, terminalCapability: 'readonly',
+      } : null,
       control: {} as any,
     });
     const front = createServer((req, res) => {
@@ -111,7 +115,13 @@ describe('central terminal front proxy boundary', () => {
         type: 'nodeSucceeded', nodeId: 'research', attemptId: '001',
         manifestPath: join(runDir, 'research/attempts/001/manifest.json'),
       });
-      expect((await fetch(`${base}?viewToken=boot-view`)).status).toBe(404);
+      expect((await fetch(`${base}?viewToken=boot-view`)).status).toBe(403);
+      signedIn = true;
+      const settled = await fetch(`${base}?viewToken=boot-view`);
+      expect(settled.status).toBe(200);
+      expect(settled.headers.get('content-type')).toBe('text/html; charset=utf-8');
+      expect(settled.headers.get('cache-control')).toBe('no-store');
+      expect(await settled.text()).toContain('data-botmux-terminal-status="not-found"');
     } finally {
       await close(front);
       await close(worker);
@@ -221,7 +231,9 @@ describe('central terminal front proxy boundary', () => {
         remoteResolutions += 1;
         return { host: '127.0.0.1', port: 65535 };
       },
-      resolveActor: () => null,
+      resolveActor: () => ({
+        userId: 'viewer', authSessionId: 'viewer-login', expiresAt: Date.now() + 60_000, terminalCapability: 'readonly',
+      }),
       control: {} as any,
     });
     const front = createServer((req, res) => {
@@ -233,7 +245,8 @@ describe('central terminal front proxy boundary', () => {
       const response = await fetch(`http://127.0.0.1:${frontPort}/s/s1/?viewToken=card`, {
         headers: { 'x-botmux-terminal-route-hop': '1' },
       });
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain('data-botmux-terminal-status="not-found"');
       expect(remoteResolutions).toBe(0);
     } finally {
       await close(front);
@@ -1375,15 +1388,97 @@ describe('#2062 cross-replica terminal routing', () => {
     return `${response.status}:${await response.text()}`;
   }
 
-  it('single replica (no remote resolver): serves any local proxy port and 404s the rest itself', async () => {
+  function rawGet(
+    port: number,
+    path: string,
+    headers: Record<string, string> = {},
+  ): Promise<{ status: number; headers: IncomingMessage['headers']; body: string }> {
+    return new Promise((resolve, reject) => {
+      const req = httpRequest({ host: '127.0.0.1', port, path, method: 'GET', headers }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', chunk => chunks.push(chunk as Buffer));
+        res.on('end', () => resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf8'),
+        }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+  }
+
+  it('anonymous root misses and daemon denials match body, locale and connection header', async () => {
+    const daemon = await startTerminalProxy({
+      port: 0,
+      host: '127.0.0.1',
+      resolvePort: () => undefined,
+      resolveSessionState: () => 'starting',
+      authorizeStatusPage: () => false,
+      // This must be ignored for unauthorized pages: bot locale is session state.
+      resolveStatusPageLocale: () => 'en',
+    });
+    let frontPort = 0;
+    try {
+      frontPort = await front({
+        resolvePort: id => id === 'known-session' ? daemon.port : undefined,
+        resolveActor: () => null,
+        control: {} as any,
+      });
+
+      for (const acceptLanguage of [undefined, 'en-US,en;q=0.9']) {
+        const headers = acceptLanguage ? { 'accept-language': acceptLanguage } : {};
+        const unknown = await rawGet(frontPort, '/s/unknown-session/', headers);
+        const known = await rawGet(frontPort, '/s/known-session/', headers);
+        expect(unknown.status).toBe(403);
+        expect(known.status).toBe(403);
+        expect(unknown.headers['content-type']).toBe(known.headers['content-type']);
+        expect(unknown.headers['connection']).toBe('close');
+        expect(known.headers['connection']).toBe('close');
+        expect(unknown.body).toBe(known.body);
+        expect(unknown.body).toContain('data-botmux-terminal-status="forbidden"');
+        if (acceptLanguage) expect(unknown.body).toContain('<html lang="en">');
+        else expect(unknown.body).toContain('<html lang="zh-CN">');
+      }
+    } finally {
+      await daemon.close();
+      // The front server is tracked by this describe's afterEach; give its
+      // keep-alive-free sockets a moment to close before teardown.
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+  });
+
+  it('single replica renders only a missing root document, while assets and non-navigation methods stay 404', async () => {
     const local = await serve('local-daemon-proxy');
+    let signedIn = false;
     const port = await front({
       resolvePort: id => (id === 'dormant-local' ? local : undefined),
-      resolveActor: () => null,
-      control: {} as any,
+      resolveActor: () => signedIn ? {
+        userId: 'viewer', authSessionId: 'viewer-login', expiresAt: Date.now() + 60_000, terminalCapability: 'readonly',
+      } : null,
+      control: new TerminalControlManager({ secret: SECRET, audit: { append() {} } }),
     });
     await expect(get(port, '/s/dormant-local/')).resolves.toBe('200:local-daemon-proxy');
-    await expect(get(port, '/s/unknown/')).resolves.toBe('404:session terminal not available');
+    const anonymousMissing = await fetch(`http://127.0.0.1:${port}/s/unknown/`);
+    expect(anonymousMissing.status).toBe(403);
+    expect(anonymousMissing.headers.get('content-type')).toContain('text/html');
+    expect(await anonymousMissing.text()).toContain('data-botmux-terminal-status="forbidden"');
+    const anonymousHead = await fetch(`http://127.0.0.1:${port}/s/unknown/`, { method: 'HEAD' });
+    expect(anonymousHead.status).toBe(403);
+    expect(await anonymousHead.text()).toBe('');
+    signedIn = true;
+    const missing = await fetch(`http://127.0.0.1:${port}/s/unknown/`);
+    expect(missing.status).toBe(200);
+    expect(missing.headers.get('cache-control')).toBe('no-store');
+    expect(await missing.text()).toContain('data-botmux-terminal-status="not-found"');
+    const head = await fetch(`http://127.0.0.1:${port}/s/unknown/`, { method: 'HEAD' });
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe('');
+    await expect(get(port, '/s/unknown/xterm.js')).resolves.toBe('404:session terminal not available');
+    const post = await fetch(`http://127.0.0.1:${port}/s/unknown/`, { method: 'POST' });
+    expect(post.status).toBe(404);
+    expect(await post.text()).toBe('session terminal not available');
     // A bare `/s` is still answered here, never handed to later routes.
     await expect(get(port, '/s')).resolves.toBe('404:session terminal not available');
   });

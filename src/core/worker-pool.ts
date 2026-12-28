@@ -19742,6 +19742,9 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   // probes. See sweepIdleWorkers + restoreActiveSessions.
   ds.hasHistory = true;
   ds.session.suspendedColdResume = true;
+  // Presentation-only memory: never copy this into Session or the session store.
+  // A restored row has no reason and therefore shows the unknown-reason copy.
+  ds.lastSuspendReason = reason;
   // P1-13：suspend 会销毁 CLI 与其子进程，那一代 dev server 随之消失（端口号交还
   // 内核）。会话本身还活着，所以不会走 close 路径——预览必须在这里同步失效，否则
   // 「休眠中」的会话卡片仍然挂着一条指向空端口/别人进程的预览入口。
@@ -32677,6 +32680,9 @@ function forkWorkerPrepared(
   // Re-establishing a worker ends the cold-resume-suspended state: clear the
   // persisted marker so a future restart no longer treats this session's
   // backing as a deliberate-missing (a genuine later zombie must still close).
+  // A new worker generation owns the terminal again; do not show the previous
+  // generation's suspend explanation if this start later parks or fails.
+  ds.lastSuspendReason = undefined;
   if (ds.session.suspendedColdResume) {
     ds.session.suspendedColdResume = undefined;
     sessionStore.updateSession(ds.session);
