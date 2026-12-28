@@ -550,7 +550,7 @@ import {
 } from './remote-final-redelivery-ack.js';
 import { normalizeReplyFooter, resolveReplyFooterPolicy, selectFooterUsageFields, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { measureReplyTiming, replyFooterPresentation, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
-import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
+import { buildDashboardUrl, buildReplyConsoleUrl, buildReplyTraceUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
 import {
   TraexModelLoadCache,
@@ -1335,6 +1335,7 @@ export function getDaemonReplyCardRenderSnapshot(
     durationMs: options.finalTiming?.durationMs, completed: options.finalTiming !== undefined, nowMs: Date.now(),
   }) : undefined;
   const consoleUrl = buildReplyConsoleUrl();
+  const traceUrl = buildReplyTraceUrl(ds.session.sessionId);
   const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId);
   if (options.replyModel) {
     usage.model = options.replyModel;
@@ -1347,7 +1348,7 @@ export function getDaemonReplyCardRenderSnapshot(
     footerSessionNameForTurn(ds, footerPrefs, options.footerTurnId ?? options.turnId)),
     ...footerContextSharingForTurn(ds, options.footerTurnId ?? options.turnId),
     ...(remoteReplyCardCanStop(ds) ? { remoteInterrupt: true } : {}),
-    ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
+    ...(consoleUrl ? { consoleUrl } : {}), ...(traceUrl ? { traceUrl } : {}), ...(timing ? { timing } : {}) };
 }
 
 function sessionModelPinView(ds: DaemonSession): ReturnType<typeof modelPinView> {
