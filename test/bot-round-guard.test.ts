@@ -2953,4 +2953,200 @@ describe('BotRoundGuardStore — counting semantics, boundaries, isolation & adv
       vi.useRealTimers();
     }
   });
+
+  it('Review 6528000622 Item 2 (store): binds Continue increment to min(cardStep, liveMaxRounds) across raised, lowered, unchanged, under-budget, duplicate-click, recovery, and co-hosted peer sync', () => {
+    const t0 = 43_000_000;
+    const appA = 'cli_r6528_a';
+    const appB = 'cli_r6528_b';
+    const appC = 'cli_r6528_c';
+    const chat = 'oc_r6528';
+    const p10 = { mode: 'confirm' as const, maxRounds: 10 };
+    const p20 = { mode: 'confirm' as const, maxRounds: 20 };
+
+    const completePairRounds = (rootId: string, start: number, end: number, policy: { mode: 'confirm'; maxRounds: number }, baseT: number) => {
+      for (let i = start; i <= end; i++) {
+        store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId, peerKey: appB, peerAppId: appB, messageId: `om_${rootId}_a_${i}`, policy, now: baseT + i * 2 });
+        store.recordEffectiveReply({ appId: appA, triggerMessageId: `om_${rootId}_a_${i}`, replyMessageId: `om_${rootId}_ra_${i}`, now: baseT + i * 2 + 1 });
+        store.evaluateInboundBotTrigger({ appId: appB, chatId: chat, rootId, peerKey: appA, peerAppId: appA, messageId: `om_${rootId}_b_${i}`, policy, now: baseT + i * 2 });
+        store.recordEffectiveReply({ appId: appB, triggerMessageId: `om_${rootId}_b_${i}`, replyMessageId: `om_${rootId}_rb_${i}`, now: baseT + i * 2 + 1 });
+      }
+    };
+
+    // 1) Raised maxRounds after card issued: completed=20, budget=20, old card +10, live raised 10 -> 20 => budget=30 (NOT 40!) on BOTH A and paired peer B; unrelated C untouched!
+    const rootRaise = 'om_r6528_raise';
+    completePairRounds(rootRaise, 1, 10, p10, t0);
+    const cInit = store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootRaise, peerKey: appB, peerAppId: appB, messageId: 'om_raise_init_11', policy: p10, payload: { id: 11 }, now: t0 + 100 });
+    if (cInit.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId(appA, chat, rootRaise, appB, cInit.nonce, 'om_card_r_init');
+    store.resolveConfirmAction({
+      appId: appA, chatId: chat, topicKey: rootRaise, peerKey: appB, nonce: cInit.nonce,
+      action: 'continue', cardMessageId: 'om_card_r_init', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 10,
+      coHostedPeers: [{ appId: appB, mode: 'confirm', maxRounds: 10 }], now: t0 + 105,
+    });
+    completePairRounds(rootRaise, 11, 20, p10, t0 + 200);
+    // Unrelated bot C on same chat & topic must stay untouched
+    store.evaluateInboundBotTrigger({ appId: appC, chatId: chat, rootId: rootRaise, peerKey: appA, peerAppId: appA, messageId: 'om_c_iso_1', policy: p10, now: t0 + 300 });
+    store.recordEffectiveReply({ appId: appC, triggerMessageId: 'om_c_iso_1', replyMessageId: 'om_c_iso_r1', now: t0 + 301 });
+
+    // Card issued at 20/20 displaying +10; peer B coalesces
+    const cRaise = store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootRaise, peerKey: appB, peerAppId: appB, messageId: 'om_raise_21', policy: p10, payload: { id: 21 }, now: t0 + 400 });
+    expect(cRaise).toMatchObject({ decision: 'confirm_new', completedRounds: 20, budgetRounds: 20, continueStep: 10 });
+    if (cRaise.decision !== 'confirm_new') return;
+    store.attachPendingCardMessageId(appA, chat, rootRaise, appB, cRaise.nonce, 'om_card_raise');
+    store.evaluateInboundBotTrigger({ appId: appB, chatId: chat, rootId: rootRaise, peerKey: appA, peerAppId: appA, messageId: 'om_raise_b_21', policy: p10, payload: { id: 'b21' }, now: t0 + 405 });
+
+    // Hot-raise maxRounds 10 -> 20 before clicking Continue
+    const resRaise = store.resolveConfirmAction({
+      appId: appA, chatId: chat, topicKey: rootRaise, peerKey: appB, nonce: cRaise.nonce,
+      action: 'continue', cardMessageId: 'om_card_raise', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 20,
+      coHostedPeers: [
+        { appId: appB, mode: 'confirm', maxRounds: 20 },
+        { appId: appC, mode: 'confirm', maxRounds: 20 },
+      ],
+      now: t0 + 410,
+    });
+    expect(resRaise).toMatchObject({ ok: true, action: 'continue', completedRounds: 20, continueStep: 10, newBudget: 30, localHeldCount: 1 });
+    expect(store.inspectBucket(appA, chat, rootRaise, appB)).toMatchObject({ budgetRounds: 30, budgetPolicyMaxRounds: 20 });
+    expect(store.inspectBucket(appB, chat, rootRaise, appA)).toMatchObject({ budgetRounds: 30, budgetPolicyMaxRounds: 20 });
+    expect(store.inspectBucket(appC, chat, rootRaise, appA)).toMatchObject({ completedRounds: 1, budgetRounds: null });
+
+    // Duplicate click on consumed card -> fails closed with zero budget drift!
+    expect(store.resolveConfirmAction({
+      appId: appA, chatId: chat, topicKey: rootRaise, peerKey: appB, nonce: cRaise.nonce,
+      action: 'continue', cardMessageId: 'om_card_raise', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 20,
+      coHostedPeers: [{ appId: appB, mode: 'confirm', maxRounds: 20 }], now: t0 + 411,
+    })).toEqual({ ok: false, reason: 'not_found' });
+    expect(store.inspectBucket(appA, chat, rootRaise, appB)?.budgetRounds).toBe(30);
+    expect(store.inspectBucket(appB, chat, rootRaise, appA)?.budgetRounds).toBe(30);
+
+    // Runtime verification: rounds 21..30 run under live maxRounds=20, round 31 prompts at 30/30 with new step +20!
+    completePairRounds(rootRaise, 21, 30, p20, t0 + 500);
+    expect(store.evaluateInboundBotTrigger({
+      appId: appA, chatId: chat, rootId: rootRaise, peerKey: appB, peerAppId: appB,
+      messageId: 'om_raise_31', policy: p20, payload: { id: 31 }, now: t0 + 700,
+    })).toMatchObject({ decision: 'confirm_new', completedRounds: 30, budgetRounds: 30, continueStep: 20 });
+
+    // 2) Lowered maxRounds on local (20 -> 2) while peer stays 20 (each holds 4 msgs):
+    //    BOTH local and paired peer cap at effective step 2 (budget=22, NOT 40!), preserving 2 unapproved overflow msgs each in FIFO!
+    const rootLowerLocal = 'om_r6528_low_local';
+    completePairRounds(rootLowerLocal, 1, 20, p20, t0 + 1000);
+    const cLowA = store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootLowerLocal, peerKey: appB, peerAppId: appB, messageId: 'om_ll_a1', policy: p20, payload: { id: 'a1' }, now: t0 + 1200 });
+    if (cLowA.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId(appA, chat, rootLowerLocal, appB, cLowA.nonce, 'om_card_ll');
+    for (const id of ['om_ll_a2', 'om_ll_a3', 'om_ll_a4']) {
+      store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootLowerLocal, peerKey: appB, peerAppId: appB, messageId: id, policy: p20, payload: { id }, now: t0 + 1201 });
+    }
+    for (const id of ['om_ll_b1', 'om_ll_b2', 'om_ll_b3', 'om_ll_b4']) {
+      store.evaluateInboundBotTrigger({ appId: appB, chatId: chat, rootId: rootLowerLocal, peerKey: appA, peerAppId: appA, messageId: id, policy: p20, payload: { id }, now: t0 + 1202 });
+    }
+    const resLowLocal = store.resolveConfirmAction({
+      appId: appA, chatId: chat, topicKey: rootLowerLocal, peerKey: appB, nonce: cLowA.nonce,
+      action: 'continue', cardMessageId: 'om_card_ll', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 2,
+      coHostedPeers: [{ appId: appB, mode: 'confirm', maxRounds: 20 }], now: t0 + 1210,
+    });
+    expect(resLowLocal).toMatchObject({ ok: true, continueStep: 2, newBudget: 22, localHeldCount: 2, localOverflowCount: 2 });
+    expect(store.inspectBucket(appA, chat, rootLowerLocal, appB)).toMatchObject({ budgetRounds: 22, budgetPolicyMaxRounds: 2 });
+    expect(store.inspectBucket(appB, chat, rootLowerLocal, appA)).toMatchObject({ budgetRounds: 22, budgetPolicyMaxRounds: 20 });
+    expect(store.countConfirmOverflowMessages(appA, chat, rootLowerLocal, appB)).toBe(2);
+    expect(store.countConfirmOverflowMessages(appB, chat, rootLowerLocal, appA)).toBe(2);
+    const leasedB = store.leaseApprovedHeldMessages(appB, resLowLocal.ok ? resLowLocal.peerReplayTargets?.[0]?.nonce : undefined, { now: t0 + 1211 });
+    expect(leasedB.map(r => r.messageId)).toEqual(['om_ll_b1', 'om_ll_b2']);
+
+    // 3) Lowered maxRounds on peer ONLY (local stays 20, peer lowered 20 -> 5): peer strictly capped at its live limit +5 (25)!
+    const rootLowerPeer = 'om_r6528_low_peer';
+    completePairRounds(rootLowerPeer, 1, 20, p20, t0 + 2000);
+    const cLowP = store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootLowerPeer, peerKey: appB, peerAppId: appB, messageId: 'om_lp_a1', policy: p20, payload: { id: 'a1' }, now: t0 + 2200 });
+    if (cLowP.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId(appA, chat, rootLowerPeer, appB, cLowP.nonce, 'om_card_lp');
+    store.evaluateInboundBotTrigger({ appId: appB, chatId: chat, rootId: rootLowerPeer, peerKey: appA, peerAppId: appA, messageId: 'om_lp_b1', policy: p20, payload: { id: 'b1' }, now: t0 + 2201 });
+    const resLowPeer = store.resolveConfirmAction({
+      appId: appA, chatId: chat, topicKey: rootLowerPeer, peerKey: appB, nonce: cLowP.nonce,
+      action: 'continue', cardMessageId: 'om_card_lp', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 20,
+      coHostedPeers: [{ appId: appB, mode: 'confirm', maxRounds: 5 }], now: t0 + 2210,
+    });
+    expect(resLowPeer).toMatchObject({ ok: true, continueStep: 20, newBudget: 40 });
+    expect(store.inspectBucket(appA, chat, rootLowerPeer, appB)).toMatchObject({ budgetRounds: 40, budgetPolicyMaxRounds: 20 });
+    expect(store.inspectBucket(appB, chat, rootLowerPeer, appA)).toMatchObject({ budgetRounds: 25, budgetPolicyMaxRounds: 5 });
+
+    // 4) Unchanged maxRounds (10 -> 10 at 20/20) => budget=30 on both local & peer
+    const rootSame = 'om_r6528_same';
+    completePairRounds(rootSame, 1, 10, p10, t0 + 3000);
+    const cSameInit = store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootSame, peerKey: appB, peerAppId: appB, messageId: 'om_s_init', policy: p10, payload: { id: 1 }, now: t0 + 3100 });
+    if (cSameInit.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId(appA, chat, rootSame, appB, cSameInit.nonce, 'om_card_s0');
+    store.resolveConfirmAction({
+      appId: appA, chatId: chat, topicKey: rootSame, peerKey: appB, nonce: cSameInit.nonce,
+      action: 'continue', cardMessageId: 'om_card_s0', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 10,
+      coHostedPeers: [{ appId: appB, mode: 'confirm', maxRounds: 10 }], now: t0 + 3105,
+    });
+    completePairRounds(rootSame, 11, 20, p10, t0 + 3200);
+    const cSame2 = store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootSame, peerKey: appB, peerAppId: appB, messageId: 'om_s_21', policy: p10, payload: { id: 21 }, now: t0 + 3400 });
+    if (cSame2.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId(appA, chat, rootSame, appB, cSame2.nonce, 'om_card_s1');
+    const resSame = store.resolveConfirmAction({
+      appId: appA, chatId: chat, topicKey: rootSame, peerKey: appB, nonce: cSame2.nonce,
+      action: 'continue', cardMessageId: 'om_card_s1', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 10,
+      coHostedPeers: [{ appId: appB, mode: 'confirm', maxRounds: 10 }], now: t0 + 3410,
+    });
+    expect(resSame).toMatchObject({ ok: true, continueStep: 10, newBudget: 30 });
+    expect(store.inspectBucket(appA, chat, rootSame, appB)?.budgetRounds).toBe(30);
+    expect(store.inspectBucket(appB, chat, rootSame, appA)?.budgetRounds).toBe(30);
+
+    // 5) Under-budget overflow card (completed=3, budget=4, step=1) with live maxRounds raised 2 -> 3 => NO budget inflation (stays 4, step=1)!
+    const rootUnder = 'om_r6528_under';
+    const p2 = { mode: 'confirm' as const, maxRounds: 2 };
+    for (let i = 1; i <= 2; i++) {
+      store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootUnder, peerKey: appB, peerAppId: appB, messageId: `om_u_${i}`, policy: p2, now: t0 + 4000 + i * 2 });
+      store.recordEffectiveReply({ appId: appA, triggerMessageId: `om_u_${i}`, replyMessageId: `om_ur_${i}`, now: t0 + 4000 + i * 2 + 1 });
+    }
+    const cU1 = store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootUnder, peerKey: appB, peerAppId: appB, messageId: 'om_u_3', policy: p2, payload: { id: 3 }, now: t0 + 4020 });
+    if (cU1.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.attachPendingCardMessageId(appA, chat, rootUnder, appB, cU1.nonce, 'om_card_u1');
+    for (const id of ['om_u_4', 'om_u_5', 'om_u_6']) {
+      store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootUnder, peerKey: appB, peerAppId: appB, messageId: id, policy: p2, payload: { id }, now: t0 + 4021 });
+    }
+    store.resolveConfirmAction({
+      appId: appA, chatId: chat, topicKey: rootUnder, peerKey: appB, nonce: cU1.nonce,
+      action: 'continue', cardMessageId: 'om_card_u1', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 2, now: t0 + 4030,
+    });
+    for (const item of store.leaseApprovedHeldMessages(appA, cU1.nonce, { now: t0 + 4031 })) {
+      store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootUnder, peerKey: appB, peerAppId: appB, messageId: item.messageId, policy: p2, now: t0 + 4032 });
+      store.ackApprovedHeldMessage(appA, item.nonce, item.messageId, item.claimToken);
+    }
+    store.recordEffectiveReply({ appId: appA, triggerMessageId: 'om_u_3', replyMessageId: 'om_ur_3', now: t0 + 4040 });
+    store.releaseAdmittedTurn({ appId: appA, triggerMessageId: 'om_u_4', now: t0 + 4041 });
+    const cU2 = store.promoteDeferredInFlight({ appId: appA, chatId: chat, topicKey: rootUnder, peerKey: appB, policy: p2, now: t0 + 4042 });
+    expect(cU2).toMatchObject({ kind: 'confirm_card', completedRounds: 3, budgetRounds: 4, continueStep: 1, heldCount: 2 });
+    if (cU2.kind !== 'confirm_card') return;
+    store.attachPendingCardMessageId(appA, chat, rootUnder, appB, cU2.nonce, 'om_card_u2');
+    // Raise live maxRounds 2 -> 3 before clicking Continue on under-budget +1 card
+    const resU2 = store.resolveConfirmAction({
+      appId: appA, chatId: chat, topicKey: rootUnder, peerKey: appB, nonce: cU2.nonce,
+      action: 'continue', cardMessageId: 'om_card_u2', currentPolicyMode: 'confirm', currentPolicyMaxRounds: 3, now: t0 + 4050,
+    });
+    expect(resU2).toMatchObject({ ok: true, continueStep: 1, newBudget: 4, localHeldCount: 1, localOverflowCount: 1 });
+    expect(store.inspectBucket(appA, chat, rootUnder, appB)?.budgetRounds).toBe(4);
+
+    // 6) Failed confirm-card send + hot config raise/lower before recovery keeps rendered continueStep & pendingMaxRounds aligned!
+    const rootRec = 'om_r6528_rec';
+    completePairRounds(rootRec, 1, 10, p10, t0 + 5000);
+    const cRec = store.evaluateInboundBotTrigger({ appId: appA, chatId: chat, rootId: rootRec, peerKey: appB, peerAppId: appB, messageId: 'om_rec_11', policy: p10, payload: { id: 11 }, now: t0 + 5100 });
+    if (cRec.decision !== 'confirm_new') throw new Error('expected confirm_new');
+    store.markPendingCardSendFailed(appA, chat, rootRec, appB, cRec.nonce);
+    // Hot-raise to 20 before recovery -> claimed card stays capped at stored step 10
+    const claimedRaised = store.claimPendingOutboundNotifications({
+      appId: appA, now: t0 + 5110, getPolicyMode: () => 'confirm', getPolicyMaxRounds: () => 20,
+    });
+    expect(claimedRaised).toHaveLength(1);
+    expect(claimedRaised[0]).toMatchObject({ kind: 'confirm_card', continueStep: 10 });
+    expect(store.inspectBucket(appA, chat, rootRec, appB)?.pendingMaxRounds).toBe(10);
+    // Fail again and hot-lower to 4 -> claimed card clamps to 4 and updates pendingMaxRounds=4
+    store.markPendingCardSendFailed(appA, chat, rootRec, appB, cRec.nonce);
+    const claimedLowered = store.claimPendingOutboundNotifications({
+      appId: appA, now: t0 + 5120, getPolicyMode: () => 'confirm', getPolicyMaxRounds: () => 4,
+    });
+    expect(claimedLowered).toHaveLength(1);
+    expect(claimedLowered[0]).toMatchObject({ kind: 'confirm_card', continueStep: 4 });
+    expect(store.inspectBucket(appA, chat, rootRec, appB)?.pendingMaxRounds).toBe(4);
+  });
 });

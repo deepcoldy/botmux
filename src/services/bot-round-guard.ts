@@ -2543,11 +2543,17 @@ export class BotRoundGuardStore {
           { waitKind: 'confirm', replyInThread, peerName: input.peerName },
         );
 
-        const continueStep = bucket.pendingMaxRounds ?? (input.policy.maxRounds || BOT_ROUND_DEFAULT_MAX_ROUNDS);
+        const livePolicyMax = input.policy.maxRounds || BOT_ROUND_DEFAULT_MAX_ROUNDS;
+        const storedStep = bucket.pendingMaxRounds ?? livePolicyMax;
+        const clampedStep = Math.max(1, Math.min(storedStep, livePolicyMax));
+        const continueStep = bucket.completedRounds < effectiveBudget
+          ? Math.max(1, Math.min(clampedStep, effectiveBudget - bucket.completedRounds))
+          : clampedStep;
         const targetMessageId = bucket.pendingCardTargetMessageId ?? messageId;
 
         // 1) Coalesced bucket whose sibling card is no longer active -> promote and send our own card.
         if (bucket.pendingCardState === 'coalesced' && !peerHasSentCard) {
+          bucket.pendingMaxRounds = continueStep;
           bucket.pendingCoalesced = false;
           bucket.pendingCardState = 'sending';
           bucket.pendingCardOwner = ownerId;
@@ -2603,6 +2609,7 @@ export class BotRoundGuardStore {
               duplicate: held.duplicate,
             };
           }
+          bucket.pendingMaxRounds = continueStep;
           bucket.pendingCoalesced = false;
           bucket.pendingCardState = 'sending';
           bucket.pendingCardOwner = ownerId;
@@ -2913,6 +2920,17 @@ export class BotRoundGuardStore {
                     bucket.updatedAt = now;
                     this.upsertBucket(bucket);
                   } else {
+                    const livePolicyMax = input.getPolicyMaxRounds?.(bucket.chatId) ?? bucket.pendingMaxRounds ?? BOT_ROUND_DEFAULT_MAX_ROUNDS;
+                    const storedStep = bucket.pendingMaxRounds ?? livePolicyMax;
+                    const effectiveBudget = resolveEffectiveBotRoundBudget(bucket, {
+                      mode: liveMode ?? 'confirm',
+                      maxRounds: livePolicyMax,
+                    });
+                    const clampedStep = Math.max(1, Math.min(storedStep, livePolicyMax));
+                    const continueStep = bucket.completedRounds < effectiveBudget
+                      ? Math.max(1, Math.min(clampedStep, effectiveBudget - bucket.completedRounds))
+                      : clampedStep;
+                    bucket.pendingMaxRounds = continueStep;
                     bucket.pendingCardState = 'sending';
                     bucket.pendingCoalesced = false;
                     bucket.pendingCardOwner = ownerId;
@@ -2920,14 +2938,6 @@ export class BotRoundGuardStore {
                     bucket.pendingCardTargetMessageId = targetMessageId;
                     bucket.updatedAt = now;
                     this.upsertBucket(bucket);
-                    const livePolicyMax = input.getPolicyMaxRounds?.(bucket.chatId) ?? bucket.pendingMaxRounds ?? BOT_ROUND_DEFAULT_MAX_ROUNDS;
-                    const effectiveBudget = resolveEffectiveBotRoundBudget(bucket, {
-                      mode: liveMode ?? 'confirm',
-                      maxRounds: livePolicyMax,
-                    });
-                    const continueStep = bucket.completedRounds < effectiveBudget
-                      ? Math.max(1, Math.min(livePolicyMax, effectiveBudget - bucket.completedRounds))
-                      : livePolicyMax;
                     out.push({
                       kind: 'confirm_card',
                       chatId: bucket.chatId,
@@ -3889,13 +3899,17 @@ export class BotRoundGuardStore {
           const participated = peerBucket.completedRounds > 0 || hasPending;
           if (!participated) continue;
 
-          let peerStep = Math.min(step, peer.maxRounds || BOT_ROUND_DEFAULT_MAX_ROUNDS);
+          const peerLiveMax = peer.maxRounds || BOT_ROUND_DEFAULT_MAX_ROUNDS;
+          const peerCardStep = hasPending && peerBucket.pendingMaxRounds !== null
+            ? peerBucket.pendingMaxRounds
+            : Number.POSITIVE_INFINITY;
+          let peerStep = Math.max(1, Math.min(effectiveContinueStep, peerLiveMax, peerCardStep));
           if (input.action === 'continue') {
             if (peer.mode === 'pause') continue;
             if (peer.mode === 'confirm' && !nearOrAtLimit && !hasPending) continue;
             if (peer.mode === 'confirm') {
               peerBucket.budgetRounds = Math.max(peerBudget, peerBucket.completedRounds + peerStep);
-              peerBucket.budgetPolicyMaxRounds = peer.maxRounds;
+              peerBucket.budgetPolicyMaxRounds = peerLiveMax;
             }
             peerBucket.stoppedUntilHuman = false;
             this.clearPauseNoticeFields(peerBucket);
@@ -3977,12 +3991,10 @@ export class BotRoundGuardStore {
           mode: input.currentPolicyMode ?? 'confirm',
           maxRounds: livePolicyMax,
         });
-        // When continuing on an under-budget overflow card (`completedRounds < currentEffective`),
-        // consume the remaining budget instead of inflating it past the current limit;
-        // when at or over budget, add the live configured step (`completedRounds + livePolicyMax`).
-        const newBudget = bucket.completedRounds < currentEffective
-          ? Math.max(currentEffective, bucket.completedRounds + effectiveContinueStep)
-          : bucket.completedRounds + livePolicyMax;
+        // Grant strictly the explicitly approved effective step (`effectiveContinueStep`,
+        // bounded by BOTH the old card's displayed step and any lower live `maxRounds`),
+        // without inflating an under-budget overflow card past its remaining budget.
+        const newBudget = Math.max(currentEffective, bucket.completedRounds + effectiveContinueStep);
         if (input.currentPolicyMode !== 'unlimited') {
           bucket.budgetRounds = newBudget;
           bucket.budgetPolicyMaxRounds = livePolicyMax;
