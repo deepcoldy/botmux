@@ -91,7 +91,7 @@ import {
   verifiedLegacyStewardSessionOwner,
 } from './core/steward/legacy-session-owner-backfill.js';
 import { messageAckRegistry, type MessageAckObservation } from './core/steward/message-ack.js';
-import { composeRowFromActive, composeRowFromPersistedActive } from './core/dashboard-rows.js';
+import { composeRowFromActive, composeRowFromPersistedActive, liveTraexHomeForDaemonSession } from './core/dashboard-rows.js';
 import { onSessionTaskEvent } from './core/session-task-events.js';
 import { resolveSessionGroupSettings } from './core/session-model.js';
 import { validateProjectAttachmentReport, getProjectAttachmentSource, projectWorkstreamAttachments, setProjectWorkstreamPool } from './services/project-workstream-runtime.js';
@@ -47200,7 +47200,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // 文档订阅恢复 + 评论轮询：都是主动调飞书文档 API 的路径。apiOnly（core-only）
   // bot 从不连飞书，且其合成身份不会有真实文档订阅——整块跳过，否则非 pristine
   // dataDir 上的遗留订阅会让「无飞书连接」的 bot 每 5 秒主动打飞书。
-  const oncallImprovement = startOncallImprovement(cfg.larkAppId, config.session.dataDir);
+  const oncallImprovement = startOncallImprovement(cfg.larkAppId, config.session.dataDir, () => {
+    const homes = new Map<string, string>();
+    for (const ds of activeSessions.values()) {
+      const traeHome = liveTraexHomeForDaemonSession(ds);
+      if (ds.larkAppId === cfg.larkAppId && traeHome) {
+        homes.set(ds.session.sessionId, traeHome);
+      }
+    }
+    return homes;
+  });
   const ownerGroupFollower = cfg.apiOnly ? undefined : startOwnerGroupFollow(cfg.larkAppId, config.session.dataDir);
   let docCommentPollTimer: ReturnType<typeof setInterval> | undefined;
   const stopOncallHandoffRecovery = cfg.apiOnly ? undefined : startOncallHandoffRecovery(cfg.larkAppId);

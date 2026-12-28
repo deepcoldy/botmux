@@ -695,6 +695,22 @@ function traexHomeRowField(input: {
   }
 }
 
+/** Current live-generation TraeX home for every daemon-side read projection.
+ *  This deliberately reuses the row composer's confirmed/spawn/adopt ordering. */
+export function liveTraexHomeForDaemonSession(ds: DaemonSession): string | undefined {
+  const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? ds.initConfig?.cliId;
+  if (cliId !== 'traex') return undefined;
+  return traexHomeRowField({
+    cliId,
+    session: ds.session,
+    cwd: ds.workingDir ?? ds.session.workingDir ?? ds.session.adoptedFrom?.cwd ?? ds.adoptedFrom?.cwd,
+    adopted: Boolean(ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode),
+    confirmedTraeHome: ds.confirmedTraeHome,
+    spawnInit: ds.initConfig,
+    allowSpawnInitFallback: !ds.persistentReattachUnconfirmedTraeHome && !ds.inPlaceRestartTurnTerminalPending,
+  }).traeHome;
+}
+
 function isQoderBypassBlockedForRow(ds: DaemonSession): boolean {
   if (ds.initConfig?.disableCliBypass === true) return true;
   try {
