@@ -16,6 +16,7 @@ import {
   splitOwnerSendSignature,
   type OwnerSendSignatureParts,
 } from './owner-send-signature.js';
+import { ownerSignatureQuoteNode, stringifyOwnerPostContent } from './owner-send-payload.js';
 
 export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
 
@@ -332,8 +333,8 @@ function ownerPlatformContent(
   const content: Array<PostNode[]> = [];
   if (bodyNodes.length) content.push(bodyNodes);
   const signature = ownerSignatureWithBot(parts.signature, signatureBot, true);
-  content.push([{ tag: 'md', text: signature.split('\n').map(line => `> ${line}`).join('\n') }]);
-  return { msg_type: 'post', content: JSON.stringify({ zh_cn: { content } }) };
+  content.push([ownerSignatureQuoteNode(signature)]);
+  return { msg_type: 'post', content: stringifyOwnerPostContent(content) };
 }
 
 /** Send with one request-owned cancellation and an overall deadline below the
