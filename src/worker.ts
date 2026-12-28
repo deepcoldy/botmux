@@ -910,7 +910,7 @@ import {
 } from './utils/render-dimensions.js';
 import { bridgeSpecFor, cliKeepsExactResumeAcrossRestarts, createCliAdapterSync, locateOnPath, resolveCommandEntry, resolveEffectiveCliId } from './adapters/cli/registry.js';
 import { openCode2CliConfigContent, openCode2ComposerHasDraft, resolveOpenCode2ResumeSessionId } from './adapters/cli/opencode2.js';
-import { parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
+import { classifyPiInstallUpdatedNotice, parsePiInstallUpdatedNotice, piSandboxSessionDir, readPiInstallVersion, resolveVerifiedPiExtensionRoots } from './adapters/cli/pi.js';
 import { appendCursorInputMarker, applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, CURSOR_FOLLOW_UPS_PANEL, cursorOpeningBridgeMarkInput, cursorStopLeftParkedFollowUp, prepareCursorManagedWrite } from './adapters/cli/cursor.js';
 import { cliAdapterBindsOwnershipPid } from './adapters/cli/ownership-pid.js';
 import { resolveCodexUpgradeCommand } from './services/codex-upgrade-target.js';
@@ -2588,7 +2588,7 @@ async function engageCodexRpc(cfg: Extract<DaemonToWorker, { type: 'init' }>): P
         && config.bypassCodexHookTrust
         && (cfg.cliId === 'codex'
           ? rpcAdapter.supportsInvisiblePromptHook === true
-          : probeTraexHookTrustSupport(cliBin).status !== 'unsupported'),
+          : probeTraexHookTrustSupport(cliBin, { cwd: cfg.workingDir }).status !== 'unsupported'),
       appServerConfig: cfg.cliId === 'traex'
         ? [traexNativeSubagentHookConfig(nativeSubagentRuntimeHookCommand())]
         : undefined,
@@ -40961,17 +40961,20 @@ function maybeReportPiInstallChange(data: string): void {
   const notice = parsePiInstallUpdatedNotice(piInstallChangeScanTail);
   if (!notice) return;
   piInstallChangeScanTail = '';
-  const installedVersion = cliAdapter?.resolvedBin ? readPiInstallVersion(cliAdapter.resolvedBin) : undefined;
-  if (installedVersion === notice.runningVersion) {
+  const installedVersion = cliAdapter?.resolvedBin
+    ? readPiInstallVersion(cliAdapter.resolvedBin, { cwd: lastInitConfig?.workingDir })
+    : undefined;
+  const decision = classifyPiInstallUpdatedNotice(cliAdapter?.resolvedBin ?? '', installedVersion, notice);
+  if (decision.action === 'ignore') {
     log(`Pi update warning names ${notice.runningVersion} as running, which is what is installed — not this process; ignoring`);
     return;
   }
   piInstallChangeReported = true;
-  log(`Pi was updated under this process (running ${notice.runningVersion}, installed ${installedVersion ?? notice.installedVersion})`);
+  log(`Pi was updated under this process (running ${notice.runningVersion}, installed ${decision.installedVersion})`);
   send({
     type: 'cli_install_changed',
     runningVersion: notice.runningVersion,
-    installedVersion: installedVersion ?? notice.installedVersion,
+    installedVersion: decision.installedVersion,
   });
 }
 
@@ -52497,6 +52500,7 @@ async function spawnCliBody(
   let effectiveCliPathOverride = cfg.cliPathOverride;
   const createAdapter = () => createCliAdapterSync(effectiveCliId, effectiveCliPathOverride, {
     configDir: cfg.cliConfigDir, antigravityTransport: agyTransport, doubaoTransport: dbTransport,
+    inspection: { cwd: cfg.workingDir, env: { ...process.env, ...harnessEnv } },
   });
   cliAdapter = createAdapter();
   let waitedForMissingCli = false;

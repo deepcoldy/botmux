@@ -51,6 +51,118 @@ const WECOM_VOTE_CONFIRM_EMPTY_KEY = 'ask:vote:empty';
 /** The key of a button that does nothing (a card the platform only takes with a button). */
 const WECOM_INERT_BUTTON_KEY = 'notice:ok';
 
+/** Valid callback window from receipt time, plus bounded clock-skew tolerance for future timestamps. */
+const WECOM_ASK_CALLBACK_WINDOW_MS = 4500;
+const WECOM_ASK_CALLBACK_MAX_FUTURE_SKEW_MS = 60_000;
+/** Bounded FIFO capacity for per-ask callback deduplication ids. */
+const MAX_ASK_EVENT_IDS = 256;
+/** Prototype-polluting keys stripped from parsed JSON form payloads. */
+const DANGEROUS_FORM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Tracks ask receipts with an in-flight everyone-visible answer broadcast so concurrent clicks fall back to clicker-only. */
+const everyoneBroadcastInFlight = new WeakSet<AskReceipt>();
+
+function parseStrictIndex(raw: string | undefined): number | undefined {
+  if (typeof raw !== 'string' || !/^(?:0|[1-9]\d{0,5})$/.test(raw)) {
+    return undefined;
+  }
+  return Number(raw);
+}
+
+function expectedAskChatType(row: AskReceipt): AskReceipt['chatType'] {
+  return row.recipient === row.requester ? 'single' : row.chatType;
+}
+
+function matchesAskTopicPost(row: AskReceipt, message: WecomInboundMessage): boolean {
+  if (row.chatType !== 'topic' || !row.topicPostId) {
+    return true;
+  }
+  return message.chatType === 'topic'
+    && typeof message.topicPostId === 'string'
+    && message.topicPostId.length > 0
+    && message.topicPostId === row.topicPostId;
+}
+
+function recordAskEventId(row: AskReceipt, messageId: string): void {
+  const eventIds = row.eventIds ?? (row.eventIds = {});
+  Object.defineProperty(eventIds, messageId, {
+    value: true,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+  const keys = Object.keys(eventIds);
+  if (keys.length > MAX_ASK_EVENT_IDS) {
+    let toEvict = keys.length - MAX_ASK_EVENT_IDS;
+    for (const oldKey of keys) {
+      if (toEvict <= 0) break;
+      if (oldKey === messageId) continue;
+      Reflect.deleteProperty(eventIds, oldKey);
+      toEvict -= 1;
+    }
+  }
+}
+
+type ParsedAskCardAction =
+  | { kind: 'page'; page: number; confirmEmpty: boolean }
+  | { kind: 'vote'; confirmEmpty: boolean; question: NativeGatewayAskSnapshot['ask']['questions'][number] }
+  | { kind: 'toggle'; questionIndex: number; optionKey: string }
+  | { kind: 'confirm' }
+  | { kind: 'submit' };
+
+function parseAskCardAction(
+  eventKey: string,
+  ask: NativeGatewayAskSnapshot['ask'],
+): ParsedAskCardAction | undefined {
+  if (typeof eventKey !== 'string' || !eventKey.startsWith('ask:')) {
+    return undefined;
+  }
+  // Form asks are answered via text (/ask <id> {JSON}) only; cards expose no interactive choices.
+  if (ask.questions.some(q => !!q.input)) {
+    return undefined;
+  }
+  if (eventKey === WECOM_VOTE_SUBMIT_KEY || eventKey === WECOM_VOTE_CONFIRM_EMPTY_KEY) {
+    const question = ask.questions[0];
+    if (ask.questions.length !== 1 || !question) {
+      return undefined;
+    }
+    return { kind: 'vote', confirmEmpty: eventKey === WECOM_VOTE_CONFIRM_EMPTY_KEY, question };
+  }
+  if (eventKey === 'ask:submit') {
+    return { kind: 'submit' };
+  }
+  if (eventKey === 'ask:confirm') {
+    return { kind: 'confirm' };
+  }
+  const parts = eventKey.split(':');
+  if (parts[1] === 'page') {
+    if (parts.length !== 3 && !(parts.length === 4 && parts[3] === WECOM_ASK_PAGE_CONFIRM)) {
+      return undefined;
+    }
+    const page = parseStrictIndex(parts[2]);
+    if (page === undefined) {
+      return undefined;
+    }
+    return { kind: 'page', page, confirmEmpty: parts.length === 4 };
+  }
+  if (parts[1] === 'toggle') {
+    if (parts.length !== 4) {
+      return undefined;
+    }
+    const questionIndex = parseStrictIndex(parts[2]);
+    const optionIndex = parseStrictIndex(parts[3]);
+    if (questionIndex === undefined || optionIndex === undefined) {
+      return undefined;
+    }
+    const option = ask.questions[questionIndex]?.options[optionIndex];
+    if (!option) {
+      return undefined;
+    }
+    return { kind: 'toggle', questionIndex, optionKey: option.key };
+  }
+  return undefined;
+}
+
 /** The vote card's option id for option `index`, and back. */
 const voteOptionId = (index: number) => `o${index}`;
 function voteOptionIndex(id: string): number | undefined {
@@ -310,22 +422,64 @@ function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, qu
   const askId = snapshot.ask.askId;
   const questions = snapshot.ask.questions;
   if (hasForm) {
-    return `请用 JSON 表单回复：/ask ${askId} ${formJsonTemplate(questions)}`;
+    const prefix = `请用 JSON 表单回复：/ask ${askId} `;
+    const full = `${prefix}${formJsonTemplate(questions, false)}`;
+    if (askUtf8Bytes(full) <= WECOM_ASK_CHUNK_MAX_BYTES) {
+      return full;
+    }
+    const compact = `${prefix}${formJsonTemplate(questions, true)}`;
+    if (askUtf8Bytes(compact) <= WECOM_ASK_CHUNK_MAX_BYTES) {
+      return compact;
+    }
+    const suffix = `（共 ${questions.length} 题，请按 q0..q${questions.length - 1} 补全 JSON）`;
+    const jsonBudget = WECOM_ASK_CHUNK_MAX_BYTES - askUtf8Bytes(prefix) - askUtf8Bytes(suffix);
+    if (jsonBudget >= 2) {
+      const partial: Record<string, string> = {};
+      let serialized = '{}';
+      for (let i = 0; i < questions.length; i += 1) {
+        const nextKey = `q${i}`;
+        const nextVal = formQuestionExampleValue(questions[i]!, true);
+        const candidate = JSON.stringify({ ...partial, [nextKey]: nextVal });
+        if (askUtf8Bytes(candidate) > jsonBudget) {
+          break;
+        }
+        partial[nextKey] = nextVal;
+        serialized = candidate;
+      }
+      if (Object.keys(partial).length > 0) {
+        return `${prefix}${serialized}${suffix}`;
+      }
+    }
+    const minimal = `请用 JSON 表单回复：/ask ${askId}`;
+    return askUtf8Bytes(minimal) <= WECOM_ASK_CHUNK_MAX_BYTES ? minimal : `/ask ${askId}`;
   }
   if (questionCount > 1) {
-    // 多题位置格式：每段对应一题，示例取每题首选项的真实（已避让）选择器。
-    const positional = questions
-      .map(q => (q.options?.length ? optionDisplaySelector(0, q.options) : '答案'))
-      .join(',');
-    let text = `请按题号顺序回复，用逗号分隔：/ask ${askId} ${positional}（每题回该题选择器，题内多选可用 + 连接）`;
+    let beyondNote = '';
     if (hasBeyondZ) {
       const beyond = questions.find(q => (q.options?.length ?? 0) > 26);
       const ex = beyond?.options?.[26]
         ? optionLineSelector(26, beyond.options[26]!, beyond.options)
         : '#27';
-      text += `；第 27 项起请按选项前显示的别名回复（如 ${ex}）或直接回复选项 key。`;
+      beyondNote = `；第 27 项起请按选项前显示的别名回复（如 ${ex}）或直接回复选项 key。`;
     }
-    return text;
+    // 多题位置格式：每段对应一题，示例取每题首选项的真实（已避让）选择器。
+    const positional = questions
+      .map(q => (q.options?.length ? optionDisplaySelector(0, q.options) : '答案'))
+      .join(',');
+    const fullText = `请按题号顺序回复，用逗号分隔：/ask ${askId} ${positional}（每题回该题选择器，题内多选可用 + 连接）${beyondNote}`;
+    if (askUtf8Bytes(fullText) <= WECOM_ASK_CHUNK_MAX_BYTES) {
+      return fullText;
+    }
+    const shortPositional = questions
+      .slice(0, Math.min(3, questions.length))
+      .map(q => (q.options?.length ? optionDisplaySelector(0, q.options) : '答案'))
+      .join(',');
+    const compactText = `请按题号顺序回复（共 ${questions.length} 题，逗号分隔）：/ask ${askId} ${shortPositional},...${beyondNote}`;
+    if (askUtf8Bytes(compactText) <= WECOM_ASK_CHUNK_MAX_BYTES) {
+      return compactText;
+    }
+    const minimalText = `请按题号顺序回复（共 ${questions.length} 题，逗号分隔）：/ask ${askId}`;
+    return askUtf8Bytes(minimalText) <= WECOM_ASK_CHUNK_MAX_BYTES ? minimalText : `/ask ${askId}`;
   }
   const q = questions[0];
   const opts = q?.options ?? [];
@@ -333,7 +487,10 @@ function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, qu
   if (opts.length >= 2) {
     const s0 = optionDisplaySelector(0, opts);
     const s1 = optionDisplaySelector(1, opts);
-    const singleExample = [0, 1, 2].map(i => optionDisplaySelector(i, opts)).join('/');
+    const singleExample = Array.from(
+      { length: Math.min(3, opts.length) },
+      (_, i) => optionDisplaySelector(i, opts),
+    ).join('/');
     text = `请直接回复：/ask ${askId} 你的答案（单选可回 ${singleExample}；多选回 ${s0}+${s1} 或 ${s0},${s1}）`;
   } else {
     text = `请直接回复：/ask ${askId} 你的答案`;
@@ -343,7 +500,11 @@ function askInstruction(snapshot: NativeGatewayAskSnapshot, hasForm: boolean, qu
     const ex27 = optionLineSelector(26, opts[26]!, opts);
     text += `；第 27 项起请按选项前显示的别名回复（如 ${ex27}）或直接回复选项 key。`;
   }
-  return text;
+  if (askUtf8Bytes(text) <= WECOM_ASK_CHUNK_MAX_BYTES) {
+    return text;
+  }
+  const fallback = `请直接回复：/ask ${askId} 你的答案`;
+  return askUtf8Bytes(fallback) <= WECOM_ASK_CHUNK_MAX_BYTES ? fallback : `/ask ${askId}`;
 }
 
 /** 单片内一行可用的 UTF-8 字节上限（留表头/行前缀余量）。 */
@@ -460,25 +621,33 @@ export function renderWecomAskText(snapshot: NativeGatewayAskSnapshot): string {
 /** 长 key 超过该字节数时，表单模板改用可逆 #序号 别名（提交时网关映射回真实 key）。 */
 const FORM_KEY_EXAMPLE_MAX_BYTES = 64;
 
+function formQuestionExampleValue(
+  q: { input?: { type?: string }; options?: ReadonlyArray<AskOptionLike> },
+  compactAliases: boolean,
+): string {
+  // broker 表单校验要求值为字符串：数字输入也给字符串 '0'，不能给 JSON number 0。
+  if (q.input) {
+    return q.input.type === 'number' ? '0' : '文字';
+  }
+  const firstKey = q.options?.[0]?.key;
+  if (!firstKey) {
+    return '文字';
+  }
+  // 超长 key 或紧凑降级模式无法在平台字节上限内原样展示/回填：模板给可提交的紧凑别名
+  // （避让真实 key），网关提交 core 前用 resolveAskFormAliases 映回真实 key。
+  return compactAliases || askUtf8Bytes(firstKey) > FORM_KEY_EXAMPLE_MAX_BYTES
+    ? optionIndexAlias(0, q.options ?? [])
+    : truncateAskUtf8(firstKey, FORM_KEY_EXAMPLE_MAX_BYTES);
+}
+
 /** 生成表单问题的 q0/q1 JSON 模板，与卡片文案保持同一形状。 */
-function formJsonTemplate(questions: ReadonlyArray<{ input?: { type?: string }; options?: ReadonlyArray<{ key: string }> }>): string {
+function formJsonTemplate(
+  questions: ReadonlyArray<{ input?: { type?: string }; options?: ReadonlyArray<AskOptionLike> }>,
+  compactAliases = false,
+): string {
   const values: Record<string, unknown> = {};
   questions.forEach((q, i) => {
-    // broker 表单校验要求值为字符串：数字输入也给字符串 '0'，不能给 JSON number 0。
-    if (q.input?.type === 'number') {
-      values[`q${i}`] = '0';
-      return;
-    }
-    const firstKey = q.options?.[0]?.key;
-    if (!firstKey) {
-      values[`q${i}`] = '文字';
-      return;
-    }
-    // 超长 key 无法在平台字节上限内原样展示/回填：模板给可提交的紧凑别名
-    // （避让真实 key），网关提交 core 前用 resolveAskFormAliases 映回真实 key。
-    values[`q${i}`] = askUtf8Bytes(firstKey) > FORM_KEY_EXAMPLE_MAX_BYTES
-      ? optionIndexAlias(0, q.options ?? [])
-      : truncateAskUtf8(firstKey, FORM_KEY_EXAMPLE_MAX_BYTES);
+    values[`q${i}`] = formQuestionExampleValue(q, compactAliases);
   });
   return JSON.stringify(values);
 }
@@ -486,7 +655,7 @@ function formJsonTemplate(questions: ReadonlyArray<{ input?: { type?: string }; 
 /**
  * 把用户提交的 JSON 表单里的 `#N` 紧凑别名映射回真实 option key。
  * 仅处理显式 `#数字`（裸数字保留为自由文本，避免吞掉 allowCustom 的数字答案）。
- * 返回改写后的 JSON 字符串；没有任何别名时返回 null（调用方原样提交）。
+ * 返回改写后的 JSON 字符串；没有任何别名且不含危险原型键时返回 null（调用方原样提交）。
  */
 export function resolveAskFormAliases(snapshot: NativeGatewayAskSnapshot, rawAnswer: string): string | null {
   let obj: unknown;
@@ -496,25 +665,34 @@ export function resolveAskFormAliases(snapshot: NativeGatewayAskSnapshot, rawAns
     return null;
   }
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+  const source = obj as Record<string, unknown>;
   const questions = snapshot.ask.questions;
   let changed = false;
-  const out: Record<string, unknown> = { ...(obj as Record<string, unknown>) };
-  for (const key of Object.keys(out)) {
-    const m = /^q(\d+)$/.exec(key);
-    if (!m) continue;
-    const q = questions[Number(m[1])];
-    if (!q?.options?.length) continue;
+  const out = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.keys(source)) {
+    if (DANGEROUS_FORM_KEYS.has(key)) {
+      changed = true;
+      continue;
+    }
+    const value = source[key];
+    const m = /^q(0|[1-9]\d*)$/.exec(key);
+    const q = m ? questions[Number(m[1])] : undefined;
+    if (!q || q.input || !q.options?.length) {
+      out[key] = value;
+      continue;
+    }
     const resolve = (token: string): string => {
       const resolved = mapAskOptionToken(q, token);
       // 仅当别名被改写成另一个真实 key 时才算改写（精确 key 原样保留）。
       if (resolved && resolved !== token) changed = true;
       return resolved ?? token;
     };
-    const value = out[key];
     if (typeof value === 'string') {
       out[key] = resolve(value);
     } else if (Array.isArray(value)) {
       out[key] = value.map(item => (typeof item === 'string' ? resolve(item) : item));
+    } else {
+      out[key] = value;
     }
   }
   return changed ? JSON.stringify(out) : null;
@@ -664,29 +842,34 @@ export async function wecomAskCardEvent(ctx: {
   /** Replace the clicked card for the clicker, or with `everyone` for the whole chat. */
   update(card: WecomTemplateCard, options?: { everyone?: boolean }): Promise<void>;
 }): Promise<boolean> {
-  if (!ctx.event.taskId.startsWith('ask_')) {
+  const event = ctx.event;
+  if (typeof event.taskId !== 'string' || !event.taskId.startsWith('ask_')) {
     return false;
   }
-  const row = ctx.state.nativeAsks?.[ctx.event.taskId];
-  const event = ctx.event;
-  const expectedChatType = row && row.recipient === row.requester ? 'single' : row?.chatType;
+  const asksMap = ctx.state.nativeAsks;
+  const row = asksMap && Object.hasOwn(asksMap, event.taskId) ? asksMap[event.taskId] : undefined;
+  const now = Date.now();
   if (!row
     || row.status !== 'sent'
     || !ctx.allowed(row.requester)
     || !ctx.allowed(event.userId)
-    || row.eventIds[event.messageId]
-    || event.receivedAt + 4500 <= Date.now()
+    || typeof event.messageId !== 'string'
+    || event.messageId.trim().length === 0
+    || (row.eventIds && Object.hasOwn(row.eventIds, event.messageId))
+    || !Number.isFinite(event.receivedAt)
+    || event.receivedAt + WECOM_ASK_CALLBACK_WINDOW_MS <= now
+    || event.receivedAt > now + WECOM_ASK_CALLBACK_MAX_FUTURE_SKEW_MS
     || event.conversationId !== row.recipient
-    || event.chatType !== expectedChatType) {
+    || event.chatType !== expectedAskChatType(row)) {
     return true;
   }
   const snapshot = row.snapshot;
   const ask = snapshot.ask;
-  const parts = event.eventKey.split(':');
-  if (parts[0] !== 'ask') {
+  const action = parseAskCardAction(event.eventKey, ask);
+  if (!action) {
     return true;
   }
-  row.eventIds[event.messageId] = true;
+  recordAskEventId(row, event.messageId);
   ctx.save();
   // An answer this card already got accepted is the chat's final state: a
   // later click — a repeat, a late or redelivered callback (a new message id),
@@ -696,23 +879,14 @@ export async function wecomAskCardEvent(ctx: {
   // confirmed (platform rejection or the 5s window), replay the same answer
   // card to the whole chat once; otherwise answer the clicker alone.
   if (row.answer) {
-    if (!row.answerEveryoneConfirmed) {
-      try {
-        await ctx.update(answeredAskCard(event.taskId, ask, row.answer), { everyone: true });
-        row.answerEveryoneConfirmed = true;
-        ctx.save();
-        return true;
-      } catch { /* fall through to the clicker-only view */ }
-    }
-    await ctx.update(answeredAskCard(event.taskId, ask, row.answer));
-    return true;
+    return presentAnsweredCard(ctx, row, ask, { fallbackToClicker: true });
   }
   if (ctx.current?.(snapshot.origin) === false) {
     await ctx.update(staleAskCard(event.taskId), { everyone: true });
     return true;
   }
-  if (parts[1] === 'page') {
-    await ctx.update(buildWecomAskCard(snapshot, Number(parts[2]) || 0, parts[3] === WECOM_ASK_PAGE_CONFIRM));
+  if (action.kind === 'page') {
+    await ctx.update(buildWecomAskCard(snapshot, action.page, action.confirmEmpty));
     return true;
   }
   const answer = (body: Pick<NativeGatewayAskCallback, 'action' | 'questionIndex' | 'key' | 'selections' | 'confirmEmpty'>) =>
@@ -723,37 +897,28 @@ export async function wecomAskCardEvent(ctx: {
       by: event.userId,
       ...body,
     });
-  if (event.eventKey === WECOM_VOTE_SUBMIT_KEY || event.eventKey === WECOM_VOTE_CONFIRM_EMPTY_KEY) {
-    const question = ask.questions[0];
-    if (ask.questions.length !== 1 || !question) {
-      return true;
-    }
-    const confirmEmpty = event.eventKey === WECOM_VOTE_CONFIRM_EMPTY_KEY;
-    const selections = confirmEmpty ? [[]] : votedSelections(event, question);
-    return settleAskClick(ctx, row, await answer({ action: 'choose', selections, confirmEmpty }), selections, question.prompt);
+  if (action.kind === 'vote') {
+    const selections = action.confirmEmpty ? [[]] : votedSelections(event, action.question);
+    return settleAskClick(ctx, row, await answer({ action: 'choose', selections, confirmEmpty: action.confirmEmpty }), selections, action.question.prompt);
   }
-  if (parts[1] === 'toggle') {
-    const questionIndex = Number(parts[2]);
-    const option = ask.questions[questionIndex]?.options[Number(parts[3])];
-    return option ? settleAskClick(ctx, row, await answer({ action: 'toggle', questionIndex, key: option.key })) : true;
+  if (action.kind === 'toggle') {
+    return settleAskClick(ctx, row, await answer({ action: 'toggle', questionIndex: action.questionIndex, key: action.optionKey }));
   }
-  if (parts[1] === 'confirm') {
+  if (action.kind === 'confirm') {
     // The confirm button promises an EMPTY answer. Commit explicit empty slots
     // rather than re-reading the shared draft: another click may have toggled an
     // option after the empty-answer card was armed.
     const empty = ask.questions.map(() => [] as string[]);
     return settleAskClick(ctx, row, await answer({ action: 'choose', selections: empty, confirmEmpty: true }), empty);
   }
-  if (parts[1] === 'submit') {
-    // Commit the core's current draft atomically with `submit`: a gateway
-    // read-then-`choose` could interleave with a concurrent toggle and overwrite
-    // it with a stale snapshot. The draft is what the broker validates and
-    // settles, so the CLI always gets one consistent answer — and the core
-    // returns that answer, so the card shows it too (a read before the submit
-    // can miss a toggle landing in between, or fail).
-    return settleAskClick(ctx, row, await answer({ action: 'submit' }));
-  }
-  return true;
+  // action.kind === 'submit':
+  // Commit the core's current draft atomically with `submit`: a gateway
+  // read-then-`choose` could interleave with a concurrent toggle and overwrite
+  // it with a stale snapshot. The draft is what the broker validates and
+  // settles, so the CLI always gets one consistent answer — and the core
+  // returns that answer, so the card shows it too (a read before the submit
+  // can miss a toggle landing in between, or fail).
+  return settleAskClick(ctx, row, await answer({ action: 'submit' }));
 }
 
 /**
@@ -778,6 +943,41 @@ function votedSelections(
 type AskAnswer = { outcome: string; answers?: string[][] } | 'stale';
 
 /**
+ * Render an already-accepted ask card monotonically: at most one everyone-visible
+ * broadcast is in flight at a time, and `answerEveryoneConfirmed` only moves
+ * `false -> true` (never regresses back to `false`).
+ */
+async function presentAnsweredCard(
+  ctx: Parameters<typeof wecomAskCardEvent>[0],
+  row: AskReceipt,
+  ask: NativeGatewayAskSnapshot['ask'],
+  options?: { fallbackToClicker?: boolean },
+): Promise<true> {
+  const card = answeredAskCard(ctx.event.taskId, ask, row.answer!);
+  if (!row.answerEveryoneConfirmed && !everyoneBroadcastInFlight.has(row)) {
+    everyoneBroadcastInFlight.add(row);
+    try {
+      await ctx.update(card, { everyone: true });
+      row.answerEveryoneConfirmed = true;
+      ctx.save();
+      return true;
+    } catch {
+      if (row.answerEveryoneConfirmed !== true) {
+        row.answerEveryoneConfirmed = false;
+      }
+      ctx.save();
+      if (!options?.fallbackToClicker) {
+        return true;
+      }
+    } finally {
+      everyoneBroadcastInFlight.delete(row);
+    }
+  }
+  await ctx.update(card);
+  return true;
+}
+
+/**
  * Show on the clicked card what the core made of the click. An accepted answer
  * is shown as the core settled it; `submitted` (the whole answer a `choose`
  * sent, which is what the core keeps when it accepts) stands in for a core
@@ -794,34 +994,35 @@ async function settleAskClick(
 ): Promise<true> {
   const { event } = ctx;
   const { ask, origin } = row.snapshot;
+  if (result !== 'stale' && result.outcome === 'accepted') {
+    if (!row.answer) {
+      row.answer = (result.answers ?? submitted ?? []).map(keys => [...keys]);
+    }
+    if (row.answerEveryoneConfirmed !== true) {
+      row.answerEveryoneConfirmed = false;
+    }
+    ctx.save();
+    // The answer is settled in core; the group card is best-effort. A failed
+    // everyone update (platform rejection / 5s window) is marked so a later
+    // click replays the same answer card to the whole chat.
+    return presentAnsweredCard(ctx, row, ask, { fallbackToClicker: false });
+  }
+  // Monotonic terminal state: if a concurrent click settled this card while our
+  // core call was in flight, never overwrite the chat with a stale notice,
+  // empty-confirm prompt, or interactive card.
+  if (row.answer) {
+    return presentAnsweredCard(ctx, row, ask, { fallbackToClicker: true });
+  }
   if (result === 'stale') {
     await ctx.update(staleAskCard(event.taskId), { everyone: true });
     return true;
   }
   const outcome = result.outcome;
-  if (outcome === 'accepted') {
-    row.answer = (result.answers ?? submitted ?? []).map(keys => [...keys]);
-    row.answerEveryoneConfirmed = false;
-    ctx.save();
-    // The answer is settled in core; the group card is best-effort. A failed
-    // everyone update (platform rejection / 5s window) is marked so a later
-    // click replays the same answer card to the whole chat.
-    try {
-      await ctx.update(answeredAskCard(event.taskId, ask, row.answer), { everyone: true });
-      row.answerEveryoneConfirmed = true;
-    } catch {
-      row.answerEveryoneConfirmed = false;
-    }
-    ctx.save();
-    return true;
-  }
   // Answered before this click (a double click, a second person, a text
   // answer): the clicker sees the answer when it came through this card, else
   // that the ask is answered.
   if (outcome === 'already_settled') {
-    await ctx.update(row.answer
-      ? answeredAskCard(event.taskId, ask, row.answer)
-      : wecomNoticeCard(event.taskId, '这个提问已经回答过了', '以最先提交的答案为准。'));
+    await ctx.update(wecomNoticeCard(event.taskId, '这个提问已经回答过了', '以最先提交的答案为准。'));
     return true;
   }
   // The draft was empty when the core asked for this confirmation: the card
@@ -837,6 +1038,11 @@ async function settleAskClick(
   // empty, a person the ask does not take answers from); only an ask the
   // core no longer lists is over.
   const latest = (await ctx.core.asks(origin.sessionId, origin.turnId)).find(item => item.ask.askId === ask.askId);
+  // Recheck after awaiting core.asks: a concurrent click may have settled this
+  // receipt while we were fetching the latest snapshot.
+  if (row.answer) {
+    return presentAnsweredCard(ctx, row, ask, { fallbackToClicker: true });
+  }
   if (!latest) {
     await ctx.update(outcome === 'toggled'
       ? buildWecomAskCard(row.snapshot)
@@ -869,26 +1075,30 @@ export async function wecomAskText(ctx: {
   /** Reply to `message` in the chat it came from. */
   reply(text: string): Promise<void>;
 }): Promise<boolean> {
+  // Synthetic worker briefs are model-generated task text and must never invoke
+  // human `/ask` commands (confused-deputy boundary).
+  if (ctx.message.syntheticWorker) {
+    return false;
+  }
   const match = ctx.message.text.trim().match(/^\/ask\s+(\S+)\s+([\s\S]+)$/);
   if (!match) {
     return false;
   }
-  const row = Object.values(ctx.state.nativeAsks ?? {})
-    .find(row => row.snapshot.ask.askId === match[1] && row.recipient === ctx.message.conversationId);
-  if (!row
-    || row.status !== 'sent'
-    || !ctx.allowed(row.requester)
-    || !ctx.allowed(ctx.message.userId)
-    || ctx.message.chatType !== (row.recipient === row.requester ? 'single' : row.chatType)) {
+  if (!ctx.allowed(ctx.message.userId)) {
     return true;
   }
-  // 一帖一会话隔离：频道提问的 receipt 记录帖子坐标，回答必须来自同一帖子。
-  // 仅比频道 ID 会让 post-B 结算 post-A 的权限提问。历史在途行无坐标时回退旧行为。
-  if (row.chatType === 'topic'
-    && row.topicPostId
-    && ctx.message.chatType === 'topic'
-    && ctx.message.topicPostId
-    && row.topicPostId !== ctx.message.topicPostId) {
+  const askId = match[1]!;
+  // Match exact live receipt coordinates (status, chatType, and fail-closed topic post)
+  // so stale `uncertain` or cross-post rows never shadow an active `sent` receipt.
+  const candidates = Object.values(ctx.state.nativeAsks ?? {}).filter(candidate =>
+    candidate.snapshot.ask.askId === askId
+    && candidate.recipient === ctx.message.conversationId
+    && candidate.status === 'sent'
+    && expectedAskChatType(candidate) === ctx.message.chatType
+    && matchesAskTopicPost(candidate, ctx.message));
+  const unsettled = candidates.filter(candidate => !candidate.answer);
+  const row = unsettled.length ? unsettled[unsettled.length - 1] : candidates[candidates.length - 1];
+  if (!row || !ctx.allowed(row.requester)) {
     return true;
   }
   if (ctx.current?.(row.snapshot.origin) === false) {
@@ -899,13 +1109,13 @@ export async function wecomAskText(ctx: {
   // 以 unauthorized 拒绝自由文本；表单/可自定义问题仍走 text（JSON/自由文本）。
   const selections = parseConstrainedTextAnswer(row.snapshot, match[2]!);
   // JSON 表单里的 #N 紧凑别名在提交 core 前映射回真实长 key（网关→core 无平台
-  // 字节限制）；普通自由文本/JSON 无别名时原样提交。
+  // 字节限制）；普通自由文本/JSON 无别名且无危险原型键时原样提交。
   const formAliased = resolveAskFormAliases(row.snapshot, match[2]!);
   const textPayload = formAliased ?? match[2]!;
   const result = selections
     ? await answerOrStale(ctx.core, row.snapshot.origin.sessionId, {
         origin: row.snapshot.origin,
-        askId: match[1]!,
+        askId,
         nonce: row.snapshot.ask.nonce,
         by: ctx.message.userId,
         action: 'choose',
@@ -913,7 +1123,7 @@ export async function wecomAskText(ctx: {
       })
     : await answerOrStale(ctx.core, row.snapshot.origin.sessionId, {
         origin: row.snapshot.origin,
-        askId: match[1]!,
+        askId,
         nonce: row.snapshot.ask.nonce,
         by: ctx.message.userId,
         action: 'text',

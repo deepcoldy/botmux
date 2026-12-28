@@ -1765,6 +1765,14 @@ export function prepareDirectSandbox(opts: {
   };
   pushExecDir(process.execPath); // node
   pushExecDir(opts.cliBin);      // the CLI binary
+  const effectivePath = opts.effectivePath ?? process.env.PATH ?? '';
+  const canonicalEffectivePathEntry = (entry: string): string => {
+    // Relative and empty PATH entries are resolved by execvp in the child's
+    // cwd, not the daemon's cwd. Anchor them at the actual sandbox chdir and
+    // preserve symlink/.. until native realpath has identified the directory.
+    const anchored = isAbsolute(entry) ? entry : `${opts.chdir}/${entry || '.'}`;
+    try { return realpathSync.native(anchored); } catch { return canonical(anchored); }
+  };
   const env: Record<string, string> = {
     HOME: opts.home,
     // The worker mounts canonical paths. A symlinked host HOME/data root is
@@ -1775,7 +1783,7 @@ export function prepareDirectSandbox(opts: {
     PATH: [...new Set([
       '/run/sbxbin', opts.identityBin ? canonical(opts.identityBin) : '',
       ...canonicalExecDirs,
-      ...(opts.effectivePath ?? process.env.PATH ?? '').split(':').filter(Boolean).map(canonical),
+      ...(effectivePath ? effectivePath.split(':').map(canonicalEffectivePathEntry) : []),
     ].filter(Boolean))].join(':'),
     ...(opts.tempDir ? {
       TMPDIR: opts.tempDir,
