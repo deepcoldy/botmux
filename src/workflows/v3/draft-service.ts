@@ -23,7 +23,7 @@
  * timers) so the daemon wiring stays thin and tests use fakes.
  */
 
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, rmSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -127,6 +127,7 @@ import {
   withWorkflowDraftLock,
   workflowDraftPhase,
   workflowDraftRunDir,
+  workflowRunEnvelopeExists,
   writeWorkflowDraft,
   type WorkflowDraftInitiator,
   type WorkflowDraftLaunch,
@@ -1013,7 +1014,7 @@ export class WorkflowDraftService {
         throw err('launch_running', '正在拉群，等这一步结束再操作');
       }
       // run.json is the commit: past it, only the launch may go on (start).
-      if (!opts.launched && existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) {
+      if (!opts.launched && workflowRunEnvelopeExists(runDir)) {
         throw err('run_committed', 'run.json 已写入，这个草稿只能「继续」启动');
       }
       // Its clarify session is (being) closed for the next orchestrator:
@@ -1992,7 +1993,7 @@ export class WorkflowDraftService {
     withHostMutationLockSync(runDir, () => {
       const cur = readGrillState(runDir);
       if (!cur) throw err('state_conflict', 'grill.state.json 不存在');
-      if (existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) throw err('state_conflict', 'run 已开始，流程定义不可再改');
+      if (workflowRunEnvelopeExists(runDir)) throw err('state_conflict', 'run 已开始，流程定义不可再改');
       this.assertStatus(cur, ['spec_ready'], '确认需求');
       const copyPath = join(runDir, WORKFLOW_COPY_DAG_FILE);
       if (fileSha256(copyPath) !== prefill.dagSha256) throw err('dag_invalid', '复制来的流程文件被改动过，请退回改需求后重新编排');
@@ -2137,7 +2138,7 @@ export class WorkflowDraftService {
       const dagPath = grill.dagPath;
       if (!dagPath) throw err('state_conflict', '还没有流程图');
       withHostMutationLockSync(runDir, () => {
-        if (existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) throw err('state_conflict', 'run 已开始，流程定义不可再改');
+        if (workflowRunEnvelopeExists(runDir)) throw err('state_conflict', 'run 已开始，流程定义不可再改');
         const before = readFileSync(dagPath, 'utf-8');
         const raw = JSON.parse(before) as Record<string, unknown>;
         const node = findGoalNode(raw, nodeId);
@@ -2337,7 +2338,7 @@ export class WorkflowDraftService {
    *  ownership check (planDashboardRunSave) needs the binding anyway. */
   private finishedRunDir(runId: string): string {
     const runDir = workflowDraftRunDir(this.deps.baseDir, runId);
-    if (!runDir || !existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) throw err('unknown_run', `没有这个运行：${runId}`);
+    if (!runDir || !workflowRunEnvelopeExists(runDir)) throw err('unknown_run', `没有这个运行：${runId}`);
     return runDir;
   }
 
@@ -2979,7 +2980,7 @@ export class WorkflowDraftService {
     try {
       withHostMutationLockSync(runDir, () => {
         if (readGrillState(runDir)?.status !== 'architect_running') return;
-        if (existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) return;
+        if (workflowRunEnvelopeExists(runDir)) return;
         transition(runDir, 'spec_approved', { problems }, this.now());
       });
     } catch (error) {
@@ -3054,7 +3055,7 @@ export class WorkflowDraftService {
         checkSwappable(draft, grill);
         const dagPath = grill.dagPath;
       if (!dagPath) throw err('state_conflict', '还没有流程图');
-      if (existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) throw err('state_conflict', 'run 已开始，流程定义不可再改');
+      if (workflowRunEnvelopeExists(runDir)) throw err('state_conflict', 'run 已开始，流程定义不可再改');
       const before = readFileSync(dagPath, 'utf-8');
       const raw = JSON.parse(before) as Record<string, unknown>;
       const node = findGoalNode(raw, nodeId);
@@ -3335,7 +3336,7 @@ export class WorkflowDraftService {
       this.log(`[workflow-draft] delete of ${runId} waits for its clarify sessions to close`);
       return false;
     }
-    if (!existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) rmSync(runDir, { recursive: true, force: true, maxRetries: 3 });
+    if (!workflowRunEnvelopeExists(runDir)) rmSync(runDir, { recursive: true, force: true, maxRetries: 3 });
     for (const session of sessions) this.orphans.delete(session.sessionId);
     this.log(`[workflow-draft] deleted ${runId}`);
     return true;
@@ -3493,7 +3494,7 @@ export class WorkflowDraftService {
           delete launch.error;
           return { changed: true, result: false };
         }
-        if (!launch.commit && !existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) {
+        if (!launch.commit && !workflowRunEnvelopeExists(runDir)) {
           this.assertNotArchitecting(runId, draft, grill);
           this.assertFlowConfirmed(runDir, draft, grill, bots, nameOf);
         }
@@ -3599,7 +3600,7 @@ export class WorkflowDraftService {
   /** Where the launch held by `token` is; undefined once it is not held. */
   private launchStepOf(runId: string, token: string): LaunchStep | undefined {
     const out = this.launchTx(runId, token, ({ runDir, draft, launch, grill }) => {
-      if (launch.commit || existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) {
+      if (launch.commit || workflowRunEnvelopeExists(runDir)) {
         return { changed: false, result: launch.commit ? nextLaunchStep(launch, { flowRevision: 0, targets: [] }) : 'commit' as LaunchStep };
       }
       const flow = this.launchFlow(runDir, grill);
@@ -4297,7 +4298,7 @@ export class WorkflowDraftService {
     const deps = this.deps.launch!;
     const stillStale = (appId: string) => this.launchTx(runId, token, ({ runDir, launch, grill }) => ({
       changed: false,
-      result: !!launch.grants?.[appId] && !existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))
+      result: !!launch.grants?.[appId] && !workflowRunEnvelopeExists(runDir)
         && !this.launchFlow(runDir, grill).botTargets.includes(appId),
     }));
     const snap = this.launchTx(runId, token, ({ launch }) => ({ changed: false, result: structuredClone(launch.grants ?? {}) }));
@@ -4320,7 +4321,7 @@ export class WorkflowDraftService {
       }
       const dropped = this.launchTx(runId, token, ({ runDir, launch }) => {
         if (!launch.grants?.[appId]) return { changed: false, result: true };
-        if (existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) {
+        if (workflowRunEnvelopeExists(runDir)) {
           // Cannot happen while the token is held (run.json is written under
           // it); kept for a person to see rather than silently rewritten.
           this.log(`[workflow-draft] launch ${runId}: grants of ${appId} were revoked after run.json appeared; record kept`);
@@ -4486,7 +4487,7 @@ export class WorkflowDraftService {
       };
       let placementRefusal: string | undefined;
       let nodeProjectDir: string | undefined;
-      if (!existsSync(envelopePath)) {
+      if (!workflowRunEnvelopeExists(runDir)) {
         let flow: ReturnType<WorkflowDraftService['currentFlow']>;
         try {
           flow = this.currentFlow(runDir, grill, bots, nameOf);
@@ -4512,7 +4513,7 @@ export class WorkflowDraftService {
       if (draft.template && Object.keys(draft.nodeBots ?? {}).length === 0) return { changed: false, result: 'again' as const };
       if (placementRefusal) return { changed: true, result: { placement: placementRefusal } as const };
       const confirmation = draft.flowConfirmation;
-      if (existsSync(envelopePath)) {
+      if (workflowRunEnvelopeExists(runDir)) {
         // Written before its record could be (crash): it must be exactly this
         // launch's — then authorizeAdHocRun only replays it.
         const existing = readRunEnvelope(runDir, runId);
@@ -4586,7 +4587,7 @@ export class WorkflowDraftService {
     // run.json already written (its record lost): replay it from the run
     // directory alone — the library may have moved on (archived, deleted)
     // and must not wedge a committed run.
-    const committed = existsSync(join(this.runDirOf(runId, { launched: true }), V3_RUN_ENVELOPE_FILE));
+    const committed = workflowRunEnvelopeExists(this.runDirOf(runId, { launched: true }));
     let library: { metadata: Awaited<ReturnType<typeof readSavedWorkflowMetadata>>; revision: Awaited<ReturnType<typeof readSavedWorkflowRevision>> } | undefined;
     if (!committed) {
       let libraryError: string | undefined;
@@ -4616,7 +4617,7 @@ export class WorkflowDraftService {
       const envelopePath = join(runDir, V3_RUN_ENVELOPE_FILE);
       let summarySha: string | undefined;
       let pendingTargets: readonly V3NodeExecutorTarget[] | undefined;
-      const exists = existsSync(envelopePath);
+      const exists = workflowRunEnvelopeExists(runDir);
       if (!exists) {
         if (!library) return { changed: false, result: 'again' as const };
         // The archive / scope check of the template, again inside the lock:
@@ -4695,7 +4696,7 @@ export class WorkflowDraftService {
         }
       };
       const envelope = withHostMutationLockSync(runDir, () => withFileLockSync(envelopePath, () => {
-        const written = existsSync(envelopePath)
+        const written = workflowRunEnvelopeExists(runDir)
           ? replay()
           : commitSavedWorkflowRunInPlace({
               runDir,
@@ -4959,7 +4960,7 @@ export class WorkflowDraftService {
     let title = draft.goal.replace(/\s+/g, ' ').trim().slice(0, 200);
     if (specJson && typeof (specJson as { title?: unknown }).title === 'string') title = (specJson as { title: string }).title;
     const updatedAt = draft.updatedAt > grill.updatedAt ? draft.updatedAt : grill.updatedAt;
-    const launchRunCommitted = !!draft.launch && existsSync(join(runDir, V3_RUN_ENVELOPE_FILE));
+    const launchRunCommitted = !!draft.launch && workflowRunEnvelopeExists(runDir);
     return {
       runId,
       version: draft.version,
@@ -5058,7 +5059,7 @@ export class WorkflowDraftService {
           const problems = ['daemon 重启，编排中断了，请重新编排'];
           if (grill.status === 'architect_running') {
             withHostMutationLockSync(runDir, () => {
-              if (readGrillState(runDir)?.status === 'architect_running' && !existsSync(join(runDir, V3_RUN_ENVELOPE_FILE))) {
+              if (readGrillState(runDir)?.status === 'architect_running' && !workflowRunEnvelopeExists(runDir)) {
                 transition(runDir, 'spec_approved', { problems }, this.now());
               }
             });

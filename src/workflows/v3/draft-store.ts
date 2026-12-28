@@ -695,6 +695,11 @@ function pathExistsLstat(filePath: string): boolean {
   }
 }
 
+/** Fail-closed existence check for the create-once run marker. */
+export function workflowRunEnvelopeExists(runDir: string): boolean {
+  return pathExistsLstat(join(runDir, V3_RUN_ENVELOPE_FILE));
+}
+
 function assertRegularDir(dir: string): void {
   let st: Stats;
   try {
@@ -1165,7 +1170,7 @@ export function summarizeWorkflowDraft(runDir: string, now: Date = new Date()): 
       grill,
       draft,
       flowConfirmationMatchesFiles(grill, draft, runDir),
-      pathExistsLstat(join(runDir, V3_RUN_ENVELOPE_FILE)),
+      workflowRunEnvelopeExists(runDir),
     ),
     grillStatus: grill.status,
     createdAt: draft.createdAt,
