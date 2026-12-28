@@ -336,6 +336,12 @@ export interface OverloadEvaluation {
   nextState: OverloadState;
   /** Present only on a state edge that should notify the owner. */
   action?: OverloadAlertAction;
+  /**
+   * True when the sample contained an invalid present reading for an active
+   * dimension. Callers must treat the tick as a no-op: do not advance strikes,
+   * arm cooldowns, renotify, or move the state machine. `nextState` is `prev`.
+   */
+  skipped?: boolean;
 }
 
 function finiteNumberOr(v: unknown, fallback: number): number {
@@ -449,6 +455,27 @@ function normalizeThresholdsForEval(t: OverloadThresholds): OverloadThresholds {
 }
 
 /**
+ * Whether the tick carries a non-finite reading for a dimension that is
+ * actually active. A dimension the caller omitted (`undefined`, e.g. cpuPct on
+ * the alert-only path or swap on Linux) is unavailable rather than unknown and
+ * does not skip the tick.
+ */
+function hasUnknownReading(reading: HostReading, t: OverloadThresholds): boolean {
+  if (t.cpuCount > 0 && !Number.isFinite(reading.load15)) return true;
+  if (!memReadingValid(reading)) return true;
+  if (t.enterSwapUsedFrac > 0) {
+    const swapPresent = reading.swapTotalBytes !== undefined || reading.swapUsedBytes !== undefined;
+    if (swapPresent && swapUsedFrac(reading) === undefined) return true;
+  }
+  if (t.enterCpuPct !== undefined
+    && reading.cpuPct !== undefined
+    && !Number.isFinite(reading.cpuPct)) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Which dimensions are over their ENTER thresholds right now. Non-empty ⇒ the
  * reading looks overloaded (used to trip a healthy→overloaded transition).
  */
@@ -546,6 +573,11 @@ export function evaluateOverload(
   now: number,
 ): OverloadEvaluation {
   const normT = normalizeThresholdsForEval(thresholds);
+  // An invalid present reading must not move the machine: skip the whole tick
+  // (no enter/recovery/renotify, no latch or anchor change).
+  if (hasUnknownReading(reading, normT)) {
+    return { nextState: prev, skipped: true };
+  }
   const psi = validMemoryPsi(reading.memoryPsi);
   const hasValidNow = Number.isFinite(now) && now >= 0;
   const safeNow = hasValidNow ? now : 0;

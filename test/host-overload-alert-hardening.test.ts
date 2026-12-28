@@ -600,7 +600,7 @@ describe('host-pressure reclaim — corrupt CPU sample must not fake recovery or
     cpuPct,
   });
 
-  it('holds the episode on NaN cpuPct and keeps strikes/cooldown intact, then reclaims on real CPU', () => {
+  it('skips the corrupt sample without advancing strikes/cooldown/reclaim, then reclaims on real CPU', () => {
     let state: any = {
       overloadState: INITIAL_OVERLOAD_STATE,
       strikes: 0,
@@ -611,16 +611,21 @@ describe('host-pressure reclaim — corrupt CPU sample must not fake recovery or
     expect(r.strikes).toBe(1);
     state = r.state;
 
-    // Corrupt sample: no recovery edge, strikes not reset, no cooldown armed.
+    // Corrupt sample is a no-op tick: strikes stay 1, no cooldown, no reclaim.
     r = evaluateHostPressure(state, cpuReading(Number.NaN) as any, hpConfig as any, 2_000, thresholdsForCpu);
+    expect(r.shouldReclaim).toBe(false);
     expect(r.overloaded).toBe(true);
-    expect(r.strikes).toBe(2);
+    expect(r.strikes).toBe(1);
     expect(r.state.cooldownUntil).toBe(0);
-    expect(r.state.overloadState.overloaded).toBe(true);
+    expect(r.state.strikes).toBe(1);
     state = r.state;
 
-    // Three consecutive real overloaded samples after the corruption reclaim.
+    // Two more valid overloaded samples reach afterSamples=3 and reclaim.
     r = evaluateHostPressure(state, cpuReading(95) as any, hpConfig as any, 3_000, thresholdsForCpu);
+    expect(r.strikes).toBe(2);
+    expect(r.shouldReclaim).toBe(false);
+    state = r.state;
+    r = evaluateHostPressure(state, cpuReading(95) as any, hpConfig as any, 4_000, thresholdsForCpu);
     expect(r.strikes).toBe(3);
     expect(r.shouldReclaim).toBe(true);
 
@@ -629,12 +634,33 @@ describe('host-pressure reclaim — corrupt CPU sample must not fake recovery or
       { ...r.state, strikes: 4 },
       cpuReading(10) as any,
       hpConfig as any,
-      4_000,
+      5_000,
       thresholdsForCpu,
     );
     expect(recovered.overloaded).toBe(false);
     expect(recovered.strikes).toBe(0);
-    expect(recovered.state.cooldownUntil).toBe(4_000 + 10 * 60_000);
+    expect(recovered.state.cooldownUntil).toBe(5_000 + 10 * 60_000);
+  });
+
+  it('does not use an unknown reading as a cross-window renotify reason', () => {
+    const prev: OverloadState = {
+      overloaded: true,
+      lastEnteredAlertAt: 1_000,
+      enterAnnounced: false,
+      episodeReasons: ['load'],
+    };
+    const t = thresholds({ minReAlertMs: 15 * 60_000 });
+    const bad = evaluateOverload(prev, healthy({ load15: Number.NaN }), t, 2_000_000);
+    expect(bad.skipped).toBe(true);
+    expect(bad.action).toBeUndefined();
+    expect(bad.nextState.enterAnnounced).toBe(false);
+    expect(bad.nextState).toBe(prev);
+
+    // The next valid high-load sample renotifies the same episode.
+    const renotify = evaluateOverload(bad.nextState, healthy({ load15: 20 }), t, 2_001_000);
+    expect(renotify.action?.kind).toBe('entered');
+    expect(renotify.action?.reasons).toEqual(['load']);
+    expect(renotify.nextState.enterAnnounced).toBe(true);
   });
 });
 
