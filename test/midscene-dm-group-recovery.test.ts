@@ -121,6 +121,16 @@ describe('DM session-group reply recovery', () => {
     // Initial group open plus one original-group link click per recovery.
     expect(link.click).toHaveBeenCalledTimes(3);
     expect(fake.openChat).toHaveBeenCalledTimes(3);
+    expect(session.page.getByRole).toHaveBeenCalledWith('link', {
+      name: expect.stringMatching(/^e2e-sg-\d{13}$/),
+      exact: false,
+    });
+
+    const dmOrders = fake.navigateToMessenger.mock.invocationCallOrder;
+    const groupOrders = link.click.mock.invocationCallOrder;
+    expect(dmOrders[0]).toBeLessThan(groupOrders[1]);
+    expect(groupOrders[1]).toBeLessThan(dmOrders[1]);
+    expect(dmOrders[1]).toBeLessThan(groupOrders[2]);
   });
 
   it('skips typing /dismiss in the DM after recovery fails and uses exact-name OpenAPI cleanup', async () => {
