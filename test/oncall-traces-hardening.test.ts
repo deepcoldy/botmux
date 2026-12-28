@@ -696,4 +696,70 @@ describe('TraceSettings and TracePromptEditor async save race protection', () =>
     });
     expect(root.findAllByProps({ 'data-input': 'tracePrompt' })).toHaveLength(0);
   });
+
+  it('re-entrant save clicks before busy state flushes produce one PUT without expiry confirm', async () => {
+    const botA = makeBot('cli_save_double', { traceDir: '/traces/a', traceRetentionDays: 0 });
+    const saved = vi.fn();
+    const fetcher = vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') return new Promise<Response>(() => {});
+      return Promise.resolve(Response.json({ rows: [], bytes: 0 }));
+    });
+    vi.stubGlobal('fetch', fetcher);
+
+    await act(async () => {
+      mounted = TestRenderer.create(createElement(TraceSettings, { bot: botA, saved }));
+    });
+    const root = mounted!.root;
+    await act(async () => {
+      root.findByProps({ 'data-input': 'oncallTraceDir' }).props.onChange({ target: { value: '/traces/b' } });
+    });
+
+    // Two synchronous invocations before React flushes the disabled/busy state.
+    await act(async () => {
+      const button = root.findByProps({ 'data-action': 'save-traces' });
+      void button.props.onClick();
+      void button.props.onClick();
+      await Promise.resolve();
+    });
+    expect(fetcher.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
+  });
+
+  it('re-entrant prompt saves before busy state flushes produce one PUT', async () => {
+    const botA = makeBot('cli_prompt_double', { enabled: true, traceDir: '/traces/a' });
+    const snapshot: PromptSnapshot = {
+      prompts: { initial: 'init-a', followUp: 'fu-a', guidance: 'guide-a' },
+      defaults: { initial: 'def-init', followUp: 'def-fu', guidance: 'def-guide' },
+      revision: 'rev-1',
+      command: 'botmux trace report',
+    };
+    let putCount = 0;
+    const fetcher = vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        putCount += 1;
+        return new Promise<Response>(() => {});
+      }
+      if (url.includes('?prompts=1')) return Promise.resolve(Response.json(snapshot));
+      return Promise.resolve(Response.json({ rows: [], bytes: 0 }));
+    });
+    vi.stubGlobal('fetch', fetcher);
+
+    await act(async () => {
+      mounted = TestRenderer.create(createElement(TraceSettings, { bot: botA, saved: vi.fn() }));
+    });
+    const root = mounted!.root;
+    await act(async () => {
+      root.findByProps({ className: 'oc-prompts' }).props.onToggle({ currentTarget: { open: true } });
+    });
+    await act(async () => {
+      root.findByProps({ 'data-input': 'tracePrompt' }).props.onChange({ target: { value: 'init-a-updated' } });
+    });
+
+    await act(async () => {
+      const button = root.findByProps({ 'data-action': 'save-trace-prompts' });
+      void button.props.onClick();
+      void button.props.onClick();
+      await Promise.resolve();
+    });
+    expect(putCount).toBe(1);
+  });
 });
