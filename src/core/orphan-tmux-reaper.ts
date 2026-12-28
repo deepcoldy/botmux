@@ -94,6 +94,7 @@ import { tmuxEnv } from '../setup/ensure-tmux.js';
 import {
   preferredManagedTmuxSocket,
   managedTmuxCandidateSockets,
+  normaliseTmuxSocketName,
   tmuxSocketArgs,
 } from '../adapters/backend/tmux-socket.js';
 import { resolveTmuxSocketRoot, tmuxSocketPathIn } from '../adapters/backend/tmux-socket-root.js';
@@ -169,10 +170,11 @@ export interface ReaperSeam {
   bootstrap?: (socketName: SocketName, sessionName: string) => boolean;
   /** Remove a bootstrap session previously created on the socket. */
   cleanupBootstrap?: (socketName: SocketName, sessionName: string) => void;
-  /** Kernel listener census for the owner-down SIGUSR1 recovery branch.
-   *  Defaults to the /proc + lsof census in tmux-server-guard; injected by
-   *  tests so the recovery-before-bootstrap branch is exercisable without a
-   *  real tmux server. */
+  /** Kernel listener census for the owner-down SIGUSR1 recovery branch and the
+   *  final pre-SIGTERM socket-binding revalidation. When injected, the latter
+   *  is exercised even with an injected `procs` snapshot; production always
+   *  re-reads the live census instead of trusting startup socket bindings.
+   *  Defaults to the /proc + lsof census in tmux-server-guard. */
   listeningServerPids?: (socketPath: string, platform: NodeJS.Platform) => number[] | null;
   /** Process start-time order used by the recovery branch and pre-kill verification (defaults to procStartTicks). */
   startTicks?: (pid: number) => number | null;
@@ -196,7 +198,6 @@ export interface ReaperSeam {
   platform?: NodeJS.Platform;
 }
 
-const VALID_REAPER_SOCKET_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 const BOTMUX_SESSION_NAME_RE = /^(?:bmx(?:-diag)?-[0-9a-f]{8}|bmx-reap-bootstrap-\d+)$/;
 const TMUX_GLOBAL_VALUE_FLAGS = new Set(['c', 'f', 'L', 'S', 'T']);
 const TMUX_GLOBAL_BOOL_FLAGS = new Set(['2', 'C', 'D', 'l', 'N', 'u', 'V', 'v']);
@@ -217,18 +218,21 @@ export function isValidTargetPid(pid: number): boolean {
  * Validate and normalize a tmux socket name for the reaper.
  * - `undefined`, whitespace-only strings, and `'default'` normalize to
  *   `undefined` (the default tmux server).
- * - Other names must match `/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/` and must not
- *   contain `..`, path separators, NUL/newline bytes, or leading `-` options.
+ * - Other names use the same normalization contract as session creation and
+ *   persisted targets: a plain 1–64 character `[A-Za-z0-9_.-]` label, excluding
+ *   only `.` and `..`. In particular, leading `-`, leading `.`, and embedded
+ *   `..` are valid because the label is passed as a distinct `-L` argv value,
+ *   never reparsed as a shell option or path separator.
  * - Invalid names return `null` so callers fail closed and drop them.
  */
 export function normalizeReaperSocketName(name: string | undefined): string | undefined | null {
   if (name === undefined) return undefined;
-  if (typeof name !== 'string') return null;
-  if (/[\0\r\n]/.test(name)) return null;
-  const trimmed = name.trim();
-  if (!trimmed || trimmed === 'default') return undefined;
-  if (trimmed.includes('..') || !VALID_REAPER_SOCKET_NAME_RE.test(trimmed)) return null;
-  return trimmed;
+  if (typeof name !== 'string' || /[\0\r\n]/.test(name)) return null;
+  try {
+    return normaliseTmuxSocketName(name);
+  } catch {
+    return null;
+  }
 }
 
 /** argv[0] of a process is the tmux binary (tolerates leading whitespace from ps). */
@@ -734,6 +738,39 @@ function buildProductionCandidateVerifier(
   return createLiveCandidateVerifier(snapshotStartTicks, isBotmuxFn, startTicksFn);
 }
 
+/**
+ * Revalidate the socket binding after live argv/start-time verification. The
+ * startup process table, socket census, and start-time reads are not atomic:
+ * without a fresh binding check, a replacement botmux process could inherit
+ * the stale candidate PID's new ticks and be killed even though it never held
+ * the old socket. An unreadable census fails closed.
+ */
+function buildLiveSocketBindingVerifier(
+  socketPaths: ReadonlySet<string>,
+  platform: NodeJS.Platform,
+  opts: Pick<ReaperSeam, 'procs' | 'listeningServerPids'>,
+): ((pid: number) => boolean) | undefined {
+  // Fully synthetic unit tests inject procs without a listener census; retain
+  // their existing deterministic path. Supplying a census explicitly opts into
+  // the final binding check even with an injected process snapshot.
+  if (opts.procs !== undefined && opts.listeningServerPids === undefined) return undefined;
+  const census = opts.listeningServerPids ?? listeningServersOnPath;
+  return (pid: number): boolean => {
+    if (!isValidTargetPid(pid)) return false;
+    for (const path of socketPaths) {
+      let listeners: number[] | null;
+      try {
+        listeners = census(path, platform);
+      } catch {
+        return false;
+      }
+      if (!Array.isArray(listeners)) return false;
+      if (listeners.includes(pid)) return true;
+    }
+    return false;
+  };
+}
+
 function safeNowMs(nowMs: () => number): number {
   try {
     return nowMs();
@@ -770,6 +807,7 @@ function reapSocketOrphans(opts: {
   waitBudget: { usedMs: number };
   reProbe: () => number | null;
   verifyCandidateBeforeKill?: (pid: number) => boolean;
+  verifyCandidateStillListening?: (pid: number) => boolean;
   socketPathForLog: string;
 }): number {
   const { socketName, liveOwnerPid, socketPaths, bindings, procs, socketPathForLog, waitBudget } = opts;
@@ -795,31 +833,9 @@ function reapSocketOrphans(opts: {
   }
   if (candidatePids.length === 0) return 0;
 
-  // TOCTOU guard: the reachable owner could have died (and a fresh server
-  // rebound) between the pid probe and the socket census. If its identity
-  // changed, the candidates are no longer trustworthy — leave everything for
-  // the next startup rather than risk a wrong kill.
-  const ownerNow = safeReProbe(opts.reProbe, socketName);
-  if (ownerNow !== liveOwnerPid) {
-    logger.warn(`[tmux-reaper] reachable server changed during reap on ${socketName ?? 'default'} (${liveOwnerPid} → ${ownerNow}); skipping this pass`);
-    return 0;
-  }
-
   let reaped = 0;
-  for (let idx = 0; idx < candidatePids.length; idx += 1) {
-    const pid = candidatePids[idx]!;
+  for (const pid of candidatePids) {
     if (!isValidTargetPid(pid)) continue;
-
-    // Multi-candidate TOCTOU guard: after the first candidate (especially after
-    // a post-SIGTERM teardown wait), re-verify that the reachable owner has not
-    // changed or switched to this candidate before signalling.
-    if (idx > 0) {
-      const currentOwner = safeReProbe(opts.reProbe, socketName);
-      if (currentOwner !== liveOwnerPid || pid === currentOwner) {
-        logger.warn(`[tmux-reaper] reachable server changed during multi-candidate reap on ${socketName ?? 'default'} (${liveOwnerPid} → ${currentOwner}); aborting remaining candidates`);
-        break;
-      }
-    }
 
     // Live identity re-verification right before SIGTERM to block PID-reuse mis-kills.
     if (opts.verifyCandidateBeforeKill) {
@@ -834,6 +850,30 @@ function reapSocketOrphans(opts: {
         logger.warn(`[tmux-reaper] skipping SIGTERM for pid=${pid} on ${socketName ?? 'default'}: live identity verification failed`);
         continue;
       }
+    }
+
+    if (opts.verifyCandidateStillListening) {
+      let stillListening = false;
+      try {
+        stillListening = Boolean(opts.verifyCandidateStillListening(pid));
+      } catch (err) {
+        logger.warn(`[tmux-reaper] pre-kill listener verification failed for pid=${pid}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!stillListening) {
+        logger.warn(`[tmux-reaper] skipping SIGTERM for pid=${pid} on ${socketName ?? 'default'}: live socket-binding verification failed`);
+        continue;
+      }
+    }
+
+    // The identity probes above may block (notably macOS ps/lsof). Do the owner
+    // re-probe AFTER them, immediately before SIGTERM: a candidate that became
+    // the reachable owner during verification is no longer an orphan. This one
+    // check also covers owner changes during a previous candidate's teardown
+    // wait, so every candidate gets the same final TOCTOU guard.
+    const ownerBeforeSignal = safeReProbe(opts.reProbe, socketName);
+    if (ownerBeforeSignal !== liveOwnerPid || ownerBeforeSignal === pid) {
+      logger.warn(`[tmux-reaper] reachable server changed during final pre-kill check on ${socketName ?? 'default'} (${liveOwnerPid} → ${ownerBeforeSignal}); aborting remaining candidates`);
+      break;
     }
 
     let signaled: 'term' | 'esrch' | 'error' = 'term';
@@ -955,11 +995,13 @@ export function reapOrphanTmuxServers(opts: ReaperSeam = {}): number {
     const realpath = opts.realpath ?? realpathSync;
     const verifyCandidateBeforeKill = opts.verifyCandidateBeforeKill
       ?? (opts.procs === undefined ? buildProductionCandidateVerifier(procs, platform, opts) : undefined);
+    const socketPaths = socketPathSpellings(socketPath, realpath);
+    const verifyCandidateStillListening = buildLiveSocketBindingVerifier(socketPaths, platform, opts);
 
     return reapSocketOrphans({
       socketName: undefined,
       liveOwnerPid,
-      socketPaths: socketPathSpellings(socketPath, realpath),
+      socketPaths,
       bindings,
       procs,
       kill,
@@ -968,6 +1010,7 @@ export function reapOrphanTmuxServers(opts: ReaperSeam = {}): number {
       nowMs,
       waitBudget: { usedMs: 0 },
       verifyCandidateBeforeKill,
+      verifyCandidateStillListening,
       socketPathForLog: socketPath,
       reProbe: () => {
         if (opts.reachableServerPid === undefined || opts.reProbeReachableServerPid !== undefined) {
@@ -1256,6 +1299,7 @@ export function ensureServerThenReapOrphanTmuxServers(
         continue;
       }
 
+      const verifyCandidateStillListening = buildLiveSocketBindingVerifier(socketPaths, platform, opts);
       try {
         total += reapSocketOrphans({
           socketName,
@@ -1269,6 +1313,7 @@ export function ensureServerThenReapOrphanTmuxServers(
           nowMs,
           waitBudget,
           verifyCandidateBeforeKill,
+          verifyCandidateStillListening,
           socketPathForLog: socketPath,
           reProbe: () => {
             const r = probeOwner(socketName);

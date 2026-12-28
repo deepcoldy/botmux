@@ -18,6 +18,7 @@ import {
   type SocketBoundaryStat,
 } from '../src/core/orphan-tmux-reaper.js';
 import type { ProcSnapshot } from '../src/core/worker-pool.js';
+import { isValidTmuxSocketName } from '../src/adapters/backend/tmux-socket.js';
 
 const SOCK = defaultSocketPath(process.env, process.getuid(), undefined);
 const namedSocket = (name: string) => defaultSocketPath(process.env, process.getuid(), name);
@@ -44,17 +45,32 @@ afterEach(() => {
 });
 
 describe('orphan-tmux-reaper hardening: socket name & path boundaries', () => {
-  it('normalizeReaperSocketName normalizes default/blank and rejects traversal or CLI-flag prefixes', () => {
+  it('normalizeReaperSocketName preserves valid labels and rejects traversal, separators, and control bytes', () => {
     expect(normalizeReaperSocketName(undefined)).toBeUndefined();
     expect(normalizeReaperSocketName('')).toBeUndefined();
     expect(normalizeReaperSocketName('   ')).toBeUndefined();
     expect(normalizeReaperSocketName('default')).toBeUndefined();
     expect(normalizeReaperSocketName('  default  ')).toBeUndefined();
 
-    expect(normalizeReaperSocketName('botmux')).toBe('botmux');
-    expect(normalizeReaperSocketName('team-a')).toBe('team-a');
-    expect(normalizeReaperSocketName('sock_1.2-beta')).toBe('sock_1.2-beta');
-    expect(normalizeReaperSocketName('a'.repeat(64))).toBe('a'.repeat(64));
+    const valid = [
+      'botmux',
+      'team-a',
+      'sock_1.2-beta',
+      '-',
+      '--',
+      '-L',
+      '-S',
+      '-N',
+      '-foo',
+      '.hidden',
+      'foo..bar',
+      '...',
+      'a'.repeat(64),
+    ];
+    for (const name of valid) {
+      expect(isValidTmuxSocketName(name), `shared contract must accept ${JSON.stringify(name)}`).toBe(true);
+      expect(normalizeReaperSocketName(name), `reaper must retain ${JSON.stringify(name)}`).toBe(name);
+    }
 
     const invalid = [
       '../tmux-0/default',
@@ -65,11 +81,8 @@ describe('orphan-tmux-reaper hardening: socket name & path boundaries', () => {
       'botmux\r',
       '-S/tmp/other',
       '-f/tmp/x',
-      '-botmux',
       '.',
       '..',
-      '.hidden',
-      'a..b',
       'a'.repeat(65),
       'has space',
     ];
@@ -84,6 +97,14 @@ describe('orphan-tmux-reaper hardening: socket name & path boundaries', () => {
       { ...process.env, BOTMUX_TMUX_SOCKET: '' },
     );
     expect(names).toEqual([undefined, 'team-a', 'botmux']);
+  });
+
+  it('reaperCandidateSocketNames retains recorded and preferred labels accepted by tmux-socket', () => {
+    const names = reaperCandidateSocketNames(
+      ['.hidden', 'foo..bar'],
+      { ...process.env, BOTMUX_TMUX_SOCKET: '-foo' },
+    );
+    expect(names).toEqual(['.hidden', 'foo..bar', undefined, '-foo']);
   });
 
   it('defaultSocketPath rejects invalid socket names and preserves uid=-1 default compatibility', () => {
@@ -413,6 +434,63 @@ describe('orphan-tmux-reaper hardening: PID validation, multi-candidate TOCTOU &
     });
     expect(n).toBe(0);
     expect(killed).toEqual([]);
+  });
+
+  it('re-probes the reachable owner after live identity verification and before SIGTERM', () => {
+    let ownerPid = 100;
+    const killed: number[] = [];
+    const n = reapOrphanTmuxServers({
+      procs: [tmuxServer(100), tmuxServer(200)],
+      socketBindings: [{ pid: 200, path: SOCK }],
+      reachableServerPid: 100,
+      reProbeReachableServerPid: () => ownerPid,
+      verifyCandidateBeforeKill: () => {
+        // Simulate the candidate binding the socket while a slow live argv or
+        // start-identity probe is in flight. Its own identity stays valid, but
+        // it is now the reachable owner and must not be reaped.
+        ownerPid = 200;
+        return true;
+      },
+      kill: (pid) => { killed.push(pid); },
+      ...DEAD_ON_SIGNAL,
+    });
+    expect(n).toBe(0);
+    expect(killed).toEqual([]);
+  });
+
+  it('withholds SIGTERM when the fresh listener census loses the candidate or fails', () => {
+    const censuses: Array<() => number[] | null> = [
+      () => [],
+      () => null,
+      () => { throw new Error('census changed mid-read'); },
+    ];
+    for (const listeningServerPids of censuses) {
+      const killed: number[] = [];
+      const n = reapOrphanTmuxServers({
+        procs: [tmuxServer(100), tmuxServer(200)],
+        socketBindings: [{ pid: 200, path: SOCK }],
+        listeningServerPids,
+        reachableServerPid: 100,
+        kill: (pid) => { killed.push(pid); },
+        ...DEAD_ON_SIGNAL,
+      });
+      expect(n).toBe(0);
+      expect(killed).toEqual([]);
+    }
+  });
+
+  it('keeps reaping when the fresh listener census confirms the displaced candidate', () => {
+    const killed: number[] = [];
+    const n = reapOrphanTmuxServers({
+      procs: [tmuxServer(100), tmuxServer(200)],
+      socketBindings: [{ pid: 200, path: SOCK }],
+      listeningServerPids: () => [200],
+      reachableServerPid: 100,
+      kill: (pid) => { killed.push(pid); },
+      ...DEAD_ON_SIGNAL,
+    });
+    expect(n).toBe(1);
+    expect(killed).toEqual([200]);
   });
 
   it('createLiveCandidateVerifier rejects reused PIDs whose startTicks or live argv changed', () => {
