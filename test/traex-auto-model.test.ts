@@ -8,6 +8,7 @@ import {
   validTraexAutoModelRuntime,
   traexAutoModelPolicyKey,
   strongestTraexPreflightReasoningEffort,
+  traexContextVariantSupported,
   TRAEX_AUTO_MODEL_DEFAULT_OVERLOAD_THRESHOLD_PERCENT,
   TRAEX_AUTO_MODEL_DEFAULT_PREFLIGHT_TIMEOUT_MS,
 } from '../src/services/traex-auto-model.js';
@@ -200,6 +201,28 @@ describe('normalizeTraexAutoModelConfig', () => {
     [{ reasoningEffort: 'typo' }], [{ modelBackendVariant: 'giant' }],
   ])('rejects invalid normal settings snapshots (%j)', previousSettings => {
     expect(normalizeTraexAutoModelConfig({ enabled: true, models: ['m1'], previousSettings }).error).toContain('previousSettings');
+  });
+});
+
+describe('traexContextVariantSupported shared catalog rule', () => {
+  it.each([
+    // Catalog probe failed / model unknown: fail open, matching the save path.
+    [undefined, 'standard', true],
+    [null, 'max', true],
+    // No declared variant windows (custom endpoint with only context_window).
+    [{ contextVariants: [] }, 'standard', true],
+    [{ contextVariants: [] }, 'max', false],
+    [{}, 'standard', true],
+    [{}, 'max', false],
+    // Explicitly declared variants stay strict: only listed ids are allowed.
+    [{ contextVariants: [{ id: 'standard' }] }, 'standard', true],
+    [{ contextVariants: [{ id: 'standard' }] }, 'max', false],
+    [{ contextVariants: [{ id: 'max' }] }, 'standard', false],
+    [{ contextVariants: [{ id: 'max' }] }, 'max', true],
+    [{ contextVariants: [{ id: 'standard' }, { id: 'max' }] }, 'standard', true],
+    [{ contextVariants: [{ id: 'standard' }, { id: 'max' }] }, 'max', true],
+  ] as const)('capability=%j variant=%s -> %s', (capability, variant, expected) => {
+    expect(traexContextVariantSupported(capability, variant)).toBe(expected);
   });
 });
 

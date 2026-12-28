@@ -13,6 +13,7 @@ import * as sessionStore from '../src/services/session-store.js';
 import { resolveSessionLaunchModelChoice } from '../src/core/session-model.js';
 import { TraexAutoModelController, resolveTraexAutoModelRuntimeSettings } from '../src/services/traex-auto-model.js';
 import { createTraexAdapter } from '../src/adapters/cli/traex.js';
+import { detectModelCapabilitiesViaExec } from '../src/adapters/cli/model-catalog-json.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -221,6 +222,26 @@ describe('TraeX auto-model settings', () => {
       expect(reloaded.traexAutoModel?.modelSettings?.['custom-ark-model']).toEqual({
         reasoningEffort: 'max', modelBackendVariant: 'standard',
       });
+      // Catalogs that DO declare variants stay strict: future-live-model only
+      // advertises standard, so an undeclared Max is rejected atomically.
+      const strictBefore = readFileSync(path, 'utf8');
+      const undeclaredMax = await save({ cliId: 'traex', model: 'auto', traexAutoModel: {
+        enabled: true, models: ['future-live-model'], queueTimeoutMs: 30_000,
+        modelSettings: { 'future-live-model': { modelBackendVariant: 'max' } },
+      } });
+      expect(undeclaredMax.status).toBe(400);
+      expect(await undeclaredMax.json()).toMatchObject({ error: 'invalid_traex_auto_model' });
+      expect(readFileSync(path, 'utf8')).toBe(strictBefore);
+      // A failed/empty catalog probe fails open (lag tolerance): the explicit
+      // standard tier is accepted rather than rejected on a missing capability.
+      vi.mocked(detectModelCapabilitiesViaExec).mockResolvedValueOnce(null);
+      const catalogMissing = await save({ cliId: 'traex', model: 'auto', traexAutoModel: {
+        enabled: true, models: ['custom-ark-model'], queueTimeoutMs: 30_000,
+        modelSettings: { 'custom-ark-model': { modelBackendVariant: 'standard' } },
+      } });
+      expect(catalogMissing.status, await catalogMissing.text()).toBe(200);
+      expect(JSON.parse(readFileSync(path, 'utf8'))[0].traexAutoModel
+        .modelSettings['custom-ark-model']).toEqual({ modelBackendVariant: 'standard' });
     } finally {
       await server.close();
       setLarkAppId('');
