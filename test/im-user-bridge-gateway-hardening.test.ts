@@ -521,6 +521,22 @@ describe('imUserBridge gateway probe timeout state machine and TimeoutError clas
     ]);
   });
 
+  it('classifies a TimeoutError-named transport rejection without an aborted signal', async () => {
+    const timeoutNameGateway = makeGateway(async () => {
+      throw Object.assign(new Error('upstream timeout'), { name: 'TimeoutError' });
+    });
+
+    const probe = await timeoutNameGateway.probeStatus('lark', ['bridge-a'], {});
+    expect(probe.bridges).toEqual([
+      expect.objectContaining({
+        pluginId: 'bridge-a',
+        ready: false,
+        authenticated: false,
+        reason: 'plugin_im_user_bridge_timeout',
+      }),
+    ]);
+  });
+
   it('returns 504 plugin_im_user_bridge_timeout on auto-selection when all candidates time out, while preserving 503 bridge_not_ready for mixed states', async () => {
     const hangingTransport: NonNullable<ImUserBridgeGatewayOptions['request']> = async (_url, init) => (
       new Promise<Response>((_resolve, reject) => {
