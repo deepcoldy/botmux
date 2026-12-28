@@ -1886,6 +1886,34 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     expect(h.notifyMessages()[0].message).toBe('submitDiag.draft_parked_activation');
   });
 
+  it('recognizes the real indented ⎿ rejection with inline args and settles', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_indented_bracket', dispatchAttempt: 7, content: '/btw how do I use this' },
+    });
+    const screen = [
+      '❯ /btw how do I use this',
+      '  ⎿  Unknown command: /btw how do I use this',
+      '───────────',
+      '❯ ',
+      '───────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, screen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unknown_command', dispatchAttempt: 7 }),
+    );
+    expect(h.ackMessages()).toHaveLength(1);
+  });
+
   it('performs no rejection settlement after the CLI generation changes during the wait', async () => {
     vi.useFakeTimers();
     const h = createActivationSubmitHarness({

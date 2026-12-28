@@ -548,6 +548,43 @@ describe('Claude Code unknown slash command rejection', () => {
     expect(d.command).toBe('/btw');
   });
 
+  it('accepts the real indented ⎿ marker with inline arguments', () => {
+    // Mirrors test/claude-btw-overlay.test.ts capture, with the complete
+    // composer box (closing rule + footer) as in live worker screens.
+    const screenText = [
+      '  ⎿  Unknown command: /btw how do I use this',
+      '───────────',
+      '❯ ',
+      '───────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/btw how do I use this',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/btw');
+  });
+
+  it('still rejects an indented bare Unknown command without a marker', () => {
+    const screenText = [
+      '  Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      cliId: 'claude-code',
+      submittedInput: '/foo',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
   it('rejects a draft rule line followed by the real composer rule and footer', () => {
     const screenText = [
       '∷ Unknown command: /foo',

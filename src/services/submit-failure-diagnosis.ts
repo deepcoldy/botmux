@@ -100,11 +100,12 @@ const DRAFT_PARKED_RULES: readonly ScreenRule[] = [
 
 const CLAUDE_SUBMITTED_SLASH_COMMAND_RE = /^(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$)/;
 const CLAUDE_LEADING_MENTION_RE = /^(?:@[^\s@]+(?:\s+|$))+/;
-// Real rejection rows are either the column-0 `Unknown command:` line or a TUI
-// marker block (`∷`/`⎿`), optionally followed by inline arguments. Leading
-// whitespace before a bare message means assistant/prose indentation, which
-// must not be treated as a rejection.
-const CLAUDE_UNKNOWN_COMMAND_RE = /^(?:(?:∷|⎿)\s*)?Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$).*$/i;
+// Real rejection rows are either the column-0 bare `Unknown command:` line or
+// a TUI marker block (`∷`/`⎿`) which may itself be indented (real captures use
+// `  ⎿  Unknown command: /btw ...`), optionally followed by inline arguments.
+// A bare message with leading whitespace is assistant/prose indentation and
+// must not match; only marker rows may be indented.
+const CLAUDE_UNKNOWN_COMMAND_RE = /^(?:\s*(?:∷|⎿)\s*)?Unknown command:\s*(\/[A-Za-z0-9][A-Za-z0-9_:.-]*)(?=\s|$).*$/i;
 const CLAUDE_SCREEN_RULE_RE = /^\s*[─━═╌-]{3,}\s*$/;
 // Claude Code status/footer rows rendered below the composer's closing rule.
 // Anchored to the full row so a draft shaped like "bypass permissions on my
