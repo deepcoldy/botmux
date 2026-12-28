@@ -108,7 +108,7 @@ it('sends one agy 1.6.4 NDJSON user event, isolates the client and redacts the s
   expect(existsSync(profileDir)).toBe(false);
 });
 
-it.each([null, {}, [], 'invalid', { name: 'run_command' }, { name: 'read_file', input: {} }])(
+it.each([null, {}, [[]], 'invalid', { name: 'run_command' }, { name: 'read_file', input: {} }])(
   'rejects an empty or malformed plan item %j without calling the guard', async item => {
     simulate(async ({ frame }) => {
       frame(init);
