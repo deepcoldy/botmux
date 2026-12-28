@@ -1666,6 +1666,22 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
     expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
   });
 
+  it('accepts the released positive-finite threshold range shared with the daemon resolver', async () => {
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({
+        hostOverloadAlert: { enabled: true, targetBotAppId: 'cli_notify' },
+      })) as any,
+    });
+    for (const body of [
+      { enterLoadRatio: 1e-7 },
+      { enterLoadRatio: 10_000_000 },
+      { enterMemUsedFrac: 1e-7 },
+    ]) {
+      const r = await applySettingsWrite({ hostOverloadAlert: body }, deps);
+      expect(r.ok).toBe(true);
+    }
+  });
+
   it('rejects a non-object / empty patch', async () => {
     const deps = makeDeps();
     expect(await applySettingsWrite({ hostOverloadAlert: null } as any, deps))
