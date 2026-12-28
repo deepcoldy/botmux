@@ -65,6 +65,26 @@ botmux vc-agent share-summary --content "纪要正文"
 
 每条真人授权只允许一个目标和一个正文哈希，写入前保存 pending 回执；成功后重复调用返回同一 message ID，不重复发布。网络超时、进程中断或成功回执落盘失败属于**结果未知**，自动重试不会再次发送；先到目标群核对，确认没有发布后再发起新的真人指令。不要通过删回执强制重放。只有收到 `ok: true` 的回执才能告知用户已发送。
 
+## 监听群初始邀请对象与群主转让（`listenerChatPolicy`）
+
+未配置固定 `listenerChatId` 时，Bot 进会会自动创建 `会议监听-<会议主题>` 群。可在 `bots.json` 对应 Bot 的 `vcMeetingAgent.listenerChatPolicy` 中配置初始拉人范围与群主转让策略（也可通过 `PUT /api/vc-meeting/consumer-profiles` 的 `botOutputPolicies[].listenerChatPolicy` 设置，传 `null` 重置为默认）：
+
+```json
+{
+  "vcMeetingAgent": {
+    "listenerChatPolicy": {
+      "invitees": ["inviter", "meeting_host"],
+      "ownerMode": "inviter"
+    }
+  }
+}
+```
+
+| 字段 | 默认值 | 可选值与说明 |
+|---|---|---|
+| `invitees` | `["bot_owner"]` | 非空数组，按需组合去重：`bot_owner`（Bot Owner / `attentionTargetOpenId`）、`inviter`（会议邀请人，已过滤黑名单）、`meeting_host`（会议主持人）、`meeting_members`（邀请人 + 主持人 + 已知参会人）。若所选角色均无法解析出 `open_id`，自动按 `inviter -> meeting_host -> bot_owner` 回落。 |
+| `ownerMode` | `"bot_owner"` | 单选群主转让目标：`bot_owner`、`inviter`、`meeting_host` 或 `none`（不转让，由 Bot 保留群主）。非 `none` 时会确保群主目标在 `invitees` 最终名单内。 |
+
 ## 升级与验证边界
 
 - 缺省配置保持原行为；既有会议不会因新默认值而突然静默、汇总或开放跨群权限。

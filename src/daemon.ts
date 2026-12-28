@@ -101,6 +101,11 @@ import { scheduleTimeZone } from './utils/timezone.js';
 import { authorizeVcMeetingSummaryShare } from './services/vc-meeting-send-policy.js';
 import { globalVcMeetingAgentConfigLive } from './global-config.js';
 import { resolveVcMeetingListenerPolicy, vcMeetingSummaryShareTarget, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
+import {
+  resolveVcMeetingListenerChatPolicy,
+  resolveVcMeetingListenerChatTargets,
+  type VcMeetingListenerChatTargets,
+} from './services/vc-meeting-listener-chat-policy.js';
 import { canAutoCloseMessageListenerSession, createMessageListenerAutoCloseScheduler, recordMessageListenerTurnTerminal } from './core/message-listener-auto-close.js';
 import { resolveWorkerAdmissionOwner, WorkerAdmissionOwnerAlerts } from './core/worker-admission-owner-alert.js';
 import { WorkerOwnerDiagnostics } from './core/worker-owner-diagnostic.js';
@@ -18633,7 +18638,7 @@ async function synchronizeVcMeetingInviters(session: VcMeetingDaemonSession, cfg
 async function ensureVcMeetingListenerChat(
   larkAppId: string,
   meeting: VcMeetingPushContext['meeting'],
-  targetOpenId: string,
+  targets: VcMeetingListenerChatTargets,
   cfg: VcMeetingAgentConfig,
   session: VcMeetingDaemonSession,
 ): Promise<string> {
@@ -18649,18 +18654,19 @@ async function ensureVcMeetingListenerChat(
     creatorLarkAppId: larkAppId,
     larkAppIds: [],
     name,
-    userOpenIds: [targetOpenId].filter(Boolean),
+    userOpenIds: targets.userOpenIds,
     onChatCreated: chatId => {
       session.listenerChatId = chatId;
       session.state.notificationChatId = chatId;
       session.listenerChatCreatedForMeeting = true;
       persistVcMeetingRuntimeSession(session, cfg);
     },
-    transferOwnerTo: targetOpenId,
-    notifyOwnerOpenId: targetOpenId,
+    transferOwnerTo: targets.transferOwnerTo,
+    notifyOwnerOpenId: targets.notifyOwnerOpenId,
   });
-  if (result.invalidUserIds.includes(targetOpenId)) {
-    throw new Error(`listener group created but target user was not invited (${targetOpenId})`);
+  const invitedCount = targets.userOpenIds.filter(id => !result.invalidUserIds.includes(id)).length;
+  if (targets.userOpenIds.length > 0 && invitedCount === 0) {
+    throw new Error(`listener group created but target user was not invited (${targets.userOpenIds.join(', ')})`);
   }
   session.listenerChatId = result.chatId;
   session.state.notificationChatId = result.chatId;
@@ -25222,6 +25228,7 @@ async function startVcMeetingMonitoring(input: {
   session: VcMeetingDaemonSession;
   cfg: VcMeetingAgentConfig;
   targetOpenId?: string;
+  inviterOpenId?: string;
   source: 'manual-invite' | 'confirm-card' | 'rejoin-card';
   forceJoin?: boolean;
 }): Promise<VcMeetingStartResult> {
@@ -25299,14 +25306,22 @@ async function startVcMeetingMonitoring(input: {
 
       const targetOpenId = input.targetOpenId ?? vcMeetingTargetOpenId(input.larkAppId, input.cfg);
       const hasConfiguredListener = !!(session.listenerChatId ?? configuredVcMeetingListenerChatId(input.cfg));
-      if (!targetOpenId && !hasConfiguredListener) {
+      const chatTargets = resolveVcMeetingListenerChatTargets(
+        resolveVcMeetingListenerChatPolicy(input.cfg.listenerChatPolicy),
+        {
+          botOwnerOpenId: targetOpenId,
+          inviterOpenId: input.inviterOpenId,
+          hostOpenId: meeting.hostOpenId,
+        },
+      );
+      if (chatTargets.userOpenIds.length === 0 && !hasConfiguredListener) {
         throw new Error('缺少 attentionTargetOpenId/owner/allowed user，无法创建监听群');
       }
 
       const listenerChatId = await ensureVcMeetingListenerChat(
         input.larkAppId,
         meeting,
-        targetOpenId ?? '',
+        chatTargets,
         input.cfg,
         session,
       );
@@ -26853,12 +26868,16 @@ async function handleVcMeetingPush(ctx: VcMeetingPushContext): Promise<void> {
           : '[vc-agent] inviter management skipped: invitation identity/time is not verifiable');
       }
     }
+    const inviterOpenId = ctx.inviter?.openId && !getBot(session.larkAppId).resolvedBlockedUsers.includes(ctx.inviter.openId)
+      ? ctx.inviter.openId
+      : undefined;
     const result = await startVcMeetingMonitoring({
       larkAppId: ctx.larkAppId,
       key,
       session,
       cfg,
       targetOpenId: vcMeetingTargetOpenId(ctx.larkAppId, cfg),
+      inviterOpenId,
       source: 'manual-invite',
     });
     if (!result.ok) {
