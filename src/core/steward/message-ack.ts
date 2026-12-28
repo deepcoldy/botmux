@@ -43,6 +43,9 @@ export const MESSAGE_ACK_REASONS = [
   'pending_repo_setup',
   'worktree_creating',
   'capacity_waiting',
+  'worker_admission_pending',
+  'worker_admission_deferred',
+  'worker_admission_rejected',
   'principal_lane_queued',
   'xpi_admission_queued',
   'duplicate_delivery',
@@ -210,8 +213,19 @@ export class MessageAckRegistry {
 
     this.sweep(now);
     const existing = this.entries.get(messageId);
-    if (existing && STATUS_RANK[existing.status] > STATUS_RANK[observation.status]) {
+    // A Feishu duplicate is only a delivery observation. It must not erase an
+    // already-known terminal ignored reason and turn it into a non-terminal
+    // duplicate wait. The reverse transition remains allowed below.
+    if (existing?.status === 'ignored' && existing.reason !== 'duplicate_delivery'
+      && observation.status === 'ignored' && observation.reason === 'duplicate_delivery') {
+      return projectMessageAck(existing);
+    }
+    const admissionRejection = existing?.status === 'buffered'
+      && (existing.reason === 'worker_admission_pending' || existing.reason === 'worker_admission_deferred')
+      && observation.status === 'rejected' && observation.reason === 'worker_admission_rejected';
+    if (existing && STATUS_RANK[existing.status] > STATUS_RANK[observation.status] && !admissionRejection) {
       // 更靠后状态优先：重复投递的 ignored 不能覆盖 buffered/consumed。
+      // 唯一例外是 worker admission 的等待态收到自己的终态拒绝。
       return projectMessageAck(existing);
     }
 

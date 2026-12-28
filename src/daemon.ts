@@ -33124,6 +33124,48 @@ function recordInboundMessageAck(observation: MessageAckObservation): void {
   } catch { /* no-op: observation must never break ingress */ }
 }
 
+/**
+ * A reserved opening's boolean only says that the fork pipeline retained the
+ * input. Worker admission is the authoritative delivery outcome: true may mean
+ * deferred, rejected, or still preparing asynchronously. Observe the real
+ * callback so wait-ack never turns retention into an early consumed receipt.
+ */
+function observeReservedInitialMessageAck(
+  ds: DaemonSession,
+  messageId: string,
+  chatId: string,
+  forkOptions: ForkWorkerOptions,
+): (forkAccepted: boolean) => void {
+  let admission: WorkerForkAdmission | undefined;
+  let terminal = false;
+  const identity = {
+    messageId,
+    botAppId: ds.larkAppId,
+    chatId,
+    sessionId: ds.session.sessionId,
+  };
+  observeForkAdmission(forkOptions, next => {
+    if (terminal) return;
+    admission = next;
+    if (next === 'deferred') {
+      recordInboundMessageAck({ ...identity, status: 'buffered', reason: 'worker_admission_deferred' });
+      return;
+    }
+    terminal = true;
+    if (next === 'accepted') {
+      recordInboundMessageAck({ ...identity, status: 'consumed', stage: 'enqueued_to_worker' });
+    } else {
+      recordInboundMessageAck({ ...identity, status: 'rejected', reason: 'worker_admission_rejected' });
+    }
+  });
+  return forkAccepted => {
+    if (admission || !forkAccepted) return;
+    // True without a synchronous callback is asynchronous preparation, not a
+    // delivery decision. Its late accepted/rejected callback settles the ack.
+    recordInboundMessageAck({ ...identity, status: 'buffered', reason: 'worker_admission_pending' });
+  };
+}
+
 async function handleNewTopic(data: any, ctx: RoutingContext): Promise<void> {
   // 结构防线：ask-only 无论在哪个上游失配，都不能成为新会话的首轮业务输入。
   if (ctx.askTextReplyOnly) {
@@ -34799,16 +34841,16 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // (5th arg) is the reply anchor so provenance holds on session-group births.
     await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
-    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
+    const forkOptions = primaryAdmission?.options ?? {};
+    const settleOpeningAck = observeReservedInitialMessageAck(ds, messageId, chatId, forkOptions);
+    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions);
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
-    // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
+    settleOpeningAck(forkAccepted);
+    // The legacy durable marker follows the fork pipeline's retained-input
+    // contract; the observational ack above instead follows actual admission.
     if (forkAccepted) {
       markDurablePrimaryInputReachedWorker(ctx);
-      recordInboundMessageAck({
-        messageId, status: 'consumed', stage: 'enqueued_to_worker',
-        botAppId: larkAppId, chatId, sessionId: ds.session.sessionId,
-      });
     }
     markIngressAdmitted(ctx);
     const reason = oncallEntry
@@ -34911,15 +34953,14 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // (5th arg) is the reply anchor so provenance holds on session-group births.
     await noteTurnReceived(ds, messageId, content, newTopicSender, replyAnchorId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
-    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, primaryAdmission?.options);
+    const forkOptions = primaryAdmission?.options ?? {};
+    const settleOpeningAck = observeReservedInitialMessageAck(ds, messageId, chatId, forkOptions);
+    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions);
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
+    settleOpeningAck(forkAccepted);
     if (forkAccepted) {
       markDurablePrimaryInputReachedWorker(ctx);
-      recordInboundMessageAck({
-        messageId, status: 'consumed', stage: 'enqueued_to_worker',
-        botAppId: larkAppId, chatId, sessionId: ds.session.sessionId,
-      });
     }
     logger.info(`Session ${session.sessionId} ready (no projects to select), total active: ${getActiveCount()}`);
   }

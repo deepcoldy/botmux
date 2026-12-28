@@ -116,6 +116,34 @@ describe('MessageAckRegistry', () => {
     expect(registry.get(OM(1))?.status).toBe('consumed');
   });
 
+  it('does not let duplicate delivery erase a real ignored terminal, but allows the reverse upgrade', () => {
+    const registry = new MessageAckRegistry();
+    registry.record({ messageId: OM(1), status: 'ignored', reason: 'assistant_unclaimed', now: 1 });
+    registry.record({ messageId: OM(1), status: 'ignored', reason: 'duplicate_delivery', now: 2 });
+    expect(registry.get(OM(1), 3)).toMatchObject({
+      status: 'ignored', reason: 'assistant_unclaimed', updatedAt: 1,
+    });
+
+    registry.record({ messageId: OM(2), status: 'ignored', reason: 'duplicate_delivery', now: 4 });
+    registry.record({ messageId: OM(2), status: 'ignored', reason: 'assistant_unclaimed', now: 5 });
+    expect(registry.get(OM(2), 6)).toMatchObject({
+      status: 'ignored', reason: 'assistant_unclaimed', updatedAt: 5,
+    });
+  });
+
+  it('allows only an admission wait state to advance to its terminal rejection', () => {
+    const registry = new MessageAckRegistry();
+    for (const reason of ['worker_admission_pending', 'worker_admission_deferred'] as const) {
+      const messageId = reason === 'worker_admission_pending' ? OM(1) : OM(2);
+      registry.record({ messageId, status: 'buffered', reason, now: 1 });
+      registry.record({ messageId, status: 'rejected', reason: 'worker_admission_rejected', now: 2 });
+      expect(registry.get(messageId, 3)).toMatchObject({ status: 'rejected', reason: 'worker_admission_rejected' });
+    }
+    registry.record({ messageId: OM(3), status: 'buffered', reason: 'capacity_waiting', now: 4 });
+    registry.record({ messageId: OM(3), status: 'rejected', reason: 'worker_admission_rejected', now: 5 });
+    expect(registry.get(OM(3), 6)).toMatchObject({ status: 'buffered', reason: 'capacity_waiting' });
+  });
+
   it('allows an ignored/rejected message to advance after grant replay', () => {
     const registry = new MessageAckRegistry();
     registry.record({ messageId: OM(2), status: 'rejected', reason: 'sender_not_allowed' });
@@ -304,6 +332,22 @@ describe('StewardHostService wait-ack', () => {
     const result = await h.service.handle(sendBody({ waitAckTimeoutMs: 10_000 }), h.ctx as never) as any;
     expect(result.ack.status).toBe('consumed');
     expect(calls).toBe(2);
+  });
+
+  it('keeps a real ignored terminal visible through service aggregation after a duplicate', async () => {
+    const registry = new MessageAckRegistry();
+    registry.record({
+      messageId: 'om_owner_sent', status: 'ignored', reason: 'assistant_unclaimed', botAppId: 'cli_target', now: 1,
+    });
+    registry.record({
+      messageId: 'om_owner_sent', status: 'ignored', reason: 'duplicate_delivery', botAppId: 'cli_target', now: 2,
+    });
+    const h = createService({
+      query: async () => ({ found: true, record: registry.get('om_owner_sent', 3) }),
+    });
+    const result = await h.service.handle(sendBody({ waitAckTimeoutMs: 500 }), h.ctx as never) as any;
+    expect(result.ack).toMatchObject({ status: 'ignored', reason: 'assistant_unclaimed' });
+    expect(h.query).toHaveBeenCalledTimes(1);
   });
 
   it('does not let one daemon rejected mask another buffered in fan-out', async () => {
