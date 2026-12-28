@@ -33345,6 +33345,21 @@ function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | und
   return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
 }
 async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<void> {
+  // Rotation removes the old active owner before the next message arrives, so
+  // the dispatcher falls back to handleNewTopic. Re-enter the existing thread
+  // path for exactly this durable handoff; it owns injection, directory
+  // inheritance and the slash-command precreate exemption. This is below all
+  // group/p2p entry branches so neither chat type can bypass the handoff.
+  const anchor = ctx.runtimeRoutingAnchor ?? ctx.anchor;
+  if (ctx.scope === 'thread' && ctx.chatId && !ctx.messageListener && !coordinationModeIsPrimary()) {
+    try {
+      if (findRotatedTopicSession(sessionStore.listSessionsStrict(), {
+        larkAppId: ctx.larkAppId, chatId: ctx.chatId, anchor,
+      })) return handleThreadReplyAdmitted(data, ctx);
+    } catch (err) {
+      logger.warn(`[${ctx.larkAppId}] session handoff route lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   const held = tryTakeoverIngress(data, ctx);
   if (held) return held;
   return runProtectedHumanInboundRead(data, ctx, () => handleNewTopicAdmittedInner(data, ctx));
@@ -37779,7 +37794,8 @@ async function handleThreadReplyAdmittedInner(
     dsPre = activeSessions.get(runtimeSessionKey);
     // Same boundaries as resuming that session: a substitute turn speaks to
     // outsiders, and another privilege lane or assistant owner must not read it.
-    if (!substituteTrigger && (!dsPre || isUnopenedSession(dsPre))) {
+    // Automatic listener turns are external triggers, not the person's next message.
+    if (!substituteTrigger && !ctx.messageListener && (!dsPre || isUnopenedSession(dsPre))) {
       try {
         const candidate = findRotatedTopicSession(sessionStore.listSessionsStrict(), {
           larkAppId, chatId: ctxChatId, anchor: ctx.runtimeRoutingAnchor ?? anchor,

@@ -85,6 +85,9 @@ export function commandLeavesHandoffWaiting(cmd: string): boolean {
  * the first real message still has to carry the handoff. */
 export function isUnopenedSession(ds: DaemonSession): boolean {
   const s = ds.session;
+  // `/repo <dir>` and repo-card selection can empty-start a live worker. The
+  // durable marker, not worker liveness, says no real user turn reached the CLI.
+  if (s.initialUserTurnPending === true) return true;
   return !(ds.worker && !ds.worker.killed) && !ds.pendingPrompt
     && !s.cliSessionId && !s.lastCliInput && !s.lastUserPrompt;
 }

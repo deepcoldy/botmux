@@ -135,7 +135,10 @@ import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { t as tr } from '../src/i18n/index.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
-import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
+import {
+  __testOnly_dispatchHumanMessageViaHandlers as dispatchHumanMessage,
+  type RoutingContext,
+} from '../src/im/lark/event-dispatcher.js';
 
 const APP = 'topic_cont_worker_app';
 const APP_OPEN_ID = 'ou_topic_cont_worker';
@@ -1086,6 +1089,94 @@ describe('a topic whose session a person rotated away (real route)', () => {
   };
   const prompt = () => String(mocks.forkWorker.mock.calls[0]?.[1]?.content ?? '');
   const live = () => activeSessions.get(sessionKey(ROOT, APP));
+
+  it.each(['group', 'p2p'] as const)('loads the handoff when the real %s dispatcher finds no active owner after rotation', async chatType => {
+    const picked = `${mocks.dataDir}/picked-repo`;
+    mkdirSync(picked, { recursive: true });
+    mocks.closedRows.push(closedRow({
+      rotation: rotation(), userClosedAt: '2026-11-04T18:20:27.000Z',
+      workingDir: picked, workingDirSource: 'pinned',
+    }));
+    const { data, ctx } = fromSender('continue through production dispatch');
+    data.message.chat_type = chatType;
+    ctx.chatType = chatType;
+
+    await dispatchHumanMessage(APP, {
+      handleNewTopic,
+      handleThreadReply,
+      isSessionOwner: (anchor, appId) => activeSessions.has(sessionKey(anchor, appId)),
+    }, { data, ctx, ownsSession: false }, 0);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(prompt()).toContain(HANDOFF);
+    expect(prompt()).toContain('continue through production dispatch');
+    expect(live()?.workingDir).toBe(picked);
+    expect(live()?.session.ownerOpenId).toBe(SENDER);
+  });
+
+  it('does not load the handoff into an automatic listener dispatched after rotation', async () => {
+    mocks.closedRows.push(closedRow({ rotation: rotation() }));
+    const { data, ctx } = fromSender('automatic listener event');
+    ctx.messageListener = {
+      name: 'rotation listener probe', prompt: 'Investigate the listener event.', replyMode: 'thread',
+      sourceMessageId: ctx.messageId, messageText: 'automatic listener event',
+      msgType: 'text', senderType: 'user', senderOpenId: SENDER,
+    };
+
+    await dispatchHumanMessage(APP, {
+      handleNewTopic,
+      handleThreadReply,
+      isSessionOwner: (anchor, appId) => activeSessions.has(sessionKey(anchor, appId)),
+    }, { data, ctx, ownsSession: false }, 0);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(prompt()).toContain('<message_listener>');
+    expect(prompt()).not.toContain(HANDOFF);
+    // External triggers retain their legacy new-topic route rather than being
+    // recorded as the person’s rotated successor.
+    expect(live()?.session.continuity).toBeUndefined();
+  });
+
+  it('does not load the handoff into a listener turn on a pre-created unopened session', async () => {
+    mocks.closedRows.push(closedRow({ rotation: rotation() }));
+    const command = event('/cd', 'human');
+    await handleThreadReply(command.data, command.ctx);
+    expect(live()).toBeDefined();
+    const { data, ctx } = fromSender('automatic listener follow-up');
+    ctx.messageListener = {
+      name: 'rotation listener probe', prompt: 'Investigate the listener event.', replyMode: 'thread',
+      sourceMessageId: ctx.messageId, messageText: 'automatic listener follow-up',
+      msgType: 'text', senderType: 'user', senderOpenId: SENDER,
+    };
+
+    await handleThreadReply(data, ctx);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(prompt()).toContain('<message_listener>');
+    expect(prompt()).not.toContain(HANDOFF);
+  });
+
+  it('loads the handoff on the first real message after /repo empty-starts a live worker', async () => {
+    const picked = `${mocks.dataDir}/picked-repo`;
+    mkdirSync(picked, { recursive: true });
+    mocks.closedRows.push(closedRow({ rotation: rotation() }));
+    mocks.forkWorker.mockImplementation((ds: DaemonSession) => {
+      ds.worker = { killed: false } as any;
+      return undefined;
+    });
+    const command = fromSender(`/repo ${picked}`);
+    await handleThreadReply(command.data, command.ctx);
+    expect(live()?.session.initialUserTurnPending).toBe(true);
+    expect(live()?.worker).toMatchObject({ killed: false });
+
+    const { data, ctx } = fromSender('continue after repo selection');
+    await handleThreadReply(data, ctx);
+
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+    const input = mocks.sendWorkerInput.mock.calls[0]?.[1];
+    expect(input?.content).toContain(HANDOFF);
+    expect(input?.content).toContain('continue after repo selection');
+  });
 
   it('opens a new session with the handoff, as the person who sent the message', async () => {
     mocks.closedRows.push(closedRow({ rotation: rotation(), userClosedAt: '2026-11-04T18:20:27.000Z' }));
