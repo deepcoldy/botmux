@@ -24,6 +24,7 @@ import type { FleetProcessAttestation, FleetProcessIdentityRuntime } from '../sr
 import {
   LEGACY_GATEWAY_MIGRATION_MAX_WAIT_MS,
   LEGACY_GATEWAY_STOP_GRACE_MS,
+  MAX_STATE_FILE_BYTES,
   migrateLegacyDashboardGateways,
   productionLegacyMigrationDeps,
   readParentPid,
@@ -1135,6 +1136,45 @@ describe('journal parsing, dirty-field sanitization, state monotonicity, and str
     const second = await migrateLegacyDashboardGateways(makeDeps(f));
     expect(existsSync(jobPath)).toBe(true);
     expect(second.remaining).toEqual([conn.configId]);
+  });
+
+  it('keeps a near-limit job readable after journaling so the next run can recover it', async () => {
+    const f = makeFixture();
+    const conn = addConnection(f, 'big-job');
+    f.world.spawn(100, { start: 'g100', onTerm: 'ignore' });
+    // The core survives SIGKILL, so the job is retained after run 1.
+    f.world.spawn(101, { start: 'c101', ppid: 100, onTerm: 'ignore', unkillable: true });
+    writeCoreDescriptor(conn.stateDir, 'local_big-job', {
+      pid: 101,
+      processStartIdentity: 'c101',
+      ipcPort: 18080,
+    });
+
+    // Build a job just under the reader's byte cap with a large extra field.
+    const jobPath = join(f.root, 'dashboard-jobs', `${conn.configId}.json`);
+    mkdirSync(dirname(jobPath), { recursive: true });
+    const base = {
+      version: 1, configId: conn.configId, botKey: 'k', launchId: 'l',
+      createdAt: JOB_CREATED, pid: 100, processStart: 'g100', pad: '',
+    };
+    const padLength = MAX_STATE_FILE_BYTES - Buffer.byteLength(JSON.stringify(base), 'utf8');
+    const initial = JSON.stringify({ ...base, pad: 'x'.repeat(padLength) });
+    expect(Buffer.byteLength(initial, 'utf8')).toBeLessThanOrEqual(MAX_STATE_FILE_BYTES);
+    writeFileSync(jobPath, initial);
+
+    const first = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    // The writer must not produce a file the reader rejects on the next run.
+    expect(Buffer.byteLength(readFileSync(jobPath), 'utf8')).toBeLessThanOrEqual(MAX_STATE_FILE_BYTES);
+    expect(first.remaining).toEqual([conn.configId]);
+
+    // Round 2 must still parse the journal and keep retrying the living core.
+    const second = await migrateLegacyDashboardGateways(makeDeps(f));
+    expect(f.world.procs.get(101)!.alive).toBe(true);
+    expect(existsSync(jobPath)).toBe(true);
+    expect(second.remaining).toEqual([conn.configId]);
+    expect(second.forgotten).toEqual([]);
   });
 
   it('preserves journaledLive and keptStopped across a second interruption when core is discovered on resume', async () => {

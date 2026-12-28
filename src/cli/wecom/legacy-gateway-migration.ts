@@ -111,7 +111,9 @@ const POLL_MS = 200;
 const JOB_FILE = /^[0-9a-f]{64}\.json$/;
 const CORE_BOT_ID = /^local_[a-z0-9_-]+$/;
 const STRICT_POSITIVE_DECIMAL = /^[1-9]\d*$/;
-const MAX_STATE_FILE_BYTES = 64 * 1024;
+/** Job/descriptor/lock files are read with a bounded buffer; the journal
+ *  writer must never emit a job above this size or the next run cannot read it. */
+export const MAX_STATE_FILE_BYTES = 64 * 1024;
 
 export type LegacyMigrationStep = 'recorded' | 'gateways-stopped' | 'cores-stopped';
 
@@ -559,6 +561,30 @@ function identifyCore(candidate: Candidate, deps: LegacyGatewayMigrationDeps): C
   };
 }
 
+/**
+ * Serialize the job with its migration journal. The reader rejects files over
+ * {@link MAX_STATE_FILE_BYTES}; a job that was just under the cap can grow past
+ * it once the migration is appended, so for such a job drop the fields this
+ * migration never reads and write a minimal, still-readable record instead.
+ */
+function serializeJournal(candidate: Candidate, migration: Record<string, unknown>): string {
+  const full = JSON.stringify({ ...candidate.job.raw, migration });
+  if (Buffer.byteLength(full, 'utf8') <= MAX_STATE_FILE_BYTES) return full;
+  const { raw, gateway, createdAt } = candidate.job;
+  const bounded = {
+    version: raw.version,
+    configId: raw.configId,
+    launchId: raw.launchId,
+    botKey: raw.botKey,
+    pid: gateway.pid,
+    processStart: gateway.processStart,
+    ...(gateway.pidNamespace ? { pidNamespace: gateway.pidNamespace } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    migration,
+  };
+  return JSON.stringify(bounded);
+}
+
 /** Journal the core into the job file before any signal is sent. */
 function journal(candidate: Candidate, deps: LegacyGatewayMigrationDeps): void {
   const jobsDir = legacyDashboardJobsDir(deps.root);
@@ -572,7 +598,7 @@ function journal(candidate: Candidate, deps: LegacyGatewayMigrationDeps): void {
     ...(candidate.orphan ? { orphan: true } : {}),
     ...(candidate.keepStopped ? { keptStopped: true } : {}),
   };
-  atomicWriteFileSync(candidate.path, JSON.stringify({ ...candidate.job.raw, migration }), {
+  atomicWriteFileSync(candidate.path, serializeJournal(candidate, migration), {
     mode: 0o600,
     durable: true,
     followTargetSymlink: false,
