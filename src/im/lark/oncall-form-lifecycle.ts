@@ -132,7 +132,7 @@ export async function openOncallForm(source: OncallGroupSource, operator: NonNul
     const activeDraft = forms.findActiveDraft(source.appId, source, ownerOpenId);
     const ownPendingSubmission = existingRequest.status === 'pending'
       && Boolean(existingRequest.attemptId)
-      && typeof activeDraft?.messageId === 'string'
+      && typeof activeDraft?.messageId === 'string' && activeDraft.messageId.length > 0
       && activeDraft.submittingAttemptId === existingRequest.attemptId;
     if (!ownPendingSubmission) {
       throw new Error('表单配置或请求状态已变更，请重新打开入口');
@@ -232,24 +232,33 @@ function recordNativeSubmissionAttempt(
   const attempts: OncallNativeSubmissionAttempt[] = normalizeNativeSubmissionAttempts(draft.nativeSubmission?.attempts);
   const marker = fullPageUrl.searchParams.get('bm_form');
   const sameSelection = (item: OncallNativeSubmissionAttempt) => {
-    if (item.sourceLocation === attempt.sourceLocation) return true;
-    if (!isNativeOncallSelectionMarker(marker) || !URL.canParse(item.sourceLocation)) return false;
-    const previous = new URL(item.sourceLocation);
-    return previous.origin === fullPageUrl.origin
-      && previous.pathname === fullPageUrl.pathname
-      && previous.searchParams.get('bm_form') === marker;
+    if (!isNativeOncallSelectionMarker(marker)) {
+      return item.sourceLocation === attempt.sourceLocation;
+    }
+    // sourceLocation is truncated to 200 characters and may omit the marker.
+    // Equal prefixes are therefore not identity; compare the marker wherever
+    // the full canonical location is available, otherwise create a new attempt.
+    const locations = [item.sourceLocation, item.hostedSourceLocation];
+    return locations.some(location => {
+      if (typeof location !== 'string' || !URL.canParse(location)) return false;
+      const previous = new URL(location);
+      return previous.origin === fullPageUrl.origin
+        && previous.pathname === fullPageUrl.pathname
+        && previous.searchParams.get('bm_form') === marker;
+    });
   };
   const duplicate = attempts.find(item => sameSelection(item)
     && item.username === attempt.username && item.typeId === attempt.typeId && item.region === attempt.region
     && item.policyFingerprint === attempt.policyFingerprint && item.forwardMode === attempt.forwardMode);
   const nextAttemptsFor = (updated: OncallNativeSubmissionAttempt): OncallNativeSubmissionAttempt[] => {
-    // Move a refreshed selection to the end so the cap cannot discard the
-    // attempt that the current card and recovery metadata point to.
+    // Move a refreshed selection to the end. Receipted attempts own durable
+    // platform-flow identity and must survive the history cap; only prune
+    // unreceipted older selections to keep the list bounded.
     const rest = duplicate ? attempts.filter(item => item !== duplicate) : attempts;
-    const next = [...rest, updated];
-    return next.length > MAX_NATIVE_SUBMISSION_ATTEMPTS
-      ? next.slice(-MAX_NATIVE_SUBMISSION_ATTEMPTS)
-      : next;
+    const receipted = rest.filter(item => item.receipt);
+    const capacity = Math.max(0, MAX_NATIVE_SUBMISSION_ATTEMPTS - 1 - receipted.length);
+    const pruned = rest.filter(item => !item.receipt).slice(-capacity);
+    return [...receipted, ...pruned, updated];
   };
   if (duplicate?.sidebarLink) {
     // Old private drafts may carry the empty placeholder in the stored link.
@@ -553,17 +562,17 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
         if (request && request.status !== 'failed') {
           return { toast: { type: 'info', content: '建群请求已提交，请从原回答卡查看结果，勿重复创建' } };
         }
-        draft.closed = true;
-        clearFormSubmissionState(draft);
-        delete draft.nativeSubmission;
-        persist();
-        // A failed-result card may already have been published and cleared the
-        // close marker. Re-arm it for this explicit cancellation so the closed
-        // draft's afterAck actually replaces the still-interactive card.
+        // Re-arm before mutating the draft: if the request write fails, the
+        // operation must leave the draft open rather than persist closed=true
+        // while recovery no longer considers the request.
         if (request?.status === 'failed' && request.formClosePending === false
           && request.attemptId && request.creation?.formId === draft.id) {
           store.finish(source, { status: 'failed', formClosePending: true }, request.attemptId);
         }
+        draft.closed = true;
+        clearFormSubmissionState(draft);
+        delete draft.nativeSubmission;
+        persist();
         return {
           toast: { type: 'info', content: draft.nativeEntry || draft.nativeFormLink ? '已收起本次入口，平台工单不受影响' : '已取消，尚未提交工单' },
           afterAck: () => refreshOncallFormCard(appId, draft.id, owner),

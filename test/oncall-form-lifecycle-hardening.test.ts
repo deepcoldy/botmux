@@ -362,6 +362,17 @@ describe('openOncallForm fail-closed pre-gates', () => {
       expect.objectContaining({ beforeWrite: expect.any(Function) }),
     );
   });
+
+  it('rejects reopening a pending attempt when messageId is empty', async () => {
+    const groups = new OncallGroupStore(dir);
+    groups.claim(BASE_SOURCE, 'ou_owner');
+    const attemptId = groups.getRequest(BASE_SOURCE)?.attemptId;
+    openStoredDraft({ messageId: '', submittingAttemptId: attemptId });
+
+    await expect(openOncallForm(BASE_SOURCE, { open_id: 'ou_owner' }))
+      .rejects.toThrow('表单配置或请求状态已变更');
+    expect(mocks.reply).not.toHaveBeenCalled();
+  });
 });
 
 describe('draft transactional rollback atomicity', () => {
@@ -637,7 +648,7 @@ describe('native form link validation, hostedSourceLocation preservation, and at
     mocks.createNativeLinkOverride = async () => newHref;
 
     const result = await handleOncallFormAction(
-      makeActionEvent('oncall_group_form_priority', readDraftFromDisk(APP_ID, existing.id), { option: 'P1' }),
+      makeActionEvent('oncall_group_form_priority', readDraftFromDisk(APP_ID, existing.id), { option: 'P2' }),
       APP_ID,
     );
 
@@ -647,10 +658,81 @@ describe('native form link validation, hostedSourceLocation preservation, and at
     expect(finalAttempts.length).toBeLessThanOrEqual(32);
     const current = finalAttempts.find(item => item.typeId === BASE_CATEGORY.id);
     expect(current?.sidebarLink?.href).toBe(newHref);
+    expect(current?.sidebarLink?.token).toBe('current-token');
+    expect(finalAttempts.at(-1)?.typeId).toBe(BASE_CATEGORY.id);
     expect(finalDraft.nativeFormLink).toBe(newHref);
   });
 
-  it('caps oversized persisted attempts when the store reads a draft for recovery', () => {
+  it('preserves receipted attempts when the history cap prunes unreceipted selections', async () => {
+    const policyFingerprint = nativeFormPolicyFingerprint(mocks.bot.config.oncallGroup, 'oc_source')!;
+    const existing = openStoredDraft({ typeId: BASE_CATEGORY.id, priority: 'P2', oncallUsername: 'owner' });
+    const marker = `${existing.id}.${'0'.repeat(24)}`;
+    const attempts = Array.from({ length: 33 }, (_, index) => ({
+      sourceLocation: `https://oncall.example.test/chat?bm_form=${marker}&type=${100 + index}`,
+      username: 'owner',
+      preparedAtMs: Date.now() - index,
+      policyFingerprint,
+      forwardMode: 'individual' as const,
+      typeId: 100 + index,
+      region: 'cn',
+      ...(index === 0 ? { receipt: { flowId: 'flow-receipt', openChatId: 'oc_receipt' } } : {}),
+    }));
+    writeDraftToDisk({ ...existing, nativeSubmission: { attempts } } as any);
+    mocks.createNativeLinkOverride = async () =>
+      `https://applink.feishu.cn/client/web_url/open?url=${encodeURIComponent(`https://oncall.example.test/chat?bm_form=${marker}&type=34`)}`;
+
+    const result = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_priority', readDraftFromDisk(APP_ID, existing.id), { option: 'P2' }),
+      APP_ID,
+    );
+
+    expect(result.toast.type).toBe('info');
+    const finalAttempts = readDraftFromDisk(APP_ID, existing.id).nativeSubmission?.attempts ?? [];
+    expect(finalAttempts.length).toBeLessThanOrEqual(32);
+    expect(finalAttempts.some(item => item.receipt?.flowId === 'flow-receipt')).toBe(true);
+  });
+
+  it('does not dedupe long links whose marker differs after the 200-character prefix', async () => {
+    mocks.publicBase = 'https://proxy.example.test';
+    const policyFingerprint = nativeFormPolicyFingerprint(mocks.bot.config.oncallGroup, 'oc_source')!;
+    const existing = openStoredDraft({ typeId: BASE_CATEGORY.id, priority: 'P2', oncallUsername: 'owner' });
+    const markerP2 = `${existing.id}.${'0'.repeat(24)}`;
+    const markerP1 = `${existing.id}.${'f'.repeat(24)}`;
+    const padding = 'a'.repeat(230);
+    const pageP2 = `https://oncall.example.test/chat?tenant=12&padding=${padding}&bm_form=${markerP2}`;
+    const pageP1 = `https://oncall.example.test/chat?tenant=12&padding=${padding}&bm_form=${markerP1}`;
+    const oldAttempt = {
+      sourceLocation: pageP2.slice(0, 200),
+      hostedSourceLocation: `https://oncall.example.test/chat?bm_form=${markerP2}`,
+      username: 'owner',
+      preparedAtMs: Date.now(),
+      policyFingerprint,
+      forwardMode: 'individual' as const,
+      typeId: BASE_CATEGORY.id,
+      region: 'cn',
+      receipt: { flowId: 'flow-p2', openChatId: 'oc_p2' },
+      sidebarLink: { token: 'p2-token', href: 'https://old.example.test/p2' },
+    };
+    writeDraftToDisk({ ...existing, nativeSubmission: { attempts: [oldAttempt] } } as any);
+    mocks.createNativeLinkOverride = async () =>
+      `https://applink.feishu.cn/client/web_url/open?url=${encodeURIComponent(pageP1)}`;
+
+    const result = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_priority', readDraftFromDisk(APP_ID, existing.id), { option: 'P1' }),
+      APP_ID,
+    );
+
+    expect(result.toast.type).toBe('info');
+    const attempts = readDraftFromDisk(APP_ID, existing.id).nativeSubmission?.attempts ?? [];
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]?.receipt).toEqual({ flowId: 'flow-p2', openChatId: 'oc_p2' });
+    const current = attempts.at(-1)!;
+    expect(current.hostedSourceLocation).toContain(markerP1);
+    expect(current.receipt).toBeUndefined();
+    expect(current.sidebarLink?.token).not.toBe('p2-token');
+  });
+
+  it('preserves persisted attempts and receipts on read so recovery can still find them', () => {
     const policyFingerprint = nativeFormPolicyFingerprint(mocks.bot.config.oncallGroup, 'oc_source')!;
     const existing = openStoredDraft({ typeId: BASE_CATEGORY.id, oncallUsername: 'owner' });
     const attempts = Array.from({ length: 33 }, (_, index) => ({
@@ -661,12 +743,18 @@ describe('native form link validation, hostedSourceLocation preservation, and at
       forwardMode: 'individual' as const,
       typeId: BASE_CATEGORY.id,
       region: 'cn',
+      ...(index === 0 ? {
+        sidebarLink: { token: 'receipt-token', href: 'https://old.example.test/link' },
+        receipt: { flowId: 'flow-1', openChatId: 'oc_created' },
+      } : {}),
     }));
     writeDraftToDisk({ ...existing, nativeSubmission: { attempts } } as any);
 
     const pending = new OncallFormStore(dir).pendingNativeSubmissions(APP_ID);
     const found = pending.find(draft => draft.id === existing.id);
-    expect(found?.nativeSubmission?.attempts).toHaveLength(32);
+    expect(found?.nativeSubmission?.attempts).toHaveLength(33);
+    expect(found?.nativeSubmission?.attempts[0]?.sidebarLink?.token).toBe('receipt-token');
+    expect(found?.nativeSubmission?.attempts[0]?.receipt).toEqual({ flowId: 'flow-1', openChatId: 'oc_created' });
   });
 });
 
@@ -816,6 +904,52 @@ describe('concurrent failure monotonicity and submitError sanitization', () => {
     const lastCard = String(mocks.update.mock.calls.filter(call => call[1] === existing.messageId).at(-1)![2]);
     expect(lastCard).not.toContain('选择问题区域');
     expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(false);
+  });
+
+  it('does not close the draft when cancellation re-arm write fails', async () => {
+    mocks.bot.config.oncallGroup = {
+      enabled: true,
+      chatIds: ['oc_source'],
+      flowMode: 'classify',
+      formDisplay: 'thread_card',
+      customFormMode: 'botmux',
+      forwardMode: 'none',
+    };
+
+    const existing = openStoredDraft({
+      typeId: BASE_CATEGORY.id,
+      botmuxFields: [{ key: 'summary', label: '问题描述', type: 'input', required: true }],
+      formVersion: 0,
+    });
+    let rejectCreation!: (err: unknown) => void;
+    mocks.createOncallGroupOverride = () => new Promise((_resolve, reject) => {
+      rejectCreation = reject;
+    });
+
+    const submitResult = await handleOncallFormAction(
+      makeActionEvent('oncall_group_form_botmux_submit', existing, { formValue: { oncall_field_0: 'hello issue' } }),
+      APP_ID,
+    );
+    rejectCreation(new OncallGroupApiError(false, 422, 'http'));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await expect(submitResult.afterAck()).rejects.toThrow();
+    expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(false);
+
+    const finishSpy = vi.spyOn(OncallGroupStore.prototype, 'finish').mockImplementationOnce(() => {
+      throw new Error('finish write failed');
+    });
+    try {
+      const cancelResult = await handleOncallFormAction(
+        makeActionEvent('oncall_group_form_cancel', readDraftFromDisk(APP_ID, existing.id)),
+        APP_ID,
+      );
+      expect(cancelResult.toast.type).toBe('error');
+      const draft = readDraftFromDisk(APP_ID, existing.id);
+      expect(draft.closed).toBeFalsy();
+      expect(new OncallGroupStore(dir).getRequest(BASE_SOURCE)?.formClosePending).toBe(false);
+    } finally {
+      finishSpy.mockRestore();
+    }
   });
 
   it('does not inject the stale failure banner during recovery after the user changed selection', async () => {
