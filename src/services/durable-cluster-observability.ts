@@ -57,7 +57,7 @@ const MAX_ALLOWED_PAGES = CLUSTER_OBSERVABILITY_MAX_PAGES_LIMIT;
 const STRICT_LOWER_ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/;
 const STRICT_UPPER_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,31}$/;
 const SENSITIVE_ERROR_CODE_RE =
-  /^(?:gh[pousr]_|github_pat_|sk_|glpat|xox[baprs]|akia|asia)|(?:secret|password|passwd|token|apikey|api_key|access_key|private_key|credential|cookie|bearer|authorization)|(?:^|_)(?:pwd|basic)(?:$|_)/i;
+  /^(?:gh[pousr]_|github_pat_|(?:sk|rk)_|bmx_tok_|glpat|xox[baprs]|akia|asia)|(?:secret|password|passwd|token|apikey|api_key|access_key|private_key|credential|cookie|bearer|authorization)|(?:^|_)(?:pwd|basic)(?:$|_)/i;
 
 export type ClusterCoordinationMode = 'disabled' | 'shadow' | 'primary';
 export type ReplicaReadinessStatus = 'serving' | 'draining' | 'shutting_down' | 'unavailable';
@@ -307,33 +307,38 @@ export function redactObservabilityDiagnostic(text: string, maxLen = 240): strin
     /([a-z][a-z0-9+.-]{0,24}:\/\/)([^/\s?#]+)@/gi,
     '$1[REDACTED]@',
   );
+  // Truncation can cut before the userinfo '@' terminator; fail closed to end.
+  sanitized = sanitized.replace(
+    /([a-z][a-z0-9+.-]{0,24}:\/\/)[^/\s?#]+$/gi,
+    '$1[REDACTED]',
+  );
 
   // Digest carries several credential parameters; consume the complete
   // comma/semicolon-separated parameter list instead of only the first value.
   sanitized = sanitized.replace(
-    /\b(authorization\s{0,8}[:=]\s{0,8}digest\s+)(?:[A-Za-z0-9_-]+\s*=\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)\s*(?:[,;]\s*[A-Za-z0-9_-]+\s*=\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)\s*)*)?/gi,
+    /\b(authorization\s{0,8}[:=]\s{0,8}digest\s+)(?:[A-Za-z0-9_*-]+\s*=\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*|'(?:\\.|[^'\\])*|[^\s,;]+)\s*(?:[,;]\s*[A-Za-z0-9_*-]+\s*=\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*|'(?:\\.|[^'\\])*|[^\s,;]+)\s*)*)?/gi,
     '$1[REDACTED]',
   );
 
   // Redact Authorization headers and standalone Bearer/Basic credentials.
   sanitized = sanitized.replace(
-    /\b(authorization\s{0,8}[:=]\s{0,8})(?:(?:bearer|basic|token|digest)\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi,
+    /\b(authorization\s{0,8}[:=]\s{0,8})(?:(?:bearer|basic|token|digest)\s+)?(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*|'(?:\\.|[^'\\])*|[^\s,;]+)/gi,
     '$1[REDACTED]',
   );
   sanitized = sanitized.replace(
-    /\b(bearer|basic)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi,
+    /\b(bearer|basic)\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*|'(?:\\.|[^'\\])*|[^\s,;]+)/gi,
     '$1 [REDACTED]',
   );
 
   // Redact common secret key-value pairs in errors, query strings, or JSON snippets.
   sanitized = sanitized.replace(
-    /\b([a-z0-9_-]{0,32}(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|cookie|auth[-_]?key|session[-_]?key|dsn|connection[-_]?string|response|nonce|cnonce|signature)[a-z0-9_-]{0,32})(["']?\s{0,8}[:=]\s{0,8})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,&;}\]]+)/gi,
+    /\b([a-z0-9_-]{0,32}(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|credential|cookie|auth[-_]?key|session[-_]?key|dsn|connection[-_]?string|response|nonce|cnonce|signature)[a-z0-9_-]{0,32})(["']?\s{0,8}[:=]\s{0,8})(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\&;}\]])*|'(?:\\.|[^'\\&;}\]])*|[^\s,&;}\]]+)/gi,
     '$1$2[REDACTED]',
   );
 
   // Redact well-known high-risk token prefixes and JWTs.
   sanitized = sanitized.replace(
-    /(?<![A-Za-z0-9_])(?:(?:sk|rk)_[A-Za-z0-9_-]{3,}|sk-[A-Za-z0-9_-]{3,}|gh[pousr]_[A-Za-z0-9_]{3,}|github_pat_[A-Za-z0-9_]{3,}|glpat-[A-Za-z0-9_-]{3,}|xox[baprs]-[A-Za-z0-9_-]{3,}|(?:AKIA|ASIA)[A-Z0-9]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g,
+    /(?<![A-Za-z0-9_])(?:(?:sk|rk)_[A-Za-z0-9_-]{3,}|sk-[A-Za-z0-9_-]{3,}|bmx_tok_[A-Za-z0-9_-]{3,}|gh[pousr]_[A-Za-z0-9_]{3,}|github_pat_[A-Za-z0-9_]{3,}|glpat-[A-Za-z0-9_-]{3,}|xox[baprs]-[A-Za-z0-9_-]{3,}|(?:AKIA|ASIA)[A-Z0-9]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b/g,
     '[REDACTED]',
   );
 

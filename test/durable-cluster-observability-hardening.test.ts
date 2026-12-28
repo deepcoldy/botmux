@@ -349,29 +349,42 @@ describe('durable-cluster-observability hardening', () => {
       expect(longOut.endsWith('...')).toBe(true);
     });
 
-    it('redacts underscore token prefixes, escaped JSON quotes, Digest parameters, and long userinfo', () => {
+    it('redacts underscore token prefixes, malformed quotes, Digest parameters, and long userinfo', () => {
       const skLive = 'sk_live_51ABCDEFGHIJKLMN0123456789';
       const skTest = 'sk_test_51ABCDEFGHIJKLMN0123456789';
+      const bmxToken = 'bmx_tok_abcdef0123456789_secretvalue123';
       const jsonSecret = 'escaped_json_secret_123456';
       const digestResponse = 'digest-response-secret-123456';
       const digestNonce = 'digest-nonce-secret-123456';
       const digestCnonce = 'digest-cnonce-secret-123456';
+      const digestRealm = 'digest-realm-value-123456';
+      const digestOpaque = 'digest-opaque-value-123456';
+      const unclosedSuffix = 'almost_the_whole_secret';
 
       const cases = [
         `provider rejected ${skLive}`,
         `provider rejected ${skTest}`,
+        `provider rejected ${bmxToken}`,
         `{"token":"a\\"${jsonSecret}"}`,
+        `password="a ${unclosedSuffix}`,
+        `password="a\\"${unclosedSuffix}`,
+        `Authorization: Bearer "a ${unclosedSuffix}`,
         `Authorization: Digest username="alice", response="${digestResponse}", nonce="${digestNonce}", cnonce="${digestCnonce}"`,
         `Authorization: Digest response="${digestResponse}"; nonce="${digestNonce}"; cnonce="${digestCnonce}"`,
+        `Authorization: Digest realm="${digestRealm}", username*=UTF-8''alice, opaque="${digestOpaque}", response="${digestResponse}"`,
       ];
       for (const input of cases) {
         const out = redactObservabilityDiagnostic(input, 2_000);
         expect(out).not.toContain(skLive);
         expect(out).not.toContain(skTest);
+        expect(out).not.toContain(bmxToken);
         expect(out).not.toContain(jsonSecret);
         expect(out).not.toContain(digestResponse);
         expect(out).not.toContain(digestNonce);
         expect(out).not.toContain(digestCnonce);
+        expect(out).not.toContain(digestRealm);
+        expect(out).not.toContain(digestOpaque);
+        expect(out).not.toContain(unclosedSuffix);
         expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f-\x9f]/);
         expect(out).toContain('[REDACTED]');
       }
@@ -382,6 +395,14 @@ describe('durable-cluster-observability hardening', () => {
       expect(longOut).not.toContain('p'.repeat(100));
       expect(longOut).toContain('postgres://[REDACTED]@db.internal:5432/db');
       expect(longOut.length).toBeLessThanOrEqual(800);
+
+      // Default raw-input truncation can cut before the userinfo '@'; fail closed.
+      const truncatedOut = redactObservabilityDiagnostic(
+        `postgres://user:${'p'.repeat(5_000)}@db.internal:5432/db`,
+      );
+      expect(truncatedOut).not.toContain('p'.repeat(200));
+      expect(truncatedOut).toContain('[REDACTED]');
+      expect(truncatedOut.length).toBeLessThanOrEqual(240);
     });
 
     it('redacts readiness probe and replica quarantine warnings before invoking onWarn', async () => {
@@ -519,6 +540,9 @@ describe('durable-cluster-observability hardening', () => {
         'auth_token_abc',
         'bearer_token',
         'sk_live_abc123',
+        'rk_live_abcdefghijkl',
+        'rk_test_abcdefghijkl',
+        'bmx_tok_abcdef0123456789_secretvalue123',
         'a'.repeat(65),
         'A'.repeat(33),
         'invalid error with spaces',

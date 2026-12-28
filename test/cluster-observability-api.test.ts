@@ -262,6 +262,44 @@ describe('cluster observability and readiness HTTP API', () => {
     expect(warnings[0].length).toBeLessThanOrEqual(280);
   });
 
+  it('does not return token-shaped session errors in overview JSON', async () => {
+    const store = new SqliteDurableCoordinationStore(':memory:', { now: () => 50_000 });
+    const token = 'rk_live_abcdefghijkl';
+    const brokenStore = Object.assign(
+      Object.create(Object.getPrototypeOf(store)),
+      store,
+      {
+        listSessions: async () => {
+          throw new Error(token);
+        },
+      },
+    ) as unknown as DurableCoordinationStore;
+    const r = makeRes();
+    const req = makeReq('GET', '/api/cluster/overview');
+
+    await handleClusterObservabilityApi(req.req, r.res, req.url, {
+      coordinationMode: 'primary',
+      localReplicaId: 'pod-1',
+      store: brokenStore,
+      localFallback: {
+        localReplicaId: 'pod-1',
+        startedAt: 1_000,
+        listLocalBots: () => [],
+      },
+      isAuthorized: () => true,
+      jsonRes: r.jsonRes,
+    });
+
+    expect(r.read().status).toBe(200);
+    expect(r.read().body).not.toContain(token);
+    expect(r.read().json?.degradedSections).toContainEqual({
+      section: 'sessions',
+      error: 'durable_sessions_unavailable',
+      reason: 'failed',
+    });
+    await store.close();
+  });
+
   it('never resolves the lazy versionTag thunk for paths outside /api/cluster/*', async () => {
     const versionTag = vi.fn(() => '3.60.0');
     const deps = {
