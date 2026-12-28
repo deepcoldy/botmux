@@ -289,6 +289,8 @@ function buildSegmentedRow(
             actions: [
               {
                 tag: 'button',
+                // Feishu 200530: form 内按钮必须有卡片内唯一的 name。
+                name: `settings_time_save_${toggle.key}`,
                 text: { tag: 'plain_text', content: t('card.dashboard.settings.save_time', undefined, opts.locale) },
                 type: 'primary',
                 form_action_type: 'submit',

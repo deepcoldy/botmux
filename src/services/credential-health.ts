@@ -22,6 +22,8 @@ export interface ToolNotice { at: number; count: number; retryAt?: number }
 interface StoredHealth extends ModelCredentialHealth {
   notices?: Record<string, number>;
   toolNotices?: Partial<Record<ToolNoticeReason, ToolNotice>>;
+  /** This person's login for this tool was seen working, and not withdrawn since. */
+  toolLoggedIn?: true;
   completedLogins?: string[];
 }
 
@@ -38,6 +40,8 @@ const TOOL_NOTICE_DAILY_MS = 24 * 60 * 60_000;
  *  regular 4h/24h ladder owns the cadence. */
 const TOOL_NOTICE_RETRY_MS = 5 * 60_000;
 const TOOL_NOTICE_RETRY_WINDOW_MS = 60 * 60_000;
+
+export const modelCredentialHealthRoot = (dataDir: string): string => join(dataDir, '.dashboard-secret.model-credential-health');
 
 export function credentialDomain(root: string, bin: string): string {
   const canonical = (path: string) => { try { return realpathSync(path); } catch { return resolve(path); } };
@@ -122,14 +126,31 @@ export class ModelCredentialHealthStore {
       return { ...value, toolNotices: { ...value.toolNotices, [reason]: { ...last, retryAt } } };
     });
   }
-  /** The person logged in again, so a later logout is news, not a repeat.
+  /** Whether there is a login to restore. Someone who never logged in gets a
+   *  login link when a tool actually needs one, not a notice ahead of time.
+   *  Notices recorded before `toolLoggedIn` existed also prove an earlier login:
+   *  `expiring` is only told of a working one, and count 0 means logged in again. */
+  hadToolLogin(appId: string, openId: string, tool: string): boolean {
+    const value = this.readStored(this.toolDomain(appId, openId, tool));
+    return value.toolLoggedIn === true || value.toolNotices?.expiring !== undefined
+      || value.toolNotices?.['needs-login']?.count === 0;
+  }
+  /** The person withdrew their logins on purpose: nothing to restore any more. */
+  forgetToolLogins(appId: string, openId: string): void {
+    for (const tool of ['bytedcli', 'lark-cli']) {
+      if (!this.hadToolLogin(appId, openId, tool)) continue;
+      this.update(this.toolDomain(appId, openId, tool), ({ toolLoggedIn: _, toolNotices: __, ...rest }) => rest);
+    }
+  }
+  /** The person is logged in, so a later logout is news, not a repeat.
    *  `expiring` stays: automatic renewal alone makes it come and go. */
   resolveToolLogin(appId: string, openId: string, tool: string): void {
     const domain = this.toolDomain(appId, openId, tool);
-    if (!this.readStored(domain).toolNotices?.['needs-login']?.count) return;
+    const stored = this.readStored(domain);
+    if (stored.toolLoggedIn && !stored.toolNotices?.['needs-login']?.count) return;
     this.update(domain, value => {
       const last = value.toolNotices?.['needs-login'];
-      return last ? { ...value, toolNotices: { ...value.toolNotices, 'needs-login': { at: last.at, count: 0 } } } : value;
+      return { ...value, toolLoggedIn: true, ...(last ? { toolNotices: { ...value.toolNotices, 'needs-login': { at: last.at, count: 0 } } } : {}) };
     });
   }
   claimNotice(domain: string, appId: string, openId: string): boolean {

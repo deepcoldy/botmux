@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { realpathSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { basename } from 'node:path';
+import { resolveExecutableForInspection } from './executable-inspection.js';
 
 /**
  * `--dangerously-bypass-hook-trust` exists from traecli 0.200.16 on (the
@@ -51,6 +52,8 @@ export interface TraexVersionProbeDeps {
   /** Identity of the installed file; undefined when it does not exist. */
   identify?: (bin: string) => string | undefined;
   runVersion?: (bin: string) => string;
+  /** Spawn cwd used for relative PATH inspection and `--version`. */
+  cwd?: string;
 }
 
 // Only a file that IS traecli is asked for its version. A wrapper script or a
@@ -58,10 +61,10 @@ export interface TraexVersionProbeDeps {
 // session (and outlive the probe's timeout); those keep the historical launch.
 const TRAECLI_BINARY_NAMES = new Set(['traex', 'traecli']);
 
-const defaultIdentify = (bin: string): string | undefined => {
+const defaultIdentify = (bin: string, cwd?: string): string | undefined => {
+  const real = resolveExecutableForInspection(bin, { cwd });
+  if (!real || !TRAECLI_BINARY_NAMES.has(basename(real))) return undefined;
   try {
-    const real = realpathSync(bin);
-    if (!TRAECLI_BINARY_NAMES.has(basename(real))) return undefined;
     const st = statSync(real);
     return `${real}\0${st.dev}:${st.ino}\0${st.size}\0${st.mtimeMs}`;
   } catch {
@@ -69,7 +72,8 @@ const defaultIdentify = (bin: string): string | undefined => {
   }
 };
 
-const defaultRunVersion = (bin: string): string => execFileSync(bin, ['--version'], {
+const defaultRunVersion = (bin: string, cwd?: string): string => execFileSync(bin, ['--version'], {
+  cwd,
   encoding: 'utf8',
   timeout: 3_000,
   // SIGTERM is the timeout default, but a launcher that traps/ignores TERM
@@ -86,7 +90,7 @@ const defaultRunVersion = (bin: string): string => execFileSync(bin, ['--version
 const supportCache = new Map<string, TraexHookTrustSupport>();
 
 export function probeTraexHookTrustSupport(bin: string, deps: TraexVersionProbeDeps = {}): TraexHookTrustSupport {
-  const identity = (deps.identify ?? defaultIdentify)(bin);
+  const identity = deps.identify ? deps.identify(bin) : defaultIdentify(bin, deps.cwd);
   if (identity === undefined) return { status: 'unknown' };
   const cached = supportCache.get(identity);
   if (cached) return cached;
@@ -99,7 +103,7 @@ export function probeTraexHookTrustSupport(bin: string, deps: TraexVersionProbeD
   // cached: a parsed version, and a successful run whose output has none.
   let raw: string;
   try {
-    raw = (deps.runVersion ?? defaultRunVersion)(bin);
+    raw = deps.runVersion ? deps.runVersion(bin) : defaultRunVersion(bin, deps.cwd);
   } catch {
     return { status: 'unknown' };
   }

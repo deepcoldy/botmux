@@ -7,6 +7,7 @@ import {
   resolveSpawnNetworkShape,
   sandboxBoolValue,
   sandboxIsActive,
+  fileSandboxOnlyMode,
   sessionCardSandboxMode,
 } from '../src/adapters/cli/sandbox-mode.js';
 import { sandboxEnabled } from '../src/adapters/backend/sandbox.js';
@@ -19,10 +20,19 @@ describe('normalizeSandboxMode', () => {
     expect(normalizeSandboxMode(true)).toBe('oncall');
   });
 
-  it('accepts the three explicit strings', () => {
+  it('accepts the four explicit strings', () => {
     expect(normalizeSandboxMode('off')).toBe('off');
+    expect(normalizeSandboxMode('readonly')).toBe('readonly');
     expect(normalizeSandboxMode('oncall')).toBe('oncall');
     expect(normalizeSandboxMode('scratch')).toBe('scratch');
+  });
+
+  it('keeps readonly out of the OS file-sandbox predicates', () => {
+    expect(sandboxIsActive('readonly')).toBe(false);
+    expect(sandboxBoolValue('readonly')).toBe(false);
+    expect(fileSandboxOnlyMode('readonly')).toBe('off');
+    expect(fileSandboxOnlyMode('oncall')).toBe('oncall');
+    expect(fileSandboxOnlyMode('scratch')).toBe('scratch');
   });
 
   it('fails closed on garbage instead of silently running unsandboxed', () => {
@@ -34,6 +44,7 @@ describe('normalizeSandboxMode', () => {
 
   it('exposes active/boolean predicates', () => {
     expect(sandboxIsActive('off')).toBe(false);
+    expect(sandboxIsActive('readonly')).toBe(false);
     expect(sandboxIsActive('oncall')).toBe(true);
     expect(sandboxIsActive('scratch')).toBe(true);
     expect(sandboxBoolValue(true)).toBe(true);
@@ -139,6 +150,12 @@ describe('resolveSpawnNetworkShape (identity-model single source)', () => {
     });
   });
 
+  it('readonly reports no OS sandbox and preserves host loopback', () => {
+    expect(resolveSpawnNetworkShape({ mode: 'readonly', sandboxNetwork: false })).toEqual({
+      sandboxEngaged: false, netEnabled: false, loopbackShared: true,
+    });
+  });
+
   it('oncall without policy follows the frozen network switch', () => {
     expect(resolveSpawnNetworkShape({ mode: 'oncall', sandboxNetwork: true })).toEqual({
       sandboxEngaged: true, netEnabled: true, loopbackShared: true,
@@ -181,6 +198,11 @@ describe('sessionCardSandboxMode (what the session card claims)', () => {
     expect(sessionCardSandboxMode(true, undefined, undefined)).toBe('oncall');
     expect(sessionCardSandboxMode('scratch', undefined, '0')).toBe('scratch');
     expect(sessionCardSandboxMode(false, undefined, undefined)).toBe('off');
+  });
+
+  it('readonly stays visible even when the worker truthfully reports no OS sandbox engaged', () => {
+    expect(sessionCardSandboxMode('readonly', false, undefined)).toBe('readonly');
+    expect(sessionCardSandboxMode('readonly', false, 'oncall')).toBe('oncall');
   });
 
   it("the worker's own engaged report wins: a bypassed sandbox is off, an unexplained engaged one is oncall", () => {

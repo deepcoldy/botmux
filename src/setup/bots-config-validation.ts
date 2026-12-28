@@ -4,6 +4,7 @@ import { parseExternalActorAuthorizationConfig } from '../services/external-acto
 import { retiredCli } from '../adapters/cli/retired-cli.js';
 import { normalizeCliRuntimeConfig, supportsConfiguredCliRuntime } from '../adapters/cli/runtime.js';
 import { normalizeSandboxMode, normalizeScratchStorage, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { normalizeReadOnlyExtensions, normalizeReadOnlyToolOptions } from '../core/read-only-tool-options.js';
 import { normalizeBotActorOwnerBindings } from '../core/bot-actor-owner-binding.js';
 import { cliSupportsConfigDir, normalizeCliConfigDir } from '../core/cli-config-dir.js';
 import { normalizeCliLaunchMode, validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
@@ -177,6 +178,8 @@ export function validateBotConfigEntries(parsed: unknown): BotConfigValidationRe
       }
 
       const sandboxMode: SandboxMode = normalizeSandboxMode(entry.sandbox);
+      normalizeReadOnlyToolOptions(entry.readOnlyTools);
+      normalizeReadOnlyExtensions(entry.readOnlyExtensions);
       if (entry.scratchStorage !== undefined) {
         normalizeScratchStorage(entry.scratchStorage);
       }

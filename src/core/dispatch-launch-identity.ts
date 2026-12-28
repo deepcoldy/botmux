@@ -8,6 +8,7 @@ import { resolveCliRuntime, snapshotCliRuntime } from '../adapters/cli/runtime.j
 import { rawCliExecutable, createCliAdapterSync, resolveEffectiveCliId } from '../adapters/cli/registry.js';
 import { resolvePairedSpawnBackendType } from './persistent-backend.js';
 import { resolveEffectiveQoderPermissionMode } from '../services/qoder-permission-mode.js';
+import { botConfigSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import {
   DISPATCH_LAUNCH_BACKEND_TYPES,
   DISPATCH_LAUNCH_OVERRIDE_CLI_IDS,
@@ -33,6 +34,12 @@ function digest(value: unknown): string {
 export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = false): DispatchLaunchIdentityV1 {
   const policy = bot.dispatchLaunchPolicy;
   if (!targetDefaults && !policy?.enabled) throw new Error('dispatch launch policy is unavailable');
+  // Dispatch sessions are bot-triggered and have no per-turn owner evidence or
+  // restricted-lane birth transaction. Refuse the combination at prepare,
+  // start and the final pre-fork identity fence instead of launching unrestricted.
+  if (botConfigSandboxMode(bot) === 'readonly') {
+    throw new Error('dispatch launch does not support readonly sandbox sessions');
+  }
   const codexRpcInput = resolveBotCodexRpcInput(bot, config.codexRpcInputDefault);
   if (bot.existingAppServer !== undefined) {
     throw new Error(
@@ -201,6 +208,14 @@ export function validateDispatchLaunchBindingTarget(input: {
   expectedBindingConfigDigest?: string;
 }): { ok: true; policyDigest?: string; bindingConfigDigest?: string } | (DispatchLaunchFailure & { reason: string }) {
   const { targetBot } = input;
+  if (botConfigSandboxMode(targetBot) === 'readonly') {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_HARNESS',
+      reason: 'launch_identity_unsupported',
+      message: 'dispatch launch does not support readonly sandbox sessions',
+    };
+  }
   const currentPolicy = targetBot.dispatchLaunchPolicy;
   if (input.expectedPolicyDigest !== undefined) {
     const currentDigest = currentPolicy ? dispatchLaunchPolicyDigest(currentPolicy) : undefined;

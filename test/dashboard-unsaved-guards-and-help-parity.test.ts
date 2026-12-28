@@ -258,6 +258,52 @@ describe('Dashboard unsaved-edit leave & beforeunload guards', () => {
     expectClean(win);
   });
 
+  it('WorkflowDraftPage stops draft polling after a 404', async () => {
+    vi.useFakeTimers();
+    const win = createFakeWindow('#/workflows/drafts/wf_missing');
+    const doc = {
+      hidden: false,
+      visibilityState: 'visible',
+      documentElement: { lang: '' },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    vi.stubGlobal('window', win);
+    vi.stubGlobal('location', win.location);
+    vi.stubGlobal('history', win.history);
+    vi.stubGlobal('document', doc);
+
+    const draftCalls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      if (input === '/api/v3/orchestration/drafts/wf_missing') {
+        draftCalls.push(input);
+        return Response.json({ ok: false, error: 'not_found' }, { status: 404 });
+      }
+      if (input === '/api/v3/orchestration/bots') {
+        return Response.json({ ok: true, bots: [] });
+      }
+      return Response.json({ ok: true });
+    }));
+
+    try {
+      await act(async () => {
+        renderer = TestRenderer.create(createElement(WorkflowDraftPage, { runId: 'wf_missing' }));
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(draftCalls).toEqual(['/api/v3/orchestration/drafts/wf_missing']);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(draftCalls).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('RolesPage guards group role edits across leave, reload, bot switch, and refresh, and clears on save', async () => {
     const APP = 'cli_one';
     const A = 'oc_alpha';

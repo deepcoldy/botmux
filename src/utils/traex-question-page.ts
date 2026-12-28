@@ -160,12 +160,17 @@ export function traexPendingAsyncQuestionVisible(screen: string): boolean {
 }
 
 export function traexPendingAsyncQuestionCount(screen: string): number | undefined {
+  if (!screen || parseTraexQuestionPage(screen)) return undefined;
   const rows = visibleRows(screen).map(row => row.trim());
-  const at = rows.findIndex((row, i) => /^\? [1-9]\d* questions?$/.test(row)
-    && (rows[i + 1] === 'alt/⌥+↑ to answer' || rows[i + 1] === 'shift+← to answer'));
-  if (at < 0 || !rows.slice(at + 2).some(row => /^[›❯](?!\s*\d+\.)/.test(row))) return undefined;
-  const count = Number(/^\? ([1-9]\d*)/.exec(rows[at]!)![1]);
-  return Number.isSafeInteger(count) ? count : undefined;
+  for (let i = rows.length - 3; i >= 0; i--) {
+    const match = /^\? ([1-9]\d*) questions?$/.exec(rows[i]!);
+    if (!match) continue;
+    if (rows[i + 1] !== 'alt/⌥+↑ to answer' && rows[i + 1] !== 'shift+← to answer') continue;
+    if (!rows.slice(i + 2).some(row => /^[›❯](?!\s*\d+\.)/.test(row))) continue;
+    const count = Number(match[1]);
+    return Number.isSafeInteger(count) ? count : undefined;
+  }
+  return undefined;
 }
 
 /** Async footers wrap at arbitrary cells on narrow panes. Compare their
@@ -191,7 +196,8 @@ function parseTraexAsyncQuestionPage(screen: string): TraexQuestionPage | undefi
   }
   if (rule < 0) return undefined;
   const body = rows.slice(rule + 1, footer.start);
-  const optionRow = /^ {2}([›❯ ]) ([1-9]\d?)\. (.*)$/;
+  const optionRow = /^ {2}([›❯ ]) ([1-9]\d?)\. (\S.*)$/;
+  const numberedOptionPrefix = /^ {2}[›❯ ] [1-9]\d?\.(?: |$)/;
   const groups: string[][] = [];
   for (const row of body) {
     if (!row.trim()) { if (groups.at(-1)?.length) groups.push([]); continue; }
@@ -210,7 +216,7 @@ function parseTraexAsyncQuestionPage(screen: string): TraexQuestionPage | undefi
   if (footer.nextQuestion && !indexRow) return undefined;
   if (!promptRows.length || promptRows.some(row => !/^ {2}\S/.test(row))) return undefined;
   if (!widget.some(row => optionRow.test(row))) {
-    if (widget.some(row => !/^ {2}\S/.test(row))) return undefined;
+    if (widget.some(row => !/^ {2}\S/.test(row) || numberedOptionPrefix.test(row))) return undefined;
     const text = widget.map(row => row.trim()).join(' ');
     return { delivery: 'async', index, total, prompt: promptRows.map(row => row.trim()).join(' '),
       multiSelect: false, options: [{ number: 1, label: 'Other', description: '', other: true }],
@@ -232,7 +238,7 @@ function parseTraexAsyncQuestionPage(screen: string): TraexQuestionPage | undefi
     }
     options.push({ number: Number(match[2]), label: match[3]!, description: '', other: false });
   }
-  if (!options.length || !highlighted) return undefined;
+  if (options.length < 2 || !highlighted) return undefined;
   const other = options.at(-1)!;
   const notesText = other.label === 'Other' ? '' : other.label;
   if (notesText && highlighted !== other.number) return undefined;
@@ -296,6 +302,11 @@ export function parseTraexQuestionPage(screen: string): TraexQuestionPage | unde
   const index = Number(header[1]);
   const total = Number(header[2]);
   if (index > total) return undefined;
+  let unanswered: number | undefined;
+  if (header[3] !== undefined) {
+    unanswered = Number(header[3]);
+    if (!Number.isSafeInteger(unanswered) || unanswered < 1 || unanswered > total) return undefined;
+  }
 
   const promptLines: string[] = [];
   const options: TraexQuestionOption[] = [];
@@ -409,7 +420,7 @@ export function parseTraexQuestionPage(screen: string): TraexQuestionPage | unde
   return {
     index,
     total,
-    ...(header[3] !== undefined ? { unanswered: Number(header[3]) } : {}),
+    ...(unanswered !== undefined ? { unanswered } : {}),
     prompt: promptLines.join(' '),
     multiSelect,
     options,
@@ -433,7 +444,7 @@ function normalizedRows(screen: string): string[] {
   return visibleRows(screen).map(normalizedRow).filter(Boolean);
 }
 
-const LOOSE_HEADER = /^Question [1-9]\d?\/[1-9]\d?(?: \(\d+ unanswered\))?$/;
+const LOOSE_HEADER = /^Question ([1-9]\d?)\/([1-9]\d?)(?: \((\d+) unanswered\))?$/;
 const LOOSE_OPTION = /^(?:❯ )?(?:\[[ ✓]\] )?([1-9])\. (\S.*)$/;
 
 /** The question page by its fixed chrome only, on an exact capture or a
@@ -463,17 +474,27 @@ function looseQuestionPageVisible(rows: string[]): boolean {
     if (LOOSE_HEADER.test(rows[i]!)) { headerAt = i; break; }
   }
   if (headerAt < 0) return false;
+  const headerMatch = LOOSE_HEADER.exec(rows[headerAt]!)!;
+  const index = Number(headerMatch[1]);
+  const total = Number(headerMatch[2]);
+  if (index > total) return false;
+  if (headerMatch[3] !== undefined) {
+    const unanswered = Number(headerMatch[3]);
+    if (!Number.isSafeInteger(unanswered) || unanswered < 1 || unanswered > total) return false;
+  }
   const body = rows.slice(headerAt + 1, footerAt);
   const numbers: number[] = [];
+  let firstOption = -1;
   let lastOption = -1;
-  body.forEach((row, index) => {
+  body.forEach((row, idx) => {
     const option = LOOSE_OPTION.exec(row);
     if (option) {
+      if (firstOption < 0) firstOption = idx;
       numbers.push(Number(option[1]));
-      lastOption = index;
+      lastOption = idx;
     }
   });
-  if (numbers.length < 2 || numbers.some((number, index) => number !== index + 1)) return false;
+  if (firstOption <= 0 || numbers.length < 2 || numbers.some((number, idx) => number !== idx + 1)) return false;
   const other = LOOSE_OPTION.exec(body[lastOption]!)![2]!;
   const tail = [other, ...body.slice(lastOption + 1)].join(' ');
   // Closed row form: TRAE's own last row carries either the 0.214 notes
@@ -524,7 +545,7 @@ export function traexQuestionSignature(page: TraexQuestionPage): string {
 /** Pointer, ticks and notes: what one key changes on the same question. */
 export function traexQuestionState(page: TraexQuestionPage): string {
   return JSON.stringify([
-    page.highlighted, page.notesOpen, page.notesText ?? null,
+    page.highlighted, page.notesOpen, page.otherInline === true, page.notesText ?? null,
     page.options.map(option => option.checked ?? null),
   ]);
 }
@@ -555,17 +576,96 @@ export type TraexQuestionAnswer =
  *  custom answer at 1000 characters). */
 export const TRAEX_QUESTION_CUSTOM_MAX_LENGTH = 1000;
 
-/** Text that may be pasted into the notes field: no control characters (an
- *  ESC could end the bracketed paste early and turn the rest into keys), line
- *  breaks folded into spaces (the field is one logical line), trimmed. */
+/** Strip unpaired UTF-16 surrogates so UTF-8 PTY encoding never emits U+FFFD
+ *  and breaks post-paste verification. */
+function stripLoneSurrogates(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < value.length ? value.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += value.slice(i, i + 2);
+        i++;
+      }
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) continue;
+    out += value[i]!;
+  }
+  return out;
+}
+
+/** Truncate to at most `maxUnits` UTF-16 code units without splitting a
+ *  surrogate pair at the boundary. */
+function truncateUtf16Safe(value: string, maxUnits: number): string {
+  if (value.length <= maxUnits) return value;
+  let end = maxUnits;
+  if (end > 0) {
+    const last = value.charCodeAt(end - 1);
+    if (last >= 0xd800 && last <= 0xdbff) end--;
+  }
+  return value.slice(0, end);
+}
+
+/** Text that may be pasted into the notes field: no control or BiDi override
+ *  characters (an ESC could end the bracketed paste early and turn the rest
+ *  into keys), line/paragraph breaks folded into spaces (the field is one
+ *  logical line), surrogate-safe truncation, and idempotently trimmed. */
 export function sanitizeTraexQuestionNote(text: string): string {
-  return text
-    .replace(/\r\n?|\n/g, ' ')
-    // eslint-disable-next-line no-control-regex
-    .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+  if (typeof text !== 'string') return '';
+  const cleaned = stripLoneSurrogates(
+    text
+      .replace(/\r\n?|\n|[\u2028\u2029]/g, ' ')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ''),
+  )
     .replace(/ {2,}/g, ' ')
-    .trim()
-    .slice(0, TRAEX_QUESTION_CUSTOM_MAX_LENGTH);
+    .trim();
+  return truncateUtf16Safe(cleaned, TRAEX_QUESTION_CUSTOM_MAX_LENGTH).trimEnd();
+}
+
+function hasValidOtherTail(page: TraexQuestionPage): boolean {
+  return page.options.length > 0 && page.options[page.options.length - 1]!.other === true;
+}
+
+function isValidRealOptionNumber(page: TraexQuestionPage, n: number, other: number): boolean {
+  return Number.isInteger(n) && n >= 1 && n < other
+    && page.options.some(option => !option.other && option.number === n);
+}
+
+function areValidMultiOptionNumbers(page: TraexQuestionPage, numbers: number[], other: number): boolean {
+  if (numbers.length === 0) return false;
+  const seen = new Set<number>();
+  for (const n of numbers) {
+    if (!isValidRealOptionNumber(page, n, other) || seen.has(n)) return false;
+    seen.add(n);
+  }
+  return true;
+}
+
+function isSanitizedNoteText(text: string): boolean {
+  return typeof text === 'string' && text.length > 0 && text === sanitizeTraexQuestionNote(text);
+}
+
+function usesSyncClassicNotesForCustom(page: TraexQuestionPage): boolean {
+  if (page.delivery === 'async') return false;
+  if (page.notesOpen && !page.otherInline) return true;
+  const last = page.options.at(-1);
+  return !!last?.other && last.description !== OTHER_NEW_DESCRIPTION;
+}
+
+function isCustomPlaceholderCollision(page: TraexQuestionPage, text: string): boolean {
+  if (page.delivery === 'async') return text === asyncQuestionPlaceholder(page);
+  if (page.otherInline) return OTHER_INLINE_PLACEHOLDER.test(text);
+  if (isSyncInlinePlaceholder(page, text)) return true;
+  return usesSyncClassicNotesForCustom(page) && isNotesPlaceholder(text);
+}
+
+function isPastePlaceholderCollision(page: TraexQuestionPage, text: string): boolean {
+  if (page.delivery === 'async') return text === asyncQuestionPlaceholder(page);
+  if (page.otherInline) return OTHER_INLINE_PLACEHOLDER.test(text);
+  return isNotesPlaceholder(text);
 }
 
 /** Map a card result for `page` to what to enter; a string is the reason it
@@ -579,8 +679,7 @@ export function traexQuestionAnswerFromAsk(page: TraexQuestionPage, result: AskR
   if (custom) {
     const text = sanitizeTraexQuestionNote(custom);
     if (!text) return 'empty custom answer';
-    if (text === asyncQuestionPlaceholder(page)) return 'answer is indistinguishable from the native placeholder';
-    if (isSyncInlinePlaceholder(page, text)) return 'answer is indistinguishable from the native placeholder';
+    if (isCustomPlaceholderCollision(page, text)) return 'answer is indistinguishable from the native placeholder';
     return { kind: 'custom', text };
   }
   const real = page.options.filter(option => !option.other);
@@ -592,8 +691,14 @@ export function traexQuestionAnswerFromAsk(page: TraexQuestionPage, result: AskR
   }
   if (numbers.length === 0) return 'no option selected';
   if (!page.multiSelect && numbers.length !== 1) return 'more than one option for a single-choice question';
-  const note = sanitizeTraexQuestionNote(result.notes?.[0] ?? '');
+  const rawNote = result.notes?.[0];
+  const rawNoteTrimmed = typeof rawNote === 'string' ? rawNote.trim() : '';
+  const note = sanitizeTraexQuestionNote(rawNote ?? '');
+  if (rawNoteTrimmed && !note) return 'empty note';
   if (note && page.delivery === 'async') return 'async option answers cannot carry notes';
+  if (note && page.delivery !== 'async' && isNotesPlaceholder(note)) {
+    return 'note is indistinguishable from the native placeholder';
+  }
   return { kind: 'options', numbers: numbers.sort((a, b) => a - b), ...(note ? { note } : {}) };
 }
 
@@ -622,7 +727,19 @@ function moveTowards(page: TraexQuestionPage, target: number): TraexQuestionStep
  *  observed closed -> inline transition to its own navigation: a human opening
  *  Other after an unrelated option digit must stay unowned. */
 export function stepOpensInlineOther(step: TraexQuestionStep, before: TraexQuestionPage): boolean {
-  if (step.kind !== 'key') return false;
+  if (
+    step.kind !== 'key'
+    || before.delivery === 'async'
+    || before.notesOpen
+    || before.otherInline
+    || before.options.length < 2
+    || !before.options[before.options.length - 1]!.other
+    || !Number.isInteger(before.highlighted)
+    || before.highlighted < 1
+    || before.highlighted > before.options.length
+  ) {
+    return false;
+  }
   const other = before.options[before.options.length - 1]!.number;
   const count = before.options.length;
   if (/^[1-9]$/.test(step.key)) return Number(step.key) === other;
@@ -668,14 +785,22 @@ export function nextTraexQuestionStep(
     inlineOwned?: boolean;
   } = {},
 ): TraexQuestionStep {
-  const other = page.options[page.options.length - 1]!.number;
+  if (!hasValidOtherTail(page)) return { kind: 'fail', reason: 'invalid question page' };
+  const otherOption = page.options[page.options.length - 1]!;
+  const other = otherOption.number;
   if (page.delivery === 'async') {
     if (answer.kind === 'options') {
       if (answer.note) return { kind: 'fail', reason: 'async option answers cannot carry notes' };
       const [number] = answer.numbers;
-      if (answer.numbers.length !== 1 || !number || number >= other) return { kind: 'fail', reason: 'invalid option' };
+      if (answer.numbers.length !== 1 || !isValidRealOptionNumber(page, number!, other)) {
+        return { kind: 'fail', reason: 'invalid option' };
+      }
       if (page.notesText) return { kind: 'fail', reason: 'the notes field contains other text' };
-      return page.highlighted === number ? { kind: 'key', key: 'Enter', final: true } : moveTowards(page, number);
+      return page.highlighted === number ? { kind: 'key', key: 'Enter', final: true } : moveTowards(page, number!);
+    }
+    if (!isSanitizedNoteText(answer.text)) return { kind: 'fail', reason: 'invalid custom answer' };
+    if (isCustomPlaceholderCollision(page, answer.text)) {
+      return { kind: 'fail', reason: 'answer is indistinguishable from the native placeholder' };
     }
     if (page.highlighted !== other) return moveTowards(page, other);
     if (page.notesText && !notesHold(page.notesText, answer.text)) return { kind: 'fail', reason: 'the notes field contains other text' };
@@ -686,12 +811,14 @@ export function nextTraexQuestionStep(
     if (page.notesOpen) return { kind: 'fail', reason: 'the notes field is open' };
     if (!page.multiSelect) {
       const [number] = answer.numbers;
-      if (answer.numbers.length !== 1 || !number || number >= other) return { kind: 'fail', reason: 'invalid option' };
+      if (answer.numbers.length !== 1 || !isValidRealOptionNumber(page, number!, other)) {
+        return { kind: 'fail', reason: 'invalid option' };
+      }
       // One digit selects and submits the option.
       return { kind: 'key', key: String(number), final: true };
     }
+    if (!areValidMultiOptionNumbers(page, answer.numbers, other)) return { kind: 'fail', reason: 'invalid option' };
     const wanted = new Set(answer.numbers);
-    if (wanted.has(other) || wanted.size === 0) return { kind: 'fail', reason: 'invalid option' };
     for (const option of page.options) {
       if ((option.checked === true) !== wanted.has(option.number)) {
         return { kind: 'key', key: String(option.number), final: false };
@@ -700,6 +827,10 @@ export function nextTraexQuestionStep(
     return { kind: 'key', key: 'Enter', final: true };
   }
   // Custom answer: "None of the above" / "Other" with the text as its note.
+  if (!isSanitizedNoteText(answer.text)) return { kind: 'fail', reason: 'invalid custom answer' };
+  if (isCustomPlaceholderCollision(page, answer.text)) {
+    return { kind: 'fail', reason: 'answer is indistinguishable from the native placeholder' };
+  }
   const strayChecked = page.multiSelect && page.options.some(option => !option.other && option.checked === true);
   // An inline value normalized to '' is ambiguous in a plain capture: it is the
   // native dimmed placeholder OR a human who typed "Type your answer". Unless
@@ -722,7 +853,16 @@ export function nextTraexQuestionStep(
     for (const option of page.options) {
       if (!option.other && option.checked) return { kind: 'key', key: String(option.number), final: false };
     }
-    if (!page.options[other - 1]!.checked) return { kind: 'key', key: String(other), final: false };
+    if (!otherOption.checked) return { kind: 'key', key: String(other), final: false };
+  } else if (page.multiSelect && page.notesOpen) {
+    // In classic multiSelect notes mode, fail closed when Other itself is not
+    // checked (submitting would either open the unanswered confirmation or drop
+    // the custom option). Existing checked real options are tolerated here to
+    // preserve compatibility with real 0.214 captures where notes were opened
+    // on Other alongside an existing selection.
+    if (otherOption.checked !== true) {
+      return { kind: 'fail', reason: 'the selected options do not match the answer' };
+    }
   }
   if (!page.notesOpen) {
     if (page.highlighted !== other) return moveTowards(page, other);
@@ -748,28 +888,32 @@ function optionsWithNoteStep(page: TraexQuestionPage, numbers: number[], note: s
   if (page.otherInline) {
     return { kind: 'fail', reason: 'the inline Other editor is open; answer the option note from the option row' };
   }
-  if (!page.notesOpen) {
-    if (!page.multiSelect) {
-      const [number] = numbers;
-      if (numbers.length !== 1 || !number || number >= other) return { kind: 'fail', reason: 'invalid option' };
-      if (page.highlighted !== number) return moveTowards(page, number);
-    } else {
-      const wanted = new Set(numbers);
-      if (wanted.has(other) || wanted.size === 0) return { kind: 'fail', reason: 'invalid option' };
+  if (!isSanitizedNoteText(note)) return { kind: 'fail', reason: 'invalid note' };
+  if (isNotesPlaceholder(note)) return { kind: 'fail', reason: 'note is indistinguishable from the native placeholder' };
+  if (!page.multiSelect) {
+    const [number] = numbers;
+    if (numbers.length !== 1 || !isValidRealOptionNumber(page, number!, other)) {
+      return { kind: 'fail', reason: 'invalid option' };
+    }
+    if (!page.notesOpen) {
+      if (page.highlighted !== number) return moveTowards(page, number!);
+      return { kind: 'key', key: 'Tab', final: false };
+    }
+    if (page.highlighted !== number) return { kind: 'fail', reason: 'the notes field belongs to another option' };
+  } else {
+    if (!areValidMultiOptionNumbers(page, numbers, other)) return { kind: 'fail', reason: 'invalid option' };
+    const wanted = new Set(numbers);
+    if (!page.notesOpen) {
       for (const option of page.options) {
         if ((option.checked === true) !== wanted.has(option.number)) return { kind: 'key', key: String(option.number), final: false };
       }
+      return { kind: 'key', key: 'Tab', final: false };
     }
-    return { kind: 'key', key: 'Tab', final: false };
-  }
-  if (page.multiSelect) {
-    const wanted = new Set(numbers);
     const checked = page.options.filter(option => option.checked === true);
-    if (wanted.size === 0 || wanted.size !== numbers.length || wanted.has(other)
-      || checked.length !== numbers.length || checked.some(option => !wanted.has(option.number))) {
+    if (checked.length !== numbers.length || checked.some(option => !wanted.has(option.number))) {
       return { kind: 'fail', reason: 'the selected options do not match the answer' };
     }
-  } else if (page.highlighted !== numbers[0]) return { kind: 'fail', reason: 'the notes field belongs to another option' };
+  }
   if (page.notesText === undefined) return { kind: 'fail', reason: 'the notes field is not visible' };
   if (page.notesText === '') return { kind: 'paste', text: note };
   if (notesHold(page.notesText, note)) return { kind: 'key', key: 'Enter', final: true };
@@ -782,9 +926,13 @@ function optionsWithNoteStep(page: TraexQuestionPage, numbers: number[], note: s
  *  digit would become note text); a paste only into the empty notes field;
  *  Enter submits. */
 export function traexQuestionStepAllowed(page: TraexQuestionPage, step: TraexQuestionStep): boolean {
-  if (step.kind === 'fail') return false;
-  if (step.kind === 'paste') return page.notesOpen && page.notesText === '' && step.text.length > 0
-    && step.text === sanitizeTraexQuestionNote(step.text);
+  if (step.kind === 'fail' || !hasValidOtherTail(page)) return false;
+  if (step.kind === 'paste') {
+    return page.notesOpen
+      && page.notesText === ''
+      && isSanitizedNoteText(step.text)
+      && !isPastePlaceholderCollision(page, step.text);
+  }
   const { key } = step;
   if (page.delivery === 'async') {
     if (key === 'Enter') return page.highlighted < page.options.length || !!page.notesText;
@@ -794,8 +942,9 @@ export function traexQuestionStepAllowed(page: TraexQuestionPage, step: TraexQue
   if (page.notesOpen) {
     // In the 0.219 inline Other editor Tab exits/clears the field (the planner
     // uses it to leave an empty editor before reconciling ticks / opening the
-    // classic notes field). Classic notes keep Tab blocked here.
-    return page.otherInline === true && key === 'Tab';
+    // classic notes field). Classic notes keep Tab blocked here, and a non-empty
+    // or unreadable inline editor must never be cleared by Tab.
+    return page.otherInline === true && key === 'Tab' && page.notesText === '';
   }
   if (key === 'Up' || key === 'Down' || key === 'Tab') return true;
   return /^[1-9]$/.test(key) && Number(key) <= page.options.length;

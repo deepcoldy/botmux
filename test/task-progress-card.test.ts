@@ -10,11 +10,13 @@ import { createReplyCard, type CardUsageSnapshot } from '../src/im/lark/md-card.
 import {
   buildTaskProgressElements,
   codexProgressSummary,
+  sanitizeChildLinkUrl,
   TASK_PROGRESS_STREAM_ELEMENT_ID,
   TASK_PROGRESS_TURN_ELEMENT_ID,
 } from '../src/im/lark/task-progress-elements.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
+import { containsLarkAtTag } from '../src/services/send-policy.js';
 import type { SessionTaskProgressSnapshot } from '../src/services/session-task-progress.js';
 import type { TodoItem } from '../src/services/todo-state.js';
 import { TurnReplyCardStore, type TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
@@ -2176,5 +2178,234 @@ describe('long & out-of-order task list presentation and 30KB budget preservatio
     const card = JSON.parse(raw);
     expect(card.body.elements.some((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID)).toBe(true);
     expect(JSON.stringify(card)).not.toContain('长标题'.repeat(70));
+  });
+});
+
+describe('task progress URL sanitization and inline Markdown / <at> hardening', () => {
+  const decodeHtmlEntities = (text: string) => text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+
+  it('sanitizeChildLinkUrl allows only http(s) URLs and percent-encodes Markdown/tag delimiters', () => {
+    expect(sanitizeChildLinkUrl('https://applink.feishu.cn/client/thread/open?open_chat_id=oc_1&open_thread_id=omt_1'))
+      .toBe('https://applink.feishu.cn/client/thread/open?open_chat_id=oc_1&open_thread_id=omt_1');
+    expect(sanitizeChildLinkUrl('  HTTP://EXAMPLE.COM/path?a=1  '))
+      .toBe('http://example.com/path?a=1');
+    expect(sanitizeChildLinkUrl('https://en.wikipedia.org/wiki/Markdown_(markup)'))
+      .toBe('https://en.wikipedia.org/wiki/Markdown_%28markup%29');
+    expect(sanitizeChildLinkUrl('https://example.com/path with space?q=a\\'))
+      .toBe('https://example.com/path%20with%20space?q=a%5C');
+
+    const injected = sanitizeChildLinkUrl("https://example.com/x)<at id=all>hi</at>[evil](https://evil.test)<font color='red'>boom</font>");
+    expect(injected).toBeDefined();
+    expect(injected).not.toMatch(/[()<>\\\s]/);
+    expect(containsLarkAtTag(injected!)).toBe(false);
+
+    for (const unsafe of [
+      'javascript:alert(1)',
+      'JAVASCRIPT:alert(1)',
+      'java\nscript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'vbscript:msgbox(1)',
+      'feishu://open',
+      '//example.com/scheme-relative',
+      '/relative/path',
+      'not a url',
+      '',
+      '   ',
+    ]) {
+      expect(sanitizeChildLinkUrl(unsafe)).toBeUndefined();
+    }
+  });
+
+  it('degrades unsafe child.url schemes to plain escaped text and prevents ) breakout injection', () => {
+    const unsafeProgress: SessionTaskProgressSnapshot = {
+      todos: null,
+      children: [
+        {
+          kind: 'subtopic',
+          id: 'c_js',
+          title: '危险脚本链接',
+          state: 'running',
+          url: 'javascript:alert(1)',
+        },
+        {
+          kind: 'subtopic',
+          id: 'c_data',
+          title: '危险 Data 链接',
+          state: 'done',
+          url: 'data:text/html,<script>alert(1)</script>',
+        },
+        {
+          kind: 'subtopic',
+          id: 'c_file',
+          title: '危险本地文件',
+          state: 'failed',
+          url: 'file:///etc/passwd',
+        },
+        {
+          kind: 'subtopic',
+          id: 'c_inject',
+          title: '尝试括号逃逸',
+          state: 'running',
+          url: "https://example.com/x)<at id=all>所有人</at>[伪造链接](https://evil.example)<font color='red'>注入</font>",
+        },
+        {
+          kind: 'subtopic',
+          id: 'c_wiki',
+          title: '正常含括号文档\\',
+          state: 'running',
+          url: 'https://en.wikipedia.org/wiki/Markdown_(markup)',
+        },
+      ],
+    };
+
+    const md = (buildTaskProgressElements(unsafeProgress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'zh',
+    })[0] as { content: string }).content;
+
+    // Unsafe schemes are completely omitted and rendered as plain text (no link syntax).
+    expect(md).not.toContain('javascript:');
+    expect(md).not.toContain('data:text/html');
+    expect(md).not.toContain('file:///etc/passwd');
+    expect(md).toContain('危险脚本链接');
+    expect(md).toContain("<font color='grey'>危险 Data 链接</font>");
+    expect(md).toContain('危险本地文件');
+    expect(md).not.toContain("<font color='grey'>危险本地文件</font>");
+
+    // Injection payload in https URL cannot break out of `[label](url)` or emit raw `<at>` / `<font>`.
+    expect(containsLarkAtTag(md)).toBe(false);
+    expect(containsLarkAtTag(decodeHtmlEntities(md))).toBe(false);
+    expect(md).not.toContain("<font color='red'>注入</font>");
+
+    // Parse body with MarkdownIt: only the 2 safe http(s) children produce links (no forged link).
+    const body = md.split('\n').slice(1).join('\n');
+    const parsed = new MarkdownIt({ html: true }).parse(body, {});
+    const inlineChildren = parsed.filter(t => t.type === 'inline').flatMap(t => t.children ?? []);
+    const linkOpens = inlineChildren.filter(t => t.type === 'link_open');
+    expect(linkOpens).toHaveLength(2);
+    const injectedHref = linkOpens[0]!.attrGet('href') ?? '';
+    expect(injectedHref).toContain('https://example.com/x%29%3Cat%20id=all%3E');
+    expect(injectedHref).toContain('%28https://evil.example%29');
+    expect(injectedHref).not.toMatch(/[()<>\\\s]/);
+    expect(linkOpens[1]!.attrGet('href')).toBe('https://en.wikipedia.org/wiki/Markdown_%28markup%29');
+    expect(new MarkdownIt({ html: true }).renderInline(body)).toContain(
+      '<a href="https://en.wikipedia.org/wiki/Markdown_%28markup%29">正常含括号文档\\</a>',
+    );
+  });
+
+  it('neutralizes paired, unclosed, self-closing, and newline-split <at> tags against lark_md second-pass decoding', () => {
+    const progress: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([
+        { status: 'completed', text: '成对 <at id="all">所有人</at> 保留正文' },
+        { status: 'in_progress', text: '未闭合 <at id=all> 与自闭合 <at id=all/> 和 <at/> 及 <AT\nid=all>' },
+        { status: 'pending', text: '普通标签 <atlas> 不误伤' },
+      ]).todos,
+      children: [
+        {
+          kind: 'subagent',
+          id: 'c_at',
+          title: '子标题 <at id=all>',
+          assignee: '<at id="ou_1">Alice</at>',
+          state: 'running',
+        },
+      ],
+    };
+
+    const md = (buildTaskProgressElements(progress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'zh',
+    })[0] as { content: string }).content;
+
+    // Neither raw markdown nor HTML-entity-decoded output may contain a native `<at>` tag.
+    expect(containsLarkAtTag(md)).toBe(false);
+    expect(containsLarkAtTag(decodeHtmlEntities(md))).toBe(false);
+    expect(decodeHtmlEntities(md)).not.toMatch(/<\/?at(?:\s|>|\/)/i);
+    // Inner text is preserved literally without replacing with `[mention]`.
+    expect(md).toContain('所有人');
+    expect(md).toContain('保留正文');
+    expect(md).toContain('Alice');
+    expect(md).not.toContain('[mention]');
+    // Non-at tag keeps standard HTML entity escaping.
+    expect(md).toContain('&lt;atlas&gt;');
+  });
+
+  it('prevents odd isolated backticks on non-truncated lines from swallowing subsequent rows', () => {
+    const plan = buildTodoSnapshot([
+      { status: 'completed', text: 'check `unclosed single backtick' },
+      { status: 'in_progress', text: 'run `cmd` and stray `odd backtick' },
+      { status: 'pending', failed: true, text: 'NEXT_ROW `ok` END' },
+      { status: 'pending', text: '``a`b`' },
+      { status: 'pending', text: 'AFTER_MIXED ``two`` END' },
+    ]);
+
+    const md = (buildTaskProgressElements(plan, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'en',
+    })[0] as { content: string }).content;
+    const body = md.split('\n').slice(1).join('\n');
+    const inline = new MarkdownIt({ html: true }).parse(body, {}).find(token => token.type === 'inline');
+    const codeSpans = inline?.children?.filter(token => token.type === 'code_inline') ?? [];
+
+    expect(codeSpans.map(token => token.content)).toEqual(['cmd', 'ok', 'b', 'two']);
+    expect(codeSpans.every(token => !token.content.includes('NEXT_ROW'))).toBe(true);
+    expect(codeSpans.every(token => !token.content.includes('AFTER_MIXED'))).toBe(true);
+  });
+
+  it('escapes * and trailing backslashes in in_progress bold titles without breaking **...** boundaries or code spans', () => {
+    const cases: Array<{ input: string; expectedStrong: string; expectedCode?: string }> = [
+      { input: 'match *.ts files', expectedStrong: 'match *.ts files' },
+      { input: 'check a*b*c glob', expectedStrong: 'check a*b*c glob' },
+      { input: 'run **bold** step', expectedStrong: 'run **bold** step' },
+      { input: 'keep \\* literal', expectedStrong: 'keep \\* literal' },
+      { input: 'fix path C:\\', expectedStrong: 'fix path C:\\' },
+      { input: 'fix path C:\\\\', expectedStrong: 'fix path C:\\\\' },
+      { input: 'glob *.ts\\', expectedStrong: 'glob *.ts\\' },
+      { input: 'run `a * b` on C:\\', expectedStrong: 'run a * b on C:\\', expectedCode: 'a * b' },
+    ];
+
+    const mdParser = new MarkdownIt({ html: true });
+    for (const { input, expectedStrong, expectedCode } of cases) {
+      const plan = buildTodoSnapshot([
+        { status: 'in_progress', text: input },
+        { status: 'pending', text: 'FOLLOW_UP_ROW' },
+      ]);
+      const md = (buildTaskProgressElements(plan, {
+        elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+        locale: 'en',
+      })[0] as { content: string }).content;
+      const body = md.split('\n').slice(1).join('\n');
+      const inline = mdParser.parse(body, {}).find(token => token.type === 'inline');
+      const children = inline?.children ?? [];
+
+      const strongOpens = children.filter(t => t.type === 'strong_open');
+      const strongCloses = children.filter(t => t.type === 'strong_close');
+      const emOpens = children.filter(t => t.type === 'em_open');
+      expect(strongOpens).toHaveLength(1);
+      expect(strongCloses).toHaveLength(1);
+      expect(emOpens).toHaveLength(0);
+
+      const startIdx = children.indexOf(strongOpens[0]!);
+      const endIdx = children.indexOf(strongCloses[0]!);
+      const strongTokens = children.slice(startIdx + 1, endIdx);
+      const strongText = strongTokens
+        .filter(t => t.type === 'text' || t.type === 'code_inline')
+        .map(t => t.content)
+        .join('');
+      expect(strongText).toBe(expectedStrong);
+      expect(strongText).not.toContain('FOLLOW_UP_ROW');
+
+      if (expectedCode !== undefined) {
+        const codes = strongTokens.filter(t => t.type === 'code_inline').map(t => t.content);
+        expect(codes).toEqual([expectedCode]);
+      }
+
+      // Subsequent pending row renders cleanly outside the bold span.
+      const afterStrongText = children.slice(endIdx + 1).map(t => t.content).join('');
+      expect(afterStrongText).toContain('FOLLOW_UP_ROW');
+    }
   });
 });

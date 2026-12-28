@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { LarkConnectionHealth } from '../../im/lark/transport/connection-health.js';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { copyText } from './clipboard.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
 import { useT } from './react-hooks.js';
@@ -11,6 +11,7 @@ import {
   OverviewListItem,
   OverviewListMain,
   OverviewListTail,
+  RefreshIconButton,
   SectionHeader,
 } from './dashboard-components.js';
 import {
@@ -20,112 +21,27 @@ import {
 } from './replica-pool-panel.js';
 import { CognitionHealthPanel } from './cognition-health-panel.js';
 import type { CognitionOverviewApiSnapshot } from '../../core/cognition/types.js';
-
-type ResourceCurrent = {
-  supported?: boolean;
-  cpuReady?: boolean;
-  reason?: string;
-  sampledAt?: number;
-  intervalMs?: number;
-  host?: { cpuPct?: number; memUsedPct?: number; load1?: number };
-  botmux?: { cpuPct?: number; rssBytes?: number };
-  botmuxBreakdown?: {
-    daemon: { cpuPct?: number; rssBytes?: number };
-    worker: { cpuPct?: number; rssBytes?: number };
-    cli: { cpuPct?: number; rssBytes?: number };
-  };
-  bots?: ResourceBot[];
-  larkConnections?: LarkConnectionRow[];
-  sessions?: ResourceSession[];
-  runtime?: RuntimeSummary;
-  rankings?: { tracked?: string[] };
-};
-
-type LarkConnectionRow = {
-  larkAppId: string;
-  botName: string;
-  larkConnection?: LarkConnectionHealth | null;
-};
-
-type ResourceHistory = {
-  supported?: boolean;
-  host?: ResourceSeries;
-  botmux?: ResourceSeries;
-  bots?: Array<{ larkAppId: string; botName: string; series: ResourceSeries }>;
-  sessions?: Array<{ sessionId: string; larkAppId: string; botName: string; title?: string; series: ResourceSeries }>;
-};
-
-type ResourceSeries = {
-  timestamps?: number[];
-  cpuPct?: number[];
-  rssBytes?: number[];
-  memUsedPct?: number[];
-  rssGrowth5mBytes?: number[];
-};
-
-type ResourceBot = {
-  larkAppId: string;
-  botName: string;
-  daemonStatus?: string;
-  daemon?: { cpuPct?: number; rssBytes?: number };
-  sessions?: { count?: number; cpuPct?: number; rssBytes?: number };
-  runtime?: {
-    daemonStatus?: string;
-    sessions?: {
-      total?: number;
-      working?: number;
-      starting?: number;
-      waiting?: number;
-    };
-  };
-  total?: { cpuPct?: number; rssBytes?: number };
-};
-
-type RuntimeSummary = {
-  sampleHealth?: { status?: string; sampledAt?: number; ageMs?: number; intervalMs?: number };
-  daemons?: { total?: number; online?: number; offline?: number };
-  sessions?: {
-    total?: number;
-    working?: number;
-    starting?: number;
-    idle?: number;
-    waiting?: number;
-    unknown?: number;
-    unattributed?: number;
-    longestRunning?: RuntimeSessionRef;
-    longestWaiting?: RuntimeSessionRef;
-  };
-};
-
-type RuntimeSessionRef = {
-  sessionId: string;
-  larkAppId: string;
-  botName: string;
-  title?: string;
-  status?: string;
-  durationMs?: number;
-};
-
-type ResourceSession = {
-  sessionId: string;
-  larkAppId: string;
-  botName: string;
-  title?: string;
-  status?: string;
-  tracked?: boolean;
-  rankReasons?: string[];
-  confidence?: string;
-  current?: {
-    cpuPct?: number;
-    cpu1mPct?: number;
-    cpu5mPct?: number;
-    rssBytes?: number;
-    rssGrowth5mBytes?: number;
-  };
-  pids?: { sampledPids?: number; workerPid?: number; cliPids?: number[] };
-};
-
-type SortKey = 'cpu' | 'rss' | 'growth' | 'bot' | 'status';
+import {
+  buildMonitoringDiagnosticSummary,
+  filterLarkConnections,
+  filterMonitoringBots,
+  filterMonitoringSessions,
+  isBotAttentionNeeded,
+  isLarkConnectionUnhealthy,
+  isSessionAttentionNeeded,
+  MONITORING_REFRESH_INTERVALS,
+  readMonitoringRefreshInterval,
+  writeMonitoringRefreshInterval,
+  type LarkConnectionRow,
+  type MonitoringRefreshIntervalMs,
+  type ResourceBot,
+  type ResourceCurrent,
+  type ResourceHistory,
+  type ResourceSession,
+  type RuntimeSessionRef,
+  type RuntimeSummary,
+  type SortKey,
+} from './monitoring-diagnostics.js';
 
 type MonitoringPageProps = {
   initialCurrent?: ResourceCurrent | null;
@@ -403,32 +319,114 @@ function ResourcePill({ label, value, tone }: { label: string; value: string; to
 
 function LarkConnectionList({ rows }: { rows: LarkConnectionRow[] }) {
   const tr = useT();
+  const [query, setQuery] = useState('');
+  const [issuesOnly, setIssuesOnly] = useState(false);
   const date = new Intl.DateTimeFormat(ui.locale, { dateStyle: 'short', timeStyle: 'long' });
+  const filteredRows = useMemo(
+    () => filterLarkConnections(rows, { query, issuesOnly }),
+    [rows, query, issuesOnly],
+  );
+  const issueCount = useMemo(() => rows.filter(isLarkConnectionUnhealthy).length, [rows]);
+  const filtersActive = query.trim().length > 0 || issuesOnly;
   return (
     <section className="overview-block resource-block">
-      <SectionHeader title={tr('monitoring.larkConnections')} />
+      <SectionHeader
+        title={tr('monitoring.larkConnections')}
+        count={filtersActive ? tr('monitoring.filter.count', { shown: filteredRows.length, total: rows.length }) : undefined}
+      >
+        <div className="resource-filter-controls">
+          <input
+            type="search"
+            className="resource-filter-search"
+            value={query}
+            placeholder={tr('monitoring.filter.botSearch')}
+            aria-label={tr('monitoring.filter.botSearch')}
+            onChange={event => setQuery(event.target.value)}
+          />
+          <button
+            type="button"
+            className={`resource-filter-toggle${issuesOnly ? ' is-active' : ''}`}
+            aria-pressed={issuesOnly}
+            onClick={() => setIssuesOnly(prev => !prev)}
+          >
+            {tr('monitoring.filter.issuesOnly')}
+            {issueCount > 0 ? ` (${issueCount})` : ''}
+          </button>
+        </div>
+      </SectionHeader>
       <div className="panel resource-connections">
         <table aria-label={tr('monitoring.larkConnections')}>
           <thead><tr>
             <th>Bot</th><th>{tr('monitoring.wsState')}</th><th>{tr('monitoring.wsSince')}</th>
             <th>{tr('monitoring.wsAttempts')}</th><th>{tr('monitoring.wsLastInbound')}</th>
           </tr></thead>
-          <tbody>{rows.map(({ larkAppId, botName, larkConnection: ws }) => (
-            <tr key={larkAppId}>
-              <th scope="row">{botName || larkAppId}</th>
-              <td className="resource-ws-state" data-state={ws?.state}>{ws?.state ?? (ws === null ? 'disabled' : 'unknown')}</td>
-              <td>{ws ? date.format(ws.since) : '—'}</td>
-              <td>{ws?.attempts ?? '—'}</td>
-              <td>{ws?.lastInboundAt != null ? date.format(ws.lastInboundAt) : '—'}</td>
-            </tr>
-          ))}</tbody>
+          <tbody>
+            {filteredRows.map(({ larkAppId, botName, larkConnection: ws }) => (
+              <tr key={larkAppId}>
+                <th scope="row">{botName || larkAppId}</th>
+                <td className="resource-ws-state" data-state={ws?.state}>{ws?.state ?? (ws === null ? 'disabled' : 'unknown')}</td>
+                <td>{ws ? date.format(ws.since) : '—'}</td>
+                <td>{ws?.attempts ?? '—'}</td>
+                <td>{ws?.lastInboundAt != null ? date.format(ws.lastInboundAt) : '—'}</td>
+              </tr>
+            ))}
+            {filteredRows.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="resource-filter-empty resource-connection-empty">
+                  <span>{tr('monitoring.filter.emptyConnections')}</span>
+                  <button
+                    type="button"
+                    className="resource-filter-reset"
+                    onClick={() => {
+                      setQuery('');
+                      setIssuesOnly(false);
+                    }}
+                  >
+                    {tr('monitoring.filter.reset')}
+                  </button>
+                </td>
+              </tr>
+            ) : null}
+          </tbody>
         </table>
       </div>
     </section>
   );
 }
 
-function BotRuntimeList({ bots, cpuReady = true }: { bots: ResourceBot[]; cpuReady?: boolean }) {
+function formatClockTime(timestampMs: number): string {
+  try {
+    return new Intl.DateTimeFormat(ui.locale, {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    }).format(timestampMs);
+  } catch {
+    return new Date(timestampMs).toTimeString().slice(0, 8);
+  }
+}
+
+function intervalLabel(
+  intervalMs: MonitoringRefreshIntervalMs,
+  tr: (key: string, params?: Record<string, string | number>) => string,
+): string {
+  if (intervalMs === 5_000) return tr('monitoring.controls.interval5s');
+  if (intervalMs === 15_000) return tr('monitoring.controls.interval15s');
+  if (intervalMs === 30_000) return tr('monitoring.controls.interval30s');
+  return tr('monitoring.controls.intervalPaused');
+}
+
+function BotRuntimeList({
+  bots,
+  cpuReady = true,
+  filteredEmpty = false,
+  onResetFilters,
+}: {
+  bots: ResourceBot[];
+  cpuReady?: boolean;
+  filteredEmpty?: boolean;
+  onResetFilters?: () => void;
+}) {
   const tr = useT();
   return (
     <div className="resource-list-shell">
@@ -456,13 +454,32 @@ function BotRuntimeList({ bots, cpuReady = true }: { bots: ResourceBot[]; cpuRea
               </OverviewListTail>
             </OverviewListItem>
           );
-        }) : <li className="empty">{tr('overview.noSessions')}</li>}
+        }) : filteredEmpty ? (
+          <li className="empty resource-filter-empty">
+            <span>{tr('monitoring.filter.emptyBots')}</span>
+            {onResetFilters ? (
+              <button type="button" className="resource-filter-reset" onClick={onResetFilters}>
+                {tr('monitoring.filter.reset')}
+              </button>
+            ) : null}
+          </li>
+        ) : <li className="empty">{tr('overview.noSessions')}</li>}
       </OverviewList>
     </div>
   );
 }
 
-export function SessionResourceTable({ sessions, cpuReady = true }: { sessions: ResourceSession[]; cpuReady?: boolean }) {
+export function SessionResourceTable({
+  sessions,
+  cpuReady = true,
+  filteredEmpty = false,
+  onResetFilters,
+}: {
+  sessions: ResourceSession[];
+  cpuReady?: boolean;
+  filteredEmpty?: boolean;
+  onResetFilters?: () => void;
+}) {
   const tr = useT();
   return (
     <div className="resource-list-shell resource-session-shell">
@@ -489,7 +506,16 @@ export function SessionResourceTable({ sessions, cpuReady = true }: { sessions: 
               </div>
             </OverviewListTail>
           </OverviewListItem>
-        )) : <li className="empty">{tr('overview.noSessions')}</li>}
+        )) : filteredEmpty ? (
+          <li className="empty resource-filter-empty">
+            <span>{tr('monitoring.filter.emptySessions')}</span>
+            {onResetFilters ? (
+              <button type="button" className="resource-filter-reset" onClick={onResetFilters}>
+                {tr('monitoring.filter.reset')}
+              </button>
+            ) : null}
+          </li>
+        ) : <li className="empty">{tr('overview.noSessions')}</li>}
       </OverviewList>
     </div>
   );
@@ -597,15 +623,35 @@ export function MonitoringPage({
   const [cognitionOverview, setCognitionOverview] = useState<CognitionOverviewApiSnapshot | null>(initialCognitionOverview);
   const [sort, setSort] = useState<SortKey>('cpu');
   const [resourceDetail, setResourceDetail] = useState<ResourceDetail | null>(null);
+  const [refreshIntervalMs, setRefreshIntervalMs] = useState<MonitoringRefreshIntervalMs>(() => readMonitoringRefreshInterval());
+  const [refreshBusy, setRefreshBusy] = useState(false);
+  const [backgroundPaused, setBackgroundPaused] = useState<boolean>(() => (
+    typeof document !== 'undefined' && document.visibilityState === 'hidden'
+  ));
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(() => initialCurrent?.sampledAt ?? null);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
+  const [botQuery, setBotQuery] = useState('');
+  const [botIssuesOnly, setBotIssuesOnly] = useState(false);
+  const [sessionQuery, setSessionQuery] = useState('');
+  const [sessionIssuesOnly, setSessionIssuesOnly] = useState(false);
   // Monotonic token for replica snapshots: only the latest initiated load may
-  // apply, so a slow 10s poll response cannot overwrite the fresher snapshot
+  // apply, so a slow poll response cannot overwrite the fresher snapshot
   // from a post-action refresh (or a later poll).
   const replicaLoadSeq = useRef(0);
   // Independent monotonic token for cognition telemetry so a slow plugin
   // scrape never blocks host/bot monitoring or overwrites newer snapshots.
   const cognitionLoadSeq = useRef(0);
+  const disposedRef = useRef(false);
+  const pollInFlightRef = useRef(false);
+  const cognitionInFlightRef = useRef(false);
+  const cognitionAbortRef = useRef<AbortController | null>(null);
+  // Always perform the mount load: initial* props only seed first paint and do
+  // not include replicas/cluster/cognition, so skipping it would regress the
+  // replica panel (same as the pre-interval-control polling effect).
+  const hasInitialLoadedRef = useRef(false);
+  const copyFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const loadReplicas = async (): Promise<ReplicaPoolApiSnapshot | null> => {
+  const loadReplicas = useCallback(async (): Promise<ReplicaPoolApiSnapshot | null> => {
     try {
       const res = await fetch('/api/replicas', { cache: 'no-store' });
       if (!res.ok) return null;
@@ -614,9 +660,9 @@ export function MonitoringPage({
     } catch {
       return null;
     }
-  };
+  }, []);
 
-  const loadClusterOverview = async (): Promise<ClusterOverviewApiSnapshot | null> => {
+  const loadClusterOverview = useCallback(async (): Promise<ClusterOverviewApiSnapshot | null> => {
     try {
       const res = await fetch('/api/cluster/overview', { cache: 'no-store' });
       if (!res.ok) return null;
@@ -625,14 +671,14 @@ export function MonitoringPage({
     } catch {
       return null;
     }
-  };
+  }, []);
 
   type CognitionOverviewFetchResult =
     | { kind: 'ok'; snapshot: CognitionOverviewApiSnapshot }
     | { kind: 'unauthorized' }
     | { kind: 'error' };
 
-  const loadCognitionOverview = async (signal?: AbortSignal): Promise<CognitionOverviewFetchResult> => {
+  const loadCognitionOverview = useCallback(async (signal?: AbortSignal): Promise<CognitionOverviewFetchResult> => {
     try {
       const res = await fetch('/api/cognition/overview', {
         cache: 'no-store',
@@ -649,100 +695,201 @@ export function MonitoringPage({
     } catch {
       return { kind: 'error' };
     }
-  };
+  }, []);
+
+  const loadCognition = useCallback(async () => {
+    if (cognitionInFlightRef.current) return;
+    cognitionInFlightRef.current = true;
+    const seq = ++cognitionLoadSeq.current;
+    const controller = new AbortController();
+    cognitionAbortRef.current = controller;
+    try {
+      const result = await loadCognitionOverview(controller.signal);
+      if (disposedRef.current || controller.signal.aborted || seq !== cognitionLoadSeq.current) return;
+      if (result.kind === 'ok') {
+        setCognitionOverview(result.snapshot);
+      } else if (result.kind === 'unauthorized') {
+        setCognitionOverview(null);
+      }
+    } finally {
+      if (cognitionAbortRef.current === controller) {
+        cognitionAbortRef.current = null;
+      }
+      cognitionInFlightRef.current = false;
+    }
+  }, [loadCognitionOverview]);
+
+  const loadSnapshot = useCallback(async () => {
+    const replicaSeq = ++replicaLoadSeq.current;
+    try {
+      const [currentRes, historyRes, nextReplicas] = await Promise.all([
+        fetch('/api/resources/current', { cache: 'no-store' }),
+        fetch('/api/resources/history?range=3h', { cache: 'no-store' }),
+        loadReplicas(),
+      ]);
+      const [nextCurrent, nextHistory, nextOverview] = await Promise.all([
+        currentRes.json() as Promise<ResourceCurrent>,
+        historyRes.json() as Promise<ResourceHistory>,
+        nextReplicas?.coordinationMode === 'primary' ? loadClusterOverview() : Promise.resolve(null),
+      ]);
+      if (!disposedRef.current) {
+        setCurrent(nextCurrent);
+        setHistory(nextHistory);
+        setLastRefreshedAt(nextCurrent?.sampledAt ?? Date.now());
+        hasInitialLoadedRef.current = true;
+        if (replicaSeq === replicaLoadSeq.current && nextReplicas) {
+          setReplicas(nextReplicas);
+          if (nextReplicas.coordinationMode !== 'primary') {
+            setClusterOverview(null);
+          } else if (nextOverview) {
+            setClusterOverview(nextOverview);
+          }
+        }
+      }
+    } catch {
+      if (!disposedRef.current) {
+        setCurrent({ supported: false, reason: 'fetch_failed', bots: [], sessions: [] });
+        setHistory({ supported: false, bots: [], sessions: [] });
+        setLastRefreshedAt(Date.now());
+        hasInitialLoadedRef.current = true;
+      }
+    }
+  }, [loadClusterOverview, loadReplicas]);
+
+  const triggerRefresh = useCallback(() => {
+    void loadCognition();
+    // A poll/auto load already in flight owns the next refresh; the button is
+    // disabled via refreshBusy, so a manual click can never be silently dropped.
+    if (pollInFlightRef.current) return;
+    pollInFlightRef.current = true;
+    if (!disposedRef.current) setRefreshBusy(true);
+    void loadSnapshot().finally(() => {
+      pollInFlightRef.current = false;
+      if (!disposedRef.current) setRefreshBusy(false);
+    });
+  }, [loadCognition, loadSnapshot]);
+
+  useEffect(() => {
+    disposedRef.current = false;
+    return () => {
+      disposedRef.current = true;
+      cognitionAbortRef.current?.abort();
+      cognitionAbortRef.current = null;
+      if (copyFeedbackTimerRef.current !== null) {
+        clearTimeout(copyFeedbackTimerRef.current);
+        copyFeedbackTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!poll) return;
-    let disposed = false;
-    // Re-entrancy guard for interval ticks. The cluster overview scan can take
-    // up to its 10s timeout (CLUSTER_OBSERVABILITY_TIMEOUT_DEFAULT_MS), equal to
-    // the 10s poll interval; without this guard a slow round overlaps the next
-    // tick, which bumps replicaLoadSeq and makes the slow round's bundled
-    // replica+overview commit fail the seq check and get discarded. Under
-    // sustained slow responses every round would be invalidated and the panel
-    // would freeze. The post-action refresh (ReplicaPoolPanel onMutated) runs
-    // outside this guard and still wins via the monotonic seq token.
-    let pollInFlight = false;
-    let cognitionInFlight = false;
-    let cognitionAbort: AbortController | null = null;
 
-    async function load() {
-      const replicaSeq = ++replicaLoadSeq.current;
-      try {
-        const [currentRes, historyRes, nextReplicas] = await Promise.all([
-          fetch('/api/resources/current', { cache: 'no-store' }),
-          fetch('/api/resources/history?range=3h', { cache: 'no-store' }),
-          loadReplicas(),
-        ]);
-        const [nextCurrent, nextHistory, nextOverview] = await Promise.all([
-          currentRes.json(),
-          historyRes.json(),
-          nextReplicas?.coordinationMode === 'primary' ? loadClusterOverview() : Promise.resolve(null),
-        ]);
-        if (!disposed) {
-          setCurrent(nextCurrent);
-          setHistory(nextHistory);
-          if (replicaSeq === replicaLoadSeq.current && nextReplicas) {
-            setReplicas(nextReplicas);
-            if (nextReplicas.coordinationMode !== 'primary') {
-              setClusterOverview(null);
-            } else if (nextOverview) {
-              setClusterOverview(nextOverview);
-            }
-          }
-        }
-      } catch {
-        if (!disposed) {
-          setCurrent({ supported: false, reason: 'fetch_failed', bots: [], sessions: [] });
-          setHistory({ supported: false, bots: [], sessions: [] });
-        }
+    let timer: number | null = null;
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
       }
-    }
-
-    async function loadCognition() {
-      if (cognitionInFlight) return;
-      cognitionInFlight = true;
-      const seq = ++cognitionLoadSeq.current;
-      const controller = new AbortController();
-      cognitionAbort = controller;
-      try {
-        const result = await loadCognitionOverview(controller.signal);
-        if (disposed || controller.signal.aborted || seq !== cognitionLoadSeq.current) return;
-        if (result.kind === 'ok') {
-          setCognitionOverview(result.snapshot);
-        } else if (result.kind === 'unauthorized') {
-          setCognitionOverview(null);
-        }
-      } finally {
-        if (cognitionAbort === controller) {
-          cognitionAbort = null;
-        }
-        cognitionInFlight = false;
-      }
-    }
-
-    const tick = () => {
-      void loadCognition();
-      if (pollInFlight) return;
-      pollInFlight = true;
-      void load().finally(() => {
-        pollInFlight = false;
-      });
     };
-    tick();
-    const timer = window.setInterval(tick, 10_000);
+    const startTimer = () => {
+      stopTimer();
+      if (refreshIntervalMs <= 0) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      timer = window.setInterval(() => {
+        triggerRefresh();
+      }, refreshIntervalMs);
+    };
+
+    const isHidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    setBackgroundPaused(isHidden);
+
+    if (!hasInitialLoadedRef.current) {
+      triggerRefresh();
+    }
+    startTimer();
+
+    const handleVisibilityChange = () => {
+      const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+      setBackgroundPaused(hidden);
+      if (hidden) {
+        stopTimer();
+        return;
+      }
+      if (refreshIntervalMs > 0) {
+        triggerRefresh();
+        startTimer();
+      }
+    };
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+
     return () => {
-      disposed = true;
-      cognitionAbort?.abort();
-      cognitionAbort = null;
-      window.clearInterval(timer);
+      stopTimer();
+      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
-  }, [poll]);
+  }, [poll, refreshIntervalMs, triggerRefresh]);
+
+  const handleIntervalChange = (next: MonitoringRefreshIntervalMs) => {
+    const wasPaused = refreshIntervalMs === 0;
+    setRefreshIntervalMs(next);
+    writeMonitoringRefreshInterval(next);
+    if (poll && wasPaused && next > 0 && (typeof document === 'undefined' || document.visibilityState !== 'hidden')) {
+      triggerRefresh();
+    }
+  };
+
+  const handleCopyDiagnostics = async (anchor?: Element | null) => {
+    const summary = buildMonitoringDiagnosticSummary(current, history, { locale: ui.locale });
+    const copied = await copyText(summary, tr('monitoring.controls.copyPrompt'), anchor);
+    if (disposedRef.current) return;
+    setCopyState(copied ? 'copied' : 'error');
+    if (copyFeedbackTimerRef.current !== null) {
+      clearTimeout(copyFeedbackTimerRef.current);
+    }
+    copyFeedbackTimerRef.current = setTimeout(() => {
+      copyFeedbackTimerRef.current = null;
+      if (!disposedRef.current) {
+        setCopyState('idle');
+      }
+    }, copied ? 2_500 : 3_500);
+  };
 
   const ready = current !== null && history !== null;
-  const sessions = useMemo(() => sortedSessions(current?.sessions ?? [], sort), [current?.sessions, sort]);
+  const allBots = current?.bots ?? [];
+  const allSessions = useMemo(() => sortedSessions(current?.sessions ?? [], sort), [current?.sessions, sort]);
+  const filteredBots = useMemo(
+    () => filterMonitoringBots(allBots, {
+      query: botQuery,
+      issuesOnly: botIssuesOnly,
+      larkConnections: current?.larkConnections,
+    }),
+    [allBots, botQuery, botIssuesOnly, current?.larkConnections],
+  );
+  const filteredSessions = useMemo(
+    () => filterMonitoringSessions(allSessions, {
+      query: sessionQuery,
+      issuesOnly: sessionIssuesOnly,
+    }),
+    [allSessions, sessionQuery, sessionIssuesOnly],
+  );
+  const botIssueCount = useMemo(
+    () => allBots.filter(bot => isBotAttentionNeeded(bot, current?.larkConnections)).length,
+    [allBots, current?.larkConnections],
+  );
+  const sessionIssueCount = useMemo(
+    () => allSessions.filter(isSessionAttentionNeeded).length,
+    [allSessions],
+  );
+  const botFiltersActive = botQuery.trim().length > 0 || botIssuesOnly;
+  const sessionFiltersActive = sessionQuery.trim().length > 0 || sessionIssuesOnly;
   const supported = current?.supported !== false;
   const cpuReady = currentCpuReady(current);
+  const effectiveUpdatedAt = Math.max(lastRefreshedAt ?? 0, current?.sampledAt ?? 0) || null;
   const chartLabels = {
     hostStartLabel: historyStartLabel(history?.host?.timestamps, current?.sampledAt, tr),
     botmuxStartLabel: historyStartLabel(history?.botmux?.timestamps, current?.sampledAt, tr),
@@ -750,12 +897,63 @@ export function MonitoringPage({
     emptyLabel: tr('monitoring.chartNoData'),
   };
 
+  const copyLabel = copyState === 'copied'
+    ? tr('monitoring.controls.copySuccess')
+    : copyState === 'error'
+      ? tr('monitoring.controls.copyUnavailable')
+      : tr('monitoring.controls.copyDiagnostics');
+
   return (
     <section className="page resource-page">
       <div className="page-heading">
         <div>
           <p className="eyebrow">{tr('monitoring.eyebrow')}</p>
           <h1>{tr('monitoring.runtimeTitle')}</h1>
+        </div>
+        <div className="page-heading-actions resource-heading-controls">
+          <div className="resource-refresh-meta" aria-live="polite">
+            {effectiveUpdatedAt ? (
+              <span>{tr('monitoring.controls.lastUpdated', { time: formatClockTime(effectiveUpdatedAt) })}</span>
+            ) : null}
+            {refreshIntervalMs === 0 ? (
+              <span className="resource-refresh-badge is-paused">{tr('monitoring.controls.pausedHint')}</span>
+            ) : backgroundPaused ? (
+              <span className="resource-refresh-badge is-paused">{tr('monitoring.controls.backgroundPaused')}</span>
+            ) : null}
+          </div>
+          <div
+            className="segmented resource-interval-switch"
+            role="group"
+            aria-label={tr('monitoring.controls.refreshInterval')}
+          >
+            {MONITORING_REFRESH_INTERVALS.map(interval => (
+              <button
+                key={interval}
+                type="button"
+                className={refreshIntervalMs === interval ? 'active' : undefined}
+                aria-pressed={refreshIntervalMs === interval}
+                onClick={() => handleIntervalChange(interval)}
+              >
+                {intervalLabel(interval, tr)}
+              </button>
+            ))}
+          </div>
+          <RefreshIconButton
+            label={refreshBusy ? tr('monitoring.controls.refreshing') : tr('monitoring.controls.refreshNow')}
+            busy={refreshBusy}
+            disabled={refreshBusy}
+            onClick={() => triggerRefresh()}
+          />
+          <button
+            type="button"
+            className={`resource-copy-btn${copyState === 'copied' ? ' is-copied' : copyState === 'error' ? ' is-error' : ''}`}
+            disabled={!ready}
+            onClick={event => {
+              void handleCopyDiagnostics(event.currentTarget);
+            }}
+          >
+            {copyLabel}
+          </button>
         </div>
       </div>
 
@@ -988,32 +1186,93 @@ export function MonitoringPage({
       {supported ? (
         <>
           <section className="overview-block resource-block">
-            <SectionHeader title={tr('monitoring.botRuntime')} />
+            <SectionHeader
+              title={tr('monitoring.botRuntime')}
+              count={botFiltersActive ? tr('monitoring.filter.count', { shown: filteredBots.length, total: allBots.length }) : undefined}
+            >
+              <div className="resource-filter-controls">
+                <input
+                  type="search"
+                  className="resource-filter-search"
+                  value={botQuery}
+                  placeholder={tr('monitoring.filter.botSearch')}
+                  aria-label={tr('monitoring.filter.botSearch')}
+                  onChange={event => setBotQuery(event.target.value)}
+                />
+                <button
+                  type="button"
+                  className={`resource-filter-toggle${botIssuesOnly ? ' is-active' : ''}`}
+                  aria-pressed={botIssuesOnly}
+                  onClick={() => setBotIssuesOnly(prev => !prev)}
+                >
+                  {tr('monitoring.filter.issuesOnly')}
+                  {botIssueCount > 0 ? ` (${botIssueCount})` : ''}
+                </button>
+              </div>
+            </SectionHeader>
             <section className="panel">
-              <BotRuntimeList bots={current?.bots ?? []} cpuReady={cpuReady} />
+              <BotRuntimeList
+                bots={filteredBots}
+                cpuReady={cpuReady}
+                filteredEmpty={botFiltersActive && allBots.length > 0}
+                onResetFilters={() => {
+                  setBotQuery('');
+                  setBotIssuesOnly(false);
+                }}
+              />
             </section>
           </section>
 
           <section className="overview-block resource-block">
-            <SectionHeader title={tr('monitoring.sessions')}>
-              <div className="resource-sortbar resource-sortbar-inline dashboard-toolbar" role="group" aria-label={tr('monitoring.sort')}>
-                <div className="segmented resource-sort-switch">
-                  {(['cpu', 'rss', 'growth', 'bot', 'status'] as const).map(key => (
-                    <button
-                      type="button"
-                      className={sort === key ? 'active' : undefined}
-                      aria-pressed={sort === key}
-                      key={key}
-                      onClick={() => setSort(key)}
-                    >
-                      {tr(`monitoring.sort.${key}`)}
-                    </button>
-                  ))}
+            <SectionHeader
+              title={tr('monitoring.sessions')}
+              count={sessionFiltersActive ? tr('monitoring.filter.count', { shown: filteredSessions.length, total: allSessions.length }) : undefined}
+            >
+              <div className="resource-filter-controls">
+                <input
+                  type="search"
+                  className="resource-filter-search"
+                  value={sessionQuery}
+                  placeholder={tr('monitoring.filter.sessionSearch')}
+                  aria-label={tr('monitoring.filter.sessionSearch')}
+                  onChange={event => setSessionQuery(event.target.value)}
+                />
+                <button
+                  type="button"
+                  className={`resource-filter-toggle${sessionIssuesOnly ? ' is-active' : ''}`}
+                  aria-pressed={sessionIssuesOnly}
+                  onClick={() => setSessionIssuesOnly(prev => !prev)}
+                >
+                  {tr('monitoring.filter.activeOrIssues')}
+                  {sessionIssueCount > 0 ? ` (${sessionIssueCount})` : ''}
+                </button>
+                <div className="resource-sortbar resource-sortbar-inline dashboard-toolbar" role="group" aria-label={tr('monitoring.sort')}>
+                  <div className="segmented resource-sort-switch">
+                    {(['cpu', 'rss', 'growth', 'bot', 'status'] as const).map(key => (
+                      <button
+                        type="button"
+                        className={sort === key ? 'active' : undefined}
+                        aria-pressed={sort === key}
+                        key={key}
+                        onClick={() => setSort(key)}
+                      >
+                        {tr(`monitoring.sort.${key}`)}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
             </SectionHeader>
             <section className="panel">
-              <SessionResourceTable sessions={sessions} cpuReady={cpuReady} />
+              <SessionResourceTable
+                sessions={filteredSessions}
+                cpuReady={cpuReady}
+                filteredEmpty={sessionFiltersActive && allSessions.length > 0}
+                onResetFilters={() => {
+                  setSessionQuery('');
+                  setSessionIssuesOnly(false);
+                }}
+              />
             </section>
           </section>
 

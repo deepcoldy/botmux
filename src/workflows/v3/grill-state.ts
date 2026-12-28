@@ -30,6 +30,10 @@ export type GrillStatus =
 
 export const GRILL_STATUS_FILE = 'grill.state.json';
 export const GRILL_STATE_SCHEMA_VERSION = 1;
+/** Diagnostic problems are bounded before new states reach disk. Legacy files
+ * may exceed this; the Dashboard's safe reader has an explicit legacy path. */
+export const GRILL_STATE_MAX_PROBLEMS = 20;
+export const GRILL_STATE_MAX_PROBLEM_CHARS = 4000;
 
 /**
  * Where a daemon-driven run posts its humanGate approval cards.  Captured at
@@ -73,6 +77,22 @@ export interface GrillState {
   problems?: string[];
   /** 飞书话题绑定（daemon 发 humanGate 审批卡用）；CLI/dev 出生时无. */
   chatBinding?: RunChatBinding;
+}
+
+function clipProblem(problem: string): string {
+  const clipped = problem.slice(0, GRILL_STATE_MAX_PROBLEM_CHARS);
+  const last = clipped.charCodeAt(clipped.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? clipped.slice(0, -1) : clipped;
+}
+
+function boundedForWrite(state: GrillState): GrillState {
+  if (!state.problems) return state;
+  return {
+    ...state,
+    problems: state.problems
+      .slice(0, GRILL_STATE_MAX_PROBLEMS)
+      .map(clipProblem),
+  };
 }
 
 /**
@@ -121,7 +141,7 @@ export function writeGrillState(runDir: string, state: GrillState): void {
   mkdirSync(runDir, { recursive: true });
   const p = statePath(runDir);
   const tmp = `${p}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n');
+  writeFileSync(tmp, JSON.stringify(boundedForWrite(state), null, 2) + '\n');
   renameSync(tmp, p);
 }
 
@@ -240,7 +260,7 @@ export function transition(
   if (!LEGAL[cur.status].includes(to)) {
     throw new GrillTransitionError(cur.status, to);
   }
-  const next: GrillState = { ...cur, ...patch, status: to, updatedAt: now.toISOString() };
+  const next = boundedForWrite({ ...cur, ...patch, status: to, updatedAt: now.toISOString() });
   writeGrillState(runDir, next);
   return next;
 }

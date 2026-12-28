@@ -530,13 +530,15 @@ function renderDetailMember(
         value: { action: GROUPS_ACTION_ONCALL_UNBIND, ...valueBase },
       });
     } else {
+      // One bind form per member; names must be card-unique (Feishu 200530).
+      const nameSuffix = oncallFormNameSuffix(member.larkAppId);
       extraElements.push({
         tag: 'form',
-        name: 'groups_oncall_form',
+        name: `groups_oncall_form_${nameSuffix}`,
         elements: [
           {
             tag: 'input',
-            name: 'working_dir',
+            name: `working_dir_${nameSuffix}`,
             placeholder: {
               tag: 'plain_text',
               content: t('card.dashboard.groups.working_dir_placeholder', undefined, opts.locale),
@@ -546,7 +548,7 @@ function renderDetailMember(
             tag: 'button',
             text: { tag: 'plain_text', content: t('card.dashboard.groups.btn.oncall_bind', undefined, opts.locale) },
             type: 'primary',
-            name: 'groups_oncall_bind',
+            name: `groups_oncall_bind_${nameSuffix}`,
             action_type: 'form_submit',
             value: { action: GROUPS_ACTION_ONCALL_BIND, ...valueBase },
           },
@@ -839,6 +841,18 @@ function formValue(data: CardActionData, key: string): string {
   return typeof raw === 'string' ? raw.trim() : '';
 }
 
+// Feishu form names must be unique per card; the detail card renders one
+// oncall form per member. App IDs may contain both '-' and '_' (config
+// validation allows [A-Za-z0-9_-]), so a lossy char replacement would make
+// cli_a-b and cli_a_b collide. Hex encoding is injective and charset-safe;
+// render and callback both derive the key from the same appId.
+function oncallFormNameSuffix(appId: string): string {
+  const hex = Array.from(new TextEncoder().encode(appId), byte =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+  return `id_${hex}`;
+}
+
 function actionFailureReason(body: unknown, status: number): string {
   const b = body as any;
   if (b?.ok === false && typeof b.error === 'string') return b.error;
@@ -1035,7 +1049,10 @@ export async function handleGroupsCardAction(
     if (!member.bind.enabled) {
       return errorToast('card.dashboard.groups.action_not_allowed', { reason: member.bind.reasonKey ?? 'bind_disabled' }, locale);
     }
-    const workingDir = formValue(data, 'working_dir');
+    // New cards use a per-member key; cards sent before the rename still carry
+    // the shared `working_dir` field, so fall back to it for in-flight cards.
+    const workingDir = formValue(data, `working_dir_${oncallFormNameSuffix(member.larkAppId)}`)
+      || formValue(data, 'working_dir');
     if (!workingDir) {
       return errorToast('card.dashboard.groups.working_dir_required', undefined, locale);
     }

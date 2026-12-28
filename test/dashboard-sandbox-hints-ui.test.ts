@@ -29,6 +29,8 @@ import type { BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { SandboxDriftChip } from '../src/dashboard/web/session-sandbox-drift-chip.js';
 import { runSkillUpdate } from '../src/dashboard/web/skills-page.js';
 import { t } from '../src/dashboard/web/ui.js';
+import { DEFAULT_READ_ONLY_TOOLS, READ_ONLY_TOOL_KEYS } from '../src/core/read-only-tool-options.js';
+import { botDefaultsPayload, sparseOverridesFromRawBotConfig } from '../src/dashboard/bot-payload.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -244,6 +246,134 @@ describe('SandboxSection — confirm before switching the sandbox on', () => {
   });
 });
 
+describe('SandboxSection — readonly tool options', () => {
+  async function click(view: TestRenderer.ReactTestRenderer, action: string): Promise<void> {
+    await act(async () => { await view.root.findByProps({ 'data-action': action }).props.onClick(); });
+  }
+  async function setTool(view: TestRenderer.ReactTestRenderer, key: string, checked: boolean): Promise<void> {
+    await act(async () => {
+      await view.root.findByProps({ 'data-readonly-tool': key }).props.onChange({ currentTarget: { checked } });
+    });
+  }
+  const options = (view: TestRenderer.ReactTestRenderer) => Object.fromEntries(
+    READ_ONLY_TOOL_KEYS.map(key => [key, view.root.findByProps({ 'data-readonly-tool': key }).props.checked]),
+  );
+
+  it('only the explicit Lark opt-in renders the fourth mode, with six categories checked by default', async () => {
+    expect(mount(React.createElement(SandboxSection, { bot: bot({ sandboxMode: 'off' }), patchBot: vi.fn() }))
+      .root.findAllByProps({ 'data-action': 'sandbox-mode-readonly' })).toHaveLength(0);
+
+    confirmMock.mockResolvedValue(true);
+    responder = call => {
+      const body = JSON.parse(call.body!);
+      return { body: { ok: true, sandbox: true, mode: 'readonly', readOnlyTools: body.readOnlyTools } };
+    };
+    const patchBot = vi.fn();
+    const view = mount(React.createElement(SandboxSection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'off' }), patchBot, allowReadonly: true,
+    }));
+    await click(view, 'sandbox-mode-readonly');
+    expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({
+      mode: 'readonly', readOnlyTools: DEFAULT_READ_ONLY_TOOLS,
+    });
+    expect(options(view)).toEqual(DEFAULT_READ_ONLY_TOOLS);
+    expect(view.root.findAllByProps({ 'data-readonly-support': 'full' })).toHaveLength(1);
+    expect(patchBot).toHaveBeenCalledWith('app_a', expect.objectContaining({
+      sandboxMode: 'readonly', readOnlyTools: DEFAULT_READ_ONLY_TOOLS,
+    }));
+  });
+
+  it('sends an explicit all-off preset without reviving any default, and asks no mode confirmation', async () => {
+    responder = call => {
+      const body = JSON.parse(call.body!);
+      return { body: { ok: true, sandbox: true, mode: 'readonly', readOnlyTools: body.readOnlyTools } };
+    };
+    const view = mount(React.createElement(SandboxSection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'readonly' }), patchBot: vi.fn(), allowReadonly: true,
+    }));
+    confirmMock.mockClear();
+    for (const key of READ_ONLY_TOOL_KEYS) await setTool(view, key, false);
+    const allOff = Object.fromEntries(READ_ONLY_TOOL_KEYS.map(key => [key, false]));
+    expect(JSON.parse(sandboxPuts().at(-1)!.body!)).toEqual({ mode: 'readonly', readOnlyTools: allOff });
+    expect(options(view)).toEqual(allOff);
+    expect(confirmMock).not.toHaveBeenCalled();
+  });
+
+  it('rolls back both a failed mode selection and a failed checkbox mutation', async () => {
+    confirmMock.mockResolvedValue(true);
+    responder = () => ({ status: 400, body: { ok: false, error: 'readonly_failed' } });
+    const patchBot = vi.fn();
+    const off = mount(React.createElement(SandboxSection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'off' }), patchBot, allowReadonly: true,
+    }));
+    await click(off, 'sandbox-mode-readonly');
+    expect(off.root.findByProps({ 'data-action': 'sandbox-mode-off' }).props['aria-pressed']).toBe(true);
+    expect(off.root.findAllByProps({ 'data-readonly-tools': true })).toHaveLength(0);
+
+    const selected = mount(React.createElement(SandboxSection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'readonly' }), patchBot, allowReadonly: true,
+    }));
+    await setTool(selected, 'webRead', false);
+    expect(options(selected)).toEqual(DEFAULT_READ_ONLY_TOOLS);
+    expect(selected.root.findByProps({ 'data-action': 'sandbox-mode-readonly' }).props['aria-pressed']).toBe(true);
+    expect(patchBot).not.toHaveBeenCalled();
+  });
+
+  it('keeps the saved options when switching away without sending a clearing field', async () => {
+    const saved = { ...DEFAULT_READ_ONLY_TOOLS, ghRead: false, webRead: false };
+    responder = () => ({ body: { ok: true, sandbox: false, mode: 'off', readOnlyTools: saved } });
+    const patchBot = vi.fn();
+    const view = mount(React.createElement(SandboxSection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'readonly', readOnlyTools: saved }), patchBot, allowReadonly: true,
+    }));
+    await click(view, 'sandbox-mode-off');
+    expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({ mode: 'off' });
+    expect(patchBot).toHaveBeenCalledWith('app_a', expect.objectContaining({
+      sandboxMode: 'off', readOnlyTools: saved,
+    }));
+  });
+  it('disables readonly for unsupported CLIs without allowing a mode or category write', async () => {
+    const off = mount(React.createElement(SandboxSection, {
+      bot: bot({ cliId: 'opencode', sandboxMode: 'off' }), patchBot: vi.fn(), allowReadonly: true,
+    }));
+    const modeButton = off.root.findByProps({ 'data-action': 'sandbox-mode-readonly' });
+    expect(modeButton.props.disabled).toBe(true);
+    await click(off, 'sandbox-mode-readonly');
+    expect(confirmMock).not.toHaveBeenCalled();
+    expect(sandboxPuts()).toHaveLength(0);
+
+    const selected = mount(React.createElement(SandboxSection, {
+      bot: bot({ cliId: 'opencode', sandboxMode: 'readonly' }), patchBot: vi.fn(), allowReadonly: true,
+    }));
+    for (const key of READ_ONLY_TOOL_KEYS) {
+      expect(selected.root.findByProps({ 'data-readonly-tool': key }).props.disabled).toBe(true);
+    }
+    expect(selected.root.findByProps({ 'data-action': 'sandbox-mode-off' }).props.disabled).not.toBe(true);
+  });
+});
+
+describe('readonly tools Dashboard payload', () => {
+  it('projects partial options as an effective six-key object without reviving explicit false', () => {
+    const payload = botDefaultsPayload({ larkAppId: 'app_a' }, {
+      sandbox: 'readonly', readOnlyTools: { webRead: false },
+    });
+    expect(payload).toMatchObject({
+      sandbox: true, sandboxMode: 'readonly',
+      readOnlyTools: { ...DEFAULT_READ_ONLY_TOOLS, webRead: false },
+    });
+  });
+
+  it('keeps readonly and all-off options on offline recovery rows, but fails soft on malformed aggregation input', () => {
+    const allOff = Object.fromEntries(READ_ONLY_TOOL_KEYS.map(key => [key, false]));
+    const offline = botDefaultsPayload({ larkAppId: 'app_a' }, sparseOverridesFromRawBotConfig({
+      sandbox: 'readonly', readOnlyTools: allOff,
+    }));
+    expect(offline).toMatchObject({ sandboxMode: 'readonly', readOnlyTools: allOff });
+    expect(botDefaultsPayload({ larkAppId: 'app_a' }, { readOnlyTools: { bash: true } }).readOnlyTools)
+      .toEqual(DEFAULT_READ_ONLY_TOOLS);
+  });
+});
+
 describe('PromptInjectionSection — reason-specific unsupported note', () => {
   it.each([
     [{ cliId: 'opencode' }, 'cli_unsupported'],
@@ -398,6 +528,14 @@ describe('SandboxDriftChip', () => {
     const chip = view.root.findByProps({ 'data-sandbox-drift': '' });
     const swapped = mount(React.createElement(SandboxDriftChip, { row: { sandboxDrift: { session: 'off', current: 'scratch' } } }));
     expect(chip.props.title).not.toBe(swapped.root.findByProps({ 'data-sandbox-drift': '' }).props.title);
+    for (const drift of [{ session: 'readonly', current: 'off' }, { session: 'off', current: 'readonly' }]) {
+      const readonlyChip = mount(React.createElement(SandboxDriftChip, { row: { sandboxDrift: drift } }));
+      const title = readonlyChip.root.findByProps({ 'data-sandbox-drift': '' }).props.title;
+      expect(title).toContain(t('botDefaults.sandboxModeReadonly'));
+      expect(title).not.toBe(t('sessions.sandboxDrift', {
+        session: t('botDefaults.sandboxModeOff'), current: t('botDefaults.sandboxModeOff'),
+      }));
+    }
   });
 });
 

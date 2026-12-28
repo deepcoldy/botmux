@@ -1,5 +1,7 @@
 const THROTTLE_MS = 2_000;
 const FULL_CHECK_MS = 60_000;
+export const DEFAULT_FAILURE_BACKOFF_BASE_MS = 2_000;
+export const DEFAULT_FAILURE_BACKOFF_MAX_MS = 60_000;
 const DIRECTORIES = ['queues','turn-sends','group-context','output-delivery-journals','session-stores'];
 export interface IndexerClock {
   setTimeout(callback: () => void, delay: number): ReturnType<typeof setTimeout>;
@@ -8,40 +10,87 @@ export interface IndexerClock {
 export interface IndexerWatch { close(): void }
 export interface IndexerSchedulerOptions {
   clock: IndexerClock;
+  now?: () => number;
+  backoffBaseMs?: number;
+  backoffMaxMs?: number;
   watch(path: string, changed: (filename?: string) => void, failed: () => void): IndexerWatch | undefined;
   listDirectories?(path: string): readonly string[];
   sync(options: { paths?: readonly string[]; shouldStop: () => boolean }): Promise<unknown>;
   onError(error: unknown): void;
+  onSuccess?(): void;
   parentPid: number;
   readParentPid(): number;
   onParentLost(): void;
 }
 
+export function computeFailureBackoffMs(
+  consecutiveFailures: number,
+  baseMs = DEFAULT_FAILURE_BACKOFF_BASE_MS,
+  maxMs = DEFAULT_FAILURE_BACKOFF_MAX_MS,
+): number {
+  if (!Number.isFinite(consecutiveFailures) || consecutiveFailures <= 0) return 0;
+  const safeBase = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : DEFAULT_FAILURE_BACKOFF_BASE_MS;
+  const safeMax = Number.isFinite(maxMs) && maxMs > 0
+    ? Math.max(safeBase, maxMs)
+    : Math.max(safeBase, DEFAULT_FAILURE_BACKOFF_MAX_MS);
+  const exponent = Math.min(consecutiveFailures - 1, 30);
+  return Math.min(safeMax, safeBase * (2 ** exponent));
+}
+
 /** Scheduling has no filesystem, process or real-clock dependencies. */
 export function createIndexerScheduler(options: IndexerSchedulerOptions): { start(): void; stop(): Promise<void> } {
+  const now = options.now ?? (() => Date.now());
+  const rawBase = options.backoffBaseMs ?? DEFAULT_FAILURE_BACKOFF_BASE_MS;
+  const backoffBaseMs = Number.isFinite(rawBase) && rawBase > 0 ? rawBase : DEFAULT_FAILURE_BACKOFF_BASE_MS;
+  const rawMax = options.backoffMaxMs ?? DEFAULT_FAILURE_BACKOFF_MAX_MS;
+  const backoffMaxMs = Number.isFinite(rawMax) && rawMax > 0
+    ? Math.max(backoffBaseMs, rawMax)
+    : Math.max(backoffBaseMs, DEFAULT_FAILURE_BACKOFF_MAX_MS);
   let stopping = false;
   let started = false;
   let running = false;
   let full = false;
+  let consecutiveFailures = 0;
+  let backoffDelayMs = 0;
+  let lastFailureAt = Number.NEGATIVE_INFINITY;
+  let backoffUntil = Number.NEGATIVE_INFINITY;
   const paths = new Set<string>();
   const watches = new Map<string,IndexerWatch>();
   let throttle: ReturnType<typeof setTimeout> | undefined;
   let fallback: ReturnType<typeof setTimeout> | undefined;
   let active: Promise<void> = Promise.resolve();
   const pending = () => full || paths.size > 0;
+  const remainingBackoffMs = (): number => {
+    if (consecutiveFailures <= 0 || backoffDelayMs <= 0) return 0;
+    const current = now();
+    if (current < lastFailureAt) {
+      lastFailureAt = current;
+      backoffUntil = current + backoffDelayMs;
+      return backoffDelayMs;
+    }
+    return Math.max(0, backoffUntil - current);
+  };
+  const nextScheduleDelayMs = (): number => {
+    const remaining = remainingBackoffMs();
+    return remaining > 0 ? Math.max(THROTTLE_MS, remaining) : THROTTLE_MS;
+  };
+  const scheduleDrain = () => {
+    if (stopping || running || throttle !== undefined) return;
+    throttle = options.clock.setTimeout(() => {
+      throttle = undefined; drain();
+    }, nextScheduleDelayMs());
+  };
   const shutdown = () => {
     stopping = true;
-    if (throttle !== undefined) options.clock.clearTimeout(throttle);
-    if (fallback !== undefined) options.clock.clearTimeout(fallback);
+    if (throttle !== undefined) { options.clock.clearTimeout(throttle); throttle = undefined; }
+    if (fallback !== undefined) { options.clock.clearTimeout(fallback); fallback = undefined; }
     for (const watcher of watches.values()) watcher.close();
     watches.clear();
   };
   const request = (path?: string) => {
     if (stopping) return;
     if (path === undefined) { full = true; paths.clear(); } else if (!full) paths.add(path);
-    if (!running && throttle === undefined) throttle = options.clock.setTimeout(() => {
-      throttle = undefined; drain();
-    },THROTTLE_MS);
+    scheduleDrain();
   };
   function attach(): void {
     if (stopping) return;
@@ -99,14 +148,30 @@ export function createIndexerScheduler(options: IndexerSchedulerOptions): { star
           if (options.readParentPid() !== options.parentPid) { shutdown(); options.onParentLost(); return; }
           const selected = full ? undefined : [...paths];
           full = false; paths.clear();
-          try { await options.sync({ paths: selected,shouldStop: () => stopping }); }
-          catch (error) { options.onError(error); }
+          let succeeded = false;
+          try {
+            await options.sync({ paths: selected,shouldStop: () => stopping });
+            succeeded = true;
+          } catch (error) {
+            consecutiveFailures += 1;
+            backoffDelayMs = computeFailureBackoffMs(consecutiveFailures,backoffBaseMs,backoffMaxMs);
+            lastFailureAt = now();
+            backoffUntil = lastFailureAt + backoffDelayMs;
+            options.onError(error);
+          }
+          if (succeeded) {
+            consecutiveFailures = 0;
+            backoffDelayMs = 0;
+            lastFailureAt = Number.NEGATIVE_INFINITY;
+            backoffUntil = Number.NEGATIVE_INFINITY;
+            options.onSuccess?.();
+          }
           attach();
         }
       } finally {
         running = false;
-        if (!stopping && pending() && throttle === undefined) {
-          throttle = options.clock.setTimeout(() => { throttle = undefined; drain(); },THROTTLE_MS);
+        if (!stopping && pending()) {
+          scheduleDrain();
         }
       }
     })();
