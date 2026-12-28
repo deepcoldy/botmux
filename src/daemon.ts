@@ -1604,6 +1604,11 @@ import { decideGuestTask, handleTieredTurn, startGuestGovernance } from './core/
 import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
 import { personalSubstituteSessionLaneForReadOnly, personalSubstituteSessionLaneMatches } from './core/personal-substitute-session-lane.js';
 import {
+  botReadOnlySessionLaneMatches,
+  botReadOnlyTurnDecision,
+  type BotReadOnlyTurnDecision,
+} from './core/bot-read-only-admission.js';
+import {
   buildPersonalBridgeWorkflowPrompt,
   capPersonalBridgeExecutionText,
   createPersonalSubstituteInboundDelivery,
@@ -4120,7 +4125,7 @@ function vcMeetingConsumerIsolationForBot(
   return {
     backendType,
     decision: evaluateVcMeetingConsumerIsolation({
-      sandbox: bot.sandbox,
+      sandbox: bot.sandbox === 'readonly' ? false : bot.sandbox,
       platform: process.platform,
       backendType,
     }),
@@ -4174,7 +4179,7 @@ function resolveVcMeetingReceiverSession(sessionId: string): VcMeetingReceiverSe
       config.daemon.backendType,
     );
     const isolation = evaluateVcMeetingConsumerIsolation({
-      sandbox: ds.session.sandbox,
+      sandbox: ds.session.sandbox === 'readonly' ? false : ds.session.sandbox,
       platform: process.platform,
       backendType,
     });
@@ -5215,7 +5220,7 @@ function resolveRootlessTopicReply(
   const liveBySession = new Map<string, DaemonSession[]>();
   for (const ds of activeSessions.values()) {
     if (ds.larkAppId !== larkAppId || ds.chatId !== chatId || ds.scope === 'chat'
-      || ds.session.status !== 'active' || ds.session.personalSubstituteSessionLane
+      || ds.session.status !== 'active' || ds.session.personalSubstituteSessionLane || ds.session.readOnlySessionLane
       || ds.session.larkThreadId !== topic.threadId) continue;
     const wrappers = liveBySession.get(ds.session.sessionId);
     if (wrappers) wrappers.push(ds);
@@ -5231,7 +5236,7 @@ function resolveRootlessTopicReply(
   }
   const storedThreads = sessionStore.listSessions().filter(s =>
     s.status === 'active' && s.larkAppId === larkAppId && s.chatId === chatId
-    && s.scope !== 'chat' && !s.personalSubstituteSessionLane && s.larkThreadId === topic.threadId);
+    && s.scope !== 'chat' && !s.personalSubstituteSessionLane && !s.readOnlySessionLane && s.larkThreadId === topic.threadId);
   if (storedThreads.length > 1) return null;
   if (storedThreads.length === 1) {
     const session = storedThreads[0]!;
@@ -5248,7 +5253,7 @@ function resolveRootlessTopicReply(
   const liveWrappers = [...activeSessions.values()].filter(ds =>
     ds.session.sessionId === ask.sessionId
     && ds.larkAppId === larkAppId && ds.chatId === chatId
-    && ds.session.status === 'active' && !ds.session.personalSubstituteSessionLane);
+    && ds.session.status === 'active' && !ds.session.personalSubstituteSessionLane && !ds.session.readOnlySessionLane);
   if (liveWrappers.length > 0) {
     const live = pickRootlessLiveWrapper(liveWrappers);
     if (!live) return null;
@@ -5256,7 +5261,7 @@ function resolveRootlessTopicReply(
   }
   const stored = sessionStore.listSessions().find(s =>
     s.sessionId === ask.sessionId && s.status === 'active'
-    && s.larkAppId === larkAppId && s.chatId === chatId && !s.personalSubstituteSessionLane);
+    && s.larkAppId === larkAppId && s.chatId === chatId && !s.personalSubstituteSessionLane && !s.readOnlySessionLane);
   return stored ? rootlessTopicRouteFromStored(stored, rootlessAskMessageRootId(ask)) : null;
 }
 
@@ -5274,7 +5279,7 @@ function findChatReplyAlias(rootId: string, chatId: string, larkAppId: string): 
   }
   for (const ds of activeSessions.values()) {
     if (ds.larkAppId !== larkAppId || ds.scope !== 'chat' || ds.chatId !== chatId
-      || ds.session.personalSubstituteSessionLane) continue;
+      || ds.session.personalSubstituteSessionLane || ds.session.readOnlySessionLane) continue;
     const deferredRoot = reconcileDeferredTopicBinding(ds);
     if (sessionHasReplyThreadAlias(ds.session, rootId) || deferredRoot === rootId) {
       return { chatId: ds.chatId, sessionId: ds.session.sessionId, anchor: sessionAnchorId(ds) };
@@ -5282,12 +5287,12 @@ function findChatReplyAlias(rootId: string, chatId: string, larkAppId: string): 
   }
   const diskSessions = sessionStore.listSessions();
   if (diskSessions.some(s => s.status === 'active' && s.larkAppId === larkAppId && s.scope !== 'chat'
-    && !s.personalSubstituteSessionLane && s.rootMessageId === rootId)) {
+    && !s.personalSubstituteSessionLane && !s.readOnlySessionLane && s.rootMessageId === rootId)) {
     return null;
   }
   const hit = diskSessions.find(s => {
     if (s.status !== 'active' || s.larkAppId !== larkAppId || s.chatId !== chatId || s.scope !== 'chat'
-      || s.personalSubstituteSessionLane) return false;
+      || s.personalSubstituteSessionLane || s.readOnlySessionLane) return false;
     if (sessionHasReplyThreadAlias(s, rootId)) return true;
     if (!s.deferredScheduleRun) return false;
     const binding = readDeferredTopicBinding(config.session.dataDir, s.sessionId);
@@ -5512,6 +5517,53 @@ function observeAdmittedSubstituteTurn(ds: DaemonSession, turnId: string): void 
   if (origin?.sourceMessageId && !origin.crossChatOrigin && ds.chatId) {
     admitSubstituteRoute(config.session.dataDir, ds.larkAppId, ds.chatId, origin.sourceMessageId, ds.session.sessionId, turnId);
   }
+}
+
+function resolveDaemonBotReadOnly(
+  ctx: RoutingContext,
+  substituteReadOnly: boolean,
+): BotReadOnlyTurnDecision | undefined {
+  const decision = botReadOnlyTurnDecision({
+    sandbox: getBot(ctx.larkAppId).config.sandbox,
+    strictOwnerOpenId: getStrictOwnerOpenId(ctx.larkAppId),
+    senderOpenId: ctx.botReadOnlySender?.openId,
+    senderType: ctx.botReadOnlySender?.senderType,
+  });
+  if (decision && substituteReadOnly) return { active: true, readOnly: true, lane: 'read-only' };
+  return decision;
+}
+
+/** Recompute the privilege lane after async admission work. The routing evidence
+ * is only a request: config/owner changes must refuse the turn rather than let it
+ * enter a differently privileged process. */
+function validateBotReadOnlyAdmission(
+  ctx: RoutingContext,
+  ds: DaemonSession | undefined,
+  trigger?: RoutingContext['substituteTrigger'],
+): string | undefined {
+  const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined);
+  const routed = ctx.botReadOnly;
+  if (!current && !routed) return undefined;
+  if (!current || !routed || current.lane !== routed.lane || current.readOnly !== routed.readOnly) {
+    return 'bot_readonly_policy_changed';
+  }
+  if (current.readOnly) {
+    const unsupported = substituteReadOnlySupportReason({
+      ...getBot(ctx.larkAppId).config,
+      codexRpcInput: resolveBotCodexRpcInput(getBot(ctx.larkAppId).config, config.codexRpcInputDefault),
+    });
+    if (unsupported) return `read_only_${unsupported}`;
+  }
+  if (!ds) return undefined;
+  if (!botReadOnlySessionLaneMatches(ds.session.readOnlySessionLane, current.lane)) {
+    return 'bot_readonly_session_lane_mismatch';
+  }
+  if (current.readOnly && !trigger) {
+    const admission = substituteReadOnlySessionAdmission(ds.session.substituteReadOnly, { external: false, trust: 'internal' });
+    if (!admission.ok) return admission.reason;
+  }
+  if (!current.readOnly && ds.session.substituteReadOnly) return 'existing_read_only_session';
+  return undefined;
 }
 
 async function prepareSubstituteModeAdmission(
@@ -9504,6 +9556,8 @@ function commandDepsForInvocation(input: {
   runtimeRoutingAnchor?: string;
   /** Sender identity already resolved by the route, including cross-ref peer bots. */
   senderIsBot: boolean;
+  /** Current-route readonly admission, rechecked at fork commit time. */
+  revalidateReadOnly?: CommandHandlerDeps['revalidateReadOnly'];
 }): CommandHandlerDeps {
   const replyTarget = resolveInboundReplyTarget({
     scope: input.scope,
@@ -9521,6 +9575,7 @@ function commandDepsForInvocation(input: {
       },
     } : {}),
     invocationReplyTarget: replyTarget,
+    revalidateReadOnly: input.revalidateReadOnly,
     deliverCliCommand: (ds, command, message) => {
       // Same refusal as a routed passthrough: a raw command must not overtake
       // an ordinary message that is still being submitted.
@@ -31998,6 +32053,7 @@ async function startInitialPassthroughSession(args: {
   /** Full admission policy, including read-only launch authority. Required at
    * both call sites so cold-start passthrough cannot freeze only owner replies. */
   substituteTrigger: RoutingContext['substituteTrigger'];
+  botReadOnly?: RoutingContext['botReadOnly'];
   /** Authenticated lane for bare slash commands without substituteTrigger. */
   personalSubstituteSessionLane?: RoutingContext['personalSubstituteSessionLane'];
   substituteReplyAsOwner?: boolean;
@@ -32093,6 +32149,7 @@ async function startInitialPassthroughSession(args: {
     creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
       trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, resolvedSenderIsBotTriState), messageId),
     substituteTrigger,
+    botReadOnly: args.botReadOnly,
   });
   if (args.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = args.personalSubstituteSessionLane;
@@ -33895,6 +33952,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
+  const botReadOnlyRejection = validateBotReadOnlyAdmission(ctx, undefined, substituteTrigger);
+  if (botReadOnlyRejection) { await rejectSubstituteAdmission(ctx, botReadOnlyRejection); return; }
   if (await executeNewTopicSlash({
     ctx, data, larkAppId, chatId, chatType, scope, anchor, messageId, replyRootId, replyAnchorId, parsed, resources, cmdContent,
     senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger,
@@ -34306,6 +34365,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       ? { messageListenerRun: { sourceMessageId: messageId, replyMode: 'none' as const } } : {}),
     ...(messageListener ? { messageListenerExecution: retargetMessageListenerExecution(replyAnchorId, messageListener.execution) } : {}),
     substituteTrigger,
+    botReadOnly: ctx.botReadOnly,
   });
   if (ctx.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -34854,6 +34914,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       replyRootId,
       runtimeRoutingAnchor: ctx.runtimeRoutingAnchor,
       senderIsBot: isForeignBotSender,
+      revalidateReadOnly: source => validateBotReadOnlyAdmission(ctx, source, substituteTrigger),
     });
     const restrictedText = grantRestrictedSlashCommandText(larkAppId, chatId, senderOpenId, cmd);
     if (restrictedText) {
@@ -34975,6 +35036,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
           commandContent: capPersonalBridgeExecutionText(ctx, commandContent),
           senderOpenId,
           substitute: !!substituteTrigger, substituteTrigger,
+          botReadOnly: ctx.botReadOnly,
           personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
           substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
@@ -35076,6 +35138,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         source: cmd === '/adopt' ? 'external' : 'ordinary-feishu',
         ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
         substituteTrigger,
+        botReadOnly: ctx.botReadOnly,
         creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
           trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId),
       });
@@ -37157,16 +37220,6 @@ async function handleThreadReplyAdmittedInner(
     }
     return mentionSnapshot;
   };
-  // 斜杠命令执行段已搬到 executeThreadSlash（输入全部显式）；true = 已处理。
-  if (await executeThreadSlash({
-    ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent,
-    routingChatId: ctxChatId, chatType: ctxChatType, chatId: threadChatId,
-    senderOpenId: threadSenderOpenId, senderUnionId: threadSenderUnionId, teamTrustUnionId: threadTeamTrustUnionId,
-    teamTrustAppId: threadTeamTrustAppId,
-    isBotSenderType, isForeignBotSender: isForeignBot, substituteTrigger, getThreadSender, getOpeningSnapshot, trustedCaller: threadTrustedCaller,
-    botSteerRequested,
-  })) return;
-
   // 自定义回复拦截：该话题有未结的 ask 时，把这条文字当答案，走 submitCustomReply
   // settle 掉 ask（替代选项语义），不再当作新一轮指令喂给 CLI。此时发起 ask 的 CLI
   // 正阻塞等结果，回什么都得先等 ask 结束，故无副作用。仅拦截纯文字（slash 命令 /
@@ -37311,10 +37364,22 @@ async function handleThreadReplyAdmittedInner(
       ?? (dsPre ? validateExistingSubstituteSession(dsPre, substituteTrigger) : undefined);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
+  const initialBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
+  if (initialBotReadOnlyRejection) { await rejectSubstituteAdmission(ctx, initialBotReadOnlyRejection); return; }
   if (dsPre?.session.substituteReadOnly) {
     const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
   }
+  // Slash commands can create/fork sessions. Execute them only after the live
+  // Bot/owner admission and substitute trust checks, never with stale lane proof.
+  if (await executeThreadSlash({
+    ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent,
+    routingChatId: ctxChatId, chatType: ctxChatType, chatId: threadChatId,
+    senderOpenId: threadSenderOpenId, senderUnionId: threadSenderUnionId, teamTrustUnionId: threadTeamTrustUnionId,
+    teamTrustAppId: threadTeamTrustAppId,
+    isBotSenderType, isForeignBotSender: isForeignBot, substituteTrigger, getThreadSender, getOpeningSnapshot, trustedCaller: threadTrustedCaller,
+    botSteerRequested,
+  })) return;
   let pendingTopicContinuity: Omit<TopicContinuityRecord, 'at'> | undefined;
   let announceFreshTopicSession = false;
   if (!workflowGate && effortSessionIsCurrent && !effortSessionIsCurrent()) return;
@@ -37603,6 +37668,7 @@ async function handleThreadReplyAdmittedInner(
   if (primaryCoordination && botSessionDirective.mode) {
     logger.info(`[${larkAppId}] topic ${anchor.substring(0, 12)}: @session ${botSessionDirective.mode} ignored in durable primary mode`);
   }
+  let continuityResume: { sessionId: string; finalize: () => Promise<void> } | undefined;
   if (scope === 'thread' && ctxChatId && !workflowHandoff && !ctx.completionProposalContinuation && !primaryCoordination) {
     const continuityLocale = localeForBot(larkAppId);
     const announceContinuity = (text: string) => sessionReply(anchor, text, 'text', larkAppId).catch(err => {
@@ -37659,10 +37725,18 @@ async function handleThreadReplyAdmittedInner(
         } else {
           const resumed = await resumeSession(previous.sessionId, activeSessions);
           if (resumed.ok) {
-            resumed.ds.session.continuity = { mode: 'resumed', previousSessionId: previous.sessionId, at: new Date().toISOString() };
-            sessionStore.updateSession(resumed.ds.session);
-            logger.info(`[${larkAppId}] topic ${anchor.substring(0, 12)}: resumed closed session ${previous.sessionId.substring(0, 8)} for incoming message`);
-            await announceContinuity(tr('daemon.topic_continuity.resumed', { id: previous.sessionId.substring(0, 8) }, continuityLocale));
+            // A resume can start a remote provider before the post-resume policy
+            // check. Defer every success side effect until that check passes so
+            // rejection can close exactly this restoration, never an older active ds.
+            continuityResume = {
+              sessionId: resumed.ds.session.sessionId,
+              finalize: async () => {
+                resumed.ds.session.continuity = { mode: 'resumed', previousSessionId: previous.sessionId, at: new Date().toISOString() };
+                sessionStore.updateSession(resumed.ds.session);
+                logger.info(`[${larkAppId}] topic ${anchor.substring(0, 12)}: resumed closed session ${previous.sessionId.substring(0, 8)} for incoming message`);
+                await announceContinuity(tr('daemon.topic_continuity.resumed', { id: previous.sessionId.substring(0, 8) }, continuityLocale));
+              },
+            };
           } else {
             pendingTopicContinuity = { mode: 'fresh-after-close', previousSessionId: previous.sessionId, reason: resumed.error };
             announceFreshTopicSession = true;
@@ -37676,13 +37750,32 @@ async function handleThreadReplyAdmittedInner(
     dsPre = activeSessions.get(runtimeSessionKey);
   }
 
+  const rejectPostContinuityAdmission = async (rejection: string): Promise<void> => {
+    if (continuityResume) {
+      const closeResult = await closeSessionHelper(continuityResume.sessionId);
+      if (!closeResult.ok) {
+        // Never continue into fresh/start after an unconfirmed rollback. The
+        // rejected lane remains isolated from this and subsequent inbound turns.
+        logger.error(`[${larkAppId}] failed to roll back rejected continuity resume ${continuityResume.sessionId}: ${closeResult.error}`);
+      }
+      continuityResume = undefined;
+    }
+    await rejectSubstituteAdmission(ctx, rejection);
+  };
+  const resumedBotReadOnlyRejection = validateBotReadOnlyAdmission(ctx, dsPre, substituteTrigger);
+  if (resumedBotReadOnlyRejection) { await rejectPostContinuityAdmission(resumedBotReadOnlyRejection); return; }
   if (dsPre?.session.substituteReadOnly) {
     const rejection = await validateCurrentReadOnlySessionTrust(dsPre, substituteTrigger);
-    if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
+    if (rejection) { await rejectPostContinuityAdmission(rejection); return; }
   }
   if (substituteTrigger && dsPre) {
     const rejection = validateExistingSubstituteSession(dsPre, substituteTrigger);
-    if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
+    if (rejection) { await rejectPostContinuityAdmission(rejection); return; }
+  }
+  if (continuityResume) {
+    const finalized = continuityResume;
+    continuityResume = undefined;
+    await finalized.finalize();
   }
 
   const ds = dsPre;
@@ -38434,6 +38527,7 @@ async function handleThreadReplyAdmittedInner(
       creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
         trustedCallerForTurn(larkAppId, senderOId, senderUId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId),
       substituteTrigger,
+      botReadOnly: ctx.botReadOnly,
     });
     if (ctx.personalSubstituteSessionLane) {
       session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -40479,6 +40573,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       replyRootId,
       runtimeRoutingAnchor: ctx.runtimeRoutingAnchor,
       senderIsBot: isForeignBotSender,
+      revalidateReadOnly: source => validateBotReadOnlyAdmission(ctx, source, substituteTrigger),
     });
     invocationDeps.submitEffortTask = async (ds, message, text) => {
       const committed = !!ctx.durablePrimaryDispatch && hasDurablePrimaryInputCommit(ds, message.messageId);
@@ -40636,6 +40731,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           commandContent: capPersonalBridgeExecutionText(ctx, commandContent),
           senderOpenId: senderOpenId,
           substitute: !!substituteTrigger, substituteTrigger,
+          botReadOnly: ctx.botReadOnly,
           personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
           substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
@@ -40837,6 +40933,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         const session = sessionStore.createSession(chatId, anchor, cmdContent.substring(0, 50), chatType, undefined, {
           source: cmd === '/adopt' ? 'external' : 'ordinary-feishu',
           ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
+          botReadOnly: ctx.botReadOnly,
           substituteTrigger,
           creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
             trustedCallerForTurn(larkAppId, senderOpenId, data?.sender?.sender_id?.union_id, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId),
@@ -44244,6 +44341,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           dispatchId: operation.dispatchId, chatId: operation.chatId, rootMessageId,
           title: operation.kickoff.payload.title, chatType: admission.chatType ?? 'group',
           workingDir: admission.workingDir, larkAppId: cfg.larkAppId,
+          sandbox: getBot(cfg.larkAppId).config.sandbox,
           requestedOverride: operation.requestedOverride,
           effectiveOverride: operation.effectiveOverride,
           createdAt: operation.createdAt,

@@ -103,14 +103,31 @@ describe('substitute-mode store', () => {
     });
   });
 
-  it.each(['opencode', 'codex'])('refuses to persist read-only mode for %s without hard enforcement', async cliId => {
-    writeConfig({ cliId });
+  it('persists Codex App read-only mode and rejects ordinary Codex or an unsupported CLI', async () => {
+    writeConfig({ cliId: 'codex-app' });
     const { registry, store } = await freshModules();
     registry.loadBotConfigs().forEach(c => registry.registerBot(c));
     const result = await store.updateBotSubstituteMode('app_default', {
       enabled: true, targets: [{ openId: 'ou_owner' }], readOnlyTools: true,
     });
-    expect(result).toEqual({ ok: false, reason: 'read_only_cli_unsupported' });
+    expect(result).toMatchObject({ ok: true });
+    expect(readConfig().substituteMode).toMatchObject({ readOnlyTools: true });
+
+    writeConfig({ cliId: 'codex' });
+    registry.__testOnly_resetBotRegistry();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const codexRejected = await store.updateBotSubstituteMode('app_default', {
+      enabled: true, targets: [{ openId: 'ou_owner' }], readOnlyTools: true,
+    });
+    expect(codexRejected).toEqual({ ok: false, reason: 'read_only_cli_unsupported' });
+
+    writeConfig({ cliId: 'opencode' });
+    registry.__testOnly_resetBotRegistry();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const rejected = await store.updateBotSubstituteMode('app_default', {
+      enabled: true, targets: [{ openId: 'ou_owner' }], readOnlyTools: true,
+    });
+    expect(rejected).toEqual({ ok: false, reason: 'read_only_cli_unsupported' });
     expect(readConfig()).not.toHaveProperty('substituteMode');
   });
 

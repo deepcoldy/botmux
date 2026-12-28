@@ -29061,6 +29061,11 @@ switch (command) {
   case 'hook': {
     // `botmux hook <cliId>` — hook 客户端，stdin 读 payload，stdout 写 directive
     const cliId = process.argv[3] ?? '';
+    if (cliId === 'bot-readonly-guard') {
+      // Hidden: default-deny Bot read-only-tools PreToolUse plugin guard.
+      const { runBotReadOnlyGuardHook } = await import('./skills/bot-read-only-guard.js');
+      runBotReadOnlyGuardHook(process.argv[4] === '1', process.argv[5] === '1');
+    }
     if (cliId === 'substitute-read-only-guard') {
       // Hidden: process-scoped PreToolUse local-path guard for AI substitutes.
       const { runSubstituteReadOnlyGuardHook } = await import('./skills/substitute-read-only-guard.js');

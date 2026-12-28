@@ -2304,7 +2304,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
       }
     },
     managedSideEffectEligible: bot => evaluateVcMeetingConsumerIsolation({
-      sandbox: bot.sandbox,
+      sandbox: bot.sandbox === 'readonly' ? false : bot.sandbox,
       platform: process.platform,
       backendType: resolvePairedSpawnBackendType(
         bot.cliId ?? config.daemon.cliId,
@@ -2315,7 +2315,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
     }).ok,
     sandboxIsolated: bot => {
       const decision = evaluateVcMeetingConsumerIsolation({
-        sandbox: bot.sandbox,
+        sandbox: bot.sandbox === 'readonly' ? false : bot.sandbox,
         platform: process.platform,
         backendType: resolvePairedSpawnBackendType(
           bot.cliId ?? config.daemon.cliId,

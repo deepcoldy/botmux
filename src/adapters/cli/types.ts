@@ -417,6 +417,8 @@ export interface CliAdapter {
     /** Dedicated substitute read-only session. Adapters that cannot hard-enforce
      * the policy reject it at admission; no adapter may silently ignore it. */
     substituteReadOnly?: boolean;
+    /** Frozen six-category manifest for a hard read-only session. */
+    readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;

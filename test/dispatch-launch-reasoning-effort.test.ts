@@ -121,7 +121,7 @@ describe('P1 — dispatchLaunchSpec.effective.reasoningEffort survives to spawn 
     const session = createDispatchLaunchSession({
       dispatchId: `dl_${'a'.repeat(32)}`,
       chatId: CHAT_ID, rootMessageId: ROOT_MESSAGE, title: 'run codex',
-      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP,
+      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP, sandbox: undefined,
       requestedOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' },
       effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' },
       createdAt: new Date().toISOString(),
@@ -143,7 +143,7 @@ describe('P1 — dispatchLaunchSpec.effective.reasoningEffort survives to spawn 
     const session = createDispatchLaunchSession({
       dispatchId: `dl_${'b'.repeat(32)}`,
       chatId: CHAT_ID, rootMessageId: ROOT_MESSAGE, title: 'run codex',
-      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP,
+      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP, sandbox: undefined,
       requestedOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' },
       effectiveOverride: { model: 'gpt-5.6-sol', reasoningEffort: 'high' },
       createdAt: new Date().toISOString(),
@@ -184,7 +184,7 @@ describe('P1 — dispatchLaunchSpec.effective.reasoningEffort survives to spawn 
     const session = createDispatchLaunchSession({
       dispatchId: `dl_${'c'.repeat(32)}`,
       chatId: CHAT_ID, rootMessageId: ROOT_MESSAGE, title: 'run codex',
-      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP,
+      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP, sandbox: undefined,
       requestedOverride: { model: 'gpt-6-luna', reasoningEffort: 'ultra' as any },
       effectiveOverride: { model: 'gpt-6-luna', reasoningEffort: 'ultra' as any },
       createdAt: new Date().toISOString(),
@@ -201,7 +201,7 @@ describe('P1 — dispatchLaunchSpec.effective.reasoningEffort survives to spawn 
     const agySession = createDispatchLaunchSession({
       dispatchId: `dl_${'d'.repeat(32)}`,
       chatId: CHAT_ID, rootMessageId: ROOT_MESSAGE, title: 'run agy',
-      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP,
+      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP, sandbox: undefined,
       requestedOverride: { model: 'gemini-4-neon-xhigh' },
       effectiveOverride: { model: 'gemini-4-neon-xhigh' },
       createdAt: new Date().toISOString(),
@@ -216,7 +216,7 @@ describe('P1 — dispatchLaunchSpec.effective.reasoningEffort survives to spawn 
     const haikuSession = createDispatchLaunchSession({
       dispatchId: `dl_${'e'.repeat(32)}`,
       chatId: CHAT_ID, rootMessageId: ROOT_MESSAGE, title: 'run claude haiku',
-      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP,
+      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP, sandbox: undefined,
       requestedOverride: { model: 'haiku' },
       effectiveOverride: { model: 'haiku' },
       createdAt: new Date().toISOString(),
@@ -234,7 +234,7 @@ describe('P1 — dispatchLaunchSpec.effective.reasoningEffort survives to spawn 
     const codexSession = createDispatchLaunchSession({
       dispatchId: `dl_${'f'.repeat(32)}`,
       chatId: CHAT_ID, rootMessageId: ROOT_MESSAGE, title: 'codex model-only',
-      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP,
+      chatType: 'group', workingDir: dir, larkAppId: TARGET_APP, sandbox: undefined,
       requestedOverride: { model: 'gpt-5.6-sol' },
       effectiveOverride: { model: 'gpt-5.6-sol' },
       createdAt: new Date().toISOString(),
