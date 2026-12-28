@@ -266,6 +266,157 @@ describe('撤回原子化与 tombstone 单调性', () => {
     });
   });
 
+  it('空占位 tombstone 允许 deleted 历史完整回填一次，之后重复删除与活消息重放仍被终态拦住', () => {
+    const messageId = 'om_ghost_backfill';
+    const ghost = markGroupContextMessageDeleted(APP, CHAT, messageId, { deletedAt: 1000 });
+
+    const liveBefore = upsertGroupContextMessage(APP, msg({
+      messageId, text: 'live replay before backfill', createTime: 4000, updateTime: 9000,
+    }));
+    expect(liveBefore).toEqual({ seq: ghost.seq, revision: 0, inserted: false });
+
+    // senderName 可以原地补全，但单独出现不构成真实正文，也不改变后续占位回填资格。
+    const nameOnly = upsertGroupContextMessage(APP, msg({
+      messageId, senderId: '', senderType: 'unknown', senderName: 'Name Only', msgType: 'unknown',
+      text: '', createTime: 1000, deleted: true, deletedAt: 1500,
+    }));
+    expect(nameOnly).toEqual({ seq: ghost.seq, revision: 0, inserted: false });
+    expect(getGroupContextMessage(APP, CHAT, messageId)).toMatchObject({
+      revision: 0, senderId: '', senderName: 'Name Only', text: '', deleted: true,
+    });
+
+    const deletedHistory = msg({
+      messageId,
+      senderId: 'ou_real_sender',
+      senderName: 'Real Sender',
+      text: '@Real hello',
+      rawText: '@_user_1 hello',
+      createTime: 4000,
+      deleted: true,
+      deletedAt: 2000,
+      rootId: 'om_real_root',
+      threadId: 'omt_real_thread',
+      parentId: 'om_real_parent',
+      conversationScope: 'thread',
+      resourceRefs: [{ type: 'image', key: 'img_real', name: 'real.png' }],
+      mentions: [{ key: '@_user_1', name: 'Real', openId: 'ou_real_mentioned' }],
+    });
+    const backfilled = upsertGroupContextMessage(APP, deletedHistory);
+    expect(backfilled).toEqual({ seq: ghost.seq + 1, revision: 1, inserted: true });
+    expect(getGroupContextMessage(APP, CHAT, messageId)).toMatchObject({
+      seq: backfilled.seq,
+      revision: 1,
+      isLatest: true,
+      deleted: true,
+      deletedAt: 2000,
+      text: '@Real hello',
+      rawText: '@_user_1 hello',
+      senderId: 'ou_real_sender',
+      senderName: 'Real Sender',
+      createTime: 4000,
+      rootId: 'om_real_root',
+      threadId: 'omt_real_thread',
+      parentId: 'om_real_parent',
+      conversationScope: 'thread',
+      resourceRefs: [{ type: 'image', key: 'img_real', name: 'real.png' }],
+      mentions: [{ key: '@_user_1', name: 'Real', openId: 'ou_real_mentioned' }],
+    });
+    expect(getGroupContextHead(APP, CHAT).count).toBe(2);
+
+    // 填充后已是真实 tombstone：重复 history、第二次 recall、活消息重放均不得再派生 revision。
+    expect(upsertGroupContextMessage(APP, deletedHistory)).toEqual({
+      seq: backfilled.seq, revision: 1, inserted: false,
+    });
+    expect(markGroupContextMessageDeleted(APP, CHAT, messageId, { deletedAt: 3000 })).toEqual({
+      seq: backfilled.seq, revision: 1, inserted: false,
+    });
+    expect(upsertGroupContextMessage(APP, msg({
+      messageId, text: 'live replay after backfill', createTime: 4000, updateTime: 9999,
+    }))).toEqual({ seq: backfilled.seq, revision: 1, inserted: false });
+    expect(getGroupContextMessage(APP, CHAT, messageId)).toMatchObject({
+      seq: backfilled.seq, revision: 1, text: '@Real hello', deleted: true,
+    });
+    expect(getGroupContextHead(APP, CHAT).count).toBe(2);
+  });
+
+  it.each([
+    ['senderId', { senderId: 'ou_only_sender' }],
+    ['text', { text: 'only real body' }],
+    ['resourceRefs', { resourceRefs: [{ type: 'image', key: 'img_only' }] }],
+    ['mentions', { mentions: [{ key: '@_user_1', name: 'Only Mention', openId: 'ou_only_mention' }] }],
+  ] as Array<[string, Partial<GroupContextMessageInput>]>)('空占位按 %s 识别真实 deleted 内容，追加一次后即保持终态', (_field, patch) => {
+    const messageId = `om_placeholder_${_field}`;
+    const ghost = markGroupContextMessageDeleted(APP, CHAT, messageId, { deletedAt: 1000 });
+    const deletedHistory = msg({
+      messageId,
+      senderId: '',
+      senderType: 'unknown',
+      msgType: 'unknown',
+      text: '',
+      createTime: 5000,
+      deleted: true,
+      deletedAt: 6000,
+      resourceRefs: [],
+      mentions: undefined,
+      ...patch,
+    });
+
+    // senderId-only 与空占位的 content_hash 相同，也必须追加，不能被同 hash 去重挡住。
+    expect(upsertGroupContextMessage(APP, deletedHistory)).toEqual({
+      seq: ghost.seq + 1, revision: 1, inserted: true,
+    });
+    expect(upsertGroupContextMessage(APP, deletedHistory)).toEqual({
+      seq: ghost.seq + 1, revision: 1, inserted: false,
+    });
+    expect(getGroupContextHead(APP, CHAT).count).toBe(2);
+  });
+
+  it('真实空内容活消息撤回后不是占位，deleted 历史不得再派生 revision', () => {
+    const messageId = 'om_real_empty_tombstone';
+    const live = upsertGroupContextMessage(APP, msg({
+      messageId, senderId: '', senderType: 'unknown', msgType: 'unknown', text: '',
+      createTime: 4000, resourceRefs: [], mentions: undefined,
+    }));
+    const tombstone = markGroupContextMessageDeleted(APP, CHAT, messageId, { deletedAt: 10_000 });
+    expect(tombstone).toEqual({ seq: live.seq + 1, revision: 1, inserted: true });
+
+    expect(upsertGroupContextMessage(APP, msg({
+      messageId, senderId: 'ou_late_sender', text: 'late deleted history',
+      createTime: 4000, deleted: true,
+    }))).toEqual({ seq: tombstone.seq, revision: 1, inserted: false });
+    expect(getGroupContextHead(APP, CHAT).count).toBe(2);
+    expect(getGroupContextMessage(APP, CHAT, messageId)).toMatchObject({
+      seq: tombstone.seq, revision: 1, senderId: '', text: '', deleted: true,
+    });
+  });
+
+  it('生产形状 deleted 历史继承占位撤回时间，自动淘汰保留真实 tombstone 且重开后不重复回填', () => {
+    const messageId = 'om_ghost_backfill_prune';
+    const ghost = markGroupContextMessageDeleted(APP, CHAT, messageId, { deletedAt: 10_000 });
+    // group-context-runtime 的 history 调用不传 deletedAt，且原消息 createTime 早于 recall。
+    const deletedHistory = msg({
+      messageId, text: 'real recalled body', createTime: 5000, deleted: true,
+    });
+    const backfilled = upsertGroupContextMessage(APP, deletedHistory, { maxRows: 1, now: 10_000 });
+
+    expect(backfilled).toEqual({ seq: ghost.seq + 1, revision: 1, inserted: true });
+    expect(getGroupContextHead(APP, CHAT)).toMatchObject({
+      headSeq: backfilled.seq, count: 1, prunedThroughSeq: ghost.seq, prunedCount: 1,
+    });
+    expect(listGroupContextMessages(APP, CHAT).messages).toHaveLength(1);
+    expect(getGroupContextMessage(APP, CHAT, messageId)).toMatchObject({
+      seq: backfilled.seq, revision: 1, text: 'real recalled body', deleted: true, deletedAt: 10_000,
+    });
+
+    _resetGroupContextStoreForTest();
+    expect(upsertGroupContextMessage(APP, deletedHistory, { maxRows: 1, now: 10_000 })).toEqual({
+      seq: backfilled.seq, revision: 1, inserted: false,
+    });
+    expect(getGroupContextHead(APP, CHAT)).toMatchObject({
+      headSeq: backfilled.seq, count: 1, prunedThroughSeq: ghost.seq, prunedCount: 1,
+    });
+  });
+
   it('撤回后回灌带更大 updateTime 的活消息，保留 senderName 补全但绝不向 tombstone 写入 updateTime 或路由/投影字段', () => {
     upsertGroupContextMessage(APP, msg({ messageId: 'om_tomb', text: 'bye', updateTime: 100 }));
     const t = markGroupContextMessageDeleted(APP, CHAT, 'om_tomb', { deletedAt: 500 });

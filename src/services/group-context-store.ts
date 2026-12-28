@@ -783,14 +783,28 @@ export function upsertGroupContextMessage(
     const incomingVersion = normalizeVersion(message.updateTime);
     const prevVersion = prev ? normalizeVersion(prev.update_time) : undefined;
     // 版本新旧只约束「正文」。撤回（deleted=true）压过任何正文版本：撤回事件本身不带编辑时间，
-    // 若此时另一 writer 刚写入更新的正文，按版本拒绝就会把撤回弄丢。tombstone 一旦写入即终态。
+    // 若此时另一 writer 刚写入更新的正文，按版本拒绝就会把撤回弄丢。真实 tombstone 一旦写入即终态；
+    // 未见原消息的空占位仅允许后续 deleted 历史追加一次真实内容。
     const staleVersion = !message.deleted
       && incomingVersion !== undefined && prevVersion !== undefined && incomingVersion < prevVersion;
     // 同一平台版本（create_time 与 update_time 都相同）、附件与删除状态相同，正文只差
     // `@名字` 的呈现形式（实时事件把 @_user_N 解析成 @名字，history 回读则整个丢掉）——
     // 这是同一条消息的两种表示，不是用户编辑；真实编辑必然带新的 update_time。
     const prevMentions = parseMentions(prev?.mentions);
-    const prevResourceRefsJson = prev ? JSON.stringify(parseResourceRefs(prev.resource_refs)) : '[]';
+    const prevResourceRefs = prev ? parseResourceRefs(prev.resource_refs) : [];
+    const prevResourceRefsJson = JSON.stringify(prevResourceRefs);
+    // 空占位只证明「撤回曾到达」，不证明正文为空。senderName 的单独补全不改变占位身份；
+    // 仅 rev0 可能是未见原消息的占位：真实空内容活消息 recall 后的 rev1 仍是终态。
+    // deleted 历史只要携带 senderId/text/refs/mentions 任一项真实内容，就走正常 insert 追加一次。
+    // 必须绕过整个去重分支：仅 senderId 有内容时 content_hash 可能与空占位完全相同。
+    const backfillPlaceholderTombstone = !!prev && prevDeleted
+      && Number(prev.revision) === 0
+      && String(prev.sender_id ?? '') === ''
+      && String(prev.text ?? '') === ''
+      && prevResourceRefs.length === 0
+      && !prevMentions?.length
+      && message.deleted === true
+      && (Boolean(message.senderId) || text.length > 0 || sanitizedResourceRefs.length > 0 || Boolean(sanitizedMentions?.length));
     const representationalDuplicate = !!prev && !message.deleted && !prevDeleted
       && prev.content_hash !== hash
       && prev.msg_type === msgType
@@ -800,10 +814,10 @@ export function upsertGroupContextMessage(
       && groupContextRepresentationsMatch(
         { msgType: String(prev.msg_type), text: String(prev.text ?? ''), mentions: prevMentions, ...(typeof prev.raw_text === 'string' ? { rawText: prev.raw_text } : {}) },
         { msgType, text, mentions: sanitizedMentions, ...(rawText !== undefined ? { rawText } : {}) });
-    if (prev && (prev.content_hash === hash || representationalDuplicate || prevDeleted || staleVersion)) {
+    if (prev && !backfillPlaceholderTombstone && (prev.content_hash === hash || representationalDuplicate || prevDeleted || staleVersion)) {
       // 三种情况都不分配新 seq：
       //  a) 同正文重复（飞书重推 / history 回填与实时事件重叠）；
-      //  b) 已有 tombstone（无论后续事件 deleted 为 true 还是 false，撤回皆为终态，永不复活或派生冗余 revision）；
+      //  b) 已有 tombstone（空占位收到带真实内容的 deleted 历史时除外），撤回终态不被复活或派生冗余 revision；
       //  c) 双方都带平台 update_time 且来的这条更旧（乱序编辑 / 过期回填）——拒绝回退正文。
       //     任一方没有版本号就无法消歧，不走这里，按到达顺序追加（不伪造版本）。
       // 但 history 回填可能带来实时事件缺的元数据（senderName、root/thread/parent），
@@ -835,6 +849,11 @@ export function upsertGroupContextMessage(
       return { seq: Number(prev.seq), revision: Number(prev.revision), inserted: false };
     }
     const revision = prev ? Number(prev.revision) + 1 : 0;
+    // history 通常不带 recallTime。占位回填必须继承已观察到的撤回时间，否则较旧 createTime 会让
+    // 容量淘汰先删真实 tombstone、独留可再次回填的空占位；相同有效时间下 seq 顺序会先淘汰旧占位。
+    const persistedDeletedAt = deletedAt ?? (backfillPlaceholderTombstone
+      ? normalizeOptionalNonNegativeInt(prev?.deleted_at)
+      : undefined);
     const res = db.prepare(`
       INSERT INTO messages (
         chat_id, message_id, revision, root_id, thread_id, parent_id, conversation_scope,
@@ -851,7 +870,7 @@ export function upsertGroupContextMessage(
       normalizeCardContentVersion(message.cardContentVersion) ?? null,
       message.cardContentVersion === 1 ? normalizeVersion(message.cardObservedAt) ?? null : null,
       serializedResourceRefs, serializeMentions(sanitizedMentions), rawText ?? null, message.sourceAppId ?? larkAppId,
-      message.deleted ? 1 : 0, deletedAt ?? null, hash, now,
+      message.deleted ? 1 : 0, persistedDeletedAt ?? null, hash, now,
     );
     db.exec('COMMIT;');
     const seq = Number(res.lastInsertRowid);
