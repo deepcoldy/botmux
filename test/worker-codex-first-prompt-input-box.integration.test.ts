@@ -296,17 +296,15 @@ describe('Codex first-prompt input-box readiness', () => {
 
   concurrentBatch('batch 3: provisional frame and opening draft hold', () => {
     it.skipIf(!tmuxAvailable).concurrent('holds the first message through the provisional startup frame, delivers it once, then drains the follow-up', async () => {
-      // Re-paint the provisional frame until the pipe has surely attached, then
-      // keep it long enough for the prompt-idle edge (2s quiet) to fire on it.
       const steps = [0, 150, 350, 600].map(atMs => ({ atMs, frame: PROVISIONAL }));
-      steps.push({ atMs: 3_800, frame: READY });
-      await withWorker({ steps, init: { queuedActivationToken: 'qa-token-1' } }, async h => {
-        await h.waitFor(() => h.pastesWhenDrawn(steps.length - 1) !== undefined, 30_000);
-        expect(h.pastesWhenDrawn(steps.length - 1), h.logs()).toBe(0);
-        expect(h.logs()).toContain('input box is not ready yet');
+      await withWorker({ steps, onSignal: [READY], init: { queuedActivationToken: 'qa-token-1' } }, async h => {
+        await h.waitFor(() => h.pastesWhenDrawn(steps.length - 1) !== undefined && h.logs().includes('input box is not ready yet'), 30_000);
+        expect(activationAcked(h.messages, 'qa-token-1')).toBe(false);
         expect(h.messages.filter(m => m.type === 'user_notify'), h.logs()).toEqual([]);
+        h.signal();
         // The daemon buffers follow-ups until the opening's activation ACK.
         await h.waitFor(() => activationAcked(h.messages, 'qa-token-1'), 10_000);
+        expect(h.pastesWhenDrawn('signal-1'), h.logs()).toBe(0);
         expect(pasted(h.input(), 'first-prompt')).toBe(1);
         h.send({ type: 'message', content: 'follow-up', turnId: 'om_second' });
         await h.waitFor(() => committed(h.messages, 'om_first') && committed(h.messages, 'om_second'));
