@@ -22,10 +22,12 @@ import {
   assertDurableConfigMutationAllowed,
   runDurableConfigMutation,
 } from './durable-config-mutation.js';
+import { resolveDurableConfigMutationPath } from '../utils/durable-config-path.js';
 export { botConfigInvariantError } from './bot-config-invariants.js';
 export type { BotConfigInvariantError } from './bot-config-invariants.js';
 
 export async function readRawConfig(path: string): Promise<any[]> {
+  path = resolveDurableConfigMutationPath(path);
   const raw = JSON.parse(await fsp.readFile(path, 'utf-8'));
   if (!Array.isArray(raw)) throw new Error(`Config file is not a JSON array: ${path}`);
   return raw;
@@ -57,6 +59,7 @@ export async function writeRawConfigAtomic(
   onCommitSync?: (commit: () => void) => void,
 ): Promise<void> {
   assertDurableConfigMutationAllowed('bots');
+  path = resolveDurableConfigMutationPath(path);
   let previous: any[] = [];
   try { previous = await readRawConfig(path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   assertCodexInstanceConfigWrite(previous, raw);
@@ -132,7 +135,7 @@ function publishReplyCardRecapCommit(previousRaw: any[], nextRaw: any[], larkApp
 export function requireConfigPath(): string {
   const p = getLoadedConfigPath();
   if (!p) throw new Error('Bot config path unknown — cannot persist config changes');
-  return p;
+  return resolveDurableConfigMutationPath(p);
 }
 
 /**
@@ -161,8 +164,8 @@ export async function rmwBotEntry<T>(
   return runDurableConfigMutation({
     scope: 'bots',
     path,
-    mutation: () => withFileLock(path, async () => {
-      const raw = await readRawConfig(path);
+    mutation: boundPath => withFileLock(boundPath, async () => {
+      const raw = await readRawConfig(boundPath);
       const idx = findEntryIndex(raw, larkAppId);
       if (idx < 0) return { ok: false as const, reason: 'bot_not_in_config' };
       // mutate() edits `raw` in place; keep the on-disk generation for the
@@ -187,7 +190,7 @@ export async function rmwBotEntry<T>(
       const persist = async () => {
         const parseError = changedEntryParseError();
         if (parseError) return { ok: false as const, reason: parseError };
-        await writeRawConfigAtomic(path, raw, async () => {
+        await writeRawConfigAtomic(boundPath, raw, async () => {
           // Preserve the pre-existing live-revocation order while keeping both
           // post-rename effects inside the managed-directory reservation.
           publishReplyCardRecapCommit(previousRaw, raw, larkAppId);

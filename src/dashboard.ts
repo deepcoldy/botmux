@@ -2286,7 +2286,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
     updateCatalog: input => runDurableConfigMutation({
       scope: 'global',
       path: globalConfigPath(),
-      mutation: async () => updateVcMeetingSharedConsumerCatalog(input),
+      mutation: async _boundPath => updateVcMeetingSharedConsumerCatalog(input),
     }),
     loadBotConfigs,
     effectiveDefaultWorkingDir,
@@ -2671,9 +2671,9 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
     await runDurableConfigMutation({
       scope: 'bots',
       path,
-      mutation: async () => {
-        await withFileLock(path, async () => {
-          const raw = await readRawConfig(path);
+      mutation: async boundPath => {
+        await withFileLock(boundPath, async () => {
+          const raw = await readRawConfig(boundPath);
           const idx = findEntryIndex(raw, targetAppId);
           if (idx < 0) throw new Error('bot_not_in_config');
           const entry = raw[idx] as Record<string, unknown>;
@@ -2683,7 +2683,7 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
           compactVcMeetingAgentEntry(entry, next);
           // 落盘前整份校验，和 daemon bootstrap 保持对称，避免 Dashboard 写出非法 registry。
           parseBotConfigsFromText(JSON.stringify(raw));
-          await writeRawConfigAtomic(path, raw);
+          await writeRawConfigAtomic(boundPath, raw);
           changed = true;
         });
       },
@@ -2902,7 +2902,7 @@ const botOnboarding = new BotOnboardingManager({
   runBotsMutation: mutation => runDurableConfigMutation({
     scope: 'bots',
     path: BOTS_JSON_PATH,
-    mutation: async () => mutation(),
+    mutation: async _boundPath => mutation(),
   }),
 });
 
@@ -2944,7 +2944,7 @@ settingsWriteApplierDeps.validatePersonalSubstitutePlatform = config =>
 settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutation({
   scope: 'global',
   path: globalConfigPath(),
-  mutation: async () => {
+  mutation: async _boundPath => {
     invalidateGlobalConfigCache();
     return mutation();
   },
@@ -3787,7 +3787,7 @@ async function writeDashboardPluginPin(pluginId: string, pinned: boolean): Promi
   await runDurableConfigMutation({
     scope: 'global',
     path: globalConfigPath(),
-    mutation: async () => {
+    mutation: async _boundPath => {
       invalidateGlobalConfigCache();
       const current = normalizePluginIdList(readGlobalConfig().dashboard?.pinnedPlugins) ?? [];
       const next = pinned ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
@@ -3897,7 +3897,7 @@ async function writeGlobalPluginBinding(pluginId: string, enabled: boolean): Pro
   await runDurableConfigMutation({
     scope: 'global',
     path: globalConfigPath(),
-    mutation: async () => {
+    mutation: async _boundPath => {
       invalidateGlobalConfigCache();
       // Compose from the latest on-disk plugins list inside the global lock so
       // two concurrent enable/disable toggles cannot overwrite each other's id
@@ -3931,8 +3931,8 @@ async function writeBotPluginBinding(pluginId: string, larkAppId: string, enable
   return runDurableConfigMutation({
     scope: 'bots',
     path,
-    mutation: () => withFileLock(path, async () => {
-      const raw = await readRawConfig(path);
+    mutation: boundPath => withFileLock(boundPath, async () => {
+      const raw = await readRawConfig(boundPath);
       const index = findEntryIndex(raw, larkAppId);
       if (index < 0) return false;
       const entry = raw[index];
@@ -3946,7 +3946,7 @@ async function writeBotPluginBinding(pluginId: string, larkAppId: string, enable
       const next = updateBotPluginOverride(current, pluginId, enabled);
       if (next.length > 0) entry.plugins = next;
       else delete entry.plugins;
-      await writeRawConfigAtomic(path, raw);
+      await writeRawConfigAtomic(boundPath, raw);
       return true;
     }),
   });
@@ -6669,7 +6669,7 @@ const server = createServer(async (req, res) => {
         deps.writeGlobal = async (personal, expectedCurrent) => {
           await runDurableConfigMutation({
             scope: 'global', path: globalConfigPath(),
-            mutation: async () => {
+            mutation: async _boundPath => {
               invalidateGlobalConfigCache();
               const { writePersonalSubstituteMigrationConfig } = await import('./global-config.js');
               writePersonalSubstituteMigrationConfig(personal, { current: expectedCurrent });
@@ -7608,7 +7608,7 @@ const server = createServer(async (req, res) => {
       await runDurableConfigMutation({
         scope: 'global',
         path: globalConfigPath(),
-        mutation: async () => {
+        mutation: async _boundPath => {
           invalidateGlobalConfigCache();
           // Merge the patch over the latest on-disk skills block inside the
           // global lock; concurrent updates to trustProjectSkills/delivery

@@ -362,6 +362,7 @@ import {
   groupContextSettingsStorePath,
   installGroupContextSettingsReadSnapshot,
   readGroupContextSettingsDocument,
+  readGroupContextSettingsDocumentWithProof,
   type GroupContextSettingsRegistry,
 } from './services/group-context-settings-store.js';
 import {
@@ -43004,7 +43005,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         apply: async () => {
           switch (scope) {
             case 'bots': {
-              const latest = reloadExactDaemonBotConfig(idx, cfg.larkAppId, loadBotConfigAtIndex);
+              let appliedFileSha256 = '';
+              const latest = reloadExactDaemonBotConfig(idx, cfg.larkAppId, index =>
+                loadBotConfigAtIndex(index, raw => {
+                  appliedFileSha256 = createHash('sha256').update(raw).digest('hex');
+                }));
               const changed = hotReloadBotConfigSnapshot(cfg.larkAppId, latest);
               if (changed.changedKeys.includes('steward') || changed.changedKeys.includes('cliId') || changed.changedKeys.includes('cliConfigDir')) {
                 syncStewardBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
@@ -43037,7 +43042,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
               logger.info(
                 `[durable-config:${cfg.larkAppId}] applied bots generation; changed=${changed.changedKeys.join(',') || '(none)'}`,
               );
-              break;
+              if (!appliedFileSha256) throw new Error('durable_config_bot_apply_proof_missing');
+              return { fileSha256: appliedFileSha256 };
             }
             case 'global': {
               const previous = appliedGlobalConfig;
@@ -43049,19 +43055,21 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   && next.dashboard?.crossPrincipalInterruption !== true) {
                 cancelAllCrossPrincipalInterruptionsForFeatureDisable();
               }
-              break;
+              const fileSha256 = globalController.readDocumentFileSha256();
+              if (!fileSha256) throw new Error('durable_config_global_apply_proof_missing');
+              return { fileSha256 };
             }
             case 'group-context': {
               const observedGeneration = groupContextGeneration;
               const loaded = await readRequiredConfigWithBudget(
-                () => readGroupContextSettingsDocument(path),
+                () => readGroupContextSettingsDocumentWithProof(path),
                 DEFAULT_CONFIG_SNAPSHOT_PRIME_BUDGET_MS,
               );
               if (groupContextGeneration === observedGeneration) {
                 groupContextGeneration += 1;
-                groupContextRegistry = loaded;
+                groupContextRegistry = loaded.document;
               }
-              break;
+              return { fileSha256: loaded.fileSha256 };
             }
             default: {
               const unsupported: never = scope;
@@ -43293,7 +43301,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   void runDurableConfigMutation({
     scope: 'global',
     path: globalConfigPath(),
-    mutation: () => migrateOverloadAlertAtStartup(
+    mutation: _boundPath => migrateOverloadAlertAtStartup(
       botConfigs.map(b => ({ larkAppId: b.larkAppId, apiOnly: b.apiOnly })),
     ),
   }).catch(error => logger.warn(

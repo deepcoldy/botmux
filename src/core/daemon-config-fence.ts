@@ -89,6 +89,8 @@ export interface DaemonGlobalConfigSnapshotController {
     publish: (raw: Record<string, unknown>) => void;
   };
   applyReload(path: string): Promise<GlobalConfig>;
+  /** Hash of the exact text backing the currently published document. */
+  readDocumentFileSha256(): string | undefined;
   onWatcherStatus(status: { state: string }): void;
 }
 
@@ -99,7 +101,7 @@ export interface DaemonGlobalConfigSnapshotController {
  * `lastGoodAt` whenever the CAS watcher confirms `in_sync`.
  */
 export function createDaemonGlobalConfigSnapshotController(input: {
-  readDocument: (path: string) => Promise<{ raw: Record<string, unknown>; config: GlobalConfig }>;
+  readDocument: (path: string) => Promise<{ raw: Record<string, unknown>; config: GlobalConfig; fileSha256: string }>;
   primeBudgetMs?: number;
   now?: () => number;
   onStartupError?: (error: unknown) => void;
@@ -108,7 +110,11 @@ export function createDaemonGlobalConfigSnapshotController(input: {
   const now = input.now ?? Date.now;
   const primeBudgetMs = input.primeBudgetMs ?? DEFAULT_CONFIG_SNAPSHOT_PRIME_BUDGET_MS;
   let generation = 0;
-  let document = { raw: {} as Record<string, unknown>, config: normalizeGlobalConfig({}) };
+  let document: {
+    raw: Record<string, unknown>;
+    config: GlobalConfig;
+    fileSha256?: string;
+  } = { raw: {}, config: normalizeGlobalConfig({}) };
   let freshness: ConfigSnapshotFreshness = { state: 'uninitialized' };
 
   return {
@@ -158,10 +164,11 @@ export function createDaemonGlobalConfigSnapshotController(input: {
       readRaw: () => document.raw,
       publish: raw => {
         generation += 1;
-        document = { raw, config: normalizeGlobalConfig(raw) };
+        document = { raw, config: normalizeGlobalConfig(raw), fileSha256: undefined };
         freshness = { state: 'ready', lastGoodAt: now() };
       },
     },
+    readDocumentFileSha256: () => document.fileSha256,
     async applyReload(path: string): Promise<GlobalConfig> {
       const observedGeneration = generation;
       const loaded = await readRequiredConfigWithBudget(

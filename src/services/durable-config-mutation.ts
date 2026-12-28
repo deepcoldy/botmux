@@ -98,13 +98,14 @@ export function rebindAndReconcileDurableConfig(input: {
 export async function runDurableConfigMutation<T>(input: {
   scope: DurableConfigScope;
   path: string;
-  mutation: () => Promise<T>;
+  mutation: (boundPath: string) => Promise<T>;
 }): Promise<T> {
+  if (input.mutation.length < 1) throw new Error('durable_config_mutation_path_required');
   if (!coordinator) {
     if (process.env.BOTMUX_COORDINATION_MODE?.trim() === 'primary') {
       throw new Error('durable_config_coordinator_unavailable');
     }
-    return input.mutation();
+    return input.mutation(input.path);
   }
   const actor = activeActor.getStore();
   return activeScope.run(input.scope, () => coordinator!.run({ ...input, actor }));

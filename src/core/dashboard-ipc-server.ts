@@ -1374,6 +1374,7 @@ function durableConfigPath(scope: DurableConfigScope): string {
 
 function durableConfigErrorStatus(error: string): number {
   if (error === 'durable_config_coordinator_unavailable') return 503;
+  if (error === 'durable_config_read_capacity') return 429;
   if (error.startsWith('durable config ')) return 400;
   if (error.includes('_mismatch') || error.includes('_content_drift') || error.includes('_not_drifted')
       || error.includes('_uninitialized') || error.includes('_requires_committed_v2')

@@ -106,6 +106,9 @@ function assertBundleInputsAllowed(metafile) {
   // module means adding it to this set on purpose — that review is the point.
   const allowedSourceInputs = new Set([
     'src/utils/canonical-input-hash.ts',
+    // leaf: only node:async_hooks + node:path (durable config path binding);
+    // pulled in via global-config/atomic-write and carries no daemon/Lark/session/worker code.
+    'src/utils/durable-config-path.ts',
     'src/utils/proc-stat.ts',        // leaf: no imports (pure /proc/<pid>/stat parsing)
     'src/utils/process-alive.ts',    // leaf: no imports (kill(pid, 0) predicates)
     'src/utils/file-lock.ts',
