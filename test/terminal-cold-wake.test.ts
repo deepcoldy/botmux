@@ -17,6 +17,9 @@
  * Run:  bun run vitest run --project unit test/terminal-cold-wake.test.ts
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import type { SessionProbe } from '../src/adapters/backend/types.js';
 import type { DaemonSession } from '../src/core/types.js';
@@ -67,7 +70,7 @@ vi.mock('../src/core/worker-pool.js', async (importOriginal) => ({
   }),
 }));
 
-const { ensureTerminalWorkerPort } = await import('../src/core/session-manager.js');
+const { ensureTerminalWorkerPort, terminalWakeMissingWorkingDir, terminalWakeRecoveryStatus } = await import('../src/core/session-manager.js');
 
 function makeDs(overrides: Partial<DaemonSession> = {}): DaemonSession {
   return {
@@ -89,6 +92,35 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('terminalWakeMissingWorkingDir — fresh recovery check', () => {
+  it('observes a worktree being removed without changing the session or directory', () => {
+    const root = mkdtempSync(join(tmpdir(), 'terminal-recovery-check-'));
+    const worktree = join(root, 'worktree');
+    mkdirSync(worktree);
+    const ds = makeDs({ workingDir: worktree });
+    try {
+      expect(terminalWakeMissingWorkingDir(ds)).toBeUndefined();
+      expect(terminalWakeRecoveryStatus(ds)).toBe('recoverable');
+      rmSync(worktree, { recursive: true });
+      expect(terminalWakeMissingWorkingDir(ds)).toBe(worktree);
+      expect(terminalWakeRecoveryStatus(ds)).toBe('missing-working-dir');
+      expect(ds.workingDir).toBe(worktree);
+      expect(ds.session.workingDir).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed for an explicit recovery check when directory resolution throws', () => {
+    const ds = makeDs();
+    Object.defineProperty(ds, 'workingDir', { get: () => { throw new Error('directory lookup failed'); } });
+    expect(terminalWakeRecoveryStatus(ds)).toBe('unavailable');
+    // Keep the legacy passive-wake gate fail-open; only the new page/POST
+    // contract converts this ignorance into a non-actionable status.
+    expect(terminalWakeMissingWorkingDir(ds)).toBeUndefined();
+  });
 });
 
 describe('ensureTerminalWorkerPort — pane probe', () => {

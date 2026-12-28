@@ -6451,10 +6451,15 @@ export function __resetTerminalMissingDirThrottleForTest(): void {
  * its own fork-time directory check already ran. Exported so the predicate is
  * testable on both runners without mocking the worker pool.
  */
-export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undefined {
+type TerminalWakeDirectoryInspection =
+  | { status: 'recoverable' }
+  | { status: 'missing-working-dir'; dir: string }
+  | { status: 'unavailable' };
+
+function inspectTerminalWakeWorkingDir(ds: DaemonSession): TerminalWakeDirectoryInspection {
   // Mirror the production live-worker predicate used by the fork path
   // (`!killed && connected !== false`); a disconnected worker is not serving.
-  if (ds.worker && !ds.worker.killed && ds.worker.connected !== false) return undefined;
+  if (ds.worker && !ds.worker.killed && ds.worker.connected !== false) return { status: 'recoverable' };
   let dir: string | undefined;
   try {
     dir = getSessionWorkingDir(ds);
@@ -6462,13 +6467,23 @@ export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undef
       dir = resolveColdDefault(ds, getSessionWorkingDir) ?? dir;
     }
   } catch {
-    // Resolution failure (e.g. bot deregistered mid-shutdown) is ignorance, not
-    // a missing directory: fail open to the pre-gate wake path, which has its
-    // own guards and error collapse. Never turn a passive poll into a new error.
-    return undefined;
+    return { status: 'unavailable' };
   }
-  if (dir && !existsSync(dir)) return dir;
-  return undefined;
+  if (dir && !existsSync(dir)) return { status: 'missing-working-dir', dir };
+  return { status: 'recoverable' };
+}
+
+export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undefined {
+  const inspected = inspectTerminalWakeWorkingDir(ds);
+  // The legacy passive-wake gate deliberately fails open on resolution errors;
+  // its caller retains the fork path's own guards and error collapse.
+  return inspected.status === 'missing-working-dir' ? inspected.dir : undefined;
+}
+
+/** Rendering and explicit wake need a stronger contract than the legacy passive
+ * probe: an unresolvable directory must not produce a button that cannot work. */
+export function terminalWakeRecoveryStatus(ds: DaemonSession): 'recoverable' | 'missing-working-dir' | 'unavailable' {
+  return inspectTerminalWakeWorkingDir(ds).status;
 }
 
 /**

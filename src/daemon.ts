@@ -1180,6 +1180,7 @@ import {
   persistStreamCardState,
   rememberLastCliInput,
   ensureTerminalWorkerPort,
+  terminalWakeRecoveryStatus,
   ensureSessionWhiteboard,
   resumeSession,
   takeOverDurableActiveRemoteSession,
@@ -44848,6 +44849,20 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           if (ds.session.sessionId === sessionId) return localeForBot(ds.larkAppId);
         }
         return localeForBot(sessionStore.getOwnedSession(sessionId)?.larkAppId);
+      },
+      resolveSuspendedStatus: (sessionId) => {
+        const current = findActiveBySessionId(sessionId);
+        if (!current) return undefined;
+        let maxLiveWorkers: number | undefined;
+        if (current.lastSuspendReason === 'live_worker_cap') {
+          try { maxLiveWorkers = getBot(current.larkAppId).config.maxLiveWorkers ?? DEFAULT_MAX_LIVE_WORKERS; }
+          catch { /* A bot removed during shutdown leaves the reason without a limit. */ }
+        }
+        return {
+          reason: current.lastSuspendReason,
+          ...(maxLiveWorkers !== undefined ? { maxLiveWorkers } : {}),
+          recovery: !sessionSupportsWebTerminal(current) ? 'unsupported' : terminalWakeRecoveryStatus(current),
+        };
       },
       authorizeStatusPage: (sessionId, capability) => {
         let live: DaemonSession | undefined;

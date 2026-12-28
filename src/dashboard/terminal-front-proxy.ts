@@ -7,6 +7,7 @@ import {
 import type { Duplex } from 'node:stream';
 import { requestLiteralIp, requestLiteralLoopback } from '../core/loopback-target.js';
 import { isTerminalWakePost, parseTarget } from '../core/terminal-proxy.js';
+import { terminalStatusHtml } from '../core/terminal-status-page.js';
 import { TERMINAL_VIEW_FORWARD_HEADER, TERMINAL_WAKE_HEADER } from '../core/terminal-control-grant.js';
 import { TERMINAL_PLATFORM_READONLY_HINT_HEADER } from '../core/terminal-write-auth.js';
 import type {
@@ -143,6 +144,26 @@ function plainError(res: ServerResponse, status: number, message: string): void 
     'referrer-policy': 'no-referrer',
   });
   res.end(message);
+}
+
+/** A route miss has no authenticated daemon state to display. Only the terminal
+ * document itself gets a generic readable page; nested assets and non-navigation
+ * methods retain their plain 404, and upgrades never enter this HTTP handler. */
+function terminalRootPageNavigation(req: IncomingMessage, url: URL): boolean {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return false;
+  const target = parseTarget(url.pathname + url.search);
+  return target !== null && (target.rest === '/' || target.rest.startsWith('/?'));
+}
+
+function terminalNotFoundPage(req: IncomingMessage, res: ServerResponse): void {
+  const body = terminalStatusHtml('not-found');
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
 }
 
 function socketError(socket: Duplex, status: number, message: string): void {
@@ -339,12 +360,21 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
     if (!(url.pathname === '/s' || url.pathname.startsWith('/s/'))) return false;
     const prepared = prepare(req, url);
     const plan = planRoute(req, prepared);
-    if (!prepared || plan.kind === 'none') {
-      plainError(res, 404, 'session terminal not available');
+    if (prepared?.revoked) {
+      plainError(res, 403, 'view capability revoked');
       return true;
     }
-    if (prepared.revoked) {
-      plainError(res, 403, 'view capability revoked');
+    if (!prepared || plan.kind === 'none') {
+      const rootPage = terminalRootPageNavigation(req, url);
+      if (prepared?.actor && !prepared.actor.anonymous && rootPage) {
+        terminalNotFoundPage(req, res);
+      } else if (prepared && rootPage) {
+        // Without a signed-in actor, "missing" and "not allowed" must remain
+        // indistinguishable; otherwise a 200/403 pair reveals session existence.
+        plainError(res, 403, 'terminal access denied');
+      } else {
+        plainError(res, 404, 'session terminal not available');
+      }
       return true;
     }
     const localOptions = { method: req.method, path: req.url, headers: prepared.headers };
@@ -373,7 +403,11 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
           onResponse,
         ), bridgeAuthSession(prepared));
       } else {
-        plainError(res, 404, 'session terminal not available');
+        if (prepared.actor && !prepared.actor.anonymous && terminalRootPageNavigation(req, url)) {
+          terminalNotFoundPage(req, res);
+        } else {
+          plainError(res, terminalRootPageNavigation(req, url) ? 403 : 404, 'session terminal not available');
+        }
         return;
       }
       req.resume();
