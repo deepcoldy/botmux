@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -8,9 +8,13 @@ import {
   rollbackCreateGroupWorktree,
   type CreateGroupWorktreeDeps,
 } from '../src/cli/create-group-worktree.js';
-import { findBotmuxWorktreeFor, recordCreatedWorktree } from '../src/services/botmux-worktree-store.js';
+import { findBotmuxWorktreeFor, getBotmuxWorktree, recordCreatedWorktree, setBotmuxWorktreeRollback } from '../src/services/botmux-worktree-store.js';
 import { createRepoWorktree, readWorktreeCurrentBranch, removeCleanWorktree } from '../src/services/git-worktree.js';
+import { fileURLToPath } from 'node:url';
+import { spawnSyncTsScript } from './helpers/ts-runner.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
+
+const CRASH_FIXTURE = fileURLToPath(new URL('./fixtures/create-group-rollback-crash.ts', import.meta.url));
 
 function fakeDeps(): CreateGroupWorktreeDeps {
   let currentBranch = 'wt/task';
@@ -27,6 +31,8 @@ function fakeDeps(): CreateGroupWorktreeDeps {
     })),
     remove: vi.fn(async () => {}),
     removeClaimed: vi.fn(async (repo, path) => { await deps.remove(repo, path); }),
+    recoverClaimed: vi.fn(async () => false),
+    hasRecord: vi.fn(() => true),
     deleteRecord: vi.fn(() => true),
     validBranch: vi.fn(async () => true),
     identify: vi.fn(() => ({ dev: 11, ino: 12, ctimeMs: 34 })),
@@ -150,6 +156,23 @@ describe('create-group worktree lifecycle', () => {
     expect(deps.deleteRecord).toHaveBeenCalledWith('/tmp/repo-wt-task');
   });
 
+  it('rejects a branch-only change after registration with identical directory identity', async () => {
+    const deps = fakeDeps();
+    let branchAfterRecord = 'wt/task';
+    deps.currentBranch = vi.fn(async () => branchAfterRecord);
+    const record = deps.record;
+    deps.record = vi.fn(async (app, creation) => {
+      const result = await record(app, creation);
+      branchAfterRecord = 'wt/human-branch-only';
+      return result;
+    });
+    await expect(prepareCreateGroupWorktree({ repoPath: tempRoot, larkAppId: 'cli_a' }, deps))
+      .rejects.toThrow('worktree_branch_changed_after_registration');
+    expect(deps.identify).toHaveBeenCalled();
+    expect(deps.remove).not.toHaveBeenCalled();
+    expect(deps.deleteRecord).not.toHaveBeenCalled();
+  });
+
   it('closes the branch-check to remove interleaving with an atomic claim', async () => {
     const repo = join(tempRoot, 'repo');
     execFileSync('git', ['init', '-b', 'master', repo]);
@@ -246,6 +269,104 @@ describe('create-group worktree lifecycle', () => {
     expect(existsSync(replacement.path)).toBe(true);
     expect(execFileSync('git', ['-C', replacement.path, 'branch', '--show-current'], { encoding: 'utf8' }).trim())
       .toBe('wt/replacement');
+  });
+
+  it('recovers a persisted claim after the rolling-back process is killed', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    const dataDir = join(tempRoot, 'data');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    const bin = join(tempRoot, 'bin');
+    mkdirSync(bin);
+    const wrapper = join(bin, 'git');
+    writeFileSync(wrapper, `#!/bin/bash
+set -u
+if [[ "\${1:-}" == "branch" && "\${2:-}" == "--show-current" && "$PWD" == *botmux-rollback-* ]]; then
+  kill -KILL "$PPID"
+  sleep 1
+  exit 0
+fi
+exec /bin/git "$@"
+`);
+    chmodSync(wrapper, 0o755);
+    const child = spawnSyncTsScript(CRASH_FIXTURE, [], {
+      encoding: 'utf8', timeout: 20_000,
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}`, PROBE_PREPARED_WORKTREE: JSON.stringify(prepared) },
+    });
+    expect(child.signal).toBe('SIGKILL');
+    const claims = readdirSync(tempRoot).filter(name => name.includes('botmux-rollback'));
+    expect(claims).toHaveLength(1);
+    expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback?.phase).toBe('claimed');
+
+    await expect(rollbackCreateGroupWorktree(prepared)).resolves.toEqual({ removed: true });
+    expect(existsSync(join(tempRoot, claims[0]!))).toBe(false);
+    expect(findBotmuxWorktreeFor(dataDir, prepared.creation.path)).toBeUndefined();
+    const retried = await createRepoWorktree(repo, { branch: 'wt/original', baseRef: 'HEAD' });
+    expect(existsSync(retried.path)).toBe(true);
+  });
+
+  it('settles the ownership row when removal committed before the caller result', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init']);
+    const dataDir = join(tempRoot, 'data');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    const claim = join(tempRoot, '.repo-wt-committed.botmux-rollback-test');
+    execFileSync('git', ['-C', repo, 'worktree', 'move', prepared.creation.path, claim]);
+    setBotmuxWorktreeRollback(dataDir, prepared.creation.path, {
+      claim, repo, branch: prepared.creation.branch, identity: prepared.identity, phase: 'deleting', updatedAt: Date.now(),
+    });
+    await removeCleanWorktree(repo, claim);
+
+    await expect(rollbackCreateGroupWorktree(prepared)).resolves.toEqual({ removed: true });
+    expect(findBotmuxWorktreeFor(dataDir, prepared.creation.path)).toBeUndefined();
+    await expect(rollbackCreateGroupWorktree(prepared)).resolves.toEqual({ removed: true });
+  });
+
+  it('retains both original and replacement when the claim changes at the final Git wait', async () => {
+    const repo = join(tempRoot, 'repo');
+    execFileSync('git', ['init', '-b', 'master', repo]);
+    writeFileSync(join(repo, '.gitignore'), '*.local\n');
+    execFileSync('git', ['-C', repo, 'add', '.gitignore']);
+    execFileSync('git', ['-C', repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-m', 'init']);
+    const dataDir = join(tempRoot, 'data');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', join(tempRoot, 'config.json'));
+    invalidateGlobalConfigCache();
+    const prepared = await prepareCreateGroupWorktree({ repoPath: repo, branch: 'wt/original', baseRef: 'HEAD', larkAppId: 'cli_worker' });
+    execFileSync('git', ['-C', repo, 'branch', 'wt/human']);
+    const saved = join(tempRoot, 'original-saved-by-human');
+    const log = join(tempRoot, 'intervention.log');
+    const bin = join(tempRoot, 'bin');
+    mkdirSync(bin);
+    const wrapper = join(bin, 'git');
+    writeFileSync(wrapper, `#!/bin/bash
+set -u
+if [[ "\${1:-}" == "status" && "$PWD" == *botmux-rollback-* ]]; then
+  printf '%s\\n' "$PWD" > ${JSON.stringify(log)}
+  /bin/git worktree move "$PWD" ${JSON.stringify(saved)}
+  /bin/git worktree add "$PWD" wt/human
+  printf 'human ignored bytes\\n' > "$PWD/human.local"
+fi
+exec /bin/git "$@"
+`);
+    chmodSync(wrapper, 0o755);
+    vi.stubEnv('PATH', `${bin}:${process.env.PATH ?? ''}`);
+    const outcome = await rollbackCreateGroupWorktree(prepared);
+    expect(outcome.removed).toBe(false);
+    const claim = readFileSync(log, 'utf8').trim();
+    expect(existsSync(saved)).toBe(true);
+    expect(await readWorktreeCurrentBranch(saved)).toBe('wt/original');
+    expect(existsSync(claim)).toBe(true);
+    expect(existsSync(join(claim, 'human.local'))).toBe(true);
+    expect(getBotmuxWorktree(dataDir, prepared.creation.path)?.rollback).toBeDefined();
   });
 
   it('clears a matching stale Git registration after direct deletion and allows same-branch retry', async () => {

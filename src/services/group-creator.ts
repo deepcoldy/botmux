@@ -93,6 +93,10 @@ export interface CreateGroupOpts {
    *  having to @ it. The kickoff bot must be present in `larkAppIds`. */
   kickoffBotLarkAppId?: string;
   kickoffPrompt?: string;
+  /** Last provider-write fence for a required task binding. Returning an error
+   * suppresses the kickoff; callers re-read fresh persistent state, not this
+   * function's earlier oncallBindings snapshot. */
+  beforeKickoffSend?: () => string | null;
   /** Best-effort collaboration setup for the bots that actually joined. CLI
    * cold-group creation uses it to write the talk-only grant matrix between
    * them. Runs after owner transfer, notify and oncall binding, and before any
@@ -550,12 +554,25 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
         } else if (!target.mentionable) {
           kickoffError = 'kickoff_bot_not_mentionable';
         } else {
-          kickoffMessageId = await sendMessage(
-            creatorLarkAppId,
-            r.chatId,
-            `<at user_id="${target.openId}"></at> ${kickoffPrompt}`,
-            'text',
-          );
+          const beforeKickoffSend = opts.beforeKickoffSend;
+          const content = `<at user_id="${target.openId}"></at> ${kickoffPrompt}`;
+          kickoffMessageId = beforeKickoffSend
+            ? await sendMessage(
+                creatorLarkAppId,
+                r.chatId,
+                content,
+                'text',
+                undefined,
+                undefined,
+                {
+                  beforeWrite: () => {
+                    const error = beforeKickoffSend();
+                    if (error) throw new Error(`worktree_binding_failed: ${error}`);
+                  },
+                },
+              )
+            // Preserve the legacy four-argument call shape for other callers.
+            : await sendMessage(creatorLarkAppId, r.chatId, content, 'text');
         }
       }
     } catch (e: any) {

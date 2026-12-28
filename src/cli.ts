@@ -24346,6 +24346,23 @@ botmux create-group — 用一组机器人新建飞书群
   const { createGroupWithBots } = await import('./services/group-creator.js');
   let result;
   let createdChatId: string | undefined;
+  const readCurrentWorktreeBindingError = (chatId: string): string | null => {
+    if (!preparedWorktree) return null;
+    const target = kickoff.targetLarkAppId ?? creatorLarkAppId;
+    try {
+      // Read the shared file again. This process's registered BotConfig and
+      // CreateGroupResult are both stale after a human/peer unbind.
+      const current = loadBotConfigs().find(cfg => cfg.larkAppId === target);
+      const binding = current?.oncallChats?.find(row => row.chatId === chatId);
+      if (!binding) return `${target}: binding_missing`;
+      if (resolve(binding.workingDir) !== resolve(preparedWorktree.creation.path)) {
+        return `${target}: binding_changed`;
+      }
+      return null;
+    } catch (error) {
+      return `${target}: binding_unreadable (${error instanceof Error ? error.message : String(error)})`;
+    }
+  };
   try {
     result = await createGroupWithBots({
       creatorLarkAppId,
@@ -24365,6 +24382,9 @@ botmux create-group — 用一组机器人新建飞书群
         : undefined,
       kickoffBotLarkAppId: kickoffAsOwner ? undefined : kickoff.targetLarkAppId,
       kickoffPrompt: kickoffAsOwner ? undefined : kickoff.prompt,
+      beforeKickoffSend: preparedWorktree ? () => createdChatId
+        ? readCurrentWorktreeBindingError(createdChatId)
+        : `${kickoff.targetLarkAppId ?? creatorLarkAppId}: chat_id_missing` : undefined,
       // Best-effort: rejected invitees are already reported as invalidBotIds,
       // and a failed grant is reported as collaborationError — neither skips
       // owner transfer, notify or kickoff. Pairs whose receiver already lets the
@@ -24432,7 +24452,7 @@ botmux create-group — 用一组机器人新建飞书群
   if (joinedRemote.length > 0) console.error(`✅ 已拉入其他机器上的 bot：${joinedRemote.map(b => b.botName).join('、')}`);
   const collaborationReady = !result.collaborationError;
   const kickoffRequested = !!kickoff.targetLarkAppId && !!kickoff.prompt;
-  const worktreeBindingError = preparedWorktree
+  let worktreeBindingError = preparedWorktree
     ? (result.worktreeBindingError !== undefined
       ? result.worktreeBindingError
       : `${kickoff.targetLarkAppId ?? creatorLarkAppId}: binding_missing`)
@@ -24483,35 +24503,44 @@ botmux create-group — 用一组机器人新建飞书群
       if (multiBotChat && !mentionName) {
         result.kickoffError ??= 'kickoff_bot_display_name_unavailable';
       } else {
-        const { sendCreateGroupOwnerKickoff } = await import('./cli/create-group-owner-kickoff.js');
-        const { runStewardCommand } = await import('./cli/steward-command.js');
-        const sent = await sendCreateGroupOwnerKickoff({
-          chatId: result.chatId,
-          prompt: kickoff.prompt,
-          targetBotName: mentionName,
-        }, {
-          run: async argv => {
-            let stdout = '';
-            const code = await runStewardCommand(argv, {
-              ...createStewardCommandDeps(),
-              write: text => { stdout += text; },
-              writeError: () => { /* JSON captures the sanitized failure above. */ },
-            });
-            return { code, stdout };
-          },
-        });
-        if (sent.ok) {
-          result.kickoffMessageId = sent.messageId;
-          result.kickoffError = null;
-          if (sent.replayed) console.error(`ℹ️  owner kickoff 命中幂等重放（${sent.clientRequestId}）`);
+        const lateBindingError = readCurrentWorktreeBindingError(result.chatId);
+        if (lateBindingError) {
+          worktreeBindingError = lateBindingError;
+          result.kickoffError = `worktree_binding_failed: ${lateBindingError}`;
         } else {
-          result.kickoffMessageId = null;
-          result.kickoffError = sent.error;
+          const { sendCreateGroupOwnerKickoff } = await import('./cli/create-group-owner-kickoff.js');
+          const { runStewardCommand } = await import('./cli/steward-command.js');
+          const sent = await sendCreateGroupOwnerKickoff({
+            chatId: result.chatId,
+            prompt: kickoff.prompt,
+            targetBotName: mentionName,
+          }, {
+            run: async argv => {
+              let stdout = '';
+              const code = await runStewardCommand(argv, {
+                ...createStewardCommandDeps(),
+                write: text => { stdout += text; },
+                writeError: () => { /* JSON captures the sanitized failure above. */ },
+              });
+              return { code, stdout };
+            },
+          });
+          if (sent.ok) {
+            result.kickoffMessageId = sent.messageId;
+            result.kickoffError = null;
+            if (sent.replayed) console.error(`ℹ️  owner kickoff 命中幂等重放（${sent.clientRequestId}）`);
+          } else {
+            result.kickoffMessageId = null;
+            result.kickoffError = sent.error;
+          }
         }
       }
     }
   }
 
+  // Refresh before human output as well as JSON; a stale "bound 1/1" line must
+  // not contradict a later unbind.
+  worktreeBindingError ??= readCurrentWorktreeBindingError(result.chatId);
   // Human-readable summary + warnings → stderr.
   const link = chatAppLink(result.chatId, botBrand(creatorCfg));
   console.error(`✅ 群已创建：${link}`);
@@ -24556,11 +24585,16 @@ botmux create-group — 用一组机器人新建飞书群
   if (bindWorkingDir) {
     const ok = result.oncallBindings.filter(b => b.ok).length;
     const failed = result.oncallBindings.filter(b => !b.ok);
-    console.error(`✅ oncall 绑定目录：${bindWorkingDir} → ${bindWorkingDirResolved}（成功 ${ok}/${result.oncallBindings.length}）`);
+    console.error(worktreeBindingError
+      ? `⚠️  oncall 绑定当前不可用: ${worktreeBindingError}（建群时成功 ${ok}/${result.oncallBindings.length}）`
+      : `✅ oncall 绑定目录：${bindWorkingDir} → ${bindWorkingDirResolved}（成功 ${ok}/${result.oncallBindings.length}）`);
     for (const b of failed) {
       console.error(`⚠️  ${b.larkAppId} 绑定失败: ${b.error ?? 'unknown'}`);
     }
   }
+  // A send may have crossed the wire before a human unbind. Never print a
+  // success snapshot that contradicts the binding visible at completion time.
+  worktreeBindingError ??= readCurrentWorktreeBindingError(result.chatId);
   const completion = createGroupCompletionStatus({
     chatId: result.chatId,
     shareLink: result.shareLink,

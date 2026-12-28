@@ -10,17 +10,24 @@ import {
   isValidBranchName,
   mainWorktreeFor,
   readWorktreeCurrentBranch,
+  recoverCleanWorktreeRollback,
   removeCleanWorktree,
   removeCleanWorktreeAtomically,
   resolveDeletedWorktreeOrigin,
   slugFromWorktreeText,
   withWorktreeTargetLock,
+  type AtomicCleanWorktreeRemovalExpectation,
+  type AtomicCleanWorktreeRollbackJournal,
   type DeletedWorktreeOrigin,
   type WorktreeCreation,
 } from '../services/git-worktree.js';
 import {
+  clearBotmuxWorktreeRollback,
   deleteBotmuxWorktree,
+  findBotmuxWorktreeFor,
+  getBotmuxWorktree,
   recordCreatedWorktree,
+  setBotmuxWorktreeRollback,
 } from '../services/botmux-worktree-store.js';
 
 export interface CreateGroupWorktreeInput {
@@ -47,7 +54,9 @@ export interface CreateGroupWorktreeDeps {
   create: typeof createRepoWorktree;
   record: typeof recordCreatedWorktree;
   remove: typeof removeCleanWorktree;
-  removeClaimed: typeof removeCleanWorktreeAtomically;
+  removeClaimed(repo: string, path: string, expected: AtomicCleanWorktreeRemovalExpectation): Promise<void>;
+  recoverClaimed(repo: string, path: string, expected: AtomicCleanWorktreeRemovalExpectation): Promise<boolean>;
+  hasRecord(dir: string): boolean;
   deleteRecord(dir: string): boolean;
   validBranch(name: string): Promise<boolean>;
   identify(dir: string): { dev: number; ino: number; ctimeMs: number };
@@ -57,11 +66,35 @@ export interface CreateGroupWorktreeDeps {
   withTargetLock: typeof withWorktreeTargetLock;
 }
 
+function worktreeRollbackJournal(path: string): AtomicCleanWorktreeRollbackJournal | undefined {
+  const dataDir = config.session.dataDir;
+  try {
+    if (!getBotmuxWorktree(dataDir, path)) return undefined;
+  } catch {
+    // No valid ownership row can carry a journal (e.g. the strict malformed-store
+    // rollback path). FD-bound deletion remains safe and must not rewrite it.
+    return undefined;
+  }
+  return {
+    load: () => getBotmuxWorktree(dataDir, path)?.rollback,
+    save: state => { setBotmuxWorktreeRollback(dataDir, path, state); },
+    clear: () => { clearBotmuxWorktreeRollback(dataDir, path); },
+  };
+}
+
 const defaultDeps: CreateGroupWorktreeDeps = {
   create: createRepoWorktree,
   record: recordCreatedWorktree,
   remove: removeCleanWorktree,
-  removeClaimed: removeCleanWorktreeAtomically,
+  removeClaimed: (repo, path, expected) => {
+    const journal = worktreeRollbackJournal(path);
+    return removeCleanWorktreeAtomically(repo, path, expected, journal ? { journal } : {});
+  },
+  recoverClaimed: (repo, path, expected) => {
+    const journal = worktreeRollbackJournal(path);
+    return journal ? recoverCleanWorktreeRollback(repo, path, expected, journal) : Promise.resolve(false);
+  },
+  hasRecord: dir => findBotmuxWorktreeFor(config.session.dataDir, dir)?.dir === resolve(dir),
   deleteRecord: dir => deleteBotmuxWorktree(config.session.dataDir, dir),
   validBranch: isValidBranchName,
   identify: dir => {
@@ -165,11 +198,14 @@ export async function rollbackCreateGroupWorktree(
   };
   try {
     return await deps.withTargetLock(creation.path, async () => {
+      const recovered = await deps.recoverClaimed(repoPath, creation.path, { identity, branch: creation.branch });
+      if (recovered) return deleteRecord();
       let current: { dev: number; ino: number; ctimeMs: number };
       try {
         current = deps.identify(creation.path);
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          if (!deps.hasRecord(creation.path)) return { removed: true };
           // A direct rm -rf leaves Git's registration behind. Prove that the
           // stale registration still names this exact repo/branch before asking
           // git to remove it; otherwise retain the ownership record and report.
@@ -177,7 +213,11 @@ export async function rollbackCreateGroupWorktree(
           try { origin = await deps.deletedOrigin(creation.path); } catch (originError) {
             return { removed: false, error: `目录缺失且 registration 无法核对，保留账本: ${originError instanceof Error ? originError.message : String(originError)}` };
           }
-          if (!origin || resolve(origin.repo) !== mainRepoPath || origin.branch !== creation.branch) {
+          if (!origin) {
+            if (!deps.hasRecord(creation.path)) return { removed: true };
+            return { removed: false, error: `目录缺失，且无法核对 Git registration，保留账本: ${creation.path}` };
+          }
+          if (resolve(origin.repo) !== mainRepoPath || origin.branch !== creation.branch) {
             return { removed: false, error: `目录缺失，但 Git registration 不属于本次 ${creation.branch}，保留账本: ${creation.path}` };
           }
           try {

@@ -17,6 +17,15 @@ import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { mainWorktreeFor } from './git-worktree.js';
 
+export interface BotmuxWorktreeRollbackState {
+  claim: string;
+  repo: string;
+  branch: string;
+  identity: { dev: number; ino: number; ctimeMs: number };
+  phase: 'prepared' | 'claimed' | 'deleting' | 'removed';
+  updatedAt: number;
+}
+
 export interface BotmuxWorktreeRecord {
   /** Resolved worktree root. */
   dir: string;
@@ -28,6 +37,9 @@ export interface BotmuxWorktreeRecord {
   ino: number;
   larkAppId?: string;
   createdAt: number;
+  /** Durable in-progress rollback claim. Unlike the original dir, the claim
+   * survives process crashes and lets the next invocation settle the record. */
+  rollback?: BotmuxWorktreeRollbackState;
 }
 
 type Store = Record<string, BotmuxWorktreeRecord>;
@@ -78,7 +90,7 @@ export function recordBotmuxWorktree(
   return withFileLockSync(path, () => {
     const store = readStore(path);
     for (const [key, record] of Object.entries(store)) {
-      if (!existsSync(record.dir)) delete store[key];
+      if (!record.rollback && !existsSync(record.dir)) delete store[key];
     }
     const record: BotmuxWorktreeRecord = {
       dir,
@@ -105,6 +117,41 @@ export function findBotmuxWorktreeFor(dataDir: string, path: string): BotmuxWork
     if (!best || record.dir.length > best.dir.length) best = record;
   }
   return best;
+}
+
+export function getBotmuxWorktree(dataDir: string, dir: string): BotmuxWorktreeRecord | undefined {
+  return readStore(storePath(dataDir))[resolve(dir)];
+}
+
+/** Persist a rollback claim in the ownership row itself. Every phase update is
+ * atomic + durable, so a crash never leaves the random claim only in memory. */
+export function setBotmuxWorktreeRollback(
+  dataDir: string,
+  dir: string,
+  rollback: BotmuxWorktreeRollbackState,
+): BotmuxWorktreeRecord {
+  const path = storePath(dataDir);
+  return withFileLockSync(path, () => {
+    const store = readStore(path);
+    const key = resolve(dir);
+    const record = store[key];
+    if (!record) throw new Error(`worktree ownership record missing: ${key}`);
+    const next = { ...record, rollback };
+    store[key] = next;
+    writeStore(path, store);
+    return next;
+  });
+}
+
+export function clearBotmuxWorktreeRollback(dataDir: string, dir: string): void {
+  const path = storePath(dataDir);
+  withFileLockSync(path, () => {
+    const store = readStore(path);
+    const record = store[resolve(dir)];
+    if (!record?.rollback) return;
+    delete record.rollback;
+    writeStore(path, store);
+  });
 }
 
 export function deleteBotmuxWorktree(dataDir: string, dir: string): boolean {

@@ -211,6 +211,32 @@ describe('create-group native task CLI', () => {
     });
   }, 40_000);
 
+  it('rechecks a successful binding at the provider write fence after a human unbind', () => {
+    const result = run([
+      '--bot', 'Creator', '--bot', 'Worker', '--name', 'Unbind Race', '--worktree', repo,
+      '--kickoff-bot', 'Worker', '--kickoff-prompt', 'must stay isolated', '--json-status',
+    ], { BOTMUX_TEST_UNBIND_BEFORE_KICKOFF: '1', BOTMUX_TEST_CAPTURE_SEND: '1' });
+    expect(result.status).toBe(1);
+    expect(String(result.stderr)).not.toContain('CAPTURE_SEND=');
+    expect(JSON.parse(String(result.stdout).trim().split('\n')[1]!)).toMatchObject({
+      success: false, worktreeBound: false, kickoffAccepted: false,
+      kickoffError: expect.stringContaining('binding_missing'),
+    });
+  }, 40_000);
+
+  it('rechecks the owner binding after the final live-profile wait', async () => {
+    const result = await runWithFakeStewardIpc([
+      '--bot', 'Creator', '--bot', 'Worker', '--worktree', repo,
+      '--kickoff-bot', 'Worker', '--kickoff-prompt', 'must stay isolated', '--kickoff-as-owner', '--json-status',
+    ], true, { BOTMUX_TEST_UNBIND_ON_SECOND_PROFILE: '1' });
+    expect(result.status).toBe(1);
+    expect(result.requests.map(request => request.action)).toEqual(['check-send-as-owner']);
+    expect(JSON.parse(result.stdout.trim().split('\n')[1]!)).toMatchObject({
+      success: false, worktreeBound: false, kickoffAccepted: false,
+      kickoffError: expect.stringContaining('binding_missing'),
+    });
+  }, 40_000);
+
   it('rolls back the new worktree and store record when chat.create fails before a chatId', () => {
     const expectedPath = join(tempRoot, 'repo-wt-rollback-task');
     const result = run([
@@ -380,6 +406,19 @@ describe('create-group native task CLI', () => {
     expect(JSON.parse(result.stdout.trim().split('\n')[1]!)).toMatchObject({
       success: false, chatCreated: true, worktreeBound: true,
       kickoffError: 'kickoff_bot_display_name_changed_during_create',
+    });
+  }, 40_000);
+
+  it('does not owner-send when owner transfer and readback both fail', async () => {
+    const result = await runWithFakeStewardIpc([
+      '--bot', 'Creator', '--name', 'Owner Transfer Failure', '--worktree', repo,
+      '--kickoff-prompt', 'body', '--kickoff-as-owner', '--json-status',
+    ], true, { BOTMUX_TEST_TRANSFER_OWNER_MODE: 'fail' });
+    expect(result.status).toBe(1);
+    expect(result.requests.map(request => request.action)).toEqual(['check-send-as-owner']);
+    expect(JSON.parse(result.stdout.trim().split('\n')[1]!)).toMatchObject({
+      success: false, chatCreated: true, worktreeBound: true,
+      kickoffAccepted: false, kickoffError: expect.stringContaining('owner_membership_unconfirmed'),
     });
   }, 40_000);
 

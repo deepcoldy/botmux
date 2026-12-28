@@ -8,7 +8,17 @@ let profileReads = 0;
 // verified end-to-end without making real Feishu API requests.
 const shareLinkMode = process.env.BOTMUX_TEST_SHARE_LINK_MODE ?? 'ok';
 const peerBotOpenId = process.env.BOTMUX_TEST_PEER_BOT_OPEN_ID ?? 'ou_peer_obs';
-function nextLiveBotProfile() {
+async function unbindForInterleavingTest(trigger: 'members' | 'second-profile') {
+  const enabled = trigger === 'members'
+    ? process.env.BOTMUX_TEST_UNBIND_BEFORE_KICKOFF === '1'
+    : process.env.BOTMUX_TEST_UNBIND_ON_SECOND_PROFILE === '1' && profileReads === 1;
+  if (!enabled) return;
+  const { unbindOncall } = await import('../../src/services/oncall-store.js');
+  await unbindOncall(process.env.BOTMUX_TEST_UNBIND_APP_ID ?? 'cli_task_worker', 'oc_cli_created');
+}
+
+async function nextLiveBotProfile() {
+  await unbindForInterleavingTest('second-profile');
   const names = (process.env.BOTMUX_TEST_LIVE_BOT_NAME ?? 'Peer Bot').split('|');
   const appName = names[Math.min(profileReads, names.length - 1)]!;
   profileReads++;
@@ -26,7 +36,7 @@ globalThis.fetch = async (input, init) => {
     return Response.json({ code: 0, tenant_access_token: 't-fake-token', expire: 7200 });
   }
   if (url.pathname.endsWith('/bot/v3/info') || url.pathname.endsWith('/bot/v3/info/')) {
-    return Response.json({ code: 0, bot: nextLiveBotProfile() });
+    return Response.json({ code: 0, bot: await nextLiveBotProfile() });
   }
   return originalFetch(input, init);
 };
@@ -59,6 +69,9 @@ globalThis.fetch = async (input, init) => {
     }
   } else if (method === 'POST' && path.endsWith('/members')) {
     data = { code: 0, data: { invalid_id_list: [] } };
+  } else if (method === 'PUT' && /\/im\/v1\/chats\/[^/]+$/.test(path)
+    && process.env.BOTMUX_TEST_TRANSFER_OWNER_MODE === 'fail') {
+    data = { code: 232999, msg: 'simulated owner transfer failure' };
   } else if (method === 'POST' && path.endsWith('/link')) {
     if (shareLinkMode === 'throw') {
       throw new Error('simulated post-create transport failure');
@@ -74,6 +87,7 @@ globalThis.fetch = async (input, init) => {
   } else if (method === 'GET' && path.endsWith('/members/is_in_chat')) {
     data = { code: 0, data: { is_in_chat: true } };
   } else if (method === 'GET' && path.endsWith('/members/bots')) {
+    await unbindForInterleavingTest('members');
     data = {
       code: 0,
       data: {
@@ -94,7 +108,7 @@ globalThis.fetch = async (input, init) => {
       ? { code: 0, data: {} }
       : { code: 0, data: { user: { open_id: 'ou_owner' } } };
   } else if (method === 'GET' && /\/bot\/v3\/info\/?$/.test(path)) {
-    data = { code: 0, bot: nextLiveBotProfile() };
+    data = { code: 0, bot: await nextLiveBotProfile() };
   } else if (method === 'GET' && /\/im\/v1\/chats\/[^/]+$/.test(path) && process.env.BOTMUX_TEST_BOT_COUNT) {
     data = { code: 0, data: { bot_count: Number(process.env.BOTMUX_TEST_BOT_COUNT) } };
   } else {
