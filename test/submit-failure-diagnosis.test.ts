@@ -201,6 +201,7 @@ describe('Claude Code unknown slash command rejection', () => {
       evidence: 'screen',
       matched: 'unknown_command:claude_code',
       command: '/worktree',
+      rejectionKey: expect.any(String),
     });
   });
 
@@ -395,6 +396,51 @@ describe('Claude Code unknown slash command rejection', () => {
       nowMs: NOW,
     });
     expect(d.reason).toBe('unknown');
+  });
+
+  it('does not treat viewport reflow of the same rejection block as new evidence', () => {
+    const baselineScreen = [
+      '∷ Unknown command: /worktree',
+      '∷ Args from unknown skill: /a/very/long/path/that/was/',
+      'wrapped/by/the/narrow/viewport',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const postWriteScreen = baselineScreen.replace(
+      '/a/very/long/path/that/was/\nwrapped/by/the/narrow/viewport',
+      '/a/very/long/path/that/was/wrapped/by/the/narrow/viewport',
+    );
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /a/very/long/path/that/was/wrapped/by/the/narrow/viewport',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
+  it('recognizes a changed rejection block even when the occurrence count is unchanged', () => {
+    const baselineScreen = [
+      '∷ Unknown command: /foo',
+      '∷ Args from unknown skill: old-arg',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const postWriteScreen = baselineScreen.replace('old-arg', 'new-arg');
+    const d = diagnoseSubmitFailure({
+      screenText: postWriteScreen,
+      baselineScreen,
+      cliId: 'claude-code',
+      submittedInput: '/foo new-arg',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+    expect(d.command).toBe('/foo');
   });
 
   it('matches a rejection absent from the pre-write baseline', () => {

@@ -1756,6 +1756,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
       status: 'failed',
       errorCode: 'submit_unknown_command',
       dispatchAttempt: 3,
+      retryable: false,
     });
     // Durable attempts report through the terminal; the user IM notice is skipped.
     expect(h.notifyMessages()).toHaveLength(0);
@@ -1876,6 +1877,49 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     );
   });
 
+  it('keeps the existing latch across dequeue when the rejection is unchanged and peers may remain', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_dequeue_same_rejection', dispatchAttempt: 6, content: '/foo' },
+    });
+    const fooScreen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, fooScreen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    const settle = vi.fn(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      maybeQueued: true,
+      queueDequeueAtMs: 20_000,
+      stale: false,
+    }));
+    settle.mockImplementationOnce(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      maybeQueued: true,
+      stale: false,
+    }));
+    h.scope.settleDeferredSubmitConfirmation = settle;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+
+    // A later dequeue may belong to a peer. The unchanged block must stay
+    // non-decisive even while the probe still reports another item queued.
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.submitFailureChains.size()).toBe(1);
+    expect(h.scope.dropFailedBridgeMark).not.toHaveBeenCalledWith(
+      expect.any(String), expect.anything(), false, true,
+    );
+  });
+
   it('keeps the latch when a later recheck reports an error', async () => {
     vi.useFakeTimers();
     const h = createActivationSubmitHarness({
@@ -1893,6 +1937,7 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     const settle = vi.fn(async () => ({
       action: { kind: 'notify-stuck' },
+      queueDequeueAtMs: 20_000,
       stale: false,
       recheckError: new Error('adapter recheck failed'),
     }));
@@ -1910,6 +1955,262 @@ describe('Claude unknown-command rejection settlement overlap', () => {
     expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
     expect(h.ackMessages()).toHaveLength(0);
     expect(h.submitFailureChains.size()).toBe(1);
+  });
+
+  it('releases the queued latch only when the rejection block actually changes', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_changed_rejection_block', dispatchAttempt: 3, content: '/foo new-arg' },
+    });
+    const oldScreen = [
+      '∷ Unknown command: /foo',
+      '∷ Args from unknown skill: old-arg',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    modelWriteScreens(h, oldScreen, CLEAN_WRITE_BASELINE);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+    const settle = vi.fn(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      stale: false,
+    }));
+    settle.mockImplementationOnce(async () => ({
+      action: { kind: 'suppress-active', evidence: 'pty-output' },
+      maybeQueued: true,
+      stale: false,
+    }));
+    h.scope.settleDeferredSubmitConfirmation = settle;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+
+    // Same command, but a new rejection block with different args. This is a
+    // real transition, not the old block being re-read after maybeQueued clears.
+    h.scope.captureBackendScreen = vi.fn(() => [
+      '∷ Unknown command: /foo',
+      '∷ Args from unknown skill: new-arg',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n'));
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m)).toContainEqual(
+      expect.objectContaining({ type: 'turn_terminal', errorCode: 'submit_unknown_command' }),
+    );
+    expect(h.ackMessages()).toHaveLength(1);
+  });
+
+  it('does not attribute a late rejection to a peer dequeue while another item remains queued', async () => {
+    vi.useFakeTimers();
+    const started = Date.parse('2026-12-29T00:00:00Z');
+    vi.setSystemTime(started);
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-pr6705-peer-dequeue-'));
+    tempDirs.push(dir);
+    const transcriptPath = join(dir, 'session.jsonl');
+    const { writeFileSync } = await import('node:fs');
+    const { createClaudeQueuedSubmitProbe } = await import('../src/services/claude-queued-submit.js');
+    writeFileSync(transcriptPath, [
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(started + 1_000).toISOString() },
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(started + 2_000).toISOString() },
+      { type: 'queue-operation', operation: 'dequeue', timestamp: new Date(started + 20_000).toISOString() },
+    ].map(JSON.stringify).join('\n') + '\n');
+    const probe = createClaudeQueuedSubmitProbe({ writtenAtMs: started, contentMatches: () => false });
+    const post = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_peer_dequeue_late_rejection', dispatchAttempt: 3, content: '/foo' },
+      writeResult: {
+        submitted: false,
+        recheck: async () => ({
+          submitted: false,
+          maybeQueued: probe(transcriptPath) === 'queued',
+          ...(probe.dequeueAtMs() !== undefined ? { queueDequeueAtMs: probe.dequeueAtMs() } : {}),
+        }),
+      },
+    });
+    let written = false;
+    const originalWrite = h.scope.cliAdapter.writeInput;
+    h.scope.cliAdapter.writeInput = vi.fn(async (...args: unknown[]) => {
+      written = true;
+      return originalWrite(...args);
+    });
+    h.scope.captureBackendScreen = vi.fn(() => !written || Date.now() < started + 20_000
+      ? CLEAN_WRITE_BASELINE : post);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m?.type)).not.toContain('turn_terminal');
+    expect(h.ackMessages()).toHaveLength(0);
+    expect(h.submitFailureChains.size()).toBe(1);
+  });
+
+  it('does not use occurrence growth caused only by a taller viewport as new evidence', async () => {
+    vi.useFakeTimers();
+    const baseline = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const post = [
+      '∷ Unknown command: /foo',
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_taller_viewport_occurrence', dispatchAttempt: 3, content: '/foo' },
+    });
+    let rows = 7;
+    h.scope.backend.getPaneSize = vi.fn(() => ({ cols: 120, rows }));
+    modelWriteScreens(h, post, baseline);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    rows = 12;
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m))
+      .not.toContainEqual(expect.objectContaining({ errorCode: 'submit_unknown_command' }));
+    expect(h.ackMessages()).toHaveLength(0);
+  });
+
+  it('settles the genuine rejection produced when this input dequeues, without latching its grace', async () => {
+    vi.useFakeTimers();
+    const started = Date.parse('2026-12-29T00:00:00Z');
+    vi.setSystemTime(started);
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-pr6705-queue-grace-'));
+    tempDirs.push(dir);
+    const transcriptPath = join(dir, 'session.jsonl');
+    const { writeFileSync } = await import('node:fs');
+    const { createClaudeQueuedSubmitProbe } = await import('../src/services/claude-queued-submit.js');
+    writeFileSync(transcriptPath, [
+      { type: 'queue-operation', operation: 'enqueue', timestamp: new Date(started + 1_000).toISOString() },
+      { type: 'queue-operation', operation: 'dequeue', timestamp: new Date(started + 20_000).toISOString() },
+    ].map(JSON.stringify).join('\n') + '\n');
+    const probe = createClaudeQueuedSubmitProbe({ writtenAtMs: started, contentMatches: () => false });
+    const screen = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_genuine_dequeue_rejection', dispatchAttempt: 3, content: '/foo' },
+      writeResult: {
+        submitted: false,
+        recheck: async () => {
+          const state = probe(transcriptPath);
+          const queueDequeueAtMs = probe.dequeueAtMs();
+          return {
+            submitted: false,
+            maybeQueued: state === 'queued',
+            ...(queueDequeueAtMs !== undefined ? { queueDequeueAtMs } : {}),
+          };
+        },
+      },
+    });
+    let written = false;
+    const originalWrite = h.scope.cliAdapter.writeInput;
+    h.scope.cliAdapter.writeInput = vi.fn(async (...args: unknown[]) => {
+      written = true;
+      return originalWrite(...args);
+    });
+    // This rejection appears only when the input itself dequeues at 20s.
+    h.scope.captureBackendScreen = vi.fn(() => !written || Date.now() < started + 20_000
+      ? CLEAN_WRITE_BASELINE : screen);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).toHaveLength(1);
+    expect(terminals[0]).toMatchObject({
+      turnId: 'om_genuine_dequeue_rejection',
+      errorCode: 'submit_unknown_command',
+      retryable: false,
+    });
+    expect(h.ackMessages()).toHaveLength(1);
+  });
+
+  it('recognizes a second identical rejection appended after the baseline', async () => {
+    vi.useFakeTimers();
+    const baseline = [
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const post = [
+      '∷ Unknown command: /foo',
+      '∷ Unknown command: /foo',
+      '────────────────────────────────────────',
+      '❯ ',
+      '────────────────────────────────────────',
+      '  bypass permissions on',
+    ].join('\n');
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_second_identical_rejection', dispatchAttempt: 3, content: '/foo new-arg' },
+    });
+    modelWriteScreens(h, post, baseline);
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    expect(h.scope.send.mock.calls.map(([m]: [any]) => m)).toContainEqual(
+      expect.objectContaining({ type: 'turn_terminal', errorCode: 'submit_unknown_command' }),
+    );
+    expect(h.ackMessages()).toHaveLength(1);
+  });
+
+  it('fails closed on an ANSI-only pre-write capture', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({
+      cliId: 'claude-code',
+      item: { turnId: 'om_ansi_baseline', dispatchAttempt: 3, content: '/worktree x' },
+    });
+    modelWriteScreens(h, rejectedScreen, '\x1b[?1049h\x1b[H\x1b[2J');
+    h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+
+    const terminals = h.scope.send.mock.calls.map(([m]: [any]) => m)
+      .filter(m => m?.type === 'turn_terminal');
+    expect(terminals).not.toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unknown_command' }),
+    );
+    expect(terminals).toContainEqual(
+      expect.objectContaining({ errorCode: 'submit_unconfirmed', dispatchAttempt: 3 }),
+    );
+    expect(h.ackMessages()).toHaveLength(0);
   });
 
   it('uses activation-aware draft copy when an activation receipt is still pending', async () => {

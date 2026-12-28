@@ -27,7 +27,8 @@ export function workerSubmitHarness() {
   const scope: Record<string, any> = {
     sessionId: 'test-session',
     activeTurnAuthority: new ActiveTurnAuthority(),
-    backend: {}, cliAdapter: { reliableTurnTerminal: true, writeInput: vi.fn(async () => ({ submitted: false, recheck })) },
+    backend: { getPaneSize: () => ({ cols: 80, rows: 24 }) },
+    cliAdapter: { reliableTurnTerminal: true, writeInput: vi.fn(async () => ({ submitted: false, recheck })) },
     lastInitConfig: { cliId: 'traex' }, cliSpawnGeneration: 7, cliGenerationTurnWrites: 0,
     FIRST_PROMPT_HARD_TIMEOUT_MS: CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS,
     cliRestartInProgress: false, isPromptReady: true, isFlushing: false,

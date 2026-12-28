@@ -32,6 +32,9 @@ export interface SubmitFailureDiagnosis {
   matched?: string;
   /** unknown_command 命中的命令名，例如 `/help` */
   command?: string;
+  /** Exact rejection block plus its occurrence, used to distinguish a stale
+   *  block from a later identical command rejection. */
+  rejectionKey?: string;
 }
 
 export interface SubmitFailureDiagnosisInput {
@@ -52,6 +55,10 @@ export interface SubmitFailureDiagnosisInput {
    * write baseline.
    */
   baselineScreen?: string | null;
+  /** Viewport geometry at baseline/current capture. Occurrence-only growth is
+   * trusted only when both are present and identical; missing sizes fail closed. */
+  baselineViewportSize?: { cols: number; rows: number } | null;
+  currentViewportSize?: { cols: number; rows: number } | null;
   nowMs?: number;                       // 测试注入
   activeWindowMs?: number;              // 默认 SUBMIT_FAILURE_ACTIVE_WINDOW_MS
 }
@@ -160,8 +167,8 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number):
       blockClosed = true;
       continue;
     }
-    // `∷`/`⎿` lines are the rejection block's own continuations only before
-    // its closing rule; after a separator they would be a newer output block.
+    // `∷`/`⎿` lines are the rejection block's own continuations only before its
+    // closing rule; after a separator they would be a newer output block.
     if (!blockClosed && (row.startsWith('∷') || row.startsWith('⎿')
       || row.startsWith('Args from unknown skill:'))) continue;
     // Any other row is later transcript output or a non-empty ❯ echo.
@@ -194,29 +201,61 @@ function rejectionIsAtComposerTail(rows: readonly string[], matchIndex: number):
   return closingRules === 1;
 }
 
-/** Exact command names rejected in the pre-write baseline. Matching the
- *  captured token (not a substring of the line) keeps `/foo` distinct from an
- *  old `/foobar` rejection. */
-function baselineRejectedCommands(baselineScreen: string): Set<string> {
-  const commands = new Set<string>();
-  for (const row of stripAnsiScreenText(baselineScreen).split(/\r?\n/)) {
+/** Exact command names and occurrence counts rejected in a screen. */
+function rejectedCommandCounts(rows: readonly string[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
     const match = CLAUDE_UNKNOWN_COMMAND_RE.exec(row);
-    if (match) commands.add(match[1]);
+    if (match) counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
   }
-  return commands;
+  return counts;
+}
+
+function rejectedCommandCount(rows: readonly string[], command: string): number {
+  return rejectedCommandCounts(rows).get(command) ?? 0;
+}
+
+function latestRejectedCommandIndex(rows: readonly string[], command: string): number {
+  for (let i = rows.length - 1; i >= 0; i -= 1) {
+    const match = CLAUDE_UNKNOWN_COMMAND_RE.exec(rows[i]);
+    if (match && match[1] === command) return i;
+  }
+  return -1;
+}
+
+/** Stable identity of one rejection block, including args/continuation text.
+ * The occurrence distinguishes a later identical block from the one already
+ * observed; the body distinguishes a new rejection with different arguments. */
+function rejectionBlockContentKey(rows: readonly string[], matchIndex: number): string {
+  const parts = [rows[matchIndex].trim()];
+  for (let i = matchIndex + 1; i < rows.length; i += 1) {
+    const row = rows[i].trim();
+    if (CLAUDE_SCREEN_RULE_RE.test(row)) break;
+    if (!row) continue;
+    if (/^❯/.test(row)) break;
+    parts.push(row);
+  }
+  // Compare the logical block, not viewport rows: a terminal resize may join or
+  // split the same text. Whitespace-only differences are deliberately not new
+  // evidence, while changed argument content still changes the key.
+  return parts.join('\n').replace(/\s+/g, '');
+}
+
+function rejectionBlockKey(rows: readonly string[], matchIndex: number, occurrence: number): string {
+  return `${occurrence}:${rejectionBlockContentKey(rows, matchIndex)}`;
 }
 
 /** Claude Code rejects an unknown slash command locally without adding the
- *  normal user record to the transcript. Match only the latest rejection in
- *  the visible tail and require it to name the command actually submitted and
- *  to be a NEW rejection relative to the pre-write screen baseline. Without a
- *  baseline the caller cannot tell this turn's rejection from a leftover
- *  same-name one, so the worker fails closed; pure callers may omit it. */
+ *  normal user record. Match only the latest rejection in the visible tail,
+ *  require it to name the command actually submitted, and prove an additional
+ *  occurrence relative to the pre-write screen baseline. Without a baseline the
+ *  worker fails closed; pure callers may omit it. */
 function claudeUnknownCommandMatch(
   screen: string,
   submittedInput: string | undefined,
   baselineScreen: string | null | undefined,
-): string | undefined {
+  occurrenceEvidenceAllowed: boolean,
+): { command: string; rejectionKey: string } | undefined {
   if (!submittedInput) return undefined;
   const command = firstSubmittedClaudeSlashCommand(submittedInput);
   if (!command) return undefined;
@@ -235,11 +274,26 @@ function claudeUnknownCommandMatch(
   // No usable pre-write baseline: a same-name rejection already on screen may
   // belong to an earlier attempt whose identical retry was actually accepted.
   if (baselineScreen === null) return undefined;
-  if (typeof baselineScreen === 'string'
-    && baselineRejectedCommands(baselineScreen).has(command)) {
-    return undefined;
+  const now = rejectedCommandCount(rows, command);
+  const rejectionKey = rejectionBlockKey(rows, latestIndex, now);
+  const contentKey = rejectionBlockContentKey(rows, latestIndex);
+  if (typeof baselineScreen === 'string') {
+    const baselineRows = stripAnsiScreenText(baselineScreen).split(/\r?\n/);
+    const before = rejectedCommandCount(baselineRows, command);
+    if (now < before) return undefined;
+    const baselineIndex = latestRejectedCommandIndex(baselineRows, command);
+    const baselineContentKey = baselineIndex >= 0
+      ? rejectionBlockContentKey(baselineRows, baselineIndex)
+      : undefined;
+    const unchangedLogicalBlock = baselineContentKey === contentKey;
+    if (now === before && unchangedLogicalBlock) return undefined;
+    // Occurrence-only growth is not proof after a viewport geometry change:
+    // older history may simply have become visible. Require a stable viewport
+    // before treating an otherwise unchanged block as a new occurrence.
+    if (now > before && unchangedLogicalBlock && !occurrenceEvidenceAllowed) return undefined;
   }
-  return rejectionIsAtComposerTail(rows, latestIndex) ? command : undefined;
+  if (!rejectionIsAtComposerTail(rows, latestIndex)) return undefined;
+  return { command, rejectionKey };
 }
 
 function matchScreenRule(rules: readonly ScreenRule[], screen: string): string | undefined {
@@ -335,13 +389,19 @@ export function diagnoseSubmitFailure(input: SubmitFailureDiagnosisInput): Submi
     return { reason: 'draft_parked', evidence: 'screen', matched: 'draft_parked:doubao_composer' };
   }
   if (input.cliId === 'claude-code') {
-    const unknownCommand = claudeUnknownCommandMatch(screen, input.submittedInput, input.baselineScreen);
+    const occurrenceEvidenceAllowed = !!input.baselineViewportSize && !!input.currentViewportSize
+      && input.baselineViewportSize.cols === input.currentViewportSize.cols
+      && input.baselineViewportSize.rows === input.currentViewportSize.rows;
+    const unknownCommand = claudeUnknownCommandMatch(
+      screen, input.submittedInput, input.baselineScreen, occurrenceEvidenceAllowed,
+    );
     if (unknownCommand) {
       return {
         reason: 'unknown_command',
         evidence: 'screen',
         matched: 'unknown_command:claude_code',
-        command: unknownCommand,
+        command: unknownCommand.command,
+        rejectionKey: unknownCommand.rejectionKey,
       };
     }
   }
@@ -405,6 +465,8 @@ export interface BackendSubmitFailureInput {
   submittedInput?: string;
   /** Pre-write screen baseline; see SubmitFailureDiagnosisInput. */
   baselineScreen?: string | null;
+  baselineViewportSize?: { cols: number; rows: number } | null;
+  currentViewportSize?: { cols: number; rows: number } | null;
   lastActivityAtMs?: number;
   nowMs?: number;
   activeWindowMs?: number;
@@ -419,6 +481,8 @@ export function diagnoseBackendSubmitFailure(input: BackendSubmitFailureInput): 
     screenText: input.backendType === 'zmx' ? '' : input.capturedScreenText,
     submittedInput: input.submittedInput,
     baselineScreen: input.baselineScreen,
+    baselineViewportSize: input.baselineViewportSize,
+    currentViewportSize: input.currentViewportSize,
     lastActivityAtMs: input.lastActivityAtMs,
     nowMs: input.nowMs,
     activeWindowMs: input.activeWindowMs,

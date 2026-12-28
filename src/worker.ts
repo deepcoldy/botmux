@@ -44369,6 +44369,9 @@ function scheduleSubmitFailureNotify(
    * callers without a baseline) fails closed in the diagnosis.
    */
   preWriteScreenBaseline: string | null = null,
+  /** Viewport geometry captured with the baseline. Occurrence-only evidence is
+   * accepted only when the current viewport has the same dimensions. */
+  preWriteViewportSize: { cols: number; rows: number } | null = null,
 ): SubmitFailureChainKey | undefined {
   const preview = buildSubmitMessagePreview(msg);
   const emitDurableTerminal = (errorCode: string): void => {
@@ -44610,25 +44613,31 @@ function scheduleSubmitFailureNotify(
           : (lastAnalyzerSnapshot || renderer?.rawSnapshot() || '');
       } catch { submitDiagnosisScreen = ''; }
     }
+    let currentViewportSize: { cols: number; rows: number } | null = null;
+    try { currentViewportSize = backend?.getPaneSize?.() ?? null; } catch { currentViewportSize = null; }
     let submitDiagnosis = diagnoseBackendSubmitFailure({
       backendType: effectiveBackendType,
       capturedScreenText: submitDiagnosisScreen,
       cliId: lastInitConfig?.cliId,
       submittedInput: msg,
       baselineScreen: preWriteScreenBaseline,
+      baselineViewportSize: preWriteViewportSize,
+      currentViewportSize,
       lastActivityAtMs: typeof submitPtyActivityRuledOut === 'function' && submitPtyActivityRuledOut(activityBaselineMs)
         ? 0 : lastPtyActivityAtMs,
     });
     // A same-name rejection can coexist with the adapter reporting the input
-    // queued in the running turn. Latch that rejection identity for the chain:
-    // while queued (or after maybeQueued flips false / a recheck errors), the
-    // stale rejection stays non-decisive and the CLI-queue hold owns waiting.
-    // A changed command identity is a new rejection transition and clears it.
+    // queued in the running turn. Latch the exact rejection block (including its
+    // occurrence) while no dequeue is observed: a later recheck with maybeQueued
+    // false (or a recheck error) must not promote that stale block into a terminal.
+    // A different/new rejection block is an attributable transition and clears it.
+    // Dequeue alone never clears an existing latch: it may belong to a peer item.
+    // A rejection first seen after dequeue has no latch yet and can settle below.
     const rejectionSignature = submitDiagnosis.reason === 'unknown_command'
-      ? (submitDiagnosis.command ?? '')
+      ? (submitDiagnosis.rejectionKey ?? submitDiagnosis.command ?? '')
       : undefined;
     if (submitDiagnosis.reason === 'unknown_command') {
-      if (settlement.maybeQueued === true) {
+      if (settlement.maybeQueued === true && settlement.queueDequeueAtMs === undefined) {
         queuedRejectionLatch = rejectionSignature;
         submitDiagnosis = { ...submitDiagnosis, reason: 'unknown', matched: 'unknown_command:maybe_queued' };
       } else if (queuedRejectionLatch !== undefined) {
@@ -44666,6 +44675,10 @@ function scheduleSubmitFailureNotify(
           'failed',
           'submit_unknown_command',
           turnIdentity.dispatchAttempt,
+          // A local unknown command never started a turn. Do not offer a
+          // continuation/retry that would create new model work.
+          undefined,
+          false,
         );
       }
       if (turnIdentity?.dispatchAttempt === undefined) {
@@ -48192,6 +48205,7 @@ async function flushPending(): Promise<void> {
       // deferred submit-failure chain to distinguish a new local
       // "Unknown command" rejection from a leftover same-name one.
       let writeScreenBaseline: string | null = null;
+      let writeViewportSize: { cols: number; rows: number } | null = null;
       // An unconfirmed quarantinable write keeps its exact pre-start identity
       // until armInputDeliveryQuarantine() below. settleSubmission() otherwise
       // clears it before redriveRejectedStructuredReady(), whose synchronous
@@ -48543,9 +48557,13 @@ async function flushPending(): Promise<void> {
                     // An empty viewport means capture is unavailable (TMUX read
                     // failure / HC before first paint), not a proven-empty
                     // screen; fail closed rather than treating it as a baseline.
-                    writeScreenBaseline = captured && captured.trim() ? captured : null;
+                    // Control-only captures (alt-screen/clear escapes) likewise
+                    // carry no visible evidence and must not become a baseline.
+                    writeScreenBaseline = captured && stripAnsiScreenText(captured).trim() ? captured : null;
+                    writeViewportSize = writeBackend.getPaneSize?.() ?? null;
                   } catch {
                     writeScreenBaseline = null;
+                    writeViewportSize = null;
                   }
                 }
                 return writeAdapter.writeInput(
@@ -49598,6 +49616,7 @@ async function flushPending(): Promise<void> {
               },
               undefined,
               writeScreenBaseline,
+              writeViewportSize,
             );
             if (result.failureReason && item.queuedActivationToken && !codexAppSafeNonSubmission) {
               // The thread was just told this input was not written; follow-ups
