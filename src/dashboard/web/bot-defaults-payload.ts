@@ -138,6 +138,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     pinStreamingCard: body.pinStreamingCard,
     silentTurnReactions: body.silentTurnReactions,
     suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
+    silentTurnReceipt: body.silentTurnReceipt,
     // A save response is a full, possibly older snapshot. An unrelated write
     // must not roll back privacy choices already received by a refresh.
     hideClosedCardWorkingDir: submittedPatch && !Object.hasOwn(submittedPatch, 'hideClosedCardWorkingDir')

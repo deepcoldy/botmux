@@ -46248,6 +46248,15 @@ function setupWorkerHandlers(
          * to this receipt; a failure releases that claim too, so a replayed
          * terminal routes — and falls back here — again. */
         const postSilentTextReceipt = (fromStaleRoute = false): void => {
+          // Opt-out for the 「已处理完毕」 auto receipt on explicitly-@-mentioned
+          // turns that end with BOTMUX_NOTHING_TO_SEND. Fleets with heavy
+          // bot-to-bot traffic read those receipts as pure noise. The
+          // required-reply-missing warning is an error signal and stays
+          // unaffected by this flag. Re-read live at the write boundary too:
+          // the switch may flip after routing started (see receiptNoLongerNeeded).
+          const silentReceiptOptedOut = () => !requiresReply
+            && getBot(ds.larkAppId).config.silentTurnReceipt === false;
+          if (silentReceiptOptedOut()) return;
           // Use this turn's requester, never the newest sender. The receipt
           // route falls back here only after it has already detected staleness.
           // A direct text send may also become stale during transport setup.
@@ -46259,7 +46268,8 @@ function setupWorkerHandlers(
           // delivered at the same position also satisfies the receipt.
           const internalBotCrossChatReceipt = () => terminalReplyContext?.requesterIsBot === true
             && !!terminalReplyContext?.crossChatOrigin;
-          const receiptNoLongerNeeded = () => supersededBotReceipt()
+          const receiptNoLongerNeeded = () => silentReceiptOptedOut()
+            || supersededBotReceipt()
             || internalBotCrossChatReceipt()
             || ownFinalAlreadyDelivered()
             || (terminalReplyContext?.requesterIsBot === true
