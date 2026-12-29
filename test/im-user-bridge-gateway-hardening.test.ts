@@ -445,6 +445,49 @@ describe('imUserBridge gateway streaming abort binding and unconsumed body clean
     expect(cancelCount).toBe(1);
   });
 
+  for (const route of ['send', 'emojiMedia', 'redirect'] as const) {
+    it(`settles ${route} even if cancelling the unread response stalls (#6842)`, async () => {
+      vi.useFakeTimers();
+      let rejectCancel!: (error: Error) => void;
+      const stalled = new Promise<void>((_, reject) => { rejectCancel = reject; });
+      const cancel = vi.fn(() => stalled);
+      const response = new Response(new ReadableStream<Uint8Array>({ cancel }), {
+        status: route === 'redirect' ? 302 : 200,
+        headers: {
+          'content-type': 'image/png',
+          'content-length': String(PLUGIN_IM_USER_BRIDGE_EMOJI_MEDIA_MAX_BYTES + 1),
+        },
+      });
+      // A closed stream ignores duplicate calls without re-entering its source.
+      const cancelBody = vi.spyOn(response.body!, 'cancel');
+      const gateway = makeGateway(async url => url.includes('/status')
+        ? jsonResponse(readyStatusBody()) : response, { responseMaxBytes: 1_024 });
+      const opts = { enabledPluginIds: ['bridge-a'], bridgePluginId: 'bridge-a', timeoutMs: 100 };
+      try {
+        const result = route === 'emojiMedia'
+          ? gateway.emojiMedia('lark', 'emoji_huge.png', opts)
+          : gateway.send('lark', BASE_SEND, opts);
+        // Declared sizes fail before opening a reader. Redirect cleanup can
+        // take its bounded grace period, but neither waits for the operation timeout.
+        await vi.advanceTimersByTimeAsync(route === 'redirect' ? 20 : 0);
+        const outcome = await Promise.race([result, Promise.resolve('pending')]);
+        expect(cancelBody).toHaveBeenCalledTimes(1);
+        expect(cancel).toHaveBeenCalledTimes(1);
+        expect(response.body?.locked).toBe(false);
+        expect(outcome).toMatchObject(route === 'emojiMedia'
+          ? { ok: false, status: 413, code: 'plugin_im_user_bridge_media_too_large' }
+          : {
+              ok: false, status: 502, providerAttempted: true,
+              code: route === 'redirect' ? 'plugin_im_user_bridge_redirect' : 'plugin_im_user_bridge_response_too_large',
+            });
+      } finally {
+        cancelBody.mockRestore();
+        rejectCancel(new Error('late cancellation failure'));
+        vi.useRealTimers();
+      }
+    });
+  }
+
   it('cancels stream and returns 413 when chunked emojiMedia exceeds byte limit without content-length', async () => {
     let cancelCount = 0;
     const gateway = makeGateway(async (url) => {
