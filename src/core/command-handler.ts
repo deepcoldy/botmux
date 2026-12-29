@@ -3632,21 +3632,21 @@ export async function handleCommand(
           // R22/R24：直接 /modelpin 命令与卡片路径同源，落 pin 前过会话级
           // 写入授权（遵循 adopt/冻结形态边界；customOnly 校验 Bot 名单，
           // settings replace 校验当前名单；清除/--follow-bot 放行）。
-          if (args[0] !== '--follow-bot') {
-            const denial = authorizeSessionPinModel(ds, args[0]!);
-            if (denial) {
-              const hint = denial.reason === 'model_not_in_custom_picker'
-                ? `模型 ${args[0]} 不在 Bot 自定义模型名单（customModels）内；请改用名单内模型或调整配置。`
-                : `模型 ${args[0]} 不在当前 Claude settings modelPicker 允许名单内；请调整设置或改用名单内模型。`;
-              await sessionReply(rootId, hint);
-              break;
-            }
+          const pinDenial = () => args[0] === '--follow-bot' ? null : authorizeSessionPinModel(ds, args[0]!);
+          let denial = pinDenial();
+          let reasoningCatalog = null;
+          if (!denial && args[0] !== '--follow-bot' && args[1]) {
+            reasoningCatalog = await loadSessionCodexReasoningCatalog(ds.session, botCfg);
+            // The configured picker can change while the live catalogue is in flight.
+            denial = pinDenial();
           }
-          // A pinned Codex level is judged against the live catalogue of the
-          // runtime this session launches (its frozen CLI/runtime/profile).
-          const reasoningCatalog = args[0] !== '--follow-bot' && args[1]
-            ? await loadSessionCodexReasoningCatalog(ds.session, botCfg)
-            : null;
+          if (denial) {
+            const hint = denial.reason === 'model_not_in_custom_picker'
+              ? `模型 ${args[0]} 不在 Bot 自定义模型名单（customModels）内；请改用名单内模型或调整配置。`
+              : `模型 ${args[0]} 不在当前 Claude settings modelPicker 允许名单内；请调整设置或改用名单内模型。`;
+            await sessionReply(rootId, hint);
+            break;
+          }
           const changed = writeSessionModelPin(ds, args[0] === '--follow-bot' ? undefined : {
             model: resolvedPinModel!, ...(args[1] ? { effort: args[1] as import('../services/codex-reasoning-effort.js').CodexReasoningEffort } : {}),
             source: 'command', setBy: message.senderId, setAt: new Date().toISOString(),

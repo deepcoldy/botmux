@@ -671,6 +671,13 @@ vi.mock('../src/core/zellij-adopt-discovery.js', () => ({
   validateZellijAdoptTarget: vi.fn(() => true),
 }));
 
+// Keep the final /adopt discovery backend isolated too. On Linux the
+// executable named orca can be a desktop screen reader that never exits.
+vi.mock('../src/core/orca-adopt-discovery.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/orca-adopt-discovery.js')>(),
+  discoverAdoptableOrcaSessions: vi.fn(async () => []),
+}));
+
 vi.mock('../src/services/codex-app-threads.js', () => ({
   listCodexAppThreads: vi.fn(async () => []),
 }));
@@ -18540,6 +18547,25 @@ describe('Codex App /effort command', () => {
       ROOT_ID,
       t('cmd.effort.task_not_submitted', { task: '复查结果' }),
     );
+  });
+
+  it('rechecks the configured model list after /modelpin awaits the reasoning catalogue', async () => {
+    const catalogue = await import('../src/services/codex-bot-reasoning-catalog.js');
+    const config = { ...defaultGetBot().config, cliId: 'codex', customModelsOnly: true, customModels: ['gateway/one'] };
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({ ...defaultGetBot(id), config })) as any);
+    const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex', backendType: 'tmux' }) });
+    const deps = makeDeps(ds);
+    const load = vi.spyOn(catalogue, 'loadSessionCodexReasoningCatalog').mockImplementationOnce(async () => {
+      config.customModels = ['gateway/two'];
+      return null;
+    });
+    try {
+      await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin gateway/one high'), deps, LARK_APP_ID);
+      expect(load).toHaveBeenCalledOnce();
+      expect(writeSessionModelPin).not.toHaveBeenCalled();
+      expect(ds.session.modelPin).toBeUndefined();
+      expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toContain('customModels');
+    } finally { load.mockRestore(); }
   });
 
   it('confirms /modelpin from the matching Codex App restart without another turn', async () => {
