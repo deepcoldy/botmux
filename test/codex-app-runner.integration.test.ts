@@ -1301,12 +1301,15 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     const logPath = join(dir, 'requests.jsonl');
     copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
     chmodSync(fakeCodex, 0o755);
+    const expectsHistory = ['lost-terminal', 'late-start-lost-terminal', 'history-missing-status'].includes(mode);
+    const evidenceGate = join(dir, 'release-compact-evidence');
     const control = new ControlCollector(dir);
     await control.listen();
     const harness = startRunner(fakeCodex, dir, logPath, '0.177.4', 'success', control.bootstrap.path, {
       env: {
         BOTMUX_TEST_COMPACT_MS: '80',
         BOTMUX_TEST_COMPACT_RECOVERY_TIMEOUT_MS: '500',
+        ...(expectsHistory ? { FAKE_COMPACT_EVIDENCE_GATE: evidenceGate } : {}),
         FAKE_COMPACT_MODE: mode,
       },
     });
@@ -1319,6 +1322,13 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       harness.child.stdin.write(CONTROL_PREFIX + encodeRunnerInput(
         'after', { text: 'after', clientUserMessageId: 'om_after' }, 'om_after', true,
       ) + '\r');
+      if (expectsHistory) {
+        // No native compaction item yet. Release it during recovery rather
+        // than racing the runner's last history poll with a delayed timer.
+        expect(fatalObserved()).toBe(false);
+        expect(readRequests(logPath).some(r => r.method === 'thread/turns/list')).toBe(false);
+        writeFileSync(evidenceGate, '');
+      }
       await waitFor(harness, fatalObserved, 5_000);
       expect(control.finals).toEqual([]);
       expect(readRequests(logPath).filter(r => r.method === 'turn/start')).toEqual([]);
@@ -1327,7 +1337,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       // Only evidence-bound native ids can trigger a history lookup. Foreign or
       // evidence-free turns must stay fenced without probing an arbitrary id.
       expect(readRequests(logPath).some(r => r.method === 'thread/turns/list'))
-        .toBe(['lost-terminal', 'late-start-lost-terminal', 'history-missing-status'].includes(mode));
+        .toBe(expectsHistory);
     } finally {
       await stopChild(harness.child);
       await control.close();
