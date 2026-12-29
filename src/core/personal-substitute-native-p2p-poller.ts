@@ -236,8 +236,9 @@ export class PersonalSubstituteNativeP2pPoller {
   private active?: ActiveNativeP2pConfig;
   private blockedCredentialKey?: string;
   private previousActiveRanks = new Map<string, number>();
-  private deferredActiveChatIds = new Set<string>();
-  private stableCursorChatId?: string;
+  private readonly deferredActiveChatIds = new Set<string>();
+  private readonly interruptedChatIds = new Set<string>();
+  private preferActiveNext = false;
   private supplementalFailureLogged = false;
   private readonly chatRetries = new Map<string, { count: number; retryAt: number }>();
 
@@ -304,14 +305,16 @@ export class PersonalSubstituteNativeP2pPoller {
     this.generation += 1;
     this.previousActiveRanks.clear();
     this.deferredActiveChatIds.clear();
-    this.stableCursorChatId = undefined;
+    this.interruptedChatIds.clear();
+    this.preferActiveNext = false;
     this.supplementalFailureLogged = false;
     this.iterationController?.abort();
     if (key === null) return;
     // A confirmed disabled state or an owner switch starts a fresh generation.
     // Epoch checks in ensureOwner additionally cover edits made while stopped.
-    if (!next || (previous && previous.owner.openId !== next.owner.openId)) {
-      this.chatRetries.clear();
+    const resetOwner = !next || (previous && previous.owner.openId !== next.owner.openId);
+    if (resetOwner || previous?.epoch !== next?.epoch) this.chatRetries.clear();
+    if (resetOwner) {
       try { this.store.resetBot(this.options.larkAppId); }
       catch { this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] failed to reset inactive cursors`); }
     }
@@ -438,9 +441,8 @@ export class PersonalSubstituteNativeP2pPoller {
     auth: { token: string; credentialKey: string },
     roundStartedAtMs: number,
     signal: AbortSignal,
-  ): Promise<{ firstPage: NativeP2pChat[]; supplemental: NativeP2pChat[] }> {
-    const firstPage: NativeP2pChat[] = [];
-    const supplemental: NativeP2pChat[] = [];
+  ): Promise<NativeP2pChat[]> {
+    const activeWindow: NativeP2pChat[] = [];
     const seenChatIds = new Set<string>();
     const visitedPageTokens = new Set<string>();
     let pageToken: string | undefined;
@@ -492,20 +494,21 @@ export class PersonalSubstituteNativeP2pPoller {
         }
         break;
       }
-      this.store.registerDiscoveredChats({
-        larkAppId: this.options.larkAppId,
-        ownerOpenId: active.owner.openId,
-        chats,
-        discoveredAtMs: roundStartedAtMs,
-      });
-      if (page === 0) firstPage.push(...chats);
-      else supplemental.push(...chats);
-      if (!next || page > 0 || firstPage.length >= MAX_CHATS_PER_ITERATION) break;
+      activeWindow.push(...chats);
+      if (!next || page > 0 || activeWindow.length >= MAX_CHATS_PER_ITERATION) break;
       // Page two is never a continuation for the next round.
       visitedPageTokens.add(next);
       pageToken = next;
     }
-    return { firstPage, supplemental };
+    // Register both pages together. A supplemental page cannot evict a
+    // first-page cursor before this round gets a chance to read it.
+    this.store.registerDiscoveredChats({
+      larkAppId: this.options.larkAppId,
+      ownerOpenId: active.owner.openId,
+      chats: activeWindow,
+      discoveredAtMs: roundStartedAtMs,
+    });
+    return activeWindow;
   }
 
   private inboundMessage(
@@ -726,6 +729,21 @@ export class PersonalSubstituteNativeP2pPoller {
     }
   }
 
+  /** Keep waiting IDs ahead of newcomers, using this round's metadata.
+   * A chat leaves the queue when actually attempted, not when selected. */
+  private dueChats(queue: Set<string>, candidates: NativeP2pChat[], now: number): NativeP2pChat[] {
+    const byId = new Map(candidates.map(chat => [chat.chatId, chat]));
+    for (const id of queue) if (!byId.has(id)) queue.delete(id);
+    for (const id of byId.keys()) queue.add(id);
+    const due: NativeP2pChat[] = [];
+    for (const id of queue) {
+      if ((this.chatRetries.get(id)?.retryAt ?? 0) > now) continue;
+      due.push(byId.get(id)!);
+      if (due.length === MAX_CHATS_PER_ITERATION) break;
+    }
+    return due;
+  }
+
   private async iteration(active: ActiveNativeP2pConfig, signal: AbortSignal): Promise<number> {
     const roundStartedAtMs = this.now();
     const auth = await this.authorize(active, signal);
@@ -733,55 +751,38 @@ export class PersonalSubstituteNativeP2pPoller {
     // Authorization precedes first baseline creation: enabling while still
     // unauthorized must not make the later first authorized round replay a gap.
     this.store.ensureOwner(this.options.larkAppId, active.owner.openId, active.epoch, this.now());
-    const { firstPage, supplemental } = await this.discoverChats(active, auth, roundStartedAtMs, signal);
-    const activeWindow = [...firstPage, ...supplemental];
+    const activeWindow = await this.discoverChats(active, auth, roundStartedAtMs, signal);
+    if (signal.aborted) return 0;
     const currentRanks = new Map(activeWindow.map((chat, rank) => [chat.chatId, rank]));
-    const promoted = activeWindow.filter(chat => {
-      const previous = this.previousActiveRanks.get(chat.chatId);
-      return this.deferredActiveChatIds.has(chat.chatId)
-        || previous === undefined || currentRanks.get(chat.chatId)! < previous;
-    });
-    const promotedIds = new Set(promoted.map(chat => chat.chatId));
-    const stable = activeWindow.filter(chat => !promotedIds.has(chat.chatId));
-    const stableIds = new Set(stable.map(chat => chat.chatId));
-    const stableIndex = this.stableCursorChatId
-      ? stable.findIndex(chat => chat.chatId === this.stableCursorChatId) : -1;
-    const stableOrdered = stableIndex >= 0
-      ? [...stable.slice(stableIndex + 1), ...stable.slice(0, stableIndex + 1)] : stable;
     const interrupted = this.store.listInterruptedChats(this.options.larkAppId, active.owner.openId);
-    const selected: NativeP2pChat[] = [];
-    const selectedIds = new Set<string>();
-    // Interrupted work is small in normal operation and must not be starved by
-    // a busy active window, even if more than the ordinary per-round cap exists.
-    for (const chat of interrupted) {
-      selected.push(chat);
-      selectedIds.add(chat.chatId);
+    const interruptedIds = new Set(interrupted.map(chat => chat.chatId));
+    const promoted: NativeP2pChat[] = [];
+    const stable: NativeP2pChat[] = [];
+    for (const chat of activeWindow) {
+      if (interruptedIds.has(chat.chatId)) continue;
+      const previous = this.previousActiveRanks.get(chat.chatId);
+      if (previous === undefined || currentRanks.get(chat.chatId)! < previous) promoted.push(chat);
+      else stable.push(chat);
     }
-    for (const chat of [...promoted, ...stableOrdered]) {
-      if (selected.length >= MAX_CHATS_PER_ITERATION) break;
-      if (selectedIds.has(chat.chatId)) continue;
-      selected.push(chat);
-      selectedIds.add(chat.chatId);
-    }
-    // Candidates promoted but cut by the cap retain priority next round. Stable
-    // chats rotate only inside this active snapshot, never across dormant history.
-    this.deferredActiveChatIds = new Set(
-      promoted.filter(chat => !selectedIds.has(chat.chatId)).map(chat => chat.chatId),
-    );
-    const lastStable = [...selected].reverse().find(chat => stableIds.has(chat.chatId));
-    if (lastStable) this.stableCursorChatId = lastStable.chatId;
-    else if (activeWindow.length === 0) this.stableCursorChatId = undefined;
     this.previousActiveRanks = currentRanks;
-    if (selected.length === 0) return 0;
+    const now = this.now();
+    const recovery = this.dueChats(this.interruptedChatIds, interrupted, now);
+    const regular = this.dueChats(this.deferredActiveChatIds, [...promoted, ...stable], now);
+    // Alternate actual attempts, including across a rate limit or network
+    // failure that aborts the round. Either queue can use all spare slots.
     let activity = 0;
-    for (const chat of selected) {
-      if (signal.aborted) break;
-      const retry = this.chatRetries.get(chat.chatId);
-      if (retry && retry.retryAt > this.now()) continue;
+    for (let n = 0; n < MAX_CHATS_PER_ITERATION && !signal.aborted; n++) {
+      const resume = recovery.length > 0 && (!this.preferActiveNext || !regular.length);
+      const chat = (resume ? recovery : regular).shift();
+      if (!chat) break;
+      this.preferActiveNext = resume;
+      this.interruptedChatIds.delete(chat.chatId);
+      this.deferredActiveChatIds.delete(chat.chatId);
       try {
         activity += await this.readChat(active, auth, chat, signal);
         this.chatRetries.delete(chat.chatId);
       } catch (error) {
+        if (signal.aborted) break;
         if (error instanceof NativeP2pChatFailure) {
           this.noteChatFailure(chat.chatId);
           continue;

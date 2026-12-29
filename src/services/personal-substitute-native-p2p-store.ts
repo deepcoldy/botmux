@@ -20,10 +20,13 @@ type ChatCursor = NativeP2pChatMetadata & {
   /** Written before ingress; settled only after conclusive handling. */
   pending: string[];
 };
+type Settlement = Pick<ChatCursor, 'watermarkMs' | 'settled'>;
 type OwnerCursor = {
   epoch: number;
   baselineAtMs: number;
   chats: Record<string, ChatCursor>;
+  /** Evicted chats with actual settlements, never discovery metadata. */
+  settlements?: Record<string, Settlement>;
 };
 type NativeP2pStoreDocument = { schemaVersion: 1; bots: Record<string, Record<string, OwnerCursor>> };
 
@@ -43,14 +46,8 @@ function validPageToken(value: unknown): value is string {
     && value.length <= 4_096 && !/[\u0000-\u001f\u007f]/u.test(value);
 }
 
-function normalizeChat(raw: unknown, chatId: string): ChatCursor {
-  if (!validId(chatId) || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('invalid_native_p2p_store');
-  }
-  const chat = raw as Record<string, unknown>;
-  if (!validTimestamp(chat.watermarkMs) || !Array.isArray(chat.settled)
-      || !Array.isArray(chat.pending) || chat.pending.some(id => !validId(id))
-      || typeof chat.isExternal !== 'boolean') {
+function normalizeSettlement(chat: Record<string, unknown>): Settlement {
+  if (!validTimestamp(chat.watermarkMs) || !Array.isArray(chat.settled)) {
     throw new Error('invalid_native_p2p_store');
   }
   const settled = chat.settled.map(entry => {
@@ -59,6 +56,18 @@ function normalizeChat(raw: unknown, chatId: string): ChatCursor {
     if (!validId(value.id) || !validTimestamp(value.createdAtMs)) throw new Error('invalid_native_p2p_store');
     return { id: value.id, createdAtMs: value.createdAtMs };
   });
+  return { watermarkMs: chat.watermarkMs, settled };
+}
+
+function normalizeChat(raw: unknown, chatId: string): ChatCursor {
+  if (!validId(chatId) || !raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('invalid_native_p2p_store');
+  }
+  const chat = raw as Record<string, unknown>;
+  if (!Array.isArray(chat.pending) || chat.pending.some(id => !validId(id))
+      || typeof chat.isExternal !== 'boolean') {
+    throw new Error('invalid_native_p2p_store');
+  }
   let continuation: PageContinuation | undefined;
   if (chat.continuation !== undefined) {
     const value = record(chat.continuation);
@@ -74,9 +83,8 @@ function normalizeChat(raw: unknown, chatId: string): ChatCursor {
     chatId,
     isExternal: chat.isExternal,
     ...(typeof chat.chatName === 'string' && chat.chatName ? { chatName: chat.chatName } : {}),
-    watermarkMs: chat.watermarkMs,
+    ...normalizeSettlement(chat),
     ...(chat.lastDiscoveredAtMs !== undefined ? { lastDiscoveredAtMs: chat.lastDiscoveredAtMs } : {}),
-    settled,
     ...(continuation ? { continuation } : {}),
     pending: [...new Set(chat.pending as string[])],
   };
@@ -92,19 +100,21 @@ function interrupted(chat: ChatCursor): boolean {
   return chat.pending.length > 0 || chat.continuation !== undefined;
 }
 
-function pruneChats(owner: OwnerCursor): void {
+function pruneChats(owner: OwnerCursor, active?: ReadonlySet<string>): void {
   const entries = Object.entries(owner.chats);
   if (entries.length <= MAX_CHATS_PER_OWNER) return;
-  const pinned = entries.filter(([, chat]) => interrupted(chat));
-  const dormant = entries.filter(([, chat]) => !interrupted(chat)).sort(([, left], [, right]) =>
+  const pinned = (chat: ChatCursor) => interrupted(chat) || active?.has(chat.chatId);
+  const dormant = entries.filter(([, chat]) => !pinned(chat)).sort(([, left], [, right]) =>
     Math.max(right.watermarkMs, right.lastDiscoveredAtMs ?? 0)
     - Math.max(left.watermarkMs, left.lastDiscoveredAtMs ?? 0));
-  const retained = new Set([
-    ...pinned.map(([chatId]) => chatId),
-    ...dormant.slice(0, Math.max(0, MAX_CHATS_PER_OWNER - pinned.length)).map(([chatId]) => chatId),
-  ]);
-  for (const [chatId] of entries) {
-    if (!retained.has(chatId)) delete owner.chats[chatId];
+  const excess = entries.length - MAX_CHATS_PER_OWNER;
+  for (const [chatId, chat] of dormant.slice(-excess)) {
+    // A rejected/ignored message need not have a Session admission. Keep
+    // the cursor and its overlap IDs even after dropping the contact.
+    if (chat.settled.length) {
+      (owner.settlements ??= {})[chatId] = { watermarkMs: chat.watermarkMs, settled: chat.settled };
+    }
+    delete owner.chats[chatId];
   }
 }
 
@@ -131,6 +141,17 @@ function normalize(raw: unknown): NativeP2pStoreDocument {
         chats[chatId] = normalizeChat(rawChat, chatId);
       }
       owners[ownerOpenId] = { epoch: owner.epoch, baselineAtMs: owner.baselineAtMs, chats };
+      if (owner.settlements !== undefined) {
+        const rows = record(owner.settlements);
+        if (!rows) throw new Error('invalid_native_p2p_store');
+        const settlements: Record<string, Settlement> = {};
+        for (const [chatId, value] of Object.entries(rows)) {
+          const row = record(value);
+          if (!validId(chatId) || !row || chats[chatId]) throw new Error('invalid_native_p2p_store');
+          settlements[chatId] = normalizeSettlement(row);
+        }
+        owners[ownerOpenId].settlements = settlements;
+      }
     }
     bots[appId] = owners;
   }
@@ -217,13 +238,13 @@ export class PersonalSubstituteNativeP2pStore {
         }
         owner.chats[chat.chatId] = {
           ...chat,
-          watermarkMs: owner.baselineAtMs,
+          ...(owner.settlements?.[chat.chatId] ?? { watermarkMs: owner.baselineAtMs, settled: [] }),
           lastDiscoveredAtMs: input.discoveredAtMs,
-          settled: [],
           pending: [],
         };
+        delete owner.settlements?.[chat.chatId];
       }
-      pruneChats(owner);
+      pruneChats(owner, new Set(input.chats.map(chat => chat.chatId)));
     });
   }
 
@@ -235,12 +256,7 @@ export class PersonalSubstituteNativeP2pStore {
     };
   }
 
-  listChats(larkAppId: string, ownerOpenId: string): NativeP2pChatMetadata[] {
-    const chats = this.read().bots[larkAppId]?.[ownerOpenId]?.chats;
-    return chats ? Object.values(chats).map(chat => this.metadata(chat)) : [];
-  }
-
-  /** Interrupted ingress/page chains outrank discovery and are never evicted. */
+  /** Interrupted ingress/page chains stay eligible even outside the active window. */
   listInterruptedChats(larkAppId: string, ownerOpenId: string): NativeP2pChatMetadata[] {
     const chats = this.read().bots[larkAppId]?.[ownerOpenId]?.chats;
     return chats ? Object.values(chats).filter(interrupted).map(chat => this.metadata(chat)) : [];
