@@ -99,6 +99,55 @@ Modules run with daemon privileges. Administrators should load them only from tr
 - `dmReplyMode` independently selects `plain`, `quote`, or `thread` for DMs. Omit it to preserve existing behavior. Native threads keep their root. A quoted message alone does not establish a thread.
 - `disableControlCard`: suppress the existing substitute control card.
 
+## Native private-Bot DMs (optional)
+
+Native DM delivery is independent from the existing plugin/platform group transport and is off by default. Polling starts only when all of these conditions hold:
+
+- The global policy is enabled for this `targetBotAppId`, `enableDm !== false`, and `nativeP2pEnabled=true` is explicit.
+- Exactly one human owner has a valid `openId` issued by the target app. Multiple or incompletely identified owners fail closed.
+- That owner explicitly grants all on-demand scopes through **AI Twin → Direct-message rules → Authorize incrementally**: `im:chat:read`, `im:message.p2p_msg:get_as_user`, `im:message.send_as_user`, and `im:message.reactions:write_only`. The Dashboard shows each scope. This host-admin-only entry does not change the default `/login` scope bundle.
+
+The local daemon then calls Feishu OpenAPI directly with that owner's `user_access_token` on the private Bot. Neither a central platform nor a bridge plugin reads the DMs. Direct and hosted Bots share the same local token management. Tokens never enter polling state, logs, or Dashboard responses.
+
+```json
+{
+  "personalSubstitute": {
+    "enabled": true,
+    "targetBotAppId": "cli_target",
+    "targets": [{ "openId": "ou_owner" }],
+    "enableGroup": true,
+    "enableDm": true,
+    "nativeP2pEnabled": true,
+    "groupTriggerPrefixes": ["/group-ai"],
+    "dmTriggerPrefixes": ["/dm-ai"],
+    "groupRequirePrefix": true,
+    "dmRequirePrefix": false,
+    "nativeP2pReactionReceipts": true,
+    "nativeP2pReactionEmoji": "Get"
+  }
+}
+```
+
+Polling and delivery guarantees:
+
+- Discovery uses `GET /open-apis/im/v1/chats` with user identity, `types=p2p`, and active-time descending order. Incremental reads use `GET /open-apis/im/v1/messages` with `container_id_type=chat` and creation-time ascending order. Only rows explicitly marked `chat_mode=p2p` with verified internal/external metadata are accepted; groups never enter this path.
+- First activation persists the current watermark without replaying DM history. A newly discovered existing DM also starts at the current round. An ordinary daemon restart resumes the durable watermark. Disabling and later re-enabling native DM creates a fresh no-history generation. `nativeP2pEpoch` is server-managed and increases monotonically on activation, Bot changes, and owner changes; browsers cannot rewind it. A configuration read error stops polling without deleting cursors as if the feature were explicitly disabled. The `0600` state file contains only Bot, owner, chat, message IDs, and timestamps—not message bodies or tokens.
+- Messages receive a durable pending marker before daemon ingress. Native Session/FIFO/opening admission is recorded in `native_p2p_admissions` in the same SQLite transaction as the Session write. If admission committed but the cursor did not, recovery heals only the cursor instead of executing the prompt again. Native live-worker turns are serial: the frozen input first enters durable `queuedActivationTail` with its admission in the same transaction, then promotes to the worker. If the worker exits before IPC or its queue commit, or cleanup fails after admission, the cursor can settle from the durable admission while the existing FIFO owns recovery. Conclusive policy refusals settle normally as non-executions. Redelivery is allowed only when no admission is recorded; lookup failures fail closed.
+- Only `text` / `post` text turns execute today. Images, files, media, and messages containing those attachments settle explicitly as unsupported instead of creating an empty prompt. Attachments still pass through echo suppression, owner-presence, pause, and sender-policy observation, so an owner's attachment opens the same presence window as owner text. The same native-owned Bot WebSocket DM candidates yield the ordinary Bot route so one request cannot execute twice. When a prefix is required, a direct Bot DM without that personal prefix keeps its ordinary route.
+- Native direct-P2P keeps the legacy `replyMode`; `thread` maps to `plain` there. The newer `dmReplyMode` preference applies only to generic bridge DMs and cannot override the native choice. Initial admission and daemon revalidation share one reply planner.
+- Settled IDs deduplicate the second-precision overlap page and work with the existing `PersonalSubstituteMessageDedupLedger` across ingress paths. Active-overlap evidence is never capacity-evicted. Both message and discovery chains persist their continuation token, and a message page chain freezes its original `start_time`. More than two pages in one second or more than 200 chats therefore continue on later rounds instead of repeatedly restarting at the same page. If the provider rejects a continuation or returns an unusable continuation response, only that continuation is discarded and the query restarts from the existing watermark; settled IDs and pending markers are preserved.
+- Active periods use shorter intervals and quiet periods progressively lengthen them (1–15 seconds by default). HTTP 429, 5xx, and network failures use bounded exponential backoff with jitter (60-second default cap). Each serial round is capped at 2 discovery pages, 16 DMs, and 2 message pages per DM. Ordinary 4xx or ingress failures are isolated and backed off per chat instead of blocking healthy chats. Global rate limiting, revocation, configuration errors, and stop still abort the current round. Stop/disable aborts timers and in-flight requests.
+- Missing scopes stop before token resolution or OpenAPI access. Provider rejection or revocation stops provider polling until the local grant changes. There is no silent retry storm and no fallback to a Bot or another user identity.
+- Existing owner-presence pause, manual pause, read-only/tiered access, and isolated session lanes still apply. Owner-send echoes are suppressed before triggering; speech written personally by the owner still starts the configured presence window.
+- No Bot streaming, progress, or substitute control card is sent. With `nativeP2pReactionReceipts !== false`, processing adds `nativeP2pReactionEmoji` (default `Get`) as the owner and completion removes only that marker. Reaction failures are logged without blocking the answer. The final answer is a signed quote-block `post` reply sent as the owner, with durable echo evidence. Oversized posts use the existing text fallback instead of turning into an unsupported `reply.md` attachment on this native path.
+
+These browser captures use entirely fictional Bot, identity, and authorization data. They cover light/dark themes, desktop/narrow layouts, and ready/missing scope states:
+
+| Light | Dark |
+| --- | --- |
+| ![Native DM ready (light)](./images/personal-substitute-native-p2p-ready-light.png) | ![Native DM ready (dark)](./images/personal-substitute-native-p2p-ready-dark.png) |
+| ![Native DM authorization required (narrow, light)](./images/personal-substitute-native-p2p-unauthorized-light.png) | ![Native DM authorization required (narrow, dark)](./images/personal-substitute-native-p2p-unauthorized-dark.png) |
+
 ## Reply format and progress reminders
 
 These options apply to verified internal requests matching `triggerPrefixes` when a plugin receives messages and the platform sends as the owner. The same options work with any configured prefix. Self-chat replies answer directly. Before delivery, Botmux removes redundant introductions and raw mention tags and applies the configured signature once.
@@ -123,6 +172,7 @@ The model receives `How should we answer this?` without `/ai`. A prefix must be 
 
 - `requireMention`: require an owner mention in groups; default `true`. Set false to allow prefix-only routing.
 - `triggerPrefixes`: default `['/ai', '!ai']`; Dashboard accepts comma- or whitespace-separated values. Built-in management commands, `/substitute`, and pause/resume commands are reserved. An explicitly saved empty array `[]` means **no trigger prefix is required**: `groupRequirePrefix` / `dmRequirePrefix` are then inactive (their preferences are retained and take effect again once prefixes are added), while the group `requireMention`, allow/block lists, sender filters, keywords, and owner-presence pause still apply. Omitting the field keeps the default prefixes.
+- `groupTriggerPrefixes` / `dmTriggerPrefixes`: independent group and DM overrides. An explicit `[]` relaxes only that scene. Legacy configurations without either split field fall back per scene to `triggerPrefixes`, preserving behavior.
 - `groupRequirePrefix`: require a prefix in groups; default `true`.
 - `dmRequirePrefix`: require a prefix in DMs; default `true`.
 - `keywords`: optional case-insensitive substring filter with the same semantics as legacy substitute keywords.
@@ -171,3 +221,4 @@ The effective precedence is: **deny-list/authorization/safety → manual pause �
 - While `personalSubstitute.enabled !== true`, legacy per-Bot `substituteMode.replyAsOwner` retains its previous behavior for installations that have not migrated.
 - With a valid active global target, that Bot uses the global policy. Other Bots lose only owner-identity delivery; Bot-identity substitute replies remain.
 - Existing global-config snapshots and BotRegistry hot reload apply changes without a restart. If a frozen owner turn no longer satisfies the global target, delivery fails closed rather than silently changing identity.
+- `nativeP2pEnabled`, split prefixes, and reaction settings are all optional. Omitting them starts no native polling and preserves existing `plugin` / `platform`, group, and legacy DM behavior. A native turn frozen for `private-bot` delivery never changes identity or destination when the group transport changes.
