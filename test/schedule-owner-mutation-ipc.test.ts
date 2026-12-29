@@ -4,33 +4,36 @@ import { join } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
+// Keep the large IPC module graph outside the per-test timeout. Dynamic import
+// inside the test made cold Vitest transforms consume the entire 30s budget.
+import { config } from '../src/config.js';
+import * as scheduler from '../src/core/scheduler.js';
+import * as scheduleStore from '../src/services/schedule-store.js';
+import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
+import {
+  setLarkAppId,
+  startIpcServer,
+  type IpcServerHandle,
+} from '../src/core/dashboard-ipc-server.js';
+
 describe('owner schedule mutation IPC with authoritative state', () => {
   it('uses runtime authority instead of a diverged agent-writable projection', async () => {
     const sandbox = mkdtempSync(join(tmpdir(), 'schedule-owner-mutation-ipc-'));
-    const previousDataDir = process.env.SESSION_DATA_DIR;
-    process.env.SESSION_DATA_DIR = join(sandbox, 'data');
+    const previousDataDir = config.session.dataDir;
+    config.session.dataDir = join(sandbox, 'data');
     const appId = 'cli_authority_ipc';
-    let handle: { port: number; close: () => Promise<void> } | undefined;
-    let authority: { close: () => void } | undefined;
-    let scheduler: typeof import('../src/core/scheduler.js');
-    let scheduleStore: typeof import('../src/services/schedule-store.js');
-    let setLarkAppId: (appId: string) => void;
+    let handle: IpcServerHandle | undefined;
+    let authority: ScheduleAuthorityStore | undefined;
 
     try {
-      scheduler = await import('../src/core/scheduler.js');
-      scheduleStore = await import('../src/services/schedule-store.js');
-      const { ScheduleAuthorityStore } = await import('../src/services/schedule-authority-store.js');
-      const ipc = await import('../src/core/dashboard-ipc-server.js');
-      setLarkAppId = ipc.setLarkAppId;
       scheduleStore.__resetScheduleStoreForTest();
       scheduleStore.setScheduleScope(appId);
-      const opened = ScheduleAuthorityStore.open(process.env.SESSION_DATA_DIR);
-      authority = opened;
-      opened.initializeApp(appId, []);
-      scheduler.setScheduleAuthorityStore(opened);
+      authority = ScheduleAuthorityStore.open(config.session.dataDir);
+      authority.initializeApp(appId, []);
+      scheduler.setScheduleAuthorityStore(authority);
       scheduler.setOwnerFilter(appId, true);
       setLarkAppId(appId);
-      handle = await ipc.startIpcServer({ port: 0, host: '127.0.0.1' });
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
 
       const enabledTask = scheduler.addTask({
         id: 'aa663355',
@@ -95,15 +98,12 @@ describe('owner schedule mutation IPC with authoritative state', () => {
       expect(scheduler.getRuntimeTask(deliveryTask.id, appId)?.executionPosition).toBe('new-topic');
     } finally {
       if (handle) await handle.close();
-      setLarkAppId?.('');
-      if (scheduler) {
-        scheduler.stopScheduler();
-        scheduler.setScheduleAuthorityStore(null);
-      }
+      setLarkAppId('');
+      scheduler.stopScheduler();
+      scheduler.setScheduleAuthorityStore(null);
       authority?.close();
-      if (scheduleStore) scheduleStore.__resetScheduleStoreForTest();
-      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
-      else process.env.SESSION_DATA_DIR = previousDataDir;
+      scheduleStore.__resetScheduleStoreForTest();
+      config.session.dataDir = previousDataDir;
       rmSync(sandbox, { recursive: true, force: true });
     }
   }, 30_000);
