@@ -192,9 +192,9 @@ export async function updateBotGuestToolPolicy(
   if (mode === 'readonly') {
     cfg.sandbox = 'readonly';
     cfg.readOnlyTools = nextReadOnlyTools;
-  } else if (committedSandbox === 'readonly') {
+  } else if (committedSandbox === undefined) {
     delete cfg.sandbox;
-  } else if (committedSandbox !== undefined) {
+  } else {
     cfg.sandbox = committedSandbox as BotConfig['sandbox'];
   }
   logger.info(`[guest-policy:${larkAppId}] visitor tool policy → ${mode}`);

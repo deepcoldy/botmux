@@ -3222,7 +3222,7 @@ describe('bot-config store', () => {
   });
 
   it('uses the raw write-lock row when a stale registry still contains deleted policy fields', async () => {
-    const { registry } = await loaded({ guestToolPolicy: 'off' });
+    const { registry } = await loaded({ guestToolPolicy: 'off', sandbox: 'scratch' });
     const sandboxStore = await import('../src/services/sandbox-store.js');
     const diskEntry = readConfig();
     delete diskEntry.guestToolPolicy;
@@ -3238,7 +3238,7 @@ describe('bot-config store', () => {
       .toMatchObject({ ok: true, policy: { mode: 'off', source: 'configured' } });
     expect(readConfig()).toMatchObject({ guestToolPolicy: 'off' });
     expect(readConfig().sandbox).toBeUndefined();
-    expect(registry.getBot('app_default').config.sandbox).toBe(false);
+    expect(registry.getBot('app_default').config.sandbox).toBeUndefined();
   });
 
   it('requires confirmation when readonly replaces effective readIsolation/oncall mode', async () => {
