@@ -404,7 +404,7 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
         await link.click({ timeout: clickMs });
         const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
         if (confirmMs <= 0) return 'present-failed';
-        await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
+        await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: Math.min(3_000, confirmMs) });
         return 'opened';
       } catch {
         // Try the previous visible link, then use the vision fallbacks below.
@@ -424,7 +424,7 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
   };
 
   const waitViaVision = async (timeoutMs: number): Promise<void> => {
-    await agent.aiWaitFor(cardPrompt, { timeoutMs, checkIntervalMs: 5_000 });
+    await agent.aiWaitFor(cardPrompt, { timeoutMs, checkIntervalMs: Math.min(5_000, timeoutMs) });
   };
 
   try {
