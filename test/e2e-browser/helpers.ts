@@ -146,6 +146,24 @@ function abortableConnect<T>(connect: Promise<T>, signal: AbortSignal | undefine
   });
 }
 
+/**
+ * Marker carried by a close rejection after the owned BrowserServer kill
+ * succeeded: graceful close failed, but the owned Chromium was reaped, so no
+ * process is left behind. A rejection without it means forced recovery failed.
+ */
+const OWNED_PROCESS_REAPED = Symbol.for('botmux.e2e.owned-process-reaped');
+
+function markOwnedProcessReaped(error: unknown): void {
+  if (error && typeof error === 'object') {
+    (error as Record<symbol, boolean>)[OWNED_PROCESS_REAPED] = true;
+  }
+}
+
+export function ownedProcessWasReaped(error: unknown): boolean {
+  return !!error && typeof error === 'object'
+    && (error as Record<symbol, boolean>)[OWNED_PROCESS_REAPED] === true;
+}
+
 export async function createBrowser(headless = true, retainOnSuccess = false): Promise<Browser> {
   scenarioSignal()?.throwIfAborted();
   // launchServer keeps a public handle to the exact Chromium this case owns.
@@ -185,6 +203,9 @@ export async function createBrowser(headless = true, retainOnSuccess = false): P
         }
         // Preserve the existing cleanup-failure result, but never leave the
         // owned process alive merely because graceful close rejected early.
+        // Mark it reaped so callers that only need to signal a leaked process
+        // can treat the rejected close as recovered.
+        markOwnedProcessReaped(error);
         throw error;
       }
       if (outcome === 'closed') return;

@@ -1,4 +1,4 @@
-import { boundedCleanup, registerScenarioResource, scenarioSignal } from './scenario-lifecycle.js';
+import { LANE_CLEANUP_BUDGET_MS, SCENARIO_CLEANUP_TIMEOUT_MS, boundedCleanup, registerScenarioResource, scenarioSignal } from './scenario-lifecycle.js';
 /**
  * Feishu browser sessions are page-scoped per case and context-scoped per lane.
  * The lane's BrowserContext retains cookies and IndexedDB, so a later case does
@@ -20,6 +20,7 @@ import {
   createPage,
   navigateToMessenger,
   MessengerNavigationError,
+  ownedProcessWasReaped,
   STORAGE_STATE_PATH,
 } from './helpers.js';
 import { buildSession, releaseAll } from './session-setup.js';
@@ -107,10 +108,29 @@ async function closeLaneBrowser(laneKey: string, lane: LaneBrowser): Promise<voi
   // Detach this exact generation before awaiting protocol calls. A pending
   // launch closes itself when it returns and must not hold the retry hostage.
   markLaneClosed(laneKey, lane);
-  await releaseAll([
-    () => boundedCleanup('Feishu lane context close', async () => { await lane.context?.close(); }),
-    () => lane.browser?.close(),
-  ]);
+  // Run every stage even if an earlier one hangs or rejects. A context-only
+  // failure is harmless once the owned browser is closed or force-killed; a
+  // browser failure that forced kill could not recover leaves a live
+  // Chromium behind and must reject so Midscene records a failed teardown
+  // instead of reporting a clean lane.
+  let contextError: unknown;
+  try {
+    await boundedCleanup('Feishu lane context close', async () => { await lane.context?.close(); });
+  } catch (error) {
+    contextError = error;
+    console.error('[e2e] Lane context close failed:', error);
+  }
+  let browserError: unknown;
+  try {
+    await lane.browser?.close();
+  } catch (error) {
+    browserError = error;
+    console.error('[e2e] Lane browser close failed:', error);
+  }
+  if (browserError && !ownedProcessWasReaped(browserError)) {
+    if (contextError) throw new AggregateError([contextError, browserError], 'Lane browser cleanup failed');
+    throw browserError;
+  }
 }
 
 /** Test/direct-runner cleanup; normal CI uses each project's teardown instead. */
@@ -142,7 +162,9 @@ export async function openFeishuSession(
       page.once('crash', () => {
         // A crashed page can no longer release its own leases reliably. Close
         // the whole lane context now and let the next case rebuild it.
-        void closeLaneBrowser(laneKey, lane);
+        void closeLaneBrowser(laneKey, lane).catch((cleanupError) => {
+          console.error('[e2e] Lane cleanup after page crash failed:', cleanupError);
+        });
       });
       s.agent = createAgent(page);
       try {
@@ -162,7 +184,11 @@ export async function openFeishuSession(
           // Dropping the map entry is not enough when context.close() hangs or
           // omits its event: the detached Chromium would survive every rebuild.
           // closeLaneBrowser is idempotent and also closes that owned browser.
-          await closeLaneBrowser(laneKey, lane);
+          // A cleanup failure must not replace the original navigation error;
+          // the definitive browser failure is also surfaced by project teardown.
+          await closeLaneBrowser(laneKey, lane).catch((cleanupError) => {
+            console.error('[e2e] Lane cleanup after navigation failure failed:', cleanupError);
+          });
         }
         throw error;
       }
@@ -181,13 +207,16 @@ export async function releaseFeishuSession(
   opts: { closeBotSession: boolean; publishVideo: boolean },
 ): Promise<void> {
   const { agent, page } = session;
-  const steps = [
-    () => (opts.closeBotSession && agent && page ? closeSession(agent, page) : undefined),
-    () => agent?.destroy(),
+  const steps: Array<{ run: () => unknown; timeoutMs: number }> = [
+    { run: () => (opts.closeBotSession && agent && page ? closeSession(agent, page) : undefined), timeoutMs: SCENARIO_CLEANUP_TIMEOUT_MS },
+    { run: () => agent?.destroy(), timeoutMs: SCENARIO_CLEANUP_TIMEOUT_MS },
     // Page close releases this case's chat leases and finalizes its own video.
-    () => page?.close(),
-    () => (opts.publishVideo ? publishLabeledPageVideo(page) : undefined),
-    () => (!page ? session.releaseLane?.() : undefined),
+    { run: () => page?.close(), timeoutMs: SCENARIO_CLEANUP_TIMEOUT_MS },
+    { run: () => (opts.publishVideo ? publishLabeledPageVideo(page) : undefined), timeoutMs: SCENARIO_CLEANUP_TIMEOUT_MS },
+    // A half-built session has no page to keep the lane alive; this releases the
+    // whole context+browser chain, whose serial bounds can exceed one 30s step.
+    { run: () => (!page ? session.releaseLane?.() : undefined), timeoutMs: LANE_CLEANUP_BUDGET_MS },
   ];
-  await releaseAll(steps.map((step, index) => () => boundedCleanup(`Feishu teardown step ${index + 1}`, async () => step())));
+  await releaseAll(steps.map(({ run, timeoutMs }, index) =>
+    () => boundedCleanup(`Feishu teardown step ${index + 1}`, async () => run(), timeoutMs)));
 }
