@@ -259,7 +259,9 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
   "effectivePolicy": {
     "version": 1, "groupScope": "allowlist", "dmScope": "owner_self_only",
     "allowChatIds": ["oc_group_1", "oc_self_1"], "excludeChatIds": [],
-    "triggerPrefixes": ["ask"]
+    "triggerPrefixes": ["ask"],
+    "groupTriggerPrefixes": ["ask"], "dmTriggerPrefixes": [],
+    "groupRequirePrefix": true, "dmRequirePrefix": false
   }
 }
 ```
@@ -268,10 +270,14 @@ botmux 主仓只定义本通用协议，不绑定也不包含任何具体外部�
 | --- | --- | --- |
 | `groupScope` | `allowlist`、`all_internal` | 另有 `disabled` |
 | `dmScope` | `allowlist`、`owner_self_only`、`all_internal_human` | 另有 `disabled`、`inherit`。继承群白名单时已展开为 `allowlist` |
-| 会话限制 | `hasSelfChat`、`excludedCount` | `allowChatIds`（可选）、`excludeChatIds`，使用当前应用的会话 ID |
-| `triggerPrefixes` | 插件允许的前缀，空列表表示插件不额外限制 | 核心实际配置的完整前缀列表 |
+| 会话限制 | `hasSelfChat`、`excludedCount` | `allowChatIds`（始终下发；无受限场景时为 `[]`）、`excludeChatIds`，使用当前应用的会话 ID |
+| `triggerPrefixes` | 插件允许的前缀，空列表表示插件不额外限制 | 已启用场景有效前缀的并集（群/私聊关闭时不含该场景），供旧插件取交集 |
+| `groupTriggerPrefixes` / `dmTriggerPrefixes` | — | 两个场景各自的有效前缀；仅当面板配置过任一场景拆分字段时同时下发，缺省场景回退到共有前缀 |
+| `groupRequirePrefix` / `dmRequirePrefix` | — | 该场景是否强制前缀；有有效前缀且开关未关闭时为 `true`。旧插件忽略这两个字段 |
 
 插件在自身可见范围内取交集，排除项优先。未知版本不得扩大范围。配置变更会中断旧轮询。宿主在准入和发送前仍会核验当前权限，插件上报的状态不能替代消息证据。
+
+旧版插件只读取共有 `triggerPrefixes`，因此面板单独改词或关闭强制开关后，收件仍按旧并集过滤；免前缀收件需要支持上述字段的插件。宿主仅在策略与当前配置逐字段一致、且场景不要求前缀时，才把插件核验过的内部消息标记为免前缀请求；外部群、转发、附件、发送人不匹配或策略不一致时仍按前缀或拒绝处理。
 
 `allowExternal: true` 时 v1 无法表达“包含外部群”的范围，宿主省略 `effectivePolicy`，不让插件用 `all_internal` 提前误滤已授权消息；此时仍由宿主在准入与发送边界逐项执行完整策略。
 
