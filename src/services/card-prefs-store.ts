@@ -495,6 +495,7 @@ async function updateBotCardPrefsInternal(
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   let committedTopicStartConfirm: boolean | undefined;
+  let committedReplyCost: ReplyFooterPreferences['replyFooterCost'];
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     Object.assign(entry, diagrams);
     if (diagrams.replyCardMermaid === false) delete entry.replyCardMermaid;
@@ -507,6 +508,8 @@ async function updateBotCardPrefsInternal(
       (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
     }
     applyFooterTemplate(entry, patch.replyFooterTemplate);
+    if (patch.replyFooterCost) entry.replyFooterCost = patch.replyFooterCost;
+    committedReplyCost = normalizeReplyFooter(entry).replyFooterCost;
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
@@ -718,6 +721,7 @@ async function updateBotCardPrefsInternal(
     currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
     currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
     currentBot.config.topicStartConfirm = committedTopicStartConfirm;
+    currentBot.config.replyFooterCost = committedReplyCost;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;

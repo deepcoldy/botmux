@@ -4,7 +4,7 @@
  * 校验失败、成功写盘与响应形状。期望值来自重构前基线的逐字对比（重构前后 4085 次请求的
  * 响应与 bots.json 落盘内容完全一致）。
  */
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { promises as fsp, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1154,6 +1154,43 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     if (process.platform === 'linux') expect(result.missing).toContain('Mermaid CLI');
     expect(JSON.stringify(result)).not.toMatch(/private input|[\/]/);
     expect(persistedBot().replyCardMermaid).toBeUndefined();
+  });
+
+  it('publishes the committed cost settings to the active bot even if the registry reloaded during rename', async () => {
+    const rename = fsp.rename;
+    const spy = vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === configPath) loadBotConfigs().forEach(c => registerBot(c));
+      return rename(from, to);
+    });
+    try {
+      const price = { input: 2, output: 4 };
+      expect((await put('/api/bot-card-prefs', JSON.stringify({ replyFooterCost: { enabled: true } }))).status).toBe(200);
+      expect(getBot(APP_ID).config.replyFooterCost?.enabled).toBe(true);
+      expect((await put('/api/bot-model-price', JSON.stringify({ model: 'demo', price }))).status).toBe(200);
+      expect(getBot(APP_ID).config.pricing?.models?.demo).toEqual(price);
+    } finally { spy.mockRestore(); }
+  });
+
+  it('persists reply settings and edits exactly one price without disclosing rates', async () => {
+    const prefs = (replyFooterCost: unknown) => put('/api/bot-card-prefs', JSON.stringify({ replyFooterCost }));
+    expect((await prefs({ enabled: true, mode: 'invalid' })).status).toBe(400);
+    const settings = { enabled: true, mode: 'compact', showSessionTotal: false, currency: 'usd' };
+    expect(await (await prefs({ enabled: true })).json()).toMatchObject({ replyFooterCost: settings });
+    const price = { input: 2, output: 4, cacheRead: 0 };
+    const save = (model: string, value: unknown) => put('/api/bot-model-price', JSON.stringify({ model, price: value }));
+    expect((await save('constructor', price)).status).toBe(400);
+    expect((await save('demo-a', { ...price, cacheRead: -1 })).status).toBe(400);
+    expect(await (await save('demo-a', price)).json()).toEqual({ ok: true });
+    expect((await save('demo-b', price)).status).toBe(200);
+    expect((await save('demo-a', null)).status).toBe(200);
+    expect(persistedBot().pricing).toEqual({ models: { 'demo-b': price } });
+    expect(getBot(APP_ID).config.pricing?.models).toEqual({ 'demo-b': price });
+    const shown = await (await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`)).json();
+    expect(shown.replyFooterCost).toEqual(settings);
+    expect(shown).not.toHaveProperty('pricing');
+    expect((await save('demo-b', null)).status).toBe(200);
+    expect(persistedBot()).not.toHaveProperty('pricing');
+    expect(getBot(APP_ID).config.pricing).toBeUndefined();
   });
 
   it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {

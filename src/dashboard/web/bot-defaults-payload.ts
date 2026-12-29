@@ -38,7 +38,8 @@ export type PatchBot = (
   patch: Partial<BotDefaultsRow> | ((bot: BotDefaultsRow) => BotDefaultsRow),
 ) => void;
 
-export type CardPrefPatch = Record<string, boolean | number | null | string | string[]>;
+export type CardPrefPatch = Record<string, boolean | number | null | string | string[]
+  | import('../../services/reply-turn-cost.js').ReplyFooterCost>;
 
 // These companions share a write order with their source key: an older source
 // response must not restore a companion after a newer direct companion save.
@@ -117,6 +118,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
   const merged: BotDefaultsRow = {
     ...bot,
     ...footer,
+    replyFooterCost: submittedPatch && !Object.hasOwn(submittedPatch, 'replyFooterCost')
+      ? bot.replyFooterCost : footer.replyFooterCost,
     replyFooterTemplate,
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
