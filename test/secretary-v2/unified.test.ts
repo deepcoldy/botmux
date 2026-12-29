@@ -64,10 +64,12 @@ it('rejects old buttons and quoted approvals after a group reply is edited', asy
   requests.open(origin);
   requests.preview(origin.requestId, '原稿');
   const first = requests.reviewCard(origin.requestId);
+  expect(first.uuid).toMatch(/^review-[a-f0-9]{24}-[a-f0-9]{16}$/);
   first.bind('om_original');
   const approval = requests.quotedDecision('om_original', true)!;
   requests.preview(origin.requestId, '改稿');
   const second = requests.reviewCard(origin.requestId);
+  expect(second.uuid).not.toBe(first.uuid);
   second.bind('om_changed');
   first.bind('om_delayed');
   expect(requests.quotedDecision('om_original', true)).toBeUndefined();
@@ -472,6 +474,20 @@ describe('request-bound delivery', () => {
     chat.name = '【等你决定】项目群';
 
     await requests.decide(decision.requestId, decision.proof, true, deps, 'om_review');
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_one', text: '原文' }));
+  });
+
+  it('returns the stored receipt on replay after only the managed group prefix changes', async () => {
+    const chat = { chatId: 'oc_one', name: '【进行中 1/2】项目群', chatMode: 'group' };
+    const deps = delivery();
+    const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+    deps.send = send;
+    deps.listAuthorizedCandidateChats = async () => [chat];
+    const intent = { revision: binding.revision, literal: { selector: '项目群', text: '原文' } };
+
+    await expect(requests.deliver('om_dm', intent, undefined, deps, () => {})).resolves.toContain('om_sent');
+    chat.name = '【已完成】项目群';
+    await expect(requests.deliver('om_dm', intent, undefined, deps, () => {})).resolves.toContain('om_sent');
     expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_one', text: '原文' }));
   });
 

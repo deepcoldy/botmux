@@ -383,7 +383,7 @@ export class SecretaryRequests {
     ] });
     return {
       card,
-      uuid: `review-${requestId}`,
+      uuid: `review-${requestId}-${proof}`,
       bind: (id: string) => this.change(requestId, current => {
         if (current.state === 'draft' && !current.reviewId && token(current) === proof && /^om_[\w-]+$/.test(id)) current.reviewId = id;
       }),
@@ -402,6 +402,12 @@ export class SecretaryRequests {
     const live = getBinding(this.dataDir, this.binding.secretaryAppId);
     if (live?.status !== 'on' || live.revision !== revision || live.ownerUnionId !== this.binding.ownerUnionId
       || live.ownerOpenId !== this.binding.ownerOpenId || live.dmChatId !== this.binding.dmChatId) throw new Error('secretary_binding_changed');
+  }
+
+  private readTicket(requestId: string): Ticket | undefined {
+    const path = join(this.dir, `${requestId}.json`);
+    if (!existsSync(path)) return undefined;
+    return readJsonStrict<Ticket>(path);
   }
 
   private change(requestId: string, edit: (ticket: Ticket, exists: boolean) => void, initial?: SecretaryOrigin, settle = false): Ticket {
@@ -457,12 +463,22 @@ export class SecretaryRequests {
     const source = turnId.startsWith('secretary_') ? this.change(turnId.slice('secretary_'.length), () => undefined) : undefined;
     if (source && (!source.admitted || source.origin.outbound || source.origin.chatId !== proposal?.chat
       || !['waiting', 'working'].includes(source.state))) throw new Error('secretary_delivery_origin_invalid');
+    const requestId = sha256Hex(JSON.stringify(['outbound', this.binding.secretaryAppId, intent.revision, turnId])).slice(0, 24);
+    const saved = this.readTicket(requestId);
+    if (saved?.state === 'sent' && saved.resultId && saved.origin.outbound) {
+      const savedSelectors = saved.origin.outbound.mentions?.map(member => member.selector) ?? [];
+      const currentSelectors = options.mentions ?? [];
+      if (saved.publicDigest !== sha256Hex(text) || JSON.stringify(savedSelectors) !== JSON.stringify(currentSelectors)) {
+        throw new Error('本轮投送已锁定，不能更换目标、正文或收件人。');
+      }
+      // 已取得确定回执后的精确重放只读持久状态；群名前缀或 Bot 显示名变化不应让回执无法恢复。
+      return this.deliveryStatus(saved);
+    }
     const { chatId, name } = await deliveryGroup(selector, this.binding, deps);
     const mentions = await resolveDeliveryMentions(options.mentions ?? [], this.binding, chatId, deps);
     const confirm = options.confirm === true || (source && !source.origin.allowPublicReply)
       || await deps.internalGroup?.(chatId).catch(() => false) !== true;
     checkLive();
-    const requestId = sha256Hex(JSON.stringify(['outbound', this.binding.secretaryAppId, intent.revision, turnId])).slice(0, 24);
     const digest = sha256Hex(JSON.stringify([selector, chatId, name, text, !!proposal, ...(mentions.length ? [mentions] : []), ...(confirm ? [true] : [])]));
     const origin: SecretaryOrigin = { requestId, revision: intent.revision, chatId, messageId: source?.origin.messageId ?? turnId,
       ...(source ? { topicId: source.origin.topicId, threadId: source.origin.threadId } : {}),
@@ -493,7 +509,7 @@ export class SecretaryRequests {
         });
       };
       const preview = deps.review && this.reviewCard(requestId);
-      const uuid = `review-${requestId}`;
+      const uuid = preview ? preview.uuid : `review-${requestId}`;
       const receipt = await (preview && deps.review ? deps.review(this.binding.dmChatId, preview.card, uuid, beforeWrite)
         : deps.send({ chatId: this.binding.dmChatId, text: this.describe(ticket), uuid, requireExactText: true, beforeWrite })).catch(() => undefined);
       if (receipt) preview?.bind(receipt);

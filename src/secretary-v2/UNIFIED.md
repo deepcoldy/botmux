@@ -24,7 +24,7 @@
 
 ## 主人单次投送
 
-主人直接在群里 @ 秘书时，`secretary read --chat <原群ID>`（话题需加 `--topic <根消息ID>`）也列出当前在群 Bot。派活用 `secretary deliver --chat <原群ID> --mention <Bot名或ou_id> --text-file -`，可重复指定收件人。宿主绑定原消息与话题，禁止跨群、跨话题；内部群正常派活直发，模型判断需要主人确认时加 `--confirm`。投送与最终回信分开记账，不重复派活。群内 `nudge` 未指定提醒对象时默认核验并提醒任务执行者，无法核实则拒发。
+主人直接在群里 @ 秘书时，`secretary read --chat <原群ID>`（话题需加 `--topic <根消息ID>`）也列出当前在群 Bot。派活用 `secretary deliver --chat <原群ID> --mention <Bot名或ou_id> --text-file -`，可重复指定收件人。宿主绑定原消息与话题，禁止跨群、跨话题；内部群正常派活直发，模型判断需要主人确认时加 `--confirm`。投送与最终回信分开记账，不重复派活。群内 `nudge` 未指定提醒对象时默认核验并提醒任务执行者；无法核实或执行者已离群时回退为不 @ 的固定模板，显式指定的收件人无法核实则拒发。
 
 普通公开回信 `botmux send --response-kind final --secretary-public <请求编号>` 可选 `--no-mention` 或重复的 `--mention <Bot名或ou_id>`。需确认的带提醒消息使用 `deliver --confirm`，不静默丢弃收件人。
 
