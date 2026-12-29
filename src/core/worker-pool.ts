@@ -4079,6 +4079,25 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
   return scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
 
+/** Whether the current live-card label is the Antigravity one-shot timer-wait
+ *  header. Callers must capture this BEFORE teardown clears
+ *  `activeOneShotTimerCount`: streamCardLabel applies every higher-priority
+ *  state (working/background/waiting/recovery/failed), so this is true only when
+ *  the header the user actually saw was the timer-wait one. */
+function oneShotTimerWaitHeaderActive(ds: DaemonSession): boolean {
+  const label = streamCardLabel(ds);
+  return !!label && typeof label === 'object' && 'scheduledTimers' in label;
+}
+
+/** Final card repaint after worker/CLI teardown removed the timer count. The
+ *  Lark PATCH only needs the card id, so it still works once `ds.worker` is
+ *  nulled and `workerReady` is false. The explicit `idle` status is the same
+ *  fallback the card handlers use for a cold-resumed session; the label is
+ *  recomputed after the count is cleared, so the timer header disappears. */
+function patchCardAfterOneShotTimerLoss(ds: DaemonSession): void {
+  scheduleCardPatch(ds, buildStreamingCardJson(ds, 'idle'), undefined, { visibleStatus: 'idle' });
+}
+
 function flushPendingActiveRuntimePatch(ds: DaemonSession): void {
   if (!ds.pendingActiveRuntimeCardRefresh) return;
   ds.pendingActiveRuntimeCardRefresh = undefined;
@@ -13971,6 +13990,7 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
   // event fails the current-worker check and cannot perform this cleanup.
   const wasSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true
     || isActiveTurnSilentSchedule(ds, effectiveActiveSilentScheduleStatus(ds));
+  const hadOneShotTimerHeader = oneShotTimerWaitHeaderActive(ds);
   const hadBackgroundTasks = settleBackgroundStateOnCliLoss(ds);
   ds.lastScreenTurnId = undefined;
   ds.lastScreenTurnGeneration = undefined;
@@ -14000,6 +14020,9 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
       },
     });
   }
+  // The retiring worker/CLI takes its one-shot timers with it; remove the
+  // timer-wait header from the live card instead of leaving it stale.
+  if (hadOneShotTimerHeader) patchCardAfterOneShotTimerLoss(ds);
 }
 
 function clearTransferWorkerState(
@@ -20058,6 +20081,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
     catch { return false; }
   }
 
+  const hadOneShotTimerHeader = oneShotTimerWaitHeaderActive(ds);
   const w = ds.worker;
   trackLifecycleRetirement(ds, w);
   const suspendedCapacity = ds.session.executionCapacity
@@ -20190,6 +20214,10 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
       },
     });
   }
+  // Suspending destroys the CLI and its one-shot timers. The worker is already
+  // nulled, so the runtime-patch scheduler (which requires worker readiness)
+  // cannot run; PATCH the card directly to drop the stale timer-wait header.
+  if (hadOneShotTimerHeader) patchCardAfterOneShotTimerLoss(ds);
   // Goal state reached. Whoever queued a suspend for this generation got what
   // they asked for — including the paths that never touch the deferred
   // checkpoint (`/cd`, read-isolation switch, sweepIdleWorkers).

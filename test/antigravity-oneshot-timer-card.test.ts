@@ -32,8 +32,9 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
 
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry, streamCardLabel,
-  retireWorkerProcessOnly, buildStreamingCardJson,
+  retireWorkerProcessOnly, suspendWorker, buildStreamingCardJson,
   __testOnly_setupWorkerHandlers as setupWorkerHandlers,
+  __testOnly_setSuspendBackingVerifier,
 } from '../src/core/worker-pool.js';
 import { registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
@@ -352,6 +353,7 @@ describe('Daemon streaming card timer-wait lifecycle (worker-pool)', () => {
   });
 
   afterEach(() => {
+    __testOnly_setSuspendBackingVerifier();
     activeSessions.clear();
     setActiveSessionsRegistry(originalRegistry);
     ds.session.status = 'closed';
@@ -440,5 +442,38 @@ describe('Daemon streaming card timer-wait lifecycle (worker-pool)', () => {
     // Stale worker emits sync after retirement -> ignored because ds.worker !== worker.
     await emitWorkerMsg({ type: 'antigravity_oneshot_timers_sync', count: 3 });
     expect(ds.activeOneShotTimerCount).toBeUndefined();
+  });
+
+  async function showTimerWaitCard(): Promise<void> {
+    await emitWorkerMsg({ type: 'screen_update', content: 'idle', status: 'idle', turnId: 'om_turn1' });
+    await emitWorkerMsg({ type: 'antigravity_oneshot_timers_sync', count: 1 });
+    expect(lastPatchedCard().title).toContain(t('card.status.scheduled_timer_wait', { count: 1 }, 'zh'));
+  }
+
+  it('repaints the card without timer header when suspend destroys the CLI and timers', async () => {
+    ds.initConfig = { backendType: 'hc' } as DaemonSession['initConfig'];
+    __testOnly_setSuspendBackingVerifier(() => true);
+    await showTimerWaitCard();
+
+    // The idle-TTL / live-worker-cap sweeper and /cd/rewind all enter suspendWorker.
+    expect(suspendWorker(ds, 'idle_timeout')).toBe(true);
+    expect(ds.activeOneShotTimerCount).toBeUndefined();
+    expect(ds.lastScreenStatus).toBeUndefined();
+    await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+
+    const card = lastPatchedCard();
+    expect(card.title).not.toContain('定时等待中');
+    expect(card.template).toBe(STREAM_STATUS_TEMPLATE_MAP.idle);
+  });
+
+  it('repaints the card without timer header on worker retirement', async () => {
+    await showTimerWaitCard();
+    retireWorkerProcessOnly(ds, 'test_retire');
+    expect(ds.activeOneShotTimerCount).toBeUndefined();
+    await vi.waitFor(() => expect(ds.cardPatchInFlight ?? false).toBe(false));
+
+    const card = lastPatchedCard();
+    expect(card.title).not.toContain('定时等待中');
+    expect(card.template).toBe(STREAM_STATUS_TEMPLATE_MAP.idle);
   });
 });
