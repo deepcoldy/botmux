@@ -341,6 +341,29 @@ describe('personal substitute admission source freeze', () => {
     expect(personalFinalFormat(accepted.trigger.ownerPolicy)).toBe('card');
   });
 
+  it.each([
+    ['trusted sender', { trustedSenderOpenIds: ['ou_sender'] }],
+    ['duty bypass', { dutyMode: { enabled: true, allowMentionWithoutPrefix: true } }],
+  ])('does not let a %s grant a frozen bare request after prefixes are required again', async (_label, extra) => {
+    const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
+      chatScope: 'all', tieredAccessEnabled: true, groupTriggerPrefixes: [], ...extra };
+    const current = mode(true, settings);
+    const trigger = personalTrigger();
+    trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
+    const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
+    Object.assign(trigger.personalEvidence!, { gateText: 'answer', keywordText: 'answer', bridge: {
+      external: false, chatMode: 'topic', leadingMention: true, unprefixedRequest: true,
+      reactionPluginId: 'reader', providerChatId: 'oc_chat', providerMessageId: 'om_source',
+      rootMessageId: 'om_root', replyPlan: { target, anchor: 'om_root', scope: 'thread' },
+    } });
+    const opts = { personalBridgeInbound: true as const };
+    const tightened = mode(true, { ...settings, groupTriggerPrefixes: ['query'] });
+    const result = await admit(structuredClone(trigger), tightened, opts);
+    expect(result.rejection).toBe('personal_gate_prefix_required');
+    // The same frozen evidence is accepted while the scene still allows bare asks.
+    expect((await admit(trigger, current, opts)).rejection).toBeUndefined();
+  });
+
   it('uses bridge trust without a Bot chat lookup and freezes provider/open aliases', async () => {
     const trigger = personalTrigger();
     trigger.personalEvidence!.bridge = {

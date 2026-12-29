@@ -11212,8 +11212,14 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       for (const [suffix, question] of [['matched', 'ask 查询'], ['bare', '查询']]) {
         personalRuntimeFixture.global.groupRequirePrefix = suffix === 'matched';
         const guestId = messageId + '_guest_' + suffix;
+        const chatModeLookupsBeforeSend = mockGetChatModeWithFallback.mock.calls.length;
         await send(guestId, '@_owner ' + question, thread,
           [{ key: '@_owner', name: 'Owner', id: { open_id: USER_OPEN_ID } }], 'ou_colleague');
+        // The plugin path reserves the question before chat-mode resolution or
+        // thread continuation; a bare mention must be reserved just like a prefix.
+        if (suffix === 'bare') {
+          expect(mockGetChatModeWithFallback.mock.calls.length).toBe(chatModeLookupsBeforeSend);
+        }
         const guestLease = personalSubstituteMessageDedup(MY_APP_ID).claimWithLease({
           larkAppId: MY_APP_ID, source: 'user-bridge', chatId, senderId: 'ou_colleague',
           text: question, createdAtMs: Date.now(), messageIds: [guestId],
