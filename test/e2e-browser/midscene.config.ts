@@ -90,10 +90,11 @@ const closeNode = defineNode({
 });
 
 // Every cases/*.yaml file is one lane: its own Midscene project. Midscene runs
-// projects concurrently (up to test.maxConcurrency) and the cases inside one
-// project serially, so a lane groups cases that must not overlap — e.g. the
-// group-chat routing cases assert that *no* bot answered — while lanes that
-// talk to different topics run side by side against the same daemon fleet.
+// projects concurrently (up to test.maxConcurrentProjects) and the cases inside
+// one project serially (projects[].maxConcurrentFiles = 1), so a lane groups
+// cases that must not overlap — e.g. the group-chat routing cases assert that
+// *no* bot answered — while lanes that talk to different topics run side by side
+// against the same daemon fleet.
 //
 // Parallelism stays inside this one process on purpose: Feishu delivers each
 // app's events to only one of its WebSocket connections, so two CI jobs with
@@ -109,7 +110,8 @@ const concurrency = Number.parseInt(process.env.FEISHU_E2E_CONCURRENCY ?? '', 10
 
 export default defineTestProject({
   test: {
-    maxConcurrency: Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 2,
+    maxConcurrentProjects: Number.isInteger(concurrency) && concurrency > 0 ? concurrency : 2,
+    maxConcurrentFiles: 1,
     // Mode cases may wait for a chat lease (chat-lease.ts) before they start.
     testTimeout: 30 * 60_000,
   },
@@ -125,6 +127,7 @@ export default defineTestProject({
   // longest lane, so it sets the job's length.
   projects: laneStartOrder(selectedCaseFiles(process.env.FEISHU_E2E_CASES)).map((file) => ({
     name: laneProject(file),
+    maxConcurrentFiles: 1,
     // Retain this lane's BrowserContext (cookies + IndexedDB) across cases;
     // each case still closes its own Page. This final hook runs on success,
     // failure and setup failure, so no shared Chromium survives the project.
