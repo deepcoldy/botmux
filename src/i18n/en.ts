@@ -963,6 +963,8 @@ export const messages: Record<string, string> = {
   'cmd.personalSubstitute.resumed': '▶️ Personal owner-identity replies resumed in this chat. Trigger, presence and external-chat rules still apply.',
   'cmd.personalSubstitute.platform_p2p_unsupported': 'The Bot receives group messages only. To handle human DMs, select the independent inbound plugin in settings and keep platform sending.',
   'cmd.stop.sent': '⏹ Stop signal sent (^C), session kept alive',
+  'cmd.stop.waiting': '⏳ The session is still starting: the current message is withdrawn and will not run; if the CLI already has it, it is stopped once it starts',
+  'cmd.stop.not_delivered': '⚠️ The session did not start, so the stop was not carried out',
   'cmd.stop.fork_pending': 'The fork is still initializing; no stop signal was sent. Wait for it to finish, or use /close to cancel this new session. The original session is preserved.',
   'cmd.stop.unsupported': '⚠️ /stop is not supported for this CLI mode (experimental RPC input / remote backend). Use /close to end the session.',
   'cmd.stop.app_delivered': '⏹ Codex accepted the interrupt request. The session stays open.',
