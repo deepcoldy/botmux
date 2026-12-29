@@ -30,6 +30,9 @@ const nativeP2pScenario = ['native-ready', 'native-unauthorized'].includes(fixtu
 const nativeP2pReady = nativeP2pScenario
   ? fixtureParams.get('scenario') === 'native-ready'
   : platformScenario && platformReady;
+const guestPolicyParam = fixtureParams.get('policy');
+const guestPolicy = guestPolicyParam === 'off' || guestPolicyParam === 'readonly' || guestPolicyParam === 'tiered'
+  ? { mode: guestPolicyParam, source: 'configured' as const } : undefined;
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
   ? ownerScenarioParam
@@ -90,6 +93,8 @@ const personalSubstitute = {
     online: true,
     legacyReplyAsOwner: platformScenario ? false : true,
     readOnlySupported: true,
+    guestLaunchSupported: true,
+    ...(guestPolicy ? { guestToolPolicy: guestPolicy } : {}),
     ownerGroupFollow: { enabled: followEnabled },
     ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
   }, {
@@ -99,6 +104,8 @@ const personalSubstitute = {
     online: true,
     legacyReplyAsOwner: platformScenario ? false : true,
     readOnlySupported: true,
+    guestLaunchSupported: true,
+    ...(guestPolicy ? { guestToolPolicy: guestPolicy } : {}),
     ownerGroupFollow: { enabled: followEnabled },
     defaultOwnerTarget: { openId: 'ou_demo_other_owner', name: '另一示例机主' },
   }],

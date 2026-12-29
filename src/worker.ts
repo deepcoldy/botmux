@@ -26,6 +26,8 @@ import { executeSubstituteSessionReadTool } from './core/substitute-session-read
 import { substituteReadOnlyAttachmentsRoot } from './core/substitute-read-only-files.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
 import { resolveDetachedSubstituteChatTrust as resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
+import { applyGuestToolPolicyToPersonalSubstitute } from './core/guest-tool-policy.js';
+import { tieredForScene } from './core/personal-substitute-config.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
@@ -4581,8 +4583,11 @@ async function assertSubstituteReadOnlyExecutionTrust(): Promise<void> {
   if (!cfg) return;
   // Tiered guest turns belong exclusively to the daemon-controlled one-shot
   // adapter. A restored, previously read-only pane cannot accept new input.
-  const policy = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
-  if (policy?.enabled && policy.tieredAccessEnabled && policy.targetBotAppId === cfg.larkAppId) {
+  const rawPolicy = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
+  const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
+  const policy = applyGuestToolPolicyToPersonalSubstitute(rawPolicy, bot ?? { larkAppId: cfg.larkAppId });
+  if (policy?.enabled && policy.targetBotAppId === cfg.larkAppId
+      && tieredForScene(policy, cfg.chatType ?? 'group')) {
     throw new Error('tiered_guest_requires_isolated_dispatch');
   }
   await assertSubstituteReadOnlyExecutionPolicy(

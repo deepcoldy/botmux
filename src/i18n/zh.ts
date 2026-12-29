@@ -2843,7 +2843,6 @@ export const messages: Record<string, string> = {
   // 必须指名道姓说清哪一项错了。
   'daemon.cascade_unsupported': '⚠️ 当前会话的后端（远端沙箱 / 接管的外部会话）不支持在一条消息里级联多条命令，请分条发送。',
   'daemon.substitute_policy_rejected': '⚠️ 替身模式的安全约束无法在本会话硬执行，本条未交给 CLI（{reason}）。请新开替身话题/会话，或检查 CLI、后端、transcript 投递与只读配置；不会降级为全权限运行。',
-  'daemon.substitute_tiered_readonly_sandbox_unsupported': '主客分权暂不支持与 Bot「只读工具」模式同时启用，请关闭其中一项后重试。',
   'daemon.cascade_timeout': '⚠️ CLI 在 {seconds}s 内没有空闲下来，级联里剩余的 {n} 条已按原样直接发出。',
   'daemon.cascade_worker_gone': '⚠️ 会话在级联执行中途结束了，剩余的 {n} 条没有发送。',
   'daemon.cascade_busy': '⚠️ 上一条级联还在执行，这条请等它完成后再发。',

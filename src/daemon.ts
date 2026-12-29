@@ -5645,9 +5645,19 @@ function observeAdmittedSubstituteTurn(ds: DaemonSession, turnId: string): void 
 function resolveDaemonBotReadOnly(
   ctx: RoutingContext,
   substituteReadOnly: boolean,
+  trigger?: RoutingContext['substituteTrigger'],
 ): BotReadOnlyTurnDecision | undefined {
+  const botConfig = getBot(ctx.larkAppId).config;
+  const explicitGuestPolicy = botConfig.guestToolPolicy !== undefined;
+  // An explicit Bot policy owns personal lanes. Legacy configs without it keep
+  // the old Bot sandbox floor instead of silently dropping that restriction.
+  if (explicitGuestPolicy
+      && (trigger?.personalSubstitute || ctx.personalSubstituteSessionLane)) {
+    return undefined;
+  }
   const decision = botReadOnlyTurnDecision({
-    sandbox: getBot(ctx.larkAppId).config.sandbox,
+    sandbox: botConfig.sandbox,
+    guestToolPolicy: botConfig.guestToolPolicy,
     strictOwnerOpenId: getStrictOwnerOpenId(ctx.larkAppId),
     senderOpenId: ctx.botReadOnlySender?.openId,
     senderType: ctx.botReadOnlySender?.senderType,
@@ -5664,12 +5674,7 @@ function validateBotReadOnlyAdmission(
   ds: DaemonSession | undefined,
   trigger?: RoutingContext['substituteTrigger'],
 ): string | undefined {
-  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
-  if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
-      && personal && tieredForScene(personal, trigger?.personalEvidence?.chatType ?? ctx.chatType)) {
-    return 'tiered_readonly_sandbox_unsupported';
-  }
-  const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined);
+  const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined, trigger);
   const routed = ctx.botReadOnly;
   if (!current && !routed) return undefined;
   if (!current || !routed || current.lane !== routed.lane || current.readOnly !== routed.readOnly) {
@@ -5941,9 +5946,7 @@ async function rejectSubstituteAdmission(ctx: RoutingContext, reason: string): P
     markIngressAdmitted(ctx);
     return;
   }
-  const reasonDetail = reason === 'tiered_readonly_sandbox_unsupported'
-    ? tr('daemon.substitute_tiered_readonly_sandbox_unsupported', undefined, localeForBot(ctx.larkAppId))
-    : reason;
+  const reasonDetail = reason;
   await replyMessage(ctx.larkAppId, ctx.messageId,
     tr('daemon.substitute_policy_rejected', { reason: reasonDetail }, localeForBot(ctx.larkAppId)), 'text')
     .catch(error => logger.warn(`[substitute] rejection notice failed: ${error instanceof Error ? error.message : String(error)}`));
@@ -33287,6 +33290,7 @@ async function startInitialPassthroughSession(args: {
       trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, resolvedSenderIsBotTriState), messageId),
     substituteTrigger,
     botReadOnly: args.botReadOnly,
+    personalSubstituteSessionLane: args.personalSubstituteSessionLane,
   });
   if (args.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = args.personalSubstituteSessionLane;
@@ -34534,12 +34538,6 @@ function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | und
   return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
 }
 async function admitTieredTurn(data: any, ctx: RoutingContext, next: () => Promise<void>): Promise<void> {
-  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
-  if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
-      && personal && tieredForScene(personal, ctx.chatType)) {
-    await rejectSubstituteAdmission(ctx, 'tiered_readonly_sandbox_unsupported');
-    return;
-  }
   const sender = data.sender?.sender_id?.open_id;
   let handled;
   try {
@@ -35660,6 +35658,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     ...(messageListener ? { messageListenerExecution: retargetMessageListenerExecution(replyAnchorId, messageListener.execution) } : {}),
     substituteTrigger,
     botReadOnly: ctx.botReadOnly,
+    personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
   });
   if (ctx.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -36475,6 +36474,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
         substituteTrigger,
         botReadOnly: ctx.botReadOnly,
+        personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
         creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
           trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId),
       });
@@ -39994,6 +39994,7 @@ async function handleThreadReplyAdmittedInner(
         trustedCallerForTurn(larkAppId, senderOId, senderUId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId),
       substituteTrigger,
       botReadOnly: ctx.botReadOnly,
+      personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
     });
     if (ctx.personalSubstituteSessionLane) {
       session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -42480,6 +42481,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           source: cmd === '/adopt' ? 'external' : 'ordinary-feishu',
           ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
           botReadOnly: ctx.botReadOnly,
+          personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
           substituteTrigger,
           creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
             trustedCallerForTurn(larkAppId, senderOpenId, data?.sender?.sender_id?.union_id, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId),
@@ -45951,6 +45953,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           title: operation.kickoff.payload.title, chatType: admission.chatType ?? 'group',
           workingDir: admission.workingDir, larkAppId: cfg.larkAppId,
           sandbox: getBot(cfg.larkAppId).config.sandbox,
+          guestToolPolicy: getBot(cfg.larkAppId).config.guestToolPolicy,
           requestedOverride: operation.requestedOverride,
           effectiveOverride: operation.effectiveOverride,
           createdAt: operation.createdAt,

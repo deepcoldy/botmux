@@ -284,6 +284,8 @@ import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '..
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
+import { normalizeGuestToolPolicy } from './guest-tool-policy.js';
+import { supportsGuestLaunch } from './guest-governance/capabilities.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -17921,6 +17923,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     askOptionLayout,
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
+    guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
+    guestLaunchSupported: (() => { try { return supportsGuestLaunch(getBot(cachedLarkAppId).config); } catch { return false; } })(),
     readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
@@ -21938,7 +21942,7 @@ botConfigPutRoute('/api/bot-skills', 'skills', {
 // readonly = host-mediated read-only tools for non-owner sessions; oncall =
 // per-session bwrap/Seatbelt whitelist; scratch = full-root COW throwaway sandbox.
 ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown; confirmAccessExpansion?: unknown }>(req, res);
   if (body === BAD_JSON) return;
 
   let mode: SandboxMode;
@@ -22002,9 +22006,12 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
   // File-sandbox policy is frozen onto each Session at creation and reused on
   // restore; this selection is intentionally next-session-only and cannot
   // mutate a live pane's profile.
-  const r = await sandboxStore.updateBotSandboxMode(cachedLarkAppId, mode, scratch, readOnlyTools);
+  const r = await sandboxStore.updateBotSandboxMode(
+    cachedLarkAppId, mode, scratch, readOnlyTools, body.confirmAccessExpansion === true,
+  );
   if (!r.ok) {
-    const status = r.reason === 'codex_browser_config_conflict'
+    const status = r.reason === 'guest_tool_policy_confirm_access_expansion'
+      || r.reason === 'codex_browser_config_conflict'
       || r.reason === 'existing_app_server_sandbox_conflict' ? 409 : 400;
     return jsonRes(res, status, { ok: false, error: r.reason });
   }
@@ -22012,7 +22019,45 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
     ok: true,
     sandbox: r.sandbox !== 'off',
     mode: r.sandbox,
+    guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
     readOnlyTools: r.readOnlyTools ?? sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
+  });
+}));
+
+// Unified per-Bot visitor tool policy. Body:
+//   { mode: 'off'|'readonly'|'tiered', readOnlyTools?, confirmAccessExpansion? }
+// The writer re-resolves legacy policy under the bots.json lock and never treats
+// an absent legacy field as permission to disable the old default-on protection.
+ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<{
+    mode?: unknown;
+    readOnlyTools?: unknown;
+    confirmAccessExpansion?: unknown;
+  }>(req, res);
+  if (body === BAD_JSON) return;
+  let mode: ReturnType<typeof normalizeGuestToolPolicy>;
+  let readOnlyTools: ReturnType<typeof normalizeReadOnlyToolOptions>;
+  try {
+    mode = normalizeGuestToolPolicy(body.mode);
+    readOnlyTools = normalizeReadOnlyToolOptions(body.readOnlyTools);
+  } catch {
+    return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });
+  }
+  if (!mode) return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });
+  const result = await sandboxStore.updateBotGuestToolPolicy(
+    cachedLarkAppId, mode, readOnlyTools, body.confirmAccessExpansion === true,
+  );
+  if (!result.ok) {
+    return jsonRes(res, result.reason === 'guest_tool_policy_confirm_access_expansion' ? 409 : 400, {
+      ok: false, error: result.reason,
+    });
+  }
+  jsonRes(res, 200, {
+    ok: true,
+    guestToolPolicy: result.policy,
+    sandbox: result.sandbox !== 'off',
+    sandboxMode: result.sandbox,
+    readOnlyTools: result.readOnlyTools,
   });
 }));
 
