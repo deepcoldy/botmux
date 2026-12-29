@@ -61,7 +61,7 @@ import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
 import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getStrictOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
-import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
+import { resolveAdoptDiscoveryEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability, type TriggerUserAuthCredentialSource } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, hasBytedcliHome } from '../services/bytedcli-auth.js';
@@ -8511,10 +8511,9 @@ export async function handleCommand(
         // collectAdoptCandidates folds live-pane + disk-resume discovery into
         // one snapshot; we cache it (by root message id) so the V2 picker's
         // search / page re-renders don't re-shell-out to tmux each click.
-        const { collectAdoptCandidates, cacheAdoptCandidates } = await import('../services/adopt-picker.js');
-        const adoptBotEnv = (botCliId === 'atomcode' || botCliId === 'qodercli')
-          ? resolveAtomcodeAdoptEnv(process.env, botCfgForAdopt, ds?.session)
-          : undefined;
+        const { collectAdoptCandidates, cacheAdoptCandidates, adoptPickerCacheKey } = await import('../services/adopt-picker.js');
+        const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfgForAdopt, ds?.session);
+        const pickerKey = adoptPickerCacheKey(rootId, botCliId, ds, adoptBotEnv);
         const targetedDirectCollect = Boolean(directTarget && (botCliId === 'atomcode' || botCliId === 'qodercli'));
         const collectOpts = (adoptBotEnv || targetedDirectCollect)
           ? {
@@ -8593,7 +8592,7 @@ export async function handleCommand(
 
         // Cache the snapshot so the picker's search / page clicks reuse it
         // (confirm re-discovers to re-validate the live pane).
-        cacheAdoptCandidates(rootId, candidates, Date.now());
+        cacheAdoptCandidates(pickerKey, candidates, Date.now());
         const cardJson = buildAdoptSelectCard(
           sessions,
           rootId,
@@ -11679,7 +11678,12 @@ export async function discoverResumableSessionsForBot(
   targetId?: string,
 ): Promise<ResumableSession[]> {
   let adapter: ReturnType<typeof createCliAdapterSync>;
-  try { adapter = createCliAdapterSync(cliId, cliPathOverride); } catch { return []; }
+  try {
+    // Codex captures its data home at adapter construction, not in listResumableSessions.
+    adapter = cliId === 'codex' && botEnv?.CODEX_HOME
+      ? createCliAdapterSync(cliId, cliPathOverride, { configDir: botEnv.CODEX_HOME })
+      : createCliAdapterSync(cliId, cliPathOverride);
+  } catch { return []; }
   if (!adapter.listResumableSessions) return [];
   // Exclude every session botmux already manages — live OR closed — so the
   // picker surfaces only genuinely external sessions (a CLI the user ran
