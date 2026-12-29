@@ -1212,13 +1212,19 @@ function prepareLocalReplyImages(
   });
 }
 
+interface CardUsageReadOptions {
+  fresh?: boolean;
+  preferTranscriptCost?: boolean;
+  replyQuote?: import('./cost-calculator.js').SessionTokenUsageQuery['replyQuote'];
+}
+
 /** Read one frozen native-usage snapshot at the reply boundary. Card delivery
  * remains best-effort even when a CLI has no supported transcript or a usage
  * resolver fails. */
 export function getDaemonSessionUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   const snapshot = readDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
   // bots.json `cardFooterExtension`：按 bot 缓存的外部命令输出，追加在用量段末尾。
@@ -1265,7 +1271,7 @@ function resolveExpectedStatuslineModel(ds: DaemonSession): string | undefined {
 function readDaemonSessionUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   try {
     const resolvedCliId = effectiveCliId ?? (
@@ -1334,6 +1340,7 @@ function readDaemonSessionUsageSnapshot(
       fresh: opts?.fresh ?? true,
       // 卡片费用展示开启时回退 BUILT_IN_MODEL_PRICES（合并 bot pricing 覆盖）；
       // 关闭时保持严格 pricing 门控（未配置时 undefined，costCny 缺省）。
+      ...(opts?.replyQuote ? { replyQuote: opts.replyQuote } : {}),
       pricing: costDisplay !== 'off'
         ? resolveCardPricingConfig(botPricing)
         : resolvePricingConfig(botPricing),
@@ -1400,7 +1407,7 @@ function selectCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId: CliId | undefined,
   showUsage: boolean,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean; includeTokens?: boolean; includeExtras?: boolean },
+  opts?: CardUsageReadOptions & { includeTokens?: boolean; includeExtras?: boolean },
 ): CardUsageSnapshot {
   if (showUsage) {
     return getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
@@ -1409,7 +1416,7 @@ function selectCardUsageSnapshot(
   try { costDisplay = resolveCostDisplay(ds.larkAppId); } catch { /* default: off */ }
   const includeTokens = opts?.includeTokens === true;
   const includeExtras = opts?.includeExtras === true;
-  if (costDisplay !== 'off' || includeTokens || includeExtras) {
+  if (costDisplay !== 'off' || includeTokens || includeExtras || opts?.replyQuote) {
     const full = getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
     return selectFooterUsageFields(full, {
       includeTokens,
@@ -1429,7 +1436,7 @@ function selectCardUsageSnapshot(
 export function getDaemonReplyCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   let showUsage = false;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'footer'; } catch { /* default: streaming */ }
@@ -1453,6 +1460,7 @@ export function getDaemonReplyCardRenderSnapshot(
     /** 只用于判断页脚带不带会话名的轮次；不参与耗时归属（历史卡片不计本轮耗时）。 */
     footerTurnId?: string;
     dispatchAttempt?: number;
+    finalSend?: boolean;
     finalTiming?: { durationMs?: number; executionStartedAtMs?: number; enqueuedAt?: number };
     replyModel?: string;
     replyReasoningEffort?: string;
@@ -1479,7 +1487,19 @@ export function getDaemonReplyCardRenderSnapshot(
   }) : undefined;
   const consoleUrl = buildReplyConsoleUrl();
   const traceUrl = buildReplyTraceUrl(ds.session.sessionId);
-  const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId);
+  // Only the final reply to the current attempt can claim the latest native
+  // prompt. Never look up a newer prompt for a replayed/delayed delivery.
+  const settings = footerPrefs.replyFooterCost;
+  const canQuote = settings?.enabled && footerPolicy.usage && (!footerPolicy.template || footerPolicy.templateReqs.needsCost)
+    && options.turnId && (options.finalTiming || (options.finalSend && observation && !observation.completed))
+    && startedAtMs !== undefined && startedAtMs > 0 && startedAtMs <= Date.now()
+    && (!observation || (observation.workerGeneration === ds.workerGeneration && observation.startedAtMs === startedAtMs))
+    && !Array.from(ds.replyExecutionStarts?.values() ?? []).some(other =>
+      other !== observation && other.startedAtMs >= startedAtMs);
+  const duration = options.finalTiming?.durationMs;
+  const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId, canQuote
+    ? { replyQuote: { startedAtMs, settings, completedAtMs: duration === undefined ? undefined : startedAtMs + duration } }
+    : undefined);
   if (options.replyModel) {
     usage.model = options.replyModel;
     if (effectiveCliId === 'codex' || options.replyReasoningEffort) {
@@ -27171,6 +27191,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   | 'queuedActivationTurnId'
   | 'queuedActivationDispatchAttempt'
   | 'queuedActivationResume'
+  | 'queuedActivationLocalRejection'
   | 'queuedPrompt'
   | 'queuedCodexAppText'
   | 'queuedCodexAppMessageContext'
@@ -27189,6 +27210,9 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
     queuedActivationTurnId: session.queuedActivationTurnId,
     queuedActivationDispatchAttempt: session.queuedActivationDispatchAttempt,
     queuedActivationResume: session.queuedActivationResume,
+    queuedActivationLocalRejection: session.queuedActivationLocalRejection
+      ? { ...session.queuedActivationLocalRejection }
+      : undefined,
     queuedPrompt: session.queuedPrompt,
     queuedCodexAppText: session.queuedCodexAppText,
     queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
@@ -27219,6 +27243,7 @@ function clearQueuedActivationJournal(session: Session): void {
   session.queuedActivationTurnId = undefined;
   session.queuedActivationDispatchAttempt = undefined;
   session.queuedActivationResume = undefined;
+  session.queuedActivationLocalRejection = undefined;
   session.queuedPrompt = undefined;
   session.queuedCodexAppText = undefined;
   session.queuedCodexAppMessageContext = undefined;
@@ -27266,6 +27291,7 @@ function rollbackWorkerForkPreInit(
     // marker/token are rolled back with the fenced child.
     ds.session.queuedActivationPending = undefined;
     ds.session.queuedActivationToken = undefined;
+    ds.session.queuedActivationLocalRejection = undefined;
     ds.session.queuedActivationInput = exactActivationInput;
     ds.session.queuedActivationTurnId = exactActivationTurnId;
     ds.session.queuedActivationDispatchAttempt = exactActivationDispatchAttempt;
@@ -27482,9 +27508,15 @@ export async function prepareFailedTurnRecoveryIdentity(ds: DaemonSession, turnI
 /** Send one normal (non-raw) worker turn while applying the per-bot Codex App
  * clean-input gate at message acceptance time. This freezes the sidecar onto
  * the IPC item, so later config flips do not mutate an already queued turn. */
-function prepareInputTitle(ds: DaemonSession, input: string | CliTurnPayload, cliId: CliId, fresh = false): AutomaticSessionTitlePlan | undefined {
+function prepareInputTitle(
+  ds: DaemonSession,
+  input: string | CliTurnPayload,
+  cliId: CliId,
+  fresh = false,
+  botOverride?: ReturnType<typeof getBot>,
+): AutomaticSessionTitlePlan | undefined {
   if (ds.adoptedFrom || isSharedAdoptSession(ds)) return undefined;
-  const bot = getBot(ds.larkAppId);
+  const bot = botOverride ?? getBot(ds.larkAppId);
   const payload = typeof input === 'string' ? { content: input } : input;
   return prepareAutomaticSessionTitle(ds.session, payload.codexAppInput?.text ?? payload.content, {
     native: supportsBotmuxLarkNativeSessionTitle(cliId), fresh,
@@ -29579,7 +29611,17 @@ export function promoteQueuedActivationTail(
     pruneCancelledQueuedActivationTail(ds);
     return false;
   }
-  if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
+  try {
+    if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
+  } catch (err) {
+    // Admission config reads are still before every journal mutation and IPC.
+    // Let the ACK release's established false-result retry re-run the preflight.
+    logger.warn(
+      `[${tag(ds)}] Failed activation tail admission preflight; `
+      + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
 
   const priorJournal = snapshotQueuedActivationJournal(ds.session);
   const priorTail = ds.session.queuedActivationTail?.map(entry => ({
@@ -29604,7 +29646,22 @@ export function promoteQueuedActivationTail(
   // a true→false toggle between N+1 admission and N's ACK would otherwise
   // discard N+1's exact sidecar/hidden context. Only fill the deterministic id
   // for legacy entries persisted before admission began stamping it.
-  const promotionBotConfig = getBot(ds.larkAppId).config;
+  const promotionBot = (() => {
+    try {
+      return getBot(ds.larkAppId);
+    } catch (err) {
+      // This read precedes every journal mutation and worker IPC. Returning the
+      // established false result is therefore safe for the ACK release retry;
+      // errors after either boundary must keep their separate recovery paths.
+      logger.warn(
+        `[${tag(ds)}] Failed to read config before activation tail promotion; `
+        + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
+  })();
+  if (!promotionBot) return false;
+  const promotionBotConfig = promotionBot.config;
   const promotionCliId = sessionCliId(ds, promotionBotConfig);
   const promotionDshRuntime = promotionCliId === 'dsh'
     ? ds.worker && !ds.worker.killed && ds.initConfig?.cliId === 'dsh'
@@ -29651,19 +29708,37 @@ export function promoteQueuedActivationTail(
   // admitted. This prevents stale, never-delivered group URLs entering the
   // companion/ledger while keeping rollout changes from mutating queued work.
   commitGroupContextDispatch(ds, exactInput, head.turnId);
-  const admittedLinkRefs = exactInput.linkRefs
-    ? prepareAdmittedLinkRefPayload({
-        ds,
-        payload: exactInput,
-        turnId: head.turnId,
-        dispatchAttempt: head.dispatchAttempt,
-        frozenMode: exactInput.linkRefs.mode,
-      })
-    : { payload: exactInput, mode: 'disabled' as const };
+  let admittedLinkRefs: ReturnType<typeof prepareAdmittedLinkRefPayload>;
+  try {
+    admittedLinkRefs = exactInput.linkRefs
+      ? prepareAdmittedLinkRefPayload({
+          ds,
+          payload: exactInput,
+          turnId: head.turnId,
+          dispatchAttempt: head.dispatchAttempt,
+          frozenMode: exactInput.linkRefs.mode,
+        })
+      : { payload: exactInput, mode: 'disabled' as const };
+  } catch (err) {
+    // Legacy source-bearing entries may still need live bot/global LinkRef
+    // configuration here. This is before journal mutation and worker IPC, so the
+    // established false-result retry can safely re-run the exact promotion.
+    logger.warn(
+      `[${tag(ds)}] Failed to prepare activation tail LinkRefs; `
+      + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
   exactInput = freezeAdmittedPayloadInPlace(exactInput, admittedLinkRefs.payload);
   codexAppInput = cloneFrozenCodexAppInput(exactInput.codexAppInput, head.turnId);
 
-  const promotedTitlePlan = prepareInputTitle(ds, exactInput, sessionCliId(ds, getBot(ds.larkAppId).config));
+  const promotedTitlePlan = prepareInputTitle(
+    ds,
+    exactInput,
+    sessionCliId(ds, promotionBotConfig),
+    false,
+    promotionBot,
+  );
   let promotedTitleUpdate: ReturnType<typeof applyPreparedInputTitle>;
   ds.session.queued = false;
   ds.session.queuedActivationPending = true;
@@ -30050,6 +30125,48 @@ export function publishQueuedActivationStatePatch(ds: DaemonSession): void {
   } catch { /* best-effort dashboard telemetry */ }
 }
 
+/** Persist a worker-observed local rejection before its activation ACK. This is
+ * deliberately a separate write: a crash before the ACK must leave enough
+ * durable evidence for recovery to reconcile without replaying the input. */
+export function handleQueuedActivationLocalRejection(deps: {
+  ds: DaemonSession;
+  msg: Extract<WorkerToDaemon, { type: 'queued_activation_local_rejection' }>;
+  tag: string;
+  ownsLifecycleMutation: () => boolean;
+  updateSession: (session: Session) => void;
+}): boolean {
+  const { ds, msg, tag: t, ownsLifecycleMutation, updateSession } = deps;
+  if (!ownsLifecycleMutation() || msg.sessionId !== ds.session.sessionId) return false;
+  if (!ds.session.queuedActivationPending
+    || !ds.session.queuedActivationToken
+    || ds.session.queuedActivationToken !== msg.activationToken
+    || !msg.command
+    || !msg.rejectionKey) {
+    logger.warn(`[${t}] Ignored stale or malformed queued activation rejection ${msg.activationToken.substring(0, 8)}`);
+    return false;
+  }
+  const previous = ds.session.queuedActivationLocalRejection;
+  if (previous?.activationToken === msg.activationToken) {
+    return previous.command === msg.command && previous.rejectionKey === msg.rejectionKey;
+  }
+  ds.session.queuedActivationLocalRejection = {
+    activationToken: msg.activationToken,
+    command: msg.command,
+    rejectionKey: msg.rejectionKey,
+  };
+  try {
+    updateSession(ds.session);
+    return true;
+  } catch (err) {
+    ds.session.queuedActivationLocalRejection = previous;
+    logger.error(
+      `[${t}] Failed to persist queued activation local rejection; retained journal: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
+}
+
 export interface HandleQueuedActivationAckDeps {
   ds: DaemonSession;
   msg: { sessionId: string; activationToken: string };
@@ -30257,6 +30374,7 @@ export function settleOfflineReconciledQueuedActivation(
     const contract = readPersistedExecutionContract(ds, effective.turnId, effective.dispatchAttempt);
     const decision = classifyOfflineColdRestoreSettlement({
       queuedActivationPending: ds.session.queuedActivationPending === true,
+      queuedActivationToken: ds.session.queuedActivationToken,
       isCodexApp: opts.isCodexApp,
       isRemoteBackend: opts.isRemoteBackend,
       isDurableArgvCli: opts.isDurableArgvCli,
@@ -30267,6 +30385,8 @@ export function settleOfflineReconciledQueuedActivation(
       hasContract: contract.hasContract,
       turnId: effective.turnId,
       contractPhase: contract.phase,
+      hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (decision !== 'settle_offline') {
       return settledAny ? 'promoted_replay' : 'not_applicable';
@@ -33078,6 +33198,8 @@ function forkWorkerPrepared(
       dispatchAttempt: effectiveActivation.dispatchAttempt,
       hasContract: activationContract.hasContract,
       contractPhase: activationContract.phase,
+      hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (activationPlan.action === 'reconcile_already_submitted' || activationPlan.action === 'probe_submission') {
       const submittedText = effectiveActivation.isRawInput
@@ -38527,6 +38649,16 @@ function setupWorkerHandlers(
           clearQoderLiveMetadata(ds);
         }
         if (retiredReasoning) scheduleActiveRuntimePatch(ds);
+        break;
+      }
+      case 'queued_activation_local_rejection': {
+        handleQueuedActivationLocalRejection({
+          ds,
+          msg,
+          tag: t,
+          ownsLifecycleMutation,
+          updateSession: session => sessionStore.updateSession(session),
+        });
         break;
       }
       case 'queued_activation_submitted': {
@@ -48002,11 +48134,12 @@ function setupWorkerHandlers(
       }
       if ((msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked' || msg.type === 'session_identity_decision'
         || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted'
+        || msg.type === 'queued_activation_local_rejection'
         || msg.type === 'ready' || msg.type === 'turn_input_received' || msg.type === 'turn_input_committed' || msg.type === 'session_ready_ack'
         || msg.type === 'antigravity_eligibility_recovery' || msg.type === 'antigravity_eligibility_recovery_cancel') && ds.worker === worker) {
         const detail = msg.type === 'restart_result'
           ? `attempt=${msg.attemptId.slice(0, 8)} status=${msg.status}`
-          : msg.type === 'queued_activation_submitted'
+          : (msg.type === 'queued_activation_submitted' || msg.type === 'queued_activation_local_rejection')
             ? `token=${msg.activationToken.slice(0, 8)}`
             : msg.type === 'session_ready_ack'
               ? `request=${msg.requestId.slice(0, 8)}`

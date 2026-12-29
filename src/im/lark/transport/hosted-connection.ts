@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { hostedTurnProvenance } from '../../../core/hosted-turn-provenance.js';
 import type { EventDispatcher, WSConnectionStatus } from '@larksuiteoapi/node-sdk';
 import type { LarkConnection } from './connection.js';
-import { registerLarkConnectionHealth, type LarkConnectionHealth } from './connection-health.js';
+import { getLarkConnectionHealth, registerLarkConnectionHealth, type LarkConnectionHealth } from './connection-health.js';
+import { clearLarkMonthlyQuotaHealth } from '../monthly-quota.js';
 import { sdkDomain, type Brand } from '../lark-runtime-hosts.js';
 import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
 import {
@@ -358,6 +359,7 @@ export class HostedConnection implements LarkConnection {
     this.health.state = 'disconnected';
     this.health.since = this.now();
     this.unregisterHealth();
+    if (!getLarkConnectionHealth(this.options.appId)) clearLarkMonthlyQuotaHealth(this.options.appId);
     if (hostedConnections.get(this.options.appId) === this) hostedConnections.delete(this.options.appId);
   }
 

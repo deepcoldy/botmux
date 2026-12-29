@@ -522,6 +522,7 @@ describe('VcConsumerProfilesSection · 按 bot 的会议开关', () => {
       appId: 'app_on',
       vcEnabled: true,
       inviterManagementEnabled: false,
+      listenerChatPolicy: { invitees: ['bot_owner'], ownerMode: 'bot_owner' },
       textOutputPolicy: 'approval',
       voiceOutputPolicy: null,
       realtimeVoiceEnabled: true,
@@ -543,6 +544,7 @@ describe('VcConsumerProfilesSection · 按 bot 的会议开关', () => {
       appId: 'app_on',
       vcEnabled: true,
       inviterManagementEnabled: false,
+      listenerChatPolicy: { invitees: ['bot_owner'], ownerMode: 'bot_owner' },
       textOutputPolicy: null,
       voiceOutputPolicy: null,
       realtimeVoiceEnabled: false,
@@ -794,5 +796,40 @@ describe('meeting inviter owner switch', () => {
     const label = r.root.findAllByType('label').find(n => textOf(n).includes('邀请人管理本场会议'));
     if (label) expect(label.findByType('input').props.disabled).toBe(true);
     expect(saveButton(r)?.props.disabled ?? true).toBe(true);
+  });
+});
+
+describe('listener chat policy controls', () => {
+  it('saves selected invitee roles and owner mode, and keeps one invitee checked', async () => {
+    const fetchMock = stubFetch();
+    const r = await mount();
+    const row = botRow(r, 'Bot Alpha');
+
+    const roleLabel = (role: string) => row.findAllByType('label')
+      .find(label => textOf(label).includes(role))!;
+    const ownerCheckbox = roleLabel('Bot Owner').findByType('input');
+    expect(ownerCheckbox.props.checked).toBe(true);
+    expect(ownerCheckbox.props.disabled).toBe(true);
+
+    await act(async () => {
+      roleLabel('会议邀请人').findByType('input').props.onChange({ target: { checked: true } });
+    });
+    await act(async () => {
+      roleLabel('会议主持人').findByType('input').props.onChange({ target: { checked: true } });
+    });
+
+    const ownerMenu = row.findAllByType(DropdownMenu)
+      .find(menu => menu.props.options?.some((option: { value: string }) => option.value === 'none'))!;
+    await act(async () => {
+      ownerMenu.props.onChange('inviter');
+    });
+
+    await act(async () => { saveButton(r)!.props.onClick(); });
+    await flush();
+
+    expect(putCalls(fetchMock)[0].botOutputPolicies[0].listenerChatPolicy).toEqual({
+      invitees: ['bot_owner', 'inviter', 'meeting_host'],
+      ownerMode: 'inviter',
+    });
   });
 });

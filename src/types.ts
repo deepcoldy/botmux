@@ -1104,6 +1104,11 @@ export interface Session {
   /** Frozen resume mode for the exact journal head. Backlog activations are
    * fresh (`false`); post-history promoted successors resume (`true`). */
   queuedActivationResume?: boolean;
+  /** A Claude-local slash-command rejection observed by the current worker.
+   * Persisted before the activation ACK so a restart reconciles the exact head
+   * instead of replaying it. The token scopes the proof to that exact journal;
+   * it is cleared atomically with the activation journal. */
+  queuedActivationLocalRejection?: { activationToken: string; command: string; rejectionKey: string };
   /** Durable FIFO of exact turns accepted while an activation/setup gate owns
    * the route. Entries are removed only when promoted into the tokened journal. */
   queuedActivationTail?: QueuedActivationTailEntry[];
@@ -3951,6 +3956,13 @@ export type WorkerToDaemonBase =
       type: 'queued_activation_submitted';
       sessionId: string;
       activationToken: string;
+    }
+  | {
+      type: 'queued_activation_local_rejection';
+      sessionId: string;
+      activationToken: string;
+      command: string;
+      rejectionKey: string;
     }
   | { type: 'cli_session_id'; codexCleanupTarget?: Session['codexCleanupTarget']; cliSessionId: string; turnId?: string; dispatchAttempt?: number }
   /** A confirmed CLI write delivered these exact catalog fingerprints to the named native conversation. */

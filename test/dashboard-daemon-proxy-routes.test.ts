@@ -65,6 +65,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/backend-type', '/api/bot-backend-type', 'raw'],
   ['PUT', '/api/bots/cli_a/hc-herdr-tabs', '/api/bot-hc-herdr-tabs', 'raw'],
   ['PUT', '/api/bots/cli_a/card-prefs', '/api/bot-card-prefs', 'raw'],
+  ['PUT', '/api/bots/cli_a/model-price', '/api/bot-model-price', 'raw'],
   ['POST', '/api/bots/cli_a/mermaid-check', '/api/bot-mermaid-check', 'none'],
   ['PUT', '/api/bots/cli_a/quota-fallback-chain', '/api/bot-quota-fallback-chain', 'json'],
   ['PUT', '/api/bots/cli_a/substitute-mode', '/api/bot-substitute-mode', 'raw'],
@@ -169,6 +170,13 @@ describe('BOT_PROXY_ROUTES table', () => {
 });
 
 describe('handleDaemonProxyRoute: raw body routes', () => {
+  it('keeps shared model prices owner-only even for a delegated bot manager', async () => {
+    const out = await runProxyRoute({ method: 'PUT', url: '/api/bots/cli_a/model-price', isLegacyOwner: false, body: '{}' });
+    expect(out.proxyCalls).toHaveLength(0);
+    expect(out.bodyConsumed).toBe(false);
+    expect(out.head?.[0]).toBe(403);
+  });
+
   it('forwards the body verbatim and writes back the upstream status and text untouched', async () => {
     const out = await runProxyRoute({
       method: 'PUT',

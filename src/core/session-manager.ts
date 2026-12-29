@@ -5609,6 +5609,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
             queuedActivationTurnId: session.queuedActivationTurnId,
             queuedActivationDispatchAttempt: session.queuedActivationDispatchAttempt,
             queuedActivationResume: session.queuedActivationResume,
+            queuedActivationLocalRejection: session.queuedActivationLocalRejection
+              ? { ...session.queuedActivationLocalRejection }
+              : undefined,
             queuedPrompt: session.queuedPrompt,
             queuedCodexAppText: session.queuedCodexAppText,
             queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
@@ -5627,6 +5630,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
           session.queuedActivationTurnId = undefined;
           session.queuedActivationDispatchAttempt = undefined;
           session.queuedActivationResume = undefined;
+          session.queuedActivationLocalRejection = undefined;
           session.queuedPrompt = undefined;
           session.queuedCodexAppText = undefined;
           session.queuedCodexAppMessageContext = undefined;
@@ -5799,6 +5803,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       session.queuedActivationTurnId = undefined;
       session.queuedActivationDispatchAttempt = undefined;
       session.queuedActivationResume = undefined;
+      session.queuedActivationLocalRejection = undefined;
       session.queuedPrompt = undefined;
       session.queuedCodexAppText = undefined;
       session.queuedCodexAppMessageContext = undefined;
@@ -9721,6 +9726,7 @@ export async function activateQueuedSession(ds: DaemonSession): Promise<{ ok: bo
     ds.session.queuedActivationTurnId = undefined;
     ds.session.queuedActivationDispatchAttempt = undefined;
     ds.session.queuedActivationResume = undefined;
+    ds.session.queuedActivationLocalRejection = undefined;
     ds.session.pendingRepoSetup = undefined;
     sessionStore.updateSession(ds.session);
     dashboardEventBus.publish({
