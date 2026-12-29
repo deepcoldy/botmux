@@ -140,6 +140,17 @@ export function isPersonalSubstituteOwnerSender(
   return sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender));
 }
 
+/** Native REST evidence is authenticated against every configured owner ID.
+ * Unlike the plugin/platform owner lane, it does not require an open_id when a
+ * union_id/user_id match or the poller's contradiction-sanitized isSelf exists. */
+export function isPersonalSubstituteNativeOwnerSender(
+  mode: EffectiveSubstituteMode | undefined,
+  sender: PersonalSubstituteSenderIdentity,
+): boolean {
+  return !!mode?.personalSubstitute && sender.senderType === 'user'
+    && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
+}
+
 function escapeSignatureRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -382,6 +393,7 @@ export function evaluatePersonalSubstituteGate(
   // plugin peer metadata; scope, sender, prefix, pause and trust checks still run.
   const nativeDirectP2p = input.chatType === 'p2p'
     && input.bridge?.nativeP2p === true && input.bridge.chatMode === 'direct';
+  const nativeOwnerDm = nativeDirectP2p && isPersonalSubstituteNativeOwnerSender(mode, sender);
   const ownerDm = input.chatType === 'p2p' && !nativeDirectP2p
     && config.transport === 'platform' && (ownerSender || sender.isSelf);
   const peer = input.bridge?.p2pPeer;
@@ -422,7 +434,10 @@ export function evaluatePersonalSubstituteGate(
   // while at least one trigger prefix is configured.
   const effectivePrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(config, input.chatType);
   const configuredPrefix = ownerPrefix ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
-  if ((selfChat || humanDm) && !configuredPrefix?.text) return denied('prefix_required');
+  // Native polling can observe the owner's ordinary messages to colleagues.
+  // Those messages always require explicit intent, even when guest DMs may omit
+  // a prefix or the owner is otherwise trusted/in duty mode.
+  if ((selfChat || humanDm || nativeOwnerDm) && !configuredPrefix?.text) return denied('prefix_required');
   if (input.chatType === 'group' && input.bridge && usesAllInternalGroups(config)) {
     // Unlisted groups require positive internal evidence and an authored
     // question even during duty hours or for otherwise trusted senders.

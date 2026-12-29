@@ -9,6 +9,7 @@ import {
   PersonalSubstituteNativeP2pStore,
 } from '../src/services/personal-substitute-native-p2p-store.js';
 import {
+  PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES,
   PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES,
 } from '../src/utils/lark-scope-catalog.js';
 import {
@@ -256,6 +257,65 @@ describe('native private-Bot P2P adaptive polling', () => {
     } finally {
       await poller.stop();
     }
+  });
+
+  it('auto-activates platform DMs without the legacy switch and needs only read/reaction scopes', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    let mode = nativeMode({ transport: 'platform', nativeP2pEnabled: false });
+    const get = vi.fn(async () => ({
+      status: 200, json: { code: 0, data: { items: [], has_more: false } },
+    }));
+    const checkScopes = vi.fn((
+      _appId: string, _brand: string, _openId: string, _scopes: readonly string[],
+    ) => ({
+      state: 'ready' as const,
+      grantedScopes: [...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES],
+      missingScopes: [],
+    }));
+    const resolveToken = vi.fn(async () => ({
+      accessToken: 'read-react-only-token', scopes: [...PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES],
+    }));
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async () => {}, {
+      readMode: () => mode, checkScopes, resolveToken,
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(get).toHaveBeenCalled());
+      expect(checkScopes).toHaveBeenCalledWith(
+        'cli_native', 'feishu', 'ou_owner', PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES,
+      );
+      expect(checkScopes.mock.calls[0][3]).toHaveLength(3);
+      expect(checkScopes.mock.calls[0][3]).not.toContain('im:message.send_as_user');
+      expect(resolveToken).toHaveBeenCalled();
+
+      mode = nativeMode({ transport: 'platform', nativeP2pEnabled: false, enableDm: false });
+      poller.reconcile();
+      get.mockClear();
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(get).not.toHaveBeenCalled();
+      expect(store.listChats('cli_native', 'ou_owner')).toEqual([]);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('keeps platform auto-activation fail-closed when a read/reaction scope is missing', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const get = vi.fn();
+    const resolveToken = vi.fn();
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async () => {}, {
+      readMode: () => nativeMode({ transport: 'platform', nativeP2pEnabled: false }),
+      checkScopes: () => ({
+        state: 'missing', grantedScopes: ['im:chat:read'],
+        missingScopes: ['im:message.p2p_msg:get_as_user'],
+      }),
+      resolveToken,
+    }));
+    poller.start();
+    await new Promise(resolve => setTimeout(resolve, 30));
+    await poller.stop();
+    expect(get).not.toHaveBeenCalled();
+    expect(resolveToken).not.toHaveBeenCalled();
   });
 
   it('fails closed before token resolution or network when any required scope is missing', async () => {
@@ -898,6 +958,21 @@ describe('native private-Bot P2P adaptive polling', () => {
 });
 
 describe('native P2P shared admission', () => {
+  it('persists admission for platform-sent native turns but not generic platform turns', () => {
+    const session = (policy: Record<string, unknown>) => ({
+      replyTargets: {
+        om_native: { substituteOwnerDelivery: true, substituteOwnerPolicy: policy },
+      },
+    }) as any;
+    expect(nativeP2pAdmissionWrite(session({
+      personal: true, transport: 'platform',
+      personalBridge: { providerChatId: 'oc_direct', source: { nativeP2p: true } },
+    }), 'om_native')).toEqual({ nativeP2pAdmission: { messageId: 'om_native' } });
+    expect(nativeP2pAdmissionWrite(session({
+      personal: true, transport: 'platform', personalBridge: { providerChatId: 'oc_direct' },
+    }), 'om_native')).toBeUndefined();
+  });
+
   function message(id: string, text: string, self = false): ImUserBridgeInboundMessage {
     return {
       eventId: `native:${id}`, providerMessageId: id, openMessageId: id,
@@ -924,6 +999,93 @@ describe('native P2P shared admission', () => {
       self: { openId: OWNER.openId },
     });
     expect(handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('auto-admits platform native DMs and freezes platform delivery without the legacy switch', async () => {
+    const handleNewTopic = vi.fn(async () => {});
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native',
+      resolveMode: () => nativeMode({ transport: 'platform', nativeP2pEnabled: false }),
+      ownsSession: () => false,
+      handleNewTopic,
+      handleThreadReply: vi.fn(),
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger() },
+    });
+    await deliver(message('om_platform_auto', '/ai platform native'), {
+      nativeP2p: true, self: { openId: OWNER.openId }, ownerOutboundEcho: false,
+    });
+    expect(handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(handleNewTopic.mock.calls[0][1].substituteTrigger).toMatchObject({
+      ownerPolicy: { personal: true, transport: 'platform' },
+      personalEvidence: { bridge: { nativeP2p: true, prefixedRequest: true } },
+    });
+  });
+
+  it('requires owner prefixes in native DMs even when colleagues may omit them', async () => {
+    const handleNewTopic = vi.fn(async () => {});
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native',
+      resolveMode: () => nativeMode({
+        transport: 'platform', nativeP2pEnabled: false,
+        dmTriggerPrefixes: ['/ai'], dmRequirePrefix: false,
+        trustedSenderOpenIds: [OWNER.openId],
+        dutyMode: { enabled: true, allowDmWithoutPrefix: true },
+      }),
+      ownsSession: () => false,
+      handleNewTopic,
+      handleThreadReply: vi.fn(),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, ownerSpokeAt: () => undefined, noteOwnerSpoke: vi.fn(), now: () => NOW,
+      },
+    });
+    const self = { openId: OWNER.openId, unionId: OWNER.unionId, userId: OWNER.userId };
+    await deliver(message('om_owner_plain_relaxed', 'ordinary owner conversation', true), {
+      nativeP2p: true, self, ownerOutboundEcho: false,
+    });
+    expect(handleNewTopic).not.toHaveBeenCalled();
+
+    await deliver(message('om_owner_explicit_relaxed', '/ai deliberate owner request', true), {
+      nativeP2p: true, self, ownerOutboundEcho: false,
+    });
+    await deliver(message('om_guest_relaxed', 'guest question without prefix'), {
+      nativeP2p: true, self, ownerOutboundEcho: false,
+    });
+    expect(handleNewTopic).toHaveBeenCalledTimes(2);
+    expect(handleNewTopic.mock.calls[0][1].substituteTrigger.ownerPolicy.transport).toBe('platform');
+    expect(handleNewTopic.mock.calls[1][1].substituteTrigger.ownerPolicy.transport).toBe('platform');
+  });
+
+  it.each([
+    { label: 'union-only self', sender: { unionId: OWNER.unionId, senderType: 'user', isSelf: true } },
+    { label: 'user-ID-only self', sender: { userId: OWNER.userId, senderType: 'user', isSelf: true } },
+    { label: 'union match with a contradictory open ID', sender: {
+      openId: 'ou_other', unionId: OWNER.unionId, senderType: 'user', isSelf: false,
+    } },
+    { label: 'open-ID match with a contradictory union ID', sender: {
+      openId: OWNER.openId, unionId: 'on_other', senderType: 'user', isSelf: true,
+    } },
+  ])('never treats $label as a prefix-free native guest', async ({ label, sender }) => {
+    const noteOwnerSpoke = vi.fn();
+    const result = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_native',
+      message: {
+        ...message(`om_native_identity_${sender.openId ?? sender.userId ?? 'union'}`, 'ordinary owner conversation'),
+        sender,
+      },
+      mode: nativeMode({
+        transport: 'platform', inboundTransport: 'plugin', nativeP2pEnabled: false,
+        dmTriggerPrefixes: ['/ai'], dmRequirePrefix: false,
+      }),
+      nativeP2p: true,
+      deps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, now: () => NOW, noteOwnerSpoke,
+      },
+    });
+    expect(result.ok).toBe(false);
+    if (label.endsWith('only self')) expect(noteOwnerSpoke).toHaveBeenCalledWith(['oc_direct'], NOW);
+    else expect(noteOwnerSpoke).not.toHaveBeenCalled();
   });
 
   it('suppresses exact outbound echoes, records owner presence, and freezes private-Bot delivery for guests', async () => {

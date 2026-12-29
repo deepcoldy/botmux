@@ -104,6 +104,28 @@ export function personalSubstituteTransport(
   return config?.transport ?? 'plugin';
 }
 
+/** Platform mode has no native P2P reader of its own: enabling DMs selects the
+ * private-Bot reader automatically. The legacy flag remains the explicit
+ * optional switch only for plugin mode, where native reads otherwise would
+ * compete with the plugin bridge. Missing/false flags on old platform configs
+ * therefore stay readable but no longer suppress activation. */
+export function personalSubstituteNativeP2pActive(
+  config: Pick<PersonalSubstituteGlobalConfig,
+    'enabled' | 'enableDm' | 'transport' | 'nativeP2pEnabled'> | undefined,
+): boolean {
+  if (config?.enabled !== true || config.enableDm === false) return false;
+  return personalSubstituteTransport(config) === 'platform' || config.nativeP2pEnabled === true;
+}
+
+/** Native intake and owner delivery are independent choices. Platform mode
+ * reuses its approved send_as_user grant; only plugin/native direct mode needs
+ * the private Bot's own high-sensitivity send grant. */
+export function personalSubstituteNativeP2pOwnerTransport(
+  config: Pick<PersonalSubstituteGlobalConfig, 'transport'> | undefined,
+): 'platform' | 'private-bot' {
+  return personalSubstituteTransport(config) === 'platform' ? 'platform' : 'private-bot';
+}
+
 export function isPersonalSubstituteInboundTransport(value: unknown): value is PersonalSubstituteInboundTransport {
   return value === 'plugin' || value === 'platform' || value === 'auto';
 }
@@ -174,11 +196,12 @@ export interface PersonalSubstituteGlobalConfig {
   dmTriggerPrefixes?: string[];
   groupRequirePrefix?: boolean;
   dmRequirePrefix?: boolean;
-  /** Opt-in local user-token poller. Missing/false preserves legacy DM routing. */
+  /** Plugin-mode opt-in for the local user-token poller. Platform mode follows
+   * enableDm automatically; historical true/false values remain readable. */
   nativeP2pEnabled?: boolean;
   /** Managed monotonic activation generation; 0/missing is the legacy draft. */
   nativeP2pEpoch?: number;
-  /** Default ON only while nativeP2pEnabled is true; never enables the poller. */
+  /** Default ON for active native P2P; never enables the poller by itself. */
   nativeP2pReactionReceipts?: boolean;
   nativeP2pReactionEmoji?: string;
   keywords?: string[];

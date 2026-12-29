@@ -1645,7 +1645,12 @@ import { tieredForScene } from './core/personal-substitute-config.js';
 import { planPersonalReplyForAdmission, samePersonalTarget } from './core/personal-substitute-reply-plan.js';
 import { decideGuestTask, handleTieredTurn, startGuestGovernance } from './core/guest-governance/daemon.js';
 import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
-import { DEFAULT_NATIVE_P2P_REACTION_EMOJI, personalSubstituteNativeP2pOwner } from './core/personal-substitute-config.js';
+import {
+  DEFAULT_NATIVE_P2P_REACTION_EMOJI,
+  personalSubstituteNativeP2pActive,
+  personalSubstituteNativeP2pOwner,
+  personalSubstituteNativeP2pOwnerTransport,
+} from './core/personal-substitute-config.js';
 import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
 import { personalSubstituteInboundRoute } from './core/personal-substitute-inbound-source.js';
 import { personalSubstituteSessionLaneForReadOnly, personalSubstituteSessionLaneMatches } from './core/personal-substitute-session-lane.js';
@@ -5717,11 +5722,13 @@ async function prepareSubstituteModeAdmission(
       }
       if (nativeP2p) {
         const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
-        if (evidence.chatType !== 'p2p' || mode.personalSubstitute.nativeP2pEnabled !== true
-            || mode.personalSubstitute.enableDm === false || !nativeOwner?.openId
+        if (evidence.chatType !== 'p2p' || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
+            || !nativeOwner?.openId
             || nativeOwner.openId !== trigger.target.openId) return 'personal_native_p2p_changed';
       }
-      const expectedTransport = nativeP2p ? 'private-bot' : mode.personalSubstitute.transport ?? 'plugin';
+      const expectedTransport = nativeP2p
+        ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
+        : mode.personalSubstitute.transport ?? 'plugin';
       if ((trigger.ownerPolicy?.transport ?? 'plugin') !== expectedTransport) {
         return 'personal_transport_changed';
       }
@@ -5805,13 +5812,14 @@ async function prepareSubstituteModeAdmission(
     ...(mode?.personalSubstitute ? {
       ...(trigger.ownerPolicy?.ownerCommand ? { ownerCommand: true as const } : {}),
       transport: trigger.personalEvidence?.bridge?.nativeP2p === true
-        ? 'private-bot' as const
+        ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
         : mode.personalSubstitute.transport ?? 'plugin' as const,
       ...(trigger.personalEvidence?.bridge?.nativeP2p === true
           && mode.personalSubstitute.nativeP2pReactionReceipts !== false
         ? { privateBotReactionEmoji: mode.personalSubstitute.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI }
         : {}),
-      ...(personalBridgeInbound && trigger.personalEvidence?.bridge?.prefixedRequest && trigger.ownerPolicy?.replyFormat
+      ...(personalBridgeInbound && (trigger.personalEvidence?.bridge?.prefixedRequest
+          || trigger.personalEvidence?.bridge?.nativeP2p === true) && trigger.ownerPolicy?.replyFormat
         ? { replyFormat: trigger.ownerPolicy.replyFormat } : {}),
       personalOwner: {
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
@@ -5828,6 +5836,7 @@ async function prepareSubstituteModeAdmission(
           source: {
             chatType: trigger.personalEvidence.chatType,
             messageId: trigger.personalEvidence.messageId,
+            ...(trigger.personalEvidence.bridge.nativeP2p === true ? { nativeP2p: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.prefixedRequest ? { prefixedRequest: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.reactionPluginId
               ? { reactionPluginId: trigger.personalEvidence.bridge.reactionPluginId } : {}),
@@ -5970,7 +5979,9 @@ export async function noteTurnReceived(
   // never reach this inbound-message acceptance point at all.
   let reactionId: string;
   try {
-    const nativeP2pTurn = ds.session.replyTargets?.[_turnId ?? triggerMessageId]?.substituteOwnerPolicy?.transport === 'private-bot';
+    const nativeP2pPolicy = ds.session.replyTargets?.[_turnId ?? triggerMessageId]?.substituteOwnerPolicy;
+    const nativeP2pTurn = nativeP2pPolicy?.transport === 'private-bot'
+      || nativeP2pPolicy?.personalBridge?.source?.nativeP2p === true;
     const pendingReaction = triggerMessageId.startsWith('secretary_')
       || (ds.session.substitutePersonalBridge === true && !nativeP2pTurn)
       ? undefined

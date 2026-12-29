@@ -538,6 +538,9 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('degraded');
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('platformAuthorization');
+    expect(renderer.root.findByProps({
+      'data-testid': 'personal-substitute-native-p2p-platform-unauthorized',
+    })).toBeTruthy();
     const authorize = renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-authorize' });
     expect(authorize.props.href).toBe('https://platform.example/credentials?scope=im%3Amessage.send_as_user');
     expect(authorize.props.rel).toBe('noopener noreferrer');
@@ -1204,6 +1207,91 @@ describe('PersonalSubstituteSettingsEditor', () => {
     });
   });
 
+  it('auto-expands three-scope native DM settings in platform mode without the redundant switch', async () => {
+    const requiredScopes = [
+      'im:chat:read', 'im:message.p2p_msg:get_as_user', 'im:message.reactions:write_only',
+    ];
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
+        return Response.json({
+          ok: true, state: 'ready', ready: true,
+          requiredScopes, grantedScopes: requiredScopes, missingScopes: [],
+        });
+      }
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) return platformResponse();
+      return bridgeResponse([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, transport: 'platform', nativeP2pEnabled: false, enableDm: true,
+      targets: [{ openId: 'ou_owner', unionId: 'on_owner' }],
+    }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    expect(renderer.root.findAllByProps({ 'data-action': 'personal-substitute-native-p2p' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-action': 'personal-substitute-enable-dm' }).props.checked).toBe(true);
+    const status = renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-status' });
+    expect(status.props['data-native-p2p-state']).toBe('ready');
+    const scopes = status.findAll(node => typeof node.props['data-scope'] === 'string');
+    expect(scopes.map(node => node.props['data-scope'])).toEqual(requiredScopes);
+    expect(scopes).toHaveLength(3);
+    expect(scopes.some(node => node.props['data-scope'] === 'im:message.send_as_user')).toBe(false);
+
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-emoji' })
+      .props.onChange({ currentTarget: { value: 'THUMBSUP' } }));
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    // The historical field round-trips without becoming platform activation authority.
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      enabled: true, transport: 'platform', enableDm: true, nativeP2pEnabled: false,
+    }));
+  });
+
+  it.each([
+    { saved: 'plugin' as const, next: 'platform' as const, scopeCount: 4 },
+    { saved: 'platform' as const, next: 'plugin' as const, scopeCount: 3 },
+  ])('requires saving an unsaved $saved → $next transport change before native OAuth', async testCase => {
+    const requiredScopes = [
+      'im:chat:read', 'im:message.p2p_msg:get_as_user', 'im:message.reactions:write_only',
+    ];
+    if (testCase.saved === 'plugin') requiredScopes.splice(2, 0, 'im:message.send_as_user');
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/settings/personal-substitute/private-bot-p2p-authorize') {
+        return Response.json({ ok: true, authUrl: 'https://platform.example/authorize?state=should-not-open' });
+      }
+      if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
+        return Response.json({
+          ok: true, state: 'ready', ready: true,
+          requiredScopes, grantedScopes: requiredScopes, missingScopes: [],
+        });
+      }
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) return platformResponse();
+      return bridgeResponse([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer } = await mountEditor(value({
+      enabled: true, transport: testCase.saved, nativeP2pEnabled: true, enableDm: true,
+      targets: [{ openId: 'ou_owner', unionId: 'on_owner' }],
+    }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    const status = () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-status' });
+    expect(status().props['data-native-p2p-state']).toBe('ready');
+    expect(status().findAll(node => typeof node.props['data-scope'] === 'string')).toHaveLength(testCase.scopeCount);
+
+    act(() => renderer.root.findByProps({ 'data-testid': `personal-substitute-transport-${testCase.next}` })
+      .props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    const authorize = renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-authorize' });
+    expect(authorize.props.disabled).toBe(true);
+    expect(status().props['data-native-p2p-state']).toBe('idle');
+    expect(status().findAll(node => typeof node.props['data-scope'] === 'string')).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-native-p2p-save-required' })).toBeTruthy();
+    await act(async () => authorize.props.onClick());
+    expect(fetcher.mock.calls.filter(([url]) => String(url)
+      === '/api/settings/personal-substitute/private-bot-p2p-authorize')).toHaveLength(0);
+  });
+
   it('turns native P2P off when DM replies are disabled', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer, onSave } = await mountEditor(value({
@@ -1212,6 +1300,8 @@ describe('PersonalSubstituteSettingsEditor', () => {
       enableDm: true,
       nativeP2pEnabled: true,
     }));
+    const nativeToggle = renderer.root.findByProps({ 'data-action': 'personal-substitute-native-p2p' });
+    expect(nativeToggle.props.checked).toBe(true);
     const dmToggle = renderer.root.findByProps({ 'data-action': 'personal-substitute-enable-dm' });
     act(() => dmToggle.props.onChange({ currentTarget: { checked: false } }));
     const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
