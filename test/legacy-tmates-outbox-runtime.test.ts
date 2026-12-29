@@ -50,11 +50,16 @@ describe('legacy TMates runtime outbox scheduling with real SQLite and fake time
     scheduleLegacyTMatesRetirementRetry(session.sessionId);
 
     expect(deliver).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(2000);
-    await vi.waitFor(() => {
-      expect(deliver).toHaveBeenCalledTimes(2);
-      expect(sessionStore.getSession(session.sessionId)?.legacyTMatesRetirementNotice).toBeUndefined();
-    });
+    // The pump schedules attempt 2 only after the first delivery settles.
+    // Advance to each deadline rather than spending waitFor's timeout on backoff.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(sessionStore.getSession(session.sessionId)?.legacyTMatesRetirementNotice?.noticePending).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(sessionStore.getSession(session.sessionId)?.legacyTMatesRetirementNotice).toBeUndefined();
     expect(sessionStore.getSession(session.sessionId)?.legacyTMatesResidual?.remoteTaskIds).toEqual(['123456']);
 
     scheduleLegacyTMatesRetirementRetry(session.sessionId);

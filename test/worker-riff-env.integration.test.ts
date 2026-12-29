@@ -246,6 +246,7 @@ describe('Riff worker session environment', () => {
         env: { TMATES_BOT_PROFILE: '/retired/per-bot.json', SAFE_RIFF_SENTINEL: 'per-bot' },
         riff: { baseUrl: `http://127.0.0.1:${port}` },
         usageDisplay: 'footer',
+        adaptiveReplies: true,
       }]));
 
       const logs: string[] = [];
@@ -301,6 +302,9 @@ describe('Riff worker session environment', () => {
             // the bot turned hideLocalAddresses on, the raw riff env tries to
             // turn it off in the remote pane. The host re-freeze must win.
             BOTMUX_HIDE_LOCAL_ADDRESSES: '0',
+            // The host opted into adaptive replies; raw backend env must not
+            // be able to turn the effective snapshot back off.
+            BOTMUX_ADAPTIVE_REPLIES: '0',
             // Same stale/forged attempt against the host-owned session tag path:
             // the init carries the authoritative JSON path; the raw riff env
             // merges last and must not override the host re-freeze.
@@ -362,6 +366,7 @@ describe('Riff worker session environment', () => {
       // local-address policy from the worker's snapshot. The stale
       // backendConfig.env '0' above must not survive the host re-freeze.
       expect(request.config?.env?.BOTMUX_HIDE_LOCAL_ADDRESSES).toBe('1');
+      expect(request.config?.env?.BOTMUX_ADAPTIVE_REPLIES).toBe('1');
       expect(request.config?.env?.BOTMUX_ROOT_MESSAGE_ID).toBe(chatId.startsWith('schedule-private:') ? undefined : rootMessageId);
       expect(request.config?.env?.BOTMUX_CHAT_ID).toBe(chatId);
       expect(request.config?.env?.BOTMUX_SESSION_SCOPE).toBe(chatId.startsWith('schedule-private:') ? 'chat' : 'thread');

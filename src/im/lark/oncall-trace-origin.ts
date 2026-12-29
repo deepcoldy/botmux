@@ -70,11 +70,12 @@ export function flushOncallOrigin(ds: Target, ctx: TraceReportContext) {
  *  stageOncallOrigin / isOncallTraceEligible and protected-result checks. */
 export function canRememberOncallOrigin(
   chatType: string | undefined,
-  ctx: { crossChatThreadFollowUp?: unknown; completionProposalContinuation?: unknown; oncallPrivateIntake?: unknown },
+  ctx: { crossChatThreadFollowUp?: unknown; completionProposalContinuation?: unknown; reactionEventTrigger?: unknown; oncallPrivateIntake?: unknown },
 ): boolean {
   return (chatType === 'group' || chatType === 'p2p')
     && !ctx.crossChatThreadFollowUp
     && !ctx.completionProposalContinuation
+    && !ctx.reactionEventTrigger
     && !ctx.oncallPrivateIntake;
 }
 

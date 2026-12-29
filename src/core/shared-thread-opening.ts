@@ -64,12 +64,13 @@ export class SharedThreadClient {
     return response;
   }
 
-  async initialize(): Promise<void> {
-    await this.request('initialize', {
+  async initialize(): Promise<{ userAgent?: unknown }> {
+    const result = await this.request('initialize', {
       clientInfo: { name: 'botmux-shared-thread', version: '1' },
       capabilities: { experimentalApi: true },
     });
     this.socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }));
+    return result;
   }
 
   close(): void {

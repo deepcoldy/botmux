@@ -1,3 +1,4 @@
+import { markRoutePin, rememberRoutedPin, stampRoute, workerRoute } from './codex-model-route.js';
 import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../utils/codex-app-steerable.js';
 import { effectiveReadOnlyToolOptions } from './read-only-tool-options.js';
 import { frozenReadOnlyWorkerInitFields } from './bot-read-only-admission.js';
@@ -186,7 +187,7 @@ import {
 import { privateReplyEnabled } from './private-reply.js';
 import { scheduledResultDeliveryForTurn } from './schedule-result-delivery.js';
 import { GoalStatusCardController, goalStatusCardOrigin } from './goal-status-card.js';
-import { codexPlanStart, currentTurnStartedAtMs, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
+import { codexPlanStart, currentTurnNativeInputObserved, currentTurnStartedAtMs, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
 import { codexProgressSummary } from '../im/lark/task-progress-elements.js';
 import { taskProgressDigest } from '../services/session-task-progress.js';
@@ -213,7 +214,7 @@ import { sessionPromptInjection, type PromptInjection } from './prompt-injection
 import { SessionPromptInjectionUpdater } from './session-prompt-injection-update.js';
 import { zeroPromptInjectionUnsupportedReason } from './zero-prompt-support.js';
 import { inheritSessionLaunchConfiguration, sessionRuntimeAnchorForVisibleTarget } from './session-launch-inheritance.js';
-import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { fileSandboxOnlyMode } from '../adapters/cli/file-sandbox-mode.js';
 /**
  * Worker pool — manages forking, killing, and lifecycle of worker processes.
@@ -458,7 +459,7 @@ import { isStuckPageType } from './stuck-page-catalog.js';
 import { isKimiCacheExpiryAutoCompactEnabled, supportsKimiCacheExpiryAutoCompact } from './kimi-cache-expiry.js';
 import { stuckCardFallbackText, stuckCardInitiatorOpenId, stuckCardPostErrorMeansUnsent, stuckKeyResultText } from './stuck-warning-card.js';
 
-import { sandboxNamespaceNotice } from './system-bwrap-notice.js';
+import { sandboxNamespaceNotice, startupSandboxGuidance } from './system-bwrap-notice.js';
 import { settleCodexAppBtwQuota } from '../services/codex-app-btw-quota.js';
 import { claudeJsonlPathForSession } from '../adapters/cli/claude-code.js';
 import { proveClaudePtyTerminal, type ClaudePtyTerminalProof } from '../services/claude-pty-capacity-recovery.js';
@@ -501,6 +502,7 @@ import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
   cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
+import { adaptiveBubble, adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, interruptSupersededTurnReplyCard, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
 import { computeLarkProgressRateLimitBackoffMs, isLarkRateLimitOrCooldownError } from '../im/lark/api-gate.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
@@ -590,7 +592,7 @@ import { applyClaudeEffortObservation } from './claude-effort-observation.js';
 import { applyNativeReasoningObservation } from './native-reasoning-observation.js';
 import { terminalEffortPreferenceKey } from '../services/terminal-effort-choice.js';
 import { persistTerminalEffortChoice, terminalEffortChoiceWasSaved, noteExplicitEffortPreferenceEdit, hasConfirmedNativeGrokEffort } from './terminal-effort-writeback.js';
-import { sandboxEnabled } from '../adapters/backend/sandbox.js';
+import { localSandboxApplies, resolveLocalSandboxMode, sandboxEnabled } from '../adapters/backend/sandbox.js';
 import { teardownSessionSandboxTree } from '../adapters/backend/sandbox-tree-teardown.js';
 import {
   isStrongManagedHerdrAgentName,
@@ -636,6 +638,7 @@ import {
   resolveMcpHostDeliveryLinkRefsFromWorker,
 } from './link-ref-ipc.js';
 import { cleanupSessionTempDirAfterExit, sessionTempRootForSession } from './session-temp.js';
+import { readUniqueClosedSessionRow } from './closed-session-ownership.js';
 import { removeSessionMcpGatewayDir } from './plugins/mcp/socket-dir.js';
 import { resolveFeedbackPolicyForDelivery, resolveFeedbackTeamId } from '../services/feedback-policy-resolver.js';
 import { materializeFeedbackPolicyForDelivery } from '../services/feedback-reviewer-delivery.js';
@@ -1212,13 +1215,19 @@ function prepareLocalReplyImages(
   });
 }
 
+interface CardUsageReadOptions {
+  fresh?: boolean;
+  preferTranscriptCost?: boolean;
+  replyQuote?: import('./cost-calculator.js').SessionTokenUsageQuery['replyQuote'];
+}
+
 /** Read one frozen native-usage snapshot at the reply boundary. Card delivery
  * remains best-effort even when a CLI has no supported transcript or a usage
  * resolver fails. */
 export function getDaemonSessionUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   const snapshot = readDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
   // bots.json `cardFooterExtension`：按 bot 缓存的外部命令输出，追加在用量段末尾。
@@ -1265,7 +1274,7 @@ function resolveExpectedStatuslineModel(ds: DaemonSession): string | undefined {
 function readDaemonSessionUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   try {
     const resolvedCliId = effectiveCliId ?? (
@@ -1334,6 +1343,7 @@ function readDaemonSessionUsageSnapshot(
       fresh: opts?.fresh ?? true,
       // 卡片费用展示开启时回退 BUILT_IN_MODEL_PRICES（合并 bot pricing 覆盖）；
       // 关闭时保持严格 pricing 门控（未配置时 undefined，costCny 缺省）。
+      ...(opts?.replyQuote ? { replyQuote: opts.replyQuote } : {}),
       pricing: costDisplay !== 'off'
         ? resolveCardPricingConfig(botPricing)
         : resolvePricingConfig(botPricing),
@@ -1400,7 +1410,7 @@ function selectCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId: CliId | undefined,
   showUsage: boolean,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean; includeTokens?: boolean; includeExtras?: boolean },
+  opts?: CardUsageReadOptions & { includeTokens?: boolean; includeExtras?: boolean },
 ): CardUsageSnapshot {
   if (showUsage) {
     return getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
@@ -1409,7 +1419,7 @@ function selectCardUsageSnapshot(
   try { costDisplay = resolveCostDisplay(ds.larkAppId); } catch { /* default: off */ }
   const includeTokens = opts?.includeTokens === true;
   const includeExtras = opts?.includeExtras === true;
-  if (costDisplay !== 'off' || includeTokens || includeExtras) {
+  if (costDisplay !== 'off' || includeTokens || includeExtras || opts?.replyQuote) {
     const full = getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
     return selectFooterUsageFields(full, {
       includeTokens,
@@ -1429,7 +1439,7 @@ function selectCardUsageSnapshot(
 export function getDaemonReplyCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   let showUsage = false;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'footer'; } catch { /* default: streaming */ }
@@ -1453,6 +1463,7 @@ export function getDaemonReplyCardRenderSnapshot(
     /** 只用于判断页脚带不带会话名的轮次；不参与耗时归属（历史卡片不计本轮耗时）。 */
     footerTurnId?: string;
     dispatchAttempt?: number;
+    finalSend?: boolean;
     finalTiming?: { durationMs?: number; executionStartedAtMs?: number; enqueuedAt?: number };
     replyModel?: string;
     replyReasoningEffort?: string;
@@ -1479,7 +1490,19 @@ export function getDaemonReplyCardRenderSnapshot(
   }) : undefined;
   const consoleUrl = buildReplyConsoleUrl();
   const traceUrl = buildReplyTraceUrl(ds.session.sessionId);
-  const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId);
+  // Only the final reply to the current attempt can claim the latest native
+  // prompt. Never look up a newer prompt for a replayed/delayed delivery.
+  const settings = footerPrefs.replyFooterCost;
+  const canQuote = settings?.enabled && footerPolicy.usage && (!footerPolicy.template || footerPolicy.templateReqs.needsCost)
+    && options.turnId && (options.finalTiming || (options.finalSend && observation && !observation.completed))
+    && startedAtMs !== undefined && startedAtMs > 0 && startedAtMs <= Date.now()
+    && (!observation || (observation.workerGeneration === ds.workerGeneration && observation.startedAtMs === startedAtMs))
+    && !Array.from(ds.replyExecutionStarts?.values() ?? []).some(other =>
+      other !== observation && other.startedAtMs >= startedAtMs);
+  const duration = options.finalTiming?.durationMs;
+  const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId, canQuote
+    ? { replyQuote: { startedAtMs, settings, completedAtMs: duration === undefined ? undefined : startedAtMs + duration } }
+    : undefined);
   if (options.replyModel) {
     usage.model = options.replyModel;
     if (effectiveCliId === 'codex' || options.replyReasoningEffort) {
@@ -1630,6 +1653,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     planSinceMs: codexPlanStart(ds, resolvedCli),
     turnStartedAtMs: currentTurnStartedAtMs(ds),
     turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
+    turnNativeInputObserved: currentTurnNativeInputObserved(ds),
   });
   return {
     ...withDaemonModelDisplayName(ds, withCardRuntimeIdentity(codexAppCardRuntime(ds, effectiveCliId), snapshot, effectiveCliId)),
@@ -3001,7 +3025,7 @@ function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type
   const policyTurnId = finalOutputPolicyTurnId(msg);
   if (isDutyTurn(policyTurnId)) return { kind: 'http', mode: 'wait' };
   const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
-  const origin = journal.sink(ds.session.sessionId, msg.turnId);
+  const origin = journal.sink(ds.session.sessionId, policyTurnId);
   if (origin && origin.kind !== 'im') return origin;
   if (ds.session.vcMeetingReceiver || isMeetingDrivenTurn(ds, policyTurnId, msg.dispatchAttempt)) return { kind: 'managed' };
   const native = ds.session.codexAppDispatchLedger?.find(entry => entry.dispatchId === msg.codexAppSettlement?.dispatchId);
@@ -4081,6 +4105,25 @@ export function scheduleActiveRuntimePatch(ds: DaemonSession): boolean {
   return scheduleCardPatch(ds, cardJson, undefined, { visibleStatus: status });
 }
 
+/** Whether the current live-card label is the Antigravity one-shot timer-wait
+ *  header. Callers must capture this BEFORE teardown clears
+ *  `activeOneShotTimerCount`: streamCardLabel applies every higher-priority
+ *  state (working/background/waiting/recovery/failed), so this is true only when
+ *  the header the user actually saw was the timer-wait one. */
+function oneShotTimerWaitHeaderActive(ds: DaemonSession): boolean {
+  const label = streamCardLabel(ds);
+  return !!label && typeof label === 'object' && 'scheduledTimers' in label;
+}
+
+/** Final card repaint after worker/CLI teardown removed the timer count. The
+ *  Lark PATCH only needs the card id, so it still works once `ds.worker` is
+ *  nulled and `workerReady` is false. The explicit `idle` status is the same
+ *  fallback the card handlers use for a cold-resumed session; the label is
+ *  recomputed after the count is cleared, so the timer header disappears. */
+function patchCardAfterOneShotTimerLoss(ds: DaemonSession): void {
+  scheduleCardPatch(ds, buildStreamingCardJson(ds, 'idle'), undefined, { visibleStatus: 'idle' });
+}
+
 function flushPendingActiveRuntimePatch(ds: DaemonSession): void {
   if (!ds.pendingActiveRuntimeCardRefresh) return;
   ds.pendingActiveRuntimeCardRefresh = undefined;
@@ -4201,6 +4244,14 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     };
   }
   if (execLabel) return execLabel;
+  if (idle !== 'failed' && ds.lastScreenStatus === 'idle' && (ds.activeOneShotTimerCount ?? 0) > 0) {
+    return {
+      scheduledTimers: ds.activeOneShotTimerCount!,
+      ...(deliveries ? { deliveries } : {}),
+      ...(todos ? { todos } : {}),
+      ...(idle ? { idleLabel: idle } : {}),
+    };
+  }
   if (deliveries) return { deliveries };
   return todos ? { ...(idle ? { idleLabel: idle } : {}), todos } : idle;
 }
@@ -5059,6 +5110,79 @@ function clearPendingLocalCliOpenReadinessPatch(ds: DaemonSession): void {
 
 function tag(ds: DaemonSession): string {
   return ds.session.sessionId.substring(0, 8);
+}
+
+const parkedWorkerStartupNoticeReset = new WeakMap<ChildProcess, () => void>();
+
+export function withStartupSandboxGuidance(
+  ds: DaemonSession,
+  fallbackBotCfg: BotConfig,
+  reason: string,
+  loc: ReturnType<typeof botLocale>,
+  sandboxNamespace?: Parameters<typeof sandboxNamespaceNotice>[0],
+): string {
+  let currentBotCfg: BotConfig | undefined = fallbackBotCfg;
+  try {
+    currentBotCfg = getBot(ds.larkAppId).config;
+  } catch { /* fall back to the fork-time snapshot */ }
+  const effectiveCfg = currentBotCfg ?? fallbackBotCfg;
+  // The failed generation's frozen init snapshot is the source of truth for
+  // backend proof and sandbox mode: in-worker restart patches explicitly omit
+  // backendConfig/sandbox/readIsolation, while the LIVE bot config may have
+  // changed (e.g. mojo.env.PATH removed) and would contradict that generation.
+  const init = ds.initConfig;
+  const backendType = init?.backendType
+    ?? ds.session.backendType
+    ?? effectiveCfg?.backendType
+    ?? 'pty';
+  // When the generation init exists, every frozen launch field (including
+  // wrapperCli/cliPathOverride) is read strictly from it: falling back to the
+  // LIVE config would let a wrapper added after spawn turn a provably-remote
+  // generation into "local" in the diagnosis. Only early paths without an init
+  // use the live bot config.
+  const mojoBlock: MojoConfig = init
+    ? ((init.backendConfig ?? {}) as MojoConfig)
+    : sessionMojoConfig(ds, effectiveCfg, { freeze: false }).config;
+  const mojoProof = backendType === 'mojo'
+    ? buildEffectiveMojoConfig(mojoBlock, {
+        cliPathOverride: init ? init.cliPathOverride : effectiveCfg?.cliPathOverride,
+        env: init?.env,
+        wrapperCli: init ? init.wrapperCli : effectiveCfg?.wrapperCli,
+      })
+    : undefined;
+  const localEligible = localSandboxApplies(backendType, mojoProof);
+  const envValue = process.env.BOTMUX_SANDBOX;
+  let effectiveMode: SandboxMode | undefined;
+  // Resolve from the frozen init snapshot only. Without one (unit fixtures /
+  // early paths), the notice falls back to the session's frozen decision rather
+  // than the live bot config, which may already have been toggled.
+  if (localEligible && init) {
+    // Invalid env is reported as its own remedy by the notice; only resolve the
+    // mode when the force value is valid (resolveSandboxMode throws on invalid).
+    try {
+      effectiveMode = resolveLocalSandboxMode({
+        backendType,
+        mojoConfig: mojoProof,
+        // The init message only carries the legacy boolean/scratch shape; fall
+        // back to the session's frozen decision (same source) for its string
+        // spellings and early fixtures.
+        configSandbox: init.sandbox ?? ds.session.sandbox,
+        readIsolation: init.readIsolation,
+        envValue,
+      });
+    } catch { /* invalid config/env: the notice falls back to frozen mode */ }
+  }
+  const guidance = startupSandboxGuidance({
+    frozenSandbox: ds.session.sandbox,
+    effectiveSandboxMode: effectiveMode,
+    generationReadIsolation: init?.readIsolation === true,
+    botCfg: currentBotCfg,
+    envSandbox: envValue,
+    localSandboxEligible: localEligible,
+    ...(sandboxNamespace ? { sandboxNamespace } : {}),
+    locale: loc,
+  });
+  return guidance ? `${reason}\n${guidance}` : reason;
 }
 
 /** 「会话启动失败」notice: the reason plus where to look. The session tag is
@@ -7406,7 +7530,7 @@ export function ensureReadonlyTaskContinuationAttached(
           content: dispatch.prompt,
           turnId: dispatch.turnId,
           dispatchAttempt: dispatch.dispatchAttempt,
-          ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+          ...(ds.crashDiagnosticParked ? { ...parkedModelPatch(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
           trustedCaller: current.trustedCaller,
@@ -7535,7 +7659,8 @@ function recordLaunchModel(
     sessionStore.updateSession(ds.session);
     return;
   }
-  if (!recordedNativeLaunch && ds.session.model === model) return;
+  const marked = ds.session.cliId === 'codex' && rememberRoutedPin(ds.session, model);
+  if (!marked && !recordedNativeLaunch && ds.session.model === model) return;
   ds.session.model = model;   // undefined clears a stale record
   sessionStore.updateSession(ds.session);
   if (ds.initConfig) ds.initConfig.model = model;
@@ -13965,6 +14090,8 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
   // event fails the current-worker check and cannot perform this cleanup.
   const wasSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true
     || isActiveTurnSilentSchedule(ds, effectiveActiveSilentScheduleStatus(ds));
+  const hadOneShotTimerHeader = ds.oneShotTimerLossPaintPending === true
+    || ((ds.activeOneShotTimerCount ?? 0) > 0 && oneShotTimerWaitHeaderActive(ds));
   const hadBackgroundTasks = settleBackgroundStateOnCliLoss(ds);
   ds.lastScreenTurnId = undefined;
   ds.lastScreenTurnGeneration = undefined;
@@ -13994,6 +14121,12 @@ export function retireWorkerProcessOnly(ds: DaemonSession, reason: string): void
       },
     });
   }
+  // The retiring worker/CLI takes its one-shot timers with it; remove the
+  // timer-wait header from the live card instead of leaving it stale.
+  if (hadOneShotTimerHeader) {
+    ds.oneShotTimerLossPaintPending = false;
+    patchCardAfterOneShotTimerLoss(ds);
+  }
 }
 
 function clearTransferWorkerState(
@@ -14012,6 +14145,7 @@ function clearTransferWorkerState(
   // readiness with its own prompt_ready.
   ds.cliReady = false;
   ds.localProcessAttestation = undefined;
+  ds.activeOneShotTimerCount = undefined;
   // The accepted-input queue belongs to the CLI generation being retired.
   clearAcceptedInputTurns(ds);
   ds.protectedLoopbackProxyAttestation = undefined;
@@ -14445,6 +14579,14 @@ function sessionMojoBlockEnv(ds: DaemonSession): Record<string, string> {
   }
 }
 
+function respawnGateway(ds: DaemonSession, model: string | null | undefined) {
+  // Undefined means the registry could not resolve a launch. Retain BOTH
+  // fields of the worker snapshot; null means a successful explicit clear.
+  if (model === undefined || (ds.session.cliId !== 'codex' && !ds.initConfig?.codexModelRoute)) return {};
+  const gateway = workerRoute(ds.session);
+  return gateway || ds.initConfig?.codexModelRoute ? { codexModelRoute: gateway ?? null } : {};
+}
+
 /**
  * Live-worker /restart 携带的最新模型（与 env 同一条通道、同一套三分态）。
  *
@@ -14477,6 +14619,11 @@ export function latestModelForRespawn(
   // `record: false` and let requestSessionRestart record at dispatch time.
   if (opts.record !== false) recordLaunchModel(ds, model);
   return model ?? null;
+}
+
+function parkedModelPatch(ds: DaemonSession) {
+  const model = latestModelForRespawn(ds);
+  return { model, ...respawnGateway(ds, model) };
 }
 
 export function latestPinEffortForRespawn(
@@ -14576,6 +14723,7 @@ export function writeSessionModelPin(
         ? `模型 ${pin.model} 不支持推理强度 ${pin.effort}` : undefined);
     if (error) throw new Error(error);
   }
+  if (pin) pin = markRoutePin(ds.session, pin);
   const before = ds.session.modelPin;
   const beforeQoderIntent = ds.session.qoderEffortIntent;
   if (opts.compareAndSet) {
@@ -15337,6 +15485,7 @@ export function requestSessionRestart(
           // Only Qoder sessions carry these keys; spreading an explicit
           // undefined/false onto other CLIs would change the exact restart IPC
           // shape asserted by crash-loop tests.
+          const restartGateway = sharedClient ? {} : respawnGateway(ds, model);
           const restartQoderMode = opts.topicEffort ? undefined : latestQoderPermissionModeForRespawn(ds);
           const restartQoderBypass = opts.topicEffort ? undefined : latestDisableCliBypassForRespawn(ds);
           const restartQoderPatch: { qoderPermissionMode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean } = restartQoderMode !== undefined
@@ -15354,6 +15503,7 @@ export function requestSessionRestart(
           // Post-send snapshot mirror + ledger confirmation. Runs only once the
           // restart IPC has actually been handed to the ordered transport.
           const settleRestartDispatch = (): void => {
+            if (ds.initConfig) applyRespawnConfigPatch(ds.initConfig, restartGateway);
             const adoptedRestartSession = isAdoptedActiveSession(ds);
             const traexRestartSession = isTraexActiveSession(ds);
             // Preserve the still-running generation's home BEFORE the optimistic
@@ -15403,6 +15553,7 @@ export function requestSessionRestart(
               confirmAdoptedQoderStartupMode(ds, restartQoderPatch.qoderPermissionMode ?? null, restartQoderSeq);
             }
             ds.cliStartupFailureReason = undefined;
+            if (ds.worker) parkedWorkerStartupNoticeReset.get(ds.worker)?.();
             // The requested home is computed from the PATCHED initConfig and held
             // until the correlated restart_result confirms it; a failed receipt
             // leaves ds.confirmedTraeHome on the preserved previous value.
@@ -15440,7 +15591,7 @@ export function requestSessionRestart(
             try {
               // A shared client must resume its frozen binding without applying bot launch defaults.
               const launch = sharedClient ? { reason: 'operator' as const } : {
-                ...restartIpcReason(observer.source), ...cwdMove,
+                ...restartIpcReason(observer.source), ...cwdMove, ...restartGateway,
                 ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
                 ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
                 ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
@@ -19907,6 +20058,7 @@ function settleBackgroundStateOnCliLoss(ds: DaemonSession): boolean {
   ds.backgroundTaskCount = undefined;
   ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
+  ds.activeOneShotTimerCount = undefined;
   const held = ds.cotHeldForBackground;
   if (held) {
     ds.cotHeldForBackground = undefined;
@@ -20050,6 +20202,8 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
     catch { return false; }
   }
 
+  const hadOneShotTimerHeader = ds.oneShotTimerLossPaintPending === true
+    || ((ds.activeOneShotTimerCount ?? 0) > 0 && oneShotTimerWaitHeaderActive(ds));
   const w = ds.worker;
   trackLifecycleRetirement(ds, w);
   const suspendedCapacity = ds.session.executionCapacity
@@ -20125,6 +20279,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   ds.backgroundTaskCount = undefined;
   ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
+  ds.activeOneShotTimerCount = undefined;
   releaseHeldCotMessage(ds);
   failRequiredReplyCotHolds(ds);
   ds.awaySummaryPending = undefined;
@@ -20180,6 +20335,13 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
         },
       },
     });
+  }
+  // Suspending destroys the CLI and its one-shot timers. The worker is already
+  // nulled, so the runtime-patch scheduler (which requires worker readiness)
+  // cannot run; PATCH the card directly to drop the stale timer-wait header.
+  if (hadOneShotTimerHeader) {
+    ds.oneShotTimerLossPaintPending = false;
+    patchCardAfterOneShotTimerLoss(ds);
   }
   // Goal state reached. Whoever queued a suspend for this generation got what
   // they asked for — including the paths that never touch the deferred
@@ -21980,18 +22142,23 @@ async function closeSessionBody(
   }
   const closedSnapshot = sessionStore.getOwnedSession(sessionId) ?? ds?.session ?? stored;
   if (known) {
+    const mayCleanupClosedOwner = () => {
+      // A close ACK precedes exit. Resume can install a replacement owner
+      // before this callback runs; even a workerless active row owns scratch.
+      // Cross-store uniqueness is required too: these paths predate app scoping.
+      if (findActiveBySessionId(sessionId)) return false;
+      if (retiringWorkersForSession(sessionId).some(worker => worker !== closingWorker)) return false;
+      return readUniqueClosedSessionRow(sessionId, config.session.dataDir) !== undefined;
+    };
     cleanupSessionTempDirAfterExit(config.session.dataDir, sessionId, closingWorker, (error) => {
       logger.warn(
         `[${sessionId.slice(0, 8)}] failed to clean session scratch / Gateway dir: `
         + `${error instanceof Error ? error.message : String(error)}`,
       );
-    }, () => {
-      // A close ACK precedes exit. Resume can install a replacement owner
-      // before this callback runs; even a workerless active row owns scratch.
-      if (findActiveBySessionId(sessionId)) return false;
-      if (retiringWorkersForSession(sessionId).some(worker => worker !== closingWorker)) return false;
-      return sessionStore.getOwnedSession(sessionId)?.status === 'closed';
-    }, () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir), closedSnapshot?.sessionTmpRoot);
+    }, mayCleanupClosedOwner,
+    // Revalidate under the Gateway lifecycle lock too: a replacement may
+    // commit after the outer callback but before this retirement wins it.
+    () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir, mayCleanupClosedOwner), closedSnapshot?.sessionTmpRoot);
   }
   const settleClosedCapacity = (workerExitProven: boolean): void => {
     if (!closedSnapshot) return;
@@ -27171,6 +27338,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   | 'queuedActivationTurnId'
   | 'queuedActivationDispatchAttempt'
   | 'queuedActivationResume'
+  | 'queuedActivationLocalRejection'
   | 'queuedPrompt'
   | 'queuedCodexAppText'
   | 'queuedCodexAppMessageContext'
@@ -27189,6 +27357,9 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
     queuedActivationTurnId: session.queuedActivationTurnId,
     queuedActivationDispatchAttempt: session.queuedActivationDispatchAttempt,
     queuedActivationResume: session.queuedActivationResume,
+    queuedActivationLocalRejection: session.queuedActivationLocalRejection
+      ? { ...session.queuedActivationLocalRejection }
+      : undefined,
     queuedPrompt: session.queuedPrompt,
     queuedCodexAppText: session.queuedCodexAppText,
     queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
@@ -27219,6 +27390,7 @@ function clearQueuedActivationJournal(session: Session): void {
   session.queuedActivationTurnId = undefined;
   session.queuedActivationDispatchAttempt = undefined;
   session.queuedActivationResume = undefined;
+  session.queuedActivationLocalRejection = undefined;
   session.queuedPrompt = undefined;
   session.queuedCodexAppText = undefined;
   session.queuedCodexAppMessageContext = undefined;
@@ -27266,6 +27438,7 @@ function rollbackWorkerForkPreInit(
     // marker/token are rolled back with the fenced child.
     ds.session.queuedActivationPending = undefined;
     ds.session.queuedActivationToken = undefined;
+    ds.session.queuedActivationLocalRejection = undefined;
     ds.session.queuedActivationInput = exactActivationInput;
     ds.session.queuedActivationTurnId = exactActivationTurnId;
     ds.session.queuedActivationDispatchAttempt = exactActivationDispatchAttempt;
@@ -27482,9 +27655,15 @@ export async function prepareFailedTurnRecoveryIdentity(ds: DaemonSession, turnI
 /** Send one normal (non-raw) worker turn while applying the per-bot Codex App
  * clean-input gate at message acceptance time. This freezes the sidecar onto
  * the IPC item, so later config flips do not mutate an already queued turn. */
-function prepareInputTitle(ds: DaemonSession, input: string | CliTurnPayload, cliId: CliId, fresh = false): AutomaticSessionTitlePlan | undefined {
+function prepareInputTitle(
+  ds: DaemonSession,
+  input: string | CliTurnPayload,
+  cliId: CliId,
+  fresh = false,
+  botOverride?: ReturnType<typeof getBot>,
+): AutomaticSessionTitlePlan | undefined {
   if (ds.adoptedFrom || isSharedAdoptSession(ds)) return undefined;
-  const bot = getBot(ds.larkAppId);
+  const bot = botOverride ?? getBot(ds.larkAppId);
   const payload = typeof input === 'string' ? { content: input } : input;
   return prepareAutomaticSessionTitle(ds.session, payload.codexAppInput?.text ?? payload.content, {
     native: supportsBotmuxLarkNativeSessionTitle(cliId), fresh,
@@ -28971,7 +29150,7 @@ function sendWorkerInputUnmetered(
     // refresh its launch snapshot — so carry the current model on the message
     // itself. Only while parked: an ordinary turn changes no launch config, and
     // an unconditional field would be pure noise on every message.
-    ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+    ...(ds.crashDiagnosticParked ? { ...parkedModelPatch(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
@@ -29082,6 +29261,7 @@ function sendWorkerInputUnmetered(
     }
     if (ds.crashDiagnosticParked) {
       ds.cliStartupFailureReason = undefined;
+      if (ds.worker) parkedWorkerStartupNoticeReset.get(ds.worker)?.();
       // The parked message folded the Qoder launch patch into the worker's
       // lastInitConfig; mirror it into the daemon snapshot too and confirm the
       // durable adopted mode only now that the handoff was accepted.
@@ -29579,7 +29759,17 @@ export function promoteQueuedActivationTail(
     pruneCancelledQueuedActivationTail(ds);
     return false;
   }
-  if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
+  try {
+    if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
+  } catch (err) {
+    // Admission config reads are still before every journal mutation and IPC.
+    // Let the ACK release's established false-result retry re-run the preflight.
+    logger.warn(
+      `[${tag(ds)}] Failed activation tail admission preflight; `
+      + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
 
   const priorJournal = snapshotQueuedActivationJournal(ds.session);
   const priorTail = ds.session.queuedActivationTail?.map(entry => ({
@@ -29604,7 +29794,22 @@ export function promoteQueuedActivationTail(
   // a true→false toggle between N+1 admission and N's ACK would otherwise
   // discard N+1's exact sidecar/hidden context. Only fill the deterministic id
   // for legacy entries persisted before admission began stamping it.
-  const promotionBotConfig = getBot(ds.larkAppId).config;
+  const promotionBot = (() => {
+    try {
+      return getBot(ds.larkAppId);
+    } catch (err) {
+      // This read precedes every journal mutation and worker IPC. Returning the
+      // established false result is therefore safe for the ACK release retry;
+      // errors after either boundary must keep their separate recovery paths.
+      logger.warn(
+        `[${tag(ds)}] Failed to read config before activation tail promotion; `
+        + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
+  })();
+  if (!promotionBot) return false;
+  const promotionBotConfig = promotionBot.config;
   const promotionCliId = sessionCliId(ds, promotionBotConfig);
   const promotionDshRuntime = promotionCliId === 'dsh'
     ? ds.worker && !ds.worker.killed && ds.initConfig?.cliId === 'dsh'
@@ -29651,19 +29856,37 @@ export function promoteQueuedActivationTail(
   // admitted. This prevents stale, never-delivered group URLs entering the
   // companion/ledger while keeping rollout changes from mutating queued work.
   commitGroupContextDispatch(ds, exactInput, head.turnId);
-  const admittedLinkRefs = exactInput.linkRefs
-    ? prepareAdmittedLinkRefPayload({
-        ds,
-        payload: exactInput,
-        turnId: head.turnId,
-        dispatchAttempt: head.dispatchAttempt,
-        frozenMode: exactInput.linkRefs.mode,
-      })
-    : { payload: exactInput, mode: 'disabled' as const };
+  let admittedLinkRefs: ReturnType<typeof prepareAdmittedLinkRefPayload>;
+  try {
+    admittedLinkRefs = exactInput.linkRefs
+      ? prepareAdmittedLinkRefPayload({
+          ds,
+          payload: exactInput,
+          turnId: head.turnId,
+          dispatchAttempt: head.dispatchAttempt,
+          frozenMode: exactInput.linkRefs.mode,
+        })
+      : { payload: exactInput, mode: 'disabled' as const };
+  } catch (err) {
+    // Legacy source-bearing entries may still need live bot/global LinkRef
+    // configuration here. This is before journal mutation and worker IPC, so the
+    // established false-result retry can safely re-run the exact promotion.
+    logger.warn(
+      `[${tag(ds)}] Failed to prepare activation tail LinkRefs; `
+      + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
   exactInput = freezeAdmittedPayloadInPlace(exactInput, admittedLinkRefs.payload);
   codexAppInput = cloneFrozenCodexAppInput(exactInput.codexAppInput, head.turnId);
 
-  const promotedTitlePlan = prepareInputTitle(ds, exactInput, sessionCliId(ds, getBot(ds.larkAppId).config));
+  const promotedTitlePlan = prepareInputTitle(
+    ds,
+    exactInput,
+    sessionCliId(ds, promotionBotConfig),
+    false,
+    promotionBot,
+  );
   let promotedTitleUpdate: ReturnType<typeof applyPreparedInputTitle>;
   ds.session.queued = false;
   ds.session.queuedActivationPending = true;
@@ -29770,7 +29993,7 @@ export function promoteQueuedActivationTail(
       ...(promotedTitlePlan?.nativeTitle ? { nativeSessionTitle: promotedTitlePlan.nativeTitle } : {}),
       ...(promotedTitlePlan?.nativePrompt ? { nativeSessionTitlePrompt: promotedTitlePlan.nativePrompt } : {}),
       // Same parked-worker launch-snapshot refresh as the ordinary send.
-      ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+      ...(ds.crashDiagnosticParked ? { ...parkedModelPatch(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
@@ -30050,6 +30273,48 @@ export function publishQueuedActivationStatePatch(ds: DaemonSession): void {
   } catch { /* best-effort dashboard telemetry */ }
 }
 
+/** Persist a worker-observed local rejection before its activation ACK. This is
+ * deliberately a separate write: a crash before the ACK must leave enough
+ * durable evidence for recovery to reconcile without replaying the input. */
+export function handleQueuedActivationLocalRejection(deps: {
+  ds: DaemonSession;
+  msg: Extract<WorkerToDaemon, { type: 'queued_activation_local_rejection' }>;
+  tag: string;
+  ownsLifecycleMutation: () => boolean;
+  updateSession: (session: Session) => void;
+}): boolean {
+  const { ds, msg, tag: t, ownsLifecycleMutation, updateSession } = deps;
+  if (!ownsLifecycleMutation() || msg.sessionId !== ds.session.sessionId) return false;
+  if (!ds.session.queuedActivationPending
+    || !ds.session.queuedActivationToken
+    || ds.session.queuedActivationToken !== msg.activationToken
+    || !msg.command
+    || !msg.rejectionKey) {
+    logger.warn(`[${t}] Ignored stale or malformed queued activation rejection ${msg.activationToken.substring(0, 8)}`);
+    return false;
+  }
+  const previous = ds.session.queuedActivationLocalRejection;
+  if (previous?.activationToken === msg.activationToken) {
+    return previous.command === msg.command && previous.rejectionKey === msg.rejectionKey;
+  }
+  ds.session.queuedActivationLocalRejection = {
+    activationToken: msg.activationToken,
+    command: msg.command,
+    rejectionKey: msg.rejectionKey,
+  };
+  try {
+    updateSession(ds.session);
+    return true;
+  } catch (err) {
+    ds.session.queuedActivationLocalRejection = previous;
+    logger.error(
+      `[${t}] Failed to persist queued activation local rejection; retained journal: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
+}
+
 export interface HandleQueuedActivationAckDeps {
   ds: DaemonSession;
   msg: { sessionId: string; activationToken: string };
@@ -30257,6 +30522,7 @@ export function settleOfflineReconciledQueuedActivation(
     const contract = readPersistedExecutionContract(ds, effective.turnId, effective.dispatchAttempt);
     const decision = classifyOfflineColdRestoreSettlement({
       queuedActivationPending: ds.session.queuedActivationPending === true,
+      queuedActivationToken: ds.session.queuedActivationToken,
       isCodexApp: opts.isCodexApp,
       isRemoteBackend: opts.isRemoteBackend,
       isDurableArgvCli: opts.isDurableArgvCli,
@@ -30267,6 +30533,8 @@ export function settleOfflineReconciledQueuedActivation(
       hasContract: contract.hasContract,
       turnId: effective.turnId,
       contractPhase: contract.phase,
+      hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (decision !== 'settle_offline') {
       return settledAny ? 'promoted_replay' : 'not_applicable';
@@ -30600,14 +30868,19 @@ export function resolveQuarantinedForkPlan(
  */
 export function freezeSessionSandboxDecision(
   ds: DaemonSession,
-  botCfg: Pick<BotConfig, 'sandbox' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
+  botCfg: Pick<BotConfig, 'sandbox' | 'guestToolPolicy' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
   opts: { resume?: boolean } = {},
 ): void {
   if (ds.session.sandbox !== undefined) return;
   if (!opts.resume) {
     const resolved = botConfigSandboxMode(botCfg);
+    ds.session.guestToolPolicy = botCfg.guestToolPolicy;
     ds.session.sandbox = resolved === 'scratch' || resolved === 'readonly' ? resolved : resolved === 'oncall' ? true : false;
-    if (resolved === 'readonly') {
+    // Grant snapshots belong to the restricted tool policy, not the OS sandbox
+    // shape. oncall/readIsolation may wrap the same read-only marker.
+    if (resolved === 'readonly'
+        || botCfg.guestToolPolicy === 'readonly'
+        || botCfg.guestToolPolicy === 'tiered') {
       ds.session.readOnlyTools ??= effectiveReadOnlyToolOptions(botCfg.readOnlyTools);
       ds.session.readOnlyExtensions ??= structuredClone(botCfg.readOnlyExtensions ?? []);
     }
@@ -32133,6 +32406,7 @@ function forkWorkerPrepared(
   };
   const bot = preparedBot ?? getBot(ds.larkAppId);
   const botCfg = internalTaskWorkerBotConfig(ds, bot.config);
+  stampRoute(ds.session, prompt);
   const launchChoice = resolveSessionLaunchModelChoice(ds, botCfg);
   if (launchChoice.blocked && !opts.reattachLiveBackend && !isSharedAdoptSession(ds)) {
     const blockedTurnId = fallbackTurnId(ds, initTurnId);
@@ -33078,6 +33352,8 @@ function forkWorkerPrepared(
       dispatchAttempt: effectiveActivation.dispatchAttempt,
       hasContract: activationContract.hasContract,
       contractPhase: activationContract.phase,
+      hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (activationPlan.action === 'reconcile_already_submitted' || activationPlan.action === 'probe_submission') {
       const submittedText = effectiveActivation.isRawInput
@@ -33695,6 +33971,7 @@ function forkWorkerPrepared(
     // subsequent restarts must never re-inject bot/agent defaults over a model
     // changed externally in WebUI / SSH CLI.
     model: sharedServer ? undefined : agentCfg.model,
+    codexModelRoute: agentCfg.cliId === 'codex' && !sharedServer ? workerRoute(ds.session) : undefined,
     codexAppResumePin: agentCfg.codexAppResumePin,
     traexAutoModel: agentCfg.traexAutoModel,
     ...(agentCfg.traexAutoModel?.enabled ? { traexModelLoadCache: true as const } : {}),
@@ -36195,6 +36472,9 @@ function setupWorkerHandlers(
   ensureOrdinaryTurnRecoveryAttached(ds, botCfg);
   ensureReadonlyTaskContinuationAttached(ds, botCfg);
   resumeTurnNotices(ds);
+  parkedWorkerStartupNoticeReset.set(worker, () => {
+    startupState.failureNotified = false;
+  });
   const notifyStartupFailure = async (
     reason: string,
     turnId?: string,
@@ -36730,6 +37010,10 @@ function setupWorkerHandlers(
         if (shouldDropMismatchedFinalOutput(ds, msg, t)) { answerPersisted(false); return undefined; }
         if (shouldDropMismatchedHermesFinalOutput(ds, msg, t)) { answerPersisted(true); return undefined; }
         const policyTurnId = finalOutputPolicyTurnId(msg);
+        if (msg.dshFollowUp && outputControl && outputControl.record.sink.kind !== 'im') {
+          answerPersisted(true);
+          return { status: 'suppressed' };
+        }
         const triggerFailureNotice = msg.turnFailed === true
           && isTriggerFinalSuppressed(ds, policyTurnId)
           ? msg.turnFailureNotice?.trim()
@@ -36780,6 +37064,10 @@ function setupWorkerHandlers(
           const directSink = (!msg.sessionId || msg.sessionId === ds.session.sessionId)
             ? directJournal.sink(ds.session.sessionId, policyTurnId) ?? freezeOutputSink(ds, directFinalOutput)
             : undefined;
+          if (msg.dshFollowUp && directSink?.kind !== 'im') {
+            answerPersisted(true);
+            return { status: 'suppressed' };
+          }
           if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, directFinalOutput)) {
             // Direct/V1 delivery has no coordinator callback of its own. Leave
             // the same exact-attempt durable rejection that V2 terminals and
@@ -36885,6 +37173,7 @@ function setupWorkerHandlers(
           control = guardRecoveredImOutput(ds, control);
         }
         const sink = record.sink;
+        if (record.output.dshFollowUp && sink.kind !== 'im') return { status: 'suppressed' };
         if (sink.kind === 'im') assertFrozenImDeliveryAllowed(ds, sink);
         if (sink.kind === 'http') {
           if (sink.mode === 'wait' && !isHistoryInput(finalOutputPolicyTurnId(record.output))
@@ -37439,6 +37728,20 @@ function setupWorkerHandlers(
         // drops these pins with it. Stale generations are rejected by the
         // enclosing `ds.worker !== worker` guard.
         ds.backgroundTaskPinnedTurnIds = normalizeBackgroundTaskPins(msg.turnIds);
+        break;
+      }
+      case 'antigravity_oneshot_timers_sync': {
+        // Display-only count of live Antigravity one-shot schedule(DurationSeconds)
+        // timers. Never alters execution capacity, idle suspend, or close-busy
+        // gating. Stale generations are rejected by the enclosing
+        // `ds.worker !== worker` guard.
+        const nextCount = typeof msg.count === 'number' && Number.isSafeInteger(msg.count) && msg.count > 0
+          ? Math.min(msg.count, 999)
+          : undefined;
+        if (ds.activeOneShotTimerCount === nextCount) break;
+        ds.activeOneShotTimerCount = nextCount;
+        ds.oneShotTimerLossPaintPending = nextCount !== undefined;
+        if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
         break;
       }
       case 'persistent_backend_target': {
@@ -38527,6 +38830,16 @@ function setupWorkerHandlers(
           clearQoderLiveMetadata(ds);
         }
         if (retiredReasoning) scheduleActiveRuntimePatch(ds);
+        break;
+      }
+      case 'queued_activation_local_rejection': {
+        handleQueuedActivationLocalRejection({
+          ds,
+          msg,
+          tag: t,
+          ownsLifecycleMutation,
+          updateSession: session => sessionStore.updateSession(session),
+        });
         break;
       }
       case 'queued_activation_submitted': {
@@ -41175,6 +41488,7 @@ function setupWorkerHandlers(
             planSinceMs: codexPlanStart(ds, effectiveCliId),
             turnStartedAtMs: currentTurnStartedAtMs(ds),
             turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
+            turnNativeInputObserved: currentTurnNativeInputObserved(ds),
           }) ?? null;
           const digest = taskProgressDigest(nextProg);
           if ((ds as any).lastTaskProgressDigest !== digest) {
@@ -42947,6 +43261,7 @@ function setupWorkerHandlers(
           // A clean exit after an already idle/completed turn is not a failed
           // task. It still must not inherit a stale working projection.
           const exitStatus = msg.code === 0 && idleAtExit ? 'idle' : 'interrupted';
+          const hadOneShotTimers = (ds.activeOneShotTimerCount ?? 0) > 0;
           const hadBackgroundTaskCount = settleBackgroundStateOnCliLoss(ds);
           const wasSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true;
           ds.lastScreenStatus = exitStatus;
@@ -42956,6 +43271,9 @@ function setupWorkerHandlers(
           ds.lastPublishedActiveTurnSilentSchedule = false;
           bumpStreamCardStatusRevision(ds);
           clearUsageRefreshTimer(ds);
+          if (hadOneShotTimers && exitStatus === 'idle' && typeof scheduleActiveRuntimePatch === 'function') {
+            scheduleActiveRuntimePatch(ds);
+          }
           dashboardEventBus.publish({ type: 'session.update', body: {
             sessionId: ds.session.sessionId,
             patch: {
@@ -43268,7 +43586,7 @@ function setupWorkerHandlers(
         // became ready (a model Claude Code will not take as an advisor exits
         // at launch): drop the choice so the restart below starts without it.
         if (msg.startupFailure) {
-          logger.warn(`[${t}] CLI startup exited (code=${msg.code ?? '?'}, hint=${startupExitHint(msg.logTail, stderrRing.render({ maxLines: 10, maxChars: 1500 }))})`);
+          logger.warn(`[${t}] CLI startup exited (code=${msg.code ?? '?'}, hint=${startupExitHint(msg.logTail, stderrRing.render({ maxLines: 10, maxChars: 1500 }), msg.sandboxNamespace)})`);
         }
         const advisorDropped = msg.startupFailure ? dropClaudeAdvisorAfterStartupFailure(ds, msg.logTail) : undefined;
         if (advisorDropped) {
@@ -43306,9 +43624,10 @@ function setupWorkerHandlers(
           if (decision.reason === 'startup_failure') {
             // Only safe numeric exit evidence leaves the host. CLI stderr may
             // contain tokens, command-line prompts or provider credentials.
-            const reason = tr('worker.startup_circuit_stopped', {
+            const baseReason = tr('worker.startup_circuit_stopped', {
               cliName: sessionCliDisplayName(ds, botCfg), code: msg.code ?? '?',
             }, loc);
+            const reason = withStartupSandboxGuidance(ds, botCfg, baseReason, loc, msg.sandboxNamespace);
             ds.cliStartupFailureReason = reason;
             ds.managedTurnOrigin = undefined;
             resetStartingCardHealth(ds);
@@ -43492,9 +43811,7 @@ function setupWorkerHandlers(
         // idle sessions got "会话启动失败" cards while their panes were alive).
         if (scheduleTransientStartupRetry(msg.message, msg.turnId, msg.dispatchAttempt)) break;
         await notifyStartupFailure(
-          msg.sandboxNamespace
-            ? `${msg.message}\n${sandboxNamespaceNotice(msg.sandboxNamespace, loc)}`
-            : msg.message,
+          withStartupSandboxGuidance(ds, botCfg, msg.message, loc, msg.sandboxNamespace),
           msg.turnId,
           msg.dispatchAttempt,
         );
@@ -44370,9 +44687,13 @@ function setupWorkerHandlers(
         }
         // What a resumed CLI lost to a backend outage goes on the topic's one
         // outage status card instead of a separate message.
+        const noticeTurnId = msg.turnId ?? msg.interruptedTurnId;
         if (msg.kind === 'restart_interruption'
-            && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+            && !managedAuxUiSuppressed(noticeTurnId, msg.dispatchAttempt)
             && backendOutage.absorbNotice(ds.session.sessionId, msg.message)) break;
+        // The resumed CLI was told and carries on in the topic itself. Only an
+        // undelivered note needs someone there to tell it to continue.
+        if (msg.kind === 'restart_interruption' && msg.noteDelivered) break;
         // The card already asks about this dialog. Fork agents and sessions
         // without the hook get no card and keep this notice.
         if (msg.kind === 'claude_permission_prompt') {
@@ -44398,7 +44719,7 @@ function setupWorkerHandlers(
             message: msg.message,
           });
         }
-        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
+        if (managedAuxUiSuppressed(noticeTurnId, msg.dispatchAttempt)) break;
         if (msg.kind === 'structured_turn_not_collected' && msg.turnId && ownsLifecycleMutation()) {
           try {
             if (await retireReplyCardDisplay(ds, { ...msg, turnId: msg.turnId },
@@ -48002,11 +48323,12 @@ function setupWorkerHandlers(
       }
       if ((msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked' || msg.type === 'session_identity_decision'
         || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted'
+        || msg.type === 'queued_activation_local_rejection'
         || msg.type === 'ready' || msg.type === 'turn_input_received' || msg.type === 'turn_input_committed' || msg.type === 'session_ready_ack'
         || msg.type === 'antigravity_eligibility_recovery' || msg.type === 'antigravity_eligibility_recovery_cancel') && ds.worker === worker) {
         const detail = msg.type === 'restart_result'
           ? `attempt=${msg.attemptId.slice(0, 8)} status=${msg.status}`
-          : msg.type === 'queued_activation_submitted'
+          : (msg.type === 'queued_activation_submitted' || msg.type === 'queued_activation_local_rejection')
             ? `token=${msg.activationToken.slice(0, 8)}`
             : msg.type === 'session_ready_ack'
               ? `request=${msg.requestId.slice(0, 8)}`
@@ -48660,6 +48982,11 @@ function setupWorkerHandlers(
     cliAutoTitlePoller.dispose();
     if (ds.cliAutoTitleControl === cliAutoTitlePoller) ds.cliAutoTitleControl = undefined;
     const currentWorker = ds.worker === worker;
+    // Capture before the exit path mutates status/clears the count. A worker
+    // that dies post-ready leaves no card fallback from onWorkerExit; the
+    // final repaint below must know the timer header was live.
+    const hadOneShotTimerHeaderAtExit = currentWorker
+      && ds.oneShotTimerLossPaintPending === true;
     if (currentWorker && ds.session.substitutePersonalBridge) {
       personalSubstituteReminders.endSession(ds.session.sessionId);
       personalSubstituteReactions.endSession(ds.session.sessionId);
@@ -48780,7 +49107,11 @@ function setupWorkerHandlers(
       // Carry the frozen init attribution so an abrupt pre-ready exit of a
       // durable VC delivery is fenced to the receipt/lease chain, not replied
       // out-of-band (which could post on a silent delivery).
-      void notifyStartupFailure(reason, startupState.initTurnId, startupState.initDispatchAttempt);
+      void notifyStartupFailure(
+        withStartupSandboxGuidance(ds, botCfg, reason, loc),
+        startupState.initTurnId,
+        startupState.initDispatchAttempt,
+      );
     }
     // Clear the current child before notifying durable consumers. A callback
     // may schedule a retry; it must not observe/send to this dead IPC channel.
@@ -48948,6 +49279,7 @@ function setupWorkerHandlers(
       ds.backgroundTaskCount = undefined;
       ds.backgroundOnly = undefined;
       ds.turnReactionsDeferredForBackground = undefined;
+      ds.activeOneShotTimerCount = undefined;
       if (exitedPreviewTarget !== undefined) publishSessionPreviewCleared(ds.session.sessionId);
       dashboardEventBus.publish({
         type: 'session.update',
@@ -48961,6 +49293,22 @@ function setupWorkerHandlers(
           },
         },
       });
+      // Post-ready unexpected worker death: daemonic onWorkerExit may restart
+      // but never repaints the live card, and the old-generation claude_exit
+      // patch can be fence-rejected when this generation is bumped above.
+      // Paint interrupted on the new generation so the timer-wait header is
+      // removed. Pre-ready exits are owned by notifyStartupFailure's patch;
+      // transfer/lifecycle retirements are owned by the successor generation.
+      // Gate on the current worker and the exit classes that own their own
+      // card: transfer/lifecycle retirement hand off to a successor, and a
+      // pre-ready exit is painted by notifyStartupFailure. A generation already
+      // advanced by an in-flight CLI restart still reaches this block; the
+      // fence below captures the freshly bumped generation, so the paint is
+      // not rejected as stale.
+      if (hadOneShotTimerHeaderAtExit && !transferRetirement && !lifecycleRetirement && !preReadyExit) {
+        ds.oneShotTimerLossPaintPending = false;
+        scheduleCardPatch(ds, buildStreamingCardJson(ds, 'interrupted'), undefined, { visibleStatus: 'interrupted' });
+      }
       if (preReadyExit && unexpectedWorkerExit && !retiredRuntimeExit) {
         const onPreReadyExit = startupState.onPreReadyExit;
         startupState.onPreReadyExit = undefined;
@@ -50414,6 +50762,7 @@ function deliverFinalOutput(
   imageFallback: ReplyImageState & {
     replyFile?: PreparedReplyFile;
     background?: AntigravityBackgroundCarrierState;
+    adaptiveBubble?: { msgType: string; content: string } | null;
     plainTextFallback?: CardPlainTextFallbackState;
     hadUncertainCardAttempt?: boolean;
   } = { omitImages: false },
@@ -51630,14 +51979,35 @@ function deliverFinalOutput(
       if (sendReplyFile) feedbackPolicy = undefined;
       const baseFeedbackCard = feedback && !sendReplyFile ? JSON.parse(cardJson) as Record<string, unknown> : undefined;
 
+      // A retry must not change the wire type under a previously used UUID.
+      // null records a card decision, even if the operator later opts in.
+      if (imageFallback.adaptiveBubble === undefined) {
+        const uuid = outputControl?.publicationUuid;
+        const frozen = uuid && outputControl?.record.sink.kind === 'im'
+          ? outputControl.readTransport?.(`text:${uuid}`) ?? outputControl.readTransport?.(`post:${uuid}:images`)
+            ?? outputControl.readTransport?.(`interactive:${uuid}:images`) : undefined;
+        imageFallback.adaptiveBubble = frozen
+          ? (frozen.msgType === 'text' || frozen.msgType === 'post' ? frozen : null)
+          : adaptiveRepliesEnabled(getBot(ds.larkAppId).config)
+            && !msg.antigravityBackgroundReplyUuid
+            && ds.chatId.startsWith('oc_') && replyTurnId.startsWith('om_') && (!msg.kind || msg.kind === 'bridge')
+            && !managedReceiver && !scheduledOutput && !remoteReply && !msg.turnFailed && !msg.restoredTurn
+            && !privateReplyEnabled(ds.session, replyTurnId) && !ownerTurn?.substituteOwnerDelivery && !ownerTurn?.substitute
+            && !ds.session.workflowNode && !feedback && !sendReplyFile && !runnerBotRecipientOpenId
+            && !privateIntake && !nativeLink && !getBot(ds.larkAppId).config.oncallGroup && !replyCardActionBinding
+            && !handoff && !automaticRequesterIsBot && renderedAssistantText === safeAssistantText
+            && replyCardModeFor(ds, msg.turnId) === 'legacy'
+          ? adaptiveBubble(deliveredAssistantText, undefined, cardRecipientOpenId ? [cardRecipientOpenId] : []) ?? null : null;
+      }
+      const bubble = imageFallback.adaptiveBubble;
       const proposedOutput = {
         targetChatId: ds.chatId,
         ...(imOrigin ? { quoteTargetId: imOrigin.larkMessageId } : {}),
         ...(!imOrigin && listenerOutputOwner
           ? { placement: listenerOutputPlacement }
           : {}),
-        msgType: 'interactive',
-        content: cardJson,
+        msgType: bubble?.msgType ?? 'interactive',
+        content: bubble?.content ?? cardJson,
       };
       const preparedImReply = imOrigin
         ? prepareVcMeetingImReply(config.session.dataDir, imOrigin, proposedOutput)
@@ -52218,7 +52588,8 @@ function deliverFinalOutput(
       // Only the main card can carry effortMenu. Background recovery builds a
       // separate auxiliary card, and file / plain-text replies have no interactive
       // footer; none of them may invalidate the last actually usable reply target.
-      const effortMenuMessageId = (recoveredBackgroundMessageId || sendReplyFile || substituteOwnerDelivery || deliveredAsPlainText) ? undefined : messageId;
+      const nonCardReply = deliveredAsPlainText || !!bubble;
+      const effortMenuMessageId = (recoveredBackgroundMessageId || sendReplyFile || substituteOwnerDelivery || nonCardReply) ? undefined : messageId;
       const priorEffortTarget = ds.replyEffortTarget;
       if (effortMenuMessageId && effortMenu
         && (priorEffortTarget?.sequence === undefined || priorEffortTarget.sequence <= effortMenu.sequence)) {
@@ -52312,7 +52683,7 @@ function deliverFinalOutput(
         }
         recordTurnTerminalCarrier(ds, msg.turnId, {
           messageId,
-          kind: sendReplyFile || substituteOwnerDelivery || deliveredAsPlainText ? 'non_patchable' : 'standard_reply_card',
+          kind: sendReplyFile || substituteOwnerDelivery || nonCardReply ? 'non_patchable' : 'standard_reply_card',
           responseKind: 'final',
         });
       }
@@ -52330,9 +52701,9 @@ function deliverFinalOutput(
             text: explicit?.finalText ?? safeAssistantText,
           });
         }
-        if (!sendReplyFile && !substituteOwnerDelivery && !deliveredAsPlainText) placeReplyCardRowsOnLateFinal(ds, msg.turnId, messageId);
+        if (!sendReplyFile && !substituteOwnerDelivery && !nonCardReply) placeReplyCardRowsOnLateFinal(ds, msg.turnId, messageId);
       }
-      if (!managedReceiver && !staticOwnerReply && !sendReplyFile && !deliveredAsPlainText) {
+      if (!managedReceiver && !staticOwnerReply && !sendReplyFile && !nonCardReply) {
         recordOncallGroupDelivery(config.session.dataDir, {
           appId: ds.larkAppId, chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, rootId: sessionAnchorId(ds),
           questionId: msg.replyTurnId ?? msg.turnId,
@@ -52372,9 +52743,9 @@ function deliverFinalOutput(
         // Normal fallback final only; managed VC receivers have their own
         // delivery accounting and no feedback turn_terminal to correlate to.
         await persistFinalOutputDelivery(ds, msg, explicit?.finalText ?? safeAssistantText, effectiveCliId, messageId,
-          deliveredAsPlainText ? undefined : (explicit ? explicit.feedback?.policy : feedbackPolicy),
-          deliveredAsPlainText ? undefined : (explicit ? (explicit.feedback && explicit.finalCard ? JSON.parse(explicit.finalCard) as Record<string, unknown> : undefined) : baseFeedbackCard),
-          deliveredAsPlainText ? undefined : (explicit ? explicit.feedback?.requesterSubjectId : feedbackRequesterSubjectId),
+          nonCardReply ? undefined : (explicit ? explicit.feedback?.policy : feedbackPolicy),
+          nonCardReply ? undefined : (explicit ? (explicit.feedback && explicit.finalCard ? JSON.parse(explicit.finalCard) as Record<string, unknown> : undefined) : baseFeedbackCard),
+          nonCardReply ? undefined : (explicit ? explicit.feedback?.requesterSubjectId : feedbackRequesterSubjectId),
           getBot(ds.larkAppId).config.feedbackWebhooks?.destinations, t, explicit ? messageId : undefined);
       }
       const deliveredOverflowMessageId = unifiedReply?.record.overflowMessageId ?? activePlainTextFallback?.overflowMessageId;

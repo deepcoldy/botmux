@@ -20,6 +20,7 @@ import {
 import { readDefaultScopeManifest } from '../src/setup/open-platform-automation.js';
 import { unknownLarkUserScopes } from '../src/core/lark-user-scope-validation.js';
 import { ownerPlatformMessageUuid } from '../src/core/owner-platform-send.js';
+import { buildOwnerSignedPayload } from '../src/core/owner-send-payload.js';
 import {
   addOwnerReactionViaPrivateBot,
   deleteOwnerReactionViaPrivateBot,
@@ -231,11 +232,11 @@ describe('sendOwnerTextViaPrivateBot', () => {
     seedToken(ALICE, `im:message:readonly offline_access ${SEND_SCOPE}`);
   });
 
-  it('sends a top-level text message with a deterministic 50-byte uuid', async () => {
+  it('sends a top-level Markdown post with a deterministic 50-byte uuid', async () => {
     const deps = baseDeps();
     const result = await sendOwnerTextViaPrivateBot({
       bot: BOT, openId: ALICE, target: { chatId: 'oc_chat' },
-      text: 'hello', clientRequestId: 'req-1',
+      text: 'hello **world**', clientRequestId: 'req-1',
     }, deps);
 
     expect(result).toEqual({ ok: true, messageId: 'om_sent' });
@@ -243,8 +244,8 @@ describe('sendOwnerTextViaPrivateBot', () => {
     expect(url).toBe(`${ORIGIN}/open-apis/im/v1/messages?receive_id_type=chat_id`);
     expect(body).toEqual({
       receive_id: 'oc_chat',
-      msg_type: 'text',
-      content: JSON.stringify({ text: 'hello' }),
+      msg_type: 'post',
+      content: JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text: 'hello **world**' }]] } }),
       uuid: ownerPlatformMessageUuid('req-1'),
     });
     expect(Buffer.byteLength(body.uuid, 'utf8')).toBe(50);
@@ -265,8 +266,8 @@ describe('sendOwnerTextViaPrivateBot', () => {
     const [url, body] = callArgs(deps.post);
     expect(url).toBe(`${ORIGIN}/open-apis/im/v1/messages/${encodeURIComponent('om_root/unsafe?')}/reply`);
     expect(body).toEqual({
-      msg_type: 'text',
-      content: JSON.stringify({ text: 'quoted' }),
+      msg_type: 'post',
+      content: JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text: 'quoted' }]] } }),
       reply_in_thread: false,
       uuid: ownerPlatformMessageUuid('req-reply'),
     });
@@ -296,7 +297,7 @@ describe('sendOwnerTextViaPrivateBot', () => {
     expect(JSON.parse(body.content)).toEqual({
       zh_cn: {
         content: [
-          [{ tag: 'text', text: 'first\nsecond', un_escape: true }],
+          [{ tag: 'md', text: 'first\nsecond' }],
           [{ tag: 'md', text: '> -- signed\n> 第二行' }],
         ],
       },
@@ -310,9 +311,46 @@ describe('sendOwnerTextViaPrivateBot', () => {
     }, again);
     const content = JSON.parse(callArgs(again.post)[1].content);
     expect(content.zh_cn.content).toEqual([
-      [{ tag: 'text', text: 'answer', un_escape: true }],
+      [{ tag: 'md', text: 'answer' }],
       [{ tag: 'md', text: '> -- signed' }],
     ]);
+  });
+
+  it('falls back to inert text above the post budget without dropping the signature', async () => {
+    const deps = baseDeps();
+    const result = await sendOwnerTextViaPrivateBot({
+      bot: BOT, openId: ALICE, target: { chatId: 'oc_chat' },
+      text: `${'x'.repeat(31 * 1024)}\n<at user_id="ou_fake">literal</at>`,
+      ownerSendSignature: '-- signed', clientRequestId: 'req-large-post',
+    }, deps);
+    expect(result.ok).toBe(true);
+    const [, body] = callArgs(deps.post);
+    expect(body.msg_type).toBe('text');
+    const text = JSON.parse(body.content).text as string;
+    expect(text.endsWith('\n\n-- signed')).toBe(true);
+    expect(text).toContain('&lt;at user_id="ou_fake"&gt;literal&lt;/at&gt;');
+    expect(text).not.toContain('<at user_id="ou_fake">');
+    expect(Buffer.byteLength(JSON.stringify(body), 'utf8')).toBeLessThan(150 * 1024);
+  });
+
+  it('uses the escaped outer JSON size rather than the smaller inner post content for fallback', async () => {
+    const deps = baseDeps();
+    const text = '"'.repeat(10_000);
+    const rich = buildOwnerSignedPayload({ body: text, signature: '-- signed' });
+    const richRequest = {
+      receive_id: 'oc_chat', ...rich, uuid: ownerPlatformMessageUuid('req-escaped-outer-json'),
+    };
+    expect(Buffer.byteLength(rich.content, 'utf8')).toBeLessThan(30 * 1024);
+    expect(Buffer.byteLength(JSON.stringify(richRequest), 'utf8')).toBeGreaterThan(30 * 1024);
+
+    await sendOwnerTextViaPrivateBot({
+      bot: BOT, openId: ALICE, target: { chatId: 'oc_chat' }, text,
+      ownerSendSignature: '-- signed', clientRequestId: 'req-escaped-outer-json',
+    }, deps);
+    const [, body] = callArgs(deps.post);
+    expect(body.msg_type).toBe('text');
+    expect(JSON.parse(body.content).text).toBe(`${text}\n\n-- signed`);
+    expect(Buffer.byteLength(JSON.stringify(body), 'utf8')).toBeLessThan(150 * 1024);
   });
 
   it('registers echo evidence before the provider POST when asked', async () => {
@@ -328,7 +366,7 @@ describe('sendOwnerTextViaPrivateBot', () => {
     }, deps);
     expect(order).toEqual(['note', 'post']);
     expect(callArgs(deps.noteOutbound).slice(0, 6)).toEqual([
-      APP, 'req-echo', 'text', JSON.stringify({ text: 'echo' }), ['oc_chat'], { openId: ALICE },
+      APP, 'req-echo', 'post', JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text: 'echo' }]] } }), ['oc_chat'], { openId: ALICE },
     ]);
   });
 
@@ -341,7 +379,7 @@ describe('sendOwnerTextViaPrivateBot', () => {
     expect(deps.noteOutbound).not.toHaveBeenCalled();
   });
 
-  it('skips echo evidence for a reply target without any chat id instead of writing an empty entry', async () => {
+  it('fails closed when a requested echo registration has no routable chat id', async () => {
     const deps = baseDeps();
     const result = await sendOwnerTextViaPrivateBot({
       bot: BOT, openId: ALICE,
@@ -349,8 +387,11 @@ describe('sendOwnerTextViaPrivateBot', () => {
       text: 'reply-only', clientRequestId: 'req-reply-echo',
       echo: {},
     }, deps);
-    expect(result.ok).toBe(true);
+    expect(result).toMatchObject({
+      ok: false, code: 'echo_evidence_unavailable', providerAttempted: false,
+    });
     expect(deps.noteOutbound).not.toHaveBeenCalled();
+    expect(deps.post).not.toHaveBeenCalled();
   });
 
   it('binds echo owner to the token holder and ignores a mismatched caller open id', async () => {

@@ -1810,6 +1810,61 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect((await applySettingsWrite({ personalSubstitute: { ...patch, enableDm: false } }, disabled)).ok).toBe(true);
   });
 
+  it('uses the target Bot effective policy when enabling AI Twin would remove the old read-only floor', async () => {
+    const original = {
+      enabled: false, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+      readOnlyTools: true, dmScope: 'all_internal_human' as const,
+    };
+    for (const mode of ['off', 'tiered'] as const) {
+      const deps = makeDeps({
+        readGlobalConfig: () => ({ personalSubstitute: original }),
+        resolveGuestToolPolicy: () => mode,
+      });
+      expect(await applySettingsWrite({ personalSubstitute: { enabled: true } }, deps)).toMatchObject({
+        ok: false, error: 'personalSubstitute_confirm_access_expansion',
+      });
+      expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+      expect((await applySettingsWrite({ personalSubstitute: { enabled: true, confirmAccessExpansion: true } }, deps)).ok).toBe(true);
+      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, enabled: true });
+    }
+
+    const readonlyOriginal = { ...original, dmScope: 'allowlist' as const };
+    const readonlyDeps = makeDeps({
+      readGlobalConfig: () => ({ personalSubstitute: readonlyOriginal }),
+      resolveGuestToolPolicy: () => 'readonly',
+    });
+    expect((await applySettingsWrite({ personalSubstitute: { enabled: true } }, readonlyDeps)).ok).toBe(true);
+    const dmDeps = makeDeps({
+      readGlobalConfig: () => ({ personalSubstitute: readonlyOriginal }),
+      resolveGuestToolPolicy: () => 'readonly',
+    });
+    expect(await applySettingsWrite({ personalSubstitute: { enabled: true, dmScope: 'all_internal_human' } }, dmDeps))
+      .toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect((await applySettingsWrite({
+      personalSubstitute: { enabled: true, dmScope: 'all_internal_human', confirmAccessExpansion: true },
+    }, dmDeps)).ok).toBe(true);
+  });
+
+  it('requires consent for unrestricted target switches and DM-only → group tiered expansion', async () => {
+    const unrestricted = {
+      enabled: true, targetBotAppId: 'cli_a', targets: [{ openId: 'ou_owner' }], readOnlyTools: false,
+    };
+    const retarget = makeDeps({
+      readGlobalConfig: () => ({ personalSubstitute: unrestricted }),
+      resolveGuestToolPolicy: () => 'off',
+    });
+    expect(await applySettingsWrite({ personalSubstitute: { targetBotAppId: 'cli_b' } }, retarget))
+      .toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect(retarget.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect((await applySettingsWrite({ personalSubstitute: { targetBotAppId: 'cli_b', confirmAccessExpansion: true } }, retarget)).ok).toBe(true);
+
+    const dmOnly = { ...unrestricted, targetBotAppId: 'cli_target', dmScope: 'all_internal_human' as const };
+    const group = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: dmOnly }) });
+    expect(await applySettingsWrite({ personalSubstitute: { tieredAccessEnabled: true } }, group))
+      .toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect((await applySettingsWrite({ personalSubstitute: { tieredAccessEnabled: true, confirmAccessExpansion: true } }, group)).ok).toBe(true);
+  });
+
   it('preserves the prior read-only preference and rejects stale expansion without persisting consent', async () => {
     const original = { enabled: true, targetBotAppId: 'cli_target', readOnlyTools: false, tieredAccessEnabled: true };
     const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
@@ -1868,7 +1923,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     });
   });
 
-  it('advances native P2P epochs only on opt-in or Bot/owner changes and ignores stale client values', async () => {
+  it('advances native P2P epochs on activation edges and Bot/owner changes while ignoring stale client values', async () => {
     const current = {
       enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
       nativeP2pEnabled: true as boolean, nativeP2pEpoch: 100,
@@ -1880,7 +1935,17 @@ describe('applySettingsWrite — personalSubstitute', () => {
       { current: { ...current, enableDm: false }, patch: { enableDm: true }, advance: true },
       { current: { ...current, enabled: false }, patch: { enabled: false }, expectedEpoch: 100 },
       { current: { ...current, enableDm: false }, patch: { enableDm: false }, expectedEpoch: 100 },
-      { patch: { nativeP2pEnabled: false }, expectedEpoch: 100 },
+      { patch: { enableDm: false }, advance: true },
+      { patch: { enabled: false }, advance: true },
+      { patch: { nativeP2pEnabled: false }, advance: true },
+      {
+        current: { ...current, transport: 'plugin' as const, nativeP2pEnabled: false },
+        patch: { transport: 'platform' as const }, advance: true,
+      },
+      {
+        current: { ...current, transport: 'platform' as const, nativeP2pEnabled: false },
+        patch: { enableDm: false }, advance: true,
+      },
       { patch: { nativeP2pEnabled: true, targetBotAppId: 'cli_other' }, advance: true },
       { patch: { nativeP2pEnabled: true, targets: [{ openId: 'ou_other' }] }, advance: true },
     ]) {
@@ -2035,7 +2100,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }, deps);
     expect(result).toEqual({ ok: false, error: 'personalSubstitute_owner_authorization_required' });
     expect(validatePersonalSubstitutePlatform).toHaveBeenCalledWith({
-      enabled: true, targetBotAppId: 'cli_target', transport: 'platform',
+      enabled: true, targetBotAppId: 'cli_target', transport: 'platform', nativeP2pEpoch: expect.any(Number),
     });
     expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
     expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();

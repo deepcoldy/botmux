@@ -1336,8 +1336,9 @@ export function attachOrdinaryTurnRecovery<TTimer>(
   session: OrdinaryTurnRecoverySession,
   deps: OrdinaryTurnRecoveryDeps<TTimer>,
 ): void {
-  if (attachedRecoveries.get(session.sessionId)?.session === session) return;
-  disposeOrdinaryTurnRecovery(session);
+  const previous = attachedRecoveries.get(session.sessionId);
+  if (previous?.session === session) return;
+  if (previous) disposeOrdinaryTurnRecovery(previous.session);
   let coordinator!: OrdinaryTurnRecoveryCoordinator<TTimer>;
   let persistSeq = 0;
   const wrapped: OrdinaryTurnRecoveryDeps<TTimer> = {
@@ -1573,10 +1574,10 @@ export function noteOrdinaryTurnRecoveryCliIdle(session: OrdinaryTurnRecoverySes
 }
 
 export function disposeOrdinaryTurnRecovery(
-  session: Pick<OrdinaryTurnRecoverySession, 'sessionId'>,
+  session: OrdinaryTurnRecoverySession,
 ): void {
   const attached = attachedRecoveries.get(session.sessionId);
-  if (!attached) return;
-  attached.dispose();
+  if (!attached || attached.session !== session) return;
   attachedRecoveries.delete(session.sessionId);
+  attached.dispose();
 }

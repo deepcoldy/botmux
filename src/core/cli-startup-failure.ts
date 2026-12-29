@@ -1,3 +1,5 @@
+import { classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from './system-bwrap.js';
+
 /** Classify an observed exit, never impose a startup timeout on a live CLI. */
 export function isCliStartupFailure(input: {
   code: number | null;
@@ -18,15 +20,21 @@ export function isCliStartupFailure(input: {
 }
 
 /** Log fixed categories only. A terminal tail may contain prompts or secrets. */
-export function startupExitHint(tail?: string, stderrFallback?: string): string {
+export function startupExitHint(
+  tail?: string,
+  stderrFallback?: string,
+  sandboxNamespace?: BwrapNamespaceFailure,
+): string {
   if (!tail?.trim()) {
-    if (!stderrFallback?.trim()) return 'no_output';
+    if (!stderrFallback?.trim()) return sandboxNamespace ? 'sandbox_namespace' : 'no_output';
     tail = stderrFallback;
   }
+  if (classifyBwrapNamespaceFailure(tail) || sandboxNamespace) return 'sandbox_namespace';
+  if (/\bbwrap:/i.test(tail)) return 'sandbox_bwrap';
   if (/database is locked|SQLITE_BUSY|pool timed out while waiting for an open connection/i.test(tail)) return 'database_busy';
   if (/no space left on device|disk quota exceeded/i.test(tail)) return 'storage_full';
   if (/too many open files/i.test(tail)) return 'open_file_limit';
-  if (/permission denied/i.test(tail)) return 'permission_denied';
+  if (/permission denied|operation not permitted/i.test(tail)) return 'permission_denied';
   if (/unexpected argument|unrecognized option/i.test(tail)) return 'invalid_argument';
   if (/timed out|deadline exceeded/i.test(tail)) return 'timeout';
   return 'unclassified';

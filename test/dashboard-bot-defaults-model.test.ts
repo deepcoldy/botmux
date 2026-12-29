@@ -719,7 +719,8 @@ describe('bot-defaults-model pure helpers', () => {
 
 describe('bot-defaults-payload serialization, diffing & Oncall builders', () => {
   it('serializes overlapping and companion card-pref lanes while allowing disjoint lanes in parallel', async () => {
-    expect(cardPrefRequestFields({ replyCardMode: 'classic' })).toEqual(['disableStreamingCard', 'replyCardMode']);
+    expect(cardPrefRequestFields({ replyCardMode: 'classic' })).toEqual(['cotEnabled', 'disableStreamingCard', 'replyCardMode']);
+    expect(cardPrefRequestFields({ adaptiveReplies: true })).toEqual(['adaptiveReplies', 'cotEnabled']);
     expect(cardPrefRequestFields({ codexBrowser: true })).toEqual(['codexBrowser', 'codexBrowserAutoApproveOrigins']);
 
     const queues = new Map<string, Promise<void>>();

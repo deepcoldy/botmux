@@ -1387,6 +1387,31 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
 .resource-ws-state[data-state="connected"] { color: var(--success); }
 .resource-ws-state:is([data-state="connecting"], [data-state="reconnecting"]) { color: var(--warning); }
 .resource-ws-state[data-state="failed"] { color: var(--danger); }
+.resource-ws-quota-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  white-space: normal;
+  max-width: 34rem;
+  font-family: var(--sans);
+}
+.resource-ws-quota-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+.resource-ws-quota-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
 
 .resource-runtime-list {
   max-height: calc(56px * 8 + 20px);
@@ -19440,7 +19465,8 @@ form.dashboard-toolbar > input[type="text"]:focus {
 }
 
 .personal-substitute-group-scopes,
-.personal-substitute-group-safety {
+.personal-substitute-group-safety,
+.personal-substitute-advanced-launcher {
   grid-column: 1 / -1;
 }
 
@@ -19507,6 +19533,26 @@ form.dashboard-toolbar > input[type="text"]:focus {
   border-color: color-mix(in srgb, var(--warning) 34%, var(--border-soft));
   color: var(--warning);
 }
+
+.personal-substitute-guest-policy {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-muted);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.personal-substitute-guest-policy > p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.personal-substitute-guest-policy > strong { color: var(--fg); }
+.personal-substitute-guest-policy.is-off { border-left-color: var(--warning); }
+.personal-substitute-guest-policy.is-off > strong { color: var(--warning); }
+.personal-substitute-guest-policy .btn-link { justify-self: start; }
 
 .personal-substitute-bridge-status {
   display: grid;
@@ -19962,6 +20008,27 @@ form.dashboard-toolbar > input[type="text"]:focus {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.personal-substitute-legacy-owner-commands,
+.personal-substitute-legacy-scope {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 38%, var(--border-soft));
+  border-radius: var(--radius-md, 10px);
+  background: color-mix(in srgb, var(--warning) 7%, var(--surface));
+}
+
+.personal-substitute-legacy-owner-commands {
+  margin: 14px 0;
+}
+
+.personal-substitute-legacy-owner-commands > p,
+.personal-substitute-legacy-scope > p {
+  margin: 0;
 }
 
 .personal-substitute-advanced-launcher {
@@ -32441,7 +32508,15 @@ button.skills-issue-badge:hover {
   text-overflow: ellipsis; white-space: nowrap; font-weight: 500;
 }
 .vc-bot-policy-cell { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; opacity: .92; }
-.vc-bot-policy-select { font-size: 12px; padding: 2px 6px; border-radius: 4px; }
+.vc-bot-policy-select {
+  width: max-content;
+  min-width: var(--dropdown-trigger-width);
+  max-width: 100%;
+  flex: 0 1 auto;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
 .vc-bot-policy-rtv input { accent-color: var(--accent, #4c8dff); }
 .vc-bot-policy-effective { font-size: 11px; white-space: nowrap; }
 .vc-bot-policy-warn { font-style: normal; margin-left: 6px; cursor: help; opacity: .85; }
@@ -45941,3 +46016,17 @@ span.group-label-list > span.group-label-item > span.group-label-sep {
   text-overflow: clip;
   white-space: pre;
 }
+
+.bd-turn-cost { display: grid; gap: 12px; min-width: 0; }
+.bd-turn-cost summary { color: var(--muted); cursor: pointer; font-size: 13px; }
+.bd-turn-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.bd-turn-cost details .bd-turn-fields { margin-top: 12px; }
+.bd-turn-fields label, .bd-turn-cost details > label, .bd-turn-preview {
+  display: grid; gap: 6px; font-size: 12px; color: var(--muted); min-width: 0;
+}
+.bd-turn-fields select, .bd-turn-cost details input {
+  width: 100%; min-width: 0; box-sizing: border-box; border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px; color: var(--text); background: var(--surface);
+}
+.bd-turn-preview { padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.bd-turn-preview output { font-size: 13px; line-height: 1.6; color: var(--text); overflow-wrap: anywhere; }

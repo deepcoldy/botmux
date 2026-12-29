@@ -150,6 +150,59 @@ describe('resolveSubstituteTargets', () => {
   });
 });
 
+describe('name-keyword resolution', () => {
+  it('resolves one cached person with name and avatar without any network resolver', async () => {
+    const resolveRaw = vi.fn(deps.resolveRaw);
+    const getProfile = vi.fn(deps.getProfile);
+    const searchByKeyword = vi.fn(async () => [{
+      openId: 'ou_alice', name: ' Alice ', avatarUrl: ' https://example.com/alice.png ',
+    }]);
+    const { targets, resolution } = await resolveSubstituteTargets('app', [{ name: ' ali ' }], {
+      resolveRaw, getProfile, searchByKeyword,
+    });
+
+    expect(searchByKeyword).toHaveBeenCalledWith('app', 'ali');
+    expect(resolveRaw).not.toHaveBeenCalled();
+    expect(getProfile).not.toHaveBeenCalled();
+    expect(targets).toEqual([{
+      openId: 'ou_alice', name: 'Alice', avatarUrl: 'https://example.com/alice.png',
+    }]);
+    expect(resolution).toEqual([{
+      input: 'ali', ok: true, openId: 'ou_alice', name: 'Alice', avatarUrl: 'https://example.com/alice.png',
+    }]);
+  });
+
+  it('reports an empty cache search as unresolvable', async () => {
+    const { targets, resolution } = await resolveSubstituteTargets('app', [{ name: 'nobody' }], {
+      ...deps, searchByKeyword: async () => [],
+    });
+    expect(targets).toEqual([]);
+    expect(resolution).toEqual([{ input: 'nobody', ok: false, reason: 'unresolvable' }]);
+  });
+
+  it('rejects multiple matching people as ambiguous instead of choosing one', async () => {
+    const { targets, resolution } = await resolveSubstituteTargets('app', [{ name: 'ali' }], {
+      ...deps,
+      searchByKeyword: async () => [
+        { openId: 'ou_alice', name: 'Alice' },
+        { openId: 'ou_alicia', name: 'Alicia' },
+      ],
+    });
+    expect(targets).toEqual([]);
+    expect(resolution).toEqual([{ input: 'ali', ok: false, reason: 'ambiguous' }]);
+  });
+
+  it('dedupes repeated candidate open_ids before deciding uniqueness', async () => {
+    const { targets, resolution } = await resolveSubstituteTargets('app', [{ name: 'alice' }], {
+      ...deps, searchByKeyword: async () => ['ou_alice', 'ou_alice'],
+    });
+    expect(targets).toEqual([{ openId: 'ou_alice' }]);
+    expect(resolution).toEqual([{
+      input: 'alice', ok: true, openId: 'ou_alice', name: undefined, avatarUrl: undefined,
+    }]);
+  });
+});
+
 describe('App ID configuration', () => {
   it('saves a third-party App ID without person resolution, a group, or an Open ID', async () => {
     const resolveRaw = vi.fn(deps.resolveRaw);

@@ -8,13 +8,18 @@ import {
   checkUserTokenScopes,
   generateAuthUrl,
 } from '../utils/user-token.js';
-import { PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
+import {
+  personalSubstituteNativeP2pOwnerTransport,
+  type PersonalSubstituteGlobalConfig,
+} from '../core/personal-substitute-config.js';
+import { privateBotP2pSubstituteScopes } from '../utils/lark-scope-catalog.js';
 import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.js';
 
 const PATH_PREFIX = '/api/settings/personal-substitute/private-bot-p2p';
 
 export interface PersonalSubstitutePrivateBotP2pApiDeps {
   loadBot(appId: string): BotConfig | undefined;
+  readPersonal(): PersonalSubstituteGlobalConfig | undefined;
   checkScopes?: typeof checkUserTokenScopes;
   authorize?: typeof generateAuthUrl;
   syncHosted?: typeof syncHostedOAuthTransport;
@@ -36,6 +41,12 @@ function identityFromBody(raw: unknown): { appId: string; openId: string } | und
 
 function usableBot(bot: BotConfig | undefined): bot is BotConfig {
   return !!bot && bot.apiOnly !== true;
+}
+
+function requiredScopes(deps: PersonalSubstitutePrivateBotP2pApiDeps): readonly string[] {
+  return privateBotP2pSubstituteScopes(
+    personalSubstituteNativeP2pOwnerTransport(deps.readPersonal()),
+  );
 }
 
 /** Host-admin-only local OAuth entry. Responses contain only the fixed required
@@ -67,14 +78,15 @@ export async function handlePersonalSubstitutePrivateBotP2pApi(
       jsonRes(res, 404, { ok: false, error: 'personalSubstitute_target_unknown' });
       return true;
     }
+    const scopes = requiredScopes(deps);
     const result = (deps.checkScopes ?? checkUserTokenScopes)(
-      bot.larkAppId, normalizeBrand(bot.brand), target.openId, PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES,
+      bot.larkAppId, normalizeBrand(bot.brand), target.openId, scopes,
     );
     jsonRes(res, 200, {
       ok: true,
       state: result.state,
       ready: result.state === 'ready',
-      requiredScopes: [...PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES],
+      requiredScopes: [...scopes],
       grantedScopes: result.grantedScopes,
       missingScopes: result.missingScopes,
     });
@@ -99,12 +111,13 @@ export async function handlePersonalSubstitutePrivateBotP2pApi(
       return true;
     }
     try {
+      const scopes = requiredScopes(deps);
       (deps.syncHosted ?? syncHostedOAuthTransport)(bot);
       const authorization = (deps.authorize ?? generateAuthUrl)(
         bot.larkAppId,
         bot.larkAppSecret,
         normalizeBrand(bot.brand),
-        [...PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES],
+        [...scopes],
         target.openId,
         bot.openApiBaseUrl,
         bot.clientAssertion,
@@ -113,7 +126,7 @@ export async function handlePersonalSubstitutePrivateBotP2pApi(
         ok: true,
         authUrl: authorization.authUrl,
         expiresAt: authorization.expiresAt,
-        requestedScopes: [...PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES],
+        requestedScopes: [...scopes],
       });
     } catch {
       jsonRes(res, 502, { ok: false, error: 'personalSubstitute_native_p2p_authorization_unavailable' });

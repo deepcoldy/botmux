@@ -899,6 +899,17 @@ export interface DaemonSession {
    *  streamCardLabel) and a suspend guard (idle-worker-sweeper: the tasks die
    *  with the CLI). In-memory only. */
   backgroundTaskCount?: number;
+  /** Live Antigravity one-shot `schedule(DurationSeconds)` timer count reported
+   *  by `antigravity_oneshot_timers_sync`. Strictly display-only for the idle
+   *  streaming card header (see streamCardLabel); never blocks execution
+   *  capacity, idle suspend, or close-busy checks. In-memory only. */
+  activeOneShotTimerCount?: number;
+  /** In-memory latch set while a one-shot timer count is live and the card may
+   *  show the timer-wait header. Survives settleBackgroundStateOnCliLoss
+   *  clearing the count during a clean claude_exit, so the worker-exit /
+   *  retirement generation that follows can still repaint the card. Cleared
+   *  on a zero-count sync or after the teardown repaint is scheduled. */
+  oneShotTimerLossPaintPending?: boolean;
   /** 主回合已结束且无新托管回合或终端直连/自唤醒续跑，仅剩后台任务维持忙碌态（内存态，随 SSE 补丁同步）。 */
   backgroundOnly?: boolean;
   /** In-memory timestamp (ms) of the latest meaningful execution activity

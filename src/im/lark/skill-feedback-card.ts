@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { normalizeCardActionData } from './card-action-data.js';
-import { resolveCardOperatorUnionId } from './card-handler.js';
+import { resolveCardOperatorUnionId } from './card-operator-identity.js';
 import type { FeedbackPolicy } from '../../services/feedback-policy.js';
 import type { CompatibleFeedbackStore } from '../../services/feedback-storage-types.js';
 import { buildOncallGroupColumn } from './oncall-group.js';

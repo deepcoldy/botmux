@@ -1922,6 +1922,7 @@ function setupBotState(opts?: {
 	  substituteIntentPlugin?: string;
   cliId?: 'claude-code' | 'codex-app';
   substituteTopicSessions?: boolean;
+  reactionEventTrigger?: import('../src/im/lark/reaction-event.js').ReactionEventTriggerConfig;
   substituteMode?: {
 	    enabled: boolean;
 	    targets: Array<{ appId?: string; openId?: string; userId?: string; unionId?: string; name?: string }>;
@@ -1977,6 +1978,7 @@ function setupBotState(opts?: {
 	      clientAssertion: opts?.clientAssertion,
 	      substituteIntentPlugin: opts?.substituteIntentPlugin,
       substituteTopicSessions: opts?.substituteTopicSessions,
+      reactionEventTrigger: opts?.reactionEventTrigger,
       substituteMode: opts?.substituteMode,
 	    },
     botName: opts?.botName,
@@ -7262,6 +7264,43 @@ describe('message listener polling backfill', () => {
     expect(dispatchedData.sender.sender_type).toBe('app');
   });
 
+  it('infers bot sender_type from app_id when history rows omit sender_type', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      messageListeners: {
+        chat_listener: {
+          enabled: true,
+          prompt: '监听所有 bot',
+          senderPolicy: { mode: 'all_except_excluded', includeSenderTypes: ['bot'] },
+          messagePolicy: { includeMsgTypes: ['interactive'], scope: 'top_level' },
+          replyPolicy: { mode: 'thread', sessionMode: 'per_message' },
+        },
+      },
+    });
+    handlers = makeHandlers();
+    const card = makeHistoryMessage({
+      senderAppId: 'cli_argos',
+      senderOpenBotId: 'ou_argos_open',
+      messageType: 'interactive',
+      messageId: 'msg-openbotid-missing-type',
+      chatId: 'chat_listener',
+      content: JSON.stringify({ title: 'Argos平台报警', elements: [[{ tag: 'text', text: 'x' }]] }),
+      createTime: String(Date.now()),
+    });
+    card.sender.app_id = 'cli_argos';
+    card.sender.id_type = 'open_id';
+    delete card.sender.sender_type;
+    mockListChatMessagesUntil.mockResolvedValueOnce([card]);
+
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    const [dispatchedData] = handlers.handleNewTopic.mock.calls[0];
+    expect(dispatchedData.sender.sender_type).toBe('app');
+    expect(dispatchedData.sender.sender_id.open_id).toBe('ou_argos_open');
+  });
+
   it('fails closed on the polled path for an unresolvable third-party bot excluded by open_id', async () => {
     setupBotState({
       allowedUsers: [USER_OPEN_ID],
@@ -11279,7 +11318,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
-  it.each(['allowlist', 'all'])('keeps both plain and prefixed owner-to-Bot WS DMs out of the self-chat route with %s', async chatScope => {
+  it.each(['allowlist', 'all'])('keeps plain owner-to-Bot WS DMs ordinary while scoped native intent yields with %s', async chatScope => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'chat' });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }], tieredAccessEnabled: true,
@@ -11291,10 +11330,16 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         messageId: 'om_bot_dm_' + index, content: JSON.stringify({ text }) });
       await capturedHandlers['im.message.receive_v1'](dm);
       await flushEventWork();
-      expect(handlers.handleNewTopic).toHaveBeenCalledWith(dm, expect.objectContaining({ substituteTrigger: undefined }));
-      expect(handlers.handleNewTopic.mock.calls[index][1].personalBridgeInbound).toBeUndefined();
+      const calls = handlers.handleNewTopic.mock.calls.filter(([data]) => data === dm);
+      if (chatScope === 'allowlist' && index === 1) {
+        expect(calls).toHaveLength(0);
+      } else {
+        expect(calls).toHaveLength(1);
+        expect(calls[0][1]).toMatchObject({ substituteTrigger: undefined });
+        expect(calls[0][1].personalBridgeInbound).toBeUndefined();
+      }
     }
-    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(2);
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(chatScope === 'allowlist' ? 1 : 2);
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
@@ -12086,7 +12131,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
   });
 
   it('personalSubstitute native: a native-owned Bot WS DM yields to exactly one native execution', async () => {
-    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], p2pMode: 'group' });
     const personal: NonNullable<typeof personalRuntimeFixture.global> = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
       enableDm: true, nativeP2pEnabled: true, dmRequirePrefix: true,
@@ -12147,9 +12192,31 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     const unprefixed = await runPair('om_native_ws_unprefixed', 'native answer without a prefix');
     expect(unprefixed.wsCalls).toHaveLength(0);
     expect(unprefixed.nativeCalls).toHaveLength(1);
+
+    personal.transport = 'platform';
+    personal.nativeP2pEnabled = false;
+    personal.dmRequirePrefix = true;
+    const platform = await runPair('om_native_ws_platform_auto', '/ai platform native answer');
+    expect(platform.wsCalls).toHaveLength(0);
+    expect(platform.nativeCalls).toHaveLength(1);
+    expect(platform.nativeCalls[0][1].substituteTrigger.ownerPolicy).toMatchObject({ transport: 'platform' });
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+
+    // Relaxing the guest prefix rule never captures the owner's ordinary DM.
+    personal.dmRequirePrefix = false;
+    const owner = makeUserMessageEvent({
+      senderOpenId: 'ou_sub', chatType: 'p2p', messageId: 'om_native_ws_owner_plain',
+      content: JSON.stringify({ text: 'ordinary owner conversation' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](owner);
+    await flushEventWork();
+    const ownerWsCalls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls]
+      .filter(([data]) => data.message.message_id === 'om_native_ws_owner_plain');
+    expect(ownerWsCalls).toHaveLength(1);
+    expect(ownerWsCalls[0][1].substituteTrigger).toBeUndefined();
   });
 
-  it('personalSubstitute platform: explains unsupported personal DMs only for an explicit personal request', async () => {
+  it('personalSubstitute platform: native intake owns explicit personal DMs without a Bot fallback notice', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
@@ -12170,10 +12237,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
-    expect(mockReplyMessage).toHaveBeenCalledOnce();
-    expect(mockReplyMessage.mock.calls[0]?.slice(0, 3)).toEqual([
-      MY_APP_ID, 'om_platform_dm', expect.stringContaining('暂不支持个人私聊'),
-    ]);
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -12194,8 +12258,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
-    expect(mockReplyMessage).toHaveBeenCalledOnce();
-    expect(mockReplyMessage.mock.calls[0]?.[2]).toContain('暂不支持个人私聊');
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
   it('personalSubstitute platform: does not intercept explicit P2P when DM substitute is disabled', async () => {
@@ -16263,6 +16326,8 @@ describe('im.message.receive_v1 — stale topic detection (topic → group conve
     mockGetChatMode.mockImplementation(async (_appId: string, _chatId: string, options?: { forceRefresh?: boolean }) => {
       return options?.forceRefresh ? 'group' : 'topic';
     });
+    mockGetChatMode.mockClear();
+    logger.info.mockClear();
     handlers.isSessionOwner.mockReturnValue(false);
 
     const event = makeUserMessageEvent({
@@ -16285,6 +16350,20 @@ describe('im.message.receive_v1 — stale topic detection (topic → group conve
       larkAppId: MY_APP_ID,
     }));
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // The self-heal must still pay exactly one forceRefresh chat.get and log
+    // the confirmed flip with the reroute outcome (#6783 source gate).
+    const forceRefreshCalls = mockGetChatMode.mock.calls.filter(
+      ([, , options]) => (options as { forceRefresh?: boolean } | undefined)?.forceRefresh === true,
+    );
+    expect(forceRefreshCalls).toHaveLength(1);
+    const infoLines = logger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLines.some(line =>
+      line.includes('[chat-mode-converted]')
+      && line.includes("flipped 'topic' → 'group'")
+      && line.includes('rerouting')
+      && line.includes('as chat-scope'),
+    )).toBe(true);
   });
 
   it('keeps thread-scope on topic-cache flip-back when regular group thread replies are enabled', async () => {
@@ -16292,6 +16371,8 @@ describe('im.message.receive_v1 — stale topic detection (topic → group conve
     mockGetChatMode.mockImplementation(async (_appId: string, _chatId: string, options?: { forceRefresh?: boolean }) => {
       return options?.forceRefresh ? 'group' : 'topic';
     });
+    mockGetChatMode.mockClear();
+    logger.info.mockClear();
     handlers.isSessionOwner.mockReturnValue(false);
 
     const event = makeUserMessageEvent({
@@ -16312,6 +16393,101 @@ describe('im.message.receive_v1 — stale topic detection (topic → group conve
       larkAppId: MY_APP_ID,
     }));
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // The cached topic really flipped (forceRefresh still runs), but new-topic
+    // returns the same {thread, messageId} shape — the log must describe the
+    // routing as kept, not claim a reroute to a different scope (#6783).
+    const forceRefreshCalls = mockGetChatMode.mock.calls.filter(
+      ([, , options]) => (options as { forceRefresh?: boolean } | undefined)?.forceRefresh === true,
+    );
+    expect(forceRefreshCalls).toHaveLength(1);
+    const infoLines = logger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLines.some(line =>
+      line.includes('[chat-mode-converted]')
+      && line.includes("flipped 'topic' → 'group'")
+      && line.includes('keeping thread-scope routing'),
+    )).toBe(true);
+    expect(infoLines.some(line => line.includes('rerouting msg=') && line.includes('as thread-scope'))).toBe(false);
+  });
+
+  it('does NOT forceRefresh or log a conversion for a regular-group new-topic seed cached as group (#6783)', async () => {
+    // The exact false positive from #6783: the group is a plain 普通群 whose
+    // cached mode is 'group'; its `new-topic` reply mode deliberately produces
+    // the same {thread, anchor=messageId} shape as a stale topic-chat seed.
+    setupBotState({ regularGroupReplyMode: 'new-topic' });
+    mockGetChatMode.mockImplementation(async () => 'group');
+    mockGetChatMode.mockClear();
+    logger.info.mockClear();
+    handlers.isSessionOwner.mockReturnValue(false);
+
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA top-level in a flat regular group' }),
+      messageId: 'msg-newtopic-plain-group',
+      chatId: 'chat-newtopic-plain-group',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    // Routing is the intended new-topic thread seed...
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread',
+      anchor: 'msg-newtopic-plain-group',
+      larkAppId: MY_APP_ID,
+    }));
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // ...but no redundant forceRefresh chat.get and no bogus flip log.
+    const forceRefreshCalls = mockGetChatMode.mock.calls.filter(
+      ([, , options]) => (options as { forceRefresh?: boolean } | undefined)?.forceRefresh === true,
+    );
+    expect(forceRefreshCalls).toHaveLength(0);
+    const infoLines = logger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLines.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
+  });
+
+  it('does NOT reverse-refresh when a message listener owns the thread route (source gate equivalence)', async () => {
+    // A listener with replyPolicy=thread rewrites routingSource to
+    // 'topic-chat' even in a plain group; the explicit !messageListener clause
+    // must keep it out of the stale-topic reverse conversion guard (#6783).
+    setupBotState({
+      messageListeners: {
+        'chat-listener-6783': {
+          enabled: true,
+          prompt: 'handle listener messages',
+          senderPolicy: { mode: 'all_except_excluded' },
+          messagePolicy: { includeMsgTypes: ['text'], scope: 'all' },
+          replyPolicy: { mode: 'thread', sessionMode: 'per_message' },
+        },
+      },
+    });
+    mockGetChatMode.mockImplementation(async () => 'topic');
+    mockGetChatMode.mockClear();
+    logger.info.mockClear();
+    handlers.isSessionOwner.mockReturnValue(false);
+
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: 'listener eligible top-level report' }),
+      messageId: 'msg-listener-thread-6783',
+      chatId: 'chat-listener-6783',
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    // Positive control: the listener really matched and took the route.
+    const infoLines = logger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLines.some(line => line.includes(`[message-listener:${MY_APP_ID}] matched`))).toBe(true);
+    const forceRefreshCalls = mockGetChatMode.mock.calls.filter(
+      ([, , options]) => (options as { forceRefresh?: boolean } | undefined)?.forceRefresh === true,
+    );
+    expect(forceRefreshCalls).toHaveLength(0);
+    expect(infoLines.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
   });
 
   it('keeps thread-scope when reverify confirms still 话题群 (no flip-back)', async () => {
@@ -26689,5 +26865,100 @@ describe('Bot readonly tools process lanes', () => {
       botReadOnlySender: { openId: 'ou_member', senderType: 'user' },
     });
     expect(owner.runtimeRoutingAnchor).not.toBe(member.runtimeRoutingAnchor);
+  });
+});
+
+describe('im.message.reaction.created_v1 event wiring', () => {
+  async function flushReactionWork() {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+
+  it('remains a no-op when reactionEventTrigger is not enabled (default)', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    __resetEventClaimsForTest();
+    const handleReactionCreated = vi.fn(async () => {});
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleReactionCreated });
+
+    await capturedHandlers['im.message.reaction.created_v1']({
+      event_id: 'evt-reaction-off',
+      message_id: 'om_bot_msg_1',
+      reaction_type: { emoji_type: 'OK' },
+      operator_type: 'user',
+      user_id: { open_id: USER_OPEN_ID },
+      action_time: '1700000000000',
+    });
+    await flushReactionWork();
+    expect(handleReactionCreated).not.toHaveBeenCalled();
+  });
+
+  it('forwards matching human reactions after ACK, filters non-matching emojis, and dedupes redelivered event_ids', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      reactionEventTrigger: { enabled: true, emojis: ['OK'] },
+    });
+    __resetEventClaimsForTest();
+    const handleReactionCreated = vi.fn(async () => {});
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleReactionCreated });
+
+    // Filtered out synchronously before scheduling/claiming
+    await capturedHandlers['im.message.reaction.created_v1']({
+      event_id: 'evt-reaction-skip',
+      message_id: 'om_bot_msg_1',
+      reaction_type: { emoji_type: 'THUMBSUP' },
+      operator_type: 'user',
+      user_id: { open_id: USER_OPEN_ID },
+      action_time: '1700000000000',
+    });
+    await flushReactionWork();
+    expect(handleReactionCreated).not.toHaveBeenCalled();
+
+    // App/bot reactions are ignored
+    await capturedHandlers['im.message.reaction.created_v1']({
+      event_id: 'evt-reaction-app',
+      message_id: 'om_bot_msg_1',
+      reaction_type: { emoji_type: 'OK' },
+      operator_type: 'app',
+      app_id: MY_APP_ID,
+      user_id: { open_id: USER_OPEN_ID },
+    });
+    await flushReactionWork();
+    expect(handleReactionCreated).not.toHaveBeenCalled();
+
+    // Matching human reaction forwards once and dedupes redelivery
+    const okPayload = {
+      event_id: 'evt-reaction-ok-1',
+      message_id: 'om_bot_msg_1',
+      reaction_type: { emoji_type: 'OK' },
+      operator_type: 'user',
+      user_id: { open_id: USER_OPEN_ID, union_id: 'on_user' },
+      action_time: '1700000000123',
+    };
+    await capturedHandlers['im.message.reaction.created_v1'](okPayload);
+    await flushReactionWork();
+    expect(handleReactionCreated).toHaveBeenCalledTimes(1);
+    expect(handleReactionCreated).toHaveBeenCalledWith(
+      {
+        messageId: 'om_bot_msg_1',
+        emojiType: 'OK',
+        operatorType: 'user',
+        operatorOpenId: USER_OPEN_ID,
+        operatorUnionId: 'on_user',
+        actionTime: '1700000000123',
+        eventId: 'evt-reaction-ok-1',
+      },
+      MY_APP_ID,
+    );
+
+    await capturedHandlers['im.message.reaction.created_v1'](okPayload);
+    await flushReactionWork();
+    expect(handleReactionCreated).toHaveBeenCalledTimes(1);
+
+    // Clearing in-memory claims simulates a daemon restart; the stable event
+    // key still has to be deduplicated by the persisted seen-message store.
+    __resetEventClaimsForTest({ keepSeenMessages: true });
+    await capturedHandlers['im.message.reaction.created_v1'](okPayload);
+    await flushReactionWork();
+    expect(handleReactionCreated).toHaveBeenCalledTimes(1);
   });
 });

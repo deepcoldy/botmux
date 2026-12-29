@@ -18,6 +18,7 @@ import type {
   GroupsMemberBotInput,
 } from '../src/dashboard/groups-card-model.js';
 import type { CardActionData } from '../src/im/lark/card-handler.js';
+import { DASH_PAGE_SIZE } from '../src/im/lark/dash-card-common.js';
 import {
   buildGroupsCard,
   buildGroupsDetailCard,
@@ -106,12 +107,30 @@ function collectActionValues(cardObj: any): Array<Record<string, unknown>> {
   return out;
 }
 
-function jumpPageInitialOption(cardObj: any): string | undefined {
-  const actions = (cardObj.elements ?? [])
+function makePaginatedChats(): GroupsChatInput[] {
+  // 两个整页加一个群，确保跳页选择器出现，且首页和第二页的群数相同。
+  return Array.from({ length: 2 * DASH_PAGE_SIZE + 1 }, (_, i) =>
+    chat({ chatId: `oc_p${i}`, name: `room-${i}` }),
+  );
+}
+
+function expectDefaultSizePage(cardObj: any, chats: GroupsChatInput[], page: number) {
+  const actions = (cardObj?.elements ?? [])
     .filter((el: any) => el?.tag === 'action')
     .flatMap((el: any) => el.actions ?? []);
   const select = actions.find((a: any) => a?.tag === 'select_static');
-  return select?.initial_option;
+  expect(select?.initial_option).toBe(String(page));
+  const pageCount = Math.ceil(chats.length / DASH_PAGE_SIZE);
+  expect(select.options.map((option: any) => option.value)).toEqual(
+    Array.from({ length: pageCount }, (_, i) => String(i + 1)),
+  );
+
+  // 分页控件正确时，群行仍可能为空或错页。按管理按钮绑定的群 ID 核对实际切片。
+  const managedIds = collectActionValues(cardObj)
+    .filter(v => v.action === GROUPS_ACTION_DETAIL)
+    .map(v => v.chat_id);
+  const start = (page - 1) * DASH_PAGE_SIZE;
+  expect(managedIds).toEqual(chats.slice(start, start + DASH_PAGE_SIZE).map(c => c.chatId));
 }
 
 describe('groups-card Markdown/URL 注入与换行控制字符防护', () => {
@@ -733,9 +752,7 @@ describe('groups-card 写/读响应严格校验与异常容错', () => {
 });
 
 describe('groups-card 分页除零修复', () => {
-  const chats = Array.from({ length: 12 }, (_, i) =>
-    chat({ chatId: `oc_p${i}`, name: `room-${i}` }),
-  );
+  const chats = makePaginatedChats();
 
   it.each([0.5, 0.01, 0.999, 0, -2, Number.NaN, Number.POSITIVE_INFINITY])(
     'pageSize=%s 时回退默认每页条数，保持 3 页且不出现 Infinity 或 page_size=0',
@@ -746,12 +763,7 @@ describe('groups-card 分页除零修复', () => {
       );
       const card = JSON.parse(json);
 
-      expect(jumpPageInitialOption(card)).toBe('1');
-      const select = card.elements
-        .filter((el: any) => el?.tag === 'action')
-        .flatMap((el: any) => el.actions ?? [])
-        .find((a: any) => a?.tag === 'select_static');
-      expect(select.options.map((option: any) => option.value)).toEqual(['1', '2', '3']);
+      expectDefaultSizePage(card, chats, 1);
       const values = collectActionValues(card);
       expect(values.some(v => v.action === GROUPS_ACTION_PAGE && v.page === '2')).toBe(true);
       expect(values.some(v => v.page_size === '0')).toBe(false);
@@ -822,10 +834,8 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
     }
   });
 
-  it('GROUPS_ACTION_PAGE 在 value.page 为空串时回退 action.option，并拒绝带尾随脏字符的 page', async () => {
-    const chats = Array.from({ length: 12 }, (_, i) =>
-      chat({ chatId: `oc_pg_${i}`, name: `room-${i}` }),
-    );
+  it('page 为空时回退到 action.option，拒绝带尾随脏字符的 page 和 page_size', async () => {
+    const chats = makePaginatedChats();
     const deps = makeDeps(async () => ({ status: 200, body: { chats, bots: [SELF_BOT] }, raw: '' }));
 
     const fallbackRes = await handleGroupsCardAction(
@@ -836,7 +846,7 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
       LARK_APP_ID,
       deps,
     );
-    expect(jumpPageInitialOption(fallbackRes.card?.data)).toBe('2');
+    expectDefaultSizePage(fallbackRes.card?.data, chats, 2);
 
     const dirtyPageRes = await handleGroupsCardAction(
       makeAction({ action: GROUPS_ACTION_PAGE, invoker_open_id: INVOKER, page: '2evil' }),
@@ -844,15 +854,14 @@ describe('groups-card 回调载荷防御性解析、page 规范化与 worker ID 
       deps,
     );
     // "2evil" 被拒绝后回退到第 1 页（而非 parseInt 的 2）
-    expect(jumpPageInitialOption(dirtyPageRes.card?.data)).toBe('1');
+    expectDefaultSizePage(dirtyPageRes.card?.data, chats, 1);
 
     const dirtyPageSizeRes = await handleGroupsCardAction(
       makeAction({ action: GROUPS_ACTION_REFRESH, invoker_open_id: INVOKER, page_size: '2evil' }),
       LARK_APP_ID,
       deps,
     );
-    // "2evil" 被拒绝后使用默认 pageSize=5（3 页，而非 6 页）
-    expect(jumpPageInitialOption(dirtyPageSizeRes.card?.data)).toBe('1');
+    expectDefaultSizePage(dirtyPageSizeRes.card?.data, chats, 1);
   });
 
   it('buildGroupsDetailCard 与 buildGroupsRoleCard 规范化 opts.page，拒绝负数/越界并将小数取整', () => {

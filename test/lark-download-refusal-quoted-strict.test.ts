@@ -52,6 +52,12 @@ const RESOURCE_REPLIES: Record<string, ResourceReply> = {
     body: { code: 234003, msg: 'File not in msg.' },
     contentType: 'application/json',
   },
+  img_bot_cross_app: {
+    status: 403,
+    body: { code: 234002, msg: 'cross-app resource denied' },
+    contentType: 'application/json',
+  },
+  img_bot_ok: { status: 200, body: PNG_BYTES, contentType: 'image/gif' },
 };
 
 const MESSAGE_DETAILS: Record<string, { items: unknown[] }> = {
@@ -149,6 +155,27 @@ const MESSAGE_DETAILS: Record<string, { items: unknown[] }> = {
             content: [
               [{ tag: 'text', text: '234003归属不匹配正文不应被部分放行' }],
               [{ tag: 'img', image_key: 'img_234003' }],
+            ],
+          },
+        }),
+      },
+    }],
+  },
+  om_e2e_bot_403: {
+    items: [{
+      message_id: 'om_e2e_bot_403',
+      chat_id: CHAT_ID,
+      msg_type: 'post',
+      create_time: '1700000000000',
+      sender: { id: 'ou_e2e_bot', id_type: 'open_id', sender_type: 'app', app_id: 'cli_e2e_peer' },
+      body: {
+        content: JSON.stringify({
+          zh_cn: {
+            title: '',
+            content: [
+              [{ tag: 'text', text: '机器人跨应用卡片正文应保留' }],
+              [{ tag: 'img', image_key: 'img_bot_cross_app' }],
+              [{ tag: 'img', image_key: 'img_bot_ok' }],
             ],
           },
         }),
@@ -430,6 +457,27 @@ describe('real quoted-read CLI + remote-runner strict attachment root regression
       code: 'session_tool_attachment_root_invalid',
     });
     expect(resourceHits.slice(hitsBefore)).toEqual([]);
+  });
+
+  it('strict mode bot sender 403/234002: skips only the denied resource, keeps text and readable sibling, no login prompt', async () => {
+    const hitsBefore = resourceHits.length;
+    const result = await runStrictQuoted('om_e2e_bot_403');
+    expect(result.isError).not.toBe(true);
+    const value = JSON.parse(result.text);
+    expect(value.messageId).toBe('om_e2e_bot_403');
+    expect(value.content).toContain('机器人跨应用卡片正文应保留');
+    expect(value.needLogin).toBeUndefined();
+    expect(value.attachmentError).toBeUndefined();
+    expect(value.attachmentRefusals).toBeUndefined();
+    expect(value.attachments).toHaveLength(1);
+    expect(value.attachments[0].name).toContain('img_bot_ok');
+    const strictRoot = realpathSync(substituteReadOnlyAttachmentsRoot(dataDir, sessionId));
+    const materialized = realpathSync(value.attachments[0].path);
+    expect(materialized.startsWith(`${strictRoot}${sep}`)).toBe(true);
+    expect(readFileSync(materialized)).toEqual(PNG_BYTES);
+    expect(JSON.stringify(value.attachments)).not.toContain('img_bot_cross_app');
+    // The denied resource was attempted with the App token exactly once.
+    expect(resourceHits.slice(hitsBefore).some(h => h.fileKey === 'img_bot_cross_app')).toBe(true);
   });
 
   it.each([
