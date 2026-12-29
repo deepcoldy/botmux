@@ -209,7 +209,9 @@ export function managedVcSendPayloadError(args: ManagedVcSendPayloadArgs): strin
 }
 
 export function containsLarkAtTag(content: string): boolean {
-  return /<at(?:\s|>)/iu.test(content);
+  // `/` covers the self-closing / slash-separated form `<at/id=…>` that an
+  // HTML parser still reads as an `at` tag.
+  return /<at(?:\s|>|\/)/iu.test(content);
 }
 
 /** Render model-authored native Lark mention tags inert before placing the
@@ -218,7 +220,7 @@ export function containsLarkAtTag(content: string): boolean {
  * second-pass `<at>` control by the card renderer. */
 export function neutralizeLarkAtTags(content: string): string {
   return content
-    .replace(/<at(?=\s|>)/giu, '＜at')
+    .replace(/<at(?=\s|>|\/)/giu, '＜at')
     .replace(/<\/at\s*>/giu, match => `＜${match.slice(1, -1)}＞`);
 }
 

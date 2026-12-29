@@ -173,6 +173,25 @@ describe('summarizeBotSettings — overview matrix cells', () => {
     const cells = summarizeBotSettings(member('cli_a', {
       hasRole: true,
       replyMode: { override: 'chat', default: 'chat-topic', effective: 'chat', inherited: false },
+      groupChatPolicy: {
+        chatId: 'oc_src',
+        override: { humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 10 } },
+        botDefault: null,
+        resolved: {
+          humans: { effective: 'open', source: 'chat', override: 'open', botDefault: 'restricted' },
+          bots: { effective: 'open', source: 'chat', override: 'open', botDefault: 'restricted' },
+          botRounds: {
+            effective: { mode: 'confirm', maxRounds: 10 },
+            source: 'chat',
+            override: { mode: 'confirm', maxRounds: 10 },
+            botDefault: { mode: 'unlimited', maxRounds: 10 },
+          },
+        },
+        isSessionGroup: false,
+        legacyWholeChatGranted: false,
+        isOncallChat: false,
+        botLoopBreaker: { enabled: true, limit: 100 },
+      },
       oncallChat: { workingDir: '/srv/repo' },
       agentCliId: 'codex',
       defaultModels: { codex: { model: 'gpt-x', reasoningEffort: 'high' } },

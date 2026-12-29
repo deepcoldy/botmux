@@ -84,7 +84,7 @@ describe('durable config coordinator', () => {
     await coordinator.run({
       scope: 'global',
       path,
-      mutation: async () => {
+      mutation: async _boundPath => {
         const config = JSON.parse(readFileSync(path, 'utf8'));
         config.dashboard.publicReadOnly = true;
         writeFileSync(path, JSON.stringify(config) + '\n');
@@ -115,7 +115,7 @@ describe('durable config coordinator', () => {
     await coordinator.run({
       scope: 'group-context',
       path,
-      mutation: async () => {
+      mutation: async _boundPath => {
         writeFileSync(path, JSON.stringify({
           schemaVersion: 1,
           configs: { oc_group: { enabled: true } },
@@ -139,13 +139,13 @@ describe('durable config coordinator', () => {
     const first = coordinator.run({
       scope: 'global',
       path,
-      mutation: async () => {
+      mutation: async _boundPath => {
         entered();
         await blocked;
       },
     });
     await ready;
-    await expect(peer.run({ scope: 'global', path, mutation: async () => undefined }))
+    await expect(peer.run({ scope: 'global', path, mutation: async _boundPath => undefined }))
       .rejects.toThrow('durable_config_busy');
     unblock();
     await first;
@@ -170,11 +170,11 @@ describe('durable config coordinator', () => {
     await expect(first.run({
       scope: 'global',
       path,
-      mutation: async () => writeFileSync(path, JSON.stringify({ recovered: true }) + '\n'),
+      mutation: async _boundPath => writeFileSync(path, JSON.stringify({ recovered: true }) + '\n'),
     })).rejects.toThrow('simulated commit loss');
 
     const recovery = createDurableConfigCoordinator({ store, ownerId: 'config-recovery' });
-    await recovery.run({ scope: 'global', path, mutation: async () => undefined });
+    await recovery.run({ scope: 'global', path, mutation: async _boundPath => undefined });
     const record = await store.readAuxiliaryState('auxiliary::config-cas::global');
     expect(record?.value).toMatchObject({
       phase: 'committed',
@@ -188,9 +188,9 @@ describe('durable config coordinator', () => {
 
   it('fails closed when the shared file drifts after a committed revision', async () => {
     const { path, store, coordinator } = fixture();
-    await coordinator.run({ scope: 'global', path, mutation: async () => undefined });
+    await coordinator.run({ scope: 'global', path, mutation: async _boundPath => undefined });
     writeFileSync(path, JSON.stringify({ editedOutsideCoordinator: true }) + '\n');
-    await expect(coordinator.run({ scope: 'global', path, mutation: async () => undefined }))
+    await expect(coordinator.run({ scope: 'global', path, mutation: async _boundPath => undefined }))
       .rejects.toThrow('durable_config_content_drift');
     await store.close();
   });
@@ -199,7 +199,7 @@ describe('durable config coordinator', () => {
     const { path, store, coordinator } = fixture();
     await seedLegacyRecord(store, { scope: 'global', path, phase: 'committed' });
 
-    await coordinator.run({ scope: 'global', path, mutation: async () => undefined });
+    await coordinator.run({ scope: 'global', path, mutation: async _boundPath => undefined });
 
     const record = await store.readAuxiliaryState('auxiliary::config-cas::global');
     expect(record).toMatchObject({
@@ -212,7 +212,7 @@ describe('durable config coordinator', () => {
   it('refuses to guess a path for an interrupted v1 prepared record', async () => {
     const { path, store, coordinator } = fixture();
     await seedLegacyRecord(store, { scope: 'global', path, phase: 'prepared' });
-    const mutation = vi.fn(async () => undefined);
+    const mutation = vi.fn(async (_boundPath: string) => undefined);
 
     await expect(coordinator.run({ scope: 'global', path, mutation }))
       .rejects.toThrow('durable_config_path_identity_unbound');
@@ -226,8 +226,8 @@ describe('durable config coordinator', () => {
     const { path, store, coordinator } = fixture();
     const alternatePath = join(path, '..', 'alternate.json');
     writeFileSync(alternatePath, readFileSync(path));
-    await coordinator.run({ scope: 'global', path, mutation: async () => undefined });
-    const wrongMutation = vi.fn(async () => undefined);
+    await coordinator.run({ scope: 'global', path, mutation: async _boundPath => undefined });
+    const wrongMutation = vi.fn(async (_boundPath: string) => undefined);
 
     await expect(coordinator.run({ scope: 'global', path: alternatePath, mutation: wrongMutation }))
       .rejects.toThrow('durable_config_path_mismatch');
@@ -235,7 +235,7 @@ describe('durable config coordinator', () => {
     expect(await store.readAuxiliaryState('auxiliary::config-cas::global'))
       .toMatchObject({ revision: 2, value: { pathSha256: pathSha256(path) } });
 
-    await coordinator.run({ scope: 'global', path, mutation: async () => undefined });
+    await coordinator.run({ scope: 'global', path, mutation: async _boundPath => undefined });
     expect(await store.readAuxiliaryState('auxiliary::config-cas::global'))
       .toMatchObject({ revision: 4, value: { pathSha256: pathSha256(path) } });
     await store.close();
@@ -245,7 +245,7 @@ describe('durable config coordinator', () => {
     const { path, store } = fixture();
     vi.stubEnv('BOTMUX_COORDINATION_MODE', 'primary');
     await expect(runDurableConfigMutation({
-      scope: 'global', path, mutation: async () => undefined,
+      scope: 'global', path, mutation: async _boundPath => undefined,
     })).rejects.toThrow('durable_config_coordinator_unavailable');
     await store.close();
   });
@@ -257,7 +257,7 @@ describe('durable config coordinator', () => {
     await runDurableConfigMutation({
       scope: 'global',
       path,
-      mutation: async () => {
+      mutation: async _boundPath => {
         expect(() => assertDurableConfigMutationAllowed('global')).not.toThrow();
         expect(() => assertDurableConfigMutationAllowed('bots'))
           .toThrow('durable_config_coordinator_required');
@@ -274,7 +274,7 @@ describe('durable config coordinator', () => {
     await runDurableConfigMutation({
       scope: 'global',
       path,
-      mutation: async () => mergeGlobalConfig({ repoPickerMode: 'repos' }),
+      mutation: async _boundPath => mergeGlobalConfig({ repoPickerMode: 'repos' }),
     });
     invalidateGlobalConfigCache();
     expect(JSON.parse(readFileSync(path, 'utf8')).repoPickerMode).toBe('repos');
@@ -287,7 +287,7 @@ describe('durable config coordinator', () => {
     await withConfigActor({ via: 'dashboard', id: 'ou_admin1' }, () => runDurableConfigMutation({
       scope: 'global',
       path,
-      mutation: async () => { writeFileSync(path, '{"lang":"en"}\n'); },
+      mutation: async _boundPath => { writeFileSync(path, '{"lang":"en"}\n'); },
     }));
     const committedSha = contentSha256(path);
     // Simulate out-of-band edit causing content drift.
@@ -332,7 +332,7 @@ describe('durable config coordinator', () => {
     await coordinator.run({
       scope: 'global',
       path,
-      mutation: async () => { writeFileSync(path, '{"lang":"en"}\n'); },
+      mutation: async _boundPath => { writeFileSync(path, '{"lang":"en"}\n'); },
     });
     const movedPath = join(dirname(path), 'moved-config.json');
     writeFileSync(movedPath, '{"lang":"zh"}\n');

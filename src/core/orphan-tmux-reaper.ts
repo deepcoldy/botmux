@@ -105,6 +105,7 @@ import {
   recoverNewestBotmuxSocket,
   procStartTicks,
   procIsBotmuxListener,
+  argvCarriesBotmuxSession,
 } from './tmux-server-guard.js';
 
 /** A pid holding a unix socket bound to a pathname. */
@@ -198,13 +199,6 @@ export interface ReaperSeam {
   platform?: NodeJS.Platform;
 }
 
-const BOTMUX_SESSION_NAME_RE = /^(?:bmx(?:-diag)?-[0-9a-f]{8}|bmx-reap-bootstrap-\d+)$/;
-const TMUX_GLOBAL_VALUE_FLAGS = new Set(['c', 'f', 'L', 'S', 'T']);
-const TMUX_GLOBAL_BOOL_FLAGS = new Set(['2', 'C', 'D', 'l', 'N', 'u', 'V', 'v']);
-const TMUX_NEW_SESSION_VALUE_FLAGS = new Set(['c', 'e', 'f', 'F', 'n', 's', 't', 'x', 'y']);
-const TMUX_NEW_SESSION_BOOL_FLAGS = new Set(['A', 'd', 'D', 'E', 'P', 'X']);
-const TMUX_FORMAT_VAR_RE = /^#\{[A-Za-z0-9_:]+\}$/;
-
 /**
  * Strictly validate a target PID before signalling or recording it from kernel
  * censuses: rejects 0 (current process group), negative PIDs (-1 = all user
@@ -242,139 +236,6 @@ function isTmuxBinary(cmd: string): boolean {
   let end = 0;
   while (end < trimmed.length && !/\s/.test(trimmed[end]!)) end += 1;
   return basename(trimmed.slice(0, end)) === 'tmux';
-}
-
-/** Linear O(n) shell-quote-aware tokenizer for process command lines. */
-function tokenizeCommandLine(cmd: string): string[] {
-  const tokens: string[] = [];
-  const n = cmd.length;
-  let i = 0;
-  while (i < n) {
-    while (i < n && (cmd[i] === ' ' || cmd[i] === '\t' || cmd[i] === '\n' || cmd[i] === '\r' || cmd[i] === '\0')) {
-      i += 1;
-    }
-    if (i >= n) break;
-    let token = '';
-    let quote: '"' | "'" | null = null;
-    while (i < n) {
-      const ch = cmd[i]!;
-      if (quote !== null) {
-        if (ch === quote) {
-          quote = null;
-          i += 1;
-        } else if (quote === '"' && ch === '\\' && i + 1 < n) {
-          token += cmd[i + 1]!;
-          i += 2;
-        } else {
-          token += ch;
-          i += 1;
-        }
-      } else {
-        if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\0') {
-          break;
-        }
-        if (ch === '"' || ch === "'") {
-          quote = ch;
-          i += 1;
-        } else if (ch === '\\' && i + 1 < n) {
-          token += cmd[i + 1]!;
-          i += 2;
-        } else {
-          token += ch;
-          i += 1;
-        }
-      }
-    }
-    tokens.push(token);
-  }
-  return tokens;
-}
-
-/**
- * The booting session of every botmux tmux server is named `bmx-<id>` /
- * `bmx-diag-<id>` (TmuxBackend.sessionName / diagnosticSessionName) and the
- * server inherits the first `tmux new-session -s bmx-…` client's argv on both
- * macOS and Linux for its whole lifetime (Linux only renames the thread COMM;
- * /proc cmdline keeps the original argv). The reaper's own one-shot bootstrap
- * session is included: it can itself boot a fresh server whose argv stays
- * `bmx-reap-bootstrap-<pid>` forever (later real sessions attach, they do not
- * change the server argv), so without this alternative a server the reaper
- * booted would be unreapable after the next socket displacement.
- *
- * The fingerprint is socket-agnostic and parsed with a linear O(n) option
- * scanner that stops at `--` or the first positional shell-command argument so
- * user commands or flag values mentioning `-s bmx-…` can never spoof ownership.
- */
-export function argvCarriesBotmuxSession(cmd: string): boolean {
-  const tokens = tokenizeCommandLine(cmd);
-  if (tokens.length === 0) return false;
-
-  // Locate the `new-session` subcommand after argv[0] and optional tmux global
-  // options, or directly at tokens[0] when a caller passes subcommand argv.
-  let i = 0;
-  if (tokens[0] !== 'new-session') {
-    i = 1;
-    while (i < tokens.length) {
-      const tok = tokens[i]!;
-      if (tok === 'new-session') break;
-      if (tok === '--' || !tok.startsWith('-') || tok.length === 1) return false;
-      for (let j = 1; j < tok.length; j += 1) {
-        const flag = tok[j]!;
-        if (TMUX_GLOBAL_VALUE_FLAGS.has(flag)) {
-          if (j === tok.length - 1) {
-            i += 1;
-            if (i >= tokens.length) return false;
-          }
-          break;
-        }
-        if (!TMUX_GLOBAL_BOOL_FLAGS.has(flag)) return false;
-      }
-      i += 1;
-    }
-  }
-  if (i >= tokens.length || tokens[i] !== 'new-session') return false;
-  i += 1;
-
-  let sessionName: string | null = null;
-  while (i < tokens.length) {
-    const tok = tokens[i]!;
-    if (tok === '--') break;
-    if (!tok.startsWith('-') || tok.length === 1 || tok.startsWith('--')) break;
-
-    let unknownFlag = false;
-    for (let j = 1; j < tok.length; j += 1) {
-      const flag = tok[j]!;
-      if (TMUX_NEW_SESSION_VALUE_FLAGS.has(flag)) {
-        let value: string;
-        if (j < tok.length - 1) {
-          value = tok.slice(j + 1);
-        } else {
-          i += 1;
-          if (i >= tokens.length) return false;
-          value = tokens[i]!;
-        }
-        if (flag === 's') {
-          if (sessionName !== null) return false;
-          sessionName = value;
-        } else if (flag === 'F' && j === tok.length - 1) {
-          // Flattened /proc/<pid>/cmdline or ps output splits multi-field
-          // `-F "#{pid} #{session_id} ..."` into adjacent `#{...}` tokens.
-          while (i + 1 < tokens.length && TMUX_FORMAT_VAR_RE.test(tokens[i + 1]!)) {
-            i += 1;
-          }
-        }
-        break;
-      }
-      if (!TMUX_NEW_SESSION_BOOL_FLAGS.has(flag)) {
-        unknownFlag = true;
-        break;
-      }
-    }
-    if (unknownFlag) break;
-    i += 1;
-  }
-
-  return sessionName !== null && BOTMUX_SESSION_NAME_RE.test(sessionName);
 }
 
 /** Filesystem pathname of a tmux server socket (undefined name = default).

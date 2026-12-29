@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import { ANALYZER_TIMEOUT_MS, analyzeImprovement, analyzerFor, httpAnalyzer, prepareImprovementTargets, selectImprovementChats, SensitiveTargetContentError, validateImprovementOutput } from '../src/services/oncall-improvement/analyzer.js';
 import { MAX_ROLE_BYTES } from '../src/core/role-resolver.js';
-import type { BotConfig } from '../src/bot-registry.js';
+import { __testOnly_resetBotRegistry, registerBot, type BotConfig } from '../src/bot-registry.js';
 import { collectImprovementEvidence, evidenceText, type Evidence, type ReadLark } from '../src/services/oncall-improvement/collector.js';
 import { IMPROVEMENT_ANALYZER_INPUT_LIMIT, REVIEW_ENVELOPE_BYTES, improvementEvidenceJson } from '../src/services/oncall-improvement/input-budget.js';
 import { readImprovementTargets } from '../src/services/oncall-improvement/apply.js';
@@ -12,6 +12,7 @@ import { normalizeOncallSelfImprovementConfig } from '../src/services/oncall-imp
 import { sha256 } from '../src/services/oncall-improvement/store.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../src/services/protected-result-store.js';
 import { buildSafeInsightConversation } from '../src/services/insight/report.js';
+import { __resetTranscriptResolverCacheForTest } from '../src/services/transcript-resolver.js';
 import type { Session } from '../src/types.js';
 
 const day = Date.parse('2026-07-14T00:00:00Z');
@@ -125,6 +126,146 @@ describe('Oncall evidence collection', () => {
       expect(result.messages.map(m => [m.text, m.turnAtMs])).toEqual([['Prior context', day - 5000], ['Today’s turn', at]]);
     } finally {
       if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads TraeX session transcripts from a bot-isolated env.TRAE_HOME during evidence collection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oncall-traex-home-'));
+    const daemonHome = join(dir, 'daemon-trae');
+    const botTraeHome = join(dir, 'bot-trae');
+    const previous = process.env.TRAE_HOME;
+    const appId = 'cli_oncall_traex_isolated';
+    try {
+      process.env.TRAE_HOME = daemonHome;
+      mkdirSync(daemonHome, { recursive: true });
+      registerBot({
+        larkAppId: appId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+        env: { TRAE_HOME: botTraeHome },
+      });
+      const dayDir = join(botTraeHome, 'cli', 'sessions', '2026', '07', '14');
+      mkdirSync(dayDir, { recursive: true });
+      const nativeSid = '00000000-0000-4000-8000-000000000002';
+      const rollout = join(dayDir, `rollout-2026-07-14T10-00-00-${nativeSid}.jsonl`);
+      writeFileSync(rollout, [
+        JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'session_meta', payload: { id: nativeSid } }),
+        JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload: { type: 'user_message', message: 'Check isolated TRAE_HOME rollout' } }),
+      ].join('\n') + '\n');
+
+      const session = {
+        sessionId: 'traex-isolated-1',
+        larkAppId: appId,
+        cliId: 'traex',
+        cliSessionId: nativeSid,
+        chatId: 'oc_main',
+        chatType: 'group',
+        ownerOpenId: 'ou_owner',
+        workingDir: dir,
+        createdAt: new Date(at).toISOString(),
+      } as Session;
+      const read: ReadLark = async () => ({ code: 0, data: { items: [], has_more: false } });
+      const result = await collectImprovementEvidence({
+        appId,
+        owner: 'ou_owner',
+        from: day,
+        to: at + 1000,
+        groups: ['oc_main'],
+        sessions: [session],
+        read,
+        signal,
+        protection: { redactMessage: raw => raw, sessionHasProtection: () => false },
+      });
+      expect(result.coverage.sessionsRead).toBe(1);
+      expect(result.coverage.sessionsSkipped).toBe(0);
+      expect(result.evidence.map(item => item.text)).toContain('Check isolated TRAE_HOME rollout');
+    } finally {
+      if (previous === undefined) delete process.env.TRAE_HOME; else process.env.TRAE_HOME = previous;
+      __testOnly_resetBotRegistry();
+      __resetTranscriptResolverCacheForTest();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not expose a daemon-host TraeX rollout through remote-runner evidence collection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oncall-traex-remote-'));
+    const daemonHome = join(dir, 'daemon-trae');
+    const hostHome = join(dir, 'host-only-trae');
+    const previous = process.env.TRAE_HOME;
+    const appId = 'cli_oncall_traex_remote';
+    const marker = 'REMOTE_HOST_TRANSCRIPT_MUST_NOT_LEAK';
+    try {
+      process.env.TRAE_HOME = daemonHome;
+      mkdirSync(daemonHome, { recursive: true });
+      registerBot({
+        larkAppId: appId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+        backendType: 'remote-runner', env: { TRAE_HOME: hostHome },
+      });
+      const nativeSid = '00000000-0000-4000-8000-000000000003';
+      const dayDir = join(hostHome, 'cli', 'sessions', '2026', '07', '14');
+      mkdirSync(dayDir, { recursive: true });
+      writeFileSync(join(dayDir, `rollout-2026-07-14T10-00-00-${nativeSid}.jsonl`), [
+        JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'session_meta', payload: { id: nativeSid } }),
+        JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload: { type: 'user_message', message: marker } }),
+      ].join('\n') + '\n');
+      const session = {
+        sessionId: 'traex-remote-1', larkAppId: appId, cliId: 'traex', cliSessionId: nativeSid,
+        backendType: 'remote-runner', chatId: 'oc_main', chatType: 'group', ownerOpenId: 'ou_owner',
+        workingDir: dir, createdAt: new Date(at).toISOString(),
+      } as Session;
+      const read: ReadLark = async () => ({ code: 0, data: { items: [], has_more: false } });
+      const result = await collectImprovementEvidence({
+        appId, owner: 'ou_owner', from: day, to: at + 1000, groups: ['oc_main'], sessions: [session], read, signal,
+        protection: { redactMessage: raw => raw, sessionHasProtection: () => false },
+      });
+      expect(result.coverage.sessionsRead).toBe(0);
+      expect(result.coverage.sessionsSkipped).toBe(1);
+      expect(result.evidence.map(item => item.text)).not.toContain(marker);
+    } finally {
+      if (previous === undefined) delete process.env.TRAE_HOME; else process.env.TRAE_HOME = previous;
+      __testOnly_resetBotRegistry();
+      __resetTranscriptResolverCacheForTest();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps evidence on the worker-attested launch home after bot config drift', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oncall-traex-frozen-'));
+    const launchHome = join(dir, 'launch-trae');
+    const currentHome = join(dir, 'current-empty-trae');
+    const previous = process.env.TRAE_HOME;
+    const appId = 'cli_oncall_traex_frozen';
+    const marker = 'LAUNCH_HOME_TRANSCRIPT_REMAINS_VISIBLE';
+    try {
+      process.env.TRAE_HOME = join(dir, 'unused-daemon-home');
+      mkdirSync(currentHome, { recursive: true });
+      registerBot({
+        larkAppId: appId, larkAppSecret: '', apiOnly: true, cliId: 'traex', allowedUsers: [],
+        env: { TRAE_HOME: currentHome },
+      });
+      const nativeSid = '00000000-0000-4000-8000-000000000004';
+      const dayDir = join(launchHome, 'cli', 'sessions', '2026', '07', '14');
+      mkdirSync(dayDir, { recursive: true });
+      writeFileSync(join(dayDir, `rollout-2026-07-14T10-00-00-${nativeSid}.jsonl`), [
+        JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'session_meta', payload: { id: nativeSid } }),
+        JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload: { type: 'user_message', message: marker } }),
+      ].join('\n') + '\n');
+      const session = {
+        sessionId: 'traex-frozen-1', larkAppId: appId, cliId: 'traex', cliSessionId: nativeSid,
+        chatId: 'oc_main', chatType: 'group', ownerOpenId: 'ou_owner',
+        workingDir: dir, createdAt: new Date(at).toISOString(),
+      } as Session;
+      const read: ReadLark = async () => ({ code: 0, data: { items: [], has_more: false } });
+      const result = await collectImprovementEvidence({
+        appId, owner: 'ou_owner', from: day, to: at + 1000, groups: ['oc_main'], sessions: [session], read, signal,
+        traeHomes: new Map([[session.sessionId, launchHome]]),
+        protection: { redactMessage: raw => raw, sessionHasProtection: () => false },
+      });
+      expect(result.coverage.sessionsRead).toBe(1);
+      expect(result.evidence.map(item => item.text)).toContain(marker);
+    } finally {
+      if (previous === undefined) delete process.env.TRAE_HOME; else process.env.TRAE_HOME = previous;
+      __testOnly_resetBotRegistry();
+      __resetTranscriptResolverCacheForTest();
       rmSync(dir, { recursive: true, force: true });
     }
   });

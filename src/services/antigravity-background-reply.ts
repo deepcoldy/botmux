@@ -684,6 +684,7 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
   turnFinalText?: string;
   foldedHostFinalDelivered?: boolean;
   supersededFinalDelivered?: boolean;
+  oneShotScheduleWait?: boolean;
   markers: readonly BridgeSendMarker[];
   adoptMode?: boolean;
   replyDelivery?: 'send' | 'transcript';
@@ -693,6 +694,7 @@ export function antigravityDeferredPreservedFinalSuppressed(input: {
 }): boolean {
   if (input.adoptMode) return false;
   if (input.foldedHostFinalDelivered || input.supersededFinalDelivered) return true;
+  if (input.oneShotScheduleWait && isAntigravityOneShotScheduleWaitPlaceholder(input.candidateText)) return true;
   if (antigravityPreviewSuppressedByFinalSend({
     ...input,
     text: input.candidateText,
@@ -767,6 +769,86 @@ export function shouldEmitAntigravityBackgroundReply(opts: {
 export function isAntigravityBackgroundReply(cliId: string | undefined, msg: BackgroundReply): boolean {
   return cliId === 'antigravity' && msg.backgroundProgress === true
     && msg.progress === true && msg.source === 'text' && msg.turnReply !== true;
+}
+
+const ONE_SHOT_WAIT_PLACEHOLDER_MAX_CHARS = 240;
+/** Any question, error/failure report, or user-facing confirmation/promise
+ *  fails open so a real answer or reminder ack is never mistaken for internal
+ *  timer-yield narration. */
+const ONE_SHOT_WAIT_FAIL_OPEN = new RegExp([
+  '[?？]',
+  '[;；]',
+  '\\b(?:fail(?:ed|s|ure)?|error(?:s|ed)?|blocked|denied|rejected|exception|unable|cannot|can\'t)\\b',
+  '\\b(?:passed|healthy|succeeded|successful|success|completed|green|done)\\b',
+  '\\b(?:i|we)\\s+(?:will|shall|have|am|are|scheduled|set|created|armed)\\b',
+  '\\b(?:i\'ll|i\'ve|i\'m|we\'ll|we\'ve|we\'re|you\'ll|you\'re)\\b',
+  '\\b(?:will|shall)\\s+(?:report|send|reply|post|share|update|notify|remind|alert|ping|message|tell|deliver|follow\\s+up|get\\s+back|check\\s+back|let\\s+you\\s+know)\\b',
+  '\\b(?:remind|notify|alert)\\s+you\\b|\\blet\\s+you\\s+know\\b|\\bfor\\s+you\\b|\\bback\\s+to\\s+you\\b',
+  '失败|报错|出错|异常|阻塞|被拒|拒绝|无法|需要你|请你|请确认|请授权|提醒|发给你|通知你|告诉你|已为你|已帮你|结果如下|结论|全部通过|已成功|我会|我将|稍后汇报|稍后通知|稍后回复|稍后告知|到点会|完成后会|结束后会|再回复|再通知|再告诉|再告知|再汇报|汇报给|发给|给你|为你|帮你',
+].join('|'), 'i');
+const ONE_SHOT_WAIT_EN_VERB = /\b(?:waiting\s+for|awaiting|checking|polling|monitoring|standing\s+by|sleeping|paused\s+for)\b/i;
+const ONE_SHOT_WAIT_EN_CUE = /\b(?:timer|schedule[d]?|task-\d+|wakeup|wake-up|checks?|complete|finish|build|pipeline|ci|deploy(?:ment)?s?|\d+\s*(?:s|sec|seconds?|m|min|minutes?|h))\b/i;
+const ONE_SHOT_WAIT_EN_ARMED = /^(?:a\s+)?(?:\d+\s*(?:s|sec|seconds?|m|min|minutes?)\s+)?timer\s+(?:scheduled|armed|set|active)[.。!]?$/i;
+const ONE_SHOT_WAIT_ZH_VERB = /(?:等待|正在等待|静待|轮询|挂起等待)/;
+const ONE_SHOT_WAIT_ZH_CUE = /(?:定时器|定时检查|定时唤醒|定时轮询|timer|task-\d+|\d+\s*[秒分sm]|完成后|继续检查)/i;
+
+/**
+ * Positive evidence that `text` is an internal waiting/polling placeholder
+ * emitted when an Antigravity turn yields to a one-shot `schedule(DurationSeconds)`
+ * timer (e.g. `Waiting for MR !23882 CI checks to complete (45s timer scheduled).`
+ * or `Checking CI (task-1)...`), OR an empty / pure silent-sentinel yield.
+ *
+ * Strictly fail-open: multi-paragraph/structured replies, user-facing reminder
+ * confirmations (`已设置 45 秒提醒，到点会把 CI 结论发给你。`), questions, and
+ * failure/blocker notices always return `false` so real answers are never
+ * swallowed even when a one-shot timer is active in the same turn.
+ */
+export function isAntigravityOneShotScheduleWaitPlaceholder(text: string | undefined): boolean {
+  if (text === undefined) return true;
+  const raw = antigravityBackgroundPostText(text, false).trim();
+  if (raw.length === 0) return true;
+  if (raw.includes('\n\n') || /(?:^|\n)\s*(?:#{1,6}\s|```|[-*+]\s|\d+\.\s|\|)/.test(raw)) {
+    return false;
+  }
+  const visible = normaliseForFingerprint(raw);
+  if (visible.length === 0) return true;
+  if (visible.length > ONE_SHOT_WAIT_PLACEHOLDER_MAX_CHARS) return false;
+  if (ONE_SHOT_WAIT_FAIL_OPEN.test(visible)) return false;
+  if (ONE_SHOT_WAIT_EN_ARMED.test(visible)) return true;
+  if (ONE_SHOT_WAIT_EN_VERB.test(visible) && ONE_SHOT_WAIT_EN_CUE.test(visible)) return true;
+  if (ONE_SHOT_WAIT_ZH_VERB.test(visible) && ONE_SHOT_WAIT_ZH_CUE.test(visible)) return true;
+  return false;
+}
+
+/**
+ * 显式 `botmux send` 模式且 `followUpReply` 关闭（非接管、非零注入、非 `apiOnly`）时，
+ * 若 Antigravity 回合在本轮内创建了尚未退休的一次性 `schedule(DurationSeconds)` 定时器，
+ * 且终端尾部文本正向命中内部等待占位（或为空 / 纯静默哨兵），抑制将其当作终态
+ * `final_output` 兜底转发到 IM；真实结论或提醒确认（如「已设置 45 秒提醒，到点会发给你」）
+ * 保持 fail-open 放行。
+ */
+export function shouldSuppressAntigravityOneShotScheduleFallback(opts: {
+  cliId?: string;
+  adoptMode?: boolean;
+  zeroPrompt?: boolean;
+  apiOnly?: boolean;
+  replyDelivery?: 'send' | 'transcript';
+  followUpReply?: boolean;
+  fallbackKind?: string;
+  terminalStatus?: 'completed' | 'failed' | 'ambiguous';
+  createdOneShotScheduleTaskIds?: readonly string[];
+  finalText?: string;
+}): boolean {
+  return opts.cliId === 'antigravity'
+    && opts.adoptMode !== true
+    && opts.zeroPrompt !== true
+    && opts.apiOnly !== true
+    && opts.replyDelivery === 'send'
+    && opts.followUpReply !== true
+    && opts.fallbackKind !== 'failed'
+    && (opts.terminalStatus === undefined || opts.terminalStatus === 'completed')
+    && (opts.createdOneShotScheduleTaskIds?.length ?? 0) > 0
+    && isAntigravityOneShotScheduleWaitPlaceholder(opts.finalText);
 }
 
 /** Antigravity 普通工具调用前播报：归入 bot 的 followUpReply 开关控制。 */

@@ -25,6 +25,9 @@ import { join } from 'node:path';
 
 vi.mock('../src/core/worker-pool.js', () => ({
   forkWorker: vi.fn(() => true),
+  // ensureTerminalWorkerPort wraps forkWorker with the spawn-retry seam;
+  // this boundary test executes the mocked fork once without backoff.
+  withWorkerSpawnRetry: vi.fn(async (_ds: any, operation: (attempt: number) => any) => operation(0)),
 }));
 
 vi.mock('../src/core/persistent-backend.js', () => ({

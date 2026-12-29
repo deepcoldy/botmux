@@ -13,6 +13,8 @@ import {
   GrillTransitionError,
   GRILL_STATUS_FILE,
   GRILL_STATE_SCHEMA_VERSION,
+  GRILL_STATE_MAX_PROBLEMS,
+  GRILL_STATE_MAX_PROBLEM_CHARS,
   type GrillState,
 } from '../src/workflows/v3/grill-state.js';
 
@@ -162,6 +164,28 @@ describe('grill-state — 持久化', () => {
       };
       writeGrillState(runDir, state);
       expect(readGrillState(runDir)).toEqual(state);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it('新写入会限制 problems，且 transition 返回值与磁盘一致', () => {
+    const base = freshBase();
+    try {
+      const { runDir } = birthRun({ goal: 'g', baseDir: base, runId: 'r' });
+      const suffix = 'x'.repeat(GRILL_STATE_MAX_PROBLEM_CHARS + 100);
+      const input = Array.from({ length: GRILL_STATE_MAX_PROBLEMS + 5 }, (_, i) => `${i}:${suffix}`);
+      const next = transition(runDir, 'spec_ready', { problems: input });
+      expect(next.problems).toHaveLength(GRILL_STATE_MAX_PROBLEMS);
+      expect(next.problems?.[0]).toBe(input[0]!.slice(0, GRILL_STATE_MAX_PROBLEM_CHARS));
+      expect(next.problems?.every((problem) => problem.length <= GRILL_STATE_MAX_PROBLEM_CHARS)).toBe(true);
+      expect(readGrillState(runDir)).toEqual(next);
+
+      // 不在 UTF-16 高代理项中间截断一个完整 emoji。
+      const boundary = `${'a'.repeat(GRILL_STATE_MAX_PROBLEM_CHARS - 1)}😀`;
+      const unicode = transition(runDir, 'spec_ready', { problems: [boundary] });
+      expect(unicode.problems?.[0]).toBe('a'.repeat(GRILL_STATE_MAX_PROBLEM_CHARS - 1));
+      expect(readGrillState(runDir)).toEqual(unicode);
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

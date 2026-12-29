@@ -1816,7 +1816,13 @@ function loadDaemonFunction(scope: Record<string, unknown>, name = 'startReplace
   const code = ts.transpileModule(declaration.getText(source), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  return new Function('scope', `with (scope) { ${code}; return ${name}; }`)(scope);
+  // The replacement start spawns through the daemon retry wrapper; this suite
+  // exercises activation-tail promotion, so run the injected fork directly.
+  const effectiveScope = {
+    retryWorkerSpawn: async (_ds: unknown, operation: (attempt: number) => unknown) => operation(0),
+    ...scope,
+  };
+  return new Function('scope', `with (scope) { ${code}; return ${name}; }`)(effectiveScope);
 }
 
 describe('activation tail claim cancellation', () => {

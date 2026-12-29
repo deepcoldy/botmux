@@ -71,7 +71,7 @@ import {
   orchestratorOptionStates,
   sameDraftInitiator,
   specEditorText,
-  specPreview,
+  specPreviewForDraft,
   turnDisplayText,
   workflowDraftHref,
   workflowEntryMode,
@@ -315,6 +315,8 @@ export function ProjectField(props: {
   picked: string;
   onPick: (path: string) => void;
   onRetry: () => void;
+  /** Disable the picker while a run is in flight (form inputs stay bound to it). */
+  disabled?: boolean;
 }): React.JSX.Element | null {
   const tr = useT();
   const check = props.check;
@@ -324,7 +326,7 @@ export function ProjectField(props: {
     return (
       <p className="wfd-project wfd-error" role="alert">
         {tr('workflow.draft.project.loadFailed', { reason: describeError(tr, check) })}
-        {check.retryable ? <> <button type="button" className="wfd-small" onClick={props.onRetry}>{tr('workflow.draft.retry')}</button></> : null}
+        {check.retryable ? <> <button type="button" className="wfd-small" disabled={props.disabled} onClick={props.onRetry}>{tr('workflow.draft.retry')}</button></> : null}
       </p>
     );
   }
@@ -344,7 +346,7 @@ export function ProjectField(props: {
       {candidates.length === 0 ? (
         <p className="wfd-error" role="alert">{tr('workflow.draft.project.noCandidates')}</p>
       ) : (
-        <select id={props.id} required value={props.picked} aria-describedby={`${props.id}-help`} onChange={(event) => props.onPick(event.target.value)}>
+        <select id={props.id} required value={props.picked} disabled={props.disabled} aria-describedby={`${props.id}-help`} onChange={(event) => props.onPick(event.target.value)}>
           <option value="" disabled>{tr('workflow.draft.project.pick')}</option>
           {candidates.map((candidate) => <option key={candidate.path} value={candidate.path}>{projectOptionLabel(candidate)}</option>)}
         </select>
@@ -633,7 +635,9 @@ export function WorkflowDraftPage(props: { runId: string }): React.JSX.Element {
   };
   const ended = view.phase === 'abandoned' || view.phase === 'committed' || view.phase === 'started';
   // A running launch step or a written run.json: only 「继续」 (the daemon refuses abandon).
-  const abandonable = !ended && !view.launch?.running && !view.launch?.commit;
+  // Use the same model as the launch panel so a half-written commit cannot
+  // leave the heading offering an operation the daemon must reject.
+  const abandonable = !ended && (!view.launch || launchControls(view, isInitiator).canAbandon);
 
   const abandon = async () => {
     const message = view.launch?.chat ? tr('workflow.draft.launch.abandonConfirm') : tr('workflow.draft.abandonConfirm');
@@ -1113,7 +1117,7 @@ function SpecPanel(props: {
     };
   }, [dirty, tr]);
   const finalized = view.phase !== 'clarifying';
-  const preview = finalized && view.spec?.json ? specPreview({ json: view.spec.json }) : specPreview({ markdown: text });
+  const preview = specPreviewForDraft(view, text);
   const problems = props.problems ?? (view.phase === 'clarifying' ? view.problems : undefined);
   const canEdit = props.canWrite && (view.phase === 'clarifying' || view.phase === 'spec_ready') && !props.busy;
 

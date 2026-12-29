@@ -1,3 +1,5 @@
+import type { OutputProviderRequestIdentity, PersonalDeliveryPhase } from '../services/output-delivery-journal.js';
+import { personalFinalFormat, samePersonalTarget } from './personal-substitute-reply-plan.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import {
@@ -10,6 +12,7 @@ import {
 export interface SubstituteOwnerPlatformSendInput {
   bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
   ownerPolicy: SubstituteOwnerTurnPolicy;
+  phase?: PersonalDeliveryPhase;
   sessionId: string;
   chatId: string;
   target: FrozenSessionReplyTarget;
@@ -23,8 +26,9 @@ export interface SubstituteOwnerPlatformSendInput {
   timeoutMs?: number;
   /** Revalidate turn/config authority before asking for a credential. */
   beforeGrant(): void;
+  checkCapabilities?(): Promise<void>;
   /** The journal's exact external-effect boundary, called after the grant. */
-  beforeSend(): void;
+  beforeSend(identity: OutputProviderRequestIdentity): void;
 }
 
 export type SubstituteOwnerPlatformSendDeps = OwnerPlatformSendDeps;
@@ -47,6 +51,24 @@ export async function sendSubstituteOwnerPlatform(
   input: SubstituteOwnerPlatformSendInput,
   overrides: Partial<SubstituteOwnerPlatformSendDeps> = {},
 ): Promise<SubstituteOwnerPlatformSendOutcome> {
+  const bridge = input.ownerPolicy.personalBridge;
+  const source = bridge?.source;
+  if (source) {
+    const target = input.target;
+    const anchorMessageIds = [source.messageId, source.rootMessageId, source.parentMessageId]
+      .filter((id): id is string => !!id);
+    const validSourceMessageId = target.mode === 'plain'
+      ? /^(?:om_[\w-]+|[1-9]\d{0,31})$/.test(source.messageId)
+      : /^om_[\w-]+$/.test(source.messageId);
+    const sameMessage = target.mode === 'plain'
+      ? target.chatId === input.chatId && source.chatType === 'p2p'
+      : /^om_[\w-]+$/.test(target.rootMessageId) && anchorMessageIds.includes(target.rootMessageId);
+    if ((source.replyTarget && !samePersonalTarget(target, source.replyTarget))
+        || (source.chatId && source.chatId !== input.chatId) || !sameMessage || !validSourceMessageId || !/^oc_[\w-]+$/.test(input.chatId)
+        || input.chatId !== (bridge.openChatId ?? bridge.providerChatId)) {
+      return { ok: false, code: 'reply_target_mismatch', providerAttempted: false };
+    }
+  }
   return sendOwnerTextViaPlatform({
     bot: input.bot,
     owner: input.ownerPolicy.personalOwner,
@@ -59,13 +81,19 @@ export async function sendSubstituteOwnerPlatform(
     text: input.text,
     ...(input.ownerSendSignature !== undefined ? { ownerSendSignature: input.ownerSendSignature } : {}),
     personalPost: input.ownerPolicy.personal
-      ? { chatIds: ownerChatAliases(input.chatId, input.ownerPolicy.personalBridge) }
+      ? { chatIds: ownerChatAliases(input.chatId, bridge),
+          journaled: !!source,
+          senderOpenId: source?.senderOpenId,
+          reminder: input.phase === 'reminder',
+          replyFormat: input.phase === 'final' || input.phase === 'reminder' ? personalFinalFormat(input.ownerPolicy) : undefined }
       : undefined,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     clientRequestId: input.clientRequestId,
     ...(input.signal ? { signal: input.signal } : {}),
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    ...(input.phase === 'reminder' ? { totalTimeoutMs: 20_000 } : {}),
     beforeGrant: input.beforeGrant,
+    checkCapabilities: input.checkCapabilities,
     beforeSend: input.beforeSend,
   }, overrides);
 }

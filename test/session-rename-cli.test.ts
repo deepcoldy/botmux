@@ -287,3 +287,33 @@ describe('botmux session rename — IPC and receipt', () => {
     expect(fake.requests).toHaveLength(1);
   });
 });
+
+// Same self-identification contract as rename: only the caller's own session.
+describe('botmux session rotate', () => {
+  it('submits the file content for the calling session, and nothing when another session is named', async () => {
+    const { root, home, dataDir } = makeRoot();
+    const { port, daemon } = await startFakeDaemon();
+    seedSessionAndDaemon(dataDir, port);
+    daemon.setResponse(200, { ok: true, rotationId: 'rot-1', cardMessageId: 'om_card', status: 'pending' });
+    const file = join(root, 'handoff.md');
+    writeFileSync(file, 'next: verify the export job\n');
+    const env = cleanSessionEnv({ HOME: home, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: SID });
+
+    const refused = await runCli(['session', 'rotate', '--handoff-file', file, '--session-id', 'sess-other'], env);
+    expect(refused.status).toBe(2);
+    expect(daemon.requests).toHaveLength(0);
+
+    const result = await runCli(['session', 'rotate', '--handoff-file', file], env);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, rotationId: 'rot-1', status: 'pending' });
+    expect(daemon.requests).toHaveLength(1);
+    expect(daemon.requests[0]).toMatchObject({
+      method: 'POST', url: `/api/sessions/${SID}/rotate`, body: { handoff: 'next: verify the export job' },
+    });
+
+    daemon.setResponse(409, { ok: false, error: 'thread_scope_only' });
+    const failed = await runCli(['session', 'rotate', '--handoff-file', file], env);
+    expect(failed.status).toBe(1);
+    expect(JSON.parse(failed.stderr)).toEqual({ ok: false, error: 'thread_scope_only' });
+  });
+});

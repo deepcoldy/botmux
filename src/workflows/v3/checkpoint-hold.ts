@@ -27,7 +27,7 @@
 
 import { latestAttemptIdFor } from './attempt-numbering.js';
 import { isGoalNode, type V3Dag } from './dag.js';
-import { foldV3Revisions, readVerifiedV3Revision } from './dag-revision.js';
+import { foldV3Revisions, readVerifiedV3Revision, type V3RevisionFileReader } from './dag-revision.js';
 import type { StoredEvent, V3CheckpointReleaseReason } from './event-contract.js';
 import { withJournalMutationSync } from './journal.js';
 import { materialize } from './state.js';
@@ -64,6 +64,7 @@ export function v3CheckpointMarkedSince(
   runDir: string,
   authorizedDag: V3Dag,
   events: readonly StoredEvent[],
+  readFile?: V3RevisionFileReader,
 ): V3CheckpointMarkedSince {
   const cache = new Map<string, number | undefined>();
   let revisions: Array<{ dag: V3Dag; position: number }> | undefined | null;
@@ -75,7 +76,7 @@ export function v3CheckpointMarkedSince(
         if (event.type === 'dagRevised') positions.set(event.revision, index + 1);
       });
       revisions = foldV3Revisions(events).applied.map((record) => ({
-        dag: readVerifiedV3Revision(runDir, record, authorizedDag).dag,
+        dag: readVerifiedV3Revision(runDir, record, authorizedDag, readFile).dag,
         position: positions.get(record.revision) ?? 0,
       }));
     } catch {

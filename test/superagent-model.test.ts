@@ -50,6 +50,7 @@ describe('superagent model & config normalization', () => {
       defaultWorkerChatId: 'oc_workers',
       defaultWorkerAppId: 'cli_worker_a',
       routerPrompt: '优先派发给同仓库子线程',
+      routerPromptMode: 'append',
       maxInlineTickets: 12,
       maxHandbacksPerMessage: 2,
       stickySingleActiveWindowMs: 0,
@@ -60,6 +61,25 @@ describe('superagent model & config normalization', () => {
     });
     expect(normalizeSuperAgentConfig({ enabled: true, routerSessionMode: 'invalid' }).ok).toBe(false);
     expect(normalizeSuperAgentConfig({ enabled: true, routerHomeChatId: 'bad_chat' }).ok).toBe(false);
+  });
+
+  it('routerPromptMode 校验：默认 append，replace 必须配置 routerPrompt，非法值拒绝', () => {
+    const replaced = normalizeSuperAgentConfig({
+      enabled: true,
+      routerPrompt: '  自定义路由提示  ',
+      routerPromptMode: 'replace',
+    });
+    expect(replaced.ok).toBe(true);
+    if (!replaced.ok) return;
+    expect(replaced.value?.routerPrompt).toBe('自定义路由提示');
+    expect(replaced.value?.routerPromptMode).toBe('replace');
+
+    const roundTrip = normalizeSuperAgentConfig(JSON.parse(JSON.stringify(replaced.value)));
+    expect(roundTrip.ok && roundTrip.value?.routerPromptMode).toBe('replace');
+
+    expect(normalizeSuperAgentConfig({ enabled: true, routerPromptMode: 'replace' }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, routerPrompt: '   ', routerPromptMode: 'replace' }).ok).toBe(false);
+    expect(normalizeSuperAgentConfig({ enabled: true, routerPrompt: 'x', routerPromptMode: 'override' }).ok).toBe(false);
   });
 
   it('finalOnlyOriginChats 去重/trim、校验并在 normalize 返回白名单中往返保留', () => {

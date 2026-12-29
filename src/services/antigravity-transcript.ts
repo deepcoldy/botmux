@@ -2885,7 +2885,7 @@ function reconcileLateOneShotScheduleLaunches(
     if (run || next.observedOrphanGenericSteps?.includes(stepIndex)) {
       events.push({
         ...location, uuid: `${location.uuid}:scheduled-created:${taskId}`, timestampMs,
-        kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, logicalStep: stepIndex, ...eventTurn,
+        kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, scheduledOneShot: true, logicalStep: stepIndex, ...eventTurn,
       });
     }
     const nextTimers = (next.oneShotScheduleTimers ?? []).filter(entry => entry.taskId !== taskId);
@@ -4107,6 +4107,7 @@ function foldRecordInner(
           kind: 'scheduled_task_created',
           text: '',
           scheduledTaskId: daemonTaskId,
+          ...(isOneShotSchedule ? { scheduledOneShot: true as const } : {}),
           ...(step !== undefined ? { logicalStep: step } : {}),
           ...eventTurn,
         });
@@ -4539,6 +4540,7 @@ function foldRecordInner(
           kind: 'scheduled_task_retired',
           text: '',
           scheduledTaskId: daemonId,
+          scheduledNaturalFire: true,
         });
       }
       let daemonState = (provenTerminalExit || oneShotFiredWithoutNewTurn)

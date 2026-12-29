@@ -1,4 +1,7 @@
-import type { DurableConfigInspection } from './durable-config-coordinator.js';
+import {
+  DurableConfigReadCapacityError,
+  type DurableConfigInspection,
+} from './durable-config-coordinator.js';
 
 export interface DurableConfigReloadWatcherStatus {
   state: 'starting' | 'in_sync' | 'blocked' | 'error' | 'stopped';
@@ -17,9 +20,14 @@ export interface DurableConfigReloadWatcher {
   terminate(): void;
 }
 
+export interface DurableConfigApplyProof {
+  /** Hash of the exact bytes consumed by the apply, not a later pathname read. */
+  fileSha256: string;
+}
+
 export interface DurableConfigReloadWatcherOptions {
   inspect(): Promise<DurableConfigInspection>;
-  apply(inspection: DurableConfigInspection): Promise<void>;
+  apply(inspection: DurableConfigInspection): Promise<DurableConfigApplyProof>;
   initialApplied?: DurableConfigInspection;
   intervalMs?: number;
   /** A single check (inspect + apply) running longer than this is published as
@@ -109,6 +117,20 @@ export function startDurableConfigReloadWatcher(
   const report = (error: unknown): void => {
     try { options.onError?.(error); } catch { /* observers cannot alter reload */ }
   };
+  const retryCapacity = (error: unknown): boolean => {
+    if (!(error instanceof DurableConfigReadCapacityError)) return false;
+    nextAutomaticCheckAt = 0;
+    if (current.state === 'starting' && options.initialApplied?.status === 'in_sync'
+        && appliedRecordRevision !== undefined && appliedFileSha256 !== undefined) {
+      publish({
+        state: 'in_sync',
+        inspection: options.initialApplied,
+        appliedRecordRevision,
+        appliedFileSha256,
+      });
+    }
+    return true;
+  };
 
   interface Attempt {
     generation: number;
@@ -124,7 +146,8 @@ export function startDurableConfigReloadWatcher(
       attempt.inspecting = options.inspect();
       inspection = await attempt.inspecting;
     } catch (error) {
-      if (superseded()) return;
+      if (superseded() || stopped) return;
+      if (retryCapacity(error)) return;
       nextAutomaticCheckAt = now() + blockedRetryMs;
       const message = errorText(error);
       publish({
@@ -166,7 +189,25 @@ export function startDurableConfigReloadWatcher(
     }
     attempt.phase = 'apply';
     try {
-      await options.apply(inspection);
+      const proof = await options.apply(inspection);
+      if (superseded() || stopped) return;
+      if (typeof proof?.fileSha256 !== 'string'
+          || !/^[0-9a-f]{64}$/.test(proof.fileSha256)
+          || proof.fileSha256 !== inspection.fileSha256) {
+        // Only the bytes actually consumed by apply can prove the in-memory
+        // generation. A later fresh read would still miss an apply→restore ABA.
+        nextAutomaticCheckAt = now() + blockedRetryMs;
+        const proofError = 'durable_config_reload_apply_proof_mismatch';
+        publish({
+          state: 'error',
+          inspection,
+          ...(appliedRecordRevision === undefined ? {} : { appliedRecordRevision }),
+          ...(appliedFileSha256 === undefined ? {} : { appliedFileSha256 }),
+          error: proofError,
+        });
+        report(new Error(proofError));
+        return;
+      }
       appliedRecordRevision = inspection.recordRevision;
       appliedFileSha256 = inspection.fileSha256;
       publish({
@@ -177,6 +218,8 @@ export function startDurableConfigReloadWatcher(
         appliedAt: now(),
       });
     } catch (error) {
+      if (superseded() || stopped) return;
+      if (retryCapacity(error)) return;
       nextAutomaticCheckAt = now() + blockedRetryMs;
       const message = errorText(error);
       publish({

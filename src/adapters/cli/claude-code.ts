@@ -52,6 +52,8 @@ import { discoverClaudeFamilySessions } from '../../services/resumable-session-d
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered } from '../../skills/injection-mode.js';
 import { ensureLeadOnlyPluginDir } from '../../skills/lead-only-guard.js';
+import { ensureBotReadOnlyPluginDir } from '../../skills/bot-read-only-guard.js';
+import { effectiveReadOnlyToolOptions } from '../../core/read-only-tool-options.js';
 import { withSubstituteReadOnlyGuard } from '../../skills/substitute-read-only-guard.js';
 import { ensureClaudeWakeMod } from '../../skills/claude-wake-mod.js';
 import { CLAUDE_NATIVE_WAKE_MARKER, supportsClaudeNativeWakeMod } from '../../services/claude-native-wake.js';
@@ -1504,7 +1506,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation, mcpGatewayActive }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, readOnlyTools, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation, mcpGatewayActive }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1627,13 +1629,24 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // env 仍经进程 env 传递，与旧行为一致。
       }
       const disallowedTools = ['EnterPlanMode', 'ExitPlanMode'];
+      const readOnlyCategories = effectiveReadOnlyToolOptions(readOnlyTools);
+      let botReadOnlyPluginDir: string | undefined;
       if (substituteReadOnly === true) {
+        botReadOnlyPluginDir = ensureBotReadOnlyPluginDir(CLAUDE_PLUGIN_DIR, {
+          sessionId,
+          workspaceCode: readOnlyCategories.workspaceCode,
+          webRead: readOnlyCategories.webRead,
+        });
+        if (!botReadOnlyPluginDir) throw new Error('readonly tool guard plugin is unavailable; refusing to spawn');
         // This is a hard CLI deny list, not prompt guidance. In particular Bash
         // stays denied even when bypassPermissions is used for unattended reads.
         disallowedTools.push(
           'Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit',
           'Agent', 'Task', 'CronCreate', 'CronDelete', 'Workflow',
+          'TaskCreate', 'TaskUpdate', 'TodoWrite', 'Skill', 'BashOutput', 'KillShell',
         );
+        if (!readOnlyCategories.workspaceCode) disallowedTools.push('Read', 'Grep', 'Glob', 'NotebookRead');
+        if (!readOnlyCategories.webRead) disallowedTools.push('WebFetch', 'WebSearch');
       }
       if (process.env[GOAL_ENV.V3_MARKER] === '1') {
         disallowedTools.push('AskUserQuestion');
@@ -1659,6 +1672,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       }
       args.push('--disallowed-tools', disallowedTools.join(','));
       // Enforcement is orthogonal to promptInjection: mount the guard plugin before the early return below.
+      if (botReadOnlyPluginDir) args.push('--plugin-dir', botReadOnlyPluginDir);
       if (leadOnlyPluginDir) args.push('--plugin-dir', leadOnlyPluginDir);
       // A predicted persistent reattach does not consume these args. Keeping the
       // Mod in them lets Zellij's authoritative reattach→fresh fallback launch
@@ -1675,13 +1689,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // that core lacks, and this dir is shared with the Feishu fleet
       // (builtinSkillsOffered). The bot's own skills below are unaffected.
       if (builtinSkillsOffered() && substituteReadOnly !== true) args.push('--plugin-dir', builtinPluginDirForSession(CLAUDE_PLUGIN_DIR));
-      if (skillPluginDir) args.push('--plugin-dir', skillPluginDir);
+      if (skillPluginDir && substituteReadOnly !== true) args.push('--plugin-dir', skillPluginDir);
       // replyDelivery=transcript：系统提示改口为「最终回复由 botmux 自动转发」。v3 workflow
       // 子会话（GOAL_ENV.V3_MARKER）的收口靠 botmux send，强制保持 send 措辞。
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
       const systemPrompt = buildBotmuxSystemPromptText({ locale, botName, botOpenId, larkAppId, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery: effectiveReplyDelivery, solo, leadOnly: leadOnlyActive, cliId: 'claude-code' });
       const substitutePrompt = substituteReadOnly === true ? [
-        'AI 分身只读会话补充规则（覆盖上方任何通用 shell / botmux CLI 指引）：',
+        '只读工具会话补充规则（覆盖上方任何通用 shell / botmux CLI 指引）：',
+        '- 只能使用本次 tools/list 中实际出现的只读工具。宿主 Git、飞书文档、GitHub 与扩展查询分别使用 botmux_git_read、botmux_lark_read、botmux_gh_read、botmux_extension_read；未出现即代表管理员已关闭，不得寻找旁路。',
         '- 读取当前群或话题的真实飞书消息时，使用 MCP 工具 mcp__botmux__botmux_history；定向读取被引用消息、合并转发或附件时使用 mcp__botmux__botmux_quoted；识别群成员与 @ 提及时使用 mcp__botmux__botmux_chat_info。不要传 sessionId/chatId，宿主已锁定当前会话。',
         '- 不要执行 Bash 或任何形式的 botmux history / botmux quoted shell 命令。不要用 Read/Grep/Glob/NotebookRead 读取 ~/.botmux、会话数据库、队列文件或其他 bot 的本地状态；那些文件不是当前群消息来源。',
         '- 需要附件时把 botmux_quoted 的 download 设为 true，只读取结果返回的本会话受控路径。缺用户授权或工具不可用时如实说明限制，不要改用本地文件或其他传输方式绕过。',
@@ -1839,12 +1854,17 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         const searchPath = currentPath ?? pty.claudeJsonlPath;
         if (!searchPath) return false;
         const queued = probeQueuedSubmit(searchPath);
+        const queueDequeueAtMs = probeQueuedSubmit.dequeueAtMs();
         if (queued === 'absorbed') return true;
         // The fan-out reads every recently written transcript, and a queue can
         // hold for many rechecks: past the first few, run it every sixth time.
+        // A dequeue can make the worker consider a definite local rejection, so
+        // never skip the full receipt search while that evidence is present.
         if (queued === 'queued') {
           queuedLooks += 1;
-          if (queuedLooks > 3 && queuedLooks % 6 !== 0) return { submitted: false, maybeQueued: true };
+          if (queuedLooks > 3 && queuedLooks % 6 !== 0 && queueDequeueAtMs === undefined) {
+            return { submitted: false, maybeQueued: true };
+          }
         }
         const matched = findJsonlAcrossProjectsRoot(searchPath, submitFullContent, {
           minMtimeMs: submitSearchMinMtime,
@@ -1855,7 +1875,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
           candidateMatcher: submitPayloadMatches,
         });
         if (matched) return true;
-        return queued === 'queued' ? { submitted: false, maybeQueued: true } : false;
+        if (queued === 'queued' || queueDequeueAtMs !== undefined) {
+          return {
+            submitted: false,
+            ...(queued === 'queued' ? { maybeQueued: true } : {}),
+            ...(queueDequeueAtMs !== undefined ? { queueDequeueAtMs } : {}),
+          };
+        }
+        return false;
       };
       const unconfirmed = () => ({ ...buildResult(false), recheck });
       // Transport delimiters are not user input. Sanitizers can remove the

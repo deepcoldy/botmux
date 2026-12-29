@@ -1631,8 +1631,8 @@ describe('dsh buildArgs (runner model)', () => {
       const args = bridgeAdapter.buildArgs({ sessionId: 's', resume: false });
       const patchIdx = args.indexOf('--bridge-patch');
       expect(patchIdx).toBeGreaterThanOrEqual(0);
-      expect(args[patchIdx + 1]).toContain(join(root, '.botmux', 'dsh-question-bridge'));
-      expect(bridgeAdapter.sandboxReadonlyPaths?.()).toEqual([expect.stringContaining(join(root, '.botmux', 'dsh-question-bridge'))]);
+      expect(args[patchIdx + 1]).toContain(join(realpathSync(root), '.botmux', 'dsh-question-bridge'));
+      expect(bridgeAdapter.sandboxReadonlyPaths?.()).toEqual([expect.stringContaining(join(realpathSync(root), '.botmux', 'dsh-question-bridge'))]);
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;
@@ -1647,7 +1647,7 @@ describe('dsh buildArgs (runner model)', () => {
     try {
       process.env.HOME = root;
       const bridgeAdapter = createDshAdapter('/opt/dsh/bin/dsh');
-      expect(bridgeAdapter.sandboxReadonlyPaths?.()).toEqual([expect.stringContaining(join(root, '.botmux', 'dsh-question-bridge'))]);
+      expect(bridgeAdapter.sandboxReadonlyPaths?.()).toEqual([expect.stringContaining(join(realpathSync(root), '.botmux', 'dsh-question-bridge'))]);
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;

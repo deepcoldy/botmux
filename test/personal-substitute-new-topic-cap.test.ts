@@ -8,6 +8,7 @@ import {
 } from '../src/core/personal-substitute-inbound.js';
 import { composeEffectiveSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import { parseEventMessage } from '../src/im/lark/message-parser.js';
+import { resolveInboundReplySenderIdentity } from '../src/core/reply-target.js';
 import { isTopicHeader, isTopicHeaderError, parseTopicHeader } from '../src/core/topic-header.js';
 import { isLegacyTemplateCommand, parseWorkflowGrillTrigger } from '../src/im/lark/workflow-slash-command.js';
 import { PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH as CAP } from '../src/core/plugins/im-user-bridge/protocol.js';
@@ -72,6 +73,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   groupAutoTitleEligible: () => false,
   isSessionGroup: () => false,
   isKnownPeerBot: () => false,
+  resolveInboundReplySenderIdentity,
   parseBotSteerDirective: () => ({ requested: false }),
   steerDirectiveMentionNames: () => [],
   feishuTemplateRequest: () => undefined,
@@ -101,6 +103,7 @@ const runNewTopic = loadDaemonFunctionUntil('handleNewTopicAdmittedInner', {
   isLegacyTemplateCommand,
   mentionOpeningBotConfig: (config: any) => config,
   prepareSubstituteModeAdmission: async () => undefined,
+  validateBotReadOnlyAdmission: () => undefined,
   isTMatesSelection: () => false,
   executeNewTopicSlash: async () => false,
   evaluateBotTalk: () => ({ allowed: true }),

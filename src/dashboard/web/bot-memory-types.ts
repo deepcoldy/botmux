@@ -5,6 +5,20 @@ export type BotMemoryScheduleMode = 'daily' | 'weekly' | 'interval';
 export type BotMemoryApprovalMode = 'manual' | 'auto';
 export type BotMemoryProposalStatus = 'pending' | 'applied' | 'rejected' | 'conflict';
 
+export interface MemorySuppression {
+  title: string;
+  matches: Array<{ rejectionId: string; rejectionTitle: string }>;
+}
+export interface MemoryRejection {
+  id: string;
+  category: string;
+  title: string;
+  summary: string;
+  body: string;
+  createdAt: string;
+  sourceSessions: string[];
+}
+
 export interface BotMemoryAutoCompileConfig {
   enabled: boolean;
   /** 调度模式：按天 / 按周 / 按间隔；缺省时旧状态兼容为 'interval' */
@@ -37,6 +51,8 @@ export interface BotMemoryProposalChange {
 }
 
 export interface BotMemoryProposal {
+  suppressed?: MemorySuppression[];
+  submittedChoices?: Array<'write' | 'skip' | 'never'>;
   id: string;
   nonce: string;
   wikiRoot: string;
@@ -103,6 +119,11 @@ export interface BotMemoryCompilerStatus {
 }
 
 export interface BotMemoryOverview {
+  rejections: MemoryRejection[];
+  lastSuppressed: MemorySuppression[];
+  extractionRules: string;
+  extractionRulesCustomized: boolean;
+  fixedExtractionRules: string;
   compiler?: BotMemoryCompilerStatus;
   ok: true;
   enabled: boolean;                // source !== 'none' && wikiValid
@@ -208,6 +229,8 @@ export type CompileBotMemoryResponse =
 
 // PUT /settings 请求体
 export interface UpdateBotMemorySettingsRequest {
+  extractionRules?: string | null;
+  removeRejectionId?: string;
   autoCompile?: {
     enabled: boolean;
     scheduleMode?: BotMemoryScheduleMode;
@@ -272,6 +295,13 @@ const errors = new Set([
   'lint_failed',
   'configuration_changed',
   'owner_required',
+  'bot_owner_required',
+  'proposal_choices_conflict',
+  'rejection_check_failed',
+  'invalid_proposal_choices',
+  'empty_extraction_rules',
+  'extraction_rules_too_long',
+  'invalid_rejection_id',
   'feature_unavailable',
   'control_csrf_invalid',
   'invalid_path',

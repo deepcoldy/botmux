@@ -6,7 +6,6 @@ import {
   orphanTmuxReaperEnabled,
   reaperCandidateSocketNames,
   parseLsofSocketBindings,
-  argvCarriesBotmuxSession,
   classifyReaperOwnerProbeError,
   defaultSocketPath,
   type SocketBinding,
@@ -26,7 +25,7 @@ const SOCK_UID_NEG1 = defaultSocketPath(process.env, -1, undefined);
 const tmuxServer = (pid: number, ppid = 1, extra = ''): ProcSnapshot => ({
   pid,
   ppid,
-  cmd: `tmux new-session -d -P -F #{pid} #{session_id} -s bmx-deadbeef -x 160 -y 50${extra} -- /bin/zsh`,
+  cmd: `tmux new-session -d -P -F #{pid} #{session_id} #{session_created} #{pane_id} #{pane_pid} -s bmx-deadbeef -x 160 -y 50${extra} -- /bin/zsh`,
 });
 
 /** Default seam tail: the signal "succeeds" and the server is instantly gone,
@@ -563,18 +562,6 @@ describe('orphan tmux reaper helpers', () => {
     expect(orphanTmuxReaperEnabled('tmux', false)).toBe(false); // default OFF — the whole point
     expect(orphanTmuxReaperEnabled('pty', true)).toBe(false);
     expect(orphanTmuxReaperEnabled('herdr', true)).toBe(false);
-  });
-
-  it('argvCarriesBotmuxSession matches botmux session names on any socket', () => {
-    // The fingerprint is argv-only and socket-agnostic: -L placement must not
-    // affect whether a displaced server is recognized.
-    expect(argvCarriesBotmuxSession('tmux -L botmux new-session -d -s bmx-1a2b3c4d -x 160')).toBe(true);
-    expect(argvCarriesBotmuxSession('tmux new-session -d -s bmx-1a2b3c4d -x 160')).toBe(true);
-    expect(argvCarriesBotmuxSession('tmux new-session -s bmx-diag-1a2b3c4d')).toBe(true);
-    expect(argvCarriesBotmuxSession('tmux new-session -d -s bmx-reap-bootstrap-4321')).toBe(true);
-    expect(argvCarriesBotmuxSession('tmux new-session -s work')).toBe(false);
-    expect(argvCarriesBotmuxSession('tmux new-session -s bmx-short')).toBe(false);
-    expect(argvCarriesBotmuxSession('grep -s bmx-1a2b3c4d')).toBe(false); // no new-session
   });
 
   it('reaperCandidateSocketNames merges recorded, default, and preferred sockets', () => {

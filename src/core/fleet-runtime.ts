@@ -8,7 +8,7 @@
 import { delimiter, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
-import { existsSync, readFileSync, openSync, mkdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, openSync, closeSync, mkdirSync, statSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import {
   managedToolDirs,
@@ -461,18 +461,24 @@ export function liveSupervisorTarget(
   return inspection.status === 'exact' ? inspection.attestation : undefined;
 }
 
-function attestedSupervisorAlive(
+function inspectAttestedSupervisor(
   target: FleetProcessAttestation,
   runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
-): boolean {
-  const inspection = inspectFleetProcess(
+): FleetProcessInspection {
+  return inspectFleetProcess(
     target.pid,
     target.processStart,
     target.pidNamespace,
     commandLine => commandLine === target.commandLine,
     runtime,
   );
-  return inspection.status === 'exact';
+}
+
+function attestedSupervisorAlive(
+  target: FleetProcessAttestation,
+  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+): boolean {
+  return inspectAttestedSupervisor(target, runtime).status === 'exact';
 }
 
 /**
@@ -495,6 +501,11 @@ export interface StartFleetResult {
   action: 'started' | 'already-running';
   supervisorPid: number;
   botCount: number;
+  /** Resolves when a newly spawned supervisor emits `spawn`; rejects with its
+   * asynchronous `error` (ENOENT/EACCES/...). Lifecycle callers must await this
+   * before reporting a new supervisor as started. Absent for already-running
+   * results and minimal test doubles without ChildProcess event methods. */
+  spawnSettled?: Promise<void>;
 }
 
 /**
@@ -525,33 +536,141 @@ export interface StartFleetOptions {
   loginShellPathProbe?: () => string | undefined;
 }
 
-export function startFleetViaSupervisor(options: StartFleetOptions = {}): StartFleetResult {
-  const bots = resolveFleetBots();
-  const existing = liveSupervisorPid();
+export interface StartFleetDeps {
+  configDir?: string;
+  logDir?: string;
+  resolveBots?: () => FleetBotSpec[];
+  liveSupervisorPid?: () => number | undefined;
+  resolveEntrySpawn?: typeof resolveEntrySpawn;
+  resolveDaemonEnv?: (envOptions: StartFleetOptions) => NodeJS.ProcessEnv;
+  openFd?: (path: string, flags: string, mode: number) => number;
+  closeFd?: (fd: number) => void;
+  spawnProcess?: (
+    command: string,
+    args: readonly string[],
+    options: { cwd: string; detached: boolean; stdio: ['ignore', number, number]; env: NodeJS.ProcessEnv },
+  ) => {
+    pid?: number;
+    unref: () => void;
+    once?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+    off?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+  };
+}
+
+function closeLogFd(fd: number | undefined, closeFd: (fd: number) => void): void {
+  if (fd === undefined) return;
+  try { closeFd(fd); } catch { /* best-effort parent FD cleanup */ }
+}
+
+export function startFleetViaSupervisor(
+  options: StartFleetOptions = {},
+  deps?: StartFleetDeps,
+): StartFleetResult {
+  const bots = deps?.resolveBots ? deps.resolveBots() : resolveFleetBots();
+  const existing = deps?.liveSupervisorPid ? deps.liveSupervisorPid() : liveSupervisorPid();
   if (existing !== undefined) {
     return { action: 'already-running', supervisorPid: existing, botCount: bots.length };
   }
-  if (!existsSync(CONFIG_DIR)) mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
-  mkdirSync(LOG_DIR, { recursive: true, mode: 0o700 });
-  const out = openSync(join(LOG_DIR, 'supervisor-out.log'), 'a');
-  const err = openSync(join(LOG_DIR, 'supervisor-err.log'), 'a');
-  const { command, args } = resolveEntrySpawn('supervisor', fleetDistDir());
+  const configDir = deps?.configDir ?? CONFIG_DIR;
+  const logDir = deps?.logDir ?? LOG_DIR;
+  const entrySpawn = deps?.resolveEntrySpawn ?? resolveEntrySpawn;
+  const { command, args } = entrySpawn('supervisor', fleetDistDir());
   const nodeArgs = args.length > 0 && args[0].startsWith('__') ? [] : ['--enable-source-maps'];
   const envOptions: StartFleetOptions = options.loginShellPath === undefined && options.probeLoginShellPath === undefined
     ? { ...options, probeLoginShellPath: true }
     : options;
-  const child = spawn(command, [...nodeArgs, ...args], {
-    cwd: CONFIG_DIR,
-    detached: true,
-    stdio: ['ignore', out, err],
-    env: resolveFleetDaemonEnv(process.env, readFleetDaemonEnvFile(), envOptions),
-  });
-  child.unref();
-  return { action: 'started', supervisorPid: child.pid ?? 0, botCount: bots.length };
+  const env = deps?.resolveDaemonEnv
+    ? deps.resolveDaemonEnv(envOptions)
+    : resolveFleetDaemonEnv(process.env, readFleetDaemonEnvFile(), envOptions);
+
+  if (!existsSync(configDir)) mkdirSync(configDir, { recursive: true, mode: 0o700 });
+  mkdirSync(logDir, { recursive: true, mode: 0o700 });
+
+  const openFd = deps?.openFd ?? ((path: string, flags: string, mode: number) => openSync(path, flags, mode));
+  const closeFd = deps?.closeFd ?? closeSync;
+  const spawnProcess = deps?.spawnProcess ?? spawn;
+
+  let out: number | undefined;
+  let err: number | undefined;
+  try {
+    out = openFd(join(logDir, 'supervisor-out.log'), 'a', 0o600);
+    err = openFd(join(logDir, 'supervisor-err.log'), 'a', 0o600);
+    const child = spawnProcess(command, [...nodeArgs, ...args], {
+      cwd: configDir,
+      detached: true,
+      stdio: ['ignore', out, err],
+      env,
+    });
+    if (typeof child.once === 'function' && typeof child.off === 'function') {
+      const listen = child.once.bind(child);
+      const remove = child.off.bind(child);
+      let unrefCalled = false;
+      const unrefChild = () => {
+        if (unrefCalled) return;
+        unrefCalled = true;
+        child.unref();
+      };
+      const spawnSettled = new Promise<void>((resolve, reject) => {
+        const onSpawn = () => {
+          remove('error', onError);
+          unrefChild();
+          resolve();
+        };
+        const onError = (error: unknown) => {
+          remove('spawn', onSpawn);
+          unrefChild();
+          reject(error);
+        };
+        listen('error', onError);
+        listen('spawn', onSpawn);
+      });
+      // Keep the synchronous legacy API from causing an unhandled rejection when
+      // a minimal direct caller ignores the settlement. All lifecycle CLI callers
+      // explicitly await the original promise and still receive the rejection.
+      void spawnSettled.catch(() => {});
+      return {
+        action: 'started',
+        supervisorPid: child.pid ?? 0,
+        botCount: bots.length,
+        spawnSettled,
+      };
+    }
+    // Minimal test doubles without ChildProcess events retain the legacy shape.
+    child.unref();
+    return { action: 'started', supervisorPid: child.pid ?? 0, botCount: bots.length };
+  } finally {
+    closeLogFd(out, closeFd);
+    if (err !== out) closeLogFd(err, closeFd);
+  }
 }
 
 const STOP_POLL_INTERVAL_MS = 100;
 const DEFAULT_STOP_TIMEOUT_MS = 15_000;
+const SIGKILL_SETTLE_TIMEOUT_MS = 2_000;
+const SIGKILL_POLL_INTERVAL_MS = 50;
+const DEFAULT_WAIT_ONLINE_TIMEOUT_MS = 30_000;
+const DEFAULT_START_BOT_TIMEOUT_MS = 30_000;
+const DEFAULT_STOP_BOT_TIMEOUT_MS = 15_000;
+
+/**
+ * Normalize a caller-supplied timeout budget in milliseconds.
+ * Finite values are clamped to >= 0 (preserving 0 for non-blocking checks);
+ * non-finite values (`NaN`, `Infinity`, `-Infinity`, `undefined`) fall back to
+ * `fallbackMs` so polling loops never hang forever or skip graceful shutdown.
+ */
+function normalizeTimeoutMs(value: number | undefined, fallbackMs: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.max(0, value);
+  }
+  return Number.isFinite(fallbackMs) ? Math.max(0, fallbackMs) : 0;
+}
+
+/** Monotonic millisecond clock immune to wall-clock adjustments (NTP/sleep). */
+function monotonicNowMs(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Number(process.hrtime.bigint()) / 1e6;
+}
 
 /**
  * How long a stop waits for the supervisor while a WeCom gateway is live: the
@@ -579,11 +698,12 @@ export const WECOM_FLEET_EXIT_WAIT_MS =
  * Feishu-only fleet) it is exactly the caller's `requestedMs`.
  */
 export function fleetStopWaitMs(requestedMs: number, state: FleetState | null): number {
+  const normalizedRequestedMs = normalizeTimeoutMs(requestedMs, 0);
   const liveGateway = (state?.procs ?? []).some(p =>
     isWecomFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
   const legacyDingtalk = (state?.procs ?? []).some(p =>
     isLegacyDingtalkFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
-  return Math.max(requestedMs, liveGateway ? WECOM_FLEET_EXIT_WAIT_MS : 0,
+  return Math.max(normalizedRequestedMs, liveGateway ? WECOM_FLEET_EXIT_WAIT_MS : 0,
     legacyDingtalk ? LEGACY_DINGTALK_GATEWAY_KILL_TIMEOUT_MS + FLEET_SUCCESSOR_SETTLE_MS + FLEET_DAEMON_EXIT_SLACK_MS : 0);
 }
 
@@ -592,13 +712,27 @@ export interface StopFleetResult {
   supervisorPid: number;
 }
 
+export interface StopFleetDeps {
+  statePath?: string;
+  identityRuntime?: FleetProcessIdentityRuntime;
+  liveTarget?: () => FleetProcessAttestation | undefined;
+  readState?: (statePath: string) => FleetState | null;
+  signalProcess?: (target: FleetProcessAttestation, signal: NodeJS.Signals) => boolean;
+  inspectSupervisor?: (target: FleetProcessAttestation) => FleetProcessInspection;
+  nowMs?: () => number;
+  sleepMs?: (ms: number) => void;
+  sigkillSettleTimeoutMs?: number;
+  sigkillPollIntervalMs?: number;
+}
+
 /**
  * Stop the whole fleet by signaling the live supervisor and waiting for it to
  * exit (replaces `pm2 stop` + God teardown). SIGTERM triggers the supervisor's
  * own `stopAll()` — graceful SIGTERM→kill_timeout→SIGKILL of every daemon, plus
  * finalizing fleet-state (procs → stopped, supervisorPid → 0). We poll the pid
  * with kill-0 until it's gone; on timeout we escalate to SIGKILL of the
- * supervisor itself (its children still received SIGTERM and self-reap).
+ * supervisor itself (its children still received SIGTERM and self-reap) and
+ * wait a bounded settle window for kernel termination before reporting timeout.
  *
  * The wait is `timeoutMs`, lengthened only while fleet-state shows a live WeCom
  * gateway (see fleetStopWaitMs).
@@ -606,22 +740,74 @@ export interface StopFleetResult {
  * NOTE: caller must hold the fleet-mutation lock (single stop/start/restart at
  * a time), same contract as startFleetViaSupervisor.
  */
-export function stopFleet(timeoutMs = DEFAULT_STOP_TIMEOUT_MS): StopFleetResult {
-  const target = liveSupervisorTarget();
+export function stopFleet(
+  timeoutMs = DEFAULT_STOP_TIMEOUT_MS,
+  deps?: StopFleetDeps,
+): StopFleetResult {
+  const statePath = deps?.statePath ?? fleetStatePath();
+  const identityRuntime = deps?.identityRuntime ?? fleetProcessIdentityRuntime;
+  const target = deps?.liveTarget
+    ? deps.liveTarget()
+    : liveSupervisorTarget(statePath, identityRuntime);
   if (!target) return { action: 'not-running', supervisorPid: 0 };
   const pid = target.pid;
-  const waitMs = fleetStopWaitMs(timeoutMs, readFleetState(fleetStatePath()));
-  if (!signalAttestedFleetProcess(target, 'SIGTERM')) return { action: 'not-running', supervisorPid: pid };
-  const deadline = Date.now() + Math.max(0, waitMs);
-  while (Date.now() < deadline) {
-    if (!attestedSupervisorAlive(target)) return { action: 'stopped', supervisorPid: pid };
-    sleepSyncMs(STOP_POLL_INTERVAL_MS);
+  const requestedWaitMs = normalizeTimeoutMs(timeoutMs, DEFAULT_STOP_TIMEOUT_MS);
+  const state = deps?.readState ? deps.readState(statePath) : readFleetState(statePath);
+  const waitMs = fleetStopWaitMs(requestedWaitMs, state);
+  const signalProcess = deps?.signalProcess
+    ?? ((t: FleetProcessAttestation, sig: NodeJS.Signals) => signalAttestedFleetProcess(t, sig, identityRuntime));
+  const inspectSupervisor = deps?.inspectSupervisor
+    ?? ((t: FleetProcessAttestation) => inspectAttestedSupervisor(t, identityRuntime));
+  const now = deps?.nowMs ?? monotonicNowMs;
+  const sleep = deps?.sleepMs ?? sleepSyncMs;
+
+  let sigtermDelivered = signalProcess(target, 'SIGTERM');
+  if (!sigtermDelivered && inspectSupervisor(target).status === 'stale') {
+    return { action: 'not-running', supervisorPid: pid };
   }
-  if (!attestedSupervisorAlive(target)) return { action: 'stopped', supervisorPid: pid };
-  // Supervisor outlasted its graceful window — hard-kill it. Its daemon children
-  // already got SIGTERM from stopAll() and will exit on their own.
-  signalAttestedFleetProcess(target, 'SIGKILL');
-  return attestedSupervisorAlive(target) ? { action: 'timeout', supervisorPid: pid } : { action: 'stopped', supervisorPid: pid };
+  const deadline = now() + waitMs;
+  while (now() < deadline) {
+    // A false signal result can be a transient attestation read failure rather
+    // than ESRCH. Retry while the exact generation remains observable; repeated
+    // SIGTERM is idempotent, and never misreport that race as a dead fleet.
+    if (!sigtermDelivered) sigtermDelivered = signalProcess(target, 'SIGTERM');
+    if (inspectSupervisor(target).status === 'stale') {
+      return { action: sigtermDelivered ? 'stopped' : 'not-running', supervisorPid: pid };
+    }
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) break;
+    sleep(Math.min(STOP_POLL_INTERVAL_MS, remainingMs));
+  }
+  if (!sigtermDelivered) {
+    // No graceful stop was initiated, so do not hard-kill the supervisor and
+    // strand children that never received their own SIGTERM / kill budget.
+    return inspectSupervisor(target).status === 'stale'
+      ? { action: 'not-running', supervisorPid: pid }
+      : { action: 'timeout', supervisorPid: pid };
+  }
+  if (inspectSupervisor(target).status === 'stale') {
+    return { action: 'stopped', supervisorPid: pid };
+  }
+
+  // Supervisor outlasted its graceful window — hard-kill it and allow a bounded
+  // settle window for asynchronous OS termination before reporting timeout. Its
+  // daemon children already got SIGTERM from stopAll() and will exit on their own.
+  // A false SIGKILL result is not proof of death: attestation reads can fail too.
+  signalProcess(target, 'SIGKILL');
+  const settleTimeoutMs = normalizeTimeoutMs(deps?.sigkillSettleTimeoutMs, SIGKILL_SETTLE_TIMEOUT_MS);
+  const settlePollMs = Math.max(1, normalizeTimeoutMs(deps?.sigkillPollIntervalMs, SIGKILL_POLL_INTERVAL_MS));
+  const killDeadline = now() + settleTimeoutMs;
+  for (;;) {
+    // `unverifiable` is not `stale`: keep polling until identity reads recover
+    // or the finite budget expires. Only stale/ESRCH proves this generation died.
+    if (inspectSupervisor(target).status === 'stale') return { action: 'stopped', supervisorPid: pid };
+    const remainingMs = killDeadline - now();
+    if (remainingMs <= 0) break;
+    sleep(Math.min(settlePollMs, remainingMs));
+  }
+  return inspectSupervisor(target).status === 'stale'
+    ? { action: 'stopped', supervisorPid: pid }
+    : { action: 'timeout', supervisorPid: pid };
 }
 
 export interface RestartFleetResult {
@@ -638,23 +824,54 @@ export interface RestartFleetOptions extends StartFleetOptions {
   timeoutMs?: number;
 }
 
-export function restartFleet(options: RestartFleetOptions = {}): RestartFleetResult {
-  const stop = stopFleet(options.timeoutMs);
+export interface RestartFleetDeps {
+  commandPath?: string;
+  stopFleet?: (timeoutMs?: number) => StopFleetResult;
+  clearPendingCommands?: (commandPath: string) => number;
+  startFleet?: (options: StartFleetOptions) => StartFleetResult;
+  resolveBots?: () => FleetBotSpec[];
+}
+
+export function restartFleet(
+  options: RestartFleetOptions = {},
+  deps?: RestartFleetDeps,
+): RestartFleetResult {
+  const stop = deps?.stopFleet ? deps.stopFleet(options.timeoutMs) : stopFleet(options.timeoutMs);
+  // If the previous supervisor survived SIGKILL, refuse to clear pending
+  // commands or call startFleetViaSupervisor() (which would probe login-shell
+  // PATH, open log FDs, or report a misleading already-running for a dying PID).
+  if (stop.action === 'timeout') {
+    const bots = deps?.resolveBots ? deps.resolveBots() : resolveFleetBots();
+    return {
+      stop,
+      start: {
+        action: 'already-running',
+        supervisorPid: stop.supervisorPid,
+        botCount: bots.length,
+      },
+    };
+  }
   // Explicit fleet-wide restart supersedes any stale pre-restart single-bot
   // commands (e.g. a stop-bot persisted while the fleet was previously down)
   // before spawning the fresh supervisor. Any stop-bot arriving AFTER the spawn
   // (during the new supervisor's pre-claim bootstrap window) stays durable.
-  if (stop.action !== 'timeout') {
-    clearPendingBotCommands(fleetCommandPath());
+  const commandPath = deps?.commandPath ?? fleetCommandPath();
+  if (deps?.clearPendingCommands) {
+    deps.clearPendingCommands(commandPath);
+  } else {
+    clearPendingBotCommands(commandPath);
   }
-  const start = startFleetViaSupervisor({
+  const startOptions: StartFleetOptions = {
     refreshPersistedEnv: options.refreshPersistedEnv,
     readFailureFallback: options.readFailureFallback,
     defaultDashboardHost: options.defaultDashboardHost,
     loginShellPath: options.loginShellPath,
     probeLoginShellPath: options.probeLoginShellPath,
     loginShellPathProbe: options.loginShellPathProbe,
-  });
+  };
+  const start = deps?.startFleet
+    ? deps.startFleet(startOptions)
+    : startFleetViaSupervisor(startOptions);
   return { stop, start };
 }
 
@@ -834,10 +1051,24 @@ export function formatSupervisorStatusHeader(status: Pick<FleetStatus, 'supervis
   return 'supervisor 未在运行（下方为上次记录的状态）';
 }
 
+let sleepSyncBuffer: Int32Array | null | undefined;
+
+function getSleepSyncBuffer(): Int32Array | null {
+  if (sleepSyncBuffer !== undefined) return sleepSyncBuffer;
+  try {
+    sleepSyncBuffer = new Int32Array(new SharedArrayBuffer(4));
+  } catch {
+    sleepSyncBuffer = null;
+  }
+  return sleepSyncBuffer;
+}
+
 /** Block for `ms` without a busy-spin (one-shot CLI; stalling its loop is fine). */
 function sleepSyncMs(ms: number): void {
-  if (ms <= 0) return;
-  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* SAB unavailable → no-op */ }
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  const buf = getSleepSyncBuffer();
+  if (!buf) return;
+  try { Atomics.wait(buf, 0, 0, ms); } catch { /* Atomics.wait unavailable → no-op */ }
 }
 
 export interface WaitFleetOnlineResult {
@@ -846,6 +1077,12 @@ export interface WaitFleetOnlineResult {
   expected: number;
   /** Names not online+alive at timeout (empty when healthy). */
   pending: string[];
+}
+
+export interface WaitFleetOnlineDeps {
+  readStatus?: (statePath: string) => FleetStatus;
+  nowMs?: () => number;
+  sleepMs?: (ms: number) => void;
 }
 
 function matchesFleetMember(
@@ -868,14 +1105,19 @@ function matchesFleetMember(
  */
 export function waitFleetOnline(
   expectedMembers: readonly (string | FleetBotSpec)[],
-  timeoutMs = 30_000,
+  timeoutMs = DEFAULT_WAIT_ONLINE_TIMEOUT_MS,
   statePath: string = fleetStatePath(),
+  deps?: WaitFleetOnlineDeps,
 ): WaitFleetOnlineResult {
   const expected = expectedMembers.length;
   if (expected === 0) return { healthy: true, online: 0, expected: 0, pending: [] };
-  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const effectiveTimeoutMs = normalizeTimeoutMs(timeoutMs, DEFAULT_WAIT_ONLINE_TIMEOUT_MS);
+  const readStatus = deps?.readStatus ?? readFleetStatus;
+  const now = deps?.nowMs ?? monotonicNowMs;
+  const sleep = deps?.sleepMs ?? sleepSyncMs;
+  const deadline = now() + effectiveTimeoutMs;
   for (;;) {
-    const status = readFleetStatus(statePath);
+    const status = readStatus(statePath);
     // Member rows are a projection owned by the supervisor. Never accept old
     // rows merely because their numeric PIDs happen to exist: until the exact
     // supervisor generation is attested, none of its projection proves that the
@@ -885,8 +1127,9 @@ export function waitFleetOnline(
       || !status.rows.some(row => matchesFleetMember(member, row) && row.status === 'online' && row.alive))
       .map(member => typeof member === 'string' ? member : member.name);
     if (pending.length === 0) return { healthy: true, online: expected, expected, pending: [] };
-    if (Date.now() >= deadline) return { healthy: false, online: expected - pending.length, expected, pending };
-    sleepSyncMs(250);
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) return { healthy: false, online: expected - pending.length, expected, pending };
+    sleep(Math.min(250, remainingMs));
   }
 }
 
@@ -941,6 +1184,28 @@ export type StopBotSupervisorResult =
   | { ok: true; state: 'stopped' | 'already-stopped'; name: string }
   | { ok: false; reason: 'not_found' | 'fleet_down' | 'timeout'; message: string; name?: string };
 
+export interface BotSupervisorControlDeps {
+  statePath?: string;
+  commandPath?: string;
+  identityRuntime?: FleetProcessIdentityRuntime;
+  resolveBot?: (appId: string, options?: { includeDisabled?: boolean }) => FleetBotSpec | null;
+  liveTarget?: () => FleetProcessAttestation | undefined;
+  readStatusSnapshot?: () => ReturnType<typeof readFleetStatusSnapshot>;
+  readState?: (statePath: string) => FleetState | null;
+  signalProcess?: (target: FleetProcessAttestation, signal: NodeJS.Signals) => boolean;
+  nowMs?: () => number;
+  sleepMs?: (ms: number) => void;
+}
+
+function isSnapshotBotAtRest(
+  snapshot: ReturnType<typeof readFleetStatusSnapshot>,
+  spec: FleetBotSpec,
+): boolean {
+  if (snapshot.kind !== 'ready' || !snapshot.status.supervisorAlive) return false;
+  const rows = snapshot.status.rows.filter((r) => matchesFleetMember(spec, r));
+  return rows.every((r) => (r.status === 'stopped' || r.status === 'errored') && !r.alive);
+}
+
 /**
  * Ask the LIVE supervisor to bring one bot online (the `botmux start-bot` core).
  * The supervisor owns every daemon child, so we enqueue a start-bot command,
@@ -956,29 +1221,46 @@ export function startBotViaSupervisor(
   appId: string,
   idFactory: () => string,
   nowIso: () => string,
-  timeoutMs = 30_000,
-  options: { requireFreshIncarnation?: boolean } = {},
+  timeoutMs = DEFAULT_START_BOT_TIMEOUT_MS,
+  options: { requireFreshIncarnation?: boolean; deps?: BotSupervisorControlDeps } = {},
 ): StartBotSupervisorResult {
-  const spec = resolveFleetBotByAppId(appId);
+  const deps = options.deps;
+  const statePath = deps?.statePath ?? fleetStatePath();
+  const commandPath = deps?.commandPath ?? fleetCommandPath();
+  const identityRuntime = deps?.identityRuntime ?? fleetProcessIdentityRuntime;
+  const spec = deps?.resolveBot ? deps.resolveBot(appId) : resolveFleetBotByAppId(appId);
   if (!spec) return { ok: false, reason: 'not_found', message: `appId ${appId} 不在 bots.json 中` };
-  const supervisorTarget = liveSupervisorTarget();
+  const supervisorTarget = deps?.liveTarget
+    ? deps.liveTarget()
+    : liveSupervisorTarget(statePath, identityRuntime);
   if (!supervisorTarget) {
     return { ok: false, reason: 'fleet_down', message: 'daemon 未在运行，请先 botmux start', name: spec.name };
   }
-  // Already online+alive? No-op.
-  const existing = readFleetStatus().rows.find((r) => matchesFleetMember(spec, r) && r.status === 'online' && r.alive);
-  if (existing && existing.status === 'online' && existing.alive) {
+  const readStatusSnapshot = deps?.readStatusSnapshot
+    ?? (() => readFleetStatusSnapshot(statePath, identityRuntime));
+  const readState = deps?.readState ?? readFleetState;
+  const signalProcess = deps?.signalProcess
+    ?? ((t: FleetProcessAttestation, sig: NodeJS.Signals) => signalAttestedFleetProcess(t, sig, identityRuntime));
+  const now = deps?.nowMs ?? monotonicNowMs;
+  const sleep = deps?.sleepMs ?? sleepSyncMs;
+
+  // Already online+alive under an attested live supervisor? No-op.
+  const initialSnapshot = readStatusSnapshot();
+  const existing = initialSnapshot.kind === 'ready' && initialSnapshot.status.supervisorAlive
+    ? initialSnapshot.status.rows.find((r) => matchesFleetMember(spec, r) && r.status === 'online' && r.alive)
+    : undefined;
+  if (existing) {
     return { ok: true, state: 'already-online', name: existing.name };
   }
   const commandId = idFactory();
   const previousGenerations = options.requireFreshIncarnation
     ? new Map(
-      (readFleetState(fleetStatePath())?.procs ?? [])
+      (readState(statePath)?.procs ?? [])
         .filter(row => matchesFleetMember(spec, row))
         .map(row => [row.name, row.generation] as const),
     )
     : new Map();
-  enqueueFleetCommand(fleetCommandPath(), {
+  enqueueFleetCommand(commandPath, {
     id: commandId,
     op: 'start-bot',
     name: spec.name,
@@ -987,18 +1269,22 @@ export function startBotViaSupervisor(
     at: nowIso(),
     ...(options.requireFreshIncarnation ? { startCommandId: commandId } : {}),
   });
-  if (!signalAttestedFleetProcess(supervisorTarget, 'SIGHUP')) {
+  if (!signalProcess(supervisorTarget, 'SIGHUP')) {
+    withdrawFleetCommand(commandPath, commandId);
     return { ok: false, reason: 'fleet_down', message: 'supervisor 已不在运行', name: spec.name };
   }
   // The supervisor may retain a pre-rename handle. Wait for the stable app
   // identity instead of timing out after a successful, deduplicated start.
-  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const effectiveTimeoutMs = normalizeTimeoutMs(timeoutMs, DEFAULT_START_BOT_TIMEOUT_MS);
+  const deadline = now() + effectiveTimeoutMs;
   for (;;) {
-    const status = readFleetStatus();
-    const online = status.supervisorAlive && status.rows.find(r => matchesFleetMember(spec, r) && r.status === 'online' && r.alive);
+    const snapshot = readStatusSnapshot();
+    const online = snapshot.kind === 'ready' && snapshot.status.supervisorAlive
+      ? snapshot.status.rows.find(r => matchesFleetMember(spec, r) && r.status === 'online' && r.alive)
+      : undefined;
     if (online) {
       if (!options.requireFreshIncarnation) return { ok: true, state: 'started', name: online.name };
-      const recorded = readFleetState(fleetStatePath())?.procs
+      const recorded = readState(statePath)?.procs
         .find(row => row.name === online.name && row.pid === online.pid);
       if (recorded && recorded.generation > (previousGenerations.get(recorded.name) ?? 0)
         && recorded.startCommandId === commandId) {
@@ -1011,8 +1297,9 @@ export function startBotViaSupervisor(
         };
       }
     }
-    if (Date.now() >= deadline) return { ok: false, reason: 'timeout', message: `${spec.name} 未在超时时间内上线`, name: spec.name };
-    sleepSyncMs(250);
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) return { ok: false, reason: 'timeout', message: `${spec.name} 未在超时时间内上线`, name: spec.name };
+    sleep(Math.min(250, remainingMs));
   }
 }
 
@@ -1026,53 +1313,66 @@ export function stopBotViaSupervisor(
   appId: string,
   idFactory: () => string,
   nowIso: () => string,
-  timeoutMs = 15_000,
+  timeoutMs = DEFAULT_STOP_BOT_TIMEOUT_MS,
+  deps?: BotSupervisorControlDeps,
 ): StopBotSupervisorResult {
-  const spec = resolveFleetBotByAppId(appId, { includeDisabled: true });
+  const statePath = deps?.statePath ?? fleetStatePath();
+  const commandPath = deps?.commandPath ?? fleetCommandPath();
+  const identityRuntime = deps?.identityRuntime ?? fleetProcessIdentityRuntime;
+  const spec = deps?.resolveBot
+    ? deps.resolveBot(appId, { includeDisabled: true })
+    : resolveFleetBotByAppId(appId, { includeDisabled: true });
   if (!spec) return { ok: false, reason: 'not_found', message: `appId ${appId} 不在 bots.json 中` };
   const makeCommand = (): FleetCommand => ({
     id: idFactory(), op: 'stop-bot', name: spec.name, appId: spec.appId, botIndex: spec.botIndex, at: nowIso(),
   });
-  let supervisorTarget = liveSupervisorTarget();
+  const getLiveTarget = () => (deps?.liveTarget
+    ? deps.liveTarget()
+    : liveSupervisorTarget(statePath, identityRuntime));
+  const readStatusSnapshot = deps?.readStatusSnapshot
+    ?? (() => readFleetStatusSnapshot(statePath, identityRuntime));
+  const signalProcess = deps?.signalProcess
+    ?? ((t: FleetProcessAttestation, sig: NodeJS.Signals) => signalAttestedFleetProcess(t, sig, identityRuntime));
+  const now = deps?.nowMs ?? monotonicNowMs;
+  const sleep = deps?.sleepMs ?? sleepSyncMs;
+
+  let supervisorTarget = getLiveTarget();
   if (!supervisorTarget) {
     // Dekker store-load barrier against a slow-bootstrapping supervisor (#5004):
     // persist the durable stop-bot intent BEFORE re-checking fleet-state. Either
     // the bootstrapping supervisor reads this command after its ownership claim
     // (and skips spawning the bot), or our re-check observes its claim and
     // proceeds to signal SIGHUP.
-    enqueueFleetCommand(fleetCommandPath(), makeCommand());
-    supervisorTarget = liveSupervisorTarget();
+    enqueueFleetCommand(commandPath, makeCommand());
+    supervisorTarget = getLiveTarget();
     if (!supervisorTarget) {
       return { ok: false, reason: 'fleet_down', message: 'daemon 未在运行', name: spec.name };
     }
   } else {
-    const existing = readFleetStatus().rows.filter((r) => matchesFleetMember(spec, r));
-    // Short-circuit as already-stopped ONLY when the bot is genuinely at rest with
-    // no supervisor-side work pending: absent, 'stopped' (pid 0), or 'errored'
-    // (parked, no restart timer). A 'launching' bot is mid-crash-backoff — the
-    // supervisor still holds a pending restart timer that WILL respawn it, so it is
-    // NOT stopped; reporting 'already-stopped' here would be a lie and the bot
-    // reappears ~200ms later. 'online' (with or without a live pid) likewise needs
-    // the supervisor to act. In all those cases we must enqueue + SIGHUP so the
-    // supervisor's stopOneBot cancels the timer and marks it stopped authoritatively.
-    const atRest = existing.every(r => r.status === 'stopped' || r.status === 'errored');
-    if (atRest) {
+    // Short-circuit as already-stopped ONLY when fleet-state is readable, the
+    // supervisor is attested alive, and every matching row is genuinely at rest
+    // with no live process: absent, 'stopped' (pid 0/dead), or 'errored' (parked,
+    // no restart timer). A transient missing/unreadable snapshot or unverified
+    // supervisor must never trip `[].every(...) === true` into a false stop.
+    if (isSnapshotBotAtRest(readStatusSnapshot(), spec)) {
       return { ok: true, state: 'already-stopped', name: spec.name };
     }
-    enqueueFleetCommand(fleetCommandPath(), makeCommand());
+    enqueueFleetCommand(commandPath, makeCommand());
   }
-  if (!signalAttestedFleetProcess(supervisorTarget, 'SIGHUP')) {
+  if (!signalProcess(supervisorTarget, 'SIGHUP')) {
     return { ok: false, reason: 'fleet_down', message: 'supervisor 已不在运行', name: spec.name };
   }
-  // Poll until the bot has actually come to rest (stopped/errored/absent), or
-  // timeout. 'launching' and 'online' both mean the supervisor is still working
-  // (or the restart timer hasn't been cancelled yet), so keep waiting.
-  const deadline = Date.now() + Math.max(0, timeoutMs);
+  // Poll until a valid live-supervisor snapshot confirms the bot has actually
+  // come to rest (stopped/errored and not alive), or timeout.
+  const effectiveTimeoutMs = normalizeTimeoutMs(timeoutMs, DEFAULT_STOP_BOT_TIMEOUT_MS);
+  const deadline = now() + effectiveTimeoutMs;
   for (;;) {
-    const rows = readFleetStatus().rows.filter((r) => matchesFleetMember(spec, r));
-    if (rows.every(r => r.status === 'stopped' || r.status === 'errored')) return { ok: true, state: 'stopped', name: spec.name };
-    if (Date.now() >= deadline) return { ok: false, reason: 'timeout', message: `${spec.name} 未在超时时间内停止`, name: spec.name };
-    sleepSyncMs(150);
+    if (isSnapshotBotAtRest(readStatusSnapshot(), spec)) {
+      return { ok: true, state: 'stopped', name: spec.name };
+    }
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) return { ok: false, reason: 'timeout', message: `${spec.name} 未在超时时间内停止`, name: spec.name };
+    sleep(Math.min(150, remainingMs));
   }
 }
 

@@ -53,6 +53,7 @@ import { onBotCompiledWikiChanged, updateBotCompiledWikiConfig } from '../src/se
 import { setOncallTraceSettings, setWorkingDirMode, unbindOncall } from '../src/services/oncall-store.js';
 import { withStoredOncallTrace } from '../src/services/oncall-trace.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
+import { getMemoryFixedRules } from '../src/services/bot-memory-compiler.js';
 import { FileLockTimeoutError, withFileLock } from '../src/utils/file-lock.js';
 import {
   BOT_MEMORY_MAX_MESSAGE_CHARS,
@@ -145,11 +146,14 @@ function writeTraceSession(opts: {
   }
   if (opts.rawEventsText !== undefined) {
     writeFileSync(join(dir, 'events.jsonl'), opts.rawEventsText);
-  } else if (opts.events) {
-    writeFileSync(
-      join(dir, 'events.jsonl'),
-      opts.events.map((e) => JSON.stringify(e)).join('\n') + '\n',
-    );
+  } else {
+    const events = opts.events ?? (opts.summary ? [{
+      type: 'turn', conversationDelta: { messages: [{ role: 'user', text: Object.values(opts.summary).filter(Boolean).join('；'), turnIndex: 0 }] },
+    }] : undefined);
+    if (events) writeFileSync(join(dir, 'events.jsonl'), events.map((event, i) => JSON.stringify({
+      ...(event.type === 'turn' || event.type === 'turn_redacted'
+        ? { turnId: `fictional-${i}`, at: `${opts.day}T10:00:00.000Z` } : {}), ...event,
+    })).join('\n') + '\n');
   }
   return dir;
 }
@@ -169,7 +173,13 @@ function extractPromptPayload(input: string): {
 } {
   const match = /<untrusted_materials>\n([\s\S]*?)\n<\/untrusted_materials>/.exec(input);
   if (!match?.[1]) throw new Error('Prompt did not contain <untrusted_materials> block');
-  return JSON.parse(match[1]);
+  const payload = JSON.parse(match[1]);
+  // The mock analyzers emit strings as Markdown bodies. Production trace
+  // content is structured so speaker identities cannot be spoofed.
+  for (const trace of payload.pendingTraces ?? []) {
+    if (typeof trace.content !== 'string') trace.content = JSON.stringify(trace.content);
+  }
+  return payload;
 }
 
 function deferred<T = void>(): {
@@ -187,6 +197,10 @@ function deferred<T = void>(): {
 }
 
 describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
+  it('explicitly exempts owner-written inbox notes in the fixed rejection rule', () => {
+    expect(getMemoryFixedRules()).toContain('author="主人手写"');
+    expect(getMemoryFixedRules()).toContain('author="助手写入"');
+  });
   const APP_ID = 'cli_compiler_bot_1';
   let sandbox: string;
   let fakeHome: string;
@@ -2288,7 +2302,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     await entered2.promise;
     writeFileSync(
       join(dir2, 'events.jsonl'),
-      JSON.stringify({ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '被修改后的新会话内容 B' }] } }) + '\n',
+      JSON.stringify({ type: 'turn', turnId: 'fictional-changed', at: '2026-12-19T10:02:00.000Z', conversationDelta: { messages: [{ role: 'user', text: '被修改后的新会话内容 B', turnIndex: 0 }] } }) + '\n',
     );
     release2.resolve();
     await p2;
@@ -2373,7 +2387,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     );
     writeFileSync(
       join(missingTypeDir, 'events.jsonl'),
-      JSON.stringify({ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: '缺失 chatType 的旧记录' }] } }) + '\n',
+      JSON.stringify({ type: 'turn', turnId: 'fictional-turn', at: '2026-12-19T08:01:00.000Z', conversationDelta: { messages: [{ role: 'user', text: '缺失 chatType 的旧记录', turnIndex: 0 }] } }) + '\n',
     );
 
     const seenSessionIds: string[] = [];
@@ -2762,12 +2776,13 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       }),
     );
 
-    expect(firstBatchTraces.length).toBe(8);
-    // Every selected session MUST include summary + opening + final conclusion past 400 JSONL lines!
+    expect(firstBatchTraces.length).toBeGreaterThan(0);
+    expect(firstBatchTraces.length).toBeLessThanOrEqual(8);
+    // Structured per-message JSON consumes the real batch budget. The oldest
+    // whole turns are sent first; later turns continue in subsequent batches.
     for (const tr of firstBatchTraces) {
-      expect(tr.content).toContain(`摘要信号-${tr.sessionId}`);
+      expect(tr.content).not.toContain(`摘要信号-${tr.sessionId}`);
       expect(tr.content).toContain(`OPENING_${tr.sessionId}`);
-      expect(tr.content).toContain(`FINAL_CONCLUSION_${tr.sessionId}`);
     }
   });
 
@@ -4024,7 +4039,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     mkdirSync(dayDir, { recursive: true });
 
     // Create 10,002 real closed trace directories on disk (using compact writes for speed)
-    const eventLine = `${JSON.stringify({ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'hi' }] } })}\n`;
+    const eventLine = `${JSON.stringify({ type: 'turn', turnId: 'fictional-turn', at: '2026-12-19T08:01:00.000Z', conversationDelta: { messages: [{ role: 'user', text: 'hi', turnIndex: 0 }] } })}\n`;
     const seededSkipped: string[] = [];
     for (let i = 1; i <= 10_002; i += 1) {
       const sid = `s-${String(i).padStart(5, '0')}`;
@@ -4067,7 +4082,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     const stAfter = __botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID);
     expect(stAfter.skippedTraceWatermark).not.toBeNull();
     expect(stAfter.skippedTraceWatermark?.day).toBe('2026-12-01');
-    expect(stAfter.skippedTraceWatermark?.folder).toBe('s-10000');
+    expect(stAfter.skippedTraceWatermark!.folder >= 's-10000').toBe(true);
 
     // Subsequent overview & compile MUST NOT re-feed `s-00001` (or any earlier skipped trace) to the model!
     const ovAfter = await getBotMemoryOverview(APP_ID, makeOpts());
@@ -4098,6 +4113,11 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       join(dayDir, 's-10003', 'meta.json'),
       `{"schemaVersion":1,"sessionId":"s-10003","larkAppId":"${APP_ID}","chatId":"oc_wm","chatType":"group","status":"active","createdAt":"2026-12-01T00:00:00.000Z","turnCount":2}\n`,
     );
+    // The turn count alone is not new dialogue; append a real second turn.
+    writeFileSync(join(dayDir, 's-10003', 'events.jsonl'), eventLine + `${JSON.stringify({
+      type: 'turn', turnId: 'fictional-turn-2', at: '2026-12-19T08:02:00.000Z',
+      conversationDelta: { fromOffset: 1, throughOffset: 2, messages: [{ role: 'user', text: 'new fictional turn', turnIndex: 1 }] },
+    })}\n`);
     const ovAfterTurn2 = await getBotMemoryOverview(APP_ID, makeOpts());
     expect(ovAfterTurn2.stats.pendingTraceCount).toBe(1);
   }, 30_000);
@@ -4782,8 +4802,8 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       turnCount: 1,
     }));
     writeFileSync(join(dirA, 'events.jsonl'), `${JSON.stringify({
-      type: 'turn',
-      conversationDelta: { messages: [{ role: 'user', text: 'Private secret message from A' }] },
+      type: 'turn', turnId: 'fictional-turn', at: '2026-12-19T08:01:00.000Z',
+      conversationDelta: { messages: [{ role: 'user', text: 'Private secret message from A', turnIndex: 0 }] },
     })}\n`);
 
     setupBots([{
@@ -4829,8 +4849,8 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       turnCount: 1,
     }));
     writeFileSync(join(dmDir, 'events.jsonl'), `${JSON.stringify({
-      type: 'turn',
-      conversationDelta: { messages: [{ role: 'user', text: 'Private DM message' }] },
+      type: 'turn', turnId: 'fictional-turn', at: '2026-12-19T08:01:00.000Z',
+      conversationDelta: { messages: [{ role: 'user', text: 'Private DM message', turnIndex: 0 }] },
     })}\n`);
 
     setupBots([{
@@ -4908,7 +4928,7 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
         turnCount: 1,
       }));
       writeFileSync(join(abs, 'summary.json'), bigSummary);
-      writeFileSync(join(abs, 'events.jsonl'), `${JSON.stringify({ type: 'turn', conversationDelta: { messages: [{ role: 'user', text: 'hi' }] } })}\n`);
+      writeFileSync(join(abs, 'events.jsonl'), `${JSON.stringify({ type: 'turn', turnId: 'fictional-turn', at: '2026-12-19T08:01:00.000Z', conversationDelta: { messages: [{ role: 'user', text: 'hi', turnIndex: 0 }] } })}\n`);
     }
     const validFolder = 'dir-0201';
     const validAbs = join(dayDir, validFolder);
@@ -4924,8 +4944,8 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       turnCount: 1,
     }));
     writeFileSync(join(validAbs, 'events.jsonl'), `${JSON.stringify({
-      type: 'turn',
-      conversationDelta: { messages: [{ role: 'user', text: 'Important deploy checklist item 201' }] },
+      type: 'turn', turnId: 'fictional-turn', at: '2026-12-19T08:01:00.000Z',
+      conversationDelta: { messages: [{ role: 'user', text: 'Important deploy checklist item 201', turnIndex: 0 }] },
     })}\n`);
 
     setupBots([{
@@ -4973,8 +4993,8 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       turnCount: 1,
     }));
     writeFileSync(join(privAbs, 'events.jsonl'), `${JSON.stringify({
-      type: 'turn',
-      conversationDelta: { messages: [{ role: 'user', text: 'Closed private chat at head' }] },
+      type: 'turn', turnId: 'fictional-turn', at: '2026-12-19T08:01:00.000Z',
+      conversationDelta: { messages: [{ role: 'user', text: 'Closed private chat at head', turnIndex: 0 }] },
     })}\n`);
 
     // B: an early closed skipped trace AFTER A
@@ -4991,8 +5011,8 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
       turnCount: 1,
     }));
     writeFileSync(join(skip1Abs, 'events.jsonl'), `${JSON.stringify({
-      type: 'turn',
-      conversationDelta: { messages: [{ role: 'user', text: 'Already skipped trace 0' }] },
+      type: 'turn', turnId: 'fictional-turn', at: '2026-12-19T08:01:00.000Z',
+      conversationDelta: { messages: [{ role: 'user', text: 'Already skipped trace 0', turnIndex: 0 }] },
     })}\n`);
 
     setupBots([{

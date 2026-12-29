@@ -303,6 +303,8 @@ export async function checkOncallImprovementCredential(bot: BotConfig, owner: st
 type RuntimeDeps = {
   bot: () => BotConfig; botOpenId?: () => string | undefined; owner: () => string | undefined; groups: () => string[];
   sessions: typeof listSessionsStrict; now: () => number; credential: typeof checkOncallImprovementCredential;
+  /** Snapshot of current live daemon TraeX attestations for this collection run. */
+  traeHomes?: () => ReadonlyMap<string, string>;
   diagnostics?: typeof oncallAuthorizationDiagnostics;
   exchangeCallback?: typeof handleCallbackUrlDetailed;
   collect: typeof collectImprovementEvidence; analyzer: typeof analyzerFor;
@@ -945,6 +947,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
           if (expansion) prepareImprovementTargets(targets, settings.analyzer.kind);
           const { evidence, coverage } = await deps.collect({ appId, botOpenId: deps.botOpenId?.(), owner, from: window.startAt,
             to: end, groups: deps.groups(), sessions: deps.sessions(), expansion,
+            ...(deps.traeHomes ? { traeHomes: deps.traeHomes() } : {}),
             read: check.read, ...(check.readChats ? { readChats: check.readChats } : {}),
             ...(check.readFallback ? { readFallback: check.readFallback } : {}), protection, signal,
             traceBot: settings.analyzer.kind === 'bot-cli' ? current.bot : undefined,
@@ -1388,7 +1391,7 @@ export function createOncallImprovementRuntime(appId: string, dataDir: string, d
 const runtimes = new Map<string, ReturnType<typeof createOncallImprovementRuntime>>();
 export function getOncallImprovementRuntime(appId: string) { return runtimes.get(appId); }
 
-export function startOncallImprovement(appId: string, dataDir: string) {
+export function startOncallImprovement(appId: string, dataDir: string, traeHomes?: () => ReadonlyMap<string, string>) {
   if (!eligible(getBot(appId).config)) {
     const options = { appId, dataDir, store: new ImprovementStore(dataDir, appId),
       current: () => false, allowedSkills: () => new Set<string>() };
@@ -1409,6 +1412,7 @@ export function startOncallImprovement(appId: string, dataDir: string) {
     bot: () => getBot(appId).config, botOpenId: () => getBotOpenId(appId), owner: () => getStrictOwnerOpenId(appId),
     groups: () => listOncallChats(appId).map(chat => chat.chatId),
     sessions: listSessionsStrict, now: Date.now, credential: checkOncallImprovementCredential,
+    ...(traeHomes ? { traeHomes } : {}),
     collect: collectImprovementEvidence, analyzer: analyzerFor,
     refreshCard: (proposal, current) => updateMessage(appId, proposal.notification.messageId!,
       card(proposal),

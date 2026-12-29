@@ -34,6 +34,8 @@
 - `maxInlineTickets`：注入 Router 上下文的活跃工单上限（1–50，默认 12）
 - `maxHandbacksPerMessage`：单条消息最大 Handback 次数（1–5，默认 2）
 - `stickySingleActiveWindowMs`：可选单活跃工单粘性直通窗口毫秒数（默认 0 关闭）
+- `routerPrompt`：追加或替换内置路由提示（最多 4000 字符）
+- `routerPromptMode`：`append`（默认，追加为「用户附加路由规则」）或 `replace`（用 `routerPrompt` 替换内置静态路由提示；动态工单表、默认承载群与 finalOnly 提醒仍保留，replace 时必须配置 `routerPrompt`）
 
 ## 3. 核心模块与持久状态
 

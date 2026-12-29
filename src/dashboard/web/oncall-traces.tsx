@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { confirm } from './confirm-modal.js';
 import { fetchGroupsNamesSnapshot } from './groups-api.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
@@ -11,13 +11,20 @@ import type { BotDefaultsRow } from './bot-defaults.js';
 import { useOncallWrite } from './oncall-request.js';
 import { DropdownField } from './field-controls.js';
 import { OncallSheet } from './oncall-workbench.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { formatBytes } from './update-action.js';
 
 type Settings = NonNullable<BotDefaultsRow['defaultOncall']>;
 type Props = { bot: BotDefaultsRow };
 const DEFAULT_TRACE_GROUP_NAME_REGEX = 'oncall|p0|p1|告警|报警|值班|故障|应急|incident';
 const TRACE_SCOPE_VALUES: readonly TraceScope[] = ['oncall_only', 'group_regex', 'all_chats'];
+export const MAX_TRACE_MARKDOWN_CHARS = 64_000;
+export const MAX_SIGNAL_TEXT_CHARS = 64_000;
+export const MAX_TRACE_ROWS = 2_000;
+export const TRACE_READ_TIMEOUT_MS = 15_000;
+const MAX_ECMA_DATE_MS = 8_640_000_000_000_000;
+const ALLOWED_PAGE_SIZES = [10, 20, 50] as const;
+type TracePageSize = (typeof ALLOWED_PAGE_SIZES)[number];
 
 // The server also checks regex safety. Never run the pattern against group names here.
 function validGroupRegex(pattern: string): boolean {
@@ -128,37 +135,327 @@ const TRACE_ERROR_KEY: Record<TraceError, string> = { owner: 'ocTrace.owner', un
 const EMPTY_KEY = { empty: 'ocTrace.empty', off: 'ocTrace.off' } as const;
 const EMPTY_HINT_KEY = { empty: 'ocTrace.emptyHint', off: 'ocTrace.offHint' } as const;
 
-function useTraceRead<T>({ bot }: Props, active: boolean, query = '') {
-  const [data, setData] = useState<T>();
-  const [error, setError] = useState<'' | TraceError>('');
-  const [revision, setRevision] = useState(0);
-  const url = endpoint(bot) + query;
-  const dir = bot.defaultOncall?.traceDir?.trim();
-  useEffect(() => {
-    setData(undefined);
-    setError('');
-    if (!active || !dir) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    void fetch(url, { signal }).then(async res => {
-      if (!res.ok) {
-        if (!signal.aborted) setError(res.status === 401 || res.status === 403 ? 'owner' : 'unavailable');
-        return;
-      }
-      const value = await res.json();
-      if (!signal.aborted) setData(value);
-    }).catch(() => { if (!signal.aborted) setError('unavailable'); });
-    return () => controller.abort();
-  }, [active, url, dir, revision]);
-  return { data, error, refresh: () => setRevision(r => r + 1) };
+type TraceReadState<T> = {
+  key: string;
+  data: T | undefined;
+  error: '' | TraceError;
+};
+
+export function selectKeyedReadState<T>(
+  state: TraceReadState<T>,
+  requestKey: string,
+): { data: T | undefined; error: '' | TraceError } {
+  if (!requestKey || state.key !== requestKey) return { data: undefined, error: '' };
+  return { data: state.data, error: state.error };
 }
 
-type PromptSnapshot = {
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isCompleteTracePrompts(value: unknown): value is TracePrompts {
+  if (!isPlainRecord(value)) return false;
+  return tracePromptKeys.every(key => typeof value[key] === 'string');
+}
+
+export function normalizeTraceRow(raw: unknown): TraceRow | null {
+  if (!isPlainRecord(raw)) return null;
+  const sessionId = typeof raw.sessionId === 'string' ? raw.sessionId : '';
+  const chatId = typeof raw.chatId === 'string' ? raw.chatId : '';
+  if (!sessionId || !chatId) return null;
+  const chatType = raw.chatType === 'group' || raw.chatType === 'p2p' ? raw.chatType : undefined;
+  const traceMode = raw.traceMode === 'oncall' || raw.traceMode === 'general' || raw.traceMode === 'unknown'
+    ? raw.traceMode : undefined;
+  const status = raw.status === 'active' || raw.status === 'closed' || raw.status === 'unknown'
+    ? raw.status : undefined;
+  const skills = Array.isArray(raw.skills)
+    ? raw.skills.filter((s): s is string => typeof s === 'string' && s.length > 0).slice(0, 128)
+    : undefined;
+  const turnCount = typeof raw.turnCount === 'number' && Number.isFinite(raw.turnCount) && raw.turnCount >= 0
+    ? Math.floor(raw.turnCount) : 0;
+  const bytes = typeof raw.bytes === 'number' && Number.isFinite(raw.bytes) && raw.bytes >= 0
+    ? raw.bytes : undefined;
+  return {
+    sessionId,
+    chatId,
+    ...(chatType ? { chatType } : {}),
+    chatName: typeof raw.chatName === 'string' ? raw.chatName : chatId,
+    ...(traceMode ? { traceMode } : {}),
+    ...(status ? { status } : {}),
+    ...(skills?.length ? { skills } : {}),
+    ...(typeof raw.topic === 'string' ? { topic: raw.topic } : {}),
+    ...(typeof raw.signal === 'string' ? { signal: raw.signal } : {}),
+    ...(typeof raw.problem === 'string' ? { problem: raw.problem } : {}),
+    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : '',
+    // Keep the old truthy protection semantics: malformed flags such as 1/"true"
+    // must stay restricted instead of failing open to an unprotected row.
+    restricted: Boolean(raw.restricted),
+    turnCount,
+    ...(bytes !== undefined ? { bytes } : {}),
+  };
+}
+
+export function normalizeTraceList(raw: unknown, maxRows = MAX_TRACE_ROWS): TraceList | null {
+  if (!isPlainRecord(raw) || !Array.isArray(raw.rows)) return null;
+  const cap = Number.isFinite(maxRows) && maxRows > 0 ? Math.floor(maxRows) : MAX_TRACE_ROWS;
+  const rows: TraceRow[] = [];
+  let truncated = false;
+  let dropped = 0;
+  for (const item of raw.rows) {
+    const normalized = normalizeTraceRow(item);
+    if (!normalized) {
+      dropped += 1;
+      continue;
+    }
+    if (rows.length >= cap) {
+      truncated = true;
+      break;
+    }
+    rows.push(normalized);
+  }
+  // A payload with no usable row is a failed read, not a normal empty archive.
+  if (rows.length === 0 && dropped > 0) return null;
+  const bytes = typeof raw.bytes === 'number' && Number.isFinite(raw.bytes) && raw.bytes >= 0 ? raw.bytes : 0;
+  return {
+    rows,
+    partial: raw.partial === true || truncated || dropped > 0,
+    bytes,
+    sizePartial: raw.sizePartial === true,
+  };
+}
+
+function normalizeSkillEntries(raw: unknown): TraceDetail['skills'] {
+  if (!Array.isArray(raw)) return [];
+  const out: TraceDetail['skills'] = [];
+  for (const item of raw.slice(0, 500)) {
+    if (!isPlainRecord(item) || typeof item.name !== 'string' || !item.name) continue;
+    out.push({
+      name: item.name,
+      ...(typeof item.hash === 'string' && item.hash ? { hash: item.hash } : {}),
+    });
+  }
+  return out;
+}
+
+export function normalizeTraceDetail(raw: unknown): TraceDetail | null {
+  if (!isPlainRecord(raw)) return null;
+  const row = normalizeTraceRow(raw.row);
+  if (!row) return null;
+  const repos: TraceDetail['repos'] = [];
+  if (Array.isArray(raw.repos)) {
+    for (const item of raw.repos.slice(0, 64)) {
+      if (!isPlainRecord(item) || typeof item.root !== 'string') continue;
+      repos.push({
+        root: item.root,
+        ...(typeof item.remote === 'string' ? { remote: item.remote } : {}),
+        ...(typeof item.branch === 'string' ? { branch: item.branch } : {}),
+        ...(typeof item.head === 'string' ? { head: item.head } : {}),
+        ...(typeof item.dirty === 'boolean' ? { dirty: item.dirty } : {}),
+      });
+    }
+  }
+  let origin: TraceDetail['origin'];
+  if (Array.isArray(raw.origin)) {
+    const validSignals: NonNullable<TraceDetail['origin']> = [];
+    for (const item of raw.origin.slice(0, 64)) {
+      if (!isPlainRecord(item)) continue;
+      const kind = (typeof item.kind === 'string' ? item.kind : 'trigger') as NonNullable<TraceDetail['origin']>[number]['kind'];
+      const messageId = typeof item.messageId === 'string' ? item.messageId : '';
+      const time = typeof item.time === 'string'
+        ? item.time
+        : typeof item.time === 'number' && Number.isFinite(item.time) ? String(item.time) : undefined;
+      const attachments = Array.isArray(item.attachments)
+        ? item.attachments.filter((a): a is string => typeof a === 'string').slice(0, 64)
+        : undefined;
+      validSignals.push({
+        kind,
+        messageId,
+        ...(typeof item.type === 'string' ? { type: item.type } : {}),
+        ...(time !== undefined ? { time } : {}),
+        ...(typeof item.text === 'string' ? { text: item.text } : {}),
+        ...(item.truncated === true ? { truncated: true } : {}),
+        ...(attachments?.length ? { attachments } : {}),
+      });
+    }
+    if (validSignals.length) origin = validSignals;
+  }
+  let summary: TraceDetail['summary'];
+  if (isPlainRecord(raw.summary)) {
+    const nextSummary: NonNullable<TraceDetail['summary']> = {};
+    for (const key of ['signal', 'finding', 'problem', 'notes', 'quote'] as const) {
+      if (typeof raw.summary[key] === 'string' && raw.summary[key]) nextSummary[key] = raw.summary[key];
+    }
+    if (Object.keys(nextSummary).length > 0) summary = nextSummary;
+  }
+  return {
+    row,
+    ...(origin ? { origin } : {}),
+    ...(summary ? { summary } : {}),
+    closedAt: typeof raw.closedAt === 'string' ? raw.closedAt : null,
+    cli: typeof raw.cli === 'string' ? raw.cli : '',
+    ...(typeof raw.model === 'string' ? { model: raw.model } : {}),
+    ...(typeof raw.workingDir === 'string' ? { workingDir: raw.workingDir } : {}),
+    path: typeof raw.path === 'string' ? raw.path : '',
+    ...(typeof raw.snapshotAt === 'string' ? { snapshotAt: raw.snapshotAt } : {}),
+    repos,
+    skills: normalizeSkillEntries(raw.skills),
+    userSkills: normalizeSkillEntries(raw.userSkills),
+    partial: raw.partial === true,
+  };
+}
+
+export type PromptSnapshot = {
   prompts: TracePrompts;
   defaults: TracePrompts;
   revision: string;
   command: string;
 };
+
+export function normalizePromptSnapshot(raw: unknown): PromptSnapshot | null {
+  if (!isPlainRecord(raw)) return null;
+  if (!isCompleteTracePrompts(raw.prompts) || !isCompleteTracePrompts(raw.defaults)) return null;
+  if (typeof raw.revision !== 'string' || !raw.revision.trim()) return null;
+  const prompts = {} as TracePrompts;
+  const defaults = {} as TracePrompts;
+  for (const key of tracePromptKeys) {
+    prompts[key] = raw.prompts[key];
+    defaults[key] = raw.defaults[key];
+  }
+  return {
+    prompts,
+    defaults,
+    revision: raw.revision,
+    command: typeof raw.command === 'string' ? raw.command : '',
+  };
+}
+
+export function mergePromptSaveResponse(prev: PromptSnapshot, body: unknown): PromptSnapshot | null {
+  if (!isPlainRecord(body) || body.ok !== true) return null;
+  if (typeof body.revision !== 'string' || !body.revision.trim()) return null;
+  if (!isCompleteTracePrompts(body.prompts)) return null;
+  const prompts = {} as TracePrompts;
+  for (const key of tracePromptKeys) prompts[key] = body.prompts[key];
+  const rawDefaults = body.defaults;
+  const defaults = isCompleteTracePrompts(rawDefaults)
+    ? Object.fromEntries(tracePromptKeys.map(key => [key, rawDefaults[key]])) as TracePrompts
+    : prev.defaults;
+  const command = typeof body.command === 'string' ? body.command : prev.command;
+  return { prompts, defaults, revision: body.revision, command };
+}
+
+export function normalizePageSize(value: unknown): TracePageSize {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (n === 10 || n === 20 || n === 50) return n;
+  return 20;
+}
+
+export function clampPagination(totalItems: number, page: number, pageSize: number): {
+  pageSize: TracePageSize;
+  totalPages: number;
+  safePage: number;
+  startIndex: number;
+  endIndex: number;
+} {
+  const safeTotal = Number.isFinite(totalItems) && totalItems > 0 ? Math.floor(totalItems) : 0;
+  const safePageSize = normalizePageSize(pageSize);
+  const totalPages = Math.max(1, Math.ceil(safeTotal / safePageSize));
+  const numericPage = Number.isFinite(page) ? Math.floor(page) : 1;
+  const safePage = Math.min(totalPages, Math.max(1, numericPage));
+  const startIndex = (safePage - 1) * safePageSize;
+  const endIndex = Math.min(startIndex + safePageSize, safeTotal);
+  return { pageSize: safePageSize, totalPages, safePage, startIndex, endIndex };
+}
+
+export function resolveAdjacentTrace(
+  readable: readonly TraceRow[],
+  index: number,
+  offset: number,
+): TraceRow | undefined {
+  if (!Array.isArray(readable) || !Number.isInteger(index) || !Number.isInteger(offset)) return undefined;
+  if (index < 0 || index >= readable.length) return undefined;
+  const nextIndex = index + offset;
+  if (nextIndex < 0 || nextIndex >= readable.length) return undefined;
+  const candidate = readable[nextIndex];
+  return candidate && !candidate.restricted ? candidate : undefined;
+}
+
+function useTraceRead<T>(
+  { bot }: Props,
+  active: boolean,
+  query = '',
+  normalize?: (raw: unknown) => T | null,
+  timeoutMs = TRACE_READ_TIMEOUT_MS,
+) {
+  const [state, setState] = useState<TraceReadState<T>>({ key: '', data: undefined, error: '' });
+  const [revision, setRevision] = useState(0);
+  const url = endpoint(bot) + query;
+  const dir = bot.defaultOncall?.traceDir?.trim() ?? '';
+  const requestKey = active && dir ? `${url}|${dir}` : '';
+  const normalizeRef = useRef(normalize);
+  normalizeRef.current = normalize;
+
+  useEffect(() => {
+    if (!requestKey) {
+      setState({ key: '', data: undefined, error: '' });
+      return;
+    }
+    setState(prev => (
+      prev.key === requestKey
+        ? { key: requestKey, data: prev.data, error: '' }
+        : { key: requestKey, data: undefined, error: '' }
+    ));
+    let disposed = false;
+    let timedOut = false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const fail = (nextError: TraceError) => {
+      if (disposed) return;
+      setState(prev => ({
+        key: requestKey,
+        data: prev.key === requestKey ? prev.data : undefined,
+        error: nextError,
+      }));
+    };
+    const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
+      ? setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        fail('unavailable');
+      }, timeoutMs)
+      : undefined;
+
+    void fetch(url, { signal }).then(async res => {
+      if (disposed || timedOut || signal.aborted) return;
+      if (!res.ok) {
+        fail(res.status === 401 || res.status === 403 ? 'owner' : 'unavailable');
+        return;
+      }
+      const raw = await res.json();
+      if (disposed || timedOut || signal.aborted) return;
+      const normalizer = normalizeRef.current;
+      const value = normalizer ? normalizer(raw) : (raw as T);
+      if (value === null) {
+        fail('unavailable');
+        return;
+      }
+      setState({ key: requestKey, data: value, error: '' });
+    }).catch(() => {
+      if (!disposed && (!signal.aborted || timedOut)) fail('unavailable');
+    }).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+
+    return () => {
+      disposed = true;
+      if (timer !== undefined) clearTimeout(timer);
+      controller.abort();
+    };
+  }, [requestKey, url, revision, timeoutMs]);
+
+  const selected = selectKeyedReadState(state, requestKey);
+  const refresh = useCallback(() => setRevision(r => r + 1), []);
+  return { data: selected.data, error: selected.error, refresh };
+}
 
 function TracePromptEditor(props: Props & { initial: PromptSnapshot; reload(): void }) {
   const tr = useT();
@@ -169,6 +466,17 @@ function TracePromptEditor(props: Props & { initial: PromptSnapshot; reload(): v
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [conflict, setConflict] = useState(false);
+  const saveGenRef = useRef(0);
+  const savePendingRef = useRef(false);
+  useEffect(() => {
+    saveGenRef.current += 1;
+    savePendingRef.current = false;
+    setBusy(false);
+    return () => {
+      saveGenRef.current += 1;
+      savePendingRef.current = false;
+    };
+  }, [props.bot.larkAppId]);
   const changed = tracePromptKeys.some(key => draft[key].trim() !== saved.prompts[key]);
   const invalid = (key: TracePromptKey) => !draft[key].trim() || draft[key].length > tracePromptLimit;
   function edit(value: string) {
@@ -176,23 +484,35 @@ function TracePromptEditor(props: Props & { initial: PromptSnapshot; reload(): v
     if (!conflict) setNotice('');
   }
   async function save() {
-    if (busy || !changed || conflict || tracePromptKeys.some(invalid)) return;
+    if (busy || savePendingRef.current || !changed || conflict || tracePromptKeys.some(invalid)) return;
+    const generation = saveGenRef.current;
+    savePendingRef.current = true;
     setBusy(true);
     setNotice('');
     try {
       const { ok, body } = await write('PUT', endpoint(props.bot), { prompts: draft, revision: saved.revision });
+      if (saveGenRef.current !== generation) return;
       if (body?.error === 'configuration_changed') {
         setConflict(true);
         setNotice('ocTrace.prompts.conflict');
-      } else if (!ok || !body?.ok || !body.prompts || !body.revision) {
-        setNotice(body?.error === 'owner_required' ? 'ocTrace.owner' : 'ocTrace.saveError');
       } else {
-        setSaved(body);
-        setDraft(body.prompts);
-        setNotice('ocTrace.prompts.saved');
+        const merged = ok ? mergePromptSaveResponse(saved, body) : null;
+        if (!merged) {
+          setNotice(body?.error === 'owner_required' ? 'ocTrace.owner' : 'ocTrace.saveError');
+        } else {
+          setSaved(merged);
+          setDraft(merged.prompts);
+          setNotice('ocTrace.prompts.saved');
+        }
       }
-    } catch { setNotice('ocTrace.saveError'); }
-    finally { setBusy(false); }
+    } catch {
+      if (saveGenRef.current === generation) setNotice('ocTrace.saveError');
+    } finally {
+      if (saveGenRef.current === generation) {
+        savePendingRef.current = false;
+        setBusy(false);
+      }
+    }
   }
   return <div className="oc-prompt-editor">
     <div className="oc-prompt-select" role="group" aria-label={tr('ocTrace.prompts.title')}>
@@ -233,12 +553,13 @@ function TracePromptEditor(props: Props & { initial: PromptSnapshot; reload(): v
 function TracePromptSettings(props: Props) {
   const tr = useT();
   const [opened, setOpened] = useState(false);
-  const { data, error, refresh } = useTraceRead<PromptSnapshot>(props, opened, '?prompts=1');
-  return <details className="oc-prompts" onToggle={e => { if (e.currentTarget.open) setOpened(true); }}>
+  useEffect(() => { setOpened(false); }, [props.bot.larkAppId]);
+  const { data, error, refresh } = useTraceRead<PromptSnapshot>(props, opened, '?prompts=1', normalizePromptSnapshot);
+  return <details key={props.bot.larkAppId} className="oc-prompts" onToggle={e => { if (e.currentTarget.open) setOpened(true); }}>
     <summary>{tr('ocTrace.prompts.advanced')}<span>{tr('ocTrace.prompts.title')}</span></summary>
     {error ? <button type="button" className="oc-link" onClick={refresh}>{tr(TRACE_ERROR_KEY[error])} · {tr('oncallBoard.refresh')}</button>
       : data?.prompts && data.defaults && data.revision
-        ? <TracePromptEditor {...props} initial={data} reload={refresh} />
+        ? <TracePromptEditor key={`${props.bot.larkAppId}:${data.revision}`} {...props} initial={data} reload={refresh} />
         : <small role="status">{tr(data ? 'ocTrace.unavailable' : 'ocTrace.loading')}</small>}
   </details>;
 }
@@ -349,82 +670,103 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const threadFf = useFollowupForm(settings.traceThreadFollowup);
   const chatFf = useFollowupForm(settings.traceChatFollowup);
   const [busy, setBusy] = useState(false);
+  const [confirmPending, setConfirmPending] = useState(false);
   const [notice, setNotice] = useState('');
   const confirmAbortRef = useRef<AbortController | null>(null);
   const confirmGenRef = useRef(0);
+  const savePendingRef = useRef(false);
   useEffect(() => {
     confirmGenRef.current += 1;
     confirmAbortRef.current?.abort();
     confirmAbortRef.current = null;
+    savePendingRef.current = false;
+    setConfirmPending(false);
+    setBusy(false);
     return () => {
       confirmGenRef.current += 1;
       confirmAbortRef.current?.abort();
       confirmAbortRef.current = null;
+      savePendingRef.current = false;
     };
   }, [bot.larkAppId]);
   const ffDirty = threadFf.dirty || chatFf.dirty;
   const changed = (enabled && bytedcli !== (settings.traceBytedcli === true)) ||
     (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0)
     || (enabled && (ffDirty || scopeChanged));
-  const cannotSave = busy || (enabled && !dir.trim()) || invalidRegex;
+  const cannotSave = busy || confirmPending || (enabled && !dir.trim()) || invalidRegex;
   async function save() {
-    if (cannotSave) return;
+    if (cannotSave || savePendingRef.current) return;
     const generation = confirmGenRef.current;
-    if (enabled && days) {
-      confirmAbortRef.current?.abort();
-      const controller = new AbortController();
-      confirmAbortRef.current = controller;
-      const accepted = await confirm({
-        title: tr('ocTrace.confirmTitle'),
-        message: tr('ocTrace.confirm', { days }),
-        danger: true,
-        signal: controller.signal,
-      });
-      if (confirmAbortRef.current === controller) confirmAbortRef.current = null;
-      if (!accepted || controller.signal.aborted || confirmGenRef.current !== generation) return;
-    }
-    const threadPayload = threadFf.payload();
-    const chatPayload = chatFf.payload();
-    if (threadPayload === 'invalid' || chatPayload === 'invalid') {
-      setNotice(tr('ocTrace.followup.invalid'));
-      return;
-    }
-    setBusy(true);
-    setNotice('');
+    savePendingRef.current = true;
     try {
-      const { ok, body } = await write('PUT', endpoint(bot), {
-        ...(enabled && bytedcli !== (settings.traceBytedcli === true) ? { traceBytedcli: bytedcli } : {}),
-        ...(threadPayload ? { traceThreadFollowup: threadPayload } : {}),
-        ...(chatPayload ? { traceChatFollowup: chatPayload } : {}),
-        // Leave the saved rule intact when stopping recording, even if the draft is invalid.
-        ...(enabled && scopeChanged ? {
-          traceScope: scope,
-          traceIncludePrivate: scope === 'oncall_only' ? false : includePrivate,
-          traceGroupNameRegexEnabled: regexEnabled,
-          traceGroupNameRegex: regexEnabled ? regex.trim() : settings.traceGroupNameRegex ?? '',
-        } : {}),
-        traceDir: enabled ? dir.trim() : '', days: enabled ? days : 0, confirmExpiry: enabled && !!days,
-      });
-      if (!ok || !body?.ok || !body.defaultOncall) {
-        setNotice(tr(body?.error === 'control_csrf_invalid' ? 'workspaceAgents.error.control_csrf_invalid'
-          : body?.error === 'invalid_trace_group_regex' ? 'ocTrace.groupRegexInvalid'
-          : body?.error === 'invalid_trace_scope' || body?.error === 'conflicting_trace_scope' ? 'ocTrace.scopeInvalid'
-          : body?.error === 'owner_required' ? 'ocTrace.owner' : 'ocTrace.saveError'));
+      if (enabled && days) {
+        setConfirmPending(true);
+        confirmAbortRef.current?.abort();
+        const controller = new AbortController();
+        confirmAbortRef.current = controller;
+        let accepted = false;
+        try {
+          accepted = await confirm({
+            title: tr('ocTrace.confirmTitle'),
+            message: tr('ocTrace.confirm', { days }),
+            danger: true,
+            signal: controller.signal,
+          });
+        } finally {
+          if (confirmAbortRef.current === controller) confirmAbortRef.current = null;
+          if (confirmGenRef.current === generation) setConfirmPending(false);
+        }
+        if (!accepted || controller.signal.aborted || confirmGenRef.current !== generation) return;
+      }
+      const threadPayload = threadFf.payload();
+      const chatPayload = chatFf.payload();
+      if (threadPayload === 'invalid' || chatPayload === 'invalid') {
+        if (confirmGenRef.current === generation) setNotice(tr('ocTrace.followup.invalid'));
         return;
       }
-      if (enabled && bytedcli !== (settings.traceBytedcli === true) && body.traceBytedcli !== bytedcli) {
-        setNotice(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
-        return;
+      setBusy(true);
+      setNotice('');
+      try {
+        const { ok, body } = await write('PUT', endpoint(bot), {
+          ...(enabled && bytedcli !== (settings.traceBytedcli === true) ? { traceBytedcli: bytedcli } : {}),
+          ...(threadPayload ? { traceThreadFollowup: threadPayload } : {}),
+          ...(chatPayload ? { traceChatFollowup: chatPayload } : {}),
+          // Leave the saved rule intact when stopping recording, even if the draft is invalid.
+          ...(enabled && scopeChanged ? {
+            traceScope: scope,
+            traceIncludePrivate: scope === 'oncall_only' ? false : includePrivate,
+            traceGroupNameRegexEnabled: regexEnabled,
+            traceGroupNameRegex: regexEnabled ? regex.trim() : settings.traceGroupNameRegex ?? '',
+          } : {}),
+          traceDir: enabled ? dir.trim() : '', days: enabled ? days : 0, confirmExpiry: enabled && !!days,
+        });
+        if (confirmGenRef.current !== generation) return;
+        if (!ok || !body?.ok || !isPlainRecord(body.defaultOncall)) {
+          setNotice(tr(body?.error === 'control_csrf_invalid' ? 'workspaceAgents.error.control_csrf_invalid'
+            : body?.error === 'invalid_trace_group_regex' ? 'ocTrace.groupRegexInvalid'
+            : body?.error === 'invalid_trace_scope' || body?.error === 'conflicting_trace_scope' ? 'ocTrace.scopeInvalid'
+            : body?.error === 'owner_required' ? 'ocTrace.owner' : 'ocTrace.saveError'));
+          return;
+        }
+        if (enabled && bytedcli !== (settings.traceBytedcli === true) && body.traceBytedcli !== bytedcli) {
+          setNotice(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
+          return;
+        }
+        const expectedIncludePrivate = scope === 'oncall_only' ? false : includePrivate;
+        if (enabled && scopeChanged && (body.defaultOncall.traceScope !== scope
+          || body.defaultOncall.traceIncludePrivate !== expectedIncludePrivate)) {
+          setNotice(tr('botDefaults.oncallTraceScopeUnconfirmed'));
+          return;
+        }
+        props.saved(body.defaultOncall as Settings);
+      } catch {
+        if (confirmGenRef.current === generation) setNotice(tr('ocTrace.saveError'));
+      } finally {
+        if (confirmGenRef.current === generation) setBusy(false);
       }
-      const expectedIncludePrivate = scope === 'oncall_only' ? false : includePrivate;
-      if (enabled && scopeChanged && (body.defaultOncall.traceScope !== scope
-        || body.defaultOncall.traceIncludePrivate !== expectedIncludePrivate)) {
-        setNotice(tr('botDefaults.oncallTraceScopeUnconfirmed'));
-        return;
-      }
-      props.saved(body.defaultOncall);
-    } catch { setNotice(tr('ocTrace.saveError')); }
-    finally { setBusy(false); }
+    } finally {
+      if (confirmGenRef.current === generation) savePendingRef.current = false;
+    }
   }
   return <section className="oc-trace-settings" data-oc-section="traces">
     <div className="oc-trace-settings-group">
@@ -497,12 +839,334 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   </section>;
 }
 
-function timestamp(iso: string): string {
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return '—';
+function formatDateLocal(date: Date): string {
   const pad = (value: number) => String(value).padStart(2, '0');
   return [date.getFullYear(), pad(date.getMonth() + 1), pad(date.getDate())].join('-') + ' ' +
     [date.getHours(), date.getMinutes(), date.getSeconds()].map(pad).join(':');
+}
+
+function timestamp(iso: string): string {
+  if (typeof iso !== 'string' || !iso) return '—';
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return '—';
+  return formatDateLocal(date);
+}
+
+export function formatSignalTime(raw?: unknown): string {
+  if (raw == null) return '—';
+  let ms: number;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return '—';
+    ms = Number.isInteger(raw) && raw >= 1_000_000_000 && raw < 10_000_000_000 ? raw * 1000 : raw;
+  } else if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return '—';
+    if (/^\d{10}$/.test(trimmed)) {
+      ms = Number(trimmed) * 1000;
+    } else if (/^\d{13}$/.test(trimmed)) {
+      ms = Number(trimmed);
+    } else if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+      ms = Number(trimmed);
+    } else {
+      ms = Date.parse(trimmed);
+    }
+  } else {
+    return '—';
+  }
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_ECMA_DATE_MS) return '—';
+  const date = new Date(ms);
+  if (!Number.isFinite(date.getTime())) return '—';
+  return formatDateLocal(date);
+}
+
+export type PlainTextSegment = { kind: 'text' | 'fence'; text: string };
+
+function isPlainTextFenceOpen(line: string): boolean {
+  const lower = line.toLowerCase();
+  return lower === '```text' || lower === '```plain_text';
+}
+
+function isPlainTextFenceClose(line: string): boolean {
+  if (!line.startsWith('```')) return false;
+  for (let i = 3; i < line.length; i++) {
+    const code = line.charCodeAt(i);
+    if (code !== 32 && code !== 9) return false;
+  }
+  return true;
+}
+
+export function splitPlainTextFences(input: unknown, maxChars = MAX_SIGNAL_TEXT_CHARS): PlainTextSegment[] {
+  if (typeof input !== 'string' || !input) return [];
+  const cap = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : MAX_SIGNAL_TEXT_CHARS;
+  const source = input.length > cap ? input.slice(0, cap) + '…' : input;
+  const lineStarts: number[] = [];
+  const lineEnds: number[] = [];
+  const lineNextStarts: number[] = [];
+  let pos = 0;
+  while (pos <= source.length) {
+    const nl = source.indexOf('\n', pos);
+    const rawEnd = nl === -1 ? source.length : nl;
+    const end = rawEnd > pos && source.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+    lineStarts.push(pos);
+    lineEnds.push(end);
+    lineNextStarts.push(nl === -1 ? source.length : nl + 1);
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  const lineCount = lineStarts.length;
+  const nextClose = new Int32Array(lineCount);
+  let closestClose = -1;
+  for (let i = lineCount - 1; i >= 0; i--) {
+    nextClose[i] = closestClose;
+    const line = source.slice(lineStarts[i]!, lineEnds[i]!);
+    if (isPlainTextFenceClose(line)) closestClose = i;
+  }
+  const segments: PlainTextSegment[] = [];
+  let cursor = 0;
+  let i = 0;
+  while (i < lineCount) {
+    const line = source.slice(lineStarts[i]!, lineEnds[i]!);
+    if (isPlainTextFenceOpen(line)) {
+      let closeIdx = nextClose[i]!;
+      if (closeIdx === i + 1) closeIdx = nextClose[closeIdx]!;
+      if (closeIdx === -1) break;
+      if (lineStarts[i]! > cursor) {
+        segments.push({ kind: 'text', text: source.slice(cursor, lineStarts[i]!) });
+      }
+      segments.push({ kind: 'fence', text: source.slice(lineNextStarts[i]!, lineEnds[closeIdx - 1]!) });
+      cursor = lineEnds[closeIdx]!;
+      if (cursor < source.length && source.charCodeAt(cursor) === 13) cursor += 1;
+      i = closeIdx + 1;
+      continue;
+    }
+    i += 1;
+  }
+  if (cursor < source.length || segments.length === 0) {
+    const tail = source.slice(cursor);
+    if (tail || segments.length === 0) segments.push({ kind: 'text', text: tail });
+  }
+  return segments;
+}
+
+const ALLOWED_HTML_TAGS = new Set([
+  'p', 'br', 'hr', 'blockquote', 'pre', 'code', 'ul', 'ol', 'li',
+  'strong', 'b', 'em', 'i', 's', 'del', 'a', 'span', 'sub', 'sup',
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'thead', 'tbody', 'tr', 'th', 'td',
+]);
+const VOID_HTML_TAGS = new Set(['br', 'hr']);
+const DROP_CONTENT_HTML_TAGS = new Set([
+  'script', 'style', 'iframe', 'object', 'embed', 'svg', 'math', 'noscript', 'template',
+]);
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: '\'',
+  colon: ':',
+  tab: '\t',
+  newline: '\n',
+};
+
+function decodeHtmlEntities(value: string): string {
+  return value.replace(/&(?:#x([0-9a-f]+)|#(\d+)|([a-z]+));?/gi, (full, hex, dec, named) => {
+    if (hex) {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    }
+    if (dec) {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
+    }
+    if (named) {
+      const key = String(named).toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(NAMED_HTML_ENTITIES, key)) return NAMED_HTML_ENTITIES[key]!;
+    }
+    return full;
+  });
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function sanitizeHref(rawValue: string): string | null {
+  const normalized = decodeHtmlEntities(rawValue).replace(/[\u0000-\u001f\u007f]+/g, '').trim();
+  return /^(https?:|mailto:)/i.test(normalized) ? normalized : null;
+}
+
+// MarkdownIt emits link titles; keep them as plain text inside a bounded attribute.
+function sanitizeTitle(rawValue: string): string | null {
+  const decoded = decodeHtmlEntities(rawValue).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  if (!decoded) return null;
+  return decoded.length > 300 ? decoded.slice(0, 300) : decoded;
+}
+
+function parseTagAttributes(raw: string): Map<string, string> {
+  const attrs = new Map<string, string>();
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    while (i < len && /\s|\//.test(raw[i]!)) i += 1;
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len && !/[\s=/>]/.test(raw[i]!)) i += 1;
+    const name = raw.slice(nameStart, i).toLowerCase();
+    while (i < len && /\s/.test(raw[i]!)) i += 1;
+    let value = '';
+    if (i < len && raw[i] === '=') {
+      i += 1;
+      while (i < len && /\s/.test(raw[i]!)) i += 1;
+      if (i < len && (raw[i] === '"' || raw[i] === '\'')) {
+        const quote = raw[i]!;
+        i += 1;
+        const valStart = i;
+        while (i < len && raw[i] !== quote) i += 1;
+        value = raw.slice(valStart, i);
+        if (i < len && raw[i] === quote) i += 1;
+      } else {
+        const valStart = i;
+        while (i < len && !/[\s>]/.test(raw[i]!)) i += 1;
+        value = raw.slice(valStart, i);
+      }
+    }
+    if (name && !attrs.has(name)) attrs.set(name, value);
+  }
+  return attrs;
+}
+
+export function sanitizeTraceHtml(html: string): string {
+  if (typeof html !== 'string' || !html) return '';
+  let out = '';
+  let i = 0;
+  let dropTag: string | null = null;
+  const len = html.length;
+  while (i < len) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) {
+      if (!dropTag) out += html.slice(i);
+      break;
+    }
+    if (!dropTag && lt > i) out += html.slice(i, lt);
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      i = end === -1 ? len : end + 3;
+      continue;
+    }
+    let j = lt + 1;
+    let quote: string | null = null;
+    let broken = false;
+    while (j < len) {
+      const ch = html[j]!;
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === '\'') {
+        quote = ch;
+      } else if (ch === '<') {
+        broken = true;
+        break;
+      } else if (ch === '>') {
+        break;
+      }
+      j += 1;
+    }
+    if (broken || j >= len) {
+      if (!dropTag) out += '&lt;';
+      i = lt + 1;
+      continue;
+    }
+    const rawTag = html.slice(lt + 1, j);
+    const trimmed = rawTag.trim();
+    const isClosing = trimmed.startsWith('/');
+    const body = isClosing ? trimmed.slice(1).trimStart() : trimmed;
+    const nameMatch = /^([a-zA-Z][a-zA-Z0-9-]*)/.exec(body);
+    if (!nameMatch) {
+      if (!dropTag) out += '&lt;';
+      i = lt + 1;
+      continue;
+    }
+    const tagName = nameMatch[1]!.toLowerCase();
+    const selfClosing = !isClosing && trimmed.endsWith('/');
+    i = j + 1;
+    if (dropTag) {
+      if (isClosing && tagName === dropTag) dropTag = null;
+      continue;
+    }
+    if (!isClosing && DROP_CONTENT_HTML_TAGS.has(tagName)) {
+      if (!selfClosing) dropTag = tagName;
+      continue;
+    }
+    if (!ALLOWED_HTML_TAGS.has(tagName)) continue;
+    if (isClosing) {
+      if (!VOID_HTML_TAGS.has(tagName)) out += `</${tagName}>`;
+      continue;
+    }
+    if (VOID_HTML_TAGS.has(tagName)) {
+      out += `<${tagName}>`;
+      continue;
+    }
+    const attrSource = body.slice(nameMatch[1]!.length);
+    const attrs = attrSource ? parseTagAttributes(attrSource) : null;
+    let safeAttrs = '';
+    if (tagName === 'a' && attrs) {
+      const rawHref = attrs.get('href');
+      const safeHref = rawHref ? sanitizeHref(rawHref) : null;
+      if (safeHref) {
+        safeAttrs = ` href="${escapeHtmlAttr(safeHref)}" target="_blank" rel="noopener noreferrer nofollow"`;
+        const safeTitle = sanitizeTitle(attrs.get('title') ?? '');
+        if (safeTitle) safeAttrs += ` title="${escapeHtmlAttr(safeTitle)}"`;
+      }
+    } else if ((tagName === 'span' || tagName === 'code' || tagName === 'pre') && attrs) {
+      const cls = attrs.get('class')?.trim();
+      if (cls && /^[a-zA-Z0-9_\- ]{1,120}$/.test(cls)) {
+        safeAttrs = ` class="${escapeHtmlAttr(cls)}"`;
+      }
+    } else if ((tagName === 'th' || tagName === 'td') && attrs) {
+      // Markdown table alignment only ever emits this narrow style value.
+      const align = attrs.get('style')?.trim();
+      const alignMatch = align ? /^text-align:\s*(left|center|right)$/.exec(align) : null;
+      if (alignMatch) {
+        safeAttrs = ` style="text-align:${alignMatch[1]}"`;
+      }
+    } else if (tagName === 'ol' && attrs) {
+      const start = attrs.get('start')?.trim();
+      if (start && /^\d{1,10}$/.test(start)) {
+        safeAttrs = ` start="${start}"`;
+      }
+    }
+    out += `<${tagName}${safeAttrs}>`;
+  }
+  return out;
+}
+
+export function renderSafeTraceHtml(text: unknown, maxChars = MAX_TRACE_MARKDOWN_CHARS): string {
+  if (typeof text !== 'string' || !text.trim()) return '';
+  const cap = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : MAX_TRACE_MARKDOWN_CHARS;
+  const bounded = text.length > cap ? text.slice(0, cap) + '\n\n…' : text;
+  // Add breathing room to long, unformatted paragraphs. Leave structured Markdown alone.
+  let display = bounded;
+  if (bounded.length > 180 && !/[\n\r`*#<>_\[\]]/.test(bounded)) {
+    const split = bounded.indexOf('。');
+    if (split > 60 && bounded.length - split - 1 >= 42) {
+      display = bounded.slice(0, split + 1) + '\n\n' + bounded.slice(split + 1);
+    }
+  }
+  if (!/^[ \t]*(?:```|~~~)/m.test(bounded)) {
+    display = display.replace(/^([-+*] )([\p{L}\p{N}.\- ]{2,28})(：|: )/gmu, '$1**$2**$3');
+  }
+  return sanitizeTraceHtml(previewMarkdownHtml(display));
+}
+
+function signalKindLabelKey(kind: unknown): string {
+  if (typeof kind === 'string' && Object.prototype.hasOwnProperty.call(SIGNAL_KIND_KEY, kind)) {
+    return SIGNAL_KIND_KEY[kind as keyof typeof SIGNAL_KIND_KEY];
+  }
+  return SIGNAL_KIND_KEY.trigger;
 }
 
 function CopyValue({ value, short, path }: { value: string; short?: boolean; path?: boolean }) {
@@ -526,17 +1190,9 @@ function CopyValue({ value, short, path }: { value: string; short?: boolean; pat
 }
 
 function TraceText({ text }: { text: string }) {
-  // Add breathing room to long, unformatted paragraphs. Leave structured Markdown alone.
-  let display = text;
-  if (text.length > 180 && !/[\n\r`*#<>_\[\]]/.test(text)) {
-    const split = text.search(/。(?=.{42})/u);
-    if (split > 60) display = text.slice(0, split + 1) + '\n\n' + text.slice(split + 1);
-  }
-  if (!/^[ \t]*(?:```|~~~)/m.test(text)) {
-    display = display.replace(/^([-+*] )([\p{L}\p{N}.\- ]{2,28})(：|: )/gmu, '$1**$2**$3');
-  }
   // Keep links opt-in and block remote image loads, including in model-generated notes.
-  return <div className="oc-trace-text" dangerouslySetInnerHTML={{ __html: previewMarkdownHtml(display) }} />;
+  const html = useMemo(() => renderSafeTraceHtml(text), [text]);
+  return <div className="oc-trace-text" dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
 const glyphs = {
@@ -561,19 +1217,18 @@ function OriginalInput({ origin, quote }: { origin: NonNullable<TraceDetail['ori
   return <section className="oc-origin">
     <h4><Glyph name="chat" />{tr('ocTrace.signal.origin')}<small>{tr('ocTrace.messages', { n: origin.length })}</small></h4>
     {quote && !expanded && <blockquote>{quote}</blockquote>}
-    {expanded && origin.map(signal => <div className="oc-source" key={signal.messageId}>
+    {expanded && origin.map((signal, idx) => <div className="oc-source" key={`${signal.messageId || 'msg'}-${idx}`}>
       <div className="oc-source-heading">
-        <strong>{tr(SIGNAL_KIND_KEY[signal.kind])}</strong>
-        {signal.time && <time>{timestamp(new Date(Number(signal.time) * (signal.time.length === 10 ? 1000 : 1)).toISOString())}</time>}
+        <strong>{tr(signalKindLabelKey(signal.kind))}</strong>
+        {signal.time != null && String(signal.time).trim() !== '' && <time>{formatSignalTime(signal.time)}</time>}
       </div>
       {(signal.text || !signal.attachments?.length) &&
         <div className="oc-source-body">{signal.text
-          ? signal.text.split(/^```(?:PLAIN_TEXT|text)\r?\n([\s\S]*?)\r?\n```[ \t]*\r?$/gim)
-              .map((part, i) => i % 2 ? <span key={i}>{part}</span> : part)
+          ? splitPlainTextFences(signal.text).map((part, i) => part.kind === 'fence' ? <span key={i}>{part.text}</span> : part.text)
           : tr('ocTrace.signal.gap')}</div>}
       {signal.truncated && <small>{tr('ocTrace.signal.cut')}</small>}
       {signal.attachments?.map((name, index) => <small key={index}>{name}</small>)}
-      <CopyValue value={signal.messageId} />
+      {signal.messageId && <CopyValue value={signal.messageId} />}
     </div>)}
     {quote && <button type="button" aria-expanded={expanded} className="oc-link" onClick={() => setExpanded(!expanded)}>
       {tr(expanded ? 'ocTrace.collapse' : 'ocTrace.expand')}<Glyph name="next" />
@@ -599,13 +1254,16 @@ function SessionFacts({ data, group }: { data: TraceDetail; group: string }) {
       <h5>{tr('ocTrace.groupId')}</h5><CopyValue value={row.chatId} />
       <h5>{tr('ocTrace.id')}</h5><CopyValue value={row.sessionId} />
       <h5>{tr('oncallBoard.directory')}</h5><code>{data.workingDir || '—'}</code>
-      <h5>{tr('ocTrace.path')}</h5><CopyValue value={data.path} path />
+      <h5>{tr('ocTrace.path')}</h5>{data.path ? <CopyValue value={data.path} path /> : <code>—</code>}
     </details>
   </section>;
 }
 
 function Environment({ data }: { data: TraceDetail }) {
   const tr = useT();
+  const repos = Array.isArray(data.repos) ? data.repos : [];
+  const coreSkills = Array.isArray(data.skills) ? data.skills : [];
+  const userSkills = Array.isArray(data.userSkills) ? data.userSkills : [];
   const skills = (entries: TraceDetail['skills']) => <dl className="oc-versions">{entries.map((item, i) =>
     <div key={i}><dt>{item.name}</dt><dd>{item.hash ? <CopyValue value={item.hash} short /> : '—'}</dd></div>)}</dl>;
   return <details className="oc-environment">
@@ -613,9 +1271,9 @@ function Environment({ data }: { data: TraceDetail }) {
     {data.snapshotAt && <small>{tr('ocTrace.launch')} · {timestamp(data.snapshotAt)}</small>}
     {data.partial && <small>{tr('ocTrace.partial')}</small>}
     <h5>{tr('ocTrace.git')}</h5>
-    {!data.repos.length && <small>{tr('ocTrace.noGit')}</small>}
-    {data.repos.map((repo, i) => <div className="oc-repo" key={i}>
-      <strong>{repo.root.split('/').pop()}</strong>
+    {!repos.length && <small>{tr('ocTrace.noGit')}</small>}
+    {repos.map((repo, i) => <div className="oc-repo" key={i}>
+      <strong>{repo.root ? (repo.root.split('/').filter(Boolean).pop() || repo.root) : '—'}</strong>
       <dl>
         <div><dt>{tr('ocTrace.remote')}</dt><dd>{repo.remote ? <CopyValue value={repo.remote} /> : '—'}</dd></div>
         <div><dt>{tr('ocTrace.branch')}</dt><dd>{repo.branch || '—'}</dd></div>
@@ -624,11 +1282,11 @@ function Environment({ data }: { data: TraceDetail }) {
       </dl>
     </div>)}
     <h5>{tr('ocTrace.skills')}</h5>
-    {!!data.skills.length && skills(data.skills)}
-    {!data.skills.length && !data.userSkills.length && <small>{tr('ocTrace.noSkills')}</small>}
-    {!!data.userSkills.length && <details>
-      <summary>{tr('ocTrace.userSkills', { count: data.userSkills.length })}</summary>
-      {skills(data.userSkills)}
+    {!!coreSkills.length && skills(coreSkills)}
+    {!coreSkills.length && !userSkills.length && <small>{tr('ocTrace.noSkills')}</small>}
+    {!!userSkills.length && <details>
+      <summary>{tr('ocTrace.userSkills', { count: userSkills.length })}</summary>
+      {skills(userSkills)}
     </details>}
   </details>;
 }
@@ -639,12 +1297,20 @@ function TraceMetadata(props: Props & {
 }) {
   const tr = useT();
   const { row, group, index, count, move } = props;
-  const { data, error } = useTraceRead<TraceDetail>(props, true, '?' + new URLSearchParams({ session: row.sessionId }));
+  const { data, error, refresh } = useTraceRead<TraceDetail>(
+    props,
+    true,
+    '?' + new URLSearchParams({ session: row.sessionId }),
+    normalizeTraceDetail,
+  );
   const { summary, origin } = data ?? {};
   const title = row.topic || group;
   const source = !!origin?.length && <OriginalInput origin={origin} quote={summary?.quote} />;
   const body = <div className="oc-trace-info">
-    {error && <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>}
+    {error && <div className="oc-trace-error">
+      <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>
+      <button type="button" className="oc-link" data-action="retry-trace-detail" onClick={refresh}>{tr('oncallBoard.refresh')}</button>
+    </div>}
     {!data && !error && <p role="status">{tr('ocTrace.loading')}</p>}
     {data && <>
       <div className="oc-report">
@@ -704,25 +1370,53 @@ export function TraceViewer(props: Props & {
   children(usage?: TraceList): ReactNode;
 }) {
   const tr = useT();
+  // `t` is a stable closure that resolves the active dictionary at call time,
+  // so memoized labels must invalidate on the locale value itself.
+  const locale = useDashboardLocale();
   const { bot } = props;
   const enabled = recordingConfigured(bot.defaultOncall);
-  const { data, error, refresh } = useTraceRead<TraceList>(props, props.active && enabled);
+  const { data, error, refresh } = useTraceRead<TraceList>(props, props.active && enabled, '', normalizeTraceList);
   const [expanded, setExpanded] = useState(props.expand || !enabled);
   // 同一页可能挂载两个 TraceViewer（Oncall 工作台 + 高级页），面板 id 必须实例唯一，
   // 否则两个 tab 的 aria-controls 指向同一个 id，关联不唯一。
   const settingsPanelId = useId();
   useEffect(() => { if (props.expand) setExpanded(true); }, [props.expand]);
   const card = useRef<HTMLElement>(null);
+  const rafIdRef = useRef<number | null>(null);
+  const rafGenRef = useRef(0);
+  const cancelPendingRaf = useCallback(() => {
+    rafGenRef.current += 1;
+    if (rafIdRef.current != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafIdRef.current);
+    }
+    rafIdRef.current = null;
+  }, []);
+  const scheduleRaf = useCallback((callback: () => void) => {
+    cancelPendingRaf();
+    if (typeof requestAnimationFrame !== 'function') return;
+    const gen = rafGenRef.current;
+    rafIdRef.current = requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      if (rafGenRef.current !== gen) return;
+      callback();
+    });
+  }, [cancelPendingRaf]);
+  useEffect(() => cancelPendingRaf, [cancelPendingRaf]);
   const [wide, setWide] = useState(false);
   const [selected, select] = useState<string>();
   const [page, setPage] = useState(1);
-  const [pageSize, setPageSize] = useState(20);
-  useEffect(() => { select(undefined); }, [props.active, bot.larkAppId]);
+  const [pageSize, setPageSize] = useState<TracePageSize>(20);
+  useEffect(() => {
+    select(undefined);
+    cancelPendingRaf();
+  }, [props.active, bot.larkAppId, cancelPendingRaf]);
   useEffect(() => { setPage(1); }, [bot.larkAppId]);
   useEffect(() => {
     const el = card.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(([entry]) => setWide(entry.contentRect.width >= 780));
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setWide(entry.contentRect.width >= 780);
+    });
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
@@ -732,31 +1426,47 @@ export function TraceViewer(props: Props & {
   const [statusFilter, setStatusFilter] = useState<'' | 'active' | 'closed' | 'unknown'>('');
   const [skillFilter, setSkillFilter] = useState('');
   const [search, setSearch] = useState('');
+  const [resolved, setResolved] = useState<Map<string, string>>(new Map());
   useEffect(() => {
+    setGroup('');
+    setRange('0');
     setModeFilter('all');
     setStatusFilter('');
     setSkillFilter('');
     setSearch('');
+    setResolved(new Map());
   }, [bot.larkAppId]);
-  const rows = data?.rows ?? [];
-  const [resolved, setResolved] = useState<Map<string, string>>(new Map());
+  const rows = useMemo(() => (Array.isArray(data?.rows) ? data.rows : []), [data]);
   useEffect(() => {
-    if (!props.active || !data?.rows.some(r => !r.restricted && r.chatType !== 'p2p' && (!r.chatName || r.chatName === r.chatId))) return;
+    if (!props.active || !rows.some(r => !r.restricted && r.chatType !== 'p2p' && (!r.chatName || r.chatName === r.chatId))) return;
     let current = true;
     void fetchGroupsNamesSnapshot().then(snapshot => {
       if (current) setResolved(new Map(snapshot.chats.flatMap(c => c.name ? [[c.chatId, c.name] as const] : [])));
     }, () => { /* The local archive remains usable when the group directory is offline. */ });
     return () => { current = false; };
-  }, [props.active, data]);
-  const names = new Map<string, string>();
-  for (const r of rows) {
-    if (r.chatName && r.chatName !== r.chatId) names.set(r.chatId, r.chatName);
-    else if (!names.has(r.chatId)) names.set(r.chatId, r.chatType === 'p2p'
-      ? tr('ocTrace.privateChat', { id: r.chatId.slice(-4) })
-      : (!r.restricted && resolved.get(r.chatId)) || tr('ocTrace.unnamedGroup', { id: r.chatId.slice(-4) }));
-  }
-  const skills = Array.from(new Set(rows.flatMap(r => r.restricted ? [] : r.skills ?? []))).sort((a, b) => a.localeCompare(b));
-  const groupName = (r: TraceRow) => names.get(r.chatId) || tr('oncallBoard.traces');
+  }, [props.active, rows, bot.larkAppId]);
+  const names = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const r of rows) {
+      if (r.chatName && r.chatName !== r.chatId) map.set(r.chatId, r.chatName);
+      else if (!map.has(r.chatId)) map.set(r.chatId, r.chatType === 'p2p'
+        ? tr('ocTrace.privateChat', { id: r.chatId.slice(-4) })
+        : (!r.restricted && resolved.get(r.chatId)) || tr('ocTrace.unnamedGroup', { id: r.chatId.slice(-4) }));
+    }
+    return map;
+  }, [rows, resolved, tr, locale]);
+  const skills = useMemo(
+    () => Array.from(new Set(rows.flatMap(r => r.restricted ? [] : r.skills ?? []))).sort((a, b) => a.localeCompare(b)),
+    [rows],
+  );
+  useEffect(() => {
+    if (!data) return;
+    if (group && !names.has(group)) setGroup('');
+    if (skillFilter && !skills.includes(skillFilter)) setSkillFilter('');
+  }, [data, group, names, skillFilter, skills]);
+  const groupName = useCallback((r: TraceRow) => names.get(r.chatId) || tr('oncallBoard.traces'), [names, tr]);
+  // Recomputed on every render: the relative-time cutoff reads Date.now(), and
+  // page changes must not reuse a cutoff frozen at the last filter interaction.
   const cutoff = Number(range) ? Date.now() - Number(range) * 86400000 : 0;
   const query = search.trim().toLowerCase();
   const filtered = rows.filter(r => {
@@ -775,18 +1485,20 @@ export function TraceViewer(props: Props & {
     }
     return true;
   });
-  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
-  const safePage = Math.min(page, totalPages);
-  const startIndex = (safePage - 1) * pageSize;
-  const visibleRows = filtered.slice(startIndex, startIndex + pageSize);
+  const { pageSize: safePageSize, totalPages, safePage, startIndex, endIndex } = clampPagination(
+    filtered.length,
+    page,
+    pageSize,
+  );
+  const visibleRows = filtered.slice(startIndex, endIndex);
   const pageNumbers = totalPages <= 5
     ? Array.from({ length: totalPages }, (_, i) => i + 1)
     : [...new Set([1, safePage - 1, safePage, safePage + 1, totalPages].filter(p => p >= 1 && p <= totalPages))];
   useEffect(() => {
-    if (page > totalPages) setPage(totalPages);
-  }, [page, totalPages]);
+    if (page !== safePage) setPage(safePage);
+  }, [page, safePage]);
   const empty = enabled ? 'empty' : 'off';
-  const readable = filtered.filter(r => !r.restricted);
+  const readable = useMemo(() => filtered.filter(r => !r.restricted), [filtered]);
   const index = readable.findIndex(r => r.sessionId === selected);
   const row = readable[index];
   const inline = !!row && wide;
@@ -795,16 +1507,17 @@ export function TraceViewer(props: Props & {
     setPage(1);
   }
   function goToPage(next: number) {
-    if (next === safePage) return;
-    setPage(next);
+    const { safePage: clamped } = clampPagination(filtered.length, next, safePageSize);
+    if (clamped === safePage) return;
+    setPage(clamped);
     const el = card.current;
     if (el && el.getBoundingClientRect().top < 120) el.scrollIntoView({ block: 'start' });
   }
-  function openReader(target: TraceRow) {
-    if (target.restricted) return;
+  function openReader(target?: TraceRow) {
+    if (!target || target.restricted) return;
     select(target.sessionId);
     if (!wide) return;
-    requestAnimationFrame(() => {
+    scheduleRaf(() => {
       const el = card.current;
       if (!el) return;
       el.querySelector<HTMLElement>('.oc-back')?.focus({ preventScroll: true });
@@ -813,20 +1526,22 @@ export function TraceViewer(props: Props & {
   }
   function closeReader() {
     select(undefined);
+    if (!row) return;
     const i = filtered.indexOf(row);
     if (i < 0) return;
-    setPage(Math.floor(i / pageSize) + 1);
-    requestAnimationFrame(() => {
-      const button = card.current?.querySelectorAll<HTMLButtonElement>('.oc-session')[i % pageSize];
+    setPage(Math.floor(i / safePageSize) + 1);
+    const rowIndexInPage = i % safePageSize;
+    scheduleRaf(() => {
+      const button = card.current?.querySelectorAll<HTMLButtonElement>('.oc-session')[rowIndexInPage];
       button?.focus({ preventScroll: true });
       button?.scrollIntoView({ block: 'nearest' });
     });
   }
   const effectiveScope = effectiveTraceScope(bot.defaultOncall);
   const showRecords = !inline && !expanded;
-  const reader = props.active && row && <TraceMetadata {...props} key={row.sessionId} row={row} inline={inline}
+  const reader = props.active && row && <TraceMetadata {...props} key={`${bot.larkAppId}:${row.sessionId}`} row={row} inline={inline}
     group={groupName(row)} close={closeReader} index={index} count={readable.length}
-    move={offset => openReader(readable[index + offset])} />;
+    move={offset => openReader(resolveAdjacentTrace(readable, index, offset))} />;
   return <section ref={card} className="oc-card oc-traces" data-reading={inline || undefined} onKeyDown={e => {
     if (inline && e.key === 'Escape' && !e.defaultPrevented) closeReader();
   }}>
@@ -889,7 +1604,10 @@ export function TraceViewer(props: Props & {
           aria-label={tr('ocTrace.search')} placeholder={tr('ocTrace.search')}
           onChange={event => { setSearch(event.currentTarget.value); resetPage(); }} />
       </div>)}
-      {error && <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>}
+      {error && <div className="oc-trace-error">
+        <p role="alert">{tr(TRACE_ERROR_KEY[error])}</p>
+        <button type="button" className="oc-link" data-action="retry-traces" onClick={refresh}>{tr('oncallBoard.refresh')}</button>
+      </div>}
       {!data && enabled && !error && <p role="status">{tr('ocTrace.loading')}</p>}
       {(!enabled || (data && !rows.length)) && <div className="oc-blank">
         <span className="oc-symbol"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
@@ -925,14 +1643,14 @@ export function TraceViewer(props: Props & {
         {filtered.length > 0 && <nav className="oc-trace-pagination" aria-label={tr('ocTrace.pagination.label')}>
           <span className="oc-trace-page-status" aria-live="polite">
             {tr('ocTrace.pagination.summary', {
-              from: startIndex + 1, to: Math.min(startIndex + pageSize, filtered.length), total: filtered.length,
+              from: startIndex + 1, to: endIndex, total: filtered.length,
             })}
           </span>
           <div className="oc-trace-page-controls">
             <DropdownField dataInput="tracePageSize" ariaLabel={tr('ocTrace.pagination.pageSize')}
-              value={String(pageSize)}
-              options={[10, 20, 50].map(n => ({ value: String(n), label: tr('ocTrace.pagination.perPage', { n }) }))}
-              onChange={value => { setPageSize(Number(value)); resetPage(); }} />
+              value={String(safePageSize)}
+              options={ALLOWED_PAGE_SIZES.map(n => ({ value: String(n), label: tr('ocTrace.pagination.perPage', { n }) }))}
+              onChange={value => { setPageSize(normalizePageSize(value)); resetPage(); }} />
             <div className="oc-trace-page-buttons">
               <button type="button" className="oc-page-btn" data-action="trace-page-prev" disabled={safePage <= 1}
                 aria-label={tr('ocTrace.pagination.prev')} title={tr('ocTrace.pagination.prev')} onClick={() => goToPage(safePage - 1)}>

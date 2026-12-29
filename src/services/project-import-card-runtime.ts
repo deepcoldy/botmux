@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
-import { readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, readdirSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { config } from '../config.js';
 import { readSecureHostFileSync, writeSecureHostFileSync } from '../platform/secure-host-file.js';
 import * as larkClient from '../im/lark/client.js';
@@ -26,11 +26,13 @@ import {
 import {
   canHumanOperateBot,
   claimOwnerlessProjectSource,
+  consumeOwnerlessProjectSourceClaim,
   getProjectAttachmentSource,
   markHostCardCallbackActor,
   projectSessionOwnerKey,
   projectWorkstreamAttachments,
   resolveSourceBotDisplayName,
+  rollbackOwnerlessProjectSourceClaim,
 } from './project-workstream-runtime.js';
 import * as sessionStore from './session-store.js';
 import { logger } from '../utils/logger.js';
@@ -76,6 +78,142 @@ export interface ProjectImportCardTransport {
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/u;
 const ROOT_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/u;
 const APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/u;
+const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,128}$/u;
+const UNION_ID_RE = /^on_[A-Za-z0-9_-]{1,128}$/u;
+const SESSION_ID_RE = /^[\x21-\x7E]{1,256}$/u;
+const MESSAGE_ID_RE = /^[\x21-\x7E]{1,128}$/u;
+
+const VALID_SOURCE_KINDS = new Set<ProjectAttachmentSourceKind>([
+  'relay',
+  'bind',
+  'adopt',
+  'resume_import',
+  'fork',
+  'manual',
+]);
+const VALID_REGISTRATION_MODES = new Set<'human_card' | 'human_turn' | 'coordinator_notice'>([
+  'human_card',
+  'human_turn',
+  'coordinator_notice',
+]);
+const VALID_UNATTACHED_REASONS = new Set<ProjectImportUnattachedReason>([
+  'project_uninitialized',
+  'pending_confirmation',
+  'source_owner_unknown',
+  'source_owner_authorization_required',
+  'coordinator_owner_required',
+  'source_unavailable',
+]);
+
+const CARD_RECORD_MAX_BYTES = 16 * 1024;
+const MAX_CHAT_CARD_SCAN_FILES = 500;
+const MAX_CHAT_CARD_REFRESHES = 100;
+
+type CoordinatorSessionInfo = NonNullable<ReturnType<ProjectImportCardTransport['findCoordinatorSession']>>;
+
+function isPositiveSafeInt(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
+function pickPositiveSafeInt(...candidates: unknown[]): number {
+  for (const candidate of candidates) {
+    if (isPositiveSafeInt(candidate)) return candidate;
+  }
+  return 1;
+}
+
+function sanitizeLogValue(value: string): string {
+  return value
+    .replace(/\\/gu, '\\\\')
+    .replace(/\r/gu, '\\r')
+    .replace(/\n/gu, '\\n')
+    .replace(/\t/gu, '\\t')
+    .replace(/[\x00-\x1F\x7F\u2028\u2029]/gu, ch => `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`);
+}
+
+function isValidCoordinatorSession(
+  session: CoordinatorSessionInfo | undefined,
+  expectedAppId: string,
+  expectedChatId: string,
+): session is CoordinatorSessionInfo {
+  return !!session
+    && session.status === 'active'
+    && session.scope === 'chat'
+    && session.chatId === expectedChatId
+    // Legacy owned rows may predate the persisted app field. The host lookup is
+    // already app-scoped; an explicitly different app remains a hard mismatch.
+    && (session.larkAppId === undefined || session.larkAppId === expectedAppId)
+    && !session.vcMeetingReceiver;
+}
+
+function isSameCardEpisode(
+  record: ProjectImportCardRecord | undefined,
+  episode: {
+    coordinatorAppId: string;
+    sourceLarkAppId: string;
+    sourceSessionId: string;
+    routeRevision: number;
+  },
+): record is ProjectImportCardRecord {
+  return !!record
+    && record.coordinatorAppId === episode.coordinatorAppId
+    && record.sourceLarkAppId === episode.sourceLarkAppId
+    && record.sourceSessionId === episode.sourceSessionId
+    && record.routeRevision === episode.routeRevision;
+}
+
+function isSafeCardDirectory(dirPath: string): boolean {
+  try {
+    const stats = lstatSync(dirPath);
+    if (stats.isSymbolicLink() || !stats.isDirectory()) return false;
+    if (process.platform !== 'win32') {
+      if (process.getuid && stats.uid !== process.getuid()) return false;
+      if ((stats.mode & 0o022) !== 0) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function projectImportCardRecordDigest(chatId: string, rootMessageId: string): string {
+  return createHash('sha256').update(`${chatId}\u0000${rootMessageId}`).digest('hex');
+}
+
+function parseProjectImportCardRecord(raw: string): ProjectImportCardRecord | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const candidate = parsed as Partial<ProjectImportCardRecord>;
+  if (candidate.schemaVersion !== 1
+    || typeof candidate.chatId !== 'string' || !CHAT_ID_RE.test(candidate.chatId)
+    || typeof candidate.rootMessageId !== 'string' || !ROOT_ID_RE.test(candidate.rootMessageId)
+    || typeof candidate.coordinatorAppId !== 'string' || !APP_ID_RE.test(candidate.coordinatorAppId)
+    || typeof candidate.sourceLarkAppId !== 'string' || !APP_ID_RE.test(candidate.sourceLarkAppId)
+    || typeof candidate.messageId !== 'string' || !MESSAGE_ID_RE.test(candidate.messageId)
+    || typeof candidate.sourceSessionId !== 'string' || !SESSION_ID_RE.test(candidate.sourceSessionId)
+    || typeof candidate.sourceKind !== 'string' || !VALID_SOURCE_KINDS.has(candidate.sourceKind)
+    || !isPositiveSafeInt(candidate.routeRevision)
+    || (candidate.status !== 'pending' && candidate.status !== 'registered')
+    || (candidate.reason !== undefined && (typeof candidate.reason !== 'string' || !VALID_UNATTACHED_REASONS.has(candidate.reason)))
+    || (candidate.proposedTitle !== undefined && typeof candidate.proposedTitle !== 'string')
+    || (candidate.proposedPurpose !== undefined && typeof candidate.proposedPurpose !== 'string')
+    || (candidate.workstreamTitle !== undefined && typeof candidate.workstreamTitle !== 'string')
+    || (candidate.confirmedByOpenId !== undefined && (typeof candidate.confirmedByOpenId !== 'string' || !OPEN_ID_RE.test(candidate.confirmedByOpenId)))
+    || (candidate.registrationMode !== undefined && (typeof candidate.registrationMode !== 'string' || !VALID_REGISTRATION_MODES.has(candidate.registrationMode)))
+    || typeof candidate.updatedAt !== 'string' || !candidate.updatedAt || candidate.updatedAt.length > 64) {
+    return undefined;
+  }
+  return candidate as ProjectImportCardRecord;
+}
+
+function cardOpLockKey(dataDir: string, chatId: string, rootMessageId: string): string {
+  return `${resolve(dataDir)}\u0000${chatId}\u0000${rootMessageId}`;
+}
 
 let installedCoordinatorLookup: ((sessionId: string) => ProjectImportCardTransport['findCoordinatorSession'] extends (id: string) => infer R ? R : never) | undefined;
 let installedOnCardAttached: ((chatId: string, coordinatorSessionId: string) => Promise<void>) | undefined;
@@ -105,7 +243,7 @@ export function projectImportCardRecordPath(dataDir: string, chatId: string, roo
   if (!CHAT_ID_RE.test(chatId) || !ROOT_ID_RE.test(rootMessageId)) {
     throw new Error('invalid_workstream_root');
   }
-  const digest = createHash('sha256').update(`${chatId}\u0000${rootMessageId}`).digest('hex');
+  const digest = projectImportCardRecordDigest(chatId, rootMessageId);
   return join(dataDir, '.dashboard-secret.project-imports', 'cards', `${digest}.json`);
 }
 
@@ -115,18 +253,10 @@ export function readProjectImportCardRecord(
   rootMessageId: string,
 ): ProjectImportCardRecord | undefined {
   try {
-    const raw = readSecureHostFileSync(projectImportCardRecordPath(dataDir, chatId, rootMessageId), 16 * 1024);
+    const raw = readSecureHostFileSync(projectImportCardRecordPath(dataDir, chatId, rootMessageId), CARD_RECORD_MAX_BYTES);
     if (!raw) return undefined;
-    const parsed = JSON.parse(raw) as ProjectImportCardRecord;
-    if (parsed?.schemaVersion !== 1
-      || parsed.chatId !== chatId
-      || parsed.rootMessageId !== rootMessageId
-      || !APP_ID_RE.test(parsed.coordinatorAppId)
-      || !APP_ID_RE.test(parsed.sourceLarkAppId)
-      || typeof parsed.messageId !== 'string' || !parsed.messageId
-      || typeof parsed.sourceSessionId !== 'string' || !parsed.sourceSessionId
-      || !Number.isSafeInteger(parsed.routeRevision) || parsed.routeRevision < 1
-      || (parsed.status !== 'pending' && parsed.status !== 'registered')) {
+    const parsed = parseProjectImportCardRecord(raw);
+    if (!parsed || parsed.chatId !== chatId || parsed.rootMessageId !== rootMessageId) {
       return undefined;
     }
     return parsed;
@@ -153,6 +283,7 @@ function serializedCardOp<T>(key: string, fn: () => Promise<T>): Promise<T> {
 }
 
 function evaluateCardStatus(input: {
+  coordinatorAppId: string;
   chatId: string;
   rootMessageId: string;
   sourceSessionId: string;
@@ -175,6 +306,7 @@ function evaluateCardStatus(input: {
   if (input.projectInitialized
     && attachment?.phase === 'active'
     && attachment.state === 'active'
+    && attachment.coordinatorLarkAppId === input.coordinatorAppId
     && attachment.source.sessionId === input.sourceSessionId
     && attachment.source.larkAppId === input.sourceLarkAppId
     && (routeRev === undefined || attachment.source.routeRevision === routeRev)) {
@@ -206,6 +338,8 @@ function evaluateCardStatus(input: {
 
 export interface PublishProjectImportCardResult {
   cardPosted: boolean;
+  /** True only when Feishu accepted an update or a new post; false for a no-op. */
+  cardChanged: boolean;
   messageId: string;
   status: 'pending' | 'registered';
   reason?: ProjectImportUnattachedReason;
@@ -233,8 +367,15 @@ export async function publishOrRefreshProjectImportCard(
   transportOverride?: Partial<ProjectImportCardTransport>,
 ): Promise<PublishProjectImportCardResult> {
   const dataDir = input.dataDir ?? config.session.dataDir;
+  if (!CHAT_ID_RE.test(input.chatId)
+    || !ROOT_ID_RE.test(input.rootMessageId)
+    || !APP_ID_RE.test(input.coordinatorAppId)
+    || !APP_ID_RE.test(input.sourceLarkAppId)
+    || !SESSION_ID_RE.test(input.sourceSessionId)) {
+    throw new Error('invalid_project_import_card_input');
+  }
   const transport = { ...defaultTransport(), ...transportOverride };
-  return serializedCardOp(`${input.chatId}:${input.rootMessageId}`, async () => {
+  return serializedCardOp(cardOpLockKey(dataDir, input.chatId, input.rootMessageId), async () => {
     const mode = readGroupCollaborationMode(dataDir, input.chatId);
     const project = readProjectGroup(dataDir, input.chatId);
     if (mode?.mode !== 'project' || mode.coordinatorAppId !== input.coordinatorAppId
@@ -243,7 +384,10 @@ export async function publishOrRefreshProjectImportCard(
       throw new Error('project_coordinator_required');
     }
     const projectInitialized = !!project && project.larkAppId === input.coordinatorAppId;
-    const coordSession = projectInitialized ? transport.findCoordinatorSession(project.coordinatorSessionId) : undefined;
+    const rawCoordSession = projectInitialized ? transport.findCoordinatorSession(project.coordinatorSessionId) : undefined;
+    const coordSession = isValidCoordinatorSession(rawCoordSession, input.coordinatorAppId, input.chatId)
+      ? rawCoordSession
+      : undefined;
     const coordinatorOwnerKey = coordSession
       ? await projectSessionOwnerKey({
         larkAppId: input.coordinatorAppId,
@@ -255,6 +399,7 @@ export async function publishOrRefreshProjectImportCard(
     const existing = readProjectImportCardRecord(dataDir, input.chatId, input.rootMessageId);
     const workstreamTitleFromProject = project?.workstreams.find(item => item.dispatchRoot === input.rootMessageId)?.title;
     const evaluated = evaluateCardStatus({
+      coordinatorAppId: input.coordinatorAppId,
       chatId: input.chatId,
       rootMessageId: input.rootMessageId,
       sourceSessionId: input.sourceSessionId,
@@ -266,17 +411,30 @@ export async function publishOrRefreshProjectImportCard(
       dataDir,
     });
 
-    const routeRevision = source?.routeRevision ?? input.routeRevisionFallback ?? existing?.routeRevision ?? 1;
-    const sourceKind = source?.source ?? input.sourceKindFallback ?? existing?.sourceKind ?? 'relay';
-    const proposedTitle = input.proposedTitle?.trim() || existing?.proposedTitle;
-    const proposedPurpose = input.proposedPurpose?.trim() || existing?.proposedPurpose;
-    const botName = resolveSourceBotDisplayName(input.sourceLarkAppId, dataDir);
-
-    const sameEpisode = existing
+    const sameSourceIdentity = !!existing
       && existing.coordinatorAppId === input.coordinatorAppId
-      && existing.sourceSessionId === input.sourceSessionId
       && existing.sourceLarkAppId === input.sourceLarkAppId
-      && existing.routeRevision === routeRevision;
+      && existing.sourceSessionId === input.sourceSessionId;
+    const routeRevision = pickPositiveSafeInt(
+      source?.routeRevision,
+      input.routeRevisionFallback,
+      sameSourceIdentity ? existing.routeRevision : undefined,
+    );
+    const sameEpisode = isSameCardEpisode(existing, {
+      coordinatorAppId: input.coordinatorAppId,
+      sourceLarkAppId: input.sourceLarkAppId,
+      sourceSessionId: input.sourceSessionId,
+      routeRevision,
+    });
+    const sourceKind = (source?.source && VALID_SOURCE_KINDS.has(source.source) ? source.source : undefined)
+      ?? (input.sourceKindFallback && VALID_SOURCE_KINDS.has(input.sourceKindFallback) ? input.sourceKindFallback : undefined)
+      ?? (sameEpisode ? existing.sourceKind : undefined)
+      ?? 'relay';
+    const proposedTitle = input.proposedTitle?.trim() || (sameEpisode ? existing.proposedTitle : undefined);
+    const proposedPurpose = input.proposedPurpose?.trim() || (sameEpisode ? existing.proposedPurpose : undefined);
+    const confirmedByOpenId = sameEpisode && evaluated.status === 'registered' ? existing.confirmedByOpenId : undefined;
+    const registrationMode = sameEpisode && evaluated.status === 'registered' ? existing.registrationMode : undefined;
+    const botName = resolveSourceBotDisplayName(input.sourceLarkAppId, dataDir);
 
     if (sameEpisode && !input.forceRefresh
       && existing.status === evaluated.status
@@ -285,6 +443,7 @@ export async function publishOrRefreshProjectImportCard(
         : existing.reason === evaluated.reason && existing.proposedTitle === proposedTitle)) {
       return {
         cardPosted: false,
+        cardChanged: false,
         messageId: existing.messageId,
         status: evaluated.status,
         ...(evaluated.status === 'pending' ? { reason: evaluated.reason } : {}),
@@ -304,8 +463,8 @@ export async function publishOrRefreshProjectImportCard(
         routeRevision,
         sessionTitle: source?.title,
         workstreamTitle: evaluated.workstreamTitle,
-        confirmedByOpenId: existing?.confirmedByOpenId,
-        registrationMode: existing?.registrationMode,
+        confirmedByOpenId,
+        registrationMode,
       })
       : buildProjectImportCard({
         state: 'pending',
@@ -354,18 +513,19 @@ export async function publishOrRefreshProjectImportCard(
       ...(proposedTitle ? { proposedTitle } : {}),
       ...(proposedPurpose ? { proposedPurpose } : {}),
       ...(evaluated.status === 'registered' ? { workstreamTitle: evaluated.workstreamTitle } : {}),
-      ...(existing?.confirmedByOpenId ? { confirmedByOpenId: existing.confirmedByOpenId } : {}),
-      ...(existing?.registrationMode ? { registrationMode: existing.registrationMode } : {}),
+      ...(confirmedByOpenId ? { confirmedByOpenId } : {}),
+      ...(registrationMode ? { registrationMode } : {}),
       updatedAt,
     });
     logger.info(
-      `[project-import-card] ${cardPosted ? 'posted' : 'refreshed'} chat=${input.chatId} `
-      + `root=${input.rootMessageId} message=${messageId} source_app=${input.sourceLarkAppId} `
-      + `source_session=${input.sourceSessionId} routeRevision=${routeRevision} status=${evaluated.status}`
+      `[project-import-card] ${cardPosted ? 'posted' : 'refreshed'} chat=${sanitizeLogValue(input.chatId)} `
+      + `root=${sanitizeLogValue(input.rootMessageId)} message=${sanitizeLogValue(messageId)} source_app=${sanitizeLogValue(input.sourceLarkAppId)} `
+      + `source_session=${sanitizeLogValue(input.sourceSessionId)} routeRevision=${routeRevision} status=${evaluated.status}`
       + `${evaluated.status === 'pending' ? ` reason=${evaluated.reason}` : ''}`,
     );
     return {
       cardPosted,
+      cardChanged: true,
       messageId,
       status: evaluated.status,
       ...(evaluated.status === 'pending' ? { reason: evaluated.reason } : {}),
@@ -394,14 +554,44 @@ export async function settleProjectImportCardOnAttach(
   transportOverride?: Partial<ProjectImportCardTransport>,
 ): Promise<void> {
   const dataDir = input.dataDir ?? config.session.dataDir;
+  if (!CHAT_ID_RE.test(input.chatId)
+    || !ROOT_ID_RE.test(input.rootMessageId)
+    || !APP_ID_RE.test(input.coordinatorAppId)
+    || !APP_ID_RE.test(input.sourceLarkAppId)
+    || !SESSION_ID_RE.test(input.sourceSessionId)
+    || !isPositiveSafeInt(input.routeRevision)
+    || !VALID_REGISTRATION_MODES.has(input.registrationMode)
+    || (input.confirmedByOpenId !== undefined && !OPEN_ID_RE.test(input.confirmedByOpenId))
+    || typeof input.workstreamTitle !== 'string' || !input.workstreamTitle.trim()) {
+    return;
+  }
   const transport = { ...defaultTransport(), ...transportOverride };
-  return serializedCardOp(`${input.chatId}:${input.rootMessageId}`, async () => {
+  return serializedCardOp(cardOpLockKey(dataDir, input.chatId, input.rootMessageId), async () => {
     const existing = readProjectImportCardRecord(dataDir, input.chatId, input.rootMessageId);
     if (existing && existing.coordinatorAppId !== input.coordinatorAppId) return;
-    if (existing && existing.status === 'registered' && existing.workstreamTitle === input.workstreamTitle) return;
+    if (existing
+      && existing.coordinatorAppId === input.coordinatorAppId
+      && existing.sourceLarkAppId === input.sourceLarkAppId
+      && existing.sourceSessionId === input.sourceSessionId
+      && input.routeRevision < existing.routeRevision) {
+      logger.warn(
+        `[project-import-card] settle rejected stale routeRevision chat=${sanitizeLogValue(input.chatId)} `
+        + `root=${sanitizeLogValue(input.rootMessageId)} incoming=${input.routeRevision} current=${existing.routeRevision}`,
+      );
+      return;
+    }
+    const sameEpisode = isSameCardEpisode(existing, {
+      coordinatorAppId: input.coordinatorAppId,
+      sourceLarkAppId: input.sourceLarkAppId,
+      sourceSessionId: input.sourceSessionId,
+      routeRevision: input.routeRevision,
+    });
+    if (sameEpisode && existing.status === 'registered' && existing.workstreamTitle === input.workstreamTitle) return;
     const source = await getProjectAttachmentSource(input.sourceLarkAppId, input.sourceSessionId).catch(() => undefined);
     const botName = resolveSourceBotDisplayName(input.sourceLarkAppId, dataDir);
-    const sourceKind = source?.source ?? existing?.sourceKind ?? 'relay';
+    const sourceKind = (source?.source && VALID_SOURCE_KINDS.has(source.source) ? source.source : undefined)
+      ?? (sameEpisode ? existing.sourceKind : undefined)
+      ?? 'relay';
     const card = buildProjectImportCard({
       state: 'registered',
       chatId: input.chatId,
@@ -417,15 +607,15 @@ export async function settleProjectImportCardOnAttach(
       registrationMode: input.registrationMode,
     });
     const cardJson = JSON.stringify(card);
-    let messageId = existing?.messageId;
+    let messageId = sameEpisode ? existing.messageId : undefined;
     if (messageId) {
       try {
         await transport.updateCard(input.coordinatorAppId, messageId, cardJson);
       } catch (error) {
         if (!transport.isCardGone(error)) {
           logger.warn(
-            `[project-import-card] settle update failed chat=${input.chatId} root=${input.rootMessageId} `
-            + `message=${messageId}: ${error instanceof Error ? error.message : String(error)}`,
+            `[project-import-card] settle update failed chat=${sanitizeLogValue(input.chatId)} root=${sanitizeLogValue(input.rootMessageId)} `
+            + `message=${sanitizeLogValue(messageId)}: ${sanitizeLogValue(error instanceof Error ? error.message : String(error))}`,
           );
           return;
         }
@@ -437,8 +627,8 @@ export async function settleProjectImportCardOnAttach(
         messageId = await transport.replyCard(input.coordinatorAppId, input.rootMessageId, cardJson);
       } catch (error) {
         logger.warn(
-          `[project-import-card] settle reply failed chat=${input.chatId} root=${input.rootMessageId}: `
-          + `${error instanceof Error ? error.message : String(error)}`,
+          `[project-import-card] settle reply failed chat=${sanitizeLogValue(input.chatId)} root=${sanitizeLogValue(input.rootMessageId)}: `
+          + `${sanitizeLogValue(error instanceof Error ? error.message : String(error))}`,
         );
         return;
       }
@@ -455,16 +645,16 @@ export async function settleProjectImportCardOnAttach(
       routeRevision: input.routeRevision,
       status: 'registered',
       reason: undefined,
-      ...(existing?.proposedTitle ? { proposedTitle: existing.proposedTitle } : {}),
-      ...(existing?.proposedPurpose ? { proposedPurpose: existing.proposedPurpose } : {}),
+      ...(sameEpisode && existing.proposedTitle ? { proposedTitle: existing.proposedTitle } : {}),
+      ...(sameEpisode && existing.proposedPurpose ? { proposedPurpose: existing.proposedPurpose } : {}),
       workstreamTitle: input.workstreamTitle,
-      confirmedByOpenId: input.confirmedByOpenId,
+      ...(input.confirmedByOpenId ? { confirmedByOpenId: input.confirmedByOpenId } : {}),
       registrationMode: input.registrationMode,
       updatedAt: new Date().toISOString(),
     });
     logger.info(
-      `[project-import-card] settled chat=${input.chatId} root=${input.rootMessageId} `
-      + `message=${messageId} mode=${input.registrationMode}`,
+      `[project-import-card] settled chat=${sanitizeLogValue(input.chatId)} root=${sanitizeLogValue(input.rootMessageId)} `
+      + `message=${sanitizeLogValue(messageId)} mode=${input.registrationMode}`,
     );
   });
 }
@@ -484,20 +674,46 @@ export async function refreshProjectImportCardOnRename(
   transportOverride?: Partial<ProjectImportCardTransport>,
 ): Promise<void> {
   const dataDir = input.dataDir ?? config.session.dataDir;
+  if (!CHAT_ID_RE.test(input.chatId)
+    || !ROOT_ID_RE.test(input.rootMessageId)
+    || !APP_ID_RE.test(input.coordinatorAppId)
+    || typeof input.workstreamTitle !== 'string' || !input.workstreamTitle.trim()) {
+    return;
+  }
   const transport = { ...defaultTransport(), ...transportOverride };
-  return serializedCardOp(`${input.chatId}:${input.rootMessageId}`, async () => {
+  return serializedCardOp(cardOpLockKey(dataDir, input.chatId, input.rootMessageId), async () => {
     const existing = readProjectImportCardRecord(dataDir, input.chatId, input.rootMessageId);
     const attachment = readProjectAttachmentRecord(dataDir, input.chatId, input.rootMessageId);
-    const sourceSessionId = attachment?.source.sessionId ?? existing?.sourceSessionId;
-    const sourceLarkAppId = attachment?.source.larkAppId ?? existing?.sourceLarkAppId;
-    const routeRevision = attachment?.source.routeRevision ?? existing?.routeRevision;
-    if (!existing && !attachment) return;
+    if (!attachment
+      || attachment.phase !== 'active'
+      || attachment.state !== 'active'
+      || attachment.coordinatorLarkAppId !== input.coordinatorAppId) {
+      return;
+    }
+    const sourceSessionId = attachment.source.sessionId;
+    const sourceLarkAppId = attachment.source.larkAppId;
+    const routeRevision = attachment.source.routeRevision;
+    if (!SESSION_ID_RE.test(sourceSessionId)
+      || !APP_ID_RE.test(sourceLarkAppId)
+      || !isPositiveSafeInt(routeRevision)) {
+      return;
+    }
     if (existing && existing.coordinatorAppId !== input.coordinatorAppId) return;
-    if (!sourceSessionId || !sourceLarkAppId || !routeRevision) return;
-    if (existing && existing.status === 'registered' && existing.workstreamTitle === input.workstreamTitle) return;
+    const sameEpisode = isSameCardEpisode(existing, {
+      coordinatorAppId: input.coordinatorAppId,
+      sourceLarkAppId,
+      sourceSessionId,
+      routeRevision,
+    });
+    if (sameEpisode && existing.status === 'registered' && existing.workstreamTitle === input.workstreamTitle) return;
     const source = await getProjectAttachmentSource(sourceLarkAppId, sourceSessionId).catch(() => undefined);
     const botName = resolveSourceBotDisplayName(sourceLarkAppId, dataDir);
-    const sourceKind = source?.source ?? attachment?.source.source ?? existing?.sourceKind ?? 'relay';
+    const sourceKind = (source?.source && VALID_SOURCE_KINDS.has(source.source) ? source.source : undefined)
+      ?? (VALID_SOURCE_KINDS.has(attachment.source.source) ? attachment.source.source : undefined)
+      ?? (sameEpisode ? existing.sourceKind : undefined)
+      ?? 'relay';
+    const confirmedByOpenId = sameEpisode && existing.status === 'registered' ? existing.confirmedByOpenId : undefined;
+    const registrationMode = sameEpisode && existing.status === 'registered' ? existing.registrationMode : undefined;
     const card = buildProjectImportCard({
       state: 'registered',
       chatId: input.chatId,
@@ -509,19 +725,19 @@ export async function refreshProjectImportCardOnRename(
       routeRevision,
       sessionTitle: source?.title,
       workstreamTitle: input.workstreamTitle,
-      confirmedByOpenId: existing?.confirmedByOpenId,
-      registrationMode: existing?.registrationMode,
+      confirmedByOpenId,
+      registrationMode,
     });
     const cardJson = JSON.stringify(card);
-    let messageId = existing?.messageId;
+    let messageId = sameEpisode ? existing.messageId : undefined;
     if (messageId) {
       try {
         await transport.updateCard(input.coordinatorAppId, messageId, cardJson);
       } catch (error) {
         if (!transport.isCardGone(error)) {
           logger.warn(
-            `[project-import-card] rename update failed chat=${input.chatId} root=${input.rootMessageId}: `
-            + `${error instanceof Error ? error.message : String(error)}`,
+            `[project-import-card] rename update failed chat=${sanitizeLogValue(input.chatId)} root=${sanitizeLogValue(input.rootMessageId)}: `
+            + `${sanitizeLogValue(error instanceof Error ? error.message : String(error))}`,
           );
           return;
         }
@@ -546,51 +762,102 @@ export async function refreshProjectImportCardOnRename(
       sourceKind,
       routeRevision,
       status: 'registered',
-      ...(existing?.proposedTitle ? { proposedTitle: existing.proposedTitle } : {}),
-      ...(existing?.proposedPurpose ? { proposedPurpose: existing.proposedPurpose } : {}),
+      ...(sameEpisode && existing.proposedTitle ? { proposedTitle: existing.proposedTitle } : {}),
+      ...(sameEpisode && existing.proposedPurpose ? { proposedPurpose: existing.proposedPurpose } : {}),
       workstreamTitle: input.workstreamTitle,
-      ...(existing?.confirmedByOpenId ? { confirmedByOpenId: existing.confirmedByOpenId } : {}),
-      ...(existing?.registrationMode ? { registrationMode: existing.registrationMode } : {}),
+      ...(confirmedByOpenId ? { confirmedByOpenId } : {}),
+      ...(registrationMode ? { registrationMode } : {}),
       updatedAt: new Date().toISOString(),
     });
   });
 }
 
-/**
- * Refresh any pending topic import cards in `chatId` (for example right after
- * `botmux project init` initializes a previously uninitialized project group).
- */
-export async function refreshProjectImportCardsForChat(
-  input: {
-    dataDir?: string;
-    coordinatorAppId: string;
-    chatId: string;
-  },
+interface ProjectImportChatRefreshInput {
+  dataDir?: string;
+  coordinatorAppId: string;
+  chatId: string;
+}
+
+interface ProjectImportChatRefreshBatch {
+  refreshed: number;
+  hasMore: boolean;
+}
+
+// Filenames are opaque digests, so chat filtering requires reading each record.
+// A last-scanned cursor preserves the global scan bound without letting other
+// chats (or a stable prefix of no-op cards) permanently starve the remainder.
+const chatRefreshCursors = new Map<string, string>();
+const MAX_CHAT_REFRESH_CURSORS = 1024;
+
+function rememberChatRefreshCursor(key: string, cursor: string): void {
+  chatRefreshCursors.delete(key);
+  chatRefreshCursors.set(key, cursor);
+  while (chatRefreshCursors.size > MAX_CHAT_REFRESH_CURSORS) {
+    const oldest = chatRefreshCursors.keys().next().value;
+    if (oldest === undefined) break;
+    chatRefreshCursors.delete(oldest);
+  }
+}
+
+function upperBoundSorted(values: readonly string[], cursor: string): number {
+  let low = 0;
+  let high = values.length;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    if (values[mid] <= cursor) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+async function refreshProjectImportCardsForChatBatch(
+  input: Required<ProjectImportChatRefreshInput>,
   transportOverride?: Partial<ProjectImportCardTransport>,
-): Promise<number> {
-  const dataDir = input.dataDir ?? config.session.dataDir;
-  const dir = join(dataDir, '.dashboard-secret.project-imports', 'cards');
+): Promise<ProjectImportChatRefreshBatch> {
+  const { dataDir, coordinatorAppId, chatId } = input;
+  const importsDir = join(dataDir, '.dashboard-secret.project-imports');
+  const dir = join(importsDir, 'cards');
+  const cursorKey = `${resolve(dataDir)}\u0000${coordinatorAppId}\u0000${chatId}`;
+  if (!isSafeCardDirectory(importsDir) || !isSafeCardDirectory(dir)) {
+    chatRefreshCursors.delete(cursorKey);
+    return { refreshed: 0, hasMore: false };
+  }
   let names: string[];
   try {
-    names = readdirSync(dir).filter(name => /^[a-f0-9]{64}\.json$/u.test(name));
+    names = readdirSync(dir)
+      .filter(name => /^[a-f0-9]{64}\.json$/u.test(name))
+      .sort();
   } catch {
-    return 0;
+    chatRefreshCursors.delete(cursorKey);
+    return { refreshed: 0, hasMore: false };
   }
+
+  const previousCursor = chatRefreshCursors.get(cursorKey);
+  const start = previousCursor === undefined ? 0 : upperBoundSorted(names, previousCursor);
+  let index = start;
+  let scanned = 0;
   let refreshed = 0;
-  for (const name of names) {
+  let lastScanned: string | undefined;
+  while (index < names.length && scanned < MAX_CHAT_CARD_SCAN_FILES && refreshed < MAX_CHAT_CARD_REFRESHES) {
+    const name = names[index++];
+    lastScanned = name;
+    scanned++;
     let parsed: ProjectImportCardRecord | undefined;
     try {
-      const raw = readSecureHostFileSync(join(dir, name), 16 * 1024);
-      parsed = raw ? JSON.parse(raw) as ProjectImportCardRecord : undefined;
+      const raw = readSecureHostFileSync(join(dir, name), CARD_RECORD_MAX_BYTES);
+      parsed = raw ? parseProjectImportCardRecord(raw) : undefined;
     } catch {
       parsed = undefined;
     }
-    if (!parsed || parsed.chatId !== input.chatId || parsed.coordinatorAppId !== input.coordinatorAppId) continue;
+    if (!parsed) continue;
+    const expectedName = `${projectImportCardRecordDigest(parsed.chatId, parsed.rootMessageId)}.json`;
+    if (name !== expectedName) continue;
+    if (parsed.chatId !== chatId || parsed.coordinatorAppId !== coordinatorAppId) continue;
     try {
-      await publishOrRefreshProjectImportCard({
+      const result = await publishOrRefreshProjectImportCard({
         dataDir,
-        coordinatorAppId: input.coordinatorAppId,
-        chatId: input.chatId,
+        coordinatorAppId,
+        chatId,
         rootMessageId: parsed.rootMessageId,
         sourceSessionId: parsed.sourceSessionId,
         sourceLarkAppId: parsed.sourceLarkAppId,
@@ -598,23 +865,124 @@ export async function refreshProjectImportCardsForChat(
         routeRevisionFallback: parsed.routeRevision,
         proposedTitle: parsed.proposedTitle,
         proposedPurpose: parsed.proposedPurpose,
-        forceRefresh: true,
+        forceRefresh: parsed.status === 'pending',
       }, transportOverride);
-      refreshed++;
+      if (result.cardChanged) refreshed++;
     } catch (error) {
       logger.warn(
-        `[project-import-card] chat refresh failed chat=${input.chatId} root=${parsed.rootMessageId}: `
-        + `${error instanceof Error ? error.message : String(error)}`,
+        `[project-import-card] chat refresh failed chat=${sanitizeLogValue(chatId)} root=${sanitizeLogValue(parsed.rootMessageId)}: `
+        + `${sanitizeLogValue(error instanceof Error ? error.message : String(error))}`,
       );
     }
   }
-  return refreshed;
+
+  const hasMore = index < names.length;
+  if (hasMore && lastScanned) rememberChatRefreshCursor(cursorKey, lastScanned);
+  else chatRefreshCursors.delete(cursorKey);
+  return { refreshed, hasMore };
+}
+
+/**
+ * Refresh topic import cards in `chatId` in bounded batches. A later call resumes
+ * after the previous batch; `drain` lets project initialization finish all
+ * remaining batches without turning one batch into an unbounded synchronous scan.
+ */
+export async function refreshProjectImportCardsForChat(
+  input: ProjectImportChatRefreshInput,
+  transportOverride?: Partial<ProjectImportCardTransport>,
+  options: { drain?: boolean } = {},
+): Promise<number> {
+  if (!CHAT_ID_RE.test(input.chatId) || !APP_ID_RE.test(input.coordinatorAppId)) {
+    return 0;
+  }
+  const resolvedInput: Required<ProjectImportChatRefreshInput> = {
+    dataDir: input.dataDir ?? config.session.dataDir,
+    coordinatorAppId: input.coordinatorAppId,
+    chatId: input.chatId,
+  };
+  let total = 0;
+  while (true) {
+    const batch = await refreshProjectImportCardsForChatBatch(resolvedInput, transportOverride);
+    total += batch.refreshed;
+    if (!options.drain || !batch.hasMore) return total;
+    await new Promise<void>(resolveWait => { setTimeout(resolveWait, 0); });
+  }
 }
 
 function isKnownBotClicker(dataDir: string, appId: string, openId: string, unionId: string): boolean {
   if (isTeamBot(dataDir, unionId) || isPlatformTeamBot(dataDir, unionId)) return true;
   const cached = getIdentity(appId, openId);
   return cached?.type === 'bot' || cached?.type === 'app';
+}
+
+function buildProjectImportAuthoritySnapshot(
+  dataDir: string,
+  larkAppId: string,
+  chatId: string,
+  sourceLarkAppId: string,
+  findCoordinatorSession: ProjectImportCardTransport['findCoordinatorSession'],
+): string {
+  try {
+    const latestMode = readGroupCollaborationMode(dataDir, chatId);
+    const latestProject = readProjectGroup(dataDir, chatId);
+    if (latestMode?.mode !== 'project'
+      || latestMode.coordinatorAppId !== larkAppId
+      || !(latestMode.workerAppIds ?? []).includes(sourceLarkAppId)
+      || !latestProject
+      || latestProject.larkAppId !== larkAppId) {
+      return '';
+    }
+    const latestSession = findCoordinatorSession(latestProject.coordinatorSessionId);
+    if (!isValidCoordinatorSession(latestSession, larkAppId, chatId)) return '';
+    return JSON.stringify([
+      latestProject.coordinatorSessionId,
+      latestProject.createdAt,
+      latestSession.sessionId,
+      latestSession.larkAppId,
+      latestSession.chatId,
+      latestSession.scope,
+      latestSession.status,
+      latestSession.ownerOpenId ?? null,
+      latestSession.ownerUnionId ?? null,
+      !!latestSession.vcMeetingReceiver,
+    ]);
+  } catch {
+    return '';
+  }
+}
+
+/** Validate the opaque card-authority snapshot on the coordinator daemon. The
+ * source-owning peer calls this immediately before its durable owner commit. */
+export function isProjectImportClaimAuthorityValid(input: {
+  dataDir?: string;
+  coordinatorAppId: string;
+  chatId: string;
+  sourceLarkAppId: string;
+  operatorOpenId: string;
+  operatorUnionId: string;
+  claimAuthoritySnapshot: string;
+}, transportOverride?: Partial<ProjectImportCardTransport>): boolean {
+  const dataDir = input.dataDir ?? config.session.dataDir;
+  if (!APP_ID_RE.test(input.coordinatorAppId)
+    || !CHAT_ID_RE.test(input.chatId)
+    || !APP_ID_RE.test(input.sourceLarkAppId)
+    || !OPEN_ID_RE.test(input.operatorOpenId)
+    || !UNION_ID_RE.test(input.operatorUnionId)
+    || !input.claimAuthoritySnapshot
+    || input.claimAuthoritySnapshot.length > 4096
+    || isKnownBotClicker(dataDir, input.coordinatorAppId, input.operatorOpenId, input.operatorUnionId)
+    || !canHumanOperateBot(input.coordinatorAppId, input.operatorOpenId)) {
+    return false;
+  }
+  const transport = { ...defaultTransport(), ...transportOverride };
+  const current = buildProjectImportAuthoritySnapshot(
+    dataDir,
+    input.coordinatorAppId,
+    input.chatId,
+    input.sourceLarkAppId,
+    transport.findCoordinatorSession,
+  );
+  return !!current && current === input.claimAuthoritySnapshot;
 }
 
 /**
@@ -628,7 +996,7 @@ export async function handleProjectImportCardAction(
 ): Promise<Record<string, unknown>> {
   const dataDir = config.session.dataDir;
   const transport = { ...defaultTransport(), ...transportOverride };
-  const value = (data.action?.value ?? {}) as Record<string, unknown>;
+  const value = (data?.action?.value ?? {}) as Record<string, unknown>;
   const action = typeof value.action === 'string' ? value.action : '';
   const chatId = typeof value.chat_id === 'string' ? value.chat_id : '';
   const rootMessageId = typeof value.root_id === 'string' ? value.root_id : '';
@@ -638,29 +1006,68 @@ export async function handleProjectImportCardAction(
     ? Number(value.route_rev)
     : undefined;
 
-  if (action !== PROJECT_IMPORT_CONFIRM_ACTION
+  const rawContextChatId = data?.context?.open_chat_id;
+  const rawTopLevelChatId = (data as Record<string, unknown> | undefined)?.open_chat_id;
+  if ((rawContextChatId !== undefined && typeof rawContextChatId !== 'string')
+    || (rawTopLevelChatId !== undefined && typeof rawTopLevelChatId !== 'string')
+    || (typeof rawContextChatId === 'string' && typeof rawTopLevelChatId === 'string' && rawContextChatId !== rawTopLevelChatId)) {
+    return { toast: { type: 'error', content: '无效的迁入确认卡片请求' } };
+  }
+  const callbackChatId = rawContextChatId ?? rawTopLevelChatId;
+
+  const rawContextMsgId = data?.context?.open_message_id;
+  const rawTopLevelMsgId = data?.open_message_id;
+  if ((rawContextMsgId !== undefined && (typeof rawContextMsgId !== 'string' || !MESSAGE_ID_RE.test(rawContextMsgId)))
+    || (rawTopLevelMsgId !== undefined && (typeof rawTopLevelMsgId !== 'string' || !MESSAGE_ID_RE.test(rawTopLevelMsgId)))
+    || (typeof rawContextMsgId === 'string' && typeof rawTopLevelMsgId === 'string' && rawContextMsgId !== rawTopLevelMsgId)) {
+    return { toast: { type: 'error', content: '无效的迁入确认卡片请求' } };
+  }
+  const clickedMessageId = rawContextMsgId ?? rawTopLevelMsgId;
+
+  if (!APP_ID_RE.test(larkAppId)
+    || action !== PROJECT_IMPORT_CONFIRM_ACTION
     || !CHAT_ID_RE.test(chatId)
     || !ROOT_ID_RE.test(rootMessageId)
     || !APP_ID_RE.test(sourceLarkAppId)
-    || !sourceSessionId || sourceSessionId.length > 256
-    || expectedRouteRev === undefined
-    || (typeof data.context?.open_chat_id === 'string' && data.context.open_chat_id !== chatId)) {
+    || !SESSION_ID_RE.test(sourceSessionId)
+    || !isPositiveSafeInt(expectedRouteRev)
+    || typeof callbackChatId !== 'string'
+    || !CHAT_ID_RE.test(callbackChatId)
+    || callbackChatId !== chatId) {
     return { toast: { type: 'error', content: '无效的迁入确认卡片请求' } };
   }
 
-  const operator = await transport.resolveOperator(data, larkAppId);
+  let operator: { openId?: string; unionId?: string };
+  try {
+    operator = await transport.resolveOperator(data, larkAppId);
+  } catch (error) {
+    logger.info(
+      `[project-import-card] action=${sanitizeLogValue(action)} outcome=denied_identity_lookup_failed `
+      + `chat=${sanitizeLogValue(chatId)} root=${sanitizeLogValue(rootMessageId)} `
+      + `source_app=${sanitizeLogValue(sourceLarkAppId)} source_session=${sanitizeLogValue(sourceSessionId)} `
+      + `routeRevision=${expectedRouteRev} operator_union=unverified operator_open=none `
+      + `detail=${sanitizeLogValue(error instanceof Error ? error.message : String(error))} `
+      + `at=${new Date().toISOString()}`,
+    );
+    return { toast: { type: 'error', content: '核验点击人飞书身份失败，请稍后重试' } };
+  }
   const audit = (outcome: string, extra = '') => {
     logger.info(
-      `[project-import-card] action=${action} outcome=${outcome} chat=${chatId} root=${rootMessageId} `
-      + `source_app=${sourceLarkAppId} source_session=${sourceSessionId} routeRevision=${expectedRouteRev} `
-      + `operator_union=${operator.unionId ?? 'unverified'} operator_open=${operator.openId ?? 'none'}${extra} `
+      `[project-import-card] action=${sanitizeLogValue(action)} outcome=${sanitizeLogValue(outcome)} `
+      + `chat=${sanitizeLogValue(chatId)} root=${sanitizeLogValue(rootMessageId)} `
+      + `source_app=${sanitizeLogValue(sourceLarkAppId)} source_session=${sanitizeLogValue(sourceSessionId)} `
+      + `routeRevision=${expectedRouteRev} `
+      + `operator_union=${sanitizeLogValue(typeof operator?.unionId === 'string' && operator.unionId ? operator.unionId : 'unverified')} `
+      + `operator_open=${sanitizeLogValue(typeof operator?.openId === 'string' && operator.openId ? operator.openId : 'none')}`
+      + `${extra ? sanitizeLogValue(extra) : ''} `
       + `at=${new Date().toISOString()}`,
     );
   };
 
-  if (!operator.openId || !operator.unionId) {
+  if (typeof operator?.openId !== 'string' || !OPEN_ID_RE.test(operator.openId)
+    || typeof operator?.unionId !== 'string' || !UNION_ID_RE.test(operator.unionId)) {
     audit('denied_identity_unverified');
-    return { toast: { type: 'error', content: '无法核验点击人的飞书身份（缺少 union_id），请稍后重试' } };
+    return { toast: { type: 'error', content: '无法核验点击人的飞书身份（缺少有效 union_id），请稍后重试' } };
   }
   const { openId, unionId } = operator;
   if (isKnownBotClicker(dataDir, larkAppId, openId, unionId)) {
@@ -672,7 +1079,7 @@ export async function handleProjectImportCardAction(
     return { toast: { type: 'error', content: '无权操作当前项目主控 Bot' } };
   }
 
-  return serializedCardOp(`${chatId}:${rootMessageId}`, async () => {
+  return serializedCardOp(cardOpLockKey(dataDir, chatId, rootMessageId), async () => {
     const mode = readGroupCollaborationMode(dataDir, chatId);
     const project = readProjectGroup(dataDir, chatId);
     if (mode?.mode !== 'project' || mode.coordinatorAppId !== larkAppId
@@ -686,12 +1093,23 @@ export async function handleProjectImportCardAction(
     }
 
     const coordSession = transport.findCoordinatorSession(project.coordinatorSessionId);
-    if (!coordSession || coordSession.status !== 'active'
-      || coordSession.scope !== 'chat' || coordSession.chatId !== chatId
-      || coordSession.vcMeetingReceiver) {
+    if (!isValidCoordinatorSession(coordSession, larkAppId, chatId)) {
       audit('denied_coordinator_unavailable');
       return { toast: { type: 'error', content: '当前项目主控会话不在线，请先在群里 @主控 唤醒后再试' } };
     }
+
+    const buildAuthoritySnapshot = (): string => buildProjectImportAuthoritySnapshot(
+      dataDir,
+      larkAppId,
+      chatId,
+      sourceLarkAppId,
+      transport.findCoordinatorSession,
+    );
+    const admittedAuthoritySnapshot = buildAuthoritySnapshot();
+    const isAuthorityStillValid = (): boolean => !!admittedAuthoritySnapshot
+      && !isKnownBotClicker(dataDir, larkAppId, openId, unionId)
+      && canHumanOperateBot(larkAppId, openId)
+      && buildAuthoritySnapshot() === admittedAuthoritySnapshot;
 
     const coordinatorOwnerKey = await projectSessionOwnerKey({
       larkAppId,
@@ -703,14 +1121,24 @@ export async function handleProjectImportCardAction(
       audit('denied_not_coordinator_owner');
       return { toast: { type: 'error', content: '仅当前项目主控会话的本人可确认登记' } };
     }
+    if (!isAuthorityStillValid()) {
+      audit('denied_authority_changed');
+      return { toast: { type: 'warning', content: '项目权限或主控会话状态已变更，请刷新后重试' } };
+    }
 
-    const clickedMessageId = data.context?.open_message_id ?? data.open_message_id;
     const storedRecord = readProjectImportCardRecord(dataDir, chatId, rootMessageId);
+    const sameEpisodeRecord = isSameCardEpisode(storedRecord, {
+      coordinatorAppId: larkAppId,
+      sourceLarkAppId,
+      sourceSessionId,
+      routeRevision: expectedRouteRev,
+    }) ? storedRecord : undefined;
     const botName = resolveSourceBotDisplayName(sourceLarkAppId, dataDir);
 
     const existingAttachment = readProjectAttachmentRecord(dataDir, chatId, rootMessageId);
     if (existingAttachment?.phase === 'active'
       && existingAttachment.state === 'active'
+      && existingAttachment.coordinatorLarkAppId === larkAppId
       && existingAttachment.source.sessionId === sourceSessionId
       && existingAttachment.source.larkAppId === sourceLarkAppId
       && existingAttachment.source.routeRevision === expectedRouteRev) {
@@ -727,8 +1155,8 @@ export async function handleProjectImportCardAction(
         routeRevision: expectedRouteRev,
         sessionTitle: sourceNow?.title,
         workstreamTitle: existingAttachment.title,
-        confirmedByOpenId: storedRecord?.confirmedByOpenId ?? openId,
-        registrationMode: storedRecord?.registrationMode ?? 'human_card',
+        confirmedByOpenId: sameEpisodeRecord?.status === 'registered' ? sameEpisodeRecord.confirmedByOpenId : undefined,
+        registrationMode: sameEpisodeRecord?.status === 'registered' ? sameEpisodeRecord.registrationMode : undefined,
       });
       return {
         toast: { type: 'info', content: '该迁入会话已登记在项目看板中' },
@@ -748,8 +1176,8 @@ export async function handleProjectImportCardAction(
         sourceSessionId,
         sourceLarkAppId,
         sourceBotName: botName,
-        sourceKind: source?.source ?? storedRecord?.sourceKind ?? 'relay',
-        routeRevision: source?.routeRevision ?? expectedRouteRev,
+        sourceKind: source?.source ?? sameEpisodeRecord?.sourceKind ?? 'relay',
+        routeRevision: pickPositiveSafeInt(source?.routeRevision, expectedRouteRev),
         sessionTitle: source?.title,
         reason: 'source_unavailable',
         canConfirm: false,
@@ -760,7 +1188,55 @@ export async function handleProjectImportCardAction(
       };
     }
 
+    let newClaimId: string | undefined;
+    const claimSettlementInput = (claimId: string) => ({
+      sourceLarkAppId,
+      sourceSessionId,
+      chatId,
+      rootMessageId,
+      expectedRouteRevision: expectedRouteRev,
+      claimantUnionId: unionId,
+      claimantLarkAppId: larkAppId,
+      claimantOpenId: openId,
+      via: 'topic_card_confirm' as const,
+      claimId,
+    });
+    const compensateNewClaim = async (allowAbsent = false): Promise<void> => {
+      if (!newClaimId) return;
+      const rollback = await rollbackOwnerlessProjectSourceClaim(claimSettlementInput(newClaimId))
+        .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
+      if (!rollback.ok && !(allowAbsent && rollback.error === 'source_claim_cas_conflict')) {
+        logger.warn(
+          `[project-import-card] claim rollback failed chat=${sanitizeLogValue(chatId)} `
+          + `root=${sanitizeLogValue(rootMessageId)} source_session=${sanitizeLogValue(sourceSessionId)}: `
+          + sanitizeLogValue(rollback.error),
+        );
+      }
+    };
+    const consumeNewClaim = async (): Promise<void> => {
+      if (!newClaimId) return;
+      const consumed = await consumeOwnerlessProjectSourceClaim(claimSettlementInput(newClaimId))
+        .catch((error: unknown) => ({ ok: false as const, error: error instanceof Error ? error.message : String(error) }));
+      if (consumed.ok) {
+        newClaimId = undefined;
+        return;
+      }
+      logger.warn(
+        `[project-import-card] claim token consumption failed chat=${sanitizeLogValue(chatId)} `
+        + `root=${sanitizeLogValue(rootMessageId)} source_session=${sanitizeLogValue(sourceSessionId)}: `
+        + sanitizeLogValue(consumed.error),
+      );
+    };
+
     if (!source.ownerKey) {
+      if (!isAuthorityStillValid()) {
+        audit('denied_authority_changed');
+        return { toast: { type: 'warning', content: '项目权限或主控会话状态已变更，请刷新后重试' } };
+      }
+      const claimId = randomUUID();
+      // A peer timeout is commit-unknown: the claimId lets us safely clean up
+      // even when the source wrote its owner but the success response was lost.
+      newClaimId = claimId;
       const claimResult = await claimOwnerlessProjectSource({
         sourceLarkAppId,
         sourceSessionId,
@@ -771,18 +1247,31 @@ export async function handleProjectImportCardAction(
         claimantLarkAppId: larkAppId,
         claimantOpenId: openId,
         via: 'topic_card_confirm',
-      });
+        claimAuthoritySnapshot: admittedAuthoritySnapshot,
+        authorizationStillValid: isAuthorityStillValid,
+        claimId,
+      }).catch((error: unknown) => ({
+        ok: false as const,
+        error: error instanceof Error ? error.message : String(error),
+      }));
       if (!claimResult.ok) {
+        await compensateNewClaim(true);
+        if (!isAuthorityStillValid()) {
+          audit('denied_authority_changed');
+          return { toast: { type: 'warning', content: '项目权限或主控会话状态已变更，请刷新后重试' } };
+        }
         audit(`claim_failed_${claimResult.error}`);
         const hint = projectWorkstreamErrorHint(claimResult.error);
         return {
-          toast: { type: 'error', content: hint ?? `无主会话认领失败：${claimResult.error}` },
+          toast: { type: 'error', content: hint ?? '无主会话认领失败，请稍后重试或联系项目负责人' },
         };
       }
       source = claimResult.source;
+      if (claimResult.alreadyClaimed) newClaimId = undefined;
     }
 
     if (source.ownerKey !== coordinatorOwnerKey) {
+      await compensateNewClaim();
       audit('denied_source_owner_mismatch');
       const mismatchCard = buildProjectImportCard({
         state: 'pending',
@@ -806,28 +1295,28 @@ export async function handleProjectImportCardAction(
       };
     }
 
+    if (!isAuthorityStillValid()) {
+      await compensateNewClaim();
+      audit('denied_authority_changed');
+      return { toast: { type: 'warning', content: '项目权限或主控会话状态已变更，请刷新后重试' } };
+    }
+
     const existingWorkstream = project.workstreams.find(w => w.dispatchRoot === rootMessageId);
     const cardTitleHint = typeof value.title === 'string' ? value.title : undefined;
     const title = deriveImportWorkstreamTitle({
-      proposedTitle: storedRecord?.proposedTitle ?? cardTitleHint,
+      proposedTitle: sameEpisodeRecord?.proposedTitle ?? cardTitleHint,
       existingTitle: existingWorkstream?.title,
       sourceTitle: source.title,
       botName,
       sessionId: sourceSessionId,
     });
-    const coordinatorSnapshot = () => {
-      const latest = transport.findCoordinatorSession(project.coordinatorSessionId);
-      return latest ? JSON.stringify([latest.sessionId, latest.status, latest.ownerOpenId, latest.ownerUnionId]) : '';
-    };
-    const admittedCoordinatorSnapshot = coordinatorSnapshot();
     const actor = markHostCardCallbackActor({
       sessionId: coordSession.sessionId,
       larkAppId,
       chatId,
       scope: 'chat',
       ownerKey: coordinatorOwnerKey,
-      authorizationStillValid: () => coordinatorSnapshot() === admittedCoordinatorSnapshot
-        && canHumanOperateBot(larkAppId, openId),
+      authorizationStillValid: () => isAuthorityStillValid(),
     });
     const needsRevisionCas = !!existingAttachment && (
       existingAttachment.source.sessionId !== sourceSessionId
@@ -842,23 +1331,35 @@ export async function handleProjectImportCardAction(
         sourceLarkAppId,
         rootMessageId,
         title,
-        purpose: storedRecord?.proposedPurpose,
+        purpose: sameEpisodeRecord?.proposedPurpose,
         ...(needsRevisionCas ? { expectedRevision: existingAttachment.revision } : {}),
       });
       if (!attachResult.registered) {
-        audit(`attach_unregistered_${attachResult.error ?? 'unknown'}`);
+        await compensateNewClaim();
+        const errorCode = attachResult.error ?? 'unknown';
+        audit(`attach_unregistered_${errorCode}`);
         return {
-          toast: { type: 'error', content: `登记项目看板失败：${attachResult.error ?? 'unknown'}` },
+          toast: {
+            type: 'error',
+            content: projectWorkstreamErrorHint(errorCode) ?? '登记项目看板失败，请稍后重试或检查项目状态',
+          },
         };
       }
     } catch (error) {
+      await compensateNewClaim();
       const detail = error instanceof Error ? error.message : String(error);
       audit(`attach_error_${detail}`);
       return {
-        toast: { type: 'error', content: projectWorkstreamErrorHint(detail) ?? `登记项目看板失败：${detail}` },
+        toast: {
+          type: 'error',
+          content: projectWorkstreamErrorHint(detail) ?? '登记项目看板失败，请稍后重试或检查项目状态',
+        },
       };
     }
 
+    // A successful attach consumes the one-shot token while retaining owner.
+    // If consumption itself fails, the matching attachment still blocks rollback.
+    await consumeNewClaim();
     await transport.onCardAttached?.(chatId, coordSession.sessionId).catch(() => undefined);
 
     const settledCard = buildProjectImportCard({
@@ -875,43 +1376,62 @@ export async function handleProjectImportCardAction(
       confirmedByOpenId: openId,
       registrationMode: 'human_card',
     });
-    const recordMessageId = storedRecord?.messageId ?? clickedMessageId;
+    const recordMessageId = sameEpisodeRecord?.messageId ?? clickedMessageId;
     if (recordMessageId) {
-      writeProjectImportCardRecord(dataDir, {
-        schemaVersion: 1,
-        chatId,
-        rootMessageId,
-        coordinatorAppId: larkAppId,
-        messageId: recordMessageId,
-        sourceSessionId,
-        sourceLarkAppId,
-        sourceKind: source.source,
-        routeRevision: source.routeRevision,
-        status: 'registered',
-        workstreamTitle: title,
-        confirmedByOpenId: openId,
-        registrationMode: 'human_card',
-        ...(storedRecord?.proposedTitle ? { proposedTitle: storedRecord.proposedTitle } : {}),
-        ...(storedRecord?.proposedPurpose ? { proposedPurpose: storedRecord.proposedPurpose } : {}),
-        updatedAt: new Date().toISOString(),
-      });
+      try {
+        writeProjectImportCardRecord(dataDir, {
+          schemaVersion: 1,
+          chatId,
+          rootMessageId,
+          coordinatorAppId: larkAppId,
+          messageId: recordMessageId,
+          sourceSessionId,
+          sourceLarkAppId,
+          sourceKind: source.source,
+          routeRevision: source.routeRevision,
+          status: 'registered',
+          workstreamTitle: title,
+          confirmedByOpenId: openId,
+          registrationMode: 'human_card',
+          ...(sameEpisodeRecord?.proposedTitle ? { proposedTitle: sameEpisodeRecord.proposedTitle } : {}),
+          ...(sameEpisodeRecord?.proposedPurpose ? { proposedPurpose: sameEpisodeRecord.proposedPurpose } : {}),
+          updatedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        logger.warn(
+          `[project-import-card] post-attach record write failed chat=${sanitizeLogValue(chatId)} `
+          + `root=${sanitizeLogValue(rootMessageId)} message=${sanitizeLogValue(recordMessageId)}: `
+          + `${sanitizeLogValue(error instanceof Error ? error.message : String(error))}`,
+        );
+      }
     }
     audit('attached', ` title=${JSON.stringify(title)}`);
 
-    const otherMessageId = storedRecord?.messageId && clickedMessageId && storedRecord.messageId !== clickedMessageId
-      ? storedRecord.messageId
+    const otherMessageId = sameEpisodeRecord?.messageId && clickedMessageId && sameEpisodeRecord.messageId !== clickedMessageId
+      ? sameEpisodeRecord.messageId
       : undefined;
     return {
       toast: { type: 'success', content: '已确认并登记到项目看板' },
       card: { type: 'raw', data: settledCard },
       ...(otherMessageId ? {
         afterAck: () => transport.updateCard(larkAppId, otherMessageId, JSON.stringify(settledCard)).catch(err =>
-          logger.warn(`[project-import-card] secondary card refresh failed (${otherMessageId}): ${err instanceof Error ? err.message : String(err)}`)),
+          logger.warn(
+            `[project-import-card] secondary card refresh failed (${sanitizeLogValue(otherMessageId)}): `
+            + `${sanitizeLogValue(err instanceof Error ? err.message : String(err))}`,
+          )),
       } : {}),
     };
   }).catch(error => {
     const detail = error instanceof Error ? error.message : String(error);
-    logger.warn(`[project-import-card] callback failed chat=${chatId} root=${rootMessageId}: ${detail}`);
-    return { toast: { type: 'error', content: `处理确认登记失败：${detail}` } };
+    logger.warn(
+      `[project-import-card] callback failed chat=${sanitizeLogValue(chatId)} root=${sanitizeLogValue(rootMessageId)}: `
+      + `${sanitizeLogValue(detail)}`,
+    );
+    return {
+      toast: {
+        type: 'error',
+        content: projectWorkstreamErrorHint(detail) ?? '处理确认登记失败，请稍后重试',
+      },
+    };
   });
 }

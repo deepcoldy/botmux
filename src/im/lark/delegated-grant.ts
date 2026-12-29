@@ -16,7 +16,7 @@
  */
 import { getBot, getBotOpenId } from '../../bot-registry.js';
 import { config } from '../../config.js';
-import { evaluateTalk, isTrustedSameOwnerSiblingBot } from './event-dispatcher.js';
+import { evaluateTalk, isKnownPeerBot, isTrustedSameOwnerSiblingBot } from './event-dispatcher.js';
 import { extractMentionIdentities, messageMentionsBot } from './message-parser.js';
 import { buildGrantResultCard } from './card-builder.js';
 import { isHumanOpenId, replyMessage } from './client.js';
@@ -88,8 +88,8 @@ function delegatedGrantTargets(
   selfOpenId: string | undefined,
   selfAppId: string,
   senderIds: Set<string>,
-): Array<{ openId: string; name?: string; unionId?: string }> {
-  const out: Array<{ openId: string; name?: string; unionId?: string }> = [];
+): Array<{ openId: string; name?: string; unionId?: string; appId?: string; isBot?: boolean }> {
+  const out: Array<{ openId: string; name?: string; unionId?: string; appId?: string; isBot?: boolean }> = [];
   const seen = new Set<string>();
   for (const m of extractMentionIdentities(message)) {
     const oid = m.openId;
@@ -99,7 +99,12 @@ function delegatedGrantTargets(
     if (senderIds.has(oid) || (m.appId && senderIds.has(m.appId))) continue;
     if (seen.has(oid)) continue;
     seen.add(oid);
-    out.push({ openId: oid, name: m.name, ...(m.unionId ? { unionId: m.unionId } : {}) });
+    out.push({
+      openId: oid,
+      name: m.name,
+      ...(m.unionId ? { unionId: m.unionId } : {}),
+      ...(m.appId ? { appId: m.appId, isBot: true } : {}),
+    });
   }
   return out;
 }
@@ -141,7 +146,8 @@ export async function applyDelegatedGrants(
   // chatGrant；evaluateTalk 按人的规则查不到这条互信，不跳过就会白发一张「已获授权」卡。
   const targets = mentioned.filter((tgt) => {
     if (trustedSameOwnerBotKind(larkAppId, tgt.unionId)) return false;
-    const r = evaluateTalk(larkAppId, chatId, tgt.openId);
+    const targetIsBot = tgt.isBot === true || isKnownPeerBot(config.session.dataDir, larkAppId, tgt.openId);
+    const r = evaluateTalk(larkAppId, chatId, tgt.openId, undefined, undefined, 'group', tgt.appId, targetIsBot);
     return !r.allowed && r.reason !== 'blocked';
   });
   if (targets.length === 0) return [];

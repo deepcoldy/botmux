@@ -1,5 +1,6 @@
 import type { TurnSpeaker } from './turn-speakers.js';
 import { personalSubstituteSessionRoutingAnchor } from './personal-substitute-session-lane.js';
+import { botReadOnlySessionRoutingAnchor } from './bot-read-only-admission.js';
 import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
 import type { ChildProcess } from 'node:child_process';
 import type {
@@ -204,6 +205,9 @@ export interface DaemonSession {
   cascadeDeferred?: Array<{ data: unknown; ctx: unknown; parsed?: unknown; resources?: unknown; botSteerRequested?: boolean }>;
   workerPort: number | null;     // HTTP port for xterm.js
   workerToken: string | null;    // write token for xterm.js
+  /** Most recent successful deliberate suspend reason. In-memory only: restored
+   * sessions intentionally show the common-possibilities page after a restart. */
+  lastSuspendReason?: string;
   /** Independent read-only xterm capability. Optional for hydrated/legacy
    * sessions; live workers publish it with their ready event. */
   workerViewToken?: string | null;
@@ -816,6 +820,11 @@ export interface DaemonSession {
     owns?: () => boolean;
     turnId?: string;
   }>;
+  /** Originating turns that yielded with `outputDisposition: 'scheduled_wait'`
+   *  and no explicit final yet, mapped to their `dispatchAttempt`. Consumed once
+   *  when the anchored `scheduled-*` wakeup (or an explicit final) delivers so
+   *  TurnResult and outcome-based reactions close cleanly and never double-fire. */
+  scheduledWaitTurns?: Map<string, number | undefined>;
   /** Card body display mode. Default 'hidden'. When user clicks 显示输出, defaults to 'screenshot'. */
   displayMode?: DisplayMode;
   /** Latest uploaded screenshot image_key for the streaming card. */
@@ -1905,9 +1914,10 @@ export function storedSessionAnchorId(
  * and validated before it can be installed on DaemonSession.
  * This function never returns a visible Lark destination for a personal lane. */
 export function storedRuntimeSessionAnchorId(
-  session: Pick<Session, 'scope' | 'chatId' | 'rootMessageId' | 'deferredScheduleRun' | 'personalSubstituteSessionLane'>,
+  session: Pick<Session, 'scope' | 'chatId' | 'rootMessageId' | 'deferredScheduleRun' | 'personalSubstituteSessionLane' | 'readOnlySessionLane'>,
 ): string {
   const visibleAnchor = storedSessionAnchorId(session);
+  if (session.readOnlySessionLane) return botReadOnlySessionRoutingAnchor(visibleAnchor, session.readOnlySessionLane);
   return session.personalSubstituteSessionLane
     ? personalSubstituteSessionRoutingAnchor(visibleAnchor, session.personalSubstituteSessionLane)
     : visibleAnchor;
@@ -1930,9 +1940,11 @@ export function runtimeSessionAnchorId(
   ds: Pick<DaemonSession, 'runtimeRoutingAnchor' | 'session' | 'scope' | 'chatId'>,
 ): string {
   const visibleAnchor = sessionAnchorId(ds);
-  return ds.runtimeRoutingAnchor ?? (ds.session.personalSubstituteSessionLane
-    ? personalSubstituteSessionRoutingAnchor(visibleAnchor, ds.session.personalSubstituteSessionLane)
-    : visibleAnchor);
+  return ds.runtimeRoutingAnchor ?? (ds.session.readOnlySessionLane
+    ? botReadOnlySessionRoutingAnchor(visibleAnchor, ds.session.readOnlySessionLane)
+    : ds.session.personalSubstituteSessionLane
+      ? personalSubstituteSessionRoutingAnchor(visibleAnchor, ds.session.personalSubstituteSessionLane)
+      : visibleAnchor);
 }
 
 /** Storage key for the daemon-owned activeSessions map. A validated principal

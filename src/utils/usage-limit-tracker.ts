@@ -31,6 +31,9 @@ export interface UsageLimitTracker<S extends string = string> {
     refineDetection?: (state: CliUsageLimitState) => CliUsageLimitState | undefined,
   ): { status: S | 'limited'; usageLimit?: CliUsageLimitState };
   detectedThisTurn(seq: number): boolean;
+  /** Whether that detected limit still blocks the turn. Unlike
+   *  detectedThisTurn's historical fact, this clears on positive recovery. */
+  limitActiveThisTurn(seq: number): boolean;
   /** Expose the configured output-activity probe so external CLI evaluators
    *  share the exact same quiescence gate. */
   isOutputActive(): boolean | undefined;
@@ -61,7 +64,7 @@ export interface UsageLimitTracker<S extends string = string> {
    *    would silence a real 429 whose screen-scan verdict is suppressed because
    *    the structured signal is the authority (codex).
    */
-  noteTurnCompleted(outcome?: 'answered' | 'failed'): void;
+  noteTurnCompleted(outcome?: 'answered' | 'failed', turnSeq?: number): void;
   /**
    * The current turn reached a `completed` terminal, including a silent close
    * (BOTMUX_NOTHING_TO_SEND, `botmux send`, silent schedule) that never
@@ -119,6 +122,7 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
   const now = opts.now ?? Date.now;
   let turnSeq = 0;
   let detectedTurn: number | undefined;
+  let activeLimitTurn: number | undefined;
   /**
    * usageLimitStateKey of a retry-READY limit banner already on screen when this
    * turn opened — a previous episode whose reset time has demonstrably passed,
@@ -189,6 +193,15 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
     }
   };
 
+  // A synthetic `5-10 min` cooldown ends at its stamped deadline, whether the
+  // next observation is a screen frame or a scheduler query (#4501).
+  const reconcileExpiredStructuredLimit = (): void => {
+    if (activeStructured?.seq !== turnSeq) return;
+    if (!isTransientRateLimit(activeStructured.state) || now() < activeStructured.state.retryAtMs) return;
+    activeStructured = undefined;
+    activeLimitTurn = undefined;
+  };
+
   return {
     currentTurn(): number {
       return turnSeq;
@@ -198,6 +211,7 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
     beginTurn(snapshot: string): number {
       turnSeq++;
       detectedTurn = undefined;
+      activeLimitTurn = undefined;
       activeStructured = undefined;
       const current = detectCliUsageLimit(snapshot, undefined, { suppressRateKind: opts.isRateKindSuppressed() });
       preExistingBannerKey = current.limited ? bannerTextIdentity(current) : undefined;
@@ -233,14 +247,8 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
       if (!limit) {
         // Re-emit an authoritative structured limit recorded this turn so a
         // genuinely blocked CLI keeps its card (see activeStructured).
+        reconcileExpiredStructuredLimit();
         if (activeStructured?.seq === turnSeq) {
-          // A synthetic `5-10 min` cooldown is over once its deadline (stamped
-          // by this clock) passes: stop replaying it into later frames and
-          // turns (#4501). A still-blocked CLI keeps its daemon-side limit.
-          if (isTransientRateLimit(activeStructured.state) && now() >= activeStructured.state.retryAtMs) {
-            activeStructured = undefined;
-            return { status };
-          }
           return { status: 'limited', usageLimit: activeStructured.state };
         }
         return { status };
@@ -261,20 +269,27 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
 
       staleBannerKey = undefined;
       detectedTurn = turnSeq;
+      activeLimitTurn = turnSeq;
       return { status: 'limited', usageLimit: limit };
     },
     detectedThisTurn(seq: number): boolean {
       return detectedTurn === seq;
+    },
+    limitActiveThisTurn(seq: number): boolean {
+      reconcileExpiredStructuredLimit();
+      return activeLimitTurn === seq;
     },
     isOutputActive(): boolean | undefined {
       return opts.isOutputActive?.();
     },
     noteTurnDetected(): void {
       detectedTurn = turnSeq;
+      activeLimitTurn = turnSeq;
     },
     noteScreenRecovery(): void {
       if (activeStructured?.seq !== turnSeq) {
         detectedTurn = undefined;
+        activeLimitTurn = undefined;
       }
     },
     addTurnListener(listener: UsageLimitTurnListener): () => void {
@@ -297,6 +312,7 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
       preExistingBannerKey = undefined;
       turnProducedAnswer = false;
       detectedTurn = turnSeq;
+      activeLimitTurn = turnSeq;
       activeStructured = { seq: turnSeq, state };
     },
     // A completed terminal of the current turn (silent closes included):
@@ -304,12 +320,17 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
     // rule stays tied to a harvested answer.
     noteTurnSettled(): void {
       activeStructured = undefined;
+      activeLimitTurn = undefined;
     },
     // A turn reached its terminal. Only 'answered' is evidence the CLI is not
     // limit-blocked, and only 'answered' touches state at all — see below.
     // detectedTurn is intentionally left as a historical fact (it self-clears
     // on the next beginTurn).
-    noteTurnCompleted(outcome: 'answered' | 'failed' = 'answered'): void {
+    noteTurnCompleted(outcome: 'answered' | 'failed' = 'answered', completedTurnSeq?: number): void {
+      // A late predecessor answer is not recovery evidence for the current
+      // turn. Callers that track bridge ownership pass its exact tracker seq;
+      // direct legacy callers retain the current-turn default.
+      if (completedTurnSeq !== undefined && completedTurnSeq !== turnSeq) return;
       // A failed/ambiguous terminal proves nothing about limits — a rate/usage
       // refusal IS a failed terminal — so it must change NOTHING: it neither
       // arms the stale-banner suppression nor drops the structured re-emit
@@ -326,6 +347,7 @@ export function createUsageLimitTracker<S extends string = string>(opts: {
       // ds.usageLimit for the same recovery, and a re-emit would re-pin the
       // card / Dashboard.
       activeStructured = undefined;
+      activeLimitTurn = undefined;
       // Positive evidence this turn is NOT limit-blocked: the CLI produced a
       // harvested answer. Any limit banner that was already on screen when
       // the turn opened is therefore leftover text from an earlier episode.

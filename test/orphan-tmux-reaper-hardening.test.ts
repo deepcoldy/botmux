@@ -11,20 +11,20 @@ import {
   socketPathSpellings,
   parseProcNetUnixListeningInodes,
   parseLsofSocketBindings,
-  argvCarriesBotmuxSession,
   createLiveCandidateVerifier,
   defaultSocketPath,
   type SocketBinding,
   type SocketBoundaryStat,
 } from '../src/core/orphan-tmux-reaper.js';
 import type { ProcSnapshot } from '../src/core/worker-pool.js';
+import { argvCarriesBotmuxSession } from '../src/core/tmux-server-guard.js';
 import { isValidTmuxSocketName } from '../src/adapters/backend/tmux-socket.js';
 
 const SOCK = defaultSocketPath(process.env, process.getuid(), undefined);
 const namedSocket = (name: string) => defaultSocketPath(process.env, process.getuid(), name);
 const DEAD_ON_SIGNAL = { isAlive: () => false, sleep: () => {} } as const;
 
-const tmuxServer = (pid: number, cmd = 'tmux new-session -d -P -F #{pid} #{session_id} -s bmx-deadbeef -x 160 -y 50 -- /bin/zsh'): ProcSnapshot => ({
+const tmuxServer = (pid: number, cmd = 'tmux new-session -d -P -F #{pid} #{session_id} #{session_created} #{pane_id} #{pane_pid} -s bmx-deadbeef -x 160 -y 50 -- /bin/zsh'): ProcSnapshot => ({
   pid,
   ppid: 1,
   cmd,
@@ -552,9 +552,9 @@ describe('orphan-tmux-reaper hardening: argv spoofing, ReDoS & leading whitespac
     const genuine = [
       'tmux new-session -d -P -F #{pid} #{session_id} #{session_created} #{pane_id} #{pane_pid} -s bmx-deadbeef -x 160 -y 50 -- /usr/bin/env bash',
       'tmux -L botmux -N new-session -d -s bmx-1a2b3c4d -x 160 -y 50',
-      '  /opt/homebrew/bin/tmux -L botmux new-session -d -s bmx-diag-1a2b3c4d',
-      'tmux new-session -ds bmx-reap-bootstrap-4321',
-      'tmux new-session -d -s bmx-deadbeef ; set-option -t bmx-deadbeef remain-on-exit on',
+      '  /opt/homebrew/bin/tmux -L botmux new-session -d -s bmx-diag-1a2b3c4d -x 160 -y 50',
+      'tmux new-session -d -s bmx-reap-bootstrap-4321 -x 80 -y 24',
+      'tmux new-session -d -s bmx-deadbeef -x 160 -y 50 ; set-option -t bmx-deadbeef remain-on-exit on',
     ];
     for (const cmd of genuine) {
       expect(argvCarriesBotmuxSession(cmd), `must accept genuine cmd: ${cmd}`).toBe(true);
@@ -573,7 +573,7 @@ describe('orphan-tmux-reaper hardening: argv spoofing, ReDoS & leading whitespac
     const n = reapOrphanTmuxServers({
       procs: [
         tmuxServer(100),
-        tmuxServer(200, '   /usr/bin/tmux new-session -d -s bmx-deadbeef'),
+        tmuxServer(200, '   /usr/bin/tmux new-session -d -s bmx-deadbeef -x 160 -y 50'),
         tmuxServer(201, 'tmux new-session -s work -- grep -s bmx-deadbeef /tmp/a'),
       ],
       socketBindings: [

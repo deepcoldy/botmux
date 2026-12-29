@@ -425,3 +425,40 @@ it('proxies Card 2.0 hydration and mention members through the existing history 
     await new Promise<void>(done => daemon.close(() => done()));
   }
 }, 40_000);
+
+it('round trips independent group and DM settings through the editor and real Dashboard routes', async () => {
+  const { parseSettings } = await import('../src/dashboard/web/settings-page.js');
+  const { personalSubstituteConfigForSave } = await import('../src/dashboard/web/personal-substitute-settings.js');
+  const { base, cookie } = await startDashboard();
+  const headers = { cookie, origin: base, 'x-botmux-csrf': await csrfFor(base, { cookie }) };
+  const read = async () => {
+    const response = await send(base, 'GET', '/api/settings', headers);
+    expect(response.status).toBe(200);
+    return parseSettings(response.body.settings).personalSubstitute;
+  };
+  const save = async (patch: Record<string, unknown>) => {
+    const current = await read();
+    const config = personalSubstituteConfigForSave({ ...current, ...patch });
+    return send(base, 'PUT', '/api/settings', headers, { personalSubstitute: { ...config, revision: current.revision } });
+  };
+  expect((await read()).dmScope).toBe('inherit');
+  const initial = await save({ enableDm: true, chatScope: 'all', targets: [{ openId: 'ou_fixture' }], triggerPrefixes: ['ask'] });
+  expect(initial.status, initial.body.error).toBe(200);
+  expect((await read()).dmScope).toBe('inherit');
+  expect((await read()).dmReplyMode).toBeUndefined();
+  const options = { chatScope: 'all', replyMode: 'thread', dmReplyMode: 'thread', enableDm: true };
+  for (const patch of [{ dmScope: 'owner_self_only', chats: ['oc_fixture'] },
+    { dmScope: 'all_internal_human', chats: ['oc_fixture'] }, { dmScope: 'all_internal_human', chats: [] }]) {
+    const saved = await save({ ...options, ...patch });
+    expect(saved.status, saved.body.error).toBe(200);
+    expect(saved.body.settings.personalSubstitute).toMatchObject({ ...options, ...patch });
+    expect(await read()).toMatchObject({ ...options, ...patch });
+    expect(await save({ dmScope: 'owner_self_only', chats: [] })).toMatchObject({
+      status: 400, body: { error: 'personalSubstitute_self_chat_required' },
+    });
+    expect(await read()).toMatchObject({ ...options, ...patch });
+  }
+  expect((await save({ enableDm: false, dmScope: 'owner_self_only', chats: [] })).status).toBe(200);
+  expect((await send(base, 'PUT', '/api/settings', headers,
+    { personalSubstitute: { dmReplyMode: 'bad' } })).status).toBe(400);
+}, 40_000);

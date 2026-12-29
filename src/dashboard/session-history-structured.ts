@@ -189,6 +189,9 @@ export interface SessionHistorySessionRecord {
   cliId?: Session['cliId'];
   cliSessionId?: string;
   workingDir?: string;
+  backendType?: Session['backendType'];
+  /** Non-persisted live launch projection supplied by the daemon route. */
+  traeHome?: string;
   scheduledRun?: Session['scheduledRun'];
   scheduledRuns?: Session['scheduledRuns'];
 }
