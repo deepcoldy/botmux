@@ -17,7 +17,7 @@ export function normalizeGuestToolPolicy(raw: unknown): GuestToolPolicy | undefi
   throw new Error(`guestToolPolicy must be off, readonly or tiered, got ${JSON.stringify(raw)}`);
 }
 
-type PolicyBot = Pick<BotConfig, 'larkAppId' | 'sandbox' | 'guestToolPolicy'>;
+type PolicyBot = Pick<BotConfig, 'larkAppId' | 'sandbox' | 'guestToolPolicy' | 'substituteMode'>;
 type LegacyPersonal = Pick<PersonalSubstituteGlobalConfig,
   'enabled' | 'targetBotAppId' | 'tieredAccessEnabled' | 'readOnlyTools' | 'enableDm' | 'dmScope'>;
 
@@ -39,6 +39,15 @@ export function resolveGuestToolPolicy(
       return { mode: 'tiered', source: 'legacy-substitute' };
     }
     if (personal.readOnlyTools !== false) return { mode: 'readonly', source: 'legacy-substitute' };
+  }
+  // The per-Bot substitute block remains supported until one-click migration.
+  // An active machine-wide policy for another Bot owns the global lane and
+  // suppresses that legacy owner-reply mode, so do not infer its policy here.
+  if (personal?.enabled !== true
+      && bot.substituteMode
+      && (bot.substituteMode.enabled === true || bot.substituteMode.replyAsOwner === true)
+      && bot.substituteMode.readOnlyTools === true) {
+    return { mode: 'readonly', source: 'legacy-substitute' };
   }
   if (bot.sandbox === 'readonly') return { mode: 'readonly', source: 'legacy-sandbox' };
   return { mode: 'off', source: 'default' };

@@ -42,7 +42,12 @@ export function composeEffectiveSubstituteMode(
   bot?: Pick<BotConfig, 'larkAppId' | 'guestToolPolicy'>,
 ): EffectiveSubstituteMode | undefined {
   personal = applyGuestToolPolicyToPersonalSubstitute(personal, bot ?? { larkAppId });
-  if (!isActivePersonalSubstitute(personal)) return legacy;
+  if (!isActivePersonalSubstitute(personal)) {
+    if (legacy && bot?.guestToolPolicy !== undefined) {
+      return { ...legacy, readOnlyTools: bot.guestToolPolicy !== 'off' };
+    }
+    return legacy;
+  }
   if (personal!.targetBotAppId !== larkAppId) {
     if (legacy?.replyAsOwner === true) {
       if (!warnedLegacyOwnerBots.has(larkAppId)) {

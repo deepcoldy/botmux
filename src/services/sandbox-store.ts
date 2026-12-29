@@ -9,7 +9,7 @@ import {
   effectiveReadOnlyToolOptions,
   type ReadOnlyToolOptions,
 } from '../core/read-only-tool-options.js';
-import { getBot, type BotConfig } from '../bot-registry.js';
+import { getBot, parseBotConfigsFromText, type BotConfig } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
 import {
   guestToolPolicyChangeRequiresConfirmation,
@@ -140,16 +140,27 @@ export async function updateBotGuestToolPolicy(
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const nextReadOnlyTools = effectiveReadOnlyToolOptions(readOnlyTools ?? bot.config.readOnlyTools);
   type MutationResult = ResolvedGuestToolPolicy | string;
+  let committedSandbox: unknown;
   const r = await rmwBotEntry<MutationResult>(larkAppId, entry => {
     let personal;
     try { personal = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute; }
     catch { return { write: false, result: 'personalSubstitute_config_invalid' }; }
-    // The raw entry wins over a possibly stale registry snapshot. Never log it:
-    // bots.json entries also carry credentials unrelated to this write.
-    const current = { ...bot.config, ...entry, larkAppId } as BotConfig;
+    // The raw entry is the write-lock authority. Merge the parsed entry over
+    // the possibly stale registry object, including fields deleted on disk;
+    // spreading the raw entry alone would leave deleted keys behind.
+    let diskConfig: BotConfig;
+    try {
+      const parsed = parseBotConfigsFromText(JSON.stringify([entry]));
+      if (parsed.length !== 1) throw new Error('bot_entry_parse_failed');
+      diskConfig = parsed[0];
+    } catch {
+      return { write: false, result: 'guest_tool_policy_config_invalid' };
+    }
+    const current = { ...bot.config, ...diskConfig, larkAppId } as BotConfig;
     const before = resolveGuestToolPolicy(current, personal);
     const replacesFileSandbox = mode === 'readonly'
-      && (current.sandbox === true || current.sandbox === 'oncall' || current.sandbox === 'scratch');
+      && (current.readIsolation === true
+        || current.sandbox === true || current.sandbox === 'oncall' || current.sandbox === 'scratch');
     if ((guestToolPolicyChangeRequiresConfirmation(before.mode, mode) || replacesFileSandbox) && !confirmAccessExpansion) {
       return { write: false, result: 'guest_tool_policy_confirm_access_expansion' };
     }
@@ -170,6 +181,7 @@ export async function updateBotGuestToolPolicy(
     } else if (entry.sandbox === 'readonly') {
       delete entry.sandbox;
     }
+    committedSandbox = entry.sandbox;
     return { write: true, result: { mode, source: 'configured' } };
   });
   if (!r.ok) return { ok: false, reason: r.reason };
@@ -180,8 +192,10 @@ export async function updateBotGuestToolPolicy(
   if (mode === 'readonly') {
     cfg.sandbox = 'readonly';
     cfg.readOnlyTools = nextReadOnlyTools;
-  } else if (cfg.sandbox === 'readonly') {
+  } else if (committedSandbox === 'readonly') {
     delete cfg.sandbox;
+  } else if (committedSandbox !== undefined) {
+    cfg.sandbox = committedSandbox as BotConfig['sandbox'];
   }
   logger.info(`[guest-policy:${larkAppId}] visitor tool policy → ${mode}`);
   return {

@@ -71,6 +71,25 @@ describe('Bot guest tool policy compatibility', () => {
       .toEqual({ mode: 'off', source: 'default' });
   });
 
+  it('recognizes active per-Bot substitute read-only mode until global migration', () => {
+    const legacy = { enabled: true, replyAsOwner: true, readOnlyTools: true, targets: [owner] };
+    const legacyBot = { ...bot(undefined, false), substituteMode: legacy } as BotConfig;
+    expect(resolveGuestToolPolicy(legacyBot, undefined))
+      .toEqual({ mode: 'readonly', source: 'legacy-substitute' });
+    expect(resolveGuestToolPolicy({
+      ...bot(undefined, false),
+      substituteMode: { enabled: false, replyAsOwner: false, readOnlyTools: true, targets: [owner] },
+    } as BotConfig, undefined)).toEqual({ mode: 'off', source: 'default' });
+  });
+
+  it('projects an explicit Bot policy onto an unmigrated per-Bot substitute mode', () => {
+    const legacy = { enabled: true, replyAsOwner: true, readOnlyTools: true, targets: [owner] };
+    for (const mode of ['off', 'readonly', 'tiered'] as const) {
+      const effective = composeEffectiveSubstituteMode(appId, legacy, undefined, bot(mode));
+      expect(effective).toMatchObject({ replyAsOwner: true, readOnlyTools: mode !== 'off' });
+    }
+  });
+
   it.each([
     { before: 'readonly', after: 'off' },
     { before: 'tiered', after: 'off' },

@@ -3221,6 +3221,41 @@ describe('bot-config store', () => {
     }
   });
 
+  it('uses the raw write-lock row when a stale registry still contains deleted policy fields', async () => {
+    const { registry } = await loaded({ guestToolPolicy: 'off' });
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+    const diskEntry = readConfig();
+    delete diskEntry.guestToolPolicy;
+    diskEntry.sandbox = 'readonly';
+    writeFileSync(configPath, JSON.stringify([diskEntry], null, 2));
+    const before = readFileSync(configPath, 'utf8');
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'off'))
+      .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'off', undefined, true))
+      .toMatchObject({ ok: true, policy: { mode: 'off', source: 'configured' } });
+    expect(readConfig()).toMatchObject({ guestToolPolicy: 'off' });
+    expect(readConfig().sandbox).toBeUndefined();
+    expect(registry.getBot('app_default').config.sandbox).toBe(false);
+  });
+
+  it('requires confirmation when readonly replaces effective readIsolation/oncall mode', async () => {
+    const { registry } = await loaded({ readIsolation: true });
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+    const before = readFileSync(configPath, 'utf8');
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly'))
+      .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+    expect(registry.getBot('app_default').config.guestToolPolicy).toBeUndefined();
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly', undefined, true))
+      .toMatchObject({ ok: true, sandbox: 'readonly' });
+    expect(readConfig()).toMatchObject({ sandbox: 'readonly', guestToolPolicy: 'readonly', readIsolation: true });
+  });
+
   it('invariant backstop: updateBotSandboxMode rejects switching a cursor+transcript bot to scratch (rmwBotEntry path, no replyDelivery write)', async () => {
     const { registry } = await loaded({ cliId: 'cursor', replyDelivery: 'transcript' });
     const sandboxStore = await import('../src/services/sandbox-store.js');
