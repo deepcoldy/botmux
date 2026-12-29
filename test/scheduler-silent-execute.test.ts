@@ -3558,6 +3558,79 @@ describe('executeScheduledTaskWithPrecondition + executeScheduledTask — cross-
     expect(nextRunExecute).toHaveBeenCalledOnce();
   });
 
+  function routedTopic() {
+    const session: Session = {
+      sessionId: 'session-routed', chatId: CHAT, rootMessageId: ROOT, title: 'topic', status: 'active',
+      createdAt: new Date().toISOString(), larkAppId: APP, cliId: 'codex', chatType: 'group',
+      creationSource: 'ordinary-feishu', scope: 'thread', lastHumanMessageAt: new Date().toISOString(),
+    };
+    store.set(session.sessionId, session);
+    const existing = {
+      session, worker: { killed: false, send: vi.fn() }, workerReady: true, larkAppId: APP, chatId: CHAT,
+      chatType: 'group', scope: 'thread', lastScreenStatus: 'idle', workingDir: root, hasHistory: true,
+    } as unknown as DaemonSession;
+    const select = () => {
+      existing.initConfig = { model: 'extra/model', codexModelRoute: { model: 'extra/model', provider: 'primary', port: 9123 } } as any;
+    };
+    return { active: new Map([[sessionKey(ROOT, APP), existing]]), existing, select };
+  }
+
+  it('releases an unsent route change during admission before scheduler recovery', async () => {
+    vi.useFakeTimers();
+    try {
+      const { active, select } = routedTopic();
+      const task = realScheduler.addTask({
+        id: 'task0001', name: 'check', schedule: 'every 30m', prompt: 'poll', workingDir: root,
+        chatId: CHAT, larkAppId: APP, owner: { kind: 'ownerless' }, rootMessageId: ROOT,
+        scope: 'thread', executionPosition: 'topic', silent: true,
+      });
+      const runId = 'run-route';
+      const turnId = 'schedule:task0001:route';
+      authority.updateTask(APP, task.id, row => ({ ...row, lastRunId: runId, lastStatus: 'running' }));
+      const result = await executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, undefined, {
+        runId, turnId, onBeforeDispatch: async () => {
+          expect(realScheduler.markDeferredTargetDispatching(task.id, runId, CHAT, turnId, APP)).toBe(true);
+          select();
+        },
+      });
+      expect(result).toBe('deferred');
+      expect(sendWorkerInputMock).not.toHaveBeenCalled();
+      expect(forkWorkerMock).not.toHaveBeenCalled();
+      authority.close();
+      authority = ScheduleAuthorityStore.open(config.session.dataDir);
+      realScheduler.setScheduleAuthorityStore(authority);
+      realScheduler.startScheduler();
+      const parked = realScheduler.getRuntimeTask(task.id, APP)!.deferredRun!;
+      expect(parked.targets[CHAT]).toBe('waiting');
+      expect(parked.targetTurnIds?.[CHAT]).toBe(turnId);
+    } finally {
+      realScheduler.stopScheduler();
+      vi.useRealTimers();
+    }
+  });
+
+  it('retains the isolated follow-active landing across two runs with a routed human topic', async () => {
+    const { active, existing, select } = routedTopic();
+    select();
+    const task = createTaskWithOptionalPrecondition({
+      name: 'follow', schedule: 'every 30m', prompt: 'check', workingDir: root,
+      chatId: CHAT, chatType: 'group', larkAppId: APP, executionPosition: 'topic', scope: 'thread',
+      rootMessageId: ROOT, creatorChatId: CHAT, creatorRootMessageId: ROOT, followActive: true,
+      owner: { kind: 'ownerless' },
+    }, APP, 'printf 1');
+    findActiveThreadSessionsByChatMock.mockImplementation(() => [...active.values()].map(ds => ds.session));
+    sendMessageMock.mockResolvedValueOnce('om_isolated_1');
+    const run = () => executeScheduledTaskWithPrecondition(
+      realScheduler.getRuntimeTask(task.id, APP)!, APP,
+      extra => executeScheduledTask(realScheduler.getRuntimeTask(task.id, APP)!, active, refreshCliVersion, extra),
+    );
+    await expect(run()).resolves.toBe('executed');
+    await expect(run()).resolves.toBe('executed');
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+    expect(realScheduler.getRuntimeTask(task.id, APP)?.rootMessageId).toBe('om_isolated_1');
+    expect(active.get(sessionKey(ROOT, APP))).toBe(existing);
+  });
+
   it('followActive + Bash precondition succeeds across Run 1 topic move and Run 2', async () => {
     const task = createTaskWithOptionalPrecondition({
       name: '跟随活跃话题巡检',
@@ -3812,7 +3885,7 @@ describe('executeScheduledTaskWithPrecondition + executeScheduledTask — cross-
   });
 });
 
-it.each(['topic', 'top-level', 'race', 'unpin', 'other-task'])(
+it.each(['topic', 'top-level', 'race', 'unpin', 'other-task', 'excluded-fire'])(
   'isolates routed Codex sessions from scheduled work (%s)', async mode => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const prior = BOT.config;
@@ -3821,12 +3894,12 @@ it.each(['topic', 'top-level', 'race', 'unpin', 'other-task'])(
     BOT.config = {
       ...prior, cliId: 'codex', codexRpcInput: false, customModelsOnly: true, customModels: ['base/a'],
       codexModelRoute: {
-        ...gateway, defaultChats: [], defaultTasks: ['weekly'], excludeChats: [], excludeKeywords: [],
+        ...gateway, defaultChats: [], defaultTasks: ['weekly'], excludeChats: [], excludeKeywords: ['oncall'],
       },
     } as typeof prior;
     try {
       const active = new Map();
-      const scope = mode === 'topic' ? 'thread' : 'chat';
+      const scope = mode === 'topic' || mode === 'excluded-fire' ? 'thread' : 'chat';
       const anchor = scope === 'thread' ? ROOT : CHAT;
       const session: any = {
         sessionId: 'sess-test', chatId: CHAT, rootMessageId: ROOT, title: 'Example', status: 'active',
@@ -3842,7 +3915,7 @@ it.each(['topic', 'top-level', 'race', 'unpin', 'other-task'])(
           pin();
           return 'group';
         });
-      } else if (mode === 'other-task') {
+      } else if (mode === 'other-task' || mode === 'excluded-fire') {
         session.creationSource = 'schedule';
         session.codexRouteTaskId = 'weekly';
       } else if (mode !== 'unpin') {
@@ -3853,13 +3926,14 @@ it.each(['topic', 'top-level', 'race', 'unpin', 'other-task'])(
         session, worker: { killed: false, send: vi.fn() }, workerPort: 1234, workerToken: 'tok',
         larkAppId: APP, chatId: CHAT, chatType: 'group', scope, spawnedAt: 0, cliVersion: 'test-cli-v1',
         lastMessageAt: 0, hasHistory: true, workingDir: '/tmp', lastScreenStatus: 'idle',
-        initConfig: mode === 'unpin' ? { model, codexModelRoute: gateway } : undefined,
+        initConfig: mode === 'unpin' || mode === 'excluded-fire' ? { model, codexModelRoute: gateway } : undefined,
       };
       active.set(sessionKey(anchor, APP), existing);
       const result = await executeScheduledTask(baseTask({
-        executionPosition: mode === 'topic' ? 'topic' : 'top-level',
-        scope, rootMessageId: mode === 'topic' ? ROOT : undefined, silent: true,
-      }), active, refreshCliVersion);
+        id: mode === 'excluded-fire' ? 'weekly' : 'task0001',
+        executionPosition: scope === 'thread' ? 'topic' : 'top-level',
+        scope, rootMessageId: scope === 'thread' ? ROOT : undefined, silent: true,
+      }), active, refreshCliVersion, mode === 'excluded-fire' ? 'new oncall incident' : undefined);
       expect(sendWorkerInputMock.mock.calls.some(c => c[0] === existing)).toBe(false);
       expect(active.get(sessionKey(anchor, APP))).toBe(existing);
       if (mode === 'race') {

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import * as registry from '../src/bot-registry.js';
 import { parseCodexModelRoute } from '../src/core/codex-route-config.js';
-import { routeMenu, scheduleRoute, stampRoute, workerRoute } from '../src/core/codex-model-route.js';
+import { rememberRoutedPin, routeMenu, scheduleRoute, stampRoute, workerRoute } from '../src/core/codex-model-route.js';
 import { resolveSessionLaunchModel } from '../src/core/session-model.js';
 import { codexRouteArgs } from '../src/services/codex-route-args.js';
 import { authorizeSessionPinModel, defaultModelChoices, sessionModelPickerData } from '../src/im/lark/session-model-picker.js';
@@ -129,4 +129,50 @@ it.each(['restart', 'message'] as const)('refreshes or revokes the gateway at re
   refresh();
   expect(snapshot.codexModelRoute).toBeUndefined();
   expect(snapshot.model).toBeUndefined();
+});
+
+it('excludes an ordinary birth before the CLI freezes', () => {
+  const { session, launch } = fixture();
+  session.chatId = 'review';
+  delete session.cliId;
+  stampRoute(session, '<user_message>OnCall initial</user_message>');
+  session.cliId = 'codex';
+  expect(session.codexRouteExcluded).toBe(true);
+  expect(launch()).toBeUndefined();
+  stampRoute(session, 'later');
+  expect(workerRoute(session)).toBeUndefined();
+});
+
+it('keeps legacy defaults, group choices and native overrides outside the picker', () => {
+  const { config, session, launch } = fixture();
+  Object.assign(config, { model: 'legacy/default' });
+  expect(launch()).toBe('legacy/default');
+  session.groupDefaultModels = { codex: { model: 'group/default' } };
+  expect(launch()).toBe('group/default');
+  session.cliSessionId = 'native';
+  session.codexModelSelection = { nativeSessionId: 'native', override: 'native/choice' };
+  session.modelPin = { model: 'base/b', source: 'card', setBy: 'operator' };
+  expect(launch()).toBe('native/choice');
+});
+
+it('never falls back to the excluded gateway ID from a group preference', () => {
+  const { session, launch } = fixture();
+  session.groupDefaultModels = { codex: { model: rule.model } };
+  session.modelPin = { model: rule.model, source: 'card', setBy: 'operator', codexAlternate: true };
+  expect(launch()).toBe(rule.model);
+  session.title = 'OnCall';
+  expect(workerRoute(session)).toBeUndefined();
+  expect(launch()).toBe('base/a');
+});
+
+it('recognizes a legacy pin after its first routed launch without rewriting the stored pin', () => {
+  const { session, config, launch } = fixture();
+  Object.assign(config, { model: 'legacy/default' });
+  session.modelPin = Object.freeze({ model: rule.model, source: 'card', setBy: 'operator', setAt: '2026-01-01T00:00:00Z' });
+  expect(launch()).toBe(rule.model);
+  expect(rememberRoutedPin(session, launch())).toBe(true);
+  config.codexModelRoute = undefined;
+  expect(launch()).toBe('legacy/default');
+  session.modelPin = { ...session.modelPin, setAt: '2026-01-02T00:00:00Z' };
+  expect(launch()).toBe(rule.model);
 });

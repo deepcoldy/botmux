@@ -304,6 +304,9 @@ export function resolvePoolDependency(scope: Record<string, any>, key: string | 
   if (key === 'hasConfirmedNativeGrokEffort') return hasConfirmedNativeGrokEffort;
   if (key === 'noteExplicitEffortPreferenceEdit') return noteExplicitEffortPreferenceEdit;
   if (key === 'assertSessionLaunchModelChoiceAllowed') return assertSessionLaunchModelChoiceAllowed;
+  if (key === 'respawnGateway' || key === 'parkedModelPatch') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   if (key === 'applyRespawnConfigPatch') return applyRespawnConfigPatch;
   if (key === 'blocksAdoptRestart') return blocksAdoptRestart;
   if (key === 'isExternalTerminalAdoptSession') return isExternalTerminalAdoptSession;

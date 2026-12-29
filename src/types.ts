@@ -1826,6 +1826,7 @@ export interface Session {
   codexModelSelection?: import('./services/codex-model-selection.js').CodexModelSelection;
   /** Persist only the initial exclusion decision, never the matching prompt. */
   codexRouteExcluded?: boolean;
+  codexRoutedPinAt?: string;
   codexRouteTaskId?: string;
   /** Explicit user choice; never populated from inherited bot defaults (#773). */
   modelPin?: import('./core/model-pin.js').ModelPin;

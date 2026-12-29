@@ -1,4 +1,4 @@
-import { canPickDormantRoute } from '../../core/codex-model-route.js';
+import { canPickDormantRoute, markRoutePin } from '../../core/codex-model-route.js';
 import { bindSessionWorkingDir } from '../../core/session-working-dir.js';
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
@@ -1405,7 +1405,7 @@ export async function commitRepoSelection(
                 const pin: ModelPin = {
                   model: topicStart.model, source: 'card', setBy: operatorOpenId!, setAt: new Date().toISOString(),
                 };
-                ds.session.modelPin = retainPinEffort(pin, prior.modelPin, effectiveCliId);
+                ds.session.modelPin = markRoutePin(ds.session, retainPinEffort(pin, prior.modelPin, effectiveCliId));
               }
               sessionStore.updateSession(ds.session, writeOptions);
               saved = true;
@@ -1627,7 +1627,7 @@ export async function commitRepoSelection(
             const pin: ModelPin = {
               model: topicStart.model, source: 'card', setBy: operatorOpenId!, setAt: new Date().toISOString(),
             };
-            ds.session.modelPin = retainPinEffort(pin, prior.modelPin, effectiveCliId);
+            ds.session.modelPin = markRoutePin(ds.session, retainPinEffort(pin, prior.modelPin, effectiveCliId));
           }
           sessionStore.updateSession(ds.session, writeOptions);
           saved = true;

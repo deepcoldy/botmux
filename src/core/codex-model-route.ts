@@ -21,6 +21,7 @@ type Row = {
   sharedServer?: unknown;
   modelPin?: ModelPin;
   codexRouteExcluded?: boolean;
+  codexRoutedPinAt?: string;
   codexRouteTaskId?: string;
 };
 
@@ -44,7 +45,8 @@ function excluded(words: string[], ...texts: (string | undefined)[]) {
 export function stampRoute(row: Row, prompt: string) {
   if (row.creationSource !== 'ordinary-feishu' || row.chatType !== 'group' || row.codexRouteExcluded !== undefined) return;
   const route = policy(row.larkAppId);
-  if (!route || !eligible(row, row.larkAppId)) return;
+  // The caller freezes a new session's CLI only after this first prompt.
+  if (!route || !eligible({ ...row, cliId: row.cliId ?? row.cliLaunchSnapshot?.cliId ?? 'codex' }, row.larkAppId)) return;
   const text = prompt.match(/<user_message>([\s\S]*?)<\/user_message>/)?.[1] ?? prompt;
   row.codexRouteExcluded = excluded(route.rule.excludeKeywords, text, row.title, row.chatDisplayName);
 }
@@ -84,16 +86,35 @@ function authorizedPin(app: string, pin: ModelPin) {
     && !!policy(app)?.users.includes(pin.setBy);
 }
 
-export function routeModel(row: Row, fallback?: string) {
-  const menu = routeMenu(row.larkAppId, row);
-  if (!menu) return row.modelPin?.codexAlternate && row.modelPin.model === fallback ? undefined : fallback;
+export function markRoutePin(row: Row, pin: ModelPin): ModelPin {
+  return workerRoute(row)?.model === pin.model ? { ...pin, codexAlternate: true } : pin;
+}
+
+/** Preserve provenance for pins written before gateway routing was enabled.
+ * Persist it with the launch record, without overwriting a concurrent pin edit. */
+export function rememberRoutedPin(row: Row, model?: string) {
   const pin = row.modelPin;
-  if (pin && menu.base.includes(pin.model)) return pin.model;
-  if (menu.useByDefault) return menu.alternate;
-  if (pin?.model === menu.alternate && menu.models.includes(pin.model)
-    && authorizedPin(row.larkAppId!, pin)) return pin.model;
-  // Leave an unset model unset: the existing instance pool owns the default.
-  return fallback && !menu.base.includes(fallback) ? menu.base[0] : fallback;
+  if (!pin || pin.codexAlternate || pin.setAt === row.codexRoutedPinAt || pin.model !== model
+    || workerRoute(row)?.model !== model) return false;
+  row.codexRoutedPinAt = pin.setAt;
+  return true;
+}
+
+export function routeModel(row: Row, fallback?: string, primary?: string) {
+  const menu = routeMenu(row.larkAppId, row);
+  const pin = row.modelPin;
+  const selected = pin && pin.model === fallback ? pin : undefined;
+  const routed = selected && (selected.codexAlternate || (selected.setAt && selected.setAt === row.codexRoutedPinAt));
+  if (routed && selected.model !== menu?.alternate) return primary === fallback ? undefined : primary;
+  if (!menu) return fallback;
+  if (fallback === menu.alternate) {
+    if (menu.useByDefault || (selected && menu.models.includes(fallback) && authorizedPin(row.larkAppId!, selected))) {
+      return fallback;
+    }
+    return primary && primary !== menu.alternate ? primary : menu.base[0];
+  }
+  // The picker is not an allowlist for existing bot, group or native defaults.
+  return menu.useByDefault && !selected ? menu.alternate : fallback;
 }
 
 export function workerRoute(row: Row) {
@@ -107,10 +128,10 @@ type ScheduledTarget = {
   initConfig?: { model?: string; codexModelRoute?: { model: string } };
 };
 
-export function usesRoutedConversation(app: string, id: string, current?: ScheduledTarget) {
+export function usesRoutedConversation(app: string, id: string | undefined, current?: ScheduledTarget) {
   if (!current) return false;
   const { session, initConfig } = current;
-  if (session.creationSource === 'schedule' && session.codexRouteTaskId === id
+  if (id && session.creationSource === 'schedule' && session.codexRouteTaskId === id
     && routeMenu(app, session)?.useByDefault) return false;
   // Clearing a pin changes the next launch, not the CLI currently accepting input.
   if (initConfig?.codexModelRoute && initConfig.model === initConfig.codexModelRoute.model) return true;
@@ -118,10 +139,10 @@ export function usesRoutedConversation(app: string, id: string, current?: Schedu
   return !!menu && (menu.useByDefault || session.modelPin?.model === menu.alternate);
 }
 
-export function separateSchedule(app: string, chat: string, id: string, current?: ScheduledTarget) {
+export function separateSchedule(app: string, chat: string, id: string | undefined, current?: ScheduledTarget) {
   const p = policy(app);
   return usesRoutedConversation(app, id, current)
-    || !!p && (p.rule.defaultTasks.includes(id) || p.rule.defaultChats.includes(chat));
+    || !!id || !!p?.rule.defaultChats.includes(chat);
 }
 
 export function scheduleRoute(app: string, id: string, text: string) {

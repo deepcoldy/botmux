@@ -144,7 +144,7 @@ export function resolveSessionLaunchModelChoice(
   if (cliId !== 'traex' || logicalModel?.trim().toLowerCase() !== TRAEX_AUTO_MODEL_ID) {
     const route = cliId === 'codex' && !ds.session.dispatchLaunchSpec && !ds.spawnModelOverride
       && ds.session.quotaFallback?.cliId !== cliId && !isPinSuspendedForAdopt(ds);
-    return { model: route ? routeModel(ds.session, logicalModel) : logicalModel };
+    return { model: route ? routeModel(ds.session, logicalModel, resolveSessionGroupSettings(ds, cliId).model ?? botCfg?.model) : logicalModel };
   }
   const auto = botCfg?.traexAutoModel;
   if (!auto?.enabled) return {};
