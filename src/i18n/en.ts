@@ -330,6 +330,7 @@ export const messages: Record<string, string> = {
   'card.status.idle_failed': 'Failed',
   'card.status.idle_completed': '✓ Turn ended · Awaiting input',
   'card.status.background_wait': '⏳ Main turn ended · background tasks running ({count})',
+  'card.status.scheduled_timer_wait': '⏳ Waiting on timer ({count}) · input ready',
   'card.status.recovery_wait': '⏳ Upstream unavailable · auto-continuing at {at}',
   'card.status.recovery_wait_due': '⏳ Upstream unavailable · auto-continuing shortly',
   'card.status.dormant': 'Dormant',
