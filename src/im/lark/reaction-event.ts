@@ -49,6 +49,7 @@ export interface ReactionTargetMessageDetail {
   threadId?: string;
   msgType?: string;
   deleted?: boolean;
+  recalled?: boolean;
   senderType?: string;
   senderIdType?: string;
   senderId?: string;
@@ -66,6 +67,7 @@ export interface ReactionActiveSessionCandidate {
   runtimeRoutingAnchor?: string;
   larkThreadId?: string;
   status?: string;
+  principalLane?: unknown;
   personalSubstituteSessionLane?: unknown;
   readOnlySessionLane?: unknown;
   vcMeetingReceiver?: unknown;
@@ -78,9 +80,13 @@ export interface ReactionSessionTarget {
   scope: 'thread' | 'chat';
   anchor: string;
   runtimeRoutingAnchor?: string;
+  /** Authoritative topic root when a chat-scope session folded a thread reply. */
+  replyRootId?: string;
+  threadId?: string;
 }
 
 export interface ReactionDispatchInput {
+  larkAppId: string;
   event: ReactionCreatedEvent;
   target: ReactionSessionTarget;
   turnId: string;
@@ -145,7 +151,8 @@ export function normalizeReactionEventTriggerConfig(raw: unknown): ReactionEvent
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const record = raw as Record<string, unknown>;
   if (record.enabled !== true) return undefined;
-  if (!Array.isArray(record.emojis)) return { enabled: true };
+  if (record.emojis === undefined) return { enabled: true };
+  if (!Array.isArray(record.emojis)) return undefined;
   const deduped: string[] = [];
   const seen = new Set<string>();
   for (const item of record.emojis) {
@@ -155,7 +162,13 @@ export function normalizeReactionEventTriggerConfig(raw: unknown): ReactionEvent
     seen.add(trimmed);
     deduped.push(trimmed);
   }
-  return deduped.length > 0 ? { enabled: true, emojis: deduped } : { enabled: true };
+  // An explicitly supplied list must contain at least one valid code. An
+  // empty array is the documented "all emojis" shorthand; malformed entries
+  // must not silently broaden a restrictive configuration.
+  if (deduped.length > 0 || record.emojis.length === 0) {
+    return deduped.length > 0 ? { enabled: true, emojis: deduped } : { enabled: true };
+  }
+  return undefined;
 }
 
 /**
@@ -191,10 +204,9 @@ export function parseReactionCreatedEvent(data: unknown): ReactionCreatedEvent |
   if (!emojiType) return undefined;
 
   const operatorTypeRaw = event.operator_type;
-  const operatorType = typeof operatorTypeRaw === 'string' && operatorTypeRaw.trim()
-    ? operatorTypeRaw.trim()
-    : 'user';
-  // Strictly ignore app/bot reactions (including this bot's own status reactions).
+  const operatorType = typeof operatorTypeRaw === 'string' ? operatorTypeRaw.trim() : '';
+  // Strictly ignore app/bot/missing operator identities, including this bot's
+  // own status reactions. Fail closed instead of treating an omitted field as human.
   if (operatorType !== 'user') return undefined;
 
   const userId = event.user_id;
@@ -277,8 +289,9 @@ export function selectExactReactionTargetMessage(
     threadId: str(item.thread_id),
     msgType: str(item.msg_type ?? item.message_type),
     deleted: item.deleted === true,
+    recalled: item.is_recalled === true || item.recalled === true,
     senderType: str(item.sender?.sender_type),
-    senderIdType: str(item.sender?.id_type),
+    senderIdType: str(item.sender?.id_type ?? item.sender?.sender_id_type),
     senderId: str(item.sender?.id),
     bodyContent: typeof item.body?.content === 'string' ? item.body.content : undefined,
   };
@@ -401,6 +414,9 @@ function isEligibleReactionSession(
   if (candidate.chatId !== chatId) return false;
   if (candidate.status !== 'active') return false;
   if (candidate.personalSubstituteSessionLane || candidate.readOnlySessionLane) return false;
+  // Principal lanes are caller-specific workspaces. Reaction events carry no
+  // lane identity, so v1 must not guess which lane owns the reacted message.
+  if (candidate.principalLane) return false;
   if (candidate.vcMeetingReceiver !== undefined) return false;
   if (!candidate.anchor || !candidate.sessionId) return false;
   return true;
@@ -418,6 +434,22 @@ function toTarget(
     anchor: candidate.anchor,
     ...(candidate.runtimeRoutingAnchor ? { runtimeRoutingAnchor: candidate.runtimeRoutingAnchor } : {}),
   };
+}
+
+function pickUniqueReactionCandidate(
+  matches: ReactionActiveSessionCandidate[],
+): { candidate?: ReactionActiveSessionCandidate; ambiguous: boolean } {
+  if (matches.length === 0) return { ambiguous: false };
+  const sessionIds = new Set(matches.map(s => s.sessionId));
+  if (sessionIds.size > 1) return { ambiguous: true };
+  // One session can have multiple principal-lane runtime wrappers. An
+  // unanchored source wrapper plus one anchored lane is a single ownership
+  // choice; two distinct anchored lanes are not resolvable from a reaction.
+  const runtimeAnchors = new Set(
+    matches.map(s => s.runtimeRoutingAnchor).filter((anchor): anchor is string => !!anchor),
+  );
+  if (runtimeAnchors.size > 1) return { ambiguous: true };
+  return { candidate: matches.find(s => !!s.runtimeRoutingAnchor) ?? matches[0], ambiguous: false };
 }
 
 /**
@@ -463,34 +495,37 @@ export function selectReactionSessionTarget(input: {
     const matches = eligible.filter(
       s => s.scope !== 'chat' && (s.anchor === rootCandidate || s.rootMessageId === rootCandidate),
     );
-    const distinctIds = new Set(matches.map(s => s.sessionId));
-    if (distinctIds.size === 1) {
-      const picked = matches.find(s => !!s.runtimeRoutingAnchor) ?? matches[0]!;
-      return toTarget(picked, input.chatType);
+    const picked = pickUniqueReactionCandidate(matches);
+    if (picked.ambiguous) return undefined;
+    if (picked.candidate) {
+      const target = toTarget(picked.candidate, input.chatType);
+      return input.threadId ? { ...target, threadId: input.threadId } : target;
     }
-    if (distinctIds.size > 1) return undefined; // fail closed on ambiguous ownership
   }
 
   // 2. Native topic match via larkThreadId (covers rootless replies).
   if (input.threadId) {
     const byThread = eligible.filter(s => s.scope !== 'chat' && s.larkThreadId === input.threadId);
-    const distinctIds = new Set(byThread.map(s => s.sessionId));
-    if (distinctIds.size === 1) {
-      const picked = byThread.find(s => !!s.runtimeRoutingAnchor) ?? byThread[0]!;
-      return toTarget(picked, input.chatType);
+    const picked = pickUniqueReactionCandidate(byThread);
+    if (picked.ambiguous) return undefined;
+    if (picked.candidate) {
+      return { ...toTarget(picked.candidate, input.chatType), threadId: input.threadId };
     }
-    if (distinctIds.size > 1) return undefined;
 
     const rootless = input.resolveRootlessTopic?.({
       threadId: input.threadId,
       parentMessageId: input.parentId,
     });
     if (rootless) {
-      const matched = eligible.find(
+      const matches = eligible.filter(
         s => s.anchor === rootless.anchor
           || (rootless.runtimeRoutingAnchor && s.runtimeRoutingAnchor === rootless.runtimeRoutingAnchor),
       );
-      if (matched) return toTarget(matched, input.chatType);
+      const rootlessPicked = pickUniqueReactionCandidate(matches);
+      if (rootlessPicked.ambiguous) return undefined;
+      if (rootlessPicked.candidate) {
+        return { ...toTarget(rootlessPicked.candidate, input.chatType), threadId: input.threadId };
+      }
     }
   }
 
@@ -499,17 +534,28 @@ export function selectReactionSessionTarget(input: {
     for (const rootCandidate of candidateRoots) {
       const alias = input.resolveChatReplyAlias(rootCandidate);
       if (!alias || alias.chatId !== input.chatId) continue;
-      const matched = eligible.find(s => s.sessionId === alias.sessionId && s.scope === 'chat');
-      if (matched) return toTarget(matched, input.chatType);
+      const matches = eligible.filter(s => s.sessionId === alias.sessionId && s.scope === 'chat');
+      const picked = pickUniqueReactionCandidate(matches);
+      if (picked.ambiguous) return undefined;
+      if (picked.candidate) {
+        const target = toTarget(picked.candidate, input.chatType);
+        return {
+          ...target,
+          replyRootId: rootCandidate,
+          ...(input.threadId ? { threadId: input.threadId } : {}),
+        };
+      }
     }
   }
 
-  // 4. Direct chat-scope session in this chat (regular group chat-scope or flat p2p DM).
-  const chatSessions = eligible.filter(s => s.scope === 'chat' && s.anchor === input.chatId);
-  const distinctChatIds = new Set(chatSessions.map(s => s.sessionId));
-  if (distinctChatIds.size === 1) {
-    const picked = chatSessions.find(s => !!s.runtimeRoutingAnchor) ?? chatSessions[0]!;
-    return toTarget(picked, input.chatType);
+  // 4. Direct chat-scope session for flat messages in this chat. A native topic
+  //    has already had its exact/rootless/alias lookup above; never fold an
+  //    unrelated topic into a chat-scope session and post outside that topic.
+  if (!input.threadId) {
+    const chatSessions = eligible.filter(s => s.scope === 'chat' && s.anchor === input.chatId);
+    const picked = pickUniqueReactionCandidate(chatSessions);
+    if (picked.ambiguous) return undefined;
+    if (picked.candidate) return toTarget(picked.candidate, input.chatType);
   }
 
   return undefined;
@@ -524,6 +570,83 @@ export function formatReactionCreatedPrompt(input: {
   const header = `[飞书表情回复] 对消息 ${input.messageId} 回复了表情 ${input.emojiType}`;
   const preview = input.messagePreview?.trim();
   return preview ? `${header}\n原消息摘要: ${preview}` : header;
+}
+
+/** Root message that should carry the bot's reply for a reaction turn. */
+export function reactionReplyRootId(target: ReactionSessionTarget): string | undefined {
+  return target.scope === 'thread' ? target.anchor : target.replyRootId;
+}
+
+/** Build the synthetic inbound Lark message consumed by `handleThreadReply`. */
+export function buildReactionSyntheticMessage(input: ReactionDispatchInput): {
+  sender: {
+    sender_id: { open_id: string; union_id?: string };
+    sender_type: 'user';
+  };
+  message: {
+    message_id: string;
+    root_id?: string;
+    thread_id?: string;
+    chat_id: string;
+    chat_type: 'group' | 'p2p';
+    message_type: 'text';
+    content: string;
+    create_time: string;
+  };
+} {
+  const rootId = reactionReplyRootId(input.target);
+  return {
+    sender: {
+      sender_id: {
+        open_id: input.operatorOpenId,
+        ...(input.operatorUnionId ? { union_id: input.operatorUnionId } : {}),
+      },
+      sender_type: 'user',
+    },
+    message: {
+      message_id: input.turnId,
+      ...(rootId ? { root_id: rootId } : {}),
+      ...(input.target.threadId ? { thread_id: input.target.threadId } : {}),
+      chat_id: input.target.chatId,
+      chat_type: input.target.chatType,
+      message_type: 'text',
+      content: JSON.stringify({ text: input.prompt }),
+      create_time: input.event.actionTime ?? String(Date.now()),
+    },
+  };
+}
+
+/** Build the routing fields shared by the daemon's `RoutingContext`. */
+export function buildReactionRoutingContext(input: ReactionDispatchInput): {
+  larkAppId: string;
+  chatId: string;
+  chatType: 'group' | 'p2p';
+  messageId: string;
+  scope: 'thread' | 'chat';
+  anchor: string;
+  runtimeRoutingAnchor?: string;
+  replyRootId?: string;
+  reactionEventTrigger: { targetMessageId: string; emojiType: string };
+  ingressAdmission: { admitted: false };
+} {
+  const replyRootId = reactionReplyRootId(input.target);
+  return {
+    larkAppId: input.larkAppId,
+    chatId: input.target.chatId,
+    chatType: input.target.chatType,
+    messageId: input.turnId,
+    scope: input.target.scope,
+    anchor: input.target.anchor,
+    ...(input.target.runtimeRoutingAnchor
+      ? { runtimeRoutingAnchor: input.target.runtimeRoutingAnchor }
+      : {}),
+    ...(replyRootId ? { replyRootId } : {}),
+    reactionEventTrigger: {
+      targetMessageId: input.event.messageId,
+      emojiType: input.event.emojiType,
+    },
+    ingressAdmission: { admitted: false },
+  };
 }
 
 /**
@@ -567,8 +690,8 @@ export async function handleReactionCreated(
     runtime.debug?.(`[reaction-event:${runtime.larkAppId}] target message not found msg=${event.messageId.substring(0, 12)}`);
     return { handled: false, reason: 'message_not_found' };
   }
-  if (detail.deleted) {
-    runtime.debug?.(`[reaction-event:${runtime.larkAppId}] ignoring reaction on deleted msg=${event.messageId.substring(0, 12)}`);
+  if (detail.deleted || detail.recalled) {
+    runtime.debug?.(`[reaction-event:${runtime.larkAppId}] ignoring reaction on deleted/recalled message msg=${event.messageId.substring(0, 12)}`);
     return { handled: false, reason: 'message_deleted' };
   }
   if (!isMessageAuthoredByThisBot(detail, runtime.larkAppId, runtime.selfBotOpenId)) {
@@ -633,6 +756,7 @@ export async function handleReactionCreated(
   });
 
   await runtime.dispatch({
+    larkAppId: runtime.larkAppId,
     event,
     target,
     turnId,

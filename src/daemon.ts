@@ -1751,9 +1751,9 @@ function startAdminUnionsPublisher(larkAppId: string): void {
   void publisher.publish();
 }
 let vcMeetingTerminalReconciler: VcMeetingTerminalReconciler | undefined;
-import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, ensureBotMenuEventSubscribed, ensureReactionCreatedEventSubscribed, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
+import { isBotMentioned, getGroupStats, fetchBotProfileFromLark, setSelfMentionNameObserver, createLarkEventDispatcherRuntime, startLarkEventDispatcher, markForwardFollowupsSessionsReady, writeBotInfoFile, canOperate, canOperateBotSender, canTalk, canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, humanCanRunDaemonCommand, evaluateTalk, extractMessageTextForRouting, evaluateBotTalk, evaluateAuthenticatedLocalBotTalk, evaluateAskAnswerTalk, askCustomReplyCandidate, askAcceptsTextReply, grantCommandRestriction, isKnownPeerBot, resolveSiblingBotNameByUnionId, checkRequiredScopes, ensureVcMeetingEventsSubscribed, ensureMessageUpdatedEventSubscribed, ensureMessageRecalledEventSubscribed, ensureChatDisbandedEventSubscribed, ensureBotMenuEventSubscribed, ensureReactionCreatedEventSubscribed, ensureBotOpenId, type RoutingContext, type TalkEvaluation, type DocCommentContext, type EventHandlers, type RootlessTopicRoute, type LarkEventDispatcherRuntime } from './im/lark/event-dispatcher.js';
 import { handleBotMenuClick, selectPrivateChatMenuTarget, type BotMenuClickEvent, type BotMenuExecutionInput, type BotMenuPrivateChat, type BotMenuRuntime } from './im/lark/bot-menu.js';
-import { handleReactionCreated, selectReactionSessionTarget, type ReactionActiveSessionCandidate, type ReactionCreatedEvent, type ReactionEventRuntime } from './im/lark/reaction-event.js';
+import { buildReactionRoutingContext, buildReactionSyntheticMessage, handleReactionCreated, selectReactionSessionTarget, type ReactionActiveSessionCandidate, type ReactionCreatedEvent, type ReactionEventRuntime } from './im/lark/reaction-event.js';
 import { ingressGapApplicationContext } from './im/lark/ingress-gap-recovery.js';
 import { commitDocCommentPollCursor, docCommentThreadAnchor, getDocSubscription, isDocNativeWatchSubscription, isPollingDocTriggerMode, listAllDocSubscriptions, normalizeDocNativeWatchSubscription, putDocSubscription, recordDocWatchActivity, removeDocSubscription, settleDocCommentWsDelivery, type DocSubscription } from './services/doc-subs-store.js';
 import { BOT_REPLY_SENTINEL, subscribeDocFile, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction, hasBotSentinel, isBotAuthoredReply, listDocComments, polledReplyTriggerAllowed, docCommentMentionsSelf, canBotEditDoc, canUserEditDoc, canUserEditDocAsActor, type DocCommentReactionIdentity } from './im/lark/doc-comment.js';
@@ -9952,6 +9952,9 @@ async function handleLarkReactionCreated(
   event: ReactionCreatedEvent,
   larkAppId: string,
 ): Promise<void> {
+  // The bot open_id probe is fire-and-forget at startup. Await the shared probe
+  // so an open_id-authored message is not misclassified during that window.
+  await ensureBotOpenId(larkAppId).catch(() => undefined);
   const bot = getBot(larkAppId);
   const runtime: ReactionEventRuntime = {
     larkAppId,
@@ -9983,6 +9986,7 @@ async function handleLarkReactionCreated(
           runtimeRoutingAnchor: ds.runtimeRoutingAnchor,
           larkThreadId: ds.session.larkThreadId,
           status: ds.session.status,
+          principalLane: ds.session.principalLane,
           personalSubstituteSessionLane: ds.session.personalSubstituteSessionLane,
           readOnlySessionLane: ds.session.readOnlySessionLane,
           vcMeetingReceiver: ds.session.vcMeetingReceiver,
@@ -10001,39 +10005,9 @@ async function handleLarkReactionCreated(
         resolveChatReplyAlias: candidateRoot => findChatReplyAlias(candidateRoot, chatId, larkAppId),
       });
     },
-    dispatch: async ({ event: reaction, target, turnId, prompt, operatorOpenId, operatorUnionId }) => {
-      const data = {
-        sender: {
-          sender_id: {
-            open_id: operatorOpenId,
-            ...(operatorUnionId ? { union_id: operatorUnionId } : {}),
-          },
-          sender_type: 'user',
-        },
-        message: {
-          message_id: turnId,
-          ...(target.scope === 'thread' ? { root_id: target.anchor } : {}),
-          chat_id: target.chatId,
-          chat_type: target.chatType,
-          message_type: 'text',
-          content: JSON.stringify({ text: prompt }),
-          create_time: reaction.actionTime ?? String(Date.now()),
-        },
-      };
-      const ctx: RoutingContext = {
-        larkAppId,
-        chatId: target.chatId,
-        chatType: target.chatType,
-        messageId: turnId,
-        scope: target.scope,
-        anchor: target.anchor,
-        ...(target.runtimeRoutingAnchor ? { runtimeRoutingAnchor: target.runtimeRoutingAnchor } : {}),
-        reactionEventTrigger: {
-          targetMessageId: reaction.messageId,
-          emojiType: reaction.emojiType,
-        },
-        ingressAdmission: { admitted: false },
-      };
+    dispatch: async input => {
+      const data = buildReactionSyntheticMessage(input);
+      const ctx = buildReactionRoutingContext(input) as RoutingContext;
       await handleThreadReply(data, ctx);
     },
     debug: message => logger.debug(message),

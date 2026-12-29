@@ -26779,5 +26779,12 @@ describe('im.message.reaction.created_v1 event wiring', () => {
     await capturedHandlers['im.message.reaction.created_v1'](okPayload);
     await flushReactionWork();
     expect(handleReactionCreated).toHaveBeenCalledTimes(1);
+
+    // Clearing in-memory claims simulates a daemon restart; the stable event
+    // key still has to be deduplicated by the persisted seen-message store.
+    __resetEventClaimsForTest({ keepSeenMessages: true });
+    await capturedHandlers['im.message.reaction.created_v1'](okPayload);
+    await flushReactionWork();
+    expect(handleReactionCreated).toHaveBeenCalledTimes(1);
   });
 });

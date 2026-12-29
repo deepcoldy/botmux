@@ -89,6 +89,14 @@ describe('dashboard bot payload helpers', () => {
       .toMatchObject({ receivedReactionEmoji: null, doneReactionEmoji: 'THANKS' });
   });
 
+  it('preserves reactionEventTrigger in online and offline rows and normalizes malformed values to off', () => {
+    const enabled = { enabled: true, emojis: ['OK'] };
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { reactionEventTrigger: enabled }).reactionEventTrigger).toEqual(enabled);
+    expect(sparseOverridesFromRawBotConfig({ reactionEventTrigger: enabled }).reactionEventTrigger).toEqual(enabled);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { reactionEventTrigger: 'OK' }).reactionEventTrigger).toBeNull();
+    expect(sparseOverridesFromRawBotConfig({ reactionEventTrigger: { enabled: false } }).reactionEventTrigger).toBeNull();
+  });
+
   it('preserves valid owner reminders for offline bots and degrades missing or malformed values to null', () => {
     const saved = { ...DEFAULT_SESSION_OWNER_REMINDER, enabled: true };
     expect(sparseOverridesFromRawBotConfig({ sessionOwnerReminder: saved }).sessionOwnerReminder).toEqual(saved);

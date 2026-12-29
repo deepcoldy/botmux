@@ -2479,7 +2479,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
 }
 
 /** Test-only: clear callback dedupe claims between cases. */
-export function __resetEventClaimsForTest(): void {
+export function __resetEventClaimsForTest(options: { keepSeenMessages?: boolean } = {}): void {
   eventClaims.clear();
   cardActionInFlight.clear();
   latestCardUpdates.clear();
@@ -2490,9 +2490,11 @@ export function __resetEventClaimsForTest(): void {
   cardActionClickGeneration = 0;
   // The message path now dedupes via the persistent seen-message store; clear its
   // in-memory cache too so cases reusing the same message_id don't suppress each other.
-  _resetSeenMessagesForTest();
-  // 同清「已触发任务」记录，避免编辑事件幂等在用例间串状态。
-  _resetTriggeredMessagesForTest();
+  if (!options.keepSeenMessages) {
+    _resetSeenMessagesForTest();
+    // 同清「已触发任务」记录，避免编辑事件幂等在用例间串状态。
+    _resetTriggeredMessagesForTest();
+  }
   pendingMessageTriggers.clear();
 }
 
@@ -14264,7 +14266,9 @@ export function createLarkEventDispatcherRuntime(
         } catch (err) {
           logger.error(`Error handling reaction created event: ${err}`);
         }
-      }, 'reaction-created event');
+      }, 'reaction-created event', dedupeKey
+        ? () => claimMessageOnce(larkAppId, eventKey)
+        : undefined);
     },
     'im.message.reaction.deleted_v1': () => {},
     'im.message.receive_v1': receiveMessageEntry = function receiveMessage(rawData: any, privateReceiptSettled = false, internalChecked = false, cardChecked = false): any {

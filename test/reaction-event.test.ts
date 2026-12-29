@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   extractReactedMessagePreview,
   formatReactionCreatedPrompt,
+  buildReactionRoutingContext,
+  buildReactionSyntheticMessage,
   handleReactionCreated,
   isMessageAuthoredByThisBot,
   matchesReactionEventEmoji,
@@ -29,7 +31,9 @@ describe('normalizeReactionEventTriggerConfig & matchesReactionEventEmoji', () =
   it('normalizes true shorthand and object configs with trimmed, deduped emojis', () => {
     expect(normalizeReactionEventTriggerConfig(true)).toEqual({ enabled: true });
     expect(normalizeReactionEventTriggerConfig({ enabled: true })).toEqual({ enabled: true });
-    expect(normalizeReactionEventTriggerConfig({ enabled: true, emojis: ['', '  '] })).toEqual({ enabled: true });
+    expect(normalizeReactionEventTriggerConfig({ enabled: true, emojis: [] })).toEqual({ enabled: true });
+    expect(normalizeReactionEventTriggerConfig({ enabled: true, emojis: 'OK' })).toBeUndefined();
+    expect(normalizeReactionEventTriggerConfig({ enabled: true, emojis: ['', '  '] })).toBeUndefined();
     expect(normalizeReactionEventTriggerConfig({ enabled: true, emojis: [' OK ', 'THUMBSUP', 'OK', 42] })).toEqual({
       enabled: true,
       emojis: ['OK', 'THUMBSUP'],
@@ -119,6 +123,11 @@ describe('parseReactionCreatedEvent & dedupe helpers', () => {
       reaction_type: { emoji_type: 'OK' },
       operator_type: 'user',
       user_id: { user_id: 'u_only' },
+    })).toBeUndefined();
+    expect(parseReactionCreatedEvent({
+      message_id: 'om_1',
+      reaction_type: { emoji_type: 'OK' },
+      user_id: { open_id: 'ou_human' },
     })).toBeUndefined();
     expect(parseReactionCreatedEvent({
       message_id: 'om_1',
@@ -296,6 +305,7 @@ describe('selectReactionSessionTarget', () => {
       baseSession({ sessionId: 'other_chat', chatId: 'oc_other' }),
       baseSession({ sessionId: 'other_app', larkAppId: 'cli_other' }),
       baseSession({ sessionId: 'substitute', personalSubstituteSessionLane: true }),
+      baseSession({ sessionId: 'principal', principalLane: { laneId: 'principal-a' } }),
       baseSession({ sessionId: 'readonly', readOnlySessionLane: true }),
       baseSession({ sessionId: 'vc', vcMeetingReceiver: { meetingId: 'm1' } }),
     ];
@@ -315,17 +325,100 @@ describe('selectReactionSessionTarget', () => {
       scope: 'chat',
       anchor: 'oc_group_1',
     });
-    expect(selectReactionSessionTarget({
+    const target = selectReactionSessionTarget({
       larkAppId: 'cli_self',
       chatId: 'oc_group_1',
       chatType: 'group',
       messageId: 'om_reply_in_thread',
       rootId: 'om_alias_root',
+      threadId: 'omt_alias',
       activeSessions: [chatSession],
       resolveChatReplyAlias: rootId => rootId === 'om_alias_root'
         ? { chatId: 'oc_group_1', sessionId: 'sess_chat', anchor: 'oc_group_1' }
         : null,
-    })?.sessionId).toBe('sess_chat');
+    });
+    expect(target).toMatchObject({
+      sessionId: 'sess_chat',
+      scope: 'chat',
+      replyRootId: 'om_alias_root',
+      threadId: 'omt_alias',
+    });
+  });
+
+  it('does not fold an unrelated native topic into a chat-scope session', () => {
+    const chatSession = baseSession({
+      sessionId: 'sess_chat',
+      scope: 'chat',
+      anchor: 'oc_group_1',
+    });
+    expect(selectReactionSessionTarget({
+      larkAppId: 'cli_self',
+      chatId: 'oc_group_1',
+      chatType: 'group',
+      messageId: 'om_topic_reply',
+      rootId: 'om_other_root',
+      threadId: 'omt_other',
+      activeSessions: [chatSession],
+      resolveChatReplyAlias: () => null,
+    })).toBeUndefined();
+  });
+
+  it('fails closed when one session has distinct principal runtime anchors', () => {
+    const sessions = [
+      baseSession({ sessionId: 'sess_lane', runtimeRoutingAnchor: 'principal-a' }),
+      baseSession({ sessionId: 'sess_lane', runtimeRoutingAnchor: 'principal-b' }),
+    ];
+    expect(selectReactionSessionTarget({
+      larkAppId: 'cli_self',
+      chatId: 'oc_group_1',
+      chatType: 'group',
+      messageId: 'om_reply_1',
+      rootId: 'om_root_1',
+      activeSessions: sessions,
+    })).toBeUndefined();
+  });
+});
+
+describe('reaction synthetic turn payload', () => {
+  const target = {
+    sessionId: 'sess_1',
+    chatId: 'oc_1',
+    chatType: 'group' as const,
+    scope: 'chat' as const,
+    anchor: 'oc_1',
+    replyRootId: 'om_thread_root',
+    threadId: 'omt_1',
+  };
+  const input = {
+    larkAppId: 'cli_self',
+    event: {
+      messageId: 'om_target',
+      emojiType: 'OK',
+      operatorType: 'user' as const,
+      operatorOpenId: 'ou_human',
+      actionTime: '123',
+    },
+    target,
+    turnId: 'reaction_abc',
+    prompt: 'prompt',
+    operatorOpenId: 'ou_human',
+    operatorUnionId: 'on_human',
+  };
+
+  it('keeps a chat-scope alias turn in the reacted thread and carries routing context', () => {
+    expect(buildReactionSyntheticMessage(input).message).toMatchObject({
+      message_id: 'reaction_abc',
+      root_id: 'om_thread_root',
+      thread_id: 'omt_1',
+      chat_id: 'oc_1',
+    });
+    expect(buildReactionRoutingContext(input)).toMatchObject({
+      larkAppId: 'cli_self',
+      scope: 'chat',
+      replyRootId: 'om_thread_root',
+      reactionEventTrigger: { targetMessageId: 'om_target', emojiType: 'OK' },
+      ingressAdmission: { admitted: false },
+    });
   });
 });
 
@@ -429,6 +522,18 @@ describe('handleReactionCreated', () => {
       })),
     });
     expect(await handleReactionCreated(baseEvent, deletedRuntime)).toEqual({ handled: false, reason: 'message_deleted' });
+
+    const recalledRuntime = makeRuntime({
+      getMessageDetail: vi.fn(async () => ({
+        items: [{
+          message_id: 'om_bot_ask_leave',
+          chat_id: 'oc_ext_group',
+          is_recalled: true,
+          sender: { sender_type: 'app', id_type: 'app_id', id: 'cli_self' },
+        }],
+      })),
+    });
+    expect(await handleReactionCreated(baseEvent, recalledRuntime)).toEqual({ handled: false, reason: 'message_deleted' });
 
     const humanMsgRuntime = makeRuntime({
       getMessageDetail: vi.fn(async () => ({

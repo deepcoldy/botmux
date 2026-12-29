@@ -38,7 +38,7 @@ export type PatchBot = (
   patch: Partial<BotDefaultsRow> | ((bot: BotDefaultsRow) => BotDefaultsRow),
 ) => void;
 
-export type CardPrefPatch = Record<string, boolean | number | null | string | string[]>;
+export type CardPrefPatch = Record<string, boolean | number | null | string | string[] | Record<string, unknown>>;
 
 // These companions share a write order with their source key: an older source
 // response must not restore a companion after a newer direct companion save.
@@ -139,6 +139,9 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     silentTurnReactions: body.silentTurnReactions,
     suppressResumeSuccessNotice: body.suppressResumeSuccessNotice,
     silentTurnReceipt: body.silentTurnReceipt,
+    reactionEventTrigger: body.reactionEventTrigger === undefined
+      ? bot.reactionEventTrigger
+      : body.reactionEventTrigger,
     // A save response is a full, possibly older snapshot. An unrelated write
     // must not roll back privacy choices already received by a refresh.
     hideClosedCardWorkingDir: submittedPatch && !Object.hasOwn(submittedPatch, 'hideClosedCardWorkingDir')

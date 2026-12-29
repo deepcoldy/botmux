@@ -10,6 +10,7 @@ import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { normalizeDocCommentEditPolicy, parseDocCommentEditPolicy, type DocCommentEditPolicy } from '../core/doc-comment-edit-authority.js';
 import { readReactionEmoji } from '../core/reaction-emoji.js';
+import { normalizeReactionEventTriggerConfig, type ReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
 import { DEFAULT_COST_DISPLAY, normalizeCostDisplay, normalizeUsageDisplay, normalizeCotEnabled, type BotConfig, type CostDisplayMode } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
@@ -382,6 +383,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     // An older daemon omits these fields. Only explicit null means the default.
     receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
     doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
+    reactionEventTrigger: normalizeReactionEventTriggerConfig(j?.reactionEventTrigger) ?? null,
     suppressResumeSuccessNotice: j?.suppressResumeSuccessNotice === true,
     hideClosedCardWorkingDir: j?.hideClosedCardWorkingDir === true,
     hideClosedCardResumeCommand: j?.hideClosedCardResumeCommand === true,
@@ -606,6 +608,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   topicStartConfirm: boolean | undefined;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
+  reactionEventTrigger: ReactionEventTriggerConfig | null;
   hideClosedCardWorkingDir: boolean | undefined;
   hideClosedCardResumeCommand: boolean | undefined;
   askOptionLayout: any;
@@ -681,6 +684,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
       ? rawEntry.topicStartConfirm : undefined,
     receivedReactionEmoji: readReactionEmoji(rawEntry?.receivedReactionEmoji),
     doneReactionEmoji: readReactionEmoji(rawEntry?.doneReactionEmoji),
+    reactionEventTrigger: normalizeReactionEventTriggerConfig(rawEntry?.reactionEventTrigger) ?? null,
     hideClosedCardWorkingDir: typeof rawEntry?.hideClosedCardWorkingDir === 'boolean'
       ? rawEntry.hideClosedCardWorkingDir : undefined,
     hideClosedCardResumeCommand: typeof rawEntry?.hideClosedCardResumeCommand === 'boolean'
