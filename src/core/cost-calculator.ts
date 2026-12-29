@@ -1469,23 +1469,33 @@ function readFdProbe(fd: number, offset: number, length: number): Buffer | null 
 /** Check only the records behind a carried attribution decision. A truncate
  *  and rewrite can keep the inode, the replay boundary and even the latest
  *  token_count. A failed probe proves neither a rewrite nor an append. */
-function verifyCodexAttribution(fd: number, size: number, sources: UsageSourceRecord[]): boolean | null {
+function verifyCodexAttribution(
+  fd: number, size: number, sources: UsageSourceRecord[],
+): 'intact' | 'edited' | 'cleared' | null {
+  let changed = false;
+  let cleared = true;
   for (const { offset, byteLength, checkpoint, prefixOnly } of sources) {
     const start = Math.max(0, offset - 1);
     const end = offset + byteLength;
-    if (end > size) return false;
+    if (end > size) return 'edited';
     const length = Math.min(size, end + 1) - start;
     const bytes = readFdProbe(fd, start, length);
     if (!bytes || bytes.length !== length) return null;
+    // A changed model or count can still be part of a mixed history. Only
+    // release an unscanned span when *all* its sources have been erased
+    // (e.g. zero-filled holes left by truncate and regrow).
+    const record = bytes.subarray(offset - start, end - start);
+    if (cleared && record.some(byte => byte > 0x20)) cleared = false;
     // A previously valid pending record may acquire JSON whitespace before LF.
     const delimiter = bytes[end - start];
     const whitespace = delimiter === 0x0a || delimiter === 0x0d || delimiter === 0x20 || delimiter === 0x09;
     if ((offset > 0 && bytes[0] !== 0x0a) || (!prefixOnly && end < size && !whitespace)
-      || checkpointHash(bytes.subarray(offset - start, end - start)) !== checkpoint) {
-      return false;
+      || checkpointHash(record) !== checkpoint) {
+      changed = true;
     }
+    if (changed && !cleared) return 'edited';
   }
-  return true;
+  return !changed ? 'intact' : cleared ? 'cleared' : 'edited';
 }
 
 function isJsonlLineBoundaryFd(fd: number, offset: number): boolean {
@@ -1791,6 +1801,8 @@ function readCodexTokenAggregateCached(
     if (cacheModelRecoveryIncomplete) {
       codexHistory.push(...history);
     } else if (probeBudget) {
+      const rebuildStart = fdStat.size - CODEX_USAGE_MAX_BACKSCAN_BYTES;
+      let needsRebuild = false;
       for (const evidence of history) {
         if (baseOffset <= evidence.from) continue;
         const verified = verifyCodexAttribution(fd, fdStat.size, evidence.sources);
@@ -1798,19 +1810,24 @@ function readCodexTokenAggregateCached(
           closeSync(fd);
           return null;
         }
-        if (verified) codexHistory.push(evidence);
+        if (verified !== 'cleared') codexHistory.push(evidence);
+        if (verified === 'edited' && rebuildStart <= evidence.from) needsRebuild = true;
       }
-      if (!codexHistory.length && !fastPathIncomplete) {
+      if ((!codexHistory.length || needsRebuild) && !fastPathIncomplete) {
         // The new generation may start inside the space reserved for probes.
         // Recover it with the one remaining widen, not a second tail scan.
-        baseOffset = fdStat.size - CODEX_USAGE_MAX_BACKSCAN_BYTES;
+        baseOffset = rebuildStart;
         const rebuilt = scanFromWindow(baseOffset, false);
         if (!rebuilt) {
+          // Retain the last good evidence so a retry cannot price the tail alone.
           closeSync(fd);
-          usageFileCache.delete(key);
           return null;
         }
         win = rebuilt;
+        // Only a scan covering the original evidence may replace it.
+        while (codexHistory.length && codexHistory[codexHistory.length - 1]!.from >= baseOffset) {
+          codexHistory.pop();
+        }
       }
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
