@@ -17,8 +17,10 @@ vi.mock('../src/services/session-groups-store.js', () => ({
 vi.mock('../src/services/session-store.js', () => ({
   listSessionsStrict: () => h.rows,
   findActiveSessionsByChatStrict: h.inventory,
+  findClosedSessionsByChatStrict: h.closedInventory,
 }));
 vi.mock('../src/core/worker-pool.js', () => ({ closeSession: h.close }));
+vi.mock('../src/core/closed-session-temp.js', () => ({ cleanupClosedSessionTemp: h.cleanupTemp }));
 vi.mock('../src/services/groups-store.js', () => ({
   disbandChat: h.disband,
   probeChatGone: h.gone,
@@ -29,6 +31,7 @@ vi.mock('../src/utils/logger.js', () => ({ logger: { warn: vi.fn() } }));
 vi.mock('../src/utils/daemon-discovery.js', () => ({ findOnlineDaemon: h.online }));
 vi.mock('../src/core/daemon-ipc-auth.js', () => ({ fetchDaemonIpc: h.ipc }));
 import { dismissSessionGroup } from '../src/core/dismiss-command.js';
+import { logger } from '../src/utils/logger.js';
 import { getPendingDismiss } from '../src/services/pending-dismiss-store.js';
 import { ChatDeletionInProgressError, withChatSessionCreationFenceSync } from '../src/services/chat-deletion-guard.js';
 import { withBotTurnAdmission } from '../src/core/bot-turn-mutation-gate.js';
@@ -61,6 +64,8 @@ beforeEach(() => {
   h.rows = [{ sessionId: 's1', chatId: CHAT, rootMessageId: CHAT, scope: 'chat', status: 'active', createdAt: '2026-09-29T00:00:00Z', title: 'Test', larkAppId: APP }];
   h.peers = [];
   h.inventory.mockImplementation(() => [...h.rows, ...h.peers].filter(s => s.status === 'active'));
+  h.closedInventory.mockImplementation(() => [...h.rows, ...h.peers].filter(s => s.chatId === CHAT && s.status === 'closed'));
+  h.cleanupTemp.mockResolvedValue(true);
   h.close.mockImplementation(async (id: string) => {
     const row = h.rows.find(r => r.sessionId === id);
     const wasOpen = row?.status === 'active'
@@ -71,6 +76,7 @@ beforeEach(() => {
   });
   h.online.mockImplementation((app: string) => ({ larkAppId: app, ipcPort: 4100 }));
   h.ipc.mockImplementation(async (_port: number, path: string) => {
+    if (path.endsWith('/cleanup-closed-temp')) return peerReply(200, { ok: true });
     const id = decodeURIComponent(path.split('/')[3]);
     const row = h.peers.find(p => p.sessionId === id); if (row) row.status = 'closed';
     return peerReply(200, { ok: true, outcome: 'closed', alreadyClosed: false, known: true });
@@ -96,6 +102,53 @@ describe('dismissSessionGroup', () => {
     expect(h.remove).toHaveBeenCalledWith(CHAT);
     // A session group keeps its own owner rule; the ordinary-group ownership probe never runs.
     expect(h.owns).not.toHaveBeenCalled();
+  });
+  it('uses isolated confirmation states and preserves the chat in keep-chat mode', async () => {
+    const offered = await dismissSessionGroup({ ...request, disbandChat: false });
+    expect(offered.status).toBe('confirm');
+    if (offered.status !== 'confirm') return;
+    expect(offered.state).toBe(offered.keepChatState);
+    expect(offered.disbandState).not.toBe(offered.keepChatState);
+
+    // Neither direction may reuse the other mode's explicit confirmation.
+    expect((await dismissSessionGroup({ ...request, disbandChat: false, confirmedState: offered.disbandState })).status).toBe('confirm');
+    expect((await dismissSessionGroup({ ...request, confirmedState: offered.keepChatState })).status).toBe('confirm');
+    expect(h.close).not.toHaveBeenCalled();
+
+    expect(await dismissSessionGroup({ ...request, disbandChat: false, confirmedState: offered.keepChatState }))
+      .toEqual({ status: 'closed', workingDirs: [], closedSessionCount: 1 });
+    expect(h.close).toHaveBeenCalledExactlyOnceWith('s1');
+    expect(h.disband).not.toHaveBeenCalled();
+    expect(h.remove).not.toHaveBeenCalled();
+    expect(h.entry).toMatchObject({ lastSessionId: 's1', ownerOpenId: OWNER });
+  });
+  it.each([true, false])('cleans historical own and peer closed scratch after success (disbandChat=%s)', async disbandChat => {
+    h.rows.push(
+      { ...h.rows[0], sessionId: 'old-own', scope: 'thread', rootMessageId: 'om_old', status: 'closed' },
+      { ...h.rows[0], sessionId: 'other-chat', chatId: 'oc_other', rootMessageId: 'om_other', scope: 'thread', status: 'closed' },
+    );
+    h.peers = [{ ...peer('old-peer'), status: 'closed' }];
+    const offered = await dismissSessionGroup({ ...request, disbandChat });
+    expect(offered.status).toBe('confirm');
+    if (offered.status !== 'confirm') return;
+    const result = await dismissSessionGroup({ ...request, disbandChat, confirmedState: offered.state });
+    expect(result.status).toBe(disbandChat ? 'dismissed' : 'closed');
+    expect(h.cleanupTemp).toHaveBeenCalledExactlyOnceWith('old-own', TEST_DATA_DIR);
+    expect(h.ipc).toHaveBeenCalledExactlyOnceWith(4100, '/api/sessions/old-peer/cleanup-closed-temp', expect.objectContaining({ method: 'POST' }));
+    expect(h.close).toHaveBeenCalledExactlyOnceWith('s1');
+    expect(h.disband.mock.calls).toHaveLength(disbandChat ? 1 : 0);
+    expect(h.cleanupTemp.mock.calls.flat()).not.toContain('other-chat');
+  });
+  it('keeps a successful keep-chat result when historical cleanup fails', async () => {
+    h.rows.push({ ...h.rows[0], sessionId: 'old-own', scope: 'thread', status: 'closed' });
+    h.cleanupTemp.mockRejectedValue(new Error('scratch busy'));
+    const offered = await dismissSessionGroup({ ...request, disbandChat: false });
+    expect(offered.status).toBe('confirm');
+    if (offered.status !== 'confirm') return;
+    expect(await dismissSessionGroup({ ...request, disbandChat: false, confirmedState: offered.state }))
+      .toEqual({ status: 'closed', workingDirs: [], closedSessionCount: 1 });
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('scratch busy'));
+    expect(h.disband).not.toHaveBeenCalled();
   });
   it('rejects another user before confirmation', async () => {
     expect((await dismissSessionGroup({ ...request, senderId: 'ou_other' })).status).toBe('owner_only');
@@ -379,6 +432,19 @@ describe('dismissSessionGroup in an ordinary group', () => {
     const lastClose = Math.max(...h.close.mock.invocationCallOrder, ...h.ipc.mock.invocationCallOrder);
     expect(lastClose).toBeLessThan(h.disband.mock.invocationCallOrder[0]);
     // Nothing is registered for an ordinary group.
+    expect(h.remove).not.toHaveBeenCalled();
+  });
+  it('keeps an ordinary group and its registration-free ownership checks in keep-chat mode', async () => {
+    const offered = await dismissSessionGroup({ ...group, disbandChat: false });
+    expect(offered.status).toBe('confirm');
+    if (offered.status !== 'confirm') return;
+    expect(offered.state).toBe(offered.keepChatState);
+    expect(await dismissSessionGroup({ ...group, disbandChat: false, confirmedState: offered.keepChatState })).toEqual({
+      status: 'closed', workingDirs: ['/repo-wt-a', '/repo-wt-b'], closedSessionCount: 2, ordinaryGroup: true,
+    });
+    expect(h.owns).toHaveBeenCalledWith(APP, CHAT);
+    expect(h.close.mock.calls.map(call => call[0])).toEqual(['t1', 't2']);
+    expect(h.disband).not.toHaveBeenCalled();
     expect(h.remove).not.toHaveBeenCalled();
   });
   it('disbands a group with no session after confirmation', async () => {

@@ -32,6 +32,7 @@ export function buildDismissConfirmCard(args: {
   chatId: string;
   invokerOpenId: string;
   confirmationState: string;
+  keepChatConfirmationState: string;
   rows: DismissCardRow[];
   ordinaryGroup?: boolean;
   loc: Locale;
@@ -61,6 +62,7 @@ export function buildDismissConfirmCard(args: {
     { tag: 'hr' },
     { tag: 'markdown', content: t('cmd.dismiss.card_keep', undefined, loc) },
     { tag: 'markdown', content: `<font color='grey'>${t('cmd.dismiss.card_note', undefined, loc)}</font>` },
+    { tag: 'markdown', content: t('cmd.dismiss.keep_chat_note', undefined, loc) },
     {
       tag: 'button',
       text: { tag: 'plain_text', content: t('cmd.dismiss.confirm_button', undefined, loc) },
@@ -76,14 +78,33 @@ export function buildDismissConfirmCard(args: {
         },
       }],
     },
+    {
+      tag: 'button',
+      text: { tag: 'plain_text', content: t('cmd.dismiss.keep_chat_button', undefined, loc) },
+      type: 'default',
+      behaviors: [{
+        type: 'callback',
+        value: {
+          action: DISMISS_CONFIRM_ACTION,
+          chat_id: args.chatId,
+          invoker_open_id: args.invokerOpenId,
+          confirmation_state: args.keepChatConfirmationState,
+          keep_chat: true,
+          ...(ordinaryGroup ? { ordinary_group: true } : {}),
+        },
+      }],
+    },
   );
   return JSON.stringify(card(`⚠️ ${t(dismissKey('card_title', ordinaryGroup), undefined, loc)}`, 'red', elements));
 }
 
 /** 点击确认后原地替换：去掉按钮，防止重复点击，并说明结果会从哪里来。 */
-export function buildDismissSubmittedCard(loc: Locale, ordinaryGroup = false): Record<string, unknown> {
-  return card(`⏳ ${t(dismissKey('card_title', ordinaryGroup), undefined, loc)}`, 'grey',
-    [{ tag: 'markdown', content: t('cmd.dismiss.submitted', undefined, loc) }]);
+export function buildDismissSubmittedCard(loc: Locale, ordinaryGroup = false, chatRetained = false): Record<string, unknown> {
+  return card(
+    `⏳ ${t(chatRetained ? 'cmd.dismiss.keep_receipt_title' : dismissKey('card_title', ordinaryGroup), undefined, loc)}`,
+    'grey',
+    [{ tag: 'markdown', content: t(chatRetained ? 'cmd.dismiss.keep_chat_submitted' : 'cmd.dismiss.submitted', undefined, loc) }],
+  );
 }
 
 // ─── 解散后的私聊回执：可一键清理这些会话用过的 worktree ──────────────────────
@@ -110,13 +131,19 @@ export function buildDismissReceiptCard(args: {
   closedSessionCount: number;
   invokerOpenId: string;
   ordinaryGroup?: boolean;
+  /** Close-only mode keeps the Feishu chat and its message history. */
+  chatRetained?: boolean;
   loc: Locale;
 }): string {
   const { loc, offers, closedSessionCount } = args;
   const ready = offers.filter((o): o is Extract<WorktreeCleanupOffer, { status: 'ready' }> => o.status === 'ready');
-  const body = closedSessionCount > 0
-    ? t('cmd.dismiss.receipt_body_sessions', { count: String(closedSessionCount) }, loc)
-    : t('cmd.dismiss.receipt_body', undefined, loc);
+  const body = args.chatRetained
+    ? closedSessionCount > 0
+      ? t('cmd.dismiss.keep_receipt_body_sessions', { count: String(closedSessionCount) }, loc)
+      : t('cmd.dismiss.keep_receipt_body', undefined, loc)
+    : closedSessionCount > 0
+      ? t('cmd.dismiss.receipt_body_sessions', { count: String(closedSessionCount) }, loc)
+      : t('cmd.dismiss.receipt_body', undefined, loc);
   // The one-click cleanup button is rendered only for `ready` offers below.
   // The action hint must make that promise only when at least one offer is
   // cleanable; busy/unchecked offers are still listed with their own reasons.
@@ -154,7 +181,10 @@ export function buildDismissReceiptCard(args: {
       },
     );
   }
-  return JSON.stringify(card(`✅ ${t(dismissKey('receipt_title', args.ordinaryGroup), undefined, loc)}`, 'green', elements));
+  const title = args.chatRetained
+    ? t('cmd.dismiss.keep_receipt_title', undefined, loc)
+    : t(dismissKey('receipt_title', args.ordinaryGroup), undefined, loc);
+  return JSON.stringify(card(`✅ ${title}`, 'green', elements));
 }
 
 /** 点击清理后原地替换：去掉按钮，防止重复点击。 */

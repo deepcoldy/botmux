@@ -56,7 +56,7 @@ const JOB_B = 'fedcba9876543210';
 describe('buildDismissConfirmCard', () => {
   it('lists every session to close, explains the effect and carries the bound confirmation', () => {
     const card = JSON.parse(buildDismissConfirmCard({
-      chatId: CHAT, invokerOpenId: OWNER, confirmationState: STATE, loc: 'zh',
+      chatId: CHAT, invokerOpenId: OWNER, confirmationState: STATE, keepChatConfirmationState: 'c'.repeat(64), loc: 'zh',
       rows: [{ bot: 'Claude ·当前', task: '修 bug' }, { bot: 'Codex', task: '写测试' }],
     }));
     const text = JSON.stringify(card);
@@ -64,7 +64,8 @@ describe('buildDismissConfirmCard', () => {
     expect(text).toContain('全部 2 个会话');
     expect(text).toContain('解散这个飞书群');
     expect(text).toContain('worktree');
-    expect(text).toContain('/close');
+    expect(text).toContain('/dismiss --keep-chat');
+    expect(text).toContain('历史消息不再保留');
     const table = card.body.elements.find((e: any) => e.tag === 'table');
     expect(table.rows).toEqual([{ bot: 'Claude ·当前', task: '修 bug' }, { bot: 'Codex', task: '写测试' }]);
     const button = card.body.elements.find((e: any) => e.tag === 'button');
@@ -72,17 +73,24 @@ describe('buildDismissConfirmCard', () => {
     expect(button.behaviors[0].value).toEqual({
       action: DISMISS_CONFIRM_ACTION, chat_id: CHAT, invoker_open_id: OWNER, confirmation_state: STATE,
     });
+    const keepButton = card.body.elements.filter((e: any) => e.tag === 'button')[1];
+    expect(keepButton).toMatchObject({ type: 'default' });
+    expect(keepButton.text.content).toBe('仅关闭会话并保留群聊');
+    expect(keepButton.behaviors[0].value).toEqual({
+      action: DISMISS_CONFIRM_ACTION, chat_id: CHAT, invoker_open_id: OWNER,
+      confirmation_state: 'c'.repeat(64), keep_chat: true,
+    });
   });
 
   it('omits the table when no session is running', () => {
-    const card = JSON.parse(buildDismissConfirmCard({ chatId: CHAT, invokerOpenId: OWNER, confirmationState: STATE, rows: [], loc: 'zh' }));
+    const card = JSON.parse(buildDismissConfirmCard({ chatId: CHAT, invokerOpenId: OWNER, confirmationState: STATE, keepChatConfirmationState: 'c'.repeat(64), rows: [], loc: 'zh' }));
     expect(card.body.elements.some((e: any) => e.tag === 'table')).toBe(false);
     expect(JSON.stringify(card)).toContain('没有运行中的会话');
   });
 
   it('words an ordinary group card for the whole group, with no registration to remove', () => {
     const build = (ordinaryGroup?: boolean) => JSON.parse(buildDismissConfirmCard({
-      chatId: CHAT, invokerOpenId: OWNER, confirmationState: STATE, loc: 'zh', ordinaryGroup,
+      chatId: CHAT, invokerOpenId: OWNER, confirmationState: STATE, keepChatConfirmationState: 'c'.repeat(64), loc: 'zh', ordinaryGroup,
       rows: [{ bot: 'Claude', task: '修 bug' }],
     }));
     const group = build(true);
@@ -107,6 +115,18 @@ describe('dismiss_confirm card action', () => {
     expect(handleCommand).toHaveBeenCalledWith('/dismiss', CHAT, expect.objectContaining({
       messageId: 'om_card', rootId: CHAT, chatId: CHAT, senderId: OWNER, senderType: 'user',
       content: `/dismiss --confirm=${STATE}`,
+    }), expect.objectContaining({ activeSessions: deps.activeSessions, sessionReply: deps.sessionReply }), APP);
+  });
+
+  it('re-enters the same command path with the isolated keep-chat confirmation', async () => {
+    const res: any = await click({ keep_chat: true, confirmation_state: 'c'.repeat(64) });
+    expect(res.card.data.header.title.content).toContain('保留群聊');
+    expect(JSON.stringify(res.card.data)).toContain('历史消息');
+    expect(JSON.stringify(res.card.data)).not.toContain('正在关闭会话并解散群');
+    expect(handleCommand).not.toHaveBeenCalled();
+    await res.afterAck();
+    expect(handleCommand).toHaveBeenCalledWith('/dismiss', CHAT, expect.objectContaining({
+      senderId: OWNER, senderType: 'user', content: `/dismiss --keep-chat --confirm=${'c'.repeat(64)}`,
     }), expect.objectContaining({ activeSessions: deps.activeSessions, sessionReply: deps.sessionReply }), APP);
   });
 
@@ -154,6 +174,18 @@ describe('buildDismissReceiptCard', () => {
     const title = (ordinaryGroup?: boolean) => JSON.parse(buildDismissReceiptCard({ invokerOpenId: OWNER, loc: 'zh', closedSessionCount: 0, offers: [], ordinaryGroup })).header.title.content;
     expect(title()).toBe('✅ 会话群已解散');
     expect(title(true)).toBe('✅ 群已解散');
+  });
+  it.each(['zh', 'en'] as const)('keeps chat/history copy and the worktree cleanup action on a retained receipt (%s)', loc => {
+    const card = JSON.parse(buildDismissReceiptCard({
+      invokerOpenId: OWNER, loc, closedSessionCount: 1, chatRetained: true,
+      offers: [{ dir: '/wt/a', status: 'ready', jobId: JOB_A, safety: safety() }],
+    }));
+    const text = JSON.stringify(card);
+    expect(card.header.title.content).toBe(`✅ ${t('cmd.dismiss.keep_receipt_title', undefined, loc)}`);
+    expect(text).toContain(t('cmd.dismiss.keep_receipt_body_sessions', { count: '1' }, loc));
+    expect(text).not.toContain(t('cmd.dismiss.receipt_body_sessions', { count: '1' }, loc));
+    const button = card.body.elements.find((e: any) => e.tag === 'button');
+    expect(button.behaviors[0].value).toEqual({ action: DISMISS_CLEANUP_WT_ACTION, job_ids: JOB_A, invoker_open_id: OWNER });
   });
   it('uses a non-danger button when every offered worktree is clean', () => {
     const card = JSON.parse(buildDismissReceiptCard({

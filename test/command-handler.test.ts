@@ -33,7 +33,9 @@ vi.mock('../src/services/feed-group-tagger.js', () => ({
 import { tagClosedSessionGroup } from '../src/services/feed-group-tagger.js';
 
 
-vi.mock('../src/core/dismiss-command.js', () => ({ dismissSessionGroup: vi.fn(async () => ({ status: 'confirm', state: 'a'.repeat(64), sessions: [] })) }));
+vi.mock('../src/core/dismiss-command.js', () => ({ dismissSessionGroup: vi.fn(async () => ({
+  status: 'confirm', state: 'a'.repeat(64), disbandState: 'a'.repeat(64), keepChatState: 'b'.repeat(64), sessions: [],
+})) }));
 import { dismissSessionGroup } from '../src/core/dismiss-command.js';
 vi.mock('../src/services/session-groups-store.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/services/session-groups-store.js')>();
@@ -3228,7 +3230,9 @@ describe('handleCommand', () => {
     vi.mocked(loadBotConfigs).mockReturnValue([{ larkAppId: 'app-1' }, { larkAppId: 'app-2' }] as any);
     vi.clearAllMocks();
     vi.mocked(tagClosedSessionGroup).mockResolvedValue({ status: 'skipped' });
-    vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'confirm', state: 'a'.repeat(64), sessions: [] });
+    vi.mocked(dismissSessionGroup).mockResolvedValue({
+      status: 'confirm', state: 'a'.repeat(64), disbandState: 'a'.repeat(64), keepChatState: 'b'.repeat(64), sessions: [],
+    });
     vi.mocked(closeSession).mockImplementation(async (sessionId: string) => {
       // Model the authoritative close lifecycle's dashboard contract. The
       // command must delegate this side effect instead of publishing a second
@@ -5908,14 +5912,29 @@ describe('handleCommand', () => {
       const deps = makeDeps();
       expect(SESSIONLESS_DAEMON_COMMANDS.has('/dismiss')).toBe(true);
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss', { chatId: CHAT_ID }), deps, LARK_APP_ID);
-      expect(dismissSessionGroup).toHaveBeenCalledWith(expect.objectContaining({ chatId: CHAT_ID, rootId: CHAT_ID, confirmedState: undefined }));
+      expect(dismissSessionGroup).toHaveBeenCalledWith(expect.objectContaining({
+        chatId: CHAT_ID, rootId: CHAT_ID, confirmedState: undefined, disbandChat: true,
+      }));
       expect(deps.sessionReply).toHaveBeenCalledWith(CHAT_ID, expect.stringContaining('dismiss_confirm'), 'interactive', LARK_APP_ID, 'msg_001');
       expect(tagClosedSessionGroup).not.toHaveBeenCalled();
+    });
+    it.each([
+      ['/dismiss --keep-chat', undefined],
+      [`/dismiss --keep-chat --confirm=${'a'.repeat(64)}`, 'a'.repeat(64)],
+      [`/dismiss --confirm=${'a'.repeat(64)} --keep-chat`, 'a'.repeat(64)],
+    ])('routes the opt-in keep-chat form without changing permission gates: %s', async (content, confirmedState) => {
+      const deps = makeDeps();
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(content, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      expect(dismissSessionGroup).toHaveBeenCalledWith(expect.objectContaining({
+        chatId: CHAT_ID, senderId: 'ou_sender', disbandChat: false, confirmedState,
+      }));
     });
     it('confirms on a card listing every session it will close, bound to the invoker', async () => {
       const row = (sessionId: string, larkAppId: string, title: string) =>
         ({ sessionId, chatId: CHAT_ID, rootMessageId: CHAT_ID, scope: 'chat', status: 'active', createdAt: '2026-10-20T00:00:00Z', title, larkAppId }) as any;
-      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'confirm', state: 'c'.repeat(64), sessions: [
+      vi.mocked(dismissSessionGroup).mockResolvedValue({
+        status: 'confirm', state: 'c'.repeat(64), disbandState: 'c'.repeat(64), keepChatState: 'e'.repeat(64),
+        sessions: [
         { larkAppId: LARK_APP_ID, session: row('s1', LARK_APP_ID, '主会话'), resident: true },
         { larkAppId: 'cli_peer_bot', session: row('s2', 'cli_peer_bot', '旁路任务'), resident: false },
       ] });
@@ -5965,7 +5984,10 @@ describe('handleCommand', () => {
       expect(dismissSessionGroup).toHaveBeenCalledWith(expect.objectContaining({ chatId: CHAT_ID, chatType: 'p2p' }));
     });
     it('confirms an ordinary group on a card that disbands the whole group', async () => {
-      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'confirm', state: 'd'.repeat(64), sessions: [], ordinaryGroup: true });
+      vi.mocked(dismissSessionGroup).mockResolvedValue({
+        status: 'confirm', state: 'd'.repeat(64), disbandState: 'd'.repeat(64), keepChatState: 'e'.repeat(64),
+        sessions: [], ordinaryGroup: true,
+      });
       const deps = makeDeps();
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss', { chatId: CHAT_ID }), deps, LARK_APP_ID);
       const card = JSON.parse(vi.mocked(deps.sessionReply).mock.calls[0]![1]);
@@ -5993,6 +6015,57 @@ describe('handleCommand', () => {
       expect(vi.mocked(sendUserMessage).mock.calls[0]![2]).not.toContain('dismiss_cleanup_wt');
       expect(putWorktreeCleanupJob).not.toHaveBeenCalled();
       expect(deps.sessionReply).not.toHaveBeenCalled();
+    });
+    it('posts a retained-chat receipt with worktree cleanup into the group', async () => {
+      vi.mocked(dismissSessionGroup).mockResolvedValue({
+        status: 'closed', workingDirs: ['/home/testuser/project-wt-task'], closedSessionCount: 1,
+      });
+      vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
+      const deps = makeDeps();
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --keep-chat --confirm=${'a'.repeat(64)}`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      const [target, body, msgType] = vi.mocked(deps.sessionReply).mock.calls[0]!;
+      expect([target, msgType]).toEqual([CHAT_ID, 'interactive']);
+      const card = JSON.parse(body);
+      expect(JSON.stringify(card)).toContain('已关闭全群会话并保留群聊与历史消息');
+      expect(card.header.title.content).not.toContain('群已解散');
+      const button = card.body.elements.find((element: any) => element.tag === 'button');
+      expect(button.behaviors[0].value).toEqual({
+        action: 'dismiss_cleanup_wt', job_ids: 'cleanup-123', invoker_open_id: 'ou_sender',
+      });
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+    it('redacts group receipt paths while preserving the cleanup callback when local addresses are hidden', async () => {
+      onTestFinished(setHideLocalAddressesResolver(() => true));
+      const privatePath = '/home/testuser/project-wt-private';
+      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'closed', workingDirs: [privatePath], closedSessionCount: 1 });
+      vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
+      const deps = makeDeps();
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --keep-chat --confirm=${'a'.repeat(64)}`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      const body = vi.mocked(deps.sessionReply).mock.calls[0]![1];
+      expect(body).not.toContain(privatePath);
+      expect(body).not.toContain('project-wt-private');
+      expect(body).toContain('内部文件');
+      const card = JSON.parse(body);
+      const button = card.body.elements.find((element: any) => element.tag === 'button');
+      expect(button.behaviors[0].value).toEqual({
+        action: 'dismiss_cleanup_wt', job_ids: 'cleanup-123', invoker_open_id: 'ou_sender',
+      });
+      expect(sendUserMessage).not.toHaveBeenCalled();
+    });
+    it('falls back to a private retained-chat receipt only after group delivery fails', async () => {
+      onTestFinished(setHideLocalAddressesResolver(() => true));
+      const privatePath = '/home/testuser/project-wt-private-fallback';
+      vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'closed', workingDirs: [privatePath], closedSessionCount: 0 });
+      vi.mocked(isLinkedWorktree).mockResolvedValueOnce(true);
+      const deps = makeDeps();
+      vi.mocked(deps.sessionReply).mockRejectedValueOnce(new Error('group write failed'));
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --confirm=${'a'.repeat(64)} --keep-chat`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      expect(vi.mocked(deps.sessionReply).mock.calls[0]![1]).not.toContain(privatePath);
+      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith(
+        LARK_APP_ID, 'ou_sender', expect.stringContaining('保留群聊与历史消息'), 'interactive',
+      );
+      // The private invoker keeps the original diagnostic path.
+      expect(vi.mocked(sendUserMessage).mock.calls[0]![2]).toContain(privatePath);
     });
     it('titles the private receipt for an ordinary group', async () => {
       vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'dismissed', workingDirs: [], closedSessionCount: 0, ordinaryGroup: true });
@@ -6035,10 +6108,12 @@ describe('handleCommand', () => {
       }));
       expect(sendUserMessage).toHaveBeenCalledOnce();
     });
-    it('rejects unsupported arguments without executing', async () => {
-      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage('/dismiss --yes', { chatId: CHAT_ID }), makeDeps(), LARK_APP_ID);
-      expect(dismissSessionGroup).not.toHaveBeenCalled();
-    });
+    it.each(['/dismiss --yes', '/dismiss --keep-chat --keep-chat', `/dismiss --confirm=${'a'.repeat(64)} --confirm=${'b'.repeat(64)}`])(
+      'rejects unsupported arguments without executing: %s', async content => {
+        await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(content, { chatId: CHAT_ID }), makeDeps(), LARK_APP_ID);
+        expect(dismissSessionGroup).not.toHaveBeenCalled();
+      },
+    );
     it('surfaces residual details without reporting deletion success', async () => {
       vi.mocked(dismissSessionGroup).mockResolvedValue({ status: 'residual', detail: 'remote-survivor' });
       const deps = makeDeps();

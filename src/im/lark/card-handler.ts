@@ -3648,6 +3648,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const loc = localeForBot(larkAppId);
     const chatId = String(value.chat_id ?? '');
     const confirmationState = String(value.confirmation_state ?? '');
+    const keepChat = String(value.keep_chat) === 'true';
     if (!chatId || !/^[a-f0-9]{64}$/.test(confirmationState) || !larkAppId || !operatorOpenId) {
       return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, loc) } };
     }
@@ -3660,7 +3661,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // card first, then run the same path as a typed `/dismiss --confirm=`,
     // which re-checks permission and state and reports into the group.
     return {
-      card: { type: 'raw', data: buildDismissSubmittedCard(loc, String(value.ordinary_group) === 'true') },
+      card: { type: 'raw', data: buildDismissSubmittedCard(loc, String(value.ordinary_group) === 'true', keepChat) },
       afterAck: () => handleCommand('/dismiss', chatId, {
         messageId: cardMessageId ?? `dismiss-confirm-${chatId}`,
         rootId: chatId,
@@ -3669,7 +3670,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         senderId: operatorOpenId,
         senderType: 'user',
         msgType: 'interactive',
-        content: `/dismiss --confirm=${confirmationState}`,
+        content: `/dismiss ${keepChat ? '--keep-chat ' : ''}--confirm=${confirmationState}`,
         createTime: String(Date.now()),
       }, {
         activeSessions,

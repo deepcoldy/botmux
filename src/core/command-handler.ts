@@ -4606,34 +4606,64 @@ export async function handleCommand(
           await sessionReply(rootId, t(chatId && !isSessionGroup(chatId) ? 'cmd.dismiss.operator_only' : 'cmd.dismiss.owner_only', undefined, loc));
           break;
         }
-        const parsed = /^\/dismiss(?:\s+--confirm=([a-f0-9]{64}))?\s*$/i.exec(message.content.trim());
-        if (!parsed) {
+        const dismissText = message.content.trim();
+        const dismissHead = /^\/dismiss(?=\s|$)/i.exec(dismissText);
+        let confirmedState: string | undefined;
+        let keepChat = false;
+        let validDismissArgs = !!dismissHead;
+        for (const token of dismissHead ? dismissText.slice(dismissHead[0].length).trim().split(/\s+/).filter(Boolean) : []) {
+          const confirm = /^--confirm=([a-f0-9]{64})$/i.exec(token);
+          if (token.toLowerCase() === '--keep-chat' && !keepChat) keepChat = true;
+          else if (confirm && confirmedState === undefined) confirmedState = confirm[1];
+          else validDismissArgs = false;
+        }
+        if (!validDismissArgs) {
           await sessionReply(rootId, t('cmd.dismiss.usage', undefined, loc));
           break;
         }
         const result = await dismissSessionGroup({
           larkAppId: appId, chatId, rootId, chatType: message.chatType ?? ds?.chatType, senderId: message.senderId,
-          confirmedState: parsed[1], activeSessions, botName: botDisplayName,
+          confirmedState, disbandChat: !keepChat, activeSessions, botName: botDisplayName,
         });
-        if (result.status === 'dismissed') {
-          // The deleted group cannot receive the receipt; notify privately,
-          // offering one-click cleanup of the worktrees those sessions used.
+        if (result.status === 'dismissed' || result.status === 'closed') {
+          // A deleted group cannot receive the receipt. Keep-chat instead posts
+          // the same worktree cleanup offer into the retained group, falling
+          // back to a private notification only if that group reply fails.
           try {
             const offers = await offerWorktreeCleanup(appId, result.workingDirs);
-            await sendUserMessage(appId, message.senderId,
-              buildDismissReceiptCard({
-                offers,
-                closedSessionCount: result.closedSessionCount,
-                invokerOpenId: message.senderId,
-                ordinaryGroup: result.ordinaryGroup,
-                loc,
-              }), 'interactive');
-          } catch (err) { logger.warn(`[dismiss] private receipt failed: ${err}`); }
+            const receipt = buildDismissReceiptCard({
+              offers,
+              closedSessionCount: result.closedSessionCount,
+              invokerOpenId: message.senderId,
+              ordinaryGroup: result.ordinaryGroup,
+              chatRetained: result.status === 'closed',
+              loc,
+            });
+            if (result.status === 'closed') {
+              // This card now has a group audience. The ordinary Lark transport
+              // intentionally preserves host diagnostic paths, so apply the
+              // explicit worktree privacy gate before posting visibly. Private
+              // fallback keeps the original receipt for the authorized invoker.
+              const groupReceipt = scrubWorktreeCardForAudience(
+                appId, 'group', message.senderId, receipt, undefined, loc,
+                [...result.workingDirs, ...offers.map(offer => offer.dir)],
+              );
+              try {
+                await sessionReply(rootId, groupReceipt, 'interactive');
+              } catch (groupError) {
+                logger.warn(`[dismiss] retained-group receipt failed, trying private receipt: ${groupError}`);
+                await sendUserMessage(appId, message.senderId, receipt, 'interactive');
+              }
+            } else {
+              await sendUserMessage(appId, message.senderId, receipt, 'interactive');
+            }
+          } catch (err) { logger.warn(`[dismiss] receipt failed: ${err}`); }
         } else if (result.status === 'confirm') {
           await sessionReply(rootId, buildDismissConfirmCard({
             chatId,
             invokerOpenId: message.senderId,
-            confirmationState: result.state,
+            confirmationState: result.disbandState,
+            keepChatConfirmationState: result.keepChatState,
             rows: result.sessions.map(s => closeWorktreeSessionRow({ ...s.session, larkAppId: s.larkAppId }, s.resident, loc)),
             ordinaryGroup: result.ordinaryGroup,
             loc,
