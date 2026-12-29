@@ -1,4 +1,5 @@
 import { normalizeVcMeetingListenerPolicy, resolveVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './vc-meeting-listener-policy.js';
+import type { VcMeetingListenerChatTargets } from './vc-meeting-listener-chat-policy.js';
 import { isVcMeetingInviterGrant, type VcMeetingInviterGrant } from './vc-meeting-inviter-policy.js';
 import { existsSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -88,6 +89,17 @@ export interface VcMeetingRuntimeSessionRecord {
   attentionTargetOpenId?: string;
   inviterManagers?: VcMeetingInviterGrant[];
   listenerChatCreatedForMeeting?: boolean;
+  listenerChatProvisioningPending?: boolean;
+  listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
+  /** Post-provisioning work that must survive a restart. initial_start runs the
+   * normal start completion; observed_join restores only the observed presence. */
+  listenerChatProvisioningCompletion?: 'initial_start' | 'observed_join';
+  /** Presence generation that authorized the pending completion. A newer leave
+   * advances the current generation and prevents this old token from committing. */
+  listenerChatProvisioningPresenceGeneration?: number;
+  listenerClosePending?: boolean;
+  listenerCloseAttempts?: number;
+  listenerCloseNextRetryAtMs?: number;
   consumerMode?: 'pending' | 'listenOnly' | 'agent';
   selectedAgents: VcMeetingRuntimeSelectedAgent[];
   /** @deprecated Derived only when selectedAgents contains exactly one entry. */
@@ -538,6 +550,17 @@ function isCanonicalStoredIdList(value: unknown): value is string[] {
     && normalized.every((id, index) => id === value[index]);
 }
 
+function isValidProvisioningPlan(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const plan = value as Record<string, unknown>;
+  if (!Array.isArray(plan.userOpenIds)
+    || plan.userOpenIds.some(id => typeof id !== 'string' || !id.trim())) return false;
+  for (const key of ['transferOwnerTo', 'notifyOwnerOpenId'] as const) {
+    if (plan[key] !== undefined && (typeof plan[key] !== 'string' || !plan[key].trim())) return false;
+  }
+  return true;
+}
+
 function hasValidCurrentOptionalFields(r: Record<string, unknown>): boolean {
   if (hasOwnField(r, 'consumerMode')
     && r.consumerMode !== 'pending'
@@ -576,6 +599,20 @@ function hasValidCurrentOptionalFields(r: Record<string, unknown>): boolean {
   if (hasOwnField(r, 'inviterManagers') && (!Array.isArray(r.inviterManagers)
     || !r.inviterManagers.every(isVcMeetingInviterGrant))) return false;
   if (hasOwnField(r, 'listenerChatCreatedForMeeting') && typeof r.listenerChatCreatedForMeeting !== 'boolean') return false;
+  if (hasOwnField(r, 'listenerChatProvisioningPending') && typeof r.listenerChatProvisioningPending !== 'boolean') return false;
+  if (hasOwnField(r, 'listenerChatProvisioningPlan') && !isValidProvisioningPlan(r.listenerChatProvisioningPlan)) return false;
+  if (hasOwnField(r, 'listenerChatProvisioningCompletion')
+    && r.listenerChatProvisioningCompletion !== 'initial_start'
+    && r.listenerChatProvisioningCompletion !== 'observed_join') return false;
+  if (hasOwnField(r, 'listenerChatProvisioningPresenceGeneration')
+    && (typeof r.listenerChatProvisioningPresenceGeneration !== 'number'
+      || !Number.isInteger(r.listenerChatProvisioningPresenceGeneration)
+      || r.listenerChatProvisioningPresenceGeneration < 0)) return false;
+  if ((r.listenerChatProvisioningCompletion === undefined)
+    !== (r.listenerChatProvisioningPresenceGeneration === undefined)) return false;
+  if (hasOwnField(r, 'listenerClosePending') && typeof r.listenerClosePending !== 'boolean') return false;
+  if (hasOwnField(r, 'listenerCloseAttempts') && (typeof r.listenerCloseAttempts !== 'number' || !Number.isInteger(r.listenerCloseAttempts) || r.listenerCloseAttempts < 0)) return false;
+  if (hasOwnField(r, 'listenerCloseNextRetryAtMs') && (typeof r.listenerCloseNextRetryAtMs !== 'number' || !Number.isInteger(r.listenerCloseNextRetryAtMs) || r.listenerCloseNextRetryAtMs < 0)) return false;
   for (const key of ['temporaryInstructionOpenIds', 'temporaryInstructionUnionIds'] as const) {
     if (hasOwnField(r, key) && !isCanonicalStoredIdList(r[key])) return false;
   }
@@ -647,6 +684,35 @@ function normalizeRecord(value: unknown): VcMeetingRuntimeSessionRecord | undefi
     ...(Array.isArray(r.inviterManagers) && r.inviterManagers.every(isVcMeetingInviterGrant)
       ? { inviterManagers: r.inviterManagers.map(g => ({ ...g })) } : {}),
     ...(r.listenerChatCreatedForMeeting === true ? { listenerChatCreatedForMeeting: true } : {}),
+    ...(typeof r.listenerChatProvisioningPending === 'boolean'
+      ? { listenerChatProvisioningPending: r.listenerChatProvisioningPending }
+      : {}),
+    ...(isValidProvisioningPlan(r.listenerChatProvisioningPlan)
+      ? (() => {
+          const plan = r.listenerChatProvisioningPlan as VcMeetingListenerChatTargets;
+          return {
+            listenerChatProvisioningPlan: {
+              userOpenIds: [...plan.userOpenIds],
+              ...(typeof plan.transferOwnerTo === 'string' ? { transferOwnerTo: plan.transferOwnerTo } : {}),
+              ...(typeof plan.notifyOwnerOpenId === 'string' ? { notifyOwnerOpenId: plan.notifyOwnerOpenId } : {}),
+            },
+          };
+        })()
+      : {}),
+    ...(r.listenerChatProvisioningCompletion === 'initial_start'
+      || r.listenerChatProvisioningCompletion === 'observed_join'
+      ? { listenerChatProvisioningCompletion: r.listenerChatProvisioningCompletion }
+      : {}),
+    ...(typeof r.listenerChatProvisioningPresenceGeneration === 'number'
+      && Number.isInteger(r.listenerChatProvisioningPresenceGeneration)
+      && r.listenerChatProvisioningPresenceGeneration >= 0
+      ? { listenerChatProvisioningPresenceGeneration: r.listenerChatProvisioningPresenceGeneration }
+      : {}),
+    ...(typeof r.listenerClosePending === 'boolean' ? { listenerClosePending: r.listenerClosePending } : {}),
+    ...(typeof r.listenerCloseAttempts === 'number' && Number.isInteger(r.listenerCloseAttempts)
+      ? { listenerCloseAttempts: r.listenerCloseAttempts } : {}),
+    ...(typeof r.listenerCloseNextRetryAtMs === 'number' && Number.isInteger(r.listenerCloseNextRetryAtMs)
+      ? { listenerCloseNextRetryAtMs: r.listenerCloseNextRetryAtMs } : {}),
     ...(typeof r.attentionTargetOpenId === 'string' && r.attentionTargetOpenId.trim()
       ? { attentionTargetOpenId: r.attentionTargetOpenId.trim() }
       : {}),
@@ -879,6 +945,17 @@ export function recordVcMeetingRuntimeSession(
     attentionTargetOpenId?: string;
     inviterManagers?: VcMeetingInviterGrant[];
     listenerChatCreatedForMeeting?: boolean;
+    listenerChatProvisioningPending?: boolean;
+  listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
+  /** Post-provisioning work that must survive a restart. initial_start runs the
+   * normal start completion; observed_join restores only the observed presence. */
+  listenerChatProvisioningCompletion?: 'initial_start' | 'observed_join';
+  /** Presence generation that authorized the pending completion. A newer leave
+   * advances the current generation and prevents this old token from committing. */
+  listenerChatProvisioningPresenceGeneration?: number;
+  listenerClosePending?: boolean;
+  listenerCloseAttempts?: number;
+  listenerCloseNextRetryAtMs?: number;
     consumerMode?: 'pending' | 'listenOnly' | 'agent';
     selectedAgents?: VcMeetingRuntimeSelectedAgent[];
     /** @deprecated Use selectedAgents. Accepted for the P0 daemon writer. */
@@ -947,6 +1024,31 @@ export function recordVcMeetingRuntimeSession(
         ? { listenerPolicy: resolveVcMeetingListenerPolicy(prior ? prior.listenerPolicy : input.listenerPolicy) } : {}),
       ...(input.inviterManagers ? { inviterManagers: input.inviterManagers.map(g => ({ ...g })) } : {}),
       ...(input.listenerChatCreatedForMeeting === true ? { listenerChatCreatedForMeeting: true } : {}),
+      ...(input.listenerChatProvisioningPending !== undefined
+        ? { listenerChatProvisioningPending: input.listenerChatProvisioningPending }
+        : (prior?.listenerChatProvisioningPending !== undefined
+          ? { listenerChatProvisioningPending: prior.listenerChatProvisioningPending }
+          : {})),
+      ...(input.listenerChatProvisioningPlan !== undefined
+        ? { listenerChatProvisioningPlan: input.listenerChatProvisioningPlan }
+        : (prior?.listenerChatProvisioningPlan !== undefined
+          ? { listenerChatProvisioningPlan: prior.listenerChatProvisioningPlan }
+          : {})),
+      ...(input.listenerChatProvisioningCompletion !== undefined
+        ? { listenerChatProvisioningCompletion: input.listenerChatProvisioningCompletion }
+        : {}),
+      ...(input.listenerChatProvisioningPresenceGeneration !== undefined
+        ? { listenerChatProvisioningPresenceGeneration: input.listenerChatProvisioningPresenceGeneration }
+        : {}),
+      ...(input.listenerClosePending !== undefined
+        ? { listenerClosePending: input.listenerClosePending }
+        : (prior?.listenerClosePending !== undefined ? { listenerClosePending: prior.listenerClosePending } : {})),
+      ...(input.listenerCloseAttempts !== undefined
+        ? { listenerCloseAttempts: input.listenerCloseAttempts }
+        : (prior?.listenerCloseAttempts !== undefined ? { listenerCloseAttempts: prior.listenerCloseAttempts } : {})),
+      ...(input.listenerCloseNextRetryAtMs !== undefined
+        ? { listenerCloseNextRetryAtMs: input.listenerCloseNextRetryAtMs }
+        : (prior?.listenerCloseNextRetryAtMs !== undefined ? { listenerCloseNextRetryAtMs: prior.listenerCloseNextRetryAtMs } : {})),
       ...(input.attentionTargetOpenId ? { attentionTargetOpenId: input.attentionTargetOpenId } : {}),
       ...(input.consumerMode ? { consumerMode: input.consumerMode } : {}),
       selectedAgents,
