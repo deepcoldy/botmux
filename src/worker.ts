@@ -5117,12 +5117,13 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
     requestProtectedSecretChannel: requestProtectedSecretChannel,
     protectedMcpPolicy: lastInitConfig?.substituteReadOnly ? undefined : lastInitConfig?.protectedMcpPolicy,
     protectedEgressSocketPath: sessionProtectedHttpEgressHost?.socketPath,
+    onStarted: host => writeMcpGatewayLaunchRecord(config.session.dataDir, sessionId, host.socketPath),
     onError: error => log(`[mcp-gateway] host error: ${error.message}`),
   });
   // The NEXT worker generation reads this record to decide whether a surviving
   // persistent pane can be reattached (relay reconnects to the same path)
-  // instead of killed for a cold-resume.
-  writeMcpGatewayLaunchRecord(config.session.dataDir, sessionId, sessionMcpGatewayHost.socketPath);
+  // instead of killed for a cold-resume. startSessionMcpGatewayHost publishes
+  // it through onStarted while still holding the Gateway lifecycle lock.
 }
 
 /** v2 read isolation — provision a bot's PER-BOT config dir under its BOT_HOME so the

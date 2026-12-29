@@ -507,6 +507,7 @@ import { legacyTMatesResidualForRow } from './legacy-tmates.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
+import { cleanupClosedSessionTemp } from './closed-session-temp.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
 import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
 import {
@@ -4532,6 +4533,29 @@ ipcRoute('POST', `/api/sessions/:sessionId/${DEFERRED_TOPIC_CLAIM_ROUTE}`, async
     return jsonRes(res, 409, { ok: false, error: error instanceof Error ? error.message : String(error) });
   }
 });
+
+/** Host-only cleanup of scratch left by an already-closed historical session.
+ *  Unlike the close route this can never close an active replacement. The
+ *  owning daemon checks its live registry, retiring workers and fresh durable
+ *  row while holding the same admission gate as close. */
+ipcRoute('POST', '/api/sessions/:sessionId/cleanup-closed-temp', requireBoundBot(async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (coordinationModeIsPrimary()) {
+    return jsonRes(res, 409, { ok: false, error: 'durable_primary_unsupported' });
+  }
+  try {
+    const cleaned = await withBotTurnMutation(cachedLarkAppId,
+      () => cleanupClosedSessionTemp(params.sessionId));
+    return jsonRes(res, cleaned ? 200 : 409, cleaned
+      ? { ok: true }
+      : { ok: false, error: 'session_not_closed_or_busy' });
+  } catch (error) {
+    return jsonRes(res, 503, {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}));
 
 /** Canonical daemon-side close used by the dashboard and `botmux delete`.
  *  Host callers authenticate with HMAC; a read-isolated CLI may close only its
