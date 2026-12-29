@@ -12266,9 +12266,23 @@ export function createLarkEventDispatcherRuntime(
       // can't be cache-stale) or when chatType is p2p (DMs always thread).
       // Runs BEFORE /t override so a `@bot /t …` in a now-flat 普通群 still
       // gets the explicit topic seed it asked for.
+      //
+      // Source gate: the {thread, anchor=messageId} shape is also produced by
+      // a regular group's deliberate `new-topic` reply mode
+      // (decision.source === 'regular-group-thread'), not only by a stale
+      // cached topic-chat. Without this check every admitted top-level message
+      // in such a group paid a redundant forceRefresh chat.get and logged a
+      // bogus 'topic' → 'group' flip. Only cached topic seeds are eligible —
+      // mirroring the bot-sender auto-start branch (seedDecision.source).
+      // messageListener and substitute sessions are excluded explicitly;
+      // rootless-topic recovery only applies to native-topic messages that
+      // carry thread_id, which the !message.thread_id clause also excludes.
+      // Hence routingSource is still decision.source here and the two are
+      // equivalent under these conditions.
       let chatModeFallback = decision.chatModeFallback === true;
       if (
         !messageListener && !substituteTopicSession &&
+        routingSource === 'topic-chat' &&
         routing.scope === 'thread' &&
         routing.anchor === messageId &&
         !message.thread_id &&
@@ -12278,16 +12292,26 @@ export function createLarkEventDispatcherRuntime(
         const fresh = await resolveChatModeWithFallbackCompat(larkAppId, chatId, { forceRefresh: true });
         if (fresh.mode === 'group') {
           const rerouted = regularGroupRouting(larkAppId, messageId, chatId);
+          // new-topic mode returns the same {thread, anchor=messageId} shape,
+          // so "rerouting as X-scope" would describe a change that did not
+          // happen. Only phrase it as a reroute when scope/anchor actually
+          // differ (chat/chat-topic modes flatten to chat-scope).
+          const routingChanged = rerouted.scope !== routing.scope
+            || rerouted.anchor !== routing.anchor;
+          const routingOutcome = routingChanged
+            ? `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`
+            : `keeping ${routing.scope}-scope routing for msg=${messageId.substring(0, 12)} `
+              + '(regular-group new-topic mode keeps this fresh-topic seed)';
           if (fresh.fallback) {
             chatModeFallback = true;
             logger.warn(
               `[chat-mode-fallback] ${chatId.substring(0, 12)} forceRefresh fell back to unconfirmed 'group'; ` +
-              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+              routingOutcome,
             );
           } else {
             logger.info(
               `[chat-mode-converted] ${chatId.substring(0, 12)} chat_mode flipped 'topic' → 'group'; ` +
-              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+              routingOutcome,
             );
           }
           routing.scope = rerouted.scope;
