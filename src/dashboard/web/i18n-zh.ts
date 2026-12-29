@@ -2466,7 +2466,7 @@ export const zh = {
   'groups.summary.chatPolicyPause': '满 {n} 轮暂停',
   'groups.summary.chatPolicyUnlimited': '免轮次确认',
   'groups.serialInput': '群内多人消息串行处理',
-  'groups.serialInputHelp': '按机器人配置，与 Oncall 无关。「只排别人的」：当前任务的发起人补充的内容照常并入，其他人的消息排队并收到提示，轮到时用本人身份自动执行。「全部排队」：包含本人在内的新消息都等待当前轮完成。「关闭」：沿用原有输入规则。默认关闭，仅影响保存后接收的消息。',
+  'groups.serialInputHelp': '按机器人配置，与 Oncall 无关。「只排别人的」：没有其他人排队时，当前任务发起人补充的内容照常并入；若已有其他人排队，发起人补充按到达顺序排在后面。其他人的消息排队并收到提示，轮到时用本人身份自动执行。「全部排队」：包含本人在内的新消息都等待当前轮完成。「关闭」：沿用原有输入规则。默认关闭，仅影响保存后接收的消息。',
   'groups.serialInputMode': '排队方式',
   'groups.serialInputOff': '关闭',
   'groups.serialInputOthers': '只排别人的',
