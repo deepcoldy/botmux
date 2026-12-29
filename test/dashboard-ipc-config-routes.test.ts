@@ -852,6 +852,24 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('sandbox');
   });
 
+  it('enforces consent when the legacy sandbox route removes a read-only floor', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', sandbox: 'readonly',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    const before = readFileSync(configPath, 'utf8');
+    const refused = await put('/api/bot-sandbox', JSON.stringify({ mode: 'off' }));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ ok: false, error: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+    const confirmed = await put('/api/bot-sandbox', JSON.stringify({ mode: 'oncall', confirmAccessExpansion: true }));
+    expect(confirmed.status).toBe(200);
+    expect(await confirmed.json()).toMatchObject({ ok: true, mode: 'oncall' });
+    expect(persistedBot()).toMatchObject({ sandbox: 'oncall' });
+  });
+
   describe('saving a zero-injection CLI or backend', () => {
     const setBot = (cliId: string, backendType: string, promptInjection = 'none') => {
       writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId, backendType, promptInjection }]));

@@ -3133,11 +3133,13 @@ function buildNewSession(
       ? structuredClone(intent.inherit!.readOnlyExtensions) : undefined;
     session.substituteTranscriptDelivery = intent.inherit!.substituteTranscriptDelivery;
   } else {
-    const botReadOnly = intent.botReadOnly ?? ((bot?.sandbox === 'readonly' || bot?.guestToolPolicy === 'readonly')
+    const ordinaryGuestPolicyRestricted = !intent.substituteTrigger
+      && (bot?.guestToolPolicy === 'readonly' || bot?.guestToolPolicy === 'tiered');
+    const botReadOnly = intent.botReadOnly ?? ((bot?.sandbox === 'readonly' || ordinaryGuestPolicyRestricted)
       ? { active: true as const, readOnly: true, lane: 'read-only' as const }
       : undefined);
     freezeBotReadOnlySessionPolicy(session, botReadOnly);
-    if (botReadOnly && (bot?.sandbox === 'readonly' || bot?.guestToolPolicy === 'readonly')) {
+    if (botReadOnly && (bot?.sandbox === 'readonly' || ordinaryGuestPolicyRestricted)) {
       session.readOnlyTools = effectiveReadOnlyToolOptions(bot.readOnlyTools);
       session.readOnlyExtensions = structuredClone(bot.readOnlyExtensions ?? []);
     }

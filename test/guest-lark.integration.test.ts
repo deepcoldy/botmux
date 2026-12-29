@@ -187,9 +187,10 @@ it('keeps the isolated tiered guest route available with a legacy Bot readonly f
   }
 });
 
-it('preserves the personal owner lane when the strict Bot owner differs', () => {
+it('keeps a legacy Bot read-only floor on a personal lane and lets explicit policy own it', () => {
   const botConfig = getBot(fixture.app).config;
-  const previous = botConfig.sandbox;
+  const previousSandbox = botConfig.sandbox;
+  const previousPolicy = botConfig.guestToolPolicy;
   botConfig.sandbox = 'readonly';
   const scope: Record<string, unknown> = {
     botReadOnlyTurnDecision, getBot, getStrictOwnerOpenId: () => 'ou_someone_else', substituteReadOnlySupportReason,
@@ -199,13 +200,27 @@ it('preserves the personal owner lane when the strict Bot owner differs', () => 
   scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
   const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
   try {
+    const legacyDecision = botReadOnlyTurnDecision({
+      sandbox: 'readonly', guestToolPolicy: undefined, strictOwnerOpenId: 'ou_someone_else',
+      senderOpenId: fixture.owner, senderType: 'user',
+    });
+    expect(legacyDecision).toMatchObject({ readOnly: true, lane: 'read-only' });
+    expect(validate({
+      larkAppId: fixture.app, personalSubstituteSessionLane: 'unrestricted',
+      botReadOnly: legacyDecision,
+      botReadOnlySender: { openId: fixture.owner, senderType: 'user' },
+    }, undefined, { personalSubstitute: true, personalEvidence: { chatType: 'group' } })).toBeUndefined();
+
+    botConfig.guestToolPolicy = 'off';
     expect(validate({
       larkAppId: fixture.app, personalSubstituteSessionLane: 'unrestricted',
       botReadOnlySender: { openId: fixture.owner, senderType: 'user' },
     }, undefined, { personalSubstitute: true, personalEvidence: { chatType: 'group' } })).toBeUndefined();
   } finally {
-    if (previous === undefined) delete botConfig.sandbox;
-    else botConfig.sandbox = previous;
+    if (previousSandbox === undefined) delete botConfig.sandbox;
+    else botConfig.sandbox = previousSandbox;
+    if (previousPolicy === undefined) delete botConfig.guestToolPolicy;
+    else botConfig.guestToolPolicy = previousPolicy;
   }
 });
 
@@ -228,8 +243,14 @@ it('allows the tiered owner lane at generic post-routing admission with a legacy
   scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
   const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
   try {
+    const ownerDecision = botReadOnlyTurnDecision({
+      sandbox: 'readonly', guestToolPolicy: undefined, strictOwnerOpenId: fixture.owner,
+      senderOpenId: fixture.owner, senderType: 'user',
+    });
+    expect(ownerDecision).toMatchObject({ readOnly: false, lane: 'unrestricted' });
     expect(validate({
       larkAppId: fixture.app,
+      botReadOnly: ownerDecision,
       botReadOnlySender: { openId: fixture.owner, senderType: 'user' },
     }, undefined, { personalSubstitute: true, sessionLane: 'owner' })).toBeUndefined();
   } finally {

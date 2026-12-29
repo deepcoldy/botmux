@@ -161,16 +161,28 @@ describe('AI Twin inheritance of the Bot policy', () => {
     expect(botConfigSandboxMode({ sandbox: false, guestToolPolicy: 'readonly' })).toBe('readonly');
   });
 
-  it('does not let a different strict Bot owner overwrite a personal owner lane', () => {
+  it('applies tiered policy to ordinary visitors as read-only when no guest workflow owns the turn', () => {
+    const common = { sandbox: false, strictOwnerOpenId: owner.openId } as const;
+    expect(botReadOnlyTurnDecision({ ...common, guestToolPolicy: 'tiered', senderOpenId: 'ou_guest', senderType: 'user' }))
+      .toMatchObject({ readOnly: true, lane: 'read-only' });
+    expect(botReadOnlyTurnDecision({ ...common, guestToolPolicy: 'tiered', senderOpenId: owner.openId, senderType: 'user' }))
+      .toMatchObject({ readOnly: false, lane: 'unrestricted' });
+  });
+
+  it('keeps the legacy Bot sandbox floor in a personal lane until an explicit policy exists', () => {
     const botState = registerBot({
       larkAppId: 'cli_lane_owner', larkAppSecret: 'fixture-only', cliId: 'claude-code', sandbox: 'readonly', allowedUsers: ['ou_strict_owner'],
     });
     botState.resolvedAllowedUsers = ['ou_strict_owner'];
-    // Ordinary Bot routing still uses the strict owner. A personal turn with its
-    // own authenticated lane must instead bypass this separate decision.
+    // Ordinary Bot routing still uses the strict owner.
     expect(resolveRoutingBotReadOnly('cli_lane_owner', owner.openId, 'user', false, false))
       .toMatchObject({ readOnly: true, lane: 'read-only' });
+    // Legacy personal lanes do not bypass the old file-sandbox floor.
+    expect(resolveRoutingBotReadOnly('cli_lane_owner', owner.openId, 'user', false, true))
+      .toMatchObject({ readOnly: true, lane: 'read-only' });
+    // An explicit Bot policy is the single authority for that lane.
+    botState.config.guestToolPolicy = 'off';
     expect(resolveRoutingBotReadOnly('cli_lane_owner', owner.openId, 'user', false, true)).toBeUndefined();
-    expect(resolveRoutingBotReadOnly('cli_lane_owner', owner.openId, 'user', true, true)).toBeUndefined();
+    delete botState.config.guestToolPolicy;
   });
 });

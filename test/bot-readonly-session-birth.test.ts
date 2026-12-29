@@ -70,6 +70,30 @@ describe('Bot readonly session birth persistence', () => {
     expect(frozenReadOnlyWorkerInitFields(restored)).toMatchObject({ readOnlyTools: ALL_OFF });
   });
 
+  it('fails closed for ordinary traffic when tiered policy is not owned by a substitute workflow', () => {
+    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'tiered' });
+    const created = store.createSession('oc_chat', 'om_tiered_ordinary', 'member task', 'group', 'thread', { source: 'ordinary-feishu' });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId)!;
+    expect(restored).toMatchObject({
+      readOnlySessionLane: 'read-only',
+      substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+      readOnlyTools: ALL_OFF,
+    });
+  });
+
+  it('does not derive an ordinary read-only marker for a substitute-triggered session', () => {
+    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'tiered' });
+    const created = store.createSession('oc_chat', 'om_tiered_personal', 'substitute task', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      substituteTrigger: { personalSubstitute: true, sessionLane: 'read-only' },
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId)!;
+    expect(restored.readOnlySessionLane).toBeUndefined();
+    expect(restored.substituteReadOnly).toBeUndefined();
+  });
+
   it('does not revive default grants when readonly shares an oncall sandbox', () => {
     registry.registerBot({ ...botConfig(), sandbox: true, guestToolPolicy: 'readonly' });
     const created = store.createSession('oc_chat', 'om_guest_oncall', 'member task', 'group', 'thread', { source: 'ordinary-feishu' });

@@ -227,6 +227,24 @@ describe('SandboxSection — confirm before switching the sandbox on', () => {
     expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({ mode: 'off' });
   });
 
+  it('confirms when the legacy readonly sandbox is removed through the file-sandbox entry', async () => {
+    const legacy = bot({
+      sandboxMode: 'readonly',
+      guestToolPolicy: { mode: 'readonly', source: 'legacy-sandbox' },
+    });
+    confirmMock.mockResolvedValue(false);
+    const cancelled = mount(React.createElement(SandboxSection, { bot: legacy, patchBot: vi.fn() }));
+    await click(cancelled, 'sandbox-mode-off');
+    expect(confirmMock).toHaveBeenCalledOnce();
+    expect(confirmMock.mock.calls[0]![0].message).toContain('只读');
+    expect(sandboxPuts()).toEqual([]);
+
+    confirmMock.mockResolvedValue(true);
+    const confirmed = mount(React.createElement(SandboxSection, { bot: legacy, patchBot: vi.fn() }));
+    await click(confirmed, 'sandbox-mode-off');
+    expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({ mode: 'off', confirmAccessExpansion: true });
+  });
+
   it('a zero-injection rejection of scratch shows the existing scratch zero-injection note', async () => {
     confirmMock.mockResolvedValue(true);
     responder = () => ({ status: 400, body: { ok: false, error: 'zero_prompt_unsupported' } });
@@ -367,6 +385,8 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
     }));
     await click(fileSandbox, 'guest-tool-policy-readonly');
     expect(confirmMock).toHaveBeenCalledOnce();
+    expect(confirmMock.mock.calls[0]![0].message).toContain('文件沙盒');
+    expect(confirmMock.mock.calls[0]![0].message).not.toContain('关闭限制');
     expect(JSON.parse(guestPolicyPuts().at(-1)!.body!)).toMatchObject({ mode: 'readonly', confirmAccessExpansion: true });
   });
 });

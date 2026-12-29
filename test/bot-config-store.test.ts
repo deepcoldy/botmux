@@ -3198,7 +3198,7 @@ describe('bot-config store', () => {
       expect(readConfig()).toMatchObject({ guestToolPolicy: 'tiered', readOnlyTools: { webRead: false } });
       expect(readConfig().sandbox).toBeUndefined();
       expect(registry.getBot('cli_target').config.guestToolPolicy).toBe('tiered');
-      expect(registry.getBot('cli_target').config.sandbox).toBe(false);
+      expect(registry.getBot('cli_target').config.sandbox).toBeUndefined();
       expect(JSON.parse(readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, 'utf8')).personalSubstitute.readOnlyTools).toBe(true);
     } finally {
       if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
@@ -3254,6 +3254,28 @@ describe('bot-config store', () => {
     expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly', undefined, true))
       .toMatchObject({ ok: true, sandbox: 'readonly' });
     expect(readConfig()).toMatchObject({ sandbox: 'readonly', guestToolPolicy: 'readonly', readIsolation: true });
+  });
+
+  it('requires consent before the legacy sandbox endpoint removes its read-only floor', async () => {
+    await loaded({ sandbox: 'readonly' });
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+    const before = readFileSync(configPath, 'utf8');
+
+    expect(await sandboxStore.updateBotSandboxMode('app_default', 'off'))
+      .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+    expect(await sandboxStore.updateBotSandboxMode(
+      'app_default', 'oncall', undefined, undefined, true,
+    )).toMatchObject({ ok: true, sandbox: 'oncall' });
+    expect(readConfig().sandbox).toBe('oncall');
+  });
+
+  it('does not require sandbox consent when an explicit Bot policy already owns access', async () => {
+    await loaded({ sandbox: 'readonly', guestToolPolicy: 'off' });
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+    expect(await sandboxStore.updateBotSandboxMode('app_default', 'off'))
+      .toMatchObject({ ok: true, sandbox: 'off' });
   });
 
   it('invariant backstop: updateBotSandboxMode rejects switching a cursor+transcript bot to scratch (rmwBotEntry path, no replyDelivery write)', async () => {

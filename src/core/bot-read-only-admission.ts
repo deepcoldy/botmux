@@ -20,7 +20,9 @@ export function botReadOnlyTurnDecision(input: {
   senderOpenId?: string;
   senderType?: string;
 }): BotReadOnlyTurnDecision | undefined {
-  if (input.sandbox !== 'readonly' && input.guestToolPolicy !== 'readonly') return undefined;
+  if (input.sandbox !== 'readonly'
+      && input.guestToolPolicy !== 'readonly'
+      && input.guestToolPolicy !== 'tiered') return undefined;
   const ownerExempt = input.senderType === 'user'
     && !!input.senderOpenId
     && !!input.strictOwnerOpenId

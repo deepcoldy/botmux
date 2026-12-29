@@ -3387,10 +3387,10 @@ export function resolveRoutingBotReadOnly(
   substituteReadOnly: boolean,
   personalSubstituteLane = false,
 ) {
-  // Personal evidence has already selected an isolated owner/guest lane. The
-  // strict Bot owner may be a different principal and must not override it.
-  if (personalSubstituteLane) return undefined;
   const botConfig = getBot(larkAppId).config;
+  // An explicit Bot policy owns the personal-substitute lane. Legacy configs
+  // without that field keep the old Bot sandbox floor until migration.
+  if (personalSubstituteLane && botConfig.guestToolPolicy !== undefined) return undefined;
   const decision = botReadOnlyTurnDecision({
     sandbox: botConfig.sandbox,
     guestToolPolicy: botConfig.guestToolPolicy,

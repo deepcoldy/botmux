@@ -5618,12 +5618,19 @@ function resolveDaemonBotReadOnly(
   substituteReadOnly: boolean,
   trigger?: RoutingContext['substituteTrigger'],
 ): BotReadOnlyTurnDecision | undefined {
-  // Personal turns already have an authenticated owner/guest lane and isolated
-  // admission. A different strict Bot owner must not overwrite that lane.
-  if (trigger?.personalSubstitute || ctx.personalSubstituteSessionLane) return undefined;
-  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
-  if (personal && tieredForScene(personal, trigger?.personalEvidence?.chatType ?? ctx.chatType)) return undefined;
   const botConfig = getBot(ctx.larkAppId).config;
+  const explicitGuestPolicy = botConfig.guestToolPolicy !== undefined;
+  // An explicit Bot policy owns personal lanes. Legacy configs without it keep
+  // the old Bot sandbox floor instead of silently dropping that restriction.
+  if (explicitGuestPolicy
+      && (trigger?.personalSubstitute || ctx.personalSubstituteSessionLane)) {
+    return undefined;
+  }
+  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
+  if (explicitGuestPolicy && personal
+      && tieredForScene(personal, trigger?.personalEvidence?.chatType ?? ctx.chatType)) {
+    return undefined;
+  }
   const decision = botReadOnlyTurnDecision({
     sandbox: botConfig.sandbox,
     guestToolPolicy: botConfig.guestToolPolicy,

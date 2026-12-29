@@ -71,13 +71,18 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
         || (next === 'tiered' && tieredUnavailable)) return;
     const previous = selected;
     const previousTools = readOnlyTools;
+    const replacesFileSandbox = next === 'readonly'
+      && (bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch' || bot.sandbox === true);
     if (guestToolPolicyChangeRequiresConfirmation(previous, next)
-        || (next === 'readonly' && (bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch' || bot.sandbox === true))) {
+        || replacesFileSandbox) {
+      const message = next === 'tiered'
+        ? [profile.label, capability, tr('settings.guestCapability.risk'), tr('botDefaults.guestToolPolicyConfirmTiered')].join('\n')
+        : replacesFileSandbox
+          ? tr('botDefaults.guestToolPolicyConfirmReadonlySandbox')
+          : tr('botDefaults.guestToolPolicyConfirmOff');
       const ok = await confirm({
         title: tr('botDefaults.guestToolPolicyConfirmTitle', { mode: tr(GUEST_POLICY_LABEL_KEYS[next]) }),
-        message: next === 'tiered'
-          ? [profile.label, capability, tr('settings.guestCapability.risk'), tr('botDefaults.guestToolPolicyConfirmTiered')].join('\n')
-          : tr('botDefaults.guestToolPolicyConfirmOff'),
+        message,
         confirmLabel: tr('botDefaults.guestToolPolicyConfirmOk'),
       });
       if (!ok) return;

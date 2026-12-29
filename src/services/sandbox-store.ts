@@ -66,6 +66,7 @@ export async function updateBotSandboxMode(
   mode: SandboxMode,
   scratch?: { storage?: 'tmpfs' | 'disk'; tmpfsSizeMb?: number; denyPaths?: string[] },
   readOnlyTools?: ReadOnlyToolOptions,
+  confirmAccessExpansion = false,
 ): Promise<{ ok: true; sandbox: SandboxMode; readOnlyTools: ReadOnlyToolOptions } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
@@ -82,7 +83,27 @@ export async function updateBotSandboxMode(
     ? effectiveReadOnlyToolOptions(readOnlyTools ?? bot.config.readOnlyTools)
     : effectiveReadOnlyToolOptions(bot.config.readOnlyTools);
 
-  const r = await rmwBotEntry<SandboxMode>(larkAppId, (entry) => {
+  const r = await rmwBotEntry<{ mode: SandboxMode } | string>(larkAppId, async (entry) => {
+    let personal;
+    try {
+      personal = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
+    } catch {
+      return { write: false, result: 'personalSubstitute_config_invalid' };
+    }
+    // Only the legacy file-sandbox layer is being removed when no explicit Bot
+    // policy owns it. A legacy global substitute policy still supplies its own
+    // read-only/tiered floor and does not need this confirmation.
+    const current = {
+      larkAppId,
+      sandbox: entry.sandbox,
+      guestToolPolicy: entry.guestToolPolicy,
+      substituteMode: entry.substituteMode,
+    };
+    if (resolveGuestToolPolicy(current, personal).source === 'legacy-sandbox'
+        && mode !== 'readonly'
+        && !confirmAccessExpansion) {
+      return { write: false, result: 'guest_tool_policy_confirm_access_expansion' };
+    }
     if (mode === 'off') {
       delete entry.sandbox;
     } else {
@@ -100,9 +121,10 @@ export async function updateBotSandboxMode(
       delete entry.scratchTmpfsSizeMb;
       delete entry.scratchDenyPaths;
     }
-    return { write: true, result: mode };
+    return { write: true, result: { mode } };
   });
   if (!r.ok) return { ok: false, reason: r.reason };
+  if (typeof r.result === 'string') return { ok: false, reason: r.result };
 
   const cfg = bot.config;
   if (mode === 'off') delete cfg.sandbox;
