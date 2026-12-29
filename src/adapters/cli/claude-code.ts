@@ -32,7 +32,7 @@ import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
 import { claudeCompactionHookCommand, claudeStopFailureHookCommand, hookCommandFor, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
 import { buildAuditedClaudeHooks } from '../hook-installer.js';
-import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle, SubmitRecheckResult } from './types.js';
+import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle, SubmitRecheckResult, WriteInputContext } from './types.js';
 import { createClaudeQueuedSubmitProbe } from '../../services/claude-queued-submit.js';
 import {
   CLAUDE_STRIPPED_INVISIBLE_RE,
@@ -1738,7 +1738,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // history, and records the command only once that is answered.
     startupCommandConfirmation: decideStartupSwitchConfirm,
 
-    async writeInput(pty, content) {
+    async writeInput(pty, content, context?: WriteInputContext) {
       // Backends with explicit bracketed paste (`TmuxPipeBackend` via explicit
       // ESC[200~ + `paste-buffer -r` + ESC[201~, and HERDR) send the complete
       // sanitized payload in one frame so embedded newlines and `@mention`
@@ -1928,6 +1928,9 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       if (!sendSubmit()) {
         return unconfirmed();
       }
+      // All payload writes and the FINAL submit key were accepted. Enters used
+      // for soft newlines above never reach this callback.
+      context?.onPasteAcknowledged?.();
 
       // Without a JSONL path we can't verify — trust the fixed delay and return.
       // Still surface any sessionId we observed via the pid resolver so the

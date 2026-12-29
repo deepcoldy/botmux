@@ -3,12 +3,17 @@ import type { ChildProcess } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { setDefaultLocale, t } from '../src/i18n/index.js';
 import { lookupCliDisplayName } from '../src/adapters/cli/display-names.js';
 import { restartInterruptionNote, restartInterruptionNotice } from '../src/services/restart-interruption.js';
+import { config } from '../src/config.js';
+import * as bots from '../src/bot-registry.js';
+import * as sessionStore from '../src/services/session-store.js';
+import * as workerPool from '../src/core/worker-pool.js';
+import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 
 // The workers below run with locale zh; expectations come from the same
 // i18n keys and builders, so they pin what a message says, not its wording.
@@ -26,6 +31,8 @@ afterEach(async () => {
   child = undefined;
   if (root) rmSync(root, { recursive: true, force: true });
   root = undefined;
+  workerPool.setActiveSessionsRegistry(undefined);
+  vi.restoreAllMocks();
 });
 
 // Hosted 4-vCPU Bun shards run four heavy real-worker files concurrently; the
@@ -66,7 +73,7 @@ function claudeBackgroundTaskRows(opts: { killedMinutesAgo?: number }): object[]
 
 let claudeWorkers = 0;
 
-function startClaudeWorker(rows: object[], opts: { recordTurns?: boolean; delayedPrompt?: boolean; readyHook?: boolean } = {}) {
+function startClaudeWorker(rows: object[], opts: { recordTurns?: boolean; delayedPrompt?: boolean; readyHook?: boolean; unsupportedSubmitKey?: boolean } = {}) {
   root = mkdtempSync(join(tmpdir(), 'botmux-restart-claude-'));
   const sid = `sid-restart-claude-${++claudeWorkers}`;
   const workDir = join(root, 'work');
@@ -78,6 +85,9 @@ function startClaudeWorker(rows: object[], opts: { recordTurns?: boolean; delaye
   mkdirSync(projectDir, { recursive: true });
   if (opts.readyHook) writeFileSync(join(root, '.claude', 'settings.json'), JSON.stringify({
     hooks: { SessionStart: [{ hooks: [{ type: 'command', command: sessionReadyHookCommand() }] }] },
+  }));
+  if (opts.unsupportedSubmitKey) writeFileSync(join(root, '.claude', 'keybindings.json'), JSON.stringify({
+    bindings: [{ context: 'Chat', bindings: { 'cmd+enter': 'chat:submit', enter: 'chat:newline' } }],
   }));
   const transcript = join(projectDir, `${cliSessionId}.jsonl`);
   writeFileSync(transcript, rows.map(row => `${JSON.stringify(row)}\n`).join(''));
@@ -159,7 +169,7 @@ setInterval(() => {
     (existsSync(inputLog) ? readFileSync(inputLog, 'utf8').split('--- start\n').slice(1) : [])[n];
   const showPrompt = () => writeFileSync(join(root!, 'show-prompt'), '');
   const hidePrompt = () => rmSync(join(root!, 'show-prompt'), { force: true });
-  return { transcript, messages, logs, notices, readies, crashAndResume, crashCli, softTimeouts, processInput, showPrompt, hidePrompt };
+  return { sid, dataDir, transcript, messages, logs, notices, readies, crashAndResume, crashCli, softTimeouts, processInput, showPrompt, hidePrompt };
 }
 describe('worker restart interruption notice (real worker, fake Claude Code)', () => {
   it.each([false, true])('reports the interrupted task once at the first prompt timeout (queued=%s)', async queued => {
@@ -295,6 +305,57 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     await waitUntil(() => !!w.processInput(1)?.includes('check pending tests'), w.logs, STARTUP_MS);
     for (const process of [0, 1]) expect(w.processInput(process)!.split('bqcj23cgb')).toHaveLength(2);
   }, 180_000);
+
+  it('posts an undelivered restart notice through the daemon when Claude rejects before any bytes', async () => {
+    const w = startClaudeWorker(claudeBackgroundTaskRows({ killedMinutesAgo: 1 }), { unsupportedSubmitKey: true });
+    config.session.dataDir = w.dataDir;
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => undefined);
+    vi.spyOn(bots, 'getBot').mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code' },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    const ds = {
+      session: {
+        currentReplyTarget: { rootMessageId: 'om_human', turnId: 'om_human', updatedAt: new Date().toISOString() },
+        sessionId: w.sid, chatId: 'oc_test', chatType: 'group', status: 'active', cliId: 'claude-code',
+        createdAt: new Date().toISOString(), workerGeneration: 1,
+      },
+      larkAppId: 'app_test', chatId: 'oc_test', chatType: 'group', scope: 'chat',
+      workerGeneration: 1, workerPort: 0, workerToken: 'token',
+      spawnedAt: Date.now(), cliVersion: '1', lastMessageAt: Date.now(),
+    } as unknown as DaemonSession;
+    const active = new Map<string, DaemonSession>([[activeSessionKey(ds), ds]]);
+    const topic: string[] = [];
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async (...args: unknown[]) => { topic.push(String(args[1])); return `om_reply_${topic.length}`; }),
+      getSessionWorkingDir: () => w.dataDir, getActiveCount: () => active.size, closeSession: vi.fn(),
+    } as any);
+    workerPool.setActiveSessionsRegistry(active);
+    (ds as any).worker = child;
+    workerPool.__testOnly_setupWorkerHandlers(ds, child as any, undefined, 1);
+
+    child!.send({ type: 'message', content: 'continue the CI watch', turnId: 'om_unsupported_submit' } satisfies DaemonToWorker);
+    await waitUntil(() => w.notices().some(message => message.kind === 'restart_interruption'), w.logs, STARTUP_MS);
+    expect(w.processInput(0) ?? '').not.toContain('bqcj23cgb');
+    const notices = w.notices().filter(message => message.kind === 'restart_interruption');
+    expect(notices).toHaveLength(1);
+    expect(notices[0].noteDelivered).not.toBe(true);
+    expect(notices[0].turnId).toBeUndefined();
+    expect(notices[0].interruptedTurnId).toBe('om_unsupported_submit');
+    const expectedNotice = restartInterruptionNotice({
+      turnOpen: false,
+      tasks: [{ taskId: 'bqcj23cgb', kind: 'shell', description: 'Wait for CI run 1 to complete' }],
+    }, { cliName: lookupCliDisplayName('claude-code') ?? 'CLI', noteDelivered: false });
+    expect(notices[0].message).toBe(expectedNotice);
+    // A known zero-byte refusal settles now; the five-second missing-write
+    // timer is only a fallback for an input that vanished without a verdict.
+    await waitUntil(() => w.notices().some(message => message.kind !== 'restart_interruption'), w.logs);
+    const writeFailure = w.notices().find(message => message.kind !== 'restart_interruption')!;
+    expect(w.messages.indexOf(notices[0])).toBeLessThan(w.messages.indexOf(writeFailure));
+    const posted = () => topic.filter(text => text === expectedNotice);
+    await waitUntil(() => posted().length === 1, w.logs);
+    expect(posted()).toEqual([expectedNotice]);
+  }, 90_000);
 
   it('a stop made long before the CLI ended is not reported once the worker has seen that end', async () => {
     // Nothing interrupted when this worker starts. Later the transcript shows

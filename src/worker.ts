@@ -18535,6 +18535,7 @@ let deploymentNote: {
  *  a queued note can still be refused at the write edge. */
 let unwrittenRestartNote: {
   turnId: string | undefined;
+  generation: number;
   timer: ReturnType<typeof setInterval>;
   notify: (delivered: boolean) => void;
 } | undefined;
@@ -19208,7 +19209,15 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
 }
 
 function awaitRestartNoteWrite(turnId: string | undefined, notify: (delivered: boolean) => void): void {
-  unwrittenRestartNote = { turnId, timer: setInterval(() => {
+  const generation = cliSpawnGeneration;
+  unwrittenRestartNote = { turnId, generation, timer: setInterval(() => {
+    const note = unwrittenRestartNote;
+    if (!note || note.generation !== generation) return;
+    // An ambiguous adapter result already owns a deferred recheck/failure
+    // chain. Let its authoritative confirmation settle this note instead of
+    // racing it with the missing-write fallback timer.
+    if (typeof submitFailureChains !== 'undefined'
+      && submitFailureChains.has({ turnId, cliGeneration: generation })) return;
     // Still queued (prompt not up yet) or being written is not lost. Refused or withdrawn is.
     if (!isFlushing && !pendingMessages.some(input => input.turnId === turnId)) settleRestartNote(false);
   }, RESTART_NOTE_CHECK_MS).unref(), notify };
@@ -19220,7 +19229,18 @@ function awaitRestartNoteWrite(turnId: string | undefined, notify: (delivered: b
  *  it does not happen. A second write was already reported by the first. */
 function reopenRestartNote(requeued: readonly { turnId?: string }[]): void {
   const note = lastRestartNote;
-  if (!note || unwrittenRestartNote || !requeued.some(input => input.turnId === note.turnId)) return;
+  if (!note || !requeued.some(input => input.turnId === note.turnId)) return;
+  if (unwrittenRestartNote) {
+    if (unwrittenRestartNote.turnId !== note.turnId) return;
+    // Re-arm in the replacement generation and its execution context. Keeping
+    // the old interval would both miss that generation's recheck chain and send
+    // the eventual notice under a runtime the daemon has already retired.
+    const pending = unwrittenRestartNote;
+    clearInterval(pending.timer);
+    unwrittenRestartNote = undefined;
+    awaitRestartNoteWrite(note.turnId, pending.notify);
+    return;
+  }
   awaitRestartNoteWrite(note.turnId, written => {
     if (written) return;
     lastRestartNote = undefined;
@@ -20999,7 +21019,6 @@ function noteCliInputWritten(
   // This input now owns the CLI: a held scheduled write is no longer its writer.
   heldScheduledWrite = undefined;
   lastWrittenCliInput = item;
-  if (typeof unwrittenRestartNote !== 'undefined' && unwrittenRestartNote.turnId === item.turnId) settleRestartNote(true);
   lastWrittenCliInputWebSubmitGen = webTerminalSubmitGeneration;
   lastWrittenCliInputRawGen = rawInputWriteGeneration;
   lastWrittenCliInputSpawnGen = cliSpawnGeneration;
@@ -44857,6 +44876,18 @@ function scheduleSubmitFailureNotify(
     return undefined;
   }
   const cliGenerationAtSchedule = cliSpawnGeneration;
+  const restartNoteAtSchedule = turnIdentity?.turnId
+    && typeof unwrittenRestartNote !== 'undefined' && unwrittenRestartNote.turnId === turnIdentity.turnId
+    ? unwrittenRestartNote : undefined;
+  const onConfirmedAtSchedule = onConfirmed;
+  if (restartNoteAtSchedule) {
+    onConfirmed = (cliSessionId, unprovenCliSessionId) => {
+      // Object identity prevents a replaced generation's late receipt from
+      // settling a newer note for the same turn.
+      if (unwrittenRestartNote === restartNoteAtSchedule) settleRestartNote(true);
+      return onConfirmedAtSchedule?.(cliSessionId, unprovenCliSessionId);
+    };
+  }
   const adapterAtSchedule = cliAdapter;
   const firstGenerationWriteAtSchedule = cliGenerationTurnWrites === 1;
   const evidenceTurnId = turnIdentity?.turnId ?? bridgeTurnId;
@@ -46029,6 +46060,8 @@ function observeQueuedActivationReceipt(
   const receiptBackend = backend;
   const receiptIsCurrent = (): boolean => cliSpawnGeneration === generation
     && backend === receiptBackend && !cliRestartInProgress;
+  const restartNoteAtWatch = item.turnId && typeof unwrittenRestartNote !== 'undefined'
+    && unwrittenRestartNote.turnId === item.turnId ? unwrittenRestartNote : undefined;
   const watched = queuedActivationReceipts.watch(item.queuedActivationToken, {
     ...(recheck ? { recheck } : {}),
     ...(opts?.probeEvidence ? { probeEvidence: opts.probeEvidence } : {}),
@@ -46038,6 +46071,7 @@ function observeQueuedActivationReceipt(
     ...(item.dispatchAttempt !== undefined ? { dispatchAttempt: item.dispatchAttempt } : {}),
     isCurrent: receiptIsCurrent,
     onSettled: proof => {
+      if (restartNoteAtWatch && unwrittenRestartNote === restartNoteAtWatch) settleRestartNote(true);
       try {
         if (!opts?.skipBookkeepingOnProof?.(proof)) {
           const cliSessionId = proof.cliSessionId;
@@ -49141,7 +49175,13 @@ async function flushPending(): Promise<void> {
                   return true;
                 } } : {}),
                 onInputPrepared: content => { submittedText = preparedText = content; },
-                ...(tracePreStart ? { onPasteAcknowledged: () => acknowledgePreStartPaste?.() } : {}),
+                onPasteAcknowledged: () => {
+                  acknowledgePreStartPaste?.();
+                  // Adapter-attested final submit, not a soft-newline Enter or
+                  // a partial paste. Native ambiguity still uses its own chain.
+                  if (typeof unwrittenRestartNote !== 'undefined' && unwrittenRestartNote.turnId === item.turnId
+                    && writeContinuationIsCurrent()) settleRestartNote(true);
+                },
                 ...(sessionRulesEnvelope ? { hookedSessionId: sessionId }
                   : marksCodexInput ? { correlateTranscript: true as const } : {}),
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
@@ -49247,6 +49287,16 @@ async function flushPending(): Promise<void> {
         if (!writeContinuationIsCurrent()) {
           handleStaleWriteContinuation('write_generation_changed');
           break;
+        }
+        if (typeof unwrittenRestartNote !== 'undefined' && unwrittenRestartNote.turnId === item.turnId) {
+          // Pre-write bookkeeping, control-only keys and partial writes never
+          // confirm the note. RPC/runner success and adapter void completion
+          // do not necessarily cross the tracked PTY handle. Safe-retry outcomes
+          // stay pending; a terminal, definite zero-byte refusal is undelivered.
+          if (result?.submitted !== false) settleRestartNote(true);
+          else if (result.failureReason && acceptedFrozenWriteBytes === 0
+            && result.submissionDisposition !== 'untouched' && result.submissionDisposition !== 'flushed_invalid'
+            && !pendingMessages.includes(item)) settleRestartNote(false);
         }
         if (traexPaste?.consumed && result?.submitted !== false
           && lastInitConfig?.traexNativeContextReceipt === traexPaste.consumed) {
