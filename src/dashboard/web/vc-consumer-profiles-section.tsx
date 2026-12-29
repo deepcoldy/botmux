@@ -26,6 +26,14 @@ import type {
   VcMeetingConsumerProfileTemplate,
   VcMeetingConsumerProfileTemplateCatalog,
 } from '../../services/vc-meeting-consumer-profile-templates.js';
+import {
+  DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY,
+  VC_MEETING_LISTENER_CHAT_INVITE_ROLES,
+  VC_MEETING_LISTENER_CHAT_OWNER_MODES,
+  type VcMeetingListenerChatInviteRole,
+  type VcMeetingListenerChatOwnerMode,
+  type VcMeetingListenerChatPolicy,
+} from '../../services/vc-meeting-listener-chat-policy.js';
 
 const ACTIVITY_TYPES = [
   'transcript_received',
@@ -64,6 +72,7 @@ interface BotPolicyDraft {
   vcEligible: boolean;
   vcEnabled: boolean;
   inviterManagementEnabled: boolean;
+  listenerChatPolicy: VcMeetingListenerChatPolicy;
   textOutputPolicy: OutputPolicyValue | null;
   voiceOutputPolicy: OutputPolicyValue | null;
   realtimeVoiceEnabled: boolean;
@@ -80,12 +89,13 @@ function policyBaseline(
   rtv: boolean,
   catalogDefaultConsumerId: string | null,
   inviterManagementEnabled = false,
+  listenerChatPolicy: VcMeetingListenerChatPolicy = DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY,
 ): string {
-  return `${vcEnabled ? '1' : '0'}|${text ?? ''}|${voice ?? ''}|${rtv ? '1' : '0'}|${catalogDefaultConsumerId ?? ''}|${inviterManagementEnabled ? '1' : '0'}`;
+  return `${vcEnabled ? '1' : '0'}|${text ?? ''}|${voice ?? ''}|${rtv ? '1' : '0'}|${catalogDefaultConsumerId ?? ''}|${inviterManagementEnabled ? '1' : '0'}|${listenerChatPolicy.invitees.join(',')}|${listenerChatPolicy.ownerMode}`;
 }
 
 function rowBaseline(row: BotPolicyDraft): string {
-  return policyBaseline(row.vcEnabled, row.textOutputPolicy, row.voiceOutputPolicy, row.realtimeVoiceEnabled, row.catalogDefaultConsumerId, row.inviterManagementEnabled);
+  return policyBaseline(row.vcEnabled, row.textOutputPolicy, row.voiceOutputPolicy, row.realtimeVoiceEnabled, row.catalogDefaultConsumerId, row.inviterManagementEnabled, row.listenerChatPolicy);
 }
 
 function toBotPolicyDrafts(agentOptions: VcMeetingAgentOptionDto[]): BotPolicyDraft[] {
@@ -96,6 +106,12 @@ function toBotPolicyDrafts(agentOptions: VcMeetingAgentOptionDto[]): BotPolicyDr
     const catalogDefaultConsumerId = agent.catalogDefaultConsumerId ?? null;
     const vcEligible = agent.vcEligible !== false;
     const vcEnabled = vcEligible && agent.vcEnabled !== false;
+    const listenerChatPolicy: VcMeetingListenerChatPolicy = {
+      invitees: agent.listenerChatPolicy?.invitees?.length
+        ? [...agent.listenerChatPolicy.invitees]
+        : [...DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY.invitees],
+      ownerMode: agent.listenerChatPolicy?.ownerMode ?? DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY.ownerMode,
+    };
     return {
       appId: agent.appId,
       label: agent.label || agent.appId,
@@ -108,11 +124,12 @@ function toBotPolicyDrafts(agentOptions: VcMeetingAgentOptionDto[]): BotPolicyDr
       vcEligible,
       vcEnabled,
       inviterManagementEnabled: agent.inviterManagementEnabled === true,
+      listenerChatPolicy,
       textOutputPolicy: text,
       voiceOutputPolicy: voice,
       realtimeVoiceEnabled: rtv,
       catalogDefaultConsumerId,
-      baseline: policyBaseline(vcEnabled, text, voice, rtv, catalogDefaultConsumerId, agent.inviterManagementEnabled === true),
+      baseline: policyBaseline(vcEnabled, text, voice, rtv, catalogDefaultConsumerId, agent.inviterManagementEnabled === true, listenerChatPolicy),
     };
   });
 }
@@ -333,6 +350,7 @@ export function VcConsumerProfilesSection(props: {
               appId: row.appId,
               vcEnabled: row.vcEnabled,
               inviterManagementEnabled: row.inviterManagementEnabled,
+              listenerChatPolicy: row.listenerChatPolicy,
               textOutputPolicy: row.textOutputPolicy,
               voiceOutputPolicy: row.voiceOutputPolicy,
               realtimeVoiceEnabled: row.realtimeVoiceEnabled,
@@ -375,7 +393,7 @@ export function VcConsumerProfilesSection(props: {
 
   const updateBotPolicy = useCallback((
     appId: string,
-    patch: Partial<Pick<BotPolicyDraft, 'inviterManagementEnabled' | 'vcEnabled' | 'textOutputPolicy' | 'voiceOutputPolicy' | 'realtimeVoiceEnabled' | 'catalogDefaultConsumerId'>>,
+    patch: Partial<Pick<BotPolicyDraft, 'inviterManagementEnabled' | 'listenerChatPolicy' | 'vcEnabled' | 'textOutputPolicy' | 'voiceOutputPolicy' | 'realtimeVoiceEnabled' | 'catalogDefaultConsumerId'>>,
   ) => {
     setCatalog(prev => {
       if (!prev) return prev;
@@ -782,6 +800,56 @@ export function VcConsumerProfilesSection(props: {
                         onChange={event => updateBotPolicy(row.appId, { inviterManagementEnabled: event.target.checked })} />
                       <span>{tr('settings.vcProfiles.botPolicies.inviterManagement')}</span>
                     </label>
+                    <div className="vc-bot-policy-cell" title={tr('settings.vcProfiles.botPolicies.listenerChatInviteesHelp')}>
+                      <span>{tr('settings.vcProfiles.botPolicies.listenerChatInvitees')}</span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+                        {VC_MEETING_LISTENER_CHAT_INVITE_ROLES.map((role: VcMeetingListenerChatInviteRole) => {
+                          const checked = row.listenerChatPolicy.invitees.includes(role);
+                          const isLastChecked = checked && row.listenerChatPolicy.invitees.length === 1;
+                          return (
+                            <label key={role} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', cursor: rowFrozen || !row.vcEligible || !row.vcEnabled || isLastChecked ? 'not-allowed' : 'pointer' }}>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                disabled={rowFrozen || !row.vcEligible || !row.vcEnabled || isLastChecked}
+                                onChange={event => {
+                                  const nextInvitees = event.target.checked
+                                    ? [...row.listenerChatPolicy.invitees, role]
+                                    : row.listenerChatPolicy.invitees.filter(item => item !== role);
+                                  if (nextInvitees.length === 0) return;
+                                  updateBotPolicy(row.appId, {
+                                    listenerChatPolicy: { ...row.listenerChatPolicy, invitees: nextInvitees },
+                                  });
+                                }}
+                              />
+                              <span>{tr(`settings.vcProfiles.botPolicies.listenerChatRole.${role}` as Parameters<typeof tr>[0])}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="vc-bot-policy-cell" title={tr('settings.vcProfiles.botPolicies.listenerChatOwnerModeHelp')}>
+                      <span>{tr('settings.vcProfiles.botPolicies.listenerChatOwnerMode')}</span>
+                      <DropdownMenu
+                        className="vc-bot-policy-select"
+                        ariaLabel={tr('settings.vcProfiles.botPolicies.listenerChatOwnerMode')}
+                        disabled={rowFrozen || !row.vcEligible || !row.vcEnabled}
+                        value={row.listenerChatPolicy.ownerMode}
+                        label={tr(`settings.vcProfiles.botPolicies.listenerChatOwner.${row.listenerChatPolicy.ownerMode}` as Parameters<typeof tr>[0])}
+                        options={VC_MEETING_LISTENER_CHAT_OWNER_MODES.map((mode: VcMeetingListenerChatOwnerMode) => ({
+                          value: mode,
+                          label: tr(`settings.vcProfiles.botPolicies.listenerChatOwner.${mode}` as Parameters<typeof tr>[0]),
+                        }))}
+                        onChange={value => {
+                          const nextMode = VC_MEETING_LISTENER_CHAT_OWNER_MODES.includes(value as VcMeetingListenerChatOwnerMode)
+                            ? (value as VcMeetingListenerChatOwnerMode)
+                            : DEFAULT_VC_MEETING_LISTENER_CHAT_POLICY.ownerMode;
+                          updateBotPolicy(row.appId, {
+                            listenerChatPolicy: { ...row.listenerChatPolicy, ownerMode: nextMode },
+                          });
+                        }}
+                      />
+                    </div>
                     <span className="vc-bot-policy-effective hint">
                       {tr('settings.vcProfiles.botPolicies.effective')}
                       {' '}{row.vcEnabled

@@ -34,6 +34,7 @@ import {
 } from './services/precheck-runner.js';
 import { normalizeLongTaskReminderConfig, type LongTaskReminderConfig } from './services/long-task-reminder-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
+import { normalizeVcMeetingListenerChatPolicy, type VcMeetingListenerChatPolicy } from './services/vc-meeting-listener-chat-policy.js';
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
 import { parseGroupCreationDefaults, type GroupCreationDefaults } from './services/group-creation-options.js';
 import { parseInviteConfig, type InviteConfig } from './services/invite-config.js';
@@ -602,6 +603,8 @@ function normalizeVcMeetingAgentConfig(raw: unknown): VcMeetingAgentConfig | und
   const out: VcMeetingAgentConfig = {};
   const listenerPolicy = normalizeVcMeetingListenerPolicy(entry.listenerPolicy);
   if (listenerPolicy) out.listenerPolicy = listenerPolicy;
+  const listenerChatPolicy = normalizeVcMeetingListenerChatPolicy(entry.listenerChatPolicy);
+  if (listenerChatPolicy) out.listenerChatPolicy = listenerChatPolicy;
   // VC 默认对每个连着飞书的 bot 生效(vcMeetingAgentConfigActive:enabled!==false),
   // 所以 enabled:false 是**显式退出**,必须原样保留——只留 true 会把 false round-trip
   // 成 undefined(=默认开),让"关掉这个 bot 的会议"重载即失效。
@@ -1533,6 +1536,8 @@ export interface SubstituteModeConfig {
 
 export interface VcMeetingAgentConfig {
   listenerPolicy?: Partial<VcMeetingListenerPolicy>;
+  /** Controls who is invited to a newly created `会议监听-*` group and who receives group ownership. */
+  listenerChatPolicy?: Partial<VcMeetingListenerChatPolicy>;
   /** Owner opt-in: verified inviters may manage only the invited meeting. Default false. */
   inviterManagementEnabled?: boolean;
   inviterManagementEnabledAt?: number;
