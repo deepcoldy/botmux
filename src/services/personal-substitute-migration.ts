@@ -14,6 +14,7 @@ import {
 } from '../core/personal-substitute-config.js';
 import { checkPersonalSubstituteRevision } from '../core/personal-substitute-revision.js';
 import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
+import { isActivePersonalSubstitute } from '../core/personal-substitute-runtime.js';
 import { guestToolPolicyChangeRequiresConfirmation, resolveGuestToolPolicy, type GuestToolPolicy } from '../core/guest-tool-policy.js';
 import { widensPersonalSubstituteAudience } from '../core/guest-governance/capabilities.js';
 import { rmwBotEntry } from './config-store.js';
@@ -117,7 +118,7 @@ export async function migratePersonalSubstitute(
   // An active current block belongs to a retry/continuation. A missing or
   // disabled placeholder must not defeat the selected Bot's legacy policy on a
   // first one-click migration.
-  const candidate = input.config ?? (current?.enabled === true ? current : legacyToGlobal(target));
+  const candidate = input.config ?? (isActivePersonalSubstitute(current) ? current! : legacyToGlobal(target));
   const normalized = normalizePersonalSubstituteConfig({
     // A migration retry from an older form must not reset the selected Bot's format.
     ...(current?.targetBotAppId === target.larkAppId && current.replyFormat ? { replyFormat: current.replyFormat } : {}),
@@ -132,16 +133,16 @@ export async function migratePersonalSubstitute(
   // Compare the actual pre-migration owner-reply policy with the post-migration
   // Bot projection. Copying readOnlyTools=true must not make an explicit Bot off
   // look like a harmless migration when it really removes the old restriction.
-  const currentActive = current?.enabled === true;
+  const currentActive = isActivePersonalSubstitute(current);
   const legacyActive = target.substituteMode?.replyAsOwner === true;
   const beforeActive = currentActive || legacyActive;
   const beforeMode: GuestToolPolicy = currentActive
-    ? resolveGuestToolPolicy(target, current).mode
+    ? resolveGuestToolPolicy(target, current!).mode
     : target.substituteMode?.readOnlyTools === true ? 'readonly' : 'off';
   const afterMode = resolveGuestToolPolicy(target, normalized).mode;
   const toolExpansion = afterMode === 'readonly' ? false
     : !beforeActive || guestToolPolicyChangeRequiresConfirmation(beforeMode, afterMode);
-  const beforeAudience: PersonalSubstituteGlobalConfig = currentActive ? current : {
+  const beforeAudience: PersonalSubstituteGlobalConfig = currentActive ? current! : {
     enabled: legacyActive,
     targetBotAppId: target.larkAppId,
     enableDm: false,

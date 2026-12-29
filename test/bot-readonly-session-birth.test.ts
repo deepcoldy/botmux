@@ -116,6 +116,22 @@ describe('Bot readonly session birth persistence', () => {
     expect(frozenReadOnlyWorkerInitFields(restored)).toMatchObject({ readOnlyTools: ALL_OFF });
   });
 
+  it('does not revive a legacy readonly marker under an explicit off Bot policy', () => {
+    registry.registerBot({ ...botConfig(), sandbox: 'readonly', guestToolPolicy: 'off' });
+    const unrestricted = store.createSession('oc_chat', 'om_personal_unrestricted', 'owner task', 'group', 'thread', {
+      source: 'ordinary-feishu', personalSubstituteSessionLane: 'unrestricted',
+    });
+    expect(unrestricted.personalSubstituteSessionLane).toBe('unrestricted');
+    expect(unrestricted).not.toHaveProperty('substituteReadOnly');
+    expect(unrestricted).not.toHaveProperty('readOnlySessionLane');
+    expect(unrestricted).not.toHaveProperty('readOnlyTools');
+
+    const external = store.createSession('oc_chat', 'om_personal_external', 'external task', 'group', 'thread', {
+      source: 'ordinary-feishu', personalSubstituteSessionLane: 'read-only',
+    });
+    expect(external).toMatchObject({ readOnlySessionLane: 'read-only', substituteReadOnly: { schemaVersion: 1 }, readOnlyTools: ALL_OFF });
+  });
+
   it('persists an explicitly proven owner lane without a restricted marker', () => {
     const created = store.createSession('oc_chat', 'om_owner', 'owner task', 'group', 'thread', {
       source: 'ordinary-feishu',

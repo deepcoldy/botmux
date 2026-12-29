@@ -118,7 +118,18 @@ describe('personal substitute target policy', () => {
     }
     expect(widensPersonalSubstituteAudience({ ...before, dmScope: 'all_internal_human' },
       { ...before, dmScope: 'all_internal_human' })).toBe(false);
-    expect(widensPersonalSubstituteAudience(before,
-      { ...before, dmScope: 'all_internal_human', enableDm: false })).toBe(false);
+  });
+
+  it('requires consent for unrestricted target switches and DM-only → group tiered expansion', () => {
+    const before = {
+      enabled: true, targetBotAppId: 'cli_a', readOnlyTools: false, dmScope: 'inherit' as const,
+    };
+    expect(loosensGuestAccess(before, { ...before, targetBotAppId: 'cli_b' })).toBe(true);
+    expect(loosensGuestAccess({ ...before, readOnlyTools: true },
+      { ...before, readOnlyTools: true, targetBotAppId: 'cli_b' })).toBe(false);
+
+    const dmOnly = { ...before, dmScope: 'all_internal_human' as const, enableDm: true };
+    expect(loosensGuestAccess(dmOnly, dmOnly)).toBe(false);
+    expect(loosensGuestAccess(dmOnly, { ...dmOnly, tieredAccessEnabled: true })).toBe(true);
   });
 });

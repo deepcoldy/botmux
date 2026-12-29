@@ -1845,6 +1845,26 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }, dmDeps)).ok).toBe(true);
   });
 
+  it('requires consent for unrestricted target switches and DM-only → group tiered expansion', async () => {
+    const unrestricted = {
+      enabled: true, targetBotAppId: 'cli_a', targets: [{ openId: 'ou_owner' }], readOnlyTools: false,
+    };
+    const retarget = makeDeps({
+      readGlobalConfig: () => ({ personalSubstitute: unrestricted }),
+      resolveGuestToolPolicy: () => 'off',
+    });
+    expect(await applySettingsWrite({ personalSubstitute: { targetBotAppId: 'cli_b' } }, retarget))
+      .toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect(retarget.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect((await applySettingsWrite({ personalSubstitute: { targetBotAppId: 'cli_b', confirmAccessExpansion: true } }, retarget)).ok).toBe(true);
+
+    const dmOnly = { ...unrestricted, targetBotAppId: 'cli_target', dmScope: 'all_internal_human' as const };
+    const group = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: dmOnly }) });
+    expect(await applySettingsWrite({ personalSubstitute: { tieredAccessEnabled: true } }, group))
+      .toMatchObject({ ok: false, error: 'personalSubstitute_confirm_access_expansion' });
+    expect((await applySettingsWrite({ personalSubstitute: { tieredAccessEnabled: true, confirmAccessExpansion: true } }, group)).ok).toBe(true);
+  });
+
   it('preserves the prior read-only preference and rejects stale expansion without persisting consent', async () => {
     const original = { enabled: true, targetBotAppId: 'cli_target', readOnlyTools: false, tieredAccessEnabled: true };
     const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });

@@ -83,14 +83,21 @@ export function widensPersonalSubstituteAudience(before: Switches, after: Switch
 
 export function loosensGuestAccess(before: Switches, after: Switches): boolean {
   if (after.enabled !== true) return false;
-  const beforeTiered = before.effectiveGuestToolPolicy !== undefined
+  const beforeAnyTiered = before.effectiveGuestToolPolicy !== undefined
     ? before.effectiveGuestToolPolicy === 'tiered'
     : before.tieredAccessEnabled || (before.enableDm !== false && before.dmScope === 'all_internal_human');
-  const afterTiered = after.effectiveGuestToolPolicy !== undefined
+  const afterAnyTiered = after.effectiveGuestToolPolicy !== undefined
     ? after.effectiveGuestToolPolicy === 'tiered'
     : after.tieredAccessEnabled || (after.enableDm !== false && after.dmScope === 'all_internal_human');
-  if (afterTiered) return !before.enabled || !beforeTiered || before.targetBotAppId !== after.targetBotAppId;
-  return after.readOnlyTools === false && (!before.enabled || beforeTiered || before.readOnlyTools !== false);
+  // Group tiered access is a separate scene from the legacy DM-only workflow.
+  const beforeGroupTiered = before.effectiveGuestToolPolicy !== undefined
+    ? before.effectiveGuestToolPolicy === 'tiered' : before.tieredAccessEnabled === true;
+  const afterGroupTiered = after.effectiveGuestToolPolicy !== undefined
+    ? after.effectiveGuestToolPolicy === 'tiered' : after.tieredAccessEnabled === true;
+  if (afterGroupTiered) return !before.enabled || !beforeGroupTiered || before.targetBotAppId !== after.targetBotAppId;
+  if (afterAnyTiered) return !before.enabled || !beforeAnyTiered || before.targetBotAppId !== after.targetBotAppId;
+  if (after.readOnlyTools === false && before.targetBotAppId !== after.targetBotAppId) return true;
+  return after.readOnlyTools === false && (!before.enabled || beforeAnyTiered || before.readOnlyTools !== false);
 }
 
 export function supportsGuestLaunch(bot: BotConfig) {

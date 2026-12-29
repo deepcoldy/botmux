@@ -308,3 +308,12 @@ it('requires confirmation before migrating legacy readonly replies to an explici
   expect(resolveGuestToolPolicy(target, result.config)).toEqual({ mode: 'off', source: 'configured' });
   expect(h.calls).toEqual(['global', 'clear:cli_a']);
 });
+
+it('does not mistake an enabled targetless placeholder for an active migration base', async () => {
+  const target = bot('cli_a', true);
+  target.substituteMode.readOnlyTools = true;
+  const h = harness([target]);
+  h.deps.writeGlobal({ enabled: true, readOnlyTools: false });
+  const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps);
+  expect(result.config).toMatchObject({ enabled: true, targetBotAppId: 'cli_a', readOnlyTools: true });
+});

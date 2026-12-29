@@ -10,7 +10,12 @@ import {
   type ReadOnlyToolOptions,
 } from '../core/read-only-tool-options.js';
 import { getBot, parseBotConfigsFromText, type BotConfig } from '../bot-registry.js';
-import { readGlobalConfig } from '../global-config.js';
+import { globalConfigPath, readGlobalConfig } from '../global-config.js';
+import { withFileLockSync } from '../utils/file-lock.js';
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { loosensGuestAccess, widensPersonalSubstituteAudience } from '../core/guest-governance/capabilities.js';
+import { applyGuestToolPolicyToPersonalSubstitute } from '../core/guest-tool-policy.js';
 import {
   guestToolPolicyChangeRequiresConfirmation,
   resolveGuestToolPolicy,
@@ -140,6 +145,31 @@ export type BotGuestToolPolicyWriteResult =
   | { ok: true; policy: ResolvedGuestToolPolicy; sandbox: SandboxMode; readOnlyTools: ReadOnlyToolOptions }
   | { ok: false; reason: string };
 
+function guestPolicyExpansionNeedsConfirmation(input: {
+  larkAppId: string;
+  mode: GuestToolPolicy;
+  beforeMode: GuestToolPolicy;
+  beforePersonal: import('../core/personal-substitute-config.js').PersonalSubstituteGlobalConfig | undefined;
+  latestPersonal: import('../core/personal-substitute-config.js').PersonalSubstituteGlobalConfig | undefined;
+  replacesFileSandbox: boolean;
+}): boolean {
+  const { larkAppId, mode, beforeMode, beforePersonal, latestPersonal } = input;
+  const legacyDmOnlyTiered = beforeMode === 'tiered'
+    && beforePersonal?.enabled === true
+    && beforePersonal.targetBotAppId === larkAppId
+    && !tieredForScene(beforePersonal, 'group');
+  if (guestToolPolicyChangeRequiresConfirmation(beforeMode, mode)
+      || (mode === 'tiered' && legacyDmOnlyTiered) || input.replacesFileSandbox) return true;
+  // Compare cross-file activation with the SAME candidate Bot mode. If settings
+  // commits first, the final Bot write must prove consent; if the Bot commits
+  // first, settings performs the symmetric check against the committed Bot.
+  const project = (personal: typeof beforePersonal) => applyGuestToolPolicyToPersonalSubstitute(
+    personal ?? { enabled: false }, { larkAppId, guestToolPolicy: mode },
+  );
+  return loosensGuestAccess(project(beforePersonal), project(latestPersonal))
+    || widensPersonalSubstituteAudience(beforePersonal ?? { enabled: false }, latestPersonal ?? { enabled: false });
+}
+
 /** Persist the unified visitor policy and, for read-only mode, its six capability
  * grants. Legacy global booleans are deliberately not deleted: they remain a
  * lossless downgrade path, while the explicit Bot field takes runtime precedence. */
@@ -151,16 +181,20 @@ export async function updateBotGuestToolPolicy(
 ): Promise<BotGuestToolPolicyWriteResult> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
-  const nextReadOnlyTools = effectiveReadOnlyToolOptions(readOnlyTools ?? bot.config.readOnlyTools);
+  let nextReadOnlyTools: ReadOnlyToolOptions | undefined;
+  let beforeMode: GuestToolPolicy = 'off';
+  let beforePersonal: import('../core/personal-substitute-config.js').PersonalSubstituteGlobalConfig | undefined;
+  let replacesFileSandbox = false;
   type MutationResult = ResolvedGuestToolPolicy | string;
   let committedSandbox: unknown;
-  const r = await rmwBotEntry<MutationResult>(larkAppId, entry => {
+  let r: Awaited<ReturnType<typeof rmwBotEntry<MutationResult>>>;
+  try {
+    r = await rmwBotEntry<MutationResult>(larkAppId, entry => {
     let personal;
     try { personal = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute; }
     catch { return { write: false, result: 'personalSubstitute_config_invalid' }; }
-    // The raw entry is the write-lock authority. Merge the parsed entry over
-    // the possibly stale registry object, including fields deleted on disk;
-    // spreading the raw entry alone would leave deleted keys behind.
+    // The raw entry is the only write-lock authority. Do not merge the possibly
+    // stale registry: it can reintroduce deleted policy fields and old grants.
     let diskConfig: BotConfig;
     try {
       const parsed = parseBotConfigsFromText(JSON.stringify([entry]));
@@ -169,20 +203,17 @@ export async function updateBotGuestToolPolicy(
     } catch {
       return { write: false, result: 'guest_tool_policy_config_invalid' };
     }
-    const current = { ...bot.config, ...diskConfig, larkAppId } as BotConfig;
+    const current = { ...diskConfig, larkAppId } as BotConfig;
     const before = resolveGuestToolPolicy(current, personal);
-    const legacyDmOnlyTiered = before.mode === 'tiered'
-      && before.source === 'legacy-substitute'
-      && personal?.enabled === true
-      && personal.targetBotAppId === larkAppId
-      && !tieredForScene(personal, 'group');
-    const groupTieredExpansion = mode === 'tiered' && legacyDmOnlyTiered;
-    const replacesFileSandbox = mode === 'readonly'
+    beforeMode = before.mode;
+    beforePersonal = personal;
+    nextReadOnlyTools = effectiveReadOnlyToolOptions(readOnlyTools ?? current.readOnlyTools);
+    replacesFileSandbox = mode === 'readonly'
       && (current.readIsolation === true
         || current.sandbox === true || current.sandbox === 'oncall' || current.sandbox === 'scratch');
-    if ((guestToolPolicyChangeRequiresConfirmation(before.mode, mode)
-        || groupTieredExpansion
-        || replacesFileSandbox) && !confirmAccessExpansion) {
+    if (guestPolicyExpansionNeedsConfirmation({
+      larkAppId, mode, beforeMode: before.mode, beforePersonal: personal, latestPersonal: personal, replacesFileSandbox,
+    }) && !confirmAccessExpansion) {
       return { write: false, result: 'guest_tool_policy_confirm_access_expansion' };
     }
     const candidate: BotConfig = {
@@ -208,9 +239,33 @@ export async function updateBotGuestToolPolicy(
     }
     committedSandbox = entry.sandbox;
     return { write: true, result: { mode, source: 'configured' } };
-  });
+    }, {
+      commitSync: commit => {
+        mkdirSync(dirname(globalConfigPath()), { recursive: true });
+        const revalidateAndCommit = (): void => {
+          let latestPersonal;
+          try { latestPersonal = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute; }
+          catch (error) { throw new Error('personalSubstitute_config_invalid', { cause: error }); }
+          if (guestPolicyExpansionNeedsConfirmation({
+            larkAppId, mode, beforeMode, beforePersonal, latestPersonal, replacesFileSandbox,
+          }) && !confirmAccessExpansion) {
+            throw new Error('guest_tool_policy_confirm_access_expansion');
+          }
+          commit();
+        };
+        return withFileLockSync(globalConfigPath(), revalidateAndCommit);
+      },
+    });
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : '';
+    if (reason === 'guest_tool_policy_confirm_access_expansion' || reason === 'personalSubstitute_config_invalid') {
+      return { ok: false, reason };
+    }
+    throw error;
+  }
   if (!r.ok) return { ok: false, reason: r.reason };
   if (typeof r.result === 'string') return { ok: false, reason: r.result };
+  if (!nextReadOnlyTools) return { ok: false, reason: 'guest_tool_policy_config_invalid' };
 
   const cfg = bot.config;
   cfg.guestToolPolicy = mode;

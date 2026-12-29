@@ -24,7 +24,7 @@ import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title
 import { parseSidebarLinkDomains } from '../im/lark/lark-hosts.js';
 import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from '../core/host-overload-alert.js';
 import { getLoadedConfigPath, loadBotConfigs, type SubstituteTarget } from '../bot-registry.js';
-import { resolveGuestToolPolicy, type GuestToolPolicy } from '../core/guest-tool-policy.js';
+import { resolveGuestToolPolicy, type GuestToolPolicy, type ResolvedGuestToolPolicy } from '../core/guest-tool-policy.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
@@ -338,7 +338,7 @@ export interface SettingsWriteApplierDeps {
   resolveGuestToolPolicy?: (
     appId: string,
     config: PersonalSubstituteGlobalConfig,
-  ) => GuestToolPolicy | undefined;
+  ) => GuestToolPolicy | ResolvedGuestToolPolicy | undefined;
   /** Live fail-closed probe used only when enabling the central platform transport. */
   validatePersonalSubstitutePlatform?: (
     config: import('../global-config.js').PersonalSubstituteGlobalConfig,
@@ -379,7 +379,7 @@ export function defaultSettingsWriteApplierDeps(
     resolveDashboardSettings,
     resolveGuestToolPolicy: (appId, personal) => {
       const bot = loadBotConfigs().find(candidate => candidate.larkAppId === appId);
-      return bot ? resolveGuestToolPolicy(bot, personal).mode : undefined;
+      return bot ? resolveGuestToolPolicy(bot, personal) : undefined;
     },
     isLocale,
     reloadLocaleOnAllDaemons,
@@ -1170,8 +1170,12 @@ export async function applySettingsWrite(
       }
       const withTargetPolicy = (block: Record<string, unknown>): Record<string, unknown> => {
         const appId = typeof block.targetBotAppId === 'string' ? block.targetBotAppId : '';
-        const mode = appId && deps.resolveGuestToolPolicy
+        const resolved = appId && deps.resolveGuestToolPolicy
           ? deps.resolveGuestToolPolicy(appId, block as unknown as PersonalSubstituteGlobalConfig) : undefined;
+        const mode = typeof resolved === 'string' ? resolved
+          : resolved?.source === 'configured' ? resolved.mode : undefined;
+        // Only an explicit Bot policy overrides the raw scene. In particular,
+        // legacy DM-only remains different from configured group tiered access.
         return mode ? {
           ...block,
           effectiveGuestToolPolicy: mode,
