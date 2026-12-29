@@ -5309,6 +5309,8 @@ export const en: Record<keyof typeof zh, string> = {
   'botDefaults.writableLinkHelp': 'Applies to automatic status cards and public cards summoned with /card. Anyone who can see the card can operate the terminal.',
   'botDefaults.sessionHistoryLink': 'Show the session workspace on status cards',
   'botDefaults.sessionHistoryLinkHelp': 'Shows a link on status cards for sessions that support private chat. The link does not grant dashboard access.',
+  'botDefaults.adaptiveReplies': 'Let the model choose the reply format',
+  'botDefaults.adaptiveRepliesDescription': 'Off by default. Use chat bubbles for ordinary replies, rich text for lists and links, and cards for complex layouts or interactions. Applies in standard mode only. Progress cards are controlled separately.',
   'botDefaults.replyCardActions': 'Reply card action menu',
   'botDefaults.replyCardActionsDescription': 'Show an overflow menu (open terminal / switch model / close session) at the bottom-right of ordinary reply cards. Off by default.',
   'botDefaults.replyCardActionsHelp': 'Only reply cards bound to the current session show the entry; after turning it off, actions on historical cards stop working too. Sensitive actions such as the writable terminal still follow the existing admin permission checks.',

@@ -2925,6 +2925,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * `/card` group-visible & live.
    */
   privateCard?: boolean;
+  /** Opt in to model-selected Feishu bubbles for ordinary replies. */
+  adaptiveReplies?: boolean;
   /**
    * Per-bot opt-in for the compact overflow action menu (open terminal /
    * switch model / close session) on ordinary reply cards. Default
@@ -6339,6 +6341,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       followUpReply: entry.followUpReply === true || undefined,
       foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
       privateCard: entry.privateCard === true || undefined,
+      adaptiveReplies: entry.adaptiveReplies === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       replyCardNextStep: entry.replyCardNextStep === false ? false : undefined,

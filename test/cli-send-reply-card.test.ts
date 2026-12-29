@@ -1387,6 +1387,88 @@ describe('real CLI send into a running reply card', () => {
     }
   }, 35_000);
 
+  it.concurrent.each([
+    [undefined, undefined, 'interactive'],
+    [false, 'post', 'interactive'],
+    [true, undefined, 'text'],
+    [true, 'text', 'text'],
+    [true, 'post', 'post'],
+    [true, 'card', 'interactive'],
+  ] as const)('adaptive replies enabled=%s format=%s deliver one %s', async (adaptiveReplies, format, expected) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-send-adaptive-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({
+        sessionId: key.sessionId, turnId: key.turnId,
+      }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'claude-code',
+        replyCardMode: 'legacy', adaptiveReplies,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        sessionId: key.sessionId, status: 'active', cliId: 'claude-code', larkAppId: key.larkAppId,
+        chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', ...(format ? ['--reply-format', format] : []), 'Hello! 这是完整答复。'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 30_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const requests = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
+      expect(requests).toHaveLength(1);
+      expect(requests[0].body.content).toContain('Hello! 这是完整答复。');
+      expect(requests[0].body.msg_type).toBe(expected);
+      const body = JSON.parse(requests[0].body.content);
+      if (expected === 'post') expect(body.zh_cn.content).toEqual([[{ tag: 'md', text: 'Hello! 这是完整答复。' }]]);
+      if (expected === 'text') expect(body).toEqual({ text: 'Hello! 这是完整答复。' });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 35_000);
+
+  it('replays an unacknowledged bubble after switching adaptive replies off', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'adaptive-retry-'));
+    const dataDir = join(root, 'data');
+    const content = 'Hello';
+    const configure = (enabled: boolean) => writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+      larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'legacy', adaptiveReplies: enabled,
+    }]));
+    const run = async (extra: Record<string, string>) => {
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', content], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId, ...extra },
+        timeout: 30_000,
+      });
+      const captured = (prefix: string) => String(result.stdout).split('\n')
+        .filter(line => line.startsWith(prefix)).map(line => JSON.parse(line.slice(prefix.length)).body);
+      return { ...result, posts: captured('CAPTURE_REPLY=') };
+    };
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      configure(true);
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+
+      const first = await run({ BOTMUX_TEST_DIAGRAM_FAULT: 'lose-first' });
+      configure(false);
+      const retry = await run({});
+      expect(first.posts.length).toBeGreaterThan(0);
+      for (const post of first.posts) expect(post).toEqual(first.posts[0]);
+      expect(first.posts[0].msg_type).toBe('text');
+      expect(first.posts[0].uuid).toBeTruthy();
+      expect(retry.status, String(retry.stderr)).toBe(0);
+      expect(retry.posts).toEqual([first.posts[0]]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 60_000);
+
   // The daemon's menu callback does not re-check the sandbox, so this send-side
   // exclusion is the only gate on the reply-card action menu.
   it.concurrent.each([

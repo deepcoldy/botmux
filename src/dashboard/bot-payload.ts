@@ -393,6 +393,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     followUpReply: j?.followUpReply === true,
     foldBackgroundUpdates: j?.foldBackgroundUpdates !== false,
     privateCard: j?.privateCard === true,
+    adaptiveReplies: j?.adaptiveReplies === true,
     replyCardActions: j?.replyCardActions === true,
     // Next step defaults ON everywhere. Recap preserves the legacy opt-in
     // default for isolated sessions; the daemon supplies both resolved values.
@@ -588,6 +589,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   sessionKeyProof: boolean | undefined;
   allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
+  adaptiveReplies: boolean;
   disableStreamingCard: boolean;
   costDisplay: CostDisplayMode | undefined;
   replyCardMode: 'legacy' | 'unified';
@@ -647,6 +649,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
       ? rawEntry.autoApprovePermissionRequests : undefined,
     // The privacy controls depend on this master switch, including offline
     // rows. Match the loader's migration of the retired final-only mode.
+    adaptiveReplies: rawEntry?.adaptiveReplies === true,
     disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
     costDisplay: normalizeCostDisplay(rawEntry ?? {}) === DEFAULT_COST_DISPLAY
       ? undefined

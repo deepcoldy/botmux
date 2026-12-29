@@ -779,3 +779,19 @@ describe('suppressResumeSuccessNotice quiet resume receipt switch', () => {
     expect(f.read()[0]).not.toHaveProperty('suppressResumeSuccessNotice');
   });
 });
+
+it('adaptive replies are opt-in, isolated per bot and removable', async () => {
+  const id = 'cli_adaptive_a';
+  const f = createBotsFixture('adaptive-replies-', [
+    { larkAppId: id, larkAppSecret: 'test', cliId: 'codex' },
+    { larkAppId: 'cli_adaptive_b', larkAppSecret: 'test', cliId: 'claude-code' },
+  ]);
+  expect(getBotCardPrefs(id).adaptiveReplies).toBe(false);
+  expect(await updateBotCardPrefs(id, { adaptiveReplies: true })).toMatchObject({ ok: true, prefs: { adaptiveReplies: true } });
+  expect(getBot(id).config.adaptiveReplies).toBe(true);
+  expect(getBotCardPrefs('cli_adaptive_b').adaptiveReplies).toBe(false);
+  expect(loadBotConfigs().find(b => b.larkAppId === id)?.adaptiveReplies).toBe(true);
+  await updateBotCardPrefs(id, { adaptiveReplies: false });
+  expect(f.read()[0]).not.toHaveProperty('adaptiveReplies');
+  expect(getBotCardPrefs(id).adaptiveReplies).toBe(false);
+});

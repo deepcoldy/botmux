@@ -5314,6 +5314,8 @@ export const zh = {
   'botDefaults.writableLinkHelp': '对自动显示的状态卡片和公开的手动 /card 卡片生效。开启后，看到卡片的群成员可直接操作终端。',
   'botDefaults.sessionHistoryLink': '在状态卡片中显示会话工作台入口',
   'botDefaults.sessionHistoryLinkHelp': '适用于支持后台私聊的会话：状态卡会显示入口。链接不授予后台访问权限。',
+  'botDefaults.adaptiveReplies': '让模型选择回复格式',
+  'botDefaults.adaptiveRepliesDescription': '默认关闭。开启后，普通回复用聊天气泡，列表和链接可用富文本，复杂排版或交互用卡片。仅在默认模式下生效，工作过程卡片由下方开关单独控制。',
   'botDefaults.replyCardActions': '回复卡操作菜单',
   'botDefaults.replyCardActionsDescription': '普通回复卡右下角显示「打开终端 / 切换模型 / 关闭会话」菜单，默认关闭。',
   'botDefaults.replyCardActionsHelp': '仅绑定了当前会话的普通回复卡出现入口；关闭开关后，历史卡片上的菜单操作也会失效。写终端等敏感操作仍按现有管理员权限校验。',

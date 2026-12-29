@@ -1986,6 +1986,7 @@ export const messages: Record<string, string> = {
   'slashlist.col_desc': 'Description',
 
   // ─── AI system prompt (Claude Code: --append-system-prompt) ──────────────
+  'ai.adaptive_replies': 'Choose the Feishu reply format by content. With botmux send use --reply-format text (default for simple answers and updates), post (lists, emphasis, links), or card (complex layouts or interaction only). For automatic forwarding write plain text, Markdown lists or complex tables directly without format markers.',
   'ai.routing.intro': 'You are in a Lark (Feishu) conversation. The user cannot see terminal output — when a reply is needed, send it via `botmux send`.',
   'card.local_address.internal_file': '[internal file]',
   'card.local_address.unavailable_link': ' (no accessible link provided)',

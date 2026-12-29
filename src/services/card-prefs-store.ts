@@ -136,6 +136,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   /** Fold intermediate waiting updates while watching background tasks. Default TRUE; only explicit false persists. */
   foldBackgroundUpdates: boolean;
   privateCard: boolean;
+  /** Opt in to model-selected Feishu bubbles for ordinary replies. */
+  adaptiveReplies: boolean;
   /** Compact overflow menu (terminal/model/close) on ordinary reply cards.
    *  Default false; only an explicit true enables it. */
   replyCardActions: boolean;
@@ -267,6 +269,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       followUpReply: c.followUpReply === true,
       foldBackgroundUpdates: c.foldBackgroundUpdates !== false,
       privateCard: c.privateCard === true,
+      adaptiveReplies: c.adaptiveReplies === true,
       replyCardActions: c.replyCardActions === true,
       replyCardNextStep: c.replyCardNextStep !== false,
       replyCardRecap: resolveReplyCardRecap(c),
@@ -340,6 +343,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       followUpReply: false,
       foldBackgroundUpdates: true,
       privateCard: false,
+      adaptiveReplies: false,
       replyCardActions: false,
       replyCardNextStep: true,
       replyCardRecap: true,
@@ -553,6 +557,7 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'followUpReply', patch.followUpReply);
     applyDefaultTrue(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
     apply(entry, 'privateCard', patch.privateCard);
+    apply(entry, 'adaptiveReplies', patch.adaptiveReplies);
     apply(entry, 'replyCardActions', patch.replyCardActions);
     // Next step is default-TRUE: false persists, true/absent clears the key.
     applyDefaultTrue(entry, 'replyCardNextStep', patch.replyCardNextStep);
@@ -662,6 +667,7 @@ async function updateBotCardPrefsInternal(
         followUpReply: entry.followUpReply === true,
         foldBackgroundUpdates: entry.foldBackgroundUpdates !== false,
         privateCard: entry.privateCard === true,
+        adaptiveReplies: entry.adaptiveReplies === true,
         replyCardActions: entry.replyCardActions === true,
         replyCardNextStep: entry.replyCardNextStep !== false,
         replyCardRecap: resolveReplyCardRecap(entry),
@@ -805,6 +811,7 @@ async function updateBotCardPrefsInternal(
   if (patch.privateCard !== undefined) {
     bot.config.privateCard = patch.privateCard || undefined;
   }
+  if (patch.adaptiveReplies !== undefined) bot.config.adaptiveReplies = patch.adaptiveReplies || undefined;
   if (patch.replyCardActions !== undefined) {
     bot.config.replyCardActions = patch.replyCardActions || undefined;
   }

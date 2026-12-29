@@ -153,6 +153,8 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     followUpReply: body.followUpReply,
     foldBackgroundUpdates: body.foldBackgroundUpdates,
     privateCard: body.privateCard,
+    adaptiveReplies: submittedPatch && !Object.hasOwn(submittedPatch, 'adaptiveReplies')
+      ? bot.adaptiveReplies : body.adaptiveReplies === true,
     replyCardActions: body.replyCardActions,
     replyCardNextStep: body.replyCardNextStep,
     replyCardRecap: body.replyCardRecap,

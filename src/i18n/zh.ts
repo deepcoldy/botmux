@@ -1983,6 +1983,7 @@ export const messages: Record<string, string> = {
   'slashlist.col_desc': '说明',
 
   // ─── AI system prompt (Claude Code: --append-system-prompt) ──────────────
+  'ai.adaptive_replies': '按内容选择飞书回复格式。使用 botmux send 时加 --reply-format text（默认，简短回答和进展）、post（列表、强调、链接）或 card（只在复杂排版或需要交互时使用）。自动转发时直接写纯文本、Markdown 列表或复杂表格，不在正文写格式标记。',
   'ai.routing.intro': '你在飞书（Lark）会话中。用户看不到终端输出，需要回复时必须用 `botmux send` 发送。',
   'card.local_address.internal_file': '【内部文件】',
   'card.local_address.unavailable_link': '（未提供可访问链接）',

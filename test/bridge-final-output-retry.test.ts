@@ -400,6 +400,26 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     vi.useRealTimers();
   });
 
+  it.each([['hello', 'text'], ['- first\n- second', 'post']])(
+    'keeps the first bubble across a timeout and a toggle (%s)', async (content, type) => {
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.session.larkAppId = 'app_test';
+      ds.chatType = ds.session.chatType = 'p2p';
+      const bot = getBot('app_test');
+      bot.config.adaptiveReplies = true;
+      const sessionReply = vi.fn().mockRejectedValueOnce(new Error('timeout')).mockResolvedValue('om_delivered');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+      deliver(ds, { ...finalOutputMsg(), content, turnId: 'om_source' }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(0);
+      bot.config.adaptiveReplies = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(sessionReply.mock.calls.map(call => call[2])).toEqual([type, type]);
+      expect(sessionReply.mock.calls[0][1]).toBe(sessionReply.mock.calls[1][1]);
+      expect(ds.turnTerminalCarriers?.get('om_source')?.kind).toBe('non_patchable');
+    });
+
   it('routes a substitute final through the owner bridge without a duplicate Bot card', async () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
