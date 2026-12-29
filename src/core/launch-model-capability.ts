@@ -26,7 +26,7 @@ import type { CliId } from '../adapters/cli/types.js';
  * of gaining bot-level effort controls. Keep the established allowlist so enabling
  * a CLI's effort setting cannot activate previously ignored stored task intent. */
 const TASK_MODEL_OVERRIDE_CLI_IDS: ReadonlySet<CliId> = new Set<CliId>([
-  'codex', 'codex-app', 'grok', 'traex', 'remote-runner', 'claude-code', 'kimi', 'zcode',
+  'codex', 'codex-app', 'grok', 'traex', 'remote-runner', 'claude-code', 'kimi', 'zcode', 'antigravity',
 ]);
 
 export function allowsTaskModelOverride(cliId: CliId | undefined): boolean {

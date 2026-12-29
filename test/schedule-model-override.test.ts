@@ -76,6 +76,7 @@ describe('resolveScheduleModelOverride — CLI gate', () => {
     { cliId: 'claude-code', model: 'claude-opus-5' },
     { cliId: 'kimi', model: 'kimi-code/k3' },
     { cliId: 'zcode', model: 'provider-model' },
+    { cliId: 'antigravity', model: 'gemini-3-pro' },
   ] as const)('preserves the existing $cliId task override contract', ({ cliId, model }) => {
     expect(resolveScheduleModelOverride({ model, reasoningEffort: 'high' }, { cliId }))
       .toEqual({ model, reasoningEffort: 'high', warnings: [] });
@@ -134,5 +135,32 @@ describe('resolveScheduleModelOverride — CLI gate', () => {
     );
     expect(ultra.model).toBe('claude-opus-5');
     expect(ultra.reasoningEffort).toBeUndefined();
+  });
+
+  it('antigravity accepts per-task model overrides and enforces its effort rules', () => {
+    // Tier-encoded catalog slugs (e.g. gemini-helium-high) carry their tier in the
+    // model id itself: keep the model override and drop standalone effort with a warning.
+    const tiered = resolveScheduleModelOverride(
+      { model: 'gemini-helium-high', reasoningEffort: 'high' },
+      { cliId: 'antigravity', model: 'gemini-4-neon-high' },
+    );
+    expect(tiered.model).toBe('gemini-helium-high');
+    expect(tiered.reasoningEffort).toBeUndefined();
+    expect(tiered.warnings).toHaveLength(1);
+
+    // Model-only tier-encoded override passes cleanly without warnings.
+    expect(resolveScheduleModelOverride(
+      { model: 'gemini-helium-high' },
+      { cliId: 'antigravity', model: 'gemini-4-neon-high' },
+    )).toEqual({ model: 'gemini-helium-high', warnings: [] });
+
+    // Non-tiered models accept low/medium/high and drop unsupported ultra.
+    const unsupportedEffort = resolveScheduleModelOverride(
+      { model: 'gemini-3-pro', reasoningEffort: 'ultra' },
+      { cliId: 'antigravity' },
+    );
+    expect(unsupportedEffort.model).toBe('gemini-3-pro');
+    expect(unsupportedEffort.reasoningEffort).toBeUndefined();
+    expect(unsupportedEffort.warnings).toHaveLength(1);
   });
 });
