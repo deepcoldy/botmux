@@ -3072,6 +3072,17 @@ function bindSessionBackendExit<T extends (...args: any[]) => any>(callback: T):
 function bindSessionObservation<T extends (...args: any[]) => any>(callback: T): T {
   return workerSessionEventScope ? workerSessionEventScope.bindObservation(callback) : callback;
 }
+function wireBackendAccessUrl(observedBackend: SessionBackend): void {
+  // A late sandbox URL must not inherit the replacement backend's live turn.
+  observedBackend.onAccessUrl?.(bindSessionRuntimeCallback(fenceToGeneration(observedBackend, () => backend, (url: string) => {
+    send({
+      type: 'riff_access_url',
+      accessUrl: url,
+      turnId: currentBotmuxTurnId,
+      dispatchAttempt: currentBotmuxDispatchAttempt,
+    });
+  })));
+}
 function handleBackendTaskDone(observedBackend: unknown): void {
   if (fatalWorkerErrorPending) return;
   // The marker belongs to the retired turn whose final/failure just arrived.
@@ -53234,14 +53245,7 @@ async function spawnCliBody(
     setupAdoptIdleDetection(cfg, 'herdr');
 
     backend.onData(bindSessionRuntimeCallback(onPtyData, true));
-    backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
-      send({
-        type: 'riff_access_url',
-        accessUrl: url,
-        turnId: currentBotmuxTurnId,
-        dispatchAttempt: currentBotmuxDispatchAttempt,
-      });
-    }));
+    wireBackendAccessUrl(herdrBe);
     backend.onExit(bindSessionBackendExit((code, signal) => {
       log(`Adopted herdr stream ended (code: ${code}, signal: ${signal})`);
       backend = null;
@@ -53305,14 +53309,7 @@ async function spawnCliBody(
     setupAdoptInputAdapter(cfg);
 
     backend.onData(bindSessionRuntimeCallback(onPtyData, true));
-    backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
-      send({
-        type: 'riff_access_url',
-        accessUrl: url,
-        turnId: currentBotmuxTurnId,
-        dispatchAttempt: currentBotmuxDispatchAttempt,
-      });
-    }));
+    wireBackendAccessUrl(observeBe);
     backend.onExit(bindSessionBackendExit((code, signal) => {
       log(`Adopted pipe-pane stream ended (code: ${code}, signal: ${signal})`);
       backend = null;
@@ -62234,14 +62231,7 @@ async function spawnCliBody(
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
     rebaseTmuxReadOnlyFollowersAfterExternalResize();
   }), true));
-  backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
-    send({
-      type: 'riff_access_url',
-      accessUrl: url,
-      turnId: currentBotmuxTurnId,
-      dispatchAttempt: currentBotmuxDispatchAttempt,
-    });
-  }));
+  wireBackendAccessUrl(observedBackend);
   // Remote-task turn boundary (riff/mojo): flushPending() marks the session busy on
   // every write and these backends have no PTY output, so the idle detector never
   // re-arms prompt-ready — without this hook a follow-up arriving mid-task would
