@@ -571,6 +571,92 @@ describe('daemon inbound download refusal (handleNewTopic & handleThreadReply)',
     expect(forkedInputs).toHaveLength(1);
   });
 
+  it('suppresses bot audio notices in a silent message-listener thread reply', async () => {
+    const voice = await import('../src/services/voice/index.js');
+    const asrCfg = vi.spyOn(voice, 'resolveAsrConfig').mockReturnValue({
+      baseUrl: 'http://asr.example/v1', model: 'whisper-1', timeoutMs: 1000,
+    } as any);
+    try {
+      await startFixtureBot((_req, res) => {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 234002, msg: 'cross-app resource denied' }));
+      });
+
+      const rootId = 'om_silent_audio_root';
+      await handleNewTopic(
+        postEventWithImageAndSibling(rootId, '静默监听话题正文', [], undefined),
+        ctxFor(rootId),
+      );
+      mocks.replyMessage.mockClear();
+
+      const replyId = 'om_silent_audio_reply';
+      const audioEvent = {
+        sender: { sender_id: { open_id: PEER_BOT, app_id: 'cli_dl_refusal_peer' }, sender_type: 'app' },
+        message: {
+          message_id: replyId,
+          root_id: rootId,
+          thread_id: rootId,
+          chat_id: CHAT,
+          chat_type: 'group',
+          message_type: 'audio',
+          content: JSON.stringify({ file_key: 'file_audio_bot', duration: 1000 }),
+          create_time: String(Date.now()),
+        },
+      };
+      await handleThreadReply(audioEvent, {
+        ...ctxFor(replyId, rootId),
+        messageListener: {
+          name: 'silent-audit', prompt: 'p', replyMode: 'none', sourceMessageId: rootId,
+        },
+      });
+
+      // Both the progress placeholder and the failure notice stay local.
+      expect(replyTexts()).toEqual([]);
+    } finally {
+      asrCfg.mockRestore();
+    }
+  });
+
+  it('delivers the bot audio failure notice in an ordinary group thread reply', async () => {
+    const voice = await import('../src/services/voice/index.js');
+    const asrCfg = vi.spyOn(voice, 'resolveAsrConfig').mockReturnValue({
+      baseUrl: 'http://asr.example/v1', model: 'whisper-1', timeoutMs: 1000,
+    } as any);
+    try {
+      await startFixtureBot((_req, res) => {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 234002, msg: 'cross-app resource denied' }));
+      });
+
+      const rootId = 'om_audio_root';
+      await handleNewTopic(
+        postEventWithImageAndSibling(rootId, '普通话题正文', [], undefined),
+        ctxFor(rootId),
+      );
+      mocks.replyMessage.mockClear();
+
+      const replyId = 'om_audio_reply';
+      const audioEvent = {
+        sender: { sender_id: { open_id: PEER_BOT, app_id: 'cli_dl_refusal_peer' }, sender_type: 'app' },
+        message: {
+          message_id: replyId,
+          root_id: rootId,
+          thread_id: rootId,
+          chat_id: CHAT,
+          chat_type: 'group',
+          message_type: 'audio',
+          content: JSON.stringify({ file_key: 'file_audio_bot', duration: 1000 }),
+          create_time: String(Date.now()),
+        },
+      };
+      await handleThreadReply(audioEvent, ctxFor(replyId, rootId));
+
+      expect(replyTexts().some(text => text.includes('语音下载失败'))).toBe(true);
+    } finally {
+      asrCfg.mockRestore();
+    }
+  });
+
   it('negative control: HTTP 503 transient failure does not trigger refusal notice or OAuth card', async () => {
     await startFixtureBot((_req, res) => {
       res.writeHead(503, { 'content-type': 'application/json' });

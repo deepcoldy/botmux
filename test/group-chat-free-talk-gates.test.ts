@@ -707,6 +707,9 @@ describe('group free-talk permission gates, precedence & security boundaries', (
       expect(resolvedAppBot).toEqual({
         isBotSenderType: true,
         isForeignBot: true,
+        // Resource policy treats stamped app ids as non-human independently of
+        // the stricter routing identity above.
+        resourceSenderIsBot: true,
         senderIsBot: true,
         senderAppId: 'cli_ext_apponly',
       });
@@ -821,6 +824,10 @@ describe('group free-talk permission gates, precedence & security boundaries', (
         expect(resolvedHuman).toEqual({
           isBotSenderType: false,
           isForeignBot: false,
+          // Routing identity stays human even with a stray app_id; the
+          // resource-download policy treats any stamped app id as non-human
+          // for OAuth fallback (defense in depth).
+          resourceSenderIsBot: true,
           senderOpenId: 'ou_regular_human',
           senderIsBot: false,
         });
@@ -856,7 +863,12 @@ describe('group free-talk permission gates, precedence & security boundaries', (
           selfBotOpenId: 'ou_self_recv',
           selfAppId: 'cli_g_apponly_recv',
         });
-        expect(resolvedIncBot).toEqual({ isBotSenderType: true, isForeignBot: true, senderIsBot: true });
+        expect(resolvedIncBot).toEqual({
+          isBotSenderType: true,
+          isForeignBot: true,
+          resourceSenderIsBot: true,
+          senderIsBot: true,
+        });
         beginReplyTargetTurn(dsIncBot, undefined, 'om_bot_inc_1', new Date().toISOString(), {
           senderOpenId: resolvedIncBot.senderOpenId,
           senderIsBot: resolvedIncBot.senderIsBot,
@@ -884,17 +896,17 @@ describe('group free-talk permission gates, precedence & security boundaries', (
           senderType: undefined,
           senderAppId: 'cli_untrusted_app',
           selfAppId: 'cli_g_apponly_recv',
-        })).toEqual({ isBotSenderType: false, isForeignBot: false });
+        })).toEqual({ isBotSenderType: false, isForeignBot: false, resourceSenderIsBot: true });
         expect(resolveInboundReplySenderIdentity({
           senderType: 'app',
           senderAppId: 'cli_g_apponly_recv',
           selfAppId: 'cli_g_apponly_recv',
-        })).toEqual({ isBotSenderType: true, isForeignBot: false, senderIsBot: true });
+        })).toEqual({ isBotSenderType: true, isForeignBot: false, resourceSenderIsBot: true, senderIsBot: true });
         expect(resolveInboundReplySenderIdentity({
           senderType: 'app',
           senderAppId: 'not_a_cli_id',
           selfAppId: 'cli_g_apponly_recv',
-        })).toEqual({ isBotSenderType: true, isForeignBot: true, senderIsBot: true });
+        })).toEqual({ isBotSenderType: true, isForeignBot: true, resourceSenderIsBot: true, senderIsBot: true });
 
         const dsUntrusted = makeSession('sess_untrusted_app');
         beginReplyTargetTurn(dsUntrusted, undefined, 'om_untrusted_1', new Date().toISOString(), {

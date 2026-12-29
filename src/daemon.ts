@@ -37931,8 +37931,18 @@ async function handleThreadReplyAdmittedInner(
   let parsed: LarkMessage;
   let resources: MessageResource[];
   let followupMentions: import('./types.js').LarkMention[] | undefined;
-  const threadAudioReply = (text: string) =>
-    replyMessage(larkAppId, scope === 'chat' ? ctx.messageId : anchor, text, 'text');
+  // The raw Lark reply transport has no listener-silence gate, while the
+  // authorization offer below suppresses via resourceAuthReplySuppressed.
+  // Apply the same predicate so transcription progress/failure notices in a
+  // silent listener task never reach the source group (mirrors
+  // newTopicAudioReply).
+  const threadAudioReply = (text: string) => {
+    if (resourceAuthReplySuppressed(larkAppId, anchor, ctx.messageListener?.replyMode === 'none')) {
+      logger.debug(`[message-listener] silent task kept audio notice local: ${text}`);
+      return Promise.resolve('');
+    }
+    return replyMessage(larkAppId, scope === 'chat' ? ctx.messageId : anchor, text, 'text');
+  };
   const threadInboundAuthorizationCurrent = () => crossChatFollowUpIsCurrent(ctx)
     && (effortSessionIsCurrent?.() ?? true);
   const threadAudioAuthorization = (
