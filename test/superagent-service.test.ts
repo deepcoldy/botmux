@@ -5816,3 +5816,115 @@ describe('SuperAgent 原话题锚点边界（评审补充）', () => {
     }
   });
 });
+
+describe('PR6754 independent adversarial probes', () => {
+  const unifiedConfig: SuperAgentConfig = {
+    enabled: true,
+    routerSessionMode: 'unified',
+    routerHomeChatId: 'oc_dm_home',
+    includeDm: true,
+    globalChatIds: ['oc_topic_hub', 'oc_regular_group'],
+    defaultWorkerChatId: 'oc_worker_pool',
+  };
+  const homeCaller = (turnId?: string) => ({
+    sessionId: 'sess_home', larkAppId: 'cli_router', chatId: 'oc_dm_home', chatType: 'p2p' as const,
+    scope: 'chat' as const, ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner', turnId,
+  });
+  const converge = async (h: ReturnType<typeof setupHarness>, input: {
+    chatId: string; messageId: string; rootId?: string; routingScope: 'chat' | 'thread';
+  }) => {
+    const result = await h.service.tryHandleInbound({
+      routerAppId: 'cli_router', chatId: input.chatId, chatType: 'group', routingScope: input.routingScope,
+      messageId: input.messageId, rootId: input.rootId, text: '任务', senderOpenId: 'ou_owner',
+      senderIsOwner: true, isSlashCommand: false,
+    });
+    expect(result.handled && result.outcome).toBe('router_converged');
+  };
+
+  it('普通群引用在当前汇聚回合中仍保持顶层回传', async () => {
+    const h = setupHarness(unifiedConfig);
+    h.setChatMode('oc_regular_group', 'group');
+    try {
+      await converge(h, { chatId: 'oc_regular_group', messageId: 'om_regular_source', rootId: 'om_regular_quote', routingScope: 'chat' });
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '普通群任务', brief: '保持顶层' },
+        homeCaller('sa-converge:om_regular_source'),
+      );
+      expect((routed.ticket as { originRootMessageId?: string }).originRootMessageId).toBeUndefined();
+    } finally { h.service.close(); }
+  });
+
+  it('显式同群 --origin-chat 的话题 B 续单更新到当前汇聚话题', async () => {
+    const h = setupHarness(unifiedConfig);
+    h.setChatMode('oc_topic_hub', 'topic');
+    try {
+      await converge(h, { chatId: 'oc_topic_hub', messageId: 'om_source_a', rootId: 'om_topic_a', routingScope: 'thread' });
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '话题任务', brief: 'A', originChatId: 'oc_topic_hub' },
+        homeCaller('sa-converge:om_source_a'),
+      );
+      const ticketId = String((routed.ticket as { ticketId: string }).ticketId);
+      await converge(h, { chatId: 'oc_topic_hub', messageId: 'om_source_b', rootId: 'om_topic_b', routingScope: 'thread' });
+      const continued = await h.service.handleCli(
+        { action: 'route', ticketId, message: '从 B 继续', originChatId: 'oc_topic_hub' },
+        homeCaller('sa-converge:om_source_b'),
+      );
+      expect((continued.ticket as { originRootMessageId?: string }).originRootMessageId).toBe('om_topic_b');
+    } finally { h.service.close(); }
+  });
+
+  it('切到 per_chat 后不再继承 unified 的旧话题锚点', async () => {
+    const h = setupHarness(unifiedConfig);
+    h.setChatMode('oc_topic_hub', 'topic');
+    try {
+      await converge(h, { chatId: 'oc_topic_hub', messageId: 'om_old_source', rootId: 'om_old_topic', routingScope: 'thread' });
+      h.setConfig({ ...unifiedConfig, routerSessionMode: 'per_chat' });
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '模式切换后的任务', brief: '不应继承旧锚点', originChatId: 'oc_topic_hub' },
+        homeCaller(),
+      );
+      expect((routed.ticket as { originRootMessageId?: string }).originRootMessageId).toBeUndefined();
+    } finally { h.service.close(); }
+  });
+
+  it('普通群 thread 会话的引用根不会被当成话题群锚点', async () => {
+    const h = setupHarness({ ...unifiedConfig, routerSessionMode: 'per_chat', routerHomeChatId: undefined });
+    h.setChatMode('oc_regular_group', 'group');
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '普通群引用', brief: '保持顶层' },
+        {
+          sessionId: 'sess_legacy', larkAppId: 'cli_router', chatId: 'oc_regular_group', chatType: 'group',
+          scope: 'thread', rootMessageId: 'om_regular_quote', ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner',
+        },
+      );
+      expect((routed.ticket as { originRootMessageId?: string }).originRootMessageId).toBeUndefined();
+    } finally { h.service.close(); }
+  });
+
+  it('Worker 从自己的话题新建独立子任务时保留该来源话题', async () => {
+    const h = setupHarness({
+      ...unifiedConfig, routerSessionMode: 'per_chat', routerHomeChatId: undefined,
+      globalChatIds: ['oc_topic_hub'], defaultWorkerChatId: 'oc_topic_hub',
+    });
+    h.setChatMode('oc_topic_hub', 'topic');
+    try {
+      const parent = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '父任务', brief: '父任务' },
+        {
+          sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_topic_hub', chatType: 'group',
+          scope: 'thread', rootMessageId: 'om_origin', ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner',
+        },
+      );
+      const workerRoot = String(parent.threadRoot);
+      const child = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '独立子任务', brief: '子任务' },
+        {
+          sessionId: 'sess_parent_worker', larkAppId: 'cli_router', chatId: 'oc_topic_hub', chatType: 'group',
+          scope: 'thread', rootMessageId: workerRoot, ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner',
+        },
+      );
+      expect((child.ticket as { originRootMessageId?: string }).originRootMessageId).toBe(workerRoot);
+    } finally { h.service.close(); }
+  });
+});

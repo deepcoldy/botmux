@@ -104,6 +104,7 @@ export interface ClaimRoutingEventInput {
   sourcePreview?: string;
   parentMessageId?: string;
   rootMessageId?: string;
+  originRootMessageId?: string;
   path: SuperAgentRoutingPath;
   ticketId?: string;
   targetAppId?: string;
@@ -231,6 +232,7 @@ interface RoutingEventRow {
   source_preview: string | null;
   parent_message_id: string | null;
   root_message_id: string | null;
+  origin_root_message_id: string | null;
   path: string;
   ticket_id: string | null;
   target_app_id: string | null;
@@ -328,6 +330,7 @@ function rowToRoutingEvent(row: RoutingEventRow): SuperAgentRoutingEvent {
     ...(row.source_preview ? { sourcePreview: row.source_preview } : {}),
     ...(row.parent_message_id ? { parentMessageId: row.parent_message_id } : {}),
     ...(row.root_message_id ? { rootMessageId: row.root_message_id } : {}),
+    ...(row.origin_root_message_id ? { originRootMessageId: row.origin_root_message_id } : {}),
     path: row.path as SuperAgentRoutingPath,
     ...(row.ticket_id ? { ticketId: row.ticket_id } : {}),
     ...(row.target_app_id ? { targetAppId: row.target_app_id } : {}),
@@ -479,6 +482,7 @@ export class SuperAgentStore {
           source_preview TEXT,
           parent_message_id TEXT,
           root_message_id TEXT,
+          origin_root_message_id TEXT,
           path TEXT NOT NULL,
           ticket_id TEXT,
           target_app_id TEXT,
@@ -770,6 +774,10 @@ export class SuperAgentStore {
         const routerStateCols = this.db.prepare('PRAGMA table_info(sa_router_state)').all() as Array<{ name?: string }>;
         if (!routerStateCols.some(c => c.name === 'last_origin_root_message_id')) {
           this.db.exec('ALTER TABLE sa_router_state ADD COLUMN last_origin_root_message_id TEXT;');
+        }
+        const routingEventCols = this.db.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name?: string }>;
+        if (routingEventCols.length > 0 && !routingEventCols.some(c => c.name === 'origin_root_message_id')) {
+          this.db.exec('ALTER TABLE sa_routing_events ADD COLUMN origin_root_message_id TEXT;');
         }
       }
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
@@ -1602,9 +1610,9 @@ export class SuperAgentStore {
         .prepare(`
           INSERT INTO sa_routing_events (
             router_app_id, source_chat_id, source_message_id, source_preview, parent_message_id, root_message_id,
-            path, ticket_id, target_app_id, target_chat_id, target_thread_root,
+            origin_root_message_id, path, ticket_id, target_app_id, target_chat_id, target_thread_root,
             status, lease_owner, lease_attempt, handback_count, detail, recovery_payload, worker_turns, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', ?, 1, 0, ?, ?, ?, ?, ?)
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'admitted', ?, 1, 0, ?, ?, ?, ?, ?)
         `)
         .run(
           input.routerAppId,
@@ -1613,6 +1621,7 @@ export class SuperAgentStore {
           input.sourcePreview ?? null,
           input.parentMessageId ?? null,
           input.rootMessageId ?? null,
+          input.originRootMessageId ?? null,
           input.path,
           input.ticketId ?? null,
           input.targetAppId ?? null,

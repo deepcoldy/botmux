@@ -607,6 +607,11 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
           last_origin_message_id TEXT,
           updated_at INTEGER NOT NULL
         );
+        CREATE TABLE sa_routing_events (
+          event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          router_app_id TEXT NOT NULL,
+          source_message_id TEXT NOT NULL
+        );
         INSERT INTO sa_tickets (
           router_app_id, ticket_id, seq, title, status, origin_chat_id, origin_message_id,
           created_at, updated_at, last_routed_at
@@ -645,6 +650,8 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
       expect(ticketCols.some(col => col.name === 'origin_root_message_id')).toBe(true);
       const stateCols = verify.prepare('PRAGMA table_info(sa_router_state)').all() as Array<{ name: string }>;
       expect(stateCols.some(col => col.name === 'last_origin_root_message_id')).toBe(true);
+      const eventCols = verify.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name: string }>;
+      expect(eventCols.some(col => col.name === 'origin_root_message_id')).toBe(true);
     } finally {
       verify.close();
     }

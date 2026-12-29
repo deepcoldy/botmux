@@ -189,6 +189,8 @@ export interface SuperAgentRoutingEvent {
   sourcePreview?: string;
   parentMessageId?: string;
   rootMessageId?: string;
+  /** 已确认属于话题群话题根的锚点；普通群引用 root 不写入此字段。 */
+  originRootMessageId?: string;
   path: SuperAgentRoutingPath;
   ticketId?: string;
   targetAppId?: string;

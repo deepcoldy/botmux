@@ -716,13 +716,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         await deps.replyText(message.messageId, `⚠️ ${reason}。`, false).catch(() => undefined);
         return { handled: true, outcome: 'router_home_unsupported', homeChatId: resolvedHomeChatId, reason };
       }
-      const originChatIsThread = message.chatType === 'group'
-        && (message.routingScope === 'thread'
-          || (deps.getChatMode
-            ? (await deps.getChatMode(message.chatId).catch(() => 'unknown')) === 'topic'
-            : false));
+      const originChatMode = deps.getChatMode
+        ? await deps.getChatMode(message.chatId).catch(() => 'unknown')
+        : undefined;
+      const originChatIsTopic = message.chatType === 'group'
+        && message.routingScope === 'thread'
+        && originChatMode === 'topic';
       // 话题群/原生话题的开场消息没有 root_id，此时 messageId 本身就是话题根。
-      const originRootMessageId = originChatIsThread
+      const originRootMessageId = originChatIsTopic
         ? (isValidMessageId(message.rootId)
           ? message.rootId.trim()
           : isValidMessageId(message.messageId) ? message.messageId.trim() : undefined)
@@ -749,7 +750,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         sourceMessageId: message.messageId,
         sourcePreview: formatRoutingSourcePreview(message.senderName, message.text, resolvedAttachments?.summary),
         parentMessageId: message.parentId,
-        rootMessageId: originRootMessageId ?? message.rootId,
+        rootMessageId: message.rootId,
+        originRootMessageId,
         path: 'router_converge',
         targetAppId: deps.larkAppId,
         targetChatId: resolvedHomeChatId,
@@ -1179,7 +1181,8 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
 
     const routerState = db.getRouterState(deps.larkAppId);
     const homeChatId = cfg.routerHomeChatId ?? routerState?.homeChatId;
-    const convergeSourceMessageId = caller.turnId?.startsWith('sa-converge:')
+    const unifiedMode = isUnifiedRouterMode(cfg);
+    const convergeSourceMessageId = unifiedMode && caller.turnId?.startsWith('sa-converge:')
       ? caller.turnId.slice('sa-converge:'.length)
       : undefined;
     const convergeEvent = convergeSourceMessageId
@@ -1189,47 +1192,53 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ? convergeEvent.sourceChatId
       : undefined;
     const turnOriginRootMessageId = convergeEvent?.path === 'router_converge'
-      && isValidMessageId(convergeEvent.rootMessageId)
-      ? convergeEvent.rootMessageId.trim()
+      && isValidMessageId(convergeEvent.originRootMessageId)
+      ? convergeEvent.originRootMessageId.trim()
       : undefined;
     const effectiveOriginChatId = req.originChatId
       ? (isValidChatId(req.originChatId) ? req.originChatId.trim() : (() => { throw new SuperAgentError(400, 'invalid_origin_chat', 'originChatId 非法'); })())
-      : (isUnifiedRouterMode(cfg) && homeChatId && caller.chatId === homeChatId
+      : (unifiedMode && homeChatId && caller.chatId === homeChatId
           ? (turnOriginChatId ?? routerState?.lastOriginChatId ?? caller.chatId)
           : caller.chatId);
     const finalOnlyOrigin = isFinalOnlyOrigin(cfg, effectiveOriginChatId);
     const routeSourceMessageId = req.externalRequestId?.trim()
       ? `external:${req.externalRequestId.trim()}`
-      : turnOriginChatId === effectiveOriginChatId && convergeEvent?.sourceMessageId
+      : unifiedMode && turnOriginChatId === effectiveOriginChatId && convergeEvent?.sourceMessageId
         ? convergeEvent.sourceMessageId
-        : routerState && routerState.lastOriginChatId === effectiveOriginChatId
+        : unifiedMode && routerState && routerState.lastOriginChatId === effectiveOriginChatId
           ? routerState.lastOriginMessageId
           : caller.rootMessageId;
+    const callerChatMode = caller.chatType === 'group' && deps.getChatMode
+      ? await deps.getChatMode(caller.chatId).catch(() => 'unknown')
+      : undefined;
     const callerRootCandidate = !req.externalRequestId?.trim()
       && effectiveOriginChatId === caller.chatId
-      && caller.chatType !== 'p2p'
-      && caller.scope !== 'chat'
+      && caller.chatType === 'group'
+      && caller.scope === 'thread'
+      && callerChatMode === 'topic'
       && isValidMessageId(caller.rootMessageId)
       ? caller.rootMessageId.trim()
       : undefined;
     const callerRootIsWorkerThread = callerRootCandidate
       ? Boolean(db.findTicketByWorkerThread(deps.larkAppId, caller.chatId, callerRootCandidate, { includeClosed: true }))
       : false;
-    const callerRouteOriginRootMessageId = callerRootCandidate && !callerRootIsWorkerThread
+    // 新建/认领允许把 Worker 自己的话题作为新工单来源；续接已有工单时则不能覆盖原话题。
+    const callerCreateOriginRootMessageId = callerRootCandidate;
+    const callerContinuationOriginRootMessageId = callerRootCandidate && !callerRootIsWorkerThread
       ? callerRootCandidate
       : undefined;
-    const turnBoundRouteOriginRootMessageId = turnOriginChatId === effectiveOriginChatId
+    const turnBoundRouteOriginRootMessageId = unifiedMode && turnOriginChatId === effectiveOriginChatId
       ? turnOriginRootMessageId
       : undefined;
-    const stateRouteOriginRootMessageId = req.externalRequestId?.trim()
+    const stateRouteOriginRootMessageId = req.externalRequestId?.trim() || !unifiedMode
       ? undefined
       : (turnBoundRouteOriginRootMessageId
         ?? (routerState?.lastOriginChatId === effectiveOriginChatId
           && isValidMessageId(routerState.lastOriginRootMessageId)
           ? routerState.lastOriginRootMessageId.trim()
           : undefined));
-    // 新建/认领工单允许使用全局最近来源；已有工单续单时不能用它覆盖本工单锚点。
-    const routeOriginRootMessageId = callerRouteOriginRootMessageId
+    // 新建/认领工单允许使用当前来源；全局最近来源仅在 unified 模式且无当前回合绑定时兜底。
+    const routeOriginRootMessageId = callerCreateOriginRootMessageId
       ?? stateRouteOriginRootMessageId;
     const externalRequestId = req.externalRequestId?.trim();
     const priorExternalTurn = externalRequestId ? db.getExternalTurn(deps.larkAppId, externalRequestId) : undefined;
@@ -1717,10 +1726,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
     });
 
-    const continuationOriginRootMessageId = callerRouteOriginRootMessageId
+    const continuationOriginRootMessageId = callerContinuationOriginRootMessageId
       ?? turnBoundRouteOriginRootMessageId;
     const nextOriginRootMessageId = explicitOriginChatId
-      ? (callerRouteOriginRootMessageId
+      ? (continuationOriginRootMessageId
         ?? (ticket.originChatId === explicitOriginChatId
           ? ticket.originRootMessageId
           : stateRouteOriginRootMessageId ?? null))
