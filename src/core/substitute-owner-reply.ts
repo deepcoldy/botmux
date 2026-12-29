@@ -490,7 +490,8 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     const outcome = await gateway.send('lark', ownerSendPayload(input), {
       enabledPluginIds: resolveEffectivePluginIds(input.bot, input.global),
       ...(input.signal ? { signal: input.signal } : {}),
-      beforeSend,
+      // Keep the bridge cancellation signal out of the provider identity slot.
+      beforeSend: () => beforeSend(),
     });
     if (!outcome.ok) {
       if (outcome.providerAttempted !== true) reportNotDelivered();

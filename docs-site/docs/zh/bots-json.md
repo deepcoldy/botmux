@@ -642,6 +642,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `silentTurnReactions` | `true` 时，关了实时卡的会话不再给消息贴「冲!」/ ✅ 表情 |
 | `suppressResumeSuccessNotice` | 设为 `true` 后，飞书不再发送普通的「会话已恢复」成功回执。状态卡仍可更新，远端恢复进度、错误和历史缺失提醒仍会发送。默认 `false`。 |
 | `receivedReactionEmoji` / `doneReactionEmoji` | 换掉「已收到」/「已完成」表情（飞书 emoji_type），默认 `GoGoGo` / `DONE`。把两者设成一样，可以避免 CLI 提前判定空闲时过早出现 ✅ |
+| `reactionEventTrigger` | 消费飞书消息表情回复事件（`im.message.reaction.created_v1`），默认关闭。可设为 `true`（接收所有表情）或 `{"enabled": true, "emojis": ["OK"]}`（仅接收指定大小写敏感的飞书 `emoji_type`）。只对**有权限的真人**给**本 bot 发出的消息**贴表情生效，且仅路由到同一会话所在聊天（群聊或私聊）所属的活跃会话（不新建会话、不复活已关闭会话） |
 | `feedback` | 在最终答复卡上收集「结论可用 / 有效推进 / 结论有误」反馈，默认关闭。见下方[最终答复反馈](#feedback) |
 
 Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直接勾选要显示的按钮：

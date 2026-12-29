@@ -101,7 +101,14 @@ export interface SubstituteTargetResolution {
   name?: string;
   avatarUrl?: string;
   /** Machine-readable failure reason when ok=false. */
-  reason?: 'cross_app_open_id' | 'not_visible' | 'resolve_failed' | 'unresolvable';
+  reason?: 'cross_app_open_id' | 'not_visible' | 'resolve_failed' | 'unresolvable' | 'ambiguous';
+}
+
+export interface SubstituteIdentitySearchCandidate {
+  openId: string;
+  name?: string;
+  email?: string;
+  avatarUrl?: string;
 }
 
 /** Injected Lark resolvers (real impls live in `im/lark/client`; tests mock). */
@@ -122,6 +129,13 @@ export interface SubstituteResolveDeps {
     | { status: 'invalid_id' }
     | { status: 'error' }
   >;
+  /** Local per-app identity/recent-contact search for a name-only keyword.
+   *  Implementations must not perform a tenant-wide contact search. */
+  searchByKeyword?: (
+    larkAppId: string,
+    keyword: string,
+  ) => Array<string | SubstituteIdentitySearchCandidate>
+    | Promise<Array<string | SubstituteIdentitySearchCandidate>>;
 }
 
 type RawTarget = { appId?: unknown; openId?: string; userId?: string; unionId?: string; email?: string; name?: string };
@@ -146,12 +160,19 @@ export async function resolveSubstituteTargets(
     : [];
 
   // The single identifier we resolve per target, preferring the most stable id.
-  const inputs = list.map(t => ({
-    t,
-    raw: String(t.appId ?? t.openId ?? t.unionId ?? t.email ?? t.userId ?? '').trim(),
-  }));
+  // `name` is an input only when no identifier field is present; on every other
+  // target it remains the display hint it was before name-keyword resolution.
+  const inputs = list.map(t => {
+    const nameSearch = t.appId === undefined && t.openId === undefined && t.unionId === undefined
+      && t.email === undefined && t.userId === undefined && typeof t.name === 'string';
+    return {
+      t,
+      nameSearch,
+      raw: String(t.appId ?? t.openId ?? t.unionId ?? t.email ?? t.userId ?? (nameSearch ? t.name : '') ?? '').trim(),
+    };
+  });
 
-  const rawList = inputs.filter(i => i.t.appId === undefined).map(i => i.raw).filter(Boolean);
+  const rawList = inputs.filter(i => !i.nameSearch && i.t.appId === undefined).map(i => i.raw).filter(Boolean);
   let map = new Map<string, string>();
   let resolveErrored = false;
   if (rawList.length) {
@@ -167,7 +188,7 @@ export async function resolveSubstituteTargets(
   const seen = new Set<string>();
   let invalidAppId = false;
 
-  for (const { t, raw } of inputs) {
+  for (const { t, raw, nameSearch } of inputs) {
     if (!raw && t.appId === undefined) continue;
     if (t.appId !== undefined) {
       const appId = raw.toLowerCase();
@@ -181,6 +202,40 @@ export async function resolveSubstituteTargets(
         seen.add(appId);
         targets.push({ appId, ...(t.name ? { name: t.name } : {}) });
       }
+      continue;
+    }
+    if (nameSearch) {
+      let found: Array<string | SubstituteIdentitySearchCandidate>;
+      try {
+        found = await deps.searchByKeyword?.(larkAppId, raw) ?? [];
+      } catch {
+        resolution.push({ input: raw, ok: false, reason: 'resolve_failed' });
+        continue;
+      }
+      const matches = new Map<string, SubstituteIdentitySearchCandidate>();
+      for (const candidate of found) {
+        const record = typeof candidate === 'string' ? { openId: candidate } : candidate;
+        if (!record || typeof record.openId !== 'string') continue;
+        const openId = record.openId.trim();
+        if (openId && !matches.has(openId)) matches.set(openId, { ...record, openId });
+      }
+      if (matches.size !== 1) {
+        resolution.push({ input: raw, ok: false, reason: matches.size === 0 ? 'unresolvable' : 'ambiguous' });
+        continue;
+      }
+      const match = [...matches.values()][0]!;
+      const name = typeof match.name === 'string' && match.name.trim() ? match.name.trim() : undefined;
+      const avatarUrl = typeof match.avatarUrl === 'string' && match.avatarUrl.trim()
+        ? match.avatarUrl.trim()
+        : undefined;
+      const openId = match.openId;
+      resolution.push({ input: raw, ok: true, openId, name, avatarUrl });
+      if (seen.has(openId)) continue;
+      seen.add(openId);
+      const out: SubstituteTarget = { openId };
+      if (name) out.name = name;
+      if (avatarUrl) out.avatarUrl = avatarUrl;
+      targets.push(out);
       continue;
     }
     const isRawOpenId = !!t.openId;

@@ -319,6 +319,17 @@ describe('daemon: a lost tmux server is one backend outage', () => {
     expect(repliesTo(ds.session.sessionId)).toHaveLength(1);
   });
 
+  it('outside an outage, posts an interruption notice only when the CLI did not get it', async () => {
+    const [delivered, undelivered] = sessions;
+    const notice = { type: 'user_notify', kind: 'restart_interruption', message: '⚠️ 会话刚刚重启' };
+    delivered!.worker.emit('message', { ...notice, noteDelivered: true });
+    undelivered!.worker.emit('message', notice);
+    await waitFor(() => textReplies().length > 0, 'undelivered notice');
+    await flush();
+    expect(repliesTo(delivered!.ds.session.sessionId)).toEqual([]);
+    expect(repliesTo(undelivered!.ds.session.sessionId)).toHaveLength(1);
+  });
+
   it('re-queued in-flight inputs are reported only on an outage card, never as a message', async () => {
     const [{ ds, worker }, other] = sessions;
     const requeued = { type: 'inflight_requeued', count: 1, message: '中断时还没处理完的 1 条消息已移入 Codex 的恢复队列，仍需核对是否可提交。' };

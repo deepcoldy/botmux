@@ -3408,7 +3408,9 @@ type DaemonToWorkerBase =
    *  Only this receipt lets the worker leave its text out of the host final. */
   | { type: 'absorbed_reply_delivered'; turnId: string; dispatchAttempt?: number; replyUuid: string }
   | { type: 'absorbed_reply_skipped'; turnId: string; dispatchAttempt?: number; replyUuid: string }
-  | { type: 'term_action'; key: TermActionKey }
+  /** `stopTurnId`：点的是哪一轮的停止；CLI 还没画出输入框时只撤这一条。
+   *  `laterTurnIds`：没指明轮次的停止点完之后才来的消息，不撤也不打断。 */
+  | { type: 'term_action'; key: TermActionKey; stopTurnId?: string; laterTurnIds?: string[] }
   /** Exact turn-level interruption. The worker verifies `turnId` against its
    * own active turn before injecting Ctrl+C and acknowledges the result. */
   | { type: 'interrupt_turn'; requestId: string; turnId: string; modelRemoval?: {
@@ -4358,6 +4360,12 @@ export type WorkerToDaemonBase =
         /** This turn waits because another person's turn is running. The daemon
          *  words the reply; it is not an attention event. */
         | 'queued_behind_other_sender';
+      /** `kind='restart_interruption'`: the resumed CLI got the same facts as a prompt
+       *  and goes on by itself, so nothing is asked of the people in the topic. */
+      noteDelivered?: boolean;
+      /** Set instead of `turnId` once that turn is closed and would get the notice refused.
+       *  Only says whose notice it is, so a turn that stays out of the topic still does. */
+      interruptedTurnId?: string;
       /** `kind='cli_startup_blocked'`: which dialog matched (core/cli-startup-blocker). */
       startupBlocker?: Pick<import('./core/cli-startup-blocker.js').CliStartupBlocker, 'kind' | 'rule' | 'folder'>;
       /** Durable missing-final notice UUID. The worker retries until the daemon's

@@ -1,4 +1,5 @@
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
+import { normalizeReactionEventTriggerConfig, type ReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
 import { normalizeReplyFooterCost } from './reply-turn-cost.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
@@ -119,6 +120,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   silentTurnReceipt: boolean;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
+  /** Feishu reaction-event wake-up trigger; absent/off means no event routing. */
+  reactionEventTrigger?: ReactionEventTriggerConfig | null;
   /** Suppress the ordinary Feishu "session resumed" success receipt.
    *  Card updates, recovery progress, failures and the fresh-history warning
    *  are unaffected. Default false; only an explicit true persists. */
@@ -262,6 +265,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       silentTurnReceipt: c.silentTurnReceipt !== false,
       receivedReactionEmoji: readReactionEmoji(c.receivedReactionEmoji),
       doneReactionEmoji: readReactionEmoji(c.doneReactionEmoji),
+      reactionEventTrigger: normalizeReactionEventTriggerConfig(c.reactionEventTrigger) ?? null,
       suppressResumeSuccessNotice: c.suppressResumeSuccessNotice === true,
       hideClosedCardWorkingDir: c.hideClosedCardWorkingDir === true,
       hideClosedCardResumeCommand: c.hideClosedCardResumeCommand === true,
@@ -337,6 +341,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       silentTurnReceipt: true,
       receivedReactionEmoji: null,
       doneReactionEmoji: null,
+      reactionEventTrigger: null,
       suppressResumeSuccessNotice: false,
       hideClosedCardWorkingDir: false,
       hideClosedCardResumeCommand: false,
@@ -438,6 +443,15 @@ async function updateBotCardPrefsInternal(
     if (!parsed.ok) return { ok: false, reason: `invalid_${key}` };
     patch[key] = parsed.value;
   }
+  if (patch.reactionEventTrigger !== undefined) {
+    if (patch.reactionEventTrigger === null) {
+      patch.reactionEventTrigger = null;
+    } else {
+      const normalizedTrigger = normalizeReactionEventTriggerConfig(patch.reactionEventTrigger);
+      if (!normalizedTrigger) return { ok: false, reason: 'invalid_reaction_event_trigger' };
+      patch.reactionEventTrigger = normalizedTrigger;
+    }
+  }
   const previousPinStreamingCard = bot.config.pinStreamingCard === true;
   let savedBrowser: CodexBrowserConfig | undefined = bot.config.codexBrowser;
 
@@ -519,6 +533,7 @@ async function updateBotCardPrefsInternal(
 
   let committedMermaid: MermaidSettings | undefined;
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
+  let committedReactionEventTrigger: ReactionEventTriggerConfig | undefined;
   let committedDisplay: Pick<import('../bot-registry.js').BotConfig, 'adaptiveReplies' | 'replyCardMode' | 'cotEnabled'> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   let committedTopicStartConfirm: boolean | undefined;
@@ -563,6 +578,11 @@ async function updateBotCardPrefsInternal(
       if (patch[key] === null) delete entry[key];
       else entry[key] = patch[key];
     }
+    if (patch.reactionEventTrigger !== undefined) {
+      if (patch.reactionEventTrigger === null) delete entry.reactionEventTrigger;
+      else entry.reactionEventTrigger = patch.reactionEventTrigger;
+    }
+    committedReactionEventTrigger = entry.reactionEventTrigger ?? undefined;
     apply(entry, 'suppressResumeSuccessNotice', patch.suppressResumeSuccessNotice);
     apply(entry, 'hideClosedCardWorkingDir', patch.hideClosedCardWorkingDir);
     apply(entry, 'hideClosedCardResumeCommand', patch.hideClosedCardResumeCommand);
@@ -690,6 +710,7 @@ async function updateBotCardPrefsInternal(
         silentTurnReceipt: entry.silentTurnReceipt !== false,
         receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
         doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
+        reactionEventTrigger: entry.reactionEventTrigger ?? null,
         suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true,
         hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true,
         hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
@@ -759,6 +780,7 @@ async function updateBotCardPrefsInternal(
     Object.assign(currentBot.config, committedMermaid, committedDisplay);
     if (!committedMermaid?.replyCardMermaid) delete currentBot.config.replyCardMermaid;
     for (const key of REACTION_EMOJI_KEYS) currentBot.config[key] = committedReactionEmojis![key] ?? undefined;
+    currentBot.config.reactionEventTrigger = committedReactionEventTrigger;
     // A committed privacy choice must already govern card rendering even if
     // post-write bookkeeping fails. Publish only here, never after unlocking.
     currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
