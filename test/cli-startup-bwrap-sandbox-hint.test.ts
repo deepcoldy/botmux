@@ -24,6 +24,7 @@ import {
   setActiveSessionsRegistry,
   forkWorker,
   sendWorkerInput,
+  requestSessionRestart,
   __testOnly_resetRestartCoordinator,
   resumeExecutionCapacityQueue,
 } from '../src/core/worker-pool.js';
@@ -343,5 +344,45 @@ describe('CLI startup circuit bwrap namespace and frozen-sandbox guidance', () =
     expect(ds.cliStartupFailureReason).toContain('Allowlist isolation');
     expect(ds.cliStartupFailureReason).toContain('Read-only tools');
     expect(ds.cliStartupFailureReason).toContain('/close');
+  });
+
+  it('re-notifies after an explicit restart whose respawn fails early via error', async () => {
+    const ds = createSession('oncall');
+    registerBot(makeBotConfig({ sandbox: 'oncall' }));
+    const worker = makeWorkerChild();
+    vi.spyOn(await import('../src/core/self-spawn.js'), 'spawnWorker').mockReturnValue(worker);
+    forkWorker(ds, 'run task', { turnId: 'om_turn_1' });
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      worker.emit('message', {
+        type: 'claude_exit',
+        code: 1,
+        startupFailure: true,
+        turnId: 'om_turn_1',
+        logTail: 'PRIVATE_ENV_TOKEN_DO_NOT_LEAK',
+        sandboxNamespace: 'user',
+      } satisfies WorkerToDaemon);
+      await drainAsync(6);
+    }
+    await drainAsync(15);
+    expect(replies).toHaveLength(1);
+
+    // An explicit /restart or card restart reuses this worker child and must
+    // clear the once-only gate for the new generation's early error.
+    expect(requestSessionRestart(ds, { source: 'slash' })).toBeDefined();
+    expect(ds.cliStartupFailureReason).toBeUndefined();
+
+    worker.emit('message', {
+      type: 'error',
+      message: 'sh 执行失败（退出码 1），完整命令只写入本机日志',
+      turnId: 'om_turn_2',
+      sandboxNamespace: 'user',
+    } satisfies WorkerToDaemon);
+    await drainAsync(15);
+
+    expect(replies).toHaveLength(2);
+    expect(replies[1]).toContain(sandboxNamespaceNotice('user', 'zh'));
+    expect(replies[1]).toContain('白名单隔离');
+    expect(replies[1]).not.toContain('PRIVATE_ENV_TOKEN_DO_NOT_LEAK');
   });
 });
