@@ -952,3 +952,65 @@ describe('silentTurnReceipt explicit-@ silent turn receipt switch', () => {
     }
   });
 });
+
+describe('reactionEventTrigger Dashboard preferences', () => {
+  const fixture = () => createBotsFixture('reaction-trigger-prefs-', [
+    { larkAppId: 'cli_reaction_trigger', larkAppSecret: 'test', cliId: 'claude-code' },
+    {
+      larkAppId: 'cli_reaction_existing',
+      larkAppSecret: 'test',
+      cliId: 'claude-code',
+      reactionEventTrigger: { enabled: true, emojis: ['OK'] },
+    },
+  ]);
+
+  it('projects an existing trigger on first read and round-trips payload', () => {
+    const f = fixture();
+    const existing = 'cli_reaction_existing';
+    expect(getBotCardPrefs(existing).reactionEventTrigger).toEqual({ enabled: true, emojis: ['OK'] });
+    expect(botDefaultsPayload({ larkAppId: existing } as any, getBotCardPrefs(existing)).reactionEventTrigger)
+      .toEqual({ enabled: true, emojis: ['OK'] });
+    expect(f.read()[1].reactionEventTrigger).toEqual({ enabled: true, emojis: ['OK'] });
+  });
+
+  it('normalizes, persists, hot-applies, and clears the trigger', async () => {
+    const f = fixture();
+    const app = 'cli_reaction_trigger';
+
+    const on = await updateBotCardPrefs(app, {
+      reactionEventTrigger: { enabled: true, emojis: [' OK ', 'OK', 'THUMBSUP'] },
+    });
+    expect(on.ok).toBe(true);
+    if (on.ok) {
+      expect(on.prefs.reactionEventTrigger).toEqual({
+        enabled: true,
+        emojis: ['OK', 'THUMBSUP'],
+      });
+    }
+    expect(f.read()[0].reactionEventTrigger).toEqual({
+      enabled: true,
+      emojis: ['OK', 'THUMBSUP'],
+    });
+    expect(getBot(app).config.reactionEventTrigger).toEqual({
+      enabled: true,
+      emojis: ['OK', 'THUMBSUP'],
+    });
+    expect(getBotCardPrefs(app).reactionEventTrigger).toEqual({
+      enabled: true,
+      emojis: ['OK', 'THUMBSUP'],
+    });
+    expect(botDefaultsPayload({ larkAppId: app } as any, getBotCardPrefs(app)).reactionEventTrigger)
+      .toEqual({ enabled: true, emojis: ['OK', 'THUMBSUP'] });
+
+    const malformed = await updateBotCardPrefs(app, {
+      reactionEventTrigger: 'OK' as unknown as { enabled: true },
+    });
+    expect(malformed).toEqual({ ok: false, reason: 'invalid_reaction_event_trigger' });
+
+    const off = await updateBotCardPrefs(app, { reactionEventTrigger: null });
+    expect(off.ok).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('reactionEventTrigger');
+    expect(getBot(app).config.reactionEventTrigger).toBeUndefined();
+    expect(getBotCardPrefs(app).reactionEventTrigger).toBeNull();
+  });
+});

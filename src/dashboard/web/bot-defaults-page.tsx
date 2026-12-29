@@ -11027,6 +11027,10 @@ export function CardBehaviorSection(props: {
   };
   const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
   const [silentReceipt, setSilentReceipt] = useState(bot.silentTurnReceipt !== false);
+  const [reactionTriggerEnabled, setReactionTriggerEnabled] = useState(bot.reactionEventTrigger?.enabled === true);
+  const [reactionTriggerEmojis, setReactionTriggerEmojis] = useState(
+    bot.reactionEventTrigger?.emojis?.join(', ') ?? '',
+  );
   const [localHideClosedDir, setHideClosedDir] = useState(bot.hideClosedCardWorkingDir === true);
   const [localHideClosedCommand, setHideClosedCommand] = useState(bot.hideClosedCardResumeCommand === true);
   const hideClosedDir = props.saveCardVisibility ? visibilityValues.hideClosedCardWorkingDir : localHideClosedDir;
@@ -11089,6 +11093,33 @@ export function CardBehaviorSection(props: {
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
   }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+
+  useEffect(() => {
+    setReactionTriggerEnabled(bot.reactionEventTrigger?.enabled === true);
+    setReactionTriggerEmojis(bot.reactionEventTrigger?.emojis?.join(', ') ?? '');
+  }, [bot.reactionEventTrigger]);
+
+  async function saveReactionTrigger(nextEnabled: boolean, emojisText: string): Promise<void> {
+    const emojis = emojisText
+      .split(/[\s,，]+/)
+      .map(emoji => emoji.trim())
+      .filter(Boolean);
+    const value = nextEnabled
+      ? (emojis.length > 0 ? { enabled: true as const, emojis } : true as const)
+      : null;
+    const previousEnabled = reactionTriggerEnabled;
+    const previousEmojis = reactionTriggerEmojis;
+    setReactionTriggerEnabled(nextEnabled);
+    setReactionTriggerEmojis(emojis.join(', '));
+    await savePatch(
+      { reactionEventTrigger: value },
+      'reaction-event-trigger',
+      () => {
+        setReactionTriggerEnabled(previousEnabled);
+        setReactionTriggerEmojis(previousEmojis);
+      },
+    );
+  }
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
@@ -11332,6 +11363,50 @@ export function CardBehaviorSection(props: {
             </p>)}
             <p role="status" data-card-pref-moot className="bd-card-mode-note">{tr('botDefaults.manualCardHint')}</p>
           </div>
+          {providerOf(bot) === 'lark' && !bot.apiOnly && supports('reactionEventTrigger') && (
+            <div className="bd-field bd-reaction-trigger">
+              <ToggleRow
+                checked={reactionTriggerEnabled}
+                disabled={busy !== null}
+                supported={supports('reactionEventTrigger')}
+                dataAction="toggle-reaction-event-trigger"
+                title={tr('botDefaults.reactionEventTrigger')}
+                description={tr('botDefaults.reactionEventTriggerDescription')}
+                help={tr('botDefaults.reactionEventTriggerHelp')}
+                onChange={checked => void saveReactionTrigger(checked, reactionTriggerEmojis)}
+              />
+              <div className="bd-reaction-fields">
+                <label className="bd-field" data-reaction-trigger-emojis>
+                  <FieldTitle>{tr('botDefaults.reactionEventTriggerEmojis')}</FieldTitle>
+                  <input
+                    type="text"
+                    value={reactionTriggerEmojis}
+                    disabled={busy !== null || !reactionTriggerEnabled}
+                    placeholder="OK, THUMBSUP"
+                    onChange={event => setReactionTriggerEmojis(event.target.value)}
+                    onKeyDown={event => {
+                      if (event.key === 'Enter' && reactionTriggerEnabled) {
+                        event.preventDefault();
+                        void saveReactionTrigger(true, reactionTriggerEmojis);
+                      }
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="primary"
+                  data-action="save-reaction-event-trigger-emojis"
+                  disabled={busy !== null || !reactionTriggerEnabled}
+                  onClick={() => void saveReactionTrigger(true, reactionTriggerEmojis)}
+                >
+                  {tr('botDefaults.save')}
+                </button>
+              </div>
+              <p className="bd-section-note" data-reaction-trigger-note>
+                {tr('botDefaults.reactionEventTriggerNote')}
+              </p>
+            </div>
+          )}
           <ToggleRow
             checked={quietResumeNotice}
             disabled={busy !== null}

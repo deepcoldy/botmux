@@ -226,6 +226,10 @@ import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from 
 import { normalizeStewardConfig, type StewardConfig } from './core/decision-board/model.js';
 import { normalizeBoardCardConfig } from './core/decision-board/task-board-config.js';
 import { normalizeBotTaskRoutingConfig, type BotTaskRoutingConfig } from './core/task-routing/model.js';
+import {
+  normalizeReactionEventTriggerConfig,
+  type ReactionEventTriggerConfig,
+} from './im/lark/reaction-event.js';
 import type {
   VcMeetingConsumerAgentConfig,
   VcMeetingConsumerConfig,
@@ -2870,6 +2874,13 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * The code must be valid for the destination platform's reaction enum.
    */
   doneReactionEmoji?: string;
+  /**
+   * Opt-in subscription consumer for Feishu `im.message.reaction.created_v1`.
+   * Off by default (`undefined`). When enabled (`true` or `{ enabled: true, emojis?: string[] }`),
+   * human emoji reactions added to messages authored by this bot wake the
+   * owning active session in the same chat after reusing standard talk auth.
+   */
+  reactionEventTrigger?: ReactionEventTriggerConfig;
   /**
    * Conversation mode for 1:1 private chats (DMs) with the bot:
    *   - 'thread' (default, stored as undefined): every top-level DM message
@@ -6317,6 +6328,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.receivedReactionEmoji.trim() : undefined,
       doneReactionEmoji: typeof entry.doneReactionEmoji === 'string' && entry.doneReactionEmoji.trim()
         ? entry.doneReactionEmoji.trim() : undefined,
+      reactionEventTrigger: normalizeReactionEventTriggerConfig(entry.reactionEventTrigger),
       // Default is now 'chat' (flat continuous DM session). Only 'thread' and
       // 'group' are meaningful and persist; 'chat' (and anything else)
       // normalizes to undefined so bots.json stays clean.
