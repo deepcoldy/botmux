@@ -26,7 +26,12 @@ function running(caller?: TrustedCaller): ActiveTurnAuthority {
 }
 
 /** Drive the worker's real message handler up to its queue decision. */
-async function receive(authority: ActiveTurnAuthority, message: Record<string, unknown>, pendingMessages: any[] = []) {
+async function receive(
+  authority: ActiveTurnAuthority,
+  message: Record<string, unknown>,
+  pendingMessages: any[] = [],
+  cliSubmissionInFlight?: { item: any } | null,
+) {
   const sent: any[] = [];
   let queued: boolean | undefined;
   const handle = loadWorkerFunction<(raw: unknown) => Promise<void>>('handleContractDaemonMessage', {
@@ -34,7 +39,8 @@ async function receive(authority: ActiveTurnAuthority, message: Record<string, u
     fatalWorkerErrorPending: false, lastInitConfig: { cliId: 'claude-code' }, restoredDeploymentTurnId: undefined,
     backend: {}, crashDiagnosticStopped: false, applyLaunchSettingsFromIpc: () => {},
     isOrdinaryImTurnId: () => true, finalHandoffAdmissionEnabled: false, receiveOrdinaryImTurn: () => undefined,
-    pendingMessages, activeTurnBlocks: () => false, privateTurnBlocksSuccessor: () => false,
+    pendingMessages, cliSubmissionInFlight: cliSubmissionInFlight ?? null,
+    activeTurnBlocks: () => false, privateTurnBlocksSuccessor: () => false,
     releaseAntigravityEligibilityRestartHold: () => {}, backgroundAuthorityHold: undefined,
     reattachOpenTurnGate: false, remoteRunnerRecoveredTurnInFlight: false, log: () => {},
     send: (value: unknown) => sent.push(value),
@@ -109,6 +115,16 @@ describe("groupSerialInput 'others'", () => {
     }, pending);
     expect(queued).toBe(true);
     expect(notices).toEqual([]);
+  });
+
+  it('keeps the sender supplement serial while another sender owns the write edge', async () => {
+    const inFlight = { item: {
+      turnId: 'om_b', queueAfterActiveTurn: true as const, trustedCaller: person('b'),
+    } };
+    const { queued } = await receive(running(person('a')), {
+      queueIfOtherSender: true, turnId: 'om_a2', trustedCaller: person('a'),
+    }, [], inFlight);
+    expect(queued).toBe(true);
   });
 
   it('does not queue behind the sender’s own queued input', async () => {

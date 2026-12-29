@@ -69658,7 +69658,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
   const behindOtherSender = received.type === 'message'
     && waitsBehindOtherSender(received, activeTurnAuthority.snapshot());
   const queuedOtherSenderAhead = received.type === 'message'
-    && hasQueuedOtherSenderAhead(received, pendingMessages);
+    && hasQueuedOtherSenderAhead(received, [
+      ...pendingMessages,
+      ...(cliSubmissionInFlight ? [cliSubmissionInFlight.item] : []),
+    ]);
   const msg = received.type === 'runtime_contract_physical_assigned'
     ? { ...received, type: 'runtime_contract_assigned' as const, mayExecute: true, physicalOnly: true as const }
     : received.type === 'message'
