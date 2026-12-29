@@ -27,6 +27,25 @@ export function isOtherSenderSerialGroupInput(
   return groupSerialInputFor(ds, caller) === 'others';
 }
 
+/** The daemon-side marker is only for ordinary deliveries that the existing
+ * serial queues do not already own. */
+export function shouldMarkQueueIfOtherSender(
+  ds: DaemonSession,
+  caller?: TrustedCaller,
+  input: {
+    foreignBotSender?: true;
+    botSteerRequested?: true;
+    dispatchAttempt?: number;
+    explicitSerialInput?: boolean;
+    activeTurnQueue?: boolean;
+  } = {},
+): boolean {
+  return input.dispatchAttempt === undefined
+    && input.explicitSerialInput !== true
+    && input.activeTurnQueue !== true
+    && isOtherSenderSerialGroupInput(ds, caller, input);
+}
+
 function groupSerialInputFor(ds: DaemonSession, caller?: TrustedCaller): GroupSerialInput {
   if (!caller || caller.requestLarkAppId !== ds.larkAppId
     || caller.source === 'schedule_creator' || ds.adoptedFrom

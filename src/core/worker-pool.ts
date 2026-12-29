@@ -1908,7 +1908,7 @@ import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hin
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
 import { publishSessionCliTitlePreview, publishSessionRuntimePreview } from './session-display-preview.js';
 import { isOrdinaryImTurnId } from './ordinary-im-turn.js';
-import { codexAppFollowUpModeState, foreignBotInputWaitsForActiveTurn, isOtherSenderSerialGroupInput, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
+import { codexAppFollowUpModeState, foreignBotInputWaitsForActiveTurn, isSerialGroupInput, shouldMarkQueueIfOtherSender, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,
@@ -29026,9 +29026,11 @@ function sendWorkerInputUnmetered(
     // separate principal and must reach the worker as an independent turn,
     // even while the experimental cross-principal gate is disabled.
     ...(explicitSerialInput || activeTurnQueue ? { queueAfterActiveTurn: true as const } : {}),
-    ...(!explicitSerialInput && !activeTurnQueue && opts.dispatchAttempt === undefined
-      && isOtherSenderSerialGroupInput(ds, opts.trustedCaller, opts)
-      ? { queueIfOtherSender: true as const } : {}),
+    ...(shouldMarkQueueIfOtherSender(ds, opts.trustedCaller, {
+      ...opts,
+      explicitSerialInput,
+      activeTurnQueue,
+    }) ? { queueIfOtherSender: true as const } : {}),
     ...(foreignBotInput ? { foreignBotInput: true as const } : {}),
     ...(steeredBotInput ? { steeredBotInput: true as const } : {}),
     ...(vcMeetingImTurnOrigin

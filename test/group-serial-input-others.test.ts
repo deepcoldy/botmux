@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ActiveTurnAuthority, waitsBehindOtherSender } from '../src/core/active-turn-authority.js';
 import { __testOnly_resetBotRegistry, parseBotConfigsFromText, registerBot } from '../src/bot-registry.js';
 import {
-  codexAppFollowUpModeState, isOtherSenderSerialGroupInput, isSerialGroupInput, shouldQueueAfterActiveTurn,
+  codexAppFollowUpModeState, isOtherSenderSerialGroupInput, isSerialGroupInput,
+  shouldMarkQueueIfOtherSender, shouldQueueAfterActiveTurn,
 } from '../src/core/trusted-session-controller.js';
 import { inputForcesSerialTurn } from '../src/utils/pending-input-queue.js';
 import type { TrustedCaller } from '../src/types.js';
@@ -65,6 +66,17 @@ describe("groupSerialInput 'others'", () => {
       { ...ds(), session: { cliId: 'codex-app' } }, 'codex-app')?.groupLocked).toBe(false);
   });
 
+  it('marks only ordinary daemon deliveries not already owned by another queue', () => {
+    seed();
+    expect(shouldMarkQueueIfOtherSender(ds(), person('b'))).toBe(true);
+    expect(shouldMarkQueueIfOtherSender(ds(), person('b'), { dispatchAttempt: 1 })).toBe(false);
+    expect(shouldMarkQueueIfOtherSender(ds(), person('b'), { explicitSerialInput: true })).toBe(false);
+    expect(shouldMarkQueueIfOtherSender(ds(), person('b'), { activeTurnQueue: true })).toBe(false);
+    expect(shouldMarkQueueIfOtherSender(ds(), person('b'), {
+      foreignBotSender: true, botSteerRequested: true,
+    })).toBe(false);
+  });
+
   it('stays out of other groups, private chats, schedules, adopted sessions and an explicit bot @steer', () => {
     seed();
     expect(isOtherSenderSerialGroupInput(ds('oc_all'), person('b'))).toBe(false);
@@ -84,6 +96,14 @@ describe("groupSerialInput 'others'", () => {
 
   it('lets the same person add to their own running turn', async () => {
     const { queued, notices } = await receive(running(person('a')), { queueIfOtherSender: true, trustedCaller: person('a') });
+    expect(queued).toBe(false);
+    expect(notices).toEqual([]);
+  });
+
+  it('does not queue an input that belongs to the active turn itself', async () => {
+    const { queued, notices } = await receive(running(person('a')), {
+      queueIfOtherSender: true, turnId: 'om_a', trustedCaller: person('b'),
+    });
     expect(queued).toBe(false);
     expect(notices).toEqual([]);
   });
