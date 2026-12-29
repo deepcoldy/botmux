@@ -35,7 +35,7 @@ function createService(appId: string, bindings: GuestBindings) {
   const snapshot = () => {
     const cfg = bot();
     const global = readGlobalConfig({ fresh: true, strict: true });
-    const mode = composeEffectiveSubstituteMode(appId, cfg.substituteMode, global.personalSubstitute);
+    const mode = composeEffectiveSubstituteMode(appId, cfg.substituteMode, global.personalSubstitute, cfg);
     const ownerId = mode?.personalSubstitute && tieredForScene(mode.personalSubstitute, 'p2p') && boundOwner(mode.targets);
     if (!ownerId || stopped) throw new Error('guest_disabled');
     const runtime = guestRuntime(cfg, dataDir);

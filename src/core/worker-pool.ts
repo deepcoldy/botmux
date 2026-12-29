@@ -30620,14 +30620,17 @@ export function resolveQuarantinedForkPlan(
  */
 export function freezeSessionSandboxDecision(
   ds: DaemonSession,
-  botCfg: Pick<BotConfig, 'sandbox' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
+  botCfg: Pick<BotConfig, 'sandbox' | 'guestToolPolicy' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
   opts: { resume?: boolean } = {},
 ): void {
   if (ds.session.sandbox !== undefined) return;
   if (!opts.resume) {
     const resolved = botConfigSandboxMode(botCfg);
+    ds.session.guestToolPolicy = botCfg.guestToolPolicy;
     ds.session.sandbox = resolved === 'scratch' || resolved === 'readonly' ? resolved : resolved === 'oncall' ? true : false;
-    if (resolved === 'readonly') {
+    // Grant snapshots belong to the restricted tool policy, not the OS sandbox
+    // shape. oncall/readIsolation may wrap the same read-only marker.
+    if (resolved === 'readonly' || botCfg.guestToolPolicy === 'readonly') {
       ds.session.readOnlyTools ??= effectiveReadOnlyToolOptions(botCfg.readOnlyTools);
       ds.session.readOnlyExtensions ??= structuredClone(botCfg.readOnlyExtensions ?? []);
     }

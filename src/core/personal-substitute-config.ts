@@ -69,6 +69,7 @@ export function missingSelfChat(config: Pick<PersonalSubstituteGlobalConfig, 'en
 }
 
 export function tieredForScene(config: PersonalSubstituteGlobalConfig, scene: 'group' | 'p2p'): boolean {
+  if (config.effectiveGuestToolPolicy !== undefined) return config.effectiveGuestToolPolicy === 'tiered';
   return config.tieredAccessEnabled === true
     || (scene === 'p2p' && config.enableDm !== false && config.dmScope === 'all_internal_human');
 }
@@ -192,8 +193,10 @@ export interface PersonalSubstituteGlobalConfig {
   customPrompt?: string;
   ownerSendSignature?: string;
   readOnlyTools?: boolean;
-  /** Opt-in. The previous readOnlyTools preference stays dormant while active. */
+  /** Opt-in legacy switch. A configured target Bot policy takes precedence. */
   tieredAccessEnabled?: boolean;
+  /** Runtime-only projection; never accepted from or written to global config. */
+  effectiveGuestToolPolicy?: import('./guest-tool-policy.js').GuestToolPolicy;
 }
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [

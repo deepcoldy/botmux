@@ -92,6 +92,7 @@ import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
 import { GlobalGrantsEditor } from './global-grants-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
+import { GuestToolPolicySection } from './guest-tool-policy-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-agents-editor.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -224,12 +225,6 @@ import { CODEX_COMMON_REASONING_EFFORTS, CODEX_REASONING_EFFORTS, isBackendVaria
 import { selectionKeyForBot } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
-import {
-  READ_ONLY_TOOL_KEYS,
-  effectiveReadOnlyToolOptions,
-  type ReadOnlyToolKey,
-  type ReadOnlyToolOptions,
-} from '../../core/read-only-tool-options.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
 import { supportsBoardSyncHookCli } from '../../core/decision-board/board-sync-clis.js';
 import { fetchAgents, type AgentsSnapshot } from './agents-api.js';
@@ -2640,7 +2635,10 @@ export function BotDefaultsCard(props: {
           <BdTabGrid layout="rail" filter={filterForTab('security')}>
             {/* riff 在远端沙箱执行、本地无 CLI 进程，文件沙盒对它无意义（worker 侧已旁路）。 */}
             {visibility.showSandbox ? (
-              <section className="bd-tile" id={botDefaultsSectionDomId('sandbox')}><SandboxSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} allowReadonly /><NetworkPolicySection bot={bot} patchBot={patchBot} /></section>
+              <>
+                <section className="bd-tile" id={botDefaultsSectionDomId('guest-tool-policy')}><AgentManagedLock lock={props.linkedAgent} section="sandbox"><GuestToolPolicySection bot={bot} patchBot={patchBot} /></AgentManagedLock></section>
+                <section className="bd-tile" id={botDefaultsSectionDomId('sandbox')}><SandboxSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /><NetworkPolicySection bot={bot} patchBot={patchBot} /></section>
+              </>
             ) : null}
             {visibility.showCodexAuth ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('codex-auth')}><CodexAuthSection {...sectionProps.codexAuth} bot={bot} patchBot={patchBot} /></section>
@@ -10028,15 +10026,6 @@ export function CodexIsolatedConfigInfo(props: { bot: BotDefaultsRow }) {
   );
 }
 
-const READ_ONLY_TOOL_LABEL_KEYS: Record<ReadOnlyToolKey, string> = {
-  workspaceCode: 'botDefaults.readOnlyTool.workspaceCode',
-  chatHistory: 'botDefaults.readOnlyTool.chatHistory',
-  larkRead: 'botDefaults.readOnlyTool.larkRead',
-  ghRead: 'botDefaults.readOnlyTool.ghRead',
-  extensionsRead: 'botDefaults.readOnlyTool.extensionsRead',
-  webRead: 'botDefaults.readOnlyTool.webRead',
-};
-
 /**
  * Why the mode a new session actually runs under differs from the selected one
  * (null = it does not). The worker folds inputs the selector does not own:
@@ -10050,32 +10039,29 @@ const READ_ONLY_TOOL_LABEL_KEYS: Record<ReadOnlyToolKey, string> = {
  * force included, so on those bots nothing overrides the selection. Old
  * daemons send `localSandboxApplies: null` — keep their historical behaviour.
  */
-export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; lock?: AgentLockInfo | null; allowReadonly?: boolean }) {
+export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot; lock?: AgentLockInfo | null }) {
   const sendJson = useContext(BotProfileRequestContext);
   const tr = useT();
   const { bot, patchBot } = props;
-  const allowReadonly = props.allowReadonly === true;
-  const mode: SandboxMode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
+  // Read-only tools now belong to GuestToolPolicySection, not the file sandbox.
+  const configuredMode = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
+  const mode: SandboxMode = configuredMode === 'readonly' ? 'off' : configuredMode;
   const [selected, setSelected] = useState<SandboxMode>(mode);
   const [storage, setStorage] = useState<'tmpfs' | 'disk'>(bot.scratchStorage ?? 'tmpfs');
-  const [readOnlyTools, setReadOnlyTools] = useState<ReadOnlyToolOptions>(() => effectiveReadOnlyToolOptions(bot.readOnlyTools));
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    setSelected(bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off'));
+    const configured = bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
+    setSelected(configured === 'readonly' ? 'off' : configured);
     setStorage(bot.scratchStorage ?? 'tmpfs');
-    setReadOnlyTools(effectiveReadOnlyToolOptions(bot.readOnlyTools));
-  }, [bot.larkAppId, bot.sandboxMode, bot.sandbox, bot.scratchStorage, bot.readOnlyTools]);
+  }, [bot.larkAppId, bot.sandboxMode, bot.sandbox, bot.scratchStorage]);
 
-  async function save(next: SandboxMode, nextStorage: 'tmpfs' | 'disk', nextTools: ReadOnlyToolOptions = readOnlyTools): Promise<void> {
-    const previousTools = readOnlyTools;
+  async function save(next: SandboxMode, nextStorage: 'tmpfs' | 'disk'): Promise<void> {
     setSelected(next);
-    if (next === 'readonly') setReadOnlyTools(nextTools);
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/sandbox`, {
         mode: next,
-        ...(next === 'readonly' ? { readOnlyTools: nextTools } : {}),
         ...(next === 'scratch' ? { scratchStorage: nextStorage } : {}),
       }),
       setStatus,
@@ -10083,29 +10069,22 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
       saved: tr('botDefaults.sandboxSaved'),
       errorText: res => configErrorText(res, tr),
       onSaved: body => {
-        const savedTools = effectiveReadOnlyToolOptions(body.readOnlyTools ?? nextTools);
-        setReadOnlyTools(savedTools);
         patchBot(providerBotKey(bot), {
           sandbox: body.sandbox === true,
           sandboxMode: (body.mode ?? next) as SandboxMode,
-          readOnlyTools: savedTools,
           effectiveSandboxMode: null,
           ...(next === 'scratch' ? { scratchStorage: nextStorage } : {}),
         });
       },
-      rollback: () => { setSelected(mode); setReadOnlyTools(previousTools); },
+      rollback: () => { setSelected(mode); },
     });
   }
 
-  // 切到 readonly / oncall / scratch 前先弹一次确认；取消即不保存。
-  // 切回关闭、或在当前模式内调整子选项不弹。
+  // 切到 oncall / scratch 前先弹一次确认；取消即不保存。
   async function selectMode(next: SandboxMode): Promise<void> {
-    if (next === 'readonly' && readOnlySupport === 'unknown') return;
     if (next !== 'off' && next !== selected) {
-      const modeLabel = tr(next === 'readonly' ? 'botDefaults.sandboxModeReadonly'
-        : next === 'scratch' ? 'botDefaults.sandboxModeScratch' : 'botDefaults.sandboxModeOncall');
-      const message = tr(next === 'readonly' ? 'botDefaults.sandboxConfirmReadonly'
-        : next === 'scratch' ? 'botDefaults.sandboxConfirmScratch' : 'botDefaults.sandboxConfirmOncall');
+      const modeLabel = tr(next === 'scratch' ? 'botDefaults.sandboxModeScratch' : 'botDefaults.sandboxModeOncall');
+      const message = tr(next === 'scratch' ? 'botDefaults.sandboxConfirmScratch' : 'botDefaults.sandboxConfirmOncall');
       const ok = await confirm({
         title: tr('botDefaults.sandboxConfirmTitle', { mode: modeLabel }),
         message,
@@ -10113,7 +10092,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
       });
       if (!ok) return;
     }
-    await save(next, next === 'scratch' ? storage : 'tmpfs', readOnlyTools);
+    await save(next, next === 'scratch' ? storage : 'tmpfs');
   }
 
   async function clearLegacyReadIsolation(): Promise<void> {
@@ -10130,9 +10109,6 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   const override = sandboxSelectionOverride(bot, selected);
   const readIsoSupported = bot.readIsolationSupported === true;
   const scratchSupported = bot.scratchSupported !== false;
-  const readOnlySupport = readOnlyToolSupportForCli(bot.cliId);
-  const readOnlySupportKey = readOnlySupport === 'full' ? 'botDefaults.readOnlyToolsSupportFull'
-    : readOnlySupport === 'partial' ? 'botDefaults.readOnlyToolsSupportPartial' : 'botDefaults.readOnlyToolsSupportUnknown';
   const capNote = selected === 'scratch' ? scratchCapabilityNote(bot.scratchCapability, storage, tr) : null;
   return (
     <section className="bd-section" data-sandbox-mode={selected}>
@@ -10143,8 +10119,6 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
         mode={selected}
         disabled={busy}
         scratchSupported={scratchSupported}
-        allowReadonly={allowReadonly}
-        readonlySupported={readOnlySupport !== 'unknown'}
         onSelect={m => void selectMode(m)}
       />
       {override ? (
@@ -10170,26 +10144,6 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
               </button>
             </>
           ) : null}
-        </div>
-      ) : null}
-      {allowReadonly && selected === 'readonly' ? (
-        <div className="bd-readonly-tools" data-readonly-tools>
-          <p className="bd-section-note">{tr('botDefaults.readOnlyToolsOwnerNote')}</p>
-          <p className="bd-section-note" data-readonly-support={readOnlySupport}>{tr(readOnlySupportKey)}</p>
-          <div className="bd-readonly-tool-grid" role="group" aria-label={tr('botDefaults.readOnlyToolsGroup')}>
-            {READ_ONLY_TOOL_KEYS.map(key => (
-              <label className="bd-readonly-tool-option" key={key}>
-                <input
-                  type="checkbox"
-                  data-readonly-tool={key}
-                  checked={readOnlyTools[key]}
-                  disabled={busy || readOnlySupport === 'unknown'}
-                  onChange={event => void save('readonly', storage, { ...readOnlyTools, [key]: event.currentTarget.checked })}
-                />
-                <span>{tr(READ_ONLY_TOOL_LABEL_KEYS[key])}</span>
-              </label>
-            ))}
-          </div>
         </div>
       ) : null}
       {selected === 'oncall' ? (
@@ -10318,14 +10272,12 @@ export function SharedBotSandboxAdvice(props: { bot: BotDefaultsRow }) {
   );
 }
 
-/** 文件沙盒/工具策略分段控件（不负责保存）。Bot 配置页与 Agent 页共用；
- * readonly 仅由 Lark Bot 显式 opt-in，Agent 模板和 WeCom 保持原三态。 */
+/** 文件沙盒分段控件（不负责保存）。访客只读工具策略在独立的
+ * GuestToolPolicySection 中维护，避免两个入口互相覆盖。 */
 export function SandboxModeFields(props: {
   mode: SandboxMode;
   disabled?: boolean;
   scratchSupported?: boolean;
-  allowReadonly?: boolean;
-  readonlySupported?: boolean;
   onSelect(mode: SandboxMode): void;
 }) {
   const tr = useT();
@@ -10335,9 +10287,7 @@ export function SandboxModeFields(props: {
       className={`bd-seg-btn${props.mode === m ? ' bd-seg-btn-active' : ''}`}
       data-action={`sandbox-mode-${m}`}
       aria-pressed={props.mode === m}
-      disabled={props.disabled
-        || (m === 'scratch' && props.scratchSupported === false)
-        || (m === 'readonly' && props.readonlySupported === false)}
+      disabled={props.disabled || (m === 'scratch' && props.scratchSupported === false)}
       onClick={() => props.onSelect(m)}
     >
       {label}
@@ -10347,7 +10297,6 @@ export function SandboxModeFields(props: {
     <>
       <div className="bd-seg" role="group">
         {modeBtn('off', tr('botDefaults.sandboxModeOff'))}
-        {props.allowReadonly ? modeBtn('readonly', tr('botDefaults.sandboxModeReadonly')) : null}
         {modeBtn('oncall', tr('botDefaults.sandboxModeOncall'))}
         {modeBtn('scratch', tr('botDefaults.sandboxModeScratch'))}
       </div>

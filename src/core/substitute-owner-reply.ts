@@ -39,6 +39,7 @@ import {
   type OwnerBotUserDeps,
 } from './owner-bot-user-send.js';
 import { personalSubstituteNativeP2pOwner } from './personal-substitute-config.js';
+import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 
 export class SubstituteOwnerSendError extends Error {
   readonly code: string;
@@ -54,7 +55,7 @@ export class SubstituteOwnerSendError extends Error {
 }
 
 export interface SubstituteOwnerFinalInput {
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'plugins' | 'steward' | 'substituteMode' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'clientAssertion'>;
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'plugins' | 'steward' | 'substituteMode' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'clientAssertion' | 'guestToolPolicy'>;
   global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>;
   sessionId: string;
   chatId: string;
@@ -129,7 +130,7 @@ function assertOwnerSendEnabled(
   input: SubstituteOwnerFinalInput,
   global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>,
 ): void {
-  const personal = global.personalSubstitute;
+  const personal = applyGuestToolPolicyToPersonalSubstitute(global.personalSubstitute, input.bot);
   if (input.phase === 'reminder') {
     const sender = input.ownerPolicy?.personalBridge?.source?.senderOpenId;
     const reminderSec = personal?.progressReminderSec ?? DEFAULT_PROGRESS_REMINDER_SEC;
@@ -183,10 +184,9 @@ function assertOwnerSendEnabled(
     }
     if (input.ownerPolicy.transport === 'platform') {
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
-      if (personal.tieredAccessEnabled || input.global.personalSubstitute?.tieredAccessEnabled) {
+      if (personal.tieredAccessEnabled) {
         const owner = input.ownerPolicy.personalOwner;
-        if (!personal.tieredAccessEnabled || !input.global.personalSubstitute?.tieredAccessEnabled
-            || !owner?.openId || boundOwner(targets) !== owner.openId
+        if (!personal.tieredAccessEnabled || !owner?.openId || boundOwner(targets) !== owner.openId
             || !owner.unionId || targets[0].unionId !== owner.unionId) {
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
         }
@@ -273,6 +273,7 @@ export function personalOwnerDeliveryRequestId(
 
 export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<{ messageId: string; pluginId?: string }> {
   const source = input.ownerPolicy?.personalBridge?.source;
+  const personal = applyGuestToolPolicyToPersonalSubstitute(input.global.personalSubstitute, input.bot);
   const phase = input.phase ?? 'final';
   if (phase !== 'reminder' && source) personalSubstituteReminders.end(input.bot.larkAppId, input.chatId, source.messageId);
   assertOwnerSendEnabled(input, input.global);
@@ -413,8 +414,8 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     try {
       // An outbox reply can outlive the authorization checked on save. Probe
       // the frozen owner, then still require the exact scoped grant below.
-      const checkCapabilities = input.global.personalSubstitute
-        && tieredForScene(input.global.personalSubstitute, source?.chatType ?? 'group') ? async () => {
+      const checkCapabilities = personal
+        && tieredForScene(personal, source?.chatType ?? 'group') ? async () => {
         assertDeliveryCurrent();
         const transport = input.bot.larkTransport;
         const probe = await (input.platform?.probe ?? probeLarkCapabilities)({

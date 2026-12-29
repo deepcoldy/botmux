@@ -308,6 +308,7 @@ import { personalSubstituteRevision } from './core/personal-substitute-revision.
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
 import { DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PROGRESS_REMINDER_SEC, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
 import { supportsGuestLaunch } from './core/guest-governance/capabilities.js';
+import { resolveGuestToolPolicy, type ResolvedGuestToolPolicy } from './core/guest-tool-policy.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -1952,6 +1953,7 @@ interface ResolvedDashboardSettings {
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
       guestLaunchSupported: boolean;
+      guestToolPolicy: ResolvedGuestToolPolicy;
       sandbox: BotConfig['sandbox'];
       ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
@@ -2167,6 +2169,7 @@ function personalSubstituteBotOptions(
   snapshot: SettingsBotSnapshot,
 ): ResolvedDashboardSettings['personalSubstitute']['botOptions'] {
   const { configs, nameOf, onlineByAppId } = snapshot;
+  const personal = readGlobalConfig().personalSubstitute;
   return configs.filter(bot => bot.apiOnly !== true).map(bot => {
     const defaultOwnerTarget = botPersonalSubstituteOwnerTarget(bot, onlineByAppId.get(bot.larkAppId));
     return {
@@ -2177,6 +2180,7 @@ function personalSubstituteBotOptions(
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
       guestLaunchSupported: supportsGuestLaunch(bot),
+      guestToolPolicy: resolveGuestToolPolicy(bot, personal),
       sandbox: bot.sandbox,
       ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
@@ -6701,6 +6705,7 @@ const server = createServer(async (req, res) => {
           revision: record?.revision,
           targetBotAppId,
           ...(rawConfig !== undefined ? { config: rawConfig as PersonalSubstituteGlobalConfig } : {}),
+          ...(record?.confirmAccessExpansion === true ? { confirmAccessExpansion: true } : {}),
         }, deps);
         const knownBotIds = new Set(deps.loadBots().map(bot => bot.larkAppId));
         const reloadBotAppIds = [...new Set([

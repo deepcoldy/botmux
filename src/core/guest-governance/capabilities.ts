@@ -67,15 +67,28 @@ type Switches = {
   enabled?: boolean;
   tieredAccessEnabled?: boolean;
   readOnlyTools?: boolean;
+  effectiveGuestToolPolicy?: 'off' | 'readonly' | 'tiered';
   targetBotAppId?: string | null;
   dmScope?: 'inherit' | 'owner_self_only' | 'allowlist' | 'all_internal_human';
   enableDm?: boolean;
 };
 
+/** Audience expansion is independent of the selected tool mode. Opening every
+ * internal human DM needs consent even when those guests remain read-only. */
+export function widensPersonalSubstituteAudience(before: Switches, after: Switches): boolean {
+  if (after.enabled !== true || after.enableDm === false || after.dmScope !== 'all_internal_human') return false;
+  return before.enabled !== true || before.enableDm === false
+    || before.dmScope !== 'all_internal_human' || before.targetBotAppId !== after.targetBotAppId;
+}
+
 export function loosensGuestAccess(before: Switches, after: Switches): boolean {
   if (after.enabled !== true) return false;
-  const beforeTiered = before.tieredAccessEnabled || (before.enableDm !== false && before.dmScope === 'all_internal_human');
-  const afterTiered = after.tieredAccessEnabled || (after.enableDm !== false && after.dmScope === 'all_internal_human');
+  const beforeTiered = before.effectiveGuestToolPolicy !== undefined
+    ? before.effectiveGuestToolPolicy === 'tiered'
+    : before.tieredAccessEnabled || (before.enableDm !== false && before.dmScope === 'all_internal_human');
+  const afterTiered = after.effectiveGuestToolPolicy !== undefined
+    ? after.effectiveGuestToolPolicy === 'tiered'
+    : after.tieredAccessEnabled || (after.enableDm !== false && after.dmScope === 'all_internal_human');
   if (afterTiered) return !before.enabled || !beforeTiered || before.targetBotAppId !== after.targetBotAppId;
   return after.readOnlyTools === false && (!before.enabled || beforeTiered || before.readOnlyTools !== false);
 }
@@ -84,7 +97,7 @@ export function supportsGuestLaunch(bot: BotConfig) {
   return !(guestProfile(bot.cliId).strategy === 'unsupported' || !bot.model?.trim() || bot.apiOnly || bot.codexInstancePool || bot.existingAppServer
       || bot.remoteRunner || bot.wrapperCli || bot.cliLaunchMode || bot.credentialsSourceDir
       || bot.codexProfile || bot.triggerUserAuth?.enabled || bot.sandboxNetwork === false || bot.sandboxNetworkPolicy
-      || bot.sandbox === 'readonly' || bot.sandbox === 'scratch' || bot.sandbox === 'oncall' || bot.sandbox === true || bot.readIsolation || bot.startupCommands?.length || Object.keys(bot.env ?? {}).length
+      || bot.sandbox === 'scratch' || bot.sandbox === 'oncall' || bot.sandbox === true || bot.readIsolation || bot.startupCommands?.length || Object.keys(bot.env ?? {}).length
       || (bot.backendType && !['hc', 'tmux', 'herdr', 'zellij', 'zmx'].includes(bot.backendType))
       || !['linux', 'darwin'].includes(process.platform));
 }

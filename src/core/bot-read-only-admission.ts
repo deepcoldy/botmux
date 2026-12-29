@@ -15,11 +15,12 @@ export interface BotReadOnlyTurnDecision {
  * system turns all stay on the restricted lane. */
 export function botReadOnlyTurnDecision(input: {
   sandbox: unknown;
+  guestToolPolicy?: unknown;
   strictOwnerOpenId?: string;
   senderOpenId?: string;
   senderType?: string;
 }): BotReadOnlyTurnDecision | undefined {
-  if (input.sandbox !== 'readonly') return undefined;
+  if (input.sandbox !== 'readonly' && input.guestToolPolicy !== 'readonly') return undefined;
   const ownerExempt = input.senderType === 'user'
     && !!input.senderOpenId
     && !!input.strictOwnerOpenId

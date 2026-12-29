@@ -9,6 +9,7 @@ import {
 } from '../src/global-config.js';
 import { migratePersonalSubstitute, type PersonalSubstituteMigrationDeps } from '../src/services/personal-substitute-migration.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+import { resolveGuestToolPolicy } from '../src/core/guest-tool-policy.js';
 
 function bot(larkAppId: string, replyAsOwner: boolean, patch: Record<string, unknown> = {}): any {
   return {
@@ -280,15 +281,30 @@ describe('personal substitute one-click migration', () => {
 });
 
 it('preserves explicit DM options during migration without enabling them for legacy targets', async () => {
-  const migrate = async (config?: PersonalSubstituteGlobalConfig, botPatch: Record<string, unknown> = {}) =>
-    (await migratePersonalSubstitute({ targetBotAppId: 'cli_a', config }, harness([bot('cli_a', true, botPatch)]).deps)).config;
+  const migrate = async (config?: PersonalSubstituteGlobalConfig, botPatch: Record<string, unknown> = {}, confirmAccessExpansion = false) =>
+    (await migratePersonalSubstitute({ targetBotAppId: 'cli_a', config, confirmAccessExpansion }, harness([bot('cli_a', true, botPatch)]).deps)).config;
   const legacy = await migrate();
   expect(legacy.enableDm).toBe(false);
   expect(legacy.dmScope).toBeUndefined();
   expect(legacy.dmReplyMode).toBeUndefined();
   const options = { enabled: true, enableDm: true, chatScope: 'all', dmScope: 'all_internal_human',
     replyMode: 'quote', dmReplyMode: 'thread', chats: [] } as const;
-  await expect(migrate({ ...options, chats: [] })).rejects.toThrow('personalSubstitute_guest_launch_unsupported');
-  expect(await migrate({ ...options, chats: [] }, { model: 'fixture' })).toMatchObject(options);
+  await expect(migrate({ ...options, chats: [] }, {}, true)).rejects.toThrow('personalSubstitute_guest_launch_unsupported');
+  expect(await migrate({ ...options, chats: [] }, { model: 'fixture' }, true)).toMatchObject(options);
   await expect(migrate({ ...options, dmScope: 'owner_self_only', chats: [] })).rejects.toThrow('personalSubstitute_self_chat_required');
+});
+
+it('requires confirmation before migrating legacy readonly replies to an explicit off target', async () => {
+  const target = bot('cli_a', true, { guestToolPolicy: 'off' });
+  target.substituteMode.readOnlyTools = true;
+  const h = harness([target]);
+  await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+    .rejects.toThrow('personalSubstitute_confirm_access_expansion');
+  expect(h.calls).toEqual([]);
+  expect(target.substituteMode.replyAsOwner).toBe(true);
+
+  const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a', confirmAccessExpansion: true }, h.deps);
+  expect(result.config.readOnlyTools).toBe(true);
+  expect(resolveGuestToolPolicy(target, result.config)).toEqual({ mode: 'off', source: 'configured' });
+  expect(h.calls).toEqual(['global', 'clear:cli_a']);
 });

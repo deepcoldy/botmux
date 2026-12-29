@@ -200,6 +200,23 @@ describe('freezeSessionSandboxDecision', () => {
     expect(ds.session.sandbox).toBe(true);
   });
 
+  it.each([
+    { sandbox: true },
+    { sandbox: false, readIsolation: true },
+  ] as const)('freezes exact readonly grants with oncall/readIsolation rather than reviving defaults (%j)', config => {
+    const ds = makeSession();
+    const allOff = { workspaceCode: false, chatHistory: false, larkRead: false, ghRead: false, extensionsRead: false, webRead: false } as const;
+    const extensions = [{ name: 'reader', executable: '/opt/reader', commands: { lookup: ['lookup'] } }];
+    const cfg = botCfg({ ...config, guestToolPolicy: 'readonly', readOnlyTools: allOff, readOnlyExtensions: extensions });
+    freezeSessionSandboxDecision(ds, cfg);
+    expect(ds.session.sandbox).toBe(true);
+    expect(ds.session.guestToolPolicy).toBe('readonly');
+    expect(ds.session.readOnlyTools).toEqual(allOff);
+    expect(ds.session.readOnlyExtensions).toEqual(extensions);
+    expect(ds.session.readOnlyTools).not.toBe(cfg.readOnlyTools);
+    expect(ds.session.readOnlyExtensions).not.toBe(cfg.readOnlyExtensions);
+  });
+
   it('resume session pre-dating the field stays NOT sandboxed', () => {
     const ds = makeSession();
     freezeSessionSandboxDecision(ds, botCfg({ sandbox: true, readIsolation: true }), { resume: true });

@@ -3133,11 +3133,11 @@ function buildNewSession(
       ? structuredClone(intent.inherit!.readOnlyExtensions) : undefined;
     session.substituteTranscriptDelivery = intent.inherit!.substituteTranscriptDelivery;
   } else {
-    const botReadOnly = intent.botReadOnly ?? (bot?.sandbox === 'readonly'
+    const botReadOnly = intent.botReadOnly ?? ((bot?.sandbox === 'readonly' || bot?.guestToolPolicy === 'readonly')
       ? { active: true as const, readOnly: true, lane: 'read-only' as const }
       : undefined);
     freezeBotReadOnlySessionPolicy(session, botReadOnly);
-    if (botReadOnly && bot?.sandbox === 'readonly') {
+    if (botReadOnly && (bot?.sandbox === 'readonly' || bot?.guestToolPolicy === 'readonly')) {
       session.readOnlyTools = effectiveReadOnlyToolOptions(bot.readOnlyTools);
       session.readOnlyExtensions = structuredClone(bot.readOnlyExtensions ?? []);
     }
@@ -5846,7 +5846,7 @@ const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'cliId', 'promptInjection', 'cliLaunchSnapshot', 'cliInstanceBinding', 'cliRuntime', 'cliPathOverride',
   'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'qoderMode', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
-  'sandbox', 'sandboxPaths', 'sandboxHidePaths',
+  'sandbox', 'guestToolPolicy', 'sandboxPaths', 'sandboxHidePaths',
   'readOnlyTools', 'readOnlyExtensions',
   'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',
   'protectedHttpEgressPolicy', 'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
@@ -5863,6 +5863,7 @@ function copyPrincipalLaneRuntimeConfig(source: Session, target: Session): void 
 function principalLaneReadOnlyDecision(source: Session, targetOpenId: string | undefined) {
   return botReadOnlyTurnDecision({
     sandbox: source.sandbox,
+    guestToolPolicy: source.guestToolPolicy,
     strictOwnerOpenId: getStrictOwnerOpenId(source.larkAppId ?? currentAppId!),
     senderOpenId: targetOpenId,
     senderType: 'user',

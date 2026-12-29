@@ -61,6 +61,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['PUT', '/api/bots/cli_a/sandbox-network-policy', '/api/bot-sandbox-network-policy', 'raw'],
   ['PUT', '/api/bots/cli_a/sandbox-paths', '/api/bot-sandbox-paths', 'raw'],
   ['PUT', '/api/bots/cli_a/sandbox', '/api/bot-sandbox', 'raw'],
+  ['PUT', '/api/bots/cli_a/guest-tool-policy', '/api/bot-guest-tool-policy', 'raw'],
   ['PUT', '/api/bots/cli_a/read-isolation', '/api/bot-read-isolation', 'raw'],
   ['PUT', '/api/bots/cli_a/backend-type', '/api/bot-backend-type', 'raw'],
   ['PUT', '/api/bots/cli_a/hc-herdr-tabs', '/api/bot-hc-herdr-tabs', 'raw'],

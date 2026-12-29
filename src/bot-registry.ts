@@ -1,4 +1,5 @@
 import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
+import { normalizeGuestToolPolicy } from './core/guest-tool-policy.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
@@ -2144,6 +2145,9 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * (see resolveSandboxMode).
    */
   sandbox?: boolean | 'readonly' | 'oncall' | 'scratch' | 'off';
+  /** Authoritative visitor tool policy once explicitly configured. Missing keeps
+   * legacy sandbox/personal-substitute semantics; see core/guest-tool-policy.ts. */
+  guestToolPolicy?: import('./core/guest-tool-policy.js').GuestToolPolicy;
   /** Six flat read-only tool categories. Missing/partial objects default each
    * category to true; explicit false values are preserved. Kept when the mode
    * changes so returning to readonly does not erase the administrator's choices. */
@@ -5336,7 +5340,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
     let readOnlyTools: ReadOnlyToolOptions | undefined;
     let readOnlyExtensions: ReadOnlyExtensionConfig[] | undefined;
+    let guestToolPolicy: BotConfig['guestToolPolicy'];
     try {
+      guestToolPolicy = normalizeGuestToolPolicy(entry.guestToolPolicy);
       readOnlyTools = normalizeReadOnlyToolOptions(entry.readOnlyTools);
       readOnlyExtensions = normalizeReadOnlyExtensions(entry.readOnlyExtensions);
     } catch (e) {
@@ -6078,6 +6084,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Wire representation stays backwards compatible: oncall = legacy `true`;
       // readonly/scratch use their explicit strings; off serializes as false.
       sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' || sandboxMode === 'readonly' ? sandboxMode : false,
+      guestToolPolicy,
       readOnlyTools,
       readOnlyExtensions,
       scratchStorage,

@@ -1,6 +1,7 @@
 import { matchesPersonalPeer } from './personal-substitute-reply-plan.js';
 import { boundOwner } from './guest-governance/identity.js';
-import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
+import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
+import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 import { readGlobalConfig } from '../global-config.js';
 import type { PersonalSubstituteTurnEvidence } from '../types.js';
 import { logger } from '../utils/logger.js';
@@ -38,7 +39,9 @@ export function composeEffectiveSubstituteMode(
   larkAppId: string,
   legacy: SubstituteModeConfig | undefined,
   personal: PersonalSubstituteGlobalConfig | undefined,
+  bot?: Pick<BotConfig, 'larkAppId' | 'guestToolPolicy'>,
 ): EffectiveSubstituteMode | undefined {
+  personal = applyGuestToolPolicyToPersonalSubstitute(personal, bot ?? { larkAppId });
   if (!isActivePersonalSubstitute(personal)) return legacy;
   if (personal!.targetBotAppId !== larkAppId) {
     if (legacy?.replyAsOwner === true) {
@@ -83,10 +86,10 @@ export function composeEffectiveSubstituteMode(
 /** Live machine-wide composition. global-config's snapshot/TTL and BotRegistry's
  * existing hot reload remain the only storage authorities. */
 export function resolveEffectiveSubstituteMode(larkAppId: string): EffectiveSubstituteMode | undefined {
-  let legacy: SubstituteModeConfig | undefined;
+  let bot: BotConfig;
   // Callers already run inside the BotRegistry runtime; reuse its live entry.
-  try { legacy = getBot(larkAppId).config.substituteMode; } catch { return undefined; }
-  return composeEffectiveSubstituteMode(larkAppId, legacy, readGlobalConfig().personalSubstitute);
+  try { bot = getBot(larkAppId).config; } catch { return undefined; }
+  return composeEffectiveSubstituteMode(larkAppId, bot.substituteMode, readGlobalConfig().personalSubstitute, bot);
 }
 
 export interface PersonalSubstituteSenderIdentity {

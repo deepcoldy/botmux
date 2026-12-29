@@ -9,10 +9,15 @@ import {
   effectiveReadOnlyToolOptions,
   type ReadOnlyToolOptions,
 } from '../core/read-only-tool-options.js';
-import { getBot } from '../bot-registry.js';
+import { getBot, type BotConfig } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
-import { composeEffectiveSubstituteMode } from '../core/personal-substitute-runtime.js';
-import { tieredForScene } from '../core/personal-substitute-config.js';
+import {
+  guestToolPolicyChangeRequiresConfirmation,
+  resolveGuestToolPolicy,
+  type GuestToolPolicy,
+  type ResolvedGuestToolPolicy,
+} from '../core/guest-tool-policy.js';
+import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
 import { logger } from '../utils/logger.js';
 import {
   findForbiddenReadWritePaths,
@@ -37,6 +42,15 @@ export function getBotSandboxMode(larkAppId: string): SandboxMode {
 export function getBotReadOnlyTools(larkAppId: string): ReadOnlyToolOptions {
   try { return effectiveReadOnlyToolOptions(getBot(larkAppId).config.readOnlyTools); }
   catch { return effectiveReadOnlyToolOptions(undefined); }
+}
+
+export function getBotGuestToolPolicy(larkAppId: string): ResolvedGuestToolPolicy {
+  try {
+    const bot = getBot(larkAppId).config;
+    return resolveGuestToolPolicy(bot, readGlobalConfig().personalSubstitute);
+  } catch {
+    return { mode: 'off', source: 'default' };
+  }
 }
 
 /** Back-compat boolean view (oncall/scratch both count as sandboxed). */
@@ -68,16 +82,7 @@ export async function updateBotSandboxMode(
     ? effectiveReadOnlyToolOptions(readOnlyTools ?? bot.config.readOnlyTools)
     : effectiveReadOnlyToolOptions(bot.config.readOnlyTools);
 
-  const r = await rmwBotEntry<SandboxMode | 'personalSubstitute_tiered_readonly_sandbox_unsupported'>(larkAppId, (entry) => {
-    if (mode === 'readonly') {
-      // Check the freshest personal policy inside the same write lock as the
-      // candidate bots.json entry. Reject before touching either disk or live state.
-      const personal = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
-      const effective = composeEffectiveSubstituteMode(larkAppId, entry.substituteMode, personal)?.personalSubstitute;
-      if (effective && tieredForScene(effective, 'p2p')) {
-        return { write: false, result: 'personalSubstitute_tiered_readonly_sandbox_unsupported' as const };
-      }
-    }
+  const r = await rmwBotEntry<SandboxMode>(larkAppId, (entry) => {
     if (mode === 'off') {
       delete entry.sandbox;
     } else {
@@ -98,7 +103,6 @@ export async function updateBotSandboxMode(
     return { write: true, result: mode };
   });
   if (!r.ok) return { ok: false, reason: r.reason };
-  if (r.result === 'personalSubstitute_tiered_readonly_sandbox_unsupported') return { ok: false, reason: r.result };
 
   const cfg = bot.config;
   if (mode === 'off') delete cfg.sandbox;
@@ -117,6 +121,75 @@ export async function updateBotSandboxMode(
   }
   logger.info(`[sandbox:${larkAppId}] sandbox mode → ${mode}`);
   return { ok: true, sandbox: mode, readOnlyTools: nextReadOnlyTools };
+}
+
+export type BotGuestToolPolicyWriteResult =
+  | { ok: true; policy: ResolvedGuestToolPolicy; sandbox: SandboxMode; readOnlyTools: ReadOnlyToolOptions }
+  | { ok: false; reason: string };
+
+/** Persist the unified visitor policy and, for read-only mode, its six capability
+ * grants. Legacy global booleans are deliberately not deleted: they remain a
+ * lossless downgrade path, while the explicit Bot field takes runtime precedence. */
+export async function updateBotGuestToolPolicy(
+  larkAppId: string,
+  mode: GuestToolPolicy,
+  readOnlyTools?: ReadOnlyToolOptions,
+  confirmAccessExpansion = false,
+): Promise<BotGuestToolPolicyWriteResult> {
+  let bot;
+  try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
+  const nextReadOnlyTools = effectiveReadOnlyToolOptions(readOnlyTools ?? bot.config.readOnlyTools);
+  type MutationResult = ResolvedGuestToolPolicy | string;
+  const r = await rmwBotEntry<MutationResult>(larkAppId, entry => {
+    let personal;
+    try { personal = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute; }
+    catch { return { write: false, result: 'personalSubstitute_config_invalid' }; }
+    // The raw entry wins over a possibly stale registry snapshot. Never log it:
+    // bots.json entries also carry credentials unrelated to this write.
+    const current = { ...bot.config, ...entry, larkAppId } as BotConfig;
+    const before = resolveGuestToolPolicy(current, personal);
+    const replacesFileSandbox = mode === 'readonly'
+      && (current.sandbox === true || current.sandbox === 'oncall' || current.sandbox === 'scratch');
+    if ((guestToolPolicyChangeRequiresConfirmation(before.mode, mode) || replacesFileSandbox) && !confirmAccessExpansion) {
+      return { write: false, result: 'guest_tool_policy_confirm_access_expansion' };
+    }
+    const candidate: BotConfig = {
+      ...current,
+      guestToolPolicy: mode,
+      readOnlyTools: nextReadOnlyTools,
+      sandbox: mode === 'readonly' ? 'readonly' : current.sandbox === 'readonly' ? false : current.sandbox,
+    };
+    if (personal?.enabled === true && personal.targetBotAppId === larkAppId) {
+      const validation = validatePersonalSubstituteTargetBot(candidate, personal);
+      if (!validation.ok) return { write: false, result: validation.error };
+    }
+    entry.guestToolPolicy = mode;
+    if (mode === 'readonly') {
+      entry.sandbox = 'readonly';
+      entry.readOnlyTools = nextReadOnlyTools;
+    } else if (entry.sandbox === 'readonly') {
+      delete entry.sandbox;
+    }
+    return { write: true, result: { mode, source: 'configured' } };
+  });
+  if (!r.ok) return { ok: false, reason: r.reason };
+  if (typeof r.result === 'string') return { ok: false, reason: r.result };
+
+  const cfg = bot.config;
+  cfg.guestToolPolicy = mode;
+  if (mode === 'readonly') {
+    cfg.sandbox = 'readonly';
+    cfg.readOnlyTools = nextReadOnlyTools;
+  } else if (cfg.sandbox === 'readonly') {
+    delete cfg.sandbox;
+  }
+  logger.info(`[guest-policy:${larkAppId}] visitor tool policy → ${mode}`);
+  return {
+    ok: true,
+    policy: r.result,
+    sandbox: getBotSandboxMode(larkAppId),
+    readOnlyTools: effectiveReadOnlyToolOptions(cfg.readOnlyTools),
+  };
 }
 
 /** Back-compat boolean toggle (used by the old dashboard route). */

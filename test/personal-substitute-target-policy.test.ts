@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { validatePersonalSubstituteTargetBot } from '../src/core/personal-substitute-target-policy.js';
-import { loosensGuestAccess, supportsGuestLaunch } from '../src/core/guest-governance/capabilities.js';
+import { loosensGuestAccess, supportsGuestLaunch, widensPersonalSubstituteAudience } from '../src/core/guest-governance/capabilities.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 
@@ -60,12 +60,19 @@ describe('personal substitute target policy', () => {
     }
   });
 
-  it('rejects Bot read-only combined with tiered access without affecting other launch checks', () => {
+  it('runs tiered access in its isolated workflow even when a legacy Bot read-only field remains', () => {
     const combo = bot({ sandbox: 'readonly', model: 'fixture' });
-    expect(validatePersonalSubstituteTargetBot(combo, personal({ tieredAccessEnabled: true })))
-      .toEqual({ ok: false, error: 'personalSubstitute_tiered_readonly_sandbox_unsupported' });
-    expect(supportsGuestLaunch(combo)).toBe(false);
+    expect(validatePersonalSubstituteTargetBot(combo, personal({ tieredAccessEnabled: true }))).toEqual({ ok: true });
+    expect(supportsGuestLaunch(combo)).toBe(true);
     expect(validatePersonalSubstituteTargetBot(combo, personal()).ok).toBe(true);
+  });
+
+  it('lets the explicit Bot policy replace both legacy personal-substitute switches', () => {
+    expect(validatePersonalSubstituteTargetBot(bot({ guestToolPolicy: 'tiered', model: 'fixture' }), personal())).toEqual({ ok: true });
+    expect(validatePersonalSubstituteTargetBot(bot({ guestToolPolicy: 'readonly' }), personal({ tieredAccessEnabled: true }))).toEqual({ ok: true });
+    expect(validatePersonalSubstituteTargetBot(bot({ guestToolPolicy: 'off' }), personal({ tieredAccessEnabled: true }))).toEqual({ ok: true });
+    expect(validatePersonalSubstituteTargetBot(bot({ guestToolPolicy: 'tiered' }), personal()))
+      .toEqual({ ok: false, error: 'personalSubstitute_guest_launch_unsupported' });
   });
 
   it('checks read-only and transcript support independently', () => {
@@ -90,7 +97,7 @@ describe('personal substitute target policy', () => {
     expect(validatePersonalSubstituteTargetBot(bot({ model: 'fixture', env: { ANY: 'x' } }), dmTiered))
       .toEqual({ ok: false, error: 'personalSubstitute_guest_launch_unsupported' });
     expect(validatePersonalSubstituteTargetBot(bot({ model: 'fixture', sandbox: 'readonly' }), dmTiered))
-      .toEqual({ ok: false, error: 'personalSubstitute_tiered_readonly_sandbox_unsupported' });
+      .toEqual({ ok: true });
     expect(validatePersonalSubstituteTargetBot(bot({ model: 'fixture' }),
       { ...dmTiered, targets: [{ openId: 'ou_a' }, { openId: 'ou_b' }] }))
       .toEqual({ ok: false, error: 'personalSubstitute_unique_owner_required' });
@@ -101,5 +108,17 @@ describe('personal substitute target policy', () => {
     expect(loosensGuestAccess(before, { ...before, targetBotAppId: 'cli_other', dmScope: 'all_internal_human' })).toBe(true);
     expect(loosensGuestAccess({ ...before, dmScope: 'all_internal_human' },
       { ...before, dmScope: 'all_internal_human' })).toBe(false);
+    expect(widensPersonalSubstituteAudience(before, { ...before, dmScope: 'all_internal_human' })).toBe(true);
+    expect(widensPersonalSubstituteAudience({ ...before, enabled: false, dmScope: 'all_internal_human' },
+      { ...before, dmScope: 'all_internal_human' })).toBe(true);
+    for (const mode of ['off', 'readonly', 'tiered'] as const) {
+      expect(widensPersonalSubstituteAudience(before, {
+        ...before, dmScope: 'all_internal_human', effectiveGuestToolPolicy: mode,
+      })).toBe(true);
+    }
+    expect(widensPersonalSubstituteAudience({ ...before, dmScope: 'all_internal_human' },
+      { ...before, dmScope: 'all_internal_human' })).toBe(false);
+    expect(widensPersonalSubstituteAudience(before,
+      { ...before, dmScope: 'all_internal_human', enableDm: false })).toBe(false);
   });
 });

@@ -5561,9 +5561,17 @@ function observeAdmittedSubstituteTurn(ds: DaemonSession, turnId: string): void 
 function resolveDaemonBotReadOnly(
   ctx: RoutingContext,
   substituteReadOnly: boolean,
+  trigger?: RoutingContext['substituteTrigger'],
 ): BotReadOnlyTurnDecision | undefined {
+  // Personal turns already have an authenticated owner/guest lane and isolated
+  // admission. A different strict Bot owner must not overwrite that lane.
+  if (trigger?.personalSubstitute || ctx.personalSubstituteSessionLane) return undefined;
+  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
+  if (personal && tieredForScene(personal, trigger?.personalEvidence?.chatType ?? ctx.chatType)) return undefined;
+  const botConfig = getBot(ctx.larkAppId).config;
   const decision = botReadOnlyTurnDecision({
-    sandbox: getBot(ctx.larkAppId).config.sandbox,
+    sandbox: botConfig.sandbox,
+    guestToolPolicy: botConfig.guestToolPolicy,
     strictOwnerOpenId: getStrictOwnerOpenId(ctx.larkAppId),
     senderOpenId: ctx.botReadOnlySender?.openId,
     senderType: ctx.botReadOnlySender?.senderType,
@@ -5580,12 +5588,7 @@ function validateBotReadOnlyAdmission(
   ds: DaemonSession | undefined,
   trigger?: RoutingContext['substituteTrigger'],
 ): string | undefined {
-  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
-  if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
-      && personal && tieredForScene(personal, trigger?.personalEvidence?.chatType ?? ctx.chatType)) {
-    return 'tiered_readonly_sandbox_unsupported';
-  }
-  const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined);
+  const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined, trigger);
   const routed = ctx.botReadOnly;
   if (!current && !routed) return undefined;
   if (!current || !routed || current.lane !== routed.lane || current.readOnly !== routed.readOnly) {
@@ -5853,9 +5856,7 @@ async function rejectSubstituteAdmission(ctx: RoutingContext, reason: string): P
     markIngressAdmitted(ctx);
     return;
   }
-  const reasonDetail = reason === 'tiered_readonly_sandbox_unsupported'
-    ? tr('daemon.substitute_tiered_readonly_sandbox_unsupported', undefined, localeForBot(ctx.larkAppId))
-    : reason;
+  const reasonDetail = reason;
   await replyMessage(ctx.larkAppId, ctx.messageId,
     tr('daemon.substitute_policy_rejected', { reason: reasonDetail }, localeForBot(ctx.larkAppId)), 'text')
     .catch(error => logger.warn(`[substitute] rejection notice failed: ${error instanceof Error ? error.message : String(error)}`));
@@ -33718,12 +33719,6 @@ function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | und
   return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
 }
 async function admitTieredTurn(data: any, ctx: RoutingContext, next: () => Promise<void>): Promise<void> {
-  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
-  if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
-      && personal && tieredForScene(personal, ctx.chatType)) {
-    await rejectSubstituteAdmission(ctx, 'tiered_readonly_sandbox_unsupported');
-    return;
-  }
   const sender = data.sender?.sender_id?.open_id;
   let handled;
   try {

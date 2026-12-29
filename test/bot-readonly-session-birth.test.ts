@@ -58,6 +58,27 @@ describe('Bot readonly session birth persistence', () => {
     });
   });
 
+  it('persists a readonly marker and all-off grants when only guestToolPolicy is configured', () => {
+    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'readonly' });
+    const created = store.createSession('oc_chat', 'om_guest_only', 'scheduled task', 'group', 'thread', { source: 'ordinary-feishu' });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId)!;
+    expect(restored).toMatchObject({
+      readOnlySessionLane: 'read-only', substituteReadOnly: { schemaVersion: 1, external: false, trust: 'internal' },
+      readOnlyTools: ALL_OFF,
+    });
+    expect(frozenReadOnlyWorkerInitFields(restored)).toMatchObject({ readOnlyTools: ALL_OFF });
+  });
+
+  it('does not revive default grants when readonly shares an oncall sandbox', () => {
+    registry.registerBot({ ...botConfig(), sandbox: true, guestToolPolicy: 'readonly' });
+    const created = store.createSession('oc_chat', 'om_guest_oncall', 'member task', 'group', 'thread', { source: 'ordinary-feishu' });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId)!;
+    expect(restored).toMatchObject({ readOnlyTools: ALL_OFF, substituteReadOnly: { schemaVersion: 1 } });
+    expect(frozenReadOnlyWorkerInitFields(restored)).toMatchObject({ readOnlyTools: ALL_OFF });
+  });
+
   it('persists an explicitly proven owner lane without a restricted marker', () => {
     const created = store.createSession('oc_chat', 'om_owner', 'owner task', 'group', 'thread', {
       source: 'ordinary-feishu',

@@ -3385,9 +3385,15 @@ export function resolveRoutingBotReadOnly(
   senderOpenId: string | undefined,
   senderType: string | undefined,
   substituteReadOnly: boolean,
+  personalSubstituteLane = false,
 ) {
+  // Personal evidence has already selected an isolated owner/guest lane. The
+  // strict Bot owner may be a different principal and must not override it.
+  if (personalSubstituteLane) return undefined;
+  const botConfig = getBot(larkAppId).config;
   const decision = botReadOnlyTurnDecision({
-    sandbox: getBot(larkAppId).config.sandbox,
+    sandbox: botConfig.sandbox,
+    guestToolPolicy: botConfig.guestToolPolicy,
     strictOwnerOpenId: getStrictOwnerOpenId(larkAppId),
     senderOpenId,
     senderType,
@@ -11985,6 +11991,7 @@ export function createLarkEventDispatcherRuntime(
         const botDecision = resolveRoutingBotReadOnly(
           larkAppId, senderOpenId, sender?.sender_type,
           lane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+          lane !== undefined,
         );
         if (botDecision) return botReadOnlySessionRoutingAnchor(routing.anchor, botDecision.lane);
         return lane ? personalSubstituteSessionRoutingAnchor(routing.anchor, lane) : routing.anchor;
@@ -13104,6 +13111,7 @@ export function createLarkEventDispatcherRuntime(
       const botReadOnly = resolveRoutingBotReadOnly(
         larkAppId, senderOpenId, sender?.sender_type,
         finalPersonalSubstituteSessionLane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+        finalPersonalSubstituteSessionLane !== undefined,
       );
       const botReadOnlyRuntimeRoutingAnchor = botReadOnly
         ? botReadOnlySessionRoutingAnchor(routing.anchor, botReadOnly.lane)

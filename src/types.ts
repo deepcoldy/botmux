@@ -1994,6 +1994,9 @@ export interface Session {
    * created before/without the field → not sandboxed.
    */
   sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch';
+  /** Visitor policy captured for principal-lane inheritance; admission still
+   * revalidates the live Bot policy before accepting a differently privileged turn. */
+  guestToolPolicy?: import('./core/guest-tool-policy.js').GuestToolPolicy;
   /** Scratch-mode settings frozen alongside `sandbox: "scratch"` at session
    *  creation. mergedHostPath is derivable as
    *  `<dataDir>/sandboxes/<sessionId>/root`, so it is NOT stored. */

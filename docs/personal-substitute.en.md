@@ -50,11 +50,13 @@ Cleanup or online reload failures identify the affected Bots and can be retried.
 
 ## Separate owner and guest access
 
-`personalSubstitute.tieredAccessEnabled` defaults to `false`. Omitting it preserves existing sessions and the `readOnlyTools` preference, except that `all_internal_human` DMs always enforce separate owner and guest access. Enable **Separate owner and guest access** in AI Twin to let colleagues run ordinary queries and ask you to approve sensitive actions.
+`personalSubstitute.tieredAccessEnabled` defaults to `false`. New installations no longer edit this switch on the AI Twin page. Open the target Bot's **Bot settings → Permissions & security → Visitor tool permissions** and choose Off, Read-only tools or Tiered approvals. AI Twin shows only the effective target-Bot policy, CLI capability hints and a deep link.
+
+When the Bot's `guestToolPolicy` is absent, legacy `tieredAccessEnabled: true` (including the legacy `all_internal_human` DM rule) still selects tiered approvals, and a missing/true legacy `readOnlyTools` still selects read-only. Upgrades never reinterpret those restrictions as Off. Saving any mode on the Bot page makes `guestToolPolicy` authoritative while retaining the old fields for downgrade recovery. Selecting Off, moving from read-only to tiered, or enabling an unrestricted substitute target requires explicit confirmation.
 
 1. Choose a standalone local CLI, an explicit model and a trusted working directory. Bind exactly one human owner with an `openId` issued by the selected Bot's app. Display names, forwarded messages, quotes and message text cannot prove identity.
 2. For `transport: "platform"`, supply the same owner's `unionId`. With no inbound override, only groups are supported. The transport requires a bound platform that supports sending as the owner and valid authorization from that owner. The Dashboard checks readiness when saving. Tiered delivery checks identity and authorization again before sending and stops if verification fails.
-3. Open **View guest access by agent** and review the selected CLI's limits. The Dashboard asks for confirmation when enabling tiered access, switching the active Bot under this policy or restoring broader tool access. Cancel to discard the save. Turning off tiered access restores your previous read-only preference.
+3. Review the selected CLI's tiered-access capability and login hints. The Dashboard asks for confirmation when enabling tiered access, switching the active Bot under this policy or restoring broader tool access. Cancel to discard the save. Unique-owner binding, PreToolUse, combined sensitive-read/write approval and delivery-time verification retain their existing semantics.
 
 In a verified internal chat, the bound owner uses a separate owner session. Each question from another verified user starts a fresh guest session. The guard permits recognized ordinary reads and pauses sensitive reads, writes and unclear actions that reach it. After replying with shareable findings, Botmux sends one private approval card to the owner for all pending actions. Questions starting with `/discuss` allow discussion and ordinary reads only, without approval requests.
 
@@ -90,7 +92,7 @@ Modules run with daemon privileges. Administrators should load them only from tr
 - `chatScope` accepts `all` (default), `allowlist`, or `blocklist`. The config reader also accepts `whitelist` as an alias for `allowlist`.
 - Omit `dmScope` or choose `inherit` to follow the group scope. The config reader also accepts `follow_chat_scope`. Choose `allowlist` for a separate DM restriction.
 - With `owner_self_only`, enabling DMs requires a self-chat ID in `chats`. The plugin must verify that the signed-in owner, sender and peer match. Use a complete prefix in self-chat. Mentioning yourself is optional.
-- `all_internal_human` accepts verified self-chat and questions initiated by internal colleagues. It requires plugin intake, platform delivery and an explicit prefix. Outgoing messages to colleagues are ignored. Colleagues use the guest workflow even when tiered access is off for groups. Ordinary read-only queries can be answered directly. Sensitive reads and writes require approval through a card in the owner's Bot DM. A typed `/ok` in a DM cannot approve them.
+- `all_internal_human` accepts verified self-chat and questions initiated by internal colleagues. It requires plugin intake, platform delivery and an explicit prefix. Outgoing messages to colleagues are ignored. Legacy colleague DMs use the guest workflow while the Bot field is absent; an explicit target-Bot mode takes precedence. Ordinary read-only queries can be answered directly. Sensitive reads and writes under tiered access require approval through a card in the owner's Bot DM. A typed `/ok` in a DM cannot approve them.
 - `chats`: IDs used by `allowlist`.
 - `excludedChats`: hard deny-list. It always wins over the allowlist and cannot be overridden by `/substitute on`, a custom resume command, or duty mode.
 - `topicGroups`: include topic groups; default `true`.
@@ -209,12 +211,12 @@ The effective precedence is: **deny-list/authorization/safety → manual pause �
 
 - `customPrompt`: injected only into a personal-substitute trigger turn, for persona, tone, answering principles and refusal boundaries; maximum 4000 characters. Newlines and tabs are allowed for formatting; other control characters are rejected. Dashboard **Customization → Personal substitute trigger turn** renders the saved prompt through the production prompt builder.
 - `ownerSendSignature`: optional owner-reply suffix; blank inherits the steward signature. The existing idempotent append layer is used, and the signature is frozen per exact turn. A signed owner-bridge answer neither re-triggers the substitute nor counts as active owner speech. Successfully delivered bridge message IDs are also retained as bounded persistent evidence, so a later signature change cannot make an old answer trigger again. If that separate evidence write fails, the process keeps an in-memory fence and can also recover the ID read-only from the output-delivery-journal's delivered receipt without resending.
-- `readOnlyTools`: default `true` for the global personal substitute. It reuses the hard read-only constraints, session-frozen admission and output-delivery-journal idempotency. See [Owner-identity replies and read-only tools](./substitute-owner-read-only.en.md) for supported launch combinations. Existing ordinary sessions are never retroactively converted into personal-substitute sessions.
+- `guestToolPolicy`: the target Bot's `off | readonly | tiered` selection is the only new configuration entry. `readonly` reuses the six hard read-only categories, owner exemption, session-frozen admission and output-delivery-journal idempotency. See [Owner-identity replies and read-only tools](./substitute-owner-read-only.en.md) for supported launch combinations. Existing ordinary sessions are never retroactively converted into personal-substitute sessions. Legacy `personalSubstitute.readOnlyTools` is only a compatibility fallback while the Bot field is absent.
 
 ## External chats
 
 - `allowExternal=false` (default): external chats, external contacts, and chats that cannot prove `external === false` stay silent.
-- `allowExternal=true` permits external chats with reduced read-only tools only when tiered access is off. With tiered access enabled, external or unverified chats cannot enter the tiered flow.
+- `allowExternal=true` permits external chats only when the target Bot has not selected tiered approvals, and always uses reduced read-only tools. Even under an explicit Off policy, external or unknown AI Twin turns remain hard read-only. External or unverified chats never enter the tiered flow.
 
 ## Compatibility and live reload
 
