@@ -1,5 +1,14 @@
 import { getBot } from '../bot-registry.js';
 import { addReaction, removeReaction } from '../im/lark/client.js';
+import {
+  extractLarkBusinessCode,
+  isInvalidReactionLarkError,
+  LARK_CODE_APP_SCOPE_MISSING,
+  LARK_CODE_MESSAGE_DELETED,
+  LARK_CODE_MESSAGE_WITHDRAWN,
+  LARK_CODE_REACTION_TYPE_INVALID,
+  LarkInvalidReactionError,
+} from '../im/lark/lark-errors.js';
 import { oncallPrivateIntakeEnabled } from '../services/oncall-group-policy.js';
 import { resolveVcMeetingImTurnOrigin } from '../services/vc-meeting-send-policy.js';
 import { dutyStreamingCardSuppressed } from '../utils/duty-turn.js';
@@ -117,6 +126,151 @@ export async function deletePrivateBotP2pReaction(
   return true;
 }
 
+export type TurnReactionAddStage = 'received' | 'done' | 'btw';
+
+export interface TurnReactionAddFailureContext {
+  larkAppId: string;
+  messageId: string;
+  stage: TurnReactionAddStage;
+  emojiType: string;
+  error: unknown;
+}
+
+export interface TurnReactionAddFailureDiagnosis {
+  level: 'warn' | 'debug';
+  reason: 'invalid_emoji_type' | 'missing_scope' | 'withdrawn_or_deleted' | 'circuit_open' | 'transport_disabled' | 'api_or_network';
+  message: string;
+  larkCode?: number;
+  httpStatus?: number;
+}
+
+function reactionErrorHttpStatus(error: unknown): number | undefined {
+  if (error instanceof LarkInvalidReactionError) return error.httpStatus;
+  if (!error || typeof error !== 'object') return undefined;
+  const record = error as { response?: { status?: unknown }; status?: unknown; httpStatus?: unknown };
+  const status = record.response?.status ?? record.status ?? record.httpStatus;
+  return typeof status === 'number' && Number.isFinite(status) ? status : undefined;
+}
+
+function safeReactionDetail(error: unknown): string {
+  // Never dump Axios config, request headers (Authorization Bearer), or stack.
+  let raw: string | undefined;
+  if (error && typeof error === 'object') {
+    const record = error as {
+      larkMsg?: unknown;
+      response?: { data?: { msg?: unknown; log_id?: unknown } };
+      code?: unknown;
+      message?: unknown;
+    };
+    const larkMsg = typeof record.response?.data?.msg === 'string' && record.response.data.msg.trim()
+      ? record.response.data.msg.trim()
+      : typeof record.larkMsg === 'string' && record.larkMsg.trim()
+        ? record.larkMsg.trim()
+        : undefined;
+    const logId = typeof record.response?.data?.log_id === 'string' && record.response.data.log_id.trim()
+      ? record.response.data.log_id.trim()
+      : undefined;
+    if (larkMsg) {
+      raw = logId ? `${larkMsg} log_id=${logId}` : larkMsg;
+    } else if (typeof record.message === 'string' && record.message.trim()) {
+      raw = typeof record.code === 'string' && record.code && !record.message.includes(record.code)
+        ? `${record.code} ${record.message}`
+        : record.message;
+    }
+  }
+  raw ??= error instanceof Error ? error.message : String(error);
+  return raw
+    .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
+/**
+ * Classify a best-effort IM turn reaction add failure into a single-line triage
+ * message without ever blocking message handling or leaking tokens/message text.
+ *
+ * Normal churn (withdrawn/deleted message) and already-logged global states
+ * (open circuit, apiOnly transport) stay at `debug`; invalid `emoji_type`
+ * (`231001`), missing permission (`99991672`), and unexpected API/network
+ * failures emit an actionable `warn` visible in standard daemon logs.
+ */
+export function diagnoseTurnReactionAddFailure(
+  ctx: TurnReactionAddFailureContext,
+): TurnReactionAddFailureDiagnosis {
+  const safeEmoji = ctx.emojiType.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 128) || '(empty)';
+  const larkCode = extractLarkBusinessCode(ctx.error);
+  const httpStatus = reactionErrorHttpStatus(ctx.error);
+  const httpPart = httpStatus !== undefined ? ` httpStatus=${httpStatus}` : '';
+  const codePart = larkCode !== undefined ? ` code=${larkCode}` : '';
+  const errorName = ctx.error && typeof ctx.error === 'object' ? (ctx.error as { name?: unknown }).name : undefined;
+
+  if (errorName === 'LarkTransportDisabledError') {
+    return {
+      level: 'debug',
+      reason: 'transport_disabled',
+      message: `[reaction] ${ctx.stage} reaction skipped (apiOnly) appId=${ctx.larkAppId} messageId=${ctx.messageId} emojiType=${safeEmoji}`,
+    };
+  }
+  if (errorName === 'LarkCircuitOpenError') {
+    return {
+      level: 'debug',
+      reason: 'circuit_open',
+      message: `[reaction] ${ctx.stage} reaction skipped (circuit open) appId=${ctx.larkAppId} messageId=${ctx.messageId} emojiType=${safeEmoji}`,
+    };
+  }
+  if (
+    errorName === 'MessageWithdrawnError'
+    || larkCode === LARK_CODE_MESSAGE_WITHDRAWN
+    || larkCode === LARK_CODE_MESSAGE_DELETED
+  ) {
+    return {
+      level: 'debug',
+      reason: 'withdrawn_or_deleted',
+      larkCode,
+      httpStatus,
+      message: `[reaction] ${ctx.stage} reaction skipped (message withdrawn/deleted) appId=${ctx.larkAppId} messageId=${ctx.messageId} emojiType=${safeEmoji}${codePart}${httpPart}`,
+    };
+  }
+  if (isInvalidReactionLarkError(ctx.error)) {
+    const configKey = ctx.stage === 'done' ? 'doneReactionEmoji' : 'receivedReactionEmoji';
+    return {
+      level: 'warn',
+      reason: 'invalid_emoji_type',
+      larkCode: LARK_CODE_REACTION_TYPE_INVALID,
+      httpStatus,
+      message: `[reaction] ${ctx.stage} reaction rejected by Feishu (appId=${ctx.larkAppId} messageId=${ctx.messageId} emojiType=${safeEmoji} code=${LARK_CODE_REACTION_TYPE_INVALID}${httpPart}): `
+        + `invalid or wrong-case emoji_type; check ${configKey} in Bot settings or bots.json `
+        + '(Feishu emoji_type is case-sensitive, e.g. THUMBSUP, ThumbsDown, Fire, Hundred, GoGoGo, DONE)',
+    };
+  }
+  if (larkCode === LARK_CODE_APP_SCOPE_MISSING) {
+    return {
+      level: 'warn',
+      reason: 'missing_scope',
+      larkCode,
+      httpStatus,
+      message: `[reaction] ${ctx.stage} reaction denied (appId=${ctx.larkAppId} messageId=${ctx.messageId} emojiType=${safeEmoji} code=${LARK_CODE_APP_SCOPE_MISSING}${httpPart}): `
+        + 'missing Feishu reaction permission (check im:message.reactions:write_only or im:message scope)',
+    };
+  }
+  const detail = safeReactionDetail(ctx.error);
+  return {
+    level: 'warn',
+    reason: 'api_or_network',
+    larkCode,
+    httpStatus,
+    message: `[reaction] ${ctx.stage} reaction failed (appId=${ctx.larkAppId} messageId=${ctx.messageId} emojiType=${safeEmoji}${codePart}${httpPart}): ${detail}`,
+  };
+}
+
+export function logTurnReactionAddFailure(ctx: TurnReactionAddFailureContext): TurnReactionAddFailureDiagnosis {
+  const diagnosis = diagnoseTurnReactionAddFailure(ctx);
+  if (diagnosis.level === 'warn') logger.warn(diagnosis.message);
+  else logger.debug(diagnosis.message);
+  return diagnosis;
+}
+
 export function startTurnReceivedReaction(
   ds: DaemonSession,
   messageId: string,
@@ -133,8 +287,15 @@ export function startTurnReceivedReaction(
     || silentTurnReactionsFor(ds)
     || ds.pendingAckReactions?.some(ack => ack.messageId === messageId)) return undefined;
 
-  return addReaction(ds.larkAppId, messageId, receivedReactionEmojiFor(ds, fallbackEmoji)).catch((error: unknown) => {
-    logger.debug(`[reaction] received add failed for ${messageId}: ${String(error)}`);
+  const emojiType = receivedReactionEmojiFor(ds, fallbackEmoji);
+  return addReaction(ds.larkAppId, messageId, emojiType).catch((error: unknown) => {
+    logTurnReactionAddFailure({
+      larkAppId: ds.larkAppId,
+      messageId,
+      stage: 'received',
+      emojiType,
+      error,
+    });
     return undefined;
   });
 }
