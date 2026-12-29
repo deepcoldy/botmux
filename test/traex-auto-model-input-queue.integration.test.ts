@@ -12,8 +12,11 @@ describe("TraeX auto-model input queue and worker restart real Worker and PTY", 
     ['while busy', 'legacy'], ['while busy', 'off'],
     ['while busy', 'delayed'], ['while busy', 'missing'],
   ] as const)('submits an IM arriving %s after an attribution timeout with %s native status', async (arrival, nativeStatus) => {
+    // Exercise a loaded PTY: receipt later than the old 24 ms test budget,
+    // still inside the adapter's normal submit window. No rollout until release.
+    const receipt = arrival === 'while busy' && nativeStatus === 'normal' ? { submission: 1, ms: 120 } : undefined;
     const f = await fixture(true, false, false, undefined, false, undefined, false, 'delayed-first-rollout',
-      0, 0, false, false, undefined, undefined, undefined, false, false, false, 0, undefined, nativeStatus);
+      0, 0, false, false, undefined, receipt, undefined, false, false, false, 0, undefined, nativeStatus);
     const readyCount = () => f.messages.filter(message => message.type === 'prompt_ready').length;
     const readyBefore = readyCount();
     f.sendInput('first request with delayed rollout', 'om_first');

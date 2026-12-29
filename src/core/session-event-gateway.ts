@@ -37,6 +37,7 @@ const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'erro
 workerEvents.add('steer_progress');
 workerEvents.add('turn_native_anchor');
 workerEvents.add('scheduled_wait_cancelled');
+workerEvents.add('antigravity_oneshot_timers_sync');
 
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */

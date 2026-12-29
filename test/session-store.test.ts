@@ -111,6 +111,7 @@ import {
   findActiveSessionsByRoot,
   findActiveSessionsByWorkingDirStrict,
   findActiveSessionsByChatStrict,
+  findClosedSessionsByChatStrict,
   SessionStoreUnmigratedError,
   repairMissingChatScope,
   loadAllSessionsSnapshot,
@@ -4456,6 +4457,41 @@ describe('findActiveSessionsByChatStrict()', () => {
       if (saved === undefined) delete process.env.BOTS_CONFIG;
       else process.env.BOTS_CONFIG = saved;
     }
+  });
+});
+
+describe('findClosedSessionsByChatStrict()', () => {
+  it('returns only durable closed rows in the target chat across bots', () => {
+    init('app-A');
+    const own = createSession('oc_target', 'om_own', 'Own closed', 'group', 'thread');
+    closeSession(own.sessionId);
+    createSession('oc_target', 'om_active', 'Own active', 'group', 'thread');
+    const otherChat = createSession('oc_other', 'om_other', 'Other chat', 'group', 'thread');
+    closeSession(otherChat.sessionId);
+
+    init('app-B');
+    const peer = createSession('oc_target', 'om_peer', 'Peer closed', 'group', 'thread');
+    closeSession(peer.sessionId);
+    expect(findClosedSessionsByChatStrict('oc_target').map(s => [s.larkAppId, s.sessionId]).sort()).toEqual([
+      ['app-A', own.sessionId], ['app-B', peer.sessionId],
+    ].sort());
+  });
+
+  it('retains the store owner for legacy rows and refuses incomplete enumeration', () => {
+    init('app-A');
+    const own = createSession('oc_target', 'om_legacy', 'Legacy closed', 'group', 'thread');
+    closeSession(own.sessionId);
+    init('app-B');
+    const db = new DatabaseSync(join(tempDir, 'session-stores', 'app-A', 'sessions.db'));
+    try {
+      const { larkAppId: _appId, ...legacy } = own;
+      db.prepare('UPDATE sessions SET row = ? WHERE session_id = ?').run(JSON.stringify(legacy), own.sessionId);
+    } finally { db.close(); }
+    expect(findClosedSessionsByChatStrict('oc_target')).toEqual([
+      expect.objectContaining({ sessionId: own.sessionId, larkAppId: 'app-A', status: 'closed' }),
+    ]);
+    fsControl.failReaddir = true;
+    expect(() => findClosedSessionsByChatStrict('oc_target')).toThrow(/simulated readdir denial/);
   });
 });
 

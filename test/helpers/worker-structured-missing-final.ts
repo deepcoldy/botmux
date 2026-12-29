@@ -92,6 +92,7 @@ export function startScenario(options: { autoAck?: boolean } = {}) {
       ...tmuxEnv, ...env,
       SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, BOTMUX_NO_CLAIM: '1',
       LARK_APP_ID: 'app_doubao', LARK_APP_SECRET: 'test-only',
+      BOTMUX_TEST_DOUBAO_EXPORT_DEADLINE_MS: String(MISSING_FINAL_DEADLINE_MS),
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
@@ -164,6 +165,10 @@ export function startScenario(options: { autoAck?: boolean } = {}) {
   } satisfies DaemonToWorker);
   return { messages, logs, assignment, trajectory, waitUntil, control, clear, finals, notices, sendMessage, ackNotice, dataDir, sessionId, runtime };
 }
+
+/** How long the worker waits for a final that never comes; 60s in production.
+ *  Longer than one failed export attempt (5s grace), so the retry path still runs. */
+const MISSING_FINAL_DEADLINE_MS = 12_000;
 
 export async function startFirstTurn(s: ReturnType<typeof startScenario>) {
   await s.waitUntil(() => s.messages.some(msg => msg.type === 'ready'), 'worker ready');

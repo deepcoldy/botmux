@@ -173,6 +173,8 @@ describe('no test file may use a vitest-only `expect.poll`', () => {
     const offenders: string[] = [];
     for (const file of files) {
       const source = readFileSync(file, 'utf8');
+      // Neither form can exist without the name; parse only files that contain it.
+      if (!source.includes('poll')) continue;
       const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
       const report = (node: import('typescript').Node): void => {
         const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
@@ -263,6 +265,8 @@ describe('no test file may use a bare empty-array each row', () => {
     };
     for (const file of files) {
       const source = readFileSync(file, 'utf8');
+      // A `.each` call cannot exist without the name; parse only files that contain it.
+      if (!/\beach\b/.test(source)) continue;
       const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
       const visit = (node: import('typescript').Node): void => {
         if (ts.isCallExpression(node)
