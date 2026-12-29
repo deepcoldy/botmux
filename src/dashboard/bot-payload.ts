@@ -323,6 +323,18 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     sandboxMode: j?.sandboxMode === 'off' || j?.sandboxMode === 'readonly' || j?.sandboxMode === 'oncall' || j?.sandboxMode === 'scratch'
       ? j.sandboxMode
       : (j?.sandbox === 'scratch' ? 'scratch' : j?.sandbox === 'readonly' ? 'readonly' : j?.sandbox === true || j?.sandbox === 'oncall' ? 'oncall' : 'off'),
+    guestLaunchSupported: j?.guestLaunchSupported === true,
+    guestToolPolicy: typeof j?.guestToolPolicy === 'string'
+      && ['off', 'readonly', 'tiered'].includes(j.guestToolPolicy)
+      ? { mode: j.guestToolPolicy, source: 'configured' }
+      : j?.guestToolPolicy && typeof j.guestToolPolicy === 'object'
+        && ['off', 'readonly', 'tiered'].includes(j.guestToolPolicy.mode)
+        ? {
+            mode: j.guestToolPolicy.mode,
+            source: ['configured', 'legacy-substitute', 'legacy-sandbox', 'default'].includes(j.guestToolPolicy.source)
+              ? j.guestToolPolicy.source : 'default',
+          }
+        : null,
     readOnlyTools: readOnlyToolsForClient(j?.readOnlyTools),
     scratchStorage: j?.scratchStorage === 'disk' || j?.scratchStorage === 'tmpfs' ? j.scratchStorage : null,
     // tmpfs-vs-disk selection exists only on Linux (full-root overlay). On
@@ -578,6 +590,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
  */
 export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPayloadAudience): ReplyFooterPreferences & {
   sandbox: BotConfig['sandbox'];
+  guestToolPolicy: BotConfig['guestToolPolicy'];
   readOnlyTools: ReadOnlyToolOptions | undefined;
   defaultWorkingDirAutoWorktreeNotify: boolean;
   quotaFallbackBot: any;
@@ -635,6 +648,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     // Offline Bot Defaults must not turn a saved readonly mode or its sparse
     // deny choices back into the all-enabled defaults while the daemon is down.
     sandbox: rawEntry?.sandbox,
+    guestToolPolicy: rawEntry?.guestToolPolicy,
     readOnlyTools: rawEntry?.readOnlyTools,
     defaultWorkingDirAutoWorktreeNotify: rawEntry?.defaultWorkingDirAutoWorktreeNotify !== false,
     quotaFallbackBot: rawEntry?.quotaFallbackBot,

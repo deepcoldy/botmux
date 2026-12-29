@@ -13,6 +13,7 @@ import { limitModelOptions } from '../src/core/model-value-pattern.js';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
 import { resolveEffectiveFeedbackPolicy, type FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
 import { claudeConfigIdentity } from '../src/adapters/cli/claude-model-catalog.js';
+import { botConfigSandboxMode } from '../src/adapters/cli/sandbox-mode.js';
 
 vi.mock('../src/services/codex-service-tier-catalog.js', () => ({
   validateCodexServiceTier: vi.fn(async () => ({ ok: true })),
@@ -3092,7 +3093,7 @@ describe('bot-config store', () => {
     expect(readConfig().sandbox).toBe('scratch');
   });
 
-  it('rejects enabling Bot read-only after tiered access without mutating disk or live config', async () => {
+  it('allows legacy Bot read-only and tiered access to coexist without changing the effective tiered policy', async () => {
     const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
     process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
     writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ personalSubstitute: {
@@ -3101,18 +3102,17 @@ describe('bot-config store', () => {
     try {
       const { registry } = await loaded({ larkAppId: 'cli_target', model: 'fixture' });
       const sandboxStore = await import('../src/services/sandbox-store.js');
-      const before = readFileSync(configPath, 'utf8');
-      const result = await sandboxStore.updateBotSandboxMode('cli_target', 'readonly');
-      expect(result).toEqual({ ok: false, reason: 'personalSubstitute_tiered_readonly_sandbox_unsupported' });
-      expect(readFileSync(configPath, 'utf8')).toBe(before);
-      expect(registry.getBot('cli_target').config.sandbox).not.toBe('readonly');
+      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'readonly')).toMatchObject({ ok: true, sandbox: 'readonly' });
+      expect(readConfig().sandbox).toBe('readonly');
+      expect(registry.getBot('cli_target').config.sandbox).toBe('readonly');
+      expect(sandboxStore.getBotGuestToolPolicy('cli_target')).toEqual({ mode: 'tiered', source: 'legacy-substitute' });
     } finally {
       if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
       else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
     }
   });
 
-  it('rejects Bot read-only after DM-only tiered access without changing disk or live config', async () => {
+  it('keeps DM-only tiered access effective when a legacy Bot read-only field is present', async () => {
     const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
     process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
     const personalSubstitute = {
@@ -3123,24 +3123,17 @@ describe('bot-config store', () => {
     try {
       const { registry } = await loaded({ larkAppId: 'cli_target', model: 'fixture' });
       const sandboxStore = await import('../src/services/sandbox-store.js');
-      const before = readFileSync(configPath, 'utf8');
-      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'readonly'))
-        .toEqual({ ok: false, reason: 'personalSubstitute_tiered_readonly_sandbox_unsupported' });
-      expect(readFileSync(configPath, 'utf8')).toBe(before);
-      expect(registry.getBot('cli_target').config.sandbox).not.toBe('readonly');
-
-      writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({
-        personalSubstitute: { ...personalSubstitute, enableDm: false },
-      }));
       expect(await sandboxStore.updateBotSandboxMode('cli_target', 'readonly')).toMatchObject({ ok: true, sandbox: 'readonly' });
       expect(readConfig().sandbox).toBe('readonly');
+      expect(registry.getBot('cli_target').config.sandbox).toBe('readonly');
+      expect(sandboxStore.getBotGuestToolPolicy('cli_target')).toEqual({ mode: 'tiered', source: 'legacy-substitute' });
     } finally {
       if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
       else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
     }
   });
 
-  it('allows leaving Bot read-only while tiered access remains enabled', async () => {
+  it('requires consent before removing the legacy sandbox floor while substitute policy remains', async () => {
     const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
     process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
     writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ personalSubstitute: {
@@ -3149,12 +3142,187 @@ describe('bot-config store', () => {
     try {
       await loaded({ larkAppId: 'cli_target', model: 'fixture', sandbox: 'readonly' });
       const sandboxStore = await import('../src/services/sandbox-store.js');
-      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'off')).toMatchObject({ ok: true, sandbox: 'off' });
+      const before = readFileSync(configPath, 'utf8');
+      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'off'))
+        .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'off', undefined, undefined, true))
+        .toMatchObject({ ok: true, sandbox: 'off' });
       expect(readConfig().sandbox).toBeUndefined();
     } finally {
       if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
       else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
     }
+  });
+
+  it('requires fresh consent before an old default-on read-only AI Twin becomes unrestricted', async () => {
+    const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ personalSubstitute: {
+      enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }], readOnlyTools: true,
+    } }));
+    try {
+      const { registry } = await loaded({ larkAppId: 'cli_target', model: 'fixture' });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      const before = readFileSync(configPath, 'utf8');
+      const globalBefore = readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, 'utf8');
+      expect(await sandboxStore.updateBotGuestToolPolicy('cli_target', 'off'))
+        .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(registry.getBot('cli_target').config.guestToolPolicy).toBeUndefined();
+
+      expect(await sandboxStore.updateBotGuestToolPolicy('cli_target', 'off', undefined, true))
+        .toMatchObject({ ok: true, policy: { mode: 'off', source: 'configured' } });
+      expect(readConfig().guestToolPolicy).toBe('off');
+      expect(registry.getBot('cli_target').config.guestToolPolicy).toBe('off');
+      expect(readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, 'utf8')).toBe(globalBefore);
+    } finally {
+      if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
+    }
+  });
+
+  it('requires consent for readonly → tiered and retires only the paired legacy sandbox field', async () => {
+    const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ personalSubstitute: {
+      enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }], readOnlyTools: true,
+    } }));
+    try {
+      const { registry } = await loaded({
+        larkAppId: 'cli_target', model: 'fixture', sandbox: 'readonly', guestToolPolicy: 'readonly',
+        readOnlyTools: { webRead: false },
+      });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      const before = readFileSync(configPath, 'utf8');
+      expect(await sandboxStore.updateBotGuestToolPolicy('cli_target', 'tiered'))
+        .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+      expect(await sandboxStore.updateBotGuestToolPolicy('cli_target', 'tiered', undefined, true))
+        .toMatchObject({ ok: true, policy: { mode: 'tiered' }, sandbox: 'off' });
+      expect(readConfig()).toMatchObject({ guestToolPolicy: 'tiered', readOnlyTools: { webRead: false } });
+      expect(readConfig().sandbox).toBeUndefined();
+      expect(registry.getBot('cli_target').config.guestToolPolicy).toBe('tiered');
+      expect(registry.getBot('cli_target').config.sandbox).toBeUndefined();
+      expect(JSON.parse(readFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, 'utf8')).personalSubstitute.readOnlyTools).toBe(true);
+    } finally {
+      if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
+    }
+  });
+
+  it('does not silently replace an allowlist/scratch file sandbox when selecting readonly', async () => {
+    for (const sandbox of [true, 'scratch'] as const) {
+      const { registry } = await loaded({ sandbox });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      const before = readFileSync(configPath, 'utf8');
+      expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly'))
+        .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(registry.getBot('app_default').config.guestToolPolicy).toBeUndefined();
+      expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly', undefined, true))
+        .toMatchObject({ ok: true, sandbox: 'readonly' });
+      expect(readConfig()).toMatchObject({ sandbox: 'readonly', guestToolPolicy: 'readonly' });
+    }
+  });
+
+  it('uses the raw write-lock row when a stale registry still contains deleted policy fields', async () => {
+    const { registry } = await loaded({ guestToolPolicy: 'off', sandbox: 'scratch' });
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+    const diskEntry = readConfig();
+    delete diskEntry.guestToolPolicy;
+    diskEntry.sandbox = 'readonly';
+    writeFileSync(configPath, JSON.stringify([diskEntry], null, 2));
+    const before = readFileSync(configPath, 'utf8');
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'off'))
+      .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'off', undefined, true))
+      .toMatchObject({ ok: true, policy: { mode: 'off', source: 'configured' } });
+    expect(readConfig()).toMatchObject({ guestToolPolicy: 'off' });
+    expect(readConfig().sandbox).toBeUndefined();
+    expect(registry.getBot('app_default').config.sandbox).toBeUndefined();
+  });
+
+  it('uses the write-lock disk grants instead of stale registry grants', async () => {
+    const allOff = { workspaceCode: false, chatHistory: false, larkRead: false,
+      ghRead: false, extensionsRead: false, webRead: false } as const;
+    const allOn = { workspaceCode: true, chatHistory: true, larkRead: true,
+      ghRead: true, extensionsRead: true, webRead: true } as const;
+    const { registry } = await loaded({ guestToolPolicy: 'readonly', sandbox: 'readonly', readOnlyTools: allOff });
+    registry.getBot('app_default').config.readOnlyTools = { ...allOn };
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly'))
+      .toMatchObject({ ok: true, readOnlyTools: allOff });
+    expect(readConfig().readOnlyTools).toEqual(allOff);
+    expect(registry.getBot('app_default').config.readOnlyTools).toEqual(allOff);
+  });
+
+  it('requires confirmation when readonly replaces effective readIsolation/oncall mode', async () => {
+    const { registry } = await loaded({ readIsolation: true });
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+    const before = readFileSync(configPath, 'utf8');
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly'))
+      .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+    expect(registry.getBot('app_default').config.guestToolPolicy).toBeUndefined();
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly', undefined, true))
+      .toMatchObject({ ok: true, sandbox: 'readonly' });
+    expect(readConfig()).toMatchObject({ sandbox: 'readonly', guestToolPolicy: 'readonly' });
+    expect(readConfig()).not.toHaveProperty('readIsolation');
+    expect(botConfigSandboxMode(registry.getBot('app_default').config)).toBe('readonly');
+  });
+
+  it('requires confirmation when explicit tiered migrates DM-only legacy access to groups', async () => {
+    const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ personalSubstitute: {
+      enabled: true, tieredAccessEnabled: false, dmScope: 'all_internal_human', enableDm: true,
+      targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+    } }));
+    try {
+      await loaded({ larkAppId: 'cli_target', model: 'fixture' });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      const before = readFileSync(configPath, 'utf8');
+      expect(await sandboxStore.updateBotGuestToolPolicy('cli_target', 'tiered'))
+        .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(await sandboxStore.updateBotGuestToolPolicy('cli_target', 'tiered', undefined, true))
+        .toMatchObject({ ok: true, policy: { mode: 'tiered', source: 'configured' } });
+    } finally {
+      if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
+    }
+  });
+
+  it('requires consent before the legacy sandbox endpoint removes its read-only floor', async () => {
+    await loaded({ sandbox: 'readonly' });
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+    const before = readFileSync(configPath, 'utf8');
+
+    expect(await sandboxStore.updateBotSandboxMode('app_default', 'off'))
+      .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+    expect(await sandboxStore.updateBotSandboxMode(
+      'app_default', 'oncall', undefined, undefined, true,
+    )).toMatchObject({ ok: true, sandbox: 'oncall' });
+    expect(readConfig().sandbox).toBe('oncall');
+  });
+
+  it('requires consent when removing an OS readonly sandbox despite explicit off policy', async () => {
+    await loaded({ sandbox: 'readonly', guestToolPolicy: 'off' });
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+    expect(await sandboxStore.updateBotSandboxMode('app_default', 'off'))
+      .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+    expect(await sandboxStore.updateBotSandboxMode('app_default', 'off', undefined, undefined, true))
+      .toMatchObject({ ok: true, sandbox: 'off' });
   });
 
   it('invariant backstop: updateBotSandboxMode rejects switching a cursor+transcript bot to scratch (rmwBotEntry path, no replyDelivery write)', async () => {

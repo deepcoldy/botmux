@@ -14,6 +14,9 @@ import {
 } from '../core/personal-substitute-config.js';
 import { checkPersonalSubstituteRevision } from '../core/personal-substitute-revision.js';
 import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
+import { isActivePersonalSubstitute } from '../core/personal-substitute-runtime.js';
+import { guestToolPolicyChangeRequiresConfirmation, resolveGuestToolPolicy, type GuestToolPolicy } from '../core/guest-tool-policy.js';
+import { widensPersonalSubstituteAudience } from '../core/guest-governance/capabilities.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
 
@@ -99,7 +102,7 @@ export function defaultPersonalSubstituteMigrationDeps(): PersonalSubstituteMigr
 /** Global authority is committed BEFORE any legacy cleanup. A crash or failed
  * cleanup therefore leaves duplicate suppression active and is safe to retry. */
 export async function migratePersonalSubstitute(
-  input: { targetBotAppId: string; revision?: unknown; config?: PersonalSubstituteGlobalConfig },
+  input: { targetBotAppId: string; revision?: unknown; config?: PersonalSubstituteGlobalConfig; confirmAccessExpansion?: boolean },
   deps: PersonalSubstituteMigrationDeps = defaultPersonalSubstituteMigrationDeps(),
 ): Promise<PersonalSubstituteMigrationResult> {
   const bots = deps.loadBots();
@@ -115,7 +118,7 @@ export async function migratePersonalSubstitute(
   // An active current block belongs to a retry/continuation. A missing or
   // disabled placeholder must not defeat the selected Bot's legacy policy on a
   // first one-click migration.
-  const candidate = input.config ?? (current?.enabled === true ? current : legacyToGlobal(target));
+  const candidate = input.config ?? (isActivePersonalSubstitute(current) ? current! : legacyToGlobal(target));
   const normalized = normalizePersonalSubstituteConfig({
     // A migration retry from an older form must not reset the selected Bot's format.
     ...(current?.targetBotAppId === target.larkAppId && current.replyFormat ? { replyFormat: current.replyFormat } : {}),
@@ -126,6 +129,33 @@ export async function migratePersonalSubstitute(
       ? { targets: structuredClone(target.substituteMode?.targets ?? []) } : {}),
   }, { strict: true })!;
   if (missingSelfChat(normalized)) throw new Error('personalSubstitute_self_chat_required');
+
+  // Compare the actual pre-migration owner-reply policy with the post-migration
+  // Bot projection. Copying readOnlyTools=true must not make an explicit Bot off
+  // look like a harmless migration when it really removes the old restriction.
+  const currentAuthorityActive = isActivePersonalSubstitute(current);
+  const currentTargets = current?.targets !== undefined ? current.targets : target.substituteMode?.targets;
+  const currentActive = currentAuthorityActive && (currentTargets?.length ?? 0) > 0;
+  // Once the global authority owns this Bot, legacy owner replies are suppressed
+  // even when its targets are empty. That suppressed state is not "beforeActive".
+  const legacyActive = !currentAuthorityActive && target.substituteMode?.replyAsOwner === true;
+  const beforeActive = currentActive || legacyActive;
+  const beforeMode: GuestToolPolicy = currentActive
+    ? resolveGuestToolPolicy(target, current!).mode
+    : target.substituteMode?.readOnlyTools === true ? 'readonly' : 'off';
+  const afterMode = resolveGuestToolPolicy(target, normalized).mode;
+  const toolExpansion = afterMode === 'readonly' ? false
+    : !beforeActive || guestToolPolicyChangeRequiresConfirmation(beforeMode, afterMode);
+  const beforeAudience: PersonalSubstituteGlobalConfig = currentActive && current ? current : {
+    enabled: legacyActive,
+    targetBotAppId: target.larkAppId,
+    enableDm: false,
+    dmScope: 'inherit',
+  };
+  if ((toolExpansion || widensPersonalSubstituteAudience(beforeAudience, normalized))
+      && input.confirmAccessExpansion !== true) {
+    throw new Error('personalSubstitute_confirm_access_expansion');
+  }
   const validation = validatePersonalSubstituteTargetBot(target, normalized);
   if (!validation.ok) throw new Error(validation.error);
   if (deps.validatePlatform && normalized.transport === 'platform') {

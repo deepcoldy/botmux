@@ -14,6 +14,7 @@ import {
 import {
   isActivePersonalSubstitute,
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerSender,
   matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
   personalSubstituteTargetMatchesSender,
@@ -25,7 +26,9 @@ import {
 } from './personal-substitute-runtime.js';
 import {
   effectivePersonalSubstituteSceneTriggerPrefixes,
+  personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
+  personalSubstituteNativeP2pOwnerTransport,
   personalSubstituteTransport,
   tieredForScene,
   personalSubstituteScopeRejection,
@@ -152,6 +155,7 @@ function sanitizeInboundSenderForMode(
 function isVerifiedOwnerSender(
   mode: EffectivePersonalSubstituteMode,
   sender: ImUserBridgeInboundSender,
+  nativeP2p = false,
 ): boolean {
   if (sender.senderType !== undefined && sender.senderType !== 'user') return false;
   const normalized = normalizeIdentity(sender);
@@ -161,7 +165,9 @@ function isVerifiedOwnerSender(
     senderType: sender.senderType,
     isSelf: sender.isSelf === true,
   };
-  return isPersonalSubstituteOwnerSender(mode, sanitized);
+  return nativeP2p
+    ? isPersonalSubstituteNativeOwnerSender(mode, sanitized)
+    : isPersonalSubstituteOwnerSender(mode, sanitized);
 }
 
 function isVerifiedTargetMention(
@@ -564,7 +570,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
   let handedOff = false;
 
   try {
-    const ownerSender = isVerifiedOwnerSender(mode, message.sender);
+    const ownerSender = isVerifiedOwnerSender(mode, message.sender, input.nativeP2p === true);
     const directBotMention = message.chatType === 'group' && deps.isDirectBotMention?.(message) === true;
     // A simultaneous verified target remains an explicit hand-off even when the
     // Bot is named first. Without a direct Bot mention, retain the stricter
@@ -590,8 +596,10 @@ export function admitPersonalSubstituteInboundMessage(input: {
       },
       hasAttachments: message.hasAttachments,
     });
-    // A rejected self DM is neither owner presence nor a pause/resume command.
-    if (!gate.ok && message.chatType === 'p2p' && (message.ownerSelfChat
+    // Generic self-chat rejection is not owner presence. Native direct P2P is
+    // different: an authenticated owner message to a colleague still opens the
+    // presence window even when its missing prefix prevents execution.
+    if (!gate.ok && input.nativeP2p !== true && message.chatType === 'p2p' && (message.ownerSelfChat
         || (ownerSender && mode.personalSubstitute.transport === 'platform'))) {
       return { ok: false, reason: gate.reason, gate };
     }
@@ -801,15 +809,14 @@ export function createPersonalSubstituteInboundDelivery(
     if (!mode?.personalSubstitute) return;
     if (nativeP2p) {
       if (message.chatType !== 'p2p' || message.chatMode !== 'direct'
-          || mode.personalSubstitute.nativeP2pEnabled !== true || mode.personalSubstitute.enableDm === false
+          || !personalSubstituteNativeP2pActive(mode.personalSubstitute)
           || !personalSubstituteNativeP2pOwner({ targets: mode.targets })) return;
     } else if (personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) !== 'plugin') return;
-    // Native P2P owns the DM lane when enabled. The generic bridge poller also
+    // Native P2P owns the DM lane when active. The generic bridge poller also
     // reports direct messages; letting it claim first would send through the
-    // plugin identity/transport instead of the user-token native channel.
+    // plugin identity/transport instead of the selected native owner channel.
     if (!nativeP2p && message.chatType === 'p2p'
-        && mode.personalSubstitute.nativeP2pEnabled === true
-        && mode.personalSubstitute.enableDm !== false) {
+        && personalSubstituteNativeP2pActive(mode.personalSubstitute)) {
       return;
     }
     const target = nativeP2p
@@ -892,7 +899,7 @@ export function createPersonalSubstituteInboundDelivery(
           effectivePersonalSubstituteSceneTriggerPrefixes(mode.personalSubstitute, message.chatType))?.text
         && message.isExternal === false && !message.forwarded && !message.hasAttachments
         && message.sender.senderType === 'user'
-        && (message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
+        && (nativeP2p || message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
       const reactionPluginId = prefixedRequest ? context?.pluginId : undefined;
       // Keep the full event through every daemon routing/classification pass.
       // Only the post-classification execution payload is capped by the daemon.
@@ -951,8 +958,11 @@ export function createPersonalSubstituteInboundDelivery(
         },
         ownerPolicy: {
           personal: true,
-          transport: nativeP2p ? 'private-bot' : mode.personalSubstitute.transport ?? 'plugin',
-          ...(prefixedRequest && mode.personalSubstitute.replyFormat ? { replyFormat: mode.personalSubstitute.replyFormat } : {}),
+          transport: nativeP2p
+            ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
+            : mode.personalSubstitute.transport ?? 'plugin',
+          ...((prefixedRequest || nativeP2p) && mode.personalSubstitute.replyFormat
+            ? { replyFormat: mode.personalSubstitute.replyFormat } : {}),
           personalOwner: {
             ...(targetOpenId ? { openId: targetOpenId } : {}),
             ...(targetUnionId ? { unionId: targetUnionId } : {}),

@@ -6,6 +6,8 @@ import { cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isCode
 import type { QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 
 export interface ModelPin {
+  /** A removed local gateway must not leak its model ID into a normal launch. */
+  codexAlternate?: true;
   model: string;
   effort?: CodexReasoningEffort;
   source: 'topic-header' | 'command' | 'card';

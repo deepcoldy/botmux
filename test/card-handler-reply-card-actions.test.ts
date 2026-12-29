@@ -2489,3 +2489,32 @@ describe('model pin explicit entry semantics', () => {
   });
 
 });
+
+it.each([true, false])('allows operator selection of an extra Codex model (dormant=%s)', async dormant => {
+  enableMenu('codex');
+  const bot = getBot(LARK_APP_ID);
+  const model = 'extra/model';
+  Object.assign(bot.config, {
+    larkAppId: LARK_APP_ID, codexRpcInput: false, customModelsOnly: true, customModels: ['base/example'],
+    codexModelRoute: { model, provider: 'primary', port: 9123, defaultChats: [], defaultTasks: [], excludeChats: [], excludeKeywords: [] },
+  });
+  bot.resolvedAllowedUsers = [OWNER];
+  const ds = makeDs({
+    chatType: 'group', ...(dormant ? { worker: null } : {}),
+    sessionOverrides: { suspendedColdResume: dormant, cliId: 'codex', chatType: 'group', creationSource: 'ordinary-feishu' },
+  });
+  const deps = depsWith(ds);
+  const action = pickData(model, undefined, 'session_model_pick');
+  const result = await handleCardAction(action, deps, LARK_APP_ID);
+  expect(result.toast.type).toBe('success');
+  expect(ds.session.modelPin).toMatchObject({ model, setBy: OWNER, source: 'card' });
+  expect(requestSessionRestartMock).toHaveBeenCalledTimes(dormant ? 0 : 1);
+  writeSessionModelPinMock.mockClear();
+  ds.session.title = 'restricted';
+  bot.config.codexModelRoute!.excludeKeywords = ['restricted'];
+  await handleCardAction(action, deps, LARK_APP_ID);
+  expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+  vi.mocked(canOperate).mockReturnValue(false);
+  await handleCardAction(pickData('base/example'), deps, LARK_APP_ID);
+  expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+});

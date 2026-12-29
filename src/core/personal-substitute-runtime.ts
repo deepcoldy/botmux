@@ -1,6 +1,7 @@
 import { matchesPersonalPeer } from './personal-substitute-reply-plan.js';
 import { boundOwner } from './guest-governance/identity.js';
-import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
+import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
+import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 import { readGlobalConfig } from '../global-config.js';
 import type { PersonalSubstituteTurnEvidence } from '../types.js';
 import { logger } from '../utils/logger.js';
@@ -38,8 +39,15 @@ export function composeEffectiveSubstituteMode(
   larkAppId: string,
   legacy: SubstituteModeConfig | undefined,
   personal: PersonalSubstituteGlobalConfig | undefined,
+  bot?: Pick<BotConfig, 'larkAppId' | 'guestToolPolicy'>,
 ): EffectiveSubstituteMode | undefined {
-  if (!isActivePersonalSubstitute(personal)) return legacy;
+  personal = applyGuestToolPolicyToPersonalSubstitute(personal, bot ?? { larkAppId });
+  if (!isActivePersonalSubstitute(personal)) {
+    if (legacy && bot?.guestToolPolicy !== undefined) {
+      return { ...legacy, readOnlyTools: bot.guestToolPolicy !== 'off' };
+    }
+    return legacy;
+  }
   if (personal!.targetBotAppId !== larkAppId) {
     if (legacy?.replyAsOwner === true) {
       if (!warnedLegacyOwnerBots.has(larkAppId)) {
@@ -83,10 +91,10 @@ export function composeEffectiveSubstituteMode(
 /** Live machine-wide composition. global-config's snapshot/TTL and BotRegistry's
  * existing hot reload remain the only storage authorities. */
 export function resolveEffectiveSubstituteMode(larkAppId: string): EffectiveSubstituteMode | undefined {
-  let legacy: SubstituteModeConfig | undefined;
+  let bot: BotConfig;
   // Callers already run inside the BotRegistry runtime; reuse its live entry.
-  try { legacy = getBot(larkAppId).config.substituteMode; } catch { return undefined; }
-  return composeEffectiveSubstituteMode(larkAppId, legacy, readGlobalConfig().personalSubstitute);
+  try { bot = getBot(larkAppId).config; } catch { return undefined; }
+  return composeEffectiveSubstituteMode(larkAppId, bot.substituteMode, readGlobalConfig().personalSubstitute, bot);
 }
 
 export interface PersonalSubstituteSenderIdentity {
@@ -130,6 +138,17 @@ export function isPersonalSubstituteOwnerSender(
     return sender.senderType === 'user' && !!sender.openId && sender.openId === boundOwner(mode.targets);
   }
   return sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender));
+}
+
+/** Native REST evidence is authenticated against every configured owner ID.
+ * Unlike the plugin/platform owner lane, it does not require an open_id when a
+ * union_id/user_id match or the poller's contradiction-sanitized isSelf exists. */
+export function isPersonalSubstituteNativeOwnerSender(
+  mode: EffectiveSubstituteMode | undefined,
+  sender: PersonalSubstituteSenderIdentity,
+): boolean {
+  return !!mode?.personalSubstitute && sender.senderType === 'user'
+    && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
 }
 
 function escapeSignatureRegExp(value: string): string {
@@ -374,6 +393,7 @@ export function evaluatePersonalSubstituteGate(
   // plugin peer metadata; scope, sender, prefix, pause and trust checks still run.
   const nativeDirectP2p = input.chatType === 'p2p'
     && input.bridge?.nativeP2p === true && input.bridge.chatMode === 'direct';
+  const nativeOwnerDm = nativeDirectP2p && isPersonalSubstituteNativeOwnerSender(mode, sender);
   const ownerDm = input.chatType === 'p2p' && !nativeDirectP2p
     && config.transport === 'platform' && (ownerSender || sender.isSelf);
   const peer = input.bridge?.p2pPeer;
@@ -414,7 +434,10 @@ export function evaluatePersonalSubstituteGate(
   // while at least one trigger prefix is configured.
   const effectivePrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(config, input.chatType);
   const configuredPrefix = ownerPrefix ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
-  if ((selfChat || humanDm) && !configuredPrefix?.text) return denied('prefix_required');
+  // Native polling can observe the owner's ordinary messages to colleagues.
+  // Those messages always require explicit intent, even when guest DMs may omit
+  // a prefix or the owner is otherwise trusted/in duty mode.
+  if ((selfChat || humanDm || nativeOwnerDm) && !configuredPrefix?.text) return denied('prefix_required');
   if (input.chatType === 'group' && input.bridge && usesAllInternalGroups(config)) {
     // Unlisted groups require positive internal evidence and an authored
     // question even during duty hours or for otherwise trusted senders.

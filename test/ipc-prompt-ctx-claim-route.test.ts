@@ -276,6 +276,37 @@ describe('POST /api/sessions/:sessionId/prompt-ctx/claim', () => {
     expect(workerSend).not.toHaveBeenCalled();
   });
 
+  it('pairs opposite Codex hooks only for the same worker, native turn and input', async () => {
+    const send = vi.fn();
+    const bind = () => vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      session: { sessionId: 's-codex', status: 'active', cliId: 'codex' },
+      managedTurnOrigin: { capability: CAP, turnId: 'turn-1' },
+      worker: { send, connected: true, killed: false },
+    } as any);
+    bind();
+    const id = '01912027-1111-7777-8888-000000000001:01912027-1111-7777-8888-000000000002';
+    const submit = async (extra: boolean, changes = {}) => {
+      const reply = await postClaim('s-codex', { ...VALID_BODY, codexSubmissionId: id, codexExtraCopy: extra, ...changes });
+      return reply.json();
+    };
+    send.mockImplementationOnce(() => { throw new Error('worker gone'); });
+    expect(await submit(false)).not.toHaveProperty('submissionReported');
+    expect(await submit(true)).toHaveProperty('submissionReported', true);
+    expect(await submit(false)).toHaveProperty('submissionReported', true);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(claimMock).toHaveBeenCalledTimes(3);
+    await submit(true);
+    await submit(true); // The same source alone is not proof of a duplicate.
+    await submit(false, { fingerprint: 'b'.repeat(64) });
+    await submit(false, { codexSubmissionId: id.slice(0, -1) + '3' });
+    bind(); // A replacement worker has no submission receipt.
+    await submit(false);
+    expect(send).toHaveBeenCalledTimes(7);
+    await submit(true, { codexSubmissionId: '' });
+    await submit(false, { codexSubmissionId: '' });
+    expect(send).toHaveBeenCalledTimes(9);
+  });
+
   it('does not call a submission reported that no worker heard of', async () => {
     for (const worker of [
       undefined,

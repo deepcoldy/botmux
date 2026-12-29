@@ -181,6 +181,9 @@ function blankLiterals(source: string): string {
  * form of the real runner selector, not a second detection implementation.
  */
 export function getBunLegDeferralReasons(source: string): string[] {
+  // Every runner start scans every test file. Neither rule below can match a source
+  // without one of these names, so only files that contain one need the compiler.
+  if (!/inject|doMock|doUnmock/.test(source)) return [];
   const reasons: string[] = [];
 
   // Parsed, not text-matched: only `inject` FROM VITEST is unavailable under bun.

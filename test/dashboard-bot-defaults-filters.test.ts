@@ -45,6 +45,24 @@ describe('Bot settings summaries', () => {
       .toEqual(new Set(['trigger-user-auth']));
     expect(botModifiedSectionIds({ ...maple, larkBotDocumentDelivery: false })).toEqual(new Set());
   });
+
+  const defaultCost = { enabled: false, mode: 'compact', currency: 'usd', showSessionTotal: false } as const;
+
+  it('leaves absent and default reply costs out of the modified sections', () => {
+    expect(botModifiedSectionIds(maple)).not.toContain('card-behavior');
+    expect(botModifiedSectionIds({ ...maple, replyFooterCost: defaultCost })).not.toContain('card-behavior');
+  });
+
+  it.each([
+    { enabled: true },
+    { mode: 'detailed' },
+    { currency: 'cny' },
+    { showSessionTotal: true },
+  ] as const)('keeps enabled or retained reply cost preferences discoverable: %j', preference => {
+    const replyFooterCost = { ...defaultCost, ...preference };
+    expect(botModifiedSectionIds({ ...maple, replyFooterCost })).toEqual(new Set(['card-behavior']));
+  });
+
   it('summarizes manual, default directory and on-call configurations', () => {
     expect(botEffectiveSummary(maple)).toEqual({
       cli: 'claude-code', model: null, autoModel: false, workingDirMode: 'manual', sandbox: 'off',

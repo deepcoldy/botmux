@@ -55,6 +55,7 @@ import { readUnreapedPaneExit, type UnreapedPaneExit } from './unreaped-pane-exi
 import { pipePaneShellCommand } from './tmux-pipe-relay.js';
 import { createTmuxBootGate } from './tmux-anti-fork.js';
 import { parseCapturedScreenRows } from '../../utils/captured-screen-rows.js';
+import { parseTestMsEnv } from '../../utils/timing.js';
 import type { ScreenRow } from '../../utils/terminal-cells.js';
 import type { NativeStatusRelayWitness } from '../../types.js';
 import { readLinuxBootIdentity, readProcessStartIdentity } from '../../utils/process-identity.js';
@@ -863,6 +864,7 @@ export const LIFECYCLE_IDLE_PROBE_MAX_MS = 30_000;
 const LIFECYCLE_IDLE_PROBE_SPREAD_MS = 5_000;
 /** Backoff ceiling while probes keep NOT answering 'exists' (unchanged). */
 const LIFECYCLE_SETBACK_MAX_MS = 9_000;
+const LIFECYCLE_SETBACK_BASE_MS = parseTestMsEnv('BOTMUX_TEST_LIFECYCLE_SETBACK_BASE_MS') ?? LIFECYCLE_ACTIVE_PROBE_MS;
 /** Adopted-CLI pid check cadence: a process.kill(pid, 0) syscall, no tmux. */
 const ADOPT_PID_CHECK_MS = 1_000;
 
@@ -893,7 +895,7 @@ export function lifecycleProbeDelayMs(s: {
 }): number {
   const healthy = s.recentlyActive ? LIFECYCLE_ACTIVE_PROBE_MS : s.idleProbeMs;
   if (s.setbackStreak <= 0) return healthy;
-  const backoff = Math.min(LIFECYCLE_ACTIVE_PROBE_MS * 3 ** s.setbackStreak, LIFECYCLE_SETBACK_MAX_MS);
+  const backoff = Math.min(LIFECYCLE_SETBACK_BASE_MS * 3 ** s.setbackStreak, LIFECYCLE_SETBACK_MAX_MS);
   return s.lastState === 'unknown' ? Math.max(healthy, backoff) : backoff;
 }
 

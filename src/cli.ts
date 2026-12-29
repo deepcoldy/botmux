@@ -537,7 +537,7 @@ import {
   recordedSessionWorkerAlive,
   signalRecordedSessionWorker,
 } from './core/session-worker-identity.js';
-import { DEFAULT_MAX_LIVE_WORKERS } from './core/idle-worker-sweeper.js';
+import { DEFAULT_MAX_LIVE_WORKERS } from './core/live-worker-cap.js';
 import {
   createWhiteboard,
   ensureDefaultWhiteboard,
@@ -13367,11 +13367,33 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       ...(chatLocked ? { currentChatId: quotedSession.chatId } : {}),
     }, {
       getMessageDetail, expandMergeForward, resolveMergedCard: resolveMergedCardContent,
-      downloadResources: async (resAppId, resMessageId, resources) => {
-        const { downloadResources } = await import('./core/session-manager.js');
+      downloadResources: async (resAppId, resMessageId, resources, sender) => {
+        const [{ downloadResources }, { isNonHumanResourceSender }, { isKnownPeerBot }] = await Promise.all([
+          import('./core/session-manager.js'),
+          import('./utils/lark-sender.js'),
+          import('./im/lark/event-dispatcher.js'),
+        ]);
         lookup.checkCurrent();
-        // 个人助理模式：附件落在 owner 自己的桶
-        return downloadResources(resAppId, resMessageId, resources, undefined, (quotedSession as any).assistantOwnerOpenId, 'shared');
+        // 个人助理模式：附件落在 owner 自己的桶。机器人消息不能借用人类 OAuth。
+        const selfBotOpenId = getBot(resAppId).botOpenId;
+        const senderIsBot = isNonHumanResourceSender({
+          senderType: sender?.senderType,
+          senderOpenId: sender?.senderId,
+          senderAppId: sender?.senderAppId,
+          selfBotOpenId,
+          senderIsBot: sender?.senderId
+            ? isKnownPeerBot(config.session.dataDir, resAppId, sender.senderId)
+            : false,
+        });
+        return downloadResources(
+          resAppId,
+          resMessageId,
+          resources,
+          undefined,
+          (quotedSession as any).assistantOwnerOpenId,
+          'shared',
+          { senderType: sender?.senderType, senderIsBot },
+        );
       },
       decorate: message => {
         lookup.checkCurrent();

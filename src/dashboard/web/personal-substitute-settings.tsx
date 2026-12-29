@@ -1,5 +1,5 @@
 import { boundOwner } from '../../core/guest-governance/identity.js';
-import { guestProfiles, guestProfile, guestCredentialNotice, loosensGuestAccess } from '../../core/guest-governance/capabilities.js';
+import { guestProfile, guestCredentialNotice, loosensGuestAccess, widensPersonalSubstituteAudience } from '../../core/guest-governance/capabilities.js';
 import type React from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { FieldTitle, ToggleRow } from './dashboard-components.js';
@@ -25,6 +25,7 @@ import {
   validProgressReminderSec,
   missingSelfChat,
   parsePersonalSubstitutePrefixText,
+  personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   validatePersonalSubstituteCommandConflicts,
   validPersonalSubstituteHours,
@@ -36,6 +37,13 @@ import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from '../../cor
 import type { LarkCapabilitiesProbe } from '../../platform/lark-capabilities-client.js';
 import { botDefaultsHref } from './bot-defaults.js';
 import { mergeVerifiedPersonalSubstituteOwnerUnionId } from '../personal-substitute-owner-identity.js';
+import { applyGuestToolPolicyToPersonalSubstitute, type GuestToolPolicy } from '../../core/guest-tool-policy.js';
+
+const GUEST_POLICY_TEXT_KEYS: Record<GuestToolPolicy, string> = {
+  off: 'settings.personalSubstituteGuestPolicyOff',
+  readonly: 'settings.personalSubstituteGuestPolicyReadonly',
+  tiered: 'settings.personalSubstituteGuestPolicyTiered',
+};
 
 export interface PersonalSubstituteBotOption {
   larkAppId: string;
@@ -45,6 +53,7 @@ export interface PersonalSubstituteBotOption {
   legacyReplyAsOwner: boolean;
   readOnlySupported: boolean;
   guestLaunchSupported?: boolean;
+  guestToolPolicy?: import('../../core/guest-tool-policy.js').ResolvedGuestToolPolicy;
   sandbox?: string | boolean;
   ownerGroupFollow: { enabled: boolean };
   defaultOwnerTarget?: SubstituteTarget;
@@ -58,7 +67,7 @@ export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
   PersonalSubstituteGlobalConfig,
-  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'nativeP2pEpoch' | 'inboundTransport' | 'dmReplyMode'
+  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'nativeP2pEpoch' | 'inboundTransport' | 'dmReplyMode' | 'effectiveGuestToolPolicy'
 >> & {
   dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'] | null;
   inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'];
@@ -158,6 +167,15 @@ function parseBotOptions(raw: unknown): PersonalSubstituteBotOption[] {
       legacyReplyAsOwner: source.legacyReplyAsOwner === true,
       readOnlySupported: source.readOnlySupported === true,
       ...(typeof source.guestLaunchSupported === 'boolean' ? { guestLaunchSupported: source.guestLaunchSupported } : {}),
+      ...(source.guestToolPolicy && typeof source.guestToolPolicy === 'object'
+        && ['off', 'readonly', 'tiered'].includes((source.guestToolPolicy as Record<string, unknown>).mode as string)
+        ? { guestToolPolicy: {
+            mode: (source.guestToolPolicy as Record<string, unknown>).mode as 'off' | 'readonly' | 'tiered',
+            source: ['configured', 'legacy-substitute', 'legacy-sandbox', 'default'].includes(String((source.guestToolPolicy as Record<string, unknown>).source))
+              ? (source.guestToolPolicy as Record<string, unknown>).source as 'configured' | 'legacy-substitute' | 'legacy-sandbox' | 'default'
+              : 'default',
+          } }
+        : {}),
       ...(typeof source.sandbox === 'string' || typeof source.sandbox === 'boolean' ? { sandbox: source.sandbox } : {}),
       ownerGroupFollow: {
         enabled: !!source.ownerGroupFollow
@@ -596,6 +614,14 @@ export function PersonalSubstituteSettingsEditor(props: {
     }),
   });
   const nativeP2pOwnerOpenId = nativeP2pOwner?.openId ?? '';
+  const nativeP2pActive = personalSubstituteNativeP2pActive(draft);
+  const baseDefaultOwner = defaultOwnerFor(base);
+  const baseNativeOwner = personalSubstituteNativeP2pOwner({
+    targets: base.targets.length ? base.targets : baseDefaultOwner ? [baseDefaultOwner.target] : [],
+  });
+  const nativeOAuthContextDirty = draft.transport !== base.transport
+    || draft.targetBotAppId !== base.targetBotAppId
+    || nativeP2pOwnerOpenId !== (baseNativeOwner?.openId ?? '');
   const platformOwnerUnionKey = JSON.stringify(platformOwnerUnionIds);
   const automaticOwnerResolutionKey = JSON.stringify(targetRows.map(row => {
     const target = targetForRow(row);
@@ -632,7 +658,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   const pluginInbound = personalSubstituteInboundRoute(draft, 'group') === 'plugin'
     || personalSubstituteInboundRoute(draft, 'p2p') === 'plugin';
   const dmInboundAvailable = draft.enableDm !== false
-    && personalSubstituteInboundRoute(draft, 'p2p') === 'plugin';
+    && (nativeP2pActive || personalSubstituteInboundRoute(draft, 'p2p') === 'plugin');
   const independentInbound = draft.transport === 'platform' && pluginInbound;
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
@@ -713,16 +739,16 @@ export function PersonalSubstituteSettingsEditor(props: {
   useEffect(() => {
     setNativeAuthorization(null);
     setNativeAuthorizationPending(false);
-  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, draft.nativeP2pEnabled]);
+  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, nativeP2pActive, draft.transport, nativeOAuthContextDirty]);
 
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
-    if (!draft.nativeP2pEnabled || !targetBotAppId || !nativeP2pOwnerOpenId) {
+    if (!nativeP2pActive || nativeOAuthContextDirty || !targetBotAppId || !nativeP2pOwnerOpenId) {
       setNativeP2p({ kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] });
       return;
     }
     const controller = new AbortController();
-    const key = `${targetBotAppId}\0${nativeP2pOwnerOpenId}`;
+    const key = `${targetBotAppId}\0${nativeP2pOwnerOpenId}\0${draft.transport}`;
     setNativeP2p({ kind: 'checking', key, requiredScopes: [], grantedScopes: [], missingScopes: [] });
     void (async () => {
       try {
@@ -750,10 +776,10 @@ export function PersonalSubstituteSettingsEditor(props: {
       }
     })();
     return () => controller.abort();
-  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, draft.nativeP2pEnabled, nativeP2pRefreshToken]);
+  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, nativeP2pActive, draft.transport, nativeOAuthContextDirty, nativeP2pRefreshToken]);
 
   useEffect(() => {
-    if (!nativeAuthorizationPending || !draft.nativeP2pEnabled) return;
+    if (!nativeAuthorizationPending || !nativeP2pActive || nativeOAuthContextDirty) return;
     const recheck = () => setNativeP2pRefreshToken(token => token + 1);
     const timer = globalThis.setInterval(recheck, 1500);
     window.addEventListener('focus', recheck);
@@ -763,7 +789,7 @@ export function PersonalSubstituteSettingsEditor(props: {
       window.removeEventListener('focus', recheck);
       document.removeEventListener('visibilitychange', recheck);
     };
-  }, [nativeAuthorizationPending, draft.nativeP2pEnabled]);
+  }, [nativeAuthorizationPending, nativeP2pActive, nativeOAuthContextDirty]);
 
   useEffect(() => {
     if (!authorizationReturnPending || typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -803,6 +829,18 @@ export function PersonalSubstituteSettingsEditor(props: {
     }),
   }, presenceValid ? parsedPresence : Number.NaN);
   const savedConfig = personalSubstituteConfigForSave(base);
+  const withTargetPolicy = (
+    config: PersonalSubstituteSaveConfig,
+    value: PersonalSubstituteSettingsValue,
+  ) => {
+    const target = value.botOptions.find(bot => bot.larkAppId === config.targetBotAppId);
+    return applyGuestToolPolicyToPersonalSubstitute(config, {
+      larkAppId: config.targetBotAppId ?? '',
+      guestToolPolicy: target?.guestToolPolicy?.source === 'configured'
+        ? target.guestToolPolicy.mode
+        : undefined,
+    });
+  };
   const dirty = JSON.stringify(candidate) !== JSON.stringify(savedConfig);
   // Auto-detected owner rows can make the form saveable before any user edit.
   const edited = dirty && (migrationPolicyEdited || draft.targetBotAppId !== base.targetBotAppId);
@@ -891,8 +929,8 @@ export function PersonalSubstituteSettingsEditor(props: {
           : !currentPlatform.probe.userAuthorizedSendAsUser
             ? 'platformAuthorization'
             : null;
-  const nativeP2pKey = `${draft.targetBotAppId ?? ''}\0${nativeP2pOwnerOpenId}`;
-  const currentNativeP2p: NativeP2pStatus = draft.nativeP2pEnabled && draft.targetBotAppId && nativeP2pOwnerOpenId
+  const nativeP2pKey = `${draft.targetBotAppId ?? ''}\0${nativeP2pOwnerOpenId}\0${draft.transport}`;
+  const currentNativeP2p: NativeP2pStatus = nativeP2pActive && !nativeOAuthContextDirty && draft.targetBotAppId && nativeP2pOwnerOpenId
     ? nativeP2p.key === nativeP2pKey ? nativeP2p : { kind: 'checking', key: nativeP2pKey, requiredScopes: [], grantedScopes: [], missingScopes: [] }
     : { kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] };
   const nativeP2pEmojiInvalid = draft.nativeP2pReactionReceipts
@@ -906,8 +944,13 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (first) patch({ activeHours: { ...hours, ...first, additional: additional.length ? additional : undefined } });
   };
   const invalidHours = !validPersonalSubstituteHours(hours);
-  const candidateTiered = candidate.tieredAccessEnabled
-    || (candidate.enableDm && candidate.dmScope === 'all_internal_human');
+  const configuredGuestPolicyMode = selectedBot?.guestToolPolicy?.source === 'configured'
+    ? selectedBot.guestToolPolicy.mode
+    : undefined;
+  const candidateTiered = (configuredGuestPolicyMode ?? (candidate.tieredAccessEnabled ? 'tiered' : undefined)) === 'tiered'
+    || (!configuredGuestPolicyMode && candidate.enableDm && candidate.dmScope === 'all_internal_human');
+  const effectiveGuestPolicy: GuestToolPolicy = configuredGuestPolicyMode
+    ?? (candidateTiered ? 'tiered' : candidate.readOnlyTools !== false ? 'readonly' : 'off');
   const validation = !validProgressReminderSec(draft.progressReminderSec) ? 'reminder' : missingSelfChat(candidate) ? 'missingSelfChat' : invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
     ? 'presence'
     : !openIdsValid
@@ -924,15 +967,13 @@ export function PersonalSubstituteSettingsEditor(props: {
               ? 'uniqueOwner'
             : candidate.enabled && !hasMatchableTarget
               ? 'targets'
-              : candidate.enabled && candidateTiered && selectedBot?.sandbox === 'readonly'
-                ? 'tieredReadonlySandbox'
               : candidate.enabled && candidateTiered && unavailable
                 ? 'guestLaunch'
-              : candidate.enabled && !candidateTiered && candidate.readOnlyTools !== false && selectedBot?.readOnlySupported === false
+              : candidate.enabled && effectiveGuestPolicy === 'readonly' && selectedBot?.readOnlySupported === false
                 ? 'readOnly'
-                : candidate.enabled && candidate.nativeP2pEnabled && !nativeP2pOwnerOpenId
+                : candidate.enabled && candidate.transport !== 'platform' && candidate.nativeP2pEnabled && !nativeP2pOwnerOpenId
                   ? 'nativeOwner'
-                  : candidate.enabled && candidate.nativeP2pEnabled && nativeP2pEmojiInvalid
+                  : personalSubstituteNativeP2pActive(candidate) && nativeP2pOwnerOpenId && nativeP2pEmojiInvalid
                     ? 'nativeEmoji'
                     : commandError
                   ? 'commands'
@@ -996,9 +1037,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         : groupPrefixEffective
           ? 'settings.personalSubstituteAdvancedPrefix'
           : 'settings.personalSubstituteAdvancedNoMentionPrefix'),
-    tr(draft.tieredAccessEnabled ? 'settings.personalSubstituteTiered' : draft.readOnlyTools
-      ? 'settings.personalSubstituteAdvancedReadOnly'
-      : 'settings.personalSubstituteAdvancedReadOnlyOff'),
+    tr(GUEST_POLICY_TEXT_KEYS[effectiveGuestPolicy]),
   ].join(' · ');
 
   const listField = (
@@ -1205,6 +1244,12 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (!targetBotAppId || conflict || controlsDisabled || validation !== null || !props.onMigrationComplete) return;
     ownerRefreshEpoch.current += 1;
     setOwnerRefresh({ kind: 'idle' });
+    const migrationCandidate = { ...candidate, enabled: true };
+    const expansion = loosensGuestAccess(withTargetPolicy(savedConfig, base), withTargetPolicy(migrationCandidate, draft))
+      || widensPersonalSubstituteAudience(savedConfig, migrationCandidate);
+    if (expansion && !window.confirm(effectiveGuestPolicy === 'tiered'
+      ? [profile?.label, capability, tr('settings.guestCapability.risk'), tr('settings.guestCapability.confirm')].join('\n')
+      : tr('settings.personalSubstituteConfirmExpansion'))) return;
     setMigration({ kind: 'pending' });
     try {
       const response = await fetch('/api/settings/personal-substitute/migrate', {
@@ -1214,6 +1259,7 @@ export function PersonalSubstituteSettingsEditor(props: {
           targetBotAppId,
           revision: base.revision,
           ...(migrationPolicyEdited && migrationConfigDirty ? { config: candidate } : {}),
+          ...(expansion ? { confirmAccessExpansion: true } : {}),
           ...(migration?.kind === 'partial' ? { retryBotAppIds: migration.failedBotAppIds ?? [] } : {}),
         }),
       });
@@ -1263,7 +1309,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   async function authorizeNativeP2p(): Promise<void> {
     const appId = draft.targetBotAppId;
     const openId = nativeP2pOwnerOpenId;
-    if (!appId || !openId || controlsDisabled) return;
+    if (!appId || !openId || controlsDisabled || nativeOAuthContextDirty) return;
     try {
       const response = await fetch('/api/settings/personal-substitute/private-bot-p2p-authorize', {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -1300,6 +1346,48 @@ export function PersonalSubstituteSettingsEditor(props: {
   const platformAuthorizationPending = !!currentPlatform.probe && !platformProbeFailed
     && currentPlatform.probe.bound && currentPlatform.probe.sendAsUserSupported
     && !currentPlatform.probe.userAuthorizedSendAsUser;
+  const guestPolicySummary = (
+    <div
+      className={`personal-substitute-guest-policy is-${effectiveGuestPolicy}`}
+      data-testid="personal-substitute-guest-policy"
+      data-policy={effectiveGuestPolicy}
+      data-policy-source={selectedBot?.guestToolPolicy?.source ?? 'legacy-substitute'}
+      role="note"
+    >
+      <strong>{tr('settings.personalSubstituteGuestPolicyCurrent', {
+        policy: tr(GUEST_POLICY_TEXT_KEYS[effectiveGuestPolicy]),
+      })}</strong>
+      <p>
+        {effectiveGuestPolicy === 'off'
+          ? tr('settings.personalSubstituteGuestPolicyOffWarning')
+          : effectiveGuestPolicy === 'readonly'
+            ? tr('settings.personalSubstituteGuestPolicyReadonlyHelp')
+            : tr('settings.personalSubstituteGuestPolicyTieredHelp')}
+      </p>
+      {selectedBot?.guestToolPolicy && selectedBot.guestToolPolicy.source !== 'configured' ? (
+        <p data-testid="personal-substitute-guest-policy-legacy">{tr('settings.personalSubstituteGuestPolicyLegacy')}</p>
+      ) : null}
+      {effectiveGuestPolicy === 'readonly' && selectedBot ? (
+        <p data-testid="personal-substitute-policy-capability">
+          {selectedBot.readOnlySupported ? tr('settings.personalSubstituteReadOnlySupported') : tr('settings.personalSubstituteReadOnlyUnsupported')}
+        </p>
+      ) : null}
+      {effectiveGuestPolicy === 'tiered' && profile ? (
+        <p data-testid="personal-substitute-policy-capability" data-strategy={unavailable ? 'unsupported' : profile.strategy}>
+          {profile.label} · {capability} {tr('settings.guestCapability.risk')}
+        </p>
+      ) : null}
+      {draft.targetBotAppId ? (
+        <a
+          className="btn-link"
+          data-testid="personal-substitute-guest-policy-open"
+          href={botDefaultsHref({ bot: draft.targetBotAppId, tab: 'security', section: 'guest-tool-policy' })}
+        >
+          {tr('settings.personalSubstituteGuestPolicyOpen')}
+        </a>
+      ) : null}
+    </div>
+  );
 
   return (
     <div
@@ -1356,25 +1444,11 @@ export function PersonalSubstituteSettingsEditor(props: {
               <span className={selectedBot.online ? 'is-ready' : 'is-warning'}>
                 {selectedBot.online ? tr('settings.personalSubstituteOnline') : tr('settings.personalSubstituteOffline')}
               </span>
-              {!draft.tieredAccessEnabled && <span>{selectedBot.readOnlySupported ? tr('settings.personalSubstituteReadOnlySupported') : tr('settings.personalSubstituteReadOnlyUnsupported')}</span>}
+              {effectiveGuestPolicy === 'readonly' && <span>{selectedBot.readOnlySupported ? tr('settings.personalSubstituteReadOnlySupported') : tr('settings.personalSubstituteReadOnlyUnsupported')}</span>}
               {selectedBot.legacyReplyAsOwner ? <span>{tr('settings.personalSubstituteLegacyShort')}</span> : null}
             </div>
           ) : null}
-          <ToggleRow title={tr('settings.personalSubstituteTiered')} help={tr('settings.personalSubstituteTieredHelp')}
-            checked={draft.tieredAccessEnabled} disabled={controlsDisabled} dataAction="personal-substitute-tiered"
-            onChange={tieredAccessEnabled => patch({ tieredAccessEnabled })} />
-          {profile && <p className="settings-help" data-testid="personal-substitute-guest-capability"
-            data-strategy={unavailable ? 'unsupported' : profile.strategy}>
-            {profile.label} · {capability}
-            {draft.tieredAccessEnabled && !unavailable && <> {tr('settings.guestCapability.risk')}</>}
-          </p>}
-          {draft.tieredAccessEnabled && <details className="settings-help">
-            <summary>{tr('settings.guestCapability.entries')}</summary>
-            <ul>{Object.entries(guestProfiles).map(([id, profile]) =>
-              <li key={id} data-guest-entry={id} data-strategy={profile.strategy}>
-                <strong>{profile.label}</strong> ({id}) · {guestCapabilityText(id, profile.reason)}
-              </li>)}</ul>
-          </details>}
+          {guestPolicySummary}
           <div className="personal-substitute-transport" data-testid="personal-substitute-transport" role="radiogroup" aria-label={tr('settings.personalSubstituteTransportGroup')}>
             <FieldTitle help={tr('settings.personalSubstituteTransportGroupHelp')}>{tr('settings.personalSubstituteTransportGroup')}</FieldTitle>
             <div className="personal-substitute-transport-options">
@@ -1715,14 +1789,16 @@ export function PersonalSubstituteSettingsEditor(props: {
               ? { enableDm: true }
               : { enableDm: false, nativeP2pEnabled: false })}
           />
-          <ToggleRow
-            title={tr('settings.personalSubstituteNativeP2p')}
-            help={tr('settings.personalSubstituteNativeP2pHelp')}
-            checked={draft.nativeP2pEnabled}
-            disabled={controlsDisabled}
-            dataAction="personal-substitute-native-p2p"
-            onChange={nativeP2pEnabled => patch({ nativeP2pEnabled, ...(nativeP2pEnabled ? { enableDm: true } : {}) })}
-          />
+          {draft.transport === 'plugin' ? (
+            <ToggleRow
+              title={tr('settings.personalSubstituteNativeP2p')}
+              help={tr('settings.personalSubstituteNativeP2pHelp')}
+              checked={draft.nativeP2pEnabled}
+              disabled={controlsDisabled}
+              dataAction="personal-substitute-native-p2p"
+              onChange={nativeP2pEnabled => patch({ nativeP2pEnabled, ...(nativeP2pEnabled ? { enableDm: true } : {}) })}
+            />
+          ) : null}
           {listField('dmTriggerPrefixes', tr('settings.personalSubstituteDmPrefixes'), tr('settings.personalSubstituteDmPrefixesHelp'), '/ai\n!ai')}
           <ToggleRow
             title={tr('settings.personalSubstituteDmPrefix')}
@@ -1732,7 +1808,7 @@ export function PersonalSubstituteSettingsEditor(props: {
             dataAction="personal-substitute-dm-prefix"
             onChange={dmRequirePrefix => patch({ dmRequirePrefix })}
           />
-          {draft.nativeP2pEnabled ? (
+          {nativeP2pActive ? (
             <div className="personal-substitute-native-p2p-panel" data-testid="personal-substitute-native-p2p-panel">
               <p className="settings-help">{tr('settings.personalSubstituteNativeP2pNoCards')}</p>
               <ToggleRow
@@ -1764,10 +1840,22 @@ export function PersonalSubstituteSettingsEditor(props: {
                 role="status"
               >
                 <strong>{tr('settings.personalSubstituteNativeP2pScopes')}</strong>
-                <p className="settings-help">{tr('settings.personalSubstituteNativeP2pScopesHelp')}</p>
+                <p className="settings-help">{tr(draft.transport === 'platform'
+                  ? 'settings.personalSubstituteNativeP2pPlatformScopesHelp'
+                  : 'settings.personalSubstituteNativeP2pScopesHelp')}</p>
+                {nativeOAuthContextDirty ? (
+                  <p className="hint-warn-inline" data-testid="personal-substitute-native-p2p-save-required">
+                    {tr('settings.personalSubstituteNativeP2pSaveRequired')}
+                  </p>
+                ) : null}
+                {draft.transport === 'platform' && currentPlatform.probe?.userAuthorizedSendAsUser === false ? (
+                  <p className="hint-warn-inline" data-testid="personal-substitute-native-p2p-platform-unauthorized">
+                    {tr('settings.personalSubstituteNativeP2pPlatformUnauthorized')}
+                  </p>
+                ) : null}
                 {currentNativeP2p.kind === 'checking' ? <p>{tr('settings.personalSubstituteNativeP2pChecking')}</p> : null}
                 {currentNativeP2p.kind === 'unavailable' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteNativeP2pUnavailable')}</p> : null}
-                {currentNativeP2p.kind === 'idle' ? <p>{tr('settings.personalSubstituteNativeP2pOwnerRequired')}</p> : null}
+                {currentNativeP2p.kind === 'idle' && !nativeOAuthContextDirty ? <p>{tr('settings.personalSubstituteNativeP2pOwnerRequired')}</p> : null}
                 {currentNativeP2p.requiredScopes.length ? (
                   <ul className="personal-substitute-native-p2p-scope-list">
                     {currentNativeP2p.requiredScopes.map(scope => {
@@ -1784,14 +1872,14 @@ export function PersonalSubstituteSettingsEditor(props: {
                     type="button"
                     className="secondary"
                     data-testid="personal-substitute-native-p2p-authorize"
-                    disabled={controlsDisabled || !draft.targetBotAppId || !nativeP2pOwnerOpenId}
+                    disabled={controlsDisabled || nativeOAuthContextDirty || !draft.targetBotAppId || !nativeP2pOwnerOpenId}
                     onClick={() => void authorizeNativeP2p()}
                   >{tr('settings.personalSubstituteNativeP2pAuthorize')}</button>
                   <button
                     type="button"
                     className="secondary"
                     data-testid="personal-substitute-native-p2p-recheck"
-                    disabled={controlsDisabled || !nativeP2pOwnerOpenId}
+                    disabled={controlsDisabled || nativeOAuthContextDirty || !nativeP2pOwnerOpenId}
                     onClick={() => setNativeP2pRefreshToken(token => token + 1)}
                   >{tr('settings.personalSubstituteNativeP2pRecheck')}</button>
                 </div>
@@ -2210,13 +2298,8 @@ export function PersonalSubstituteSettingsEditor(props: {
               patch({ customPrompt: nextValue });
             }} />
           </label>
-          {!draft.tieredAccessEnabled && <>
-          <ToggleRow title={tr('settings.personalSubstituteReadOnlyTools')} help={tr('settings.personalSubstituteReadOnlyToolsHelp')} checked={draft.readOnlyTools} disabled={controlsDisabled} dataAction="personal-substitute-read-only" onChange={readOnlyTools => patch({ readOnlyTools })} />
-          {draft.readOnlyTools ? <p className="settings-help">{tr('settings.personalSubstituteExternalReadOnlyHelp')}</p> : null}
-          {draft.readOnlyTools && selectedBot && !selectedBot.readOnlySupported ? (
-            <p className="hint-warn-inline" data-testid="personal-substitute-read-only-warning">{tr('settings.personalSubstituteReadOnlyTargetWarning')}</p>
-          ) : null}
-          </>}
+          {guestPolicySummary}
+          <p className="settings-help" data-testid="personal-substitute-external-policy">{tr('settings.personalSubstituteExternalReadOnlyHelp')}</p>
         </fieldset>
           </div>
         </div>
@@ -2231,7 +2314,6 @@ export function PersonalSubstituteSettingsEditor(props: {
       <div className="personal-substitute-validation" data-testid="personal-substitute-validation" data-validation={validation ?? 'valid'} aria-live="polite">
         {validation === 'missingSelfChat' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_self_chat_required')}</p>}
         {validation === 'uniqueOwner' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_unique_owner_required')}</p>}
-        {validation === 'tieredReadonlySandbox' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_tiered_readonly_sandbox_unsupported')}</p>}
         {validation === 'guestLaunch' && <p className="hint-warn-inline">{tr('settings.guestCapability.launch')}</p>}
         {validation === 'presence' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePresenceInvalid', { max: PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES })}</p> : null}
         {validation === 'openIds' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOpenIdsInvalid')}</p> : null}
@@ -2281,8 +2363,10 @@ export function PersonalSubstituteSettingsEditor(props: {
           disabled={controlsDisabled || conflict || !dirty || validation !== null || targetsResolving}
           onClick={() => {
             if (!controlsDisabled && !conflict && dirty && validation === null && !targetsResolving) {
-              const expansion = loosensGuestAccess(savedConfig, candidate);
-              if (expansion && !window.confirm(candidate.tieredAccessEnabled
+              const expansion = loosensGuestAccess(
+                withTargetPolicy(savedConfig, base), withTargetPolicy(candidate, draft),
+              ) || widensPersonalSubstituteAudience(savedConfig, candidate);
+              if (expansion && !window.confirm(effectiveGuestPolicy === 'tiered'
                 ? [profile?.label, capability, tr('settings.guestCapability.risk'), tr('settings.guestCapability.confirm')].join('\n')
                 : tr('settings.personalSubstituteConfirmExpansion'))) return;
               void props.onSave({

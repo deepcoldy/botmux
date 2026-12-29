@@ -789,6 +789,9 @@ export interface InboundReplySenderIdentity {
   senderUnionId?: string;
   isBotSenderType: boolean;
   isForeignBot: boolean;
+  /** Resource-download/OAuth policy: includes self echoes and stamped app ids
+   * even when Lark omits sender_type. Distinct from foreign-bot routing. */
+  resourceSenderIsBot: boolean;
 }
 
 /**
@@ -827,6 +830,7 @@ export function resolveInboundReplySenderIdentity(
       : undefined;
   const trustedBotAppId = isBotSenderType && !isSelfBot && isValidBotAppId(rawAppId) ? rawAppId : undefined;
   const trustedBotUnionId = isBotSenderType && !isSelfBot && rawUnionId ? rawUnionId : undefined;
+  const resourceSenderIsBot = isForeignBot || isBotSenderType || isSelfBot || Boolean(rawAppId);
   return {
     ...(senderOpenId ? { senderOpenId } : {}),
     ...(senderIsBot !== undefined ? { senderIsBot } : {}),
@@ -834,6 +838,7 @@ export function resolveInboundReplySenderIdentity(
     ...(trustedBotUnionId ? { senderUnionId: trustedBotUnionId } : {}),
     isBotSenderType,
     isForeignBot,
+    resourceSenderIsBot,
   };
 }
 

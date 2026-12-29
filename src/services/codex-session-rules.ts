@@ -177,9 +177,10 @@ async function isUserConversation(rolloutPath: string): Promise<boolean> {
  *  the one CODEX_HOME did not ask for. A command from before an upgrade does not say
  *  where it is from, and then counts as asked for: twice does less harm than never. */
 export async function isExtraHookCopy(rolloutPath: string | undefined): Promise<boolean> {
+  if (!rolloutPath || !isCodexRollout(rolloutPath)) return false;
   const { CODEX_HOOKS_FILE_ENV, hasInstalledPromptHookAtPath } = await import('../adapters/hook-installer.js');
   const file = process.env[CODEX_HOOKS_FILE_ENV];
-  const codexHome = rolloutPath && codexHomeOf(rolloutPath);
+  const codexHome = codexHomeOf(rolloutPath);
   if (!file || !codexHome) return false;
   const own = join(codexHome, 'hooks.json');
   try { return realpathSync(file) !== realpathSync(own) && hasInstalledPromptHookAtPath(own); } catch { return false; }
