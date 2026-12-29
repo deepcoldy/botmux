@@ -9952,6 +9952,7 @@ export const zh = {
   'nativeOwnerSend.err.confirmationStale': '预览已过期或与当前内容不一致，请重新预览确认。',
   'nativeOwnerSend.err.inProgress': '该条消息正在发送中，请勿重复点击。',
   'nativeOwnerSend.err.targetBotMissing': '所选目标 Bot 不在该群实时成员列表中，已阻止误投。',
+  'nativeOwnerSend.err.selfBotIdentityUnknown': '尚未获取到当前源 Bot 自身身份（open_id），为防误向自身派单已暂禁 @Bot 派单；可改用「在原话题回复」或复制草稿。',
   'nativeOwnerSend.err.platformCrossAppDispatchUnsupported': '当前平台通道与该 Bot 分属不同飞书应用，无法跨应用安全核验目标 Bot 身份，已阻止 @Bot 派单。请前往 Bot 设置为当前私有 Bot 授权 im:message.send_as_user 后直连派单，或改用「在原话题回复」/ 复制草稿。',
   'nativeOwnerSend.err.targetBotBindingUnavailable': '未能建立可靠的目标 Bot 身份绑定，已阻止发送；请重新核对群内 Bot 列表或改用私有 Bot 直连。',
   'nativeOwnerSend.err.targetBotAmbiguous': '群内存在同名 Bot 歧义，无法唯一确认目标，已阻止发送。',

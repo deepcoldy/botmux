@@ -104,6 +104,8 @@ export type OwnerBotUserSendErrorCode =
   | 'native_owner_send_not_enabled'
   | 'owner_changed'
   | 'authorization_revoked'
+  | 'self_bot_identity_unknown'
+  | 'target_bot_not_in_chat'
   | 'reply_target_missing'
   | 'chat_id_required'
   | 'empty_text'
@@ -513,6 +515,8 @@ export async function sendOwnerTextViaPrivateBot(
       || rawCode === 'native_owner_send_not_enabled'
       || rawCode === 'owner_changed'
       || rawCode === 'authorization_revoked'
+      || rawCode === 'self_bot_identity_unknown'
+      || rawCode === 'target_bot_not_in_chat'
       || rawCode === 'request_cancelled'
       ? rawCode
       : 'session_not_current';

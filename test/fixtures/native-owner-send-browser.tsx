@@ -7,6 +7,7 @@ import { FeishuHistoryView } from '../../src/dashboard/web/session-history/Feish
 import { NativeOwnerSendPanel } from '../../src/dashboard/web/session-history/NativeOwnerSendPanel.js';
 import type { NativeOwnerDraftSource } from '../../src/dashboard/web/session-history/native-owner-draft.js';
 import type { HistoryMessageItem } from '../../src/dashboard/web/session-history/types.js';
+import { useDashboardLocale } from '../../src/dashboard/web/react-hooks.js';
 import { ui } from '../../src/dashboard/web/ui.js';
 
 ui.setLocale('zh');
@@ -46,9 +47,47 @@ const HISTORY_MESSAGES: HistoryMessageItem[] = [
       ],
     },
   },
+  {
+    messageId: 'om_ai_bilingual_300',
+    senderType: 'app',
+    senderId: 'ou_demo_sender_bot',
+    senderName: '研发助手',
+    msgType: 'interactive',
+    createTime: 1_760_000_090_000,
+    card: {
+      schema: '1.0',
+      elements: [],
+      localizedText: {
+        default: {
+          blocks: [{ kind: 'markdown', text: '中文双语排查结论：网关连接池已恢复正常。' }],
+        },
+        en: {
+          blocks: [{ kind: 'markdown', text: 'English bilingual diagnosis: gateway connection pool is healthy.' }],
+        },
+      },
+    },
+  },
+  {
+    messageId: 'om_ai_default_only_301',
+    senderType: 'app',
+    senderId: 'ou_demo_sender_bot',
+    senderName: '研发助手',
+    msgType: 'interactive',
+    createTime: 1_760_000_120_000,
+    card: {
+      schema: '1.0',
+      elements: [],
+      localizedText: {
+        default: {
+          blocks: [{ kind: 'markdown', text: '仅默认正文：语言回退一致验证。' }],
+        },
+      },
+    },
+  },
 ];
 
 function FixtureApp() {
+  const locale = useDashboardLocale();
   const [bots, setBots] = useState<BotDefaultsRow[]>([]);
   const [selectedAppId, setSelectedAppId] = useState<string>('cli_demo_primary');
   const [view, setView] = useState<'bot-settings' | 'session-history'>('bot-settings');
@@ -87,6 +126,25 @@ function FixtureApp() {
             onClick={() => setView('session-history')}
           >
             会话历史（无插件原生代发）
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', gap: 6 }}>
+          <button
+            type="button"
+            className={`bd-btn${locale === 'zh' ? ' bd-btn-primary' : ''}`}
+            data-set-locale="zh"
+            onClick={() => ui.setLocale('zh')}
+          >
+            中文
+          </button>
+          <button
+            type="button"
+            className={`bd-btn${locale === 'en' ? ' bd-btn-primary' : ''}`}
+            data-set-locale="en"
+            onClick={() => ui.setLocale('en')}
+          >
+            English
           </button>
         </div>
 

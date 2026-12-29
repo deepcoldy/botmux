@@ -292,6 +292,19 @@ export type ClaimInFlightResult =
   | { status: 'already_succeeded'; record: DurableOwnerSendRecord }
   | { status: 'in_flight'; record: DurableOwnerSendRecord };
 
+export type SettleSucceededResult =
+  | { settled: true; authoritativeRecord: DurableOwnerSendRecord }
+  | {
+      settled: false;
+      reason: 'already_succeeded' | 'owner_mismatch' | 'not_found' | 'storage_error';
+      authoritativeRecord?: DurableOwnerSendRecord;
+    };
+
+export interface LedgerOwnershipMutationResult {
+  updated: boolean;
+  authoritativeRecord?: DurableOwnerSendRecord;
+}
+
 export class NativeOwnerSendLedger {
   private readonly isPidAlive: (pid: number) => boolean;
 
@@ -558,42 +571,67 @@ export class NativeOwnerSendLedger {
 
   settleSucceeded(
     clientRequestId: string,
+    instanceId: string,
     messageId: string,
     openMessageId: string | undefined,
     now: number,
-  ): void {
+  ): SettleSucceededResult {
     try {
-      this.withLockedLedger(file => {
+      return this.withLockedLedger<SettleSucceededResult>(file => {
         const entry = file.records[clientRequestId];
-        if (!entry) return { write: false, result: undefined };
+        if (!entry) return { write: false, result: { settled: false, reason: 'not_found' } };
+        if (entry.state === 'succeeded') {
+          return {
+            write: false,
+            result: { settled: false, reason: 'already_succeeded', authoritativeRecord: structuredClone(entry) },
+          };
+        }
+        // Require strict active ownership (or an unowned uncertain record still
+        // within its immutable retention window after reconcile) so a stale
+        // caller whose lease was taken over can NEVER overwrite a newer owner's
+        // settled receipt or preemptively settle another live in_flight claim.
+        const isActiveOwner = entry.state === 'in_flight' && entry.inFlightOwner?.instanceId === instanceId;
+        const canSettleUnownedUncertain = entry.state === 'uncertain' && now <= entry.retentionExpiresAt;
+        if (!isActiveOwner && !canSettleUnownedUncertain) {
+          return {
+            write: false,
+            result: { settled: false, reason: 'owner_mismatch', authoritativeRecord: structuredClone(entry) },
+          };
+        }
         entry.state = 'succeeded';
         entry.messageId = messageId;
         if (openMessageId) entry.openMessageId = openMessageId;
         delete entry.inFlightOwner;
         entry.updatedAt = now;
-        return { write: true, result: undefined };
+        return {
+          write: true,
+          result: { settled: true, authoritativeRecord: structuredClone(entry) },
+        };
       });
     } catch {
       // Feishu already accepted the message; never turn a delivered send into an error.
+      return { settled: false, reason: 'storage_error' };
     }
   }
 
-  settleUncertain(clientRequestId: string, instanceId: string, now: number): void {
+  settleUncertain(clientRequestId: string, instanceId: string, now: number): LedgerOwnershipMutationResult {
     try {
-      this.withLockedLedger(file => {
+      return this.withLockedLedger<LedgerOwnershipMutationResult>(file => {
         const entry = file.records[clientRequestId];
+        if (!entry) return { write: false, result: { updated: false } };
         // Require strict active ownership so a stale/expired caller can never
         // overwrite a newer owner's in_flight, uncertain, or succeeded state.
-        if (!entry || entry.state !== 'in_flight' || entry.inFlightOwner?.instanceId !== instanceId) {
-          return { write: false, result: undefined };
+        if (entry.state !== 'in_flight' || entry.inFlightOwner?.instanceId !== instanceId) {
+          return { write: false, result: { updated: false, authoritativeRecord: structuredClone(entry) } };
         }
         entry.state = 'uncertain';
         delete entry.inFlightOwner;
         entry.updatedAt = now;
-        return { write: true, result: undefined };
+        return { write: true, result: { updated: true, authoritativeRecord: structuredClone(entry) } };
       });
     } catch {
       // Preserve in-memory uncertain state even if post-failure settle fails.
+      return { updated: false };
     }
   }
 
@@ -604,19 +642,20 @@ export class NativeOwnerSendLedger {
     previousState: 'none' | 'uncertain',
     revokeTicket: boolean,
     now: number,
-  ): void {
+  ): LedgerOwnershipMutationResult {
     try {
-      this.withLockedLedger(file => {
+      return this.withLockedLedger<LedgerOwnershipMutationResult>(file => {
         const entry = file.records[clientRequestId];
+        if (!entry) return { write: false, result: { updated: false } };
         // Require strict active ownership: if this caller's lease expired and
         // another instance took over (or already settled uncertain/succeeded),
         // never delete or mutate the live record.
-        if (!entry || entry.state !== 'in_flight' || entry.inFlightOwner?.instanceId !== instanceId) {
-          return { write: false, result: undefined };
+        if (entry.state !== 'in_flight' || entry.inFlightOwner?.instanceId !== instanceId) {
+          return { write: false, result: { updated: false, authoritativeRecord: structuredClone(entry) } };
         }
         if (previousState === 'none') {
           delete file.records[clientRequestId];
-          return { write: true, result: undefined };
+          return { write: true, result: { updated: true } };
         }
         entry.state = 'uncertain';
         delete entry.inFlightOwner;
@@ -624,10 +663,11 @@ export class NativeOwnerSendLedger {
           delete entry.tickets[tokenHash];
         }
         entry.updatedAt = now;
-        return { write: true, result: undefined };
+        return { write: true, result: { updated: true, authoritativeRecord: structuredClone(entry) } };
       });
     } catch {
       // Best-effort cleanup on definite pre-POST failure.
+      return { updated: false };
     }
   }
 
@@ -637,6 +677,7 @@ export class NativeOwnerSendLedger {
       this.withLockedLedger(file => {
         let dirty = this.reconcile(file, now);
         for (const rec of Object.values(file.records)) {
+          if (rec.state === 'succeeded') continue;
           if (rec.tickets[tokenHash]) {
             delete rec.tickets[tokenHash];
             rec.updatedAt = now;

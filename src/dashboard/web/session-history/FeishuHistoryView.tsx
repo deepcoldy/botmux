@@ -1,6 +1,7 @@
 import type React from 'react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { botAvatarHtml, t, ui } from '../ui.js';
+import { useDashboardLocale } from '../react-hooks.js';
 import { historySenderKey } from '../sessions.js';
 import { FeishuCardRenderer } from './FeishuCardRenderer.js';
 import { FeishuImageLightbox, type LightboxImage } from './FeishuMediaRenderer.js';
@@ -139,6 +140,7 @@ function MessageRow(props: {
   onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element {
   const m = props.message;
+  const locale = useDashboardLocale();
   const sender = resolveSenderDisplay(m, props.ownerOpenId);
   const messageId = m.messageId ?? '';
   const openMessage = !m.deleted && m.msgType !== 'system' && messageId.startsWith('om_');
@@ -148,7 +150,7 @@ function MessageRow(props: {
     && userBridgeFeatureEnabled(props.userBridge, 'quote'),
   );
   const ownerDraft = openMessage && props.onUseAsOwnerDraft
-    ? buildNativeOwnerDraftSource(m, sender.name)
+    ? buildNativeOwnerDraftSource(m, sender.name, locale)
     : null;
   const handleReactionsChange = props.onReactionsChange
     ? (reactions: HistoryReaction[]) => props.onReactionsChange?.(messageId, reactions)

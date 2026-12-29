@@ -48,6 +48,8 @@ function errorLabel(code: string, tr: ReturnType<typeof useT>): string {
       return tr('nativeOwnerSend.err.inProgress');
     case 'target_bot_not_in_chat':
       return tr('nativeOwnerSend.err.targetBotMissing');
+    case 'self_bot_identity_unknown':
+      return tr('nativeOwnerSend.err.selfBotIdentityUnknown');
     case 'platform_cross_app_bot_dispatch_unsupported':
       return tr('nativeOwnerSend.err.platformCrossAppDispatchUnsupported');
     case 'target_bot_binding_unavailable':

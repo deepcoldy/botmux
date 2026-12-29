@@ -12,7 +12,12 @@
  *   visible prose after filtering, NEVER falls back to `card.fallbackText` or
  *   raw `message.content` (which may contain flattened CoT/tool panel text).
  */
-import type { HistoryCardData, HistoryMessageItem, HistoryMessagePart } from './types.js';
+import type {
+  HistoryCardData,
+  HistoryLocalizedCardText,
+  HistoryMessageItem,
+  HistoryMessagePart,
+} from './types.js';
 
 const MAX_CARD_DEPTH = 10;
 const MAX_PART_DEPTH = 10;
@@ -120,6 +125,8 @@ function collectVisibleCardElements(
       const lineParts: string[] = [];
       for (const node of raw.nodes) {
         if (!isRecord(node) || isSkippedElementId(node)) continue;
+        const nodeTag = typeof node.tag === 'string' ? node.tag.trim().toLowerCase() : '';
+        if (SKIPPED_CARD_TAGS.has(nodeTag)) continue;
         const text = readCardTextObj(node.text ?? node.content);
         if (text) lineParts.push(text);
       }
@@ -141,7 +148,48 @@ function collectVisibleCardElements(
   }
 }
 
-function extractVisibleCardText(card: HistoryCardData): string {
+const INVISIBLE_CARD_CHARS_RE = /\p{Default_Ignorable_Code_Point}/gu;
+
+function hasVisibleCardText(text: string): boolean {
+  return text.replace(INVISIBLE_CARD_CHARS_RE, '').trim().length > 0;
+}
+
+function hasNonEmptyLocalizedBlocks(entry: HistoryLocalizedCardText | undefined): entry is HistoryLocalizedCardText {
+  return Boolean(
+    entry
+    && Array.isArray(entry.blocks)
+    && entry.blocks.some(block => hasVisibleCardText(String(block?.text ?? ''))),
+  );
+}
+
+/**
+ * Shared localized-card selector used by both {@link FeishuCardRenderer} and
+ * visible draft extraction so "Use as draft" always matches the language
+ * rendered to the user:
+ * - `en` locale prefers `localizedText.en` (when non-empty), falling back to `default`.
+ * - non-`en` locale prefers `localizedText.default` (when non-empty), falling back to `en`.
+ * - returns `undefined` when neither variant has visible blocks so both
+ *   renderer and draft extractor fall back identically to `card.fallbackText`.
+ */
+export function selectLocalizedCardText(
+  card: Pick<HistoryCardData, 'localizedText'> | undefined,
+  locale?: string,
+): HistoryLocalizedCardText | undefined {
+  const localized = card?.localizedText;
+  if (!localized) return undefined;
+  const en = localized.en;
+  const def = localized.default;
+  if (locale === 'en') {
+    if (hasNonEmptyLocalizedBlocks(en)) return en;
+    if (hasNonEmptyLocalizedBlocks(def)) return def;
+    return undefined;
+  }
+  if (hasNonEmptyLocalizedBlocks(def)) return def;
+  if (hasNonEmptyLocalizedBlocks(en)) return en;
+  return undefined;
+}
+
+function extractVisibleCardText(card: HistoryCardData, locale?: string): string {
   // When structured card elements exist, treat them as authoritative: if all
   // elements were runtime chrome / CoT / tool panels, return empty instead of
   // falling back to flattened fallbackText that may include skipped panels.
@@ -151,13 +199,14 @@ function extractVisibleCardText(card: HistoryCardData): string {
     return chunks.join('\n\n').trim();
   }
   const chunks: string[] = [];
-  if (card.localizedText?.default?.blocks?.length) {
-    for (const block of card.localizedText.default.blocks) {
+  const selected = selectLocalizedCardText(card, locale);
+  if (selected?.blocks?.length) {
+    for (const block of selected.blocks) {
       const text = String(block.text ?? '').trim();
-      if (text) chunks.push(text);
+      if (hasVisibleCardText(text)) chunks.push(text);
     }
   }
-  if (chunks.length === 0 && typeof card.fallbackText === 'string' && card.fallbackText.trim()) {
+  if (chunks.length === 0 && typeof card.fallbackText === 'string' && hasVisibleCardText(card.fallbackText)) {
     chunks.push(card.fallbackText.trim());
   }
   return chunks.join('\n\n').trim();
@@ -210,7 +259,10 @@ export interface NativeOwnerDraftSource {
  * Extract the visible final answer body from a single Bot message in session
  * history. Returns `null` when the message is not an eligible visible AI reply.
  */
-export function extractVisibleAiReplyDraft(message: HistoryMessageItem): string | null {
+export function extractVisibleAiReplyDraft(
+  message: HistoryMessageItem,
+  locale?: string,
+): string | null {
   if (!message || message.deleted === true) return null;
   if (message.protectedRedacted === true || message.protectionFence === true) return null;
   if (message.msgType === 'system') return null;
@@ -220,7 +272,7 @@ export function extractVisibleAiReplyDraft(message: HistoryMessageItem): string 
 
   let raw = '';
   if (message.card) {
-    raw = extractVisibleCardText(message.card);
+    raw = extractVisibleCardText(message.card, locale);
   } else if (Array.isArray(message.parts) && message.parts.length > 0) {
     // Structured parts are authoritative: never fall back to raw message.content
     // when parts contain only non-prose / unsupported (e.g. CoT or media) blocks.
@@ -229,15 +281,16 @@ export function extractVisibleAiReplyDraft(message: HistoryMessageItem): string 
     raw = message.content.trim();
   }
   const normalized = raw.replace(/\r\n/g, '\n').trim();
-  if (!normalized || PLACEHOLDER_ONLY_RE.test(normalized)) return null;
+  if (!hasVisibleCardText(normalized) || PLACEHOLDER_ONLY_RE.test(normalized)) return null;
   return normalized;
 }
 
 export function buildNativeOwnerDraftSource(
   message: HistoryMessageItem,
   senderName: string,
+  locale?: string,
 ): NativeOwnerDraftSource | null {
-  const text = extractVisibleAiReplyDraft(message);
+  const text = extractVisibleAiReplyDraft(message, locale);
   if (!text || !message.messageId) return null;
   const singleLine = text.replace(/\s+/g, ' ').trim();
   const excerpt = singleLine.length > 100 ? `${singleLine.slice(0, 99)}…` : singleLine;

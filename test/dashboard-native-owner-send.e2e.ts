@@ -467,6 +467,35 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       expect(await panel.locator('[data-action="nos-copy-draft"]').isEnabled()).toBe(true);
       expect(sentCalls).toHaveLength(3);
 
+      // 2d. Localized card draft extraction in English UI matches rendered card, preserves edited draft across locale switch, and updates only on explicit re-click!
+      await page.locator('[data-set-locale="en"]').click();
+      const bilingualRow = page.locator('[data-message-id="om_ai_bilingual_300"]');
+      await bilingualRow.waitFor({ state: 'visible' });
+      expect(await bilingualRow.textContent()).toContain('English bilingual diagnosis: gateway connection pool is healthy.');
+      expect(await bilingualRow.textContent()).not.toContain('中文双语排查结论');
+
+      const bilingualUseDraftBtn = page.locator('[data-action="use-as-owner-draft"][data-source-message-id="om_ai_bilingual_300"]');
+      await bilingualUseDraftBtn.click();
+      await expect.poll(() => textarea.inputValue()).toBe('English bilingual diagnosis: gateway connection pool is healthy.');
+
+      // Default-only localized card in English UI falls back identically to default text.
+      const defaultOnlyUseDraftBtn = page.locator('[data-action="use-as-owner-draft"][data-source-message-id="om_ai_default_only_301"]');
+      await defaultOnlyUseDraftBtn.click();
+      await expect.poll(() => textarea.inputValue()).toBe('仅默认正文：语言回退一致验证。');
+
+      // Re-select bilingual card in English, edit the draft, switch locale en -> zh WITHOUT clicking "Use as draft" -> edited draft MUST NOT be overwritten!
+      await bilingualUseDraftBtn.click();
+      await expect.poll(() => textarea.inputValue()).toBe('English bilingual diagnosis: gateway connection pool is healthy.');
+      await textarea.fill('Owner customized English draft before locale toggle');
+      await page.locator('[data-set-locale="zh"]').click();
+      await expect.poll(() => bilingualRow.textContent()).toContain('中文双语排查结论：网关连接池已恢复正常。');
+      expect(await textarea.inputValue()).toBe('Owner customized English draft before locale toggle');
+
+      // Explicitly clicking "用作草稿" after switching to zh reloads Chinese visible card text!
+      await bilingualUseDraftBtn.click();
+      await expect.poll(() => textarea.inputValue()).toBe('中文双语排查结论：网关连接池已恢复正常。');
+      expect(sentCalls).toHaveLength(3);
+
       // 3. Toggle switch OFF -> reload confirms persisted OFF -> Session History preserves editable & copyable draft fallback with zero sends!
       await page.locator('[data-tab="bot-settings"]').click();
       await page.waitForSelector('[data-native-owner-send-bot="cli_demo_primary"][data-native-owner-send-overall="ready"]');
