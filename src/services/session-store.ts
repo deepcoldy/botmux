@@ -3934,6 +3934,7 @@ export function reactivateClosedSession(
   next.queuedActivationTurnId = undefined;
   next.queuedActivationDispatchAttempt = undefined;
   next.queuedActivationResume = undefined;
+  next.queuedActivationLocalRejection = undefined;
   next.queuedActivationTail = undefined;
   next.queuedActivationTailNextOrder = undefined;
   next.principalLaneQueuedTurns = undefined;
