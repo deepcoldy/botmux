@@ -129,15 +129,31 @@ function preserveContractCheckpoint(current: Session, next: Session): Session {
     sessionLifecycle: saved.session.lifecycle, status: saved.session.lifecycle === 'closed' ? 'closed' : 'active' };
 }
 
+// A worker can bind an id for the first time in the current generation.
+// A replacement or explicit retirement must advance the generation.
+function conflictsWithRemoteBinding(current: Session, next: Session): boolean {
+  const prior = current.remoteBackendState;
+  const incoming = next.remoteBackendState;
+  return !!prior?.remoteSessionId && incoming?.generation === prior.generation
+    && incoming.remoteSessionId !== prior.remoteSessionId;
+}
+
 function preserveRemoteBackendLineage(current: Session, next: Session): Session {
   if (current.sessionId !== next.sessionId || !current.remoteBackendState) return next;
   const prior = current.remoteBackendState.generation;
   if (typeof prior !== 'number' || !Number.isFinite(prior)) return next;
-  const incoming = next.remoteBackendState?.generation;
-  if (typeof incoming === 'number' && Number.isFinite(incoming) && incoming >= prior) {
+  const incoming = next.remoteBackendState;
+  if (incoming && Number.isSafeInteger(incoming.generation) && incoming.generation >= 0
+    && incoming.generation >= prior && !conflictsWithRemoteBinding(current, next)) {
     return next;
   }
   return { ...next, remoteBackendState: current.remoteBackendState };
+}
+
+/** Full local snapshots can lag both independently committed checkpoints.
+ * Retiring a remote session advances its generation, so its cleared state wins. */
+function preserveSessionCheckpoints(current: Session, next: Session): Session {
+  return preserveRemoteBackendLineage(current, preserveContractCheckpoint(current, next));
 }
 
 const DURABLE_PRIMARY_INPUT_COMMIT_LIMIT = 64;
@@ -510,12 +526,9 @@ function mergePrimaryProjection(
         throw new Error(`durable primary Session ${current.sessionKey} has an invalid next snapshot`);
       }
       if (parsed.session.sessionId === nextSession.sessionId) {
-        const mergedSession = preserveRemoteBackendLineage(
+        const mergedSession = preserveSessionCheckpoints(
           parsed.session,
-          preserveContractCheckpoint(
-            parsed.session,
-            mergeEffortTaskConfirmations(parsed.session, nextSession),
-          ),
+          mergeEffortTaskConfirmations(parsed.session, nextSession),
         );
         const admittedSession = settleCurrentAdmissionConfirmation(
           mergedSession,
@@ -650,7 +663,7 @@ function durableControlCommitValue(
   const next: DurablePrimarySessionProjection = {
     version: DURABLE_PRIMARY_SESSION_VERSION,
     type: 'botmux.session.primary',
-    session: cloneSession(preserveContractCheckpoint(parsed.session, input.session)),
+    session: cloneSession(preserveSessionCheckpoints(parsed.session, input.session)),
     admission: parsed.admission,
     admissions: parsed.admissions,
     control: existing && parsed.controls.at(-1)?.operationId !== control.operationId
@@ -769,6 +782,10 @@ export async function commitDurableLarkRemoteSnapshot(input: {
       const next = local.remoteBackendState?.generation;
       if (typeof prior === 'number' && (typeof next !== 'number' || next < prior)) {
         throw new DurableRemoteSnapshotNotApplicable('local remote lineage is behind the canonical record', false, current.revision);
+      }
+      if (conflictsWithRemoteBinding(parsed.session, local)) {
+        // Usage, todos and recovery data belong to the same remote session.
+        throw new DurableRemoteSnapshotNotApplicable('remote session id changed without a new generation', false, current.revision);
       }
       const session: Session = { ...preserveContractCheckpoint(parsed.session, parsed.session) };
       if (local.remoteBackendState) session.remoteBackendState = local.remoteBackendState;
@@ -925,7 +942,7 @@ export async function commitDurableLarkBackgroundClose(input: {
       if (parsed.session.status !== 'active') {
         throw new DurableBackgroundCloseNotApplicable('canonical Session is already closed', true, current.revision);
       }
-      const merged = preserveContractCheckpoint(parsed.session, snapshot);
+      const merged = preserveSessionCheckpoints(parsed.session, snapshot);
       if (merged.status !== 'closed') {
         throw new DurableBackgroundCloseNotApplicable(
           'canonical Session contract superseded background close',
@@ -1017,7 +1034,7 @@ export async function checkpointDurableLarkSession(input: {
     // Preserve the exact admission/control envelope, including legacy optional
     // fields. Only this frozen Session snapshot belongs to the checkpoint.
     const value = mergeEffortTaskConfirmations(parsed.session, nextSession);
-    return { ...object(current.value)!, session: cloneSession(preserveContractCheckpoint(parsed.session, value)) } as DurableJson;
+    return { ...object(current.value)!, session: cloneSession(preserveSessionCheckpoints(parsed.session, value)) } as DurableJson;
   });
   input.assertCurrent?.();
   if (written.kind !== 'written' && written.kind !== 'unchanged') return written;
