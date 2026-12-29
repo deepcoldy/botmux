@@ -1,4 +1,5 @@
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
+import { normalizeReplyFooterCost } from './reply-turn-cost.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -484,6 +485,17 @@ async function updateBotCardPrefsInternal(
     if (normalized) entry.replyFooterTemplate = normalized;
     else delete entry.replyFooterTemplate;
   };
+  // 本轮费用摘要默认关闭；与默认值完全一致的配置删键，保持 bots.json 稀疏。
+  const applyReplyCost = (entry: any, val: ReplyFooterPreferences['replyFooterCost'] | undefined) => {
+    if (val === undefined) return;
+    const normalized = normalizeReplyFooterCost(val);
+    if (!normalized || (!normalized.enabled && normalized.mode === 'compact'
+      && normalized.currency === 'usd' && !normalized.showSessionTotal)) {
+      delete entry.replyFooterCost;
+    } else {
+      entry.replyFooterCost = normalized;
+    }
+  };
   const applyHiddenButtons = (entry: any, val: StreamingCardButtonId[] | undefined) => {
     if (val === undefined) return;
     const normalized = normalizeHiddenStreamingCardButtons(val);
@@ -508,7 +520,7 @@ async function updateBotCardPrefsInternal(
       (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
     }
     applyFooterTemplate(entry, patch.replyFooterTemplate);
-    if (patch.replyFooterCost) entry.replyFooterCost = patch.replyFooterCost;
+    applyReplyCost(entry, patch.replyFooterCost);
     committedReplyCost = normalizeReplyFooter(entry).replyFooterCost;
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);

@@ -54,8 +54,16 @@ export function ReplyCostSettings(props: {
   </div>;
 }
 
+const priceFieldKeys = ['input', 'output', 'cacheRead', 'cacheWrite'] as const;
+
 function ModelPriceEditor({ save }: { save(edit: ModelPriceEdit): Promise<boolean> }) {
   const tr = useT();
+  const priceLabels = {
+    input: tr('botDefaults.turnPrice_input'),
+    output: tr('botDefaults.turnPrice_output'),
+    cacheRead: tr('botDefaults.turnPrice_cacheRead'),
+    cacheWrite: tr('botDefaults.turnPrice_cacheWrite'),
+  } as const;
   const [model, setModel] = useState('');
   const [values, setValues] = useState<Record<string, string>>({});
   const [status, setStatus] = useState<'busy' | 'saved' | 'failed'>();
@@ -79,8 +87,8 @@ function ModelPriceEditor({ save }: { save(edit: ModelPriceEdit): Promise<boolea
         onChange={e => { setModel(e.currentTarget.value); setStatus(undefined); }} />
     </label>
     <div className="bd-turn-fields">
-      {['input', 'output', 'cacheRead', 'cacheWrite'].map(key => <label key={key}>
-        {tr('botDefaults.turnPrice_' + key)}
+      {priceFieldKeys.map(key => <label key={key}>
+        {priceLabels[key]}
         <input type="number" min="0" step="any" disabled={busy} value={values[key] ?? ''}
           onChange={e => { setValues({ ...values, [key]: e.currentTarget.value }); setStatus(undefined); }} />
       </label>)}
