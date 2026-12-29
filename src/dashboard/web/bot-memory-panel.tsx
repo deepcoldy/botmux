@@ -507,20 +507,27 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
   const notice = !compiler.available && (
     <div className="bm-mem-notice" role="status">{reason}{t(o.enabled ? 'manual' : 'manualIntro')}</div>
   );
-  function resolveProposal(proposal: BotMemoryProposal, decision: 'approve' | 'reject') {
+  function resolveProposal(proposal: BotMemoryProposal, decision: 'approve' | 'reject', choices?: Array<'write' | 'skip' | 'never'>) {
     return run(`proposal-${decision}`, async () => {
       try {
         const result = await request<ResolveBotMemoryProposalResponse>(
           `/proposals/${encodeURIComponent(proposal.id)}/${decision}`,
           'POST',
-          {},
+          choices ? { choices } : {},
         );
         apply(result.overview, path);
-        toast(t(decision === 'approve' ? 'proposalApproved' : 'proposalRejected'), { kind: 'success' });
+        const resolvedChoices = result.proposal.submittedChoices ?? choices ?? proposal.submittedChoices;
+        const message = result.proposal.status === 'rejected'
+          ? resolvedChoices?.length && resolvedChoices.every((choice) => choice === 'never') ? 'proposalNeverRecorded'
+            : resolvedChoices?.some((choice) => choice === 'never') ? 'proposalRejectedMixed' : 'proposalRejected'
+          : result.proposal.status === 'applied'
+            ? resolvedChoices?.some((choice) => choice !== 'write') ? 'proposalPartiallyApplied' : 'proposalApproved'
+            : 'unchanged';
+        toast(t(message), { kind: 'success' });
       } catch (e) {
-        if (e instanceof DashboardRequestError && (e.body?.error === 'proposal_conflict' || e.body?.error === 'proposal_not_pending')) {
-          await load(path);
-        }
+        // A failed write may have completed rollback and released saved choices.
+        // Refresh so a proposal loaded during recovery becomes editable again.
+        await load(path);
         throw e;
       }
     });
@@ -705,6 +712,7 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
           relative={relative}
           onApprove={() => void resolveProposal(pendingProposal, 'approve')}
           onReject={() => void resolveProposal(pendingProposal, 'reject')}
+          onSubmit={(choices) => void resolveProposal(pendingProposal, 'approve', choices)}
         />
       )}
       {advanced && (
@@ -961,12 +969,14 @@ function ProposalCard({
   relative,
   onApprove,
   onReject,
+  onSubmit,
 }: {
   proposal: BotMemoryProposal;
   blocked: boolean;
   relative(date: string): string;
   onApprove(): void;
   onReject(): void;
+  onSubmit(choices: Array<'write' | 'skip' | 'never'>): void;
 }) {
   const t = useMemoryText();
   const [expanded, setExpanded] = useState<Record<number, boolean>>(() => {
@@ -976,6 +986,14 @@ function ProposalCard({
     });
     return init;
   });
+  const [choices, setChoices] = useState<Array<'write' | 'skip' | 'never'>>(
+    () => proposal.submittedChoices ?? proposal.changes.map(() => 'write'),
+  );
+  useEffect(() => {
+    if (proposal.submittedChoices) setChoices([...proposal.submittedChoices]);
+  }, [proposal.submittedChoices]);
+  const savedChoices = proposal.submittedChoices;
+  const visibleChoices = savedChoices ?? choices;
   const createdCount = proposal.changes.filter((c) => c.action === 'create').length;
   const updatedCount = proposal.changes.filter((c) => c.action === 'update').length;
   return (
@@ -1000,19 +1018,27 @@ function ProposalCard({
           </div>
         </div>
         <div className="bm-mem-row">
+          {proposal.changes.length > 0 && <button type="button" className="bm-mem-primary" disabled={blocked} onClick={() => onSubmit(visibleChoices)}>{t('submitChoices')}</button>}
           <button
             type="button"
-            className="bm-mem-primary"
-            disabled={blocked}
+            disabled={blocked || !!savedChoices?.some((choice) => choice !== 'write')}
             onClick={onApprove}
           >
-            {t('proposalApprove')}
+            {t('allWrite')}
           </button>
-          <button type="button" disabled={blocked} onClick={onReject}>
-            {t('proposalReject')}
-          </button>
+          {proposal.changes.length > 0 ? <button type="button" disabled={blocked || !!savedChoices?.some((choice) => choice !== 'never')}
+            onClick={() => onSubmit(proposal.changes.map(() => 'never'))}>
+            {t('allSkip')}
+          </button> : <button type="button" disabled={blocked || !!savedChoices} onClick={onReject}>{t('choiceSkip')}</button>}
         </div>
       </div>
+      <p>{t('choiceNeverHint')}</p>
+      {(proposal.suppressed?.length ?? 0) > 0 && <div>
+        <strong>{t('suppressedCount', { n: proposal.suppressed!.length })}</strong>
+        {proposal.suppressed!.flatMap((item, index) => item.matches.map((match, matchIndex) => <p key={`${index}-${matchIndex}`}>
+          {t('suppressionReason', { title: item.title, rejection: match.rejectionTitle })}
+        </p>))}
+      </div>}
       <div className="bm-mem-proposal-list">
         {proposal.changes.map((change, idx) => {
           const isOpen = !!expanded[idx];
@@ -1044,6 +1070,16 @@ function ProposalCard({
                 </button>
               </div>
               {change.summary && <p className="bm-mem-proposal-summary">{change.summary}</p>}
+              <label className="bm-mem-proposal-choice">{t('choiceLabel')}
+                <select value={visibleChoices[idx]} disabled={blocked || !!savedChoices} onChange={(event) => {
+                  const value = event.target.value as 'write' | 'skip' | 'never';
+                  setChoices((current) => current.map((choice, index) => index === idx ? value : choice));
+                }}>
+                  <option value="write">{t('choiceWrite')}</option>
+                  {savedChoices?.[idx] === 'skip' && <option value="skip">{t('choiceSkip')}</option>}
+                  <option value="never">{t('choiceNever')}</option>
+                </select>
+              </label>
               {isOpen && (
                 diffLines.length > 0 ? (
                   <pre className="bm-mem-diff">
@@ -1089,6 +1125,10 @@ function Settings({
   const [root, setRoot] = useState(o.root ?? '');
   const [lines, setLines] = useState(String(o.maxIndexLines ?? ''));
   const [bytes, setBytes] = useState(String(o.maxIndexBytes ?? ''));
+  const [rules, setRules] = useState(o.extractionRules ?? '');
+  useEffect(() => { setRules(o.extractionRules ?? ''); }, [o.extractionRules]);
+  const ruleBytes = new TextEncoder().encode(rules).length;
+  const ruleError = !rules.trim() ? t('rulesEmpty') : ruleBytes > 16_000 ? t('rulesTooLong') : '';
   const ac = o.autoCompile;
   const scheduleMode = effectiveScheduleMode(ac);
   const weekdays = effectiveWeekdays(ac);
@@ -1227,6 +1267,37 @@ function Settings({
           </div>
         </div>
       </div>
+      <details data-section="memory-rules">
+        <summary>{t('extractionRules')}</summary>
+        <form onSubmit={(e) => { e.preventDefault(); if (!ruleError) save({ extractionRules: rules }); }}>
+          <label>
+            {t('extractionRules')}
+            <textarea value={rules} onChange={(e) => setRules(e.target.value)} rows={10} />
+          </label>
+          {ruleError && <p role="alert">{ruleError}</p>}
+          <div className="bm-mem-row">
+            <button type="submit" disabled={!!ruleError || rules === o.extractionRules}>{t('save')}</button>
+            <button type="button" disabled={!o.extractionRulesCustomized} onClick={() => save({ extractionRules: null })}>{t('rulesReset')}</button>
+          </div>
+        </form>
+        <details><summary>{t('fixedRules')}</summary><pre style={{ whiteSpace: 'pre-wrap' }}>{o.fixedExtractionRules}</pre></details>
+      </details>
+      <section data-section="memory-rejections">
+        <h3>{t('rejections')}</h3>
+        {(o.rejections ?? []).length === 0 && <p>{t('rejectionsEmpty')}</p>}
+        {(o.rejections ?? []).map((entry) => (
+          <div className="bm-mem-row" key={entry.id}>
+            <span>{entry.title} · {entry.summary}</span>
+            <button type="button" onClick={() => save({ removeRejectionId: entry.id })}>{t('removeRejection')}</button>
+          </div>
+        ))}
+        {(o.lastSuppressed?.length ?? 0) > 0 && <div>
+          <strong>{t('suppressedCount', { n: o.lastSuppressed.length })}</strong>
+          {o.lastSuppressed.flatMap((item, index) => item.matches.map((match, matchIndex) => <p key={`${index}-${matchIndex}`}>
+            {t('suppressionReason', { title: item.title, rejection: match.rejectionTitle })}
+          </p>))}
+        </div>}
+      </section>
       {o.traceSupported && (
         <div className="bm-mem-toggle-field">
           <label>
@@ -1242,7 +1313,7 @@ function Settings({
           <small id={privateHintId} className="bm-mem-field-hint">{t('privateHint')}</small>
         </div>
       )}
-      <details>
+      <details data-section="memory-storage">
         <summary>{t('custom')}</summary>
         <div className="bm-mem-root-row">
           <span>{t('currentRoot')}</span>
