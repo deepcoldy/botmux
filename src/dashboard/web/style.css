@@ -19625,6 +19625,62 @@ form.dashboard-toolbar > input[type="text"]:focus {
   overflow-wrap: anywhere;
 }
 
+.personal-substitute-native-p2p-panel,
+.personal-substitute-native-p2p-status {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.personal-substitute-native-p2p-panel {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.personal-substitute-native-p2p-status {
+  padding: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface);
+}
+
+.personal-substitute-native-p2p-status > p {
+  margin: 0;
+}
+
+.personal-substitute-native-p2p-scope-list {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.personal-substitute-native-p2p-scope-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11px;
+}
+
+.personal-substitute-native-p2p-scope-list code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+}
+
+.personal-substitute-native-p2p-scope-list .is-ready > span {
+  color: var(--success);
+}
+
+.personal-substitute-native-p2p-scope-list .is-unavailable > span {
+  color: var(--warning);
+}
+
 .personal-substitute-platform-status {
   display: grid;
   gap: 10px;
@@ -20088,7 +20144,8 @@ form.dashboard-toolbar > input[type="text"]:focus {
     justify-self: start;
   }
 
-  .personal-substitute-bridge-channel {
+  .personal-substitute-bridge-channel,
+  .personal-substitute-native-p2p-scope-list > li {
     grid-template-columns: minmax(0, 1fr);
     gap: 2px;
   }

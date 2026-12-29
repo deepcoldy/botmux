@@ -1042,6 +1042,19 @@ describe('new topics on the existing shared server', () => {
     });
   });
 
+  it('preserves native serial execution from a durable payload into cold-fork init', async () => {
+    const ds = setup();
+    // Use the ordinary local-fork branch, not this describe's shared-open path.
+    ds.session.sharedThreadOpening = undefined;
+    forkWorker(ds, { content: 'native serial', queueAfterActiveTurn: true }, {
+      resume: true, turnId: 'om_native_serial',
+    });
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({
+      prompt: 'native serial', resume: true, queueAfterActiveTurn: true,
+    });
+  });
+
   it('releases the opening gate on a synchronous tail-only refusal without hiding its quarantine', async () => {
     const ds = setup();
     sharedOpenMock.mockImplementation(async () => {

@@ -187,6 +187,37 @@ describe('personalSubstitute config', () => {
     }
   });
 
+  it('normalizes independent native P2P rules without enabling them by default', () => {
+    expect(normalizePersonalSubstituteConfig({ enabled: false }, { strict: true }))
+      .not.toHaveProperty('nativeP2pEnabled');
+    expect(normalizePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      groupTriggerPrefixes: ['/Assist-Group', '/assist-group'],
+      dmTriggerPrefixes: [],
+      nativeP2pEnabled: true,
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'THUMBSUP',
+    }, { strict: true })).toMatchObject({
+      groupTriggerPrefixes: ['/assist-group'],
+      dmTriggerPrefixes: [],
+      nativeP2pEnabled: true,
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'THUMBSUP',
+    });
+    for (const patch of [
+      { nativeP2pEnabled: 'yes' },
+      { nativeP2pReactionReceipts: 1 },
+      { nativeP2pReactionEmoji: 'bad emoji' },
+      { groupTriggerPrefixes: ['/stop'] },
+      { dmTriggerPrefixes: ['/resume'] },
+    ]) {
+      expect(() => normalizePersonalSubstituteConfig({
+        enabled: false, targetBotAppId: 'cli_target', ...patch,
+      }, { strict: true })).toThrow();
+    }
+  });
+
   it('refuses a malformed authority block instead of treating it as absent', () => {
     expect(() => normalizePersonalSubstituteConfig({ enabled: true, targetBotAppId: 'cli_target', allowExternal: 'yes' }))
       .toThrow('invalid_personalSubstitute_allowExternal');
