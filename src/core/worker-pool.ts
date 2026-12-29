@@ -51642,6 +51642,7 @@ function deliverFinalOutput(
         imageFallback.adaptiveBubble = frozen
           ? (frozen.msgType === 'text' || frozen.msgType === 'post' ? frozen : null)
           : adaptiveRepliesEnabled(getBot(ds.larkAppId).config)
+            && !msg.antigravityBackgroundReplyUuid
             && ds.chatId.startsWith('oc_') && replyTurnId.startsWith('om_') && (!msg.kind || msg.kind === 'bridge')
             && !managedReceiver && !scheduledOutput && !remoteReply && !msg.turnFailed && !msg.restoredTurn
             && !privateReplyEnabled(ds.session, replyTurnId) && !ownerTurn?.substituteOwnerDelivery && !ownerTurn?.substitute

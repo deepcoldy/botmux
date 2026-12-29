@@ -1,3 +1,7 @@
+import { containsGfmTable } from './gfm-table.js';
+
+export const ADAPTIVE_REPLIES_ENV = 'BOTMUX_ADAPTIVE_REPLIES';
+
 /** The model controls presentation only. Never interpret its body as card JSON
  * or let it supply recipients. The caller owns routing and all card actions. */
 export function adaptiveRepliesEnabled(cfg: {
@@ -9,7 +13,7 @@ export function adaptiveRepliesEnabled(cfg: {
 export function adaptiveBubble(text: string, format?: string, recipients: string[] = []) {
   // Use the existing renderer for native card features and oversized bodies.
   if (format === 'card' || text.length > 24_000 || !text.trim()) return;
-  if (/<at\b|!\[[^\n\[\]]*\]\(|^```(?:mermaid|chart)|^[ \t]*\|.+\|[ \t]*$/im.test(text)
+  if (containsGfmTable(text) || /<at\b|!\[[^\n\[\]]*\]\(|^```(?:mermaid|chart)/im.test(text)
     || recipients.some(id => !/^ou_[a-zA-Z0-9_-]+$/.test(id))) return;
   // Transcript-only models express their choice with Markdown, with no
   // control tokens in stored history or in a late reply after a config change.

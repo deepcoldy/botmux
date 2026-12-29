@@ -593,6 +593,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
   adaptiveReplies: boolean;
+  cotEnabled: boolean | undefined;
+  thinkingCard: boolean | undefined;
   disableStreamingCard: boolean;
   costDisplay: CostDisplayMode | undefined;
   replyCardMode: 'legacy' | 'unified';
@@ -655,6 +657,10 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     // The privacy controls depend on this master switch, including offline
     // rows. Match the loader's migration of the retired final-only mode.
     adaptiveReplies: rawEntry?.adaptiveReplies === true,
+    // Explicit CoT choices are no longer redundant once adaptive replies change
+    // the default; preserve both canonical and legacy values for offline rows.
+    cotEnabled: typeof rawEntry?.cotEnabled === 'boolean' ? rawEntry.cotEnabled : undefined,
+    thinkingCard: typeof rawEntry?.thinkingCard === 'boolean' ? rawEntry.thinkingCard : undefined,
     disableStreamingCard: rawEntry?.disableStreamingCard === true || rawEntry?.replyCardMode === 'final-only',
     costDisplay: normalizeCostDisplay(rawEntry ?? {}) === DEFAULT_COST_DISPLAY
       ? undefined

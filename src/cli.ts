@@ -13549,7 +13549,7 @@ import { attachOncallGroupButton, recordOncallGroupDelivery, prepareNativeOncall
 import { OncallGroupStore } from './services/oncall-group-store.js';
 import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from './im/lark/workflow-sidebar-entry.js';
 import { resolveWorkflowEntryLink } from './core/workflow-entry-link.js';
-import { adaptiveBubble, adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
+import { ADAPTIVE_REPLIES_ENV, adaptiveBubble, adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { applyInlineMentions, applyInlineMentionsToCard } from './im/lark/inline-mentions.js';
 import { renderBrandTemplate } from './im/lark/brand-template.js';
 import {
@@ -14324,6 +14324,7 @@ function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { sess
     // so offline card rendering does not silently fall back to the default rate.
     pricing: parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING),
     hideLocalAddresses: process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1' || undefined,
+    adaptiveReplies: process.env[ADAPTIVE_REPLIES_ENV] === '1' || undefined,
   } as unknown as import('./bot-registry.js').BotConfig;
 
   const session: SessionData = {
@@ -15549,7 +15550,11 @@ async function cmdSend(
   let secretaryAssistantMode = false;
   try {
     const liveLookup = lookupCliLiveBotConfig(secretaryAppIdForGuard);
-    adaptiveReplies = liveLookup.status === 'loaded' && !!liveLookup.live && adaptiveRepliesEnabled(liveLookup.live);
+    const liveBot = liveLookup.status === 'loaded' ? liveLookup.live : undefined;
+    // The env-pinned Riff identity is authoritative for its own session. Never
+    // let a warm sandbox's stale bots.json override the worker's frozen choice.
+    const adaptiveBot = envPinnedRiffBot?.larkAppId === secretaryAppIdForGuard ? envPinnedRiffBot : liveBot;
+    adaptiveReplies = !!adaptiveBot && adaptiveRepliesEnabled(adaptiveBot);
     secretaryAssistantMode = liveLookup.status === 'loaded' && liveLookup.live?.assistantMode === true;
   } catch { secretaryAssistantMode = false; }
   // 既有 secretary_ 请求一旦产生就始终保留来源绑定/改投约束，即使之后模式切到

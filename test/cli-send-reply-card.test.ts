@@ -1886,6 +1886,40 @@ describe('Riff footer host policy in a warm sandbox', () => {
 });
 
 
+describe('Riff adaptive reply environment snapshot', () => {
+  it.concurrent.each([
+    { name: 'enabled without a readable bots.json', snapshot: '1', disk: undefined, expected: 'text' },
+    { name: 'disabled wins over a stale disk opt-in', snapshot: '0', disk: { adaptiveReplies: true }, expected: 'interactive' },
+    { name: 'an older worker without a snapshot stays off', snapshot: undefined, disk: { adaptiveReplies: true }, expected: 'interactive' },
+  ])('$name', async ({ snapshot, disk, expected }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-riff-adaptive-'));
+    try {
+      const dataDir = join(root, 'data');
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      const botsPath = join(root, 'bots.json');
+      if (disk) writeFileSync(botsPath, JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'stale-secret', cliId: 'riff', ...disk,
+      }]));
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', '--reply-format', 'text', 'BODY'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: botsPath,
+          BOTMUX_LARK_APP_ID: key.larkAppId, BOTMUX_LARK_APP_SECRET: 'host-secret',
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_root',
+          BOTMUX_TURN_ID: key.turnId, ...(snapshot === undefined ? {} : { BOTMUX_ADAPTIVE_REPLIES: snapshot }) },
+        timeout: 30_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const requests = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
+      expect(requests).toHaveLength(1);
+      expect(requests[0].body.msg_type).toBe(expected);
+      if (expected === 'text') expect(JSON.parse(requests[0].body.content)).toEqual({ text: 'BODY' });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 35_000);
+});
+
+
 describe('normal CLI send reply rendering snapshot', () => {
   it.concurrent.each([false, true])('uses measured timing independently of usage and footer master=%s', async (hidden) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-render-'));
