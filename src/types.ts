@@ -285,8 +285,6 @@ export interface TurnParticipant {
  * routing metadata. `substituteOwnerDelivery` is scope-independent and never
  * participates in card suppression or footer addressing. */
 export interface SubstituteOwnerTurnPolicy {
-  /** Explicit owner-only group invocation. Recheck permission before posting. */
-  ownerCommand?: true;
   /** True only for the machine-wide personal-substitute path. */
   personal: boolean;
   /** Frozen substitute signature; personal undefined means the fixed AI Twin

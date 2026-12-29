@@ -10,7 +10,7 @@ import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 
 const state = vi.hoisted(() => ({
   app: 'cli_guest', dataDir: '', external: false, paused: false, live: true, model: 'fixture',
-  allInternal: false, humanDm: false, react: vi.fn(), notice: vi.fn(), reminderSec: undefined as number | undefined,
+  allInternal: false, humanDm: false, allowExternal: false, react: vi.fn(), notice: vi.fn(), reminderSec: undefined as number | undefined,
   reply: vi.fn(), agent: vi.fn(), answer: vi.fn(), ask: vi.fn(), execute: vi.fn(), load: vi.fn(), botLookup: vi.fn(),
 }));
 vi.mock('../src/config.js', () => ({ config: { session: state } }));
@@ -19,9 +19,9 @@ vi.mock('../src/bot-registry.js', () => ({
 }));
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: () => ({ personalSubstitute: { enabled: true, targetBotAppId: state.app, progressReminderSec: state.reminderSec,
-    ...(state.allInternal ? { chatScope: 'all', dmScope: 'owner_self_only', allowExternal: false,
-      transport: 'platform', inboundTransport: 'plugin', chats: ['oc_self'], enableDm: true } : {}),
-    ...(state.humanDm ? { chatScope: 'all', dmScope: 'all_internal_human', dmReplyMode: 'thread',
+    ...(state.allInternal ? { chatScope: 'all', allowExternal: false,
+      transport: 'platform', inboundTransport: 'plugin', enableDm: true } : {}),
+    ...(state.humanDm ? { chatScope: 'all', dmReplyMode: 'thread', allowExternal: state.allowExternal,
       transport: 'platform', inboundTransport: 'plugin', enableDm: true } : {}),
     tieredAccessEnabled: state.live, targets: [{ openId: 'ou_owner' }] } }),
 }));
@@ -91,7 +91,7 @@ let close: () => void;
 beforeEach(() => {
   vi.clearAllMocks();
   Object.assign(state, { external: false, live: true, paused: false, model: 'fixture', allInternal: false, humanDm: false,
-    dataDir: mkdtempSync(join(tmpdir(), 'guest-ingress-')) });
+    allowExternal: false, dataDir: mkdtempSync(join(tmpdir(), 'guest-ingress-')) });
   state.ask.mockResolvedValue({ messageId: 'om_card', chatId: 'oc_dm' });
   state.execute.mockResolvedValue({ publicSummary: 'approved public receipt' });
   state.agent.mockImplementation(async (request: GuestAgentRequest) => {
@@ -203,23 +203,6 @@ it.each(['ok', 'reject', 'cancel'] as const)('keeps public drafts pending and bi
   expect(state.reply).not.toHaveBeenCalled();
 });
 
-it('rejects unverified self-only private turns before guest preparation, Bot lookup or approval', async () => {
-  state.allInternal = true;
-  const prepare = vi.fn(async () => undefined);
-  for (const sender of ['ou_guest', 'ou_owner']) {
-    const { data, ctx } = input(sender);
-    data.message.chat_type = 'p2p';
-    ctx.chatType = 'p2p';
-    ctx.personalBridgeInbound = true;
-    const evidence = ctx.substituteTrigger!.personalEvidence!;
-    evidence.chatType = 'p2p';
-    evidence.bridge = { external: false, chatMode: 'direct', providerChatId: ctx.chatId, providerMessageId: ctx.messageId,
-      ...(sender === 'ou_guest' ? { ownerSelfChat: { chatId: ctx.chatId, peerOpenId: sender } } : {}) };
-    expect(await handleTieredTurn(data, ctx, prepare, false)).toBe(true);
-  }
-  for (const fn of [prepare, state.agent, state.answer, state.ask, state.botLookup]) expect(fn).not.toHaveBeenCalled();
-});
-
 it.each(['paused', 'model', 'off'] as const)('rejects approval after policy change (%s)', async change => {
   const { data, ctx } = input('ou_guest');
   await handleTieredTurn(data, ctx, async () => undefined, false);
@@ -298,22 +281,22 @@ it('can retry service initialization after a rejected binding load', async () =>
   expect(state.ask).toHaveBeenCalledOnce();
 });
 
-function peerQuestion() {
+function peerQuestion(external = false) {
   const { data, ctx } = input('ou_guest');
   const { messageId, chatId } = ctx;
   Object.assign(data.message, { chat_type: 'p2p', root_id: undefined, parent_id: undefined });
   Object.assign(ctx, { chatType: 'p2p', personalBridgeInbound: true, anchor: messageId });
   const trigger = ctx.substituteTrigger!;
-  const p2pPeer = { chatId, peerOpenId: 'ou_guest', isExternal: false as const, isOwnerSelfChat: false };
+  const p2pPeer = { chatId, peerOpenId: 'ou_guest', isExternal: external, isOwnerSelfChat: false };
   const target = { mode: 'thread' as const, rootMessageId: messageId };
   trigger.personalEvidence!.chatType = 'p2p';
   trigger.personalEvidence!.bridge = {
-    external: false, chatMode: 'direct', providerChatId: chatId, providerMessageId: messageId, p2pPeer,
+    external, chatMode: 'direct', providerChatId: chatId, providerMessageId: messageId, p2pPeer,
     replyPlan: { scope: 'thread', anchor: messageId, target },
   };
   trigger.ownerPolicy = { personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner', unionId: 'on_owner' },
     personalBridge: { providerChatId: chatId, source: { chatId, chatType: 'p2p', chatMode: 'direct', messageId,
-      internal: true, senderOpenId: 'ou_guest', p2pPeer, replyTarget: target } } };
+      ...(!external ? { internal: true as const } : {}), senderOpenId: 'ou_guest', p2pPeer, replyTarget: target } } };
   return { data, ctx };
 }
 
@@ -370,6 +353,25 @@ it('uses the approval workflow for internal human DMs even when groups are not t
   expect(state.answer.mock.calls[0][0]).toMatchObject({ phase: 'final', target: { mode: 'thread', rootMessageId: ctx.messageId } });
   expect(state.botLookup).not.toHaveBeenCalled();
   expect(state.reply).not.toHaveBeenCalled();
+});
+
+it.each([
+  { allowed: false, readOnly: true, revoke: false, expected: true },
+  { allowed: true, readOnly: false, revoke: false, expected: true },
+  { allowed: true, readOnly: true, revoke: false, expected: false },
+  { allowed: true, readOnly: true, revoke: true, expected: true },
+])('keeps an external human DM out of tiered workflow unless its hard read-only lane is current: %j', async ({ allowed, readOnly, revoke, expected }) => {
+  state.humanDm = true;
+  state.allowExternal = allowed;
+  const { data, ctx } = peerQuestion(true);
+  const prepare = vi.fn(async (_appId: string, _chatId: string, trigger: any) => {
+    if (readOnly) trigger.readOnly = { external: true, trust: 'external', source: 'im-user-bridge' };
+    if (revoke) state.allowExternal = false;
+    return undefined;
+  });
+  expect(await handleTieredTurn(data, ctx, prepare, false)).toBe(expected);
+  expect(prepare).toHaveBeenCalledOnce();
+  for (const fn of [state.agent, state.execute, state.ask, state.answer]) expect(fn).not.toHaveBeenCalled();
 });
 
 it('drops a queued DM with missing peer evidence before invoking any guest tools', async () => {

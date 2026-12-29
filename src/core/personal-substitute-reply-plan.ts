@@ -1,7 +1,6 @@
 import { larkThreadReply } from '../im/lark/thread-placement.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT, tieredForScene, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
-import type { ImUserBridgeInboundMessage } from './plugins/im-user-bridge/protocol.js';
 
 export interface PersonalReplyPosition {
   chatId: string;
@@ -20,12 +19,32 @@ export interface PersonalReplyPlan {
   target: FrozenSessionReplyTarget;
 }
 
+type PersonalPeer = {
+  chatId: string;
+  peerOpenId: string;
+  isOwnerSelfChat: boolean;
+  isExternal: boolean;
+};
+type PersonalBridgeSource = Omit<NonNullable<NonNullable<SubstituteOwnerTurnPolicy['personalBridge']>['source']>, 'p2pPeer'> & {
+  p2pPeer?: PersonalPeer;
+};
+
+/** Distinguish authenticated external evidence from absence or contradiction.
+ * External applies only to a peer-attested DM, never to a group or self chat. */
+export function personalBridgeAudience(
+  source: NonNullable<PersonalBridgeSource>, allowExternal = false,
+): 'internal' | 'external' | undefined {
+  if (source.internal === true) return source.p2pPeer?.isExternal === true ? undefined : 'internal';
+  return allowExternal === true && source.chatType === 'p2p' && source.p2pPeer?.isExternal === true
+    ? 'external' : undefined;
+}
+
 /** A format preference alone never upgrades a legacy turn or a Bot answer.
  * Missing replyFormat on an eligible turn defaults to the shared Markdown post. */
 export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' | 'post' | undefined {
   const source = policy?.personalBridge?.source;
-  if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId
-      || !source?.internal || !source.replyTarget
+  if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId || !source
+      || !personalBridgeAudience(source, true) || !source.replyTarget
       || (source.nativeP2p !== true && !source.prefixedRequest)) return;
   if (policy.replyFormat === 'legacy') return undefined;
   return policy.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT;
@@ -58,9 +77,12 @@ export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source
 
 /** Reused at admission, in a persisted approval, at reaction selection and at
  * the grant/POST boundary. An owner-authored message to a colleague is never inbound. */
-export function matchesPersonalPeer(peer: ImUserBridgeInboundMessage['p2pPeer'], chatId: string,
-  sender: string | undefined, owner: string | undefined, self: boolean): boolean {
-  return !!peer && peer.chatId === chatId && peer.isExternal === false && !!owner
+export function matchesPersonalPeer(peer: PersonalPeer | undefined, chatId: string,
+  sender: string | undefined, owner: string | undefined, self: boolean,
+  audience: { external: boolean; allowExternal?: boolean } = { external: false },
+): boolean {
+  return !!peer && peer.chatId === chatId && peer.isExternal === audience.external
+    && (!audience.external || audience.allowExternal === true) && !!owner
     && /^ou_[\w-]{1,125}$/.test(peer.peerOpenId) && peer.peerOpenId === sender
     && peer.isOwnerSelfChat === self && self === (owner === sender);
 }

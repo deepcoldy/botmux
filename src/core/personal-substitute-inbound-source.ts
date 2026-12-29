@@ -51,19 +51,16 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
 }
 
 type InboundPolicyConfig = Pick<PersonalSubstituteGlobalConfig,
-  'chatScope' | 'enableGroup' | 'enableDm' | 'dmScope' | 'chats' | 'excludedChats' | 'triggerPrefixes' | 'allowExternal'>;
+  'chatScope' | 'enableGroup' | 'enableDm' | 'chats' | 'excludedChats' | 'triggerPrefixes' | 'allowExternal'>;
 
 export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectivePolicy {
   const openIds = (ids: string[] = []) => ids.filter(id => /^oc_[\w-]{1,251}$/.test(id));
   const groupScope = config.chatScope === 'allowlist' ? 'allowlist' : 'all_internal';
-  const dmScope: ImUserBridgeEffectivePolicy['dmScope'] = config.enableDm === false ? 'disabled'
-    : (!config.dmScope || config.dmScope === 'inherit') && groupScope === 'allowlist' ? 'allowlist'
-      : config.dmScope ?? 'inherit';
-  // The shared list can only narrow both scenes when neither scene is open.
-  // Mixed scopes leave filtering to the host after the plugin polls, avoiding
-  // an empty/shared list accidentally dropping an all_internal DM or group.
-  const allowChatIds = groupScope === 'allowlist'
-    && dmScope !== 'all_internal_human' && dmScope !== 'disabled'
+  const dmScope: ImUserBridgeEffectivePolicy['dmScope'] = config.enableDm === false
+    ? 'disabled' : 'all_internal_human';
+  // An open DM audience must not be narrowed by the shared group allowlist in
+  // the plugin. Host admission applies that same list to both scenes.
+  const allowChatIds = groupScope === 'allowlist' && dmScope === 'disabled'
     ? openIds(config.chats)
     : [];
   return {

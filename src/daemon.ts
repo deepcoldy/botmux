@@ -5783,9 +5783,11 @@ async function prepareSubstituteModeAdmission(
       });
       if (!decision.ok) return `personal_gate_${decision.reason}`;
     }
-    if (!(mode?.personalSubstitute && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))
+    if (!(mode?.personalSubstitute && trigger.personalEvidence?.bridge?.external !== true
+        && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))
       && (mode?.replyAsOwner === true || mode?.readOnlyTools === true)
-      && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true)) {
+      && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true
+        || trigger.personalEvidence?.bridge?.external === true)) {
       return 'owner_reply_transcript_unsupported';
     }
     return undefined;
@@ -5828,7 +5830,6 @@ async function prepareSubstituteModeAdmission(
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
-      ...(trigger.ownerPolicy?.ownerCommand ? { ownerCommand: true as const } : {}),
       transport: trigger.personalEvidence?.bridge?.nativeP2p === true
         ? personalSubstituteNativeP2pOwnerTransport(mode.personalSubstitute)
         : mode.personalSubstitute.transport ?? 'plugin' as const,
@@ -5849,8 +5850,7 @@ async function prepareSubstituteModeAdmission(
       personalBridge: {
         providerChatId: trigger.personalEvidence.bridge.providerChatId,
         ...(trigger.personalEvidence.bridge.openChatId ? { openChatId: trigger.personalEvidence.bridge.openChatId } : {}),
-        ...(mode?.personalSubstitute?.transport === 'platform' || mode?.personalSubstitute?.dmScope === 'allowlist'
-          || mode?.personalSubstitute?.dmScope === 'owner_self_only' || trigger.personalEvidence.bridge.replyPlan ? {
+        ...(mode?.personalSubstitute?.transport === 'platform' || trigger.personalEvidence.bridge.replyPlan ? {
           source: {
             chatType: trigger.personalEvidence.chatType,
             messageId: trigger.personalEvidence.messageId,
@@ -5894,9 +5894,10 @@ async function prepareSubstituteModeAdmission(
   } else if (mode?.readOnlyTools === true) {
     trigger.readOnly = trust!;
   }
-  // Tiered guests terminate in handleTieredTurn, ahead of worker dispatch.
-  // Legacy read-only workers still require their own support check.
-  if (!trigger.readOnly || (mode?.personalSubstitute && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))) return undefined;
+  // Internal tiered guests terminate in handleTieredTurn, ahead of worker dispatch.
+  // External and legacy read-only workers still require their own support check.
+  if (!trigger.readOnly || (mode?.personalSubstitute && trigger.personalEvidence?.bridge?.external !== true
+      && tieredForScene(mode.personalSubstitute, trigger.personalEvidence?.chatType ?? 'group'))) return undefined;
   const unsupported = substituteReadOnlySupportReason({
     ...bot,
     codexRpcInput: resolveBotCodexRpcInput(bot, config.codexRpcInputDefault),

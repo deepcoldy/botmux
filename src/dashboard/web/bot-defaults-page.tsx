@@ -14627,9 +14627,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   const [chatsText, setChatsText] = useState(() => formatSubstituteChats(initial?.chats));
   const [excludedChatsText, setExcludedChatsText] = useState(() => formatSubstituteChats(initial?.excludedChats));
   const [keywordsText, setKeywordsText] = useState(() => (initial?.keywords ?? []).join('\n'));
-  // 话题群相关开关缺省开：只有显式 false 才是关（与 normalize 语义一致）。
-  const [topicGroups, setTopicGroups] = useState(initial?.topicGroups !== false);
-  const [topicActiveSessionTrigger, setTopicActiveSessionTrigger] = useState(initial?.topicActiveSessionTrigger !== false);
   // 两项新路由能力均缺省关/未选：substituteTopicSessions 显式 true 才开；
   // substituteIntentPlugin 为空表示不接判定插件，完全沿用旧路由。
   const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
@@ -14793,8 +14790,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setChatsText(formatSubstituteChats(next?.chats));
     setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
     setKeywordsText((next?.keywords ?? []).join('\n'));
-    setTopicGroups(next?.topicGroups !== false);
-    setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
     setTopicSessions(props.bot.substituteTopicSessions === true);
     setSubstituteSteer(props.bot.codexAppSubstituteSteer === true);
     setMixedSteer(props.bot.codexAppMixedSubstituteSteer === true);
@@ -14831,8 +14826,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         setChatsText(formatSubstituteChats(next?.chats));
         setExcludedChatsText(formatSubstituteChats(next?.excludedChats));
         setKeywordsText((next?.keywords ?? []).join('\n'));
-        setTopicGroups(next?.topicGroups !== false);
-        setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
         if (resolution.length) {
           skipModeSync.current = true;
           setTargetRows(rows => {
@@ -14922,7 +14915,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, codexAppMixedSubstituteSteer: mixedSteer, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, codexAppMixedSubstituteSteer: mixedSteer, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -15033,22 +15026,6 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
           <p className="help">{tr('botDefaults.substituteIgnoredSendersHelp')}</p>
         </label>
       </div>
-      <ToggleRow
-        checked={topicGroups}
-        disabled={busy}
-        dataAction="toggle-substitute-topic-groups"
-        title={tr('botDefaults.substituteTopicGroups')}
-        help={tr('botDefaults.substituteTopicGroupsHelp')}
-        onChange={setTopicGroups}
-      />
-      <ToggleRow
-        checked={topicActiveSessionTrigger}
-        disabled={busy || !topicGroups}
-        dataAction="toggle-substitute-topic-active"
-        title={tr('botDefaults.substituteTopicActive')}
-        help={tr('botDefaults.substituteTopicActiveHelp')}
-        onChange={setTopicActiveSessionTrigger}
-      />
       <ToggleRow
         checked={substituteSteer}
         disabled={busy}

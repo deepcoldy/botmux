@@ -165,7 +165,6 @@ import {
   matchUnifiedOwnerGroupQuestion,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
-  matchesOwnerCommand,
   personalSubstituteTrustAdmission,
   resolveEffectiveSubstituteMode,
   type EffectiveSubstituteMode,
@@ -3467,9 +3466,7 @@ export function resolveSubstituteTrigger(
     disclosure: cfg.disclosure ?? 'prefix',
   });
   const text = personalGateText(message);
-  const ownerCommand = chatType === 'group' && !mention
-    && matchesOwnerCommand(cfg, message.chat_id, sender?.sender_type, sender?.sender_id?.open_id, text);
-  const candidate = mention ?? ((ownerCommand || chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
+  const candidate = mention ?? ((chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
     ? synthetic() : undefined);
   if (!candidate) return undefined;
 
@@ -3516,7 +3513,6 @@ export function resolveSubstituteTrigger(
     },
     ownerPolicy: {
       personal: true,
-      ...(ownerCommand ? { ownerCommand: true as const } : {}),
       transport: cfg.personalSubstitute.transport ?? 'plugin',
       personalOwner: {
         ...(target.openId ? { openId: target.openId } : {}),
@@ -3610,7 +3606,6 @@ type SubstituteMessageRouteInput = {
   larkAppId: string;
   message: any;
   chatType: string;
-  ownsSession: () => boolean;
 };
 
 type SubstituteMessageRoute =
@@ -3641,10 +3636,7 @@ function decideSubstituteMessageRoute(
   if (!matchesSubstituteKeywords(cfg.keywords, message)) return { kind: 'drop', reason: 'keyword miss' };
   if (!allowed) return { kind: 'skip' };
   if (chatMode === undefined) return { kind: 'needs-chat-mode' };
-  if (chatMode !== 'group' && (chatMode !== 'topic' || cfg.topicGroups === false)) return { kind: 'skip' };
-  if (chatMode === 'topic' && cfg.topicActiveSessionTrigger === false && input.ownsSession()) {
-    return { kind: 'drop', reason: 'active topic' };
-  }
+  if (chatMode !== 'group' && chatMode !== 'topic') return { kind: 'skip' };
   return { kind: 'trigger', trigger: mention, chatMode };
 }
 
@@ -10820,7 +10812,6 @@ export function createLarkEventDispatcherRuntime(
         const substituteRoute = substituteDecision
           ? await resolveSubstituteMessageRoute({
               larkAppId, message, chatType,
-              ownsSession: () => handlers.isSessionOwner?.(substituteDecision.anchor, larkAppId) ?? false,
             }, primary?.context.chatModeAttempt)
           : undefined;
         if (substituteRoute?.kind === 'drop') {
@@ -11437,7 +11428,6 @@ export function createLarkEventDispatcherRuntime(
             }
             const current = decideSubstituteMessageRoute({
               larkAppId, message, chatType,
-              ownsSession: () => handlers.isSessionOwner?.(ctx.anchor, larkAppId) ?? false,
             }, substituteRoute.chatMode);
             if (current.kind !== 'trigger') {
               logger.info(`[substitute:${larkAppId}] App ID route changed while queued (${current.kind}) msg=${messageId.substring(0, 12)}`);
@@ -11796,7 +11786,7 @@ export function createLarkEventDispatcherRuntime(
       if (isAllowed && substituteCfg && nativeP2pConfig
           && chatType === 'p2p' && sender?.sender_type === 'user'
           && personalSubstituteNativeP2pActive(nativeP2pConfig)
-          && !personalSubstituteScopeRejection(nativeP2pConfig, 'p2p', chatId, [chatId], false)
+          && !personalSubstituteScopeRejection(nativeP2pConfig, 'p2p', chatId, [chatId])
           && personalSubstituteNativeP2pOwner({ targets: substituteCfg.targets })?.openId
           && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)) {
         const nativeP2pText = stripLeadingMentions(
@@ -11823,8 +11813,7 @@ export function createLarkEventDispatcherRuntime(
       if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
           && substituteCfg?.personalSubstitute?.transport === 'platform'
           && substituteCfg.personalSubstitute.inboundTransport === undefined
-          && substituteCfg.personalSubstitute.dmScope !== 'owner_self_only'
-          && (substituteCfg.personalSubstitute.dmScope !== 'allowlist' || substituteCfg.personalSubstitute.chats?.includes(chatId))
+          && !personalSubstituteScopeRejection(substituteCfg.personalSubstitute, 'p2p', chatId, [chatId])
           && substituteCfg.personalSubstitute.enableDm !== false) {
         const platformP2pText = stripLeadingMentions(
           (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
@@ -11926,9 +11915,7 @@ export function createLarkEventDispatcherRuntime(
           && isSubstituteAllowedChat(substituteCfg, chatId)) {
         const chatModeResolution = await resolveEventChatModeWithFallback(larkAppId, chatId, primary?.context.chatModeAttempt);
         const chatMode = chatModeResolution.mode;
-        const modeSupported = chatMode === 'group'
-          // 话题群支持默认开（缺省=开，normalize 只在显式 false 时关）。
-          || (chatMode === 'topic' && substituteCfg.topicGroups !== false);
+        const modeSupported = chatMode === 'group' || chatMode === 'topic';
         // Cold lookup failures resolve to an unconfirmed group fallback. The
         // new all-message candidate fails OPEN to ordinary Bot routing; explicit
         // prefix / @target candidates keep their previous fallback behavior.
@@ -12087,29 +12074,9 @@ export function createLarkEventDispatcherRuntime(
           && chatType === 'group'
           && (!!substituteMention
             || personalMentionlessPrefixCandidate
-            || (personalMentionlessUnprefixedCandidate && !!substituteChatMode)
-            || matchesOwnerCommand(substituteCfg, chatId, sender.sender_type, senderOpenId, personalGateText(message)))) {
+            || (personalMentionlessUnprefixedCandidate && !!substituteChatMode))) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);
         return;
-      }
-      if (substituteTrigger && substituteChatMode === 'topic'
-          && substituteCfg?.topicActiveSessionTrigger === false
-          && (handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false)) {
-        // 话题里已有本 bot 活跃会话 + 用户关掉了「活跃话题也触发」：
-        // 单独 @替身对象 是明确转交，必须在任何通用免 @ 规则前直接让路；
-        // 只清掉 metadata 不够，1v1 群/mentionMode=never 仍会把消息喂给 bot。
-        substituteTrigger = undefined;
-        if (!explicitlyMentionedThisBot) {
-          auditSubstituteRoute('topic_disabled', true);
-          logger.debug(
-            `[substitute:${larkAppId}] active-topic trigger disabled; backing off ` +
-            `msg=${messageId.substring(0, 12)} thread=${String(routing.anchor).substring(0, 12)}`,
-          );
-          reportMentionDrop({
-            larkAppId, botOpenId: getBot(larkAppId).botOpenId, message, reason: 'substitute_topic_backoff', senderOpenId,
-          });
-          return;
-        }
       }
       const isolateSubstituteTopics = substituteChatMode === 'group'
         && (substituteCfg?.personalSubstitute?.tieredAccessEnabled === true
@@ -13070,10 +13037,7 @@ export function createLarkEventDispatcherRuntime(
             const currentSubstituteTrigger = () => {
               const current = resolveEffectiveSubstituteMode(larkAppId);
               if (!current?.enabled || !isSubstituteAllowedChat(current, chatId)
-                  || !isSubstituteEnabledForChat(larkAppId, chatId)
-                  || (substituteChatMode === 'topic' && (current.topicGroups === false
-                    || (current.topicActiveSessionTrigger === false
-                      && (ownsSession || handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId)))))) return undefined;
+                  || !isSubstituteEnabledForChat(larkAppId, chatId)) return undefined;
               return resolveSubstituteTrigger(larkAppId, message, current, sender);
             };
             const substituteWasDisabled = () => {

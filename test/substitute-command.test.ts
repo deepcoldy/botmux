@@ -35,7 +35,6 @@ const mockGetBot = vi.fn(() => ({
     substituteMode: {
       enabled: true,
       targets: [{ openId: 'ou_sub' }],
-      topicGroups: true,
     },
   },
 }));
@@ -85,7 +84,6 @@ describe('tryHandleSubstituteCommand', () => {
         substituteMode: {
           enabled: true,
           targets: [{ openId: 'ou_sub' }],
-          topicGroups: true,
         },
       },
     });
@@ -132,7 +130,7 @@ describe('tryHandleSubstituteCommand', () => {
     expect(mockSetSubstituteEnabledForChat).toHaveBeenCalledWith(APP, 'oc_group', false);
   });
 
-  it('topicGroups=false reports the bot-level disable instead of a false per-chat success', async () => {
+  it('ignores the removed topic switch for status and per-chat writes', async () => {
     mockGetChatMode.mockResolvedValue('topic');
     mockGetBot.mockReturnValue({
       config: {
@@ -145,11 +143,11 @@ describe('tryHandleSubstituteCommand', () => {
     });
 
     await tryHandleSubstituteCommand(APP, msg('/substitute status'), USER);
-    expect(lastReply()).toBe('cmd.substitute.topic_disabled');
+    expect(lastReply()).toBe('cmd.substitute.status_on');
 
     await tryHandleSubstituteCommand(APP, msg('/substitute on'), USER);
-    expect(lastReply()).toBe('cmd.substitute.topic_disabled');
-    expect(mockSetSubstituteEnabledForChat).not.toHaveBeenCalled();
+    expect(lastReply()).toBe('cmd.substitute.updated_on');
+    expect(mockSetSubstituteEnabledForChat).toHaveBeenCalledWith(APP, 'oc_group', true);
   });
 
   it('excludedChats blocklist reports blocked instead of a false per-chat success', async () => {
@@ -158,7 +156,6 @@ describe('tryHandleSubstituteCommand', () => {
         substituteMode: {
           enabled: true,
           targets: [{ openId: 'ou_sub' }],
-          topicGroups: true,
           excludedChats: ['oc_group'],
         },
       },
@@ -185,7 +182,6 @@ describe('tryHandleSubstituteCommand', () => {
         substituteMode: {
           enabled: true,
           targets: [{ openId: 'ou_sub' }],
-          topicGroups: true,
           excludedChats: ['oc_other'],
         },
       },

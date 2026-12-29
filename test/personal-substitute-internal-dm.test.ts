@@ -20,7 +20,7 @@ const peer = 'ou_colleague';
 const policy: PersonalSubstituteGlobalConfig = {
   enabled: true, targetBotAppId: app, tieredAccessEnabled: true, targets: [owner],
   enableDm: true, transport: 'platform', inboundTransport: 'plugin', triggerPrefixes: ['ask'],
-  chatScope: 'all', dmScope: 'all_internal_human', dmReplyMode: 'thread', chats: [],
+  chatScope: 'all', dmReplyMode: 'thread', chats: [],
 };
 const journal = () => outputDeliveryJournal(config.session.dataDir, app);
 let sequence = 0;
@@ -566,6 +566,30 @@ it('isolates DM roots and author lanes, carries the exact peer into the queue an
     .toMatchObject({ messages: [], droppedCount: 1 });
 });
 
+it('admits an authenticated external human DM only with allowExternal and keeps it hard read-only', () => {
+  const base = message(false);
+  const external = { ...base, isExternal: true, p2pPeer: { ...base.p2pPeer!, isExternal: true } };
+  expect(admit(external)).toMatchObject({ ok: false, reason: 'chat_not_allowed' });
+  expect(admit(external, { allowExternal: true, readOnlyTools: false, tieredAccessEnabled: false }))
+    .toMatchObject({ ok: true, readOnly: true, promptText: 'question' });
+
+  for (const patch of [
+    { isExternal: undefined },
+    { isExternal: false },
+    { p2pPeer: undefined },
+    { p2pPeer: { ...external.p2pPeer, isExternal: false } },
+    { p2pPeer: { ...external.p2pPeer, peerOpenId: 'ou_other' } },
+    { forwarded: true },
+    { hasAttachments: true },
+    { text: 'hello' },
+  ]) {
+    expect(admit({ ...external, ...patch }, { allowExternal: true }).ok).toBe(false);
+  }
+  expect(admit(external, { allowExternal: true, chatScope: 'allowlist', chats: ['oc_other'] }).reason)
+    .toBe('chat_not_allowed');
+  expect(admit(external, { allowExternal: true, excludedChats: [external.chatId] }).reason).toBe('chat_blocked');
+});
+
 it('recognizes a provider-bound rich post before taking an inbound lease even with no receipt', () => {
   const m = message(true);
   const content = (id: string) => JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: m.text },
@@ -689,16 +713,16 @@ it('rechecks platform capability for DM-only tiered access before final delivery
   expect(post).toHaveBeenCalledOnce();
 });
 
-it('keeps a verified self chat sendable when enableDm uses the documented default', async () => {
+it('keeps a verified self chat sendable under the unified allowlist when enableDm uses the documented default', async () => {
   const { input, post } = sendInput(message(true), {
-    dmScope: 'owner_self_only', chats: ['oc_me'], enableDm: undefined,
+    chatScope: 'allowlist', chats: ['oc_me'], enableDm: undefined,
   });
   await sendSubstituteOwnerFinal(input);
   expect(post).toHaveBeenCalledOnce();
 });
 
-it.each([undefined, 'inherit'] as const)('keeps an admitted colleague DM sendable when dmScope=%s', async dmScope => {
-  const { input, post } = sendInput(message(false), { dmScope });
+it('keeps an admitted colleague DM sendable when enableDm uses the documented default', async () => {
+  const { input, post } = sendInput(message(false), { enableDm: undefined });
   await sendSubstituteOwnerFinal(input);
   expect(post).toHaveBeenCalledOnce();
 });
