@@ -9,6 +9,7 @@ import {
   laneStartOrder,
   laneStem,
   listLaneFiles,
+  resolveLaneConcurrency,
   selectedCaseFiles,
   selectLaneFiles,
 } from './e2e-browser/lanes.js';
@@ -121,5 +122,36 @@ describe('Feishu Midscene lanes', () => {
     const parsed = CHAT_MODE_SCENARIOS.map(parseChatModeScenario);
     expect(new Set(parsed.map((item) => `${item.kind}:${item.mode}:${item.bot}`)).size).toBe(22);
     expect(parsed.filter((item) => item.bot === 'Claude')).toHaveLength(11);
+  });
+});
+
+describe('Feishu Midscene lane concurrency', () => {
+  it('defaults to two lanes and honors a positive override', () => {
+    expect(resolveLaneConcurrency({})).toBe(2);
+    expect(resolveLaneConcurrency({ FEISHU_E2E_CONCURRENCY: '4' })).toBe(4);
+    expect(resolveLaneConcurrency({ FEISHU_E2E_CONCURRENCY: ' 3 ' })).toBe(3);
+  });
+
+  it('falls back to two for missing, zero, negative or non-numeric values', () => {
+    for (const value of ['', '0', '-2', 'abc', 'NaN']) {
+      expect(resolveLaneConcurrency({ FEISHU_E2E_CONCURRENCY: value }), value).toBe(2);
+    }
+  });
+
+  it('lets every lane project run its one file in parallel', async () => {
+    // Each lane project includes exactly one YAML file. Midscene 1.21 treats
+    // test.maxConcurrentFiles as a process-global file semaphore, so a global
+    // value below maxConcurrentProjects silently serializes all lanes even
+    // though each project keeps maxConcurrentFiles = 1.
+    const config = (await import('./e2e-browser/midscene.config.js')).default as {
+      test: { maxConcurrentProjects: number; maxConcurrentFiles: number };
+      projects: Array<{ maxConcurrentFiles: number }>;
+    };
+    expect(config.test.maxConcurrentProjects).toBeGreaterThan(0);
+    expect(config.test.maxConcurrentFiles).toBe(config.test.maxConcurrentProjects);
+    expect(config.projects.length).toBeGreaterThan(0);
+    for (const project of config.projects) {
+      expect(project.maxConcurrentFiles).toBe(1);
+    }
   });
 });
