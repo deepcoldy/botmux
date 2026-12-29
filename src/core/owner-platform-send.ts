@@ -88,7 +88,7 @@ export interface OwnerPlatformSendInput {
   text: string;
   personalPost?: { chatIds?: readonly string[]; journaled?: boolean; replyFormat?: PersonalSubstituteReplyFormat; senderOpenId?: string; reminder?: boolean; nativeP2p?: true };
   /** Pre-POST self-echo suppression for non-personalPost callers (e.g. native session-history owner send). */
-  echo?: { chatIds?: readonly string[]; owner?: { openId?: string; unionId?: string } };
+  echo?: { chatIds?: readonly string[]; owner?: { openId?: string; unionId?: string }; required?: boolean };
   /** Configured signature; non-empty values add a final rich-post quote block. */
   ownerSendSignature?: string;
   /** Steward opt-out: preserve the legacy literal text/signed-post encoding. */
@@ -984,7 +984,10 @@ async function sendOwnerTextViaPlatformInner(
         .map(id => id.trim()),
     )];
     const echoOwner = input.echo.owner ?? input.owner;
-    if (echoChats.length > 0 && (echoOwner?.openId || echoOwner?.unionId)) {
+    const echoRequired = input.echo.required !== false;
+    if (echoChats.length === 0 || (!echoOwner?.openId && !echoOwner?.unionId)) {
+      if (echoRequired) return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
+    } else {
       try {
         notePersonalSubstituteOwnerOutbound(
           input.bot.larkAppId,
@@ -995,8 +998,9 @@ async function sendOwnerTextViaPlatformInner(
           echoOwner,
           Date.now(),
         );
-      } catch {
-        // Best-effort pre-POST echo evidence must never block an authorized send.
+      } catch (error) {
+        if (echoRequired) return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
+        logger.warn(`[platform-owner-send] optional echo evidence unavailable: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }

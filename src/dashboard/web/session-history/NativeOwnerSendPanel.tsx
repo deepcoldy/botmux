@@ -46,6 +46,8 @@ function errorLabel(code: string, tr: ReturnType<typeof useT>): string {
       return tr('nativeOwnerSend.err.confirmationStale');
     case 'send_in_progress':
       return tr('nativeOwnerSend.err.inProgress');
+    case 'confirmation_capacity_exceeded':
+      return tr('nativeOwnerSend.err.confirmationCapacity');
     case 'target_bot_not_in_chat':
       return tr('nativeOwnerSend.err.targetBotMissing');
     case 'self_bot_identity_unknown':

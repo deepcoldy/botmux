@@ -26,6 +26,7 @@ import { config } from '../config.js';
 import {
   hashConfirmationToken,
   isValidNativeOwnerSendSessionId,
+  NATIVE_OWNER_SEND_IN_FLIGHT_LEASE_MS,
   NATIVE_OWNER_SEND_RETENTION_MS,
   NativeOwnerSendLedger,
   NativeOwnerSendLedgerError,
@@ -252,6 +253,8 @@ interface StoredConfirmation {
   /** Immutable 10-minute retention deadline for uncertain/succeeded attempts; never extended. */
   retentionExpiresAt: number;
   state: 'pending' | 'in_flight' | 'succeeded' | 'uncertain';
+  /** RAM mirror of the durable claim timestamp, used to recover stale leases in this process. */
+  inFlightClaimedAt?: number;
   appId: string;
   sessionId: string;
   ownerOpenId: string;
@@ -533,6 +536,12 @@ function mapSendFailureStatus(code: string, providerAttempted: boolean): number 
   return providerAttempted ? 502 : 503;
 }
 
+function isTerminalOwnerSendAuthority(code: string): boolean {
+  return code === 'native_owner_send_disabled' || code === 'native_owner_send_not_enabled'
+    || code === 'owner_changed' || code === 'authorization_revoked' || code === 'session_not_current'
+    || code === 'platform_cross_app_bot_dispatch_unsupported';
+}
+
 export class NativeOwnerSendService {
   private readonly probeCoordinator: NativeOwnerSendProbeCoordinator;
   private readonly ledger: NativeOwnerSendLedger | null;
@@ -571,9 +580,24 @@ export class NativeOwnerSendService {
     this.probeCoordinator.invalidate(appId);
   }
 
+  private reconcileInFlightRecord(record: StoredConfirmation, now: number): void {
+    if (record.state !== 'in_flight') return;
+    const claimedAt = record.inFlightClaimedAt;
+    const stale = claimedAt === undefined
+      || now - claimedAt > NATIVE_OWNER_SEND_IN_FLIGHT_LEASE_MS
+      || now < claimedAt - 30_000;
+    if (stale) {
+      // Durable lease recovery also applies to this process: an old unresolved
+      // promise must not monopolize capacity or block the same-key retry forever.
+      record.state = 'uncertain';
+      delete record.inFlightClaimedAt;
+    }
+  }
+
   private sweepConfirmations(preservePendingToken?: string): void {
     const now = this.now();
     for (const [token, record] of this.confirmations) {
+      this.reconcileInFlightRecord(record, now);
       if (record.state === 'in_flight') continue;
       if (record.state === 'pending') {
         // Keep the caller's own expired pending ticket intact for the immediate
@@ -591,6 +615,31 @@ export class NativeOwnerSendService {
       }
     }
     this.ledger?.pruneExpired(now);
+  }
+
+  private admitConfirmation(record: StoredConfirmation, preserveUncertain = false): void {
+    const confirmationToken = record.confirmationToken;
+    if (this.confirmations.size >= MAX_CONFIRMATIONS) {
+      // Make room BEFORE inserting the new ticket. Never evict the token being
+      // minted, and never return a token that is no longer retained.
+      for (const [key, entry] of this.confirmations) {
+        if (this.confirmations.size < MAX_CONFIRMATIONS) break;
+        if (key === confirmationToken || entry.state !== 'pending') continue;
+        this.confirmations.delete(key);
+      }
+      for (const [key, entry] of this.confirmations) {
+        if (this.confirmations.size < MAX_CONFIRMATIONS) break;
+        if (key === confirmationToken || entry.state === 'in_flight') continue;
+        this.confirmations.delete(key);
+      }
+      if (this.confirmations.size >= MAX_CONFIRMATIONS) {
+        throw new NativeOwnerSendError('confirmation_capacity_exceeded', 409, {
+          providerAttempted: false,
+          ...(preserveUncertain ? { outcomeUnknown: true, retryHint: 'reuse_confirmation' } : {}),
+        });
+      }
+    }
+    this.confirmations.set(confirmationToken, record);
   }
 
   private findInMemoryActiveOperation(operationKey: string, now: number): StoredConfirmation | undefined {
@@ -1097,21 +1146,7 @@ export class NativeOwnerSendService {
       throw new NativeOwnerSendError(postAwaitGate.code, 403, { providerAttempted: false });
     }
 
-    this.confirmations.set(confirmationToken, record);
-    if (this.confirmations.size > MAX_CONFIRMATIONS) {
-      // Evict only non-in_flight pending tickets first so active uncertain/succeeded
-      // entries remain warm in RAM.
-      for (const [key, entry] of this.confirmations) {
-        if (this.confirmations.size <= MAX_CONFIRMATIONS) break;
-        if (entry.state !== 'pending') continue;
-        this.confirmations.delete(key);
-      }
-      for (const [key, entry] of this.confirmations) {
-        if (this.confirmations.size <= MAX_CONFIRMATIONS) break;
-        if (entry.state === 'in_flight') continue;
-        this.confirmations.delete(key);
-      }
-    }
+    this.admitConfirmation(record);
 
     return {
       confirmationToken,
@@ -1332,7 +1367,7 @@ export class NativeOwnerSendService {
           ...(persisted.targetBot ? { targetBot: persisted.targetBot } : {}),
           safeBodyText: parsed.bodyText,
         };
-        this.confirmations.set(parsed.confirmationToken, record);
+        this.admitConfirmation(record, record.state === 'uncertain');
       }
     }
     if (!record) {
@@ -1355,6 +1390,7 @@ export class NativeOwnerSendService {
     if (parsed.bodyText !== undefined && parsed.bodyText !== record.safeBodyText) {
       throw new NativeOwnerSendError('confirmation_mismatch', 409, { providerAttempted: false });
     }
+    this.reconcileInFlightRecord(record, this.now());
     if (record.state === 'in_flight') {
       throw new NativeOwnerSendError('send_in_progress', 409, { providerAttempted: false });
     }
@@ -1512,6 +1548,7 @@ export class NativeOwnerSendService {
     }
 
     record.state = 'in_flight';
+    record.inFlightClaimedAt = this.now();
     const claimOwnerId = `${this.instanceId}:${randomBytes(8).toString('hex')}`;
     let providerAttempted = false;
     let claimedClientRequestId: string | undefined;
@@ -1702,7 +1739,7 @@ export class NativeOwnerSendService {
               openId: record.ownerOpenId,
               ...(record.ownerUnionId ? { unionId: record.ownerUnionId } : {}),
             },
-            required: false,
+            required: true,
           },
           beforeEcho: () => {
             assertLiveAuthority();
@@ -1806,6 +1843,7 @@ export class NativeOwnerSendService {
               openId: record.ownerOpenId,
               ...(record.ownerUnionId ? { unionId: record.ownerUnionId } : {}),
             },
+            required: true,
           },
           ...(options.signal ? { signal: options.signal } : {}),
           beforeGrant: () => {
@@ -1946,9 +1984,7 @@ export class NativeOwnerSendService {
         const code = error instanceof NativeOwnerSendError
           ? error.code
           : (error as { code?: string })?.code ?? 'native_owner_send_failed';
-        const terminalAuthority = code === 'native_owner_send_disabled' || code === 'native_owner_send_not_enabled'
-          || code === 'owner_changed' || code === 'authorization_revoked' || code === 'session_not_current'
-          || code === 'platform_cross_app_bot_dispatch_unsupported';
+        const terminalAuthority = isTerminalOwnerSendAuthority(code);
         const releaseRes = this.ledger && claimedClientRequestId
           ? this.ledger.releaseNotDelivered(
               claimedClientRequestId,
@@ -1973,7 +2009,19 @@ export class NativeOwnerSendService {
           record.state = previousState;
         }
       }
-      if (error instanceof NativeOwnerSendError) throw error;
+      if (error instanceof NativeOwnerSendError) {
+        if (previousState === 'uncertain' && !providerAttempted && !isTerminalOwnerSendAuthority(error.code)) {
+          // The previous provider attempt is still uncertain even if this
+          // pre-POST retry failed. Preserve that fact so the UI keeps the
+          // same-request-key retry instead of misreporting a fresh hard failure.
+          throw new NativeOwnerSendError(error.code, error.status, {
+            ...error.details,
+            outcomeUnknown: true,
+            retryHint: 'reuse_confirmation',
+          });
+        }
+        throw error;
+      }
       const code = (error as { code?: string })?.code ?? 'native_owner_send_failed';
       throw new NativeOwnerSendError(code, mapSendFailureStatus(code, providerAttempted), {
         providerAttempted,
