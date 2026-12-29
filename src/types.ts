@@ -317,6 +317,8 @@ export interface SubstituteOwnerTurnPolicy {
       replyTarget?: FrozenSessionReplyTarget;
       /** Only directly authored, authenticated questions with a configured prefix. */
       prefixedRequest?: true;
+      /** Native private-Bot intake remains independent from the owner-send transport. */
+      nativeP2p?: true;
       /** Exact bridge that authenticated a status-eligible original question. */
       reactionPluginId?: string;
     };

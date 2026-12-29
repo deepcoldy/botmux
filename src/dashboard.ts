@@ -2948,6 +2948,7 @@ const personalSubstitutePlatformApiDeps = {
 };
 const personalSubstitutePrivateBotP2pApiDeps = {
   loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
+  readPersonal: () => readGlobalConfig().personalSubstitute,
 };
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,

@@ -11279,7 +11279,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
-  it.each(['allowlist', 'all'])('keeps both plain and prefixed owner-to-Bot WS DMs out of the self-chat route with %s', async chatScope => {
+  it.each(['allowlist', 'all'])('keeps plain owner-to-Bot WS DMs ordinary while scoped native intent yields with %s', async chatScope => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'chat' });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }], tieredAccessEnabled: true,
@@ -11291,10 +11291,16 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         messageId: 'om_bot_dm_' + index, content: JSON.stringify({ text }) });
       await capturedHandlers['im.message.receive_v1'](dm);
       await flushEventWork();
-      expect(handlers.handleNewTopic).toHaveBeenCalledWith(dm, expect.objectContaining({ substituteTrigger: undefined }));
-      expect(handlers.handleNewTopic.mock.calls[index][1].personalBridgeInbound).toBeUndefined();
+      const calls = handlers.handleNewTopic.mock.calls.filter(([data]) => data === dm);
+      if (chatScope === 'allowlist' && index === 1) {
+        expect(calls).toHaveLength(0);
+      } else {
+        expect(calls).toHaveLength(1);
+        expect(calls[0][1]).toMatchObject({ substituteTrigger: undefined });
+        expect(calls[0][1].personalBridgeInbound).toBeUndefined();
+      }
     }
-    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(2);
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(chatScope === 'allowlist' ? 1 : 2);
     expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
@@ -12086,7 +12092,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
   });
 
   it('personalSubstitute native: a native-owned Bot WS DM yields to exactly one native execution', async () => {
-    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], p2pMode: 'group' });
     const personal: NonNullable<typeof personalRuntimeFixture.global> = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
       enableDm: true, nativeP2pEnabled: true, dmRequirePrefix: true,
@@ -12147,9 +12153,31 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     const unprefixed = await runPair('om_native_ws_unprefixed', 'native answer without a prefix');
     expect(unprefixed.wsCalls).toHaveLength(0);
     expect(unprefixed.nativeCalls).toHaveLength(1);
+
+    personal.transport = 'platform';
+    personal.nativeP2pEnabled = false;
+    personal.dmRequirePrefix = true;
+    const platform = await runPair('om_native_ws_platform_auto', '/ai platform native answer');
+    expect(platform.wsCalls).toHaveLength(0);
+    expect(platform.nativeCalls).toHaveLength(1);
+    expect(platform.nativeCalls[0][1].substituteTrigger.ownerPolicy).toMatchObject({ transport: 'platform' });
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+
+    // Relaxing the guest prefix rule never captures the owner's ordinary DM.
+    personal.dmRequirePrefix = false;
+    const owner = makeUserMessageEvent({
+      senderOpenId: 'ou_sub', chatType: 'p2p', messageId: 'om_native_ws_owner_plain',
+      content: JSON.stringify({ text: 'ordinary owner conversation' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](owner);
+    await flushEventWork();
+    const ownerWsCalls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls]
+      .filter(([data]) => data.message.message_id === 'om_native_ws_owner_plain');
+    expect(ownerWsCalls).toHaveLength(1);
+    expect(ownerWsCalls[0][1].substituteTrigger).toBeUndefined();
   });
 
-  it('personalSubstitute platform: explains unsupported personal DMs only for an explicit personal request', async () => {
+  it('personalSubstitute platform: native intake owns explicit personal DMs without a Bot fallback notice', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
@@ -12170,10 +12198,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
-    expect(mockReplyMessage).toHaveBeenCalledOnce();
-    expect(mockReplyMessage.mock.calls[0]?.slice(0, 3)).toEqual([
-      MY_APP_ID, 'om_platform_dm', expect.stringContaining('暂不支持个人私聊'),
-    ]);
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -12194,8 +12219,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
-    expect(mockReplyMessage).toHaveBeenCalledOnce();
-    expect(mockReplyMessage.mock.calls[0]?.[2]).toContain('暂不支持个人私聊');
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
   it('personalSubstitute platform: does not intercept explicit P2P when DM substitute is disabled', async () => {

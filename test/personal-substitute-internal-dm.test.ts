@@ -226,7 +226,7 @@ it('projects only authenticated leading self placeholders without changing the a
   ] as const) {
     const m = { ...message(true), text, mentions: mention ? [mention] : [], rootMessageId: 'om_self_root', threadId: 'omt_self' };
     const parsed = parseImUserBridgeInboundPollResponse({ ok: true, cursor: 'v1', self: owner, messages: [m] }, 'lark');
-    await deliver(parsed.messages[0], { pluginId: 'fixture', self: owner });
+    await deliver(parsed.messages[0], { pluginId: 'fixture', self: owner, nativeP2p: true, ownerOutboundEcho: false });
     const [event, ctx] = handler.mock.calls.at(-1)!;
     expect(ctx.substituteTrigger.promptText).toBe(expected);
     expect(ctx.substituteTrigger.personalEvidence.gateText).toBe(text);
@@ -543,8 +543,9 @@ it('isolates DM roots and author lanes, carries the exact peer into the queue an
   const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, resolveMode: () => mode(), ownsSession: () => false,
     handleNewTopic: handler, handleThreadReply: handler, admissionDeps: { noteOwnerSpoke: vi.fn() } });
   const context = { pluginId: 'fixture', self: owner };
+  const nativeContext = { ...context, nativeP2p: true as const, ownerOutboundEcho: false };
   const inputs = [message(true), message(false), message(false), message(true)];
-  for (const m of inputs) await deliver(m, context);
+  for (const m of inputs) await deliver(m, nativeContext);
   expect(new Set(handler.mock.calls.map(([, ctx]) => ctx.runtimeRoutingAnchor)).size).toBe(4);
   expect(handler.mock.calls.map(([, ctx]) => ctx.substituteTrigger.sessionLane)).toEqual(['owner', 'read-only', 'read-only', 'owner']);
   const guest = inputs[1];
