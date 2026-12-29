@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { prepareMidscenePages } from '../scripts/prepare-midscene-pages.mjs';
+import { loadTestRunDump } from '../scripts/midscene-report-evidence.mjs';
 
 describe('Midscene Pages report', () => {
   let root: string | undefined;
@@ -138,6 +139,103 @@ describe('Midscene Pages report', () => {
     await expect(readFile(join(output, 'feishu', 'midscene-e2e-20260923035539.html'), 'utf8')).resolves.toContain(
       'Case one',
     );
+  });
+
+  it('keeps Feishu native screenshots out of one monolithic HTML file', async () => {
+    const config = (await import('./e2e-browser/midscene.config.js')).default as {
+      output?: { reportFormat?: string };
+    };
+    expect(config.output?.reportFormat).toBe('html-and-external-assets');
+  });
+
+  it('publishes an external-assets report with case results and screenshot previews', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-midscene-external-'));
+    const dashboardRoot = join(root, 'dashboard');
+    const feishuRoot = join(root, 'feishu');
+    const artifact = join(feishuRoot, 'midscene-e2e-external');
+    const casesRoot = join(root, 'cases');
+    const output = join(root, 'site');
+    await Promise.all([
+      mkdir(dashboardRoot, { recursive: true }),
+      mkdir(join(artifact, 'data', 'group-1'), { recursive: true }),
+      mkdir(join(artifact, 'screenshots'), { recursive: true }),
+      mkdir(casesRoot, { recursive: true }),
+    ]);
+    await writeFile(join(artifact, 'index.html'), '<title>External native report</title>');
+    await writeFile(join(artifact, 'report.json'), JSON.stringify({
+      groups: [{
+        id: 'runner-report-1',
+        attributes: { 'data-report-id': 'runner-report-1' },
+        dumps: ['data/group-1/1.json'],
+      }],
+      runner: 'data/runner.json',
+    }));
+    await writeFile(join(artifact, 'data', 'runner.json'), JSON.stringify({
+      projects: [{
+        name: 'feishu-core-x',
+        documents: [{ cases: [{
+          caseId: 'case-one',
+          name: 'Case one',
+          status: 'failed',
+          attempts: [{
+            status: 'failed',
+            durationMs: 100,
+            steps: [{
+              id: 'step-1',
+              status: 'failed',
+              agentDetails: [{ executionId: 'execution-1' }],
+            }],
+          }],
+        }] }],
+      }],
+    }));
+    await writeFile(join(artifact, 'data', 'group-1', '1.json'), JSON.stringify({
+      executions: [{
+        id: 'execution-1',
+        tasks: [{ uiContext: { screenshot: {
+          type: 'midscene_screenshot_ref',
+          id: 'screenshot-1',
+          capturedAt: 1,
+          mimeType: 'image/jpeg',
+          storage: 'file',
+          path: './screenshots/content-hash.jpeg',
+        } } }],
+      }],
+    }));
+    await writeFile(join(artifact, 'screenshots', 'content-hash.jpeg'), 'external-jpeg');
+    await writeFile(join(casesRoot, 'core-x.yaml'), 'cases:\n  - name: Case one\n');
+
+    const manifest = await prepareMidscenePages({
+      'dashboard-report-root': dashboardRoot,
+      'feishu-report-root': feishuRoot,
+      'feishu-outcome': 'failure',
+      'feishu-cases': 'all',
+      'skipped-cases-dir': casesRoot,
+      output,
+    });
+
+    expect(manifest.cases).toEqual([expect.objectContaining({
+      name: 'Case one',
+      status: 'failed',
+      reportPath: 'feishu/index.html',
+      previewPath: 'previews/case-preview-feishu-core-x-case-one.jpg',
+    })]);
+    await expect(readFile(join(output, 'previews', 'case-preview-feishu-core-x-case-one.jpg'), 'utf8'))
+      .resolves.toBe('external-jpeg');
+    await expect(readFile(join(output, 'feishu', 'screenshots', 'content-hash.jpeg'), 'utf8'))
+      .resolves.toBe('external-jpeg');
+  });
+
+  it('rejects external report data paths outside the report directory', async () => {
+    root = await mkdtemp(join(tmpdir(), 'botmux-midscene-external-escape-'));
+    const artifact = join(root, 'artifact');
+    await mkdir(artifact, { recursive: true });
+    await writeFile(join(artifact, 'index.html'), '<title>External native report</title>');
+    await writeFile(join(artifact, 'report.json'), JSON.stringify({ runner: '../outside.json' }));
+    await writeFile(join(root, 'outside.json'), JSON.stringify({ projects: [] }));
+
+    await expect(loadTestRunDump('<title>External native report</title>', join(artifact, 'index.html')))
+      .rejects.toThrow(/escapes the report directory/);
   });
 
   it('recovers finished cases from attempt files when a run was killed before its report', async () => {

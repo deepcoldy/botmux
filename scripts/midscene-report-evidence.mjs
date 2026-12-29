@@ -34,6 +34,73 @@ export function testRunDump(html) {
   return match ? JSON.parse(normalizeJsonControlCharacters(match[1])) : null;
 }
 
+function reportArtifactPath(root, candidate) {
+  if (typeof candidate !== 'string' || !candidate || path.isAbsolute(candidate)) {
+    throw new Error('Midscene report artifact path must be relative');
+  }
+  const resolved = path.resolve(root, candidate);
+  const relative = path.relative(root, resolved);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new Error('Midscene report artifact path escapes the report directory');
+  }
+  return resolved;
+}
+
+async function readReportJson(root, candidate) {
+  const source = await readFile(reportArtifactPath(root, candidate), 'utf8');
+  return JSON.parse(normalizeJsonControlCharacters(source));
+}
+
+async function externalReportManifest(reportFile) {
+  const root = path.dirname(reportFile);
+  try {
+    const manifest = JSON.parse(await readFile(path.join(root, 'report.json'), 'utf8'));
+    return { root, manifest };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+/** Read both legacy inline reports and 1.21 directory-mode report artifacts. */
+export async function loadTestRunDump(html, reportFile) {
+  const inline = testRunDump(html);
+  if (inline) return inline;
+  const external = await externalReportManifest(reportFile);
+  if (typeof external?.manifest?.runner !== 'string') return null;
+  return readReportJson(external.root, external.manifest.runner);
+}
+
+function externalImageExtension(mimeType) {
+  if (mimeType === 'image/jpeg' || mimeType === 'image/jpg') return 'jpg';
+  if (mimeType === 'image/png') return 'png';
+  if (mimeType === 'image/webp') return 'webp';
+  return null;
+}
+
+function collectExternalImages(value, root, images) {
+  if (Array.isArray(value)) {
+    for (const item of value) collectExternalImages(item, root, images);
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  if (
+    (value.type === 'midscene_screenshot_ref' || value.type === 'midscene_image_url_ref')
+    && value.storage === 'file'
+    && typeof value.id === 'string'
+    && typeof value.path === 'string'
+  ) {
+    const extension = externalImageExtension(value.mimeType);
+    if (extension && !images.has(value.id)) {
+      images.set(value.id, {
+        extension,
+        file: reportArtifactPath(root, value.path),
+      });
+    }
+  }
+  for (const item of Object.values(value)) collectExternalImages(item, root, images);
+}
+
 function scriptAttributes(source) {
   const attributes = new Map();
   for (const match of source.matchAll(/([\w-]+)=["']([^"']*)["']/g)) {
@@ -57,6 +124,22 @@ async function reportData(html, reportFile) {
     });
   }
 
+  // Directory mode stores the same dump objects in report.json's group files
+  // instead of inline script tags. Preserve each group's reportId so step deep
+  // links resolve to the same execution evidence as inline reports.
+  if (dumps.length === 0) {
+    const external = await externalReportManifest(reportFile);
+    for (const group of external?.manifest?.groups ?? []) {
+      const reportId = group?.attributes?.['data-report-id']
+        ?? group?.attributes?.['data-group-id']
+        ?? group?.id
+        ?? null;
+      for (const file of group?.dumps ?? []) {
+        dumps.push({ reportId, dump: await readReportJson(external.root, file) });
+      }
+    }
+  }
+
   const images = new Map();
   for (const match of html.matchAll(
     /<script\s+type=["']midscene-image["']\s+data-id=["']([^"']+)["'][^>]*>\s*data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)\s*<\/script>/g,
@@ -67,7 +150,19 @@ async function reportData(html, reportFile) {
     });
   }
 
-  const screenshots = path.join(path.dirname(reportFile), 'screenshots');
+  // Content-addressed screenshot filenames intentionally do not contain the
+  // screenshot UUID. Follow storage:file refs in the dumps instead of guessing
+  // that the filename is the id, or every directory-mode preview disappears.
+  const reportDir = path.dirname(reportFile);
+  const externalImages = new Map();
+  for (const { dump } of dumps) collectExternalImages(dump, reportDir, externalImages);
+  for (const [id, image] of externalImages) {
+    if (!images.has(id)) {
+      images.set(id, { extension: image.extension, bytes: await readFile(image.file) });
+    }
+  }
+
+  const screenshots = path.join(reportDir, 'screenshots');
   let entries = [];
   try {
     entries = await readdir(screenshots);
