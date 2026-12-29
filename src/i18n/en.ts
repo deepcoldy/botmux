@@ -852,6 +852,7 @@ export const messages: Record<string, string> = {
   'cmd.dismiss.close_failed': '⚠️ Safe session closure could not be verified; the group was not disbanded. Sessions already closed stay closed. Check them before retrying /dismiss.',
   'cmd.dismiss.residual': '⚠️ Runtime resources remain unverified after closure; the group was not disbanded. Inspect the residuals first.',
   'cmd.dismiss.disband_failed': '⚠️ The group\'s sessions are closed, but Feishu did not confirm group deletion. Check a local Bot\'s owner/creator operate-as-owner permission, then retry /dismiss. Retained worktree cleanup offers will be merged into the successful receipt.',
+  'cmd.dismiss.retention_failed': '⚠️ Could not verify that the chat and its history are still retained, so no retention success receipt was sent. Check the group and retry /dismiss --keep-chat; this operation never disbands the group itself.',
   'cmd.dismiss.receipt_title': 'Session group disbanded',
   'cmd.dismiss.group_receipt_title': 'Group disbanded',
   'cmd.dismiss.receipt_body': 'The Feishu group is disbanded.',

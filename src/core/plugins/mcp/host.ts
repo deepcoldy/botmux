@@ -14,7 +14,7 @@ import type {
   GatewaySubstituteSessionReadCapability,
 } from './gateway.js';
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
-import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './socket-dir.js';
+import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir, withSessionMcpGatewayLifecycleSync } from './socket-dir.js';
 import type { ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
 import { snapshotResultEgressPolicy, type GatewayResultEgressPolicyInput } from './result-egress-policy.js';
 import type { ProtectedMcpCallLifetimeHandler } from './protected-turn-lifetime.js';
@@ -93,12 +93,14 @@ export async function startSessionMcpGatewayHost(opts: {
   const resultEgressPolicy = snapshotResultEgressPolicy(opts.resultEgressPolicy);
   const socketDir = sessionMcpGatewaySocketDir(opts.sessionId, opts.dataDir);
   const socketPath = join(socketDir, 'g.sock');
-  ensurePrivateGatewayDir(socketDir);
-  // A stale socket file from a dead worker generation blocks bind(); a live
-  // predecessor is impossible (the daemon runs one worker per session), so
-  // removing it unconditionally is safe and makes the fresh host authoritative.
-  rmSync(socketPath, { force: true });
-  const authToken = rotateGatewayAuthToken(socketPath);
+  const authToken = withSessionMcpGatewayLifecycleSync(opts.sessionId, opts.dataDir, () => {
+    ensurePrivateGatewayDir(socketDir);
+    // A stale socket file from a dead worker generation blocks bind(); a live
+    // predecessor is impossible (the daemon runs one worker per session), so
+    // removing it unconditionally is safe and makes the fresh host authoritative.
+    rmSync(socketPath, { force: true });
+    return rotateGatewayAuthToken(socketPath);
+  });
 
   const sockets = new Set<Socket>();
   const connectionClosers = new Set<() => Promise<void>>();

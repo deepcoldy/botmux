@@ -850,6 +850,7 @@ export const messages: Record<string, string> = {
   'cmd.dismiss.close_failed': '⚠️ 未能确认会话安全关闭，未解散群；已关闭的会话保持关闭。请检查会话状态后重试 /dismiss。',
   'cmd.dismiss.residual': '⚠️ 会话关闭后仍有未确认清理的运行时残留，未解散群。请先人工检查。',
   'cmd.dismiss.disband_failed': '⚠️ 群内会话已关闭，但飞书未确认群解散。请检查本机 Bot 是否有群主或创建者代群主权限，再发送 /dismiss 重试；已保留的 worktree 清理回执会在成功后合并。',
+  'cmd.dismiss.retention_failed': '⚠️ 无法确认群聊与历史消息仍然保留，未发出保留成功回执。请检查群状态后重试 /dismiss --keep-chat；本操作不会主动解散群。',
   'cmd.dismiss.receipt_title': '会话群已解散',
   'cmd.dismiss.group_receipt_title': '群已解散',
   'cmd.dismiss.receipt_body': '飞书群已解散。',

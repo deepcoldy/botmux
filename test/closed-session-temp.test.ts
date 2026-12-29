@@ -43,7 +43,7 @@ beforeEach(() => {
   h.copies = [h.row];
   h.unreadableStores = 0;
   h.cleanup.mockReset().mockResolvedValue(undefined);
-  h.removeGateway.mockReset();
+  h.removeGateway.mockReset().mockImplementation(() => true);
 });
 
 describe('cleanupClosedSessionTemp', () => {
@@ -52,7 +52,7 @@ describe('cleanupClosedSessionTemp', () => {
     expect(h.cleanup).toHaveBeenCalledExactlyOnceWith(DATA, ID, '/pinned-root', {
       beforeRetire: expect.any(Function),
     });
-    expect(h.removeGateway).toHaveBeenCalledExactlyOnceWith(ID, DATA);
+    expect(h.removeGateway).toHaveBeenCalledExactlyOnceWith(ID, DATA, expect.any(Function));
     expect(h.cleanup.mock.invocationCallOrder[0]).toBeLessThan(h.removeGateway.mock.invocationCallOrder[0]);
   });
 
@@ -90,6 +90,16 @@ describe('cleanupClosedSessionTemp', () => {
     expect(await cleanupClosedSessionTemp(ID, DATA)).toBe(false);
     expect(beforeRetire).toBeDefined();
     expect(h.removeGateway).not.toHaveBeenCalled();
+  });
+
+  it('revalidates again inside the Gateway retirement lock', async () => {
+    h.removeGateway.mockImplementation((_id, _data, beforeRemove: () => boolean) => {
+      // Model a peer committing a replacement after the outer final check.
+      h.active = { sessionId: ID, replacement: true };
+      return beforeRemove();
+    });
+    expect(await cleanupClosedSessionTemp(ID, DATA)).toBe(false);
+    expect(h.removeGateway).toHaveBeenCalledExactlyOnceWith(ID, DATA, expect.any(Function));
   });
 
   it('rechecks cross-Bot uniqueness inside path claims and before Gateway removal', async () => {

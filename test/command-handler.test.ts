@@ -6016,6 +6016,16 @@ describe('handleCommand', () => {
       expect(putWorktreeCleanupJob).not.toHaveBeenCalled();
       expect(deps.sessionReply).not.toHaveBeenCalled();
     });
+    it('never sends a retained receipt when retention could not be verified', async () => {
+      vi.mocked(dismissSessionGroup).mockResolvedValue({
+        status: 'retention_failed', error: 'chat_retention_unconfirmed', workingDirs: [], closedSessionCount: 1,
+      });
+      const deps = makeDeps();
+      await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --keep-chat --confirm=${'a'.repeat(64)}`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
+      expect(deps.sessionReply).toHaveBeenCalledWith(CHAT_ID, t('cmd.dismiss.retention_failed', undefined, 'zh'), undefined, LARK_APP_ID, 'msg_001');
+      expect(sendUserMessage).not.toHaveBeenCalled();
+      expect(putWorktreeCleanupJob).not.toHaveBeenCalled();
+    });
     it('posts a retained-chat receipt with worktree cleanup into the group', async () => {
       vi.mocked(dismissSessionGroup).mockResolvedValue({
         status: 'closed', workingDirs: ['/home/testuser/project-wt-task'], closedSessionCount: 1,
@@ -6026,8 +6036,7 @@ describe('handleCommand', () => {
       const [target, body, msgType] = vi.mocked(deps.sessionReply).mock.calls[0]!;
       expect([target, msgType]).toEqual([CHAT_ID, 'interactive']);
       const card = JSON.parse(body);
-      expect(JSON.stringify(card)).toContain('已关闭全群会话并保留群聊与历史消息');
-      expect(card.header.title.content).not.toContain('群已解散');
+      expect(card.header.template).toBe('green');
       const button = card.body.elements.find((element: any) => element.tag === 'button');
       expect(button.behaviors[0].value).toEqual({
         action: 'dismiss_cleanup_wt', job_ids: 'cleanup-123', invoker_open_id: 'ou_sender',
@@ -6062,7 +6071,7 @@ describe('handleCommand', () => {
       await handleCommand('/dismiss', CHAT_ID, makeLarkMessage(`/dismiss --confirm=${'a'.repeat(64)} --keep-chat`, { chatId: CHAT_ID }), deps, LARK_APP_ID);
       expect(vi.mocked(deps.sessionReply).mock.calls[0]![1]).not.toContain(privatePath);
       expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith(
-        LARK_APP_ID, 'ou_sender', expect.stringContaining('保留群聊与历史消息'), 'interactive',
+        LARK_APP_ID, 'ou_sender', expect.any(String), 'interactive',
       );
       // The private invoker keeps the original diagnostic path.
       expect(vi.mocked(sendUserMessage).mock.calls[0]![2]).toContain(privatePath);

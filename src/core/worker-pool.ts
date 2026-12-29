@@ -635,6 +635,7 @@ import {
   resolveMcpHostDeliveryLinkRefsFromWorker,
 } from './link-ref-ipc.js';
 import { cleanupSessionTempDirAfterExit, sessionTempRootForSession } from './session-temp.js';
+import { readUniqueClosedSessionRow } from './closed-session-ownership.js';
 import { removeSessionMcpGatewayDir } from './plugins/mcp/socket-dir.js';
 import { resolveFeedbackPolicyForDelivery, resolveFeedbackTeamId } from '../services/feedback-policy-resolver.js';
 import { materializeFeedbackPolicyForDelivery } from '../services/feedback-reviewer-delivery.js';
@@ -21978,18 +21979,23 @@ async function closeSessionBody(
   }
   const closedSnapshot = sessionStore.getOwnedSession(sessionId) ?? ds?.session ?? stored;
   if (known) {
+    const mayCleanupClosedOwner = () => {
+      // A close ACK precedes exit. Resume can install a replacement owner
+      // before this callback runs; even a workerless active row owns scratch.
+      // Cross-store uniqueness is required too: these paths predate app scoping.
+      if (findActiveBySessionId(sessionId)) return false;
+      if (retiringWorkersForSession(sessionId).some(worker => worker !== closingWorker)) return false;
+      return readUniqueClosedSessionRow(sessionId, config.session.dataDir) !== undefined;
+    };
     cleanupSessionTempDirAfterExit(config.session.dataDir, sessionId, closingWorker, (error) => {
       logger.warn(
         `[${sessionId.slice(0, 8)}] failed to clean session scratch / Gateway dir: `
         + `${error instanceof Error ? error.message : String(error)}`,
       );
-    }, () => {
-      // A close ACK precedes exit. Resume can install a replacement owner
-      // before this callback runs; even a workerless active row owns scratch.
-      if (findActiveBySessionId(sessionId)) return false;
-      if (retiringWorkersForSession(sessionId).some(worker => worker !== closingWorker)) return false;
-      return sessionStore.getOwnedSession(sessionId)?.status === 'closed';
-    }, () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir), closedSnapshot?.sessionTmpRoot);
+    }, mayCleanupClosedOwner,
+    // Revalidate under the Gateway lifecycle lock too: a replacement may
+    // commit after the outer callback but before this retirement wins it.
+    () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir, mayCleanupClosedOwner), closedSnapshot?.sessionTmpRoot);
   }
   const settleClosedCapacity = (workerExitProven: boolean): void => {
     if (!closedSnapshot) return;

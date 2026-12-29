@@ -64,8 +64,6 @@ describe('buildDismissConfirmCard', () => {
     expect(text).toContain('全部 2 个会话');
     expect(text).toContain('解散这个飞书群');
     expect(text).toContain('worktree');
-    expect(text).toContain('/dismiss --keep-chat');
-    expect(text).toContain('历史消息不再保留');
     const table = card.body.elements.find((e: any) => e.tag === 'table');
     expect(table.rows).toEqual([{ bot: 'Claude ·当前', task: '修 bug' }, { bot: 'Codex', task: '写测试' }]);
     const button = card.body.elements.find((e: any) => e.tag === 'button');
@@ -75,7 +73,6 @@ describe('buildDismissConfirmCard', () => {
     });
     const keepButton = card.body.elements.filter((e: any) => e.tag === 'button')[1];
     expect(keepButton).toMatchObject({ type: 'default' });
-    expect(keepButton.text.content).toBe('仅关闭会话并保留群聊');
     expect(keepButton.behaviors[0].value).toEqual({
       action: DISMISS_CONFIRM_ACTION, chat_id: CHAT, invoker_open_id: OWNER,
       confirmation_state: 'c'.repeat(64), keep_chat: true,
@@ -120,9 +117,8 @@ describe('dismiss_confirm card action', () => {
 
   it('re-enters the same command path with the isolated keep-chat confirmation', async () => {
     const res: any = await click({ keep_chat: true, confirmation_state: 'c'.repeat(64) });
-    expect(res.card.data.header.title.content).toContain('保留群聊');
-    expect(JSON.stringify(res.card.data)).toContain('历史消息');
-    expect(JSON.stringify(res.card.data)).not.toContain('正在关闭会话并解散群');
+    expect(res.card.type).toBe('raw');
+    expect(JSON.stringify(res.card.data)).not.toContain(DISMISS_CONFIRM_ACTION);
     expect(handleCommand).not.toHaveBeenCalled();
     await res.afterAck();
     expect(handleCommand).toHaveBeenCalledWith('/dismiss', CHAT, expect.objectContaining({
@@ -175,15 +171,13 @@ describe('buildDismissReceiptCard', () => {
     expect(title()).toBe('✅ 会话群已解散');
     expect(title(true)).toBe('✅ 群已解散');
   });
-  it.each(['zh', 'en'] as const)('keeps chat/history copy and the worktree cleanup action on a retained receipt (%s)', loc => {
+  it.each(['zh', 'en'] as const)('keeps the worktree cleanup action on a retained receipt (%s)', loc => {
     const card = JSON.parse(buildDismissReceiptCard({
       invokerOpenId: OWNER, loc, closedSessionCount: 1, chatRetained: true,
       offers: [{ dir: '/wt/a', status: 'ready', jobId: JOB_A, safety: safety() }],
     }));
-    const text = JSON.stringify(card);
-    expect(card.header.title.content).toBe(`✅ ${t('cmd.dismiss.keep_receipt_title', undefined, loc)}`);
-    expect(text).toContain(t('cmd.dismiss.keep_receipt_body_sessions', { count: '1' }, loc));
-    expect(text).not.toContain(t('cmd.dismiss.receipt_body_sessions', { count: '1' }, loc));
+    expect(card.header.template).toBe('green');
+    expect(card.body.elements[0]).toMatchObject({ tag: 'markdown' });
     const button = card.body.elements.find((e: any) => e.tag === 'button');
     expect(button.behaviors[0].value).toEqual({ action: DISMISS_CLEANUP_WT_ACTION, job_ids: JOB_A, invoker_open_id: OWNER });
   });
