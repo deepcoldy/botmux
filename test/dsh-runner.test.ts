@@ -28,8 +28,10 @@ interface Harness {
 
 const liveChildren = new Set<ChildProcessWithoutNullStreams>();
 
-function makeFrame(content: string): string {
-  return `${CONTROL_PREFIX}${Buffer.from(JSON.stringify({ type: 'message', content }), 'utf8').toString('base64')}\n`;
+function makeFrame(content: string, replyTurnId?: string): string {
+  return `${CONTROL_PREFIX}${Buffer.from(JSON.stringify({
+    type: 'message', content, ...(replyTurnId ? { replyTurnId } : {}),
+  }), 'utf8').toString('base64')}\n`;
 }
 
 function parseMarkers(stdout: string): Array<{ kind: string; payload: any }> {
@@ -379,6 +381,9 @@ describe('dsh-runner', () => {
     // Tool calls render as progress lines.
     expect(h.stdout).toContain('🔧 bash');
     expect(h.stdout).toContain('✓ bash');
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 120));
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'follow_up')).toEqual([]);
+    expect(readLog(h).filter(r => r.wait)).toEqual([]);
     // The profile directory is created under the native dsh home.
     expect(existsSync(join(h.home, '.dsh', 'profiles', 'botmux'))).toBe(true);
     // The legacy ~/.botmux/dsh path must not be created anymore.
@@ -641,6 +646,219 @@ describe('dsh-runner', () => {
       cacheCreateTokens: 4,
     });
   });
+
+  it('holds a subagent yield until the native tree and summary turn are quiescent', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-subagent-yield-'));
+    const release = join(home, 'release-subagents');
+    h = spawnRunner('subagent-yield', [], { FAKE_DSH_SUBAGENT_RELEASE: release }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('并行委派后汇总', 'om_subagent_yield'));
+    await waitFor(() => readLog(h!).some(r => r.subagentYielded), { label: 'first native idle' });
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 120));
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final' || m.kind === 'follow_up')).toEqual([]);
+
+    writeFileSync(release, '1');
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'summary final' });
+    const markers = parseMarkers(h.stdout);
+    const finals = markers.filter(m => m.kind === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0].payload.content).toBe('两个子任务已结束，这是最终汇总。');
+    expect(finals[0].payload.content).not.toContain('正在等待');
+    expect(finals[0].payload.usage).toEqual({
+      inputTokens: 30, outputTokens: 12, cacheReadTokens: 4, cacheCreateTokens: 6,
+    });
+    expect(markers.filter(m => m.kind === 'follow_up')).toEqual([]);
+    expect(readLog(h).filter(r => r.wait)).toHaveLength(1);
+    expect(readPrompts(h)).toHaveLength(1);
+  });
+
+  it('settles through native quiescence even when a subagent.finished notification is lost', async () => {
+    h = spawnRunner('subagent-yield', [], { FAKE_DSH_OMIT_FINISHED: '1' });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('漏掉一个完成通知', 'om_missing_finished'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'summary final' });
+    const finals = parseMarkers(h.stdout).filter(m => m.kind === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0].payload.content).toBe('两个子任务已结束，这是最终汇总。');
+    expect(h.child.exitCode).toBeNull();
+  });
+
+  it('attributes a failed tracked child without mistaking orphan or foreign failures for it', async () => {
+    h = spawnRunner('subagent-yield', [], {
+      FAKE_DSH_SUBAGENT_SECOND_STATUS: 'error',
+      FAKE_DSH_SUBAGENT_NO_ROOT_TEXT: '1',
+    });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('子任务失败', 'om_failed_child'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'failure final' });
+    const final = parseMarkers(h.stdout).find(m => m.kind === 'final')!;
+    expect(final.payload.content).toContain('child-b');
+    expect(final.payload.content).toContain('error');
+    expect(final.payload.content).not.toContain('orphan');
+    expect(final.payload.content).not.toContain('session-other');
+  });
+
+  it('keeps the hard watchdog over a quiescence wait that never settles', async () => {
+    h = spawnRunner('subagent-yield', ['--turn-timeout-ms', '300'], { FAKE_DSH_SUBAGENT_STALL: '1' });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    const closed = new Promise<number | null>(resolvePromise => h!.child.on('close', resolvePromise));
+    h.child.stdin.write(makeFrame('子树始终不结算', 'om_stalled_tree'));
+    expect(await closed).toBe(1);
+    const finals = parseMarkers(h.stdout).filter(m => m.kind === 'final');
+    expect(finals).toHaveLength(1);
+    expect(finals[0].payload.content).toContain('hard limit');
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'follow_up')).toEqual([]);
+  }, 30_000);
+
+  it('falls back to autonomous follow-up delivery when session/wait is unsupported', async () => {
+    h = spawnRunner('subagent-yield', [], { FAKE_DSH_WAIT_UNSUPPORTED: '1' });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('旧版 DSH 子任务', 'om_legacy_subagent'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'follow_up'), { label: 'summary follow-up' });
+    const markers = parseMarkers(h.stdout);
+    expect(markers.filter(m => m.kind === 'final').map(m => m.payload.content)).toEqual([
+      '正在等待两个子任务完成后汇总',
+    ]);
+    expect(markers.filter(m => m.kind === 'follow_up')).toHaveLength(1);
+    expect(markers.find(m => m.kind === 'follow_up')!.payload).toMatchObject({
+      turnId: 'om_legacy_subagent',
+      content: '两个子任务已结束，这是最终汇总。',
+      usage: { inputTokens: 20, outputTokens: 7, cacheReadTokens: 3, cacheCreateTokens: 4 },
+    });
+  });
+
+  it('captures an autonomous Goal turn without dropping its final text or ownership', async () => {
+    h = spawnRunner('autonomous-goal');
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('启动持久 Goal', 'om_goal_owner'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'follow_up'), { label: 'Goal follow-up' });
+    const markers = parseMarkers(h.stdout);
+    expect(markers.filter(m => m.kind === 'final').map(m => m.payload.content)).toEqual(['首轮 Goal 过渡答复']);
+    expect(markers.filter(m => m.kind === 'follow_up')).toHaveLength(1);
+    expect(markers.find(m => m.kind === 'follow_up')!.payload).toMatchObject({
+      turnId: 'om_goal_owner',
+      followUpId: 'session-test-session:2',
+      content: 'Goal 自主续跑最终答复',
+      usage: { inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheCreateTokens: 3 },
+    });
+    expect(JSON.stringify(markers)).not.toContain('FOREIGN_AUTONOMOUS_OUTPUT');
+    expect(JSON.stringify(markers)).not.toContain('LATE_OLD_OUTPUT');
+  });
+
+  it('queues a new user prompt behind an autonomous turn without mixing their replies', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-autonomous-user-'));
+    const release = join(home, 'release-autonomous');
+    const finish = join(home, 'finish-autonomous');
+    h = spawnRunner('autonomous-goal', [], {
+      FAKE_DSH_AUTONOMOUS_RELEASE: release,
+      FAKE_DSH_AUTONOMOUS_FINISH: finish,
+      FAKE_DSH_FINAL_TEXT: '新用户问题的独立答复',
+    }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('启动 Goal', 'om_goal_before_user'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'initial final' });
+    writeFileSync(release, '1');
+    await waitFor(() => readLog(h!).some(r => r.autonomousStarted), { label: 'autonomous start' });
+
+    h.child.stdin.write(makeFrame('中途的新问题', 'om_new_user_turn'));
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 120));
+    expect(readPrompts(h)).toHaveLength(2);
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final')).toHaveLength(1);
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'follow_up')).toHaveLength(0);
+
+    writeFileSync(finish, '1');
+    await waitFor(() => parseMarkers(h!.stdout).filter(m => m.kind === 'final').length === 2
+      && parseMarkers(h!.stdout).some(m => m.kind === 'follow_up'), { label: 'follow-up and user final' });
+    const markers = parseMarkers(h.stdout);
+    expect(markers.find(m => m.kind === 'follow_up')!.payload).toMatchObject({
+      turnId: 'om_goal_before_user', content: 'Goal 自主续跑最终答复',
+    });
+    expect(markers.filter(m => m.kind === 'final').map(m => m.payload.content)).toEqual([
+      '首轮 Goal 过渡答复', '新用户问题的独立答复',
+    ]);
+    expect(readPrompts(h)).toHaveLength(2);
+    expect(readPrompts(h)[1].prompt.contentBlocks[0].text).toBe('中途的新问题');
+  });
+
+  it('uses user/message rather than inbox receipt to separate an older Goal from a racing user turn', async () => {
+    h = spawnRunner('goal-user-race');
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('首轮用户输入', 'om_race_origin'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'initial final' });
+    h.child.stdin.write(makeFrame('receipt 先到的新用户输入', 'om_race_new_user'));
+    await waitFor(() => readLog(h!).some(r => r.raceCompleted)
+      && parseMarkers(h!.stdout).filter(m => m.kind === 'final').length === 2
+      && parseMarkers(h!.stdout).some(m => m.kind === 'follow_up'), { label: 'race-separated replies' });
+    const markers = parseMarkers(h.stdout).filter(m => m.kind === 'final' || m.kind === 'follow_up');
+    expect(markers.map(m => ({ kind: m.kind, turnId: m.payload.turnId, content: m.payload.content }))).toEqual([
+      { kind: 'final', turnId: undefined, content: '首轮 Goal 过渡答复' },
+      { kind: 'follow_up', turnId: 'om_race_origin', content: '旧 Goal 的最终答复' },
+      { kind: 'final', turnId: undefined, content: '新用户自己的最终答复' },
+    ]);
+    expect(JSON.stringify(markers)).not.toContain('LATE_OLD_ASSISTANT');
+    expect(markers[2].payload.usage).toEqual({
+      inputTokens: 30, outputTokens: 8, cacheReadTokens: 4, cacheCreateTokens: 1,
+    });
+  });
+
+  it('releases a new prompt when the native quiescence wait never answers', async () => {
+    h = spawnRunner('subagent-yield', [], {
+      FAKE_DSH_SUBAGENT_STALL: '1',
+      FAKE_DSH_FINAL_TEXT: 'wait 卡住时的新用户答复',
+    });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('触发永不返回的 wait', 'om_wait_hang_origin'));
+    await waitFor(() => readLog(h!).some(r => r.wait), { label: 'pending session/wait' });
+    h.child.stdin.write(makeFrame('人工中途介入', 'om_wait_hang_new_user'));
+    await waitFor(() => readPrompts(h!).length === 2
+      && parseMarkers(h!.stdout).some(m => m.kind === 'final' && m.payload.content === 'wait 卡住时的新用户答复'), {
+      label: 'new prompt admitted and settled without a wait response',
+    });
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final').map(m => m.payload.content)).toEqual([
+      '正在等待两个子任务完成后汇总', 'wait 卡住时的新用户答复',
+    ]);
+  });
+
+  it('submits a new prompt to the native inbox even when an autonomous terminal is missing', async () => {
+    h = spawnRunner('autonomous-goal', [], { FAKE_DSH_AUTONOMOUS_HANG: '1' });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('首轮输入', 'om_hang_origin'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'initial final' });
+    await waitFor(() => readLog(h!).some(r => r.autonomousStarted), { label: 'unfinished autonomous start' });
+    h.child.stdin.write(makeFrame('不被本地捕获卡死的新输入', 'om_hang_new_user'));
+    await waitFor(() => readPrompts(h!).length === 2, { label: 'second prompt reached native inbox' });
+    expect(h.child.exitCode).toBeNull();
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'follow_up')).toEqual([]);
+  });
+
+  it('drops aborted autonomous fragments and lets the next user turn settle normally', async () => {
+    h = spawnRunner('autonomous-goal', [], {
+      FAKE_DSH_AUTONOMOUS_ABORT: '1',
+      FAKE_DSH_FINAL_TEXT: '取消后的用户答复',
+    });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    h.child.stdin.write(makeFrame('启动后取消 Goal', 'om_aborted_goal'));
+    await waitFor(() => readLog(h!).some(r => r.autonomousEnded), { label: 'aborted autonomous end' });
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 120));
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'follow_up')).toEqual([]);
+
+    h.child.stdin.write(makeFrame('取消后新问题', 'om_after_abort'));
+    await waitFor(() => parseMarkers(h!.stdout).filter(m => m.kind === 'final').length === 2, { label: 'user final after abort' });
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final').map(m => m.payload.content)).toEqual([
+      '首轮 Goal 过渡答复', '取消后的用户答复',
+    ]);
+  });
+
+  it('recycles a hung autonomous turn under the configured watchdog without publishing fragments', async () => {
+    h = spawnRunner('autonomous-goal', ['--turn-timeout-ms', '300'], { FAKE_DSH_AUTONOMOUS_HANG: '1' });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+    const closed = new Promise<number | null>(resolvePromise => h!.child.on('close', resolvePromise));
+    h.child.stdin.write(makeFrame('自主轮次卡死', 'om_hung_goal'));
+    expect(await closed).toBe(1);
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'final').map(m => m.payload.content)).toEqual(['首轮 Goal 过渡答复']);
+    expect(parseMarkers(h.stdout).filter(m => m.kind === 'follow_up')).toEqual([]);
+    expect(h.stderr).toContain('autonomous continuation timed out');
+  }, 30_000);
 
   it('surfaces a turn-level error in the final instead of an empty reply', async () => {
     h = spawnRunner('turn-error');

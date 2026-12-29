@@ -2998,7 +2998,7 @@ function freezeOutputSink(ds: DaemonSession, msg: Extract<WorkerToDaemon, { type
   const policyTurnId = finalOutputPolicyTurnId(msg);
   if (isDutyTurn(policyTurnId)) return { kind: 'http', mode: 'wait' };
   const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
-  const origin = journal.sink(ds.session.sessionId, msg.turnId);
+  const origin = journal.sink(ds.session.sessionId, policyTurnId);
   if (origin && origin.kind !== 'im') return origin;
   if (ds.session.vcMeetingReceiver || isMeetingDrivenTurn(ds, policyTurnId, msg.dispatchAttempt)) return { kind: 'managed' };
   const native = ds.session.codexAppDispatchLedger?.find(entry => entry.dispatchId === msg.codexAppSettlement?.dispatchId);
@@ -36703,6 +36703,10 @@ function setupWorkerHandlers(
         if (shouldDropMismatchedFinalOutput(ds, msg, t)) { answerPersisted(false); return undefined; }
         if (shouldDropMismatchedHermesFinalOutput(ds, msg, t)) { answerPersisted(true); return undefined; }
         const policyTurnId = finalOutputPolicyTurnId(msg);
+        if (msg.dshFollowUp && outputControl && outputControl.record.sink.kind !== 'im') {
+          answerPersisted(true);
+          return { status: 'suppressed' };
+        }
         const triggerFailureNotice = msg.turnFailed === true
           && isTriggerFinalSuppressed(ds, policyTurnId)
           ? msg.turnFailureNotice?.trim()
@@ -36753,6 +36757,10 @@ function setupWorkerHandlers(
           const directSink = (!msg.sessionId || msg.sessionId === ds.session.sessionId)
             ? directJournal.sink(ds.session.sessionId, policyTurnId) ?? freezeOutputSink(ds, directFinalOutput)
             : undefined;
+          if (msg.dshFollowUp && directSink?.kind !== 'im') {
+            answerPersisted(true);
+            return { status: 'suppressed' };
+          }
           if (directSink?.kind === 'im' && isInternalBridgeFinal(directSink, directFinalOutput)) {
             // Direct/V1 delivery has no coordinator callback of its own. Leave
             // the same exact-attempt durable rejection that V2 terminals and
@@ -36858,6 +36866,7 @@ function setupWorkerHandlers(
           control = guardRecoveredImOutput(ds, control);
         }
         const sink = record.sink;
+        if (record.output.dshFollowUp && sink.kind !== 'im') return { status: 'suppressed' };
         if (sink.kind === 'im') assertFrozenImDeliveryAllowed(ds, sink);
         if (sink.kind === 'http') {
           if (sink.mode === 'wait' && !isHistoryInput(finalOutputPolicyTurnId(record.output))

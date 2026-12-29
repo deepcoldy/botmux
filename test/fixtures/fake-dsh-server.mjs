@@ -40,6 +40,8 @@ import { join } from 'node:path';
  *   progressive     - tool progress outlasts the idle watchdog, then completes
  *   endless-progress - tool progress never completes (exercises the hard limit)
  *   unclaimed-progress - tool notifications without a matching inbox receipt
+ *   subagent-yield  - parallel children yield Turn 1; session/wait joins Turn 2
+ *   autonomous-goal - an autonomous native turn starts after Turn 1 settles
  */
 
 const scenario = process.env.FAKE_DSH_SCENARIO ?? 'happy';
@@ -230,6 +232,227 @@ function runMultiStepTurn(sessionId, messageId) {
   notify('session.status', { sessionId, status: 'idle' });
 }
 
+function assistantText(sessionId, turn, text, usage) {
+  sessionEvent(sessionId, {
+    type: 'assistant/message',
+    data: {
+      turn, step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+      ...(usage ? { usage } : {}),
+    },
+  });
+}
+
+function nativeTurnStart(sessionId, turn) {
+  sessionEvent(sessionId, { type: 'turn/start', data: { turn } });
+}
+
+function nativeTurnEnd(sessionId, turn, reason = { kind: 'completed' }) {
+  sessionEvent(sessionId, { type: 'turn/end', data: { turn, reason } });
+}
+
+function userMessage(sessionId, id, source = { kind: 'user' }) {
+  sessionEvent(sessionId, { type: 'user/message', data: { id, source } });
+}
+
+function waitForGate(path, callback) {
+  if (!path) {
+    setTimeout(callback, 50);
+    return;
+  }
+  const poll = setInterval(() => {
+    if (!existsSync(path)) return;
+    clearInterval(poll);
+    callback();
+  }, 20);
+}
+
+let subagentWaitRequest;
+let subagentFinalized = false;
+const runtimeChildren = new Set();
+
+function maybeCompleteSubagentWait(msg, sessionId) {
+  if (!subagentWaitRequest || !subagentFinalized || runtimeChildren.size > 0) return;
+  const request = subagentWaitRequest;
+  subagentWaitRequest = undefined;
+  if (logPath) appendFileSync(logPath, JSON.stringify({ waitCompleted: sessionId }) + '\n');
+  send({ jsonrpc: '2.0', id: request.id, result: {} });
+}
+
+function runSubagentYieldTurn(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  nativeTurnStart(sessionId, 1);
+  for (const childSessionId of ['child-a', 'child-b']) {
+    runtimeChildren.add(childSessionId);
+    notify('subagent.started', { parentSessionId: sessionId, childSessionId });
+  }
+  notify('subagent.started', { parentSessionId: 'session-other', childSessionId: 'child-foreign' });
+  assistantText(sessionId, 1, '正在等待两个子任务完成后汇总', {
+    inputTokens: 10, outputTokens: 5, cacheReadTokens: 1, cacheWriteTokens: 2,
+  });
+  nativeTurnEnd(sessionId, 1);
+  notify('session.status', { sessionId, status: 'idle' });
+  if (logPath) appendFileSync(logPath, JSON.stringify({ subagentYielded: sessionId }) + '\n');
+  if (process.env.FAKE_DSH_SUBAGENT_STALL === '1') {
+    let count = 0;
+    setInterval(() => {
+      notify('subagent.started', { parentSessionId: sessionId, childSessionId: `child-stall-${++count}` });
+    }, 90);
+    return;
+  }
+
+  waitForGate(process.env.FAKE_DSH_SUBAGENT_RELEASE, () => {
+    runtimeChildren.delete('child-a');
+    notify('subagent.finished', {
+      provider: 'spawn', agentId: 'child-a', parentSessionId: sessionId, childSessionId: 'child-a',
+      status: 'ok', stopReason: 'completed',
+    });
+    // Duplicate and orphan completions must not create a negative count or
+    // settle the root before its actual final turn.
+    notify('subagent.finished', {
+      provider: 'spawn', agentId: 'child-a', parentSessionId: sessionId, childSessionId: 'child-a',
+      status: 'ok', stopReason: 'completed',
+    });
+    notify('subagent.finished', {
+      provider: 'spawn', agentId: 'orphan', parentSessionId: sessionId, childSessionId: 'orphan',
+      status: 'error', stopReason: 'error',
+    });
+    notify('subagent.finished', {
+      provider: 'spawn', agentId: 'foreign', parentSessionId: 'session-other', childSessionId: 'child-b',
+      status: 'error', stopReason: 'error',
+    });
+    runtimeChildren.delete('child-b');
+    if (process.env.FAKE_DSH_OMIT_FINISHED !== '1') {
+      notify('subagent.finished', {
+        provider: 'spawn', agentId: 'child-b', parentSessionId: sessionId, childSessionId: 'child-b',
+        status: process.env.FAKE_DSH_SUBAGENT_SECOND_STATUS ?? 'ok',
+        stopReason: process.env.FAKE_DSH_SUBAGENT_SECOND_STATUS === 'error' ? 'error' : 'completed',
+      });
+    }
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 2);
+    if (process.env.FAKE_DSH_SUBAGENT_NO_ROOT_TEXT !== '1') {
+      assistantText(sessionId, 2, '两个子任务已结束，这是最终汇总。', {
+        inputTokens: 20, outputTokens: 7, cacheReadTokens: 3, cacheWriteTokens: 4,
+      });
+    }
+    nativeTurnEnd(sessionId, 2);
+    notify('session.status', { sessionId, status: 'idle' });
+    subagentFinalized = true;
+    if (logPath) appendFileSync(logPath, JSON.stringify({ subagentFinalized: sessionId }) + '\n');
+    for (const request of pendingNativeWaits) maybeCompleteSubagentWait(request, sessionId);
+  });
+}
+
+const pendingNativeWaits = new Set();
+let goalAutonomousFinished = false;
+let deferredGoalUser;
+
+function emitUserNativeTurn(sessionId, messageId, turn = 3) {
+  notify('session.status', { sessionId, status: 'running' });
+  nativeTurnStart(sessionId, turn);
+  userMessage(sessionId, messageId);
+  assistantText(sessionId, turn, finalText, {
+    inputTokens: 100, outputTokens: 42, cacheReadTokens: 10, reasoningTokens: 8,
+  });
+  nativeTurnEnd(sessionId, turn);
+  notify('session.status', { sessionId, status: 'idle' });
+}
+
+function runGoalUserTurn(sessionId, messageId, turn = 3) {
+  sendInboxReceipt(sessionId, messageId);
+  const run = () => emitUserNativeTurn(sessionId, messageId, turn);
+  if (goalAutonomousFinished) run();
+  else deferredGoalUser = run;
+}
+
+function runImmediateUserTurn(sessionId, messageId, turn = 3) {
+  sendInboxReceipt(sessionId, messageId);
+  emitUserNativeTurn(sessionId, messageId, turn);
+}
+
+function runGoalRaceInitial(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  nativeTurnStart(sessionId, 1);
+  userMessage(sessionId, messageId);
+  assistantText(sessionId, 1, '首轮 Goal 过渡答复', {
+    inputTokens: 100, outputTokens: 42, cacheReadTokens: 10, cacheWriteTokens: 1,
+  });
+  nativeTurnEnd(sessionId, 1);
+  notify('session.status', { sessionId, status: 'idle' });
+}
+
+function runGoalUserRace(sessionId, messageId) {
+  // The user's durable inbox receipt precedes an older, already-scheduled Goal
+  // turn. Only the later user/message identifies the user's actual native turn.
+  sendInboxReceipt(sessionId, messageId);
+  notify('session.status', { sessionId, status: 'running' });
+  nativeTurnStart(sessionId, 2);
+  userMessage(sessionId, 'goal-round-2', { kind: 'goal', goalId: 'goal-1', revision: 1, round: 2 });
+  assistantText(sessionId, 2, '旧 Goal 的最终答复', {
+    inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+  });
+  nativeTurnEnd(sessionId, 2);
+  notify('session.status', { sessionId, status: 'idle' });
+  nativeTurnStart(sessionId, 3);
+  userMessage(sessionId, messageId);
+  // A stale idle before the user's own terminal must not settle Turn 3.
+  notify('session.status', { sessionId, status: 'idle' });
+  assistantText(sessionId, 3, '新用户自己的最终答复', {
+    inputTokens: 30, outputTokens: 8, cacheReadTokens: 4, cacheWriteTokens: 1,
+  });
+  // Nor may a late assistant from the already-finished Goal replace that text.
+  assistantText(sessionId, 2, 'LATE_OLD_ASSISTANT', {
+    inputTokens: 999, outputTokens: 999,
+  });
+  nativeTurnEnd(sessionId, 3);
+  notify('session.status', { sessionId, status: 'idle' });
+  if (logPath) appendFileSync(logPath, JSON.stringify({ raceCompleted: true }) + '\n');
+}
+
+function runAutonomousGoalTurn(sessionId, messageId) {
+  sendInboxReceipt(sessionId, messageId);
+  nativeTurnStart(sessionId, 1);
+  assistantText(sessionId, 1, '首轮 Goal 过渡答复', {
+    inputTokens: 100, outputTokens: 42, cacheReadTokens: 10, cacheWriteTokens: 1,
+  });
+  nativeTurnEnd(sessionId, 1);
+  notify('session.status', { sessionId, status: 'idle' });
+  if (logPath) appendFileSync(logPath, JSON.stringify({ goalInitialIdle: sessionId }) + '\n');
+
+  waitForGate(process.env.FAKE_DSH_AUTONOMOUS_RELEASE, () => {
+    // A same-named turn on another session is never this runner's continuation.
+    nativeTurnStart('session-other', 2);
+    assistantText('session-other', 2, 'FOREIGN_AUTONOMOUS_OUTPUT');
+    notify('session.status', { sessionId: 'session-other', status: 'idle' });
+    notify('session.status', { sessionId, status: 'running' });
+    nativeTurnStart(sessionId, 2);
+    nativeTurnStart(sessionId, 2); // duplicate start is idempotent
+    assistantText(sessionId, 2, process.env.FAKE_DSH_AUTONOMOUS_HANG === '1'
+      ? '自主轮次尚未完成的残片' : 'Goal 自主续跑最终答复', {
+      inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheWriteTokens: 3,
+    });
+    if (logPath) appendFileSync(logPath, JSON.stringify({ autonomousStarted: sessionId }) + '\n');
+    if (process.env.FAKE_DSH_AUTONOMOUS_HANG === '1') return;
+    waitForGate(process.env.FAKE_DSH_AUTONOMOUS_FINISH, () => {
+      nativeTurnEnd(sessionId, 2, process.env.FAKE_DSH_AUTONOMOUS_ABORT === '1'
+        ? { kind: 'aborted', reason: { kind: 'user' } } : { kind: 'completed' });
+      notify('session.status', { sessionId, status: 'idle' });
+      if (logPath) appendFileSync(logPath, JSON.stringify({ autonomousEnded: sessionId }) + '\n');
+      if (process.env.FAKE_DSH_AUTONOMOUS_ABORT !== '1') {
+        nativeTurnStart(sessionId, 1);
+        assistantText(sessionId, 1, 'LATE_OLD_OUTPUT');
+        nativeTurnEnd(sessionId, 1);
+        notify('session.status', { sessionId, status: 'idle' });
+      }
+      goalAutonomousFinished = true;
+      const deferred = deferredGoalUser;
+      deferredGoalUser = undefined;
+      deferred?.();
+    });
+  });
+}
+
 /** Stale notifications from a previous turn arrive BEFORE this turn's
  *  receipt; the runner must drop them and only own what follows the receipt. */
 function runStaleTurn(sessionId, messageId) {
@@ -411,6 +634,21 @@ function handleLine(line) {
     }
     return;
   }
+  if (msg.method === 'session/wait') {
+    if (logPath) appendFileSync(logPath, JSON.stringify({ wait: msg.params }) + '\n');
+    if (process.env.FAKE_DSH_WAIT_UNSUPPORTED === '1') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+      return;
+    }
+    if (scenario !== 'subagent-yield') {
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+      return;
+    }
+    pendingNativeWaits.add(msg);
+    subagentWaitRequest = msg;
+    maybeCompleteSubagentWait(msg, msg.params.sessionId);
+    return;
+  }
   if (msg.method === 'botmux/test-barrier' && process.env.BOTMUX_TEST_READY_FLUSH_BARRIER === '1') {
     if (typeof msg.params?.nonce !== 'string') {
       send({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'nonce must be a string' } });
@@ -499,6 +737,12 @@ function acceptPrompt(msg, sessionId, messageId) {
       runProgressiveTurn(sessionId, messageId, scenario === 'endless-progress');
     }
     else if (scenario === 'unclaimed-progress') runUnclaimedProgress(sessionId);
+    else if (scenario === 'subagent-yield' && promptCount === 1) runSubagentYieldTurn(sessionId, messageId);
+    else if (scenario === 'subagent-yield') runImmediateUserTurn(sessionId, messageId);
+    else if (scenario === 'autonomous-goal' && promptCount === 1) runAutonomousGoalTurn(sessionId, messageId);
+    else if (scenario === 'autonomous-goal') runGoalUserTurn(sessionId, messageId);
+    else if (scenario === 'goal-user-race' && promptCount === 1) runGoalRaceInitial(sessionId, messageId);
+    else if (scenario === 'goal-user-race') runGoalUserRace(sessionId, messageId);
     else runHappyTurn(sessionId, messageId);
   });
 }
