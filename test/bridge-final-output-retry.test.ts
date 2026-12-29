@@ -5750,8 +5750,9 @@ describe('Bridge final_output delivery (P2 retry)', () => {
           expect(sessionReply).toHaveBeenCalledOnce();
           const card = String(sessionReply.mock.calls[0][1]);
           expect(card).not.toContain(`<at id=${openId}></at>`);
-          expect(warn).toHaveBeenCalledOnce();
-          expect(warn.mock.calls[0][0]).toContain('om_unknown');
+          // The process-wide logger can also receive a late journal warning
+          // from another turn. Count every warning for this exact turn.
+          expect(warn.mock.calls.filter(([message]) => String(message).includes('om_unknown'))).toHaveLength(1);
         } finally { warn.mockRestore(); }
       });
 

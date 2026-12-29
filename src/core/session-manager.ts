@@ -1,3 +1,4 @@
+import { usesRoutedConversation, separateSchedule, scheduleRoute } from './codex-model-route.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
 import { BoundedMap } from '../utils/bounded-map.js';
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
@@ -7485,6 +7486,18 @@ export async function executeScheduledTask(
     throw new Error(workingDirSwap);
   }
 
+  // A Bash precondition may provide per-fire context. Keep the durable task and
+  // Dashboard-facing lastUserPrompt unchanged; lastCliInput still records the
+  // exact input sent to the model through the ordinary session lifecycle.
+  const effectivePrompt = additionalPrompt === undefined
+    ? task.prompt
+    : `${task.prompt}\n\n${additionalPrompt}`;
+  // Recheck the current policy after admission waits. A previous run of
+  // this task may have used a different per-fire prompt or exclusion list.
+  const routeForFire = () => scheduleRoute(larkAppId, task.id, task.name + '\n' + effectivePrompt);
+  const incompatible = (target?: DaemonSession) =>
+    !privateDelivery && !!target && usesRoutedConversation(larkAppId, routeForFire(), target);
+
   // --follow-active: keep the last landing point while a human holds it open;
   // otherwise re-target to where a human spoke most recently (persisting the
   // new landing point); with no human-active topic, stay in the landing point
@@ -7504,9 +7517,13 @@ export async function executeScheduledTask(
     // durable after-root instead of interpreting "nothing open" as permission
     // to publish another fresh topic.
     ? { ...task, rootMessageId: awaitingFollowActiveRoot, executionPosition: 'topic', scope: 'thread' }
-    : applyFollowActive(task, { persist: persistLanding, persistRequired: true });
-  const followActiveFreshTopic = followActiveOpenedFreshTopic(taskBeforeFollowActive, task);
-  const followActiveSessionPending = followActiveFreshTopic || awaitingFollowActiveRoot !== undefined;
+    : applyFollowActive(task, {
+      persist: persistLanding, persistRequired: true,
+      // A routed human topic is not an eligible landing point. Filter before
+      // resolution so the next fire keeps a bot-only isolated topic.
+      listCandidates: chatId => [...sessionStore.findActiveThreadSessionsByChat(chatId)].filter(candidate =>
+        !incompatible(activeSessions.get(sessionKey(candidate.rootMessageId, larkAppId)))),
+    });
 
   const larkClient = await import('../im/lark/client.js');
   const { getChatMode, sendMessage, replyMessage } = larkClient;
@@ -7571,9 +7588,18 @@ export async function executeScheduledTask(
 
   // Prefer the explicit three-state position, with scope/deliver fallbacks for
   // schedules persisted by older versions.
-  const executionPosition = privateDelivery
+  const requestedPosition = privateDelivery
     ? task.executionPosition ?? task.resultDelivery?.position ?? 'top-level'
     : resolveScheduledTaskExecutionPosition(task);
+  // Keep scheduled work out of a manually selected group provider.
+  const isolateSchedule = requestedPosition === 'top-level'
+    ? separateSchedule(larkAppId, task.chatId, routeForFire(), activeSessions.get(sessionKey(task.chatId, larkAppId)))
+    : requestedPosition === 'topic' && !!task.rootMessageId
+      && incompatible(activeSessions.get(sessionKey(task.rootMessageId, larkAppId)));
+  const executionPosition = !privateDelivery && isolateSchedule ? 'new-topic' : requestedPosition;
+  const followActiveFreshTopic = followActiveOpenedFreshTopic(taskBeforeFollowActive,
+    executionPosition === 'new-topic' && isolateSchedule ? { ...task, executionPosition } : task);
+  const followActiveSessionPending = followActiveFreshTopic || awaitingFollowActiveRoot !== undefined;
   const scope = privateDelivery ? 'chat' : resolveScheduledTaskScope(task);
 
   // Silent execution posts no "🕐 task started" banner / creator notice.
@@ -7606,6 +7632,8 @@ export async function executeScheduledTask(
   // Only park before ownership transfer. Never reinterpret recovery, opening
   // reservations or a possibly accepted copy of this very turn as retryable.
   const busyOwner = (ds: DaemonSession | undefined): boolean => {
+    // A model switch during chat lookup or identity preparation needs fresh routing.
+    if (incompatible(ds)) return true;
     if (!ds?.worker || ds.worker.killed || ds.session.status !== 'active'
       || !runtime?.runId || runtime.trigger !== 'scheduler') return false;
     const reasons = protectedSessionMutationReasons(ds);
@@ -8069,12 +8097,6 @@ export async function executeScheduledTask(
 
   refreshCliVersion(bot.config);
 
-  // A Bash precondition may provide per-fire context. Keep the durable task and
-  // Dashboard-facing lastUserPrompt unchanged; lastCliInput still records the
-  // exact input sent to the model through the ordinary session lifecycle.
-  const effectivePrompt = additionalPrompt === undefined
-    ? task.prompt
-    : `${task.prompt}\n\n${additionalPrompt}`;
   const firePrompt = silent
     ? `${buildSilentScheduleHint(task.name, localeForBot(larkAppId))}\n\n${effectivePrompt}`
     : effectivePrompt;
@@ -8263,6 +8285,15 @@ export async function executeScheduledTask(
           if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
           return 'deferred';
         }
+        if (incompatible(existing)) {
+          // No IPC has happened. Release only this exact admission so restart
+          // recovery cannot classify a known-unsent turn as ambiguous.
+          if (runtime?.runId && runtime.onBeforeDispatch) {
+            releaseUnsentDeferredTarget(task.id, runtime.runId, task.chatId, scheduledTurnId, larkAppId);
+          }
+          if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
+          return 'deferred';
+        }
         if (activeSessions.get(key) !== existing || existing.session.status !== 'active') {
           throw new Error(`scheduled continuation lost active session ${existing.session.sessionId}`);
         }
@@ -8368,6 +8399,8 @@ export async function executeScheduledTask(
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
+    const route = routeForFire();
+    if (route) session.codexRouteTaskId = route;
     if (runtime?.runId) {
       const authority = getScheduleAuthorityRecord(task.id, larkAppId);
       applyProgressPolicy(session);

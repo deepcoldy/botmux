@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { resolveSafeFeedbackPaths } from './feedback-sqlite-paths.js';
 import { openDatabaseSync, openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.js';
 import { normalizeFeedbackBinding, normalizeFeedbackContext, type FeedbackContext, type FeedbackSubjectBinding } from './feedback-context.js';
 
@@ -36,10 +37,10 @@ export function feedbackDeliveryContext(dataDir: string | undefined, input: {
   botAppId: string; sessionId: string; turnId: string; context?: Record<string, unknown>;
 }): Record<string, unknown> {
   let binding: FeedbackSubjectBinding | null = null;
-  const path = dataDir ? join(dataDir, EXTENSION_DATABASE) : undefined;
-  if (path && existsSync(path)) {
+  if (dataDir && existsSync(join(dataDir, EXTENSION_DATABASE))) {
     try {
-      const database = openDatabaseSyncOrThrow(path);
+      const { dbPath } = resolveSafeFeedbackPaths(dataDir, EXTENSION_DATABASE);
+      const database = openDatabaseSyncOrThrow(dbPath);
       try {
         database.exec('PRAGMA busy_timeout=5000;');
         const row = database.prepare('SELECT binding FROM subject_bindings WHERE app_id=? AND session_id=? AND turn_id=?')
@@ -131,8 +132,8 @@ export class FeedbackExtensionStore {
     }
   }
   static async open(dataDir: string): Promise<FeedbackExtensionStore> {
-    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    return new FeedbackExtensionStore(await openDatabaseSync(join(dataDir, EXTENSION_DATABASE)));
+    const { dbPath } = resolveSafeFeedbackPaths(dataDir, EXTENSION_DATABASE);
+    return new FeedbackExtensionStore(await openDatabaseSync(dbPath));
   }
   close(): void { this.database.close(); }
   bindSubject(appId: string, sessionId: string, turnId: string, input: FeedbackSubjectBinding): void {
