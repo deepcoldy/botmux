@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { validatePersonalSubstituteTargetBot } from '../src/core/personal-substitute-target-policy.js';
-import { supportsGuestLaunch } from '../src/core/guest-governance/capabilities.js';
+import { loosensGuestAccess, supportsGuestLaunch } from '../src/core/guest-governance/capabilities.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 
@@ -79,5 +79,27 @@ describe('personal substitute target policy', () => {
       bot({ cliId: 'antigravity', sandbox: 'scratch' }),
       personal({ readOnlyTools: false }),
     )).toEqual({ ok: false, error: 'personalSubstitute_transcript_unsupported' });
+  });
+
+  it('applies guest launch, owner and expansion gates to DM-only tiered access', () => {
+    const dmTiered = personal({ dmScope: 'all_internal_human', readOnlyTools: false });
+    expect(validatePersonalSubstituteTargetBot(bot({ model: 'fixture' }), dmTiered)).toEqual({ ok: true });
+    expect(validatePersonalSubstituteTargetBot(bot({ model: 'fixture' }), { ...dmTiered, enableDm: false })).toEqual({ ok: true });
+    expect(validatePersonalSubstituteTargetBot(bot(), dmTiered))
+      .toEqual({ ok: false, error: 'personalSubstitute_guest_launch_unsupported' });
+    expect(validatePersonalSubstituteTargetBot(bot({ model: 'fixture', env: { ANY: 'x' } }), dmTiered))
+      .toEqual({ ok: false, error: 'personalSubstitute_guest_launch_unsupported' });
+    expect(validatePersonalSubstituteTargetBot(bot({ model: 'fixture', sandbox: 'readonly' }), dmTiered))
+      .toEqual({ ok: false, error: 'personalSubstitute_tiered_readonly_sandbox_unsupported' });
+    expect(validatePersonalSubstituteTargetBot(bot({ model: 'fixture' }),
+      { ...dmTiered, targets: [{ openId: 'ou_a' }, { openId: 'ou_b' }] }))
+      .toEqual({ ok: false, error: 'personalSubstitute_unique_owner_required' });
+
+    const before = { enabled: true, targetBotAppId: 'cli_target', readOnlyTools: false } as const;
+    expect(loosensGuestAccess(before, { ...before, dmScope: 'all_internal_human' })).toBe(true);
+    expect(loosensGuestAccess(before, { ...before, dmScope: 'all_internal_human', enableDm: false })).toBe(false);
+    expect(loosensGuestAccess(before, { ...before, targetBotAppId: 'cli_other', dmScope: 'all_internal_human' })).toBe(true);
+    expect(loosensGuestAccess({ ...before, dmScope: 'all_internal_human' },
+      { ...before, dmScope: 'all_internal_human' })).toBe(false);
   });
 });

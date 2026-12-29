@@ -63,12 +63,21 @@ export function guestCredentialNotice(cli: string) {
   return guestCredentialLayout(cli).files.length ? 'loginCheck' : 'loginMissing';
 }
 
-type Switches = { enabled?: boolean; tieredAccessEnabled?: boolean; readOnlyTools?: boolean; targetBotAppId?: string | null };
+type Switches = {
+  enabled?: boolean;
+  tieredAccessEnabled?: boolean;
+  readOnlyTools?: boolean;
+  targetBotAppId?: string | null;
+  dmScope?: 'inherit' | 'owner_self_only' | 'allowlist' | 'all_internal_human';
+  enableDm?: boolean;
+};
 
 export function loosensGuestAccess(before: Switches, after: Switches): boolean {
   if (after.enabled !== true) return false;
-  if (after.tieredAccessEnabled) return !before.enabled || !before.tieredAccessEnabled || before.targetBotAppId !== after.targetBotAppId;
-  return after.readOnlyTools === false && (!before.enabled || !!before.tieredAccessEnabled || before.readOnlyTools !== false);
+  const beforeTiered = before.tieredAccessEnabled || (before.enableDm !== false && before.dmScope === 'all_internal_human');
+  const afterTiered = after.tieredAccessEnabled || (after.enableDm !== false && after.dmScope === 'all_internal_human');
+  if (afterTiered) return !before.enabled || !beforeTiered || before.targetBotAppId !== after.targetBotAppId;
+  return after.readOnlyTools === false && (!before.enabled || beforeTiered || before.readOnlyTools !== false);
 }
 
 export function supportsGuestLaunch(bot: BotConfig) {

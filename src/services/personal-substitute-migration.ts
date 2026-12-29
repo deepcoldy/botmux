@@ -9,6 +9,7 @@ import {
   type PersonalSubstituteGlobalConfig,
 } from '../global-config.js';
 import {
+  missingSelfChat,
   normalizePersonalSubstituteConfig,
 } from '../core/personal-substitute-config.js';
 import { checkPersonalSubstituteRevision } from '../core/personal-substitute-revision.js';
@@ -116,12 +117,15 @@ export async function migratePersonalSubstitute(
   // first one-click migration.
   const candidate = input.config ?? (current?.enabled === true ? current : legacyToGlobal(target));
   const normalized = normalizePersonalSubstituteConfig({
+    // A migration retry from an older form must not reset the selected Bot's format.
+    ...(current?.targetBotAppId === target.larkAppId && current.replyFormat ? { replyFormat: current.replyFormat } : {}),
     ...candidate,
     enabled: true,
     targetBotAppId: input.targetBotAppId,
     ...((candidate.targets === undefined || candidate.targets.length === 0)
       ? { targets: structuredClone(target.substituteMode?.targets ?? []) } : {}),
   }, { strict: true })!;
+  if (missingSelfChat(normalized)) throw new Error('personalSubstitute_self_chat_required');
   const validation = validatePersonalSubstituteTargetBot(target, normalized);
   if (!validation.ok) throw new Error(validation.error);
   if (deps.validatePlatform && normalized.transport === 'platform') {

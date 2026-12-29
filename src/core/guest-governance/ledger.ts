@@ -9,14 +9,14 @@ import type { AuditEntry, Draft, TaskOrigin } from './policy.js';
 // available too. Legacy rows keep the strict host binding time.
 const PROVIDER_SKEW_MS = 5_000;
 
-/** The agy print budget is 360 s. Leave room for context refresh, process
- * startup and teardown, without renewing the claim or extending other CLIs. */
-export function guestTurnTimeoutMs(cliId: string, approved: boolean): number {
-  return cliId === 'antigravity' ? 420_000 : approved ? 180_000 : 300_000;
+/** The agy print budget is 360 s. Reuse its longer deadline for initial
+ * prefixed requests with reminders. Approval deadlines remain independent. */
+export function guestTurnTimeoutMs(cliId: string, approved: boolean, reminderEnabled = false): number {
+  return cliId === 'antigravity' || (reminderEnabled && !approved) ? 420_000 : approved ? 180_000 : 300_000;
 }
 
 export type State = 'draft' | 'answered' | 'pending' | 'executing' | 'completed' | 'rejected'
-  | 'cancelled' | 'expired' | 'uncertain';
+  | 'cancelled' | 'expired' | 'uncertain' | 'delivery_uncertain';
 export interface Approval {
   id: string; nonce: string; state: State; expires: number;
   origin: TaskOrigin; drafts: Draft[]; conclusion: string;
@@ -108,6 +108,12 @@ export class GuestLedger {
     }
   }
 
+  /** A reminder must never perform read()'s approval expiry transitions. */
+  hasStaged(origin: TaskOrigin): boolean {
+    const key = JSON.stringify([origin.appId, origin.chatId, origin.messageId, '']);
+    return !!this.db.prepare('SELECT 1 FROM approvals WHERE dedup=?').get(key);
+  }
+
   previous(origin: TaskOrigin, parent = ''): Approval | undefined {
     const key = JSON.stringify([origin.appId, origin.chatId, origin.messageId, parent]);
     const row = this.db.prepare('SELECT id FROM approvals WHERE dedup=?').get(key) as { id: string } | undefined;
@@ -127,7 +133,7 @@ export class GuestLedger {
 
   read(id: string): Approval | undefined {
     const now = this.now();
-    this.db.prepare("UPDATE approvals SET state='expired' WHERE id=? AND state IN ('draft','answered','pending') AND expires<=?").run(id, now);
+    this.db.prepare("UPDATE approvals SET state='expired' WHERE id=? AND state IN ('draft','answered','pending','delivery_uncertain') AND expires<=?").run(id, now);
     this.db.prepare("UPDATE approvals SET state='uncertain' WHERE id=? AND state='executing' AND deadline<=?").run(id, now);
     const row = this.db.prepare('SELECT * FROM approvals WHERE id=?').get(id) as (Approval & { payload: string }) | undefined;
     return row && { ...JSON.parse(row.payload), id, expires: row.expires, deadline: row.deadline, state: row.state, notified: Boolean(row.notified) };
@@ -137,8 +143,8 @@ export class GuestLedger {
   recover(startup = true): Approval[] {
     if (startup) this.db.exec("UPDATE approvals SET state='uncertain' WHERE state='executing'");
     this.db.prepare("UPDATE approvals SET state='uncertain' WHERE state='executing' AND deadline<=?").run(this.now());
-    this.db.prepare("UPDATE approvals SET state='expired' WHERE state IN ('draft','answered','pending') AND expires<=?").run(this.now());
-    return (this.db.prepare("SELECT id FROM approvals WHERE state IN ('draft','answered') OR (state='uncertain' AND notified=0)").all() as { id: string }[])
+    this.db.prepare("UPDATE approvals SET state='expired' WHERE state IN ('draft','answered','pending','delivery_uncertain') AND expires<=?").run(this.now());
+    return (this.db.prepare("SELECT id FROM approvals WHERE state IN ('draft','answered','delivery_uncertain') OR (state='uncertain' AND notified=0)").all() as { id: string }[])
       .map(({ id }) => this.read(id)!).filter(row => row.state !== 'expired');
   }
 
@@ -146,8 +152,15 @@ export class GuestLedger {
     this.db.prepare("UPDATE approvals SET notified=1 WHERE id=? AND state='uncertain'").run(id);
   }
 
+  deliveryUncertain(id: string) {
+    this.db.prepare("UPDATE approvals SET state='delivery_uncertain' WHERE id=? AND state='draft'").run(id);
+  }
+
   answered(id: string, hasCard: boolean) {
-    return !!this.db.prepare("UPDATE approvals SET state=? WHERE id=? AND state='draft' AND expires>?")
+    // A concurrent observer may have marked the draft delivery_uncertain while
+    // the winning provider call was still in flight. A real returned receipt is
+    // stronger evidence and must be able to finish the approval exactly once.
+    return !!this.db.prepare("UPDATE approvals SET state=? WHERE id=? AND state IN ('draft','delivery_uncertain') AND expires>?")
       .run(hasCard ? 'answered' : 'completed', id, this.now()).changes;
   }
 
@@ -182,6 +195,7 @@ export class GuestLedger {
     if (row?.state !== 'pending' || !row.card || !row.dm) return;
     const { origin } = row;
     const viaCard = input.card !== undefined || input.nonce !== undefined;
+    if (!viaCard && origin.chatType === 'p2p') return;
     const requesterCancel = !viaCard && input.decision === 'cancel' && input.openId === origin.senderId;
     if (input.appId !== origin.appId || input.senderType !== 'user' || !input.openId
         || (input.openId !== origin.ownerId && !requesterCancel)

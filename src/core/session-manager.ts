@@ -56,7 +56,7 @@ import {
 import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
-import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
+import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -106,6 +106,7 @@ import {
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
+import { modelMentions, personalAnswerInstruction, personalSelfChat } from './personal-substitute-prompt.js';
 import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -452,7 +453,7 @@ async function resumeRestoredPendingRepoSetup(
   ensureSessionWhiteboard(ds);
   if (setup.rawInput) {
     rememberLastCliInput(ds, setup.rawInput, setup.rawInput, setup.turnId);
-    forkWorker(ds, '', { resume: false, turnId: setup.turnId });
+    await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: false, turnId: setup.turnId }));
   } else {
     const bot = getBot(ds.larkAppId);
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
@@ -497,7 +498,7 @@ async function resumeRestoredPendingRepoSetup(
         bot.botOpenId,
       ));
     }
-    forkWorker(ds, input, { resume: false, turnId: setup.turnId });
+    await retrySessionWorkerSpawn(ds, () => forkWorker(ds, input, { resume: false, turnId: setup.turnId }));
   }
   logger.info(`[${ds.session.sessionId.substring(0, 8)}] Resumed durable pending repo opening without selectable projects`);
 }
@@ -1166,8 +1167,10 @@ export function renderBufferedSenderBlock(
   return note ? `${tag}\n${note}` : tag;
 }
 
-function substituteInstruction(disclosure: NonNullable<SubstituteTrigger['disclosure']>): string {
-  return disclosure === 'none'
+function substituteInstruction(trigger: SubstituteTrigger): string {
+  const personal = personalAnswerInstruction(trigger.ownerPolicy);
+  if (personal) return personal;
+  return trigger.disclosure === 'none'
     ? 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target when appropriate.'
     : 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target and clearly disclose that you are answering for them.';
 }
@@ -1214,12 +1217,12 @@ function renderLegacySubstituteTarget(trigger: SubstituteTrigger): string {
  * terminal CLIs; Codex App uses the two trust-separated renderers below. */
 function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = trigger.disclosure ?? 'prefix';
+  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_trigger>',
-    `  ${renderLegacySubstituteTarget(trigger)}`,
+    ...(personalSelfChat(trigger.ownerPolicy) ? [] : [`  ${renderLegacySubstituteTarget(trigger)}`]),
     `  <disclosure>${xmlEscape(disclosure)}</disclosure>`,
-    `  <instruction>${xmlEscape(substituteInstruction(disclosure))}</instruction>`,
+    `  <instruction>${xmlEscape(substituteInstruction(trigger))}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
     '</substitute_trigger>',
   ].join('\n');
@@ -1229,12 +1232,12 @@ function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
  * this block because Codex App promotes it to developer-role context. */
 function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = trigger.disclosure ?? 'prefix';
+  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_policy>',
     `  <match>${trigger.personalSubstitute === true ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
     `  <disclosure>${disclosure}</disclosure>`,
-    `  <instruction>${substituteInstruction(disclosure)}</instruction>`,
+    `  <instruction>${substituteInstruction(trigger)}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
     '</substitute_policy>',
   ].join('\n');
@@ -1244,7 +1247,7 @@ function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
  * saved Lark profile or the current event. Keep the two sources distinct so a
  * matching user_id cannot make conflicting observed IDs look canonical. */
 function renderSubstituteTarget(trigger?: SubstituteTrigger): string {
-  if (!trigger) return '';
+  if (!trigger || personalSelfChat(trigger.ownerPolicy)) return '';
   const observedMention = renderSubstituteIdentity('observed_mention', trigger.observedMention);
   return [
     '<substitute_target>',
@@ -2572,6 +2575,10 @@ export function buildNewTopicBlocks(
   const chatContextPolicyBlock = renderChatContextPolicyBlock(opts?.chatContext, locale);
   const chatContextBlock = renderChatContextBlock(opts?.chatContext);
 
+  if (personalSelfChat(opts?.substituteTrigger?.ownerPolicy)) {
+    sender = undefined;
+    mentions = modelMentions(mentions, opts?.substituteTrigger?.ownerPolicy);
+  }
   const mentionBlock = renderMentionBlock(mentions);
   const botBlock = renderAvailableBotsBlock(availableBots, mentions, locale);
 
@@ -2766,6 +2773,10 @@ export function buildNewTopicCliInput(
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, cliId),
     workflowNodeSession: opts?.workflowNodeSession ?? isWorkflowNodeSessionRow(sessionId),
   };
+  if (personalSelfChat(opts.substituteTrigger?.ownerPolicy)) {
+    sender = undefined;
+    mentions = modelMentions(mentions, opts.substituteTrigger?.ownerPolicy);
+  }
   const background = backgroundForInput(sessionId, cliId, opts);
   if (background) {
     opts = { ...opts, sharedGroupContext: background.body };
@@ -3105,6 +3116,7 @@ function buildFollowUpBlocksResult(
   opts?: FollowUpOpts,
   hookMode = false,
 ): FollowUpBlocksResult {
+  opts = followUpModelView(opts);
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
     const baseZero = buildZeroPromptInput(content, opts?.attachments);
     const refusalLines = formatZeroPromptAttachmentRefusals(opts?.attachmentRefusals, opts?.locale);
@@ -3941,13 +3953,18 @@ function finalizeCliTurnInput(
   };
 }
 
+function followUpModelView(opts?: FollowUpOpts): FollowUpOpts | undefined {
+  const policy = opts?.substituteTrigger?.ownerPolicy;
+  return personalSelfChat(policy) ? { ...opts, sender: undefined, mentions: modelMentions(opts?.mentions, policy) } : opts;
+}
+
 /** Follow-up counterpart of buildNewTopicCliInput. */
 function buildFollowUpCliInputUnmarked(
   content: string,
   sessionId: string,
   opts?: FollowUpOpts,
 ): CliTurnPayload {
-  opts = { ...opts,
+  opts = { ...followUpModelView(opts),
     compactDecision: {},
     relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, opts?.cliId) };
@@ -4808,6 +4825,16 @@ export function shouldAutoForkOnRestore(backendType: BackendType): boolean {
 const RECOVERY_FORK_BATCH_SIZE = config.daemon?.recoveryForkBatchSize ?? 5;
 const RECOVERY_FORK_DELAY_MS = config.daemon?.recoveryForkDelayMs ?? 250;
 
+function retrySessionWorkerSpawn<T>(
+  ds: DaemonSession,
+  operation: (attempt: number) => T,
+  stillOwned: () => boolean = () => ds.session.status === 'active',
+): Promise<T> {
+  return withWorkerSpawnRetry(ds, operation, {
+    shouldRetry: () => stillOwned() && ds.session.status === 'active',
+  });
+}
+
 /**
  * Re-fork the given restored sessions to re-attach their surviving panes, but
  * staggered to avoid a thundering-herd CPU/IO spike when many sessions survive a
@@ -4820,7 +4847,7 @@ const RECOVERY_FORK_DELAY_MS = config.daemon?.recoveryForkDelayMs ?? 250;
  */
 export async function staggeredRecoveryFork(
   sessions: readonly DaemonSession[],
-  fork: (ds: DaemonSession) => void,
+  fork: (ds: DaemonSession) => void | Promise<void>,
   batchSize: number = RECOVERY_FORK_BATCH_SIZE,
   delayMs: number = RECOVERY_FORK_DELAY_MS,
   stillOwned: (ds: DaemonSession) => boolean = ds => ds.session.status === 'active',
@@ -4831,7 +4858,7 @@ export async function staggeredRecoveryFork(
     // exact object while we sleep. Never resurrect a closed or orphaned ds.
     if (ds.worker || ds.session.status !== 'active' || !stillOwned(ds)) continue;
     try {
-      fork(ds);
+      await fork(ds);
     } catch (err) {
       // One malformed/stale pane or synchronous init-IPC failure must not
       // abort recovery for every later durable owner. forkWorker compensates
@@ -5552,7 +5579,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         }
         restoredByThisInvocation.push(ds);
         announceSessionRow(ds, bulkDashboardRowOptions);
-        forkAdoptWorker(ds, { restoredFromMetadata: true });
+        await retrySessionWorkerSpawn(ds, () => forkAdoptWorker(ds, { restoredFromMetadata: true }));
         logger.info(`[${session.sessionId.substring(0, 8)}] Restored adopt session (target: ${adoptTargetLabel(adopted)}, scope: ${scope})`);
         continue;
       }
@@ -6303,7 +6330,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // only, no new turn — same as the old per-session eager fork.
   await staggeredRecoveryFork(
     toReattach,
-    (ds) => {
+    async (ds) => {
       // A quarantined tail-only owner (restore promotion failed transiently) is
       // handled by the CENTRAL guard inside forkWorker: this blank fork retries
       // the old head's promotion first and, if it still fails, refuses to fork
@@ -6320,7 +6347,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
           const caller = restorePreparedCodexAppWorker(ds, owner, liveBackendReattach.has(ds), caller =>
             canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType));
           if (caller) {
-            forkWorker(ds, '', { resume: true, trustedCaller: caller }, { memoryNoticeAudience: 'owner-only' });
+            await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, trustedCaller: caller }, { memoryNoticeAudience: 'owner-only' }), () => stillOwnsRestoreRegistration(ds));
             return;
           }
         } catch (error) {
@@ -6339,9 +6366,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
             dispatchAttempt: ds.session.queuedActivationDispatchAttempt,
           }
         : true;
-      if (liveBackendReattach.has(ds)) forkWorker(ds, prompt, resume, {
+      if (liveBackendReattach.has(ds)) await retrySessionWorkerSpawn(ds, () => forkWorker(ds, prompt, resume, {
         reattachLiveBackend: true, memoryNoticeAudience: 'owner-only',
-      });
+      }), () => stillOwnsRestoreRegistration(ds));
       else {
         const candidate = deploymentContinuationCandidate(ds.session);
         if (candidate && !recoverExactNonCodex) {
@@ -6362,13 +6389,13 @@ async function restoreActiveSessionsBeforeCapacityReady(
             }
           };
           try {
-            forkWorker(ds, '', { resume: true, onIpcDispatchAttempted: () => { ipcAttempted = true; } }, {
+            await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, onIpcDispatchAttempted: () => { ipcAttempted = true; } }, {
               deploymentContinuation: claimed,
               memoryNoticeAudience: 'owner-only',
               onAdmission: admission => { if (admission === 'rejected') releaseUndispatchedClaim(); },
-            });
+            }), () => stillOwnsRestoreRegistration(ds));
           } catch (error) { releaseUndispatchedClaim(); throw error; }
-        } else forkWorker(ds, prompt, resume, { memoryNoticeAudience: 'owner-only' });
+        } else await retrySessionWorkerSpawn(ds, () => forkWorker(ds, prompt, resume, { memoryNoticeAudience: 'owner-only' }), () => stillOwnsRestoreRegistration(ds));
       }
     },
     RECOVERY_FORK_BATCH_SIZE,
@@ -6599,7 +6626,7 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
       // Carry the hold through deferred admission retries. The worker-pool arms it
       // at the actual attach, which may happen after the original fork returned.
       const forkOptions = terminalWakeHold ? { terminalWakeHold } : { reattachLiveBackend: true };
-      if (!forkWorker(ds, '', true, forkOptions)) {
+      if (!await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', true, forkOptions))) {
         logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
         return undefined;
       }
@@ -6832,7 +6859,7 @@ export async function takeOverDurableActiveRemoteSession(
     let started = false;
     try {
       const resumeMode = options?.remoteResumeMode ?? 'reattach';
-      started = forkWorker(ds, '', { resume: true }, {
+      started = await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true }, {
         remoteResumeMode: resumeMode,
         ...(options?.failureBudget ? {
           onPreReadyExit: () => options.failureBudget!.budget.recordFailure(options.failureBudget!.sessionKey),
@@ -6840,7 +6867,7 @@ export async function takeOverDurableActiveRemoteSession(
         } : {}),
         deferDuringDeviceIsolation: false,
         onAdmission: value => { admission = value; },
-      });
+      }), () => activeSessions.get(key) === ds);
     } catch (error) {
       logger.warn(
         `[${expectedSessionId.substring(0, 8)}] Active canonical takeover worker failed to start: `
@@ -7174,12 +7201,12 @@ export async function resumeSession(
     };
     let started = false;
     try {
-      started = forkWorker(ds, '', { resume: true, remoteResumeMode: 'rebuild' }, {
+      started = await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, remoteResumeMode: 'rebuild' }, {
         deferDuringDeviceIsolation: false,
         onAdmission: value => { admission = value; },
         onPreReadyExit: () => { rollbackUnstartedRemoteResume(); },
         onRemoteBackendStartupExit: reconcileStartedRemoteResumeExit,
-      });
+      }), () => activeSessions.get(key) === ds);
     } catch (error) {
       logger.warn(
         `Remote resume ${sessionId.substring(0, 8)} failed to start: `

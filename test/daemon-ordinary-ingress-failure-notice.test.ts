@@ -243,6 +243,7 @@ import {
 import { noteReforkTurnStarted } from '../src/core/refork-turn-start.js';
 import { XpiSharedCwdQueueFullError } from '../src/core/xpi-shared-cwd-admission.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
+import { markTransientWorkerSpawnError } from '../src/core/worker-spawn-retry.js';
 import { ExistingAppServerAdoptRequiredError } from '../src/core/existing-app-server.js';
 import {
   findPendingAskByAnchor,
@@ -1052,6 +1053,66 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     await handleThreadReply(makeEventData('om_msg_4', 'all good'), makeCtx(anchor, 'om_msg_4'));
 
     expect(repliedText()).not.toContain(expectedNotice());
+  });
+
+  it('waits through an executable replacement and admits the same refork input once', async () => {
+    vi.useFakeTimers();
+    try {
+      const anchor = 'om_thread_transient_spawn_success';
+      const ds = seedThreadSession(anchor, 'seeded');
+      ds.hasHistory = true;
+      const error = Object.assign(new Error("ENOEXEC: posix_spawn '/tmp/botmux'"), { code: 'ENOEXEC' });
+      markTransientWorkerSpawnError(error);
+      const inputs: any[] = [];
+      mocks.forkWorker.mockImplementationOnce(() => { throw error; });
+      mocks.forkWorker.mockImplementationOnce((target: any, input: any, _turn: any, options: any) => {
+        inputs.push(input);
+        target.worker = { killed: false, send: vi.fn() };
+        options.onAdmission('accepted');
+        return true;
+      });
+      const ctx = makeCtx(anchor, 'om_transient_spawn_success');
+      const pending = handleThreadReply(makeEventData(ctx.messageId, 'resume after upgrade', anchor), ctx);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+      expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await pending;
+
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(2);
+      expect(inputs).toHaveLength(1);
+      expect(mocks.forkWorker.mock.calls[1][1]).toEqual(mocks.forkWorker.mock.calls[0][1]);
+      expect(ctx.ingressAdmission.admitted).toBe(true);
+      expect(repliedText()).not.toContain(expectedNotice());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('uses the original resend notice only after the bounded spawn retries are exhausted', async () => {
+    vi.useFakeTimers();
+    try {
+      const anchor = 'om_thread_transient_spawn_exhausted';
+      const ds = seedThreadSession(anchor, 'seeded');
+      ds.hasHistory = true;
+      const error = Object.assign(new Error("ETXTBSY: posix_spawn '/tmp/botmux'"), { code: 'ETXTBSY' });
+      markTransientWorkerSpawnError(error);
+      mocks.forkWorker.mockImplementation(() => { throw error; });
+      const ctx = makeCtx(anchor, 'om_transient_spawn_exhausted');
+      const pending = handleThreadReply(makeEventData(ctx.messageId, 'still upgrading', anchor), ctx);
+      const rejection = expect(pending).rejects.toBe(error);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      await rejection;
+
+      expect(mocks.forkWorker.mock.calls.length).toBeGreaterThan(1);
+      expect(mocks.forkWorker.mock.calls.length).toBeLessThanOrEqual(10);
+      expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+      expect(repliedText()).toContain(expectedNotice());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('freezes a blocked primary reply for post-admission durable delivery', async () => {

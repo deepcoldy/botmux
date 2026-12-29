@@ -4,7 +4,15 @@ Personal substitute makes owner-identity replies a machine-wide capability: **at
 
 ## Setup
 
-Open Dashboard **Global Settings → AI Twin**, select the target Bot and delivery method, then configure the triggers. For plugin delivery, check that an `im-user-bridge` is ready, authenticated and allowed to send. You can save a disabled draft while setting up delivery.
+Open **Global Settings → Personal substitute** in the Dashboard. Choose a target Bot, an outbound channel and an inbound source, then configure the triggers. The default plugin route needs one authenticated, ready `imUserBridge` with both `send` and `inbound`. You can save a disabled draft while setting up the bridge.
+
+### Receive through a plugin and reply through the platform
+
+1. Enable one authenticated plugin with `inbound` for the target Bot. Add the group and person-to-person chat IDs to both allowlists.
+2. Set `transport` to `platform`, bind the owner and check the platform's `send_as_user` authorization. Set `inboundTransport` to `plugin` and enable the desired scenes. The plugin receives substitute messages even in groups that include the Bot. Direct Bot mentions and Bot DMs keep their ordinary routes.
+3. The `auto` option checks group and DM support separately. The official platform reader is still unavailable, so this mode requires exactly one ready inbound plugin. Select `plugin` to pin the reader again. An explicit `platform` inbound setting pauses substitute intake.
+
+Following the outbound channel removes `inboundTransport` and restores legacy behavior. Platform sends use Bot WebSocket intake in groups the Bot has joined. Plugin sends require the same bridge to receive and send. Changing the reader preserves the outbound channel. A failed platform grant or send stops delivery.
 
 Equivalent `~/.botmux/config.json` example:
 
@@ -42,10 +50,10 @@ Cleanup or online reload failures identify the affected Bots and can be retried.
 
 ## Separate owner and guest access
 
-`personalSubstitute.tieredAccessEnabled` defaults to `false`. Omitting it preserves existing sessions and the `readOnlyTools` preference. Enable **Separate owner and guest access** in AI Twin to let colleagues run ordinary queries and ask you to approve sensitive actions.
+`personalSubstitute.tieredAccessEnabled` defaults to `false`. Omitting it preserves existing sessions and the `readOnlyTools` preference, except that `all_internal_human` DMs always enforce separate owner and guest access. Enable **Separate owner and guest access** in AI Twin to let colleagues run ordinary queries and ask you to approve sensitive actions.
 
 1. Choose a standalone local CLI, an explicit model and a trusted working directory. Bind exactly one human owner with an `openId` issued by the selected Bot's app. Display names, forwarded messages, quotes and message text cannot prove identity.
-2. For `transport: "platform"`, supply the same owner's `unionId`. This group-only transport requires a bound platform that supports sending as the owner and valid authorization from that owner. The Dashboard checks readiness when saving. Tiered delivery checks identity and authorization again before sending and stops if verification fails.
+2. For `transport: "platform"`, supply the same owner's `unionId`. With no inbound override, only groups are supported. The transport requires a bound platform that supports sending as the owner and valid authorization from that owner. The Dashboard checks readiness when saving. Tiered delivery checks identity and authorization again before sending and stops if verification fails.
 3. Open **View guest access by agent** and review the selected CLI's limits. The Dashboard asks for confirmation when enabling tiered access, switching the active Bot under this policy or restoring broader tool access. Cancel to discard the save. Turning off tiered access restores your previous read-only preference.
 
 In a verified internal chat, the bound owner uses a separate owner session. Each question from another verified user starts a fresh guest session. The guard permits recognized ordinary reads and pauses sensitive reads, writes and unclear actions that reach it. After replying with shareable findings, Botmux sends one private approval card to the owner for all pending actions. Questions starting with `/discuss` allow discussion and ordinary reads only, without approval requests.
@@ -78,16 +86,32 @@ Modules run with daemon privileges. Administrators should load them only from tr
 ## Scenes and chat scope
 
 - `enableGroup`: regular and topic groups; default `true`.
-- `enableDm`: direct messages; default `false`. When off, the Bot keeps its existing DM behavior. Personal DM turns require this explicit opt-in.
-- `chatScope`: `all` (default), `allowlist`, or `blocklist`.
+- `enableDm` controls person-to-person DMs and defaults to `true`. It requires an available DM reader. The Bot handles its own DMs separately.
+- `chatScope` accepts `all` (default), `allowlist`, or `blocklist`. The config reader also accepts `whitelist` as an alias for `allowlist`.
+- Omit `dmScope` or choose `inherit` to follow the group scope. The config reader also accepts `follow_chat_scope`. Choose `allowlist` for a separate DM restriction.
+- With `owner_self_only`, enabling DMs requires a self-chat ID in `chats`. The plugin must verify that the signed-in owner, sender and peer match. Use a complete prefix in self-chat. Mentioning yourself is optional.
+- `all_internal_human` accepts verified self-chat and questions initiated by internal colleagues. It requires plugin intake, platform delivery and an explicit prefix. Outgoing messages to colleagues are ignored. Colleagues use the guest workflow even when tiered access is off for groups. Ordinary read-only queries can be answered directly. Sensitive reads and writes require approval through a card in the owner's Bot DM. A typed `/ok` in a DM cannot approve them.
 - `chats`: IDs used by `allowlist`.
 - `excludedChats`: hard deny-list. It always wins over the allowlist and cannot be overridden by `/substitute on`, a custom resume command, or duty mode.
 - `topicGroups`: include topic groups; default `true`.
 - `topicActiveSessionTrigger`: allow personal triggers in an active topic session; default `true`.
-- `replyMode`: `thread` (default) or `quote`.
+- `replyMode` accepts `thread` or `quote` and defaults to `quote`.
+- `dmReplyMode` independently selects `plain`, `quote`, or `thread` for DMs. Omit it to preserve existing behavior. Native threads keep their root. A quoted message alone does not establish a thread.
 - `disableControlCard`: suppress the existing substitute control card.
 
+## Reply format and progress reminders
+
+These options apply to verified internal requests matching `triggerPrefixes` when a plugin receives messages and the platform sends as the owner. The same options work with any configured prefix. Self-chat replies answer directly. Before delivery, Botmux removes redundant introductions and raw mention tags and applies the configured signature once.
+
+- Omit `replyFormat` or choose `legacy` for the existing format. The Dashboard lets you select rich text (`post`), a static card (`card`), or switch back. Cards show the conclusion first and collapse recognized detail sections. Narrow tables render natively and wide tables use labeled rows. Before sending, Botmux checks the 30,000-byte request limit, 200 elements and four native tables. It can fall back to rich text, then plain text. An uncertain send stops automatic retries.
+- Set `progressReminderSec` to an integer from 0 to 7200. The default is 0 (disabled); use a positive value to enable reminders. A running request with no substantive reply can receive one reminder in the original conversation or thread. Waiting for approval suppresses reminders. Eligible initial guest turns with reminders enabled have a 420-second deadline. A longer reminder interval does not extend that deadline.
+- With optional `react` support, the plugin adds `OnIt` on acceptance. Botmux removes it only by the reaction ID returned for this turn. Only confirmed final delivery earns `DONE`. Reminders, pending approvals, failures and cancellations leave the request unmarked as complete.
+
 ## Trigger rules
+
+With plugin intake and platform delivery, the bound owner can ask a prefixed question directly in an eligible internal group. Bot WebSocket routing yields to the plugin for these requests. Explicit Bot mentions keep their ordinary route. With all internal groups enabled, other users must mention the owner and supply a complete prefix. The [bridge policy](plugin-im-user-bridge.md) can further restrict intake.
+
+The platform sender records a claim for the original message and delivery phase before sending. Replays reuse confirmed receipts. Check the original conversation if a timeout, disconnect, server error or interrupted request leaves delivery uncertain. Botmux will neither resend automatically nor switch channels. Optional reactions remove only the current turn's acknowledged `OnIt` and mark `DONE` after confirmed final delivery.
 
 A group trigger requires both an explicit owner mention and a prefix by default:
 

@@ -55,7 +55,7 @@ MARKDOWN.block.ruler.at('fence', (state, startLine, endLine, silent) => {
   return handled;
 }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
 
-function blockLiteralRanges(text: string): MarkdownLiteralRange[] {
+function blockLiteralRanges(text: string, includeOpen: boolean): MarkdownLiteralRange[] {
   const lineStarts = [0];
   for (let index = 0; index < text.length; index += 1) {
     if (text[index] === '\n') lineStarts.push(index + 1);
@@ -64,7 +64,7 @@ function blockLiteralRanges(text: string): MarkdownLiteralRange[] {
     .filter((token: Token) => token.map && (
       token.type === 'code_block'
       || (token.type === 'fence'
-        && (token.meta as FenceTokenMeta | null)?.[CLOSED_FENCE_META] === true)
+        && (includeOpen || (token.meta as FenceTokenMeta | null)?.[CLOSED_FENCE_META] === true))
     ))
     .map((token: Token) => ({
       start: lineStarts[token.map![0]] ?? text.length,
@@ -75,16 +75,26 @@ function blockLiteralRanges(text: string): MarkdownLiteralRange[] {
 function inlineLiteralRanges(
   text: string,
   blocks: readonly MarkdownLiteralRange[],
+  multiline: boolean,
 ): MarkdownLiteralRange[] {
   const ranges: MarkdownLiteralRange[] = [];
   let blockIndex = 0;
   for (let offset = 0; offset < text.length;) {
-    const end = lineEnd(text, offset);
+    let end = lineEnd(text, offset);
     while (blockIndex < blocks.length && blocks[blockIndex]!.end < offset) blockIndex += 1;
     if (blocks[blockIndex]?.start === offset) {
       offset = blocks[blockIndex]!.end < text.length ? blocks[blockIndex]!.end + 1 : text.length;
       blockIndex += 1;
       continue;
+    }
+    if (multiline) {
+      // A code span can cross soft line breaks, but never a blank line or
+      // another block literal. Keep the original single-line LinkRef policy.
+      while (end + 1 < text.length && end + 1 !== blocks[blockIndex]?.start) {
+        const next = lineEnd(text, end + 1);
+        if (!text.slice(end + 1, next).trim()) break;
+        end = next;
+      }
     }
     for (let index = offset; index < end;) {
       if (text[index] !== '`') {
@@ -133,7 +143,7 @@ function mergeRanges(ranges: MarkdownLiteralRange[]): MarkdownLiteralRange[] {
 /** Markdown regions whose contents are literal rather than executable LinkRef
  * or inline-link syntax. Visible URLs remain outside this abstraction and are
  * still inspected by final-link integrity. */
-export function markdownLiteralRanges(text: string): MarkdownLiteralRange[] {
-  const blocks = mergeRanges(blockLiteralRanges(text));
-  return mergeRanges([...blocks, ...inlineLiteralRanges(text, blocks)]);
+export function markdownLiteralRanges(text: string, options?: { includeOpenFences?: boolean; multiline?: boolean }): MarkdownLiteralRange[] {
+  const blocks = mergeRanges(blockLiteralRanges(text, !!options?.includeOpenFences));
+  return mergeRanges([...blocks, ...inlineLiteralRanges(text, blocks, !!options?.multiline)]);
 }
