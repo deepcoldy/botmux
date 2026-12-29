@@ -2,6 +2,7 @@ import { getMessageThreadId, listChatMessagesUntil } from '../im/lark/client.js'
 import { getBotOpenId } from '../bot-registry.js';
 import { readGroupProgress, saveGroupCount, type ProgressCursor } from './group-context-progress.js';
 import { parseApiMessage, createImgNumberer, extractResources, cardContentHasUpgradeFallback, resolveMergedCardContent, structuredMentionRefs, rawPlaceholderText, postMentionRefs } from '../im/lark/message-parser.js';
+import { fillMissingMentionNames } from '../im/lark/history-mention-names.js';
 import { GROUP_CONTEXT_CARD_CONTENT_VERSION, analyzeLegacyCard, isRuntimeOnlyLegacyCard } from '../im/lark/group-context-card.js';
 import { projectObservedGroupContextCard } from './group-context-card-source.js';
 import { getGroupContextSettings } from './group-context-settings-store.js';
@@ -65,10 +66,14 @@ function normalizeHistoryMessage(appId: string, chatId: string, message: any, hi
   const resources = extractResources(message.msg_type ?? 'text', message.body?.content ?? '', numberer);
   // Render structured mentions as the live event does, so one platform version
   // has one body; the identities travel with the record for equivalence checks.
-  const parsed = parseApiMessage(message, numberer, { resolveMentions: true });
+  const parsed = parseApiMessage(message, numberer, { resolveMentions: true, larkAppId: appId });
+  const enrichedMentions = fillMissingMentionNames(
+    Array.isArray(message.mentions) ? message.mentions : undefined,
+    { larkAppId: appId },
+  );
   const mentions = !projection && !deleted && message.msg_type === 'post' && typeof message.body?.content === 'string'
-    ? postMentionRefs(message.body.content, message.mentions)
-    : structuredMentionRefs(message.mentions);
+    ? postMentionRefs(message.body.content, enrichedMentions)
+    : structuredMentionRefs(enrichedMentions);
   const rawText = !projection && !deleted && typeof message.body?.content === 'string' ? rawPlaceholderText(message.msg_type ?? 'text', message.body.content) : undefined;
   const platformUpdateTime = Number(message.update_time);
   const updateTime = Number.isFinite(platformUpdateTime) && platformUpdateTime > 0 ? platformUpdateTime : undefined;
