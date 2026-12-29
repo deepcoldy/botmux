@@ -60,7 +60,7 @@ export interface ExecutionCapacityCompletedTurn {
   finalMessageId?: string;
 }
 export interface CapacityQueueNotice {
-  requestId: string; position: number; queuedAt: number; uuid: string;
+  requestId: string; position: number; activeCount?: number; queuedAt: number; uuid: string;
   state: 'pending' | 'unknown' | 'sent' | 'suppressed';
   messageId?: string;
 }
@@ -604,7 +604,8 @@ export function admitExecutionCapacity(args: {
       const aheadCount = Object.values(state.records).filter(other =>
         other !== record && other.phase === 'waiting_for_capacity' && other.pending.length > 0
         && (!isWarm || other.warmContinuation === true)).length;
-      record.queueNotice = { requestId: input.id, position: 1 + aheadCount,
+      const activeCount = Object.values(state.records).filter(held).length;
+      record.queueNotice = { requestId: input.id, position: 1 + aheadCount, activeCount,
         queuedAt: input.admittedAt, uuid: randomUUID(), state: 'pending' };
     }
     if (transientUnspawnedRetry) record.pending.shift();

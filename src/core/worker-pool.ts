@@ -28089,8 +28089,11 @@ function notifyExecutionCapacityQueue(ds: DaemonSession, claimed?: ReturnType<ty
   if (!notice) return;
   // The existing native adapter preserves msgType=text, reply destination and
   // silent/private transport rules. Intent is committed before crossing it.
+  const noticeText = typeof notice.activeCount === 'number'
+    ? tr('worker.execution_capacity_queued_with_active', { position: notice.position, activeCount: notice.activeCount }, localeForBot(ds.larkAppId))
+    : tr('worker.execution_capacity_queued', { position: notice.position }, localeForBot(ds.larkAppId));
   void callbacks.sessionReply(sessionAnchorId(ds),
-    tr('worker.execution_capacity_queued', { position: notice.position }, localeForBot(ds.larkAppId)),
+    noticeText,
     'text', ds.larkAppId, notice.turnId, { uuid: notice.uuid, replyContext: notice.replyContext,
       replyTarget: notice.replyContext?.target }).then(messageId => {
         finishExecutionCapacityQueueNotice(ds.larkAppId, ds.session.sessionId, notice.uuid, messageId);
