@@ -48781,15 +48781,27 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 
   // Session scratch and Gateway socket dirs outlive a daemon crash, SIGKILL or
   // a close that bypasses the worker pool (#1748/#1937). Reconcile them against
-  // every bot's active sessions at startup and every 30 minutes.
+  // every bot's active sessions after startup and roughly every 30 minutes,
+  // coordinated across all bot daemons sharing `dataDir` via cross-daemon lock +
+  // cooldown and staggered kickoff so fleet restarts do not stampede.
+  const SESSION_RUNTIME_SWEEP_INTERVAL_MS = 30 * 60_000;
+  const SESSION_RUNTIME_SWEEP_MIN_INTERVAL_MS = 25 * 60_000;
   const sweepSessionRuntimeDirs = createSessionRuntimeSweeper({
     dataDir: config.session.dataDir,
     ownActiveSessionIds: () => [...activeSessions.values()].map(ds => ds.session.sessionId),
+    minIntervalMs: SESSION_RUNTIME_SWEEP_MIN_INTERVAL_MS,
     log: { info: message => logger.info(message), warn: message => logger.warn(message) },
   });
-  const sessionRuntimeSweepTimer = setInterval(() => { void sweepSessionRuntimeDirs(); }, 30 * 60_000);
+  const sessionRuntimeSweepTimer = setInterval(
+    () => { void sweepSessionRuntimeDirs(); },
+    SESSION_RUNTIME_SWEEP_INTERVAL_MS + Math.floor(Math.random() * 120_000),
+  );
   sessionRuntimeSweepTimer.unref?.();
-  void sweepSessionRuntimeDirs();
+  const sessionRuntimeSweepKickoff = setTimeout(
+    () => { void sweepSessionRuntimeDirs(); },
+    15_000 + Math.floor(Math.random() * 45_000),
+  );
+  sessionRuntimeSweepKickoff.unref?.();
   // A turn mints its bytedcli identity once, but ByteCloud JWTs live ~2h; keep
   // long-running turns (nightly jobs, backfills) on fresh tokens of the same person.
   const bytedcliRenewalTimer = setInterval(() => {
@@ -50550,6 +50562,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(sessionOwnerReminderTimer);
     clearInterval(longTaskReminderTimer);
     clearInterval(grantExpirySweepTimer);
+    clearInterval(sessionRuntimeSweepTimer);
+    clearTimeout(sessionRuntimeSweepKickoff);
     clearInterval(bytedcliRenewalTimer);
     stopAllMeegoPollers();
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);
@@ -50853,6 +50867,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(sessionOwnerReminderTimer);
     clearInterval(longTaskReminderTimer);
     clearInterval(grantExpirySweepTimer);
+    clearInterval(sessionRuntimeSweepTimer);
+    clearTimeout(sessionRuntimeSweepKickoff);
     clearInterval(bytedcliRenewalTimer);
     stopAllMeegoPollers();
     oncallImprovement?.stop();
