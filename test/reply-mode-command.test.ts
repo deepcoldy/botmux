@@ -40,8 +40,9 @@ vi.mock('../src/i18n/index.js', () => ({
   localeForBot: () => 'zh',
 }));
 
+const mockIsSessionGroup = vi.fn(() => false);
 vi.mock('../src/services/session-groups-store.js', () => ({
-  isSessionGroup: () => false,
+  isSessionGroup: (...a: any[]) => mockIsSessionGroup(...a),
 }));
 
 const mockApplyConfigField = vi.fn(async () => ({ ok: true as const }));
@@ -72,6 +73,11 @@ import { tryHandleReplyModeCommand } from '../src/im/lark/reply-mode-command.js'
 import { resolveGroupMentionMode } from '../src/services/chat-reply-mode-store.js';
 
 const USER = 'ou_user';
+
+// mockReturnValue 在 describe 间会保留，统一复位为「非会话群」，避免用例间泄漏。
+beforeEach(() => {
+  mockIsSessionGroup.mockReturnValue(false);
+});
 
 function msg(text: string, chatType: 'group' | 'p2p' = 'group') {
   return {
@@ -152,12 +158,30 @@ describe('tryHandleMentionModeCommand — regular groups', () => {
     expect(lastReply()).toBe('cmd.mention_mode.unsupported');
   });
 
-  it('topic group (getChatMode=topic) → unsupported, no write', async () => {
+  it('topic group (getChatMode=topic) → persists mention mode + updated', async () => {
     mockGetChatMode.mockResolvedValue('topic');
+    const handled = await tryHandleMentionModeCommand(APP, msg('/mention-mode ambient'), USER, true);
+    expect(handled).toBe(true);
+    expect(mockRmwBotEntry).toHaveBeenCalledTimes(1);
+    expect(resolveGroupMentionMode(state.botConfig as any, 'oc_group')).toBe('ambient');
+    expect(lastReply()).toBe('cmd.mention_mode.updated');
+  });
+
+  it('topic group status (canTalk) → status, no write', async () => {
+    mockGetChatMode.mockResolvedValue('topic');
+    const handled = await tryHandleMentionModeCommand(APP, msg('/mention-mode'), USER, true);
+    expect(handled).toBe(true);
+    expect(mockRmwBotEntry).not.toHaveBeenCalled();
+    expect(lastReply()).toBe('cmd.mention_mode.status');
+  });
+
+  it('topic group managed by /group (session group) → session-group rejection, no write', async () => {
+    mockGetChatMode.mockResolvedValue('topic');
+    mockIsSessionGroup.mockReturnValue(true);
     const handled = await tryHandleMentionModeCommand(APP, msg('/mention-mode never'), USER, true);
     expect(handled).toBe(true);
     expect(mockRmwBotEntry).not.toHaveBeenCalled();
-    expect(lastReply()).toBe('cmd.mention_mode.unsupported');
+    expect(lastReply()).toBe('sg.cmd_unsupported');
   });
 });
 

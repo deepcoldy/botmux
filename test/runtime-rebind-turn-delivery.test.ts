@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { antigravityScreenProducer } from './helpers/antigravity-screen-recovery.js';
 import { config } from '../src/config.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import * as bots from '../src/bot-registry.js';
@@ -22,7 +23,7 @@ import { admitSessionCommand } from '../src/services/session-command-gateway.js'
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { resolveDaemonCurrentActor } from '../src/core/current-actor-attestation.js';
 import { startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
-import { unsettledReplyHoldUntil } from '../src/core/idle-worker-sweeper.js';
+import { selectIdleSuspendCandidates, unsettledReplyHoldUntil } from '../src/core/idle-worker-sweeper.js';
 import { waitForFinalOutputDeliveryDrain } from '../src/core/final-output-delivery-drain.js';
 import { logger } from '../src/utils/logger.js';
 import { t } from '../src/i18n/index.js';
@@ -226,7 +227,7 @@ async function startWorker({ opening = true, cliPid = process.ppid, restart = fa
     await observer({ type: 'prompt_ready' });
   };
   const replies = () => sessionReply.mock.calls.map(([, content]) => String(content));
-  return { controller, ds, ws, scope, binding, bridge, toWorker, workerLog, replies, screenStatuses, spawnCli,
+  return { controller, ds, ws, scope, binding, bridge, drain, toWorker, workerLog, replies, screenStatuses, spawnCli,
     writeOpeningTurn: () => scope.run(binding, async () => { const c = writeTurn(TURNS[0]); await drain(); return c; }, openingExecution),
     deliver, answer,
     // The relay timer rewires the ownership PID and re-attests it at once; the
@@ -286,6 +287,56 @@ const lostTurnWarnings = (warn: ReturnType<typeof vi.spyOn>) => warn.mock.calls.
   .filter(line => /Dropped (managed_turn_origin|terminal_turn_started)|not delivered|Worker user_notify/.test(line));
 
 describe('turns around a semantic runtime rebind', () => {
+  it('re-publishes a quiet idle screen if the runtime changed during primary flush', async () => {
+    const s = await startWorker();
+    const first = await s.writeOpeningTurn();
+    await s.bridge({ type: 'screen_update', content: 'busy', status: 'working', turnId: TURNS[0] });
+    await s.answer(TURNS[0], first);
+    await vi.waitFor(() => expect(s.replies()).toEqual(answers(TURNS[0])));
+    expect(await waitForFinalOutputDeliveryDrain(s.ds, Date.now() + 10_000)).toBe(true);
+    expect(s.ds.lastScreenStatus).toBe('working');
+    const candidates = () => selectIdleSuspendCandidates(new Map([[SESSION, s.ds]]), {
+      olderThanMs: 60_000, now: Date.now() + 120_000,
+    });
+
+    // The native session id arrives while the daemon flushes the turnless idle
+    // frame. Its second admission must still reject the old binding.
+    await s.relayResolvesRealCli();
+    let frames = 0;
+    const sampler = antigravityScreenProducer(frame => {
+      if (frame.type !== 'screen_update') return;
+      s.ws.send(frame);
+      if (++frames === 1) s.ws.send({ type: 'cli_session_id', cliSessionId: 'native-resumed' });
+    });
+    Object.assign(sampler.scope, {
+      workerSessionEventScope: s.scope, hasCurrentSessionRuntime: () => s.scope.isCurrentContext(),
+      cliAdapter: { id: s.ds.session.cliId }, lastInitConfig: s.ws.lastInitConfig, isPromptReady: true,
+    });
+    const tick = async () => {
+      await vi.advanceTimersByTimeAsync(sampler.scope.SCREEN_UPDATE_INTERVAL_MS);
+      await s.drain();
+    };
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      sampler.start();
+      await tick();
+      expect(frames).toBe(1);
+      expect(s.scope.currentBinding()).not.toBe(s.binding);
+      expect(s.ds.lastScreenStatus).toBe('working');
+      expect(candidates()).toHaveLength(0);
+
+      await tick();
+      expect(s.ds.lastScreenStatus).toBe('idle');
+      expect(await waitForFinalOutputDeliveryDrain(s.ds, Date.now() + 10_000)).toBe(true);
+      expect(candidates().map(item => item.sessionId)).toEqual([SESSION]);
+      await tick();
+      expect(frames).toBe(2);
+    } finally {
+      clearInterval(sampler.scope.screenUpdateTimer);
+      vi.useRealTimers();
+    }
+  });
+
   it('settles the live screen after a semantic rebind without moving the execution origin', async () => {
     const s = await startWorker();
     await s.relayResolvesRealCli();

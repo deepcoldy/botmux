@@ -778,6 +778,43 @@ describe('Adopt card actions', () => {
       expect(replies(deps)).toContain('已不存在');
     });
 
+    it('uses the frozen Codex home when rebuilding and confirming a history card', async () => {
+      const { codexAdoptHomes } = await import('./helpers/codex-adopt-home.js');
+      const { buildAdoptSelectCard } = await import('../src/im/lark/card-builder.js');
+      const { bot, daemon, cleanup } = await codexAdoptHomes();
+      const previous = vi.mocked(getBot).getMockImplementation();
+      const current = getBot(APP_ID);
+      vi.mocked(getBot).mockReturnValue({
+        ...current, config: { ...current.config, cliId: 'codex', cliConfigDir: daemon.home },
+      });
+      try {
+        resumeStore.list = undefined;
+        const { ds, deps } = setup();
+        const refresh = () => handleCardAction({
+          action: { value: { action: 'adopt_page', page: 0, root_id: ROOT_ID, search: '' } },
+          operator: { open_id: 'ou_user' },
+          context: { open_message_id: 'om_card_msg' },
+        }, deps, APP_ID);
+        // A changed home on the same visible root must not reuse another
+        // account's still-warm history snapshot.
+        const ids = () => vi.mocked(buildAdoptSelectCard).mock.calls.at(-1)?.[3]?.map(row => row.cliSessionId);
+        Object.assign(ds.session, { cliId: 'codex', agentFrozen: true, cliConfigDir: daemon.home });
+        await refresh();
+        expect(ids()).toEqual([daemon.id]);
+        ds.session.cliConfigDir = bot.home;
+        await refresh();
+        expect(ids()).toEqual([bot.id]);
+        await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${bot.id}`), deps, APP_ID);
+        await flush();
+        expect(ds.session.cliSessionId).toBe(bot.id);
+        expect(ds.workingDir).toBe(bot.home);
+      } finally {
+        if (previous) vi.mocked(getBot).mockImplementation(previous);
+        else vi.mocked(getBot).mockReset();
+        cleanup();
+      }
+    });
+
     it('forwards per-bot ATOMCODE_HOME env on atomcode adopt_confirm and cache-miss adopt_page re-query (honoring cliLaunchSnapshot skipBotSet)', async () => {
       const prevGetBot = vi.mocked(getBot).getMockImplementation();
       vi.mocked(getBot).mockReturnValue({

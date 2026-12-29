@@ -1,6 +1,6 @@
 # @ 策略（mention-mode）
 
-在普通群里，bot 默认只回应**明确 @ 它**的消息。「@ 策略」决定什么时候可以不用 @。
+在群聊里（普通群和话题群），bot 默认只回应**明确 @ 它**的消息。「@ 策略」决定什么时候可以不用 @。
 
 它只管「这条消息是不是在叫这个 bot」，**不管权限**：免 @ 不等于免授权，没有对话权的人照样会被拦（见[权限与授权](/permissions)）。
 
@@ -24,14 +24,14 @@
 
 | 层级 | 作用范围 | 在哪改 |
 |------|------|------|
-| Bot 默认 | 这个 bot 所在的所有普通群 | Dashboard「Bot 配置 → 会话 → 群聊回复条件」，或 [bots.json](/bots-json) 的 `regularGroupMentionMode` |
+| Bot 默认 | 这个 bot 所在的所有群聊（普通群和话题群） | Dashboard「Bot 配置 → 会话 → 群聊回复条件」，或 [bots.json](/bots-json) 的 `regularGroupMentionMode` |
 | 单个群 | 只影响当前这个群 | 在群里发 `/mention-mode`（写入 bots.json 的 `chatMentionModes`） |
 
 ![Dashboard 的「群聊回复条件」设置](/img/mention-mode-dashboard.png)
 
 ### 在群里用命令改
 
-在普通群里发（多 bot 群要 @ 到具体那个 bot）：
+在群里发（普通群和话题群均可；多 bot 群要 @ 到具体那个 bot）：
 
 ```text
 @bot /mention-mode status     # 查看当前群用的是哪种
@@ -48,10 +48,10 @@
 
 ### 哪些群能设
 
-只有**普通群**能设：
+**普通群和话题群**都能设：
 
 - 私聊：天然不需要 @。
-- 话题群：本来就是话题形态，命令会回复「无需设置」。
+- 话题群：同样读取本群 @ 策略（话题内免 @ 续聊、`ambient` 让位等在话题群生效）。
 - `/group` 建出来的会话群：由 bot 自动管理，拒绝修改。
 
 ## 为什么设了 always，它不 @ 也回？

@@ -124,6 +124,10 @@ setInterval(() => {
     env: {
       ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
       BOTMUX_SESSION_ID: sid, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
+      // The CLI dies on purpose here: confirm the missing pane quickly.
+      BOTMUX_TEST_LIFECYCLE_SETBACK_BASE_MS: '100',
+      // Only a CLI that withholds its prompt waits out this soft timeout.
+      ...(opts.delayedPrompt ? { BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '5000' } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
@@ -138,6 +142,8 @@ setInterval(() => {
   const notices = () => messages.filter((msg): msg is Extract<WorkerToDaemon, { type: 'user_notify' }> => msg.type === 'user_notify');
   const readies = () => messages.filter(msg => msg.type === 'prompt_ready').length;
   const crashCli = () => writeFileSync(crashFlag, '1');
+  /** Soft first-prompt timeouts so far, across every CLI generation. */
+  const softTimeouts = () => logs.join('').split('First prompt timeout — enabling screen updates').length - 1;
   /** Crash the CLI inside this worker, as the daemon's auto-restart answers. */
   const crashAndResume = async (): Promise<void> => {
     await waitUntil(() => readies() > 0, logs);
@@ -153,7 +159,7 @@ setInterval(() => {
     (existsSync(inputLog) ? readFileSync(inputLog, 'utf8').split('--- start\n').slice(1) : [])[n];
   const showPrompt = () => writeFileSync(join(root!, 'show-prompt'), '');
   const hidePrompt = () => rmSync(join(root!, 'show-prompt'), { force: true });
-  return { transcript, messages, logs, notices, readies, crashAndResume, crashCli, processInput, showPrompt, hidePrompt };
+  return { transcript, messages, logs, notices, readies, crashAndResume, crashCli, softTimeouts, processInput, showPrompt, hidePrompt };
 }
 describe('worker restart interruption notice (real worker, fake Claude Code)', () => {
   it.each([false, true])('reports the interrupted task once at the first prompt timeout (queued=%s)', async queued => {
@@ -202,10 +208,11 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     await waitUntil(() => readFileSync(w.transcript, 'utf8').includes(previous), w.logs);
     await new Promise(done => setTimeout(done, 1_500));
     w.hidePrompt();
+    const softTimeouts = w.softTimeouts();
     w.crashCli();
     await waitUntil(() => w.messages.some(message => message.type === 'claude_exit'), w.logs);
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
-    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates'), w.logs, 30_000);
+    await waitUntil(() => w.softTimeouts() > softTimeouts, w.logs, 30_000);
     await waitUntil(() => w.notices().length > 0, w.logs);
     expect(w.notices()[0]).toMatchObject({
       turnId: 'om_consumed',

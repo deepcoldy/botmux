@@ -614,9 +614,47 @@ describe('Lark chat mode timeout fallback + event-dispatcher E2E (#5021)', () =>
 
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     const warnLogs = mockLogger.warn.mock.calls.map(args => String(args[0]));
-    expect(warnLogs.some(line => line.includes('[chat-mode-fallback]') && line.includes('forceRefresh fell back'))).toBe(true);
+    expect(warnLogs.some(line =>
+      line.includes('[chat-mode-fallback]')
+      && line.includes('forceRefresh fell back')
+      && line.includes('rerouting')
+      && line.includes('as chat-scope'),
+    )).toBe(true);
     const infoLogs = mockLogger.info.mock.calls.map(args => String(args[0]));
     expect(infoLogs.some(line => line.includes('[chat-mode-fallback]') && line.includes(msgId))).toBe(true);
+    expect(infoLogs.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
+  });
+
+  it('uses keeping-routing wording for fallback group when new-topic shape is unchanged (#6783)', async () => {
+    const chatId = 'oc_e2e_human_forcerefresh_4xx_newtopic';
+    botState.config.regularGroupReplyMode = 'new-topic';
+    const handlers = makeHandlers();
+    startLarkEventDispatcher(APP_ID, 'secret', handlers as any);
+
+    mockLarkGet.mockResolvedValueOnce({ code: 0, data: { chat_mode: 'topic' } });
+    await getChatModeWithFallback(APP_ID, chatId);
+
+    const http403 = Object.assign(new Error('Request failed with status code 403'), {
+      code: 'ERR_BAD_REQUEST',
+      response: { status: 403 },
+    });
+    mockLarkGet.mockRejectedValueOnce(http403);
+    const msgId = 'om_human_fr_4xx_newtopic_1';
+    await capturedHandlers['im.message.receive_v1'](makeGroupMessageEvent({
+      chatId,
+      messageId: msgId,
+      text: 'top-level post while forceRefresh is denied',
+    }));
+    await flushEventWork();
+
+    const warnLogs = mockLogger.warn.mock.calls.map(args => String(args[0]));
+    expect(warnLogs.some(line =>
+      line.includes('[chat-mode-fallback]')
+      && line.includes('forceRefresh fell back')
+      && line.includes('keeping thread-scope routing'),
+    )).toBe(true);
+    expect(warnLogs.some(line => line.includes('rerouting msg=') && line.includes('as thread-scope'))).toBe(false);
+    const infoLogs = mockLogger.info.mock.calls.map(args => String(args[0]));
     expect(infoLogs.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
   });
 
