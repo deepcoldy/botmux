@@ -151,6 +151,8 @@ function startWorker(env: ReturnType<typeof setup>, init: Partial<Extract<Daemon
     env: {
       ...process.env, HOME: root!, SESSION_DATA_DIR: env.dataDir,
       BOTMUX_SESSION_ID: env.sid, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
+      // The CLI dies on purpose here: confirm the missing pane quickly.
+      BOTMUX_TEST_LIFECYCLE_SETBACK_BASE_MS: '100',
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
