@@ -21966,6 +21966,7 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
     ok: true,
     sandbox: r.sandbox !== 'off',
     mode: r.sandbox,
+    guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
     readOnlyTools: r.readOnlyTools ?? sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
   });
 }));

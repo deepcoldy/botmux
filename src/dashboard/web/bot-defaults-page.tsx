@@ -10073,6 +10073,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
         patchBot(providerBotKey(bot), {
           sandbox: body.sandbox === true,
           sandboxMode: (body.mode ?? next) as SandboxMode,
+          ...(body.guestToolPolicy ? { guestToolPolicy: body.guestToolPolicy } : {}),
           effectiveSandboxMode: null,
           ...(next === 'scratch' ? { scratchStorage: nextStorage } : {}),
         });

@@ -232,6 +232,7 @@ describe('SandboxSection — confirm before switching the sandbox on', () => {
       sandboxMode: 'readonly',
       guestToolPolicy: { mode: 'readonly', source: 'legacy-sandbox' },
     });
+    const patchBot = vi.fn();
     confirmMock.mockResolvedValue(false);
     const cancelled = mount(React.createElement(SandboxSection, { bot: legacy, patchBot: vi.fn() }));
     await click(cancelled, 'sandbox-mode-off');
@@ -240,9 +241,16 @@ describe('SandboxSection — confirm before switching the sandbox on', () => {
     expect(sandboxPuts()).toEqual([]);
 
     confirmMock.mockResolvedValue(true);
-    const confirmed = mount(React.createElement(SandboxSection, { bot: legacy, patchBot: vi.fn() }));
+    responder = () => ({ body: {
+      ok: true, sandbox: false, mode: 'off',
+      guestToolPolicy: { mode: 'off', source: 'default' },
+    } });
+    const confirmed = mount(React.createElement(SandboxSection, { bot: legacy, patchBot }));
     await click(confirmed, 'sandbox-mode-off');
     expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({ mode: 'off', confirmAccessExpansion: true });
+    expect(patchBot).toHaveBeenCalledWith('app_a', expect.objectContaining({
+      guestToolPolicy: { mode: 'off', source: 'default' },
+    }));
   });
 
   it('a zero-injection rejection of scratch shows the existing scratch zero-injection note', async () => {

@@ -866,7 +866,10 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
 
     const confirmed = await put('/api/bot-sandbox', JSON.stringify({ mode: 'oncall', confirmAccessExpansion: true }));
     expect(confirmed.status).toBe(200);
-    expect(await confirmed.json()).toMatchObject({ ok: true, mode: 'oncall' });
+    expect(await confirmed.json()).toMatchObject({
+      ok: true, mode: 'oncall',
+      guestToolPolicy: { mode: 'off', source: 'default' },
+    });
     expect(persistedBot()).toMatchObject({ sandbox: 'oncall' });
   });
 
