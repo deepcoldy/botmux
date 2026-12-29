@@ -373,7 +373,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.replyCardMermaidTitle', 'botDefaults.mermaidCount', 'botDefaults.mermaidSeconds', 'botDefaults.mermaidHours', 'botDefaults.mermaidWidth',
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.sessionHistoryLink', 'botDefaults.footerTiming', 'botDefaults.replyFooterCompact',
-      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.silentTurnReceipt', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
+      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.silentTurnReceipt', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.adaptiveReplies', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
@@ -931,6 +931,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   followUpReply?: boolean;
   foldBackgroundUpdates?: boolean;
   privateCard?: boolean;
+  adaptiveReplies?: boolean;
   replyCardActions?: boolean;
   replyCardNextStep?: boolean;
   replyCardRecap?: boolean;
@@ -1219,7 +1220,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.followUpReply || bot.foldBackgroundUpdates === false || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')
-      || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false || bot.cotShowThinking === false
+      || bot.adaptiveReplies || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false || bot.cotShowThinking === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot || bot.replyCardMermaid
       || mermaidLimitKeys.some(key => bot[key] !== undefined && bot[key] !== mermaidLimits[key].initial)
       || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])

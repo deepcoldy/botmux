@@ -10556,6 +10556,7 @@ const SEND_HELP_BODY = [
   '                                       显式允许该已启用插件声明的 callback action',
   '       --layout result|progress|risk|blocked|handoff',
   '                                       可选回复卡卡头薄壳；只在关键结果/进度/风险/阻塞/交接节点显式使用',
+  '       --reply-format text|post|card  开启「让模型选择回复格式」后，选择普通气泡、富文本或卡片',
   '       --response-kind progress|final|auxiliary  可选；未声明按 progress/非 final，只有 final 挂反馈与页脚签名',
   '       --footer-extra <文本>           可选；向本条回复页脚追加单行自定义信息（模板中对应 {extra}，≤128 字）',
   '       --schedule-remove-self          scheduled turn 的 final 成功投递后删除当前任务',
@@ -13580,6 +13581,7 @@ import { attachOncallGroupButton, recordOncallGroupDelivery, prepareNativeOncall
 import { OncallGroupStore } from './services/oncall-group-store.js';
 import { attachWorkflowSidebarEntry, workflowNodeSessionEntry } from './im/lark/workflow-sidebar-entry.js';
 import { resolveWorkflowEntryLink } from './core/workflow-entry-link.js';
+import { ADAPTIVE_REPLIES_ENV, adaptiveBubble, adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { applyInlineMentions, applyInlineMentionsToCard } from './im/lark/inline-mentions.js';
 import { renderBrandTemplate } from './im/lark/brand-template.js';
 import {
@@ -13855,7 +13857,7 @@ async function relaySend(
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
   const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--reply-origin', '--to-session', '--follow-thread-at', '--no-follow-thread']);
-  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into']);
+  const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--reply-format', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
     const tok = rest[i];
@@ -14354,6 +14356,7 @@ function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { sess
     // so offline card rendering does not silently fall back to the default rate.
     pricing: parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING),
     hideLocalAddresses: process.env.BOTMUX_HIDE_LOCAL_ADDRESSES === '1' || undefined,
+    adaptiveReplies: process.env[ADAPTIVE_REPLIES_ENV] === '1' || undefined,
   } as unknown as import('./bot-registry.js').BotConfig;
 
   const session: SessionData = {
@@ -15575,9 +15578,15 @@ async function cmdSend(
   // 个人助理模式的权威事实源是磁盘上的 live bots.json：普通无 send-cred 的 CLI
   // 路径不会 registerBot，内存 getBot 会抛 "Bot not registered"。lookupCliLiveBotConfig
   // 直接 loadBotConfigs()，在该路径也能读到 assistantMode；读不到才按非助理处理。
+  let adaptiveReplies = false;
   let secretaryAssistantMode = false;
   try {
     const liveLookup = lookupCliLiveBotConfig(secretaryAppIdForGuard);
+    const liveBot = liveLookup.status === 'loaded' ? liveLookup.live : undefined;
+    // The env-pinned Riff identity is authoritative for its own session. Never
+    // let a warm sandbox's stale bots.json override the worker's frozen choice.
+    const adaptiveBot = envPinnedRiffBot?.larkAppId === secretaryAppIdForGuard ? envPinnedRiffBot : liveBot;
+    adaptiveReplies = !!adaptiveBot && adaptiveRepliesEnabled(adaptiveBot);
     secretaryAssistantMode = liveLookup.status === 'loaded' && liveLookup.live?.assistantMode === true;
   } catch { secretaryAssistantMode = false; }
   // 既有 secretary_ 请求一旦产生就始终保留来源绑定/改投约束，即使之后模式切到
@@ -16958,6 +16967,10 @@ async function cmdSend(
     sourceScope: (originSession ?? s).scope,
     sourceRootMessageId: (originSession ?? s).rootMessageId,
   });
+  const replyFormat = adaptiveReplies && currentTurnId?.startsWith('om_') && s.chatId.startsWith('oc_')
+    && !scheduledResultTargets && !vcMeetingManagedSendOrigin && !overrideChatId && !sendInto && !sendTopLevel
+    && !currentTurnCrossChatOrigin && !isOriginDocCommentTurn && !s.workflowNode && !s.replyTargets?.[currentTurnId]?.substitute && !privateReplyEnabled(s, currentTurnId)
+    ? argValue(rest, '--reply-format') ?? 'auto' : undefined;
   const turnRequestIdentityInput: TurnRequestIdentityInput = {
     content: expectedLinkRenderedContent,
     destination: isOriginDocCommentTurn
@@ -17001,6 +17014,8 @@ async function cmdSend(
       replyTargetSenderOpenId,
     },
     presentation: {
+      // Identity depends on the request, never the live toggle at retry time.
+      replyFormat: argValue(rest, '--reply-format'),
       voice: asVoice,
       slash: isSlashSend,
       layout: replyLayout,
@@ -18838,6 +18853,7 @@ async function cmdSend(
   let unifiedReplyUsed = false;
   /** The final is only visible as the reply card's Markdown attachment. */
   let answerIsAttachment = false;
+  let answerIsBubble = false;
   let replyCardDeliveredTarget: ReturnType<typeof resolveSendTarget> | undefined;
 
   // Quote chain (普通群): the primary message replies to the turn's target so
@@ -19118,6 +19134,20 @@ async function cmdSend(
         return await dispatchPrimaryUnlocked(content, type, revalidated, frozen?.uuid ?? uuid);
       } finally { checkStandaloneWindow = undefined; }
     };
+    if (frozen?.msgType) {
+      type = frozen.msgType;
+      answerIsBubble = true;
+      return send(frozen.content);
+    }
+    if (answerIsBubble && frozen) {
+      type = 'interactive';
+      answerIsBubble = false;
+    }
+    if (answerIsBubble && (type === 'text' || type === 'post')) {
+      if (context?.reusedPublication) throw new FinalPublicationUnknownError();
+      if (uuid && context) context.checkpointCard({ content: body, uuid, msgType: type });
+      return send(body);
+    }
     if (!frozen && context?.reusedPublication && mermaidCandidate) {
       // A previous Mermaid send has no frozen original. Never mint a new layout
       // under the same provider UUID after settings or cache contents change.
@@ -19163,7 +19193,7 @@ async function cmdSend(
           return dispatchStandalone(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid, context);
         },
         primarySentAtMs,
-        () => primaryMarkerMetadata(markerContent, terminalCarrier),
+        () => primaryMarkerMetadata(markerContent, answerIsBubble ? 'non_patchable' : terminalCarrier),
         legacyTurnRequestIdentity,
       );
     } catch (error) {
@@ -19772,7 +19802,7 @@ async function cmdSend(
         } catch { /* best-effort delivery index for replay healing */ }
       }
     } else {
-      // 回复一律卡片（纯文本 post 路径已删）。
+      // Build the canonical card first so required controls always win.
       const customReplyCard = customCard as unknown as ReplyCardV2 | undefined;
       const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
         || sandboxEnabled();
@@ -20217,9 +20247,16 @@ async function cmdSend(
           } catch { /* absence fails closed at click */ }
         }
       } else {
+        const bubble = replyFormat && !customCard && !preview && !replyLayout && !footerExtra
+          && !imageKeys.length && !files.length && !videoAttachments.length && !pluginCardActionId
+          && !completionProposalRecord && !feedbackBaseCard && !oncallGroupCard && !attention.requested
+          && !urgent.requested && !durableCoordinationPrimary && !explicitKnownBotMention && !usedIds.size
+          && !replyCardMenu && !mermaidReply && !(replyKey && replyStore.read(replyKey))
+          ? adaptiveBubble(text, replyFormat === 'auto' ? undefined : replyFormat, footerRecipients) : undefined;
+        answerIsBubble = !!bubble;
         messageId = await dispatchPrimary(
-          standaloneCard,
-          'interactive',
+          bubble?.content ?? standaloneCard,
+          bubble?.msgType ?? 'interactive',
           false,
           completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : undefined,
           text,
@@ -20313,7 +20350,7 @@ async function cmdSend(
         { messageId, text: turnRequestIdentityInput.content, requestIdentity: turnRequestIdentity });
     }
 
-    if (oncallGroupCard && messageId) {
+    if (!answerIsBubble && oncallGroupCard && messageId) {
       recordOncallGroupDelivery(resolveDataDir(), { appId, chatId: targetChatId, messageId, sessionId: sid, rootId: s.scope === 'chat' ? s.chatId : s.rootMessageId,
         questionId: oncallTurnId ?? messageId,
         deliveredTarget: takeLarkDeliveryTarget(appId, messageId) ?? replyCardDeliveredTarget ?? sendTarget,
@@ -20329,7 +20366,7 @@ async function cmdSend(
     // Schema-2 custom finals cross the same composition/delivery path above.
     // Non-card attachments and managed VC sends retain their existing exclusions.
     if (effectiveResponseKind === 'final' && !pureFileSend && !pureVideoSend && !vcMeetingManagedSendOrigin && messageId) {
-      const carriesFeedbackControl = !!feedbackPolicy;
+      const carriesFeedbackControl = !answerIsBubble && !!feedbackPolicy;
       const deliveryTurnId = currentTurnId ?? `send:${messageId}`;
       const correlationDiscriminator = currentTurnId ? messageId : undefined;
       let directNativeTurnId: string | undefined;
@@ -20442,7 +20479,7 @@ async function cmdSend(
             sentAtMs,
             messageId,
             text,
-            (!customCard || customFinal) && !pureFileSend && !pureVideoSend && !answerIsAttachment
+            (!customCard || customFinal) && !pureFileSend && !pureVideoSend && !answerIsAttachment && !answerIsBubble
               ? 'standard_reply_card'
               : 'non_patchable',
             { attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)) },
