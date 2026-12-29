@@ -2005,6 +2005,9 @@ export interface Session {
    * created before/without the field → not sandboxed.
    */
   sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch';
+  /** Visitor policy captured for principal-lane inheritance; admission still
+   * revalidates the live Bot policy before accepting a differently privileged turn. */
+  guestToolPolicy?: import('./core/guest-tool-policy.js').GuestToolPolicy;
   /** Scratch-mode settings frozen alongside `sandbox: "scratch"` at session
    *  creation. mergedHostPath is derivable as
    *  `<dataDir>/sandboxes/<sessionId>/root`, so it is NOT stored. */
@@ -4354,6 +4357,12 @@ export type WorkerToDaemonBase =
          *  never input-ready. Chat sessions deliver it as plain text like an
          *  unkinded notice; the v3 workflow pool fails the node on it. */
         | 'cli_startup_blocked';
+      /** `kind='restart_interruption'`: the resumed CLI got the same facts as a prompt
+       *  and goes on by itself, so nothing is asked of the people in the topic. */
+      noteDelivered?: boolean;
+      /** Set instead of `turnId` once that turn is closed and would get the notice refused.
+       *  Only says whose notice it is, so a turn that stays out of the topic still does. */
+      interruptedTurnId?: string;
       /** `kind='cli_startup_blocked'`: which dialog matched (core/cli-startup-blocker). */
       startupBlocker?: Pick<import('./core/cli-startup-blocker.js').CliStartupBlocker, 'kind' | 'rule' | 'folder'>;
       /** Durable missing-final notice UUID. The worker retries until the daemon's

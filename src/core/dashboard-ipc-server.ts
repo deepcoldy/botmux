@@ -284,6 +284,8 @@ import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '..
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
+import { normalizeGuestToolPolicy } from './guest-tool-policy.js';
+import { supportsGuestLaunch } from './guest-governance/capabilities.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -303,6 +305,7 @@ import type { BackendType } from '../adapters/backend/types.js';
 import * as persistentBackend from './persistent-backend.js';
 import { mermaidPatch, mermaidSettings, type MermaidInput, type MermaidSettings } from '../services/reply-mermaid-settings.js';
 import { checkMermaidDependencies } from '../im/lark/reply-mermaid.js';
+import { normalizeReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
 import * as cardPrefsStore from '../services/card-prefs-store.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji } from './reaction-emoji.js';
 import {
@@ -976,7 +979,7 @@ import { readPlatformOwnerSessionMessages, readPlatformOwnerSessions } from '../
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from '../services/credential-bearing-mcp.js';
 import { clampSessionTagName, defaultSessionTagName } from '../services/feed-group-tagger.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
-import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
+import { getIdentity, resolveVerifiedUserIdentity, searchIdentityCache } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
@@ -17924,6 +17927,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     askOptionLayout,
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
+    guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
+    guestLaunchSupported: (() => { try { return supportsGuestLaunch(getBot(cachedLarkAppId).config); } catch { return false; } })(),
     readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
@@ -18018,6 +18023,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     followUpReply: cardPrefs.followUpReply,
     foldBackgroundUpdates: cardPrefs.foldBackgroundUpdates,
     privateCard: cardPrefs.privateCard,
+    adaptiveReplies: cardPrefs.adaptiveReplies,
     replyCardActions: cardPrefs.replyCardActions,
     replyCardNextStep: cardPrefs.replyCardNextStep,
     replyCardRecap: cardPrefs.replyCardRecap,
@@ -18325,7 +18331,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: unknown;
     receivedReactionEmoji?: unknown;
     doneReactionEmoji?: unknown;
-    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    reactionEventTrigger?: unknown;
+    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; adaptiveReplies?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; topicStartConfirm?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
@@ -18357,7 +18364,8 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: import('../services/turn-reply-card.js').ReplyCardMode;
     receivedReactionEmoji?: string | null;
     doneReactionEmoji?: string | null;
-    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
+    reactionEventTrigger?: import('../im/lark/reaction-event.js').ReactionEventTriggerConfig | null;
+    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; adaptiveReplies?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
     botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; topicStartConfirm?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
@@ -18448,6 +18456,17 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     if (!parsed.ok) return jsonRes(res, 400, { ok: false, error: `invalid_${key}` });
     patch[key] = parsed.value;
   }
+  if (body.reactionEventTrigger !== undefined) {
+    if (body.reactionEventTrigger === null) {
+      patch.reactionEventTrigger = null;
+    } else {
+      const reactionTrigger = normalizeReactionEventTriggerConfig(body.reactionEventTrigger);
+      if (!reactionTrigger) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_reaction_event_trigger' });
+      }
+      patch.reactionEventTrigger = reactionTrigger;
+    }
+  }
   if (body.hideClosedCardWorkingDir !== undefined) {
     if (typeof body.hideClosedCardWorkingDir !== 'boolean') {
       return jsonRes(res, 400, { ok: false, error: 'invalid_closed_card_working_dir_visibility' });
@@ -18505,6 +18524,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     patch.foldBackgroundUpdates = body.foldBackgroundUpdates;
   }
   if (typeof body.privateCard === 'boolean') patch.privateCard = body.privateCard;
+  if (typeof body.adaptiveReplies === 'boolean') patch.adaptiveReplies = body.adaptiveReplies;
   if (typeof body.replyCardActions === 'boolean') patch.replyCardActions = body.replyCardActions;
   if (typeof body.replyCardNextStep === 'boolean') patch.replyCardNextStep = body.replyCardNextStep;
   if (typeof body.replyCardRecap === 'boolean') patch.replyCardRecap = body.replyCardRecap;
@@ -18618,7 +18638,7 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
   const { targets, resolution, invalidAppId } = await substituteModeStore.resolveSubstituteTargets(
     cachedLarkAppId,
     rec.targets,
-    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict },
+    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict, searchByKeyword: searchIdentityCache },
   );
   if (invalidAppId) return jsonRes(res, 400, { ok: false, error: 'invalid_app_id', resolution });
   const chats = Array.isArray(rec.chats)
@@ -18679,7 +18699,7 @@ ipcRoute('POST', '/api/bot-substitute-targets/resolve', requireBoundBot(async (r
   const { resolution } = await substituteModeStore.resolveSubstituteTargets(
     cachedLarkAppId,
     [target],
-    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict },
+    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict, searchByKeyword: searchIdentityCache },
   );
   jsonRes(res, 200, { ok: true, resolution: resolution[0] ?? null });
 }));
@@ -21941,7 +21961,7 @@ botConfigPutRoute('/api/bot-skills', 'skills', {
 // readonly = host-mediated read-only tools for non-owner sessions; oncall =
 // per-session bwrap/Seatbelt whitelist; scratch = full-root COW throwaway sandbox.
 ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown; confirmAccessExpansion?: unknown }>(req, res);
   if (body === BAD_JSON) return;
 
   let mode: SandboxMode;
@@ -22005,9 +22025,12 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
   // File-sandbox policy is frozen onto each Session at creation and reused on
   // restore; this selection is intentionally next-session-only and cannot
   // mutate a live pane's profile.
-  const r = await sandboxStore.updateBotSandboxMode(cachedLarkAppId, mode, scratch, readOnlyTools);
+  const r = await sandboxStore.updateBotSandboxMode(
+    cachedLarkAppId, mode, scratch, readOnlyTools, body.confirmAccessExpansion === true,
+  );
   if (!r.ok) {
-    const status = r.reason === 'codex_browser_config_conflict'
+    const status = r.reason === 'guest_tool_policy_confirm_access_expansion'
+      || r.reason === 'codex_browser_config_conflict'
       || r.reason === 'existing_app_server_sandbox_conflict' ? 409 : 400;
     return jsonRes(res, status, { ok: false, error: r.reason });
   }
@@ -22015,7 +22038,45 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
     ok: true,
     sandbox: r.sandbox !== 'off',
     mode: r.sandbox,
+    guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
     readOnlyTools: r.readOnlyTools ?? sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
+  });
+}));
+
+// Unified per-Bot visitor tool policy. Body:
+//   { mode: 'off'|'readonly'|'tiered', readOnlyTools?, confirmAccessExpansion? }
+// The writer re-resolves legacy policy under the bots.json lock and never treats
+// an absent legacy field as permission to disable the old default-on protection.
+ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<{
+    mode?: unknown;
+    readOnlyTools?: unknown;
+    confirmAccessExpansion?: unknown;
+  }>(req, res);
+  if (body === BAD_JSON) return;
+  let mode: ReturnType<typeof normalizeGuestToolPolicy>;
+  let readOnlyTools: ReturnType<typeof normalizeReadOnlyToolOptions>;
+  try {
+    mode = normalizeGuestToolPolicy(body.mode);
+    readOnlyTools = normalizeReadOnlyToolOptions(body.readOnlyTools);
+  } catch {
+    return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });
+  }
+  if (!mode) return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });
+  const result = await sandboxStore.updateBotGuestToolPolicy(
+    cachedLarkAppId, mode, readOnlyTools, body.confirmAccessExpansion === true,
+  );
+  if (!result.ok) {
+    return jsonRes(res, result.reason === 'guest_tool_policy_confirm_access_expansion' ? 409 : 400, {
+      ok: false, error: result.reason,
+    });
+  }
+  jsonRes(res, 200, {
+    ok: true,
+    guestToolPolicy: result.policy,
+    sandbox: result.sandbox !== 'off',
+    sandboxMode: result.sandbox,
+    readOnlyTools: result.readOnlyTools,
   });
 }));
 

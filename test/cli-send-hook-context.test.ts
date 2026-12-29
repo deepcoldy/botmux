@@ -1121,7 +1121,7 @@ describe('cmdSend hook context wiring', () => {
 
     const primarySend = cmdSend.indexOf('messageId = await dispatchPrimary');
     const replayReturn = cmdSend.indexOf('if (turnPrimaryReplayed) {', primarySend);
-    const oncallDelivery = cmdSend.indexOf('if (oncallGroupCard && messageId)', replayReturn);
+    const oncallDelivery = cmdSend.indexOf('recordOncallGroupDelivery(', replayReturn);
     expect(primarySend).toBeGreaterThan(-1);
     expect(replayReturn).toBeGreaterThan(primarySend);
     expect(oncallDelivery).toBeGreaterThan(replayReturn);

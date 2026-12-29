@@ -58,6 +58,7 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-skills', LEGACY],
   ['/api/bot-sandbox-network-policy', LEGACY],
   ['/api/bot-sandbox', LEGACY],
+  ['/api/bot-guest-tool-policy', LEGACY],
   ['/api/bot-lark-tool-binding', LEGACY],
   ['/api/bot-lark-user-owner-fallback', LEGACY],
   ['/api/bot-doc-comment-edit-policy', LEGACY],
@@ -166,6 +167,12 @@ const CASES: readonly Case[] = [
   }],
   ['/api/bot-sandbox', JSON.stringify({ mode: 'readonly', readOnlyTools: { webRead: 'yes' } }), 400, {
     ok: false, error: 'bad_read_only_tools',
+  }],
+  ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }), 200, {
+    ok: true, sandbox: true, sandboxMode: 'readonly', guestToolPolicy: { mode: 'readonly', source: 'configured' }, readOnlyTools: ALL_READ_ONLY_TOOLS_OFF,
+  }, { sandbox: 'readonly', guestToolPolicy: 'readonly', readOnlyTools: ALL_READ_ONLY_TOOLS_OFF }],
+  ['/api/bot-guest-tool-policy', JSON.stringify({ mode: 'everything' }), 400, {
+    ok: false, error: 'bad_guest_tool_policy',
   }],
   ['/api/bot-sandbox-network-policy', '{"policy":null}', 200, { ok: true, sandboxNetworkPolicy: null, warnings: [] }],
   ['/api/bot-sandbox-network-policy', '{"policy":1,"x":2}', 400, { ok: false, error: 'policy_required' }],
@@ -823,6 +830,47 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     if (status !== 200) {
       expect(persistedBot()).toEqual({ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' });
     }
+  });
+
+  it('enforces guest-policy expansion consent at the real IPC boundary', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code',
+      sandbox: 'readonly', guestToolPolicy: 'readonly',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    const before = readFileSync(configPath, 'utf8');
+    const refused = await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'off' }));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ ok: false, error: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+    const confirmed = await put('/api/bot-guest-tool-policy', JSON.stringify({ mode: 'off', confirmAccessExpansion: true }));
+    expect(confirmed.status).toBe(200);
+    expect(await confirmed.json()).toMatchObject({ ok: true, guestToolPolicy: { mode: 'off', source: 'configured' } });
+    expect(persistedBot()).toMatchObject({ guestToolPolicy: 'off' });
+    expect(persistedBot()).not.toHaveProperty('sandbox');
+  });
+
+  it('enforces consent when the legacy sandbox route removes a read-only floor', async () => {
+    writeFileSync(configPath, JSON.stringify([{
+      larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', sandbox: 'readonly',
+    }]));
+    __testOnly_resetBotRegistry();
+    loadBotConfigs().forEach(registerBot);
+    const before = readFileSync(configPath, 'utf8');
+    const refused = await put('/api/bot-sandbox', JSON.stringify({ mode: 'off' }));
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ ok: false, error: 'guest_tool_policy_confirm_access_expansion' });
+    expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+    const confirmed = await put('/api/bot-sandbox', JSON.stringify({ mode: 'oncall', confirmAccessExpansion: true }));
+    expect(confirmed.status).toBe(200);
+    expect(await confirmed.json()).toMatchObject({
+      ok: true, mode: 'oncall',
+      guestToolPolicy: { mode: 'off', source: 'default' },
+    });
+    expect(persistedBot()).toMatchObject({ sandbox: 'oncall' });
   });
 
   describe('saving a zero-injection CLI or backend', () => {

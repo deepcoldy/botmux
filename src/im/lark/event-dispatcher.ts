@@ -131,8 +131,9 @@ import {
 } from '../../setup/verify-permissions.js';
 import { buildApprovalConsoleUrl, type ApprovalDeferredScopeBuckets, type DeferredApprovalScope } from '../../setup/approval-scope-resolver.js';
 import { approvalAutomationOptionsForBot, mergeApprovalDeferredScopeBuckets, persistNewApprovalDeferredScopes } from '../../services/approval-deferred-scopes-store.js';
-import { automateOpenPlatformSetup, withOpenPlatformAppLock, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, BOT_MENU_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
+import { automateOpenPlatformSetup, withOpenPlatformAppLock, MESSAGE_UPDATED_EVENT, MESSAGE_RECALLED_EVENT, CHAT_DISBANDED_EVENT, BOT_MENU_EVENT, MESSAGE_REACTION_CREATED_EVENT, ensureAppEventSubscriptions, probeVcMeetingEventSubscription, readDefaultScopeManifest, filterScopeManifest, inspectUnderReviewConfigHints } from '../../setup/open-platform-automation.js';
 import { botMenuEventDedupeKey, parseBotMenuEvent, type BotMenuClickEvent } from './bot-menu.js';
+import { matchesReactionEventEmoji, parseReactionCreatedEvent, reactionEventDedupeKey, type ReactionCreatedEvent } from './reaction-event.js';
 import { tryRegisterApp } from '../../setup/register-app.js';
 import { describeMissingScopes, diffScopeBuckets, readRegistrationScopes, registrationScopeBuckets, scopeBucketCount } from '../../setup/registration-manifest.js';
 import { type Brand, normalizeBrand } from './lark-runtime-hosts.js';
@@ -1725,6 +1726,34 @@ export async function ensureBotMenuEventSubscribed(larkAppId: string): Promise<v
   }
 }
 
+/**
+ * Best-effort startup check for `im.message.reaction.created_v1` when a bot
+ * explicitly enables `reactionEventTrigger`. New apps already include this
+ * event in `BOT_BASELINE_APP_EVENTS`; legacy apps created earlier can have it
+ * added over the cached Open Platform session without auto-publishing.
+ */
+export async function ensureReactionCreatedEventSubscribed(larkAppId: string): Promise<void> {
+  const bot = getBot(larkAppId);
+  if (!bot.config.reactionEventTrigger?.enabled) return;
+  if (normalizeBrand(bot.config.brand) !== 'feishu') return;
+  try {
+    const result = await ensureAppEventSubscriptions(larkAppId, [MESSAGE_REACTION_CREATED_EVENT]);
+    if (!result.ok) {
+      logger.info(
+        `[${larkAppId}] ${MESSAGE_REACTION_CREATED_EVENT} 配置检查未完成（${result.reason}）：表情回复触发可能不会推送。`,
+      );
+      return;
+    }
+    const complete = result.eventModeReady && result.missingEvents.length === 0;
+    logger.info(
+      `[${larkAppId}] ${MESSAGE_REACTION_CREATED_EVENT} ${complete ? '配置回读包含事件且为长连接' : `配置回读不完整（longConnection=${result.eventModeReady}）`}`
+      + `，${result.updateSubmitted ? '本次已提交更新，启动流程不会自动发布应用版本' : '本次未更新'}；发布生效及实际推送未验证。`,
+    );
+  } catch (err: any) {
+    logger.debug(`[${larkAppId}] reaction-created event subscription check errored: ${err?.message ?? err}`);
+  }
+}
+
 /** 撤回事件订阅的启动补齐结果：`covered=false` 时真实群里的撤回不会推到本 bot。 */
 export interface MessageRecalledSubscriptionStatus {
   /** 配置回读包含 im.message.recalled_v1 且为长连接。发布生效与实际推送仍未验证。 */
@@ -2456,7 +2485,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
 }
 
 /** Test-only: clear callback dedupe claims between cases. */
-export function __resetEventClaimsForTest(): void {
+export function __resetEventClaimsForTest(options: { keepSeenMessages?: boolean } = {}): void {
   eventClaims.clear();
   cardActionInFlight.clear();
   latestCardUpdates.clear();
@@ -2467,9 +2496,11 @@ export function __resetEventClaimsForTest(): void {
   cardActionClickGeneration = 0;
   // The message path now dedupes via the persistent seen-message store; clear its
   // in-memory cache too so cases reusing the same message_id don't suppress each other.
-  _resetSeenMessagesForTest();
-  // 同清「已触发任务」记录，避免编辑事件幂等在用例间串状态。
-  _resetTriggeredMessagesForTest();
+  if (!options.keepSeenMessages) {
+    _resetSeenMessagesForTest();
+    // 同清「已触发任务」记录，避免编辑事件幂等在用例间串状态。
+    _resetTriggeredMessagesForTest();
+  }
   pendingMessageTriggers.clear();
 }
 
@@ -3391,9 +3422,15 @@ export function resolveRoutingBotReadOnly(
   senderOpenId: string | undefined,
   senderType: string | undefined,
   substituteReadOnly: boolean,
+  personalSubstituteLane = false,
 ) {
+  const botConfig = getBot(larkAppId).config;
+  // An explicit Bot policy owns the personal-substitute lane. Legacy configs
+  // without that field keep the old Bot sandbox floor until migration.
+  if (personalSubstituteLane && botConfig.guestToolPolicy !== undefined) return undefined;
   const decision = botReadOnlyTurnDecision({
-    sandbox: getBot(larkAppId).config.sandbox,
+    sandbox: botConfig.sandbox,
+    guestToolPolicy: botConfig.guestToolPolicy,
     strictOwnerOpenId: getStrictOwnerOpenId(larkAppId),
     senderOpenId,
     senderType,
@@ -5684,6 +5721,15 @@ export interface RoutingContext {
    * emit message reactions, quote its synthetic turn id, or run unrelated
    * inbound-message hooks. */
   completionProposalContinuation?: true;
+  /** Daemon-minted turn triggered by a Feishu `im.message.reaction.created_v1`
+   *  event on a message authored by this bot. It has no native inbound message
+   *  id, so downstream handlers must not attach turn-received reactions to or
+   *  quote the synthetic turn id, nor treat it as a group-rename seed or
+   *  pending-ask text answer. */
+  reactionEventTrigger?: {
+    targetMessageId: string;
+    emojiType: string;
+  };
   /** Earlier topic seed coalesced into this root-linked clarification. */
   forwardSeedData?: any;
   /** runtime 级联的正文项以同一条消息重入 handleThreadReply 时置位：跳过已在首次入站跑过的
@@ -8233,6 +8279,8 @@ export interface EventHandlers {
   handleCardAction: (data: any, larkAppId: string) => Promise<any>;
   /** 飞书机器人自定义菜单点击（application.bot.menu_v6，仅单聊菜单可用）。 */
   handleBotMenu?: (event: BotMenuClickEvent, larkAppId: string) => Promise<void>;
+  /** 飞书消息表情回复事件（im.message.reaction.created_v1，需显式开启 reactionEventTrigger）。 */
+  handleReactionCreated?: (event: ReactionCreatedEvent, larkAppId: string) => Promise<void>;
   handleNewTopic: (data: any, ctx: RoutingContext) => Promise<void>;
   handleThreadReply: (data: any, ctx: RoutingContext) => Promise<void>;
   /** Validate a syntactically valid topic header before routing mutates scope.
@@ -11993,6 +12041,7 @@ export function createLarkEventDispatcherRuntime(
         const botDecision = resolveRoutingBotReadOnly(
           larkAppId, senderOpenId, sender?.sender_type,
           lane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+          lane !== undefined,
         );
         if (botDecision) return botReadOnlySessionRoutingAnchor(routing.anchor, botDecision.lane);
         return lane ? personalSubstituteSessionRoutingAnchor(routing.anchor, lane) : routing.anchor;
@@ -13136,6 +13185,7 @@ export function createLarkEventDispatcherRuntime(
       const botReadOnly = resolveRoutingBotReadOnly(
         larkAppId, senderOpenId, sender?.sender_type,
         finalPersonalSubstituteSessionLane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+        finalPersonalSubstituteSessionLane !== undefined,
       );
       const botReadOnlyRuntimeRoutingAnchor = botReadOnly
         ? botReadOnlySessionRoutingAnchor(routing.anchor, botReadOnly.lane)
@@ -14231,10 +14281,35 @@ export function createLarkEventDispatcherRuntime(
       }
       return handleCardActionAckSafe(data, larkAppId, handlers);
     },
-    // 表情回复事件——一旦在开发者后台订阅了 reaction，SDK 每收到一次都会因
-    // 没有 handler 打 "no im.message.reaction.created_v1 handle" 警告刷屏。
-    // botmux 不消费表情事件，注册显式 no-op 把这条噪声静默掉。
-    'im.message.reaction.created_v1': () => {},
+    // 表情回复事件：未启用 reactionEventTrigger 时保持显式 no-op，避免 SDK
+    // 因缺 handler 打 "no im.message.reaction.created_v1 handle" 警告刷屏。
+    // 启用后仅在事件格式合法且 emoji 命中配置白名单时，经 ACK-safe 去重转交 daemon
+    // 校验目标消息归属、发信权限与活跃会话路由。
+    [MESSAGE_REACTION_CREATED_EVENT]: (data: any) => {
+      let reactionCfg: import('./reaction-event.js').ReactionEventTriggerConfig | undefined;
+      try {
+        reactionCfg = getBot(larkAppId)?.config.reactionEventTrigger;
+      } catch {
+        return;
+      }
+      if (!reactionCfg?.enabled) return;
+      const event = parseReactionCreatedEvent(data);
+      if (!event) return;
+      if (!matchesReactionEventEmoji(reactionCfg, event.emojiType)) return;
+      const handleReactionCreated = handlers.handleReactionCreated;
+      if (!handleReactionCreated) return;
+      const dedupeKey = reactionEventDedupeKey(event);
+      const eventKey = `${MESSAGE_REACTION_CREATED_EVENT}:${larkAppId}:${dedupeKey || unkeyableEventKey()}`;
+      scheduleAckSafeEvent(eventKey, async () => {
+        try {
+          await handleReactionCreated(event, larkAppId);
+        } catch (err) {
+          logger.error(`Error handling reaction created event: ${err}`);
+        }
+      }, 'reaction-created event', dedupeKey
+        ? () => claimMessageOnce(larkAppId, eventKey)
+        : undefined);
+    },
     'im.message.reaction.deleted_v1': () => {},
     'im.message.receive_v1': receiveMessageEntry = function receiveMessage(rawData: any, privateReceiptSettled = false, internalChecked = false, cardChecked = false): any {
       threadPositionCache.markDirty(larkAppId, rawData?.message?.thread_id);

@@ -98,6 +98,7 @@ describe('GET /api/sessions/:sessionId/members', () => {
     const body = res.json();
     expect(body.total).toBe(4);
     expect(body.degraded).toBeUndefined();
+    expect(deps.listChatBotMembers).toHaveBeenCalledWith('cli_self', 'oc_members', { cache: true });
     expect(body.members).toEqual(expect.arrayContaining([
       { kind: 'user', name: 'Alice', openId: 'ou_alice' },
       { kind: 'user', name: 'Owner', openId: 'ou_owner' },

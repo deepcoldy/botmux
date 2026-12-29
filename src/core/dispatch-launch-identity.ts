@@ -37,8 +37,10 @@ export function resolveDispatchLaunchIdentity(bot: BotConfig, targetDefaults = f
   // Dispatch sessions are bot-triggered and have no per-turn owner evidence or
   // restricted-lane birth transaction. Refuse the combination at prepare,
   // start and the final pre-fork identity fence instead of launching unrestricted.
-  if (botConfigSandboxMode(bot) === 'readonly') {
-    throw new Error('dispatch launch does not support readonly sandbox sessions');
+  if (botConfigSandboxMode(bot) === 'readonly'
+      || bot.guestToolPolicy === 'readonly'
+      || bot.guestToolPolicy === 'tiered') {
+    throw new Error('dispatch launch does not support readonly or tiered guest tool policy sessions');
   }
   const codexRpcInput = resolveBotCodexRpcInput(bot, config.codexRpcInputDefault);
   if (bot.existingAppServer !== undefined) {
@@ -208,7 +210,9 @@ export function validateDispatchLaunchBindingTarget(input: {
   expectedBindingConfigDigest?: string;
 }): { ok: true; policyDigest?: string; bindingConfigDigest?: string } | (DispatchLaunchFailure & { reason: string }) {
   const { targetBot } = input;
-  if (botConfigSandboxMode(targetBot) === 'readonly') {
+  if (botConfigSandboxMode(targetBot) === 'readonly'
+      || targetBot.guestToolPolicy === 'readonly'
+      || targetBot.guestToolPolicy === 'tiered') {
     return {
       ok: false,
       errorCode: 'UNSUPPORTED_HARNESS',

@@ -5,6 +5,7 @@ import {
   cancelOrdinaryTurnRecoveryForUserInput,
   disposeOrdinaryTurnRecovery,
   handleOrdinaryTurnRecoveryTerminal,
+  ordinaryTurnRecoveryArmed,
   ordinaryTurnRecoveryHandlesTerminal,
   ordinaryTurnRecoverySilentTurnIds,
   requireOrdinaryTurnRecoveryAttention,
@@ -1150,6 +1151,25 @@ describe('restricted capacity-recovery policy', () => {
     expect(enqueue).toHaveBeenCalledOnce();
     expect(session.ordinaryTurnRecovery).toMatchObject({ status: 'running', continuationsStarted: 1 });
     disposeOrdinaryTurnRecovery(session);
+  });
+  it('keeps the replacement backoff armed when the previous session is disposed late', () => {
+    const original = { sessionId: 'capacity-replace', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
+    const replacement = structuredClone(original);
+    const cancel = vi.fn();
+    const previous = attach(original, { cancel });
+    const current = attach(replacement);
+    try {
+      expect(cancel).toHaveBeenCalledWith(previous.runs[0]);
+      disposeOrdinaryTurnRecovery(original);
+      previous.runs[0]();
+      current.runs[0]();
+      expect(previous.enqueue).not.toHaveBeenCalled();
+      expect(current.enqueue).toHaveBeenCalledOnce();
+      expect(replacement.ordinaryTurnRecovery.status).toBe('running');
+    } finally {
+      disposeOrdinaryTurnRecovery(replacement);
+    }
+    expect(ordinaryTurnRecoveryArmed(replacement)).toBe(false);
   });
   it('does not replay a handoff with an unknown execution outcome after restart', () => {
     const session = { sessionId: 'capacity-handoff', ordinaryTurnRecovery: state({ status: 'dispatching', currentTurnId: 'bmx-recovery-unknown', continuationsStarted: 1 }) };
