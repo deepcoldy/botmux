@@ -77,8 +77,6 @@ export interface CardClickTurnBinderDeps {
   ) => Promise<TrustedCaller | undefined>;
   /** Quota + prompt.submit gate for a talk-only p2p continuation click. */
   enforceTurnQuota?: CardClickTurnRuntimeDeps['enforceTalkQuota'];
-  /** Roll back a quota charge after a provably undelivered continuation. */
-  abortTurnQuota?: CardClickTurnRuntimeDeps['abortTalkQuota'];
 }
 
 function boundFrom(ds: DaemonSession): CardClickBoundSession {
@@ -233,21 +231,33 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
   async function startTurnInner(
     session: CardClickBoundSession,
     args: { senderOpenId: string; memberUnionId?: string; prompt: string; responseToTurnId?: string },
-  ): Promise<{ ok: true; turnId: string } | { ok: false; reason: string }> {
+  ): Promise<
+    { ok: true; turnId: string }
+    | { ok: false; reason: string; delivered?: boolean }
+  > {
     const ds = liveSession(session);
     const senderOpenId = args.senderOpenId;
     // Admission already rejected bots. This second read is what the daemon
     // passes into trustedCallerForInboundTurn, so a literal `false` cannot
     // vouch for a union-table bot the cache has never seen.
     if (cardClickOperatorIsBotOrApp(deps.dataDir(), ds.larkAppId, senderOpenId, args.memberUnionId)) {
-      return { ok: false, reason: 'delivery_failed' };
+      return { ok: false, reason: 'delivery_failed', delivered: false };
     }
-    const trustedCaller = await deps.trustedCallerForInboundTurn(ds.larkAppId, senderOpenId, args.memberUnionId);
-    if (!trustedCaller || trustedCaller.senderType !== 'user' || trustedCaller.requestUserOpenId !== senderOpenId) {
-      return { ok: false, reason: 'delivery_failed' };
+    // Everything here is pre-IPC: a rejection/throw provably delivered nothing.
+    let trustedCaller: TrustedCaller;
+    let sender: Awaited<ReturnType<typeof resolveSender>>;
+    try {
+      const resolvedCaller = await deps.trustedCallerForInboundTurn(ds.larkAppId, senderOpenId, args.memberUnionId);
+      if (!resolvedCaller || resolvedCaller.senderType !== 'user' || resolvedCaller.requestUserOpenId !== senderOpenId) {
+        return { ok: false, reason: 'delivery_failed', delivered: false };
+      }
+      trustedCaller = resolvedCaller;
+      sender = await resolveSender(ds.larkAppId, senderOpenId, 'user');
+    } catch (err) {
+      logger.warn(`[card-click-turn] identity resolution failed before dispatch: ${err instanceof Error ? err.message : String(err)}`);
+      return { ok: false, reason: 'delivery_failed', delivered: false };
     }
     const turnId = `cct_${randomUUID()}`;
-    const sender = await resolveSender(ds.larkAppId, senderOpenId, 'user');
     if (args.responseToTurnId !== undefined && !nextStepCurrent(session, args.responseToTurnId)) {
       return { ok: false, reason: 'stale_next_step' };
     }
@@ -356,6 +366,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     const hadPriorCliInput = !!(ds.lastCliInput ?? ds.session.lastCliInput);
     const openingResume = ds.hasHistory && !(claimedOpening && !hadPriorCliInput);
     let sent = false;
+    let sendAttempted = false;
     try {
       const input = opening
         ? buildNewTopicCliInput(
@@ -401,12 +412,13 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
           vcMeetingReceiver: !!ds.session.vcMeetingReceiver, vcMeetingImTurnOrigin: false,
         });
       if (steerable) input.codexAppSteerable = true;
+      sendAttempted = true;
       sent = live
         ? sendWorkerInput(ds, input, turnId, { trustedCaller, ...(steerable ? { codexAppSteerable: true } : {}) })
         : forkWorker(ds, input, { resume: openingResume, turnId, trustedCaller });
       if (!sent) {
         rollback();
-        return { ok: false, reason: 'delivery_failed' };
+        return { ok: false, reason: 'delivery_failed', delivered: false };
       }
       try { deps.beginNewTurn(ds, args.prompt, turnId); } catch (err) {
         logger.warn(`[card-click-turn] beginNewTurn failed for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
@@ -422,6 +434,18 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       }
       logger.info(`[card-click-turn] ${ds.session.sessionId.slice(0, 8)} turn ${turnId} sender=${senderOpenId}`);
       return { ok: true, turnId };
+    } catch (err) {
+      // `sendAttempted`/`sent` means the worker handoff may already have
+      // reached the worker; a throw then is an uncertain outcome. Report it as
+      // delivered-unknown so the runtime keeps the nonce consumed instead of
+      // allowing a duplicate prompt.
+      if (sendAttempted || sent) {
+        logger.warn(`[card-click-turn] uncertain post-handoff failure for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
+        return { ok: false, reason: 'delivery_unknown', delivered: true };
+      }
+      if (mayRollback()) rollback();
+      logger.warn(`[card-click-turn] pre-dispatch failure for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
+      return { ok: false, reason: 'delivery_failed', delivered: false };
     } finally {
       // Once accepted, later bookkeeping failures must not create a second opening.
       if (claimedOpening && !sent) releaseInitialUserTurn(ds);
@@ -431,7 +455,10 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
   async function startTurn(
     session: CardClickBoundSession,
     args: { senderOpenId: string; memberUnionId?: string; prompt: string; responseToTurnId?: string },
-  ): Promise<{ ok: true; turnId: string } | { ok: false; reason: string }> {
+  ): Promise<
+    { ok: true; turnId: string }
+    | { ok: false; reason: string; delivered?: boolean }
+  > {
     const ds = liveSession(session);
     const token = randomUUID();
     const pending = pendingCardTurns.get(ds) ?? new Set<string>();
@@ -475,7 +502,6 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     nextStepCurrent,
     assistantGroupAdmitted: assistantGroupAllowed,
     enforceTalkQuota: deps.enforceTurnQuota,
-    abortTalkQuota: deps.abortTurnQuota,
     startTurn,
   });
 

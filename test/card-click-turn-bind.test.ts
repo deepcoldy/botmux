@@ -587,6 +587,76 @@ describe('card click turn binder', () => {
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 
+  it('treats an identity-resolution throw as definitive pre-IPC failure and allows retry', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'card-click-preipc-'));
+    dirs.push(dataDir);
+    const ds = session();
+    const binder = createCardClickTurnBinder({
+      activeSessions: new Map([['oc_chat::cli_app', ds]]),
+      dataDir: () => dataDir,
+      noteTurnReceived: async () => undefined,
+      beginNewTurn: () => undefined,
+      trustedCallerForInboundTurn: async () => { throw new Error('identity unavailable'); },
+    });
+    const issued = issueCardClickTurn({
+      secret: 'secret', larkAppId: 'cli_app', prompt: 'do the thing', chatId: 'oc_chat',
+      workingDir: '/tmp', now: Date.now(), nonce: 'nonce-preipc-throw-1',
+    });
+    if (!issued.ok) throw new Error(issued.error);
+    const input = { larkAppId: 'cli_app', operatorOpenId: 'ou_clicker', callbackChatId: 'oc_chat', payload: issued.payload, sig: issued.sig };
+    const accepted = await binder.accept(input);
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+    expect(await accepted.run()).toEqual({ ok: false, reason: 'delivery_failed' });
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+
+    // Pre-IPC failure released the nonce; restoring identity allows a retry.
+    const binder2 = createCardClickTurnBinder({
+      activeSessions: new Map([['oc_chat::cli_app', ds]]),
+      dataDir: () => dataDir,
+      noteTurnReceived: async () => undefined,
+      beginNewTurn: () => undefined,
+      trustedCallerForInboundTurn: async (_app, openId) => ({
+        requestUserOpenId: openId, requestLarkAppId: 'cli_app', senderType: 'user' as const,
+      }),
+    });
+    const retry = await binder2.accept(input);
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(await retry.run()).toEqual({ ok: true, turnId: expect.any(String) });
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the nonce consumed when the worker handoff throws after being attempted', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'card-click-postipc-'));
+    dirs.push(dataDir);
+    const ds = session();
+    const binder = createCardClickTurnBinder({
+      activeSessions: new Map([['oc_chat::cli_app', ds]]),
+      dataDir: () => dataDir,
+      noteTurnReceived: async () => undefined,
+      beginNewTurn: () => undefined,
+      trustedCallerForInboundTurn: async (_app, openId) => ({
+        requestUserOpenId: openId, requestLarkAppId: 'cli_app', senderType: 'user' as const,
+      }),
+    });
+    mocks.sendWorkerInput.mockImplementationOnce(() => { throw new Error('ipc socket lost after write'); });
+    const issued = issueCardClickTurn({
+      secret: 'secret', larkAppId: 'cli_app', prompt: 'do the thing', chatId: 'oc_chat',
+      workingDir: '/tmp', now: Date.now(), nonce: 'nonce-postipc-throw-1',
+    });
+    if (!issued.ok) throw new Error(issued.error);
+    const input = { larkAppId: 'cli_app', operatorOpenId: 'ou_clicker', callbackChatId: 'oc_chat', payload: issued.payload, sig: issued.sig };
+    const accepted = await binder.accept(input);
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+    expect(await accepted.run()).toEqual({ ok: false, reason: 'delivery_unknown' });
+
+    // Uncertain handoff must not be replayable: the token stays consumed.
+    const replay = await binder.accept(input);
+    expect(replay).toEqual({ ok: false, reason: 'replayed' });
+  });
+
   it('rolls back a failed delivery so the session has no ghost turn', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'card-click-bind-'));
     dirs.push(dataDir);

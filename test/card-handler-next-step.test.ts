@@ -128,7 +128,6 @@ function setup(noteTurnReceived = async () => {}, rootMessageId = ROOT, chatType
     beginNewTurn,
     trustedCallerForInboundTurn: async (app, openId) => ({ senderType: 'user', requestUserOpenId: openId, requestLarkAppId: app }),
     enforceTurnQuota: (...args: unknown[]) => mocks.enforceQuota(...args),
-    abortTurnQuota: vi.fn(),
   });
   const sessionReply = vi.fn(async () => 'om_ack');
   const deps = { activeSessions, sessionReply, lastRepoScan: new Map(), cardClickTurn: binder.accept } as any;
@@ -299,7 +298,7 @@ describe('p2pOpen DM continuation without operate permission', () => {
     const { deps } = setup(async () => {}, ROOT, 'p2p');
     const data = nextStepClick('转发来的按钮', CLICKER, 'oc_other', 'p2p');
     const result = await click(data, deps);
-    expect(result.toast).toEqual({ type: 'error', content: '这个按钮不属于当前会话，请在原私聊话题中点击' });
+    expect(result.toast).toEqual({ type: 'error', content: t('card.click_turn.chat_mismatch') });
     expect(mocks.enforceQuota).not.toHaveBeenCalled();
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
@@ -318,12 +317,12 @@ describe('p2pOpen DM continuation without operate permission', () => {
     mocks.canOperate.mockReturnValue(false);
     mocks.evaluateTalk.mockReturnValue({ allowed: false, reason: 'blocked' });
     const blocked = await click(nextStepClick('被拉黑', CLICKER, 'oc_chat', 'p2p'), setup(async () => {}, ROOT, 'p2p').deps);
-    expect(blocked.toast).toEqual({ type: 'error', content: '你已被禁止与这个机器人对话' });
+    expect(blocked.toast).toEqual({ type: 'error', content: t('card.click_turn.blocked') });
 
     mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'chatGrant' });
     mocks.grantBlocked.mockReturnValue(true);
     const grant = await click(nextStepClick('只有授权', CLICKER, 'oc_chat', 'p2p'), setup(async () => {}, ROOT, 'p2p').deps);
-    expect(grant.toast).toEqual({ type: 'error', content: '仅有对话授权时不能用这个按钮' });
+    expect(grant.toast).toEqual({ type: 'error', content: t('card.click_turn.grant_blocked') });
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 
@@ -333,7 +332,7 @@ describe('p2pOpen DM continuation without operate permission', () => {
     mocks.enforceQuota.mockResolvedValue(false);
     const { deps } = setup(async () => {}, ROOT, 'p2p');
     const result = await click(nextStepClick('超额了', CLICKER, 'oc_chat', 'p2p'), deps);
-    expect(result.toast).toEqual({ type: 'error', content: '本轮发送被额度或安全策略拦截' });
+    expect(result.toast).toEqual({ type: 'error', content: t('card.click_turn.quota_denied') });
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 
@@ -347,7 +346,7 @@ describe('p2pOpen DM continuation without operate permission', () => {
     await click(nextStepClick('准备中被拉黑', CLICKER, 'oc_chat', 'p2p'), deps);
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
     expect(sessionReply).toHaveBeenCalledWith(
-      expect.any(String), '你已被禁止与这个机器人对话', 'text', APP,
+      expect.any(String), t('card.click_turn.blocked'), 'text', APP,
     );
   });
 });

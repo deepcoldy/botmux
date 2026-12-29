@@ -1,7 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as registry from '../src/bot-registry.js';
+import * as grantStore from '../src/services/grant-store.js';
+import * as quotaDedup from '../src/services/quota-dedup.js';
 import { resolveCurrentTurnProvenance } from '../src/core/current-turn-provenance.js';
 import { readProcessStartIdentity } from '../src/core/session-marker.js';
 import { registryTurnMayAuthenticateHuman } from '../src/core/reply-target.js';
@@ -289,7 +292,6 @@ describe('acceptCardClickTurn', () => {
       setWorkingDir: (session, dir) => { session.workingDir = dir; },
       sessionBlockedShape: () => 'ok',
       enforceTalkQuota: vi.fn(async () => true),
-      abortTalkQuota: vi.fn(),
       startTurn: async (session, args) => {
         started.push({ senderOpenId: args.senderOpenId, prompt: args.prompt, session });
         return { ok: true, turnId: 'cct_test' };
@@ -606,11 +608,11 @@ describe('acceptCardClickTurn', () => {
       expect(retried.ok).toBe(true);
     });
 
-    it('aborts the charge when delivery fails and lets the same button be retried', async () => {
-      const abortTalkQuota = vi.fn();
+    it('keeps the charge dedupe mark and releases the nonce for a definitive pre-IPC failure', async () => {
+      const enforceTalkQuota = vi.fn(async () => true);
       const { deps, started } = p2pHarness({
-        abortTalkQuota,
-        startTurn: async () => ({ ok: false, reason: 'delivery_failed' }),
+        enforceTalkQuota,
+        startTurn: async () => ({ ok: false, reason: 'delivery_failed', delivered: false }),
       });
       const issued = issueNextStep();
       const accepted = await acceptNextStep(deps, issued);
@@ -618,28 +620,40 @@ describe('acceptCardClickTurn', () => {
       if (!accepted.ok) return;
       const failed = await accepted.run();
       expect(failed).toEqual({ ok: false, reason: 'delivery_failed' });
-      expect(abortTalkQuota).toHaveBeenCalledWith(APP, `cardclick:${issued.claims.nonce}`);
       expect(started).toEqual([]);
 
+      // The nonce is released, but the charge mark is retained so the retry is
+      // idempotent (covered end-to-end with the real quota store below).
       const retry = await acceptNextStep(deps, issued);
       expect(retry.ok).toBe(true);
+      expect(enforceTalkQuota).toHaveBeenCalledTimes(2);
     });
 
-    it('releases the nonce and charge mark when startTurn throws before delivery', async () => {
-      const abortTalkQuota = vi.fn();
+    it('keeps the nonce consumed when startTurn throws (uncertain handoff)', async () => {
       const { deps } = p2pHarness({
-        abortTalkQuota,
-        startTurn: async () => { throw new Error('sender lookup failed'); },
+        startTurn: async () => { throw new Error('post-handoff boom'); },
       });
       const issued = issueNextStep();
       const accepted = await acceptNextStep(deps, issued);
       expect(accepted.ok).toBe(true);
       if (!accepted.ok) return;
-      await expect(accepted.run()).resolves.toEqual({ ok: false, reason: 'delivery_failed' });
-      expect(abortTalkQuota).toHaveBeenCalledWith(APP, `cardclick:${issued.claims.nonce}`);
-      // The token is not permanently dead: its nonce was released.
-      const retry = await acceptNextStep(deps, issued);
-      expect(retry.ok).toBe(true);
+      await expect(accepted.run()).resolves.toEqual({ ok: false, reason: 'delivery_unknown' });
+      // An escaped error may mean the worker already received the payload:
+      // a second click must be refused as a replay, not executed again.
+      const replay = await acceptNextStep(deps, issued);
+      expect(replay).toEqual({ ok: false, reason: 'replayed' });
+    });
+
+    it('keeps the nonce consumed for a delivered-unknown result', async () => {
+      const { deps } = p2pHarness({
+        startTurn: async () => ({ ok: false, reason: 'delivery_unknown', delivered: true }),
+      });
+      const issued = issueNextStep({ nonce: 'next-step-unknown-01' });
+      const accepted = await acceptNextStep(deps, issued);
+      expect(accepted.ok).toBe(true);
+      if (!accepted.ok) return;
+      expect(await accepted.run()).toEqual({ ok: false, reason: 'delivery_unknown' });
+      expect(await acceptNextStep(deps, issued)).toEqual({ ok: false, reason: 'replayed' });
     });
 
     it('enforces nextStepCurrent staleness for editable legacy response tokens', async () => {
@@ -695,6 +709,64 @@ describe('acceptCardClickTurn', () => {
       expect(first.ok).toBe(true);
       const second = await acceptNextStep(deps, issued);
       expect(second).toEqual({ ok: false, reason: 'replayed' });
+    });
+
+    it('limit=1 grant: a failed delivery retries idempotently without spending a second unit', async () => {
+      // Real persisted grant store + real charge dedupe (no quota mocks).
+      const dir = mkdtempSync(join(tmpdir(), 'cct-quota-'));
+      vi.stubEnv('BOTS_CONFIG', join(dir, 'bots.json'));
+      vi.stubEnv('SESSION_DATA_DIR', dir);
+      registry.__testOnly_resetBotRegistry();
+      quotaDedup._resetForTest();
+      const quotaKey = grantStore.chatQuotaKey('oc_chat', 'ou_guest');
+      writeFileSync(join(dir, 'bots.json'), JSON.stringify([{
+        larkAppId: APP,
+        larkAppSecret: 's',
+        cliId: 'claude-code',
+        allowedUsers: ['ou_owner'],
+        chatGrants: { oc_chat: ['ou_guest'] },
+        quotaState: { [quotaKey]: { limit: 1, used: 0 } },
+      }]), 'utf8');
+      registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+      let consumes = 0;
+      const realGate = async (input: { messageId: string; chatId: string; senderOpenId: string }) => {
+        const charge = quotaDedup.beginCharge(APP, input.messageId);
+        if (charge === 'pending') return false;
+        if (charge === 'done') return true; // same nonce retry: idempotent
+        consumes += 1;
+        const quota = await grantStore.consumeQuota(APP, grantStore.chatQuotaKey(input.chatId, input.senderOpenId));
+        if (!quota.allow) { quotaDedup.abortCharge(APP, input.messageId); return false; }
+        quotaDedup.commitCharge(APP, input.messageId);
+        return true;
+      };
+      const startTurn = vi.fn()
+        .mockResolvedValueOnce({ ok: false, reason: 'delivery_failed', delivered: false })
+        .mockResolvedValueOnce({ ok: true, turnId: 'cct_retry_ok' });
+      try {
+        const { deps } = p2pHarness({ enforceTalkQuota: realGate, startTurn });
+        const issued = issueNextStep({ nonce: 'next-step-quota-limit1' });
+        const first = await acceptNextStep(deps, issued);
+        expect(first.ok).toBe(true);
+        if (!first.ok) return;
+        expect(await first.run()).toEqual({ ok: false, reason: 'delivery_failed' });
+
+        // Retry after the definitive failure: same charge marker is reused.
+        const second = await acceptNextStep(deps, issued);
+        expect(second.ok).toBe(true);
+        if (!second.ok) return;
+        expect(await second.run()).toEqual({ ok: true, turnId: 'cct_retry_ok' });
+
+        expect(consumes).toBe(1);
+        expect(registry.getBot(APP).config.quotaState[quotaKey]).toMatchObject({ limit: 1, used: 1 });
+        // Persisted bots.json agrees (real store, not just in-memory).
+        const persisted = JSON.parse(readFileSync(join(dir, 'bots.json'), 'utf8'))[0];
+        expect(persisted.quotaState[quotaKey]).toMatchObject({ limit: 1, used: 1 });
+      } finally {
+        registry.__testOnly_resetBotRegistry();
+        quotaDedup._resetForTest();
+        vi.unstubAllEnvs();
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 });

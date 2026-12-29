@@ -11370,7 +11370,6 @@ const cardClickTurns = createCardClickTurnBinder({
       false,
       { promptContent: prompt },
     ),
-  abortTurnQuota: (larkAppId, messageId) => abortCharge(larkAppId, messageId),
 });
 setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body));
 

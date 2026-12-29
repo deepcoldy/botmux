@@ -56,10 +56,14 @@ export interface CardClickTurnRuntimeDeps {
   /**
    * The same prompt.submit gate + message quota charge an ordinary p2p
    * message runs before delivery. Invoked only for a signed, chat-bound p2p
-   *「下一步」continuation. The charge is keyed by `messageId` (the nonce) and
-   * {@link abortTalkQuota} clears the in-memory dedupe mark so a provably
-   * undelivered turn can be retried; it does NOT refund the persisted grant
-   * counter, matching the ordinary message path.
+   *「下一步」continuation. The charge is keyed by `messageId` (the nonce).
+   *
+   * A successful charge commits the in-memory `done` dedupe mark; the mark is
+   * intentionally retained after a *definitively undelivered* turn so the
+   * same single-use token can be retried without consuming another quota unit
+   * (`beginCharge` returns `done`). The persisted grant counter is not refunded,
+   * matching the ordinary message path. The mark is process-local like the
+   * rest of quota dedupe.
    */
   enforceTalkQuota?(input: {
     larkAppId: string;
@@ -71,12 +75,11 @@ export interface CardClickTurnRuntimeDeps {
     messageId: string;
     prompt: string;
   }): Promise<boolean>;
-  /** Clear the charge dedupe mark after a provably undelivered continuation. */
-  abortTalkQuota?(larkAppId: string, messageId: string): void;
   startTurn(
     session: CardClickBoundSession,
     args: { senderOpenId: string; memberUnionId?: string; prompt: string; responseToTurnId?: string },
-  ): Promise<{ ok: true; turnId: string } | { ok: false; reason: string }>;
+  ): Promise<{ ok: true; turnId: string }
+    | { ok: false; reason: string; delivered?: boolean }>;
 }
 
 export type CardClickTurnFailure =
@@ -100,6 +103,7 @@ export type CardClickTurnFailure =
   | 'app_mismatch'
   | 'chat_mismatch'
   | 'quota_denied'
+  | 'delivery_unknown'
   | 'principal_lane'
   | 'cross_principal'
   | 'assistant_group';
@@ -225,10 +229,10 @@ export async function acceptCardClickTurn(
   // A talk-only p2p continuation must pass the same prompt.submit content gate
   // and per-user quota charge as an ordinary DM message. The nonce is consumed
   // first so concurrent clicks cannot both charge; a gate denial releases it
-  // so the same button can be used after the limit is lifted.
-  let quotaChargeId: string | undefined;
+  // so the same button can be used after the limit is lifted. A successful
+  // charge leaves the `done` dedupe mark in place across a later *definitive*
+  // delivery failure, making the same token's retry idempotent (no extra unit).
   if (p2pNextStep) {
-    quotaChargeId = `cardclick:${claims.nonce}`;
     let quotaAllowed = false;
     if (deps.enforceTalkQuota) {
       try {
@@ -239,7 +243,7 @@ export async function acceptCardClickTurn(
           senderOpenId: admitted.senderOpenId,
           ...(unionId ? { memberUnionId: unionId } : {}),
           chatType: 'p2p',
-          messageId: quotaChargeId,
+          messageId: `cardclick:${claims.nonce}`,
           prompt,
         });
       } catch {
@@ -285,7 +289,7 @@ export async function acceptCardClickTurn(
         deps.setWorkingDir(bound, assignDir);
         bound.workingDir = assignDir;
       }
-      let started: { ok: true; turnId: string } | { ok: false; reason: string };
+      let started: { ok: true; turnId: string } | { ok: false; reason: string; delivered?: boolean };
       try {
         started = await deps.startTurn(bound, {
           senderOpenId: admitted.senderOpenId,
@@ -294,24 +298,24 @@ export async function acceptCardClickTurn(
           ...(responseToTurnId !== undefined ? { responseToTurnId } : {}),
         });
       } catch {
-        // The binder normalizes pre-dispatch failures into { ok: false }; a
-        // throw escaping here is likewise treated as "nothing provably reached
-        // the session": release the single-use token and the charge dedupe mark
-        // so the button stays retryable instead of dying silently for its TTL.
-        try { deps.nonces.release?.(claims.nonce); } catch { /* the button stays used */ }
-        if (quotaChargeId) {
-          try { deps.abortTalkQuota?.(input.larkAppId, quotaChargeId); } catch { /* best effort */ }
-        }
-        return { ok: false, reason: 'delivery_failed' };
+        // An escaped throw may happen after the worker already accepted the
+        // payload (post-handoff bookkeeping/transport uncertainty). Keep the
+        // single-use nonce consumed and the quota `done` mark so a manual
+        // retry cannot replay the same prompt or charge a second unit.
+        return { ok: false, reason: 'delivery_unknown' };
       }
       if (!started.ok) {
-        // startTurn reports failure only after rolling back: nothing reached
-        // the session, so the same button may be clicked again.
+        const handoffUncertain = started.delivered === true || started.reason === 'delivery_unknown';
+        if (handoffUncertain) {
+          // The input may already have reached the worker: do not release the
+          // nonce, discard the session, or clear the charge idempotency mark.
+          return { ok: false, reason: 'delivery_unknown' };
+        }
+        // Definitive pre-IPC rejection: nothing reached the session, so the
+        // same button may be clicked again. The quota `done` mark is kept so
+        // the retry is idempotent (no extra quota unit).
         if (createdSession) await deps.discardCreatedSession(createdSession).catch(() => {});
         try { deps.nonces.release?.(claims.nonce); } catch { /* the button stays used */ }
-        if (quotaChargeId) {
-          try { deps.abortTalkQuota?.(input.larkAppId, quotaChargeId); } catch { /* best effort */ }
-        }
         const reason = started.reason;
         if (reason === 'stale_next_step' || reason === 'expired'
           || reason === 'blocked' || reason === 'not_allowed' || reason === 'grant_blocked') {
