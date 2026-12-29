@@ -172,6 +172,9 @@ function getAllBotClients(opts: { refresh?: boolean } = {}) {
 export function __testOnly_resetAllBotClients(): void {
   allBotClients = null;
   allBotClientsFingerprint = null;
+  listBotsApiFailures.clear();
+  chatBotMemberDisplayCache.clear();
+  chatBotMemberDisplayFlights.clear();
 }
 
 /**
@@ -5184,6 +5187,29 @@ function buildChatBotsFromMembersBotsApi(
   return out;
 }
 
+export interface ChatBotMemberListOptions {
+  /** Live-only authorization lookup: bypasses every display cache and flight. */
+  strict?: boolean;
+  /**
+   * Opt in to the short-lived presentation cache and singleflight. Deliberately
+   * off by default because invite/kickoff flows may need a fresh roster after a
+   * membership mutation. Never used when `strict` is true.
+   */
+  cache?: boolean;
+}
+
+type ChatBotMemberListResult = { members: ChatBotMember[]; reliable: boolean };
+
+const NON_STRICT_BOT_DISCOVERY_BUDGET_MS = 2_500;
+const NON_STRICT_LEGACY_FALLBACK_MIN_MS = 500;
+const BOT_MEMBER_DISPLAY_CACHE_TTL_MS = 15_000;
+const BOT_MEMBER_DISPLAY_CACHE_MAX = 128;
+const chatBotMemberDisplayCache = new BoundedMap<string, {
+  value: ChatBotMemberListResult;
+  expiresAt: number;
+}>(BOT_MEMBER_DISPLAY_CACHE_MAX);
+const chatBotMemberDisplayFlights = new Map<string, Promise<ChatBotMemberListResult>>();
+
 /**
  * Bot members of a chat with a reliability flag. `reliable` is true only when the
  * dedicated `/members/bots` discovery succeeded AND every raw row carried a valid
@@ -5201,11 +5227,11 @@ function buildChatBotsFromMembersBotsApi(
  * failures or observed history. The reliability flag still reflects malformed
  * raw rows.
  */
-export async function listChatBotMembersWithStatus(
+async function loadChatBotMembersWithStatus(
   larkAppId: string,
   chatId: string,
-  options: { strict?: boolean } = {},
-): Promise<{ members: ChatBotMember[]; reliable: boolean }> {
+  options: ChatBotMemberListOptions = {},
+): Promise<ChatBotMemberListResult> {
   // Single name-key normalizer used for EVERY cross-source name match below
   // (cross-ref ⇄ bots-info ⇄ observed). Trim-only: strips incidental leading/
   // trailing whitespace but stays case-sensitive, so two genuinely distinct bots
@@ -5244,48 +5270,62 @@ export async function listChatBotMembersWithStatus(
   } catch { /* ignore corrupt file */ }
 
   const clients = getAllBotClients();
-  const configuredResults = await Promise.all(
-    clients.map(async ({ appId, cliId, client }): Promise<ChatBotMember | null> => {
-      try {
-        const res = await larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
-        if (res.code === 0 && res.data?.is_in_chat) {
-          const info = appIdToInfo.get(appId);
-          // Prefer cross-reference (correct per-app open_id), fall back to self-seen
-          const crossHit = info?.botName ? crossRef.get(norm(info.botName)) : undefined;
-          const openId = crossHit ?? info?.botOpenId ?? appId;
-          const isSelf = appId === larkAppId;
-          // Reliable @-mention only when the per-app open_id was learned via
-          // cross-ref; self-view open_id (info.botOpenId) is wrong for OTHER
-          // apps, and the appId fallback is no handle at all. Self is always fine.
-          const mentionSource: ChatBotMember['mentionSource'] = crossHit
-            ? 'cross-ref'
-            : (info?.botOpenId ? 'self' : 'fallback');
-          const mentionable = isSelf || mentionSource === 'cross-ref';
-          return {
-            larkAppId: appId,
-            openId,
-            name: cliId,
-            displayName: info?.botName ?? cliId,
-            source: 'configured',
-            capability: getBotCapability(config.session.dataDir, appId) ?? undefined,
-            hasTeamRole: resolveTeamRoleFile(appId) !== null,
-            mentionable,
-            mentionSource,
-          };
+  let nonStrictDeadline = options.strict ? undefined : Date.now() + NON_STRICT_BOT_DISCOVERY_BUDGET_MS;
+  const remainingMs = () => nonStrictDeadline === undefined
+    ? Number.POSITIVE_INFINITY
+    : nonStrictDeadline - Date.now();
+  const loadConfigured = async (onlyAppIds?: ReadonlySet<string>): Promise<ChatBotMember[]> => {
+    const selected = onlyAppIds ? clients.filter(({ appId }) => onlyAppIds.has(appId)) : clients;
+    if (selected.length === 0 || remainingMs() <= 0) return [];
+    const configuredResults = await Promise.all(
+      selected.map(async ({ appId, cliId, client }): Promise<ChatBotMember | null> => {
+        try {
+          const probeBudgetMs = remainingMs();
+          if (probeBudgetMs <= 0) return null;
+          const probe = larkGet(client, `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members/is_in_chat`);
+          const res = options.strict
+            ? await probe
+            : await withLarkCallTimeout(probe, probeBudgetMs, `is_in_chat for ${appId}`);
+          if (res.code === 0 && res.data?.is_in_chat) {
+            const info = appIdToInfo.get(appId);
+            // Prefer cross-reference (correct per-app open_id), fall back to self-seen
+            const crossHit = info?.botName ? crossRef.get(norm(info.botName)) : undefined;
+            const openId = crossHit ?? info?.botOpenId ?? appId;
+            const isSelf = appId === larkAppId;
+            // Reliable @-mention only when the per-app open_id was learned via
+            // cross-ref; self-view open_id (info.botOpenId) is wrong for OTHER
+            // apps, and the appId fallback is no handle at all. Self is always fine.
+            const mentionSource: ChatBotMember['mentionSource'] = crossHit
+              ? 'cross-ref'
+              : (info?.botOpenId ? 'self' : 'fallback');
+            const mentionable = isSelf || mentionSource === 'cross-ref';
+            return {
+              larkAppId: appId,
+              openId,
+              name: cliId,
+              displayName: info?.botName ?? cliId,
+              source: 'configured',
+              capability: getBotCapability(config.session.dataDir, appId) ?? undefined,
+              hasTeamRole: resolveTeamRoleFile(appId) !== null,
+              mentionable,
+              mentionSource,
+            };
+          }
+        } catch (err) {
+          logger.debug(`isInChat check failed for ${appId}: ${formatLarkError(err) ?? err}`);
         }
-      } catch (err) {
-        logger.debug(`isInChat check failed for ${appId}: ${formatLarkError(err) ?? err}`);
-      }
-      return null;
-    }),
-  );
-  const configured: ChatBotMember[] = configuredResults.filter((r): r is ChatBotMember => r !== null);
+        return null;
+      }),
+    );
+    return configuredResults.filter((r): r is ChatBotMember => r !== null);
+  };
 
-  const discovery = config.chatBotDiscovery;
   if (options.strict) {
     // Explicit cross-chat identity lookups are live-only: every returned openId
     // must come from this app's /members/bots response for this exact chat. Never
     // fall back to shared self-scoped registry identities or observed history.
+    const configured = await loadConfigured();
+    const discovery = config.chatBotDiscovery;
     const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery?.listBotsApiTimeoutMs ?? 3_000);
     if (!apiResult.ok) throw new Error(`live members/bots lookup failed for ${larkAppId} in ${chatId}: ${apiResult.reason}`);
     return {
@@ -5293,6 +5333,8 @@ export async function listChatBotMembersWithStatus(
       reliable: apiResult.malformed === 0,
     };
   }
+
+  const discovery = config.chatBotDiscovery;
   if (discovery?.listBotsApiEnabled) {
     const failureKey = larkAppId;
     const cachedFailure = listBotsApiFailures.get(failureKey);
@@ -5301,21 +5343,44 @@ export async function listChatBotMembersWithStatus(
       logger.debug(`members/bots disabled by recent failure for ${larkAppId}: ${cachedFailure.reason}`);
     } else {
       if (cachedFailure) listBotsApiFailures.delete(failureKey);
-      const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, discovery.listBotsApiTimeoutMs);
+      // One observer-scoped live call is the primary discovery path. Configured
+      // probes afterwards are limited to rows that can actually bind metadata;
+      // unrelated bots are never blindly fanned out before this API.
+      const apiTimeoutMs = Math.max(1, Math.min(discovery.listBotsApiTimeoutMs, remainingMs()));
+      const apiResult = await listChatBotsViaMembersBots(larkAppId, chatId, apiTimeoutMs);
       if (apiResult.ok) {
         listBotsApiFailures.delete(failureKey);
+        const liveNames = new Set(apiResult.items.map(item => norm(item.botName)));
+        const liveOpenIds = new Set(apiResult.items.map(item => item.botId));
+        const candidateAppIds = new Set(clients.filter(({ appId, cliId }) => {
+          const info = appIdToInfo.get(appId);
+          const crossHit = info?.botName ? crossRef.get(norm(info.botName)) : undefined;
+          return Boolean(
+            liveNames.has(norm(info?.botName ?? cliId))
+            || (info?.botOpenId && liveOpenIds.has(info.botOpenId))
+            || (crossHit && liveOpenIds.has(crossHit)),
+          );
+        }).map(({ appId }) => appId));
+        const configured = await loadConfigured(candidateAppIds);
         return {
           members: buildChatBotsFromMembersBotsApi(apiResult.items, larkAppId, configured, crossRef, norm),
           // Malformed raw rows were dropped: the list is not a complete snapshot.
           reliable: apiResult.malformed === 0,
         };
       }
+      // A hung primary used to leave zero time for healthy legacy probes. Keep
+      // the overall non-strict path bounded (at most 3s with the default slice)
+      // while reserving a short fallback window after a primary failure.
+      const failedAt = Date.now();
+      nonStrictDeadline = Math.max(nonStrictDeadline ?? failedAt, failedAt + NON_STRICT_LEGACY_FALLBACK_MIN_MS);
       if (apiResult.cacheable) {
         listBotsApiFailures.set(failureKey, { reason: apiResult.reason, expiresAt: now + LIST_BOTS_API_FAILURE_TTL_MS });
       }
       logger.warn(`members/bots failed for ${larkAppId} in ${chatId}; falling back to legacy bot discovery: ${apiResult.reason}`);
     }
   }
+
+  const configured = await loadConfigured();
 
   // Merge observed entries (from /introduce), scoped to the caller's observer
   // app so open_ids match how THIS daemon should @-mention them (open_id is
@@ -5378,13 +5443,51 @@ export async function listChatBotMembersWithStatus(
   return { members: configured, reliable: false };
 }
 
+/**
+ * Non-strict display reads may explicitly share a short-lived result and one
+ * in-flight request per observer/chat. Strict lookups always take the uncached
+ * live-only path above, even when a display entry for the same key exists.
+ */
+export async function listChatBotMembersWithStatus(
+  larkAppId: string,
+  chatId: string,
+  options: ChatBotMemberListOptions = {},
+): Promise<ChatBotMemberListResult> {
+  if (options.strict || options.cache !== true) {
+    return loadChatBotMembersWithStatus(larkAppId, chatId, options);
+  }
+
+  const key = `${larkAppId}:${chatId}`;
+  const cached = chatBotMemberDisplayCache.get(key);
+  if (cached && cached.expiresAt > Date.now()) return cached.value;
+  if (cached) chatBotMemberDisplayCache.delete(key);
+
+  const existing = chatBotMemberDisplayFlights.get(key);
+  if (existing) return existing;
+
+  const pending = loadChatBotMembersWithStatus(larkAppId, chatId, options);
+  const tracked = pending.then(value => {
+    chatBotMemberDisplayCache.set(key, {
+      value,
+      expiresAt: Date.now() + BOT_MEMBER_DISPLAY_CACHE_TTL_MS,
+    });
+    return value;
+  }).finally(() => {
+    if (chatBotMemberDisplayFlights.get(key) === tracked) {
+      chatBotMemberDisplayFlights.delete(key);
+    }
+  });
+  chatBotMemberDisplayFlights.set(key, tracked);
+  return tracked;
+}
+
 /** Bot members of a chat (legacy entries-only shape). Use
  *  {@link listChatBotMembersWithStatus} when absence is used as evidence.
  *  Forwards `options.strict` (live-only lookup) to the status-aware implementation. */
 export async function listChatBotMembers(
   larkAppId: string,
   chatId: string,
-  options: { strict?: boolean } = {},
+  options: ChatBotMemberListOptions = {},
 ): Promise<ChatBotMember[]> {
   return (await listChatBotMembersWithStatus(larkAppId, chatId, options)).members;
 }
