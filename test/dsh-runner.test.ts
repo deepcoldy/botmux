@@ -788,8 +788,7 @@ describe('dsh-runner', () => {
     await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
     h.child.stdin.write(makeFrame('启动会派生子任务的 Goal', 'om_goal_subagent_origin'));
     await waitFor(() => readLog(h!).some(r => r.autonomousSubagentYielded), { label: 'autonomous root idle' });
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 120));
-    expect(readLog(h).filter(r => r.wait)).toHaveLength(1);
+    await waitFor(() => readLog(h!).filter(r => r.wait).length === 1, { label: 'autonomous wait requested' });
     expect(parseMarkers(h.stdout).filter(m => m.kind === 'follow_up')).toEqual([]);
 
     writeFileSync(release, '1');
@@ -808,11 +807,25 @@ describe('dsh-runner', () => {
   });
 
   it('retains the autonomous subagent fallback on servers without session/wait', async () => {
-    h = spawnRunner('autonomous-subagent', [], { FAKE_DSH_WAIT_UNSUPPORTED: '1' });
+    const home = mkdtempSync(join(tmpdir(), 'dsh-autonomous-legacy-'));
+    const release = join(home, 'release-summary');
+    h = spawnRunner('autonomous-subagent', [], {
+      FAKE_DSH_WAIT_UNSUPPORTED: '1',
+      FAKE_DSH_AUTONOMOUS_SUBAGENT_RELEASE: release,
+    }, home);
     await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
     h.child.stdin.write(makeFrame('旧服务器上的自主 Goal', 'om_legacy_goal_subagent'));
-    await waitFor(() => parseMarkers(h!.stdout).filter(m => m.kind === 'follow_up').length === 2, {
-      label: 'legacy transitional and summary follow-ups',
+    // The transitional follow-up proves the -32601 fallback settled the Goal
+    // capture; only then release the child-result summary so the test does not
+    // depend on the fixture's short auto-release timer under CI load.
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'follow_up'
+      && m.payload.content === '自主 Goal 正在等待子任务'), {
+      timeout: 30_000, label: 'legacy transitional follow-up',
+    });
+    writeFileSync(release, '1');
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'follow_up'
+      && m.payload.content === '自主 Goal 子任务最终汇总'), {
+      timeout: 30_000, label: 'legacy summary follow-up',
     });
     const followUps = parseMarkers(h.stdout).filter(m => m.kind === 'follow_up');
     expect(followUps.map(m => m.payload.content)).toEqual([
