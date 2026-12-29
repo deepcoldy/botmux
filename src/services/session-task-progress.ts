@@ -19,6 +19,7 @@ import { DISPATCH_TASK_TREE_CARDS_FILE } from './dispatch-task-tree-card.js';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 import { readSessionsByRoots } from './session-store.js';
 import {
+  antigravityEventUpperBound,
   readOpenTodosFromPath,
   readSessionOpenTodos,
   resolveTodoSessionTranscript,
@@ -392,11 +393,7 @@ function resumeClaudeAgents(state: NativeSubagentFoldState, entry: any): void {
 function settleAntigravityChild(item: SubagentRecord, status: 'closed' | 'reported', entry: { created_at?: string }): void {
   if (item.state !== 'running') return;
   item.state = status;
-  const raw = entry.created_at;
-  if (typeof raw !== 'string') return;
-  const ms = Date.parse(raw);
-  // A whole-second timestamp can still belong to a turn admitted later in that second.
-  if (Number.isFinite(ms)) item.agySettledByMs = ms + (/\.\d+/.test(raw) ? 0 : 999);
+  item.agySettledByMs = antigravityEventUpperBound(entry.created_at);
 }
 
 function foldSubagentEntry(state: NativeSubagentFoldState, entry: any): void {
@@ -1023,7 +1020,9 @@ export function readSessionTaskProgress(opts: {
     cwd: opts.cwd,
     larkAppId: opts.larkAppId,
     fresh: opts.fresh,
-  }, opts.planSinceMs ?? opts.turnStartedAtMs);
+  }, opts.planSinceMs ?? (opts.cliId === 'antigravity'
+    ? opts.turnReceivedAtMs ?? opts.turnStartedAtMs
+    : opts.turnStartedAtMs));
 
   const subtopics = opts.dataDir && opts.localAppIds
     ? collectDispatchedSubtopicProgress({

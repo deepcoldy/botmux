@@ -247,6 +247,8 @@ export interface TodoFoldState {
   latestSnapshot: OpenTodos | null;
   /** Timestamp of the plan itself, never the file mtime or a later tool event. */
   planAtMs?: number;
+  /** A later explicit input separates plans even within one timestamp second. */
+  agyInputAfterPlan?: boolean;
   /** Claude：与 latestSnapshot.items 逐项对应的完成时刻（未完成或无时间戳为 undefined）。 */
   snapshotCompletedAtMs?: Array<number | undefined>;
   /** Claude：与 latestSnapshot.items 对齐的未截断归一化全文，供 earlier 链按全文身份继承。 */
@@ -345,6 +347,13 @@ function abandonUnfinished(state: TodoFoldState, atMs: number | undefined): void
   }
 }
 
+/** A whole-second event can belong to a turn admitted later in that second. */
+export function antigravityEventUpperBound(raw: unknown): number | undefined {
+  if (typeof raw !== 'string') return;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms + (/\.\d+/.test(raw) ? 0 : 999) : undefined;
+}
+
 /** 把单条已解析记录折叠进状态（就地修改）。 */
 export function foldTodoEntry(state: TodoFoldState, entry: any): void {
   if (state.kind === 'claude') {
@@ -416,9 +425,17 @@ export function foldTodoEntry(state: TodoFoldState, entry: any): void {
     }
     return;
   }
+  if (state.kind === 'antigravity' && entry?.type === 'USER_INPUT'
+      && (entry.source === 'USER_EXPLICIT' || entry.source === undefined)) {
+    state.agyInputAfterPlan = true;
+  }
   const snap = todoSnapshotFromEntry(entry, state.kind);
   if (snap) {
     state.latestSnapshot = snap;
+    if (state.kind === 'antigravity') {
+      state.planAtMs = antigravityEventUpperBound(entry.created_at);
+      state.agyInputAfterPlan = false;
+    }
     if (state.kind === 'codex') state.planAtMs = Date.parse(entry.timestamp);
   }
 }
@@ -778,6 +795,12 @@ export function readSessionOpenTodos(q: TodoTranscriptQuery, sinceMs?: number): 
   if (todos && sinceMs !== undefined && resolved.dialect === 'codex') {
     const at = todoFileCache.get(resolved.path)?.fold.planAtMs;
     if (at === undefined || !Number.isFinite(at) || at < sinceMs) return null;
+  }
+  // Antigravity can keep an unfinished plan across turns. A completed plan
+  // expires on the next input, including the gap before it reaches the log.
+  if (todos?.remaining === 0 && sinceMs !== undefined && resolved.dialect === 'antigravity') {
+    const fold = todoFileCache.get(resolved.path)?.fold;
+    if (fold?.agyInputAfterPlan || (fold?.planAtMs !== undefined && fold.planAtMs < sinceMs)) return null;
   }
   // Claude 的清单跨整个会话累积：按轮去掉早先完成的，没做完的继续带着。
   if (todos && sinceMs !== undefined && resolved.dialect === 'claude') {
