@@ -2785,5 +2785,16 @@ describe('AG-UI event ordering and tool call parent binding', () => {
       setCotAppendRetryDelaysForTest();
     }
   });
+
+  it('keeps the terminal cap ellipsis visible when cotShowThinking is false', async () => {
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, cotShowThinking: false } } as any);
+    const ds = makeDs();
+    handleCotThinkingUpdate(ds, upd([think('hidden reasoning'), say('visible step'), think('…')]));
+    await flush();
+    const events = pushedEvents();
+    expect(events.some(e => e.type === 'REASONING_MESSAGE_CONTENT')).toBe(false);
+    const texts = events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta);
+    expect(texts).toEqual(['visible step', '…']);
+  });
 });
 

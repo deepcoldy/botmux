@@ -1791,7 +1791,19 @@ function rewriteCotSidebarLinks(text: string, larkAppId: string): string {
 
 function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index: number): CotEvent[] {
   if (entry.kind === 'thinking') {
-    if (!cotThinkingEnabled(ds)) return [];
+    if (!cotThinkingEnabled(ds)) {
+      // Preserve the worker's terminal cap ellipsis even when internal thinking
+      // is hidden (e.g. live `/cot thinking off` or older workers), so users
+      // still see that the timeline reached its size cap instead of freezing silently.
+      if (entry.text !== '…') return [];
+      const mid = textId(state, index);
+      state.lastParentId = mid;
+      return [
+        ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }, state),
+        ...contentDeltaEvents('TEXT_MESSAGE_CONTENT', mid, '…', state),
+        ev('TEXT_MESSAGE_END', { messageId: mid }, state),
+      ];
+    }
     const mid = reasoningId(state, index);
     const events: CotEvent[] = [];
     if (!state.reasoningOpenId) {
