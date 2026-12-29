@@ -9719,13 +9719,14 @@ function applySendModelDisplayNames(larkAppId: string, snapshot: CardUsageSnapsh
 
 /** A render snapshot owns display policy and timing independently from usage. */
 async function readReplyCardRenderSnapshotForSend(
-  session: SessionData, larkAppId: string, turnId?: string, dispatchAttempt?: number,
+  session: SessionData, larkAppId: string, turnId?: string, dispatchAttempt?: number, finalSend = false,
 ): Promise<ReplyCardRenderSnapshot> {
   try {
     const port = findDaemon(larkAppId)?.ipcPort ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
     if (port) {
       const query = new URLSearchParams();
       if (turnId) query.set('turnId', turnId);
+      if (turnId && finalSend) query.set('final', '1');
       if (dispatchAttempt !== undefined) query.set('dispatchAttempt', String(dispatchAttempt));
       const response = await fetchDaemonIpc(port, `/api/sessions/${encodeURIComponent(session.sessionId)}/reply-render-snapshot?${query}`, {
         method: 'GET', signal: AbortSignal.timeout(1_500),
@@ -19542,7 +19543,8 @@ async function cmdSend(
       || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
     const readReplyRenderSnapshot = async () => {
       if (replyRenderSnapshot) return replyRenderSnapshot;
-      const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+      const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt,
+        effectiveResponseKind === 'final' && !footerLeavesSessionThread());
       const named = snapshot.sessionName !== undefined && footerLeavesSessionThread()
         ? withoutReplyFooterSessionName(snapshot) : snapshot;
       const trimmed = named.contextSharing !== undefined && footerLeavesSessionChat()

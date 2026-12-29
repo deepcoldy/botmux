@@ -364,6 +364,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     usageDisplay: normalizeUsageDisplay(j ?? {}),
     showUsageQuota: j?.showUsageQuota !== false,
     costDisplay: normalizeCostDisplay(j ?? {}),
+    replyFooterCostSupported: j?.replyFooterCostSupported === true,
     costDisplaySupported: j?.costDisplaySupported === true,
     usageSupported: j?.usageSupported === true,
     usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,

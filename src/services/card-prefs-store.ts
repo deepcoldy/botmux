@@ -1,5 +1,6 @@
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
 import { normalizeReactionEventTriggerConfig, type ReactionEventTriggerConfig } from '../im/lark/reaction-event.js';
+import { normalizeReplyFooterCost } from './reply-turn-cost.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -505,6 +506,17 @@ async function updateBotCardPrefsInternal(
     if (normalized) entry.replyFooterTemplate = normalized;
     else delete entry.replyFooterTemplate;
   };
+  // 本轮费用摘要默认关闭；与默认值完全一致的配置删键，保持 bots.json 稀疏。
+  const applyReplyCost = (entry: any, val: ReplyFooterPreferences['replyFooterCost'] | undefined) => {
+    if (val === undefined) return;
+    const normalized = normalizeReplyFooterCost(val);
+    if (!normalized || (!normalized.enabled && normalized.mode === 'compact'
+      && normalized.currency === 'usd' && !normalized.showSessionTotal)) {
+      delete entry.replyFooterCost;
+    } else {
+      entry.replyFooterCost = normalized;
+    }
+  };
   const applyHiddenButtons = (entry: any, val: StreamingCardButtonId[] | undefined) => {
     if (val === undefined) return;
     const normalized = normalizeHiddenStreamingCardButtons(val);
@@ -517,6 +529,7 @@ async function updateBotCardPrefsInternal(
   let committedReactionEventTrigger: ReactionEventTriggerConfig | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   let committedTopicStartConfirm: boolean | undefined;
+  let committedReplyCost: ReplyFooterPreferences['replyFooterCost'];
   let committedSilentTurnReceipt: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     Object.assign(entry, diagrams);
@@ -530,6 +543,8 @@ async function updateBotCardPrefsInternal(
       (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
     }
     applyFooterTemplate(entry, patch.replyFooterTemplate);
+    applyReplyCost(entry, patch.replyFooterCost);
+    committedReplyCost = normalizeReplyFooter(entry).replyFooterCost;
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
@@ -753,6 +768,7 @@ async function updateBotCardPrefsInternal(
     currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
     currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
     currentBot.config.topicStartConfirm = committedTopicStartConfirm;
+    currentBot.config.replyFooterCost = committedReplyCost;
     currentBot.config.silentTurnReceipt = committedSilentTurnReceipt;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
