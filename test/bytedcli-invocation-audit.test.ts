@@ -300,7 +300,7 @@ describe('actual session bytedcli invocation records', () => {
     expect(existsSync(marker)).toBe(false);
   }, 30_000);
 
-  it('rejects an opened commit root whose identity changed after lstat (TOCTOU)', () => {
+  it('rejects an opened commit root whose dev or ino changed after lstat (TOCTOU)', () => {
     const data = root();
     const commitRoot = bytedcliAuditCommitLockRoot(data);
     ensureBytedcliPrivateDirectory(commitRoot);
@@ -308,8 +308,10 @@ describe('actual session bytedcli invocation records', () => {
     const fd = openSync(commitRoot, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try {
       expect(() => assertOpenedBytedcliPrivateDirectory(fd, leafStat)).not.toThrow();
-      const swapped = { ...leafStat, dev: leafStat.dev + 1, ino: leafStat.ino + 1 } as Stats;
-      expect(() => assertOpenedBytedcliPrivateDirectory(fd, swapped)).toThrow('unsafe_private_root');
+      const devChanged = { ...leafStat, dev: leafStat.dev + 1 } as Stats;
+      const inoChanged = { ...leafStat, ino: leafStat.ino + 1 } as Stats;
+      expect(() => assertOpenedBytedcliPrivateDirectory(fd, devChanged)).toThrow('unsafe_private_root');
+      expect(() => assertOpenedBytedcliPrivateDirectory(fd, inoChanged)).toThrow('unsafe_private_root');
     } finally { closeSync(fd); }
   });
 });
