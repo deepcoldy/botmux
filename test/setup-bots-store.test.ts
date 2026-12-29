@@ -141,6 +141,24 @@ describe('worktree fail-closed and inactivity timeout validation', () => {
   });
 });
 
+describe('VC listener chat policy setup validation', () => {
+  const entry = { larkAppId: 'cli_vc_policy', larkAppSecret: 'synthetic' };
+
+  it('accepts a valid policy', () => {
+    expect(validateBotConfigEntries([{
+      ...entry,
+      vcMeetingAgent: { listenerChatPolicy: { invitees: ['inviter'], ownerMode: 'none' } },
+    }])).toEqual({ ok: true, count: 1 });
+  });
+
+  it('rejects invalid roles before setup writes the config', () => {
+    expect(validateBotConfigEntries([{
+      ...entry,
+      vcMeetingAgent: { listenerChatPolicy: { invitees: ['meeting_members'] } },
+    }])).toMatchObject({ ok: false });
+  });
+});
+
 describe('writeBotsJsonAtomic', () => {
   it('writes valid JSON with trailing newline', () => {
     writeBotsJsonAtomic(botsPath, [{ larkAppId: 'cli_1', larkAppSecret: 's1' }], null);
