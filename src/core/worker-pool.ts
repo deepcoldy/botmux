@@ -28754,7 +28754,9 @@ function sendWorkerInputUnmetered(
   let nativeSessionTitlePrompt: string | undefined;
   let nativeSessionTitle: string | undefined;
 
-  if (hasQueuedActivationAdmissionGate(ds)) {
+  const queuedActivationAdmission = hasQueuedActivationAdmissionGate(ds);
+  const nativeDurableAdmission = nativeP2pAdmissionWrite(ds.session, effectiveTurnId);
+  if (queuedActivationAdmission || nativeDurableAdmission) {
     // Derive Qoder image paths (including the attachments-only fallback)
     // BEFORE staging into the durable activation tail: the tail copy below only
     // persists `localImages`, and this branch returns before the later
@@ -28769,6 +28771,7 @@ function sendWorkerInputUnmetered(
         userPrompt: normalized.content,
         cliInput: {
           content: normalized.content,
+          ...(nativeDurableAdmission ? { queueAfterActiveTurn: true as const } : {}),
           ...(normalized.displayText ? { displayText: normalized.displayText } : {}),
           ...(normalized.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(normalized.dshFollowUpDelivery
@@ -28799,6 +28802,19 @@ function sendWorkerInputUnmetered(
       logger.info(
         `[${tag(ds)}] Staged turn ${queuedTurnId} behind queued activation ACK`,
       );
+      if (nativeDurableAdmission && !queuedActivationAdmission) {
+        // Native P2P must return only after a durable FIFO owns the exact input.
+        // Promotion is immediate for an ordinary live session; if its journal
+        // write loses a transient race, one queued retry runs without letting
+        // the poller deliver a second copy. The durable tail survives either way.
+        if (promoteQueuedActivationTail(ds)) return true;
+        queueMicrotask(() => {
+          if (!canForkRegisteredSession(ds)) return;
+          if (!promoteQueuedActivationTail(ds)) {
+            logger.warn(`[${tag(ds)}] Native P2P activation ${queuedTurnId} remains durably queued`);
+          }
+        });
+      }
       opts.onDeferred?.();
       recordAdmittedOrdinaryUserTurn(ds, queuedTurnId, {
         beginRecovery: false,
@@ -29592,6 +29608,7 @@ export function promoteQueuedActivationTail(
   );
   let exactInput: CliTurnPayload = {
     content: deliveryInput.content,
+    ...(deliveryInput.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     // Carry the original enqueue time into the durable queuedActivationInput
     // journal so a crash/daemon-restart cold fork replays init with the same
     // timestamp instead of stamping the recovery moment.
@@ -29736,6 +29753,7 @@ export function promoteQueuedActivationTail(
     ds.worker!.send({
       type: 'message',
       content: exactInput.content,
+      ...(exactInput.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
       ...(exactInput.displayText ? { displayText: exactInput.displayText } : {}),
       ...(promotedTitlePlan?.nativeTitle ? { nativeSessionTitle: promotedTitlePlan.nativeTitle } : {}),
       ...(promotedTitlePlan?.nativePrompt ? { nativeSessionTitlePrompt: promotedTitlePlan.nativePrompt } : {}),
@@ -29949,6 +29967,7 @@ export function admitQueuedActivationTail(
     ...(fifoReservation.ownerRuntime ? { ownerRuntime: fifoReservation.ownerRuntime } : {}),
     cliInput: {
       content: frozenInput.content,
+      ...(frozenInput.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
       ...(frozenInput.displayText ? { displayText: frozenInput.displayText } : {}),
       ...(frozenInput.isFollowUp ? { isFollowUp: true as const } : {}),
       ...(frozenInput.dshFollowUpDelivery
@@ -29973,7 +29992,9 @@ export function admitQueuedActivationTail(
   next.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   ds.session.queuedActivationTail = next;
   try {
-    sessionStore.updateSession(ds.session, nativeP2pAdmissionWrite(ds.session, entry.turnId));
+    const nativeAdmission = nativeP2pAdmissionWrite(ds.session, entry.turnId);
+    if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+    else sessionStore.updateSession(ds.session);
   } catch (err) {
     ds.session.queuedActivationTail = priorTail;
     throw err;
@@ -31966,6 +31987,9 @@ function forkWorkerPrepared(
   } else {
     resume = resumeOrTurnId;
   }
+  // Durable native-P2P input carries its serial admission choice on the payload;
+  // a cold-fork init must not silently drop it when replaying the exact journal.
+  initQueueAfterActiveTurn ??= promptPayload.queueAfterActiveTurn;
   if (opts.executionCapacityReceipt) {
     const receipt = Object.freeze({ ...opts.executionCapacityReceipt });
     const previousBeforeIpc = onIpcDispatchAttempted;
@@ -38251,15 +38275,25 @@ function setupWorkerHandlers(
             cb.onTriggerTurnStarted?.(target, title, turnId);
           }
         });
-        if (recordDispatchInputCommit(ds.session, msg.turnId, workerGeneration, undefined, msg.dispatchAttempt)) {
-          sessionStore.updateSession(ds.session, nativeP2pAdmissionWrite(ds.session, msg.turnId));
+        const nativeAdmission = nativeP2pAdmissionWrite(ds.session, msg.turnId);
+        const dispatchInputCommitted = recordDispatchInputCommit(
+          ds.session, msg.turnId, workerGeneration, undefined, msg.dispatchAttempt,
+        );
+        if (dispatchInputCommitted || nativeAdmission) {
+          // Native plain-P2P turns deliberately have no generic reply root. Their
+          // exact frozen owner policy is sufficient admission evidence even when
+          // the generic root-bound dispatch receipt must stay unwritten.
+          if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+          else sessionStore.updateSession(ds.session);
+        }
+        if (dispatchInputCommitted) {
           if (msg.turnId.startsWith('mlrp_turn_')) {
             markMessageListenerRunPreviewRunning(msg.turnId);
           }
           if (ds.session.workflowNode) {
             cb.onWorkflowNodeInputCommitted?.(ds, { turnId: msg.turnId, committedAt: Date.now() });
           }
-        } else {
+        } else if (!nativeAdmission) {
           logger[unboundInputCommitLogLevel(msg.turnId, frozenReplyContextForTurn(ds, msg.turnId))](`[${t}] Ignored unbound input commit turn=${msg.turnId.slice(0, 16)}`);
         }
         if (!managedAuxUiSuppressed(msg.turnId)) {

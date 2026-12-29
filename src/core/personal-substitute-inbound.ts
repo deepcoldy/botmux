@@ -725,6 +725,9 @@ export interface PersonalSubstituteInboundDeliveryContext {
   nativeP2p?: true;
   /** Exact pre-POST outbound body matched by the native poller. */
   ownerOutboundEcho?: boolean;
+  /** Native-P2P internal-only unsupported media marker. The admission gate still
+   * performs echo/owner-presence observation; no model turn is constructed. */
+  unsupported?: true;
 }
 
 /** Route one authenticated bridge message through the ordinary daemon ingress.
@@ -792,6 +795,13 @@ export function createPersonalSubstituteInboundDelivery(
         const logChatId = nonEmptyId(message.openChatId) ?? nonEmptyId(message.providerChatId) ?? nonEmptyId(message.chatId) ?? '';
         log.info(`[personal-substitute:${options.larkAppId}] ${admission.reason} chat=${logChatId}`);
       }
+      return;
+    }
+
+    if (nativeP2p && context?.unsupported === true) {
+      // The gate above has already applied echo suppression, owner presence,
+      // pause and sender policy. Only execution is unsupported for native media.
+      admission.completeClaim('ignored');
       return;
     }
 

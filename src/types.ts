@@ -2980,6 +2980,9 @@ export interface CliTurnPayload {
    *  payload so the durable activation journal and a later cold-fork `init`
    *  replay keep the original enqueue time instead of resetting to recovery. */
   enqueuedAt?: number;
+  /** Frozen serial-execution decision for durable native-P2P turns. Live
+   * promotion and cold-fork replay both preserve this exact admission choice. */
+  queueAfterActiveTurn?: true;
   /** Daemon-side provenance for a prompt built by buildFollowUpCliInput.
    *  Persisted with queued/replay records so a later cold fork can restore the
    *  once-per-process declarations without changing the live slim payload.

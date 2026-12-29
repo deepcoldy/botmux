@@ -39791,6 +39791,12 @@ async function handleThreadReplyAdmittedInner(
         }
       }
       else {
+        if (ctx.nativeP2pSubstituteInbound) {
+          // A native durable-tail write can fail before any worker IPC. Do not
+          // turn that non-admission into a normal return: the poller would settle
+          // a message it must instead retry after the store fault heals.
+          throw new Error('native_p2p_live_worker_admission_failed');
+        }
         logger.warn(`[${tag(ds)}] Inbound ${parsed.messageId} was not accepted by the live worker`);
         if (durablePrimaryRejectedLiveSendDisposition(!!ctx.durablePrimaryDispatch) === 'retry') {
           // A refusal by the same worker generation will not heal by itself:

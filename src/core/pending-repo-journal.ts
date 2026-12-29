@@ -112,7 +112,11 @@ export function stagePendingRepoSetup(
   // its verified nested key into the independent journal in the same write.
   recordCancelledPreparationTurn(ds.session, legacyCardTurnId);
   try {
-    sessionStore.updateSession(ds.session, nativeP2pAdmissionWrite(ds.session, setup.turnId));
+    const nativeAdmission = nativeP2pAdmissionWrite(ds.session, setup.turnId);
+    // Bun's mock matcher distinguishes an omitted option from an explicit
+    // undefined second argument; ordinary sessions retain the legacy call shape.
+    if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+    else sessionStore.updateSession(ds.session);
   } catch (err) {
     ds.session.queued = prior.queued;
     ds.session.queuedPrompt = prior.queuedPrompt;

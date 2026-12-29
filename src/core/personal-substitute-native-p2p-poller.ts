@@ -52,6 +52,7 @@ export interface PersonalSubstituteNativeP2pDeliveryContext {
   nativeP2p: true;
   self: ImUserBridgeInboundIdentity;
   ownerOutboundEcho: boolean;
+  unsupported?: true;
 }
 
 export interface PersonalSubstituteNativeP2pPollerOptions {
@@ -85,6 +86,9 @@ class NativeP2pRetryable extends Error {
   constructor(readonly kind: 'rate_limited' | 'provider' | 'network' | 'invalid_response') {
     super(`native_p2p_${kind}`);
   }
+}
+class NativeP2pInvalidContinuation extends Error {
+  constructor(readonly pageToken: string) { super('native_p2p_invalid_continuation'); }
 }
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
@@ -363,6 +367,8 @@ export class PersonalSubstituteNativeP2pPoller {
       throw new NativeP2pRetryable('provider');
     }
     if (response.status < 200 || response.status >= 300 || body?.code !== 0 || !record(body.data)) {
+      const pageToken = params.get('page_token');
+      if (pageToken) throw new NativeP2pInvalidContinuation(pageToken);
       if (path.endsWith('/messages') && response.status >= 400 && response.status < 500) {
         throw new NativeP2pChatFailure();
       }
@@ -390,7 +396,10 @@ export class PersonalSubstituteNativeP2pPoller {
         ...(pageToken ? { page_token: pageToken } : {}),
       });
       const data = await this.request(auth, '/open-apis/im/v1/chats', params, signal);
-      if (!Array.isArray(data.items)) throw new NativeP2pRetryable('invalid_response');
+      if (!Array.isArray(data.items)) {
+        if (pageToken) throw new NativeP2pInvalidContinuation(pageToken);
+        throw new NativeP2pRetryable('invalid_response');
+      }
       const chats: NativeP2pChat[] = [];
       const pageChatIds = new Set<string>();
       for (const raw of data.items) {
@@ -409,6 +418,7 @@ export class PersonalSubstituteNativeP2pPoller {
       }
       const next = data.has_more === true ? nonEmptyString(data.page_token) : undefined;
       if (data.has_more === true && (!next || next === pageToken || visited.has(next))) {
+        if (pageToken) throw new NativeP2pInvalidContinuation(pageToken);
         throw new NativeP2pRetryable('invalid_response');
       }
       this.store.commitDiscoveryPage({
@@ -501,7 +511,8 @@ export class PersonalSubstituteNativeP2pPoller {
         sender: { ...sender, isSelf: self },
         mentions,
         text,
-        hasAttachments: /["']tag["']\s*:\s*["'](?:img|file|media)["']/.test(content),
+        hasAttachments: (messageType !== 'text' && messageType !== 'post')
+          || /["']tag["']\s*:\s*["'](?:img|file|media)["']/.test(content),
         createdAtMs,
       },
     };
@@ -541,6 +552,12 @@ export class PersonalSubstituteNativeP2pPoller {
         data = await this.request(auth, '/open-apis/im/v1/messages', params, signal);
         if (!Array.isArray(data.items)) throw new NativeP2pChatFailure();
       } catch (error) {
+        if (error instanceof NativeP2pInvalidContinuation) {
+          this.store.clearChatContinuation(
+            this.options.larkAppId, active.owner.openId, chat.chatId, error.pageToken,
+          );
+          return activity;
+        }
         if (error instanceof NativeP2pRetryable && error.kind === 'invalid_response') {
           throw new NativeP2pChatFailure();
         }
@@ -577,9 +594,14 @@ export class PersonalSubstituteNativeP2pPoller {
                 ...(active.owner.name ? { name: active.owner.name } : {}),
               },
               ownerOutboundEcho: converted.ownerOutboundEcho,
+              ...(converted.message.hasAttachments ? { unsupported: true as const } : {}),
             });
           } catch {
-            throw new NativeP2pChatFailure();
+            // A post-admission cleanup failure is not a pre-ingress rejection.
+            // The durable FIFO/opening write owns the turn; only heal the cursor.
+            if (!this.persistedAdmission(chat.chatId, converted.messageId)) {
+              throw new NativeP2pChatFailure();
+            }
           }
           this.store.settleMessage(
             this.options.larkAppId, active.owner.openId, chat.chatId,
@@ -592,6 +614,12 @@ export class PersonalSubstituteNativeP2pPoller {
       }
       const next = data.has_more === true ? nonEmptyString(data.page_token) : undefined;
       if (data.has_more === true && (!next || next === pageToken || visited.has(next))) {
+        if (pageToken) {
+          this.store.clearChatContinuation(
+            this.options.larkAppId, active.owner.openId, chat.chatId, pageToken,
+          );
+          return activity;
+        }
         throw new NativeP2pChatFailure();
       }
       this.store.commitPage({
@@ -631,7 +659,16 @@ export class PersonalSubstituteNativeP2pPoller {
     // Authorization precedes first baseline creation: enabling while still
     // unauthorized must not make the later first authorized round replay a gap.
     this.store.ensureOwner(this.options.larkAppId, active.owner.openId, active.epoch, this.now());
-    await this.discoverChats(active, auth, roundStartedAtMs, signal);
+    try {
+      await this.discoverChats(active, auth, roundStartedAtMs, signal);
+    } catch (error) {
+      if (!(error instanceof NativeP2pInvalidContinuation)) throw error;
+      this.store.clearDiscoveryContinuation(
+        this.options.larkAppId, active.owner.openId, error.pageToken,
+      );
+      // Already discovered chats remain readable in this round. The next round
+      // starts a fresh discovery chain instead of retrying the rejected token.
+    }
     const discovered = this.store.listChats(this.options.larkAppId, active.owner.openId);
     if (discovered.length === 0) return 0;
     const offset = this.rotation % discovered.length;

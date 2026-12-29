@@ -649,6 +649,251 @@ describe('native private-Bot P2P adaptive polling', () => {
       else process.env.SESSION_DATA_DIR = previousDataDir;
     }
   });
+  it('settles unsupported attachments without creating an empty native prompt', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const mode = nativeMode({ dmTriggerPrefixes: [] });
+    const handleNewTopic = vi.fn(async () => {});
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native', resolveMode: () => mode,
+      ownsSession: () => false, handleNewTopic, handleThreadReply: vi.fn(),
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false },
+    });
+    const image = {
+      ...rawMessage('om_image_only', NOW + 1, ''),
+      msg_type: 'image', body: { content: JSON.stringify({ image_key: 'img_fixture', tag: 'img' }) },
+    };
+    const file = {
+      ...rawMessage('om_file_only', NOW + 2, ''),
+      msg_type: 'file', body: { content: JSON.stringify({ file_key: 'file_fixture', tag: 'file' }) },
+    };
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      return url.pathname.endsWith('/chats')
+        ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
+        : { status: 200, json: { code: 0, data: { items: [
+          image, file, rawMessage('om_after_attachments', NOW + 3, 'text after attachments'),
+        ], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, { readMode: () => mode }));
+    poller.start();
+    try {
+      await eventually(() => expect(handleNewTopic).toHaveBeenCalledTimes(1));
+      expect(handleNewTopic.mock.calls[0][0].message.message_id).toBe('om_after_attachments');
+      const cursor = store.cursor('cli_native', 'ou_owner', 'oc_direct');
+      expect(cursor?.settledMessageIds.has('om_image_only')).toBe(true);
+      expect(cursor?.settledMessageIds.has('om_file_only')).toBe(true);
+      expect(cursor?.pendingMessageIds.size).toBe(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('records owner presence for unsupported attachments before settling them', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const mode = nativeMode({ dmRequirePrefix: false, ownerPresencePauseMinutes: 60 });
+    let ownerSpokeAt: number | undefined;
+    const noteOwnerSpoke = vi.fn((_chatIds: readonly string[], eventAt: number) => { ownerSpokeAt = eventAt; });
+    const handleNewTopic = vi.fn(async () => {});
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native', resolveMode: () => mode,
+      ownsSession: () => false, handleNewTopic, handleThreadReply: vi.fn(),
+      admissionDeps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        ownerSpokeAt: () => ownerSpokeAt, noteOwnerSpoke, now: () => NOW + 2,
+      },
+    });
+    const ownerImage = {
+      ...rawMessage('om_owner_image', NOW + 1, '', 'ou_owner'),
+      msg_type: 'image', body: { content: JSON.stringify({ image_key: 'img_owner', tag: 'img' }) },
+    };
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      return url.pathname.endsWith('/chats')
+        ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
+        : { status: 200, json: { code: 0, data: { items: [
+          ownerImage, rawMessage('om_guest_after_owner_image', NOW + 2, 'guest follow-up'),
+        ], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, { readMode: () => mode }));
+    poller.start();
+    try {
+      await eventually(() => {
+        const cursor = store.cursor('cli_native', 'ou_owner', 'oc_direct');
+        expect(cursor?.settledMessageIds.has('om_owner_image')).toBe(true);
+        expect(cursor?.settledMessageIds.has('om_guest_after_owner_image')).toBe(true);
+      });
+      expect(noteOwnerSpoke).toHaveBeenCalledWith(['oc_direct'], NOW + 1);
+      // The image never becomes a prompt, but it still activates the same
+      // presence window as owner text and suppresses this guest turn.
+      expect(handleNewTopic).not.toHaveBeenCalled();
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it.each([false, true])('settles a durably admitted live turn once and continues after worker loss (post-accept throw=%s)', async postAcceptThrow => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const mode = nativeMode({ dmTriggerPrefixes: [], replyMode: 'thread' });
+    const admissions = new Set<string>();
+    const handleNewTopic = vi.fn(async (data: { message: { message_id: string } }) => {
+      const messageId = data.message.message_id;
+      // Native live admission is durable BEFORE worker IPC and any later cleanup.
+      admissions.add(messageId);
+      if (postAcceptThrow && messageId === 'om_accepted') throw new Error('injected worker loss after durable admission');
+    });
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native', resolveMode: () => mode,
+      ownsSession: () => false, handleNewTopic, handleThreadReply: vi.fn(),
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false },
+    });
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      return url.pathname.endsWith('/chats')
+        ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
+        : { status: 200, json: { code: 0, data: { items: [
+          rawMessage('om_accepted', NOW + 1, 'first turn'), rawMessage('om_successor', NOW + 2, 'next turn'),
+        ], has_more: false } } };
+    });
+    const hasPersistedAdmission = (_chatId: string, messageId: string) => admissions.has(messageId);
+    const first = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, {
+      readMode: () => mode, hasPersistedAdmission,
+    }));
+    first.start();
+    try {
+      await eventually(() => {
+        const cursor = store.cursor('cli_native', 'ou_owner', 'oc_direct');
+        expect(cursor?.settledMessageIds.has('om_accepted')).toBe(true);
+        expect(cursor?.settledMessageIds.has('om_successor')).toBe(true);
+      });
+      expect(handleNewTopic.mock.calls.map(call => call[0].message.message_id)).toEqual(['om_accepted', 'om_successor']);
+      expect(store.cursor('cli_native', 'ou_owner', 'oc_direct')?.pendingMessageIds.size).toBe(0);
+    } finally {
+      await first.stop();
+    }
+
+    const restartedHandler = vi.fn(async () => {});
+    const restartedDelivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native', resolveMode: () => mode,
+      ownsSession: () => false, handleNewTopic: restartedHandler, handleThreadReply: vi.fn(),
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false },
+    });
+    const restarted = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, restartedDelivery, {
+      readMode: () => mode, hasPersistedAdmission,
+    }));
+    restarted.start();
+    try {
+      await eventually(() => expect(
+        get.mock.calls.filter(call => new URL(call[0]).pathname.endsWith('/messages')).length,
+      ).toBeGreaterThanOrEqual(3));
+      expect(restartedHandler).not.toHaveBeenCalled();
+    } finally {
+      await restarted.stop();
+    }
+  });
+
+  it('settles a conclusive policy rejection without waiting for a worker admission', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    const mode = nativeMode({ dmTriggerPrefixes: [] });
+    const handleNewTopic = vi.fn(async (_data: unknown, ctx: { ingressAdmission?: { admitted: boolean } }) => {
+      // rejectSubstituteAdmission uses the generic marker for a conclusive
+      // policy refusal; it is not evidence of a live-worker handoff.
+      ctx.ingressAdmission!.admitted = true;
+    });
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native', resolveMode: () => mode,
+      ownsSession: () => false, handleNewTopic, handleThreadReply: vi.fn(),
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false },
+    });
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      return url.pathname.endsWith('/chats')
+        ? { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } }
+        : { status: 200, json: { code: 0, data: { items: [rawMessage('om_policy_refused', NOW + 1, 'refused safely')], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, deliver, {
+      readMode: () => mode, hasPersistedAdmission: () => false,
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(store.cursor('cli_native', 'ou_owner', 'oc_direct')?.settledMessageIds.has('om_policy_refused')).toBe(true));
+      expect(handleNewTopic).toHaveBeenCalledTimes(1);
+      expect(store.cursor('cli_native', 'ou_owner', 'oc_direct')?.pendingMessageIds.size).toBe(0);
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('rebuilds a chat query from its watermark when a persisted page token is rejected', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    store.ensureOwner('cli_native', 'ou_owner', 0, NOW);
+    store.commitDiscoveryPage({
+      larkAppId: 'cli_native', ownerOpenId: 'ou_owner', baselineAtMs: NOW,
+      chats: [{ chatId: 'oc_direct', isExternal: false }],
+    });
+    store.commitPage({
+      larkAppId: 'cli_native', ownerOpenId: 'ou_owner', chatId: 'oc_direct',
+      nextPageToken: 'expired-message-token', startTimeSec: Math.floor(NOW / 1_000),
+    });
+    const delivered: string[] = [];
+    const tokens: string[] = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/chats')) {
+        return { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } };
+      }
+      const token = url.searchParams.get('page_token') ?? '';
+      tokens.push(token);
+      if (token === 'expired-message-token') return { status: 400, json: { code: 230001, msg: 'page token expired' } };
+      expect(token).toBe('');
+      return { status: 200, json: { code: 0, data: { items: [rawMessage('om_after_token_reset', NOW + 1, 'recovered')], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
+      delivered.push(message.openMessageId!);
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(delivered).toEqual(['om_after_token_reset']));
+      expect(tokens.slice(0, 2)).toEqual(['expired-message-token', '']);
+      expect(tokens.filter(token => token === 'expired-message-token')).toHaveLength(1);
+      expect(store.cursor('cli_native', 'ou_owner', 'oc_direct')?.continuation).toBeUndefined();
+    } finally {
+      await poller.stop();
+    }
+  });
+
+  it('restarts discovery when its persisted page token is rejected', async () => {
+    const store = new PersonalSubstituteNativeP2pStore(directory());
+    store.ensureOwner('cli_native', 'ou_owner', 0, NOW);
+    store.commitDiscoveryPage({
+      larkAppId: 'cli_native', ownerOpenId: 'ou_owner', baselineAtMs: NOW,
+      nextPageToken: 'expired-discovery-token', chats: [],
+    });
+    const delivered: string[] = [];
+    const tokens: string[] = [];
+    const get = vi.fn(async (urlText: string) => {
+      const url = new URL(urlText);
+      if (url.pathname.endsWith('/messages')) {
+        return { status: 200, json: { code: 0, data: { items: [rawMessage('om_after_discovery_reset', NOW + 1, 'recovered')], has_more: false } } };
+      }
+      const token = url.searchParams.get('page_token') ?? '';
+      tokens.push(token);
+      if (token === 'expired-discovery-token') return { status: 400, json: { code: 230001, msg: 'page token expired' } };
+      expect(token).toBe('');
+      return { status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_direct', chat_mode: 'p2p', external: false }], has_more: false } } };
+    });
+    const poller = new PersonalSubstituteNativeP2pPoller(optionsFor(store, get, async message => {
+      delivered.push(message.openMessageId!);
+    }));
+    poller.start();
+    try {
+      await eventually(() => expect(delivered).toEqual(['om_after_discovery_reset']));
+      expect(tokens.slice(0, 2)).toEqual(['expired-discovery-token', '']);
+      expect(tokens.filter(token => token === 'expired-discovery-token')).toHaveLength(1);
+      expect(store.discoveryCursor('cli_native', 'ou_owner')).toBeUndefined();
+    } finally {
+      await poller.stop();
+    }
+  });
 });
 
 describe('native P2P shared admission', () => {

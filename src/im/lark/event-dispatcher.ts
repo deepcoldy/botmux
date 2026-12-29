@@ -269,7 +269,7 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
 import { larkThreadReply, larkTopicReply, type LarkTopicReply } from './thread-placement.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
-import { effectivePersonalSubstituteSceneTriggerPrefixes } from '../../core/personal-substitute-config.js';
+import { effectivePersonalSubstituteSceneTriggerPrefixes, personalSubstituteNativeP2pOwner } from '../../core/personal-substitute-config.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
@@ -11680,6 +11680,35 @@ export function createLarkEventDispatcherRuntime(
       // per-chat toggle disk read entirely for bots that never configured a
       // substitute target (the overwhelming majority on the hot path).
       const substituteCfg = resolveEffectiveSubstituteMode(larkAppId);
+      const nativeP2pConfig = substituteCfg?.personalSubstitute;
+      if (isAllowed && substituteCfg && nativeP2pConfig
+          && chatType === 'p2p' && sender?.sender_type === 'user'
+          && nativeP2pConfig.nativeP2pEnabled === true && nativeP2pConfig.enableDm !== false
+          && personalSubstituteNativeP2pOwner({ targets: substituteCfg.targets })?.openId
+          && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)) {
+        const nativeP2pText = stripLeadingMentions(
+          (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
+        ).trim();
+        const nativeP2pPrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(nativeP2pConfig, 'p2p');
+        const nativeIdentity = {
+          openId: sender.sender_id?.open_id,
+          userId: sender.sender_id?.user_id,
+          unionId: sender.sender_id?.union_id,
+          senderType: sender.sender_type,
+        };
+        // Prefix-required mode preserves ordinary direct-Bot chat until the
+        // sender shows personal intent. Native no-prefix mode owns the same
+        // text/post candidates that its poller can admit. An owner echo with an
+        // explicitly empty prefix list remains on the ordinary Bot route because
+        // the native gate deliberately treats it as presence, not a model turn.
+        const nativeCatchAll = nativeP2pPrefixes.length === 0
+          ? !isPersonalSubstituteOwnerSender(substituteCfg, nativeIdentity)
+          : nativeP2pConfig.dmRequirePrefix === false;
+        if (nativeCatchAll || matchPersonalSubstitutePrefix(nativeP2pText, nativeP2pPrefixes)) {
+          logger.info(`[personal-substitute:${larkAppId}] native P2P owns Bot WS DM msg=${messageId}`);
+          return;
+        }
+      }
       if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
           && substituteCfg?.personalSubstitute?.transport === 'platform'
           && substituteCfg.personalSubstitute.enableDm !== false) {
@@ -11772,9 +11801,10 @@ export function createLarkEventDispatcherRuntime(
       };
       let substituteChatMode: 'group' | 'topic' | undefined;
       let personalOrdinaryRouteNeedsDedup = false;
-      // Personal DM substitution belongs exclusively to authenticated human↔human
-      // imUserBridge ingress. A human→Bot WS DM must always retain the Bot's own
-      // private-chat / p2pMode=group route, even when personal DM prefixes are on.
+      // Personal DM substitution belongs to authenticated human↔human ingress.
+      // Native P2P is the one explicit exception: the native-owned candidates
+      // above have already yielded this Bot WS DM; every other human→Bot DM keeps
+      // its ordinary private-chat / p2pMode=group route.
       // chats 白名单在 getChatMode 之前（纯内存判断走在 API roundtrip 前），
       // 对普通群与话题群统一生效：白名单是「替身可触发的群」清单，与群形态无关。
       if (substituteCfg?.enabled === true && chatType === 'group'

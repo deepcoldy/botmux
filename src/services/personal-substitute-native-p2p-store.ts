@@ -291,6 +291,30 @@ export class PersonalSubstituteNativeP2pStore {
     });
   }
 
+  /** Drop only a rejected continuation. Watermarks, settled IDs and pending
+   * admissions remain authoritative when the query is rebuilt from overlap. */
+  clearDiscoveryContinuation(larkAppId: string, ownerOpenId: string, pageToken: string): boolean {
+    if (!validPageToken(pageToken)) throw new Error('invalid_native_p2p_page');
+    return this.mutate(store => {
+      const owner = this.owner(store, larkAppId, ownerOpenId);
+      if (owner.discoveryPageToken !== pageToken) return false;
+      delete owner.discoveryPageToken;
+      return true;
+    });
+  }
+
+  clearChatContinuation(
+    larkAppId: string, ownerOpenId: string, chatId: string, pageToken: string,
+  ): boolean {
+    if (!validPageToken(pageToken)) throw new Error('invalid_native_p2p_page');
+    return this.mutate(store => {
+      const chat = this.chat(store, larkAppId, ownerOpenId, chatId);
+      if (chat.continuation?.pageToken !== pageToken) return false;
+      delete chat.continuation;
+      return true;
+    });
+  }
+
   /** Confirmed-inactive cleanup only. Ordinary stop/restart never calls this. */
   resetBot(larkAppId: string): void {
     if (!existsSync(this.filename)) return;
