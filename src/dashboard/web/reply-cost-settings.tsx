@@ -29,14 +29,14 @@ export function ReplyCostSettings(props: {
     {value.enabled && <>
       {!props.visible && <p className="hint">{tr('botDefaults.turnCostHidden')}</p>}
       <div className="bd-turn-fields">
-        <label>{tr('botDefaults.turnCostMode')}
+        <label><span>{tr('botDefaults.turnCostMode')}</span>
           <select data-input="turn-mode" value={value.mode} disabled={props.disabled}
             onChange={e => change({ mode: e.currentTarget.value === 'detailed' ? 'detailed' : 'compact' })}>
             <option value="compact">{tr('botDefaults.turnCompact')}</option>
             <option value="detailed">{tr('botDefaults.turnDetailed')}</option>
           </select>
         </label>
-        <label>{tr('botDefaults.turnCurrency')}
+        <label><span>{tr('botDefaults.turnCurrency')}</span>
           <select data-input="turn-currency" value={value.currency} disabled={props.disabled}
             onChange={e => change({ currency: e.currentTarget.value === 'cny' ? 'cny' : 'usd' })}>
             <option value="usd">USD ($)</option>
