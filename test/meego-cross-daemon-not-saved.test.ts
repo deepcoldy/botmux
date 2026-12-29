@@ -70,12 +70,15 @@ describe('Meego not-saved evidence across daemons', () => {
       '  "login --complete")',
       '    if [ -f "$STUB_DIR/race" ]; then',
       '      if mkdir "$STUB_DIR/first-complete" 2>/dev/null; then',
+      // A daemon that starts too late finds this challenge already replaced and never polls it.
+      '        i=0; while [ -f "$STUB_DIR/wait-for-late" ] && [ ! -d "$STUB_DIR/late-complete" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done',
       '        first_result=$(cat "$STUB_DIR/first-result")',
       '        case "$first_result" in',
       '          success) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"success"}}\' ;;',
       '          expired) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"expired"}}\' ;;',
       '        esac',
       '      else',
+      '        mkdir "$STUB_DIR/late-complete" 2>/dev/null',
       '        sleep 1',
       '        late_result=$(cat "$STUB_DIR/late-result")',
       '        case "$late_result" in',
@@ -120,6 +123,7 @@ describe('Meego not-saved evidence across daemons', () => {
 
   it('retains a late explicit save failure after another daemon replaced the challenge', { timeout: 30_000 }, async () => {
     expect((await requestInNewDaemon()).state).toBe('link');
+    writeFileSync(join(dir, 'wait-for-late'), '1');
     writeFileSync(join(dir, 'first-result'), 'expired');
     writeFileSync(join(dir, 'late-result'), 'unreadable');
     writeFileSync(join(dir, 'race'), '1');
