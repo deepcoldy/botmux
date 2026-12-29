@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
@@ -826,5 +826,80 @@ describe('silentTurnReceipt explicit-@ silent turn receipt switch', () => {
     expect((await applyConfigField('cli_receipt_one', field, true)).ok).toBe(true);
     expect(getBotCardPrefs('cli_receipt_one').silentTurnReceipt).toBe(true);
     expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+  });
+
+  // P2 overlap regression: the Dashboard (card-prefs) and /botconfig
+  // (bot-config) entries share the bots.json lock but used to publish memory
+  // after unlocking. Holding the older request's continuation until the newer
+  // commit finishes must not let it resurrect its stale value.
+  function holdFirstLockRelease() {
+    const realUnlink = fsp.unlink.bind(fsp);
+    let releaseHeld: () => void = () => {};
+    const held = new Promise<void>(resolve => { releaseHeld = resolve; });
+    let armed = false;
+    const spy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      if (!armed && String(path).endsWith('.lock')) {
+        armed = true;
+        await realUnlink(path, ...rest); // release so the newer write can acquire
+        await held;                    // pause the older post-lock continuation
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+    return {
+      armed: () => armed,
+      release: () => releaseHeld(),
+      restore: () => spy.mockRestore(),
+    };
+  }
+
+  it('keeps memory matching disk when a delayed Dashboard off write finishes after /botconfig on', async () => {
+    const f = fixture();
+    const app = 'cli_receipt_one';
+    const field = findConfigField('silentTurnReceipt')!;
+    const gate = holdFirstLockRelease();
+    try {
+      const oldWrite = updateBotCardPrefs(app, { silentTurnReceipt: false });
+      await vi.waitFor(() => expect(gate.armed()).toBe(true));
+
+      const newerWrite = await applyConfigField(app, field, true);
+      expect(newerWrite.ok).toBe(true);
+      expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+      expect(getBot(app).config.silentTurnReceipt).toBeUndefined();
+
+      gate.release();
+      await oldWrite;
+
+      expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+      expect(getBot(app).config.silentTurnReceipt).toBeUndefined();
+    } finally {
+      gate.release();
+      gate.restore();
+    }
+  });
+
+  it('keeps memory matching disk when a delayed /botconfig off write finishes after Dashboard on', async () => {
+    const f = fixture();
+    const app = 'cli_receipt_one';
+    const field = findConfigField('silentTurnReceipt')!;
+    const gate = holdFirstLockRelease();
+    try {
+      const oldWrite = applyConfigField(app, field, false);
+      await vi.waitFor(() => expect(gate.armed()).toBe(true));
+
+      const newerWrite = await updateBotCardPrefs(app, { silentTurnReceipt: true });
+      expect(newerWrite.ok).toBe(true);
+      expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+      expect(getBot(app).config.silentTurnReceipt).toBeUndefined();
+
+      gate.release();
+      await oldWrite;
+
+      expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+      expect(getBot(app).config.silentTurnReceipt).toBeUndefined();
+    } finally {
+      gate.release();
+      gate.restore();
+    }
   });
 });

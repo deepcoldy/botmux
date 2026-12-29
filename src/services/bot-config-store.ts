@@ -906,6 +906,10 @@ async function applyConfigFieldInternal(
   let committedDisableCliBypass = false;
   let qoderMemoryPublish = false;
   let committedTopicStartConfirm: boolean | undefined;
+  // silentTurnReceipt is shared with the Dashboard card-prefs entry; publish
+  // the locked committed value in onCommitted so cross-entry commits apply in
+  // order even when an older request's post-lock continuation is delayed.
+  let committedSilentTurnReceipt: boolean | undefined;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
     clearedIncompatibleEffort = false;
@@ -1338,6 +1342,9 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'topicStartConfirm') {
       committedTopicStartConfirm = entry.topicStartConfirm === true ? true : undefined;
     }
+    if (spec.configKey === 'silentTurnReceipt') {
+      committedSilentTurnReceipt = entry.silentTurnReceipt === false ? false : undefined;
+    }
     return { write: true, result: null };
   }, {
     onCommitted: () => {
@@ -1389,6 +1396,11 @@ async function applyConfigFieldInternal(
         // write cannot resurrect a value a newer write already changed.
         getBot(larkAppId).config.topicStartConfirm = committedTopicStartConfirm;
       }
+      if (spec.configKey === 'silentTurnReceipt') {
+        // Shared with the Dashboard card-prefs entry: publish the actual
+        // committed value in commit order, never from the request after unlock.
+        getBot(larkAppId).config.silentTurnReceipt = committedSilentTurnReceipt;
+      }
       if (spec.configKey === 'autoApprovePermissionRequests') {
         // A losing card/Desktop rollback may only precede this explicit write,
         // never overwrite it. Advance the shared epoch before releasing the lock.
@@ -1412,6 +1424,9 @@ async function applyConfigFieldInternal(
   } else if (spec.configKey === 'topicStartConfirm') {
     // Published to the current registry object in onCommitted, in commit order.
     // A delayed older call must not assign its captured value after unlocking.
+  } else if (spec.configKey === 'silentTurnReceipt') {
+    // Published in onCommitted in lock/commit order (cross-entry overlap with
+    // card-prefs); a post-lock assignment here could overwrite a newer commit.
   } else if (effective === null && spec.configKey !== 'qoderPermissionMode'
       && spec.configKey !== 'reasoningEffort' && spec.configKey !== 'model'
       && spec.configKey !== 'modelBackendVariant') {

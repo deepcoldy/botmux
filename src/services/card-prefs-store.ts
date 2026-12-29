@@ -504,6 +504,7 @@ async function updateBotCardPrefsInternal(
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   let committedTopicStartConfirm: boolean | undefined;
+  let committedSilentTurnReceipt: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     Object.assign(entry, diagrams);
     if (diagrams.replyCardMermaid === false) delete entry.replyCardMermaid;
@@ -533,6 +534,9 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
     applyDefaultTrue(entry, 'silentTurnReceipt', patch.silentTurnReceipt);
+    // Capture the actual committed value for ordered memory publication in
+    // onCommitted; a delayed older continuation must not resurrect false.
+    committedSilentTurnReceipt = entry.silentTurnReceipt === false ? false : undefined;
     for (const key of REACTION_EMOJI_KEYS) {
       if (patch[key] === undefined) continue;
       if (patch[key] === null) delete entry[key];
@@ -729,6 +733,7 @@ async function updateBotCardPrefsInternal(
     currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
     currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
     currentBot.config.topicStartConfirm = committedTopicStartConfirm;
+    currentBot.config.silentTurnReceipt = committedSilentTurnReceipt;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;
@@ -788,11 +793,9 @@ async function updateBotCardPrefsInternal(
   if (patch.silentTurnReactions !== undefined) {
     bot.config.silentTurnReactions = patch.silentTurnReactions || undefined;
   }
-  if (patch.silentTurnReceipt !== undefined) {
-    // Default ON: only an explicit false is persisted in bots.json; true
-    // (or a re-save of the default) clears the override.
-    bot.config.silentTurnReceipt = patch.silentTurnReceipt === false ? false : undefined;
-  }
+  // silentTurnReceipt is published in onCommitted in lock/commit order; writing
+  // it here after unlock could let a delayed older card-prefs request overwrite
+  // a newer /botconfig (or card-prefs) commit (cross-entry overlap regression).
   if (patch.suppressResumeSuccessNotice !== undefined) {
     bot.config.suppressResumeSuccessNotice = patch.suppressResumeSuccessNotice || undefined;
   }
