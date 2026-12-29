@@ -316,6 +316,7 @@ import { personalSubstituteReactions } from './personal-substitute-reactions.js'
 import { personalSubstituteReminders, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import { logTurnReactionAddFailure } from './turn-reaction-receipt.js';
@@ -1211,13 +1212,19 @@ function prepareLocalReplyImages(
   });
 }
 
+interface CardUsageReadOptions {
+  fresh?: boolean;
+  preferTranscriptCost?: boolean;
+  replyQuote?: import('./cost-calculator.js').SessionTokenUsageQuery['replyQuote'];
+}
+
 /** Read one frozen native-usage snapshot at the reply boundary. Card delivery
  * remains best-effort even when a CLI has no supported transcript or a usage
  * resolver fails. */
 export function getDaemonSessionUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   const snapshot = readDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
   // bots.json `cardFooterExtension`：按 bot 缓存的外部命令输出，追加在用量段末尾。
@@ -1264,7 +1271,7 @@ function resolveExpectedStatuslineModel(ds: DaemonSession): string | undefined {
 function readDaemonSessionUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   try {
     const resolvedCliId = effectiveCliId ?? (
@@ -1333,6 +1340,7 @@ function readDaemonSessionUsageSnapshot(
       fresh: opts?.fresh ?? true,
       // 卡片费用展示开启时回退 BUILT_IN_MODEL_PRICES（合并 bot pricing 覆盖）；
       // 关闭时保持严格 pricing 门控（未配置时 undefined，costCny 缺省）。
+      ...(opts?.replyQuote ? { replyQuote: opts.replyQuote } : {}),
       pricing: costDisplay !== 'off'
         ? resolveCardPricingConfig(botPricing)
         : resolvePricingConfig(botPricing),
@@ -1399,7 +1407,7 @@ function selectCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId: CliId | undefined,
   showUsage: boolean,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean; includeTokens?: boolean; includeExtras?: boolean },
+  opts?: CardUsageReadOptions & { includeTokens?: boolean; includeExtras?: boolean },
 ): CardUsageSnapshot {
   if (showUsage) {
     return getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
@@ -1408,7 +1416,7 @@ function selectCardUsageSnapshot(
   try { costDisplay = resolveCostDisplay(ds.larkAppId); } catch { /* default: off */ }
   const includeTokens = opts?.includeTokens === true;
   const includeExtras = opts?.includeExtras === true;
-  if (costDisplay !== 'off' || includeTokens || includeExtras) {
+  if (costDisplay !== 'off' || includeTokens || includeExtras || opts?.replyQuote) {
     const full = getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
     return selectFooterUsageFields(full, {
       includeTokens,
@@ -1428,7 +1436,7 @@ function selectCardUsageSnapshot(
 export function getDaemonReplyCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   let showUsage = false;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'footer'; } catch { /* default: streaming */ }
@@ -1452,6 +1460,7 @@ export function getDaemonReplyCardRenderSnapshot(
     /** 只用于判断页脚带不带会话名的轮次；不参与耗时归属（历史卡片不计本轮耗时）。 */
     footerTurnId?: string;
     dispatchAttempt?: number;
+    finalSend?: boolean;
     finalTiming?: { durationMs?: number; executionStartedAtMs?: number; enqueuedAt?: number };
     replyModel?: string;
     replyReasoningEffort?: string;
@@ -1478,7 +1487,19 @@ export function getDaemonReplyCardRenderSnapshot(
   }) : undefined;
   const consoleUrl = buildReplyConsoleUrl();
   const traceUrl = buildReplyTraceUrl(ds.session.sessionId);
-  const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId);
+  // Only the final reply to the current attempt can claim the latest native
+  // prompt. Never look up a newer prompt for a replayed/delayed delivery.
+  const settings = footerPrefs.replyFooterCost;
+  const canQuote = settings?.enabled && footerPolicy.usage && (!footerPolicy.template || footerPolicy.templateReqs.needsCost)
+    && options.turnId && (options.finalTiming || (options.finalSend && observation && !observation.completed))
+    && startedAtMs !== undefined && startedAtMs > 0 && startedAtMs <= Date.now()
+    && (!observation || (observation.workerGeneration === ds.workerGeneration && observation.startedAtMs === startedAtMs))
+    && !Array.from(ds.replyExecutionStarts?.values() ?? []).some(other =>
+      other !== observation && other.startedAtMs >= startedAtMs);
+  const duration = options.finalTiming?.durationMs;
+  const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId, canQuote
+    ? { replyQuote: { startedAtMs, settings, completedAtMs: duration === undefined ? undefined : startedAtMs + duration } }
+    : undefined);
   if (options.replyModel) {
     usage.model = options.replyModel;
     if (effectiveCliId === 'codex' || options.replyReasoningEffort) {
@@ -2030,6 +2051,7 @@ import { freezePrincipalLaneTurnBinding, readPrincipalLaneTurnBinding } from './
 import { settlePrincipalLaneOutboundProvenance } from './principal-lane-outbound-provenance.js';
 import { hasPendingSessionTurns } from './session-turn-queue.js';
 import { DONE_REACTION_EMOJI_TYPE } from './pending-response.js';
+import { deletePrivateBotP2pReaction, privateBotP2pReactionPolicy } from './turn-reaction-receipt.js';
 import { buildTerminalUrl, getTerminalProxyPort } from './terminal-url.js';
 import { hasNativeSessionWebLink, nativeSessionWebLink } from './native-session-web.js';
 import { isLocalAddressUrl } from '../im/lark/local-address-policy.js';
@@ -28764,7 +28786,9 @@ function sendWorkerInputUnmetered(
   let nativeSessionTitlePrompt: string | undefined;
   let nativeSessionTitle: string | undefined;
 
-  if (hasQueuedActivationAdmissionGate(ds)) {
+  const queuedActivationAdmission = hasQueuedActivationAdmissionGate(ds);
+  const nativeDurableAdmission = nativeP2pAdmissionWrite(ds.session, effectiveTurnId);
+  if (queuedActivationAdmission || nativeDurableAdmission) {
     // Derive Qoder image paths (including the attachments-only fallback)
     // BEFORE staging into the durable activation tail: the tail copy below only
     // persists `localImages`, and this branch returns before the later
@@ -28779,6 +28803,7 @@ function sendWorkerInputUnmetered(
         userPrompt: normalized.content,
         cliInput: {
           content: normalized.content,
+          ...(nativeDurableAdmission ? { queueAfterActiveTurn: true as const } : {}),
           ...(normalized.displayText ? { displayText: normalized.displayText } : {}),
           ...(normalized.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(normalized.dshFollowUpDelivery
@@ -28809,6 +28834,19 @@ function sendWorkerInputUnmetered(
       logger.info(
         `[${tag(ds)}] Staged turn ${queuedTurnId} behind queued activation ACK`,
       );
+      if (nativeDurableAdmission && !queuedActivationAdmission) {
+        // Native P2P must return only after a durable FIFO owns the exact input.
+        // Promotion is immediate for an ordinary live session; if its journal
+        // write loses a transient race, one queued retry runs without letting
+        // the poller deliver a second copy. The durable tail survives either way.
+        if (promoteQueuedActivationTail(ds)) return true;
+        queueMicrotask(() => {
+          if (!canForkRegisteredSession(ds)) return;
+          if (!promoteQueuedActivationTail(ds)) {
+            logger.warn(`[${tag(ds)}] Native P2P activation ${queuedTurnId} remains durably queued`);
+          }
+        });
+      }
       opts.onDeferred?.();
       recordAdmittedOrdinaryUserTurn(ds, queuedTurnId, {
         beginRecovery: false,
@@ -29602,6 +29640,7 @@ export function promoteQueuedActivationTail(
   );
   let exactInput: CliTurnPayload = {
     content: deliveryInput.content,
+    ...(deliveryInput.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     // Carry the original enqueue time into the durable queuedActivationInput
     // journal so a crash/daemon-restart cold fork replays init with the same
     // timestamp instead of stamping the recovery moment.
@@ -29746,6 +29785,7 @@ export function promoteQueuedActivationTail(
     ds.worker!.send({
       type: 'message',
       content: exactInput.content,
+      ...(exactInput.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
       ...(exactInput.displayText ? { displayText: exactInput.displayText } : {}),
       ...(promotedTitlePlan?.nativeTitle ? { nativeSessionTitle: promotedTitlePlan.nativeTitle } : {}),
       ...(promotedTitlePlan?.nativePrompt ? { nativeSessionTitlePrompt: promotedTitlePlan.nativePrompt } : {}),
@@ -29959,6 +29999,7 @@ export function admitQueuedActivationTail(
     ...(fifoReservation.ownerRuntime ? { ownerRuntime: fifoReservation.ownerRuntime } : {}),
     cliInput: {
       content: frozenInput.content,
+      ...(frozenInput.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
       ...(frozenInput.displayText ? { displayText: frozenInput.displayText } : {}),
       ...(frozenInput.isFollowUp ? { isFollowUp: true as const } : {}),
       ...(frozenInput.dshFollowUpDelivery
@@ -29983,7 +30024,9 @@ export function admitQueuedActivationTail(
   next.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   ds.session.queuedActivationTail = next;
   try {
-    sessionStore.updateSession(ds.session);
+    const nativeAdmission = nativeP2pAdmissionWrite(ds.session, entry.turnId);
+    if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+    else sessionStore.updateSession(ds.session);
   } catch (err) {
     ds.session.queuedActivationTail = priorTail;
     throw err;
@@ -31976,6 +32019,9 @@ function forkWorkerPrepared(
   } else {
     resume = resumeOrTurnId;
   }
+  // Durable native-P2P input carries its serial admission choice on the payload;
+  // a cold-fork init must not silently drop it when replaying the exact journal.
+  initQueueAfterActiveTurn ??= promptPayload.queueAfterActiveTurn;
   if (opts.executionCapacityReceipt) {
     const receipt = Object.freeze({ ...opts.executionCapacityReceipt });
     const previousBeforeIpc = onIpcDispatchAttempted;
@@ -38276,15 +38322,25 @@ function setupWorkerHandlers(
             cb.onTriggerTurnStarted?.(target, title, turnId);
           }
         });
-        if (recordDispatchInputCommit(ds.session, msg.turnId, workerGeneration, undefined, msg.dispatchAttempt)) {
-          sessionStore.updateSession(ds.session);
+        const nativeAdmission = nativeP2pAdmissionWrite(ds.session, msg.turnId);
+        const dispatchInputCommitted = recordDispatchInputCommit(
+          ds.session, msg.turnId, workerGeneration, undefined, msg.dispatchAttempt,
+        );
+        if (dispatchInputCommitted || nativeAdmission) {
+          // Native plain-P2P turns deliberately have no generic reply root. Their
+          // exact frozen owner policy is sufficient admission evidence even when
+          // the generic root-bound dispatch receipt must stay unwritten.
+          if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+          else sessionStore.updateSession(ds.session);
+        }
+        if (dispatchInputCommitted) {
           if (msg.turnId.startsWith('mlrp_turn_')) {
             markMessageListenerRunPreviewRunning(msg.turnId);
           }
           if (ds.session.workflowNode) {
             cb.onWorkflowNodeInputCommitted?.(ds, { turnId: msg.turnId, committedAt: Date.now() });
           }
-        } else {
+        } else if (!nativeAdmission) {
           logger[unboundInputCommitLogLevel(msg.turnId, frozenReplyContextForTurn(ds, msg.turnId))](`[${t}] Ignored unbound input commit turn=${msg.turnId.slice(0, 16)}`);
         }
         if (!managedAuxUiSuppressed(msg.turnId)) {
@@ -46212,6 +46268,15 @@ function setupWorkerHandlers(
          * to this receipt; a failure releases that claim too, so a replayed
          * terminal routes — and falls back here — again. */
         const postSilentTextReceipt = (fromStaleRoute = false): void => {
+          // Opt-out for the 「已处理完毕」 auto receipt on explicitly-@-mentioned
+          // turns that end with BOTMUX_NOTHING_TO_SEND. Fleets with heavy
+          // bot-to-bot traffic read those receipts as pure noise. The
+          // required-reply-missing warning is an error signal and stays
+          // unaffected by this flag. Re-read live at the write boundary too:
+          // the switch may flip after routing started (see receiptNoLongerNeeded).
+          const silentReceiptOptedOut = () => !requiresReply
+            && getBot(ds.larkAppId).config.silentTurnReceipt === false;
+          if (silentReceiptOptedOut()) return;
           // Use this turn's requester, never the newest sender. The receipt
           // route falls back here only after it has already detected staleness.
           // A direct text send may also become stale during transport setup.
@@ -46223,7 +46288,8 @@ function setupWorkerHandlers(
           // delivered at the same position also satisfies the receipt.
           const internalBotCrossChatReceipt = () => terminalReplyContext?.requesterIsBot === true
             && !!terminalReplyContext?.crossChatOrigin;
-          const receiptNoLongerNeeded = () => supersededBotReceipt()
+          const receiptNoLongerNeeded = () => silentReceiptOptedOut()
+            || supersededBotReceipt()
             || internalBotCrossChatReceipt()
             || ownFinalAlreadyDelivered()
             || (terminalReplyContext?.requesterIsBot === true
@@ -50071,16 +50137,24 @@ async function swapAckReactionBatch(
   const silent = silentTurnReactions(ds);
   const doneEmoji = doneReactionEmojiFor(ds);
   for (const ack of list) {
+    const nativeP2p = privateBotP2pReactionPolicy(ds, ack.turnId ?? ack.messageId);
     if (!ack.pendingReactionId && terminal && !terminal.owns()) continue;
     const reactionId = ack.pendingReactionId ? await ack.pendingReactionId : ack.reactionId;
     if (ack.pendingReactionId && reactionId === undefined) continue;
     if (reactionId) {
       try {
-        await removeReaction(ds.larkAppId, ack.messageId, reactionId);
+        if (nativeP2p) {
+          await deletePrivateBotP2pReaction(ds, ack.messageId, ack.turnId ?? ack.messageId, reactionId);
+        } else {
+          await removeReaction(ds.larkAppId, ack.messageId, reactionId);
+        }
       } catch (err: any) {
         logger.debug(`[reaction] failed to remove received reaction ${reactionId}: ${err?.message ?? err}`);
       }
     }
+    // Native P2P removes only the processing marker. It never falls back to a
+    // Bot identity DONE reaction; receipt failures remain presentation-only.
+    if (nativeP2p) continue;
     if (silent || ack.owns?.() === false || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
     try {
       await addReaction(ds.larkAppId, ack.messageId, doneEmoji);
@@ -51189,6 +51263,8 @@ function deliverFinalOutput(
         : msg.userText;
       // Ordinary MiniMax IM finals may be up to 8 MB. Avoid parsing a whole
       // Markdown document into a card that can never fit the provider budget.
+      const nativePrivateBotFinal = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]
+        ?.substituteOwnerPolicy?.transport === 'private-bot';
       // Platform owner replies send one complete body, never a Bot card or a
       // plugin attachment. Only the platform sender knows its exact wire size.
       const ownerTurn = ds.session.replyTargets?.[replyTurnId];
@@ -51196,7 +51272,7 @@ function deliverFinalOutput(
         && !msg.turnFailed && ownerTurn?.substituteOwnerDelivery === true
         && ownerTurn.substituteOwnerPolicy?.personal && ownerTurn.substituteOwnerPolicy.transport === 'platform';
       const staticOwnerReply = personalPlatform && !!personalFinalFormat(ownerTurn.substituteOwnerPolicy);
-      const canSendReplyFile = !personalPlatform && !managedReceiver && !imOrigin
+      const canSendReplyFile = !personalPlatform && !nativePrivateBotFinal && !managedReceiver && !imOrigin
         && (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli')
         && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
@@ -51742,7 +51818,7 @@ function deliverFinalOutput(
         && ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerQuote === true
         ? { mode: 'quote' as const, rootMessageId: msg.replyTurnId ?? msg.turnId }
         : durableReplyTarget);
-      if (substituteOwnerTurn && !sendReplyFile && !personalPlatform) {
+      if (substituteOwnerTurn && !sendReplyFile && ownerPolicy?.transport !== 'private-bot' && !personalPlatform) {
         // The card's 30KB file fallback exists only for some CLIs. The owner
         // bridge has a separate 128KiB text envelope, so size that exact payload
         // (including signature and quote/thread target) for every CLI.
@@ -51807,7 +51883,8 @@ function deliverFinalOutput(
       const substituteOwnerDelivery = substituteOwnerTurn
         ? outputControl?.record.sink.kind === 'im' && !(ownerPolicy?.transport === 'platform' && ownerPolicy.personalBridge?.source?.replyTarget)
           ? await outputControl.effect('substitute-owner-final', hooks => sendOwner(hooks),
-            ownerPolicy?.personal === true && (ownerPolicy.transport ?? 'plugin') === 'platform'
+            ownerPolicy?.personal === true && ((ownerPolicy.transport ?? 'plugin') === 'platform'
+              || ownerPolicy.transport === 'private-bot')
               ? { idempotentProvider: 'lark-send-as-user' }
               : undefined)
           : await sendOwner()

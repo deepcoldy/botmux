@@ -34,6 +34,7 @@ import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigra
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
 import { getBotBrand } from '../../src/bot-registry.js';
+import { nativeP2pAdmissionWrite } from '../../src/core/personal-substitute-native-p2p-admission.js';
 
 /**
  * Partial `vi.mock('../src/bot-registry.js')` factories omit getBotBrand;
@@ -127,6 +128,10 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   // clause, so wire the real implementations like deliveryAttemptCurrent.
   if (!('rollbackDeliveryAdmissionAttempt' in scope)) scope.rollbackDeliveryAdmissionAttempt = rollbackDeliveryAdmissionAttempt;
   if (!('noteDeliveryAdmissionAttempt' in scope)) scope.noteDeliveryAdmissionAttempt = noteDeliveryAdmissionAttempt;
+  // turn_input_committed evaluates the native-P2P admission predicate; sliced
+  // clauses cannot see worker-pool's import. Reply-card fixtures have no native
+  // policy, so the real pure predicate returns undefined without writing state.
+  if (!('nativeP2pAdmissionWrite' in scope)) scope.nativeP2pAdmissionWrite = nativeP2pAdmissionWrite;
   if (!('confirmDeliveryAdmission' in scope)) scope.confirmDeliveryAdmission = confirmDeliveryAdmission;
   // A completed turn_terminal clears the usage limit it was holding through
   // setupWorkerHandlers' closure-local clearUsageLimitOnCompletedTerminal

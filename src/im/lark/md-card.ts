@@ -19,6 +19,7 @@
  * the outer block (CommonMark spec).
  */
 
+import { compactTokenCount, formatReplyCost, type ReplyCostSnapshot } from '../../services/reply-turn-cost.js';
 import { normalizeReplyFooterExtra, renderReplyFooterTemplate, resolveReplyFooterPolicy } from '../../services/reply-footer.js';
 import type { GroupContextSharingStatus } from '../../services/group-context-settings-store.js';
 import { compactReplyTimingSegment, hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, normalizeReplyTraceUrl, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
@@ -499,6 +500,7 @@ export interface CardUsageSnapshot {
   credits?: number;
   /** Session-cumulative cost when bot `costDisplay` is `'usd'` or `'cny'`. */
   cost?: CardCostSnapshot;
+  replyCost?: ReplyCostSnapshot;
 }
 
 export interface ReplyEffortMenu {
@@ -732,24 +734,6 @@ export function brandFooterSegment(brand: string | undefined): string | null {
   return normalized || null;
 }
 
-function compactTokenCount(value: number): string {
-  const units = [
-    { threshold: 1_000_000_000, suffix: 'B' },
-    { threshold: 1_000_000, suffix: 'M' },
-    { threshold: 1_000, suffix: 'K' },
-  ] as const;
-  let unitIndex = units.findIndex(candidate => value >= candidate.threshold);
-  if (unitIndex < 0) return Math.round(value).toString();
-  let unit = units[unitIndex];
-  let scaled = value / unit.threshold;
-  // Avoid boundary artifacts such as 1000K/1000M after one-decimal rounding.
-  if (unitIndex > 0 && Number(scaled.toFixed(1)) >= 1_000) {
-    unit = units[--unitIndex];
-    scaled = value / unit.threshold;
-  }
-  return `${scaled.toFixed(1).replace(/\.0$/, '')}${unit.suffix}`;
-}
-
 const COST_UNITS = [
   { threshold: 1, suffix: '' },
   { threshold: 1_000, suffix: 'K' },
@@ -962,7 +946,13 @@ function cardUsageFooterParts(
       out.credits = `${formattedCredits} credits`;
     }
   }
-  const formattedCost = formatCardCost(usage.cost);
+  const formattedCost = variant === 'footer' && usage.replyCost
+    ? formatReplyCost(usage.replyCost, {
+        turn: t('card.usage.turn', undefined, locale),
+        cache: t('card.usage.cache_hit', undefined, locale),
+        total: t('card.usage.total', undefined, locale),
+      })
+    : formatCardCost(usage.cost);
   if (formattedCost) {
     out.cost = formattedCost;
   }

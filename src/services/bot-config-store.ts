@@ -253,6 +253,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyCardMermaid', configKey: 'replyCardMermaid', kind: 'boolean', effect: 'immediate', clearable: false, hint: '飞书最终答复中的 Mermaid 图 on|off（默认 off）：需在 Linux 上按文档安装隔离的 Mermaid CLI 渲染环境；未安装或沙箱不可用时保留源码' },
   { key: 'replyCardShowTools', configKey: 'replyCardShowTools', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '动态单卡是否显示工具调用 on|off（默认 on）：仅 replyCardMode=unified 时生效，legacy 模式无效（切换模式保留该值）；off 时卡片隐藏工具节点、命令、结果与工具次数，思考摘要和公开进度仍显示；不影响原生思考气泡，/cot show 也不会显示被隐藏的工具' },
   { key: 'silentTurnReactions', configKey: 'silentTurnReactions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '关闭无卡片消息与文档评论的状态 reaction（GoGoGo/Typing→DONE），以及 Codex App 追加指令确认回执 on|off' },
+  { key: 'silentTurnReceipt', configKey: 'silentTurnReceipt', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '显式 @ 本 bot 的轮次以 BOTMUX_NOTHING_TO_SEND 静默收尾时，是否发送「本轮已处理完毕」自动回执 on|off（默认 on）：off 后不再发该文本回执（同轮重放也不发），用于 bot 互 @ 频繁的车队降噪；必答缺失的警告回执不受影响；卡片上的「已处理·判定无需回复」状态仍会更新' },
   { key: 'hideClosedCardWorkingDir', configKey: 'hideClosedCardWorkingDir', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡工作目录 on|off（默认 off）：同时隐藏该卡清理 worktree 结果中的路径；恢复指令可能含路径，需一并隐藏' },
   { key: 'hideClosedCardResumeCommand', configKey: 'hideClosedCardResumeCommand', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡终端恢复指令 on|off（默认 off）：保留恢复会话按钮和历史无法接回的提示' },
   { key: 'suppressResumeSuccessNotice', configKey: 'suppressResumeSuccessNotice', kind: 'boolean', effect: 'immediate', clearable: false, hint: '静默恢复成功回执 on|off（默认 off）：开启后，话题恢复按钮、/resume、/adopt <id> 与 Dashboard 恢复不再发送普通「会话已恢复」成功消息；恢复卡片原地更新、远端恢复进度、失败提示和历史无法接回时的新会话提醒仍会发送' },
@@ -905,6 +906,10 @@ async function applyConfigFieldInternal(
   let committedDisableCliBypass = false;
   let qoderMemoryPublish = false;
   let committedTopicStartConfirm: boolean | undefined;
+  // silentTurnReceipt is shared with the Dashboard card-prefs entry; publish
+  // the locked committed value in onCommitted so cross-entry commits apply in
+  // order even when an older request's post-lock continuation is delayed.
+  let committedSilentTurnReceipt: boolean | undefined;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
     clearedIncompatibleEffort = false;
@@ -1337,6 +1342,9 @@ async function applyConfigFieldInternal(
     if (spec.configKey === 'topicStartConfirm') {
       committedTopicStartConfirm = entry.topicStartConfirm === true ? true : undefined;
     }
+    if (spec.configKey === 'silentTurnReceipt') {
+      committedSilentTurnReceipt = entry.silentTurnReceipt === false ? false : undefined;
+    }
     return { write: true, result: null };
   }, {
     onCommitted: () => {
@@ -1388,6 +1396,11 @@ async function applyConfigFieldInternal(
         // write cannot resurrect a value a newer write already changed.
         getBot(larkAppId).config.topicStartConfirm = committedTopicStartConfirm;
       }
+      if (spec.configKey === 'silentTurnReceipt') {
+        // Shared with the Dashboard card-prefs entry: publish the actual
+        // committed value in commit order, never from the request after unlock.
+        getBot(larkAppId).config.silentTurnReceipt = committedSilentTurnReceipt;
+      }
       if (spec.configKey === 'autoApprovePermissionRequests') {
         // A losing card/Desktop rollback may only precede this explicit write,
         // never overwrite it. Advance the shared epoch before releasing the lock.
@@ -1411,6 +1424,9 @@ async function applyConfigFieldInternal(
   } else if (spec.configKey === 'topicStartConfirm') {
     // Published to the current registry object in onCommitted, in commit order.
     // A delayed older call must not assign its captured value after unlocking.
+  } else if (spec.configKey === 'silentTurnReceipt') {
+    // Published in onCommitted in lock/commit order (cross-entry overlap with
+    // card-prefs); a post-lock assignment here could overwrite a newer commit.
   } else if (effective === null && spec.configKey !== 'qoderPermissionMode'
       && spec.configKey !== 'reasoningEffort' && spec.configKey !== 'model'
       && spec.configKey !== 'modelBackendVariant') {
