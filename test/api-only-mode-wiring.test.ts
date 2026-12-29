@@ -461,7 +461,8 @@ describe('source-structure guards (no injectable seam)', () => {
     const bindAt = daemonSource.indexOf('await startIpcServer(');
     // restore 被 cardFooterExtension 首轮预热门控包裹：gate 先于 restore，顺序不变量仍要成立。
     const gateAt = daemonSource.indexOf('await withCardFooterExtensionStartupGate(');
-    const restoreAt = daemonSource.indexOf('restoreSessionsAndScheduleStartupRecovery({', gateAt);
+    // 必须是直接返回 restore Promise 的简写箭头；改成 void/块体（gate 会提前结算）时此锚点失配。
+    const restoreAt = daemonSource.indexOf('() => restoreSessionsAndScheduleStartupRecovery(', gateAt);
     const readyAt = daemonSource.indexOf('setCoreOnlyReady()');
     const readyLineAt = daemonSource.indexOf('[core-only] listening on ');
     expect(armAt).toBeGreaterThan(0);
