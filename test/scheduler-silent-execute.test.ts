@@ -3811,3 +3811,67 @@ describe('executeScheduledTaskWithPrecondition + executeScheduledTask — cross-
     expect(authority.getPendingRuntimeRootTransition(APP, task.id)).toBeUndefined();
   });
 });
+
+it.each(['topic', 'top-level', 'race', 'unpin', 'other-task'])(
+  'isolates routed Codex sessions from scheduled work (%s)', async mode => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const prior = BOT.config;
+    const model = 'extra/model';
+    const gateway = { model, provider: 'primary', port: 9123 };
+    BOT.config = {
+      ...prior, cliId: 'codex', codexRpcInput: false, customModelsOnly: true, customModels: ['base/a'],
+      codexModelRoute: {
+        ...gateway, defaultChats: [], defaultTasks: ['weekly'], excludeChats: [], excludeKeywords: [],
+      },
+    } as typeof prior;
+    try {
+      const active = new Map();
+      const scope = mode === 'topic' ? 'thread' : 'chat';
+      const anchor = scope === 'thread' ? ROOT : CHAT;
+      const session: any = {
+        sessionId: 'sess-test', chatId: CHAT, rootMessageId: ROOT, title: 'Example', status: 'active',
+        createdAt: new Date().toISOString(), scope, chatType: 'group', larkAppId: APP,
+        cliId: 'codex', creationSource: 'ordinary-feishu',
+      };
+      const pin = () => {
+        session.modelPin = { model, source: 'card', setBy: 'ou_owner', setAt: new Date().toISOString() };
+      };
+      if (mode === 'race') {
+        getChatModeMock.mockImplementationOnce(async () => {
+          vi.advanceTimersByTime(20);
+          pin();
+          return 'group';
+        });
+      } else if (mode === 'other-task') {
+        session.creationSource = 'schedule';
+        session.codexRouteTaskId = 'weekly';
+      } else if (mode !== 'unpin') {
+        pin();
+      }
+      store.set(session.sessionId, session);
+      const existing = {
+        session, worker: { killed: false, send: vi.fn() }, workerPort: 1234, workerToken: 'tok',
+        larkAppId: APP, chatId: CHAT, chatType: 'group', scope, spawnedAt: 0, cliVersion: 'test-cli-v1',
+        lastMessageAt: 0, hasHistory: true, workingDir: '/tmp', lastScreenStatus: 'idle',
+        initConfig: mode === 'unpin' ? { model, codexModelRoute: gateway } : undefined,
+      };
+      active.set(sessionKey(anchor, APP), existing);
+      const result = await executeScheduledTask(baseTask({
+        executionPosition: mode === 'topic' ? 'topic' : 'top-level',
+        scope, rootMessageId: mode === 'topic' ? ROOT : undefined, silent: true,
+      }), active, refreshCliVersion);
+      expect(sendWorkerInputMock.mock.calls.some(c => c[0] === existing)).toBe(false);
+      expect(active.get(sessionKey(anchor, APP))).toBe(existing);
+      if (mode === 'race') {
+        expect(result).toBe('deferred');
+      } else {
+        expect(result).toBe('dispatched');
+        expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+        expect(forkWorkerMock.mock.calls[0][0]).not.toBe(existing);
+      }
+    } finally {
+      BOT.config = prior;
+      vi.useRealTimers();
+    }
+  },
+);

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { codexRouteArgs } from './services/codex-route-args.js';
 import { matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
@@ -56619,6 +56620,14 @@ async function spawnCliBody(
       ? nativeSubagentRuntimeHookCommand()
       : undefined,
   });
+  if (cfg.cliId === 'codex' && cfg.codexModelRoute && cfg.model === cfg.codexModelRoute.model && !willReattachPersistent) {
+    if (ttadkGateway || remoteWsUrl || cfg.protectedHttpEgressPolicy || cfg.codexProfile || cfg.wrapperCli || cfg.codexRpcInput) {
+      throw new Error('The selected Codex provider requires a managed local terminal');
+    }
+    const home = (cfg.cliInstanceBinding?.source !== 'legacy' ? cfg.cliInstanceBinding?.codexHome : undefined)
+      ?? isolatedCodexHome ?? configuredCodexHome ?? process.env.CODEX_HOME?.trim() ?? join(homedir(), '.codex');
+    args.unshift(...codexRouteArgs(cfg.codexModelRoute, home));
+  }
   if (isolatedAtomcodeHome) {
     const dataDirIdx = args.indexOf('--data-dir');
     if (dataDirIdx === -1 || args[dataDirIdx + 1] !== isolatedAtomcodeHome) {

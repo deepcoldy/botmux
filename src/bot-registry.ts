@@ -22,6 +22,7 @@ import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig 
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
 import type { PermissionRequestApprovalPolicy, WorkflowHumanGatePolicy } from './types.js';
+import { parseCodexModelRoute, type CodexModelRoute } from './core/codex-route-config.js';
 import { normalizeCustomModels } from './core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './services/owner-group-follow-policy.js';
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
@@ -1838,6 +1839,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   modelDisplayNames?: ModelDisplayNames;
   /** Limit Feishu's model pickers for the configured runtime to customModels. */
   customModelsOnly?: boolean;
+  /** Optional session-only alternate provider for managed Codex terminals. */
+  codexModelRoute?: CodexModelRoute;
   /** Experimental TraeX-only ordered model allowlist used when model=`auto`.
    * The first entry is the core model; later entries are capacity fallbacks.
    * Missing keeps the feature off. */
@@ -5998,6 +6001,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       customModels: normalizeCustomModels(entry.customModels),
       modelDisplayNames: normalizeModelDisplayNames(entry.modelDisplayNames),
       customModelsOnly: entry.customModelsOnly === true || undefined,
+      codexModelRoute: parseCodexModelRoute(entry.codexModelRoute),
       traexAutoModel,
       groupDefaultModels: normalizeGroupDefaultModels(entry.groupDefaultModels),
       groupSerialInput: normalizeGroupSerialInput(entry.groupSerialInput),

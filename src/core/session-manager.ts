@@ -1,3 +1,4 @@
+import { usesRoutedConversation, separateSchedule, scheduleRoute } from './codex-model-route.js';
 import { isDutyTurn } from '../utils/duty-turn.js';
 import { BoundedMap } from '../utils/bounded-map.js';
 import { cancelTerminalWakeHoldForFork } from './terminal-viewer-presence.js';
@@ -7571,9 +7572,15 @@ export async function executeScheduledTask(
 
   // Prefer the explicit three-state position, with scope/deliver fallbacks for
   // schedules persisted by older versions.
-  const executionPosition = privateDelivery
+  const requestedPosition = privateDelivery
     ? task.executionPosition ?? task.resultDelivery?.position ?? 'top-level'
     : resolveScheduledTaskExecutionPosition(task);
+  // Keep scheduled work out of a manually selected group provider.
+  const isolateSchedule = requestedPosition === 'top-level'
+    ? separateSchedule(larkAppId, task.chatId, task.id, activeSessions.get(sessionKey(task.chatId, larkAppId)))
+    : requestedPosition === 'topic' && !!task.rootMessageId
+      && usesRoutedConversation(larkAppId, task.id, activeSessions.get(sessionKey(task.rootMessageId, larkAppId)));
+  const executionPosition = !privateDelivery && isolateSchedule ? 'new-topic' : requestedPosition;
   const scope = privateDelivery ? 'chat' : resolveScheduledTaskScope(task);
 
   // Silent execution posts no "🕐 task started" banner / creator notice.
@@ -7606,6 +7613,8 @@ export async function executeScheduledTask(
   // Only park before ownership transfer. Never reinterpret recovery, opening
   // reservations or a possibly accepted copy of this very turn as retryable.
   const busyOwner = (ds: DaemonSession | undefined): boolean => {
+    // A model switch during chat lookup or identity preparation needs fresh routing.
+    if (!privateDelivery && usesRoutedConversation(larkAppId, task.id, ds)) return true;
     if (!ds?.worker || ds.worker.killed || ds.session.status !== 'active'
       || !runtime?.runId || runtime.trigger !== 'scheduler') return false;
     const reasons = protectedSessionMutationReasons(ds);
@@ -8259,7 +8268,7 @@ export async function executeScheduledTask(
         });
         // A refused fire must not displace the previous input or the button
         // it owns. Live dispatch and its cold fallback share this admission.
-        if (!(await persistDispatch(existing))) {
+        if (!(await persistDispatch(existing)) || (!privateDelivery && usesRoutedConversation(larkAppId, task.id, existing))) {
           if (silent) disarmRefusedSilentScheduledTurn(existing, scheduledTurnId);
           return 'deferred';
         }
@@ -8368,6 +8377,8 @@ export async function executeScheduledTask(
     const now = Date.now();
     session.larkAppId = larkAppId;
     session.scope = runtimeScope;
+    const route = scheduleRoute(larkAppId, task.id, task.name + '\n' + effectivePrompt);
+    if (route) session.codexRouteTaskId = route;
     if (runtime?.runId) {
       const authority = getScheduleAuthorityRecord(task.id, larkAppId);
       applyProgressPolicy(session);

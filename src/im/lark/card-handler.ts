@@ -1,3 +1,4 @@
+import { canPickDormantRoute } from '../../core/codex-model-route.js';
 import { bindSessionWorkingDir } from '../../core/session-working-dir.js';
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
@@ -8197,7 +8198,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (isSessionTransferring(ds)) {
         return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, loc) } };
       }
-      if (!ds.worker || ds.worker.killed) {
+      const dormantPick = canPickDormantRoute(ds);
+      if (!dormantPick && (!ds.worker || ds.worker.killed)) {
         return { toast: { type: 'warning', content: t('daemon.cmd_needs_active_cli', { cmd: '/model' }, loc) } };
       }
       const cliId = sessionCliId(ds);
@@ -8213,7 +8215,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         || (!modelPickRestartOnly && !deps.deliverPassthroughCommand)) {
         return rejectPick('card.reply_actions.model_unsupported');
       }
-      if (!sessionAcceptsDirectCommand(ds)) {
+      if (!dormantPick && !sessionAcceptsDirectCommand(ds)) {
         return rejectPick('card.reply_actions.model_busy');
       }
       const slug = typeof action?.option === 'string' ? action.option : '';
@@ -8227,7 +8229,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const workerGeneration = ds.workerGeneration;
       const sessionWorkerGeneration = ds.session.workerGeneration;
       if (hasSharedCodexEndpoint(ds) || value.shared_codex_binding !== undefined) {
-        if (cliId !== 'codex' || typeof value.shared_codex_binding !== 'string'
+        if (!worker || cliId !== 'codex' || typeof value.shared_codex_binding !== 'string'
           || !hasSharedCodexEndpoint(ds) || !operatorOpenId) return rejectPick('card.models.changed');
         if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has('/model')) {
           return rejectPick('card.reply_actions.model_disabled_passthrough');
@@ -8259,7 +8261,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         || !currentInline()
         || ds.session.status !== 'active' || ds.worker !== worker
         || ds.workerGeneration !== workerGeneration || ds.session.workerGeneration !== sessionWorkerGeneration
-        || !ds.worker || ds.worker.killed
+        || (dormantPick ? !ds.session.suspendedColdResume : !ds.worker || ds.worker.killed)
         || !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)) {
         return { toast: { type: 'warning', content: t('card.reply_actions.session_gone', undefined, loc) } };
       }
@@ -8269,7 +8271,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (actionType === 'reply_model_pick' && getBot(ds.larkAppId).config.replyCardActions !== true) {
         return { toast: { type: 'warning', content: t('card.reply_actions.disabled', undefined, loc) } };
       }
-      if (isSessionTransferring(ds) || !sessionAcceptsDirectCommand(ds)) {
+      if (isSessionTransferring(ds) || (!dormantPick && !sessionAcceptsDirectCommand(ds))) {
         return rejectPick('card.reply_actions.model_busy');
       }
       if (sessionCliId(ds) !== cliId
@@ -8298,6 +8300,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       try {
         writeSessionModelPin(ds, { model: slug, source: 'card', setBy: operatorOpenId, setAt: new Date().toISOString() });
       } catch (error) { return { toast: { type: 'warning', content: String(error instanceof Error ? error.message : error) } }; }
+      if (dormantPick) return { toast: { type: 'success', content: t('card.models.saved_dormant', { model: selection.modelLabels?.[slug] ?? slug }, loc) } };
       const writtenPin = ds.session.modelPin;
       const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
       if (view?.shadowedBy) return { toast: { type: 'warning', content: modelPinText(view) + '；本次未透传或重启 CLI。' } };

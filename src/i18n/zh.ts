@@ -2276,6 +2276,7 @@ export const messages: Record<string, string> = {
   'card.models.shared_unavailable': '无法读取共享会话的模型列表，请检查 App Server 连接后重试。',
   'card.models.shared_unconfirmed': '未能确认模型切换结果。请先在 Codex 中检查当前模型。',
   'card.models.shared_updated': '共享线程已接受模型设置 {model}，用于后续轮次。',
+  'card.models.saved_dormant': '已保存，下一条消息将使用 {model}。',
   'card.models.changed': '设置或权限已变化，请重新发送 /models。',
   'card.models.default_title': '设置默认模型和思考强度',
   'card.models.default_effect': '新会话使用此默认模型。',
