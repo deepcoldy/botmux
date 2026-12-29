@@ -5105,15 +5105,20 @@ export function withStartupSandboxGuidance(
     ?? ds.session.backendType
     ?? effectiveCfg?.backendType
     ?? 'pty';
+  // When the generation init exists, every frozen launch field (including
+  // wrapperCli/cliPathOverride) is read strictly from it: falling back to the
+  // LIVE config would let a wrapper added after spawn turn a provably-remote
+  // generation into "local" in the diagnosis. Only early paths without an init
+  // use the live bot config.
+  const mojoBlock: MojoConfig = init
+    ? ((init.backendConfig ?? {}) as MojoConfig)
+    : sessionMojoConfig(ds, effectiveCfg, { freeze: false }).config;
   const mojoProof = backendType === 'mojo'
-    ? buildEffectiveMojoConfig(
-      (init?.backendConfig ?? {}) as MojoConfig,
-      {
-        cliPathOverride: init?.cliPathOverride ?? effectiveCfg?.cliPathOverride,
+    ? buildEffectiveMojoConfig(mojoBlock, {
+        cliPathOverride: init ? init.cliPathOverride : effectiveCfg?.cliPathOverride,
         env: init?.env,
-        wrapperCli: init?.wrapperCli ?? effectiveCfg?.wrapperCli,
-      },
-    )
+        wrapperCli: init ? init.wrapperCli : effectiveCfg?.wrapperCli,
+      })
     : undefined;
   const localEligible = localSandboxApplies(backendType, mojoProof);
   const envValue = process.env.BOTMUX_SANDBOX;

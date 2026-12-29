@@ -475,6 +475,50 @@ describe('CLI startup circuit bwrap namespace and frozen-sandbox guidance', () =
     expect(remote).toBe('start failed');
   });
 
+  it('keeps mojo wrapperCli proof tied to the init snapshot across live wrapper drift', () => {
+    // Init generation was provably remote and had no wrapper; live config adds
+    // one later. The diagnosis must stay remote-only (no local sandbox hint).
+    const remoteDs = {
+      larkAppId: APP_SBX,
+      session: { sandbox: 'oncall', backendType: 'mojo' },
+      initConfig: {
+        backendType: 'mojo',
+        sandbox: 'oncall',
+        backendConfig: { cloud: true },
+        wrapperCli: undefined,
+      },
+    } as unknown as DaemonSession;
+    registerBot(makeBotConfig({
+      sandbox: 'oncall',
+      wrapperCli: '/tmp/live-wrapper',
+      mojo: { cloud: true },
+    } as Partial<BotConfig>));
+
+    const remote = withStartupSandboxGuidance(remoteDs, makeBotConfig({ sandbox: 'oncall' }), 'start failed', 'zh');
+    expect(remote).toBe('start failed');
+
+    // Reverse: the init generation carried a wrapper (local execution), and the
+    // live config later removes it; the hint must still be emitted.
+    const localDs = {
+      larkAppId: APP_SBX,
+      session: { sandbox: 'oncall', backendType: 'mojo' },
+      initConfig: {
+        backendType: 'mojo',
+        sandbox: 'oncall',
+        backendConfig: { cloud: true },
+        wrapperCli: '/tmp/launch-wrapper',
+      },
+    } as unknown as DaemonSession;
+    registerBot(makeBotConfig({
+      sandbox: 'off',
+      mojo: { cloud: true },
+    } as Partial<BotConfig>));
+
+    const local = withStartupSandboxGuidance(localDs, makeBotConfig({ sandbox: 'off' }), 'start failed', 'zh');
+    expect(local).toContain('白名单隔离');
+    expect(local).toContain('/close');
+  });
+
   it('resolves legacy readIsolation from the init snapshot even when session.sandbox is off', () => {
     const ds = {
       larkAppId: APP_SBX,
