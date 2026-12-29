@@ -3247,6 +3247,21 @@ describe('bot-config store', () => {
     expect(registry.getBot('app_default').config.sandbox).toBeUndefined();
   });
 
+  it('uses the write-lock disk grants instead of stale registry grants', async () => {
+    const allOff = { workspaceCode: false, chatHistory: false, larkRead: false,
+      ghRead: false, extensionsRead: false, webRead: false } as const;
+    const allOn = { workspaceCode: true, chatHistory: true, larkRead: true,
+      ghRead: true, extensionsRead: true, webRead: true } as const;
+    const { registry } = await loaded({ guestToolPolicy: 'readonly', sandbox: 'readonly', readOnlyTools: allOff });
+    registry.getBot('app_default').config.readOnlyTools = { ...allOn };
+    const sandboxStore = await import('../src/services/sandbox-store.js');
+
+    expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly'))
+      .toMatchObject({ ok: true, readOnlyTools: allOff });
+    expect(readConfig().readOnlyTools).toEqual(allOff);
+    expect(registry.getBot('app_default').config.readOnlyTools).toEqual(allOff);
+  });
+
   it('requires confirmation when readonly replaces effective readIsolation/oncall mode', async () => {
     const { registry } = await loaded({ readIsolation: true });
     const sandboxStore = await import('../src/services/sandbox-store.js');

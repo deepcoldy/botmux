@@ -86,10 +86,24 @@ export function loosensGuestAccess(before: Switches, after: Switches): boolean {
   const beforeTiered = before.effectiveGuestToolPolicy !== undefined
     ? before.effectiveGuestToolPolicy === 'tiered'
     : before.tieredAccessEnabled || (before.enableDm !== false && before.dmScope === 'all_internal_human');
+  const beforeGroupTiered = before.effectiveGuestToolPolicy !== undefined
+    ? before.effectiveGuestToolPolicy === 'tiered'
+    : before.tieredAccessEnabled === true;
   const afterTiered = after.effectiveGuestToolPolicy !== undefined
     ? after.effectiveGuestToolPolicy === 'tiered'
     : after.tieredAccessEnabled || (after.enableDm !== false && after.dmScope === 'all_internal_human');
-  if (afterTiered) return !before.enabled || !beforeTiered || before.targetBotAppId !== after.targetBotAppId;
+  const afterGroupTiered = after.effectiveGuestToolPolicy !== undefined
+    ? after.effectiveGuestToolPolicy === 'tiered'
+    : after.tieredAccessEnabled === true;
+  // Changing the Bot that runs an enabled approval/unrestricted policy grants a
+  // fresh audience access to that Bot's tools. Read-only target moves stay gated
+  // by their existing audience checks instead.
+  if (before.targetBotAppId !== after.targetBotAppId
+      && (afterTiered || after.readOnlyTools === false)) return true;
+  if (afterTiered) {
+    if (afterGroupTiered && !beforeGroupTiered) return true;
+    return !before.enabled || !beforeTiered;
+  }
   return after.readOnlyTools === false && (!before.enabled || beforeTiered || before.readOnlyTools !== false);
 }
 

@@ -14,6 +14,7 @@ import {
 } from '../core/personal-substitute-config.js';
 import { checkPersonalSubstituteRevision } from '../core/personal-substitute-revision.js';
 import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
+import { isActivePersonalSubstitute } from '../core/personal-substitute-runtime.js';
 import { guestToolPolicyChangeRequiresConfirmation, resolveGuestToolPolicy, type GuestToolPolicy } from '../core/guest-tool-policy.js';
 import { widensPersonalSubstituteAudience } from '../core/guest-governance/capabilities.js';
 import { rmwBotEntry } from './config-store.js';
@@ -132,8 +133,12 @@ export async function migratePersonalSubstitute(
   // Compare the actual pre-migration owner-reply policy with the post-migration
   // Bot projection. Copying readOnlyTools=true must not make an explicit Bot off
   // look like a harmless migration when it really removes the old restriction.
-  const currentActive = current?.enabled === true;
-  const legacyActive = target.substituteMode?.replyAsOwner === true;
+  const currentAuthorityActive = isActivePersonalSubstitute(current);
+  const currentTargets = current?.targets !== undefined ? current.targets : target.substituteMode?.targets;
+  const currentActive = currentAuthorityActive && (currentTargets?.length ?? 0) > 0;
+  // Once the global authority owns this Bot, legacy owner replies are suppressed
+  // even when its targets are empty. That suppressed state is not "beforeActive".
+  const legacyActive = !currentAuthorityActive && target.substituteMode?.replyAsOwner === true;
   const beforeActive = currentActive || legacyActive;
   const beforeMode: GuestToolPolicy = currentActive
     ? resolveGuestToolPolicy(target, current).mode
@@ -141,7 +146,7 @@ export async function migratePersonalSubstitute(
   const afterMode = resolveGuestToolPolicy(target, normalized).mode;
   const toolExpansion = afterMode === 'readonly' ? false
     : !beforeActive || guestToolPolicyChangeRequiresConfirmation(beforeMode, afterMode);
-  const beforeAudience: PersonalSubstituteGlobalConfig = currentActive ? current : {
+  const beforeAudience: PersonalSubstituteGlobalConfig = currentActive && current ? current : {
     enabled: legacyActive,
     targetBotAppId: target.larkAppId,
     enableDm: false,

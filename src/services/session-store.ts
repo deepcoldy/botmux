@@ -3140,10 +3140,14 @@ function buildNewSession(
     const ordinaryGuestPolicyRestricted = !intent.substituteTrigger && !personalLane
       && (bot?.guestToolPolicy === 'readonly' || bot?.guestToolPolicy === 'tiered');
     const personalReadOnly = personalLane === 'read-only';
+    // Explicit Bot policy owns personal lanes. Ordinary traffic always keeps
+    // the legacy floor; personal lanes keep it only until that explicit policy exists.
+    const legacyReadOnlyFloor = bot?.sandbox === 'readonly'
+      && (!personalLane || bot?.guestToolPolicy === undefined);
     const botReadOnly = intent.botReadOnly
       ?? (personalReadOnly
         ? { active: true as const, readOnly: true, lane: 'read-only' as const }
-        : ((bot?.sandbox === 'readonly' || ordinaryGuestPolicyRestricted)
+        : ((legacyReadOnlyFloor || ordinaryGuestPolicyRestricted)
           ? { active: true as const, readOnly: true, lane: 'read-only' as const }
           : undefined));
     freezeBotReadOnlySessionPolicy(session, botReadOnly);
