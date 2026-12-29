@@ -1205,6 +1205,34 @@ describe('PersonalSubstituteSettingsEditor', () => {
     });
   });
 
+  it('requires an echo marker for bare self-only chat in both the editor and strict configuration', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => String(url).includes('platform-status')
+      ? platformResponse() : bridgeResponse([])));
+    const current = { enabled: true, targetBotAppId: 'cli_self', transport: 'platform', inboundTransport: 'plugin',
+      chats: ['oc_self'], dmScope: 'owner_self_only', dmTriggerPrefixes: [], ownerSendSignature: '',
+      requireMention: false, groupRequirePrefix: false, targets: [{ openId: 'ou_owner', unionId: 'on_owner' }] };
+    const { renderer } = await mountEditor(value(current));
+    const field = (key: string) => renderer.root.findByProps({ 'data-testid': 'personal-substitute-' + key }).props;
+    for (const ownerSendSignature of ['', '{{model}}']) {
+      act(() => field('signature').onChange({ currentTarget: { value: ownerSendSignature } }));
+      expect(field('save').disabled).toBe(true);
+      expect(field('validation')['data-validation']).toBe('pluginError');
+      expect(() => normalizePersonalSubstituteConfig({ ...current, ownerSendSignature }, { strict: true }))
+        .toThrow('personalSubstitute_self_chat_signature_required');
+    }
+    const mention = renderer.root.findByProps({ 'data-action': 'personal-substitute-require-mention' });
+    expect(mention.props).toMatchObject({ disabled: true, checked: true });
+    act(() => field('signature').onChange({ currentTarget: { value: 'Automated reply' } }));
+    expect(field('save').disabled).toBe(false);
+    expect(normalizePersonalSubstituteConfig({ ...current, ownerSendSignature: 'Automated reply' }, { strict: true }))
+      .toMatchObject({ dmTriggerPrefixes: [] });
+    act(() => renderer.root.findByProps({ 'data-action': 'personal-substitute-allow-external' })
+      .props.onChange({ currentTarget: { checked: true } }));
+    expect(field('save').disabled).toBe(true);
+    expect(() => normalizePersonalSubstituteConfig({ ...current, allowExternal: true }, { strict: true }))
+      .toThrow('personalSubstitute_unprefixed_internal_required');
+  });
+
   it('turns native P2P off when DM replies are disabled', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer, onSave } = await mountEditor(value({

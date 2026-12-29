@@ -481,8 +481,12 @@ export interface ImUserBridgeEffectivePolicy {
   groupScope: ImUserBridgeInboundPolicy['groupScope'] | 'disabled';
   dmScope: ImUserBridgeInboundPolicy['dmScope'] | 'disabled' | 'inherit';
   excludeChatIds: string[];
-  allowChatIds?: string[];
+  allowChatIds: string[];
   triggerPrefixes: string[];
+  groupTriggerPrefixes?: string[];
+  dmTriggerPrefixes?: string[];
+  groupRequirePrefix?: boolean;
+  dmRequirePrefix?: boolean;
 }
 
 export interface ImUserBridgePluginStatusResponse {
@@ -1139,18 +1143,32 @@ export function parseImUserBridgeInboundPollRequest(raw: unknown): ImUserBridgeI
   const p = raw.effectivePolicy;
   let effectivePolicy: ImUserBridgeEffectivePolicy | undefined;
   if (p !== undefined) {
-    const chatIds = (value: unknown): value is string[] => Array.isArray(value) && value.every(isValidImUserBridgeChatId);
+    const chatIds = (value: unknown): value is string[] => Array.isArray(value)
+      && value.every(id => typeof id === 'string' && /^oc_[\w-]{1,251}$/.test(id));
+    const prefixes = (value: unknown): value is string[] => Array.isArray(value)
+      && value.every(v => typeof v === 'string' && /^\S{1,32}$/u.test(v)
+        && !/[\p{Cc}\p{Cf}]/u.test(v) && !/^\/(ok|reject|cancel)$/i.test(v));
     if (!isPlainObject(p) || p.version !== 1
         || (p.groupScope !== 'allowlist' && p.groupScope !== 'all_internal' && p.groupScope !== 'disabled')
         || (p.dmScope !== 'owner_self_only' && p.dmScope !== 'allowlist' && p.dmScope !== 'all_internal_human'
           && p.dmScope !== 'inherit' && p.dmScope !== 'disabled')
-        || !chatIds(p.excludeChatIds) || (p.allowChatIds !== undefined && !chatIds(p.allowChatIds))
-        || !Array.isArray(p.triggerPrefixes) || !p.triggerPrefixes.every(v => typeof v === 'string' && /^\S{1,32}$/u.test(v))) {
+        || !chatIds(p.excludeChatIds) || !chatIds(p.allowChatIds) || !prefixes(p.triggerPrefixes)) {
       throw new Error('invalid_plugin_im_user_bridge_inbound_request');
     }
     effectivePolicy = { version: 1, groupScope: p.groupScope, dmScope: p.dmScope,
-      excludeChatIds: p.excludeChatIds, triggerPrefixes: p.triggerPrefixes,
-      ...(p.allowChatIds ? { allowChatIds: p.allowChatIds } : {}) };
+      excludeChatIds: p.excludeChatIds, allowChatIds: p.allowChatIds, triggerPrefixes: p.triggerPrefixes };
+    for (const key of ['groupTriggerPrefixes', 'dmTriggerPrefixes'] as const) {
+      if (!(key in p)) continue;
+      const value = p[key];
+      if (!prefixes(value)) throw new Error('invalid_plugin_im_user_bridge_inbound_request');
+      effectivePolicy[key] = value;
+    }
+    for (const key of ['groupRequirePrefix', 'dmRequirePrefix'] as const) {
+      if (!(key in p)) continue;
+      const value = p[key];
+      if (typeof value !== 'boolean') throw new Error('invalid_plugin_im_user_bridge_inbound_request');
+      effectivePolicy[key] = value;
+    }
   }
   return {
     platform: raw.platform,

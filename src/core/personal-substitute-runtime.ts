@@ -12,6 +12,8 @@ import {
   DEFAULT_OWNER_COMMAND_PREFIXES,
   effectivePersonalSubstituteSceneTriggerPrefixes,
   effectivePersonalSubstituteTriggerPrefixes,
+  hasFixedSelfChatSignature,
+  requiresPersonalSubstitutePrefix,
   tieredForScene,
   personalSubstituteScopeRejection,
   type PersonalSubstituteGlobalConfig,
@@ -201,7 +203,7 @@ export function matchUnifiedOwnerGroupQuestion(
       || config.enableGroup === false || (config.chatScope !== 'allowlist' && !usesAllInternalGroups(config))
       || personalSubstituteScopeRejection(config, 'group', chatId, [])
       || sender.senderType !== 'user' || !sender.openId || sender.openId !== boundOwner(mode.targets)) return;
-  const match = matchPersonalSubstitutePrefix(text.trimEnd(), config.triggerPrefixes);
+  const match = matchPersonalSubstitutePrefix(text.trimEnd(), effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group'));
   return match?.text ? match : undefined;
 }
 
@@ -266,7 +268,7 @@ export interface PersonalSubstituteGateInput {
   chatId: string;
   /** Authenticated open/provider/preferred aliases for the same bridge chat. */
   chatIds?: readonly string[];
-  bridge?: Pick<NonNullable<PersonalSubstituteTurnEvidence['bridge']>, 'external' | 'chatMode' | 'forwarded' | 'leadingMention' | 'selfMentionAfterPrefix' | 'ownerSelfChat' | 'p2pPeer' | 'nativeP2p'>;
+  bridge?: Pick<NonNullable<PersonalSubstituteTurnEvidence['bridge']>, 'external' | 'chatMode' | 'forwarded' | 'leadingMention' | 'selfMentionAfterPrefix' | 'ownerSelfChat' | 'p2pPeer' | 'nativeP2p' | 'unprefixedRequest'>;
   sender: PersonalSubstituteSenderIdentity;
   /** Routing text after leading Lark mentions have been removed. */
   text: string;
@@ -414,15 +416,37 @@ export function evaluatePersonalSubstituteGate(
   // while at least one trigger prefix is configured.
   const effectivePrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(config, input.chatType);
   const configuredPrefix = ownerPrefix ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
-  if ((selfChat || humanDm) && !configuredPrefix?.text) return denied('prefix_required');
-  if (input.chatType === 'group' && input.bridge && usesAllInternalGroups(config)) {
+  const prefixRequired = requiresPersonalSubstitutePrefix(config, input.chatType);
+  const platformPlugin = input.bridge && !input.bridge.nativeP2p && config.transport === 'platform'
+    && personalSubstituteInboundRoute(config, input.chatType) === 'plugin';
+  const bare = platformPlugin && !configuredPrefix && !ownerCommand;
+  if (input.bridge?.unprefixedRequest && !bare) return denied('prefix_required');
+  if (bare) {
+    // A sender exemption, duty window or legacy reader without a synchronized
+    // policy cannot grant this path. Recheck the live rule on queued turns.
+    if (!input.bridge?.unprefixedRequest || prefixRequired || config.allowExternal
+        || /^\/(ok|reject|cancel)(?:\s|$)/i.test(input.text.trim())) return denied('prefix_required');
+    if (input.bridge.external !== false || input.bridge.forwarded || input.hasAttachments) return denied('chat_not_allowed');
+    if (sender.senderType !== 'user' || !/^ou_[\w-]{1,125}$/.test(senderOpenId ?? '')
+        || !boundOwner(mode.targets) || ownerSender !== !!selfChat) return denied('sender_ignored');
+    if (input.chatType === 'p2p') {
+      if ((!peer && !selfChat) || input.text.trimStart().startsWith('@')) return denied('chat_not_allowed');
+      if (!selfChat && !tieredForScene(config, 'p2p') && config.readOnlyTools === false) return denied('disabled');
+      if (selfChat && (!hasFixedSelfChatSignature(config) || input.text.trimStart().startsWith('/')
+          || [config.pauseCommand, config.resumeCommand].includes(input.text.trim().toLowerCase()))) {
+        return denied('sender_ignored');
+      }
+    } else if (!input.targetMentioned || !input.bridge.leadingMention) return denied('mention_required');
+  }
+  if ((selfChat || humanDm) && !bare && !configuredPrefix?.text) return denied('prefix_required');
+  if (input.chatType === 'group' && input.bridge && (usesAllInternalGroups(config) || bare)) {
     // Unlisted groups require positive internal evidence and an authored
     // question even during duty hours or for otherwise trusted senders.
     if (input.bridge.external !== false || input.bridge.forwarded || input.hasAttachments
         || (input.bridge.chatMode !== 'group' && input.bridge.chatMode !== 'topic')) return denied('chat_not_allowed');
     if (sender.senderType !== 'user' || !senderOpenId || !boundOwner(mode.targets)) return denied('sender_ignored');
     if (!ownerSender && !config.tieredAccessEnabled && config.readOnlyTools === false) return denied('disabled');
-    if (!configuredPrefix?.text) return denied('prefix_required');
+    if (!bare && !configuredPrefix?.text) return denied('prefix_required');
     if (!input.targetMentioned && (!ownerPrefix || input.bridge.leadingMention)) return denied('mention_required');
   }
   const prefix = ownerCommand
@@ -433,7 +457,7 @@ export function evaluatePersonalSubstituteGate(
   const directOwnerQuestion = ownerPrefix && input.bridge?.external === false
     && (input.bridge.chatMode === 'group' || (input.bridge.chatMode === 'topic' && config.topicGroups !== false))
     && !input.bridge.forwarded && !input.bridge.leadingMention;
-  if (ownerSender && effectivePrefixes.length === 0 && !ownerCommand) {
+  if (ownerSender && effectivePrefixes.length === 0 && !ownerCommand && !bare) {
     return denied('sender_ignored', false, dutyActive);
   }
   if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned
@@ -444,9 +468,6 @@ export function evaluatePersonalSubstituteGate(
   const dutyPrefixBypass = input.chatType === 'group'
     ? dutyActive && config.dutyMode?.allowMentionWithoutPrefix === true && input.targetMentioned
     : dutyActive && config.dutyMode?.allowDmWithoutPrefix === true;
-  const prefixRequired = effectivePrefixes.length > 0 && (input.chatType === 'group'
-    ? config.groupRequirePrefix !== false
-    : config.dmRequirePrefix !== false);
   if (prefixRequired && !prefix && !trusted && !dutyPrefixBypass) {
     return denied('prefix_required', false, dutyActive);
   }
@@ -463,7 +484,7 @@ export function evaluatePersonalSubstituteGate(
   }
 
   const keywords = config.keywords ?? [];
-  const keywordText = input.keywordText ?? input.text;
+  const keywordText = platformPlugin && configuredPrefix ? configuredPrefix.text : input.keywordText ?? input.text;
   const keywordMatched = input.keywordMatched
     ?? keywords.some(keyword => keywordText.toLowerCase().includes(keyword.toLowerCase()));
   if (keywords.length > 0 && !keywordMatched) {

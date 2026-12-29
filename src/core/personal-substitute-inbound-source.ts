@@ -1,8 +1,9 @@
 import type { LarkCapabilitiesProbe } from '../platform/lark-capabilities-client.js';
 import {
-  effectivePersonalSubstituteTriggerPrefixes,
+  effectivePersonalSubstituteSceneTriggerPrefixes,
   personalSubstituteInboundTransport,
   personalSubstituteTransport,
+  requiresPersonalSubstitutePrefix,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 import type { ImUserBridgeGateway } from './plugins/im-user-bridge/gateway.js';
@@ -28,7 +29,8 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
     readonly id: string,
     private readonly gateway: ImUserBridgeGateway,
     private readonly enabledPluginIds: readonly string[],
-    private readonly effectivePolicy?: ImUserBridgeEffectivePolicy,
+    readonly effectivePolicy?: ImUserBridgeEffectivePolicy,
+    readonly hasSelfChat = false,
   ) {}
 
   static async select(gateway: ImUserBridgeGateway, enabled: readonly string[], config: PersonalSubstituteGlobalConfig, signal: AbortSignal) {
@@ -38,7 +40,7 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
       && entry.capabilities.includes('inbound') && (!requireSend || entry.capabilities.includes('send')));
     if (ready.length !== 1) return { count: ready.length };
     return { count: 1, source: new PluginInboundSource(ready[0].pluginId, gateway, enabled,
-      ready[0].policy ? pluginInboundPolicy(config) : undefined) };
+      ready[0].policy ? pluginInboundPolicy(config) : undefined, ready[0].policy?.hasSelfChat) };
   }
 
   async poll(request: ImUserBridgeInboundPollRequest, signal: AbortSignal) {
@@ -51,7 +53,8 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
 }
 
 type InboundPolicyConfig = Pick<PersonalSubstituteGlobalConfig,
-  'chatScope' | 'enableGroup' | 'enableDm' | 'dmScope' | 'chats' | 'excludedChats' | 'triggerPrefixes' | 'allowExternal'>;
+  'chatScope' | 'enableGroup' | 'enableDm' | 'dmScope' | 'chats' | 'excludedChats' | 'allowExternal'
+  | 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes' | 'groupRequirePrefix' | 'dmRequirePrefix'>;
 
 export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectivePolicy {
   const openIds = (ids: string[] = []) => ids.filter(id => /^oc_[\w-]{1,251}$/.test(id));
@@ -59,20 +62,28 @@ export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectiv
   const dmScope: ImUserBridgeEffectivePolicy['dmScope'] = config.enableDm === false ? 'disabled'
     : (!config.dmScope || config.dmScope === 'inherit') && groupScope === 'allowlist' ? 'allowlist'
       : config.dmScope ?? 'inherit';
-  // The shared list can only narrow both scenes when neither scene is open.
-  // Mixed scopes leave filtering to the host after the plugin polls, avoiding
-  // an empty/shared list accidentally dropping an all_internal DM or group.
-  const allowChatIds = groupScope === 'allowlist'
-    && dmScope !== 'all_internal_human' && dmScope !== 'disabled'
-    ? openIds(config.chats)
-    : [];
+  // Both v1 readers consult this list only for restricted scenes. Always
+  // include the array, even when the other scene is open or disabled.
+  const needsList = (config.enableGroup !== false && groupScope === 'allowlist')
+    || dmScope === 'allowlist' || dmScope === 'owner_self_only';
+  const group = effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group');
+  const dm = effectivePersonalSubstituteSceneTriggerPrefixes(config, 'p2p');
+  const split = config.groupTriggerPrefixes !== undefined || config.dmTriggerPrefixes !== undefined;
   return {
     version: 1,
     groupScope: config.enableGroup === false ? 'disabled' : groupScope,
     dmScope,
     excludeChatIds: openIds(config.excludedChats),
-    triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(config),
-    ...(allowChatIds.length ? { allowChatIds } : {}),
+    allowChatIds: needsList ? openIds(config.chats) : [],
+    // Older readers intersect their local list with this union. Send both
+    // overrides together so the other scene never inherits the union.
+    triggerPrefixes: [...new Set([
+      ...(config.enableGroup === false ? [] : group),
+      ...(dmScope === 'disabled' ? [] : dm),
+    ])],
+    ...(split ? { groupTriggerPrefixes: group, dmTriggerPrefixes: dm } : {}),
+    groupRequirePrefix: requiresPersonalSubstitutePrefix(config, 'group'),
+    dmRequirePrefix: requiresPersonalSubstitutePrefix(config, 'p2p'),
   };
 }
 

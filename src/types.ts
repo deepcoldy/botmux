@@ -317,6 +317,8 @@ export interface SubstituteOwnerTurnPolicy {
       replyTarget?: FrozenSessionReplyTarget;
       /** Only directly authored, authenticated questions with a configured prefix. */
       prefixedRequest?: true;
+      /** Authenticated plugin request explicitly permitted without a prefix. */
+      unprefixedRequest?: true;
       /** Exact bridge that authenticated a status-eligible original question. */
       reactionPluginId?: string;
     };
@@ -2302,6 +2304,7 @@ export interface PersonalSubstituteTurnEvidence {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
     prefixedRequest?: true;
+    unprefixedRequest?: true;
     selfMentionAfterPrefix?: string;
     reactionPluginId?: string;
     ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];

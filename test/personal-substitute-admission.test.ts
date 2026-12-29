@@ -11,7 +11,7 @@ import {
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
-import { planPersonalReply, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
+import { personalFinalFormat, planPersonalReplyForAdmission, samePersonalTarget } from '../src/core/personal-substitute-reply-plan.js';
 import { tieredForScene, type PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
 import { personalSubstituteInboundRoute } from '../src/core/personal-substitute-inbound-source.js';
@@ -62,7 +62,7 @@ async function admit(
   const gate = vi.fn(evaluatePersonalSubstituteGate);
   const scope: Record<string, unknown> = {
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
-    tieredForScene, planPersonalReply, samePersonalTarget,
+    tieredForScene, planPersonalReplyForAdmission, samePersonalTarget,
     personalSubstituteTargetIsCurrent,
     personalSubstituteInboundRoute,
     isPersonalSubstituteOwnerSender,
@@ -313,6 +313,32 @@ describe('personal substitute admission source freeze', () => {
       expect(changed.rejection).toBeDefined();
       expect(changed.trigger.replyAsOwner).not.toBe(true);
     }
+  });
+
+  it('freezes an authorized bare topic reply only while its live scene and plugin evidence still match', async () => {
+    const settings: Partial<PersonalSubstituteGlobalConfig> = { transport: 'platform', inboundTransport: 'plugin',
+      chatScope: 'all', tieredAccessEnabled: true, groupTriggerPrefixes: [] };
+    const current = mode(true, settings);
+    const trigger = personalTrigger();
+    trigger.ownerPolicy = { personal: true, transport: 'platform', replyFormat: 'card' };
+    const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
+    Object.assign(trigger.personalEvidence!, { gateText: 'answer', keywordText: 'answer', bridge: {
+      external: false, chatMode: 'topic', leadingMention: true, unprefixedRequest: true,
+      reactionPluginId: 'reader', providerChatId: 'oc_chat', providerMessageId: 'om_source',
+      rootMessageId: 'om_root', replyPlan: { target, anchor: 'om_root', scope: 'thread' },
+    } });
+    expect((await admit(structuredClone(trigger), current)).rejection).toBe('personal_inbound_changed');
+    let reads = 0;
+    const opts = { personalBridgeInbound: true as const };
+    const changed = await admit(structuredClone(trigger), () => ++reads === 1 ? current
+      : mode(true, { ...settings, groupTriggerPrefixes: ['query'] }), opts);
+    expect(changed.rejection).toBe('personal_gate_prefix_required');
+    const accepted = await admit(trigger, current, opts);
+    expect(accepted.rejection).toBeUndefined();
+    expect(accepted.trigger.ownerPolicy?.personalBridge?.source).toMatchObject({
+      unprefixedRequest: true, reactionPluginId: 'reader', replyTarget: target,
+    });
+    expect(personalFinalFormat(accepted.trigger.ownerPolicy)).toBe('card');
   });
 
   it('uses bridge trust without a Bot chat lookup and freezes provider/open aliases', async () => {

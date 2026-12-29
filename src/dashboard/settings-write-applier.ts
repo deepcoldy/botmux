@@ -427,6 +427,8 @@ export type ApplySettingsWriteError =
   | 'invalid_personalSubstitute_progressReminderSec'
   | 'invalid_personalSubstitute_replyFormat'
   | 'personalSubstitute_self_chat_required'
+  | 'personalSubstitute_self_chat_signature_required'
+  | 'personalSubstitute_unprefixed_internal_required'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
   | 'invalid_codexNotifier_notifyWhen'

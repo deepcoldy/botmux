@@ -273,7 +273,7 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
 import { larkThreadReply, larkTopicReply, type LarkTopicReply } from './thread-placement.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
-import { effectivePersonalSubstituteSceneTriggerPrefixes, personalSubstituteNativeP2pOwner } from '../../core/personal-substitute-config.js';
+import { effectivePersonalSubstituteSceneTriggerPrefixes, personalSubstituteNativeP2pOwner, requiresPersonalSubstitutePrefix } from '../../core/personal-substitute-config.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
@@ -10329,9 +10329,11 @@ export function createLarkEventDispatcherRuntime(
           const ownerQuestion = matchUnifiedOwnerGroupQuestion(mode, chatId, {
             senderType: sender.sender_type, openId: sender.sender_id?.open_id,
           }, extractMessageTextForRouting(message) ?? '');
-          const owner = usesAllInternalGroups(personal) && mode && boundOwner(mode.targets);
+          const owner = (usesAllInternalGroups(personal) || (personal.chatScope === 'allowlist'
+            && personalSubstituteInboundRoute(personal, 'group') === 'plugin')) && mode && boundOwner(mode.targets);
           const mentionedQuestion = owner && resolveSubstituteMention(mode, message)?.observedMention?.openId === owner
-            && matchPersonalSubstitutePrefix(personalGateText(message), personal.triggerPrefixes)?.text;
+            && (!requiresPersonalSubstitutePrefix(personal, 'group')
+              || matchPersonalSubstitutePrefix(personalGateText(message), effectivePersonalSubstituteSceneTriggerPrefixes(personal, 'group'))?.text);
           if ((ownerQuestion || mentionedQuestion) && !messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId)) return;
         }
       }

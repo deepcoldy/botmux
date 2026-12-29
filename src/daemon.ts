@@ -5629,7 +5629,9 @@ async function prepareSubstituteModeAdmission(
       const evidence = trigger.personalEvidence;
       const source = evidence.bridge;
       const nativeP2p = source?.nativeP2p === true;
-      if ((source?.ownerSelfChat || source?.p2pPeer) && personalBridgeInbound !== true) return 'personal_inbound_changed';
+      if ((source?.ownerSelfChat || source?.p2pPeer || source?.unprefixedRequest) && personalBridgeInbound !== true) {
+        return 'personal_inbound_changed';
+      }
       if (source?.replyPlan) {
         const plan = planPersonalReplyForAdmission(mode.personalSubstitute, { ...source, chatId, chatType: evidence.chatType,
           messageId: evidence.messageId, ownerSelfChat: !!source.ownerSelfChat },
@@ -5744,7 +5746,8 @@ async function prepareSubstituteModeAdmission(
           && mode.personalSubstitute.nativeP2pReactionReceipts !== false
         ? { privateBotReactionEmoji: mode.personalSubstitute.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI }
         : {}),
-      ...(personalBridgeInbound && trigger.personalEvidence?.bridge?.prefixedRequest && trigger.ownerPolicy?.replyFormat
+      ...(personalBridgeInbound && (trigger.personalEvidence?.bridge?.prefixedRequest
+        || trigger.personalEvidence?.bridge?.unprefixedRequest) && trigger.ownerPolicy?.replyFormat
         ? { replyFormat: trigger.ownerPolicy.replyFormat } : {}),
       personalOwner: {
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
@@ -5762,6 +5765,7 @@ async function prepareSubstituteModeAdmission(
             chatType: trigger.personalEvidence.chatType,
             messageId: trigger.personalEvidence.messageId,
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.prefixedRequest ? { prefixedRequest: true as const } : {}),
+            ...(personalBridgeInbound && trigger.personalEvidence.bridge.unprefixedRequest ? { unprefixedRequest: true as const } : {}),
             ...(personalBridgeInbound && trigger.personalEvidence.bridge.reactionPluginId
               ? { reactionPluginId: trigger.personalEvidence.bridge.reactionPluginId } : {}),
             rootMessageId: trigger.personalEvidence.bridge.rootMessageId,
