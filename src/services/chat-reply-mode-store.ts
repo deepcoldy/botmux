@@ -29,7 +29,7 @@
  * or another group stays flat.
  */
 import { rmwBotEntry } from './config-store.js';
-import { getBot, type ChatReplyMode, type GroupMentionMode } from '../bot-registry.js';
+import { getBot, type BotConfig, type ChatReplyMode, type GroupMentionMode } from '../bot-registry.js';
 import { dashboardEventBus } from '../core/dashboard-events.js';
 import { logger } from '../utils/logger.js';
 import { signedChatMentionDefault } from './signed-chat-defaults.js';
@@ -79,6 +79,23 @@ export interface ChatReplyModeState {
   inherited: boolean;
 }
 
+/** Project reply mode from a request-scoped Bot snapshot without another registry lookup. */
+export function getChatReplyModeStateFromConfig(
+  config: Pick<BotConfig, 'regularGroupReplyMode' | 'chatReplyModes'> | undefined,
+  chatId: string,
+): ChatReplyModeState {
+  let defaultMode: ChatReplyMode = 'chat-topic';
+  try { defaultMode = config?.regularGroupReplyMode ?? 'chat-topic'; } catch { /* safe display default */ }
+  let override: ChatReplyMode | undefined;
+  try { override = config?.chatReplyModes?.[chatId]; } catch { /* same degradation as getChatReplyModeState */ }
+  return {
+    override: override ?? null,
+    default: defaultMode,
+    effective: override ?? defaultMode,
+    inherited: override === undefined,
+  };
+}
+
 /** 读出 (bot × chat) 的完整回复模式策略，包括生效值来自哪里。 */
 export function getChatReplyModeState(larkAppId: string, chatId: string): ChatReplyModeState {
   const defaultMode = regularGroupDefaultMode(larkAppId);
@@ -107,17 +124,34 @@ export type GroupMentionModeConfig = {
 
 /** `signedDefault`: whether the chat's signed default verified as 'ambient' for this bot. */
 function resolveGroupMentionModeForConfig(
-  cfg: GroupMentionModeConfig,
+  cfg: GroupMentionModeConfig | undefined,
   chatId: string | undefined,
   signedDefault: () => boolean,
 ): GroupMentionMode {
-  const perChat = chatId ? cfg.chatMentionModes?.[chatId] : undefined;
+  const perChat = chatId ? cfg?.chatMentionModes?.[chatId] : undefined;
   if (perChat === 'always' || perChat === 'topic' || perChat === 'never' || perChat === 'ambient') {
     return perChat;
   }
-  if (cfg.signedChatDefaults === true && signedDefault()) return 'ambient';
-  const m = cfg.regularGroupMentionMode;
+  if (cfg?.signedChatDefaults === true && signedDefault()) return 'ambient';
+  const m = cfg?.regularGroupMentionMode;
   return m === 'topic' || m === 'never' || m === 'ambient' ? m : 'always';
+}
+
+/** Resolve from a request-scoped Bot snapshot while retaining the signed-chat cache check. */
+export function resolveGroupMentionModeFromConfig(
+  larkAppId: string,
+  config: GroupMentionModeConfig | undefined,
+  chatId?: string,
+): GroupMentionMode {
+  try {
+    return resolveGroupMentionModeForConfig(
+      config,
+      chatId,
+      () => !!signedChatMentionDefault(larkAppId, chatId),
+    );
+  } catch {
+    return 'always';
+  }
 }
 
 /**
