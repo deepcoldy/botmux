@@ -818,4 +818,109 @@ describe('Antigravity steward Decision Board turn serialization and failure-card
     expect(ds.session.lastFailureCard?.turnId).toBe('om_real_user_turn');
     expect(ds.session.deliveredFailureCardTurnIds?.includes('om_real_user_turn')).toBe(true);
   });
+
+  it('shouldStopPendingBatch cuts Antigravity PTY batches at board:* boundaries only', () => {
+    const boardId = `board:${APP_AGY_LEGACY}:hint-1-0`;
+    const agy = { cliId: 'antigravity' as const, runnerFramedInput: false };
+    const board = { turnId: boardId } as PendingCliInput;
+    const human = { turnId: 'om_after_board' } as PendingCliInput;
+    expect(shouldStopPendingBatch(board, human, true, agy)).toBe(true);
+    expect(shouldStopPendingBatch(human, board, true, agy)).toBe(true);
+    // Same turn id is a retry/steer of one logical turn, not a cross-origin batch.
+    expect(shouldStopPendingBatch(board, board, true, agy)).toBe(false);
+    // Ordinary same-principal human messages keep back-to-back writes.
+    expect(shouldStopPendingBatch(human, { turnId: 'om_after_human' } as PendingCliInput, true, agy)).toBe(false);
+    // ACP framed runner and non-Antigravity CLIs keep the prior batching policy.
+    expect(shouldStopPendingBatch(board, human, true, { cliId: 'antigravity', runnerFramedInput: true })).toBe(false);
+    expect(shouldStopPendingBatch(board, human, true, { cliId: 'claude-code', runnerFramedInput: false })).toBe(false);
+  });
+
+  it('holds the board/om head at an idle composer while Antigravity background tasks are live', async () => {
+    const boardId = `board:${APP_AGY_LEGACY}:hint-8-0`;
+    const humanId = 'om_human_during_background';
+
+    const boardBehindUser = createWorkerQueueHarness({
+      cliId: 'antigravity',
+      activeTurnId: 'om_user_active',
+      isPromptReady: true,
+    });
+    boardBehindUser.scope.antigravityPendingTasks = true;
+    boardBehindUser.scope.pendingMessages.push({ turnId: boardId, content: 'board-during-background' });
+    await boardBehindUser.scope.flushPending();
+    expect(boardBehindUser.writtenTurns).toEqual([]);
+    expect(boardBehindUser.scope.pendingMessages.map((m: PendingCliInput) => m.turnId)).toEqual([boardId]);
+
+    const humanBehindBoard = createWorkerQueueHarness({
+      cliId: 'antigravity',
+      activeTurnId: boardId,
+      isPromptReady: true,
+    });
+    humanBehindBoard.scope.antigravityPendingTasks = true;
+    humanBehindBoard.scope.pendingMessages.push({
+      turnId: humanId,
+      content: 'human-during-board-background',
+      trustedCaller: humanBehindBoard.caller,
+    });
+    await humanBehindBoard.scope.flushPending();
+    expect(humanBehindBoard.writtenTurns).toEqual([]);
+    expect(humanBehindBoard.scope.pendingMessages.map((m: PendingCliInput) => m.turnId)).toEqual([humanId]);
+  });
+
+  it('releases active authority when a non-durable bridge mark is dropped after submit failure', () => {
+    const boardId = `board:${APP_AGY_LEGACY}:hint-9-0`;
+    const harness = createWorkerQueueHarness({ cliId: 'antigravity', activeTurnId: boardId });
+    const { scope, authority } = harness;
+    const dropPending = vi.fn(() => ({ turnId: boardId, contentFingerprint: 'fingerprint' }));
+    Object.assign(scope, {
+      bridgeQueue: {
+        dropPendingTurn: dropPending,
+        quarantineUnconfirmedPendingTurn: vi.fn(() => undefined),
+      },
+      dropStructuredPendingTurn: vi.fn(() => null),
+      bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
+      journalBridgeTurnClear: vi.fn(),
+      emitReadyCodexTurns: vi.fn(),
+      log: vi.fn(),
+      send: vi.fn(),
+    });
+    const dropFailedBridgeMark = loadWorkerFunction<(turnId?: string, attempt?: number) => void>(
+      'dropFailedBridgeMark',
+      scope,
+    );
+    dropFailedBridgeMark(boardId);
+    expect(scope.releaseActiveTurnAuthority).toHaveBeenCalledWith(
+      'submit_failed_bridge_mark_dropped',
+      { turnId: boardId, dispatchAttempt: undefined },
+    );
+    expect(authority.snapshot()).toBeUndefined();
+    expect(scope.retiredTurnIds.has(boardId)).toBe(true);
+
+    // A different-attempt queued successor keeps the turn id unretired.
+    const other = createWorkerQueueHarness({ cliId: 'antigravity', activeTurnId: 'om_other_active' });
+    const otherBoardId = `board:${APP_AGY_LEGACY}:hint-9-1`;
+    Object.assign(other.scope, {
+      bridgeQueue: {
+        dropPendingTurn: vi.fn(() => ({ turnId: otherBoardId })),
+        quarantineUnconfirmedPendingTurn: vi.fn(() => undefined),
+      },
+      dropStructuredPendingTurn: vi.fn(() => null),
+      bridgeFingerprintScanLastMs: new Map(),
+      bridgeFingerprintLastFullScanMs: new Map(),
+      bridgeFingerprintLastAbstain: new Map(),
+      journalBridgeTurnClear: vi.fn(),
+      emitReadyCodexTurns: vi.fn(),
+      log: vi.fn(),
+      send: vi.fn(),
+      queuedTypeAheadTurns: [{ turnId: otherBoardId, dispatchAttempt: 3 }],
+    });
+    const otherDrop = loadWorkerFunction<(turnId?: string, attempt?: number) => void>(
+      'dropFailedBridgeMark',
+      other.scope,
+    );
+    otherDrop(otherBoardId);
+    expect(other.authority.snapshot()?.turnId).toBe('om_other_active');
+    expect(other.scope.retiredTurnIds.has(otherBoardId)).toBe(false);
+  });
 });
