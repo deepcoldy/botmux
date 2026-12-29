@@ -145,7 +145,7 @@ import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons }
 import { messageMentionsBot, type MessageResource } from '../im/lark/message-parser.js';
 import { getIdentity, type ResolvedSender } from '../im/lark/identity-cache.js';
 import { capabilityOn } from '../services/trigger-user-auth.js';
-import { isSerialGroupInput } from './trusted-session-controller.js';
+import { isOtherSenderSerialGroupInput, isSerialGroupInput } from './trusted-session-controller.js';
 import {
   activeSessionKey,
   sessionKey,
@@ -2020,8 +2020,12 @@ export function turnSpeakersForPrompt(
       || !(capabilityOn(policy, 'lark-user') || capabilityOn(policy, 'bytecloud'))) return undefined;
     ds = findActiveBySessionId(sessionId);
     if (!ds || identityStorageModelForDaemonSession(ds) !== 'proven') return undefined;
-    // A serial group queues each message as its own turn: nobody merges into someone else's turn.
-    if (isSerialGroupInput(ds, { requestLarkAppId: larkAppId, senderType: 'user' })) return undefined;
+    // Neither serial mode creates a new multi-person turn: the all-group lane
+    // separates every message, and the other-sender lane only merges follow-ups
+    // from the same person. Never carry another sender's credential guidance
+    // into an input that will run as its own turn.
+    if (isSerialGroupInput(ds, { requestLarkAppId: larkAppId, senderType: 'user' })
+      || isOtherSenderSerialGroupInput(ds, { requestLarkAppId: larkAppId, senderType: 'user' })) return undefined;
   } catch { return undefined; }
   const openIds = (ds.managedTurnOrigin?.speakers ?? []).map(s => s.openId);
   if (sender?.type === 'user' && sender.openId) openIds.push(sender.openId);

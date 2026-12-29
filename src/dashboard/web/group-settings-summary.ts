@@ -123,7 +123,7 @@ export function summarizeBotSettings(
     chatPolicy,
     oncall,
     model,
-    serialInput: member.serialInput ? on(tr('groups.summary.on')) : off(tr('groups.summary.off')),
+    serialInput: member.serialInput ? on(tr(member.serialInput === 'others' ? 'groups.summary.serialOthers' : 'groups.summary.on')) : off(tr('groups.summary.off')),
     idleClose,
     cardMode,
     pin,

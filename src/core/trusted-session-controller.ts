@@ -1,7 +1,9 @@
 import { codexAppAdmissionPolicy, computeCodexAppSteerable, codexAppSteerFields } from '../utils/codex-app-steerable.js';
+import { sameTrustedPrincipal } from './active-turn-authority.js';
 import type { SubstituteTrigger, TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { getBot } from '../bot-registry.js';
+import type { GroupSerialInput } from './group-serial-input.js';
 import { readGlobalConfig } from '../global-config.js';
 import { resolveBotToBotSerialInput } from './bot-to-bot-serial-input.js';
 import { isCodexAppCliId } from '../adapters/cli/types.js';
@@ -10,10 +12,65 @@ import { isRemoteRunnerSessionCli } from './remote-runner-passthrough.js';
 /** The inbound talk gate has already authenticated this caller. Configured
  * groups accept their input as a later turn, regardless of how the session began. */
 export function isSerialGroupInput(ds: DaemonSession, caller?: TrustedCaller): boolean {
+  return groupSerialInputFor(ds, caller) === true;
+}
+
+/** The group queues only messages from someone other than the running turn's
+ * sender. The daemon cannot see who owns the turn at the moment of delivery, so
+ * it only marks the message; the worker compares principals. A foreign bot that
+ * opened with `@steer` keeps its explicit lane. */
+export function isOtherSenderSerialGroupInput(
+  ds: DaemonSession,
+  caller?: TrustedCaller,
+  input: { foreignBotSender?: true; botSteerRequested?: true } = {},
+): boolean {
+  if (input.foreignBotSender && input.botSteerRequested) return false;
+  return groupSerialInputFor(ds, caller) === 'others';
+}
+
+/** The daemon-side marker is only for ordinary deliveries that the existing
+ * serial queues do not already own. */
+export function shouldMarkQueueIfOtherSender(
+  ds: DaemonSession,
+  caller?: TrustedCaller,
+  input: {
+    foreignBotSender?: true;
+    botSteerRequested?: true;
+    dispatchAttempt?: number;
+    explicitSerialInput?: boolean;
+    activeTurnQueue?: boolean;
+  } = {},
+): boolean {
+  return input.dispatchAttempt === undefined
+    && input.explicitSerialInput !== true
+    && input.activeTurnQueue !== true
+    && isOtherSenderSerialGroupInput(ds, caller, input);
+}
+
+function groupSerialInputFor(ds: DaemonSession, caller?: TrustedCaller): GroupSerialInput {
   if (!caller || caller.requestLarkAppId !== ds.larkAppId
     || caller.source === 'schedule_creator' || ds.adoptedFrom
     || ds.chatType !== 'group') return false;
-  return getBot(ds.larkAppId).config.groupSerialInput?.[ds.chatId] === true;
+  return getBot(ds.larkAppId).config.groupSerialInput?.[ds.chatId] ?? false;
+}
+
+export function isCrossPrincipalSerialGroupInput(
+  ds: DaemonSession,
+  caller?: TrustedCaller,
+  input: { foreignBotSender?: true; botSteerRequested?: true } = {},
+): boolean {
+  return isSerialGroupInput(ds, caller) || isOtherSenderSerialGroupInput(ds, caller, input);
+}
+
+export function shouldDivertCrossPrincipalInput(input: {
+  enabled: boolean;
+  active?: { caller: TrustedCaller; controller?: TrustedCaller };
+  caller?: TrustedCaller;
+  serialGroupInput: boolean;
+}): boolean {
+  return input.enabled && !!input.active && !input.serialGroupInput && !!input.caller
+    && !sameTrustedPrincipal(input.active.caller, input.caller)
+    && !sameTrustedPrincipal(input.active.controller, input.caller);
 }
 
 export function codexAppFollowUpModeState(ds: DaemonSession, effectiveCliId?: string):
