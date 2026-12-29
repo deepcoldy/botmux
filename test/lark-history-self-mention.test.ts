@@ -1186,4 +1186,16 @@ describe('Feishu history read-back preserves mentions of the reading bot', () =>
     } as any).parsed;
     expect(liveCard.content).toBe('和 和');
   });
+
+  it('does not render a duplicate-key named mention twice via positional fallback', () => {
+    const dupKey = '@Botmux开发者(Claude)';
+    const mentions = [
+      { key: dupKey, id: 'ou_unknown', id_type: 'open_id' },
+      { key: dupKey, id: BOT_OPEN_ID, id_type: 'open_id', name: 'Alice' },
+    ];
+    // The source key renders the named entry; consuming the first (nameless)
+    // slot must not leave the named entry for tag fallback and duplicate @Alice.
+    expect(resolveMentions(`${dupKey} <at id="ou_cross_x"></at>`, mentions as any))
+      .toBe('@Alice');
+  });
 });

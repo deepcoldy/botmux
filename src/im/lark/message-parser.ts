@@ -1408,12 +1408,17 @@ export function resolveMentions(
       // the slot regardless of whether its name could be resolved.
       const consumedSourceKeys: Array<{ index: number; slotIndex: number }> = [];
       for (const keyMatch of source.matchAll(keys)) {
-        const slot = slotByKey.get(keyMatch[0]);
-        if (slot) {
-          consumed.add(slot);
+        const key = keyMatch[0];
+        // Consume the entry rendering actually used (the first named entry) so
+        // a duplicate key with a nameless first slot cannot leave the named
+        // entry for positional fallback and render the mention twice. Fall back
+        // to the raw slot for nameless-only keys.
+        const consumedSlot = byKey.get(key) ?? slotByKey.get(key);
+        if (consumedSlot) {
+          consumed.add(consumedSlot);
           consumedSourceKeys.push({
             index: keyMatch.index ?? 0,
-            slotIndex: positionalSlots.indexOf(slot),
+            slotIndex: positionalSlots.indexOf(consumedSlot),
           });
         }
       }
