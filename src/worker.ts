@@ -50886,12 +50886,19 @@ function startScreenUpdates(): void {
       }
     })();
   };
+  let lastSampleBinding: RuntimeEventBinding | undefined;
   screenUpdateTimer = setInterval(() => {
     // This worker-wide timer starts before spawn; pin each sample, not the timer,
     // to the runtime it observes so delayed frames retain their original fence.
     const scope = workerSessionEventScope;
     const binding = scope?.currentBinding();
     if (scope && !binding) return;
+    // A rebind can fence out the last frame while the daemon flushes it.
+    // Publish the new binding's first observation even on a quiet screen.
+    if (binding !== lastSampleBinding) {
+      lastSampleBinding = binding;
+      lastSentStatus = undefined;
+    }
     if (scope && binding) scope.run(binding, sample);
     else sample();
   }, SCREEN_UPDATE_INTERVAL_MS);
