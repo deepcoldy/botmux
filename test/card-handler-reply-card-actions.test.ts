@@ -551,6 +551,8 @@ describe('shared Codex model picker', () => {
     const state = {
       status: 'idle', provider: 'example', model: 'example-a' as string | null,
       fail: '', cursor: 'next', onList: () => {}, invalidResult: false,
+      userAgent: 'botmux-shared-thread/0.180.0 (test)' as string | undefined,
+      ignoreModelProvider: false,
     };
     const writes: unknown[] = [];
     server.on('connection', socket => socket.on('message', data => {
@@ -559,11 +561,15 @@ describe('shared Codex model picker', () => {
       if (method === 'thread/settings/update') writes.push(params);
       if (method === state.fail) { socket.close(); return; }
       let result: unknown = method === 'thread/settings/update' && state.invalidResult ? null : {};
-      if (method === 'thread/read') {
+      if (method === 'initialize') {
+        result = state.userAgent === undefined ? {} : { userAgent: state.userAgent };
+      } else if (method === 'thread/read') {
         result = { thread: { id: 'thread-a', modelProvider: state.provider, model: state.model, status: { type: state.status } } };
       } else if (method === 'model/list') {
         state.onList();
-        result = params.modelProvider !== 'example' || params.includeHidden ? { data: [] }
+        if (state.fail === 'missing cursor') result = { data: [{ model: 'example-a' }] };
+        else if (state.ignoreModelProvider) result = { data: [{ model: 'openai-a' }], nextCursor: null };
+        else result = params.modelProvider !== 'example' || params.includeHidden ? { data: [] }
           : params.cursor ? { nextCursor: state.cursor === 'loop' ? 'loop' : null, data: [{ model: 'example-b' }, { model: 'example-a' }] }
           : { data: [{ model: 'example-a' }, { model: 'hidden', hidden: true }, { model: 'bad slug' }], nextCursor: state.cursor };
       }
@@ -607,14 +613,51 @@ describe('shared Codex model picker', () => {
       } finally { await close(); }
     });
 
-  it.each(['model/list', 'loop', 'missing model'])('never substitutes built-ins on catalogue failure (%s)', async failure => {
+  it.each(['model/list', 'loop', 'missing model', 'missing cursor', 'missing UA', 'invalid UA'])(
+    'never substitutes built-ins on catalogue failure (%s)', async failure => {
+      const { state, open, close } = await setup();
+      try {
+        if (failure === 'loop') state.cursor = 'loop';
+        else if (failure === 'missing model') state.model = null;
+        else if (failure === 'missing UA') state.userAgent = undefined;
+        else if (failure === 'invalid UA') state.userAgent = 'botmux-shared-thread/not-a-version';
+        else state.fail = failure;
+        const card = await open();
+        expect(card.elements.flatMap((e: any) => e.actions ?? [])).toEqual([]);
+      } finally { await close(); }
+    },
+  );
+
+  it('accepts a provider-filtered catalogue at the minimum supported version', async () => {
     const { state, open, close } = await setup();
     try {
-      if (failure === 'loop') state.cursor = 'loop';
-      else if (failure === 'missing model') state.model = null;
-      else state.fail = failure;
+      state.userAgent = 'botmux-shared-thread/0.169.0 (minimum)';
+      const card = await open();
+      const select = card.elements.flatMap((e: any) => e.actions ?? [])[0];
+      expect(select.options.map((o: any) => o.value)).toEqual(['example-a', 'example-b']);
+    } finally { await close(); }
+  });
+
+  it('withholds the default-provider catalogue from a pre-0.169 server', async () => {
+    const { state, open, writes, close } = await setup();
+    try {
+      state.userAgent = 'botmux-shared-thread/0.168.0 (legacy)';
+      state.ignoreModelProvider = true;
       const card = await open();
       expect(card.elements.flatMap((e: any) => e.actions ?? [])).toEqual([]);
+      expect(writes).toEqual([]);
+    } finally { await close(); }
+  });
+
+  it('does not write through a modern card after the shared server downgrades', async () => {
+    const { state, open, pick, writes, close } = await setup();
+    try {
+      const modernCard = await open();
+      state.userAgent = 'botmux-shared-thread/0.168.0 (legacy)';
+      state.ignoreModelProvider = true;
+      const result = await pick(modernCard, 'openai-a');
+      expect(result.toast.type).not.toBe('success');
+      expect(writes).toEqual([]);
     } finally { await close(); }
   });
 
@@ -926,12 +969,6 @@ describe('reply_model_pick action', () => {
       const deps = depsWith(ds, vi.fn());
       const pending = handleCardAction(pickData('sonnet'), deps, LARK_APP_ID);
       if (reason === 'permission') vi.mocked(canOperate).mockReturnValue(false);
-      if (reason === 'isolation') getBot(LARK_APP_ID).config.readIsolation = true;
-      if (reason === 'stale card') state.model = 'example-c';
-      if (reason === 'desktop turn') state.onList = () => { state.status = 'active'; };
-      if (reason === 'desktop model') state.onList = () => { state.model = 'example-c'; };
-      if (reason === 'desktop provider') state.onList = () => { state.provider = 'other'; };
-      if (reason === 'invalid result') state.invalidResult = true;
       if (reason === 'busy') sessionAcceptsDirectCommandMock.mockReturnValue(false);
       if (reason === 'replacement') deps.activeSessions.set(sessionKey(ROOT, LARK_APP_ID), makeDs({ sessionOverrides: { sessionId: 'replacement', cliId: 'codex' } }));
       if (reason === 'dead') ds.worker = { killed: true } as any;

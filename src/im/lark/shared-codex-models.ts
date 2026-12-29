@@ -25,6 +25,18 @@ interface Catalogue {
   isCurrent: () => boolean;
 }
 
+// Codex 0.169 added provider-specific model/list. Older servers silently ignore
+// the unknown parameter and return the app-server default provider's catalogue.
+function supportsProviderFilteredCatalogue(userAgent: unknown): boolean {
+  if (typeof userAgent !== 'string') return false;
+  const [first = ''] = userAgent.trim().split(/\s+/, 1);
+  const match = /^[^/\s]+\/(\d+)\.(\d+)\.(\d+)$/.exec(first);
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 0 || (major === 0 && minor >= 169);
+}
+
 async function listModels(client: SharedThreadClient, modelProvider: string) {
   const models = new Set<string>();
   const cursors = new Set<string>();
@@ -37,7 +49,7 @@ async function listModels(client: SharedThreadClient, modelProvider: string) {
         models.add(item.model);
       }
     }
-    if (result.nextCursor == null) return [...models];
+    if (result.nextCursor === null) return [...models];
     cursor = result.nextCursor;
     if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) break;
     cursors.add(cursor);
@@ -65,7 +77,8 @@ async function withCatalogue<T>(
     client = new SharedThreadClient(endpoint);
     // Bound the entire callback, including handshakes and paginated responses.
     timer = setTimeout(() => client?.close(), 1800);
-    await client.initialize();
+    const initialized = await client.initialize();
+    if (!supportsProviderFilteredCatalogue(initialized?.userAgent)) return;
     const { thread } = await client.request('thread/read', { threadId, includeTurns: false });
     if (thread?.id !== threadId || typeof thread.modelProvider !== 'string' || !thread.modelProvider) return;
     const current = thread.model;
