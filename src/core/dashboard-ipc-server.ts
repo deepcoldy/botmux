@@ -935,7 +935,9 @@ import { projectRememberedSessionUsage } from './dashboard-usage-patch.js';
 import { attachSessionTaskStatus, includesSessionTaskStatus } from '../dashboard/session-task-status-include.js';
 import { resolveCleanupHours } from '../dashboard/auto-cleanup.js';
 import { isDormantCleanupCandidate, isIdleCleanupCandidate } from '../dashboard/session-cleanup.js';
-import { isCostDisplayMode } from '../services/model-pricing.js';
+import { normalizeReplyFooterCost } from '../services/reply-turn-cost.js';
+import { applyModelPriceEdit, parseModelPriceEdit } from '../services/model-price-edit.js';
+import { isCostDisplayMode, normalizePricingOverrides } from '../services/model-pricing.js';
 import { getBotBrand, getBot, getBotClient, getBotUploadClient, getBotOpenId, getOwnerOpenId, getLoadedConfigProvenance, loadBotConfigs, loadBotConfigsCached, createDetachedLarkClient, findOncallChat, listOncallChats, effectiveDefaultWorkingDir, readBotSkillPolicy, getBotTuiSlashAllow, reloadBotOpenApiBaseUrl, updateBotNativeSubagentRuntime, MAX_TURN_TIMEOUT_MS, normalizeDshProfile, LarkTransportDisabledError, type BotConfig, type NativeSubagentRuntimeConfigState, type UsageDisplayMode, type CostDisplayMode, type MessageListenerConfig } from '../bot-registry.js';
 import {
   HOSTED_LARK_CARD_EVENT_TYPE,
@@ -3818,7 +3820,9 @@ ipcRoute('GET', '/api/sessions/:sessionId/reply-render-snapshot', (req, res, par
   if (dispatchAttempt !== undefined && (!Number.isSafeInteger(dispatchAttempt) || dispatchAttempt < 1)) {
     return jsonRes(res, 400, { error: 'invalid_dispatch_attempt' });
   }
-  jsonRes(res, 200, { snapshot: getDaemonReplyCardRenderSnapshot(ds, { turnId, dispatchAttempt }) });
+  jsonRes(res, 200, { snapshot: getDaemonReplyCardRenderSnapshot(ds, {
+    turnId, dispatchAttempt, ...(query.get('final') === '1' ? { finalSend: true } : {}),
+  }) });
 });
 
 /** Cross-process ordering barrier. It creates only this accepted turn's native
@@ -17929,6 +17933,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     // 费用展示能力：可解析原生用量的 CLI，或经 remoteRunnerUsage 计价的 remote-runner。
     // 该标志由当前 daemon 显式下发；「稍后重启」窗口里的旧 daemon 不返回它，
     // 新 UI 据此隐藏费用开关，避免向不识别 costDisplay 的旧 daemon 保存得到 400。
+    replyFooterCostSupported: ['claude-code', 'seed', 'relay', 'genius', 'pi', 'codex', 'traex'].includes(cliId),
     costDisplaySupported: cliSupportsNativeUsage(cliId) || cliId === 'remote-runner',
     usageQuotaSupported,
     disableStreamingCard: cardPrefs.disableStreamingCard,
@@ -17941,6 +17946,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     streamingCardAutoTitle: cardPrefs.streamingCardAutoTitle,
     pinStreamingCard: cardPrefs.pinStreamingCard,
     silentTurnReactions: cardPrefs.silentTurnReactions,
+    silentTurnReceipt: cardPrefs.silentTurnReceipt,
     receivedReactionEmoji: cardPrefs.receivedReactionEmoji,
     doneReactionEmoji: cardPrefs.doneReactionEmoji,
     suppressResumeSuccessNotice: cardPrefs.suppressResumeSuccessNotice,
@@ -18206,6 +18212,28 @@ ipcRoute('PUT', '/api/bot-quota-fallback-chain', requireBoundBot(async (req, res
   }
 }, NOT_BOUND_BODY.okFalse));
 
+// Deliberately write-only. Do not include model names or the price table in
+// card preferences, Dashboard responses or errors.
+ipcRoute('PUT', '/api/bot-model-price', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson(req, res, 4096);
+  if (body === BAD_JSON) return;
+  const edit = parseModelPriceEdit(body);
+  if (!edit) return jsonRes(res, 400, { ok: false, error: 'invalid_model_price' });
+  try {
+    const appId = cachedLarkAppId;
+    getBot(appId);
+    let committed: BotConfig['pricing'];
+    const saved = await rmwBotEntry(appId, entry => {
+      if (!applyModelPriceEdit(entry, edit)) throw new Error('invalid_pricing_config');
+      committed = normalizePricingOverrides(entry.pricing);
+    }, { onCommitted: () => { getBot(appId).config.pricing = committed; } });
+    if (!saved.ok) return jsonRes(res, 400, { ok: false, error: 'model_price_not_saved' });
+    jsonRes(res, 200, { ok: true });
+  } catch {
+    jsonRes(res, 500, { ok: false, error: 'model_price_not_saved' });
+  }
+}, NOT_BOUND_BODY.okFalse));
+
 // Fixed-input local smoke test. Never render request data or upload a test image.
 ipcRoute('POST', '/api/bot-mermaid-check', requireBoundBot(async (_req, res) => {
   const result = await checkMermaidDependencies(config.session.dataDir);
@@ -18223,6 +18251,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterEffortSource?: unknown;
     replyFooterUsage?: unknown;
     replyFooterTokens?: unknown;
+    replyFooterCost?: unknown;
     replyFooterTemplate?: unknown;
     replyFooterRecipients?: unknown;
     replyFooterSession?: unknown;
@@ -18240,7 +18269,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: unknown;
     receivedReactionEmoji?: unknown;
     doneReactionEmoji?: unknown;
-    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; topicStartConfirm?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
@@ -18272,7 +18301,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: import('../services/turn-reply-card.js').ReplyCardMode;
     receivedReactionEmoji?: string | null;
     doneReactionEmoji?: string | null;
-    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
+    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
     botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; topicStartConfirm?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
@@ -18293,6 +18322,11 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
       if (typeof body[key] !== 'boolean') return jsonRes(res, 400, { ok: false, error: `invalid_${key}` });
       patch[key] = body[key];
     }
+  }
+  if (body.replyFooterCost !== undefined) {
+    const settings = normalizeReplyFooterCost(body.replyFooterCost);
+    if (!settings) return jsonRes(res, 400, { ok: false, error: 'invalid_replyFooterCost' });
+    patch.replyFooterCost = settings;
   }
   if (body.replyFooterTemplate !== undefined) {
     if (body.replyFooterTemplate === null) {
@@ -18351,6 +18385,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.pinStreamingCard === 'boolean') patch.pinStreamingCard = body.pinStreamingCard;
   if (typeof body.botToBotSameDir === 'boolean') patch.botToBotSameDir = body.botToBotSameDir;
   if (typeof body.silentTurnReactions === 'boolean') patch.silentTurnReactions = body.silentTurnReactions;
+  if (typeof body.silentTurnReceipt === 'boolean') patch.silentTurnReceipt = body.silentTurnReceipt;
   for (const key of REACTION_EMOJI_KEYS) {
     if (body[key] === undefined) continue;
     const parsed = parseReactionEmoji(body[key]);

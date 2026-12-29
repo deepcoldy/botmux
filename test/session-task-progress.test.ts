@@ -703,6 +703,99 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
     expect(isTaskProgressSettled(finished)).toBe(true);
   });
 
+  it("keeps completed Antigravity plans on their turn, including cached reads before native input", () => {
+    const oldHome = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const session = { sessionId: "agy-plan", cliId: "antigravity" as const, cliSessionId: "01234567-89ab-4def-8123-456789abce01" };
+      const logs = join(root, ".gemini", "antigravity-cli", "brain", session.cliSessionId, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      const append = (entry: unknown) => writeFileSync(join(logs, "transcript_full.jsonl"),
+        JSON.stringify(entry) + "\n", { flag: "a" });
+      const plan = (status: string, created_at?: string) => append({
+        type: "PLANNER_RESPONSE", created_at,
+        tool_calls: [{ name: "update_steps", args: { steps: JSON.stringify([{ title: "Review", status }]) } }],
+      });
+      const next = { ...session, turnReceivedAtMs: Date.parse("2026-12-29T03:21:19.817Z") };
+      const live = { ...next, turnStartedAtMs: next.turnReceivedAtMs + 80, turnNativeInputObserved: true };
+      plan("done", "2026-12-28T13:42:20Z");
+      expect(readSessionTaskProgress(session).todos?.done).toBe(1);
+      expect(readSessionTaskProgress(next).todos).toBeNull();
+      append({ type: "USER_INPUT", source: "USER_EXPLICIT" });
+      append({ type: "PLANNER_RESPONSE", created_at: "2026-12-29T03:21:20Z" });
+      expect(readSessionTaskProgress(live).todos).toBeNull();
+      expect(readSessionTaskProgress(session).todos?.done).toBe(1);
+      plan("in_progress", "2026-12-29T03:21:19Z");
+      expect(readSessionTaskProgress(live).todos?.remaining).toBe(1);
+      plan("done", "2026-12-29T03:21:19Z");
+      append({ type: "USER_INPUT", source: "SYSTEM" });
+      expect(readSessionTaskProgress(live).todos?.done).toBe(1);
+      append({ type: "USER_INPUT", source: "USER_EXPLICIT" });
+      expect(readSessionTaskProgress(live).todos).toBeNull();
+      expect(readSessionTaskProgress({ ...live, fresh: true }).todos).toBeNull();
+      plan("done", "2026-12-29T03:24:24Z");
+      expect(readSessionTaskProgress(live).todos?.done).toBe(1);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+    }
+  });
+
+  it("keeps an unfinished Antigravity plan across a new user turn", () => {
+    const oldHome = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const session = { sessionId: "agy-unfinished", cliId: "antigravity" as const, cliSessionId: "01234567-89ab-4def-8123-456789abce02" };
+      const logs = join(root, ".gemini", "antigravity-cli", "brain", session.cliSessionId, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      const append = (entry: unknown) => writeFileSync(join(logs, "transcript_full.jsonl"),
+        JSON.stringify(entry) + "\n", { flag: "a" });
+      const plan = (status: string, created_at?: string) => append({
+        type: "PLANNER_RESPONSE", created_at,
+        tool_calls: [{ name: "update_steps", args: { steps: JSON.stringify([{ title: "Review", status }]) } }],
+      });
+      const turn = { ...session, turnReceivedAtMs: Date.parse("2026-12-29T03:21:19.817Z") };
+      plan("in_progress", "2026-12-28T13:42:20Z");
+      // Antigravity can continue an unfinished plan into the next turn; the
+      // completed-plan expiry guard must not hide it.
+      expect(readSessionTaskProgress(turn).todos?.remaining).toBe(1);
+      append({ type: "USER_INPUT", source: "USER_EXPLICIT" });
+      expect(readSessionTaskProgress(turn).todos?.remaining).toBe(1);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+    }
+  });
+
+  it("rebuilds the Antigravity input boundary from the transcript after a cold read", () => {
+    const oldHome = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const session = { sessionId: "agy-restart", cliId: "antigravity" as const, cliSessionId: "01234567-89ab-4def-8123-456789abce03" };
+      const logs = join(root, ".gemini", "antigravity-cli", "brain", session.cliSessionId, ".system_generated", "logs");
+      mkdirSync(logs, { recursive: true });
+      const append = (entry: unknown) => writeFileSync(join(logs, "transcript_full.jsonl"),
+        JSON.stringify(entry) + "\n", { flag: "a" });
+      const plan = (status: string, created_at?: string) => append({
+        type: "PLANNER_RESPONSE", created_at,
+        tool_calls: [{ name: "update_steps", args: { steps: JSON.stringify([{ title: "Review", status }]) } }],
+      });
+      const turn = { ...session, turnReceivedAtMs: Date.parse("2026-12-29T03:21:19.817Z") };
+      plan("done", "2026-12-29T03:21:19Z");
+      append({ type: "USER_INPUT", source: "USER_EXPLICIT" });
+      append({ type: "PLANNER_RESPONSE", created_at: "2026-12-29T03:21:20Z" });
+      // Simulate a daemon restart: drop the in-memory fold and resolver caches.
+      __resetTodoStateCacheForTest();
+      __resetTranscriptResolverCacheForTest();
+      expect(readSessionTaskProgress(turn).todos).toBeNull();
+      // The unscoped dashboard view still reads the latest plan.
+      expect(readSessionTaskProgress(session).todos?.done).toBe(1);
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+    }
+  });
+
   it("scopes Antigravity reports to user turns while carrying live children through cached reads", () => {
     const oldHome = process.env.HOME;
     process.env.HOME = root;

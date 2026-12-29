@@ -19,6 +19,7 @@ import { hostedIngressTurnSourceRef } from './transport/hosted-connection.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
+import { applySharedCodexModel, hasSharedCodexEndpoint } from './shared-codex-models.js';
 import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels, authorizeSessionPinModel } from './session-model-picker.js';
 import { TOPIC_START_ACTION, TOPIC_START_DEFAULT, topicStartCanChooseModel, topicStartInheritedModelLabel, topicStartModelTarget, topicStartRawInputSelectsModel } from './topic-start-card.js';
 import { canSaveClaudeSessionSettings, claudeAdvisorControl, sessionUsesClaudeCode, setSessionClaudeAdvisor, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
@@ -4200,7 +4201,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'error', content: t('card.quote.toast_failed', { error: err instanceof Error ? err.message : String(err) }, loc) } };
     }
     const followUp = takeQuoteFollowUp(value.follow_up as string | undefined);
-    const transcript = renderQuoteTranscript(raw, topicTitle, followUp, raw.length >= fetchLimit);
+    const transcript = renderQuoteTranscript(raw, topicTitle, followUp, raw.length >= fetchLimit, larkAppId);
     if (transcript.rendered === 0) {
       return { toast: { type: 'warning', content: t('card.quote.toast_empty_topic', undefined, loc) } };
     }
@@ -8225,10 +8226,33 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const worker = ds.worker;
       const workerGeneration = ds.workerGeneration;
       const sessionWorkerGeneration = ds.session.workerGeneration;
+      if (hasSharedCodexEndpoint(ds) || value.shared_codex_binding !== undefined) {
+        if (cliId !== 'codex' || typeof value.shared_codex_binding !== 'string'
+          || !hasSharedCodexEndpoint(ds) || !operatorOpenId) return rejectPick('card.models.changed');
+        if (resolveBotDisabledPassthroughCommands(ds.larkAppId).has('/model')) {
+          return rejectPick('card.reply_actions.model_disabled_passthrough');
+        }
+        // An external thread cannot inherit a launch pin. Recheck authority and
+        // worker identity after discovery, immediately before the only write.
+        const result = await applySharedCodexModel(ds, slug, value.shared_codex_binding, () =>
+          getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType) === ds
+          && ds.session.status === 'active' && ds.worker === worker && !worker.killed
+          && ds.workerGeneration === workerGeneration && ds.session.workerGeneration === sessionWorkerGeneration
+          && validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)
+          && canOperate(ds.larkAppId, ds.chatId, operatorOpenId)
+          && (actionType !== 'reply_model_pick' || getBot(ds.larkAppId).config.replyCardActions === true)
+          && !isSessionTransferring(ds) && !isSessionRestartInFlight(ds) && sessionAcceptsDirectCommand(ds)
+          && !resolveBotDisabledPassthroughCommands(ds.larkAppId).has('/model'));
+        if (result === 'busy') return rejectPick('card.reply_actions.model_busy');
+        if (result === 'changed') return rejectPick('card.models.changed');
+        if (result !== 'updated') return rejectPick('card.models.shared_unconfirmed');
+        return { toast: { type: 'success', content: t('card.models.shared_updated', { model: slug }, loc) } };
+      }
       const selection = await sessionModelPickerData(ds, { includeLoad: false });
       if (!selection.models.includes(slug) || !selection.canApply()) {
         return rejectPick('card.reply_actions.model_unsupported');
       }
+      if (hasSharedCodexEndpoint(ds)) return rejectPick('card.models.changed');
       // Model discovery can yield to a business turn, permission revocation or
       // session replacement. Revalidate immediately before the synchronous send.
       if (getSessionByActionValue(activeSessions, rootId, ds.larkAppId, value.session_id, actionType) !== ds

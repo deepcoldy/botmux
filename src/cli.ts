@@ -5228,7 +5228,11 @@ async function cmdStatus(): Promise<void> {
     readFleetStatusSnapshot,
   } = await import('./core/fleet-runtime.js');
   const { RETRY_PROCESS_IDENTITY_TIMEOUT_MS } = await import('./utils/process-identity.js');
-  const { formatLarkConnectionStatus } = await import('./cli/lark-connection-status.js');
+  const {
+    activeLarkMonthlyQuota,
+    formatLarkConnectionStatus,
+    formatLarkMonthlyQuotaNotes,
+  } = await import('./cli/lark-connection-status.js');
   // The longer retry is opt-in for the one-shot status command only: shared
   // list/scan callers keep a single inspection per PID (see
   // InspectFleetProcessOptions).
@@ -5284,6 +5288,9 @@ async function cmdStatus(): Promise<void> {
           ? 'unknown'
           : formatLarkConnectionStatus({ ...r, alive: attestedAlive }, descriptor)
         : null;
+      const larkMonthlyQuota = r.appId && attestedAlive === true
+        ? activeLarkMonthlyQuota({ ...r, alive: true }, descriptor)
+        : undefined;
       return {
         name: r.name,
         kind: classifyFleetStatusMemberKind(r, DASHBOARD_PROCESS_NAME),
@@ -5297,6 +5304,7 @@ async function cmdStatus(): Promise<void> {
         version,
         ipcPort: descriptor?.ipcPort ?? null,
         larkWs,
+        ...(larkMonthlyQuota ? { larkMonthlyQuota } : {}),
       };
     });
     console.log(JSON.stringify(buildFleetStatusJsonPayload({
@@ -5333,6 +5341,7 @@ async function cmdStatus(): Promise<void> {
     const ws = r.appId ? formatLarkConnectionStatus(r, descriptorByApp.get(r.appId)) : '—';
     console.log(`  ${r.name.padEnd(nameW)}  ${pidCol.padStart(7)}  ${shown.padEnd(9)}  ${String(r.restarts).padStart(4)}  ${exitCol.padEnd(4)}  ${shownVerCells[i]!.padEnd(verW)}  ${ws}`);
   }
+  for (const note of formatLarkMonthlyQuotaNotes(status.rows, descriptorByApp)) console.log(note);
   // Why a WeCom connection is down when its gateway stopped it itself.
   if (hasWecomRows) {
     const { productionWecomStatusNoteDeps, wecomStatusNotes } = await import('./cli/wecom/status-notes.js');
@@ -9719,13 +9728,14 @@ function applySendModelDisplayNames(larkAppId: string, snapshot: CardUsageSnapsh
 
 /** A render snapshot owns display policy and timing independently from usage. */
 async function readReplyCardRenderSnapshotForSend(
-  session: SessionData, larkAppId: string, turnId?: string, dispatchAttempt?: number,
+  session: SessionData, larkAppId: string, turnId?: string, dispatchAttempt?: number, finalSend = false,
 ): Promise<ReplyCardRenderSnapshot> {
   try {
     const port = findDaemon(larkAppId)?.ipcPort ?? resolveDaemonIpcPort(undefined, process.env.BOTMUX_DAEMON_IPC_PORT);
     if (port) {
       const query = new URLSearchParams();
       if (turnId) query.set('turnId', turnId);
+      if (turnId && finalSend) query.set('final', '1');
       if (dispatchAttempt !== undefined) query.set('dispatchAttempt', String(dispatchAttempt));
       const response = await fetchDaemonIpc(port, `/api/sessions/${encodeURIComponent(session.sessionId)}/reply-render-snapshot?${query}`, {
         method: 'GET', signal: AbortSignal.timeout(1_500),
@@ -19542,7 +19552,8 @@ async function cmdSend(
       || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
     const readReplyRenderSnapshot = async () => {
       if (replyRenderSnapshot) return replyRenderSnapshot;
-      const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
+      const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt,
+        effectiveResponseKind === 'final' && !footerLeavesSessionThread());
       const named = snapshot.sessionName !== undefined && footerLeavesSessionThread()
         ? withoutReplyFooterSessionName(snapshot) : snapshot;
       const trimmed = named.contextSharing !== undefined && footerLeavesSessionChat()

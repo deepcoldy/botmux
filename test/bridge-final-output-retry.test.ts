@@ -400,6 +400,164 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     vi.useRealTimers();
   });
 
+  async function emitDshFollowUp(ds: DaemonSession, output: Record<string, unknown>): Promise<string> {
+    const msg = { ...finalOutputMsg(), ...output, sessionId: ds.session.sessionId } as any;
+    const snapshot = outputSnapshot(ds.larkAppId, msg);
+    (ds.worker as any).emit('message', {
+      ...msg,
+      handoff: { version: 2, token: 'tok-dsh-follow-up', id: snapshot.id, fingerprint: snapshot.fingerprint },
+    });
+    const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    await vi.waitFor(() => {
+      expect(['settled', 'rejected']).toContain(journal.read(snapshot.id)?.state);
+    }, { timeout: 10_000, interval: 20 });
+    return snapshot.id;
+  }
+
+  function armDshFollowUp(turnId: string, appId = 'app_test', v2 = true) {
+    vi.useRealTimers();
+    const sessionReply = vi.fn()
+      .mockResolvedValueOnce('om_initial_answer')
+      .mockResolvedValueOnce('om_autonomous_answer');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.larkAppId = appId;
+    ds.session.larkAppId = appId;
+    ds.session.cliId = 'dsh';
+    ds.currentTurnId = turnId;
+    ds.initConfig = v2
+      ? { ...(ds.initConfig ?? {}), finalOutputHandoff: { version: 2, token: 'tok-dsh-follow-up' } } as any
+      : undefined;
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: appId, larkAppSecret: 'secret', cliId: 'dsh' },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+    return { ds, sessionReply };
+  }
+
+  function dshFollowUpOutput(turnId: string, nativeTurn = 2) {
+    const followUpId = `session-test:${nativeTurn}`;
+    return {
+      turnId: `late-recovery-dsh-${followUpId}`, replyTurnId: turnId,
+      lastUuid: `dsh-follow-up:${followUpId}`, dshFollowUp: true as const,
+      content: 'AUTONOMOUS_FINAL',
+    };
+  }
+
+  it.each([false, true])('delivers DSH autonomous output with an independent IM receipt (v2=%s)', async v2 => {
+    const turnId = 'om_dsh_goal';
+    const { ds, sessionReply } = armDshFollowUp(turnId, 'app_test', v2);
+    const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    const first = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId, replyTurnId: turnId,
+      lastUuid: turnId, content: 'INITIAL_TRANSITION' };
+    let secondId: string;
+    if (v2) {
+      await emitDshFollowUp(ds, first);
+      secondId = await emitDshFollowUp(ds, dshFollowUpOutput(turnId));
+    } else {
+      (ds.worker as any).emit('message', first);
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+      const second = { ...first, ...dshFollowUpOutput(turnId), sessionId: ds.session.sessionId };
+      secondId = outputSnapshot(ds.larkAppId, second).id;
+      (ds.worker as any).emit('message', second);
+      await vi.waitFor(() => expect(journal.read(secondId)?.state).toBe('settled'), { timeout: 10_000 });
+    }
+    expect(sessionReply).toHaveBeenCalledTimes(2);
+    expect(String(sessionReply.mock.calls[1][1])).toContain('AUTONOMOUS_FINAL');
+    expect(journal.read(secondId)?.receipt).toMatchObject({ status: 'delivered', messageId: 'om_autonomous_answer' });
+  });
+
+  it('does not reuse an earlier protected receipt for a DSH autonomous effect', async () => {
+    const turnId = 'om_dsh_protected';
+    const appId = 'cli_test';
+    const { ds, sessionReply } = armDshFollowUp(turnId, appId);
+    ds.session.protectedResults = true;
+    const { ProtectedResultStore } = await import('../src/services/protected-result-store.js');
+    const store = new ProtectedResultStore(config.session.dataDir);
+    const context = {
+      appId, pluginId: 'report', sessionId: ds.session.sessionId, turnId,
+      ownerUnionId: 'on_owner', chatId: 'oc_chat', rootMessageId: 'om_root', responseKind: 'final' as const,
+    };
+    store.begin(context, 'goal-first', 'a'.repeat(64));
+    store.update(context, 'goal-first', { message: { messageId: 'om_protected_first', kind: 'primary' }, status: 'delivered' });
+    await emitDshFollowUp(ds, { turnId, replyTurnId: turnId, lastUuid: turnId, content: 'INITIAL_TRANSITION' });
+    expect(sessionReply).not.toHaveBeenCalled();
+    const secondId = await emitDshFollowUp(ds, dshFollowUpOutput(turnId));
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+    expect(String(sessionReply.mock.calls[0][1])).toContain('AUTONOMOUS_FINAL');
+    expect(outputDeliveryJournal(config.session.dataDir, appId).read(secondId)?.receipt?.messageId)
+      .not.toBe('om_protected_first');
+  });
+
+  it('does not resolve a completed HTTP wait again for DSH autonomous output', async () => {
+    const turnId = 'trg_dsh_wait';
+    const { ds, sessionReply } = armDshFollowUp(turnId);
+    outputDeliveryJournal(config.session.dataDir, ds.larkAppId)
+      .rememberSink(ds.session.sessionId, turnId, { kind: 'http', mode: 'wait' });
+    const resolutions: string[] = [];
+    ds.pendingWaitPromises = new Map([[turnId, {
+      resolve: (text: string) => {
+        resolutions.push(text);
+        ds.pendingWaitPromises?.delete(turnId);
+      },
+    }]]);
+    await emitDshFollowUp(ds, { turnId, replyTurnId: turnId, lastUuid: turnId, content: 'INITIAL_TRANSITION' });
+    const secondId = await emitDshFollowUp(ds, dshFollowUpOutput(turnId));
+    expect(resolutions).toEqual(['INITIAL_TRANSITION']);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(outputDeliveryJournal(config.session.dataDir, ds.larkAppId).read(secondId)?.receipt?.status)
+      .toBe('suppressed');
+  });
+
+  it('does not let a V1 DSH follow-up resolve an HTTP wait left open by an empty first final', async () => {
+    const turnId = 'trg_dsh_wait_v1_empty';
+    const { ds, sessionReply } = armDshFollowUp(turnId, 'app_test', false);
+    const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    journal.rememberSink(ds.session.sessionId, turnId, { kind: 'http', mode: 'wait' });
+    const resolutions: string[] = [];
+    ds.pendingWaitPromises = new Map([[turnId, {
+      resolve: (text: string) => {
+        resolutions.push(text);
+        ds.pendingWaitPromises?.delete(turnId);
+      },
+    }]]);
+    // An empty first final is suppressed before delivery, so the HTTP waiter
+    // is still open when the autonomous follow-up arrives.
+    const empty = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId, replyTurnId: turnId,
+      lastUuid: turnId, content: '   ' };
+    const followUp = { ...empty, ...dshFollowUpOutput(turnId) };
+    (ds.worker as any).emit('message', empty);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    (ds.worker as any).emit('message', followUp);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(resolutions).toEqual([]);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(ds.pendingWaitPromises?.has(turnId)).toBe(true);
+  });
+
+  it('does not overwrite a completed HTTP async result or notify twice for DSH autonomous output', async () => {
+    const turnId = 'trg_dsh_goal';
+    const { ds, sessionReply } = armDshFollowUp(turnId);
+    ds.asyncTriggerResults = new Map([[turnId, { status: 'pending', createdAt: 1 }]]);
+    asyncTriggerStore.recordPending(ds.session.sessionId, turnId, 1, ds.larkAppId);
+    const transitions: any[] = [];
+    asyncTriggerStore.setAsyncTriggerSettlementObserver(event => { transitions.push(event); });
+    try {
+      await emitDshFollowUp(ds, { turnId, replyTurnId: turnId, lastUuid: turnId, content: 'INITIAL_TRANSITION' });
+      const secondId = await emitDshFollowUp(ds, dshFollowUpOutput(turnId));
+      expect(asyncTriggerStore.lookup(ds.session.sessionId, turnId)?.result)
+        .toMatchObject({ status: 'completed', content: 'INITIAL_TRANSITION' });
+      expect(transitions.map(event => event.content)).toEqual(['INITIAL_TRANSITION']);
+      expect(sessionReply).not.toHaveBeenCalled();
+      expect(outputDeliveryJournal(config.session.dataDir, ds.larkAppId).read(secondId)?.receipt?.status)
+        .toBe('suppressed');
+    } finally {
+      asyncTriggerStore.setAsyncTriggerSettlementObserver(undefined);
+    }
+  });
+
   it('routes a substitute final through the owner bridge without a duplicate Bot card', async () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
@@ -545,6 +703,39 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(uploadReplyFile).not.toHaveBeenCalled();
     expect(sessionReply).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner_file'));
+  });
+
+  it.each(['minimax', 'atomcode', 'qodercli'])('keeps an oversized native private-Bot final as user-token text without reply.md (%s)', async cliId => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.cliId = cliId;
+    ds.session.replyTargets = {
+      'turn-1': {
+        rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true, updatedAt: new Date().toISOString(),
+        substituteOwnerPolicy: { personal: true, transport: 'private-bot', personalOwner: { openId: 'ou_owner' } },
+      },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId, substituteMode: { replyAsOwner: true } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_native_long' });
+    const sessionReply = vi.fn(async () => 'om_bot_should_not_exist');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const content = 'x'.repeat(30_001);
+    deliver(ds, { ...finalOutputMsg(), content }, 'tag', 0, complete);
+    await vi.runAllTimersAsync();
+
+    const input = substituteOwnerMocks.send.mock.calls[0]?.[0];
+    expect(input.text).toBe(content);
+    expect(input.attachments).toBeUndefined();
+    expect(sessionReply).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_native_long'), { timeout: 10_000 });
   });
 
   it('hides personal work cards even at cold start and keeps ordinary topic cards', async () => {

@@ -21,6 +21,7 @@ import {
 } from './replica-pool-panel.js';
 import { CognitionHealthPanel } from './cognition-health-panel.js';
 import type { CognitionOverviewApiSnapshot } from '../../core/cognition/types.js';
+import { isActiveLarkMonthlyQuotaExhausted } from '../../im/lark/monthly-quota-health.js';
 import {
   buildMonitoringDiagnosticSummary,
   filterLarkConnections,
@@ -361,15 +362,30 @@ function LarkConnectionList({ rows }: { rows: LarkConnectionRow[] }) {
             <th>{tr('monitoring.wsAttempts')}</th><th>{tr('monitoring.wsLastInbound')}</th>
           </tr></thead>
           <tbody>
-            {filteredRows.map(({ larkAppId, botName, larkConnection: ws }) => (
-              <tr key={larkAppId}>
-                <th scope="row">{botName || larkAppId}</th>
-                <td className="resource-ws-state" data-state={ws?.state}>{ws?.state ?? (ws === null ? 'disabled' : 'unknown')}</td>
-                <td>{ws ? date.format(ws.since) : '—'}</td>
-                <td>{ws?.attempts ?? '—'}</td>
-                <td>{ws?.lastInboundAt != null ? date.format(ws.lastInboundAt) : '—'}</td>
-              </tr>
-            ))}
+            {filteredRows.map(({ larkAppId, botName, larkConnection: ws, larkMonthlyQuota }) => {
+              const quotaExhausted = isActiveLarkMonthlyQuotaExhausted(ws, larkMonthlyQuota);
+              return (
+                <tr key={larkAppId}>
+                  <th scope="row">{botName || larkAppId}</th>
+                  <td
+                    className="resource-ws-state"
+                    data-state={ws?.state}
+                    data-outbound-quota={quotaExhausted ? 'exhausted' : undefined}
+                  >
+                    <span>{ws?.state ?? (ws === null ? 'disabled' : 'unknown')}</span>
+                    {quotaExhausted ? (
+                      <div className="resource-ws-quota-alert">
+                        <span className="resource-ws-quota-badge">{tr('monitoring.wsMonthlyQuotaBadge')}</span>
+                        <span className="resource-ws-quota-hint">{tr('monitoring.wsMonthlyQuotaHint')}</span>
+                      </div>
+                    ) : null}
+                  </td>
+                  <td>{ws ? date.format(ws.since) : '—'}</td>
+                  <td>{ws?.attempts ?? '—'}</td>
+                  <td>{ws?.lastInboundAt != null ? date.format(ws.lastInboundAt) : '—'}</td>
+                </tr>
+              );
+            })}
             {filteredRows.length === 0 ? (
               <tr>
                 <td colSpan={5} className="resource-filter-empty resource-connection-empty">

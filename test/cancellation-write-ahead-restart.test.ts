@@ -116,6 +116,9 @@ describe('scheduled cancellation write-ahead recovery', () => {
       scheduledRuns: { [turnId]: { taskId: 'task-journal-rollback', runId, turnId } },
       queuedActivationPending: true, queuedActivationToken: 'tok-journal-rollback',
       queuedActivationInput: { content: 'CANCELLED_JOURNAL' }, queuedActivationTurnId: turnId,
+      queuedActivationLocalRejection: {
+        activationToken: 'tok-journal-rollback', command: '/worktree', rejectionKey: '1:cancelled-rejection',
+      },
       queuedActivationTail: [{
         id: 'tail-human-journal-rollback', order: 1, userPrompt: 'HUMAN_AFTER_CANCEL',
         cliInput: { content: 'HUMAN_AFTER_CANCEL' }, turnId: humanTurnId,
@@ -139,13 +142,21 @@ describe('scheduled cancellation write-ahead recovery', () => {
     expect(ds.activationCancellationPending).toBe(true);
     expect(ds.session.queuedActivationPending).toBeUndefined();
     expect(ds.session.queuedActivationTurnId).toBeUndefined();
+    // The second write rolled back to the write-ahead row, which still carried
+    // the rejected head's proof. The cancellation-owned snapshot must remove it
+    // again in memory, rather than letting the successor inherit it.
+    expect(ds.session.queuedActivationLocalRejection).toBeUndefined();
     expect(ds.session.queuedActivationTail?.map((entry: any) => entry.turnId)).toEqual([humanTurnId]);
 
     // Legacy/dirty states with a tombstoned journal must never reach startJournal.
     Object.assign(ds.session, {
       queuedActivationPending: true, queuedActivationToken: 'tok-legacy-cancelled',
       queuedActivationInput: { content: 'CANCELLED_JOURNAL' }, queuedActivationTurnId: turnId,
+      queuedActivationLocalRejection: {
+        activationToken: 'tok-legacy-cancelled', command: '/worktree', rejectionKey: '1:legacy-rejection',
+      },
     });
+    sessionStore.updateSession(ds.session);
     ds.activationCancellationPending = undefined;
     let started = 0;
     let retries = 0;
@@ -165,12 +176,17 @@ describe('scheduled cancellation write-ahead recovery', () => {
     }
     expect(ds.session.queuedActivationPending).toBe(true);
     expect(ds.session.queuedActivationTurnId).toBe(turnId);
+    expect(ds.session.queuedActivationLocalRejection).toEqual({
+      activationToken: 'tok-legacy-cancelled', command: '/worktree', rejectionKey: '1:legacy-rejection',
+    });
     expect(ds.session.cancelledActivationTurnIds).toContain(turnId);
 
     expect(clearTombstonedActivationHeadForRelease(ds, sessionStore.updateSession)).toBe(true);
     expect(ds.session.queuedActivationPending).toBeUndefined();
+    expect(ds.session.queuedActivationLocalRejection).toBeUndefined();
     expect(workerPool.promoteQueuedActivationTail(ds, { send: false })).toBe(true);
     expect(ds.session.queuedActivationTurnId).toBe(humanTurnId);
+    expect(ds.session.queuedActivationLocalRejection).toBeUndefined();
   });
 
   it('refuses a tombstoned activation head at the final recovery boundary', () => {

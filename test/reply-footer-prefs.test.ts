@@ -242,6 +242,26 @@ describe('reply footer preference persistence', () => {
     expect(readConfig()).not.toHaveProperty('replyFooterTokens');
   });
 
+  it('persists replyFooterCost sparsely: non-default preferences kept, default-off deleted', async () => {
+    writeConfig({});
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const detailedCny = { enabled: true, mode: 'detailed', currency: 'cny', showSessionTotal: true };
+    await store.updateBotCardPrefs('app_default', { replyFooterCost: detailedCny });
+    expect(readConfig().replyFooterCost).toEqual(detailedCny);
+    expect(store.getBotCardPrefs('app_default').replyFooterCost).toEqual(detailedCny);
+
+    // 关闭但保留非默认展示偏好：仍落盘，下次开启无需重填。
+    await store.updateBotCardPrefs('app_default', {
+      replyFooterCost: { enabled: false, mode: 'detailed', currency: 'usd', showSessionTotal: false },
+    });
+    expect(readConfig().replyFooterCost).toMatchObject({ enabled: false, mode: 'detailed' });
+
+    // 回到全默认（默认关 + compact + USD + 无累计）：删键保持稀疏。
+    await store.updateBotCardPrefs('app_default', { replyFooterCost: { enabled: false } });
+    expect(readConfig()).not.toHaveProperty('replyFooterCost');
+    expect(store.getBotCardPrefs('app_default').replyFooterCost).toBeUndefined();
+  });
+
   it('uses own-bot env only when config is unavailable and ignores other bot identities', async () => {
     const { registry } = await freshModules();
     process.env.BOTMUX_LARK_APP_ID = 'own-app';

@@ -17,6 +17,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
+import { waitAllWithin } from '../core/producer-quiescence.js';
 
 export interface CardFooterExtensionConfig {
   /** 交给 `/bin/sh -c` 执行的命令。 */
@@ -118,12 +119,16 @@ function unrefStream(stream: Readable | Writable | null): void {
  *
  * `spawnImpl` 只给测试换成受控的子进程：exit 与输出谁先到，真实进程给不出确定顺序。
  */
+/** 本进程所有默认 runner 的活动命令：poller 与发卡惰性刷新共用退出清理。 */
+const activeCardFooterExtensionCommands = new Set<() => void>();
+
 export const runCardFooterExtensionCommand = (
   command: string,
   env: NodeJS.ProcessEnv,
   spawnImpl: typeof spawn = spawn,
-): Promise<string> =>
-  new Promise((resolve, reject) => {
+): Promise<string> => {
+  let cancel: (() => void) | undefined;
+  const promise = new Promise<string>((resolve, reject) => {
     let settled = false;
     let stdout = '';
     let stdoutEnded = false;
@@ -153,6 +158,12 @@ export const runCardFooterExtensionCommand = (
       try { child.stderr?.destroy(); } catch { /* already closed */ }
       if (error) reject(error);
       else resolve(output ?? '');
+    };
+
+    const cancelCommand = () => {
+      if (settled) return;
+      killGroup();
+      finish(new Error('cardFooterExtension command cancelled'));
     };
 
     try {
@@ -216,7 +227,19 @@ export const runCardFooterExtensionCommand = (
       finish(new Error('cardFooterExtension command timed out'));
     }, COMMAND_TIMEOUT_MS);
     timer.unref();
+    cancel = cancelCommand;
   });
+  if (cancel) {
+    const tracked = cancel;
+    activeCardFooterExtensionCommands.add(tracked);
+    // 派生链同时处理成功与失败；原始拒绝仍由调用方结算，不能制造 unhandled rejection。
+    void promise.then(
+      () => { activeCardFooterExtensionCommands.delete(tracked); },
+      () => { activeCardFooterExtensionCommands.delete(tracked); },
+    );
+  }
+  return promise;
+};
 
 interface CacheEntry {
   command: string;
@@ -294,6 +317,164 @@ export function mergeCardFooterExtensionSegments<T extends { extensionSegments?:
   } catch {
     return snapshot;
   }
+}
+
+export interface CardFooterExtensionTarget {
+  ctx: CardFooterExtensionContext;
+  extension: CardFooterExtensionConfig | undefined;
+}
+
+export interface CardFooterExtensionPollerOptions {
+  runner?: CardFooterExtensionRunner;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+}
+
+export interface CardFooterExtensionPoller {
+  /** 当前启动/热重载轮次的活动刷新；失败或轮次被新 kick 取代都会结算。 */
+  readonly ready: Promise<void>;
+  /** 立即重读目标并重排定时器；不会重复启动仍在运行的同一缓存项。 */
+  kick: () => Promise<void>;
+  /** bots 配置热重载入口：只有扩展字段变化时才 kick。 */
+  handleConfigReload: (changedKeys: readonly string[]) => Promise<void>;
+  /** 幂等停止调度，并同步取消进程内 poller/惰性读取启动的默认 runner 活动进程组。 */
+  stop: () => void;
+}
+
+/** 定时器提前 1~5ms 唤醒时的最小补齐间隔，避免错过整轮 refreshSeconds。 */
+const POLLER_MIN_RESCHEDULE_MS = 50;
+
+/**
+ * 在 daemon 生命周期内后台预热并按各 bot 的 `refreshSeconds` 定时保活
+ * `cardFooterExtension` 缓存。
+ *
+ * `getCardFooterExtensionSegments` 本身是只读缓存 + 惰性触发：对于关闭流式进度卡
+ * （`disableStreamingCard: true`）或两次发卡间隔超过 `STALE_MS`（10 分钟）的低频
+ * bot，仅靠发卡瞬间触发会先命中冷缓存/陈旧门槛返回 `undefined`，后台跑完时卡片
+ * 已发出。启动时立即预热一次，并按最近到期时间自调度 `setTimeout`（已 `unref`），
+ * 没有 bot 配置扩展时不挂定时器；热重载可经 `handleConfigReload` 重新启动调度。
+ */
+export function startCardFooterExtensionPoller(
+  getTargets: () => readonly CardFooterExtensionTarget[],
+  opts?: CardFooterExtensionPollerOptions,
+): CardFooterExtensionPoller {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let ready: Promise<void> = Promise.resolve();
+  let supersedeReady: (() => void) | undefined;
+  const runner = opts?.runner ?? runCardFooterExtensionCommand;
+
+  const tick = (): Promise<void> => {
+    timer = undefined;
+    if (stopped) return Promise.resolve();
+
+    let targets: readonly CardFooterExtensionTarget[];
+    try {
+      targets = getTargets();
+    } catch {
+      return Promise.resolve();
+    }
+
+    const now = opts?.now ? opts.now() : Date.now();
+    let nextDelayMs: number | undefined;
+    const pending: Promise<void>[] = [];
+
+    for (const target of targets) {
+      getCardFooterExtensionSegments(target.ctx, target.extension, {
+        now,
+        runner,
+        env: opts?.env,
+      });
+      const running = cache.get(target.ctx.larkAppId)?.running;
+      if (running) pending.push(running);
+      if (!target.extension) continue;
+      const rawRefreshSec = target.extension.refreshSeconds;
+      const refreshSec = typeof rawRefreshSec === 'number' && Number.isFinite(rawRefreshSec)
+        ? Math.min(MAX_REFRESH_SECONDS, Math.max(MIN_REFRESH_SECONDS, Math.round(rawRefreshSec)))
+        : DEFAULT_REFRESH_SECONDS;
+      const refreshMs = refreshSec * 1000;
+      const entry = cache.get(target.ctx.larkAppId);
+      const remaining = entry?.attemptAt !== undefined
+        ? refreshMs - (now - entry.attemptAt)
+        : refreshMs;
+      const targetDelay = remaining > 0 ? Math.max(POLLER_MIN_RESCHEDULE_MS, remaining) : refreshMs;
+      if (nextDelayMs === undefined || targetDelay < nextDelayMs) {
+        nextDelayMs = targetDelay;
+      }
+    }
+
+    if (!stopped && nextDelayMs !== undefined) {
+      timer = setTimeout(() => { void tick(); }, nextDelayMs);
+      timer.unref?.();
+    }
+    return Promise.all(pending).then(() => undefined);
+  };
+
+  const kick = (): Promise<void> => {
+    if (stopped) return Promise.resolve();
+    // 先释放等待旧代的 gate；微任务在本次 kick 同步完成后才运行，因此会看到新 ready。
+    supersedeReady?.();
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    const current = tick();
+    let supersede!: () => void;
+    const superseded = new Promise<void>(resolve => { supersede = resolve; });
+    supersedeReady = supersede;
+    ready = Promise.race([current, superseded]);
+    return ready;
+  };
+
+  ready = kick();
+
+  return {
+    get ready() { return ready; },
+    kick,
+    handleConfigReload: changedKeys => changedKeys.includes('cardFooterExtension') ? kick() : Promise.resolve(),
+    stop: () => {
+      stopped = true;
+      supersedeReady?.();
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      for (const cancel of activeCardFooterExtensionCommands) cancel();
+      activeCardFooterExtensionCommands.clear();
+    },
+  };
+}
+
+export interface CardFooterExtensionStartupGateOptions {
+  /** 测试可缩小预算；生产默认覆盖命令超时、EOF drain 与少量调度余量。 */
+  waitMs?: number;
+  now?: () => number;
+  onTimeout?: () => void;
+}
+
+/**
+ * 首轮扩展预热完成后才执行产卡启动回调；失败仍算已结算，超时才降级放行。
+ * 热重载若在等待期间替换 `ready`，用同一个绝对 deadline 改等最新一轮。
+ * 这只约束 daemon 启动放行，不改变运行期每次卡片读取的 cache-only 语义。
+ */
+export async function withCardFooterExtensionStartupGate<T>(
+  poller: Pick<CardFooterExtensionPoller, 'ready'> | undefined,
+  releaseCardProducingStartup: () => T | Promise<T>,
+  opts?: CardFooterExtensionStartupGateOptions,
+): Promise<T> {
+  if (poller) {
+    const now = opts?.now ?? Date.now;
+    const deadlineMs = now() + (opts?.waitMs ?? COMMAND_TIMEOUT_MS + EXIT_DRAIN_MS + 100);
+    for (;;) {
+      const ready = poller.ready;
+      if (!await waitAllWithin([ready], deadlineMs, now)) {
+        opts?.onTimeout?.();
+        break;
+      }
+      if (ready === poller.ready) break;
+    }
+  }
+  return releaseCardProducingStartup();
 }
 
 /** 测试用：清空缓存；返回进行中的刷新，便于 await。 */

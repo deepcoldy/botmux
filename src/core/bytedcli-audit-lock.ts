@@ -1,4 +1,4 @@
-import { constants, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
+import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import { withFileLockSync, type FileLockOptions } from '../utils/file-lock.js';
 
@@ -28,6 +28,45 @@ export function ensureBytedcliPrivateDirectory(path: string, sync: (fd: number) 
   if ((stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) throw new Error('unsafe_private_root');
 }
 
+/** Re-validate the opened leaf descriptor after the no-follow open. This closes
+ * the lstat→open window in which the leaf (or an ancestor that redirects the
+ * path) could be replaced; dev/ino must still identify the lstat'ed directory. */
+export function assertOpenedBytedcliPrivateDirectory(fd: number, leafStat: Stats): void {
+  const opened = fstatSync(fd);
+  if (!opened.isDirectory() || (opened.mode & 0o077) !== 0
+    || (process.getuid && opened.uid !== process.getuid())
+    || opened.dev !== leafStat.dev || opened.ino !== leafStat.ino) throw new Error('unsafe_private_root');
+}
+
+/** Verify a host-precreated private directory without opening ancestor
+ * directories for reading. macOS Seatbelt allowlists grant only
+ * `file-read-metadata` on ancestors (`lstat` succeeds; `open(O_DIRECTORY)`
+ * returns EPERM), while the precreated leaf itself is readable/writable and
+ * was already created and parent-fsynced on the host before sandboxing. */
+export function verifyExistingBytedcliPrivateDirectory(path: string, sync: (fd: number) => void = fsyncSync): void {
+  if (!isAbsolute(path) || resolve(path) !== path) throw new Error('unsafe_private_root');
+  const ancestors: string[] = []; let cursor = path;
+  while (cursor !== parse(cursor).root) { ancestors.unshift(cursor); cursor = dirname(cursor); }
+  let leafStat: Stats | undefined;
+  for (const dir of ancestors) {
+    let stat: Stats;
+    try { stat = lstatSync(dir); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('unsafe_private_root');
+      throw error;
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('unsafe_private_root');
+    if (dir === path) leafStat = stat;
+  }
+  if (!leafStat || (leafStat.mode & 0o077) !== 0 || (process.getuid && leafStat.uid !== process.getuid())) {
+    throw new Error('unsafe_private_root');
+  }
+  const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try {
+    assertOpenedBytedcliPrivateDirectory(fd, leafStat);
+    sync(fd);
+  } finally { closeSync(fd); }
+}
+
 /** This dot-directory is not a session root and is never enumerated as evidence. */
 export function bytedcliAuditCommitLockRoot(dataDir: string): string {
   return join(dataDir, 'bytedcli-audit', '.registration');
@@ -49,13 +88,20 @@ export function bytedcliAuditDataDirFromRoot(root: string): string | undefined {
   return dirname(auditDir);
 }
 
+export interface BytedcliAuditCommitLockOptions extends Pick<FileLockOptions, 'maxWaitMs'> {
+  /** Verify a host-precreated commit root without opening ancestor directories. */
+  readonly requireExistingRoot?: boolean;
+}
+
 /** All current and future writers share this outer lock, including new roots. */
 export function withBytedcliAuditCommitLockSync<T>(dataDir: string, commit: () => T,
-  options: Pick<FileLockOptions, 'maxWaitMs'> = {}): T {
+  options: BytedcliAuditCommitLockOptions = {}): T {
   // A lexical HOME/dataDir alias is valid on the host; all lock users resolve it
   // to the same physical root before enforcing the no-symlink boundary.
   const canonicalDataDir = realpathSync(dataDir);
-  ensureBytedcliPrivateDirectory(bytedcliAuditCommitLockRoot(canonicalDataDir));
+  const commitRoot = bytedcliAuditCommitLockRoot(canonicalDataDir);
+  if (options.requireExistingRoot) verifyExistingBytedcliPrivateDirectory(commitRoot);
+  else ensureBytedcliPrivateDirectory(commitRoot);
   return withFileLockSync(bytedcliAuditCommitLockTarget(canonicalDataDir), commit, options);
 }
 

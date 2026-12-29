@@ -29,6 +29,7 @@ import { prepareDashboardGroupCreate } from './core/group-ipc-options.js';
 import { createServer, get as httpGet, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
 import { applyVcMeetingInviterPolicyPatch } from './services/vc-meeting-inviter-policy.js';
+import { applyVcMeetingListenerChatPolicyPatch } from './services/vc-meeting-listener-chat-policy.js';
 import type { Duplex } from 'node:stream';
 import {
   readFileSync, existsSync, mkdirSync, readdirSync, writeFileSync, statSync, createReadStream, realpathSync,
@@ -306,7 +307,7 @@ import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PROGRESS_REMINDER_SEC, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
+import { DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PROGRESS_REMINDER_SEC, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
 import { supportsGuestLaunch } from './core/guest-governance/capabilities.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
@@ -540,6 +541,9 @@ import {
   handlePersonalSubstitutePlatformStatusApi,
   validatePersonalSubstitutePlatformConfig,
 } from './dashboard/personal-substitute-platform-api.js';
+import {
+  handlePersonalSubstitutePrivateBotP2pApi,
+} from './dashboard/personal-substitute-private-bot-p2p-api.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import {
   HostedTunnelStateReporter,
@@ -2340,6 +2344,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
         // 「接收会议事件」开关。VC 对每个连着飞书的 bot 默认可用，`enabled: false`
         // 才是显式退出——所以打开时删掉这个 key 回到默认，而不是写 `enabled: true`。
         applyVcMeetingInviterPolicyPatch(vc, patch.inviterManagementEnabled);
+        applyVcMeetingListenerChatPolicyPatch(vc, patch.listenerChatPolicy);
         if (patch.vcEnabled) delete vc.enabled;
         else vc.enabled = false;
         const consumer = (vc.meetingConsumer && typeof vc.meetingConsumer === 'object' && !Array.isArray(vc.meetingConsumer))
@@ -2798,6 +2803,9 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
       groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,
       dmRequirePrefix: personalSubstitute?.dmRequirePrefix !== false,
+      nativeP2pEnabled: personalSubstitute?.nativeP2pEnabled === true,
+      nativeP2pReactionReceipts: personalSubstitute?.nativeP2pReactionReceipts !== false,
+      nativeP2pReactionEmoji: personalSubstitute?.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI,
       ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
       readOnlyTools: personalSubstitute?.readOnlyTools !== false,
       tieredAccessEnabled: personalSubstitute?.tieredAccessEnabled === true,
@@ -2937,6 +2945,9 @@ const personalSubstitutePlatformApiDeps = {
     ? readPlatformBinding()
     : readPlatformBindingByUrl(platformUrl),
   probe: probeLarkCapabilities,
+};
+const personalSubstitutePrivateBotP2pApiDeps = {
+  loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
 };
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
@@ -6602,6 +6613,9 @@ const server = createServer(async (req, res) => {
     }
     if (await handlePersonalSubstitutePlatformStatusApi(
       req, res, url, requestIdentity, personalSubstitutePlatformApiDeps,
+    )) return;
+    if (await handlePersonalSubstitutePrivateBotP2pApi(
+      req, res, url, requestIdentity, personalSubstitutePrivateBotP2pApiDeps, readJsonBody,
     )) return;
     if (req.method === 'GET' && url.pathname === '/api/settings') {
       const dashboardSettings = resolveDashboardSettings();

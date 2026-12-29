@@ -296,9 +296,11 @@ export interface SubstituteOwnerTurnPolicy {
   replyFormat?: import('./core/personal-substitute-config.js').PersonalSubstituteReplyFormat;
   /** Exact owner-answer channel selected at admission. Old turns without this
    * field remain on the legacy plugin channel and cannot change mid-turn. */
-  transport?: import('./core/personal-substitute-config.js').PersonalSubstituteTransport;
-  /** Authenticated owner identity frozen for a platform credential grant. */
+  transport?: import('./core/personal-substitute-config.js').PersonalSubstituteOwnerTransport;
+  /** Authenticated owner identity frozen for a platform/private-Bot credential. */
   personalOwner?: { openId?: string; unionId?: string };
+  /** Native P2P only: absent disables the receipt; present is the frozen emoji. */
+  privateBotReactionEmoji?: string;
   /** Provider/open chat aliases persisted for owner-echo evidence. */
   personalBridge?: {
     providerChatId: string;
@@ -1100,6 +1102,11 @@ export interface Session {
   /** Frozen resume mode for the exact journal head. Backlog activations are
    * fresh (`false`); post-history promoted successors resume (`true`). */
   queuedActivationResume?: boolean;
+  /** A Claude-local slash-command rejection observed by the current worker.
+   * Persisted before the activation ACK so a restart reconciles the exact head
+   * instead of replaying it. The token scopes the proof to that exact journal;
+   * it is cleared atomically with the activation journal. */
+  queuedActivationLocalRejection?: { activationToken: string; command: string; rejectionKey: string };
   /** Durable FIFO of exact turns accepted while an activation/setup gate owns
    * the route. Entries are removed only when promoted into the tokened journal. */
   queuedActivationTail?: QueuedActivationTailEntry[];
@@ -2317,6 +2324,8 @@ export interface PersonalSubstituteTurnEvidence {
     openChatId?: string;
     /** Preferred routing alias, retained when openChatId is absent. */
     chatId?: string;
+    /** Daemon-polled user-token P2P, not a third-party bridge event. */
+    nativeP2p?: true;
   };
 }
 
@@ -3007,6 +3016,9 @@ export interface CliTurnPayload {
    *  payload so the durable activation journal and a later cold-fork `init`
    *  replay keep the original enqueue time instead of resetting to recovery. */
   enqueuedAt?: number;
+  /** Frozen serial-execution decision for durable native-P2P turns. Live
+   * promotion and cold-fork replay both preserve this exact admission choice. */
+  queueAfterActiveTurn?: true;
   /** Daemon-side provenance for a prompt built by buildFollowUpCliInput.
    *  Persisted with queued/replay records so a later cold fork can restore the
    *  once-per-process declarations without changing the live slim payload.
@@ -3585,6 +3597,11 @@ export interface WorkerFinalOutput {
   // worker stitching label + user + assistant into one markdown blob,
   // which mixes presentation with payload).
   kind?: 'bridge' | 'local-turn' | 'local-turn-headless';
+  /** DSH autonomous native follow-up. A synthetic late-recovery turnId gives it
+   *  an independent final/protected effect identity; replyTurnId anchors the
+   *  original IM request. The daemon admits it only to that original IM sink,
+   *  never to an already-settled HTTP wait/async result. */
+  dshFollowUp?: true;
   /** True when `content` is the worker's FAILED-turn fallback notice (a
    *  provider/gateway error card), not a model answer. The daemon uses it
    *  to @mention a human on the failure card when the session has no human
@@ -3941,6 +3958,13 @@ export type WorkerToDaemonBase =
       type: 'queued_activation_submitted';
       sessionId: string;
       activationToken: string;
+    }
+  | {
+      type: 'queued_activation_local_rejection';
+      sessionId: string;
+      activationToken: string;
+      command: string;
+      rejectionKey: string;
     }
   | { type: 'cli_session_id'; codexCleanupTarget?: Session['codexCleanupTarget']; cliSessionId: string; turnId?: string; dispatchAttempt?: number }
   /** A confirmed CLI write delivered these exact catalog fingerprints to the named native conversation. */

@@ -273,6 +273,7 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
 import { larkThreadReply, larkTopicReply, type LarkTopicReply } from './thread-placement.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
+import { effectivePersonalSubstituteSceneTriggerPrefixes, personalSubstituteNativeP2pOwner } from '../../core/personal-substitute-config.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
@@ -5657,6 +5658,8 @@ export interface RoutingContext {
   /** Authenticated generic imUserBridge ingress. Personal policy replaces Bot
    * canTalk/allowedUsers and no Bot chat metadata lookup is required. */
   personalBridgeInbound?: true;
+  /** Direct user-token P2P polling on the selected private Bot. */
+  nativeP2pSubstituteInbound?: true;
   /** 本轮由免@ 斜杠命令（commandTriggers）触发；带配置的模板与本条消息的参数。 */
   commandTrigger?: CommandTriggerMatch;
   /** 不 @ 的话题回复只因「本话题有接受文字作答的问题卡」被群聊闸放行：daemon 只拿它
@@ -11732,6 +11735,35 @@ export function createLarkEventDispatcherRuntime(
       // per-chat toggle disk read entirely for bots that never configured a
       // substitute target (the overwhelming majority on the hot path).
       const substituteCfg = resolveEffectiveSubstituteMode(larkAppId);
+      const nativeP2pConfig = substituteCfg?.personalSubstitute;
+      if (isAllowed && substituteCfg && nativeP2pConfig
+          && chatType === 'p2p' && sender?.sender_type === 'user'
+          && nativeP2pConfig.nativeP2pEnabled === true && nativeP2pConfig.enableDm !== false
+          && personalSubstituteNativeP2pOwner({ targets: substituteCfg.targets })?.openId
+          && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)) {
+        const nativeP2pText = stripLeadingMentions(
+          (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
+        ).trim();
+        const nativeP2pPrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(nativeP2pConfig, 'p2p');
+        const nativeIdentity = {
+          openId: sender.sender_id?.open_id,
+          userId: sender.sender_id?.user_id,
+          unionId: sender.sender_id?.union_id,
+          senderType: sender.sender_type,
+        };
+        // Prefix-required mode preserves ordinary direct-Bot chat until the
+        // sender shows personal intent. Native no-prefix mode owns the same
+        // text/post candidates that its poller can admit. An owner echo with an
+        // explicitly empty prefix list remains on the ordinary Bot route because
+        // the native gate deliberately treats it as presence, not a model turn.
+        const nativeCatchAll = nativeP2pPrefixes.length === 0
+          ? !isPersonalSubstituteOwnerSender(substituteCfg, nativeIdentity)
+          : nativeP2pConfig.dmRequirePrefix === false;
+        if (nativeCatchAll || matchPersonalSubstitutePrefix(nativeP2pText, nativeP2pPrefixes)) {
+          logger.info(`[personal-substitute:${larkAppId}] native P2P owns Bot WS DM msg=${messageId}`);
+          return;
+        }
+      }
       if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
           && substituteCfg?.personalSubstitute?.transport === 'platform'
           && substituteCfg.personalSubstitute.inboundTransport === undefined
@@ -11744,7 +11776,8 @@ export function createLarkEventDispatcherRuntime(
         const platformP2pSignatureText = extractPostSignatureText(message) ?? platformP2pText;
         // Explicit intent is consumed independently of the admission gates: a
         // paused/keyword-rejected personal request must never become a Bot turn.
-        if (matchPersonalSubstitutePrefix(platformP2pText, substituteCfg.personalSubstitute.triggerPrefixes)) {
+        if (matchPersonalSubstitutePrefix(platformP2pText,
+          effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'p2p'))) {
           const identity = {
             openId: sender.sender_id?.open_id,
             userId: sender.sender_id?.user_id,
@@ -11775,7 +11808,7 @@ export function createLarkEventDispatcherRuntime(
         && !substituteMention
         && !!matchPersonalSubstitutePrefix(
           personalGateText(message),
-          substituteCfg.personalSubstitute.triggerPrefixes,
+          effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'group'),
         );
       // Explicitly disabling both @mention and prefix requirements makes every
       // supported group message an intent candidate. Gate rejection must stay
@@ -11790,7 +11823,8 @@ export function createLarkEventDispatcherRuntime(
         && substituteCfg.targets.some(target => !target.appId && !!(target.openId || target.userId || target.unionId))
         && isUnprefixedMentionlessCandidate(substituteCfg.personalSubstitute);
       const personalEmptyPrefixGroupRoute = chatType === 'group'
-        && substituteCfg?.personalSubstitute?.triggerPrefixes?.length === 0
+        && !!substituteCfg?.personalSubstitute
+        && effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'group').length === 0
         && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type);
       if (personalEmptyPrefixGroupRoute) {
         // A missing trigger conflates policy rejection with an owner echo. Check
@@ -11825,9 +11859,10 @@ export function createLarkEventDispatcherRuntime(
       };
       let substituteChatMode: 'group' | 'topic' | undefined;
       let personalOrdinaryRouteNeedsDedup = false;
-      // Personal DM substitution belongs exclusively to authenticated human↔human
-      // imUserBridge ingress. A human→Bot WS DM must always retain the Bot's own
-      // private-chat / p2pMode=group route, even when personal DM prefixes are on.
+      // Personal DM substitution belongs to authenticated human↔human ingress.
+      // Native P2P is the one explicit exception: the native-owned candidates
+      // above have already yielded this Bot WS DM; every other human→Bot DM keeps
+      // its ordinary private-chat / p2pMode=group route.
       // chats 白名单在 getChatMode 之前（纯内存判断走在 API roundtrip 前），
       // 对普通群与话题群统一生效：白名单是「替身可触发的群」清单，与群形态无关。
       if (substituteCfg?.enabled === true && chatType === 'group'
@@ -12231,9 +12266,23 @@ export function createLarkEventDispatcherRuntime(
       // can't be cache-stale) or when chatType is p2p (DMs always thread).
       // Runs BEFORE /t override so a `@bot /t …` in a now-flat 普通群 still
       // gets the explicit topic seed it asked for.
+      //
+      // Source gate: the {thread, anchor=messageId} shape is also produced by
+      // a regular group's deliberate `new-topic` reply mode
+      // (decision.source === 'regular-group-thread'), not only by a stale
+      // cached topic-chat. Without this check every admitted top-level message
+      // in such a group paid a redundant forceRefresh chat.get and logged a
+      // bogus 'topic' → 'group' flip. Only cached topic seeds are eligible —
+      // mirroring the bot-sender auto-start branch (seedDecision.source).
+      // messageListener and substitute sessions are excluded explicitly;
+      // rootless-topic recovery only applies to native-topic messages that
+      // carry thread_id, which the !message.thread_id clause also excludes.
+      // Hence routingSource is still decision.source here and the two are
+      // equivalent under these conditions.
       let chatModeFallback = decision.chatModeFallback === true;
       if (
         !messageListener && !substituteTopicSession &&
+        routingSource === 'topic-chat' &&
         routing.scope === 'thread' &&
         routing.anchor === messageId &&
         !message.thread_id &&
@@ -12243,16 +12292,26 @@ export function createLarkEventDispatcherRuntime(
         const fresh = await resolveChatModeWithFallbackCompat(larkAppId, chatId, { forceRefresh: true });
         if (fresh.mode === 'group') {
           const rerouted = regularGroupRouting(larkAppId, messageId, chatId);
+          // new-topic mode returns the same {thread, anchor=messageId} shape,
+          // so "rerouting as X-scope" would describe a change that did not
+          // happen. Only phrase it as a reroute when scope/anchor actually
+          // differ (chat/chat-topic modes flatten to chat-scope).
+          const routingChanged = rerouted.scope !== routing.scope
+            || rerouted.anchor !== routing.anchor;
+          const routingOutcome = routingChanged
+            ? `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`
+            : `keeping ${routing.scope}-scope routing for msg=${messageId.substring(0, 12)} `
+              + '(regular-group new-topic mode keeps this fresh-topic seed)';
           if (fresh.fallback) {
             chatModeFallback = true;
             logger.warn(
               `[chat-mode-fallback] ${chatId.substring(0, 12)} forceRefresh fell back to unconfirmed 'group'; ` +
-              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+              routingOutcome,
             );
           } else {
             logger.info(
               `[chat-mode-converted] ${chatId.substring(0, 12)} chat_mode flipped 'topic' → 'group'; ` +
-              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+              routingOutcome,
             );
           }
           routing.scope = rerouted.scope;
