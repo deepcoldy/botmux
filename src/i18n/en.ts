@@ -2288,6 +2288,7 @@ export const messages: Record<string, string> = {
   'card.models.shared_unavailable': 'Could not load shared models. Check the App Server connection and try again.',
   'card.models.shared_unconfirmed': 'Model change unconfirmed. Check the current model in Codex before retrying.',
   'card.models.shared_updated': 'The shared thread accepted {model} for subsequent turns.',
+  'card.models.saved_dormant': 'Saved. The next message will use {model}.',
   'card.models.changed': 'Settings or permissions changed. Send /models again.',
   'card.models.default_title': 'Set the default model and reasoning effort',
   'card.models.default_effect': 'New sessions use this default model.',

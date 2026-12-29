@@ -158,6 +158,7 @@ import { boundOwner } from '../../core/guest-governance/identity.js';
 import { tryHandlePersonalSubstituteCommand } from './personal-substitute-command.js';
 import {
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerSender,
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
   matchUnifiedOwnerGroupQuestion,
@@ -273,7 +274,12 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
 import { larkThreadReply, larkTopicReply, type LarkTopicReply } from './thread-placement.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
-import { effectivePersonalSubstituteSceneTriggerPrefixes, personalSubstituteNativeP2pOwner } from '../../core/personal-substitute-config.js';
+import {
+  effectivePersonalSubstituteSceneTriggerPrefixes,
+  personalSubstituteNativeP2pActive,
+  personalSubstituteNativeP2pOwner,
+  personalSubstituteScopeRejection,
+} from '../../core/personal-substitute-config.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
@@ -6031,7 +6037,7 @@ function historyMessageSender(message: any): {
   const senderIdType = sender.open_bot_id ? 'open_id' : rawIdType;
   const inferredType = sender.sender_type
     ?? message?.sender_type
-    ?? (rawIdType === 'app_id' ? 'app' : undefined);
+    ?? ((rawIdType === 'app_id' || senderAppId) ? 'app' : undefined);
   return {
     senderOpenId: typeof senderId === 'string' ? senderId : undefined,
     senderAppId: typeof senderAppId === 'string' ? senderAppId : undefined,
@@ -6074,7 +6080,10 @@ function larkReceiveEventFromHistoryMessage(
   // handleNewTopic owner/quote target, --mention-back) reads sender_id.open_id
   // ONLY. Putting an ou_ into { app_id } both mislabels the field and drops the
   // identity (senderId becomes ''). Choose the key by domain, not by type.
-  const isBotSenderType = senderIdType === 'app_id' || senderTypeRaw === 'app' || senderTypeRaw === 'bot';
+  const isBotSenderType = senderIdType === 'app_id'
+    || Boolean(senderAppId)
+    || senderTypeRaw === 'app'
+    || senderTypeRaw === 'bot';
   const isOpenIdDomain = senderIdType === 'open_id'
     || (typeof senderOpenId === 'string' && senderOpenId.startsWith('ou_'));
   const effectiveSenderUnionId = options.preserveBotSenderIdentity === true && isBotSenderType
@@ -11738,7 +11747,8 @@ export function createLarkEventDispatcherRuntime(
       const nativeP2pConfig = substituteCfg?.personalSubstitute;
       if (isAllowed && substituteCfg && nativeP2pConfig
           && chatType === 'p2p' && sender?.sender_type === 'user'
-          && nativeP2pConfig.nativeP2pEnabled === true && nativeP2pConfig.enableDm !== false
+          && personalSubstituteNativeP2pActive(nativeP2pConfig)
+          && !personalSubstituteScopeRejection(nativeP2pConfig, 'p2p', chatId, [chatId], false)
           && personalSubstituteNativeP2pOwner({ targets: substituteCfg.targets })?.openId
           && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)) {
         const nativeP2pText = stripLeadingMentions(
@@ -11752,13 +11762,11 @@ export function createLarkEventDispatcherRuntime(
           senderType: sender.sender_type,
         };
         // Prefix-required mode preserves ordinary direct-Bot chat until the
-        // sender shows personal intent. Native no-prefix mode owns the same
-        // text/post candidates that its poller can admit. An owner echo with an
-        // explicitly empty prefix list remains on the ordinary Bot route because
-        // the native gate deliberately treats it as presence, not a model turn.
-        const nativeCatchAll = nativeP2pPrefixes.length === 0
-          ? !isPersonalSubstituteOwnerSender(substituteCfg, nativeIdentity)
-          : nativeP2pConfig.dmRequirePrefix === false;
+        // sender shows personal intent. Native no-prefix mode owns only guest
+        // candidates: an owner's ordinary DM always needs an explicit prefix,
+        // even when dmRequirePrefix is relaxed for colleagues.
+        const nativeCatchAll = !isPersonalSubstituteNativeOwnerSender(substituteCfg, nativeIdentity)
+          && (nativeP2pPrefixes.length === 0 || nativeP2pConfig.dmRequirePrefix === false);
         if (nativeCatchAll || matchPersonalSubstitutePrefix(nativeP2pText, nativeP2pPrefixes)) {
           logger.info(`[personal-substitute:${larkAppId}] native P2P owns Bot WS DM msg=${messageId}`);
           return;

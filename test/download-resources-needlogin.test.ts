@@ -50,6 +50,46 @@ describe('downloadResources — needLogin gating', () => {
     expect(needLogin).toBe(false);
   });
 
+  it('disables user-token fallback for app/bot senders and never flags login', async () => {
+    (downloadMessageResource as any).mockRejectedValue(new (UserTokenMissingError as any)('no token, send /login'));
+    const { attachments, needLogin } = await downloadResources(
+      'app', 'om_bot', [img], 'ou_bot', undefined, 'host',
+      { senderType: 'app', senderIsBot: true },
+    );
+    expect(attachments).toEqual([]);
+    expect(needLogin).toBe(false);
+    expect(downloadMessageResource).toHaveBeenCalledWith(
+      'app', 'om_bot', 'k', 'image', expect.any(String), 'ou_bot',
+      expect.objectContaining({ allowUserTokenFallback: false }),
+    );
+  });
+
+  it('disables fallback for a known peer bot stamped as a human sender type', async () => {
+    (downloadMessageResource as any).mockRejectedValue(new Error('cross-app resource denied'));
+    await downloadResources(
+      'app', 'om_peer', [img], 'ou_peer', undefined, 'host',
+      { senderType: 'user', senderIsBot: true },
+    );
+    expect(downloadMessageResource).toHaveBeenLastCalledWith(
+      expect.anything(), expect.anything(), expect.anything(), expect.anything(),
+      expect.any(String), expect.anything(),
+      expect.objectContaining({ allowUserTokenFallback: false }),
+    );
+  });
+
+  it('keeps user-token fallback enabled for a human sender', async () => {
+    (downloadMessageResource as any).mockResolvedValue(undefined);
+    await downloadResources(
+      'app', 'om_user', [img], 'ou_user', undefined, 'host',
+      { senderType: 'user', senderIsBot: false },
+    );
+    expect(downloadMessageResource).toHaveBeenLastCalledWith(
+      expect.anything(), expect.anything(), expect.anything(), expect.anything(),
+      expect.any(String), expect.anything(),
+      expect.objectContaining({ allowUserTokenFallback: true }),
+    );
+  });
+
   it('collects attachments and leaves needLogin false on success', async () => {
     (downloadMessageResource as any).mockResolvedValue(undefined);
     const { attachments, needLogin } = await downloadResources('app', 'om_1', [img]);

@@ -1868,7 +1868,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     });
   });
 
-  it('advances native P2P epochs only on opt-in or Bot/owner changes and ignores stale client values', async () => {
+  it('advances native P2P epochs on activation edges and Bot/owner changes while ignoring stale client values', async () => {
     const current = {
       enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
       nativeP2pEnabled: true as boolean, nativeP2pEpoch: 100,
@@ -1880,7 +1880,17 @@ describe('applySettingsWrite — personalSubstitute', () => {
       { current: { ...current, enableDm: false }, patch: { enableDm: true }, advance: true },
       { current: { ...current, enabled: false }, patch: { enabled: false }, expectedEpoch: 100 },
       { current: { ...current, enableDm: false }, patch: { enableDm: false }, expectedEpoch: 100 },
-      { patch: { nativeP2pEnabled: false }, expectedEpoch: 100 },
+      { patch: { enableDm: false }, advance: true },
+      { patch: { enabled: false }, advance: true },
+      { patch: { nativeP2pEnabled: false }, advance: true },
+      {
+        current: { ...current, transport: 'plugin' as const, nativeP2pEnabled: false },
+        patch: { transport: 'platform' as const }, advance: true,
+      },
+      {
+        current: { ...current, transport: 'platform' as const, nativeP2pEnabled: false },
+        patch: { enableDm: false }, advance: true,
+      },
       { patch: { nativeP2pEnabled: true, targetBotAppId: 'cli_other' }, advance: true },
       { patch: { nativeP2pEnabled: true, targets: [{ openId: 'ou_other' }] }, advance: true },
     ]) {
@@ -2035,7 +2045,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }, deps);
     expect(result).toEqual({ ok: false, error: 'personalSubstitute_owner_authorization_required' });
     expect(validatePersonalSubstitutePlatform).toHaveBeenCalledWith({
-      enabled: true, targetBotAppId: 'cli_target', transport: 'platform',
+      enabled: true, targetBotAppId: 'cli_target', transport: 'platform', nativeP2pEpoch: expect.any(Number),
     });
     expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
     expect(deps.mergeDashboardConfig).not.toHaveBeenCalled();

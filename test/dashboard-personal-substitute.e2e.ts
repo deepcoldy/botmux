@@ -465,7 +465,7 @@ describe('AI Twin settings visual evidence', () => {
 
 describe('AI Twin native private-Bot DM visual evidence', () => {
   const cases = (['light', 'dark'] as const).flatMap(theme => [
-    { scenario: 'native-ready', state: 'ready', granted: 4, theme, label: 'desktop', width: 1440, height: 1100 },
+    { scenario: 'native-ready', state: 'ready', granted: 3, theme, label: 'desktop', width: 1440, height: 1100 },
     { scenario: 'native-unauthorized', state: 'missing', granted: 2, theme, label: 'narrow', width: 390, height: 844 },
   ] as const);
 
@@ -479,15 +479,20 @@ describe('AI Twin native private-Bot DM visual evidence', () => {
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
       await forceAllContentVisible(page);
       const card = page.locator('#settings-personal-substitute');
-      const status = page.locator(`[data-testid="personal-substitute-native-p2p-status"][data-native-p2p-state="${state}"]`);
+      const status = page.locator('[data-testid="personal-substitute-native-p2p-status"]');
       await status.waitFor({ state: 'visible' });
+      await expect.poll(() => status.getAttribute('data-native-p2p-state')).toBe(state);
       await expect.poll(() => page.locator('[data-testid="personal-substitute-groupTriggerPrefixes"]').inputValue()).toBe('/group-ai');
       await expect.poll(() => page.locator('[data-testid="personal-substitute-dmTriggerPrefixes"]').inputValue()).toBe('/dm-ai');
-      expect(await page.locator('[data-action="personal-substitute-native-p2p"]').isChecked()).toBe(true);
+      expect(await page.locator('[data-action="personal-substitute-native-p2p"]').count()).toBe(0);
+      expect(await page.locator('[data-action="personal-substitute-enable-dm"]').isChecked()).toBe(true);
       expect(await page.locator('[data-action="personal-substitute-native-p2p-reactions"]').isChecked()).toBe(true);
-      expect(await status.locator('[data-scope]').count()).toBe(4);
+      expect(await status.locator('[data-scope]').count()).toBe(3);
       expect(await status.locator('[data-scope].is-ready').count()).toBe(granted);
       expect(await status.textContent()).toContain('im:message.p2p_msg:get_as_user');
+      expect(await status.locator('[data-scope="im:message.send_as_user"]').count()).toBe(0);
+      expect(await status.textContent()).toContain('平台模式仅需 3 项零审批的读取/表情权限');
+      expect(await status.textContent()).toContain('复用上方中心化平台已授权的 im:message.send_as_user');
       expect(await card.textContent()).toContain('原生私聊不发送 Bot 流式/进度状态卡');
 
       if (scenario === 'native-unauthorized') {
@@ -519,7 +524,7 @@ describe('AI Twin native private-Bot DM visual evidence', () => {
         const fullHeight = await card.evaluate(element => element.getBoundingClientRect().height);
         await page.setViewportSize({ width, height: Math.ceil(fullHeight + 120) });
         await card.screenshot({
-          path: join(output, `personal-substitute-${scenario}-${theme}.png`),
+          path: join(output, `personal-substitute-${scenario.replace('native-', 'native-p2p-')}-${theme}.png`),
           animations: 'disabled',
         });
       }

@@ -53,6 +53,7 @@ import {
   LARK_CODE_USER_SCOPE_MISSING,
   LarkInvalidReactionError,
   ResourceDownloadRefusedError,
+  ResourceAppTokenPermissionError,
   classifyLarkResourceRefusalCode,
   larkApiError,
   structuredLarkCode,
@@ -3086,7 +3087,7 @@ export async function getMessageThreadId(
  * token authorized for this bot), which is what the paths without a per-turn
  * sender still rely on.
  */
-export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; realRootAnchor?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean }): Promise<void> {
+export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; realRootAnchor?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean; classifyPermissionDenied?: boolean }): Promise<void> {
   // apiOnly hard-gate BEFORE the app→user token fallback. Without this, the
   // App Token attempt (getBotClient) throws LarkTransportDisabledError, gets
   // caught below as a "failed app download", and silently falls through to the
@@ -3196,9 +3197,26 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
         if (!options?.quiet) logger.info(`Downloaded ${type} ${fileKey} → ${savePath} (via App Token Range)`);
         return;
       }
-      // Passive history is only entitled to the observing app's visibility.
-      // It must never borrow a historical sender's OAuth credentials.
-      if (options?.allowUserTokenFallback === false) throw appErr;
+      // Passive history and non-human senders are only entitled to the
+      // observing app's visibility: never borrow a historical sender's OAuth
+      // credentials. For a definitive provider permission denial (the same
+      // 400/403 class that would otherwise trigger User Token fallback) throw a
+      // classified error so callers can skip just this resource while keeping
+      // siblings; transient/ownership failures (503, 234003, local write
+      // errors) stay hard failures.
+      if (options?.allowUserTokenFallback === false) {
+        // Opt-in classification for callers that need to distinguish a
+        // definitive provider permission denial from hard failures while
+        // keeping the original error-object propagation contract for all
+        // other app-only callers (passive history, internal tasks, etc.).
+        if (options?.classifyPermissionDenied) {
+          const deniedStatus = resourceHttpStatus(appErr);
+          if (deniedStatus === 400 || deniedStatus === 403) {
+            throw new ResourceAppTokenPermissionError(deniedStatus, errorCode, { cause: appErr });
+          }
+        }
+        throw appErr;
+      }
       // A missing status (e.g. timeout or local write failure) is not a refusal.
       const status = resourceHttpStatus(appErr);
       if (status !== 400 && status !== 403) throw appErr;

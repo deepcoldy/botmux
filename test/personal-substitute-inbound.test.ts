@@ -236,7 +236,7 @@ describe('verified owner self chat through the unified plugin', () => {
     }
   });
 
-  it.each(['plugin', 'auto'] as const)('delivers only the authenticated %s envelope once in the private owner lane', async inboundTransport => {
+  it.each(['plugin', 'auto'] as const)('leaves the authenticated %s envelope to automatic native intake without duplicate delivery', async inboundTransport => {
     const handle = vi.fn();
     const deliver = createPersonalSubstituteInboundDelivery({
       larkAppId: 'cli_target', resolveMode: () => mode({ ...policy, inboundTransport }), ownsSession: () => false,
@@ -247,19 +247,11 @@ describe('verified owner self chat through the unified plugin', () => {
     const context = { pluginId: 'reader', self: { openId: sender.openId } };
     await deliver(m);
     await deliver(m, { ...context, self: { openId: 'ou_other' } });
+    await deliver(m, context);
+    await deliver(m, context);
+    // Platform DM enablement now selects native intake even without the legacy
+    // nativeP2pEnabled flag. The generic plugin copy must not start a second turn.
     expect(handle).not.toHaveBeenCalled();
-    await deliver(m, context);
-    await deliver(m, context);
-    expect(handle).toHaveBeenCalledOnce();
-    const [data, ctx] = handle.mock.calls[0];
-    expect(data.message).toMatchObject({ chat_id: chatId, chat_type: 'p2p', message_id: m.openMessageId });
-    expect(ctx).toMatchObject({
-      chatId, scope: 'chat', anchor: chatId, personalBridgeInbound: true,
-      runtimeRoutingAnchor: chatId + '::personal-substitute:owner', personalSubstituteSessionLane: 'owner',
-      substituteTrigger: { promptText: '请只回复「测试成功」', sessionLane: 'owner', ownerPolicy: { transport: 'platform' },
-        personalEvidence: { sender, bridge: { ownerSelfChat, external: false, chatMode: 'direct' } } },
-    });
-    expect(ctx.replyRootId).toBeUndefined();
   });
 
   it('rejects missing or conflicting peer evidence, relay, media, and every unapproved self DM', () => {

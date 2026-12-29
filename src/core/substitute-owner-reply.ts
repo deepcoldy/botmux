@@ -4,7 +4,7 @@ import { PersonalSubstituteReminders, reminderEligible } from './personal-substi
 import { sanitizePersonalAnswer, signedPersonalText } from './personal-substitute-sanitize.js';
 import { personalFlatMarkdown } from './personal-substitute-card.js';
 import { outputDeliveryJournal, type PersonalDeliveryPhase } from '../services/output-delivery-journal.js';
-import { matchesPersonalPeer, planPersonalReply, samePersonalTarget } from './personal-substitute-reply-plan.js';
+import { matchesPersonalPeer, planPersonalReplyForAdmission, samePersonalTarget } from './personal-substitute-reply-plan.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { GlobalConfig } from '../global-config.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
@@ -20,6 +20,7 @@ import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, t
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_PROGRESS_REMINDER_SEC,
+  personalSubstituteNativeP2pActive,
   personalSubstituteScopeRejection,
   personalSubstituteTransport,
   tieredForScene,
@@ -152,15 +153,18 @@ function assertOwnerSendEnabled(
     if (!isSubstituteEnabledForChat(input.bot.larkAppId, input.chatId)) {
       throw new SubstituteOwnerSendError('not_enabled');
     }
-    const nativeP2p = input.ownerPolicy.transport === 'private-bot';
+    const bridge = input.ownerPolicy.personalBridge;
+    const source = bridge?.source;
+    const nativeP2p = input.ownerPolicy.transport === 'private-bot' || source?.nativeP2p === true;
     if (nativeP2p) {
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
       const owner = personalSubstituteNativeP2pOwner({ targets });
-      const chatIds = new Set([input.chatId, input.ownerPolicy.personalBridge?.providerChatId,
-        input.ownerPolicy.personalBridge?.openChatId].filter((id): id is string => !!id));
+      const chatIds = new Set([input.chatId, bridge?.providerChatId,
+        bridge?.openChatId].filter((id): id is string => !!id));
       const matches = (configured: readonly string[] | undefined) =>
         configured?.some(chatId => chatIds.has(chatId)) === true;
-      if (personal.nativeP2pEnabled !== true || personal.enableDm === false
+      if (!personalSubstituteNativeP2pActive(personal)
+          || (input.ownerPolicy.transport === 'platform' && personalSubstituteTransport(personal) !== 'platform')
           || !owner?.openId || owner.openId !== input.ownerPolicy.personalOwner?.openId
           || matches(personal.excludedChats)
           || (personal.chatScope === 'allowlist' && !matches(personal.chats))) {
@@ -170,8 +174,6 @@ function assertOwnerSendEnabled(
       throw new SubstituteOwnerSendError('transport_changed');
     }
     // A grant can outlive a scene, ingress or chat policy edit.
-    const bridge = input.ownerPolicy.personalBridge;
-    const source = bridge?.source;
     const chatIds = [...new Set([input.chatId, bridge?.providerChatId, bridge?.openChatId]
       .filter((id): id is string => !!id))];
     const separateDm = personal.dmScope !== undefined && personal.dmScope !== 'inherit';
@@ -191,9 +193,11 @@ function assertOwnerSendEnabled(
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
         }
       }
-      const route = personalSubstituteInboundRoute(personal, source?.chatType ?? 'group');
-      if (source ? route !== 'plugin' : route !== 'bot-ws') {
-        throw new SubstituteOwnerSendError('inbound_changed');
+      if (!nativeP2p) {
+        const route = personalSubstituteInboundRoute(personal, source?.chatType ?? 'group');
+        if (source ? route !== 'plugin' : route !== 'bot-ws') {
+          throw new SubstituteOwnerSendError('inbound_changed');
+        }
       }
       if (source) {
         const owner = input.ownerPolicy.personalOwner;
@@ -202,15 +206,16 @@ function assertOwnerSendEnabled(
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
         }
         if (source.replyTarget) {
-          const planned = source.chatMode && planPersonalReply(personal, {
+          const planned = source.chatMode && planPersonalReplyForAdmission(personal, {
             ...source, chatId: input.chatId, chatMode: source.chatMode,
-          });
+          }, { ...(source.nativeP2p === true ? { nativeP2p: true as const } : {}) });
           if (!planned || source.chatId !== input.chatId || input.chatId !== (bridge.openChatId ?? bridge.providerChatId)
               || !samePersonalTarget(planned.target, source.replyTarget) || !samePersonalTarget(source.replyTarget, input.target)) {
             throw new SubstituteOwnerSendError('reply_target_mismatch');
           }
         }
-        if (source.p2pPeer || (source.chatType === 'p2p' && personal.dmScope === 'all_internal_human' && !source.ownerSelfChat)) {
+        if (!nativeP2p && (source.p2pPeer
+            || (source.chatType === 'p2p' && personal.dmScope === 'all_internal_human' && !source.ownerSelfChat))) {
           const dmPeerScopeAllowed = source.ownerSelfChat === true
             || personal.dmScope === 'all_internal_human'
             || personal.dmScope === 'allowlist'
@@ -392,6 +397,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
           owner: input.ownerPolicy.personalOwner,
         },
         beforeSend,
+        beforeEcho: assertDeliveryCurrent,
         ...(input.signal ? { signal: input.signal } : {}),
       }, input.privateBot);
     } catch (error) {

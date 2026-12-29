@@ -25,6 +25,7 @@ import {
   validProgressReminderSec,
   missingSelfChat,
   parsePersonalSubstitutePrefixText,
+  personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   validatePersonalSubstituteCommandConflicts,
   validPersonalSubstituteHours,
@@ -596,6 +597,14 @@ export function PersonalSubstituteSettingsEditor(props: {
     }),
   });
   const nativeP2pOwnerOpenId = nativeP2pOwner?.openId ?? '';
+  const nativeP2pActive = personalSubstituteNativeP2pActive(draft);
+  const baseDefaultOwner = defaultOwnerFor(base);
+  const baseNativeOwner = personalSubstituteNativeP2pOwner({
+    targets: base.targets.length ? base.targets : baseDefaultOwner ? [baseDefaultOwner.target] : [],
+  });
+  const nativeOAuthContextDirty = draft.transport !== base.transport
+    || draft.targetBotAppId !== base.targetBotAppId
+    || nativeP2pOwnerOpenId !== (baseNativeOwner?.openId ?? '');
   const platformOwnerUnionKey = JSON.stringify(platformOwnerUnionIds);
   const automaticOwnerResolutionKey = JSON.stringify(targetRows.map(row => {
     const target = targetForRow(row);
@@ -632,7 +641,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   const pluginInbound = personalSubstituteInboundRoute(draft, 'group') === 'plugin'
     || personalSubstituteInboundRoute(draft, 'p2p') === 'plugin';
   const dmInboundAvailable = draft.enableDm !== false
-    && personalSubstituteInboundRoute(draft, 'p2p') === 'plugin';
+    && (nativeP2pActive || personalSubstituteInboundRoute(draft, 'p2p') === 'plugin');
   const independentInbound = draft.transport === 'platform' && pluginInbound;
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
@@ -713,16 +722,16 @@ export function PersonalSubstituteSettingsEditor(props: {
   useEffect(() => {
     setNativeAuthorization(null);
     setNativeAuthorizationPending(false);
-  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, draft.nativeP2pEnabled]);
+  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, nativeP2pActive, draft.transport, nativeOAuthContextDirty]);
 
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
-    if (!draft.nativeP2pEnabled || !targetBotAppId || !nativeP2pOwnerOpenId) {
+    if (!nativeP2pActive || nativeOAuthContextDirty || !targetBotAppId || !nativeP2pOwnerOpenId) {
       setNativeP2p({ kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] });
       return;
     }
     const controller = new AbortController();
-    const key = `${targetBotAppId}\0${nativeP2pOwnerOpenId}`;
+    const key = `${targetBotAppId}\0${nativeP2pOwnerOpenId}\0${draft.transport}`;
     setNativeP2p({ kind: 'checking', key, requiredScopes: [], grantedScopes: [], missingScopes: [] });
     void (async () => {
       try {
@@ -750,10 +759,10 @@ export function PersonalSubstituteSettingsEditor(props: {
       }
     })();
     return () => controller.abort();
-  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, draft.nativeP2pEnabled, nativeP2pRefreshToken]);
+  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, nativeP2pActive, draft.transport, nativeOAuthContextDirty, nativeP2pRefreshToken]);
 
   useEffect(() => {
-    if (!nativeAuthorizationPending || !draft.nativeP2pEnabled) return;
+    if (!nativeAuthorizationPending || !nativeP2pActive || nativeOAuthContextDirty) return;
     const recheck = () => setNativeP2pRefreshToken(token => token + 1);
     const timer = globalThis.setInterval(recheck, 1500);
     window.addEventListener('focus', recheck);
@@ -763,7 +772,7 @@ export function PersonalSubstituteSettingsEditor(props: {
       window.removeEventListener('focus', recheck);
       document.removeEventListener('visibilitychange', recheck);
     };
-  }, [nativeAuthorizationPending, draft.nativeP2pEnabled]);
+  }, [nativeAuthorizationPending, nativeP2pActive, nativeOAuthContextDirty]);
 
   useEffect(() => {
     if (!authorizationReturnPending || typeof window === 'undefined' || typeof document === 'undefined') return;
@@ -891,8 +900,8 @@ export function PersonalSubstituteSettingsEditor(props: {
           : !currentPlatform.probe.userAuthorizedSendAsUser
             ? 'platformAuthorization'
             : null;
-  const nativeP2pKey = `${draft.targetBotAppId ?? ''}\0${nativeP2pOwnerOpenId}`;
-  const currentNativeP2p: NativeP2pStatus = draft.nativeP2pEnabled && draft.targetBotAppId && nativeP2pOwnerOpenId
+  const nativeP2pKey = `${draft.targetBotAppId ?? ''}\0${nativeP2pOwnerOpenId}\0${draft.transport}`;
+  const currentNativeP2p: NativeP2pStatus = nativeP2pActive && !nativeOAuthContextDirty && draft.targetBotAppId && nativeP2pOwnerOpenId
     ? nativeP2p.key === nativeP2pKey ? nativeP2p : { kind: 'checking', key: nativeP2pKey, requiredScopes: [], grantedScopes: [], missingScopes: [] }
     : { kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] };
   const nativeP2pEmojiInvalid = draft.nativeP2pReactionReceipts
@@ -930,9 +939,9 @@ export function PersonalSubstituteSettingsEditor(props: {
                 ? 'guestLaunch'
               : candidate.enabled && !candidateTiered && candidate.readOnlyTools !== false && selectedBot?.readOnlySupported === false
                 ? 'readOnly'
-                : candidate.enabled && candidate.nativeP2pEnabled && !nativeP2pOwnerOpenId
+                : candidate.enabled && candidate.transport !== 'platform' && candidate.nativeP2pEnabled && !nativeP2pOwnerOpenId
                   ? 'nativeOwner'
-                  : candidate.enabled && candidate.nativeP2pEnabled && nativeP2pEmojiInvalid
+                  : personalSubstituteNativeP2pActive(candidate) && nativeP2pOwnerOpenId && nativeP2pEmojiInvalid
                     ? 'nativeEmoji'
                     : commandError
                   ? 'commands'
@@ -1263,7 +1272,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   async function authorizeNativeP2p(): Promise<void> {
     const appId = draft.targetBotAppId;
     const openId = nativeP2pOwnerOpenId;
-    if (!appId || !openId || controlsDisabled) return;
+    if (!appId || !openId || controlsDisabled || nativeOAuthContextDirty) return;
     try {
       const response = await fetch('/api/settings/personal-substitute/private-bot-p2p-authorize', {
         method: 'POST', headers: { 'content-type': 'application/json' },
@@ -1715,14 +1724,16 @@ export function PersonalSubstituteSettingsEditor(props: {
               ? { enableDm: true }
               : { enableDm: false, nativeP2pEnabled: false })}
           />
-          <ToggleRow
-            title={tr('settings.personalSubstituteNativeP2p')}
-            help={tr('settings.personalSubstituteNativeP2pHelp')}
-            checked={draft.nativeP2pEnabled}
-            disabled={controlsDisabled}
-            dataAction="personal-substitute-native-p2p"
-            onChange={nativeP2pEnabled => patch({ nativeP2pEnabled, ...(nativeP2pEnabled ? { enableDm: true } : {}) })}
-          />
+          {draft.transport === 'plugin' ? (
+            <ToggleRow
+              title={tr('settings.personalSubstituteNativeP2p')}
+              help={tr('settings.personalSubstituteNativeP2pHelp')}
+              checked={draft.nativeP2pEnabled}
+              disabled={controlsDisabled}
+              dataAction="personal-substitute-native-p2p"
+              onChange={nativeP2pEnabled => patch({ nativeP2pEnabled, ...(nativeP2pEnabled ? { enableDm: true } : {}) })}
+            />
+          ) : null}
           {listField('dmTriggerPrefixes', tr('settings.personalSubstituteDmPrefixes'), tr('settings.personalSubstituteDmPrefixesHelp'), '/ai\n!ai')}
           <ToggleRow
             title={tr('settings.personalSubstituteDmPrefix')}
@@ -1732,7 +1743,7 @@ export function PersonalSubstituteSettingsEditor(props: {
             dataAction="personal-substitute-dm-prefix"
             onChange={dmRequirePrefix => patch({ dmRequirePrefix })}
           />
-          {draft.nativeP2pEnabled ? (
+          {nativeP2pActive ? (
             <div className="personal-substitute-native-p2p-panel" data-testid="personal-substitute-native-p2p-panel">
               <p className="settings-help">{tr('settings.personalSubstituteNativeP2pNoCards')}</p>
               <ToggleRow
@@ -1764,10 +1775,22 @@ export function PersonalSubstituteSettingsEditor(props: {
                 role="status"
               >
                 <strong>{tr('settings.personalSubstituteNativeP2pScopes')}</strong>
-                <p className="settings-help">{tr('settings.personalSubstituteNativeP2pScopesHelp')}</p>
+                <p className="settings-help">{tr(draft.transport === 'platform'
+                  ? 'settings.personalSubstituteNativeP2pPlatformScopesHelp'
+                  : 'settings.personalSubstituteNativeP2pScopesHelp')}</p>
+                {nativeOAuthContextDirty ? (
+                  <p className="hint-warn-inline" data-testid="personal-substitute-native-p2p-save-required">
+                    {tr('settings.personalSubstituteNativeP2pSaveRequired')}
+                  </p>
+                ) : null}
+                {draft.transport === 'platform' && currentPlatform.probe?.userAuthorizedSendAsUser === false ? (
+                  <p className="hint-warn-inline" data-testid="personal-substitute-native-p2p-platform-unauthorized">
+                    {tr('settings.personalSubstituteNativeP2pPlatformUnauthorized')}
+                  </p>
+                ) : null}
                 {currentNativeP2p.kind === 'checking' ? <p>{tr('settings.personalSubstituteNativeP2pChecking')}</p> : null}
                 {currentNativeP2p.kind === 'unavailable' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteNativeP2pUnavailable')}</p> : null}
-                {currentNativeP2p.kind === 'idle' ? <p>{tr('settings.personalSubstituteNativeP2pOwnerRequired')}</p> : null}
+                {currentNativeP2p.kind === 'idle' && !nativeOAuthContextDirty ? <p>{tr('settings.personalSubstituteNativeP2pOwnerRequired')}</p> : null}
                 {currentNativeP2p.requiredScopes.length ? (
                   <ul className="personal-substitute-native-p2p-scope-list">
                     {currentNativeP2p.requiredScopes.map(scope => {
@@ -1784,14 +1807,14 @@ export function PersonalSubstituteSettingsEditor(props: {
                     type="button"
                     className="secondary"
                     data-testid="personal-substitute-native-p2p-authorize"
-                    disabled={controlsDisabled || !draft.targetBotAppId || !nativeP2pOwnerOpenId}
+                    disabled={controlsDisabled || nativeOAuthContextDirty || !draft.targetBotAppId || !nativeP2pOwnerOpenId}
                     onClick={() => void authorizeNativeP2p()}
                   >{tr('settings.personalSubstituteNativeP2pAuthorize')}</button>
                   <button
                     type="button"
                     className="secondary"
                     data-testid="personal-substitute-native-p2p-recheck"
-                    disabled={controlsDisabled || !nativeP2pOwnerOpenId}
+                    disabled={controlsDisabled || nativeOAuthContextDirty || !nativeP2pOwnerOpenId}
                     onClick={() => setNativeP2pRefreshToken(token => token + 1)}
                   >{tr('settings.personalSubstituteNativeP2pRecheck')}</button>
                 </div>

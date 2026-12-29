@@ -1,10 +1,71 @@
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
-import { FeedbackExtensionStore } from '../src/services/feedback-extension-store.js';
+import { feedbackDeliveryContext, FeedbackExtensionStore } from '../src/services/feedback-extension-store.js';
 import { SkillFeedbackStore } from '../src/services/skill-feedback-store.js';
 import { openDatabaseSync } from '../src/services/sqlite-compat.js';
+
+describe('feedback extension SQLite paths', () => {
+  const input = { botAppId: 'app', sessionId: 'session', turnId: 'turn', context: { teamId: 'team' } };
+  const unbound = { ...input.context, feedbackSubjectBinding: null };
+  const dbName = 'feedback-extensions.sqlite';
+
+  it('rejects invalid data directories without blocking delivery or creating missing directories on read', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'feedback-extension-dir-'));
+    try {
+      const file = join(root, 'file');
+      const missing = join(root, 'missing');
+      const dangling = join(root, 'dangling');
+      writeFileSync(file, '');
+      symlinkSync(missing, dangling);
+      for (const dir of ['', '  \t', `${root}\0bad`, file, dangling]) {
+        expect(feedbackDeliveryContext(dir, input)).toEqual(unbound);
+        await expect(FeedbackExtensionStore.open(dir)).rejects.toThrow('skill_feedback_unsafe_path');
+      }
+      expect(feedbackDeliveryContext(missing, input)).toEqual(unbound);
+      expect(existsSync(missing)).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(['', '-wal', '-shm', '-journal'])('ignores bindings and refuses to open a symlinked database or companion (%s)', async suffix => {
+    const root = mkdtempSync(join(tmpdir(), 'feedback-extension-link-'));
+    try {
+      const alias = join(root, 'alias');
+      symlinkSync(root, alias);
+      const data = join(alias, 'data');
+      const store = await FeedbackExtensionStore.open(data);
+      const binding = { sourceMessageId: 'question', answerKind: 'substantive' as const };
+      try { store.bindSubject('app', 'session', 'turn', binding); } finally { store.close(); }
+      expect(feedbackDeliveryContext(join(root, 'data'), input).feedbackSubjectBinding).toEqual(binding);
+
+      const path = join(data, dbName + suffix);
+      const target = join(root, 'external-file');
+      if (existsSync(path)) renameSync(path, target);
+      else writeFileSync(target, 'untouched');
+      const before = readFileSync(target);
+      symlinkSync(target, path);
+      expect(feedbackDeliveryContext(data, input)).toEqual(unbound);
+      await expect(FeedbackExtensionStore.open(data)).rejects.toThrow('skill_feedback_unsafe_path');
+      expect(readFileSync(target)).toEqual(before);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(['', '-wal', '-shm', '-journal'])('rejects dangling links and directories before creating SQLite files (%s)', async suffix => {
+    const root = mkdtempSync(join(tmpdir(), 'feedback-extension-invalid-'));
+    try {
+      const path = join(root, dbName + suffix);
+      const missing = join(root, 'missing');
+      symlinkSync(missing, path);
+      await expect(FeedbackExtensionStore.open(root)).rejects.toThrow('skill_feedback_unsafe_path');
+      expect(existsSync(missing)).toBe(false);
+      rmSync(path);
+      mkdirSync(path);
+      await expect(FeedbackExtensionStore.open(root)).rejects.toThrow('skill_feedback_unsafe_path');
+      if (suffix) expect(existsSync(join(root, dbName))).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
 
 describe('feedback extension durability', () => {
   it('skips schema writes on reopen and isolates main feedback store from a corrupt extension DB', async () => {

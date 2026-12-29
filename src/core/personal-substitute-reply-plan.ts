@@ -25,7 +25,8 @@ export interface PersonalReplyPlan {
 export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' | 'post' | undefined {
   const source = policy?.personalBridge?.source;
   if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId
-      || !source?.prefixedRequest || !source.internal || !source.replyTarget) return;
+      || !source?.internal || !source.replyTarget
+      || (source.nativeP2p !== true && !source.prefixedRequest)) return;
   if (policy.replyFormat === 'legacy') return undefined;
   return policy.replyFormat ?? DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT;
 }
