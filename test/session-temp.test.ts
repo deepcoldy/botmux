@@ -26,6 +26,10 @@ import { defaultSessionTempCacheRoot } from '../src/core/session-temp-config.js'
 import { invalidateGlobalConfigCache, mergeGlobalConfig, readGlobalConfig } from '../src/global-config.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
 import { tmuxEnv } from '../src/setup/ensure-tmux.js';
+import {
+  tryAcquireDirLeaseLockOnce,
+  tryReclaimStaleDirLeaseLock,
+} from '../src/utils/dir-lease-lock.js';
 
 const roots: string[] = [];
 
@@ -973,6 +977,32 @@ describe('orphan scratch sweep (#1748)', () => {
     writeFileSync(join(lock, 'owner'), '999999999-0123456789abcdef01234567', { mode: 0o600 });
     utimesSync(lock, future, future);
     await sweepOrphanSessionTempDirs(mine, new Set(['dead-pid-future-lock']), { root, liveReferences: noLive });
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('reclaims a stale real lease lock and removes lease and reaping files', () => {
+    const dir = dataDir();
+    mkdirSync(dir, { recursive: true });
+    const lock = join(dir, 'real-lease.claim-lock');
+    const owner = '999999999-0123456789abcdef01234567';
+    const lease = tryAcquireDirLeaseLockOnce(lock, owner);
+    expect(lease).toBeDefined();
+    expect(readdirSync(lock).some(name => name.startsWith('lease-'))).toBe(true);
+
+    const stale = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, stale, stale);
+
+    const reclaimed = tryReclaimStaleDirLeaseLock(lock, {
+      nowMs: Date.now(),
+      staleMs: 5 * 60_000,
+      parsePid: raw => {
+        const match = /^(\d+)-[0-9a-f]{24}$/.exec(raw);
+        return match ? Number.parseInt(match[1]!, 10) : undefined;
+      },
+      isPidAlive: () => false,
+    });
+
+    expect(reclaimed).toBe(true);
     expect(existsSync(lock)).toBe(false);
   });
 
