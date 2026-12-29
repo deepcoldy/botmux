@@ -28,6 +28,7 @@ import { renderQuoteTranscript } from '../src/services/quote-transcript.js';
 import { groupChatMessagesIntoTopics } from '../src/services/quote-topic-picker.js';
 import {
   handleSessionHistoryGet,
+  parsePostParts,
   type SessionHistoryRouteDeps,
   type SessionHistorySessionRecord,
 } from '../src/dashboard/session-history-structured.js';
@@ -451,6 +452,56 @@ describe('Feishu history read-back preserves mentions of the reading bot', () =>
     });
     expect(postParticipants).toEqual([
       expect.objectContaining({ openId: BOT_OPEN_ID, name: 'Scout' }),
+    ]);
+  });
+
+  it('enables mention resolution by default for API messages with mentions and honors explicit opt-out', () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    const named = restMessage('om_default_named', 'text', { text: '问 @_user_1' }, {
+      mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id', name: 'Scout' }],
+    });
+    // No options at all: the presence of a mentions array turns resolution on.
+    expect(parseApiMessage(named).content).toBe('问 @Scout');
+
+    const nameless = restMessage('om_default_nameless', 'text', { text: '@_user_1' }, {
+      mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+    });
+    expect(parseApiMessage(nameless).content).toBe('@Scout');
+
+    // Explicit opt-out keeps the pre-PR stripping behavior; caller-supplied
+    // name context must not resolve entries while resolution is disabled.
+    const disabled = parseApiMessage(nameless, undefined, {
+      resolveMentions: false,
+      larkAppId: APP_ID,
+      mentionNames: new Map([[BOT_OPEN_ID, 'Scout']]),
+    });
+    expect(disabled.content).toBe('');
+
+    const mapOnlyTag = parseApiMessage(
+      restMessage('om_disabled_tag', 'text', { text: '<at id="ou_map_only"></at>' }),
+      undefined,
+      { resolveMentions: false, mentionNames: new Map([['ou_map_only', 'MapOnly']]) },
+    );
+    expect(mapOnlyTag.content).not.toContain('@MapOnly');
+    expect(mapOnlyTag.content).toContain('<at');
+  });
+
+  it('keeps Dashboard code-styled post text literal instead of emitting mention parts', () => {
+    const postPayload = {
+      zh_cn: {
+        content: [[
+          { tag: 'text', text: '@_user_1', style: ['code'] },
+          { tag: 'text', text: ' @_user_1' },
+        ]],
+      },
+    };
+    const mentions = [{ key: '@_user_1', name: 'Scout', id: BOT_OPEN_ID, openId: BOT_OPEN_ID }];
+    const parts = parsePostParts(JSON.stringify(postPayload), mentions as any);
+    const paragraph = parts.find(p => p.type === 'paragraph') as { children: any[] };
+    expect(paragraph.children).toEqual([
+      { type: 'text', text: '@_user_1', style: ['code'] },
+      { type: 'text', text: ' ' },
+      { type: 'mention', key: '@_user_1', name: 'Scout', id: BOT_OPEN_ID },
     ]);
   });
 });

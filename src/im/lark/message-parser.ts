@@ -861,7 +861,7 @@ export function parseApiMessage(
     ? (Array.isArray(msg?.mentions) ? msg.mentions as RawEventData['message']['mentions'] : [])
     : undefined;
   const mentionOptions: MentionNameResolutionOptions | undefined =
-    options?.larkAppId || options?.mentionNames
+    resolveEnabled && (options?.larkAppId || options?.mentionNames)
       ? { larkAppId: options.larkAppId, mentionNames: options.mentionNames }
       : undefined;
   // sender_name is only present when the fetch opted in via with_sender_name=true
