@@ -35,7 +35,7 @@ Just send these commands directly in a topic, and the daemon intercepts and hand
 | `/fork --create <new group name>` | Run this in the source session to copy its context into a new group. You can keep using the source session. [Supported sessions and examples](#fork-session) |
 | `/card` | Manually summon the current session's streaming card (can summon and restore live refresh even when streaming is off; in private-card mode, sends a static snapshot visible only to authorized users instead). `/card off` and `/card on` toggle streaming cards for this chat; `/card pin off`, `/card pin on`, and `/card pin status` control the per-chat streaming-card Pin override. `allowedUsers` only (the switch affects the whole chat — Lark has no per-person card view) |
 | `/cot` | CoT switch: `/cot off` mutes this chat's thinking and tool activity, `/cot on` restores it, `/cot show` reveals the current turn once while the switch is off, `/cot status` reports the state (bot-level master switch `cotEnabled`, on by default; supports claude-code / codex / traex). `allowedUsers` only |
-| `/mention-mode [always\|topic\|never\|ambient\|status]` | The regular-group mention policy: when the bot answers without an @. Querying needs talk access, changing needs operate rights; **regular groups only** (rejected in DMs, topic groups, and session groups). The four modes and the no-@ exceptions are explained in [Mention Policy](/en/mention-mode) |
+| `/mention-mode [always\|topic\|never\|ambient\|status]` | The group mention policy: when the bot answers without an @. Querying needs talk access, changing needs operate rights; **regular groups and topic groups** (rejected in DMs and session groups). The four modes and the no-@ exceptions are explained in [Mention Policy](/en/mention-mode) |
 | `/assistant [status\|claim\|owner @someone]` | Group ownership in personal-assistant mode (bot config `assistantMode`): no argument shows the group's assistant owner; `claim` claims a group that has no owner (or whose owner left); `owner @someone` lets a bot admin assign the owner. DMs need no claim. See [Personal Assistant Mode](/en/assistant-mode) |
 | `/term` | Get the operable (write-enabled) terminal link for this session, delivered privately to the owner (visible-to-you in-chat, falling back to DM in topic/p2p — never exposed in the group) |
 | `/quote` | Pop a picker of this chat's topics; choosing one reads that topic's transcript into the current session. This fills a gap in Feishu itself — its quote-reply UI can only reference a single message, never a whole topic. The bot replies with a short acknowledgement (how many messages, time span, subject) and waits for your next instruction |
@@ -165,9 +165,9 @@ The group-level setting overrides the dashboard "Bot Config → Regular Group Mo
 
 `/substitute [status|on|off]` — show or toggle **substitute mode** for the current group (owner-only to change).
 
-## 📢 Mention Policy (`/mention-mode`, regular groups only)
+## 📢 Mention Policy (`/mention-mode`, regular and topic groups)
 
-`/mention-mode always|topic|never|ambient` switches this chat's policy; `/mention-mode status` (or no argument) reports it. Regular groups only: DMs never need @, and topic groups and `/group` session groups reject the command. Querying needs only talk access; changing needs operate rights (`allowedUsers`).
+`/mention-mode always|topic|never|ambient` switches this chat's policy; `/mention-mode status` (or no argument) reports it. Regular groups and topic groups are supported; DMs never need @, and `/group` session groups reject the command. Querying needs only talk access; changing needs operate rights (`allowedUsers`).
 
 - `always`: @ required to get an answer (default); `topic`: replies inside the bot's own topics skip @; `never`: no @ required anywhere in the group; `ambient`: no @ required, but the bot yields when a message explicitly @-mentions someone else.
 - Skipping @ never skips the permission gate, and a set of no-@ exceptions still applies (in-topic replies, substitute triggers, the message listener, and more) — see [Mention Policy](/en/mention-mode) for the full semantics.

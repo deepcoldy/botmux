@@ -152,12 +152,21 @@ describe('tryHandleMentionModeCommand — regular groups', () => {
     expect(lastReply()).toBe('cmd.mention_mode.unsupported');
   });
 
-  it('topic group (getChatMode=topic) → unsupported, no write', async () => {
+  it('topic group (getChatMode=topic) → persists mention mode + updated', async () => {
     mockGetChatMode.mockResolvedValue('topic');
-    const handled = await tryHandleMentionModeCommand(APP, msg('/mention-mode never'), USER, true);
+    const handled = await tryHandleMentionModeCommand(APP, msg('/mention-mode ambient'), USER, true);
+    expect(handled).toBe(true);
+    expect(mockRmwBotEntry).toHaveBeenCalledTimes(1);
+    expect(resolveGroupMentionMode(state.botConfig as any, 'oc_group')).toBe('ambient');
+    expect(lastReply()).toBe('cmd.mention_mode.updated');
+  });
+
+  it('topic group status (canTalk) → status, no write', async () => {
+    mockGetChatMode.mockResolvedValue('topic');
+    const handled = await tryHandleMentionModeCommand(APP, msg('/mention-mode'), USER, true);
     expect(handled).toBe(true);
     expect(mockRmwBotEntry).not.toHaveBeenCalled();
-    expect(lastReply()).toBe('cmd.mention_mode.unsupported');
+    expect(lastReply()).toBe('cmd.mention_mode.status');
   });
 });
 
