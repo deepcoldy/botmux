@@ -5213,4 +5213,317 @@ describe('SuperAgent finalOnlyOriginChats（只交付最终结果）', () => {
       h.service.close();
     }
   });
+
+  it('话题群 per_chat：route 记录 originRootMessageId，relay 与自动同步均回复到原发起话题且保留引用直通锚点', async () => {
+    const h = setupHarness({
+      enabled: true,
+      routerSessionMode: 'per_chat',
+      includeDm: true,
+      globalChatIds: ['oc_topic_hub'],
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    h.setChatMode('oc_topic_hub', 'topic');
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '话题群子任务', brief: '在同话题群拉起子任务并回传原话题' },
+        {
+          sessionId: 'sess_router_topic',
+          larkAppId: 'cli_router',
+          chatId: 'oc_topic_hub',
+          chatType: 'group',
+          scope: 'thread',
+          rootMessageId: 'om_origin_topic_root',
+          ownerOpenId: 'ou_owner',
+          callerOpenId: 'ou_owner',
+        },
+      );
+      const ticket = routed.ticket as { ticketId: string; originChatId: string; originRootMessageId?: string; workerChatId?: string; workerThreadRoot?: string };
+      expect(ticket.originChatId).toBe('oc_topic_hub');
+      expect(ticket.originRootMessageId).toBe('om_origin_topic_root');
+      expect(ticket.workerChatId).toBe('oc_topic_hub');
+      expect(ticket.workerThreadRoot).toBeTruthy();
+      expect(ticket.workerThreadRoot).not.toBe('om_origin_topic_root');
+
+      const sentCardsBefore = h.sentCards.length;
+      const workerTurnId = h.localWorkerTurns.at(-1)!.turnId;
+
+      // 1) 显式 relay（in_progress / completed）均回复到原发起话题，不发群顶层卡片
+      const relayedProgress = await h.service.handleCli(
+        { action: 'relay', ticketId: ticket.ticketId, status: 'in_progress', message: '正在排查中' },
+        {
+          sessionId: 'sess_worker_topic',
+          larkAppId: 'cli_router',
+          chatId: 'oc_topic_hub',
+          chatType: 'group',
+          scope: 'thread',
+          rootMessageId: ticket.workerThreadRoot,
+          turnId: workerTurnId,
+        },
+      );
+      expect(h.sentCards).toHaveLength(sentCardsBefore);
+      const originProgressCard = h.repliedCards.find(c => c.messageId === relayedProgress.globalMessageId);
+      expect(originProgressCard).toBeDefined();
+      expect(originProgressCard!.targetMessageId).toBe('om_origin_topic_root');
+      expect(originProgressCard!.replyInThread).toBe(true);
+      expect(originProgressCard!.cardJson).toContain('正在排查中');
+      // 子话题内也同步展示镜像卡（因为与原发起话题不是同一话题）
+      const mirrorCard = h.repliedCards.find(c => c.messageId === relayedProgress.mirrorMessageId);
+      expect(mirrorCard).toBeDefined();
+      expect(mirrorCard!.targetMessageId).toBe(ticket.workerThreadRoot);
+      expect(mirrorCard!.replyInThread).toBe(true);
+
+      // 2) 引用该原话题内回传卡片仍走 anchor_msg 零成本直通
+      const pt = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_topic_hub',
+        chatType: 'group',
+        routingScope: 'thread',
+        messageId: 'om_user_followup_quote',
+        parentId: String(relayedProgress.globalMessageId),
+        rootId: 'om_origin_topic_root',
+        text: '顺便把单测也补上',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+      });
+      expect(pt.handled && pt.outcome === 'passthrough_delivered').toBe(true);
+      expect(h.localWorkerTurns.at(-1)!.threadRootId).toBe(ticket.workerThreadRoot);
+
+      // 3) completed relay 同样回传到原发起话题
+      const secondTurnId = h.localWorkerTurns.at(-1)!.turnId;
+      const relayedDone = await h.service.handleCli(
+        { action: 'relay', ticketId: ticket.ticketId, status: 'completed', message: '已修复并补齐单测' },
+        {
+          sessionId: 'sess_worker_topic',
+          larkAppId: 'cli_router',
+          chatId: 'oc_topic_hub',
+          chatType: 'group',
+          scope: 'thread',
+          rootMessageId: ticket.workerThreadRoot,
+          turnId: secondTurnId,
+        },
+      );
+      expect(h.sentCards).toHaveLength(sentCardsBefore);
+      const originDoneCard = h.repliedCards.find(c => c.messageId === relayedDone.globalMessageId);
+      expect(originDoneCard).toBeDefined();
+      expect(originDoneCard!.targetMessageId).toBe('om_origin_topic_root');
+      expect(originDoneCard!.replyInThread).toBe(true);
+      expect(originDoneCard!.cardJson).toContain('已修复并补齐单测');
+
+      // 4) 追问并由宿主 onWorkerTurnSettled 自动同步，也回复到原发起话题且不发顶层卡
+      h.setNow(100_000);
+      const pt2 = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_topic_hub',
+        chatType: 'group',
+        routingScope: 'thread',
+        messageId: 'om_user_followup_2',
+        parentId: String(relayedDone.globalMessageId),
+        rootId: 'om_origin_topic_root',
+        text: '再确认一下边界条件',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+      });
+      expect(pt2.handled && pt2.outcome === 'passthrough_delivered').toBe(true);
+      const autoTurnId = h.localWorkerTurns.at(-1)!.turnId;
+      const repliedBeforeAuto = h.repliedCards.length;
+      const autoRes = await h.service.onWorkerTurnSettled({
+        sessionId: 'sess_worker_topic',
+        chatId: 'oc_topic_hub',
+        rootMessageId: ticket.workerThreadRoot,
+        turnId: autoTurnId,
+        outcome: 'delivered',
+        finalText: '边界条件全部通过',
+      });
+      expect(autoRes.relayed).toBe(true);
+      expect(h.sentCards).toHaveLength(sentCardsBefore);
+      expect(h.repliedCards).toHaveLength(repliedBeforeAuto + 1);
+      expect(h.repliedCards.at(-1)!.targetMessageId).toBe('om_origin_topic_root');
+      expect(h.repliedCards.at(-1)!.replyInThread).toBe(true);
+      expect(h.repliedCards.at(-1)!.cardJson).toContain('边界条件全部通过');
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('话题群跨承载群 route --new / --ticket 回执卡与 relay 均回复原话题，切换发起话题时更新落点', async () => {
+    const h = setupHarness({
+      enabled: true,
+      routerSessionMode: 'per_chat',
+      includeDm: true,
+      globalChatIds: ['oc_topic_hub'],
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    h.setChatMode('oc_topic_hub', 'topic');
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '跨群话题任务', brief: '从话题 A 发起' },
+        {
+          sessionId: 'sess_router_a',
+          larkAppId: 'cli_router',
+          chatId: 'oc_topic_hub',
+          chatType: 'group',
+          scope: 'thread',
+          rootMessageId: 'om_topic_a',
+          ownerOpenId: 'ou_owner',
+          callerOpenId: 'ou_owner',
+        },
+      );
+      const ticket = routed.ticket as { ticketId: string; originRootMessageId?: string; workerThreadRoot?: string };
+      expect(ticket.originRootMessageId).toBe('om_topic_a');
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.repliedCards.at(-1)!.targetMessageId).toBe('om_topic_a');
+      expect(h.repliedCards.at(-1)!.replyInThread).toBe(true);
+
+      // 从同话题群的话题 B 续接该工单：回执与后续 relay 落到话题 B
+      const continued = await h.service.handleCli(
+        { action: 'route', ticketId: ticket.ticketId, message: '从话题 B 追问' },
+        {
+          sessionId: 'sess_router_b',
+          larkAppId: 'cli_router',
+          chatId: 'oc_topic_hub',
+          chatType: 'group',
+          scope: 'thread',
+          rootMessageId: 'om_topic_b',
+          ownerOpenId: 'ou_owner',
+          callerOpenId: 'ou_owner',
+        },
+      );
+      expect((continued.ticket as { originRootMessageId?: string }).originRootMessageId).toBe('om_topic_b');
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.repliedCards.at(-1)!.targetMessageId).toBe('om_topic_b');
+
+      const relayed = await h.service.handleCli(
+        { action: 'relay', ticketId: ticket.ticketId, status: 'blocked', message: '需要你确认一下方案' },
+        {
+          sessionId: 'sess_worker_pool',
+          larkAppId: 'cli_router',
+          chatId: 'oc_worker_pool',
+          chatType: 'group',
+          scope: 'thread',
+          rootMessageId: ticket.workerThreadRoot,
+          turnId: h.localWorkerTurns.at(-1)!.turnId,
+        },
+      );
+      expect(h.sentCards).toHaveLength(0);
+      const originCard = h.repliedCards.find(c => c.messageId === relayed.globalMessageId);
+      expect(originCard?.targetMessageId).toBe('om_topic_b');
+      expect(originCard?.replyInThread).toBe(true);
+    } finally {
+      h.service.close();
+    }
+  });
+
+  it('unified 跨群汇聚：话题群入站记录 lastOriginRootMessageId 并回传原话题；普通群/私聊/旧工单保持顶层发送无回归', async () => {
+    const h = setupHarness({
+      enabled: true,
+      routerSessionMode: 'unified',
+      routerHomeChatId: 'oc_dm_home',
+      includeDm: true,
+      globalChatIds: ['oc_topic_hub', 'oc_regular_group'],
+      defaultWorkerChatId: 'oc_worker_pool',
+      maxInlineTickets: 12,
+      maxHandbacksPerMessage: 2,
+      stickySingleActiveWindowMs: 0,
+    });
+    h.setChatMode('oc_topic_hub', 'topic');
+    h.setChatMode('oc_regular_group', 'group');
+    try {
+      // 1) 话题群消息汇聚到 unified home，随后 route --new & relay 回复到原话题
+      const convTopic = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_topic_hub',
+        chatType: 'group',
+        routingScope: 'thread',
+        messageId: 'om_topic_msg_1',
+        rootId: 'om_topic_conv_root',
+        text: '帮我查一下话题群汇聚任务',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+      });
+      expect(convTopic.handled && convTopic.outcome === 'router_converged').toBe(true);
+
+      const routedTopic = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '汇聚话题任务', brief: '从统一入口派发' },
+        { sessionId: 'sess_home', larkAppId: 'cli_router', chatId: 'oc_dm_home', chatType: 'p2p', scope: 'chat', ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner' },
+      );
+      const tTopic = routedTopic.ticket as { ticketId: string; originChatId: string; originRootMessageId?: string; workerThreadRoot?: string };
+      expect(tTopic.originChatId).toBe('oc_topic_hub');
+      expect(tTopic.originRootMessageId).toBe('om_topic_conv_root');
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.repliedCards.at(-1)!.targetMessageId).toBe('om_topic_conv_root');
+
+      const relayTopic = await h.service.handleCli(
+        { action: 'relay', ticketId: tTopic.ticketId, status: 'completed', message: '话题群汇聚结论' },
+        { sessionId: 'sess_w_1', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: tTopic.workerThreadRoot, turnId: h.localWorkerTurns.at(-1)!.turnId },
+      );
+      expect(h.sentCards).toHaveLength(0);
+      expect(h.repliedCards.find(c => c.messageId === relayTopic.globalMessageId)?.targetMessageId).toBe('om_topic_conv_root');
+
+      // 2) 普通群引用链（带 rootId 但 chatMode === 'group' 且 routingScope === 'chat'）不记录 originRootMessageId，保持顶层发送
+      const convRegular = await h.service.tryHandleInbound({
+        routerAppId: 'cli_router',
+        chatId: 'oc_regular_group',
+        chatType: 'group',
+        routingScope: 'chat',
+        messageId: 'om_reg_msg_1',
+        rootId: 'om_reg_quote_root',
+        text: '普通群任务',
+        senderOpenId: 'ou_owner',
+        senderIsOwner: true,
+        isSlashCommand: false,
+      });
+      expect(convRegular.handled && convRegular.outcome === 'router_converged').toBe(true);
+
+      const routedReg = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '普通群任务', brief: '不应回复成线程' },
+        { sessionId: 'sess_home', larkAppId: 'cli_router', chatId: 'oc_dm_home', chatType: 'p2p', scope: 'chat', ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner' },
+      );
+      const tReg = routedReg.ticket as { ticketId: string; originChatId: string; originRootMessageId?: string; workerThreadRoot?: string };
+      expect(tReg.originChatId).toBe('oc_regular_group');
+      expect(tReg.originRootMessageId).toBeUndefined();
+      expect(h.sentCards).toHaveLength(1);
+      expect(h.sentCards[0]!.chatId).toBe('oc_regular_group');
+
+      await h.service.handleCli(
+        { action: 'relay', ticketId: tReg.ticketId, status: 'completed', message: '普通群结论' },
+        { sessionId: 'sess_w_2', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: tReg.workerThreadRoot, turnId: h.localWorkerTurns.at(-1)!.turnId },
+      );
+      expect(h.sentCards).toHaveLength(2);
+      expect(h.sentCards[1]!.chatId).toBe('oc_regular_group');
+
+      // 3) 无 originRootMessageId 的旧工单（直接落库模拟历史数据）relay 保持原顶层发送
+      const raw = h.rawStore();
+      let legacyTicketId: string;
+      try {
+        const legacy = raw.createTicket({
+          routerAppId: 'cli_router',
+          title: '历史老工单',
+          originChatId: 'oc_topic_hub',
+          workerAppId: 'cli_router',
+          workerChatId: 'oc_worker_pool',
+          workerThreadRoot: 'om_legacy_worker_root',
+          now: 20_000,
+        });
+        legacyTicketId = legacy.ticketId;
+      } finally {
+        raw.close();
+      }
+      await h.service.handleCli(
+        { action: 'relay', ticketId: legacyTicketId, status: 'completed', message: '老工单顶层回传' },
+        { sessionId: 'sess_w_legacy', larkAppId: 'cli_router', chatId: 'oc_worker_pool', scope: 'thread', rootMessageId: 'om_legacy_worker_root' },
+      );
+      expect(h.sentCards).toHaveLength(3);
+      expect(h.sentCards[2]!.chatId).toBe('oc_topic_hub');
+    } finally {
+      h.service.close();
+    }
+  });
 });

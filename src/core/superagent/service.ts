@@ -475,6 +475,21 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     return deps.replyText(targetMessageId, fallbackText, replyInThread, uuid);
   }
 
+  /** 若工单源自话题群/线程入口，将回执或回传卡片回复到原发起话题内；否则沿用原群顶层发送。 */
+  async function sendOrReplyOriginCard(
+    chatId: string,
+    originRootMessageId: string | undefined,
+    cardJson: string,
+    fallbackText: string,
+    uuid?: string,
+  ): Promise<string> {
+    const targetRoot = isValidMessageId(originRootMessageId) ? originRootMessageId.trim() : undefined;
+    if (targetRoot) {
+      return replyCardWithTextFallback(targetRoot, cardJson, fallbackText, true, uuid);
+    }
+    return sendCardWithTextFallback(chatId, cardJson, fallbackText, uuid);
+  }
+
   async function tryResolveThreadId(messageId: string): Promise<string | undefined> {
     if (!deps.resolveThreadId) return undefined;
     try {
@@ -697,12 +712,17 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         await deps.replyText(message.messageId, `⚠️ ${reason}。`, false).catch(() => undefined);
         return { handled: true, outcome: 'router_home_unsupported', homeChatId: resolvedHomeChatId, reason };
       }
+      const originChatIsThread = message.chatType === 'group' && isValidMessageId(message.rootId) && (
+        message.routingScope === 'thread'
+        || (deps.getChatMode ? (await deps.getChatMode(message.chatId).catch(() => 'unknown')) === 'topic' : false)
+      );
       db.upsertRouterState(
         deps.larkAppId,
         {
           homeChatId: resolvedHomeChatId,
           lastOriginChatId: message.chatId,
           lastOriginMessageId: message.messageId,
+          lastOriginRootMessageId: originChatIsThread ? message.rootId!.trim() : null,
         },
         ts,
       );
@@ -1159,6 +1179,17 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       : routerState?.lastOriginChatId === effectiveOriginChatId
         ? routerState.lastOriginMessageId
         : caller.rootMessageId;
+    const routeOriginRootMessageId = req.externalRequestId?.trim()
+      ? undefined
+      : effectiveOriginChatId === caller.chatId
+        && caller.chatType !== 'p2p'
+        && caller.scope !== 'chat'
+        && isValidMessageId(caller.rootMessageId)
+        ? caller.rootMessageId.trim()
+        : routerState?.lastOriginChatId === effectiveOriginChatId
+          && isValidMessageId(routerState.lastOriginRootMessageId)
+          ? routerState.lastOriginRootMessageId.trim()
+          : undefined;
     const externalRequestId = req.externalRequestId?.trim();
     const priorExternalTurn = externalRequestId ? db.getExternalTurn(deps.larkAppId, externalRequestId) : undefined;
     const externalWorkerTurnId = externalRequestId
@@ -1236,6 +1267,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         summary: truncateField(brief, SUPERAGENT_LIMITS.maxSummaryChars),
         originChatId: effectiveOriginChatId,
         ...(routeSourceMessageId ? { originMessageId: routeSourceMessageId } : {}),
+        ...(routeOriginRootMessageId ? { originRootMessageId: routeOriginRootMessageId } : {}),
         ownerOpenId: caller.ownerOpenId,
         workerAppId: target.larkAppId,
         workerChatId: target.chatId,
@@ -1333,7 +1365,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             brand: brand(),
             adoptedLabel,
           });
-          receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
+          receiptMessageId = await sendOrReplyOriginCard(effectiveOriginChatId, latestTicket.originRootMessageId, cardJson, fallbackText);
           if (receiptMessageId) {
             db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
           }
@@ -1450,6 +1482,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         status: 'running',
         originChatId: effectiveOriginChatId,
         ...(routeSourceMessageId ? { originMessageId: routeSourceMessageId } : {}),
+        ...(routeOriginRootMessageId ? { originRootMessageId: routeOriginRootMessageId } : {}),
         ownerOpenId: caller.ownerOpenId,
         workerAppId,
         workerChatId,
@@ -1545,7 +1578,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             createdGroup,
             groupName: createdGroupName,
           });
-          receiptMessageId = await sendCardWithTextFallback(effectiveOriginChatId, cardJson, fallbackText);
+          receiptMessageId = await sendOrReplyOriginCard(effectiveOriginChatId, latestTicket.originRootMessageId, cardJson, fallbackText);
           db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
         } catch (err) {
           const receiptWarn = `receipt_post_failed: ${err instanceof Error ? err.message : String(err)}`;
@@ -1643,9 +1676,15 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
     });
 
+    const nextOriginRootMessageId = explicitOriginChatId
+      ? (routeOriginRootMessageId ?? null)
+      : (ticketOriginChatId === effectiveOriginChatId && routeOriginRootMessageId
+          ? routeOriginRootMessageId
+          : undefined);
     const updated = db.markRoutedIfActive(deps.larkAppId, ticket.ticketId, {
       ...(res.sessionId ? { workerSessionId: res.sessionId } : {}),
       ...(explicitOriginChatId ? { originChatId: explicitOriginChatId } : {}),
+      ...(nextOriginRootMessageId !== undefined ? { originRootMessageId: nextOriginRootMessageId } : {}),
       // 未显式改来源时回写工单自身的 originMessageId（等值 no-op），绝不用 unified
       // lastOrigin 的消息 id 污染本工单；显式改来源时才写新来源消息。
       ...(ticketOriginMessageId ? { sourceMessageId: ticketOriginMessageId } : {}),
@@ -1676,7 +1715,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           brief: message,
           brand: brand(),
         });
-        receiptMessageId = await sendCardWithTextFallback(ticketOriginChatId, cardJson, fallbackText);
+        receiptMessageId = await sendOrReplyOriginCard(ticketOriginChatId, updated.originRootMessageId, cardJson, fallbackText);
         db.subscribe(deps.larkAppId, updated.ticketId, 'anchor_msg', ticketOriginChatId, receiptMessageId, now());
       } catch { /* best-effort receipt */ }
     }
@@ -1929,6 +1968,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       }),
     });
 
+    const relayOriginRoot = isValidMessageId(updated.originRootMessageId)
+      ? updated.originRootMessageId.trim()
+      : undefined;
+    const mirrorDistinctFromOrigin = Boolean(
+      updated.workerThreadRoot
+      && updated.workerChatId
+      && (updated.workerChatId !== updated.originChatId
+        || (relayOriginRoot && relayOriginRoot !== updated.workerThreadRoot)),
+    );
+
     const sendVisibleRelayCard = async (): Promise<string> => {
       const fallbackText = [
         `[${updated.ticketId} · ${updated.title}] ${statusBadge}`,
@@ -1944,7 +1993,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         autoRelay: req.autoRelay === true,
         stale: staleTurn,
       });
-      return sendCardWithTextFallback(updated.originChatId, cardJson, fallbackText, relayUuid);
+      return sendOrReplyOriginCard(updated.originChatId, relayOriginRoot, cardJson, fallbackText, relayUuid);
     };
 
     if (finalOnly && updated.status === 'closed') {
@@ -1962,7 +2011,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         ? stableSuperAgentUuid(['late-close-mirror', deps.larkAppId, relaySessionId, relayTurnId])
         : undefined;
       let mirrorMessageId: string | undefined;
-      if (!req.autoRelay && updated.workerThreadRoot && updated.workerChatId && updated.workerChatId !== updated.originChatId) {
+      if (!req.autoRelay && mirrorDistinctFromOrigin && updated.workerThreadRoot) {
         const mirrorCardJson = buildSuperAgentRelayMirrorCard({
           ticket: updated,
           status: req.status,
@@ -2194,9 +2243,9 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     // 闭环关键：回传消息立即登记为 anchor_msg（抑制态不登记假 id），并按精确 Worker turn 结算 external 请求。
     completeRelayDelivery(updated, answerText, globalMessageId, relayTurnId, ts);
 
-    // 双向可见性：子话题在不同群且非宿主自动兜底（Worker 自己已在子话题发过 final 正文）时，同步在子话题内镜像展示完整回传卡
+    // 双向可见性：子话题在不同群（或同话题群的不同话题）且非宿主自动兜底时，同步在子话题内镜像展示完整回传卡
     let mirrorMessageId: string | undefined;
-    if (!req.autoRelay && updated.workerThreadRoot && updated.workerChatId && updated.workerChatId !== updated.originChatId) {
+    if (!req.autoRelay && mirrorDistinctFromOrigin && updated.workerThreadRoot) {
       const mirrorCardJson = buildSuperAgentRelayMirrorCard({
         ticket: updated,
         status: req.status,
@@ -2316,7 +2365,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     if (unified) {
       db.upsertRouterState(
         deps.larkAppId,
-        { homeChatId: handbackTargetChatId, lastOriginChatId: ticket.originChatId, lastOriginMessageId: sourceMessageId },
+        {
+          homeChatId: handbackTargetChatId,
+          lastOriginChatId: ticket.originChatId,
+          lastOriginMessageId: sourceMessageId,
+          lastOriginRootMessageId: ticket.originRootMessageId ?? null,
+        },
         ts,
       );
     }

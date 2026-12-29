@@ -455,9 +455,12 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     }
     const verify = openDatabaseSyncOrThrow(dbPath);
     try {
-      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(12);
+      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(13);
       const ticketCols = verify.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name: string }>;
       expect(ticketCols.some(col => col.name === 'completed_worker_generation')).toBe(true);
+      expect(ticketCols.some(col => col.name === 'origin_root_message_id')).toBe(true);
+      const routerStateCols = verify.prepare('PRAGMA table_info(sa_router_state)').all() as Array<{ name: string }>;
+      expect(routerStateCols.some(col => col.name === 'last_origin_root_message_id')).toBe(true);
       const eventCols = verify.prepare('PRAGMA table_info(sa_routing_events)').all() as Array<{ name: string }>;
       expect(eventCols.some(col => col.name === 'worker_turns')).toBe(true);
       const externalCols = verify.prepare('PRAGMA table_info(sa_external_turns)').all() as Array<{ name: string }>;
@@ -513,5 +516,54 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     expect(store.claimFailureNotice('cli_r', key, 1200)).toBe(false);
     // 超过 60s 租约（原发送方疑似死亡）后可回收。
     expect(store.claimFailureNotice('cli_r', key, 62_000)).toBe(true);
+  });
+
+  it('持久化与清空工单 originRootMessageId 与 routerState.lastOriginRootMessageId', () => {
+    const { store } = createTempStore();
+    const created = store.createTicket({
+      routerAppId: 'cli_r',
+      title: '话题群工单',
+      originChatId: 'oc_topic_hub',
+      originMessageId: 'om_msg_1',
+      originRootMessageId: 'om_topic_root_1',
+      now: 1000,
+    });
+    expect(created.originRootMessageId).toBe('om_topic_root_1');
+    expect(store.getTicket('cli_r', created.ticketId)?.originRootMessageId).toBe('om_topic_root_1');
+
+    // 未传 originRootMessageId 的更新保留原值；显式传 null 清空
+    const claimed = store.beginTicketTurn('cli_r', created.ticketId, 'turn_1')!;
+    const preserved = store.markRoutedIfActive('cli_r', created.ticketId, {
+      workerTurnId: claimed.activeWorkerTurnId,
+      workerGeneration: claimed.activeWorkerGeneration,
+      now: 2000,
+    });
+    expect(preserved?.originRootMessageId).toBe('om_topic_root_1');
+
+    const switched = store.markRoutedIfActive('cli_r', created.ticketId, {
+      originChatId: 'oc_regular',
+      originRootMessageId: null,
+      workerTurnId: claimed.activeWorkerTurnId,
+      workerGeneration: claimed.activeWorkerGeneration,
+      now: 3000,
+    });
+    expect(switched?.originChatId).toBe('oc_regular');
+    expect(switched?.originRootMessageId).toBeUndefined();
+
+    // routerState 记录与清空 lastOriginRootMessageId
+    store.upsertRouterState('cli_r', {
+      homeChatId: 'oc_dm_home',
+      lastOriginChatId: 'oc_topic_hub',
+      lastOriginMessageId: 'om_msg_1',
+      lastOriginRootMessageId: 'om_topic_root_1',
+    }, 4000);
+    expect(store.getRouterState('cli_r')?.lastOriginRootMessageId).toBe('om_topic_root_1');
+
+    store.upsertRouterState('cli_r', {
+      lastOriginChatId: 'oc_regular',
+      lastOriginMessageId: 'om_msg_2',
+      lastOriginRootMessageId: null,
+    }, 5000);
+    expect(store.getRouterState('cli_r')?.lastOriginRootMessageId).toBeUndefined();
   });
 });
