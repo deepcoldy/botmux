@@ -139,6 +139,19 @@ describe('Bot readonly session birth persistence', () => {
     expect(frozenReadOnlyWorkerInitFields(restored)).toMatchObject({ readOnlyTools: ALL_OFF });
   });
 
+  it('persists configured grants for a substitute-triggered tiered turn at first row', () => {
+    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'tiered', readOnlyTools: { ...ALL_OFF } });
+    const created = store.createSession('oc_chat', 'om_tiered_substitute', 'substitute task', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      botReadOnly: { active: true, readOnly: true, lane: 'read-only' },
+      substituteTrigger: { readOnly: true },
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId)!;
+    expect(restored.substituteReadOnly).toMatchObject({ schemaVersion: 1 });
+    expect(restored.readOnlyTools).toEqual(ALL_OFF);
+  });
+
   it('does not revive a legacy readonly marker under an explicit off Bot policy', () => {
     registry.registerBot({ ...botConfig(), sandbox: 'readonly', guestToolPolicy: 'off' });
     const unrestricted = store.createSession('oc_chat', 'om_personal_unrestricted', 'owner task', 'group', 'thread', {

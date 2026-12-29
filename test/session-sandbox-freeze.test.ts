@@ -43,6 +43,7 @@ vi.mock('../src/bot-registry.js', async (importOriginal) => {
 });
 
 import { freezeSessionSandboxDecision } from '../src/core/worker-pool.js';
+import { frozenReadOnlyWorkerInitFields } from '../src/core/bot-read-only-admission.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { BotConfig } from '../src/bot-registry.js';
 
@@ -68,6 +69,19 @@ beforeEach(() => {
 });
 
 describe('freezeSessionSandboxDecision', () => {
+  it('keeps configured all-off grants for tiered substitute sessions instead of defaulting them', () => {
+    const ds = makeSession();
+    ds.session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+    const allOff = {
+      workspaceCode: false, chatHistory: false, larkRead: false,
+      ghRead: false, extensionsRead: false, webRead: false,
+    };
+    freezeSessionSandboxDecision(ds, botCfg({
+      sandbox: false, guestToolPolicy: 'tiered', readOnlyTools: allOff,
+    }));
+    expect(frozenReadOnlyWorkerInitFields(ds.session)?.readOnlyTools).toEqual(allOff);
+  });
+
   it.each(['claude-code', 'codex'])('deeply freezes protected tool maps and does not replace them on restore (%s)', cliId => {
     const ds = makeSession(); ds.session.cliId = cliId;
     const cfg = botCfg({ sandbox: true, protectedResults: true,

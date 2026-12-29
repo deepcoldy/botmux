@@ -3151,8 +3151,7 @@ function buildNewSession(
           ? { active: true as const, readOnly: true, lane: 'read-only' as const }
           : undefined));
     freezeBotReadOnlySessionPolicy(session, botReadOnly);
-    if (botReadOnly && (legacyReadOnlyFloor
-      || ordinaryGuestPolicyRestricted || personalReadOnly)) {
+    if (botReadOnly || intent.substituteTrigger?.readOnly) {
       session.readOnlyTools = effectiveReadOnlyToolOptions(bot?.readOnlyTools);
       session.readOnlyExtensions = structuredClone(bot?.readOnlyExtensions ?? []);
     }

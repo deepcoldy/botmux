@@ -30784,7 +30784,9 @@ export function freezeSessionSandboxDecision(
     ds.session.sandbox = resolved === 'scratch' || resolved === 'readonly' ? resolved : resolved === 'oncall' ? true : false;
     // Grant snapshots belong to the restricted tool policy, not the OS sandbox
     // shape. oncall/readIsolation may wrap the same read-only marker.
-    if (resolved === 'readonly' || botCfg.guestToolPolicy === 'readonly') {
+    if (resolved === 'readonly'
+        || botCfg.guestToolPolicy === 'readonly'
+        || botCfg.guestToolPolicy === 'tiered') {
       ds.session.readOnlyTools ??= effectiveReadOnlyToolOptions(botCfg.readOnlyTools);
       ds.session.readOnlyExtensions ??= structuredClone(botCfg.readOnlyExtensions ?? []);
     }
