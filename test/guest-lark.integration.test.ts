@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { GuestAgentRequest } from '../src/core/guest-governance/workflow.js';
+import { tieredForScene } from '../src/core/personal-substitute-config.js';
 
 // Keep actual dispatcher, daemon admission, card gateway, callback, SQLite and
 // governance. Substitute only platform I/O and the synthetic agent/connector.
@@ -203,6 +204,7 @@ it('rejects the combination at generic post-routing admission without relying on
     botReadOnlySessionLaneMatches,
     substituteReadOnlySessionAdmission,
     resolveEffectiveSubstituteMode,
+    tieredForScene,
   };
   scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
   const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);

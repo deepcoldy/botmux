@@ -280,14 +280,15 @@ describe('personal substitute one-click migration', () => {
 });
 
 it('preserves explicit DM options during migration without enabling them for legacy targets', async () => {
-  const migrate = async (config?: PersonalSubstituteGlobalConfig) =>
-    (await migratePersonalSubstitute({ targetBotAppId: 'cli_a', config }, harness([bot('cli_a', true)]).deps)).config;
+  const migrate = async (config?: PersonalSubstituteGlobalConfig, botPatch: Record<string, unknown> = {}) =>
+    (await migratePersonalSubstitute({ targetBotAppId: 'cli_a', config }, harness([bot('cli_a', true, botPatch)]).deps)).config;
   const legacy = await migrate();
   expect(legacy.enableDm).toBe(false);
   expect(legacy.dmScope).toBeUndefined();
   expect(legacy.dmReplyMode).toBeUndefined();
   const options = { enabled: true, enableDm: true, chatScope: 'all', dmScope: 'all_internal_human',
     replyMode: 'quote', dmReplyMode: 'thread', chats: [] } as const;
-  expect(await migrate({ ...options, chats: [] })).toMatchObject(options);
+  await expect(migrate({ ...options, chats: [] })).rejects.toThrow('personalSubstitute_guest_launch_unsupported');
+  expect(await migrate({ ...options, chats: [] }, { model: 'fixture' })).toMatchObject(options);
   await expect(migrate({ ...options, dmScope: 'owner_self_only', chats: [] })).rejects.toThrow('personalSubstitute_self_chat_required');
 });
