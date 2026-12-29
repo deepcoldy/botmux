@@ -107,15 +107,16 @@ export function waitsBehindOtherSender(
     && !sameTrustedPrincipal(active.caller, input.trustedCaller);
 }
 
-/** A same-principal follow-up can arrive behind another sender's serial item.
- * Keep it inside the FIFO boundary instead of letting it type-ahead into the
- * turn that eventually owns the queue head. */
+/** A same-principal follow-up can arrive behind another sender's serial item
+ * from this group mode. Keep it inside that FIFO boundary instead of letting it
+ * type-ahead into the turn that eventually owns the queue head. Schedules,
+ * durable deliveries and continuations have their own lanes and are ignored. */
 export function hasQueuedOtherSenderAhead(
   input: { queueIfOtherSender?: true; trustedCaller?: TrustedCaller },
-  pending: ReadonlyArray<{ queueAfterActiveTurn?: true; trustedCaller?: TrustedCaller }>,
+  pending: ReadonlyArray<{ queueIfOtherSender?: true; trustedCaller?: TrustedCaller }>,
 ): boolean {
   return input.queueIfOtherSender === true
-    && pending.some(item => item.queueAfterActiveTurn === true
+    && pending.some(item => item.queueIfOtherSender === true
       && !sameTrustedPrincipal(item.trustedCaller, input.trustedCaller));
 }
 

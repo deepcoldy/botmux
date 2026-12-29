@@ -13069,12 +13069,16 @@ function turnAuthorityIdentity(input: {
   turnId?: string;
   identityTurnId?: string;
   queueAfterActiveTurn?: true;
+  queueIfOtherSender?: true;
   dispatchAttempt?: number;
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): TurnAuthorityIdentity {
+  const queueAfterActiveTurn = input.queueAfterActiveTurn === true
+    || (input.queueIfOtherSender === true
+      && waitsBehindOtherSender(input, activeTurnAuthority.snapshot()));
   return {
-    ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
+    ...(queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     ...(input.turnId ? { turnId: input.turnId } : {}),
     ...(input.identityTurnId ? { identityTurnId: input.identityTurnId } : {}),
     ...(input.dispatchAttempt !== undefined
@@ -13116,13 +13120,16 @@ function privateTurnBlocksSuccessor(turnId?: string): boolean {
 function activeTurnBlocks(input: {
   turnId?: string;
   queueAfterActiveTurn?: true;
+  queueIfOtherSender?: true;
   dispatchAttempt?: number;
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): boolean {
   if (privateTurnBlocksSuccessor(input.turnId)) return true;
-  // Group FIFO is independent of the experimental cross-principal question gate.
-  if (!input.queueAfterActiveTurn && !crossPrincipalIsolationOn()) return false;
+  // Group FIFO and its conditional mode are independent of the experimental
+  // cross-principal question gate. Re-evaluate the conditional marker against
+  // the principal that owns the actual write edge (including after recovery).
+  if (!input.queueAfterActiveTurn && !input.queueIfOtherSender && !crossPrincipalIsolationOn()) return false;
   return activeTurnAuthority.blocks(turnAuthorityIdentity(input));
 }
 
@@ -50190,6 +50197,7 @@ function sendToPty(
   opts: {
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
+    queueIfOtherSender?: true;
     foreignBotInput?: true;
     steeredBotInput?: true;
     displayText?: string;
@@ -50248,6 +50256,7 @@ function sendToPty(
     ...((queueAfterActiveTurn || (traexAutoModelRuntimeEligible()
       && traexAutoModelController?.capacityCurrentlyBlocking()))
       ? { queueAfterActiveTurn: true } : {}),
+    ...(opts.queueIfOtherSender ? { queueIfOtherSender: true as const } : {}),
     ...(opts.foreignBotInput ? { foreignBotInput: true } : {}),
     ...(opts.steeredBotInput ? { steeredBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
@@ -71170,6 +71179,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           && (!crossPrincipalIsolationOn()
             || !activeTurnAuthority.blocks(turnAuthorityIdentity({
               turnId: msg.turnId,
+              queueIfOtherSender: msg.queueIfOtherSender,
               ...(msgQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
               dispatchAttempt: msg.dispatchAttempt,
               trustedCaller: msg.trustedCaller,
@@ -71184,6 +71194,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // another human can never steer the active turn directly.
       const messageActiveTurnBlocked = activeTurnBlocks({
         turnId: msg.turnId,
+        queueIfOtherSender: msg.queueIfOtherSender,
         dispatchAttempt: msg.dispatchAttempt,
         trustedCaller: msg.trustedCaller,
         trustedController: msg.trustedController,
@@ -71336,6 +71347,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             displayText: msg.displayText,
             scheduledRun: msg.scheduledRun,
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
+            ...(msg.queueIfOtherSender ? { queueIfOtherSender: true as const } : {}),
             ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
             ...(msg.steeredBotInput ? { steeredBotInput: true } : {}),
             codexAppInput,

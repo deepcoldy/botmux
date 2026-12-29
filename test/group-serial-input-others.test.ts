@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ActiveTurnAuthority, waitsBehindOtherSender } from '../src/core/active-turn-authority.js';
+import { ActiveTurnAuthority, hasQueuedOtherSenderAhead, waitsBehindOtherSender } from '../src/core/active-turn-authority.js';
 import { __testOnly_resetBotRegistry, parseBotConfigsFromText, registerBot } from '../src/bot-registry.js';
 import {
-  codexAppFollowUpModeState, isOtherSenderSerialGroupInput, isSerialGroupInput,
-  shouldMarkQueueIfOtherSender, shouldQueueAfterActiveTurn,
+  codexAppFollowUpModeState, isCrossPrincipalSerialGroupInput, isOtherSenderSerialGroupInput, isSerialGroupInput,
+  shouldDivertCrossPrincipalInput, shouldMarkQueueIfOtherSender, shouldQueueAfterActiveTurn,
 } from '../src/core/trusted-session-controller.js';
 import { inputForcesSerialTurn } from '../src/utils/pending-input-queue.js';
 import type { TrustedCaller } from '../src/types.js';
@@ -15,7 +15,7 @@ const person = (id: string): TrustedCaller => ({
 });
 
 function ds(chatId = 'oc_others', chatType = 'group'): any {
-  return { larkAppId: APP, chatId, chatType, session: { cliId: 'claude-code', backendType: 'pty' }, initConfig: {} };
+  return { larkAppId: APP, chatId, chatType, session: { cliId: 'claude-code', backendType: 'tmux' }, initConfig: {} };
 }
 
 function running(caller?: TrustedCaller): ActiveTurnAuthority {
@@ -108,7 +108,7 @@ describe("groupSerialInput 'others'", () => {
 
   it('keeps the sender supplement behind an already queued other sender', async () => {
     const pending = [{
-      turnId: 'om_b', queueAfterActiveTurn: true as const, trustedCaller: person('b'),
+      turnId: 'om_b', queueIfOtherSender: true as const, queueAfterActiveTurn: true as const, trustedCaller: person('b'),
     }];
     const { queued, notices } = await receive(running(person('a')), {
       queueIfOtherSender: true, turnId: 'om_a2', trustedCaller: person('a'),
@@ -119,7 +119,7 @@ describe("groupSerialInput 'others'", () => {
 
   it('keeps the sender supplement serial while another sender owns the write edge', async () => {
     const inFlight = { item: {
-      turnId: 'om_b', queueAfterActiveTurn: true as const, trustedCaller: person('b'),
+      turnId: 'om_b', queueIfOtherSender: true as const, queueAfterActiveTurn: true as const, trustedCaller: person('b'),
     } };
     const { queued } = await receive(running(person('a')), {
       queueIfOtherSender: true, turnId: 'om_a2', trustedCaller: person('a'),
@@ -127,9 +127,53 @@ describe("groupSerialInput 'others'", () => {
     expect(queued).toBe(true);
   });
 
+  it('does not mistake schedules or continuations for this mode’s queued senders', async () => {
+    const scheduled = {
+      turnId: 'schedule:task_a:11111111-2222-3333-4444-555555555555',
+      queueAfterActiveTurn: true as const,
+      trustedCaller: { ...person('a'), source: 'schedule_creator' as const, taskId: 'task_a' },
+    };
+    const continuation = {
+      turnId: 'om_continuation', queueAfterActiveTurn: true as const,
+      trustedCaller: {
+        ...person('a'), senderType: 'bot' as const,
+        taskContinuation: { appId: APP, openId: 'ou_a', sourceSessionId: 'source', sourceTurnId: 'om_source' },
+      },
+    };
+    for (const pending of [scheduled, continuation]) {
+      expect(hasQueuedOtherSenderAhead(
+        { queueIfOtherSender: true, trustedCaller: person('a') }, [pending],
+      )).toBe(false);
+      const { queued } = await receive(running(person('a')), {
+        queueIfOtherSender: true, turnId: 'om_a2', trustedCaller: person('a'),
+      }, [pending]);
+      expect(queued).toBe(false);
+    }
+  });
+
+  it('keeps XPI diversion out of the automatic other-sender queue', () => {
+    seed();
+    const active = { caller: person('a'), controller: person('a') };
+    const serialGroupInput = isCrossPrincipalSerialGroupInput(ds(), person('b'));
+    expect(serialGroupInput).toBe(true);
+    expect(shouldDivertCrossPrincipalInput({
+      enabled: true, active, caller: person('b'), serialGroupInput,
+    })).toBe(false);
+    // Control: without a serial group rule the same different-principal input
+    // still takes the existing XPI diversion, and the global off switch wins.
+    const unsetSerialGroupInput = isCrossPrincipalSerialGroupInput(ds('oc_unset'), person('b'));
+    expect(unsetSerialGroupInput).toBe(false);
+    expect(shouldDivertCrossPrincipalInput({
+      enabled: true, active, caller: person('b'), serialGroupInput: unsetSerialGroupInput,
+    })).toBe(true);
+    expect(shouldDivertCrossPrincipalInput({
+      enabled: false, active, caller: person('b'), serialGroupInput: false,
+    })).toBe(false);
+  });
+
   it('does not queue behind the sender’s own queued input', async () => {
     const pending = [{
-      turnId: 'om_a1', queueAfterActiveTurn: true as const, trustedCaller: person('a'),
+      turnId: 'om_a1', queueIfOtherSender: true as const, queueAfterActiveTurn: true as const, trustedCaller: person('a'),
     }];
     const { queued } = await receive(running(person('a')), {
       queueIfOtherSender: true, turnId: 'om_a2', trustedCaller: person('a'),

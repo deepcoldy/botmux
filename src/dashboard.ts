@@ -25,6 +25,7 @@ import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
 import { prepareDashboardGroupCreate } from './core/group-ipc-options.js';
+import { groupSerialInputOrOff } from './core/group-serial-input.js';
 // src/dashboard.ts
 import { createServer, get as httpGet, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as createTcpServer } from 'node:net';
@@ -4688,7 +4689,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           inChat: true,
           oncallChat: oncallChat ?? null,
           defaultModels: defaultModels ?? {},
-          serialInput: serialInput === true,
+          serialInput: groupSerialInputOrOff(serialInput),
           idleClose,
           ...(replyMode ? { replyMode } : {}),
           ...(groupChatPolicy ? { groupChatPolicy } : {}),

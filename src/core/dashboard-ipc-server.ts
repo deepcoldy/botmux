@@ -292,7 +292,7 @@ import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
 import { setGroupSerialInput } from '../services/group-serial-input-store.js';
 import { setCardMode } from '../services/card-mode-store.js';
-import { parseGroupSerialInput, type GroupSerialInput } from './group-serial-input.js';
+import { parseGroupSerialInput, groupSerialInputOrOff, type GroupSerialInput } from './group-serial-input.js';
 import { setGroupDefaultModels } from '../services/group-default-models-store.js';
 import { parseGroupDefaultModels } from './group-default-models.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
@@ -15970,7 +15970,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
         ...c,
         oncallChat: oncall ?? null,
         ...agentDefaults,
-        serialInput: groupSerialInput[c.chatId] ?? false,
+        serialInput: groupSerialInputOrOff(groupSerialInput[c.chatId]),
         idleClose: groupIdleClose[c.chatId] ?? DEFAULT_GROUP_IDLE_CLOSE,
         replyMode: getChatReplyModeStateFromConfig(botConfig, c.chatId),
         groupChatPolicy: getChatGroupChatPolicyState(cachedLarkAppId, c.chatId, {

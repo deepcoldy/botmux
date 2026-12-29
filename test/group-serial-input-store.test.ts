@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import * as registry from '../src/bot-registry.js';
-import { normalizeGroupSerialInput, parseGroupSerialInput } from '../src/core/group-serial-input.js';
+import { groupSerialInputOrOff, normalizeGroupSerialInput, parseGroupSerialInput } from '../src/core/group-serial-input.js';
 import { setGroupSerialInput } from '../src/services/group-serial-input-store.js';
 
 it('rejects malformed writes and ignores malformed hand-edited settings', () => {
@@ -14,6 +14,13 @@ it('rejects malformed writes and ignores malformed hand-edited settings', () => 
   expect(parseGroupSerialInput({ enabled: 'others' })).toBe('others');
   expect(normalizeGroupSerialInput({ oc_a: 'others' })).toEqual({ oc_a: 'others' });
   expect(normalizeGroupSerialInput({ oc_a: true, oc_b: false, oc_c: 'true', bad: true })).toEqual({ oc_a: true, oc_b: false });
+});
+
+it('keeps the exact mode in the Dashboard groups-matrix projection', () => {
+  expect(groupSerialInputOrOff('others')).toBe('others');
+  expect(groupSerialInputOrOff(true)).toBe(true);
+  expect(groupSerialInputOrOff(false)).toBe(false);
+  expect(groupSerialInputOrOff(undefined)).toBe(false);
 });
 
 it('serializes writes, preserves other settings and restores exact per-bot/group switches', async () => {

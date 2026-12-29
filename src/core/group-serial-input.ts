@@ -3,6 +3,11 @@
  * own follow-ups keep the ordinary busy-input behavior. */
 export type GroupSerialInput = boolean | 'others';
 
+/** API/UI projection for an optional per-group mode. */
+export function groupSerialInputOrOff(value: GroupSerialInput | null | undefined): GroupSerialInput {
+  return value ?? false;
+}
+
 const isMode = (value: unknown): value is GroupSerialInput => typeof value === 'boolean' || value === 'others';
 
 /** Only explicit modes on valid group IDs can enable serial input. */

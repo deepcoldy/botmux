@@ -1,4 +1,5 @@
 import { codexAppAdmissionPolicy, computeCodexAppSteerable, codexAppSteerFields } from '../utils/codex-app-steerable.js';
+import { sameTrustedPrincipal } from './active-turn-authority.js';
 import type { SubstituteTrigger, TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { getBot } from '../bot-registry.js';
@@ -51,6 +52,25 @@ function groupSerialInputFor(ds: DaemonSession, caller?: TrustedCaller): GroupSe
     || caller.source === 'schedule_creator' || ds.adoptedFrom
     || ds.chatType !== 'group') return false;
   return getBot(ds.larkAppId).config.groupSerialInput?.[ds.chatId] ?? false;
+}
+
+export function isCrossPrincipalSerialGroupInput(
+  ds: DaemonSession,
+  caller?: TrustedCaller,
+  input: { foreignBotSender?: true; botSteerRequested?: true } = {},
+): boolean {
+  return isSerialGroupInput(ds, caller) || isOtherSenderSerialGroupInput(ds, caller, input);
+}
+
+export function shouldDivertCrossPrincipalInput(input: {
+  enabled: boolean;
+  active?: { caller: TrustedCaller; controller?: TrustedCaller };
+  caller?: TrustedCaller;
+  serialGroupInput: boolean;
+}): boolean {
+  return input.enabled && !!input.active && !input.serialGroupInput && !!input.caller
+    && !sameTrustedPrincipal(input.active.caller, input.caller)
+    && !sameTrustedPrincipal(input.active.controller, input.caller);
 }
 
 export function codexAppFollowUpModeState(ds: DaemonSession, effectiveCliId?: string):
