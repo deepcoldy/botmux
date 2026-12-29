@@ -795,3 +795,36 @@ it('adaptive replies are opt-in, isolated per bot and removable', async () => {
   expect(f.read()[0]).not.toHaveProperty('adaptiveReplies');
   expect(getBotCardPrefs(id).adaptiveReplies).toBe(false);
 });
+
+it('defaults native activity off only for adaptive replies and preserves explicit choices across reloads', async () => {
+  const id = 'cli_auto_activity';
+  const f = createBotsFixture('adaptive-activity-', [
+    { larkAppId: id, larkAppSecret: 'fixture', cliId: 'codex' },
+    { larkAppId: 'cli_activity_other', larkAppSecret: 'fixture', cliId: 'claude-code' },
+  ]);
+  const expectActivity = (enabled: boolean) => {
+    expect(getBotCardPrefs(id).cotEnabled).toBe(enabled);
+    expect(loadBotConfigs().find(b => b.larkAppId === id)!.cotEnabled !== false).toBe(enabled);
+    expect(getBotCardPrefs('cli_activity_other').cotEnabled).toBe(true);
+  };
+  expectActivity(true);
+  const on = await updateBotCardPrefs(id, { adaptiveReplies: true });
+  expect(on).toMatchObject({ ok: true, prefs: { cotEnabled: false } });
+  expectActivity(false);
+  expect(f.read()[0]).not.toHaveProperty('cotEnabled');
+  await updateBotCardPrefs(id, { replyCardMode: 'unified' });
+  expectActivity(true);
+  await applyConfigField(id, findConfigField('replyCardMode')!, 'legacy');
+  expectActivity(false);
+  await updateBotCardPrefs(id, { adaptiveReplies: false });
+  expectActivity(true);
+  await updateBotCardPrefs(id, { adaptiveReplies: true, cotEnabled: true });
+  expectActivity(true);
+  await applyConfigField(id, findConfigField('cotEnabled')!, false);
+  expectActivity(false);
+  await applyConfigField(id, findConfigField('cotEnabled')!, true);
+  expectActivity(true);
+  await updateBotCardPrefs(id, { cotEnabled: false });
+  await updateBotCardPrefs(id, { adaptiveReplies: false });
+  expectActivity(false);
+});

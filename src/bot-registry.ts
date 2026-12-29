@@ -1,3 +1,4 @@
+import { adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
@@ -6261,7 +6262,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       streamingCardAutoTitle: entry.streamingCardAutoTitle === true || undefined,
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
-      cotEnabled: normalizeCotEnabled(entry) ? undefined : false,
+      cotEnabled: resolveCotConfig(entry),
       cotShowThinking: entry.cotShowThinking === false ? false : undefined,
       // Default ON, same convention as cotEnabled: an absent key means the
       // <sender> tag is injected, so existing prompts are unchanged.
@@ -6541,8 +6542,18 @@ export function readBotSkillPolicy(raw: unknown): BotSkillPolicy | undefined {
  * this compat ships). Removing it restores default-on for any un-migrated
  * key, so bump the floor release if old keys still show up in support.
  */
-export function normalizeCotEnabled(entry?: { cotEnabled?: unknown; thinkingCard?: unknown }): boolean {
-  return typeof entry?.cotEnabled === 'boolean' ? entry.cotEnabled : entry?.thinkingCard !== false;
+type CotSettings = { cotEnabled?: unknown; thinkingCard?: unknown; adaptiveReplies?: boolean; replyCardMode?: string; apiOnly?: boolean };
+export function normalizeCotEnabled(entry?: CotSettings): boolean {
+  if (typeof entry?.cotEnabled === 'boolean') return entry.cotEnabled;
+  if (typeof entry?.thinkingCard === 'boolean') return entry.thinkingCard;
+  return !entry || !adaptiveRepliesEnabled(entry);
+}
+
+// Runtime consumers treat undefined as on. Preserve explicit true when it
+// overrides the adaptive default, including a second dashboard projection.
+export function resolveCotConfig(entry: CotSettings): boolean | undefined {
+  if (!normalizeCotEnabled(entry)) return false;
+  return adaptiveRepliesEnabled(entry) ? true : undefined;
 }
 
 /** Live registry first, disk second, own-bot spawn snapshot for isolated sends. */

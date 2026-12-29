@@ -23,6 +23,8 @@ A few notes:
 
 Select a Lark bot in the Dashboard, open **Message cards**, select **Default mode**, and enable **Let the model choose the reply format**. This switch is off by default and applies only to that bot. Dynamic single cards still receive updates in place. The terminal status card has its own switch.
 
+Native thinking and tool activity defaults to off in this mode to avoid a separate collapsed completion message. Enable **CoT thinking and tool activity** to see it again. Explicit preferences take precedence. Completion reactions on the original message are independent.
+
 Short answers default to plain chat bubbles. Lists, emphasis and links can use rich text. Tables, charts and messages requiring buttons keep their cards. Bubbles have no card footer or action menu.
 
 The model can select a format with `botmux send --reply-format`. For automatically forwarded replies or when the flag is omitted, Botmux uses the formatting in the answer.
@@ -193,7 +195,7 @@ Questions you tick or fill in and then Submit (multi-select, default picks, a no
 | Layer | Bot-level default (Dashboard "Bot config → Task Cards") | Per-chat override (send in the chat) | Default |
 |-------|---------------------------------------------------------|--------------------------------------|---------|
 | Separate status card | `disableStreamingCard` | `/card off` / `/card on`; bare `/card` summons one now | On |
-| Thinking process | `cotEnabled` | `/cot off` / `/cot on`; `/cot show` for one look; `/cot` shows status | On |
+| Thinking process | `cotEnabled` | `/cot off` / `/cot on`; `/cot show` for one look; `/cot` shows status | Off for adaptive replies, on otherwise |
 | Message status marks | `silentTurnReactions` | None | Automatic in card-off chats; `true` stops them |
 | Card buttons | `hiddenStreamingCardButtons` | None | All shown |
 | Pin status card | `pinStreamingCard` | `/card pin off｜on｜status` | Off |
