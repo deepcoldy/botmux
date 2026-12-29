@@ -2,7 +2,7 @@ import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
 import { join } from 'node:path';
 import { afterAll } from 'vitest';
 // @ts-expect-error Build metadata helper is shared with the JavaScript build entry.
-import { createWorkerSnapshot, workerSourceIdentity, workerArtifactIdentity, UnsupportedWorkerInput, WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './worker-module-snapshot.mjs';
+import { createWorkerSnapshot, sharedWorkerSnapshot, workerSourceIdentity, workerArtifactIdentity, UnsupportedWorkerInput, WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './worker-module-snapshot.mjs';
 export { WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS };
 import { attachTargetPersistenceAck, resolveBunExecutable, resolveNodeExecutable, spawnBunScript, spawnNodeTsScript } from './ts-runner.js';
 
@@ -35,7 +35,9 @@ export function workerTestModules(options: { root?: string; forceSource?: boolea
   let snapshot = source ? snapshots.get(key) : undefined;
   if (source && !snapshot) {
     if (failedSnapshots.has(key)) throw failedSnapshots.get(key);
-    try { snapshot = createWorkerSnapshot(root, nodeCommand, options.afterSourceCopy); }
+    // Fixture roots stay private: their tests edit and tamper with the snapshot.
+    const shared = options.root || options.afterSourceCopy ? undefined : process.env.BOTMUX_TEST_WORKER_SNAPSHOT_DIR;
+    try { snapshot = shared ? sharedWorkerSnapshot(shared, root, nodeCommand) : createWorkerSnapshot(root, nodeCommand, options.afterSourceCopy); }
     catch (error) { failedSnapshots.set(key, error); throw error; }
     snapshots.set(key, snapshot!);
   }

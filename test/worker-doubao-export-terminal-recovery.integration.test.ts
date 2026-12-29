@@ -8,7 +8,7 @@ import { doubaoExportOwnsTerminals } from '../src/services/doubao-export-recover
 describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao export terminal and journal recovery', () => {
 
   it('export recovery settles an idle turn with an uncollected failure when export remains unavailable', async () => {
-    const s = startScenario({ fresh: true, exportOnly: true });
+    const s = startScenario({ fresh: true, exportOnly: true, exportDeadlineMs: 12_000 });
     s.control('export-error');
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'first assignment proof', 30_000);
     s.control('finish-1', 'ONLY_IN_TERMINAL');

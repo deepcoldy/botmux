@@ -62,6 +62,7 @@ import {
 import { keepSessionRules } from '../src/services/codex-session-rules.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { currentNextStepTurnId, noteNextStepDirectSubmit } from '../src/core/reply-card-turn-ownership.js';
 import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
 import type { DaemonToWorker } from '../src/types.js';
 import { loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
@@ -314,6 +315,48 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       mkdirSync(join(codexHome, 'sessions'));
       keepSessionRules(sessionId, declarations(sessionId), dataDir);
     });
+
+    it.each([0, 1])('keeps the latest editable reply current when copy %i claims first', async first => {
+      const turnId = 'om_codex_reply';
+      const prompt = 'continue the task';
+      writeFileSync(transcript_path, readFileSync(codexRollout()));
+      writePromptContext(sessionId, turnId, prompt, reminder);
+      const ledger = new WrittenInputLedger();
+      ledger.noteWritten(turnId, prompt);
+      const events: string[] = [];
+      const ds = {
+        session: { sessionId, status: 'active', cliId: 'codex', lastCliInputTurnId: turnId },
+        currentTurnId: turnId,
+        managedTurnOrigin: { turnId, capability: CAPABILITY },
+        worker: { killed: false, connected: true, send: (msg: DaemonToWorker) => { void onSubmit(msg); } },
+      } as unknown as DaemonSession;
+      const onSubmit = loadWorkerMessageHandler('prompt_submitted', {
+        isPromptReady: false, revokePromptReadiness: () => {}, idleDetector: undefined, log: () => {},
+        writtenInputs: ledger, inFlightKeepaliveFingerprints: new Map(), KEEPALIVE_HOOK_CLAIM_MS: 30_000,
+        send: ({ type }: { type: string }) => {
+          events.push(type);
+          if (type === 'direct_submit_started') noteNextStepDirectSubmit(ds);
+        },
+      });
+      vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+      const input = {
+        hook_event_name: 'UserPromptSubmit', prompt,
+        session_id: '01912027-1111-7777-8888-000000000001', turn_id: '01912027-1111-7777-8888-000000000002',
+      };
+      const added = [await start(commands[first]!, input, handle!.port),
+        await start(commands[1 - first]!, input, handle!.port)].join('');
+      ds.lastTurnTerminalTurnId = turnId;
+      ds.lastTurnTerminalStatus = 'completed';
+      expect(added.split(reminder)).toHaveLength(2);
+      expect(added.split(declarations(sessionId))).toHaveLength(2);
+      expect(events).toEqual(['prompt_submitted_input']);
+      expect(currentNextStepTurnId(ds)).toBe(turnId);
+      // A real later submit can have identical text. Even if only the
+      // working-directory copy reaches the daemon it must still revoke the row.
+      await start(commands[1]!, { ...input, turn_id: '01912027-1111-7777-8888-000000000003' }, handle!.port);
+      expect(events).toEqual(['prompt_submitted_input', 'direct_submit_started']);
+      expect(currentNextStepTurnId(ds)).toBeUndefined();
+    }, 30_000);
 
     /** The daemon hands a context out once; `claimer` is the one that asks first. */
     it.each([

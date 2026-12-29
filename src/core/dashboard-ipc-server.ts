@@ -5089,6 +5089,12 @@ function parsePromptKeyCandidates(
   return out;
 }
 
+// One Codex input may run both the CODEX_HOME and working-directory hooks.
+// Only pair opposite copies after a successful worker send. Never infer a
+// duplicate from prompt text, timing, or the mere presence of a second hook.
+const codexPromptReports = new WeakMap<NonNullable<DaemonSession['worker']>, Map<string, boolean>>();
+const CODEX_SUBMISSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 /**
  * Host-side atomic claim/pop for the UserPromptSubmit hook（#794 方向 B）。
  *
@@ -5113,6 +5119,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     nativeWakeRequestId?: unknown;
     nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
+    codexSubmissionId?: unknown;
+    codexExtraCopy?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
@@ -5121,6 +5129,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     nativeWakeRequestId?: unknown;
     nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
+    codexSubmissionId?: unknown;
+    codexExtraCopy?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
   // claim 只读 daemon 自有本轮非凭证上下文（reminder/whiteboard），receiver 会话
@@ -5271,23 +5281,39 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // submission once: it takes a second report for a prompt typed in the terminal.
   let submissionReported = body.submissionReported === true;
   if (!submissionReported && ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
-    try {
-      w.send({
-        type: 'prompt_submitted', at,
-        fingerprint,
-        ...(prefix ? { prefix } : {}),
-        // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
-        // 单候选保持旧消息形状。
-        ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
-      } satisfies DaemonToWorker, () => {
-        /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
-      });
+    const extraCopy = body.codexExtraCopy;
+    const key = (ds.initConfig?.cliId ?? ds.session.cliId) === 'codex' && typeof extraCopy === 'boolean'
+      && typeof body.codexSubmissionId === 'string' && CODEX_SUBMISSION_ID.test(body.codexSubmissionId)
+      ? `${params.sessionId}:${body.codexSubmissionId}:${fingerprint}` : undefined;
+    const reports = codexPromptReports.get(w);
+    if (key && reports?.has(key) && reports.get(key) !== extraCopy) {
+      reports.delete(key);
       submissionReported = true;
-    } catch { /* IPC gone */ }
+    } else {
+      try {
+        w.send({
+          type: 'prompt_submitted', at,
+          fingerprint,
+          ...(prefix ? { prefix } : {}),
+          // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
+          // 单候选保持旧消息形状。
+          ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
+        } satisfies DaemonToWorker, () => {
+          /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
+        });
+        submissionReported = true;
+        if (key && typeof extraCopy === 'boolean') {
+          const pending = reports ?? new Map<string, boolean>();
+          if (!reports) codexPromptReports.set(w, pending);
+          pending.set(key, extraCopy);
+          if (pending.size > 64) pending.delete(pending.keys().next().value!);
+        }
+      } catch { /* IPC gone */ }
+    }
   }
   const notFound = (error: string): void =>
     jsonRes(res, 404, { ok: false, error, ...(submissionReported ? { submissionReported } : {}) });
-  // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 turnId，因此
+  // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 Botmux turnId，因此
   // 只有全局唯一精确/前缀匹配才能领取；同正文多候选必须 fail-open，不能按队序猜。
   const turnId = ds?.managedTurnOrigin?.turnId;
   if (!turnId) return notFound('no_active_turn');

@@ -158,6 +158,7 @@ Notes:
 
 - The first word is looked up on PATH and replaces the CLI's default command; with `wrapperCli` set, `cliPathOverride` no longer applies.
 - `aiden x claude` rejects the `--settings` botmux injects, so botmux strips it automatically; other launchers get the args unchanged.
+- With a custom `cjadk pi` launcher, set `model` to the ID CJADK accepts. Botmux forwards short names and explicit `provider/id` values unchanged. Direct Pi launches still qualify short names using Pi's `defaultProvider` when available.
 - For TTADK combinations, the bot's `model` field is passed as `ttadk -m <model>` (defaults to `glm-5.1` when empty; TTADK × CoCo takes no model).
 - Any other launcher such as `ccr` works too.
 - `wrapperCli` cannot be combined with `cliRuntime`.

@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { workerTestModules, useWorkerTestModulesCleanup, WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { resolveNodeExecutable, spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
+// @ts-expect-error JavaScript snapshot helper has no TypeScript declaration.
+import { removeWorkerSnapshot, sharedWorkerSnapshot, workerSourceIdentity } from './helpers/worker-module-snapshot.mjs';
 useWorkerTestModulesCleanup();
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0))
@@ -150,6 +153,18 @@ describe('isolated compiled worker source snapshots', () => {
         child.kill('SIGKILL');
       await new Promise<void>(ok => child.exitCode !== null || child.signalCode !== null ? ok() : child.once('exit', () => ok()));
     }
+  });
+  it('compiles a run-shared snapshot once, after clearing a dead compiler, and rejects a changed one', () => {
+    const root = fixture(), shared = join(root, 'shared'), node = resolveNodeExecutable();
+    mkdirSync(shared);
+    writeFileSync(join(shared, `${workerSourceIdentity(root).id}.lock`), String(spawnSync(node!, ['-e', '']).pid));
+    const first = sharedWorkerSnapshot(shared, root, node);
+    expect(sharedWorkerSnapshot(shared, root, '/missing/compiler').root).toBe(first.root);
+    const artifact = join(first.root, 'dist', 'worker.js');
+    chmodSync(artifact, 0o644);
+    writeFileSync(artifact, 'console.log("tampered");');
+    expect(() => sharedWorkerSnapshot(shared, root, node)).toThrow(/changed after it was published/);
+    removeWorkerSnapshot(first.root);
   });
   it('can force source execution for reproduction', async () => {
     const root = fixture();
