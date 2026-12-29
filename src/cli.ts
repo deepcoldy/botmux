@@ -22296,7 +22296,40 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`加载 bot 配置失败: ${err?.message ?? err}`);
     process.exit(1);
   }
+  for (const cfg of botConfigs) {
+    if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
+    try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
+  }
+  // The env-pinned Riff identity is an authorization pin: if it cannot register
+  // we must NOT continue under a stale App identity. Keep this fatal (unlike the
+  // best-effort bulk rows above).
+  if (envPinnedRiffBot) {
+    try {
+      registerBot(envPinnedRiffBot);
+    } catch (err: any) {
+      console.error(`加载 bot 配置失败: ${err?.message ?? err}`);
+      process.exit(1);
+    }
+  }
   const appId = s.larkAppId!;
+  const { resolveCurrentChatBotOpenIdsByLarkAppIds, replyMessage, lookupMessageChatId } = await import('./im/lark/client.js');
+
+  // Silent listener tasks may only orchestrate inside other groups: their
+  // seed/prime messages and task-tree cards must never land in the source
+  // group. This gate must precede target validation/parsing so a silent source
+  // is refused with the policy error even when --bot-app names an unknown bot.
+  // --into derives its chat from a real message id, so resolve the actual
+  // destination instead of trusting a --chat-id-only view.
+  const silentDispatchSources = [dispatchOrigin, s].filter(source => isSilentMessageListenerSession(source));
+  if (silentDispatchSources.length > 0) {
+    const dispatchDestination = intoRoot
+      ? await lookupMessageChatId(appId, intoRoot)
+      : targetChatId;
+    if (silentDispatchSources.some(source => messageListenerSendBlocked(source, dispatchDestination ?? undefined))) {
+      throw new Error('silent_message_listener: 来源群已设置静默执行，不能在来源群派发话题或更新任务树；请显式指定其他目标群。');
+    }
+  }
+
   const parsedBotApps: Array<{ appId: string; role?: string }> = [];
   for (const raw of botAppSpecs) {
     const [targetAppIdRaw, roleRaw] = raw.split(':', 2);
@@ -22326,37 +22359,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       process.exit(2);
     }
   }
-  for (const cfg of botConfigs) {
-    if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
-    try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
-  }
-  // The env-pinned Riff identity is an authorization pin: if it cannot register
-  // we must NOT continue under a stale App identity. Keep this fatal (unlike the
-  // best-effort bulk rows above).
-  if (envPinnedRiffBot) {
-    try {
-      registerBot(envPinnedRiffBot);
-    } catch (err: any) {
-      console.error(`加载 bot 配置失败: ${err?.message ?? err}`);
-      process.exit(1);
-    }
-  }
-  const { resolveCurrentChatBotOpenIdsByLarkAppIds, replyMessage, lookupMessageChatId } = await import('./im/lark/client.js');
-
-  // Silent listener tasks may only orchestrate inside other groups: their
-  // seed/prime messages and task-tree cards must never land in the source
-  // group. --into derives its chat from a real message id, so resolve the
-  // actual destination instead of trusting a --chat-id-only view.
-  const silentDispatchSources = [dispatchOrigin, s].filter(source => isSilentMessageListenerSession(source));
-  if (silentDispatchSources.length > 0) {
-    const dispatchDestination = intoRoot
-      ? await lookupMessageChatId(appId, intoRoot)
-      : targetChatId;
-    if (silentDispatchSources.some(source => messageListenerSendBlocked(source, dispatchDestination ?? undefined))) {
-      throw new Error('silent_message_listener: 来源群已设置静默执行，不能在来源群派发话题或更新任务树；请显式指定其他目标群。');
-    }
-  }
-
   const dispatchRoute = (path: string, body: Record<string, unknown>) => postCurrentSessionDaemonRoute({
     path, sessionId: sid, larkAppId: appId, originClaim: dispatchOriginClaim, body,
   });
