@@ -1387,6 +1387,31 @@ main:has(.groups-page) .groups-matrix-section > #g-loading {
 .resource-ws-state[data-state="connected"] { color: var(--success); }
 .resource-ws-state:is([data-state="connecting"], [data-state="reconnecting"]) { color: var(--warning); }
 .resource-ws-state[data-state="failed"] { color: var(--danger); }
+.resource-ws-quota-alert {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+  white-space: normal;
+  max-width: 34rem;
+  font-family: var(--sans);
+}
+.resource-ws-quota-badge {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+}
+.resource-ws-quota-hint {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--muted);
+}
 
 .resource-runtime-list {
   max-height: calc(56px * 8 + 20px);
