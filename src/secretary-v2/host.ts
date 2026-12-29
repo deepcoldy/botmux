@@ -1501,7 +1501,7 @@ export async function executeSecretaryV2Action(
 
     case 'nudge': {
       const { node, task } = run.activeTask(action.ref);
-      const mentions = [...new Set((action.mentions ?? []).map(m => m.trim()).filter(Boolean))];
+      let mentions = [...new Set((action.mentions ?? []).map(m => m.trim()).filter(Boolean))];
       const selfOpenId = deps.selfOpenId();
       // 冷启动还没拿到自身 open_id 时无法做禁自 @ 检查：带 @ 的请求失败关闭。
       if (mentions.length > 0 && !selfOpenId) err('nudge_mention_out_of_scope', 'secretary bot open_id unknown; cannot verify mentions');
@@ -1515,14 +1515,16 @@ export async function executeSecretaryV2Action(
       const text = publicTarget(node.chatId) ? `请更新任务 ${task.ref} 的进展。` : clampText(action.text);
       if (!text) err('secretary_invalid_status', 'nudge text is required');
       const autoMention = !deps.assistantMode && node.chatId !== run.binding.dmChatId && !mentions.length;
-      const executorOpenId = autoMention || mentions.some(m => m !== run.binding.ownerOpenId)
+      let executorOpenId = autoMention || mentions.some(m => m !== run.binding.ownerOpenId)
         ? await assigneeOpenId(deps, node.chatId, task.assignee.appId)
         : undefined;
       if (autoMention) {
         if (!selfOpenId || !executorOpenId || executorOpenId === selfOpenId || executorOpenId === run.binding.ownerOpenId) {
-          err('nudge_mention_out_of_scope', '无法核实执行者，未发送。请核对在群 Bot 后用 deliver --mention 指明执行者。');
+          // 无法核实执行者时保留旧版固定模板催办，避免巡检因为映射/名单缺口完全不发。
+          executorOpenId = undefined;
+        } else {
+          mentions.push(executorOpenId);
         }
-        mentions.push(executorOpenId);
       }
       // r6 §2.4：结构化 @ 只能落在本任务的收件范围 —— 主人本人与本任务的执行者 Bot，且都必须当前在任务所在群。
       for (const openId of mentions) {
@@ -1544,7 +1546,14 @@ export async function executeSecretaryV2Action(
         try { bots = await deps.chatBotOpenIds(node.chatId); } catch { bots = new Set(); }
         if (!bots.has(executorOpenId)) err('nudge_mention_out_of_scope', `executor ${task.assignee.appId} is not in ${node.chatId}`);
       };
-      await assertRecipientsInChat();
+      try {
+        await assertRecipientsInChat();
+      } catch (error) {
+        if (!autoMention) throw error;
+        // 自动提醒无法核实时保留旧版固定模板，不因为执行者映射/在群状态阻断巡检。
+        mentions = [];
+        executorOpenId = undefined;
+      }
       if (node.kind === 'topic' && node.topicId && await topicChat(deps, node.topicId) !== node.chatId) {
         err('secretary_topic_provenance_unverified', `topic ${node.topicId} is not in ${node.chatId}`);
       }

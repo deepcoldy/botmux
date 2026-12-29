@@ -19665,7 +19665,7 @@ async function cmdSend(
     if (publicOrigin) {
       messageId = await dispatchPrimary(content, 'text', false, undefined, content, 'non_patchable');
     } else if (secretaryReview) {
-      messageId = await dispatchPrimary(secretaryReview.card, 'interactive', false, undefined, content, 'non_patchable');
+      messageId = await dispatchPrimary(secretaryReview.card, 'interactive', false, secretaryReview.uuid, content, 'non_patchable');
       secretaryReview.bind(messageId);
     } else if (customCard && !customFinal) {
       messageId = await dispatchPrimary(JSON.stringify(customCard), 'interactive', false, undefined, text, 'non_patchable');

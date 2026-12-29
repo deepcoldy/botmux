@@ -78,7 +78,8 @@ async function resolveDeliveryMentions(selectors: string[], binding: SecretaryBi
   if (!bots) throw new Error('无法核实目标群 Bot 名单，未发送。');
   const normalize = (name: string) => name.normalize('NFKC').trim().toLowerCase();
   const seen = new Set<string>();
-  return selectors.map(selector => {
+  return selectors.map(rawSelector => {
+    const selector = /^ou_[\w-]+:/u.test(rawSelector) ? rawSelector.split(':', 1)[0]! : rawSelector;
     const key = normalize(selector);
     if (!key || /^(?:@|all$|所有人$|全体成员$)/u.test(key)) throw new Error('不允许 @ 所有人，请指定在群 Bot 或主人 ID。');
     const matches = selector === binding.ownerOpenId ? [{ openId: selector, displayName: '主人' }]
@@ -264,7 +265,8 @@ export async function dispatchSecretaryInput(
       throw new Error('secretary_binding_changed');
     }
   };
-  const lookup = !group && /^(查看秘书请求|撤销秘书回信) ([0-9a-f]{24})$/.exec(text);
+  const commandText = text.replace(/^(?:\s*@_user_\d+\s*)+/u, '').trim();
+  const lookup = !group && /^(查看秘书请求|撤销秘书回信) ([0-9a-f]{24})$/.exec(commandText);
   if (lookup) {
     validate();
     target.ingressAdmission!.admitted = true;
@@ -273,11 +275,11 @@ export async function dispatchSecretaryInput(
     await deps.notify(binding.dmChatId, result);
     return true;
   }
-  const command = !group && /^(确认|取消)发送 ([0-9a-f]{24}) ([0-9a-f]{16})$/.exec(text);
+  const command = !group && /^(确认|取消)发送 ([0-9a-f]{24}) ([0-9a-f]{16})$/.exec(commandText);
   const parent = projected.message.parent_id;
   const decision = command ? { publish: command[1] === '确认', requestId: command[2], proof: command[3], reviewId: undefined }
-    : !group && typeof parent === 'string' && /^(ok|确认|确认发送|发送|取消|取消发送)$/i.test(text)
-      ? requests.quotedDecision(parent, !text.startsWith('取消')) : undefined;
+    : !group && typeof parent === 'string' && /^(ok|确认|确认发送|发送|取消|取消发送)$/i.test(commandText)
+      ? requests.quotedDecision(parent, !commandText.toLowerCase().startsWith('取消')) : undefined;
   const dispatch = async () => {
     validate();
     if (decision) {
@@ -379,9 +381,13 @@ export class SecretaryRequests {
         text: { tag: 'plain_text', content: choice === 'send' ? '发送' : '取消' }, value: { action: 'secretary_review', requestId, proof, choice } })) },
       { tag: 'note', elements: [{ tag: 'plain_text', content: '也可在本私聊引用此卡回复 ok 或取消。' }] },
     ] });
-    return { card, bind: (id: string) => this.change(requestId, current => {
-      if (current.state === 'draft' && !current.reviewId && token(current) === proof && /^om_[\w-]+$/.test(id)) current.reviewId = id;
-    }) };
+    return {
+      card,
+      uuid: `review-${requestId}`,
+      bind: (id: string) => this.change(requestId, current => {
+        if (current.state === 'draft' && !current.reviewId && token(current) === proof && /^om_[\w-]+$/.test(id)) current.reviewId = id;
+      }),
+    };
   }
 
   async reviewAction(input: { openId?: string; unionId?: string; chatId?: string; messageId?: string; value?: Record<string, string> }, deps: SecretaryDelivery) {
@@ -457,7 +463,7 @@ export class SecretaryRequests {
       || await deps.internalGroup?.(chatId).catch(() => false) !== true;
     checkLive();
     const requestId = sha256Hex(JSON.stringify(['outbound', this.binding.secretaryAppId, intent.revision, turnId])).slice(0, 24);
-    const digest = sha256Hex(JSON.stringify([selector, chatId, name, text, !!proposal, ...(mentions.length ? [mentions] : []), ...(options.confirm ? [true] : [])]));
+    const digest = sha256Hex(JSON.stringify([selector, chatId, name, text, !!proposal, ...(mentions.length ? [mentions] : []), ...(confirm ? [true] : [])]));
     const origin: SecretaryOrigin = { requestId, revision: intent.revision, chatId, messageId: source?.origin.messageId ?? turnId,
       ...(source ? { topicId: source.origin.topicId, threadId: source.origin.threadId } : {}),
       createdAt: Date.now(), inputDigest: digest, outbound: { name, selector, ...(mentions.length ? { mentions } : {}),
@@ -632,7 +638,7 @@ export class SecretaryRequests {
       }
     });
     if (ticket.state === 'draft') await this.verify(ticket.origin, deps);
-    if (revoke || ticket.state === 'failed') await this.refresh(ticket, deps).catch(() => undefined);
+    if (revoke || ticket.state === 'failed' || ticket.state === 'unknown') await this.refresh(ticket, deps).catch(() => undefined);
     return this.describe(this.change(requestId, () => undefined));
   }
 

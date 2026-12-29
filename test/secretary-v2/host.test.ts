@@ -191,8 +191,10 @@ describe('secretary v2 turn injection', () => {
     await shared(scheduleFacts(), { action: 'nudge', ref, text: 'private reminder' });
     expect(world.sends).toMatchObject([{ chatId: GROUP, topicId: TOPIC, text: `<at user_id="ou_exec_bot"></at> 请更新任务 ${ref} 的进展。` }]);
     world.chatBots.clear();
-    expect(await codeOf(shared(scheduleFacts(), { action: 'nudge', ref, text: 'remind' }))).toBe('nudge_mention_out_of_scope');
-    expect(world.sends).toHaveLength(1);
+    expect(await codeOf(shared(scheduleFacts(), { action: 'nudge', ref, text: 'remind' }))).toBe('ok');
+    expect(world.sends).toHaveLength(2);
+    expect(world.sends[1]).toMatchObject({ chatId: GROUP, topicId: TOPIC, text: `请更新任务 ${ref} 的进展。` });
+    expect(world.sends[1].text).not.toContain('<at');
   });
 
   it('keeps full ledger write semantics in assistant mode even from the bound DM session', async () => {
@@ -763,6 +765,12 @@ describe('one-shot owner DM delivery', () => {
       await expect(requests.reviewAction(callback, delivery)).rejects.toThrow();
       expect(world.sends.map(send => send.chatId)).toEqual([GROUP]);
     } finally { clock.mockRestore(); }
+  });
+
+  it('accepts a quoted decision with a leading mention placeholder', async () => {
+    const { decide, world } = await cardSetup();
+    await decide('@_user_1 ok', 'om_review');
+    expect(world.sends.map(send => send.chatId)).toEqual([GROUP]);
   });
 
   it.each(['ok', '取消'])('binds a short quoted decision (%s) only to the preview it quotes', async command => {

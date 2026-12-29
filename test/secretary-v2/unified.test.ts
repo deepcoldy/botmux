@@ -475,6 +475,33 @@ describe('request-bound delivery', () => {
     expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_one', text: '原文' }));
   });
 
+  it('hashes the server-computed confirmation state for a forced review', async () => {
+    const chat = { chatId: 'oc_one', name: '项目群', chatMode: 'group' };
+    const deps = delivery();
+    deps.send = vi.fn();
+    deps.listAuthorizedCandidateChats = async () => [chat];
+    deps.internalGroup = async () => false;
+    deps.review = vi.fn(async (_chatId, _card, _uuid, check) => {
+      await check();
+      return 'om_review';
+    });
+    const intent = { revision: binding.revision, literal: { selector: '项目群', text: '原文' } };
+
+    await requests.deliver('om_dm', intent, undefined, deps, () => {});
+    await expect(requests.deliver('om_dm', intent, undefined, deps, () => {}, { confirm: true })).resolves.toContain('待主人确认');
+  });
+
+  it('accepts the legacy open_id:name mention selector', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    requests.admit(origin.requestId);
+    const deps = delivery();
+    deps.selfOpenId = () => 'ou_self';
+    deps.chatBotMembers = async () => [{ openId: 'ou_exec', displayName: 'Exec' }];
+    await requests.publish(origin.requestId, '测试', deps, () => true, ['ou_exec:Exec']);
+    expect(deps.reply).toHaveBeenCalledWith(origin, '<at user_id="ou_exec"></at> 测试', 'text', expect.any(String), expect.any(Function));
+  });
+
   it('rechecks the audience immediately before writing a public reply', async () => {
     const { origin } = input();
     requests.open(origin);
