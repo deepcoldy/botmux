@@ -93,7 +93,7 @@ const PROTOCOL_KEYS = new Set([
   'callId', 'toolCallId', 'recordedTurnIds', 'recordedFeedbackKeys', 'interruptedFeedbackKeys', 'messageKeys',
   'artifactCursor', 'messageCursor', 'offset', 'versionsFile', 'repoVersionsFile', 'inputFile', 'snapshot',
   'threadFollowup', 'chatFollowup', 'followupAfter', 'protectedGap', 'protectedResults', 'protected', 'expired',
-  'conversationDelta', 'messages', 'author', 'event', 'evidence', 'output', 'input', 'result',
+  'conversationDelta', 'replayThrough', 'messages', 'author', 'event', 'evidence', 'output', 'input', 'result',
   'skills', 'skill', 'tools', 'tool', 'name', 'id', 'deliveryId', 'feedbackId', 'supersedesFeedbackId',
   'senderName', 'sender_name', 'displayName', 'display_name', 'userName', 'user_name', 'username',
   'authorName', 'author_name', 'realName', 'real_name', 'nickName', 'nick_name', 'nickname',

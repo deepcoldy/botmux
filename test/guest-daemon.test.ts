@@ -3,20 +3,26 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { decideGuestTask, handleTieredTurn, startGuestGovernance } from '../src/core/guest-governance/daemon.js';
-import { cardDecision } from '../src/core/guest-governance/ingress.js';
+import { cardDecision, topicDecision } from '../src/core/guest-governance/ingress.js';
+import { SubstituteOwnerSendError } from '../src/core/substitute-owner-reply.js';
 import type { GuestAgentRequest } from '../src/core/guest-governance/workflow.js';
 import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 
 const state = vi.hoisted(() => ({
   app: 'cli_guest', dataDir: '', external: false, paused: false, live: true, model: 'fixture',
-  reply: vi.fn(), agent: vi.fn(), answer: vi.fn(), ask: vi.fn(), execute: vi.fn(), load: vi.fn(),
+  allInternal: false, humanDm: false, react: vi.fn(), notice: vi.fn(), reminderSec: undefined as number | undefined,
+  reply: vi.fn(), agent: vi.fn(), answer: vi.fn(), ask: vi.fn(), execute: vi.fn(), load: vi.fn(), botLookup: vi.fn(),
 }));
 vi.mock('../src/config.js', () => ({ config: { session: state } }));
 vi.mock('../src/bot-registry.js', () => ({
   getBot: () => ({ config: { larkAppId: state.app, cliId: 'codex-app', model: state.model } }),
 }));
 vi.mock('../src/global-config.js', () => ({
-  readGlobalConfig: () => ({ personalSubstitute: { enabled: true, targetBotAppId: state.app,
+  readGlobalConfig: () => ({ personalSubstitute: { enabled: true, targetBotAppId: state.app, progressReminderSec: state.reminderSec,
+    ...(state.allInternal ? { chatScope: 'all', dmScope: 'owner_self_only', allowExternal: false,
+      transport: 'platform', inboundTransport: 'plugin', chats: ['oc_self'], enableDm: true } : {}),
+    ...(state.humanDm ? { chatScope: 'all', dmScope: 'all_internal_human', dmReplyMode: 'thread',
+      transport: 'platform', inboundTransport: 'plugin', enableDm: true } : {}),
     tieredAccessEnabled: state.live, targets: [{ openId: 'ou_owner' }] } }),
 }));
 vi.mock('../src/services/substitute-chat-toggle-store.js', () => ({ isSubstituteEnabledForChat: () => true }));
@@ -33,7 +39,14 @@ vi.mock('../src/core/guest-governance/bindings.js', () => ({
     }) };
   },
 }));
-vi.mock('../src/core/substitute-owner-reply.js', () => ({
+vi.mock('../src/core/plugins/im-user-bridge/gateway.js', () => ({
+  createImUserBridgeGateway: () => ({ react: state.react }),
+}));
+vi.mock('../src/core/substitute-owner-reply.js', async () => ({
+  personalSubstituteReminders: new (await import('../src/core/personal-substitute-reminder.js')).PersonalSubstituteReminders(
+    async input => { input.assertCurrent?.(); return state.notice(input); },
+  ),
+  SubstituteOwnerSendError: class extends Error { uncertain = true; },
   sendSubstituteOwnerFinal: (input: any) => { input.assertCurrent(); return state.answer(input); },
 }));
 vi.mock('../src/im/lark/client.js', () => {
@@ -41,9 +54,12 @@ vi.mock('../src/im/lark/client.js', () => {
     msg_type: 'text', body: { content: JSON.stringify({ text: 'visible-' + id }) } });
   return {
     replyMessage: (...args: any[]) => state.reply(...args),
-    getChatRoutingFacts: () => Promise.resolve({ external: state.external, mode: 'group' }),
-    getMessageDetail: (_: string, id: string) => Promise.resolve({ items: [text(id, id === 'om_foreign' ? 'om_other' : 'om_topic')] }),
-    listThreadMessages: () => Promise.resolve([text('om_recent'), text('om_offtopic', 'om_other')]),
+    getChatRoutingFacts: async () => { state.botLookup(); return { external: state.external, mode: 'group' }; },
+    getMessageDetail: async (_: string, id: string) => {
+      state.botLookup();
+      return { items: [text(id, id === 'om_foreign' ? 'om_other' : 'om_topic')] };
+    },
+    listThreadMessages: async () => { state.botLookup(); return [text('om_recent'), text('om_offtopic', 'om_other')]; },
     sendUserMessageReceipt: (...args: any[]) => state.ask(...args),
     sendUserMessage: vi.fn(),
   };
@@ -74,7 +90,7 @@ const approve = async () => {
 let close: () => void;
 beforeEach(() => {
   vi.clearAllMocks();
-  Object.assign(state, { external: false, live: true, paused: false, model: 'fixture',
+  Object.assign(state, { external: false, live: true, paused: false, model: 'fixture', allInternal: false, humanDm: false,
     dataDir: mkdtempSync(join(tmpdir(), 'guest-ingress-')) });
   state.ask.mockResolvedValue({ messageId: 'om_card', chatId: 'oc_dm' });
   state.execute.mockResolvedValue({ publicSummary: 'approved public receipt' });
@@ -91,6 +107,8 @@ beforeEach(() => {
 });
 afterEach(async () => {
   close();
+  state.reminderSec = undefined;
+  vi.useRealTimers();
   await Promise.resolve();
   rmSync(state.dataDir, { recursive: true, force: true });
 });
@@ -113,6 +131,93 @@ it('binds actual daemon delivery, tool host and a new native request to a single
   expect(state.agent.mock.calls[1][0].origin).toMatchObject({ appId: state.app, cliId: 'codex-app', model: 'fixture', senderId: 'ou_guest' });
   expect(state.execute).toHaveBeenCalledOnce();
   expect(state.answer.mock.calls[1][0]).toMatchObject({ text: 'approved public receipt', target: { mode: 'thread', rootMessageId: 'om_topic' } });
+});
+
+it.each([false, true])('keeps approvals in the owner Bot DM without querying bridge history (all internal: %s)', async allInternal => {
+  state.allInternal = allInternal;
+  const { data, ctx } = input('ou_guest');
+  ctx.personalBridgeInbound = true;
+  ctx.substituteTrigger!.personalEvidence!.bridge = {
+    external: false, chatMode: 'topic', providerChatId: ctx.chatId, providerMessageId: ctx.messageId,
+  };
+  ctx.substituteTrigger!.ownerPolicy!.personalBridge = { providerChatId: ctx.chatId };
+  if (allInternal) ctx.substituteTrigger!.ownerPolicy!.transport = 'platform';
+  const previous = state.agent.getMockImplementation()!;
+  state.agent.mockImplementation(async (request: GuestAgentRequest) => {
+    await request.call({ tool: 'history', target: 'om_quote', parameters: {} });
+    return previous(request);
+  });
+  await handleTieredTurn(data, ctx, async () => undefined, false);
+  expect(state.ask.mock.calls[0][1]).toBe('ou_owner');
+  expect(state.execute).not.toHaveBeenCalled();
+  expect(await approve()).toBe(true);
+  await vi.waitFor(() => expect(state.answer).toHaveBeenCalledTimes(2));
+  expect(state.execute).toHaveBeenCalledOnce();
+  expect(state.botLookup).not.toHaveBeenCalled();
+  expect(state.reply).not.toHaveBeenCalled();
+});
+
+it.each(['ok', 'reject', 'cancel'] as const)('keeps public drafts pending and binds /%s only to the original guest message', async verb => {
+  state.allInternal = true;
+  state.answer.mockResolvedValue({ messageId: 'om_synthetic_receipt' });
+  state.react.mockImplementation(async (_platform, _body, opts) => {
+    opts.onDispatch?.();
+    return { ok: true, reactionId: 'rx_guest' };
+  });
+  const { data, ctx } = input('ou_guest');
+  const id = 'om_guest_' + verb;
+  ctx.messageId = data.message.message_id = id;
+  ctx.personalBridgeInbound = true;
+  const trigger = ctx.substituteTrigger!;
+  trigger.personalEvidence!.messageId = id;
+  trigger.personalEvidence!.bridge = {
+    external: false, chatMode: 'topic', providerChatId: ctx.chatId, providerMessageId: id,
+  };
+  trigger.ownerPolicy = { personal: true, transport: 'platform', personalBridge: {
+    providerChatId: ctx.chatId, source: {
+      internal: true, chatType: 'group', messageId: id, reactionPluginId: 'fixture-bridge',
+    },
+  } };
+  await handleTieredTurn(data, ctx, async () => undefined, false);
+  expect(state.ask).toHaveBeenCalledOnce();
+  expect(state.answer).toHaveBeenCalledOnce();
+  const steps = () => state.react.mock.calls.map(([, body]) => [body.messageId, body.action, body.emojiType, body.reactionId]);
+  const draft = [[id, 'add', 'OnIt', undefined], [id, 'remove', 'OnIt', 'rx_guest']];
+  await vi.waitFor(() => expect(steps()).toEqual(draft));
+  const decision = topicDecision(state.app, {
+    sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } },
+    message: { ...data.message, message_id: 'om_decision', create_time: String(Date.now()),
+      content: JSON.stringify({ text: '/' + verb }) },
+  })!;
+  expect(await decideGuestTask(decision.id, decision.input)).toBe(true);
+  expect(await decideGuestTask(decision.id, decision.input)).toBe(false);
+  if (verb === 'ok') {
+    await vi.waitFor(() => expect(steps()).toEqual([...draft, [id, 'add', 'DONE', undefined]]));
+    expect(state.answer).toHaveBeenCalledTimes(2);
+    expect(state.execute).toHaveBeenCalledOnce();
+  } else {
+    expect(steps()).toEqual(draft);
+    expect(state.execute).not.toHaveBeenCalled();
+  }
+  expect(new Set(state.react.mock.calls.map(([, body]) => body.turnKey)).size).toBe(1);
+  expect(state.reply).not.toHaveBeenCalled();
+});
+
+it('rejects unverified self-only private turns before guest preparation, Bot lookup or approval', async () => {
+  state.allInternal = true;
+  const prepare = vi.fn(async () => undefined);
+  for (const sender of ['ou_guest', 'ou_owner']) {
+    const { data, ctx } = input(sender);
+    data.message.chat_type = 'p2p';
+    ctx.chatType = 'p2p';
+    ctx.personalBridgeInbound = true;
+    const evidence = ctx.substituteTrigger!.personalEvidence!;
+    evidence.chatType = 'p2p';
+    evidence.bridge = { external: false, chatMode: 'direct', providerChatId: ctx.chatId, providerMessageId: ctx.messageId,
+      ...(sender === 'ou_guest' ? { ownerSelfChat: { chatId: ctx.chatId, peerOpenId: sender } } : {}) };
+    expect(await handleTieredTurn(data, ctx, prepare, false)).toBe(true);
+  }
+  for (const fn of [prepare, state.agent, state.answer, state.ask, state.botLookup]) expect(fn).not.toHaveBeenCalled();
 });
 
 it.each(['paused', 'model', 'off'] as const)('rejects approval after policy change (%s)', async change => {
@@ -191,4 +296,113 @@ it('can retry service initialization after a rejected binding load', async () =>
   await expect(handleTieredTurn(data, ctx, async () => undefined, false)).rejects.toThrow('unavailable');
   expect(await handleTieredTurn(data, ctx, async () => undefined, false)).toBe(true);
   expect(state.ask).toHaveBeenCalledOnce();
+});
+
+function peerQuestion() {
+  const { data, ctx } = input('ou_guest');
+  const { messageId, chatId } = ctx;
+  Object.assign(data.message, { chat_type: 'p2p', root_id: undefined, parent_id: undefined });
+  Object.assign(ctx, { chatType: 'p2p', personalBridgeInbound: true, anchor: messageId });
+  const trigger = ctx.substituteTrigger!;
+  const p2pPeer = { chatId, peerOpenId: 'ou_guest', isExternal: false as const, isOwnerSelfChat: false };
+  const target = { mode: 'thread' as const, rootMessageId: messageId };
+  trigger.personalEvidence!.chatType = 'p2p';
+  trigger.personalEvidence!.bridge = {
+    external: false, chatMode: 'direct', providerChatId: chatId, providerMessageId: messageId, p2pPeer,
+    replyPlan: { scope: 'thread', anchor: messageId, target },
+  };
+  trigger.ownerPolicy = { personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner', unionId: 'on_owner' },
+    personalBridge: { providerChatId: chatId, source: { chatId, chatType: 'p2p', chatMode: 'direct', messageId,
+      internal: true, senderOpenId: 'ou_guest', p2pPeer, replyTarget: target } } };
+  return { data, ctx };
+}
+
+it.each(['running', 'awaiting approval', 'disabled', 'cancelled'])('handles a prefixed guest turn at five minutes when %s', async scenario => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  state.humanDm = true;
+  if (scenario === 'disabled') state.reminderSec = 0;
+  else state.reminderSec = 300;
+  const { data, ctx } = peerQuestion();
+  ctx.substituteTrigger!.ownerPolicy!.personalBridge!.source!.prefixedRequest = true;
+  let release!: (answer: string) => void;
+  if (scenario !== 'awaiting approval') state.agent.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+  const turn = handleTieredTurn(data, ctx, async () => undefined, false);
+  const finished = turn.catch(error => error.message);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(state.agent).toHaveBeenCalledOnce();
+  if (scenario === 'awaiting approval') {
+    await turn;
+    expect(state.ask).toHaveBeenCalledOnce();
+  }
+  if (scenario === 'cancelled') state.paused = true;
+  await vi.advanceTimersByTimeAsync(299_999);
+  expect(state.notice).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(1);
+  if (scenario === 'running') {
+    expect(state.notice).toHaveBeenCalledOnce();
+    expect(state.notice.mock.calls[0][0]).toMatchObject({ phase: 'reminder', target: { mode: 'thread', rootMessageId: ctx.messageId } });
+    expect(state.answer).not.toHaveBeenCalled();
+    release('done');
+    await turn;
+    expect(state.answer).toHaveBeenCalledOnce();
+    expect(state.answer.mock.calls[0][0].phase).toBe('final');
+  } else {
+    expect(state.notice).not.toHaveBeenCalled();
+    if (scenario !== 'awaiting approval') release('done');
+    if (scenario === 'disabled') expect(await finished).toBe('guest_deadline');
+    else await finished;
+  }
+});
+
+it('uses the approval workflow for internal human DMs even when groups are not tiered', async () => {
+  state.humanDm = true;
+  state.live = false;
+  const { data, ctx } = peerQuestion();
+  expect(await handleTieredTurn(data, ctx, async () => undefined, false)).toBe(true);
+  expect(state.ask).toHaveBeenCalledOnce();
+  expect(state.answer).not.toHaveBeenCalled();
+  expect(state.execute).not.toHaveBeenCalled();
+  expect(await decideGuestTask(undefined, { appId: state.app, chatId: ctx.chatId, rootId: ctx.messageId,
+    messageId: 'om_command', createdAt: Date.now() + 1, decision: 'approve', openId: 'ou_owner', senderType: 'user' })).toBe(false);
+  expect(await approve()).toBe(true);
+  await vi.waitFor(() => expect(state.answer).toHaveBeenCalledOnce());
+  expect(state.execute).toHaveBeenCalledOnce();
+  expect(state.answer.mock.calls[0][0]).toMatchObject({ phase: 'final', target: { mode: 'thread', rootMessageId: ctx.messageId } });
+  expect(state.botLookup).not.toHaveBeenCalled();
+  expect(state.reply).not.toHaveBeenCalled();
+});
+
+it('drops a queued DM with missing peer evidence before invoking any guest tools', async () => {
+  state.humanDm = true;
+  const { data, ctx } = peerQuestion();
+  delete ctx.substituteTrigger!.ownerPolicy!.personalBridge!.source!.p2pPeer;
+  await expect(handleTieredTurn(data, ctx, async () => undefined, false)).rejects.toThrow('guest_policy_changed');
+  for (const fn of [state.agent, state.execute, state.ask, state.answer, state.reply]) expect(fn).not.toHaveBeenCalled();
+});
+
+it('does not re-enter an uncertain guest delivery at maintenance ticks or after restart', async () => {
+  close();
+  await Promise.resolve();
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+  try {
+    state.humanDm = true;
+    close = startGuestGovernance(state.app);
+    state.agent.mockResolvedValueOnce('ordinary read');
+    state.answer.mockRejectedValueOnce(new SubstituteOwnerSendError('synthetic_timeout'));
+    const { data, ctx } = peerQuestion();
+    await expect(handleTieredTurn(data, ctx, async () => undefined, false)).rejects.toBeInstanceOf(SubstituteOwnerSendError);
+    await vi.advanceTimersByTimeAsync(30_001);
+    close();
+    await Promise.resolve();
+    close = startGuestGovernance(state.app);
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(state.answer).toHaveBeenCalledOnce();
+    expect(state.agent).toHaveBeenCalledOnce();
+    expect(state.ask).not.toHaveBeenCalled();
+    expect(state.reply).not.toHaveBeenCalled();
+  } finally {
+    close();
+    await Promise.resolve();
+    vi.useRealTimers();
+  }
 });

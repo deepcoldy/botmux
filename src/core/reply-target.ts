@@ -848,7 +848,8 @@ export function beginReplyTargetTurn(
   // #597: the frozen per-turn dispatch context — the authoritative reply target
   // for THIS turn's Codex App dispatch (steer/queued/opening). Independent of the
   // mention-back participant record below; both are written per turn.
-  const exactTarget = resolveInboundReplyTarget({
+  const planned = opts?.substituteOwnerPolicy?.personalBridge?.source?.replyTarget;
+  const exactTarget = planned ? { ...planned } : resolveInboundReplyTarget({
     scope: ds.scope,
     chatId: ds.chatId,
     threadRootId: ds.session.rootMessageId,
@@ -951,7 +952,7 @@ export function beginReplyTargetTurn(
     ...(isChatScope ? { quoteOnly: opts?.quoteOnly, substitute: opts?.substitute } : {}),
     ...(opts?.substitute && opts?.substituteReplyAsOwner === true ? {
       substituteOwnerDelivery: true,
-      ...(opts.quoteOnly === true ? { substituteOwnerQuote: true } : {}),
+      ...(!planned && opts.quoteOnly === true ? { substituteOwnerQuote: true } : {}),
       ...(opts.substituteOwnerPolicy ? { substituteOwnerPolicy: structuredClone(opts.substituteOwnerPolicy) } : {}),
     } : {}),
     ...(opts?.senderOpenId ? { senderOpenId: opts.senderOpenId } : {}),

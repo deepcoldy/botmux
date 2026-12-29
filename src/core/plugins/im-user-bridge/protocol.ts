@@ -288,7 +288,7 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
       capabilities.push(capability);
     }
   }
-  if (!seenCapabilities.has('status') || !seenCapabilities.has('send')) {
+  if (!seenCapabilities.has('status') || !(seenCapabilities.has('send') || seenCapabilities.has('inbound'))) {
     throw new Error('plugin_im_user_bridge_required_capabilities_missing');
   }
 
@@ -300,11 +300,12 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
     allowTrailingSlash: false,
     errorCode: 'invalid_plugin_im_user_bridge_endpoint',
   });
-  const send = validateStrictPluginHttpPath(raw.endpoints.send, {
-    allowRoot: false,
-    allowTrailingSlash: false,
-    errorCode: 'invalid_plugin_im_user_bridge_endpoint',
-  });
+  const send = seenCapabilities.has('send') || raw.endpoints.send !== undefined
+    ? validateStrictPluginHttpPath(raw.endpoints.send, {
+      allowRoot: false,
+      allowTrailingSlash: false,
+      errorCode: 'invalid_plugin_im_user_bridge_endpoint',
+    }) : undefined;
 
   let react: string | undefined;
   if (seenCapabilities.has('react')) {
@@ -344,7 +345,7 @@ export function parsePluginImUserBridgeContribution(raw: unknown): PluginImUserB
 
   const endpoints: PluginImUserBridgeEndpoints = {
     status,
-    send,
+    ...(send !== undefined ? { send } : {}),
     ...(react !== undefined ? { react } : {}),
     ...(inboundPoll !== undefined ? { inboundPoll } : {}),
   };
@@ -467,7 +468,25 @@ export type ImUserBridgeAttachmentParseResult =
   | { ok: true; value?: ImUserBridgeAttachment[] }
   | { ok: false; code: string };
 
+export interface ImUserBridgeInboundPolicy {
+  groupScope: 'allowlist' | 'all_internal';
+  dmScope: 'allowlist' | 'owner_self_only' | 'all_internal_human';
+  hasSelfChat: boolean;
+  excludedCount: number;
+  triggerPrefixes: string[];
+}
+
+export interface ImUserBridgeEffectivePolicy {
+  version: 1;
+  groupScope: ImUserBridgeInboundPolicy['groupScope'] | 'disabled';
+  dmScope: ImUserBridgeInboundPolicy['dmScope'] | 'disabled' | 'inherit';
+  excludeChatIds: string[];
+  allowChatIds?: string[];
+  triggerPrefixes: string[];
+}
+
 export interface ImUserBridgePluginStatusResponse {
+  policy?: ImUserBridgeInboundPolicy;
   ok: true;
   platform: string;
   ready: boolean;
@@ -535,6 +554,8 @@ export interface ImUserBridgeInboundSender extends ImUserBridgeInboundIdentity {
 }
 
 export interface ImUserBridgeInboundMention extends ImUserBridgeInboundIdentity {
+  /** Verified provider placeholder immediately after the authored prefix. */
+  afterPrefix?: true;
   key?: string;
   isSelf?: boolean;
 }
@@ -553,6 +574,11 @@ export interface ImUserBridgeInboundMessage {
   openChatId?: string;
   chatType: 'group' | 'p2p';
   chatMode: 'group' | 'topic' | 'direct';
+  /** Present only for an explicitly opted-in, provider-verified self DM. */
+  ownerSelfChat?: { chatId: string; peerOpenId: string };
+  p2pPeer?: { chatId: string; peerOpenId: string; isOwnerSelfChat: boolean; isExternal: false };
+  /** Wire post for pre-claim echo detection only. Never sent to the model. */
+  postContent?: string;
   chatName?: string;
   isExternal: boolean;
   rootMessageId?: string;
@@ -566,6 +592,7 @@ export interface ImUserBridgeInboundMessage {
 }
 
 export interface ImUserBridgeInboundPollRequest {
+  effectivePolicy?: ImUserBridgeEffectivePolicy;
   platform: string;
   sessionId: string;
   /** Opaque server cursor, or the special initial value `now` to skip history. */
@@ -592,10 +619,15 @@ export interface ImUserBridgeReactRequest {
   messageAnchor?: ImUserBridgeMessageAnchor;
   emojiType: string;
   action?: 'add' | 'remove';
+  /** Opaque provider handle. Only remove a reaction created by this bridge. */
+  reactionId?: string;
+  /** Stable caller-owned key for idempotent adds and late cleanup. */
+  turnKey?: string;
 }
 
 export interface ImUserBridgeReactSuccessResponse {
   ok: true;
+  reactionId?: string;
 }
 
 export interface ImUserBridgePluginErrorBody {
@@ -823,6 +855,9 @@ export function parseImUserBridgeStatusResponse(
 
   const declaredSet = new Set(declaredCapabilities);
   let capabilities: PluginImUserBridgeCapability[] | undefined;
+  if (raw.capabilities !== undefined && !Array.isArray(raw.capabilities)) {
+    throw new Error('invalid_plugin_im_user_bridge_capabilities');
+  }
   if (Array.isArray(raw.capabilities)) {
     const filtered: PluginImUserBridgeCapability[] = [];
     for (const item of raw.capabilities) {
@@ -831,11 +866,24 @@ export function parseImUserBridgeStatusResponse(
         if (!filtered.includes(cap)) filtered.push(cap);
       }
     }
+    if (!filtered.includes('status') || !(filtered.includes('send') || filtered.includes('inbound'))) {
+      throw new Error('plugin_im_user_bridge_required_capabilities_missing');
+    }
     capabilities = filtered;
   }
 
   const detail = sanitizeBridgeText(raw.detail, 512, secretsToRedact);
   const features = parseFeatures(raw.features);
+  const p = raw.policy;
+  let policy: ImUserBridgeInboundPolicy | undefined;
+  if (isPlainObject(p) && (p.groupScope === 'allowlist' || p.groupScope === 'all_internal')
+      && (p.dmScope === 'allowlist' || p.dmScope === 'owner_self_only' || p.dmScope === 'all_internal_human')
+      && typeof p.hasSelfChat === 'boolean' && typeof p.excludedCount === 'number'
+      && Number.isSafeInteger(p.excludedCount) && p.excludedCount >= 0 && Array.isArray(p.triggerPrefixes)) {
+    policy = { groupScope: p.groupScope, dmScope: p.dmScope, hasSelfChat: p.hasSelfChat, excludedCount: p.excludedCount,
+      triggerPrefixes: p.triggerPrefixes.filter((v): v is string => typeof v === 'string'
+        && /^\S{1,32}$/u.test(v) && !/^(?:oc|ou|on|om|cli)_/i.test(v) && sanitizeBridgeText(v, 32, secretsToRedact) === v) };
+  }
 
   return {
     ok: true,
@@ -846,6 +894,7 @@ export function parseImUserBridgeStatusResponse(
     ...(user ? { user } : {}),
     ...(capabilities ? { capabilities } : {}),
     ...(features ? { features } : {}),
+    ...(policy ? { policy } : {}),
     ...(detail ? { detail } : {}),
   };
 }
@@ -1006,6 +1055,27 @@ export function parseImUserBridgeInboundMessage(
   const senderIdentity = parseInboundIdentity(senderRecord, secretsToRedact);
   const senderType = strictProtocolText(senderRecord.senderType, 32);
   if (!senderIdentity || !senderType) invalid();
+  let ownerSelfChat: ImUserBridgeInboundMessage['ownerSelfChat'];
+  if (record.ownerSelfChat !== undefined) {
+    const peer = record.ownerSelfChat;
+    if (!isPlainObject(peer) || record.chatType !== 'p2p' || !chatId?.startsWith('oc_')
+        || peer.chatId !== chatId || typeof peer.peerOpenId !== 'string'
+        || !/^ou_[\w-]{1,125}$/.test(peer.peerOpenId) || peer.peerOpenId !== senderIdentity?.openId) {
+      return invalid();
+    }
+    ownerSelfChat = { chatId, peerOpenId: peer.peerOpenId };
+  }
+  let p2pPeer: ImUserBridgeInboundMessage['p2pPeer'];
+  if (record.p2pPeer !== undefined) {
+    const peer = record.p2pPeer;
+    if (!isPlainObject(peer) || record.chatType !== 'p2p' || record.isExternal !== false || peer.isExternal !== false
+        || !chatId?.startsWith('oc_') || peer.chatId !== chatId || providerChatId !== chatId
+        || (record.openChatId !== undefined && record.openChatId !== chatId)
+        || typeof peer.peerOpenId !== 'string' || !/^ou_[\w-]{1,125}$/.test(peer.peerOpenId)
+        || senderType !== 'user' || senderIdentity?.openId !== peer.peerOpenId
+        || peer.isOwnerSelfChat !== !!ownerSelfChat || senderRecord.isSelf !== peer.isOwnerSelfChat) return invalid();
+    p2pPeer = { chatId, peerOpenId: peer.peerOpenId, isOwnerSelfChat: !!ownerSelfChat, isExternal: false };
+  }
   if (!Array.isArray(record.mentions) || record.mentions.length > PLUGIN_IM_USER_BRIDGE_MAX_MENTIONS) invalid();
   const rawMentions = record.mentions as unknown[];
   const mentions = rawMentions.map(entry => {
@@ -1018,6 +1088,7 @@ export function parseImUserBridgeInboundMessage(
     return {
       ...identity,
       ...(key ? { key } : {}),
+      ...(mentionRecord.afterPrefix === true && key ? { afterPrefix: true as const } : {}),
       ...(mentionRecord.isSelf !== undefined ? { isSelf: mentionRecord.isSelf as boolean } : {}),
     };
   });
@@ -1033,6 +1104,9 @@ export function parseImUserBridgeInboundMessage(
     ...(record.openChatId !== undefined ? { openChatId: record.openChatId as string } : {}),
     chatType: record.chatType as 'group' | 'p2p',
     chatMode: record.chatMode as 'group' | 'topic' | 'direct',
+    ...(ownerSelfChat ? { ownerSelfChat } : {}),
+    ...(p2pPeer ? { p2pPeer } : {}),
+    ...(senderRecord.isSelf && typeof record.postContent === 'string' ? { postContent: record.postContent } : {}),
     ...(chatName ? { chatName } : {}),
     isExternal: record.isExternal as boolean,
     ...(record.forwarded === true ? { forwarded: true } : {}),
@@ -1062,10 +1136,27 @@ export function parseImUserBridgeInboundPollRequest(raw: unknown): ImUserBridgeI
       || raw.limit < 1 || raw.limit > PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_MESSAGES)) {
     throw new Error('invalid_plugin_im_user_bridge_inbound_request');
   }
+  const p = raw.effectivePolicy;
+  let effectivePolicy: ImUserBridgeEffectivePolicy | undefined;
+  if (p !== undefined) {
+    const chatIds = (value: unknown): value is string[] => Array.isArray(value) && value.every(isValidImUserBridgeChatId);
+    if (!isPlainObject(p) || p.version !== 1
+        || (p.groupScope !== 'allowlist' && p.groupScope !== 'all_internal' && p.groupScope !== 'disabled')
+        || (p.dmScope !== 'owner_self_only' && p.dmScope !== 'allowlist' && p.dmScope !== 'all_internal_human'
+          && p.dmScope !== 'inherit' && p.dmScope !== 'disabled')
+        || !chatIds(p.excludeChatIds) || (p.allowChatIds !== undefined && !chatIds(p.allowChatIds))
+        || !Array.isArray(p.triggerPrefixes) || !p.triggerPrefixes.every(v => typeof v === 'string' && /^\S{1,32}$/u.test(v))) {
+      throw new Error('invalid_plugin_im_user_bridge_inbound_request');
+    }
+    effectivePolicy = { version: 1, groupScope: p.groupScope, dmScope: p.dmScope,
+      excludeChatIds: p.excludeChatIds, triggerPrefixes: p.triggerPrefixes,
+      ...(p.allowChatIds ? { allowChatIds: p.allowChatIds } : {}) };
+  }
   return {
     platform: raw.platform,
     sessionId,
     since,
+    ...(effectivePolicy ? { effectivePolicy } : {}),
     waitSec: raw.waitSec,
     ...(raw.limit !== undefined ? { limit: raw.limit as number } : {}),
   };
@@ -1092,7 +1183,11 @@ export function parseImUserBridgeInboundPollResponse(
   let droppedCount = 0;
   for (const message of raw.messages) {
     try {
-      messages.push(parseImUserBridgeInboundMessage(message, secretsToRedact));
+      const parsed = parseImUserBridgeInboundMessage(message, secretsToRedact);
+      if (parsed.p2pPeer && (!self.openId || parsed.p2pPeer.isOwnerSelfChat !== (parsed.p2pPeer.peerOpenId === self.openId))) {
+        throw new Error('inconsistent_p2p_peer');
+      }
+      messages.push(parsed);
     } catch {
       // A malformed entry must not hold the batch cursor at the same poison
       // message forever. Diagnostics stay numeric: never log untrusted content.
@@ -1141,11 +1236,16 @@ export function parseImUserBridgeSendResponse(
   };
 }
 
-export function parseImUserBridgeReactResponse(raw: unknown): ImUserBridgeReactSuccessResponse {
+export function parseImUserBridgeReactResponse(raw: unknown, secrets: readonly string[] = []): ImUserBridgeReactSuccessResponse {
   if (!isPlainObject(raw) || raw.ok !== true) {
     throw new Error('invalid_plugin_im_user_bridge_react_response');
   }
-  return { ok: true };
+  if (raw.reactionId === undefined) return { ok: true };
+  if (typeof raw.reactionId !== 'string' || !/^[\w-][\w.:-]{0,510}={0,2}$/.test(raw.reactionId)
+      || containsSecretValue(raw.reactionId, secrets)) {
+    throw new Error('invalid_plugin_im_user_bridge_reaction_id');
+  }
+  return { ok: true, reactionId: raw.reactionId };
 }
 
 export function parseImUserBridgeErrorBody(

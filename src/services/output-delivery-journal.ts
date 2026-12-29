@@ -5,6 +5,8 @@ import { openDatabaseSyncOrThrow, type DatabaseSyncLike } from './sqlite-compat.
 import { mergeOutputReplay, validateOutputSnapshot, isOutputJournalAppId, type OutputSnapshot } from './universal-output-handoff.js';
 import type { FrozenSessionReplyContext } from '../types.js';
 
+export type PersonalDeliveryPhase = 'draft' | 'final' | 'reminder';
+
 export type OutputSink =
   | { kind: 'im'; context: FrozenSessionReplyContext; chatId: string; chatType: 'group' | 'p2p'; privateReply?: boolean; answerRequired?: true; recoverEmptyReply?: true; bridgeFinalExcludedTexts?: readonly string[] }
   | { kind: 'http'; mode: 'wait' | 'async' }
@@ -159,6 +161,11 @@ export class OutputDeliveryJournal {
         value TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',PRIMARY KEY(session_id,turn_id,attempt));
       CREATE INDEX IF NOT EXISTS im_delivery_terminals_pending ON im_delivery_terminals(state) WHERE state='pending';
       CREATE TABLE IF NOT EXISTS output_transports(output_id TEXT NOT NULL,transport_key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(output_id,transport_key));
+      CREATE TABLE IF NOT EXISTS personal_deliveries(
+        request_id TEXT PRIMARY KEY, chat_id TEXT NOT NULL, phase TEXT NOT NULL, target TEXT NOT NULL,
+        state TEXT NOT NULL, reason TEXT, message_id TEXT, open_message_id TEXT, updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS personal_receipts ON personal_deliveries(chat_id,message_id);
       CREATE TABLE IF NOT EXISTS output_effects(output_id TEXT NOT NULL,effect_key TEXT NOT NULL,state TEXT NOT NULL,receipt TEXT,PRIMARY KEY(output_id,effect_key));`);
     chmodSync(this.filename, 0o600);
   }
@@ -448,10 +455,55 @@ export class OutputDeliveryJournal {
     if (Number(saved.changes) !== 1) throw new Error('output_effect_receipt_conflict');
     return receipt;
   }
+  /** Shared by worker outputs and the independent guest approval outbox.
+   * A process that lost a POST cannot recover by acquiring a new output lease.
+   * No provider call is allowed after this insert, except by its winner. */
+  beginPersonalDelivery(requestId: string, chatId: string, phase: PersonalDeliveryPhase, target: string,
+    substantiveIds?: readonly [string, string]): boolean {
+    // The reminder can never overtake a draft/final claim from another process.
+    // The reverse is intentionally allowed, even while the reminder is in flight.
+    if (phase === 'reminder' && !substantiveIds) return false;
+    return Number(this.db.prepare(`INSERT OR IGNORE INTO personal_deliveries
+      (request_id,chat_id,phase,target,state,updated_at)
+      SELECT ?,?,?,?,'attempting',? WHERE NOT EXISTS
+      (SELECT 1 FROM personal_deliveries WHERE request_id IN (?,?))`)
+      .run(requestId, chatId, phase, target, Date.now(), substantiveIds?.[0] ?? null, substantiveIds?.[1] ?? null).changes) === 1;
+  }
+
+  personalDelivery(requestId: string) {
+    return this.db.prepare(`SELECT state,target,reason,message_id AS messageId,open_message_id AS openMessageId
+      FROM personal_deliveries WHERE request_id=?`).get(requestId) as {
+      state: 'attempting' | 'uncertain' | 'delivered'; target: string; reason?: string; messageId?: string; openMessageId?: string;
+    } | undefined;
+  }
+
+  /** Roll back only a definite pre-provider outcome. An observer may already
+   * have marked the row uncertain; that state is never deleted as "not sent". */
+  cancelPersonalDelivery(requestId: string): boolean {
+    return Number(this.db.prepare("DELETE FROM personal_deliveries WHERE request_id=? AND state='attempting'")
+      .run(requestId).changes) === 1;
+  }
+
+  uncertainPersonalDelivery(requestId: string, reason: string): void {
+    this.db.prepare(`UPDATE personal_deliveries SET state='uncertain',reason=?,updated_at=?
+      WHERE request_id=? AND state='attempting'`).run(reason, Date.now(), requestId);
+  }
+
+  confirmPersonalDelivery(requestId: string, messageId: string, openMessageId?: string): void {
+    // Only the INSERT winner can present a real receipt. A concurrent reader
+    // may have marked its in-flight request uncertain, but never sent another.
+    const saved = this.db.prepare(`UPDATE personal_deliveries SET state='delivered',message_id=?,open_message_id=?,
+      reason=NULL,updated_at=? WHERE request_id=? AND state IN ('attempting','uncertain')`)
+      .run(messageId, openMessageId ?? null, Date.now(), requestId);
+    if (Number(saved.changes) !== 1) throw new Error('personal_delivery_receipt_conflict');
+  }
+
   /** Read-only evidence for personal-owner echo suppression after a restart.
    * A delivered provider receipt is authoritative even if the separate compact
    * echo store failed to persist; this never invokes or replays the effect. */
   hasDeliveredOwnerMessage(chatId: string, messageId: string): boolean {
+    if (this.db.prepare(`SELECT 1 FROM personal_deliveries WHERE chat_id=? AND state='delivered'
+        AND (message_id=? OR open_message_id=?) LIMIT 1`).get(chatId, messageId, messageId)) return true;
     const row = this.db.prepare("SELECT output_id FROM output_effects WHERE effect_key='substitute-owner-final' AND state='delivered' AND json_extract(receipt,'$.messageId')=? LIMIT 1")
       .get(messageId) as { output_id: string } | undefined;
     if (!row) return false;
