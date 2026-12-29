@@ -325,6 +325,7 @@ function makeDeps(over: Partial<VcMeetingConsumerProfilesApiDeps> = {}): VcMeeti
 
 const DEFAULT_POLICY_FIELDS = {
   inviterManagementEnabled: false,
+  listenerChatPolicy: { invitees: ['bot_owner'], ownerMode: 'bot_owner' },
   // 缺省 = 接收会议事件：VC 对每个连着飞书的 bot 默认可用，enabled:false 才是退出。
   vcEnabled: true,
   vcEligible: true,
@@ -782,5 +783,48 @@ describe('owner opt-in meeting inviter configuration', () => {
     const patch = vi.mocked(deps.applyBotOutputPolicy!).mock.calls[0][0];
     if (enabled === undefined) expect(patch).not.toHaveProperty('inviterManagementEnabled');
     else expect(patch.inviterManagementEnabled).toBe(enabled);
+  });
+});
+
+describe('listener chat policy configuration', () => {
+  const botPolicy = (listenerChatPolicy: unknown) => ({
+    appId: 'app_agent',
+    vcEnabled: true,
+    textOutputPolicy: null,
+    voiceOutputPolicy: null,
+    realtimeVoiceEnabled: true,
+    listenerChatPolicy,
+  });
+
+  it('validates and passes custom or null reset patches', async () => {
+    const deps = makeDeps();
+    const result = await handleVcMeetingConsumerProfilesPut(
+      putRequest({ botOutputPolicies: [botPolicy({ invitees: ['inviter', 'inviter'], ownerMode: 'none' })] }),
+      deps,
+    );
+    expect(result.status).toBe(200);
+    expect(vi.mocked(deps.applyBotOutputPolicy!).mock.calls[0][0].listenerChatPolicy).toEqual({
+      invitees: ['inviter'],
+      ownerMode: 'none',
+    });
+
+    const resetDeps = makeDeps();
+    await handleVcMeetingConsumerProfilesPut(
+      putRequest({ botOutputPolicies: [botPolicy(null)] }),
+      resetDeps,
+    );
+    expect(vi.mocked(resetDeps.applyBotOutputPolicy!).mock.calls[0][0].listenerChatPolicy).toBeNull();
+  });
+
+  it('rejects unsupported roles and malformed policies before writing', async () => {
+    const deps = makeDeps();
+    const result = await handleVcMeetingConsumerProfilesPut(
+      putRequest({ botOutputPolicies: [botPolicy({ invitees: ['meeting_members'] })] }),
+      deps,
+    );
+    expect(result.status).toBe(422);
+    if (result.status !== 422) return;
+    expect(result.body.fieldErrors?.[0]?.path).toBe('botOutputPolicies[0].listenerChatPolicy');
+    expect(deps.applyBotOutputPolicy).not.toHaveBeenCalled();
   });
 });
