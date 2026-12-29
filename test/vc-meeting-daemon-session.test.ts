@@ -3705,7 +3705,7 @@ describe('VC meeting daemon session lifecycle', () => {
     expect(sentMessages.filter(message => message.msgType === 'interactive')).toHaveLength(1);
   });
 
-  it('does not run restored-selection beside an initial-start completion', async () => {
+  it('does not run restored-selection beside initial-start completion, including the 6s tick', async () => {
     registerListenerBotForInitialCompletion();
     recordVcMeetingRuntimeSession(config.session.dataDir, {
       larkAppId: APP_ID,
@@ -3720,7 +3720,16 @@ describe('VC meeting daemon session lifecycle', () => {
       selectedAgents: [],
     });
     vi.useFakeTimers();
+    sendHolds.count = 1;
     __vcMeetingAgentTest.restoreRuntimeSessions(APP_ID);
+    for (let i = 0; i < 30 && sendHolds.resolvers.length === 0; i += 1) await Promise.resolve();
+    expect(sendHolds.resolvers).toHaveLength(1);
+
+    // While the initial start message is still in flight, the 6s restore tick
+    // must not use the pending-consumer branch to mint a second selection card.
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(sentMessages.filter(message => message.msgType === 'interactive')).toHaveLength(0);
+    sendHolds.resolvers.shift()!();
     await vi.advanceTimersByTimeAsync(0);
     expect(sentMessages.filter(message => message.content.includes('会议监听已开始'))).toHaveLength(1);
     expect(sentMessages.filter(message => message.msgType === 'interactive')).toHaveLength(1);

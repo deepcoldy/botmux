@@ -23980,6 +23980,9 @@ async function injectVcMeetingConsumerSession(
 ): Promise<VcMeetingConsumerInjectResult> {
   const session = vcMeetingSessions.get(key) ?? vcMeetingClosingConsumerSessions.get(key)?.session;
   if (!session) return { ok: true, injected: 0 };
+  if (!opts.final && session.listenerChatProvisioningCompletion === 'initial_start') {
+    return { ok: true, injected: 0 };
+  }
   if (session.listenerChatProvisioningPending === true) return { ok: true, injected: 0 };
   // The dedicated Q&A pipeline and a manually enabled general consumer may
   // share the same chat-scoped Agent session. Do not type-ahead a consumer
@@ -24173,8 +24176,10 @@ function scheduleVcMeetingRestoreImmediateTick(key: string, cfg: VcMeetingAgentC
   if (!session || session.restoreTickTimer || session.ended) return;
   session.restoreTickTimer = setTimeout(() => {
     const current = vcMeetingSessions.get(key);
-    if (!current || current.ended) return;
+    if (!current) return;
     current.restoreTickTimer = undefined;
+    if (vcMeetingCloseInProgress(current)
+      || current.listenerChatProvisioningCompletion === 'initial_start') return;
     runVcMeetingSessionTick(key, cfg, { forceConsumerInject: true }).catch((err) => {
       logger.warn(`[vc-agent] restore immediate meeting tick failed ${key}: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -25898,6 +25903,9 @@ async function flushVcMeetingListenerSession(
 ): Promise<VcMeetingListenerFlushResult> {
   const session = vcMeetingSessions.get(key);
   if (!session) return { ok: true, sent: 0 };
+  if (session.listenerChatProvisioningCompletion === 'initial_start' && !opts.final) {
+    return { ok: true, sent: 0 };
+  }
   // Incomplete member/owner provisioning must not publish meeting content to
   // a group that may still lack the intended recipients. Items remain queued.
   if (session.listenerChatProvisioningPending === true) return { ok: true, sent: 0 };
