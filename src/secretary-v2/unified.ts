@@ -407,7 +407,7 @@ export class SecretaryRequests {
   private readTicket(requestId: string): Ticket | undefined {
     const path = join(this.dir, `${requestId}.json`);
     if (!existsSync(path)) return undefined;
-    return readJsonStrict<Ticket>(path);
+    return readJsonStrict<Ticket>(path) ?? undefined;
   }
 
   private change(requestId: string, edit: (ticket: Ticket, exists: boolean) => void, initial?: SecretaryOrigin, settle = false): Ticket {
