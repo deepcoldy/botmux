@@ -371,7 +371,7 @@ describe('one-shot personal platform execution notices', () => {
     }
   });
 
-  it.each(['pause', 'block', 'revoke', 'disable', 'target', 'approval'])('rechecks %s after grant and before POST', async change => {
+  it.each(['pause', 'block', 'revoke', 'disable', 'remove', 'target', 'approval'])('rechecks %s after grant and before POST', async change => {
     const h = noticeHarness();
     const grant = h.requestGrant.getMockImplementation()!;
     h.requestGrant.mockImplementationOnce(async () => {
@@ -380,6 +380,7 @@ describe('one-shot personal platform execution notices', () => {
       if (change === 'block') cfg.excludedChats = [h.input.chatId];
       if (change === 'revoke') cfg.targets = [];
       if (change === 'disable') cfg.progressReminderSec = 0;
+      if (change === 'remove') delete cfg.progressReminderSec;
       if (change === 'target') cfg.dmReplyMode = 'plain';
       if (change === 'approval') h.invalidate();
       return grant();
@@ -481,6 +482,28 @@ describe('one-shot personal platform execution notices', () => {
     expect(h.post).toHaveBeenCalledTimes(2);
     h.signal.abort();
   });
+});
+
+it('never starts a provider POST after journal work exhausts the total deadline', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const { input, post } = sendInput(message(true), { progressReminderSec: 60 });
+  input.phase = 'reminder';
+  const store = journal();
+  const begin = store.beginPersonalDelivery.bind(store);
+  const claim = vi.spyOn(store, 'beginPersonalDelivery');
+  claim.mockImplementation((...args) => {
+    const claimed = begin(...args);
+    // Move only the wall clock: the outer timeout callback has not run yet,
+    // exactly as when synchronous storage work blocks the event loop.
+    vi.setSystemTime(Date.now() + 35_000);
+    return claimed;
+  });
+  await expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({
+    code: 'steward_send_timeout', uncertain: false,
+  });
+  expect(post).not.toHaveBeenCalled();
+  expect(claim).toHaveBeenCalledOnce();
+  expect(journal().personalDelivery(claim.mock.calls[0][0])).toBeUndefined();
 });
 
 it('freezes the format and reaction source for every configured prefix but skips unprefixed requests', async () => {
@@ -644,6 +667,22 @@ it('sends a legacy parent-only topic anchor to the parent reply endpoint', async
   const [url, body] = post.mock.calls[0] as [string, { reply_in_thread?: boolean }];
   expect(url).toContain('/messages/om_parent/reply');
   expect(body.reply_in_thread).toBe(true);
+});
+
+it('rechecks platform capability for DM-only tiered access before final delivery', async () => {
+  const { input, post } = sendInput(message(false), { tieredAccessEnabled: false });
+  const probe = vi.spyOn(input.platform!, 'probe');
+  await sendSubstituteOwnerFinal(input);
+  expect(probe).toHaveBeenCalledOnce();
+  expect(post).toHaveBeenCalledOnce();
+});
+
+it('keeps a verified self chat sendable when enableDm uses the documented default', async () => {
+  const { input, post } = sendInput(message(true), {
+    dmScope: 'owner_self_only', chats: ['oc_me'], enableDm: undefined,
+  });
+  await sendSubstituteOwnerFinal(input);
+  expect(post).toHaveBeenCalledOnce();
 });
 
 it.each([undefined, 'inherit'] as const)('keeps an admitted colleague DM sendable when dmScope=%s', async dmScope => {

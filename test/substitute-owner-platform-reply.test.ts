@@ -91,7 +91,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       global: { personalSubstitute: { ...personal, transport: 'plugin' } } })).rejects.toMatchObject({ code: 'transport_changed' });
     expect(platform.requestGrant).not.toHaveBeenCalled();
     for (const change of [
-      { enableDm: undefined }, { chatScope: 'all' as const }, { chats: ['oc_colleague'] },
+      { enableDm: false }, { chatScope: 'all' as const }, { chats: ['oc_colleague'] },
       { targets: [owner, { openId: 'ou_other', unionId: 'on_other' }] },
     ]) {
       let revoked = false;

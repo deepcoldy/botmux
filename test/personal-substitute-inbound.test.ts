@@ -139,6 +139,30 @@ describe('owner questions received by the unified plugin', () => {
     expect(admit(ask(chat), discovered, { isKnownOwnerEcho: () => true })).toMatchObject({ ok: false, reason: 'outbound_echo' });
   });
 
+  it('admits mentionless owner questions for all and blocklist group scopes', () => {
+    for (const chatScope of ['all', 'blocklist'] as const) {
+      expect(admit(ask(), { ...policy, chatScope, allowExternal: false }))
+        .toMatchObject({ ok: true, readOnly: false });
+    }
+    expect(admit(ask(), { ...policy, chatScope: 'blocklist', excludedChats: ['oc_group'], allowExternal: false }))
+      .toMatchObject({ ok: false, reason: 'chat_blocked' });
+  });
+
+  it('keeps a dual Bot-and-owner hand-off independent of mention order without relaxing ordinary groups', () => {
+    const discovered = { ...policy, chatScope: 'all' as const, allowExternal: false };
+    const bot = { openId: 'ou_bot', name: 'BotA', isSelf: false };
+    const owner = { openId: 'ou_owner', name: '本人', isSelf: true };
+    const colleague = { senderType: 'user' as const, openId: 'ou_guest', isSelf: false };
+    for (const text of ['@BotA @本人 ask 查询', '@本人 @BotA ask 查询']) {
+      expect(admit(message({ text, sender: colleague, mentions: [bot, owner] }), discovered,
+        { isDirectBotMention: () => true })).toMatchObject({ ok: true, promptText: '查询' });
+    }
+    expect(admit(message({ text: '@BotA @本人 ask 查询', sender: colleague, mentions: [bot, owner] }), discovered,
+      { isDirectBotMention: () => false })).toMatchObject({ ok: false, reason: 'mention_required' });
+    expect(admit(message({ text: '@BotA ask 查询', sender: colleague, mentions: [bot] }), discovered,
+      { isDirectBotMention: () => true })).toMatchObject({ ok: false, reason: 'ordinary_bot_mention' });
+  });
+
   it('retains the mention and read-only policy for a colleague, including a false isSelf claim', () => {
     const other = { ...sender, openId: 'ou_guest' };
     for (const isSelf of [false, true]) {
@@ -177,6 +201,14 @@ describe('verified owner self chat through the unified plugin', () => {
   const ask = (patch: Partial<ImUserBridgeInboundMessage> = {}) => message({
     providerChatId: chatId, openChatId: chatId, chatId, chatType: 'p2p', chatMode: 'direct',
     sender, ownerSelfChat, mentions: [], text: 'ask 请只回复「测试成功」', ...patch,
+  });
+
+  it('uses the documented enableDm default for verified self chat', () => {
+    const { enableDm: _explicit, ...withoutEnableDm } = policy;
+    expect(admit(ask(), { ...withoutEnableDm, dmScope: 'owner_self_only' }))
+      .toMatchObject({ ok: true, readOnly: false });
+    expect(admit(ask(), { ...withoutEnableDm, dmScope: 'owner_self_only', enableDm: false }))
+      .toMatchObject({ ok: false, reason: 'scene_disabled' });
   });
 
   it('never inherits all-group access for self-only DMs, even for a trusted allowlisted colleague', () => {
@@ -242,7 +274,7 @@ describe('verified owner self chat through the unified plugin', () => {
     ]) expect(admit(ask(patch), { ...policy, allowExternal: true }).ok).toBe(false);
     for (const patch of [
       { chats: ['oc_guest'] }, { chatScope: 'all' as const }, { excludedChats: [chatId] },
-      { enableDm: false }, { enableDm: undefined }, { triggerPrefixes: [] },
+      { enableDm: false }, { triggerPrefixes: [] },
       { targets: [...legacy.targets, { openId: 'ou_another' }] }, { targets: [{ openId: 'ou_other' }] },
       { inboundTransport: undefined }, { inboundTransport: 'platform' as const }, { transport: 'plugin' as const },
     ]) expect(admit(ask(), { ...policy, ...patch }).ok).toBe(false);
@@ -703,6 +735,27 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     bridges.push({ ...reader, pluginId: 'other', capabilities: ['status', 'send', 'inbound'] });
     expect((await select('platform')).source).toBeUndefined();
     expect((await select('plugin')).source?.id).toBe('other');
+  });
+
+  it('omits policy synchronization for explicitly allowed external groups', async () => {
+    const requests: Array<Record<string, unknown>> = [];
+    const gateway = {
+      probeStatus: async () => ({ bridges: [{
+        pluginId: 'reader', ready: true, authenticated: true, capabilities: ['status', 'inbound'], policy: {},
+      }] }),
+      pollInbound: async (_platform: string, request: Record<string, unknown>) => {
+        requests.push(request);
+        return { ok: true, result: { ok: true, platform: 'lark', cursor: 'next', self: {}, messages: [] } };
+      },
+    } as unknown as ImUserBridgeGateway;
+    for (const allowExternal of [false, true]) {
+      const selected = await PluginInboundSource.select(gateway, ['reader'], {
+        enabled: true, targetBotAppId: 'cli_target', transport: 'platform', chatScope: 'all', allowExternal,
+      }, new AbortController().signal);
+      await selected.source?.poll({ platform: 'lark', sessionId: 'fixture', since: 'now', waitSec: 1 }, new AbortController().signal);
+    }
+    expect(requests[0]?.effectivePolicy).toMatchObject({ groupScope: 'all_internal' });
+    expect(requests[1]).not.toHaveProperty('effectivePolicy');
   });
 
   it('resumes one acknowledged cursor through hot switches and suppresses repeated IDs across cold starts', async () => {

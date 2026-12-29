@@ -5572,8 +5572,9 @@ function validateBotReadOnlyAdmission(
   ds: DaemonSession | undefined,
   trigger?: RoutingContext['substituteTrigger'],
 ): string | undefined {
+  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
   if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
-      && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled === true) {
+      && personal && tieredForScene(personal, trigger?.personalEvidence?.chatType ?? ctx.chatType)) {
     return 'tiered_readonly_sandbox_unsupported';
   }
   const current = resolveDaemonBotReadOnly(ctx, trigger?.readOnly !== undefined);
@@ -33686,8 +33687,9 @@ function tryTakeoverIngress(data: any, ctx: RoutingContext): Promise<void> | und
   return getTakeoverIngress(ctx.larkAppId).tryHandle(data, ctx);
 }
 async function admitTieredTurn(data: any, ctx: RoutingContext, next: () => Promise<void>): Promise<void> {
+  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
   if (getBot(ctx.larkAppId).config.sandbox === 'readonly'
-      && resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute?.tieredAccessEnabled === true) {
+      && personal && tieredForScene(personal, ctx.chatType)) {
     await rejectSubstituteAdmission(ctx, 'tiered_readonly_sandbox_unsupported');
     return;
   }

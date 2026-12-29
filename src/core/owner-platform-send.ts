@@ -790,6 +790,15 @@ async function sendOwnerTextViaPlatformInner(
   const finish = body.msg_type === 'interactive'
     ? beginPersonalCardPost(input.bot.larkAppId, input.clientRequestId) : undefined;
   try {
+    // Echo persistence, journal claiming and card bookkeeping above are synchronous
+    // but can exhaust the whole-operation budget before the event loop gets a
+    // chance to fire the outer timer. Never start the provider after that point.
+    if (Date.now() >= deadlineAt) {
+      return { ok: false, code: 'steward_send_timeout', providerAttempted: false };
+    }
+    if (input.signal?.aborted) {
+      return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
+    }
     let response: { status: number; json: unknown };
     const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
     const postStartedAt = Date.now();

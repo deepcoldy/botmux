@@ -38,7 +38,7 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
       && entry.capabilities.includes('inbound') && (!requireSend || entry.capabilities.includes('send')));
     if (ready.length !== 1) return { count: ready.length };
     return { count: 1, source: new PluginInboundSource(ready[0].pluginId, gateway, enabled,
-      ready[0].policy ? inboundPolicy(config) : undefined) };
+      ready[0].policy ? pluginInboundPolicy(config) : undefined) };
   }
 
   async poll(request: ImUserBridgeInboundPollRequest, signal: AbortSignal) {
@@ -51,7 +51,7 @@ export class PluginInboundSource implements PersonalSubstituteInboundSource {
 }
 
 type InboundPolicyConfig = Pick<PersonalSubstituteGlobalConfig,
-  'chatScope' | 'enableGroup' | 'enableDm' | 'dmScope' | 'chats' | 'excludedChats' | 'triggerPrefixes'>;
+  'chatScope' | 'enableGroup' | 'enableDm' | 'dmScope' | 'chats' | 'excludedChats' | 'triggerPrefixes' | 'allowExternal'>;
 
 export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectivePolicy {
   const openIds = (ids: string[] = []) => ids.filter(id => /^oc_[\w-]{1,251}$/.test(id));
@@ -74,6 +74,13 @@ export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectiv
     triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(config),
     ...(allowChatIds.length ? { allowChatIds } : {}),
   };
+}
+
+/** The protocol cannot represent explicitly allowed external groups. In that
+ * configuration the host remains the only scope authority; sending all_internal
+ * would drop authorized messages inside the plugin before host admission. */
+export function pluginInboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectivePolicy | undefined {
+  return config.allowExternal === true ? undefined : inboundPolicy(config);
 }
 
 export class PlatformReadInboundSource implements PersonalSubstituteInboundSource {
@@ -109,6 +116,7 @@ export function personalSubstituteInboundRoute(
 
 /** Only the unified bridge can attest to membership of newly discovered groups. */
 export function usesAllInternalGroups(config: PersonalSubstituteGlobalConfig): boolean {
-  return config.chatScope === 'all' && config.allowExternal !== true && config.transport === 'platform'
+  return (config.chatScope === 'all' || config.chatScope === 'blocklist')
+    && config.allowExternal !== true && config.transport === 'platform'
     && personalSubstituteInboundRoute(config, 'group') === 'plugin';
 }

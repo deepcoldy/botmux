@@ -802,6 +802,8 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (first) patch({ activeHours: { ...hours, ...first, additional: additional.length ? additional : undefined } });
   };
   const invalidHours = !validPersonalSubstituteHours(hours);
+  const candidateTiered = candidate.tieredAccessEnabled
+    || (candidate.enableDm && candidate.dmScope === 'all_internal_human');
   const validation = !validProgressReminderSec(draft.progressReminderSec) ? 'reminder' : missingSelfChat(candidate) ? 'missingSelfChat' : invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
     ? 'presence'
     : !openIdsValid
@@ -814,15 +816,15 @@ export function PersonalSubstituteSettingsEditor(props: {
           ? 'resolving'
           : candidate.enabled && hasUnresolvedEmail
             ? 'targetResolution'
-            : candidate.enabled && candidate.tieredAccessEnabled && !boundOwner(candidate.targets ?? [])
+            : candidate.enabled && candidateTiered && !boundOwner(candidate.targets ?? [])
               ? 'uniqueOwner'
             : candidate.enabled && !hasMatchableTarget
               ? 'targets'
-              : candidate.enabled && candidate.tieredAccessEnabled && selectedBot?.sandbox === 'readonly'
+              : candidate.enabled && candidateTiered && selectedBot?.sandbox === 'readonly'
                 ? 'tieredReadonlySandbox'
-              : candidate.enabled && candidate.tieredAccessEnabled && unavailable
+              : candidate.enabled && candidateTiered && unavailable
                 ? 'guestLaunch'
-              : candidate.enabled && !candidate.tieredAccessEnabled && candidate.readOnlyTools !== false && selectedBot?.readOnlySupported === false
+              : candidate.enabled && !candidateTiered && candidate.readOnlyTools !== false && selectedBot?.readOnlySupported === false
                 ? 'readOnly'
                 : commandError
                   ? 'commands'

@@ -133,7 +133,7 @@ export class GuestLedger {
 
   read(id: string): Approval | undefined {
     const now = this.now();
-    this.db.prepare("UPDATE approvals SET state='expired' WHERE id=? AND state IN ('draft','answered','pending') AND expires<=?").run(id, now);
+    this.db.prepare("UPDATE approvals SET state='expired' WHERE id=? AND state IN ('draft','answered','pending','delivery_uncertain') AND expires<=?").run(id, now);
     this.db.prepare("UPDATE approvals SET state='uncertain' WHERE id=? AND state='executing' AND deadline<=?").run(id, now);
     const row = this.db.prepare('SELECT * FROM approvals WHERE id=?').get(id) as (Approval & { payload: string }) | undefined;
     return row && { ...JSON.parse(row.payload), id, expires: row.expires, deadline: row.deadline, state: row.state, notified: Boolean(row.notified) };
@@ -143,8 +143,8 @@ export class GuestLedger {
   recover(startup = true): Approval[] {
     if (startup) this.db.exec("UPDATE approvals SET state='uncertain' WHERE state='executing'");
     this.db.prepare("UPDATE approvals SET state='uncertain' WHERE state='executing' AND deadline<=?").run(this.now());
-    this.db.prepare("UPDATE approvals SET state='expired' WHERE state IN ('draft','answered','pending') AND expires<=?").run(this.now());
-    return (this.db.prepare("SELECT id FROM approvals WHERE state IN ('draft','answered') OR (state='uncertain' AND notified=0)").all() as { id: string }[])
+    this.db.prepare("UPDATE approvals SET state='expired' WHERE state IN ('draft','answered','pending','delivery_uncertain') AND expires<=?").run(this.now());
+    return (this.db.prepare("SELECT id FROM approvals WHERE state IN ('draft','answered','delivery_uncertain') OR (state='uncertain' AND notified=0)").all() as { id: string }[])
       .map(({ id }) => this.read(id)!).filter(row => row.state !== 'expired');
   }
 
@@ -157,7 +157,10 @@ export class GuestLedger {
   }
 
   answered(id: string, hasCard: boolean) {
-    return !!this.db.prepare("UPDATE approvals SET state=? WHERE id=? AND state='draft' AND expires>?")
+    // A concurrent observer may have marked the draft delivery_uncertain while
+    // the winning provider call was still in flight. A real returned receipt is
+    // stronger evidence and must be able to finish the approval exactly once.
+    return !!this.db.prepare("UPDATE approvals SET state=? WHERE id=? AND state IN ('draft','delivery_uncertain') AND expires>?")
       .run(hasCard ? 'answered' : 'completed', id, this.now()).changes;
   }
 

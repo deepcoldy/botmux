@@ -13,7 +13,8 @@ import { composeEffectiveSubstituteMode, resolveEffectiveSubstituteMode } from '
 import { tieredForScene } from '../personal-substitute-config.js';
 import { matchesPersonalPeer, planPersonalReply } from '../personal-substitute-reply-plan.js';
 import { personalSubstituteReactions } from '../personal-substitute-reactions.js';
-import { personalSubstituteReminders, sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../substitute-owner-reply.js';
+import { personalOwnerDeliveryRequestId, personalSubstituteReminders, sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../substitute-owner-reply.js';
+import { outputDeliveryJournal } from '../../services/output-delivery-journal.js';
 import { scopedGuestTools } from '../plugins/mcp/guest-tools.js';
 import { boundOwner } from './identity.js';
 import { directQuestion, publicMessages, tieredRole } from './ingress.js';
@@ -140,6 +141,14 @@ function createService(appId: string, bindings: GuestBindings) {
       // A public draft can precede an approval card. Only the final
       // (possibly approved or recovered) answer completes the original turn.
       if (final && receipt?.messageId) personalSubstituteReactions.delivered(appId, origin.chatId, origin.delivery?.ownerPolicy);
+    },
+    canReconcileDelivery(row) {
+      const policy = row.origin.delivery?.ownerPolicy;
+      const source = policy?.personalBridge?.source;
+      if (policy?.transport !== 'platform' || !source?.messageId || !policy.personalOwner?.unionId) return false;
+      const requestId = personalOwnerDeliveryRequestId(appId, policy.personalOwner.unionId, row.origin.chatId,
+        source.messageId, row.drafts.length ? 'draft' : 'final');
+      return outputDeliveryJournal(dataDir, appId).personalDelivery(requestId)?.state === 'delivered';
     },
     async ask(row) {
       const result = await sendUserMessageReceipt(appId, row.origin.ownerId, approvalCard(row), 'interactive',

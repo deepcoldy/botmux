@@ -1795,6 +1795,21 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }
   });
 
+  it('requires fresh consent when DMs alone enter the guest workflow', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', dmScope: 'inherit' as const, readOnlyTools: false };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const patch = { enabled: true, targetBotAppId: 'cli_target', dmScope: 'all_internal_human' as const };
+    expect(await applySettingsWrite({ personalSubstitute: patch }, deps)).toMatchObject({
+      ok: false, error: 'personalSubstitute_confirm_access_expansion',
+    });
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect((await applySettingsWrite({ personalSubstitute: { ...patch, confirmAccessExpansion: true } }, deps)).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toMatchObject(patch);
+
+    const disabled = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: { ...original, enableDm: false } }) });
+    expect((await applySettingsWrite({ personalSubstitute: { ...patch, enableDm: false } }, disabled)).ok).toBe(true);
+  });
+
   it('preserves the prior read-only preference and rejects stale expansion without persisting consent', async () => {
     const original = { enabled: true, targetBotAppId: 'cli_target', readOnlyTools: false, tieredAccessEnabled: true };
     const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });

@@ -1300,6 +1300,27 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(onSave).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { bot: { sandbox: 'readonly' as const, guestLaunchSupported: true }, expected: 'tieredReadonlySandbox' },
+    { bot: { sandbox: false as const, guestLaunchSupported: false }, expected: 'guestLaunch' },
+  ])('applies $expected validation when only DMs use the guest workflow', async ({ bot, expected }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true, targets: [{ openId: 'ou_owner' }], tieredAccessEnabled: false,
+      botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true, ...bot }],
+    }));
+    openAdvanced(renderer);
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-scope' }).props.onChange({
+      currentTarget: { value: 'all_internal_human' },
+    }));
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
+      .toBe(expected);
+    expect(save.props.disabled).toBe(true);
+    act(() => save.props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('localizes tiered settings save failures in both supported languages', () => {
     for (const code of ['unique_owner_required', 'guest_launch_unsupported', 'confirm_access_expansion', 'tiered_readonly_sandbox_unsupported']) {
       const key = 'settings.saveError.personalSubstitute_' + code;

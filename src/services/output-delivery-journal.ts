@@ -477,6 +477,13 @@ export class OutputDeliveryJournal {
     } | undefined;
   }
 
+  /** Roll back only a definite pre-provider outcome. An observer may already
+   * have marked the row uncertain; that state is never deleted as "not sent". */
+  cancelPersonalDelivery(requestId: string): boolean {
+    return Number(this.db.prepare("DELETE FROM personal_deliveries WHERE request_id=? AND state='attempting'")
+      .run(requestId).changes) === 1;
+  }
+
   uncertainPersonalDelivery(requestId: string, reason: string): void {
     this.db.prepare(`UPDATE personal_deliveries SET state='uncertain',reason=?,updated_at=?
       WHERE request_id=? AND state='attempting'`).run(reason, Date.now(), requestId);

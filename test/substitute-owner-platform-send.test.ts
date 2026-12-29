@@ -4,6 +4,7 @@ import {
   substituteOwnerPlatformUuid,
   type SubstituteOwnerPlatformSendInput,
 } from '../src/core/substitute-owner-platform-send.js';
+import { sendOwnerTextViaPlatform } from '../src/core/owner-platform-send.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
 import { logger } from '../src/utils/logger.js';
 
@@ -285,6 +286,23 @@ describe('substitute owner platform OpenAPI transport', () => {
     });
     expect(result).toEqual({ ok: false, code: 'lark_send_network', providerAttempted: true });
     expect(beforeSend).toHaveBeenCalledOnce();
+  });
+
+  it('does not start the provider after synchronous pre-send work crosses the real total deadline', async () => {
+    const post = successPost();
+    const beforeSend = vi.fn(() => {
+      const until = Date.now() + 35;
+      while (Date.now() < until) { /* synchronous journal/storage stall */ }
+    });
+    const result = await sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_target', larkAppSecret: 'not-used' },
+      owner: { unionId: 'on_owner' }, sessionId: 'session-deadline',
+      target: { chatId: 'oc_group' }, text: 'still working', clientRequestId: 'deadline-real-clock',
+      totalTimeoutMs: 20, beforeGrant: vi.fn(), beforeSend,
+    }, { requestGrant: vi.fn(async () => grantResult()), post });
+    expect(result).toEqual({ ok: false, code: 'steward_send_timeout', providerAttempted: false });
+    expect(beforeSend).toHaveBeenCalledOnce();
+    expect(post).not.toHaveBeenCalled();
   });
 
   it('logs sanitized network diagnostics without serializing the request or exception message', async () => {

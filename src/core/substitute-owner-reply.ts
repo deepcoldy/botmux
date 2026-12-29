@@ -17,7 +17,14 @@ import {
 import { logger } from '../utils/logger.js';
 import type { OutputProviderEffectHooks, OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, personalSubstituteScopeRejection, personalSubstituteTransport } from './personal-substitute-config.js';
+import {
+  DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  DEFAULT_PROGRESS_REMINDER_SEC,
+  personalSubstituteScopeRejection,
+  personalSubstituteTransport,
+  tieredForScene,
+  validProgressReminderSec,
+} from './personal-substitute-config.js';
 import { isPersonalSubstituteChatPaused, notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from '../services/substitute-chat-toggle-store.js';
 import {
@@ -118,7 +125,8 @@ function assertOwnerSendEnabled(
   const personal = global.personalSubstitute;
   if (input.phase === 'reminder') {
     const sender = input.ownerPolicy?.personalBridge?.source?.senderOpenId;
-    if (!reminderEligible(input.ownerPolicy) || personal?.progressReminderSec === 0
+    const reminderSec = personal?.progressReminderSec ?? DEFAULT_PROGRESS_REMINDER_SEC;
+    if (!reminderEligible(input.ownerPolicy) || !validProgressReminderSec(reminderSec) || reminderSec === 0
         || input.attachments?.length || !sender || personal?.ignoredSenderOpenIds?.includes(sender)) {
       throw new SubstituteOwnerSendError('reminder_not_enabled');
     }
@@ -196,7 +204,7 @@ function assertOwnerSendEnabled(
         }
         if (source.ownerSelfChat) {
           if (!owner.openId || boundOwner(targets) !== owner.openId) throw new SubstituteOwnerSendError('owner_identity_unavailable');
-          if (personal.dmScope !== 'all_internal_human' && personal.enableDm !== true) throw new SubstituteOwnerSendError('not_enabled');
+          if (personal.dmScope !== 'all_internal_human' && personal.enableDm === false) throw new SubstituteOwnerSendError('not_enabled');
           if (source.chatType !== 'p2p' || (!source.replyTarget && input.target.mode !== (personal.dmReplyMode ?? 'plain'))
               || (input.target.mode === 'plain' && input.target.chatId !== input.chatId)
               || bridge.providerChatId !== input.chatId || (bridge.openChatId && bridge.openChatId !== input.chatId)) {
@@ -236,12 +244,22 @@ function assertOwnerSendEnabled(
   }
 }
 
+export function personalOwnerDeliveryRequestId(
+  appId: string, ownerUnionId: string, chatId: string, sourceMessageId: string, phase: PersonalDeliveryPhase,
+): string {
+  return createHash('sha256').update(JSON.stringify([appId, ownerUnionId, chatId, sourceMessageId, phase])).digest('hex');
+}
+
 export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<{ messageId: string; pluginId?: string }> {
   const source = input.ownerPolicy?.personalBridge?.source;
   const phase = input.phase ?? 'final';
   if (phase !== 'reminder' && source) personalSubstituteReminders.end(input.bot.larkAppId, input.chatId, source.messageId);
   assertOwnerSendEnabled(input, input.global);
-  const journal = input.ownerPolicy?.personal && input.ownerPolicy.transport === 'platform' && source
+  // outputControl.effect is already the sole receipt authority for guarded worker
+  // outputs. Writing a second personal receipt here would leave two commit points
+  // whose recovery cannot be joined atomically. Guest/reminder sends without
+  // effectHooks keep using the independent personal outbox.
+  const journal = input.ownerPolicy?.personal && input.ownerPolicy.transport === 'platform' && source && !input.effectHooks
     ? outputDeliveryJournal(config.session.dataDir, input.bot.larkAppId) : undefined;
   const target = JSON.stringify(input.target.mode === 'plain'
     ? ['plain', input.target.chatId] : [input.target.mode, input.target.rootMessageId]);
@@ -252,21 +270,23 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     return failure;
   };
   let substantiveIds: [string, string] | undefined;
-  if (journal && source) {
+  if (source && input.ownerPolicy?.personal && input.ownerPolicy.transport === 'platform') {
     // The worker's publication UUID and a guest task ID are replaceable.
-    // The authenticated source + phase identify a single provider effect.
-    const phaseId = (kind: PersonalDeliveryPhase) => createHash('sha256').update(JSON.stringify([input.bot.larkAppId,
-      input.ownerPolicy?.personalOwner?.unionId, input.chatId, source.messageId, kind])).digest('hex');
+    // The authenticated source + phase identify a single provider effect. Keep
+    // this identity even when output_effects is authoritative: legacy versions
+    // wrote both journals, so recovery must reproduce their exact provider UUID.
+    const phaseId = (kind: PersonalDeliveryPhase) => personalOwnerDeliveryRequestId(input.bot.larkAppId,
+      input.ownerPolicy?.personalOwner?.unionId ?? '', input.chatId, source.messageId, kind);
     const requestId = phaseId(phase);
-    if (phase === 'reminder') {
+    if (journal && phase === 'reminder') {
       substantiveIds = [phaseId('draft'), phaseId('final')];
       if (substantiveIds.some(id => journal.personalDelivery(id))) throw new SubstituteOwnerSendError('answer_started');
     }
     input = { ...input, clientRequestId: requestId };
-    const prior = journal.personalDelivery(requestId);
+    const prior = journal?.personalDelivery(requestId);
     if (prior) {
       if (phase === 'reminder') throw new SubstituteOwnerSendError('reminder_already_claimed');
-      if (prior.state === 'attempting') journal.uncertainPersonalDelivery(requestId, 'interrupted_post');
+      if (prior.state === 'attempting') journal?.uncertainPersonalDelivery(requestId, 'interrupted_post');
       if (prior.state !== 'delivered' || !prior.messageId) throw uncertain(prior.reason || 'interrupted_post');
       if (prior.target !== target) throw new SubstituteOwnerSendError('reply_target_mismatch');
       input.assertCurrent?.();
@@ -325,7 +345,8 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     try {
       // An outbox reply can outlive the authorization checked on save. Probe
       // the frozen owner, then still require the exact scoped grant below.
-      const checkCapabilities = input.global.personalSubstitute?.tieredAccessEnabled ? async () => {
+      const checkCapabilities = input.global.personalSubstitute
+        && tieredForScene(input.global.personalSubstitute, source?.chatType ?? 'group') ? async () => {
         assertDeliveryCurrent();
         const transport = input.bot.larkTransport;
         const probe = await (input.platform?.probe ?? probeLarkCapabilities)({
@@ -369,8 +390,15 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         : new SubstituteOwnerSendError(errorCodeForPlatformFailure(error));
     }
     if (!outcome.ok) {
-      if (attempted) throw ambiguous(outcome.code);
-      if (!outcome.providerAttempted) reportNotDelivered();
+      if (outcome.providerAttempted) throw ambiguous(outcome.code);
+      if (journal && attempted) {
+        // A final pre-POST deadline/cancellation fence is definite evidence that
+        // no provider effect started. Roll back both journals only while the
+        // personal row is still attempting; an observer's uncertain row wins.
+        if (!journal.cancelPersonalDelivery(input.clientRequestId)) throw ambiguous(outcome.code);
+        attempted = false;
+      }
+      reportNotDelivered();
       logger.error(`[substitute] platform owner send failed code=${outcome.code} chat=${input.chatId} session=${input.sessionId}`);
       throw new SubstituteOwnerSendError(outcome.code);
     }

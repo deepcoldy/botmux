@@ -25,7 +25,7 @@ import {
 } from './personal-substitute-runtime.js';
 import { planPersonalReply, type PersonalReplyPlan } from './personal-substitute-reply-plan.js';
 import { tieredForScene, personalSubstituteScopeRejection, personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
-import { inboundPolicy, personalSubstituteInboundRoute, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
+import { personalSubstituteInboundRoute, pluginInboundPolicy, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
 import {
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
@@ -473,8 +473,9 @@ function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], 
   return messageIds.some(messageId => chatIds.some(chatId => isPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId)));
 }
 
-function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: ImUserBridgeInboundMessage): boolean {
-  if (message.chatType === 'group' && usesAllInternalGroups(mode.personalSubstitute)) {
+function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: ImUserBridgeInboundMessage,
+  directBotMention = false): boolean {
+  if (!directBotMention && message.chatType === 'group' && usesAllInternalGroups(mode.personalSubstitute)) {
     const owner = boundOwner(mode.targets);
     const text = message.text.trimStart();
     return !!owner && message.mentions.some(mention => {
@@ -555,7 +556,11 @@ export function admitPersonalSubstituteInboundMessage(input: {
 
   try {
     const ownerSender = isVerifiedOwnerSender(mode, message.sender);
-    const targetMentioned = mentionsBridgeTarget(mode, message);
+    const directBotMention = message.chatType === 'group' && deps.isDirectBotMention?.(message) === true;
+    // A simultaneous verified target remains an explicit hand-off even when the
+    // Bot is named first. Without a direct Bot mention, retain the stricter
+    // leading-owner rule for unified internal groups.
+    const targetMentioned = mentionsBridgeTarget(mode, message, directBotMention);
     const gate = evaluatePersonalSubstituteGate({
       mode,
       chatType: message.chatType,
@@ -609,7 +614,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
         && (mode.personalSubstitute.transport === 'platform'
           || (mode.personalSubstitute.requireMention === false && mode.personalSubstitute.triggerPrefixes?.length === 0))
         && !targetMentioned
-        && deps.isDirectBotMention?.(message) === true) {
+        && directBotMention) {
       claim.release();
       return { ok: false, reason: 'ordinary_bot_mention', gate };
     }
@@ -869,7 +874,7 @@ export function createPersonalSubstituteInboundDelivery(
         sessionLane,
         personalEvidence: {
           chatType: message.chatType,
-          targetMentioned: mentionsBridgeTarget(mode, message),
+          targetMentioned: mentionsBridgeTarget(mode, message, isDirectBotMention(message)),
           messageId,
           sender: sanitizedSender,
           gateText,
@@ -1075,7 +1080,7 @@ export class PersonalSubstituteInboundPoller {
           || personalSubstituteInboundRoute(personal, 'p2p') === 'plugin')) {
         const enabled = [...new Set(this.options.enabledPluginIds())].sort();
         const ownerKey = serializePersonalSubstituteTargets(personal.targets);
-        key = JSON.stringify([personalSubstituteTransport(personal), personal.inboundTransport, enabled, ownerKey, inboundPolicy(personal)]);
+        key = JSON.stringify([personalSubstituteTransport(personal), personal.inboundTransport, enabled, ownerKey, pluginInboundPolicy(personal)]);
         selection = { config: personal, enabled, ownerKey };
       }
     } catch (error) {

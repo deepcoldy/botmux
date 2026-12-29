@@ -385,7 +385,6 @@ export function evaluatePersonalSubstituteGate(
     if (!selfChat || input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct'
         || input.bridge.external !== false || input.bridge.forwarded || input.bridge.leadingMention || input.hasAttachments
         || config.transport !== 'platform' || personalSubstituteInboundRoute(config, 'p2p') !== 'plugin'
-        || (!humanDm && config.enableDm !== true)
         || selfChat.chatId !== input.chatId || chatIds.some(id => id !== input.chatId)) return denied('chat_not_allowed');
     if (sender.senderType !== 'user' || !sender.isSelf || !senderOpenId
         || senderOpenId !== boundOwner(mode.targets) || selfChat.peerOpenId !== senderOpenId) return denied('sender_ignored');

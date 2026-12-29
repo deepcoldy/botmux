@@ -54,7 +54,8 @@ export function missingSelfChat(config: Pick<PersonalSubstituteGlobalConfig, 'en
 }
 
 export function tieredForScene(config: PersonalSubstituteGlobalConfig, scene: 'group' | 'p2p'): boolean {
-  return config.tieredAccessEnabled === true || (scene === 'p2p' && config.dmScope === 'all_internal_human');
+  return config.tieredAccessEnabled === true
+    || (scene === 'p2p' && config.enableDm !== false && config.dmScope === 'all_internal_human');
 }
 
 export function isPersonalSubstituteDmScope(value: unknown): value is PersonalSubstituteDmScope {
@@ -73,9 +74,9 @@ export function personalSubstituteScopeRejection(
     if (config.dmScope === 'all_internal_human') return undefined;
     if (config.dmScope === 'owner_self_only' && !ownerSelfChat) return 'chat_not_allowed';
     if (config.dmScope === 'allowlist' || config.dmScope === 'owner_self_only') {
-      return config.chats?.includes(chatId) ? undefined : 'chat_not_allowed';
+      return matches(config.chats) ? undefined : 'chat_not_allowed';
     }
-    if (ownerSelfChat && (config.chatScope !== 'allowlist' || !config.chats?.includes(chatId))) return 'chat_not_allowed';
+    if (ownerSelfChat && (config.chatScope !== 'allowlist' || !matches(config.chats))) return 'chat_not_allowed';
   }
   return config.chatScope === 'allowlist' && !matches(config.chats) ? 'chat_not_allowed' : undefined;
 }

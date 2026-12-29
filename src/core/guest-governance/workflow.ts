@@ -27,6 +27,9 @@ export interface GuestServices {
   answer: (origin: TaskOrigin, text: string, key: string, final: boolean) => Promise<void>;
   ask: (approval: Approval) => Promise<{ card: string; dm: string }>;
   uncertain: (approval: Approval) => Promise<void>;
+  /** Read-only proof that an uncertain delivery actually committed and can be
+   * adopted without another provider call. Other uncertain rows stay terminal. */
+  canReconcileDelivery?: (approval: Approval) => boolean;
   timeoutMs?: number;
   progressReminderSec?: () => number | undefined;
   native?: boolean;
@@ -82,7 +85,8 @@ export class GuestWorkflow {
       ledger.notified(id);
       return;
     }
-    if (latest?.state === 'draft') {
+    if (latest?.state === 'draft' || (latest?.state === 'delivery_uncertain'
+        && this.services.canReconcileDelivery?.(row) === true)) {
       // A sensitive DM stays private until the owner approves. Skip the
       // preliminary public conclusion while retaining the durable card step.
       if (!row.drafts.length || origin.chatType !== 'p2p' || !origin.delivery?.ownerPolicy.personalBridge) {
@@ -100,6 +104,7 @@ export class GuestWorkflow {
   async recover(startup = true) {
     const rows = this.services.ledger.recover(startup);
     for (const row of rows) {
+      if (row.state === 'delivery_uncertain' && this.services.canReconcileDelivery?.(row) !== true) continue;
       if (!this.services.current(row.origin)) continue;
       // A broken card must not starve unrelated notifications. The same
       // delivery key remains eligible for the next maintenance pass.

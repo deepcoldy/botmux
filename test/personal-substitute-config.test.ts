@@ -30,6 +30,17 @@ describe('personalSubstitute config', () => {
     }
   });
 
+  it('matches authenticated aliases for DM allowlists and owner-self inherit checks', () => {
+    const base = { enabled: true, targetBotAppId: 'cli_target', chatScope: 'allowlist' as const, chats: ['oc_provider'] };
+    for (const dmScope of ['allowlist', 'owner_self_only', 'inherit'] as const) {
+      const config = { ...base, dmScope };
+      expect(personalSubstituteScopeRejection(config, 'p2p', 'oc_open', ['oc_open', 'oc_provider'], dmScope !== 'allowlist'))
+        .toBeUndefined();
+      expect(personalSubstituteScopeRejection(config, 'p2p', 'oc_open', ['oc_open', 'oc_other'], dmScope !== 'allowlist'))
+        .toBe('chat_not_allowed');
+    }
+  });
+
   it('keeps the inbound override absent for legacy transports and rejects unknown values', () => {
     for (const transport of [undefined, 'plugin', 'platform'] as const) {
       const raw = { enabled: false, ...(transport ? { transport } : {}) };
