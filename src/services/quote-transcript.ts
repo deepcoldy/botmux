@@ -50,6 +50,7 @@
  * `renderQuoteTranscript`'s `fetchCapped` parameter.
  */
 import { parseApiMessage } from '../im/lark/message-parser.js';
+import { buildHistoryMentionNames } from '../im/lark/history-mention-names.js';
 import { xmlEscape } from '../core/session-manager.js';
 
 /** Messages rendered into one injection. Beyond this the head is dropped.
@@ -119,16 +120,22 @@ export function renderQuoteTranscript(
   topicTitle: string,
   followUp?: string,
   fetchCapped: boolean = false,
+  larkAppId?: string,
 ): RenderedQuoteTranscript {
   const total = rawMessages.length;
   const dropped = Math.max(0, total - QUOTE_TRANSCRIPT_MAX_MESSAGES);
   // Keep the TAIL: the recent end of a 话题 is what follow-up questions are
   // about, and it is also where any conclusion lives.
   const kept = dropped > 0 ? rawMessages.slice(dropped) : rawMessages;
+  const mentionNames = buildHistoryMentionNames(larkAppId, rawMessages);
 
   const lines: string[] = [];
   for (const m of kept) {
-    const parsed = parseApiMessage(m);
+    const parsed = parseApiMessage(m, undefined, {
+      resolveMentions: true,
+      ...(larkAppId ? { larkAppId } : {}),
+      mentionNames,
+    });
     const body = clampBody(parsed.content.trim());
     if (!body) continue;
     // Both halves escaped: a display name is as constructible as a body.

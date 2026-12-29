@@ -2,6 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Lark from '@larksuiteoapi/node-sdk';
 import { startLarkConnection } from '../src/im/lark/transport/connection.js';
 import { getLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
+import {
+  __testOnly_resetLarkMonthlyQuota,
+  getLarkMonthlyQuotaHealth,
+  LARK_CODE_MONTHLY_QUOTA_EXCEEDED,
+  observeLarkMonthlyQuotaError,
+} from '../src/im/lark/monthly-quota.js';
+import { LarkApiError } from '../src/im/lark/lark-errors.js';
 import { createResilientWsClient } from '../src/im/lark/transport/resilient-ws-client.js';
 import { logger } from '../src/utils/logger.js';
 
@@ -42,6 +49,7 @@ beforeEach(() => {
   vi.spyOn(logger, 'error').mockImplementation(() => {});
 });
 afterEach(() => {
+  __testOnly_resetLarkMonthlyQuota();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
@@ -291,5 +299,24 @@ describe('startLarkConnection — WebSocket proxy', () => {
 
       expect(capturedWsClientOptions?.agent).toBeUndefined();
     });
+  });
+
+  it('clears active monthly quota when the current connection closes without clobbering a replacement', () => {
+    const first = startLarkConnection('app-quota-close', 'secret', eventDispatcher);
+    observeLarkMonthlyQuotaError(
+      'app-quota-close',
+      new LarkApiError('monthly quota exceeded (code: 99991403)', LARK_CODE_MONTHLY_QUOTA_EXCEEDED),
+      { op: 'sendMessage' },
+    );
+    expect(getLarkMonthlyQuotaHealth('app-quota-close')?.status).toBe('exhausted');
+
+    // A replacement takes over before the retired handle closes -> replacement keeps quota state.
+    const second = startLarkConnection('app-quota-close', 'secret', eventDispatcher);
+    first.close();
+    expect(getLarkMonthlyQuotaHealth('app-quota-close')?.status).toBe('exhausted');
+
+    // Closing the active handle clears the monthly quota state.
+    second.close();
+    expect(getLarkMonthlyQuotaHealth('app-quota-close')).toBeUndefined();
   });
 });

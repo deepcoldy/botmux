@@ -724,13 +724,16 @@ export async function sendMessage(
   if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
   const explicitUuid = Boolean(uuid && uuid.trim());
-  return executeWithLarkGate(larkAppId, 'sendMessage', async () => {
+  return executeWithLarkGate(larkAppId, 'sendMessage', async (gateCtx) => {
     // A retry gets a new cache after the gate wait, never a previous attempt's
     // available result. Destination and source checks may share this lookup.
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
     if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
     const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) return completed;
+    if (completed) {
+      gateCtx.skipQuotaRecovery();
+      return completed;
+    }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -855,14 +858,17 @@ export async function replyMessage(
       throw new Error('reply rejection callback failed', { cause: error });
     }
   };
-  return executeWithLarkGate(larkAppId, 'replyMessage', async () => {
+  return executeWithLarkGate(larkAppId, 'replyMessage', async (gateCtx) => {
     options?.onAttemptStart?.();
     const topicLookup = createTopicMessageLookupCache(lookupWriteTopic);
     await assertMessageWriteAllowed(larkAppId, messageId, topicLookup.lookup);
     // The source/authority fence follows the awaited destination lookup.
     if (options?.beforeWrite) await options.beforeWrite(topicLookup.lookup);
     const completed = protectedFinalReceipt(larkAppId, hookContext);
-    if (completed) return completed;
+    if (completed) {
+      gateCtx.skipQuotaRecovery();
+      return completed;
+    }
     const c = getBotClient(larkAppId);
     const body = msgType === 'text'
       ? JSON.stringify({ text: content })
@@ -2386,12 +2392,13 @@ export async function deleteMessage(
     deleteCardSnapshot(messageId);
     observeSessionHistoryLive({ kind: 'recall', larkAppId, messageId });
   };
-  const outcome = await executeWithLarkGate(larkAppId, 'deleteMessage', async () => {
+  const outcome = await executeWithLarkGate(larkAppId, 'deleteMessage', async (gateCtx) => {
     const c = getBotClient(larkAppId);
     try {
       if (options?.beforeWrite) await options.beforeWrite();
       const res: any = await c.im.v1.message.delete({ path: { message_id: messageId } });
       if (res && typeof res.code === 'number' && res.code !== 0) {
+        gateCtx.observeQuotaError(larkApiError('delete message', res), { op: 'deleteMessage' });
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         if (withdrawalConfirmed(res.code)) emitRecallTombstone();
         return outcomeFor(res.code);
@@ -2399,6 +2406,7 @@ export async function deleteMessage(
       emitRecallTombstone();
       return true;
     } catch (err) {
+      gateCtx.observeQuotaError(err, { op: 'deleteMessage' });
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
       const code = getLarkErrorCode(err);
       if (withdrawalConfirmed(code)) emitRecallTombstone();
@@ -2577,7 +2585,7 @@ export async function sendEphemeralCard(
  */
 export async function deleteEphemeralCard(larkAppId: string, messageId: string, options?: { acceptWithdrawn?: boolean }): Promise<boolean> {
   assertLarkTransport(larkAppId, 'deleteEphemeralCard');
-  return executeWithLarkGate(larkAppId, 'deleteEphemeralCard', async () => {
+  return executeWithLarkGate(larkAppId, 'deleteEphemeralCard', async (gateCtx) => {
     const c = getBotClient(larkAppId);
     try {
       const res: any = await (c as any).request({
@@ -2586,12 +2594,14 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
         data: { message_id: messageId },
       });
       if (res && typeof res.code === 'number' && res.code !== 0) {
+        gateCtx.observeQuotaError(larkApiError('delete ephemeral card', res), { op: 'deleteEphemeralCard' });
         if (options?.acceptWithdrawn && res.code === LARK_CODE_EPHEMERAL_DELETED) return true;
         logger.debug(`Delete ephemeral card ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         return false;
       }
       return true;
     } catch (err) {
+      gateCtx.observeQuotaError(err, { op: 'deleteEphemeralCard' });
       if (options?.acceptWithdrawn && getLarkErrorCode(err) === LARK_CODE_EPHEMERAL_DELETED) return true;
       logger.debug(`Failed to delete ephemeral card ${messageId}: ${err}`);
       return false;

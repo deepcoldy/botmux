@@ -4,7 +4,8 @@ import { logger } from '../../../utils/logger.js';
 import { type Brand, sdkDomain } from '../lark-runtime-hosts.js';
 import { normalizeOpenApiBaseUrl } from '../open-api-base-url.js';
 import { clearClientAssertionCache, larkCredentialParams, type LarkClientAssertionConfig } from '../client-assertion.js';
-import { registerLarkConnectionHealth, type LarkConnectionHealth } from './connection-health.js';
+import { getLarkConnectionHealth, registerLarkConnectionHealth, type LarkConnectionHealth } from './connection-health.js';
+import { clearLarkMonthlyQuotaHealth } from '../monthly-quota.js';
 import { createResilientWsClient } from './resilient-ws-client.js';
 
 export type LarkConnection = Pick<Lark.WSClient, 'close' | 'getConnectionStatus'> & {
@@ -189,6 +190,7 @@ export function startLarkConnection(
       closed = true;
       clearInterval(watchdog);
       unregister();
+      if (!getLarkConnectionHealth(larkAppId)) clearLarkMonthlyQuotaHealth(larkAppId);
       active.close(options);
     },
   };
