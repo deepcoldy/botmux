@@ -1036,4 +1036,154 @@ describe('Feishu history read-back preserves mentions of the reading bot', () =>
       mentions as any,
     )).toBe('@Alice 和');
   });
+
+  it('never skips a leading nameless slot or guesses without a preceding literal anchor when unresolved <at> tags outnumber remaining slots', () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    registerLocalBot({ appId: OTHER_APP_ID, openId: OTHER_BOT_OPEN_ID, botName: 'OtherBot' });
+
+    const makeCard = (markdown: string) => ({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: markdown }] },
+    });
+    const parseCardHistory = (markdown: string, mentions: any[], enableLocalFill?: boolean) =>
+      parseApiMessage(
+        restMessage('om_pos_guard', 'interactive', makeCard(markdown), { mentions }),
+        undefined,
+        {
+          resolveMentions: true,
+          larkAppId: APP_ID,
+          ...(enableLocalFill === false ? { enableLocalFill: false as const } : {}),
+        },
+      ).content;
+
+    const leadingNamelessAndAlice = [
+      { key: '@_user_1', id: 'ou_unknown', id_type: 'open_id', name: '' },
+      { key: '@_user_2', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+    ];
+
+    // 1) Three unresolved tags + [nameless, Alice] (no consumed literal placeholder):
+    // must NOT skip the leading nameless slot and misattribute Alice to the first tag.
+    const threeTags = '<at id=ou_cross_a></at> 和 <at id=ou_cross_b></at> 和 <at id=ou_cross_c></at>';
+    expect(resolveMentions(threeTags, leadingNamelessAndAlice as any)).toBe('和 和');
+    expect(parseCardHistory(threeTags, leadingNamelessAndAlice)).toBe('和 和');
+    expect(parseCardHistory(threeTags, leadingNamelessAndAlice, false)).toBe('和 和');
+
+    // 2) Consumed literal @_user_1 + three unresolved tags + [nameless_1, nameless_2, Alice_3]:
+    // remainingSlots is [nameless_2, Alice_3]; must NOT skip nameless_2 to bind Alice_3 to tag 1.
+    const phThreeTags = '@_user_1 <at id=ou_cross_a></at> 和 <at id=ou_cross_b></at> 和 <at id=ou_cross_c></at>';
+    expect(parseCardHistory(phThreeTags, [
+      { key: '@_user_1', id: 'ou_u1', id_type: 'open_id', name: '' },
+      { key: '@_user_2', id: 'ou_u2', id_type: 'open_id', name: '' },
+      { key: '@_user_3', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+    ])).toBe('和 和');
+
+    // 3) Consumed literal @_user_1 + three unresolved tags + [nameless_1, Alice_2, nameless_3]:
+    // two remaining slots vs three tags remain divergent → fail closed.
+    expect(parseCardHistory(phThreeTags, [
+      { key: '@_user_1', id: 'ou_u1', id_type: 'open_id', name: '' },
+      { key: '@_user_2', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+      { key: '@_user_3', id: 'ou_u3', id_type: 'open_id', name: '' },
+    ])).toBe('和 和');
+
+    // 4) No usable positioning evidence: 2 unresolved tags + 1 named mention (no literal anchor).
+    expect(parseCardHistory(
+      '<at id=ou_cross_a></at> 和 <at id=ou_cross_b></at>',
+      [{ key: '@_user_1', id: 'ou_alice', id_type: 'open_id', name: 'Alice' }],
+    )).toBe('和');
+
+    // 5) Non-preceding, mid-stream, out-of-order, or code/URL-masked placeholders are NOT anchors.
+    expect(parseCardHistory(
+      '<at id=ou_cross_a></at> 和 <at id=ou_cross_b></at> @_user_1',
+      leadingNamelessAndAlice,
+    )).toBe('和');
+    expect(parseCardHistory(
+      '<at id=ou_cross_a></at> 和 @_user_1 和 <at id=ou_cross_b></at>',
+      leadingNamelessAndAlice,
+    )).toBe('和 和');
+    expect(parseCardHistory(
+      '@_user_1 <at id=ou_cross_a></at> 和 <at id=ou_cross_b></at>',
+      [
+        { key: '@_user_2', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+        { key: '@_user_1', id: 'ou_unknown', id_type: 'open_id', name: '' },
+      ],
+    )).toBe('和');
+    expect(parseCardHistory(
+      '`@_user_1` https://example.com/@_user_1 <at id=ou_cross_a></at> 和 <at id=ou_cross_b></at>',
+      [{ key: '@_user_1', id: 'ou_alice', id_type: 'open_id', name: 'Alice' }],
+    )).toBe('`@_user_1` https://example.com/@_user_1 和');
+    expect(parseCardHistory(
+      '```text\n@_user_1 <at id=ou_cross_a></at>\n```\n<at id=ou_cross_b></at> 和 <at id=ou_cross_c></at>',
+      [{ key: '@_user_1', id: 'ou_alice', id_type: 'open_id', name: 'Alice' }],
+    )).toBe('```text\n@_user_1 <at id=ou_cross_a></at>\n```\n 和');
+    expect(parseCardHistory(
+      '<at id=ou_cross_a>Bob @_user_1</at> 和 <at id=ou_cross_b></at> 和 <at id=ou_cross_c></at>',
+      leadingNamelessAndAlice,
+    )).toBe('@Bob 和 和');
+
+    // 6) Positive & equal-count & explicit-match controls remain intact.
+    expect(parseCardHistory(
+      '@_user_1 <at id=ou_cross_a></at>、<at id=ou_cross_b></at>',
+      leadingNamelessAndAlice,
+    )).toBe('@Alice、');
+    expect(parseCardHistory(
+      '@_user_1 <at id=ou_cross_a></at> 和 <at id=ou_cross_b></at>',
+      [
+        { key: '@_user_1', id: 'ou_u1', id_type: 'open_id', name: '' },
+        { key: '@_user_2', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+        { key: '@_user_3', id: 'ou_bob', id_type: 'open_id', name: 'Bob' },
+      ],
+    )).toBe('@Alice 和 @Bob');
+    expect(parseCardHistory(
+      '@_user_1 <at id=ou_cross_a></at> 和 <at id=ou_cross_b></at>',
+      [
+        { key: '@_user_1', id: 'ou_u1', id_type: 'open_id', name: '' },
+        { key: '@_user_2', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+        { key: '@_user_3', id: 'ou_u3', id_type: 'open_id', name: '' },
+      ],
+    )).toBe('@Alice 和');
+    expect(parseCardHistory(
+      '<at id=ou_cross_a></at> 和 <at id=ou_cross_b></at>',
+      leadingNamelessAndAlice,
+    )).toBe('和 @Alice');
+    expect(parseCardHistory('<at id=ou_cross_a></at>', leadingNamelessAndAlice)).toBe('');
+    expect(parseCardHistory(
+      '<at id=ou_unmatched></at> 说 <at id=ou_alice></at> 好',
+      [
+        { key: '@_user_1', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+        { key: '@_user_2', id: 'ou_carol', id_type: 'open_id', name: 'Carol' },
+      ],
+    )).toBe('说 @Alice 好');
+    expect(parseCardHistory(
+      '<at id=ou_cross_a></at> 和 <at id=ou_cross_b>Alice</at>',
+      leadingNamelessAndAlice,
+    )).toBe('和 @Alice');
+
+    // 7) App-scoped identity isolation & live event boundary stay intact.
+    const crossBotCard = parseCardHistory(
+      `<at id=${OTHER_BOT_OPEN_ID}></at> 和 <at id=ou_cross_b></at> 和 <at id=ou_cross_c></at>`,
+      [
+        { key: '@_user_1', id: OTHER_BOT_OPEN_ID, id_type: 'open_id', name: '' },
+        { key: '@_user_2', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+      ],
+    );
+    expect(crossBotCard).toBe('和 和');
+    expect(crossBotCard).not.toContain('OtherBot');
+
+    const liveCard = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_sender' }, sender_type: 'bot' },
+      message: {
+        message_id: 'om_live_pos_guard',
+        chat_id: CHAT_ID,
+        chat_type: 'group',
+        message_type: 'interactive',
+        create_time: '1700000014000',
+        content: JSON.stringify(makeCard(threeTags)),
+        mentions: [
+          { key: '@_user_1', name: '', id: { open_id: 'ou_unknown' } },
+          { key: '@_user_2', name: 'Alice', id: { open_id: 'ou_alice' } },
+        ],
+      },
+    } as any).parsed;
+    expect(liveCard.content).toBe('和 和');
+  });
 });

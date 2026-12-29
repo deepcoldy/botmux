@@ -1406,9 +1406,16 @@ export function resolveMentions(
       // Only explicit keys actually present in the source claim entries before
       // cross-app tags fall back to the remaining structured mentions. Consume
       // the slot regardless of whether its name could be resolved.
-      for (const [key] of source.matchAll(keys)) {
-        const slot = slotByKey.get(key);
-        if (slot) consumed.add(slot);
+      const consumedSourceKeys: Array<{ index: number; slotIndex: number }> = [];
+      for (const keyMatch of source.matchAll(keys)) {
+        const slot = slotByKey.get(keyMatch[0]);
+        if (slot) {
+          consumed.add(slot);
+          consumedSourceKeys.push({
+            index: keyMatch.index ?? 0,
+            slotIndex: positionalSlots.indexOf(slot),
+          });
+        }
       }
 
       interface TagMatch {
@@ -1520,17 +1527,25 @@ export function resolveMentions(
             if (typeof m?.name === 'string' && m.name.trim()) {
               tag.resolved = `@${m.name.trim()}`;
             }
-          } else if (remainingTags.length > remainingSlots.length) {
-            // More tags than remaining slots: do not drop the unique named slot
-            // or shift it onto a later tag. Bind it to the first unresolved tag
-            // in document order; the extra tags stay unresolved.
-            const namedSlots = remainingSlots.filter(
-              (m: any) => m && typeof m.name === 'string' && m.name.trim().length > 0,
+          } else if (remainingTags.length > remainingSlots.length && remainingSlots.length === 1) {
+            // More unresolved tags than remaining slots: only bind a lone
+            // remaining named slot to the first unresolved tag when a top-level
+            // literal placeholder earlier in the source already anchored
+            // document order by consuming a preceding slot. Never skip a
+            // leading nameless slot or guess without positional evidence.
+            const firstTag = remainingTags[0]!;
+            const m = remainingSlots[0]!;
+            const slotIndex = positionalSlots.indexOf(m);
+            const hasPrecedingAnchor = consumedSourceKeys.some(
+              c =>
+                c.index < firstTag.start
+                && c.slotIndex >= 0
+                && c.slotIndex < slotIndex
+                && !tagMatches.some(t => c.index >= t.start && c.index < t.end),
             );
-            if (namedSlots.length === 1) {
-              const m = namedSlots[0]!;
+            if (hasPrecedingAnchor && typeof m?.name === 'string' && m.name.trim()) {
               consumed.add(m);
-              remainingTags[0]!.resolved = `@${m.name.trim()}`;
+              firstTag.resolved = `@${m.name.trim()}`;
             }
           }
         }
