@@ -84,6 +84,8 @@ describe('vc meeting runtime store', () => {
       listenerChatId: 'oc_one',
       listenerChatCreatedForMeeting: true,
       listenerChatProvisioningPending: true,
+      listenerChatProvisioningCompletion: 'initial_start' as const,
+      listenerChatProvisioningPresenceGeneration: 4,
       listenerChatProvisioningPlan: {
         userOpenIds: ['ou_inviter', 'ou_owner'],
         transferOwnerTo: 'ou_inviter',
@@ -94,6 +96,8 @@ describe('vc meeting runtime store', () => {
     expect(listVcMeetingRuntimeSessions(dir, 'cli_listener', 2001)[0]).toMatchObject({
       listenerChatCreatedForMeeting: true,
       listenerChatProvisioningPending: true,
+      listenerChatProvisioningCompletion: 'initial_start',
+      listenerChatProvisioningPresenceGeneration: 4,
       listenerChatProvisioningPlan: {
         userOpenIds: ['ou_inviter', 'ou_owner'],
         transferOwnerTo: 'ou_inviter',
@@ -101,9 +105,37 @@ describe('vc meeting runtime store', () => {
       },
     });
 
-    recordVcMeetingRuntimeSession(dir, { ...input, listenerChatProvisioningPending: false }, 2002);
+    recordVcMeetingRuntimeSession(dir, {
+      ...input,
+      listenerChatProvisioningPending: false,
+      listenerChatProvisioningCompletion: undefined,
+      listenerChatProvisioningPresenceGeneration: undefined,
+    }, 2002);
     expect(listVcMeetingRuntimeSessions(dir, 'cli_listener', 2003)[0]).toMatchObject({
       listenerChatProvisioningPending: false,
+    });
+    expect(listVcMeetingRuntimeSessions(dir, 'cli_listener', 2003)[0].listenerChatProvisioningCompletion).toBeUndefined();
+    expect(listVcMeetingRuntimeSessions(dir, 'cli_listener', 2003)[0].listenerChatProvisioningPresenceGeneration).toBeUndefined();
+  });
+
+  it('round-trips the observed-join completion token with its presence generation', () => {
+    recordVcMeetingRuntimeSession(dir, {
+      larkAppId: 'cli_listener',
+      meeting: { id: 'm_observed_completion' },
+      listenerChatId: 'oc_observed',
+      listenerChatCreatedForMeeting: true,
+      listenerChatProvisioningPending: true,
+      listenerChatProvisioningPlan: { userOpenIds: ['ou_owner'] },
+      listenerChatProvisioningCompletion: 'observed_join',
+      listenerChatProvisioningPresenceGeneration: 9,
+      listenerPresenceStale: true,
+      listenerPresenceGeneration: 9,
+    }, 3_000);
+    expect(listVcMeetingRuntimeSessions(dir, 'cli_listener', 3_001)[0]).toMatchObject({
+      listenerChatProvisioningCompletion: 'observed_join',
+      listenerChatProvisioningPresenceGeneration: 9,
+      listenerPresenceStale: true,
+      listenerPresenceGeneration: 9,
     });
   });
 

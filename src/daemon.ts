@@ -3292,7 +3292,8 @@ type VcMeetingDaemonSession = {
   closeRetryTimer?: ReturnType<typeof setTimeout>;
   provisioningRetryTimer?: ReturnType<typeof setTimeout>;
   provisioningRetryAttempts?: number;
-  provisioningObservedJoinPending?: boolean;
+  listenerChatProvisioningCompletion?: 'initial_start' | 'observed_join';
+  listenerChatProvisioningPresenceGeneration?: number;
   closePromise?: Promise<void>;
   inviterMembershipPromise?: Promise<void>;
   /** True after this listener bot's own participant_left event. Generic
@@ -3311,6 +3312,8 @@ type VcMeetingDaemonSession = {
   flushing: boolean;
   flushPromise?: Promise<VcMeetingListenerFlushResult>;
   startPromise?: Promise<VcMeetingStartResult>;
+  provisioningResumePromise?: Promise<void>;
+  provisioningCompletionPromise?: Promise<void>;
   realtimeVoice?: RealtimeVoiceSession;
   realtimeVoiceTestUtteranceSent?: boolean;
   consumerMode?: 'pending' | 'listenOnly' | 'agent';
@@ -17581,7 +17584,8 @@ function persistVcMeetingRuntimeSession(session: VcMeetingDaemonSession, cfg: Vc
   const listenerChatId = session.listenerChatId ?? configuredVcMeetingListenerChatId(cfg);
   if (session.ended && !session.consumerClosePhase
     && !session.listenerClosePending
-    && !session.listenerChatProvisioningPending) return;
+    && !session.listenerChatProvisioningPending
+    && !session.listenerChatProvisioningCompletion) return;
   if (!listenerChatId || !session.state.meeting.id) return;
   recordVcMeetingRuntimeSession(config.session.dataDir, {
     larkAppId: session.larkAppId,
@@ -17596,6 +17600,8 @@ function persistVcMeetingRuntimeSession(session: VcMeetingDaemonSession, cfg: Vc
     listenerChatCreatedForMeeting: session.listenerChatCreatedForMeeting,
     listenerChatProvisioningPending: session.listenerChatProvisioningPending === true,
     listenerChatProvisioningPlan: session.listenerChatProvisioningPlan,
+    listenerChatProvisioningCompletion: session.listenerChatProvisioningCompletion,
+    listenerChatProvisioningPresenceGeneration: session.listenerChatProvisioningPresenceGeneration,
     listenerClosePending: session.listenerClosePending === true,
     listenerCloseAttempts: session.listenerCloseAttempts ?? 0,
     ...(session.listenerCloseRetryAtMs ? { listenerCloseNextRetryAtMs: session.listenerCloseRetryAtMs } : {}),
@@ -17723,6 +17729,7 @@ function restoreVcMeetingRuntimeSessionRecord(
   if (hasRecentVcMeetingEndedTombstone(key)
     && !hasDurableClose
     && record.listenerChatProvisioningPending !== true
+    && record.listenerChatProvisioningCompletion === undefined
     && record.listenerClosePending !== true) {
     removeVcMeetingRuntimeSession(config.session.dataDir, larkAppId, record.meeting.id);
     return;
@@ -17762,9 +17769,12 @@ function restoreVcMeetingRuntimeSessionRecord(
   session.listenerChatCreatedForMeeting = record.listenerChatCreatedForMeeting;
   session.listenerChatProvisioningPending = record.listenerChatProvisioningPending === true
     && record.listenerChatCreatedForMeeting === true;
-  session.listenerChatProvisioningPlan = session.listenerChatProvisioningPending
+  session.listenerChatProvisioningPlan = (session.listenerChatProvisioningPending
+    || record.listenerChatProvisioningCompletion !== undefined)
     ? record.listenerChatProvisioningPlan
     : undefined;
+  session.listenerChatProvisioningCompletion = record.listenerChatProvisioningCompletion;
+  session.listenerChatProvisioningPresenceGeneration = record.listenerChatProvisioningPresenceGeneration;
   session.listenerClosePending = record.listenerClosePending === true;
   session.listenerCloseAttempts = record.listenerCloseAttempts ?? 0;
   session.listenerCloseRetryAtMs = record.listenerCloseNextRetryAtMs;
@@ -17950,7 +17960,9 @@ function restoreVcMeetingRuntimeSessionRecord(
     session.consumerSelectionExpiresAt = undefined;
     session.consumerRestoreSelectionCardRequired = true;
   }
-  if (session.listenerChatProvisioningPending === true || session.listenerClosePending === true) {
+  if (session.listenerChatProvisioningPending === true
+    || session.listenerChatProvisioningCompletion !== undefined
+    || session.listenerClosePending === true) {
     void (async () => {
       try {
         if (session.listenerClosePending === true) {
@@ -17967,17 +17979,16 @@ function restoreVcMeetingRuntimeSessionRecord(
           await closeVcMeetingDaemonSession(key, cfg);
           return;
         }
-        if (!session.listenerChatProvisioningPlan) {
-          throw new Error('listener provisioning plan is missing');
+        if (session.ended || hasRecentVcMeetingEndedTombstone(key)) {
+          // An untracked ended event may have persisted only the tombstone and
+          // provisioning intent. Turn that evidence into a durable close before
+          // any active completion can publish new content.
+          session.listenerClosePending = true;
+          persistVcMeetingRuntimeSession(session, cfg);
+          await closeVcMeetingDaemonSession(key, cfg);
+          return;
         }
-        await reconcileVcMeetingListenerChatProvisioning(
-          larkAppId,
-          session.listenerChatId ?? '',
-          session.listenerChatProvisioningPlan,
-          session,
-          cfg,
-        );
-        await completeActiveVcMeetingProvisioning(key, session, cfg);
+        await resumeVcMeetingProvisioning(key, cfg);
       } catch (err) {
         if (session.listenerClosePending === true) {
           // closeVcMeetingDaemonSession owns close-specific backoff; ensure the
@@ -17994,6 +18005,11 @@ function restoreVcMeetingRuntimeSessionRecord(
       }
     })();
   }
+  // Pending close (including the ended+provisioning case above) owns all later
+  // work. Do not schedule active ticks or publish selection/rejoin cards beside it.
+  if (session.listenerClosePending === true
+    || session.ended
+    || hasRecentVcMeetingEndedTombstone(key)) return;
   scheduleVcMeetingListenerFlush(key, cfg);
   scheduleVcMeetingRestoreImmediateTick(key, cfg);
   if (session.consumerMode === 'agent') {
@@ -18014,9 +18030,11 @@ function restoreVcMeetingRuntimeSessionRecord(
       );
     });
   }
-  if (session.consumerMode === 'pending') {
-    // The old nonce intentionally was not durable. Replace the stale card
-    // with a freshly signed one after rehydrating the pre-selection backlog.
+  if (session.consumerMode === 'pending'
+    && session.listenerChatProvisioningCompletion !== 'initial_start') {
+    // initial_start completion owns the normal selection card. Running the
+    // restored-selection side path beside it would mint a second nonce/card.
+    // Otherwise replace the old non-durable nonce after rehydrating the backlog.
     if (!session.consumerRestoreCatchUpRequired) {
       void ensureVcMeetingRestoredSelectionCard(key, session, cfg).catch((err) => {
         logger.warn(
@@ -18901,6 +18919,18 @@ async function reconcileVcMeetingListenerChatProvisioningOnce(
   persistVcMeetingRuntimeSession(session, cfg);
 }
 
+function clearVcMeetingProvisioningRetry(session: VcMeetingDaemonSession): void {
+  if (session.provisioningRetryTimer) clearTimeout(session.provisioningRetryTimer);
+  session.provisioningRetryTimer = undefined;
+}
+
+/** Stable for the actual meeting even if the process dies before chat.create's
+ * response arrives. Feishu deduplicates this key, so a retry is a recovery read
+ * of the same creation operation rather than a second logical group. */
+function vcMeetingListenerChatCreateUuid(larkAppId: string, meetingId: string): string {
+  return `vc_${createHash('sha256').update(`${larkAppId}:${meetingId}`, 'utf8').digest('hex').slice(0, 32)}`;
+}
+
 async function ensureVcMeetingListenerChat(
   larkAppId: string,
   meeting: VcMeetingPushContext['meeting'],
@@ -18927,18 +18957,22 @@ async function ensureVcMeetingListenerChat(
         cfg,
       );
     }
+    if (session.listenerChatProvisioningPending !== true) {
+      clearVcMeetingProvisioningRetry(session);
+    }
     return existing;
   }
   const rawName = `会议监听-${meeting.topic?.trim() || meeting.meetingNo || meeting.id.slice(-8)}`;
   const name = rawName.length > 60 ? rawName.slice(0, 60) : rawName;
-  // Persist the intended plan before the first Lark write whose result may be
-  // unknown (chat creation, member invite, or owner transfer).
+  // The deterministic creation UUID is the pre-write recovery identity. The
+  // plan and returned chat ID are persisted together by onChatCreated.
   session.listenerChatProvisioningPending = true;
   session.listenerChatProvisioningPlan = targets;
   const result = await createGroupWithBots({
     creatorLarkAppId: larkAppId,
     larkAppIds: [],
     name,
+    createUuid: vcMeetingListenerChatCreateUuid(larkAppId, meeting.id),
     userOpenIds: targets.userOpenIds,
     managerUserIds: targets.transferOwnerTo ? [targets.transferOwnerTo] : [],
     onChatCreated: chatId => {
@@ -18986,10 +19020,7 @@ async function ensureVcMeetingListenerChat(
     throw new Error(`listener group owner transfer failed: ${result.transferError ?? 'unknown error'}`);
   }
   session.listenerChatProvisioningPending = false;
-  if (session.provisioningRetryTimer) {
-    clearTimeout(session.provisioningRetryTimer);
-    session.provisioningRetryTimer = undefined;
-  }
+  clearVcMeetingProvisioningRetry(session);
   session.listenerChatId = result.chatId;
   session.state.notificationChatId = result.chatId;
   persistVcMeetingRuntimeSession(session, cfg);
@@ -25463,6 +25494,11 @@ async function markVcMeetingListenerPresenceStale(
   session.listenerPresenceChangedAtMs = occurredAtMs ?? Date.now();
   session.listenerPresenceStale = true;
   session.joined = false;
+  if (session.listenerChatProvisioningCompletion) {
+    // The retained completion token now names an older generation. Cancel its
+    // timer; a future own-join will mint a fresh token before retrying.
+    clearVcMeetingProvisioningRetry(session);
+  }
   // Keep the monitoring ownership alive. listenerPresenceStale is the
   // explicit fence; clearing monitoringStarted would incorrectly route a
   // later generic participant event through the initial confirmation flow.
@@ -25489,6 +25525,7 @@ async function restoreVcMeetingMonitoringAfterObservedJoin(
   cfg: VcMeetingAgentConfig,
   occurredAtMs?: number,
 ): Promise<void> {
+  if (vcMeetingCloseInProgress(session) || hasRecentVcMeetingEndedTombstone(key)) return;
   if (occurredAtMs !== undefined
     && session.listenerPresenceChangedAtMs !== undefined
     && occurredAtMs < session.listenerPresenceChangedAtMs) {
@@ -25497,33 +25534,34 @@ async function restoreVcMeetingMonitoringAfterObservedJoin(
   const previousStale = session.listenerPresenceStale;
   const previousJoined = session.joined;
   session.listenerPresenceGeneration = (session.listenerPresenceGeneration ?? 0) + 1;
+  const joinGeneration = session.listenerPresenceGeneration;
   session.listenerPresenceChangedAtMs = occurredAtMs ?? Date.now();
   session.listenerPresenceStale = false;
   session.joined = true;
-  if (session.listenerChatProvisioningPending === true) {
-    try {
-      if (!session.listenerChatProvisioningPlan) throw new Error('missing provisioning plan');
-      await reconcileVcMeetingListenerChatProvisioning(
-        session.larkAppId,
-        session.listenerChatId ?? '',
-        session.listenerChatProvisioningPlan,
-        session,
-        cfg,
-      );
-    } catch (err) {
-      session.listenerPresenceStale = previousStale;
-      session.joined = previousJoined;
-      session.provisioningObservedJoinPending = true;
-      session.monitoringStarted = true;
-      session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
-      scheduleVcMeetingProvisioningRetry(key, cfg, session.provisioningRetryAttempts);
-      persistVcMeetingRuntimeSession(session, cfg);
-      logger.warn(`[vc-agent] observed join provisioning reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
-      return;
-    }
+  // An unfinished initial start still needs its full completion; observed_join
+  // is only the lighter presence recovery for an already-started session.
+  if (session.listenerChatProvisioningCompletion !== 'initial_start') {
+    session.listenerChatProvisioningCompletion = 'observed_join';
   }
-  session.provisioningObservedJoinPending = false;
-  await completeObservedVcMeetingJoin(key, session, cfg);
+  session.listenerChatProvisioningPresenceGeneration = joinGeneration;
+  persistVcMeetingRuntimeSession(session, cfg);
+  try {
+    await resumeVcMeetingProvisioning(key, cfg);
+  } catch (err) {
+    // A newer leave owns the session now. Never roll its state back or arm the
+    // old join's retry. With the same generation, retain durable evidence of
+    // the observed join so both this process and a later restart can finish it.
+    if ((session.listenerPresenceGeneration ?? 0) !== joinGeneration) return;
+    session.listenerPresenceStale = previousStale;
+    session.joined = previousJoined;
+    if (session.listenerChatProvisioningCompletion === 'observed_join') {
+      session.monitoringStarted = true;
+    }
+    session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
+    persistVcMeetingRuntimeSession(session, cfg);
+    scheduleVcMeetingProvisioningRetry(key, cfg, session.provisioningRetryAttempts);
+    logger.warn(`[vc-agent] observed join provisioning reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /**
@@ -25570,6 +25608,138 @@ async function warmSpawnVcMeetingAgentSession(
   }
 }
 
+function vcMeetingCloseInProgress(session: VcMeetingDaemonSession): boolean {
+  return session.listenerClosePending === true || session.ended;
+}
+
+function vcMeetingCompletionIsCurrent(
+  key: string,
+  session: VcMeetingDaemonSession,
+  expectedPresenceGeneration?: number,
+): boolean {
+  return vcMeetingSessions.get(key) === session
+    && !vcMeetingCloseInProgress(session)
+    && !hasRecentVcMeetingEndedTombstone(key)
+    && (expectedPresenceGeneration === undefined
+      || (session.listenerPresenceGeneration ?? 0) === expectedPresenceGeneration);
+}
+
+async function withVcMeetingCompletionLock(
+  session: VcMeetingDaemonSession,
+  work: () => Promise<void>,
+): Promise<void> {
+  while (session.provisioningCompletionPromise) {
+    await session.provisioningCompletionPromise.catch(() => undefined);
+  }
+  const promise = Promise.resolve().then(work).finally(() => {
+    if (session.provisioningCompletionPromise === promise) {
+      session.provisioningCompletionPromise = undefined;
+    }
+  });
+  session.provisioningCompletionPromise = promise;
+  await promise;
+}
+
+async function completeVcMeetingInitialStartProvisioningOnce(
+  key: string,
+  session: VcMeetingDaemonSession,
+  cfg: VcMeetingAgentConfig,
+  expectedPresenceGeneration: number,
+): Promise<void> {
+  const meeting = session.state.meeting;
+  const listenerChatId = session.listenerChatId ?? configuredVcMeetingListenerChatId(cfg);
+  if (!listenerChatId) throw new Error('listener chat is missing after provisioning');
+  const assertCurrent = (): void => {
+    if (!vcMeetingCompletionIsCurrent(key, session)
+      || session.listenerChatProvisioningCompletion !== 'initial_start'
+      || (session.listenerPresenceStale
+        && (session.listenerPresenceGeneration ?? 0) !== expectedPresenceGeneration)) {
+      throw new Error('listener state changed during initial start completion');
+    }
+  };
+  if (!vcMeetingCompletionIsCurrent(key, session)) {
+    throw new Error('meeting ended while monitoring was starting');
+  }
+  if (session.listenerPresenceStale
+    && (session.listenerPresenceGeneration ?? 0) !== expectedPresenceGeneration) {
+    if (session.listenerPresenceStale && !session.listenerRejoinCardMessageId) {
+      await sendVcMeetingListenerRejoinCard(session, cfg);
+    }
+    throw new Error('listener presence changed while provisioning');
+  }
+  session.listenerPresenceStale = false;
+  session.joined = true;
+  session.monitoringStarted = true;
+  // Keep initial_start durable until the completion sequence below finishes.
+  // A restart after this write must resume completion rather than mistake it
+  // for an already finalized active session.
+  persistVcMeetingRuntimeSession(session, cfg);
+  scheduleVcMeetingListenerFlush(key, cfg);
+  void maybeStartVcMeetingRealtimeVoice(session.larkAppId, session, cfg);
+  void warmSpawnVcMeetingAgentSession(session.larkAppId, listenerChatId, meeting);
+  await sendMessage(
+    session.larkAppId,
+    listenerChatId,
+    formatVcMeetingStartMessage(meeting, cfg),
+    'text',
+    `vc_${meeting.id.slice(-12)}_start`,
+  ).catch((err) => {
+    logger.warn(`[vc-agent] listener start message failed meeting=${meeting.id}: ${errorMessage(err)}`);
+  });
+  assertCurrent();
+  const preparation = resolveVcMeetingPreparation(session.larkAppId, meeting);
+  if (preparation) {
+    commitVcMeetingConsumerListenOnly(session, cfg);
+    const activated = await activateVcMeetingPreparationBinding(session, cfg, preparation);
+    if (!activated.ok) {
+      logger.warn(`[vc-agent] preparation Q&A activation failed meeting=${meeting.id}: ${activated.error}`);
+    }
+    assertCurrent();
+    await sendMessage(
+      session.larkAppId,
+      listenerChatId,
+      activated.ok
+        ? `会议准备会话已绑定本场会议（会议号 ${preparation.meetingNo}）。` +
+          `${preparation.qaMode === 'auto' ? '观众弹幕自动问答已开启。' : '观众弹幕自动问答未开启。'}` +
+          '通用会议 consumer 默认关闭。'
+        : `会议准备会话已绑定本场会议（会议号 ${preparation.meetingNo}），但 Q&A Agent 暂不可用：${activated.error}`,
+      'text',
+      `vc_${meeting.id.slice(-12)}_prepared`,
+    ).catch(() => { /* best effort */ });
+    assertCurrent();
+  } else {
+    await sendVcMeetingConsumerSelectionCard(key, session, cfg).catch((err) => {
+      logger.warn(`[vc-agent] meeting consumer selection card failed meeting=${meeting.id}: ${errorMessage(err)}`);
+    });
+    session.consumerRestoreSelectionCardRequired = false;
+    assertCurrent();
+  }
+  await resolveVcMeetingListenerRejoinCard(session, cfg, 'rejoined');
+  assertCurrent();
+  session.listenerChatProvisioningCompletion = undefined;
+  session.listenerChatProvisioningPresenceGeneration = undefined;
+  persistVcMeetingRuntimeSession(session, cfg);
+}
+
+async function completeVcMeetingInitialStartProvisioning(
+  key: string,
+  session: VcMeetingDaemonSession,
+  cfg: VcMeetingAgentConfig,
+  expectedPresenceGeneration: number,
+): Promise<void> {
+  await withVcMeetingCompletionLock(session, async () => {
+    // A duplicate invitation/timer may arrive while an earlier completion is
+    // running. Its success clears the intent; this caller then becomes a no-op.
+    if (session.listenerChatProvisioningCompletion !== 'initial_start') return;
+    await completeVcMeetingInitialStartProvisioningOnce(
+      key,
+      session,
+      cfg,
+      session.listenerChatProvisioningPresenceGeneration ?? expectedPresenceGeneration,
+    );
+  });
+}
+
 async function startVcMeetingMonitoring(input: {
   larkAppId: string;
   key: string;
@@ -25580,12 +25750,22 @@ async function startVcMeetingMonitoring(input: {
   source: 'manual-invite' | 'confirm-card' | 'rejoin-card';
   forceJoin?: boolean;
 }): Promise<VcMeetingStartResult> {
+  if (vcMeetingCloseInProgress(input.session)
+    || hasRecentVcMeetingEndedTombstone(input.key)) {
+    return {
+      ok: false,
+      meeting: input.session.state.meeting,
+      key: input.key,
+      error: 'meeting is closing or already ended',
+    };
+  }
   if (!input.forceJoin
     && input.session.monitoringStarted
     && input.session.joined
     && !input.session.listenerPresenceStale
     && input.session.listenerChatId
-    && input.session.listenerChatProvisioningPending !== true) {
+    && input.session.listenerChatProvisioningPending !== true
+    && input.session.listenerChatProvisioningCompletion === undefined) {
     return {
       ok: true,
       meeting: input.session.state.meeting,
@@ -25632,6 +25812,9 @@ async function startVcMeetingMonitoring(input: {
           currentKey = nextKey;
         }
         session.joined = true;
+        // Do not clear a leave that arrived while join was in flight. The
+        // completion token stays at presenceGenerationAtStart; the shared
+        // completion fence rejects it if the newer state is still stale.
         logger.info(`[vc-agent] ${input.source} joined meeting=${meeting.id} meetingNo=${meeting.meetingNo} profile=${input.cfg.larkCliProfile}`);
       } else {
         logger.info(`[vc-agent] ${input.source} accepted for already joined meeting=${meeting.id}`);
@@ -25672,6 +25855,9 @@ async function startVcMeetingMonitoring(input: {
         throw new Error('缺少 attentionTargetOpenId/owner/allowed user，无法创建监听群');
       }
 
+      session.listenerChatProvisioningCompletion = 'initial_start';
+      session.listenerChatProvisioningPresenceGeneration = presenceGenerationAtStart;
+      persistVcMeetingRuntimeSession(session, input.cfg);
       const listenerChatId = await ensureVcMeetingListenerChat(
         input.larkAppId,
         meeting,
@@ -25679,72 +25865,18 @@ async function startVcMeetingMonitoring(input: {
         input.cfg,
         session,
       );
-      if (session.ended || hasRecentVcMeetingEndedTombstone(currentKey)) {
-        throw new Error('meeting ended while monitoring was starting');
-      }
-      if (session.listenerPresenceStale
-        && (session.listenerPresenceGeneration ?? 0) !== presenceGenerationAtStart) {
-        // The listener may have been removed while the initial start was still
-        // creating its listener chat. The leave handler could not publish a
-        // recovery card before that chat existed, so close the race here.
-        if (!session.listenerRejoinCardMessageId) {
-          await sendVcMeetingListenerRejoinCard(session, input.cfg);
-        }
-        throw new Error('listener was removed again while rejoining');
-      }
-      session.listenerPresenceStale = false;
-      session.monitoringStarted = true;
-      persistVcMeetingRuntimeSession(session, input.cfg);
-      scheduleVcMeetingListenerFlush(currentKey, input.cfg);
-      void maybeStartVcMeetingRealtimeVoice(input.larkAppId, session, input.cfg);
-      // 入会即预热 CLI：监听群一建好就把这个 bot 的会话冷起来待命,而不是等第一条
-      // 字幕/弹幕投递才冷 fork(实测那要 ~28s)。复用「进群自动开工」的 handleBotAdded
-      // ——不碰 VC delivery/attribution 机制,且 Plan B 下会议 agent 本就是这个监听群的
-      // 普通 chat-scope 会话(sessionKey(chatId,appId)),与 handleBotAdded 普通群 chat
-      // 会话同 key:预热出来的正是后面 VC 投递会 adopt 的那个,零重复会话。best-effort,
-      // 失败只 warn(会话仍会在首次投递时按老路径冷 fork)。
-      void warmSpawnVcMeetingAgentSession(input.larkAppId, listenerChatId, meeting);
-      await sendMessage(
-        input.larkAppId,
-        listenerChatId,
-        formatVcMeetingStartMessage(meeting, input.cfg),
-        'text',
-        `vc_${meeting.id.slice(-12)}_start`,
-      ).catch((err) => {
-        logger.warn(`[vc-agent] listener start message failed meeting=${meeting.id}: ${err instanceof Error ? err.message : String(err)}`);
-      });
-      if (preparation) {
-        // 准备群负责承载会议同步和专用 Q&A，但不再隐式开启通用 consumer。
-        // participant_joined 等普通增量只进入采集/同步层，不会生成可见 Agent final。
-        commitVcMeetingConsumerListenOnly(session, input.cfg);
-        const activated = await activateVcMeetingPreparationBinding(session, input.cfg, preparation);
-        if (!activated.ok) {
-          logger.warn(
-            `[vc-agent] preparation Q&A activation failed meeting=${meeting.id}: ${activated.error}`,
-          );
-        }
-        await sendMessage(
-          input.larkAppId,
-          listenerChatId,
-          activated.ok
-            ? `会议准备会话已绑定本场会议（会议号 ${preparation.meetingNo}）。` +
-              `${preparation.qaMode === 'auto' ? '观众弹幕自动问答已开启。' : '观众弹幕自动问答未开启。'}` +
-              '通用会议 consumer 默认关闭。'
-            : `会议准备会话已绑定本场会议（会议号 ${preparation.meetingNo}），但 Q&A Agent 暂不可用：${activated.error}`,
-          'text',
-          `vc_${meeting.id.slice(-12)}_prepared`,
-        ).catch(() => { /* best effort */ });
-      } else {
-        await sendVcMeetingConsumerSelectionCard(currentKey, session, input.cfg).catch((err) => {
-          logger.warn(`[vc-agent] meeting consumer selection card failed meeting=${meeting.id}: ${err instanceof Error ? err.message : String(err)}`);
-        });
-      }
-      await resolveVcMeetingListenerRejoinCard(session, input.cfg, 'rejoined');
+      await completeVcMeetingInitialStartProvisioning(
+        currentKey,
+        session,
+        input.cfg,
+        session.listenerChatProvisioningPresenceGeneration ?? presenceGenerationAtStart,
+      );
       return { ok: true, meeting, listenerChatId, key: currentKey };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       logger.warn(`[vc-agent] ${input.source} start failed meeting=${meeting.id}: ${message}`);
-      if (session.listenerChatProvisioningPending === true
+      if ((session.listenerChatProvisioningPending === true
+        || session.listenerChatProvisioningCompletion !== undefined)
         && session.listenerClosePending !== true) {
         session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
         scheduleVcMeetingProvisioningRetry(currentKey, input.cfg, session.provisioningRetryAttempts);
@@ -26389,11 +26521,14 @@ function beginVcMeetingDaemonCloseIntent(
 const VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS = [30_000, 60_000, 120_000, 300_000, 600_000] as const;
 const VC_MEETING_LISTENER_CLOSE_MAX_ATTEMPTS = VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS.length;
 
-async function completeObservedVcMeetingJoin(
+async function completeObservedVcMeetingJoinOnce(
   key: string,
   session: VcMeetingDaemonSession,
   cfg: VcMeetingAgentConfig,
-): Promise<void> {
+  expectedPresenceGeneration: number,
+): Promise<boolean> {
+  if (!vcMeetingCompletionIsCurrent(key, session, expectedPresenceGeneration)
+    || session.listenerChatProvisioningCompletion !== 'observed_join') return false;
   session.listenerPresenceStale = false;
   session.joined = true;
   session.monitoringStarted = true;
@@ -26401,7 +26536,13 @@ async function completeObservedVcMeetingJoin(
   scheduleVcMeetingListenerFlush(key, cfg);
   void maybeStartVcMeetingRealtimeVoice(session.larkAppId, session, cfg);
   await resolveVcMeetingListenerRejoinCard(session, cfg, 'rejoined');
+  if (!vcMeetingCompletionIsCurrent(key, session, expectedPresenceGeneration)
+    || session.listenerChatProvisioningCompletion !== 'observed_join') return false;
+  session.listenerChatProvisioningCompletion = undefined;
+  session.listenerChatProvisioningPresenceGeneration = undefined;
+  persistVcMeetingRuntimeSession(session, cfg);
   logger.info(`[vc-agent] listener monitoring restored from observed join retry meeting=${session.state.meeting.id}`);
+  return true;
 }
 
 async function completeActiveVcMeetingProvisioning(
@@ -26415,32 +26556,99 @@ async function completeActiveVcMeetingProvisioning(
   await injectVcMeetingConsumerSession(key, cfg, { force: true }).catch(() => undefined);
 }
 
-function scheduleVcMeetingProvisioningRetry(key: string, cfg: VcMeetingAgentConfig, attempt: number): void {
+/** Single recovery entry for direct observed joins, timers and restart. The
+ * durable completion kind decides whether to run full initial startup or only
+ * observed-presence recovery; legacy records without it keep active recovery. */
+function resumeVcMeetingProvisioning(key: string, cfg: VcMeetingAgentConfig): Promise<void> {
   const session = vcMeetingSessions.get(key);
-  if (!session || session.listenerChatProvisioningPending !== true || session.listenerClosePending === true) return;
-  if (session.provisioningRetryTimer) clearTimeout(session.provisioningRetryTimer);
-  const delayMs = VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS[
-    Math.min(attempt - 1, VC_MEETING_LISTENER_CLOSE_MAX_ATTEMPTS - 1)
-  ];
-  session.provisioningRetryTimer = setTimeout(() => {
-    void ensureVcMeetingListenerChat(
+  if (!session) return Promise.resolve();
+  if (session.provisioningResumePromise) return session.provisioningResumePromise;
+  const promise = resumeVcMeetingProvisioningOnce(key, cfg).finally(() => {
+    if (session.provisioningResumePromise === promise) {
+      session.provisioningResumePromise = undefined;
+    }
+  });
+  session.provisioningResumePromise = promise;
+  return promise;
+}
+
+async function resumeVcMeetingProvisioningOnce(key: string, cfg: VcMeetingAgentConfig): Promise<void> {
+  const session = vcMeetingSessions.get(key);
+  if (!session || session.listenerClosePending === true) return;
+  if (session.ended || hasRecentVcMeetingEndedTombstone(key)) {
+    session.listenerClosePending = true;
+    persistVcMeetingRuntimeSession(session, cfg);
+    // close waits for this resume to settle. Do not await it here and form a
+    // resume -> close -> resume cycle; closePromise dedupes the actual close.
+    void closeVcMeetingDaemonSession(key, cfg).catch((err) => {
+      logger.warn(`[vc-agent] recovered ended close failed ${key}: ${errorMessage(err)}`);
+    });
+    return;
+  }
+  const completion = session.listenerChatProvisioningCompletion;
+  if (session.listenerChatProvisioningPending === true
+    && !session.listenerChatProvisioningPlan) {
+    throw new Error('listener provisioning plan is missing');
+  }
+  if (session.listenerChatProvisioningPending === true || completion === 'initial_start') {
+    await ensureVcMeetingListenerChat(
       session.larkAppId,
       session.state.meeting,
       session.listenerChatProvisioningPlan ?? { userOpenIds: [] },
       cfg,
       session,
-    ).then(async () => {
-      if (session.provisioningObservedJoinPending) {
-        await completeObservedVcMeetingJoin(key, session, cfg);
-        session.provisioningObservedJoinPending = false;
-      } else {
-        await completeActiveVcMeetingProvisioning(key, session, cfg);
-      }
-    }).catch((err) => {
-        session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
-        scheduleVcMeetingProvisioningRetry(key, cfg, session.provisioningRetryAttempts);
-        logger.warn(`[vc-agent] provisioning retry failed ${key}: ${errorMessage(err)}`);
-      });
+    );
+  }
+  await withVcMeetingCompletionLock(session, async () => {
+    if (!vcMeetingCompletionIsCurrent(key, session)) return;
+    const currentCompletion = session.listenerChatProvisioningCompletion;
+    if (currentCompletion === 'initial_start') {
+      const expected = session.listenerChatProvisioningPresenceGeneration;
+      if (expected === undefined) throw new Error('initial start presence generation is missing');
+      if (session.listenerPresenceStale
+        && (session.listenerPresenceGeneration ?? 0) !== expected) return;
+      await completeVcMeetingInitialStartProvisioningOnce(key, session, cfg, expected);
+      // The original invitation call already returned failure; its outer inviter
+      // synchronization will not run again, so completion owns that final step.
+      await synchronizeVcMeetingInviters(session, cfg);
+      return;
+    }
+    if (currentCompletion === 'observed_join') {
+      const expected = session.listenerChatProvisioningPresenceGeneration;
+      if (expected === undefined) throw new Error('observed join presence generation is missing');
+      await completeObservedVcMeetingJoinOnce(key, session, cfg, expected);
+      return;
+    }
+    // Another caller may have completed while this resume waited for the lock.
+    if (session.monitoringStarted && session.listenerChatProvisioningPending !== true) return;
+    await completeActiveVcMeetingProvisioning(key, session, cfg);
+  });
+}
+
+function scheduleVcMeetingProvisioningRetry(key: string, cfg: VcMeetingAgentConfig, attempt: number): void {
+  const session = vcMeetingSessions.get(key);
+  if (!session || session.listenerClosePending === true
+    || (session.listenerChatProvisioningPending !== true
+      && session.listenerChatProvisioningCompletion === undefined)) return;
+  if (session.listenerChatProvisioningCompletion
+    && session.listenerPresenceStale
+    && session.listenerChatProvisioningPresenceGeneration !== (session.listenerPresenceGeneration ?? 0)) {
+    // A newer leave invalidated this completion. A future own-join or an
+    // authorized rejoin will create a fresh generation and retry from it.
+    return;
+  }
+  clearVcMeetingProvisioningRetry(session);
+  const delayMs = VC_MEETING_LISTENER_CLOSE_RETRY_DELAYS_MS[
+    Math.min(attempt - 1, VC_MEETING_LISTENER_CLOSE_MAX_ATTEMPTS - 1)
+  ];
+  session.provisioningRetryTimer = setTimeout(() => {
+    session.provisioningRetryTimer = undefined;
+    if (vcMeetingSessions.get(key) !== session || session.listenerClosePending === true) return;
+    void resumeVcMeetingProvisioning(key, cfg).catch((err) => {
+      session.provisioningRetryAttempts = (session.provisioningRetryAttempts ?? 0) + 1;
+      scheduleVcMeetingProvisioningRetry(key, cfg, session.provisioningRetryAttempts);
+      logger.warn(`[vc-agent] provisioning retry failed ${key}: ${errorMessage(err)}`);
+    });
   }, delayMs);
   if (typeof session.provisioningRetryTimer.unref === 'function') session.provisioningRetryTimer.unref();
 }
@@ -26483,6 +26691,7 @@ function closeVcMeetingDaemonSession(key: string, cfg: VcMeetingAgentConfig): Pr
 async function closeVcMeetingDaemonSessionOnce(key: string, cfg: VcMeetingAgentConfig): Promise<void> {
   const session = vcMeetingSessions.get(key);
   if (!session) return;
+  clearVcMeetingProvisioningRetry(session);
   if (session.ended) {
     // A prior close attempt may have stopped while provisioning was pending.
     // Allow the ended event to re-enter and finish that close.
@@ -26490,10 +26699,15 @@ async function closeVcMeetingDaemonSessionOnce(key: string, cfg: VcMeetingAgentC
     else return;
   }
   session.listenerClosePending = true;
-  // Meeting end is a barrier against profile activation. Wait for the one
-  // already-authorized selection to settle, then snapshot every membership it
-  // created into the durable close. New selections fail once this flag is set.
+  // Meeting end is a barrier against profile activation and all in-flight start
+  // recovery. Persist it first, then wait for the already-admitted work to
+  // settle before final flush/delete. New starts and observed joins fail closed.
   session.consumerClosingRequested = true;
+  persistVcMeetingRuntimeSession(session, cfg);
+  await Promise.all([
+    session.startPromise?.catch(() => undefined),
+    session.provisioningResumePromise?.catch(() => undefined),
+  ]);
   if (session.consumerSelectionPromise) {
     await session.consumerSelectionPromise.catch(() => undefined);
   }
@@ -26526,12 +26740,12 @@ async function closeVcMeetingDaemonSessionOnce(key: string, cfg: VcMeetingAgentC
       if (!session.listenerChatProvisioningPlan) {
         throw new Error('listener provisioning plan is missing');
       }
-      await reconcileVcMeetingListenerChatProvisioning(
+      await ensureVcMeetingListenerChat(
         session.larkAppId,
-        session.listenerChatId ?? '',
+        session.state.meeting,
         session.listenerChatProvisioningPlan,
-        session,
         cfg,
+        session,
       );
     } catch (err) {
       logger.warn(`[vc-agent] close retained pending listener provisioning: ${err instanceof Error ? err.message : String(err)}`);
@@ -26641,6 +26855,8 @@ async function closeVcMeetingDaemonSessionOnce(key: string, cfg: VcMeetingAgentC
         return;
       }
     } else {
+      session.listenerChatProvisioningCompletion = undefined;
+      session.listenerChatProvisioningPresenceGeneration = undefined;
       session.listenerClosePending = false;
       if (session.closeRetryTimer) {
         clearTimeout(session.closeRetryTimer);
@@ -27413,7 +27629,8 @@ async function handleVcMeetingPush(ctx: VcMeetingPushContext): Promise<void> {
           .find(item => item.meeting.id === ctx.meeting.id);
         preserveForCloseRecovery = !!record
           && (record.listenerClosePending === true
-            || record.listenerChatProvisioningPending === true);
+            || record.listenerChatProvisioningPending === true
+            || record.listenerChatProvisioningCompletion !== undefined);
       } catch (err) {
         logger.warn(`[vc-agent] untracked end could not read runtime recovery state: ${errorMessage(err)}`);
         preserveForCloseRecovery = true;
@@ -27780,6 +27997,11 @@ export const __vcMeetingAgentTest = {
   effectiveConfig: (larkAppId: string) => effectiveVcMeetingAgentConfig(larkAppId),
   reset: () => {
     for (const session of vcMeetingSessions.values()) {
+      clearVcMeetingProvisioningRetry(session);
+      if (session.closeRetryTimer) {
+        clearTimeout(session.closeRetryTimer);
+        session.closeRetryTimer = undefined;
+      }
       if (session.flushTimer) clearInterval(session.flushTimer);
       clearVcMeetingRestoreTickTimer(session);
       clearVcMeetingConsumerSelectionTimer(session);

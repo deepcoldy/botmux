@@ -91,6 +91,12 @@ export interface VcMeetingRuntimeSessionRecord {
   listenerChatCreatedForMeeting?: boolean;
   listenerChatProvisioningPending?: boolean;
   listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
+  /** Post-provisioning work that must survive a restart. initial_start runs the
+   * normal start completion; observed_join restores only the observed presence. */
+  listenerChatProvisioningCompletion?: 'initial_start' | 'observed_join';
+  /** Presence generation that authorized the pending completion. A newer leave
+   * advances the current generation and prevents this old token from committing. */
+  listenerChatProvisioningPresenceGeneration?: number;
   listenerClosePending?: boolean;
   listenerCloseAttempts?: number;
   listenerCloseNextRetryAtMs?: number;
@@ -595,6 +601,15 @@ function hasValidCurrentOptionalFields(r: Record<string, unknown>): boolean {
   if (hasOwnField(r, 'listenerChatCreatedForMeeting') && typeof r.listenerChatCreatedForMeeting !== 'boolean') return false;
   if (hasOwnField(r, 'listenerChatProvisioningPending') && typeof r.listenerChatProvisioningPending !== 'boolean') return false;
   if (hasOwnField(r, 'listenerChatProvisioningPlan') && !isValidProvisioningPlan(r.listenerChatProvisioningPlan)) return false;
+  if (hasOwnField(r, 'listenerChatProvisioningCompletion')
+    && r.listenerChatProvisioningCompletion !== 'initial_start'
+    && r.listenerChatProvisioningCompletion !== 'observed_join') return false;
+  if (hasOwnField(r, 'listenerChatProvisioningPresenceGeneration')
+    && (typeof r.listenerChatProvisioningPresenceGeneration !== 'number'
+      || !Number.isInteger(r.listenerChatProvisioningPresenceGeneration)
+      || r.listenerChatProvisioningPresenceGeneration < 0)) return false;
+  if ((r.listenerChatProvisioningCompletion === undefined)
+    !== (r.listenerChatProvisioningPresenceGeneration === undefined)) return false;
   if (hasOwnField(r, 'listenerClosePending') && typeof r.listenerClosePending !== 'boolean') return false;
   if (hasOwnField(r, 'listenerCloseAttempts') && (typeof r.listenerCloseAttempts !== 'number' || !Number.isInteger(r.listenerCloseAttempts) || r.listenerCloseAttempts < 0)) return false;
   if (hasOwnField(r, 'listenerCloseNextRetryAtMs') && (typeof r.listenerCloseNextRetryAtMs !== 'number' || !Number.isInteger(r.listenerCloseNextRetryAtMs) || r.listenerCloseNextRetryAtMs < 0)) return false;
@@ -683,6 +698,15 @@ function normalizeRecord(value: unknown): VcMeetingRuntimeSessionRecord | undefi
             },
           };
         })()
+      : {}),
+    ...(r.listenerChatProvisioningCompletion === 'initial_start'
+      || r.listenerChatProvisioningCompletion === 'observed_join'
+      ? { listenerChatProvisioningCompletion: r.listenerChatProvisioningCompletion }
+      : {}),
+    ...(typeof r.listenerChatProvisioningPresenceGeneration === 'number'
+      && Number.isInteger(r.listenerChatProvisioningPresenceGeneration)
+      && r.listenerChatProvisioningPresenceGeneration >= 0
+      ? { listenerChatProvisioningPresenceGeneration: r.listenerChatProvisioningPresenceGeneration }
       : {}),
     ...(typeof r.listenerClosePending === 'boolean' ? { listenerClosePending: r.listenerClosePending } : {}),
     ...(typeof r.listenerCloseAttempts === 'number' && Number.isInteger(r.listenerCloseAttempts)
@@ -923,6 +947,12 @@ export function recordVcMeetingRuntimeSession(
     listenerChatCreatedForMeeting?: boolean;
     listenerChatProvisioningPending?: boolean;
   listenerChatProvisioningPlan?: VcMeetingListenerChatTargets;
+  /** Post-provisioning work that must survive a restart. initial_start runs the
+   * normal start completion; observed_join restores only the observed presence. */
+  listenerChatProvisioningCompletion?: 'initial_start' | 'observed_join';
+  /** Presence generation that authorized the pending completion. A newer leave
+   * advances the current generation and prevents this old token from committing. */
+  listenerChatProvisioningPresenceGeneration?: number;
   listenerClosePending?: boolean;
   listenerCloseAttempts?: number;
   listenerCloseNextRetryAtMs?: number;
@@ -1004,6 +1034,12 @@ export function recordVcMeetingRuntimeSession(
         : (prior?.listenerChatProvisioningPlan !== undefined
           ? { listenerChatProvisioningPlan: prior.listenerChatProvisioningPlan }
           : {})),
+      ...(input.listenerChatProvisioningCompletion !== undefined
+        ? { listenerChatProvisioningCompletion: input.listenerChatProvisioningCompletion }
+        : {}),
+      ...(input.listenerChatProvisioningPresenceGeneration !== undefined
+        ? { listenerChatProvisioningPresenceGeneration: input.listenerChatProvisioningPresenceGeneration }
+        : {}),
       ...(input.listenerClosePending !== undefined
         ? { listenerClosePending: input.listenerClosePending }
         : (prior?.listenerClosePending !== undefined ? { listenerClosePending: prior.listenerClosePending } : {})),

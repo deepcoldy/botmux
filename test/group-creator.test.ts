@@ -18,6 +18,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 const mockCreateChat = vi.fn();
+const mockCreateChatWithUuid = vi.fn();
 const mockTransferChatOwner = vi.fn();
 const mockGetChatOwner = vi.fn();
 const mockGetChatShareLink = vi.fn();
@@ -28,6 +29,7 @@ const mockAddChatManagers = vi.fn();
 const mockGetChatBotCount = vi.fn();
 vi.mock('../src/services/groups-store.js', () => ({
   createChat: (...args: any[]) => mockCreateChat(...args),
+  createChatWithUuid: (...args: any[]) => mockCreateChatWithUuid(...args),
   transferChatOwner: (...args: any[]) => mockTransferChatOwner(...args),
   getChatOwner: (...args: any[]) => mockGetChatOwner(...args),
   getChatShareLink: (...args: any[]) => mockGetChatShareLink(...args),
@@ -90,6 +92,7 @@ const USER_OPEN_ID = 'ou_user_alice';
 describe('createGroupWithBots', () => {
   beforeEach(() => {
     mockCreateChat.mockReset();
+    mockCreateChatWithUuid.mockReset();
     mockTransferChatOwner.mockReset();
     mockGetChatOwner.mockReset();
     mockGetChatShareLink.mockReset();
@@ -115,6 +118,22 @@ describe('createGroupWithBots', () => {
     mockAddBotToChat.mockImplementation(async (_app: string, _chatId: string, ids: string[]) =>
       ids.map(id => ({ id, ok: true })),
     );
+  });
+
+  it('forwards an explicit creation UUID to the idempotent Lark entry point', async () => {
+    mockCreateChatWithUuid.mockResolvedValue({ chatId: 'oc_idempotent', invalidBotIds: [], invalidUserIds: [] });
+    const result = await createGroupWithBots({
+      creatorLarkAppId: CREATOR,
+      larkAppIds: [],
+      userOpenIds: [USER_OPEN_ID],
+      createUuid: 'vc_stable_create_key',
+    });
+    expect(mockCreateChatWithUuid).toHaveBeenCalledWith(CREATOR, expect.objectContaining({
+      uuid: 'vc_stable_create_key',
+      userIds: [USER_OPEN_ID],
+    }));
+    expect(mockCreateChat).not.toHaveBeenCalled();
+    expect(result.chatId).toBe('oc_idempotent');
   });
 
   describe('post-invite membership read-back', () => {
