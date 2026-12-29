@@ -39,7 +39,7 @@
 // The exclusion list is COMPUTED, never hardcoded: a stale literal list would
 // quietly start skipping files (or fail on files that have since been fixed).
 
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
@@ -92,6 +92,34 @@ try {
 const TEST_DIR = 'test';
 
 /**
+ * Compile caches shared by every child of this run, and by nothing else.
+ *
+ * Each child gets a fresh HOME and TMPDIR, so without this it re-transpiles the
+ * same src files (Bun, Node, tsx) and worker fixtures re-emit the whole of src. The
+ * entries are keyed by content and never hold test state. Created per run, so a
+ * stale or foreign cache cannot influence a result, and removed on every exit.
+ */
+const compileCache = mkdtempSync(join(realTmpdir(), 'botmux-bun-cache-'));
+const tsxCache = join(compileCache, 'tsx');
+mkdirSync(tsxCache);
+process.once('exit', () => {
+  // Published worker snapshots are read-only trees; a non-root rm needs the bits back.
+  const unlock = directory => {
+    chmodSync(directory, 0o700);
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (entry.isDirectory()) unlock(join(directory, entry.name));
+    }
+  };
+  try {
+    unlock(compileCache);
+    rmSync(compileCache, { recursive: true, force: true });
+  } catch (error) {
+    // A leftover cache is litter, not a test result: never change the exit code for it.
+    console.error(`[runner] could not remove ${compileCache}: ${error.message}`);
+  }
+});
+
+/**
  * A scratch dir plus the env that confines a Bun process to it from BIRTH.
  *
  * Bun boots, resolves its preload's imports and touches its user-level caches
@@ -124,6 +152,11 @@ function mintFencedEnv() {
   // Mirrors test/helpers/fence-home-env.ts; kept here as well because that file
   // only runs after Bun has started.
   for (const name of ['BOTS_CONFIG', 'PM2_HOME', 'PLUGIN_PM2_HOME']) delete env[name];
+  env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = join(compileCache, 'bun');
+  env.NODE_COMPILE_CACHE = join(compileCache, 'node');
+  env.BOTMUX_TEST_WORKER_SNAPSHOT_DIR = join(compileCache, 'worker');
+  // tsx has no cache-location setting; it always uses <tmpdir>/tsx-<uid>.
+  if (process.platform !== 'win32') symlinkSync(tsxCache, join(childTmp, `tsx-${process.geteuid()}`));
   // Keep the tmux socket topology short on POSIX: the child's fence root is
   // /tmp/bmxt-*, NOT scratch/bmxt-*. The latter adds the scratch path to every
   // sun_path and pushes long but valid -L labels over Linux's 108-byte limit.

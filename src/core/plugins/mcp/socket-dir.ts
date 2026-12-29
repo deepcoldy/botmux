@@ -3,11 +3,12 @@
  * Kept free of the Gateway server itself so the daemon can name and remove
  * these directories without loading the MCP SDK.
  */
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve as resolvePath } from 'node:path';
+import { withFileLock, withFileLockSync } from '../../../utils/file-lock.js';
 import { clearMcpGatewayLaunchRecord, readMcpGatewayLaunchRecord } from './launch-record.js';
 
 /** Root for every Gateway socket directory.
@@ -86,6 +87,39 @@ function gatewayDirName(sessionId: string, dataDir: string, uid: number): string
   return `bmcp-${uid}-${sessionKey}`;
 }
 
+/** Serialize every cooperative mutation of one session's Gateway directory.
+ * Daemon retirement and worker MCP/egress initialization share this lock even
+ * when they run in different processes. The lock lives under dataDir rather
+ * than the socket root so independently pinned tmpdir aliases cannot diverge. */
+function gatewayLifecycleLockTarget(sessionId: string, dataDir: string): string {
+  return join(
+    resolvePath(dataDir),
+    'mcp-gateway-lifecycle',
+    gatewayDirName(sessionId, dataDir, process.getuid?.() ?? 0),
+  );
+}
+
+/** Async host startup must not block the worker event loop while waiting. */
+export async function withSessionMcpGatewayLifecycleLock<T>(
+  sessionId: string,
+  dataDir: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  const target = gatewayLifecycleLockTarget(sessionId, dataDir);
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  return withFileLock(target, action);
+}
+
+export function withSessionMcpGatewayLifecycleSync<T>(
+  sessionId: string,
+  dataDir: string,
+  action: () => T,
+): T {
+  const target = gatewayLifecycleLockTarget(sessionId, dataDir);
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  return withFileLockSync(target, action);
+}
+
 function isOwnRealDir(path: string, uid: number): boolean {
   try {
     const stat = lstatSync(path);
@@ -94,25 +128,59 @@ function isOwnRealDir(path: string, uid: number): boolean {
 }
 
 /**
- * Remove a durably closed session's Gateway directory (socket, auth token) and
- * its launch record (#1937). Only for the logical close, after the worker has
- * exited: a worker generation ending on its own must keep the directory, see
- * the host's close(). The launch record goes too, so if a pane somehow
- * survived the close, resume cold-starts it instead of reattaching a relay to
- * a directory that no longer exists. The recorded path is honoured only when
- * its name is this session's own deterministic name.
+ * Retire a durably closed session's Gateway directory (socket, auth token) and
+ * its launch record (#1937). `beforeRemove` runs under the same cross-process
+ * lifecycle lock used by host initialization. The old directory is renamed and
+ * removed in that critical section: a replacement that was still closed at the
+ * check can only recreate a fresh directory after retirement, while an
+ * already-active replacement makes the callback refuse it. A deletion failure
+ * is rolled back while the lock is still held, and the launch record is cleared
+ * only after every selected directory has been removed.
+ *
+ * Only for logical close after worker exit. The recorded path is honoured only
+ * when its name is this session's own deterministic name. Returns false when
+ * the ownership callback rejects removal.
  */
-export function removeSessionMcpGatewayDir(sessionId: string, dataDir: string): void {
+export function removeSessionMcpGatewayDir(
+  sessionId: string,
+  dataDir: string,
+  beforeRemove: () => boolean = () => true,
+): boolean {
   const uid = process.getuid?.();
-  if (uid === undefined) return;
-  const name = gatewayDirName(sessionId, dataDir, uid);
-  const dirs = new Set([join(sessionMcpGatewaySocketRoot(), name)]);
-  const recorded = readMcpGatewayLaunchRecord(dataDir, sessionId)?.socketPath;
-  if (recorded && basename(dirname(recorded)) === name) dirs.add(dirname(recorded));
-  for (const dir of dirs) {
-    if (isOwnRealDir(dir, uid)) rmSync(dir, { recursive: true, force: true });
-  }
-  clearMcpGatewayLaunchRecord(dataDir, sessionId);
+  if (uid === undefined) return true;
+  return withSessionMcpGatewayLifecycleSync(sessionId, dataDir, () => {
+    if (!beforeRemove()) return false;
+    const name = gatewayDirName(sessionId, dataDir, uid);
+    const dirs = new Set([join(sessionMcpGatewaySocketRoot(), name)]);
+    const recorded = readMcpGatewayLaunchRecord(dataDir, sessionId)?.socketPath;
+    if (recorded && basename(dirname(recorded)) === name) dirs.add(dirname(recorded));
+    const renamed: Array<{ dir: string; retiredPath: string }> = [];
+    try {
+      for (const dir of dirs) {
+        if (!isOwnRealDir(dir, uid)) continue;
+        const retiredPath = `${dir}.retired-${process.pid}-${randomBytes(8).toString('hex')}`;
+        try {
+          renameSync(dir, retiredPath);
+          renamed.push({ dir, retiredPath });
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      }
+      for (const { retiredPath } of renamed) rmSync(retiredPath, { recursive: true, force: true });
+    } catch (error) {
+      // Do not strand random retired suffixes that the orphan sweep cannot
+      // recognize. No cooperative creator can race this rollback: the same
+      // lifecycle lock is still held here.
+      for (const { dir, retiredPath } of renamed.reverse()) {
+        try {
+          if (existsSync(retiredPath) && !existsSync(dir)) renameSync(retiredPath, dir);
+        } catch { /* preserve the original deletion error */ }
+      }
+      throw error;
+    }
+    clearMcpGatewayLaunchRecord(dataDir, sessionId);
+    return true;
+  });
 }
 
 /** Whether something accepts connections on the Unix socket at `path`. */

@@ -21,7 +21,7 @@ import {
   PROTECTED_LOOPBACK_PROC_START,
 } from './protected-loopback-attestation.js';
 import type { ProcessIdentity } from './current-actor-attestation.js';
-import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './plugins/mcp/socket-dir.js';
+import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir, withSessionMcpGatewayLifecycleLock } from './plugins/mcp/socket-dir.js';
 
 export const PROTECTED_HTTP_EGRESS_SOCKET_ENV = 'BOTMUX_PROTECTED_EGRESS_SOCKET';
 export const PROTECTED_HTTP_EGRESS_PROTOCOL_ENV = 'BOTMUX_PROTECTED_EGRESS_PROTOCOL';
@@ -607,6 +607,18 @@ function resolvedSocketDir(opts: StartSessionProtectedHttpEgressHostOptions): st
 }
 
 export async function startSessionProtectedHttpEgressHost(
+  opts: StartSessionProtectedHttpEgressHostOptions,
+): Promise<SessionProtectedHttpEgressHost> {
+  // Explicit socketDir fixtures do not necessarily name a session Gateway.
+  // Production session starts share the MCP host/retirement lifecycle lock.
+  if (opts.socketDir || !opts.sessionId || !opts.dataDir) {
+    return startSessionProtectedHttpEgressHostLocked(opts);
+  }
+  return withSessionMcpGatewayLifecycleLock(opts.sessionId, opts.dataDir,
+    () => startSessionProtectedHttpEgressHostLocked(opts));
+}
+
+async function startSessionProtectedHttpEgressHostLocked(
   opts: StartSessionProtectedHttpEgressHostOptions,
 ): Promise<SessionProtectedHttpEgressHost> {
   const policy = normalizeProtectedHttpEgressPolicy(opts.policy);

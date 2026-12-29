@@ -594,7 +594,12 @@ setInterval(() => {
   };
   const options = {
     cwd: resolve('.'),
-    env: { ...baseEnv, ...fastTimingEnv, HOME: root, TRAE_HOME: traeHome, BOTMUX_TIME_SCALE: '0.01',
+    env: { ...baseEnv, ...fastTimingEnv, HOME: root, TRAE_HOME: traeHome,
+      // This scenario delays the rollout, not submit confirmation. At 0.01x
+      // the three 800 ms receipt polls take only 24 ms in total. On a loaded
+      // PTY the history line can arrive later, when the still-unowned draft
+      // must remain quarantined until the very rollout the test holds back.
+      BOTMUX_TIME_SCALE: activityMode === 'delayed-first-rollout' ? '0.25' : '0.01',
       ...(activityMode === 'delayed-first-rollout' ? { BOTMUX_TEST_STRUCTURED_SUBMIT_START_GRACE_MS: nativeStatus === 'early' ? '4000' : '1500' } : {}),
       CLI_EXTRA_ARGS: startupExtraArgs ?? '', SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret' },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'] as any,

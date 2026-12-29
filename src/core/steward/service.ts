@@ -166,6 +166,8 @@ export interface StewardSendRequest {
   mentions: StewardMention[];
   clientRequestId: string;
   waitAck: boolean;
+  /** Explicitly retain the legacy literal text/signed-post wire encoding. */
+  plain: boolean;
   waitAckTimeoutMs?: number;
   expectedBinding?: StewardExpectedWorktreeBinding;
 }
@@ -247,6 +249,8 @@ function parseSend(body: Record<string, unknown>): StewardSendRequest {
   if (replyToMessageId && mentions.some(mention => mention.botName !== undefined)) {
     fail('bot_mention_reply_unsupported');
   }
+  const plain = body.plain === true;
+  if (body.plain !== undefined && typeof body.plain !== 'boolean') fail('invalid_plain_flag');
   const waitAck = body.waitAck === true;
   if (body.waitAck !== undefined && typeof body.waitAck !== 'boolean') {
     fail('invalid_wait_ack_flag');
@@ -278,7 +282,7 @@ function parseSend(body: Record<string, unknown>): StewardSendRequest {
   return {
     action: 'send-as-owner', text, ...(chatId ? { chatId } : {}),
     ...(replyToMessageId ? { replyToMessageId } : {}), replyInThread, mentions, clientRequestId,
-    waitAck, ...(waitAckTimeoutMs !== undefined ? { waitAckTimeoutMs } : {}),
+    waitAck, plain, ...(waitAckTimeoutMs !== undefined ? { waitAckTimeoutMs } : {}),
     ...(expectedBinding ? { expectedBinding } : {}),
   };
 }
@@ -287,7 +291,7 @@ function parseOwnerSendPreflight(body: Record<string, unknown>): StewardSendRequ
   // A synthetic target/key lets the real text, mention and signature validators
   // run without reserving a replay key or touching any chat.
   return parseSend({
-    action: 'send-as-owner', text: body.text, mentions: body.mentions,
+    action: 'send-as-owner', text: body.text, mentions: body.mentions, plain: body.plain,
     chatId: 'oc_preflight', clientRequestId: 'preflight',
   });
 }
@@ -438,6 +442,7 @@ export class StewardHostService {
       text: safeBody,
       ownerSendSignature: signature,
       mentions: request.mentions,
+      plain: request.plain,
       clientRequestId: request.clientRequestId,
     });
     if (!requestSize.ok) fail(requestSize.code, requestSize.code === 'text_too_large' ? 413 : 400);
@@ -477,6 +482,7 @@ export class StewardHostService {
       // Rendered canonical text is for byte accounting, not identity: bot names
       // may contain markup characters. Hash the normalized structure and order.
       mentions: request.mentions,
+      plain: request.plain,
       expectedBinding: request.expectedBinding ?? null,
     })).digest('hex');
     const previous = this.sendRequests.get(requestKey);
@@ -544,6 +550,7 @@ export class StewardHostService {
       },
       text: safeBody,
       ownerSendSignature: signature,
+      plain: request.plain,
       mentions: request.mentions,
       clientRequestId: providerRequestId,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
