@@ -71,6 +71,9 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
+  // Restore forks go through the spawn-retry seam; tests mock forkWorker itself,
+  // so execute the operation once (capacity stays disabled in this fixture).
+  withWorkerSpawnRetry: vi.fn(async (_ds: any, operation: (attempt: number) => any) => operation(0)),
   // These legacy restore controls keep capacity disabled. The real capacity
   // journal/dispatch contract is exercised separately with real SQLite.
   reconcileExecutionCapacityBeforeRestore: vi.fn(),

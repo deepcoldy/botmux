@@ -755,6 +755,7 @@ import {
   setBotRoundBucketDrainHandler,
   forkWorker,
   forkAdoptWorker,
+  withWorkerSpawnRetry,
   sendWorkerInput,
   assistantLiveInputAdmission,
   promoteQueuedActivationTail,
@@ -841,6 +842,7 @@ import {
   rawInputFenceFor,
   type WorkerPoolCallbacks,
 } from './core/worker-pool.js';
+import type { TransientWorkerSpawnRetryOptions } from './core/worker-spawn-retry.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
 import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
 import { resolveIdleAutoCompactPolicy, type IdleAutoCompactConfig, type ResolvedIdleAutoCompactPolicy } from './services/idle-auto-compact-policy.js';
@@ -8543,6 +8545,21 @@ function tag(ds: DaemonSession): string {
   return ds.session.sessionId.substring(0, 8);
 }
 
+/** Keep the original ingress/adoption call stack pending until its synchronous
+ * spawn either succeeds or exhausts the bounded retry. No ingress admission,
+ * last-input bookkeeping or route release happens during the backoff window. */
+async function retryWorkerSpawn<T>(
+  ds: DaemonSession,
+  operation: (attempt: number) => T,
+  options: Pick<TransientWorkerSpawnRetryOptions, 'signal' | 'beforeRetry' | 'retryDelaysMs'> = {},
+): Promise<T> {
+  return withWorkerSpawnRetry(ds, operation, {
+    ...options,
+    shouldRetry: () => ds.session.status === 'active'
+      && (activeSessions.get(activeSessionKey(ds)) === ds || findActiveBySessionId(ds.session.sessionId) === ds),
+  });
+}
+
 interface V3SavedWorkflowImInvocation {
   content: string;
   anchor: string;
@@ -9461,7 +9478,7 @@ async function prewarmDocCommentSession(ds: DaemonSession, sub: DocSubscription)
     });
     rememberLastCliInput(ds, promptContent, wrappedInput, turnId);
     sessionStore.updateSession(ds.session);
-    if (!forkWorker(ds, wrappedInput, { resume: ds.hasHistory, turnId })) {
+    if (!await retryWorkerSpawn(ds, () => forkWorker(ds, wrappedInput, { resume: ds.hasHistory, turnId }))) {
       throw new Error('doc-watch warmup worker fork was not accepted');
     }
     beginNewTurn(ds, title, turnId);
@@ -28403,7 +28420,7 @@ function startReplacementRuntimeAfterReclaim(ds: DaemonSession, promotedJournalR
       const recoverThroughCodexLedger = isCodexAppCliId(
         ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? getBot(ds.larkAppId).config.cliId,
       );
-      const accepted = forkWorker(
+      const accepted = await retryWorkerSpawn(ds, () => forkWorker(
         ds,
         recoverThroughCodexLedger ? '' : (ds.session.queuedActivationInput ?? ''),
         {
@@ -28414,7 +28431,7 @@ function startReplacementRuntimeAfterReclaim(ds: DaemonSession, promotedJournalR
             ? { trustedCaller: ds.session.queuedActivationInput.trustedCaller }
             : {}),
         },
-      );
+      ));
       started = accepted && !!ds.worker && !ds.worker.killed;
       if (!started) {
         logger.warn(`[${tag(ds)}] Replacement runtime start rejected; parked activation kept for recovery`);
@@ -31046,7 +31063,7 @@ async function prepareIndependentCrossPrincipalSession(
     return;
   }
 
-  const started = forkReservedInitialSession(childDs, availableBots, record.proposer);
+  const started = await retryWorkerSpawn(childDs, () => forkReservedInitialSession(childDs, availableBots, record.proposer));
   await settleCrossPrincipalTerminal(
     sourceDs,
     record,
@@ -31499,11 +31516,11 @@ async function confirmNextCrossPrincipalSuggestion(ds: DaemonSession): Promise<v
         trustedCaller: suggestion.owner,
       });
     } else if (!ds.adoptedFrom) {
-      accepted = forkWorker(ds, approvedInput, {
+      accepted = await retryWorkerSpawn(ds, () => forkWorker(ds, approvedInput, {
         resume: ds.hasHistory,
         turnId: suggestion.turnId,
         trustedCaller: suggestion.owner,
-      });
+      }));
     }
   } catch (err) {
     logger.error(`[${tag(ds)}] Approved suggestion dispatch failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -32578,7 +32595,7 @@ async function startInitialPassthroughSession(args: {
       messageId,
     });
     const availableBots = await getAvailableBots(larkAppId, chatId);
-    forkReservedInitialRawSession(ds, availableBots);
+    await retryWorkerSpawn(ds, () => forkReservedInitialRawSession(ds, availableBots));
     // fork 成功即开场已交给 CLI；fork 抛错则本轮只存在于内存，保持重发提示。
     onDurablyAdmitted?.();
     const reason = lifecycle
@@ -32653,7 +32670,7 @@ async function startInitialPassthroughSession(args: {
     messageId,
   });
   const availableBots = await getAvailableBots(larkAppId, chatId);
-  forkReservedInitialRawSession(ds, availableBots);
+  await retryWorkerSpawn(ds, () => forkReservedInitialRawSession(ds, availableBots));
   logger.info(`[${tag(ds)}] ${repoCardDegraded ? 'Repo card unavailable' : 'No projects to select'}, queued initial raw passthrough ${commandContent.substring(0, 40)}`);
 }
 
@@ -35030,7 +35047,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     // 指令头只交代规格、没写任务：空跑 CLI 等下一条（详见 forkReservedIdleSession）。
     // 这条路径不产生 AI 回合、也没有流式卡片，所以用一句确认回显真正钉下去的东西。
     if (topicHeaderIdleStart && !hasBufferedOpeningInput(ds)) {
-      forkReservedIdleSession(ds);
+      await retryWorkerSpawn(ds, () => forkReservedIdleSession(ds), { signal: ctx.durablePrimaryDispatch?.signal });
       // 与下面常规 pinned 分支同序，刻意不提前打标：这条路没有 pendingRepo 那种 durable
       // staging，fork 抛错时 forkWorker 的 pre-init 补偿已经杀掉子进程并回滚，本轮既没进
       // worker 也没有兜底，应当保持「请重发」。空跑成功之后 ready 回复失败才是「已接收，
@@ -35054,7 +35071,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
     const forkOptions = primaryAdmission?.options ?? {};
     const settleOpeningAck = observeReservedInitialMessageAck(ds, messageId, chatId, forkOptions);
-    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions);
+    const forkAccepted = await retryWorkerSpawn(ds, () => forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
     settleOpeningAck(forkAccepted);
@@ -35147,7 +35164,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     markIngressAdmitted(ctx, ds);
     ds.pendingRepo = false;
     if (topicHeaderIdleStart && !hasBufferedOpeningInput(ds)) {
-      forkReservedIdleSession(ds);
+      await retryWorkerSpawn(ds, () => forkReservedIdleSession(ds), { signal: ctx.durablePrimaryDispatch?.signal });
       await sessionReply(anchor, topicHeaderReadyText(topicSpec!, localeForBot(larkAppId), ds.workingDir), 'text', larkAppId);
       logger.info(`[${tag(ds)}] topic header → idle start (no projects to select), waiting for the first task`);
       return;
@@ -35166,7 +35183,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const primaryAdmission = durablePrimaryWorkerAdmission(ctx, ds, replyAnchorId);
     const forkOptions = primaryAdmission?.options ?? {};
     const settleOpeningAck = observeReservedInitialMessageAck(ds, messageId, chatId, forkOptions);
-    const forkAccepted = forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions);
+    const forkAccepted = await retryWorkerSpawn(ds, () => forkReservedInitialSession(ds, availableBots, trustedCaller, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
     primaryAdmission?.markForkReturned();
     await primaryAdmission?.waitIfMarginal();
     settleOpeningAck(forkAccepted);
@@ -36354,7 +36371,7 @@ async function handleBotAdded(
         return;
       }
       armSharedReplyTarget();
-      forkReservedInitialSession(ds, availableBots, groupJoinTrustedCaller);
+      await retryWorkerSpawn(ds, () => forkReservedInitialSession(ds, availableBots, groupJoinTrustedCaller));
       ds.pendingTurnId = undefined;
       ds.pendingChatContext = undefined;
       ds.pendingGroupJoinContext = undefined;
@@ -36437,7 +36454,7 @@ async function handleBotAdded(
         return;
       }
       armSharedReplyTarget();
-      forkReservedInitialSession(ds, availableBots, groupJoinTrustedCaller);
+      await retryWorkerSpawn(ds, () => forkReservedInitialSession(ds, availableBots, groupJoinTrustedCaller));
       ds.pendingTurnId = undefined;
       ds.pendingChatContext = undefined;
       ds.pendingGroupJoinContext = undefined;
@@ -38686,7 +38703,7 @@ async function handleThreadReplyAdmittedInner(
     // promoted old head — the exact defect this recovery must avoid.
     if (!crossChatFollowUpIsCurrent(ctx)) return;
     if (ds.quarantinedActivationTailPromotion && (!ds.worker || ds.worker.killed)) {
-      if (forkWorker(ds, '', true)) {
+      if (await retryWorkerSpawn(ds, () => forkWorker(ds, '', true))) {
         logger.info(`[${tag(ds)}] Quarantined activation-tail promotion recovered on inbound; cold-forked promoted head`);
       } else {
         logger.warn(`[${tag(ds)}] Quarantined activation-tail promotion still failing on inbound; current turn parked behind old tail, staying quarantined`);
@@ -39304,7 +39321,7 @@ async function handleThreadReplyAdmittedInner(
       const availableBots = await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      const forkAccepted = forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options);
+      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
       // fork 成功即开场已交给 CLI；fork 抛错则开场只存在于内存，保持重发提示。
@@ -39382,7 +39399,7 @@ async function handleThreadReplyAdmittedInner(
       const availableBots = await getAvailableBots(larkAppId, autoCreateChatId);
       await noteTurnReceived(newDs, parsed.messageId, parsed.content, autoCreateSender, parsed.messageId, substituteTrigger ? SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE : undefined, ctx.turnSourceRef);
       const primaryAdmission = durablePrimaryWorkerAdmission(ctx, newDs, parsed.messageId);
-      const forkAccepted = forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options);
+      const forkAccepted = await retryWorkerSpawn(newDs, () => forkReservedInitialSession(newDs, availableBots, threadTrustedCaller, primaryAdmission?.options), { signal: ctx.durablePrimaryDispatch?.signal });
       primaryAdmission?.markForkReturned();
       await primaryAdmission?.waitIfMarginal();
       if (forkAccepted) markDurablePrimaryInputReachedWorker(ctx);
@@ -39909,7 +39926,7 @@ async function handleThreadReplyAdmittedInner(
       });
       let rawReforkAccepted = false;
       try {
-        rawReforkAccepted = forkWorker(ds, '', {
+        rawReforkAccepted = await retryWorkerSpawn(ds, () => forkWorker(ds, '', {
           resume: openingResume,
           turnId: parsed.messageId,
           ...(ctx.durablePrimaryDispatch
@@ -39918,7 +39935,7 @@ async function handleThreadReplyAdmittedInner(
                 durablePrimaryInbox: true as const,
               }
             : {}),
-        }, forkOptions);
+        }, forkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
         reforkTurn?.markForkReturned(rawReforkAccepted);
         primaryAdmission?.markForkReturned();
         await primaryAdmission?.waitIfMarginal();
@@ -40042,7 +40059,7 @@ async function handleThreadReplyAdmittedInner(
         );
         const queuedForkOptions: ForkWorkerOptions = {};
         observeForkAdmission(queuedForkOptions, admission => reforkTurn?.onForkAdmission(admission));
-        const queuedReforkAccepted = forkWorker(
+        const queuedReforkAccepted = await retryWorkerSpawn(ds, () => forkWorker(
           ds,
           recoverThroughCodexLedger ? '' : (ds.session.queuedActivationInput ?? ''),
           {
@@ -40054,7 +40071,7 @@ async function handleThreadReplyAdmittedInner(
               : {}),
           },
           queuedForkOptions,
-        );
+        ), { signal: ctx.durablePrimaryDispatch?.signal });
         reforkTurn?.markForkReturned(queuedReforkAccepted);
         // A user-triggered refork ends the post-restart recovery silence. This
         // queued path returns without rememberLastCliInput (the ordinary place
@@ -40088,12 +40105,12 @@ async function handleThreadReplyAdmittedInner(
       try {
         const retainedForkOptions: ForkWorkerOptions = {};
         observeForkAdmission(retainedForkOptions, admission => reforkTurn?.onForkAdmission(admission));
-        const retainedReforkAccepted = forkWorker(ds, retainedQueuedActivation, {
+        const retainedReforkAccepted = await retryWorkerSpawn(ds, () => forkWorker(ds, retainedQueuedActivation, {
           resume: ds.hasHistory,
           turnId: ds.session.queuedActivationTurnId,
           dispatchAttempt: ds.session.queuedActivationDispatchAttempt,
           ...(retainedQueuedActivation.trustedCaller ? { trustedCaller: retainedQueuedActivation.trustedCaller } : {}),
-        }, retainedForkOptions);
+        }, retainedForkOptions), { signal: ctx.durablePrimaryDispatch?.signal });
         reforkTurn?.markForkReturned(retainedReforkAccepted);
         // Same recovery-silence contract as the queuedActivationPending branch
         // above: only an ACCEPTED fork (true, same predicate as the main
@@ -40323,7 +40340,7 @@ async function handleThreadReplyAdmittedInner(
       // detector flushes it to the observed pane. Adopt never --resumes a botmux
       // session, so the openingTurn/hadPriorCliInput resume logic doesn't apply.
       if (ds.adoptedFrom) {
-        reforkAccepted = forkAdoptWorker(ds, {
+        reforkAccepted = await retryWorkerSpawn(ds, () => forkAdoptWorker(ds, {
           payload: wrappedInput,
           turnId: parsed.messageId,
           ...((ds.session.xpiSharedCwdAdmissionGroupId || ds.session.principalLane)
@@ -40353,7 +40370,14 @@ async function handleThreadReplyAdmittedInner(
                 },
               }
             : {}),
-        }) === 'accepted';
+        }) === 'accepted', {
+          signal: ctx.durablePrimaryDispatch?.signal,
+          beforeRetry: () => {
+            rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
+            xpiAdmission = { kind: 'unmanaged' };
+            xpiAdmissionAcquired = false;
+          },
+        });
         if (reforkAccepted) reforkTurn?.markAccepted();
         reforkTurn?.markForkReturned(reforkAccepted);
       } else {
@@ -40362,7 +40386,7 @@ async function handleThreadReplyAdmittedInner(
         }
         const forkOptions = primaryAdmission?.options ?? {};
         observeForkAdmission(forkOptions, admission => reforkTurn?.onForkAdmission(admission));
-        reforkAccepted = forkWorker(ds, wrappedInput, {
+        reforkAccepted = await retryWorkerSpawn(ds, () => forkWorker(ds, wrappedInput, {
           // See `hadPriorCliInput` above — an opening on a CLI that never took any
           // input cold-spawns rather than `--resume`-ing an empty session.
           resume: openingResume,
@@ -40395,7 +40419,14 @@ async function handleThreadReplyAdmittedInner(
                 },
               }
             : {}),
-        }, forkOptions);
+        }, forkOptions), {
+          signal: ctx.durablePrimaryDispatch?.signal,
+          beforeRetry: () => {
+            rollbackXpiSharedCwdAdmission(ds, xpiAdmission, parsed.messageId);
+            xpiAdmission = { kind: 'unmanaged' };
+            xpiAdmissionAcquired = false;
+          },
+        });
         reforkTurn?.markForkReturned(reforkAccepted);
       }
       primaryAdmission?.markForkReturned();
@@ -42252,7 +42283,7 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
         }
         sessionStore.updateSession(ds.session);
         if (ds.adoptedFrom) {
-          if (forkAdoptWorker(ds, { payload: wrappedInput, turnId }) !== 'accepted') {
+          if (await retryWorkerSpawn(ds, () => forkAdoptWorker(ds, { payload: wrappedInput, turnId })) !== 'accepted') {
             reforkTurn.releaseIdleCompactArm();
             throw new Error('adopt worker fork did not accept document comment input');
           }
@@ -42261,7 +42292,7 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
           acceptDocCommentSession(ds);
         } else {
           let forkAdmission: WorkerForkAdmission | undefined;
-          const forked = forkWorker(
+          const forked = await retryWorkerSpawn(ds, () => forkWorker(
             ds,
             wrappedInput,
             { resume: ds.hasHistory, turnId },
@@ -42272,7 +42303,7 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
               },
               deferDuringDeviceIsolation: false,
             },
-          );
+          ));
           reforkTurn.markForkReturned(forked);
           if (!forked || forkAdmission === undefined || forkAdmission === 'rejected') {
             // This entry has always required a synchronous admission; an
@@ -44083,7 +44114,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ownsSession: ds => findActiveBySessionId(ds.session.sessionId) === ds,
       ensureOwner: async ds => findActiveBySessionId(ds.session.sessionId) === ds,
       reattachWorker: async (ds, stillWaiting) => {
-        if (stillWaiting() && (!ds.worker || ds.worker.killed)) forkWorker(ds, '', true);
+        if (stillWaiting() && (!ds.worker || ds.worker.killed)) await retryWorkerSpawn(ds, () => forkWorker(ds, '', true));
       },
       beginWait: (ds, wait, turnIds) => beginExternalAuthorizationWait(ds, turnIds, wait.cards ?? []),
       settleWait: async (ds, wait, turnIds, result, stillCurrent) => {
@@ -45058,14 +45089,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         });
         sessionStore.updateSession(ds.session);
         let workerAdmission: 'accepted' | 'deferred' | 'rejected' | undefined;
-        const forkAccepted = forkWorker(ds, input, {
+        const forkAccepted = await retryWorkerSpawn(ds, () => forkWorker(ds, input, {
           turnId: operation.sourceTurnId,
           trustedCaller: input.trustedCaller,
           ...(operation.kickoff.payload.topicStart ? { atMostOnce: true } : {}),
         }, {
           deferDuringDeviceIsolation: false,
           onAdmission: admission => { workerAdmission = admission; },
-        });
+        }));
         const workerGeneration = ds.workerGeneration;
         if (!isDispatchLaunchWorkerForkAccepted(forkAccepted, workerAdmission, workerGeneration)) {
           throw new Error('dispatch launch worker was not synchronously admitted');
