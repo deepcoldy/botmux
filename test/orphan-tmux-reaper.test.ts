@@ -122,9 +122,9 @@ describe('reapOrphanTmuxServers (default socket)', () => {
   });
 
   it('spares a non-tmux process even when its argv text contains new-session -s bmx-*', () => {
-    // argvCarriesBotmuxSession deliberately does not require argv[0]=tmux; the
-    // isTmuxBinary gate upstream is what separates a real server from, e.g., a
-    // node worker whose command line merely mentions the same tokens.
+    // The shared guard parser also requires argv[0] to be tmux; the upstream
+    // binary gate makes the intended rejection explicit for a node worker
+    // whose command line merely mentions the same tokens.
     const killed: number[] = [];
     const procs: ProcSnapshot[] = [
       tmuxServer(100),

@@ -238,6 +238,19 @@ function isTmuxBinary(cmd: string): boolean {
   return basename(trimmed.slice(0, end)) === 'tmux';
 }
 
+/**
+ * Fingerprint a snapshot entry without losing argv boundaries on Linux.
+ * `/proc/<pid>/cmdline` supplies exact argv; the flattened `cmd` fallback is
+ * only for macOS `ps` and synthetic tests, where the guard parser applies its
+ * strict canonical-prefix rule because option values can contain spaces.
+ */
+function snapshotMatchesBotmuxSession(proc: ProcSnapshot): boolean {
+  if (proc.argv && proc.argv.length > 0) {
+    return argvCarriesBotmuxSession(proc.argv);
+  }
+  return isTmuxBinary(proc.cmd) && argvCarriesBotmuxSession(proc.cmd);
+}
+
 /** Filesystem pathname of a tmux server socket (undefined name = default).
  *  The root follows tmux's own resolution (a $TMUX_TMPDIR that is not an
  *  existing directory falls back to /tmp) so the reaper looks at the socket
@@ -589,7 +602,7 @@ function buildProductionCandidateVerifier(
   const snapshotStartTicks = new Map<number, number | null>();
   for (const proc of procs) {
     if (!isValidTargetPid(proc.pid)) continue;
-    if (!isTmuxBinary(proc.cmd) || !argvCarriesBotmuxSession(proc.cmd)) continue;
+    if (!snapshotMatchesBotmuxSession(proc)) continue;
     try {
       snapshotStartTicks.set(proc.pid, startTicksFn(proc.pid));
     } catch {
@@ -687,7 +700,7 @@ function reapSocketOrphans(opts: {
     if (b.pid === liveOwnerPid) continue;
     if (seenCandidates.has(b.pid)) continue;
     const proc = procByPid.get(b.pid);
-    if (proc && isTmuxBinary(proc.cmd) && argvCarriesBotmuxSession(proc.cmd)) {
+    if (proc && snapshotMatchesBotmuxSession(proc)) {
       seenCandidates.add(b.pid);
       candidatePids.push(b.pid);
     }

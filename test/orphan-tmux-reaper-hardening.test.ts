@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, symlinkSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +17,7 @@ import {
   type SocketBinding,
   type SocketBoundaryStat,
 } from '../src/core/orphan-tmux-reaper.js';
-import type { ProcSnapshot } from '../src/core/worker-pool.js';
+import { listProcesses, type ProcSnapshot } from '../src/core/worker-pool.js';
 import { argvCarriesBotmuxSession } from '../src/core/tmux-server-guard.js';
 import { isValidTmuxSocketName } from '../src/adapters/backend/tmux-socket.js';
 
@@ -588,6 +589,70 @@ describe('orphan-tmux-reaper hardening: argv spoofing, ReDoS & leading whitespac
     expect(n).toBe(1);
     expect(killed).toEqual([200]);
   });
+
+  it('accepts the historical three-field -F launch when exact argv boundaries are available', () => {
+    const oldArgv = [
+      'tmux', 'new-session', '-d', '-P', '-F', '#{pid} #{session_id} #{session_created}',
+      '-s', 'bmx-deadbeef', '-x', '160', '-y', '50', '--', '/bin/zsh',
+    ];
+    const oldProc: ProcSnapshot = {
+      pid: 200,
+      ppid: 1,
+      cmd: oldArgv.join(' '),
+      argv: oldArgv,
+    };
+
+    const killed: number[] = [];
+    const n = reapOrphanTmuxServers({
+      procs: [tmuxServer(100), oldProc],
+      socketBindings: [{ pid: 100, path: SOCK }, { pid: 200, path: SOCK }],
+      listeningServerPids: () => [200],
+      reachableServerPid: 100,
+      kill: (pid) => { killed.push(pid); },
+      ...DEAD_ON_SIGNAL,
+    });
+
+    expect(n).toBe(1);
+    expect(killed).toEqual([200]);
+  });
+
+  it.skipIf(process.platform !== 'linux')(
+    'reaps a historical three-field server through the real /proc argv and live verifier',
+    async () => {
+      const oldArgs = [
+        'new-session', '-d', '-P', '-F', '#{pid} #{session_id} #{session_created}',
+        '-s', 'bmx-deadbeef', '-x', '160', '-y', '50', '--', '/bin/zsh',
+      ];
+      const child = spawn(
+        'bash',
+        ['-c', `exec -a tmux bash -c read ${oldArgs.map(arg => JSON.stringify(arg)).join(' ')}`],
+        { stdio: ['pipe', 'ignore', 'ignore'] },
+      );
+      const pid = child.pid!;
+      try {
+        const deadline = Date.now() + 2000;
+        while (Date.now() < deadline) {
+          const proc = listProcesses().find(p => p.pid === pid);
+          if (proc?.argv?.includes('new-session')) break;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+
+        const killed: number[] = [];
+        const n = reapOrphanTmuxServers({
+          socketBindings: [{ pid, path: SOCK }],
+          reachableServerPid: 100,
+          listeningServerPids: () => [pid],
+          kill: (candidatePid) => { killed.push(candidatePid); },
+          ...DEAD_ON_SIGNAL,
+        });
+
+        expect(n).toBe(1);
+        expect(killed).toEqual([pid]);
+      } finally {
+        child.kill('SIGKILL');
+      }
+    },
+  );
 });
 
 describe('orphan-tmux-reaper hardening: fail-closed recovery & PID dedup', () => {

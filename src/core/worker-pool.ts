@@ -53295,6 +53295,12 @@ export interface ProcSnapshot {
   ppid: number;
   /** Full command line (argv joined by spaces). */
   cmd: string;
+  /**
+   * Exact argv elements from NUL-delimited `/proc/<pid>/cmdline` on Linux.
+   * Absent where argv boundaries are unavailable (macOS `ps`) or for synthetic
+   * test snapshots; security-sensitive parsing must prefer this over `cmd`.
+   */
+  argv?: string[];
 }
 
 /**
@@ -53317,8 +53323,10 @@ export function listProcesses(): ProcSnapshot[] {
           const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8');
           const after = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
           const ppid = Number(after[1]); // after = [state, ppid, ...]
-          const cmd = readFileSync(`/proc/${pid}/cmdline`, 'utf-8').replace(/\0/g, ' ').trim();
-          if (Number.isFinite(ppid)) procs.push({ pid, ppid, cmd });
+          const rawCmdline = readFileSync(`/proc/${pid}/cmdline`, 'utf-8');
+          const cmd = rawCmdline.replace(/\0/g, ' ').trim();
+          const argv = rawCmdline.split('\0').filter(arg => arg.length > 0);
+          if (Number.isFinite(ppid)) procs.push({ pid, ppid, cmd, argv });
         } catch { /* exited mid-scan / unreadable — skip */ }
       }
       return procs;
