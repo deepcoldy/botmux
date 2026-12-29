@@ -67,6 +67,98 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     }
   });
 
+  it('reserveTicketId 原子预占编号，建单复用预占号且不回退序号', () => {
+    const { store } = createTempStore();
+    try {
+      expect(store.reserveTicketId('cli_r')).toBe('T-1');
+      expect(store.reserveTicketId('cli_r')).toBe('T-2');
+      const created = store.createTicket({
+        routerAppId: 'cli_r', title: '预占号建单', originChatId: 'oc_dm', reservedTicketId: 'T-1', now: 1000,
+      });
+      expect(created.ticketId).toBe('T-1');
+      expect(store.createTicket({ routerAppId: 'cli_r', title: '下一个', originChatId: 'oc_dm', now: 2000 }).ticketId).toBe('T-3');
+      expect(() => store.createTicket({
+        routerAppId: 'cli_r', title: '非法预占号', originChatId: 'oc_dm', reservedTicketId: 'bad', now: 3000,
+      })).toThrow('invalid reserved ticket id');
+      // 越过安全整数上限的预占号同样拒绝，避免写出无法经 normalizeTicketId 寻址的 T-2^53。
+      expect(() => store.createTicket({
+        routerAppId: 'cli_r', title: '超大预占号', originChatId: 'oc_dm',
+        reservedTicketId: `T-${Number.MAX_SAFE_INTEGER + 1}`, now: 5000,
+      })).toThrow('invalid reserved ticket id');
+      // 恰好等于上限 MAX_SAFE_TICKET_SEQ（2^53-1）的预占号也拒绝：reserved 路径也要保留 >= 上界守卫。
+      expect(() => store.createTicket({
+        routerAppId: 'cli_r', title: '上限边界预占号', originChatId: 'oc_dm',
+        reservedTicketId: `T-${Number.MAX_SAFE_INTEGER}`, now: 6000,
+      })).toThrow('invalid reserved ticket id');
+      // 重复使用已占用的预占号必须失败并整体回滚，不能覆盖已有工单。
+      expect(() => store.createTicket({
+        routerAppId: 'cli_r', title: '重复预占号', originChatId: 'oc_dm', reservedTicketId: 'T-1', now: 4000,
+      })).toThrow();
+      expect(store.getTicket('cli_r', 'T-1')?.title).toBe('预占号建单');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('reservedTicketId 领先或落后序号表时都不回退/不撞号', () => {
+    const { store } = createTempStore();
+    try {
+      // 未经过 reserve 直接给出领先编号（旧库恢复等场景）：序号表必须前推到编号之后，
+      // 否则下一张普通工单仍从 T-1 分配，最终撞上已存在的 T-100。
+      expect(store.createTicket({
+        routerAppId: 'cli_r', title: '外部恢复编号', originChatId: 'oc_dm',
+        reservedTicketId: 'T-100', now: 1000,
+      }).ticketId).toBe('T-100');
+      expect(store.createTicket({
+        routerAppId: 'cli_r', title: '前推之后的下一张', originChatId: 'oc_dm', now: 2000,
+      }).ticketId).toBe('T-101');
+      // 更小的预占号不得把已经前推的序号表拉回。
+      expect(store.createTicket({
+        routerAppId: 'cli_r', title: '较小预占号', originChatId: 'oc_dm',
+        reservedTicketId: 'T-50', now: 3000,
+      }).ticketId).toBe('T-50');
+      expect(store.createTicket({
+        routerAppId: 'cli_r', title: '不回退的下一张', originChatId: 'oc_dm', now: 4000,
+      }).ticketId).toBe('T-102');
+    } finally {
+      store.close();
+    }
+  });
+
+it('工单序号到达 JS 安全整数上限时显式耗尽，不生成无法寻址的 T-2^53', () => {
+    const { dir, store } = createTempStore();
+    const dbPath = superAgentDbPath(dir);
+    const seed = openDatabaseSyncOrThrow(dbPath);
+    try {
+      seed
+        .prepare(
+          `INSERT INTO sa_ticket_seq (router_app_id, next_seq) VALUES (?, ?)
+           ON CONFLICT(router_app_id) DO UPDATE SET next_seq = excluded.next_seq`,
+        )
+        .run('cli_router_a', Number.MAX_SAFE_INTEGER - 1);
+    } finally {
+      seed.close();
+    }
+
+    // 最后一个安全序号 MAX_SAFE_INTEGER-1 仍可正常建单，计数器推进到 MAX_SAFE_INTEGER。
+    const last = store.createTicket({ routerAppId: 'cli_router_a', title: '最后一个安全序号', originChatId: 'oc_dm_a', now: 1000 });
+    expect(last.ticketId).toBe(`T-${Number.MAX_SAFE_INTEGER - 1}`);
+
+    // 再建单会读到 MAX_SAFE_INTEGER：显式失败，而不是写出 T-9007199254740992 并让计数器停转。
+    expect(() => store.createTicket({ routerAppId: 'cli_router_a', title: '越界', originChatId: 'oc_dm_a', now: 2000 }))
+      .toThrow(/exhausted/);
+
+    // 失败不得推进计数器，也不得留下无法经 normalizeTicketId 寻址的工单。
+    const reopened = new SuperAgentStore(dbPath);
+    try {
+      expect(reopened.getTicket('cli_router_a', `T-${Number.MAX_SAFE_INTEGER}`)).toBeUndefined();
+      expect(reopened.listTickets('cli_router_a', { limit: 10 }).map(t => t.ticketId))
+        .toEqual([`T-${Number.MAX_SAFE_INTEGER - 1}`]);
+    } finally {
+      reopened.close();
+      store.close();
+    }
+  });
   it('支持 N:M 订阅、退订与关单自动退出活跃直通集合', () => {
     const { store } = createTempStore();
     try {

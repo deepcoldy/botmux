@@ -472,6 +472,8 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `ownerOpenId` | 显式指定主管理员 `ou_xxx`。只有它仍在 `allowedUsers` 里时才算数；不填时取 `allowedUsers` 里第一个人 |
 | `ownerUnionId` | 用 `on_xxx` 显式指定主管理员，可在同一人的多个 bot 间复制。这个 `on_xxx` 必须同时写在 `allowedUsers` 里并解析成功才算数；与 `ownerOpenId` 同时填写时两者必须是同一个人，否则视为未指定主管理员 |
 | `allowedChatGroups` | 可对话的群（`oc_xxx`）。群里任何人都能和 bot 对话，管理操作仍只认 `allowedUsers` |
+| `groupChatPolicy` | 单个接收 Bot 的普通群/话题群默认策略：`{ "humans"?: "open" \| "restricted", "bots"?: "open" \| "restricted", "botRounds"?: { "mode": "unlimited" \| "confirm" \| "pause", "maxRounds"?: 1..1000 } }`。仅开放普通对话，不影响私聊和会话群，不扩张管理权限，防失控 `botLoopBreaker` 仍独立生效。配了自由对话时至少要有一个管理员。点过「继续 (+N)」后仅当 `maxRounds` 不变时延续该窗口；调高 `maxRounds` 立即按新上限放宽，调低 `maxRounds` 或切到 `pause` 立即按新上限收紧（不抹已完成轮数、不自动批准待确认消息） |
+| `chatGroupChatPolicies` | 按群覆盖的策略映射：`{ "oc_xxx": { "humans"?, "bots"?, "botRounds"? } }`。优先于 `groupChatPolicy`，支持按项继承或反向覆盖（如从 `open` 改回 `restricted`），清除对应键即恢复继承 |
 | `p2pOpen` | `true` 时飞书应用可用范围内的任何人都能私聊 bot（只能对话）。群聊不受影响 |
 | `oncallChats` | oncall 绑定：`[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`。见 [oncall](/oncall) |
 | `defaultOncall` | 新群里第一个新话题自动绑定 oncall：`{ "enabled": true, "workingDir": "~/foo", "since": <毫秒时间戳> }`。`since` 之前就有的老群不受影响 |
@@ -482,6 +484,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `restrictGrantCommands` | `true` 时，只靠单人授权放进来的人不能用任何斜杠命令，只能普通对话 |
 | `canTalkDaemonCommands` | 把列出的 botmux 命令（如 `/status`）放开给「能对话」的人用，默认这些命令只有管理员能用。见[斜杠命令](/slash-commands) |
 | `autoGrantRequestCards` | 默认开启：没权限的人 @ bot 时，自动给管理员发授权申请卡。设 `false` 改为静默忽略 |
+| `p2pDeniedReply` | 默认不回。没有对话权限的人私聊 bot 时回的一句话（最多 500 字符），比如告诉对方去哪个群 @ 它。只回话不放行，同一个人 24 小时最多一次；见[权限与授权](/permissions) |
 | `grantRequestToOwnerDm` | 默认关闭。设 `true` 后，会话里没有能点申请卡的管理员时（比如管理员不在群里，或私聊被挡），申请卡改发到主管理员私聊 |
 | `trustSameOwnerBots` | 默认开启：本机上管理员相同的其它 bot 可以执行管理命令，它 @ 本 bot 时点名的人自动获得本群对话授权。设 `false` 后同机 bot 只能对话 |
 | `grantDelegateBots` | 额外信任的外部 bot 名单（`ou_` 或 `cli_`）。名单里的 bot @ 本 bot 时，同一条消息里被点名的人自动获得本群对话授权（只能对话）。默认为空 |
@@ -616,6 +619,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `settledReplyCardProcessDelayMs` | 上一项生效前等多久（要整张撤回的卡改用下面的 `settledReplyCardRecallDelayMs`），从轮次结束算起，单位毫秒，默认 `600000`（10 分钟），范围 0 到 7 天。延迟设得很短（几秒以内）时，晚到的下一步提示或答复可能赶上已撤回的卡，建议保持分钟级。守护进程重启后，还没到期的卡按剩余时间补上，已到期不超过 24 小时的立刻处理；到期更久的卡保持原样 |
 | `settledReplyCardRecallDelayMs` | `recall` 要整张撤回的卡（AI 判断无需回复、或答复已作为独立消息发出）单独的延迟，单位毫秒，默认 `10000`（10 秒），范围同上。这类卡留在话题里最容易让人困惑，所以默认比上一项短得多；到点时如果卡里已经有了答复（答复晚到），不会提前收起，改按上一项的延迟处理。撤回走飞书公开的撤回消息接口，会话里会留一行「撤回了一条消息」 |
 | `disableStreamingCard` | `true` 时不发实时终端状态卡。Web 终端照常运行，最终答复照常发送 |
+| `silentTurnReceipt` | 默认开启：显式 @ 本 bot 的轮次以 `BOTMUX_NOTHING_TO_SEND` 静默收尾时，聊天里会收到一条「已处理完毕」自动回执，帮发送者区分「判定静默」和「bot 无响应」。设 `false` 后不再发该回执（同轮重放也不发）；必答缺失的警告回执不受影响、照常发出。适用于 bot 互 @ 且判静默频繁的车队，这类回执会堆积成噪音。可在 Dashboard「Bot 配置 → 任务卡片」关闭，或用 `/botconfig set silentTurnReceipt off` |
 | `hiddenStreamingCardButtons` | 隐藏实时卡上的按钮，可选 `output`、`terminal`、`writeLink`、`compact`、`stop`、`close`。例如 `["terminal", "writeLink", "close"]`。也可用 `/botconfig set hiddenStreamingCardButtons terminal,close` |
 | `streamingCardCommandButtons` | 仅 Claude Code 会话：实时卡上加最多 4 个命令按钮，每个点一下就在会话里输入一条固定的斜杠命令，例如 `[{"label": "📊 上下文", "command": "/context"}]`。`label` 最多 24 字，`command` 必须是单行斜杠命令。会话正忙时点击会排队，空闲后再发；排队期间换了对话、按钮配置变化或点击人失去操作权限时不发，并在会话里说明。默认不配置，卡片不变。见[实时流式卡片](/cards#命令按钮) |
 | `claudeEffortApplyNow` | 仅 Claude Code：实时卡上改思考强度后，空闲会话原地重载（`--resume`，对话保留），新强度马上生效。默认关闭，此时只保存到本会话，下次启动时生效 |

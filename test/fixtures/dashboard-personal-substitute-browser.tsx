@@ -26,6 +26,8 @@ const platformReady = ![
 const followEnabled = fixtureParams.get('scenario') === 'platform-ready';
 const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
 const emptyPrefixesScenario = fixtureParams.get('prefixes') === 'empty';
+const nativeP2pScenario = ['native-ready', 'native-unauthorized'].includes(fixtureParams.get('scenario') ?? '');
+const nativeP2pReady = fixtureParams.get('scenario') === 'native-ready';
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
   ? ownerScenarioParam
@@ -56,6 +58,11 @@ const personalSubstitute = {
   triggerPrefixes: emptyPrefixesScenario ? [] : ['/ai', '!ai'],
   groupRequirePrefix: true,
   dmRequirePrefix: true,
+  groupTriggerPrefixes: nativeP2pScenario ? ['/group-ai'] : undefined,
+  dmTriggerPrefixes: nativeP2pScenario ? ['/dm-ai'] : undefined,
+  nativeP2pEnabled: nativeP2pScenario,
+  nativeP2pReactionReceipts: true,
+  nativeP2pReactionEmoji: 'Get',
   keywords: ['请代答', '帮忙回复'],
   trustedSenderOpenIds: ['ou_demo_collaborator'],
   ignoredSenderOpenIds: ['ou_demo_muted'],
@@ -118,8 +125,38 @@ const pendingOwnerRefreshes: Array<{
     settings: { personalSubstitute: { ...personalSubstitute, botOptions } },
   }));
 };
+const localFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(typeof input === 'string' ? input : input.url);
+  if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
+    const requiredScopes = [
+      'im:chat:read',
+      'im:message.p2p_msg:get_as_user',
+      'im:message.send_as_user',
+      'im:message.reactions:write_only',
+    ];
+    const grantedScopes = nativeP2pReady ? requiredScopes : requiredScopes.slice(0, 2);
+    return Response.json({
+      ok: true,
+      state: nativeP2pReady ? 'ready' : 'missing',
+      ready: nativeP2pReady,
+      requiredScopes,
+      grantedScopes,
+      missingScopes: requiredScopes.filter(scope => !grantedScopes.includes(scope)),
+    });
+  }
+  if (url === '/api/settings/personal-substitute/private-bot-p2p-authorize' && init?.method === 'POST') {
+    return Response.json({
+      ok: true,
+      authUrl: 'https://platform.example/authorize?state=fixture',
+      expiresAt: 1_800_000_000_000,
+      requestedScopes: [
+        'im:chat:read', 'im:message.p2p_msg:get_as_user',
+        'im:message.send_as_user', 'im:message.reactions:write_only',
+      ],
+    });
+  }
+  if (url === '/api/settings' && fixtureParams.has('loopback')) return localFetch(input, init);
   if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
     const unsupported = fixtureParams.get('scenario') === 'platform-unsupported';
     return Response.json({

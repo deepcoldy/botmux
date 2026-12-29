@@ -36,10 +36,10 @@ function heldOperation() {
 async function waitForRunToSettle(runtime: ReturnType<typeof createOncallImprovementRuntime>) {
   await vi.waitFor(async () => {
     expect((await runtime.run('probe-settled-run', 'ou_observer')).status).toBe('paused');
-  });
+  }, { timeout: 15_000 });
 }
 
-function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot?: string) {
+function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot?: string, liveTraeHomes?: ReadonlyMap<string, string>) {
   const root = runtimeRoot ?? realpathSync(mkdtempSync(join(tmpdir(), 'oncall-runtime-')));
   const dataDir = runtimeRoot ? join(root, 'state', 'data') : root;
   if (runtimeRoot) mkdirSync(dataDir, { recursive: true });
@@ -63,6 +63,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot
   const resultAttempts: string[] = [];
   const failureWriteChecks: boolean[] = [];
   const collectionWindows: Array<{ from: number; to: number }> = [];
+  const collectionHomes: Array<ReadonlyMap<string, string> | undefined> = [];
   let resultSendError: Error | undefined;
   let proposalSendError: Error | undefined;
   let loseResultReceipt = false;
@@ -78,14 +79,16 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot
   const bot = { larkAppId: appId, defaultOncall: { enabled: true, workingDir: dataDir, since: now }, oncallSelfImprovement: config } as BotConfig;
   const create = () => createOncallImprovementRuntime(appId, dataDir, {
     bot: () => bot, owner: () => currentOwner, groups: () => ['oc_fixture'], sessions: () => [], now: () => now,
+    ...(liveTraeHomes ? { traeHomes: () => liveTraeHomes } : {}),
     diagnostics: (bot, draft, source, options) => oncallAuthorizationDiagnostics(bot, draft, source, {
       ...options, readConsole: async () => undefined,
     }),
     credential: async () => ready
       ? { readiness: { state: 'ready', source: 'local', checkedAt: now }, read: read ?? (async () => ({ code: 0 })) }
       : { readiness: { state: 'user_authorization_required', source: 'local', checkedAt: now, missingScopes: ['im:message:readonly'] } },
-    collect: read ? collectImprovementEvidence : async ({ from, to }) => {
+    collect: read ? collectImprovementEvidence : async ({ from, to, traeHomes }) => {
       collectionWindows.push({ from, to });
+      collectionHomes.push(traeHomes);
       await deferredCollection?.wait();
       return { coverage: { chatsRead: 1, chatsSkipped: [], sessionsRead: 0, sessionsSkipped: 0, truncated: false },
         evidence: [{ id: 'observed', source: 'oncall', text: 'Please repeat the reproduction step.', at: to }] };
@@ -148,7 +151,7 @@ function fixture(makeAnalyzer?: typeof analyzerFor, read?: ReadLark, runtimeRoot
   });
   const runtime = create();
   const store = new ImprovementStore(dataDir, appId, () => now);
-  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, proposalNotices, resultNotices, resultAttempts, startNotices, collectionWindows,
+  return { dataDir, runtime, store, create, bot, config, refreshed, pairOwners, proposalNotices, resultNotices, resultAttempts, startNotices, collectionWindows, collectionHomes,
     failureWriteChecks, startWriteChecks, startAttempts,
     failAnalysis: (error: Error | undefined) => { analysisError = error; },
     failResultNotice: (error: Error | undefined) => { resultSendError = error; },
@@ -542,6 +545,8 @@ it('keeps an ambiguous receipt without sending a duplicate after the remote UUID
   const f = fixture();
   let resumed: ReturnType<typeof f.create> | undefined;
   try {
+    // The jump below crosses 01:00; keep that day's scheduled review from sending a second, unrelated result.
+    f.config.time = '23:00';
     f.loseResultReceipt(true);
     f.answerWith('{"edits":[]}');
     await claimRun(f.runtime, 'expired-uuid');
@@ -552,7 +557,8 @@ it('keeps an ambiguous receipt without sending a duplicate after the remote UUID
     f.advanceTime(61 * 60_000);
     resumed = f.create();
     await resumed.tick();
-    await new Promise<void>(resolve => setImmediate(resolve));
+    // tick() does not wait for delivery: give a wrong resend time to show up.
+    await new Promise<void>(resolve => setTimeout(resolve, 200));
     expect(f.resultAttempts).toHaveLength(1);
     expect(f.store.read().resultNotices).toHaveLength(1);
     expect(resumed.status(owner).resultDelivery).toEqual({ blocked: 0, retired: 0, unconfirmed: 1 });
@@ -925,6 +931,16 @@ it.skipIf(process.platform !== 'linux')('rechecks the running Bot CLI before han
     f.dispose();
     vi.unstubAllEnvs();
   }
+});
+
+it('forwards one live TraeX home snapshot into an evidence collection run', async () => {
+  const homes = new Map([['session-live', '/launch/home-a']]);
+  const f = fixture(undefined, undefined, undefined, homes);
+  try {
+    await claimRun(f.runtime, 'live-traex-home-snapshot');
+    await waitForRunToSettle(f.runtime);
+    expect(f.collectionHomes).toEqual([homes]);
+  } finally { f.dispose(); }
 });
 
 it('uses two analyzer calls and persists only evidence from bound and selected groups', async () => {

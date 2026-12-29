@@ -7,6 +7,7 @@ import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeOpenApiBaseUrl, type LarkOpenApiBaseUrls, type OpenApiBaseUrlBrand } from './im/lark/open-api-base-url.js';
+import { normalizeSidebarLinkDomains } from './im/lark/lark-hosts.js';
 import { normalizeSessionTmpRoot, isValidSessionTmpIdleMaxDays } from './core/session-temp-config.js';
 import { readPlatformBinding } from './platform/binding.js';
 import {
@@ -14,8 +15,9 @@ import {
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
 } from './core/personal-substitute-config.js';
-export type { PersonalSubstituteGlobalConfig } from './core/personal-substitute-config.js';
+export type { PersonalSubstituteGlobalConfig, PersonalSubstituteReplyFormat } from './core/personal-substitute-config.js';
 import { normalizeOwnerReadDelegationConfig, type OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
+import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from './core/host-overload-alert.js';
 export type { OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
 export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
 /**
@@ -34,6 +36,7 @@ export type { LarkOpenApiBaseUrls } from './im/lark/open-api-base-url.js';
  * a future client that adds a setting we don't know about doesn't lose it.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { ProjectScanOptions } from './services/project-scanner.js';
 import { join, dirname, isAbsolute, resolve } from 'node:path';
@@ -46,6 +49,7 @@ import { normalizePluginIdList } from './core/plugins/ids.js';
 import { normalizeCompiledWikiConfig, type CompiledWikiConfig } from './core/wiki/index.js';
 import { assertDurableConfigMutationAllowed } from './services/durable-config-mutation.js';
 import { withFileLockSync } from './utils/file-lock.js';
+import { resolveDurableConfigMutationPath } from './utils/durable-config-path.js';
 import { normalizeCodexAppTitlePrefix } from './utils/codex-app-title-prefix.js';
 import { normalizeLinkRefConfig } from './services/link-ref-config.js';
 import type { LinkRefConfig } from './services/link-ref-types.js';
@@ -511,7 +515,8 @@ export interface GlobalConfig {
   /** 机器过载告警。机器级、默认关闭，由 Dashboard 管理;走所选「通知 Bot」发送。 */
   hostOverloadAlert?: HostOverloadAlertGlobalConfig;
   /** 个人替身（以本人身份代答）。机器级唯一目标 Bot，默认关闭；开启后压制其它
-   *  Bot 遗留的 replyAsOwner，Bot 自身身份代答仍走原 per-bot substituteMode。 */
+   *  Bot 遗留的 replyAsOwner，Bot 自身身份代答仍走原 per-bot substituteMode。私聊范围和回复方式沿用原配置，
+   *  未设置的 dmScope / dmReplyMode 不在这里补写默认值。 */
   personalSubstitute?: PersonalSubstituteGlobalConfig;
   /** 后端异常日志修复 Bot。机器级、默认关闭；supervisor 监听、所选 Bot 通知与诊断。 */
   bugfixBot?: BugfixBotGlobalConfig;
@@ -689,6 +694,9 @@ export interface DashboardGlobalConfig {
   /** When true, terminal buttons on Feishu cards use Feishu's sidebar web_url
    *  wrapper. Default false opens the terminal URL directly. */
   openTerminalInFeishu?: boolean;
+  /** Optional hostname/suffix allowlist (max 50) whose card & CoT links wrap as
+   *  Feishu `mode=sidebar-semi` AppLinks. Empty/absent leaves links untouched. */
+  sidebarLinkDomains?: string[];
   /** Default-off machine-wide switch for embedding session task & sub-session
    *  progress summaries directly inside Streaming Cards and Unified Reply Cards.
    *  Individual bots may override via BotConfig.taskProgressInCard (true/false). */
@@ -973,6 +981,8 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (typeof d.publicReadOnly === 'boolean') out.publicReadOnly = d.publicReadOnly;
   if (typeof d.trustLocalPeer === 'boolean') out.trustLocalPeer = d.trustLocalPeer;
   if (typeof d.openTerminalInFeishu === 'boolean') out.openTerminalInFeishu = d.openTerminalInFeishu;
+  const sidebarLinkDomains = normalizeSidebarLinkDomains(d.sidebarLinkDomains);
+  if (sidebarLinkDomains) out.sidebarLinkDomains = sidebarLinkDomains;
   if (typeof d.taskProgressInCard === 'boolean') out.taskProgressInCard = d.taskProgressInCard;
   if (typeof d.taskProgressMinSteps === 'number'
     && Number.isFinite(d.taskProgressMinSteps)
@@ -1222,18 +1232,12 @@ function readHostOverloadAlert(raw: unknown): HostOverloadAlertGlobalConfig | un
   if (typeof value.targetBotAppId === 'string' && value.targetBotAppId.trim()) {
     out.targetBotAppId = value.targetBotAppId.trim();
   }
-  // Enter thresholds: keep only sane, finite, positive values; the resolver
-  // (daemon side) layers env > config > default and derives the exit lines with
-  // hysteresis, so a missing/garbage value here just falls through to defaults.
-  if (typeof value.enterLoadRatio === 'number' && Number.isFinite(value.enterLoadRatio) && value.enterLoadRatio > 0) {
+  // Enter thresholds: share the runtime resolver's exact validity rule so a
+  // saved value is always one the daemon actually uses (single source of truth).
+  if (typeof value.enterLoadRatio === 'number' && isValidEnterLoadRatio(value.enterLoadRatio)) {
     out.enterLoadRatio = value.enterLoadRatio;
   }
-  if (
-    typeof value.enterMemUsedFrac === 'number'
-    && Number.isFinite(value.enterMemUsedFrac)
-    && value.enterMemUsedFrac > 0
-    && value.enterMemUsedFrac <= 1
-  ) {
+  if (typeof value.enterMemUsedFrac === 'number' && isValidEnterMemUsedFrac(value.enterMemUsedFrac)) {
     out.enterMemUsedFrac = value.enterMemUsedFrac;
   }
   const browserTargets = readBrowserRestartTargets(value.browserRestartTargets);
@@ -1403,9 +1407,9 @@ export function globalConfigPath(): string {
   const configured = process.env.BOTMUX_GLOBAL_CONFIG_FILE?.trim();
   if (configured) {
     if (!isAbsolute(configured)) throw new Error('BOTMUX_GLOBAL_CONFIG_FILE must be absolute');
-    return configured;
+    return resolveDurableConfigMutationPath(configured);
   }
-  return join(homedir(), '.botmux', 'config.json');
+  return resolveDurableConfigMutationPath(join(homedir(), '.botmux', 'config.json'));
 }
 
 /** Fail-fast raw readability probe for callers about to run a derived side
@@ -1659,15 +1663,19 @@ export function parseGlobalConfigFromText(jsonText: string): {
 export async function readGlobalConfigDocument(path: string = globalConfigPath()): Promise<{
   raw: Record<string, unknown>;
   config: GlobalConfig;
+  fileSha256: string;
 }> {
-  let text: string;
+  let bytes: Buffer;
   try {
-    text = await readFile(path, 'utf-8');
+    bytes = await readFile(path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    text = '{}\n';
+    bytes = Buffer.from('{}\n', 'utf8');
   }
-  return parseGlobalConfigFromText(text);
+  return {
+    ...parseGlobalConfigFromText(bytes.toString('utf8')),
+    fileSha256: createHash('sha256').update(bytes).digest('hex'),
+  };
 }
 
 /** Typed view of the global config. Validates `lang` and executionConcurrency.

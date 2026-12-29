@@ -37,6 +37,43 @@ export const RESOURCE_DOWNLOAD_OAUTH_SCOPES: readonly string[] = ['im:resource']
 export const SEND_AS_USER_OAUTH_SCOPES: readonly string[] = ['im:message.send_as_user'];
 
 /**
+ * 以用户本人身份读取私聊消息（`im:message.p2p_msg:get_as_user`）。
+ *
+ * 与 {@link SEND_AS_USER_OAUTH_SCOPES} 同为按需权限：不进默认 user 清单、不进
+ * 默认 /login，只有本人显式申请并真正拿到后才随该用户 token 延续。
+ */
+export const P2P_MSG_GET_AS_USER_OAUTH_SCOPES: readonly string[] = [
+  'im:message.p2p_msg:get_as_user',
+];
+
+/**
+ * 以用户本人身份读取群聊消息（`im:message.group_msg:get_as_user`）。
+ *
+ * 历史上它只做名称放行（老应用/显式申请/可选回退）；私有 Bot 原生私聊能力落地后，
+ * 统一按按需权限管理：不进默认清单与默认 /login，仅显式授权过才延续。
+ */
+export const GROUP_MSG_GET_AS_USER_OAUTH_SCOPES: readonly string[] = [
+  'im:message.group_msg:get_as_user',
+];
+
+/**
+ * 用户私有 Bot「原生私聊 AI 分身」代发与表情回执所需的显式授权包：
+ *
+ * - `im:chat:read`：读取会话信息（已在应用默认清单中，但默认 /login 不申请）；
+ * - {@link P2P_MSG_GET_AS_USER_OAUTH_SCOPES}：以用户身份读取私聊消息；
+ * - {@link SEND_AS_USER_OAUTH_SCOPES}：以用户本人身份发送 text/post；
+ * - `im:message.reactions:write_only`：以用户本人身份贴/撤表情回执。
+ *
+ * 这是显式授权入口的申请集合，不进默认 `/login`，也不因此改动新建 Bot 的审批面。
+ */
+export const PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES: readonly string[] = [
+  'im:chat:read',
+  ...P2P_MSG_GET_AS_USER_OAUTH_SCOPES,
+  ...SEND_AS_USER_OAUTH_SCOPES,
+  'im:message.reactions:write_only',
+];
+
+/**
  * 按需授权的用户权限：不进 /login 默认集；旧 token 里随默认集带来的不随后续授权延续，
  * 只有本人显式申请并拿到过的才延续（见 user-token.ts 的 authorizationScopes）。
  *
@@ -49,10 +86,16 @@ export const SEND_AS_USER_OAUTH_SCOPES: readonly string[] = ['im:message.send_as
  * 申请，也不随「只追加文档/多维表格等其它 scope」的增量授权偷偷延续。只有本人在某次
  * 显式申请中真正拿到（记进 token 的 onDemandScopes），之后的授权才把它一并带上，
  * 既不偷偷申请、也不意外降权。
+ *
+ * `im:message.p2p_msg:get_as_user` / `im:message.group_msg:get_as_user` 是用户态
+ * 消息读取权限，按同一套按需语义管理：默认 /login 不申请，未显式授权过的旧 token
+ * 里带着它们也不随增量授权延续。
  */
 export const ON_DEMAND_USER_SCOPES: readonly string[] = [
   ...RESOURCE_DOWNLOAD_OAUTH_SCOPES,
   ...SEND_AS_USER_OAUTH_SCOPES,
+  ...P2P_MSG_GET_AS_USER_OAUTH_SCOPES,
+  ...GROUP_MSG_GET_AS_USER_OAUTH_SCOPES,
 ];
 
 /**
@@ -65,7 +108,10 @@ export const ON_DEMAND_USER_SCOPES: readonly string[] = [
 const EXTRA_USER_SCOPES: ReadonlySet<string> = new Set([
   'im:chat',
   'im:chat:readonly',
-  'im:message.group_msg:get_as_user', // 仅供手工显式申请与既有授权的可选回退，不是默认必填项。
+  // 用户态消息读取：显式放行名称校验（/login --scope、auth-request、平台按需授权），
+  // 但不进默认清单；续权/降权语义由 ON_DEMAND_USER_SCOPES 单独决定。
+  ...P2P_MSG_GET_AS_USER_OAUTH_SCOPES,
+  ...GROUP_MSG_GET_AS_USER_OAUTH_SCOPES,
   // 高敏按需权限：显式放行名称校验（/login --scope、auth-request、平台按需授权），
   // 但不进默认清单；续权/降权语义由 ON_DEMAND_USER_SCOPES 单独决定。
   'im:message.send_as_user',

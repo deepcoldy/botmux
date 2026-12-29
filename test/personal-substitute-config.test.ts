@@ -1,11 +1,62 @@
 import { describe, expect, it } from 'vitest';
 import {
   normalizePersonalSubstituteConfig,
+  personalSubstituteInboundTransport,
   parsePersonalSubstitutePrefixText,
+  personalSubstituteScopeRejection,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
 } from '../src/core/personal-substitute-config.js';
 
 describe('personalSubstitute config', () => {
+  it('separates DM scope from group scope without changing absent legacy fields', () => {
+    const raw = { enabled: false, chatScope: 'all', chats: ['oc_self'] };
+    expect(normalizePersonalSubstituteConfig(raw)).toEqual(raw);
+    for (const dmScope of ['inherit', 'allowlist', 'owner_self_only']) {
+      const value = { ...raw, dmScope };
+      expect(normalizePersonalSubstituteConfig(value, { strict: true })).toEqual(value);
+    }
+    for (const dmScope of ['all', 'owner', null, false, ['allowlist']]) {
+      expect(() => normalizePersonalSubstituteConfig({ ...raw, dmScope })).toThrow('invalid_personalSubstitute_dmScope');
+    }
+  });
+
+  it('applies the shared allowlist to both scenes for explicit scope aliases', () => {
+    const config = normalizePersonalSubstituteConfig({
+      enabled: false, chatScope: 'whitelist', dmScope: 'follow_chat_scope', chats: ['oc_allowed'],
+    }, { strict: true })!;
+    for (const scene of ['group', 'p2p'] as const) {
+      expect(personalSubstituteScopeRejection(config, scene, 'oc_allowed', [])).toBeUndefined();
+      expect(personalSubstituteScopeRejection(config, scene, 'oc_other', [])).toBe('chat_not_allowed');
+    }
+  });
+
+  it('matches authenticated aliases for DM allowlists and owner-self inherit checks', () => {
+    const base = { enabled: true, targetBotAppId: 'cli_target', chatScope: 'allowlist' as const, chats: ['oc_provider'] };
+    for (const dmScope of ['allowlist', 'owner_self_only', 'inherit'] as const) {
+      const config = { ...base, dmScope };
+      expect(personalSubstituteScopeRejection(config, 'p2p', 'oc_open', ['oc_open', 'oc_provider'], dmScope !== 'allowlist'))
+        .toBeUndefined();
+      expect(personalSubstituteScopeRejection(config, 'p2p', 'oc_open', ['oc_open', 'oc_other'], dmScope !== 'allowlist'))
+        .toBe('chat_not_allowed');
+    }
+  });
+
+  it('keeps the inbound override absent for legacy transports and rejects unknown values', () => {
+    for (const transport of [undefined, 'plugin', 'platform'] as const) {
+      const raw = { enabled: false, ...(transport ? { transport } : {}) };
+      expect(normalizePersonalSubstituteConfig(raw)).toEqual(raw);
+      expect(personalSubstituteInboundTransport(raw)).toBe(transport ?? 'plugin');
+      for (const inboundTransport of ['auto', 'platform', 'plugin']) {
+        const config = normalizePersonalSubstituteConfig({ ...raw, inboundTransport }, { strict: true });
+        expect(personalSubstituteInboundTransport(config)).toBe(inboundTransport);
+      }
+    }
+    for (const inboundTransport of [null, true, 'AUTO', '', 'unknown']) {
+      expect(() => normalizePersonalSubstituteConfig({ enabled: false, inboundTransport }, { strict: true }))
+        .toThrow('invalid_personalSubstitute_inboundTransport');
+    }
+  });
+
   it('defaults a missing block to disabled and preserves explicit safe values', () => {
     expect(normalizePersonalSubstituteConfig(undefined)).toBeUndefined();
     expect(normalizePersonalSubstituteConfig({ enabled: false })).toEqual({ enabled: false });
@@ -133,6 +184,37 @@ describe('personalSubstitute config', () => {
     for (const transport of [null, '', 'auto', 'both', 1]) {
       expect(() => normalizePersonalSubstituteConfig({ enabled: false, transport }))
         .toThrow('invalid_personalSubstitute_transport');
+    }
+  });
+
+  it('normalizes independent native P2P rules without enabling them by default', () => {
+    expect(normalizePersonalSubstituteConfig({ enabled: false }, { strict: true }))
+      .not.toHaveProperty('nativeP2pEnabled');
+    expect(normalizePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      groupTriggerPrefixes: ['/Assist-Group', '/assist-group'],
+      dmTriggerPrefixes: [],
+      nativeP2pEnabled: true,
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'THUMBSUP',
+    }, { strict: true })).toMatchObject({
+      groupTriggerPrefixes: ['/assist-group'],
+      dmTriggerPrefixes: [],
+      nativeP2pEnabled: true,
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'THUMBSUP',
+    });
+    for (const patch of [
+      { nativeP2pEnabled: 'yes' },
+      { nativeP2pReactionReceipts: 1 },
+      { nativeP2pReactionEmoji: 'bad emoji' },
+      { groupTriggerPrefixes: ['/stop'] },
+      { dmTriggerPrefixes: ['/resume'] },
+    ]) {
+      expect(() => normalizePersonalSubstituteConfig({
+        enabled: false, targetBotAppId: 'cli_target', ...patch,
+      }, { strict: true })).toThrow();
     }
   });
 

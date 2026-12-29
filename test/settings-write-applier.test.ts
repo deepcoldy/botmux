@@ -1666,6 +1666,22 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
     expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
   });
 
+  it('accepts the released positive-finite threshold range shared with the daemon resolver', async () => {
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({
+        hostOverloadAlert: { enabled: true, targetBotAppId: 'cli_notify' },
+      })) as any,
+    });
+    for (const body of [
+      { enterLoadRatio: 1e-7 },
+      { enterLoadRatio: 10_000_000 },
+      { enterMemUsedFrac: 1e-7 },
+    ]) {
+      const r = await applySettingsWrite({ hostOverloadAlert: body }, deps);
+      expect(r.ok).toBe(true);
+    }
+  });
+
   it('rejects a non-object / empty patch', async () => {
     const deps = makeDeps();
     expect(await applySettingsWrite({ hostOverloadAlert: null } as any, deps))
@@ -1707,6 +1723,105 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
 });
 
 describe('applySettingsWrite — personalSubstitute', () => {
+  it('validates a format-only edit without resetting the owner or routes', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
+      inboundTransport: 'plugin' as const, targets: [{ openId: 'ou_owner', unionId: 'on_owner' }] };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const write = (replyFormat: unknown) => applySettingsWrite({ personalSubstitute: { replyFormat } }, deps);
+    for (const invalid of [true, null, '', 'streaming']) {
+      expect(await write(invalid)).toMatchObject({ ok: false, error: 'invalid_personalSubstitute_replyFormat' });
+    }
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    for (const replyFormat of ['card', 'post', 'legacy']) {
+      expect((await write(replyFormat)).ok).toBe(true);
+      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, replyFormat });
+    }
+  });
+
+  it('persists independent DM policies and rejects malformed edits instead of silently opening DMs', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
+      inboundTransport: 'plugin' as const, chatScope: 'all' as const, enableDm: true, chats: ['oc_self'],
+      dmScope: 'owner_self_only' as const, targets: [{ unionId: 'on_owner', openId: 'ou_owner' }] };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const write = (dmScope: unknown) => applySettingsWrite({ personalSubstitute: { dmScope } }, deps);
+    for (const invalid of ['all', '', null, true]) {
+      expect(await write(invalid)).toMatchObject({ ok: false, error: 'invalid_personalSubstitute_dmScope' });
+    }
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    for (const dmScope of ['allowlist', 'inherit', 'owner_self_only']) {
+      expect((await write(dmScope)).ok).toBe(true);
+      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, dmScope });
+    }
+  });
+
+  it('clears DM reply mode when the dashboard selects the legacy default', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
+      inboundTransport: 'plugin' as const, chatScope: 'all' as const, enableDm: true, chats: ['oc_self'],
+      dmScope: 'owner_self_only' as const, dmReplyMode: 'thread' as const,
+      targets: [{ unionId: 'on_owner', openId: 'ou_owner' }] };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    expect((await applySettingsWrite({ personalSubstitute: { dmReplyMode: null } }, deps)).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, dmReplyMode: undefined });
+  });
+
+  it('validates, persists and clears independent inbound selection without losing outbound, DM or scope', async () => {
+    const original = {
+      enabled: true, transport: 'platform' as const, targetBotAppId: 'cli_target', enableDm: true,
+      chatScope: 'allowlist' as const, chats: ['oc_dm', 'oc_group'], targets: [{ unionId: 'on_owner' }],
+    };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const write = (inboundTransport: unknown) => applySettingsWrite({ personalSubstitute: { inboundTransport } }, deps);
+    expect(await write('invalid')).toMatchObject({ ok: false, error: 'invalid_personalSubstitute_inboundTransport' });
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    for (const inboundTransport of ['plugin', 'auto', 'platform']) {
+      expect((await write(inboundTransport)).ok).toBe(true);
+      expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, inboundTransport });
+    }
+    const reset = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: { ...original, inboundTransport: 'plugin' } }) });
+    expect((await applySettingsWrite({ personalSubstitute: { inboundTransport: null } }, reset)).ok).toBe(true);
+    expect(composedLockedBlock(reset, 'personalSubstitute')).toEqual(original);
+  });
+
+  it('requires fresh consent on enabling tiered access and changing its single target', async () => {
+    for (const current of [{ enabled: true }, { enabled: true, targetBotAppId: 'cli_other', tieredAccessEnabled: true }]) {
+      const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: current }) });
+      const patch = { enabled: true, targetBotAppId: 'cli_target', tieredAccessEnabled: true };
+      expect(await applySettingsWrite({ personalSubstitute: patch }, deps)).toMatchObject({
+        ok: false, error: 'personalSubstitute_confirm_access_expansion',
+      });
+      expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+      expect((await applySettingsWrite({ personalSubstitute: { ...patch, confirmAccessExpansion: true } }, deps)).ok).toBe(true);
+      expect(composedLockedBlock(deps, 'personalSubstitute')).not.toHaveProperty('confirmAccessExpansion');
+    }
+  });
+
+  it('requires fresh consent when DMs alone enter the guest workflow', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', dmScope: 'inherit' as const, readOnlyTools: false };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const patch = { enabled: true, targetBotAppId: 'cli_target', dmScope: 'all_internal_human' as const };
+    expect(await applySettingsWrite({ personalSubstitute: patch }, deps)).toMatchObject({
+      ok: false, error: 'personalSubstitute_confirm_access_expansion',
+    });
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect((await applySettingsWrite({ personalSubstitute: { ...patch, confirmAccessExpansion: true } }, deps)).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toMatchObject(patch);
+
+    const disabled = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: { ...original, enableDm: false } }) });
+    expect((await applySettingsWrite({ personalSubstitute: { ...patch, enableDm: false } }, disabled)).ok).toBe(true);
+  });
+
+  it('preserves the prior read-only preference and rejects stale expansion without persisting consent', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', readOnlyTools: false, tieredAccessEnabled: true };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const update = (personalSubstitute: object) => applySettingsWrite({ personalSubstitute }, deps);
+    expect((await update({ tieredAccessEnabled: false })).ok).toBe(false);
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect((await update({ readOnlyTools: true })).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual(original);
+    expect((await update({ tieredAccessEnabled: false, confirmAccessExpansion: true })).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, tieredAccessEnabled: false });
+  });
+
   it('requires an explicit switch to remove the daily restriction and keeps it on unrelated edits', async () => {
     const activeHours = { enabled: true, start: '21:00', end: '10:00' };
     const original = { enabled: false, activeHours };
@@ -1730,9 +1845,14 @@ describe('applySettingsWrite — personalSubstitute', () => {
       targets: [{ openId: 'ou_owner' }],
       enableGroup: true,
       alwaysOnChats: ['oc_example'],
-      enableDm: false,
+      enableDm: true,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
+      groupTriggerPrefixes: ['/group-ai'],
+      dmTriggerPrefixes: ['/dm-ai'],
+      nativeP2pEnabled: true,
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'Get',
       groupRequirePrefix: true,
       ownerPresencePauseMinutes: 30,
       customPrompt: 'Answer briefly',
@@ -1740,8 +1860,54 @@ describe('applySettingsWrite — personalSubstitute', () => {
     };
     const result = await applySettingsWrite({ personalSubstitute }, deps);
     expect(result.ok).toBe(true);
-    expect(deps.validatePersonalSubstituteTarget).toHaveBeenCalledWith('cli_target', personalSubstitute);
-    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual(personalSubstitute);
+    expect(deps.validatePersonalSubstituteTarget).toHaveBeenCalledWith('cli_target', {
+      ...personalSubstitute, nativeP2pEpoch: expect.any(Number),
+    });
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({
+      ...personalSubstitute, nativeP2pEpoch: expect.any(Number),
+    });
+  });
+
+  it('advances native P2P epochs only on opt-in or Bot/owner changes and ignores stale client values', async () => {
+    const current = {
+      enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+      nativeP2pEnabled: true as boolean, nativeP2pEpoch: 100,
+    };
+    for (const testCase of [
+      { patch: { nativeP2pEnabled: true, nativeP2pEpoch: 1 }, expectedEpoch: 100 },
+      { current: { ...current, nativeP2pEnabled: false }, patch: { nativeP2pEnabled: true, nativeP2pEpoch: 1 }, advance: true },
+      { current: { ...current, enabled: false }, patch: { enabled: true }, advance: true },
+      { current: { ...current, enableDm: false }, patch: { enableDm: true }, advance: true },
+      { current: { ...current, enabled: false }, patch: { enabled: false }, expectedEpoch: 100 },
+      { current: { ...current, enableDm: false }, patch: { enableDm: false }, expectedEpoch: 100 },
+      { patch: { nativeP2pEnabled: false }, expectedEpoch: 100 },
+      { patch: { nativeP2pEnabled: true, targetBotAppId: 'cli_other' }, advance: true },
+      { patch: { nativeP2pEnabled: true, targets: [{ openId: 'ou_other' }] }, advance: true },
+    ]) {
+      const existing = testCase.current ?? current;
+      const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: existing }) });
+      expect((await applySettingsWrite({ personalSubstitute: testCase.patch }, deps)).ok).toBe(true);
+      const saved = composedLockedBlock(deps, 'personalSubstitute');
+      if (testCase.advance) expect(saved?.nativeP2pEpoch).toBeGreaterThan(100);
+      else expect(saved?.nativeP2pEpoch).toBe(testCase.expectedEpoch);
+    }
+  });
+
+  it('keeps the native P2P epoch stable across async validation and locked recomposition', async () => {
+    const current = {
+      enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+      nativeP2pEnabled: false, nativeP2pEpoch: 100,
+    };
+    const deps = makeDeps({
+      readGlobalConfig: () => ({ personalSubstitute: current }),
+      validatePersonalSubstitutePlatform: vi.fn(async () => {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return { ok: true };
+      }),
+    });
+    const result = await applySettingsWrite({ personalSubstitute: { nativeP2pEnabled: true } }, deps);
+    expect(result.ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toMatchObject({ nativeP2pEpoch: 101 });
   });
 
   it('checks the editor revision again under the write lock and never persists it', async () => {

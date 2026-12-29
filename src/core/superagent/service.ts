@@ -1419,10 +1419,12 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
         );
       }
 
-      // 1. 先在目标承载群发一条子线程种子消息，获得稳定的 threadRootId（并尝试读取飞书 omt_ 话题 ID）
+      // 1. 先预占工单号再发子线程种子消息：飞书话题标题取自种子首行，必须带【T-N】；
+      //    预占是原子事务，并发 route 不会撞号。随后原子建单复用同一编号。
+      const reservedTicketId = db.reserveTicketId(deps.larkAppId);
       const briefPreview = truncateField(brief, 300);
       const seedText = [
-        `🧵 [Super-Agent 子任务] ${title}`,
+        `🧵 【${reservedTicketId}】[Super-Agent 子任务] ${title}`,
         ...(briefPreview ? [briefPreview] : []),
         `来源入口：${effectiveOriginChatId}`,
       ].join('\n');
@@ -1445,6 +1447,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       // 2. 原子建单 + 写初始订阅；external 全链路复用账本中的稳定 Worker token。
       const created = db.createTicketWithExternalBinding({
         routerAppId: deps.larkAppId,
+        reservedTicketId,
         title,
         summary: truncateField(brief, SUPERAGENT_LIMITS.maxSummaryChars),
         status: 'running',

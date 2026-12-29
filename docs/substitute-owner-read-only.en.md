@@ -2,7 +2,9 @@
 
 Both features are opt-in. With no configuration change, triggering, tools and reply identity remain unchanged.
 
-> For new setups, use Dashboard **Global Settings → Personal substitute**. Its machine-wide single-Bot authority provides cross-Bot exclusion, trigger/duty/presence rules and custom prompts. See [Personal substitute](./personal-substitute.en.md). The per-Bot `replyAsOwner` shape below remains for legacy configurations that have not migrated.
+> For new setups, use Dashboard **Global Settings → AI Twin**. Its machine-wide single-Bot authority provides cross-Bot exclusion, trigger/duty/presence rules and custom prompts. See [Personal substitute](./personal-substitute.en.md). The per-Bot `replyAsOwner` shape below remains for legacy configurations that have not migrated.
+
+For strict read-only access, leave `personalSubstitute.tieredAccessEnabled` off (default `false`) and enable `readOnlyTools`. Optional [separate owner and guest access](./personal-substitute.en.md#separate-owner-and-guest-access) allows native tools and runs approved actions in a separate task. Coverage depends on the CLI, and remote operations that skip callbacks can run before approval. Turning the option off restores the saved read-only preference. The hard restrictions below apply to read-only mode.
 
 ## Configuration
 

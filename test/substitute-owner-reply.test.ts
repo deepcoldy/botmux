@@ -279,6 +279,21 @@ describe('substitute owner-identity final delivery', () => {
     expect(effectHooks.providerRequestNotDelivered).toHaveBeenCalledOnce();
   });
 
+  it('keeps the legacy plugin receipt after enabling personal intake', async () => {
+    await sendSubstituteOwnerFinal({
+      ...base, bot: { ...bot, larkAppId: 'cli_before_switch' },
+      target: { mode: 'plain', chatId: 'oc_chat' },
+      gateway: gatewayWith(vi.fn().mockResolvedValue({
+        ok: true, status: 200, pluginId: 'generic_lark_bridge',
+        result: { ok: true, platform: 'lark', messageId: '880012', openMessageId: 'om_before_switch' },
+      })),
+    });
+    for (const id of ['880012', 'om_before_switch']) {
+      expect(isPersonalSubstituteOwnerMessage('cli_before_switch', 'oc_chat', id)).toBe(true);
+      expect(isPersonalSubstituteOwnerMessage('cli_other', 'oc_chat', id)).toBe(false);
+    }
+  });
+
   it('persists a successful personal answer message ID for echo suppression', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-personal-owner-echo-'));
     vi.stubEnv('SESSION_DATA_DIR', directory);

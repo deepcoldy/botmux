@@ -29,6 +29,7 @@ import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { readGlobalConfig } from '../global-config.js';
 import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
 import { resolveBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
+import { normalizeGroupChatPolicyConfig, type GroupChatPolicyConfig } from '../core/group-chat-policy.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { mermaidSettings } from '../services/reply-mermaid-settings.js';
 import { replyCardRecapDefaultOn, resolveReplyCardRecap } from '../services/reply-card-recap-policy.js';
@@ -362,6 +363,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     usageDisplay: normalizeUsageDisplay(j ?? {}),
     showUsageQuota: j?.showUsageQuota !== false,
     costDisplay: normalizeCostDisplay(j ?? {}),
+    replyFooterCostSupported: j?.replyFooterCostSupported === true,
     costDisplaySupported: j?.costDisplaySupported === true,
     usageSupported: j?.usageSupported === true,
     usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
@@ -375,6 +377,9 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     streamingCardAutoTitle: j?.streamingCardAutoTitle === true,
     pinStreamingCard: j?.pinStreamingCard === true,
     silentTurnReactions: j?.silentTurnReactions === true,
+    // Default ON: only an explicit false from the daemon is off; an older daemon
+    // omits the key and the toggle still renders its default-on state.
+    silentTurnReceipt: j?.silentTurnReceipt !== false,
     // An older daemon omits these fields. Only explicit null means the default.
     receivedReactionEmoji: j?.receivedReactionEmoji === undefined ? undefined : readReactionEmoji(j.receivedReactionEmoji),
     doneReactionEmoji: j?.doneReactionEmoji === undefined ? undefined : readReactionEmoji(j.doneReactionEmoji),
@@ -478,6 +483,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     promptCache: j?.promptCache && typeof j.promptCache === 'object' ? j.promptCache : null,
     providerRecovery: j?.providerRecovery && typeof j.providerRecovery === 'object' ? j.providerRecovery : null,
     botLoopBreaker: j?.botLoopBreaker && typeof j.botLoopBreaker === 'object' ? j.botLoopBreaker : null,
+    groupChatPolicy: normalizeGroupChatPolicyConfig(j?.groupChatPolicy) ?? null,
     restrictGrantCommands: j?.restrictGrantCommands === true,
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
@@ -486,6 +492,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
     autoApprovePermissionRequests: j?.autoApprovePermissionRequests === true,
     grantRequestToOwnerDm: j?.grantRequestToOwnerDm === true,
+    p2pDeniedReply: typeof j?.p2pDeniedReply === 'string' ? j.p2pDeniedReply : null,
     trustSameOwnerBots: j?.trustSameOwnerBots !== false,
     grantDelegateBots: Array.isArray(j?.grantDelegateBots)
       ? j.grantDelegateBots.filter((x: unknown): x is string => typeof x === 'string')
@@ -595,6 +602,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   cotShowThinking: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
+  /** Default-on opt-out: an explicit false must survive offline aggregation. */
+  silentTurnReceipt: boolean | undefined;
   topicStartConfirm: boolean | undefined;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
@@ -608,6 +617,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   taskProgressMinSteps: number | undefined;
   botToBotSerialInput: boolean | undefined;
   botLoopBreaker: { enabled?: boolean; limit?: number } | null;
+  groupChatPolicy: GroupChatPolicyConfig | null;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   superAgent: unknown;
@@ -664,6 +674,9 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     // 在 Dashboard 离线行/读回里被显示成关闭（复审 R2 阻断）。
     suppressResumeSuccessNotice: typeof rawEntry?.suppressResumeSuccessNotice === 'boolean'
       ? rawEntry.suppressResumeSuccessNotice : undefined,
+    // 默认开的 opt-out：显式 false 必须原样带回，否则离线行会显示成默认开。
+    silentTurnReceipt: typeof rawEntry?.silentTurnReceipt === 'boolean'
+      ? rawEntry.silentTurnReceipt : undefined,
     // Offline rows must retain this opt-in just like the live card-prefs projection.
     topicStartConfirm: typeof rawEntry?.topicStartConfirm === 'boolean'
       ? rawEntry.topicStartConfirm : undefined,
@@ -696,6 +709,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     botLoopBreaker: rawEntry?.botLoopBreaker && typeof rawEntry.botLoopBreaker === 'object'
       ? rawEntry.botLoopBreaker
       : null,
+    groupChatPolicy: normalizeGroupChatPolicyConfig(rawEntry?.groupChatPolicy) ?? null,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),

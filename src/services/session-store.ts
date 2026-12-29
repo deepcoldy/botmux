@@ -62,6 +62,7 @@ import type {
   SubstituteTrigger,
 } from '../types.js';
 import { freezeSubstituteSessionPolicy } from '../core/substitute-mode-policy.js';
+import { nativeP2pAdmissionWrite } from '../core/personal-substitute-native-p2p-admission.js';
 import { botReadOnlyTurnDecision, freezeBotReadOnlySessionPolicy } from '../core/bot-read-only-admission.js';
 import { getStrictOwnerOpenId } from '../bot-registry.js';
 import { effectiveReadOnlyToolOptions } from '../core/read-only-tool-options.js';
@@ -191,6 +192,15 @@ CREATE TABLE IF NOT EXISTS import_recovery_receipts (
   orphan_digest TEXT PRIMARY KEY,
   merged_at TEXT NOT NULL,
   merged_rows INTEGER NOT NULL
+);
+`;
+
+const NATIVE_P2P_ADMISSIONS_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS native_p2p_admissions (
+  message_id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
 );
 `;
 
@@ -543,6 +553,7 @@ function openDbForOwnStore(path: string): SqliteDatabaseLike {
   db.exec('PRAGMA journal_mode = WAL;');
   db.exec('PRAGMA synchronous = NORMAL;');
   db.exec(SESSIONS_SCHEMA_SQL);
+  db.exec(NATIVE_P2P_ADMISSIONS_SCHEMA_SQL);
   db.exec(PRINCIPAL_LANE_SCHEMA_SQL);
   ensurePrincipalLaneWorktreeCommonDirColumns(db);
   ensureMessageProvenanceTrustFenceIdentityColumns(db);
@@ -2440,12 +2451,52 @@ function preserveAntigravitySharedBinding(session: Session, durable: Session): S
   return { ...session, ...bindingFields };
 }
 
+function recordNativeP2pAdmissionFromCommittedRow(
+  db: SqliteDatabaseLike,
+  committed: string,
+  messageId: string,
+): void {
+  const session = JSON.parse(committed) as Session;
+  if (!nativeP2pAdmissionWrite(session, messageId)) {
+    throw new Error('native_p2p_admission_turn_policy_missing');
+  }
+  db.prepare(`INSERT OR IGNORE INTO native_p2p_admissions(message_id, chat_id, session_id, created_at)
+    VALUES(?, ?, ?, ?)`).run(messageId, session.chatId, session.sessionId, Date.now());
+}
+
+/** Exact durable native-P2P admission lookup used by the poller after a pending
+ * marker survives a restart. Absence permits ingress; read errors fail closed. */
+export function hasNativeP2pAdmission(
+  appId: string,
+  chatId: string,
+  messageId: string,
+  dataDir = config.session.dataDir,
+): boolean {
+  if (classifyStorePresence(appId, dataDir) === 'absent') return false;
+  let db: SqliteDatabaseLike | undefined;
+  const borrowed = currentAppId === appId && ownStore && storeDbPath(appId, dataDir) === getDbPath()
+    ? ownStore.db : undefined;
+  try {
+    db = borrowed ?? openDbForRead(storeDbPath(appId, dataDir));
+    const table = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='native_p2p_admissions'").get();
+    if (!table) return false;
+    const row = db.prepare('SELECT chat_id FROM native_p2p_admissions WHERE message_id=?')
+      .get(messageId) as { chat_id: string } | undefined;
+    if (!row) return false;
+    if (row.chat_id !== chatId) throw new Error('native_p2p_admission_chat_mismatch');
+    return true;
+  } finally {
+    if (db && !borrowed) db.close();
+  }
+}
+
 /** Persist ONE changed row: a dirty-row upsert. A redundant update that leaves
  *  the serialized row identical skips the write — the daemon fires several
  *  updateSession() calls per inbound message (activity bump, pid, stream-card
  *  state, …) and many of them change nothing. */
 function persistRow(session: Session, options: {
   modelPinWrite?: true;
+  nativeP2pAdmission?: { messageId: string };
   sharedThreadOpeningWrite?: true;
   sessionTagWrite?: true;
   executionCapacityWrite?: true;
@@ -2475,10 +2526,20 @@ function persistRow(session: Session, options: {
       activeAntigravitySharedConversationIds(session).length > 0
       || cached?.status === 'closed'
     ));
-  if (mayAcquireAntigravityOccupancy && !sqliteTransactionIsOpen(ownStore.db)) {
-    return runOwnedWriteTransaction(ownStore, false, () => persistRowInner(session, options));
+  const persistCommitted = (): string => {
+    const committed = persistRowInner(session, options);
+    if (options.nativeP2pAdmission) {
+      recordNativeP2pAdmissionFromCommittedRow(
+        ownStore!.db, committed, options.nativeP2pAdmission.messageId,
+      );
+    }
+    return committed;
+  };
+  if ((mayAcquireAntigravityOccupancy || options.nativeP2pAdmission !== undefined)
+      && !sqliteTransactionIsOpen(ownStore.db)) {
+    return runOwnedWriteTransaction(ownStore, false, persistCommitted);
   }
-  return persistRowInner(session, options);
+  return persistCommitted();
 }
 
 function persistRowInner(session: Session, options: {
@@ -3855,6 +3916,7 @@ export function reactivateClosedSession(
   next.status = 'active';
   next.closedAt = undefined;
   next.userClosedAt = undefined;
+  next.rotation = undefined;
   next.backgroundExecutionCleanupClosedAt = undefined;
   next.lastMessageAt = new Date().toISOString();
   next.codexAppDispatchLedger = undefined;
@@ -3961,6 +4023,8 @@ function evictRemovedProtectedPolicy(session: Session, durable: Session | undefi
 
 export function updateSession(session: Session, options: {
   modelPinWrite?: true;
+  /** Explicit exact-turn native admission at its real durable acceptance write. */
+  nativeP2pAdmission?: { messageId: string };
   antigravitySharedBindingTransition?: AntigravitySharedBindingTransition;
   projectImportPendingWrite?: true;
 } = {}): void {

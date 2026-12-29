@@ -105,6 +105,7 @@ import {
   type GroupsMatrix,
 } from './dashboard/groups-matrix-snapshot.js';
 import { createInsightsSummaryCache } from './dashboard/insights-summary-cache.js';
+import { handleInsightsTrajectoryApi } from './dashboard/insights-trajectory-api.js';
 import {
   parseDashboardAskAnswerRequest,
   proxyDashboardAskAnswer,
@@ -305,7 +306,8 @@ import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, effectivePersonalSubstituteTriggerPrefixes } from './core/personal-substitute-config.js';
+import { DEFAULT_NATIVE_P2P_REACTION_EMOJI, DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PROGRESS_REMINDER_SEC, effectivePersonalSubstituteTriggerPrefixes, personalSubstituteTransport } from './core/personal-substitute-config.js';
+import { supportsGuestLaunch } from './core/guest-governance/capabilities.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -423,6 +425,7 @@ import {
   setCardModeForGroup,
   setIdleCloseForGroup,
   setReplyModeForGroup,
+  setGroupChatPolicyForGroup,
   getChatModeForGroup,
   unbindOncall,
   type GroupsActionDeps,
@@ -537,6 +540,9 @@ import {
   handlePersonalSubstitutePlatformStatusApi,
   validatePersonalSubstitutePlatformConfig,
 } from './dashboard/personal-substitute-platform-api.js';
+import {
+  handlePersonalSubstitutePrivateBotP2pApi,
+} from './dashboard/personal-substitute-private-bot-p2p-api.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import {
   HostedTunnelStateReporter,
@@ -1872,6 +1878,7 @@ interface ResolvedDashboardSettings {
   /** Default-OFF switch: local TCP peers (loopback / host NIC addresses) auto-owner. */
   trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  sidebarLinkDomains: string[];
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
@@ -1944,6 +1951,8 @@ interface ResolvedDashboardSettings {
       online: boolean;
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
+      guestLaunchSupported: boolean;
+      sandbox: BotConfig['sandbox'];
       ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
       defaultOwnerTarget?: SubstituteTarget;
@@ -2167,6 +2176,8 @@ function personalSubstituteBotOptions(
       online: onlineByAppId.has(bot.larkAppId),
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
+      guestLaunchSupported: supportsGuestLaunch(bot),
+      sandbox: bot.sandbox,
       ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
     };
@@ -2279,7 +2290,7 @@ function vcMeetingConsumerProfilesApiDeps(): VcMeetingConsumerProfilesApiDeps {
     updateCatalog: input => runDurableConfigMutation({
       scope: 'global',
       path: globalConfigPath(),
-      mutation: async () => updateVcMeetingSharedConsumerCatalog(input),
+      mutation: async _boundPath => updateVcMeetingSharedConsumerCatalog(input),
     }),
     loadBotConfigs,
     effectiveDefaultWorkingDir,
@@ -2664,9 +2675,9 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
     await runDurableConfigMutation({
       scope: 'bots',
       path,
-      mutation: async () => {
-        await withFileLock(path, async () => {
-          const raw = await readRawConfig(path);
+      mutation: async boundPath => {
+        await withFileLock(boundPath, async () => {
+          const raw = await readRawConfig(boundPath);
           const idx = findEntryIndex(raw, targetAppId);
           if (idx < 0) throw new Error('bot_not_in_config');
           const entry = raw[idx] as Record<string, unknown>;
@@ -2676,7 +2687,7 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
           compactVcMeetingAgentEntry(entry, next);
           // 落盘前整份校验，和 daemon bootstrap 保持对称，避免 Dashboard 写出非法 registry。
           parseBotConfigsFromText(JSON.stringify(raw));
-          await writeRawConfigAtomic(path, raw);
+          await writeRawConfigAtomic(boundPath, raw);
           changed = true;
         });
       },
@@ -2722,6 +2733,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     publicReadOnly: dashboard.publicReadOnly ?? config.dashboard.publicReadOnly,
     trustLocalPeer: dashboard.trustLocalPeer ?? config.dashboard.trustLocalPeer,
     openTerminalInFeishu: dashboard.openTerminalInFeishu === true,
+    sidebarLinkDomains: dashboard.sidebarLinkDomains ?? [],
     taskProgressInCard: dashboard.taskProgressInCard === true,
     taskProgressMinSteps: dashboard.taskProgressMinSteps ?? 3,
     enableLocalCliOpen: dashboard.enableLocalCliOpen === true,
@@ -2767,14 +2779,21 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     },
     personalSubstitute: {
       ...personalSubstitute,
+      // Only outbound has a wire default. Missing inbound preserves legacy WS.
+      transport: personalSubstituteTransport(personalSubstitute),
       revision: personalSubstituteRevision(personalSubstitute),
       enabled: personalSubstitute?.enabled === true,
       targetBotAppId: personalSubstitute?.targetBotAppId ?? null,
       enableGroup: personalSubstitute?.enableGroup !== false,
       enableDm: personalSubstitute?.enableDm !== false,
       chatScope: personalSubstitute?.chatScope ?? 'all',
+      dmScope: personalSubstitute?.dmScope ?? 'inherit',
       allowExternal: personalSubstitute?.allowExternal === true,
       replyMode: personalSubstitute?.replyMode ?? 'quote',
+      replyFormat: personalSubstitute?.replyFormat ?? 'legacy',
+      progressReminderSec: personalSubstitute?.progressReminderSec ?? DEFAULT_PROGRESS_REMINDER_SEC,
+      // Leave the field absent for existing installations with legacy DM behavior.
+      dmReplyMode: personalSubstitute?.dmReplyMode,
       topicGroups: personalSubstitute?.topicGroups !== false,
       topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
       disableControlCard: personalSubstitute?.disableControlCard === true,
@@ -2782,8 +2801,12 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
       groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,
       dmRequirePrefix: personalSubstitute?.dmRequirePrefix !== false,
+      nativeP2pEnabled: personalSubstitute?.nativeP2pEnabled === true,
+      nativeP2pReactionReceipts: personalSubstitute?.nativeP2pReactionReceipts !== false,
+      nativeP2pReactionEmoji: personalSubstitute?.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI,
       ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
       readOnlyTools: personalSubstitute?.readOnlyTools !== false,
+      tieredAccessEnabled: personalSubstitute?.tieredAccessEnabled === true,
       ...(personalSubstitute?.targets === undefined && personalTarget?.substituteMode?.targets
         ? { targets: structuredClone(personalTarget.substituteMode.targets) } : {}),
       botOptions: personalSubstituteBotOptions(botSnapshot),
@@ -2893,7 +2916,7 @@ const botOnboarding = new BotOnboardingManager({
   runBotsMutation: mutation => runDurableConfigMutation({
     scope: 'bots',
     path: BOTS_JSON_PATH,
-    mutation: async () => mutation(),
+    mutation: async _boundPath => mutation(),
   }),
 });
 
@@ -2921,6 +2944,9 @@ const personalSubstitutePlatformApiDeps = {
     : readPlatformBindingByUrl(platformUrl),
   probe: probeLarkCapabilities,
 };
+const personalSubstitutePrivateBotP2pApiDeps = {
+  loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
+};
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
   reloadLocaleOnAllDaemons,
@@ -2935,7 +2961,7 @@ settingsWriteApplierDeps.validatePersonalSubstitutePlatform = config =>
 settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutation({
   scope: 'global',
   path: globalConfigPath(),
-  mutation: async () => {
+  mutation: async _boundPath => {
     invalidateGlobalConfigCache();
     return mutation();
   },
@@ -3778,7 +3804,7 @@ async function writeDashboardPluginPin(pluginId: string, pinned: boolean): Promi
   await runDurableConfigMutation({
     scope: 'global',
     path: globalConfigPath(),
-    mutation: async () => {
+    mutation: async _boundPath => {
       invalidateGlobalConfigCache();
       const current = normalizePluginIdList(readGlobalConfig().dashboard?.pinnedPlugins) ?? [];
       const next = pinned ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
@@ -3888,7 +3914,7 @@ async function writeGlobalPluginBinding(pluginId: string, enabled: boolean): Pro
   await runDurableConfigMutation({
     scope: 'global',
     path: globalConfigPath(),
-    mutation: async () => {
+    mutation: async _boundPath => {
       invalidateGlobalConfigCache();
       // Compose from the latest on-disk plugins list inside the global lock so
       // two concurrent enable/disable toggles cannot overwrite each other's id
@@ -3922,8 +3948,8 @@ async function writeBotPluginBinding(pluginId: string, larkAppId: string, enable
   return runDurableConfigMutation({
     scope: 'bots',
     path,
-    mutation: () => withFileLock(path, async () => {
-      const raw = await readRawConfig(path);
+    mutation: boundPath => withFileLock(boundPath, async () => {
+      const raw = await readRawConfig(boundPath);
       const index = findEntryIndex(raw, larkAppId);
       if (index < 0) return false;
       const entry = raw[index];
@@ -3937,7 +3963,7 @@ async function writeBotPluginBinding(pluginId: string, larkAppId: string, enable
       const next = updateBotPluginOverride(current, pluginId, enabled);
       if (next.length > 0) entry.plugins = next;
       else delete entry.plugins;
-      await writeRawConfigAtomic(path, raw);
+      await writeRawConfigAtomic(boundPath, raw);
       return true;
     }),
   });
@@ -4629,7 +4655,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
         }
         const {
           oncallChat,
-          defaultModels, serialInput, idleClose, replyMode, agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
+          defaultModels, serialInput, idleClose, replyMode, groupChatPolicy, agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           firstSeenAt,
           hasRole,
           hasMessageListener,
@@ -4663,6 +4689,7 @@ async function buildGroupsMatrix(): Promise<GroupsMatrix> {
           serialInput: serialInput === true,
           idleClose,
           ...(replyMode ? { replyMode } : {}),
+          ...(groupChatPolicy ? { groupChatPolicy } : {}),
           agentCliId, agentModel, agentReasoningEffort, agentServiceTier,
           hasRole: hasRole ?? false,
           hasMessageListener: hasMessageListener ?? false,
@@ -6555,6 +6582,14 @@ const server = createServer(async (req, res) => {
       });
       return jsonRes(res, 200, result);
     }
+    if (await handleInsightsTrajectoryApi(req, res, url, {
+      canManageHost: authed,
+      isHostOwner: legacyAuthed || platformOwner,
+      enforceCsrf: () => Boolean(requestIdentity && enforceControlCsrf(req, res, requestIdentity)),
+      listSessions: () => aggregator.getSessions(),
+      getSession: (sid) => aggregator.getSession(sid),
+      invalidateInsightsSummary: () => insightsSummaryCache.clear(),
+    })) return;
     if (req.method === 'GET' && url.pathname === '/api/insights/summary') {
       const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '200', 10) || 200, 1), 500);
       const overview = await insightsSummaryCache.get(limit, { force: url.searchParams.get('refresh') === '1' });
@@ -6576,6 +6611,9 @@ const server = createServer(async (req, res) => {
     }
     if (await handlePersonalSubstitutePlatformStatusApi(
       req, res, url, requestIdentity, personalSubstitutePlatformApiDeps,
+    )) return;
+    if (await handlePersonalSubstitutePrivateBotP2pApi(
+      req, res, url, requestIdentity, personalSubstitutePrivateBotP2pApiDeps, readJsonBody,
     )) return;
     if (req.method === 'GET' && url.pathname === '/api/settings') {
       const dashboardSettings = resolveDashboardSettings();
@@ -6652,7 +6690,7 @@ const server = createServer(async (req, res) => {
         deps.writeGlobal = async (personal, expectedCurrent) => {
           await runDurableConfigMutation({
             scope: 'global', path: globalConfigPath(),
-            mutation: async () => {
+            mutation: async _boundPath => {
               invalidateGlobalConfigCache();
               const { writePersonalSubstituteMigrationConfig } = await import('./global-config.js');
               writePersonalSubstituteMigrationConfig(personal, { current: expectedCurrent });
@@ -7591,7 +7629,7 @@ const server = createServer(async (req, res) => {
       await runDurableConfigMutation({
         scope: 'global',
         path: globalConfigPath(),
-        mutation: async () => {
+        mutation: async _boundPath => {
           invalidateGlobalConfigCache();
           // Merge the patch over the latest on-disk skills block inside the
           // global lock; concurrent updates to trustProjectSkills/delivery
@@ -10100,6 +10138,18 @@ const server = createServer(async (req, res) => {
       catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       const result = await setReplyModeForGroup(
         decodeURIComponent(mReplyMode[1]), decodeURIComponent(mReplyMode[2]),
+        JSON.stringify(body), groupsActionDeps,
+      );
+      return writeHandlerResult(res, result);
+    }
+
+    let mChatPolicy: RegExpMatchArray | null;
+    if (req.method === 'PUT' && (mChatPolicy = url.pathname.match(/^\/api\/groups\/([^/]+)\/chat-policy\/([^/]+)$/))) {
+      let body: unknown;
+      try { body = await readJsonBody(req, 4096); }
+      catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+      const result = await setGroupChatPolicyForGroup(
+        decodeURIComponent(mChatPolicy[1]), decodeURIComponent(mChatPolicy[2]),
         JSON.stringify(body), groupsActionDeps,
       );
       return writeHandlerResult(res, result);

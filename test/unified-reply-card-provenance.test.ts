@@ -21,6 +21,7 @@ import {
   rollbackStagedCardRebind,
   setCardActionProvenanceStoreForTest,
   stageCardResponseRebind,
+  stagedCardRebindTakesOver,
 } from '../src/core/plugins/card-action-provenance.js';
 import { createPluginCardActionGateway } from '../src/core/plugins/card-actions/gateway.js';
 
@@ -288,6 +289,20 @@ describe('staged card response rebind (P2-4 two-phase commit)', () => {
     rollbackStagedCardRebind(token2);
     expect(store.get(MESSAGE)?.pluginId).toBe('plugin-b');
     expect(() => rollbackStagedCardRebind('prb_does_not_exist')).not.toThrow();
+  });
+
+  it('tells a takeover from another plugin apart, and assumes one when the owner cannot be read', () => {
+    const store = new MemoryCardActionProvenanceStore();
+    setCardActionProvenanceStoreForTest(store);
+    const takesOver = (pluginId: string) =>
+      stagedCardRebindTakesOver(stageCardResponseRebind({ messageId: MESSAGE, larkAppId: APP, pluginId }));
+    expect(takesOver('plugin-a')).toBe(false);
+    store.record({ messageId: MESSAGE, larkAppId: APP, pluginId: 'plugin-a', source: 'cli-send' });
+    expect(takesOver('plugin-a')).toBe(false);
+    expect(takesOver('plugin-b')).toBe(true);
+    store.get = () => { throw new Error('unreadable'); };
+    expect(takesOver('plugin-a')).toBe(true);
+    expect(stagedCardRebindTakesOver('prb_does_not_exist')).toBe(true);
   });
 
   it('retains the stage and propagates when the durable commit write fails, then retries successfully', () => {

@@ -1,6 +1,12 @@
 import MarkdownIt from 'markdown-it';
 import type { RuleBlock } from 'markdown-it/lib/parser_block.mjs';
 import type Token from 'markdown-it/lib/token.mjs';
+import {
+  matchesSidebarLinkDomain,
+  sidebarWebUrlAppLink,
+  unwrapSidebarWebUrlAppLink,
+  type Brand,
+} from './lark-hosts.js';
 
 /**
  * Protect HTTP(S) URLs in Feishu Card 2.0 Markdown so Feishu's parser does not
@@ -495,6 +501,7 @@ function collectMarkdownLinks(
   env: MarkdownEnv,
   prevHardTerminator: readonly number[],
   schemeStarts: readonly number[],
+  transformDest: (url: string) => string | undefined,
 ): { ranges: Range[]; edits: TextEdit[] } {
   if (!text.includes('[')) return { ranges: [], edits: [] };
   const state = new md.inline.State(text, md, env, []);
@@ -587,11 +594,13 @@ function collectMarkdownLinks(
     }
 
     ranges.push({ start: linkStart, end });
-    if (inlineDest && isValidHttpUrl(inlineDest.url) && destinationNeedsEncoding(inlineDest.url)) {
-      const encoded = encodeLinkDestination(inlineDest.url);
-      const rawSlice = text.slice(inlineDest.start, inlineDest.end);
-      if (encoded !== rawSlice) {
-        edits.push({ start: inlineDest.start, end: inlineDest.end, replacement: encoded });
+    if (inlineDest && isValidHttpUrl(inlineDest.url)) {
+      const rewritten = transformDest(inlineDest.url);
+      if (rewritten !== undefined) {
+        const rawSlice = text.slice(inlineDest.start, inlineDest.end);
+        if (rewritten !== rawSlice) {
+          edits.push({ start: inlineDest.start, end: inlineDest.end, replacement: rewritten });
+        }
       }
     }
     i = end - 1;
@@ -658,20 +667,34 @@ function trimTrailingWrapperAndPunctuation(text: string, start: number, rawUrl: 
   return url;
 }
 
-/**
- * Protect HTTP(S) URLs in Feishu Card 2.0 Markdown:
- * - Percent-encodes Markdown-breaking characters in explicit `[title](url)`
- *   destinations while preserving `title` untouched; RFC 3986 unreserved
- *   `_`/`~` remain raw so code-hosting links keep working (#4989).
- * - Rewrites bare URLs containing Markdown-special characters into
- *   `[shortLabel](url)` with a clean, backslash-free display title; the href
- *   likewise keeps `_`/`~` raw and encodes only the link-breaking chars.
- * - Leaves code blocks, inline code, images, tags, reference links/defs, and
- *   plain URLs byte-for-byte untouched.
- */
-export function protectCardMarkdownUrls(input: string): string {
-  if (!input || !/https?:\/\//i.test(input)) return input;
+export interface SidebarLinkOptions {
+  domains: readonly string[];
+  brand?: Brand;
+  /** Rewrite only sidebar-matching URLs, leaving other URLs untouched (used by CoT). */
+  onlySidebar?: boolean;
+}
 
+function rewriteSidebarUrl(url: string, sidebarLinks?: SidebarLinkOptions): string | undefined {
+  if (!sidebarLinks?.domains.length) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return undefined;
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname || parsed.username || parsed.password) {
+    return undefined;
+  }
+  if (!matchesSidebarLinkDomain(parsed.hostname, sidebarLinks.domains)) return undefined;
+  const { authority, rest } = splitUrlAuthority(url);
+  return sidebarWebUrlAppLink(authority + normalizePathBackslashes(rest), sidebarLinks.brand ?? 'feishu');
+}
+
+function rewriteCardMarkdownUrls(
+  input: string,
+  transformExplicitDest: (url: string) => string | undefined,
+  transformBareUrl: (url: string, start: number, end: number, inTable: boolean) => TextEdit | undefined,
+): string {
   const env: MarkdownEnv = { referenceLineRanges: [] };
   const tokens: Token[] = md.parse(input, env);
   const starts = lineStarts(input);
@@ -698,7 +721,7 @@ export function protectCardMarkdownUrls(input: string): string {
   const prevHardTerminator = buildPrevHardTerminator(input);
   const schemeStarts = collectSchemeStarts(input);
   const { ranges: markdownLinks, edits } = collectMarkdownLinks(
-    input, baseExcluded, blockIndex, starts, env, prevHardTerminator, schemeStarts,
+    input, baseExcluded, blockIndex, starts, env, prevHardTerminator, schemeStarts, transformExplicitDest,
   );
   const excluded = mergeRanges([...baseExcluded, ...markdownLinks]);
 
@@ -731,37 +754,9 @@ export function protectCardMarkdownUrls(input: string): string {
     if (!rawSlice) continue;
     const inTable = !!findContainingRange(mergedTables, start);
     const canonicalUrl = inTable ? rawSlice.replace(/\\\|/g, '|') : rawSlice;
-    if (!BARE_URL_SPECIAL_RE.test(canonicalUrl)) continue;
     if (!isValidHttpUrl(canonicalUrl)) continue;
-
-    const end = start + rawSlice.length;
-    const label = formatShortUrlLabel(canonicalUrl);
-    const href = encodeLinkDestination(canonicalUrl);
-    const linkMarkdown = `[${label}](${href})`;
-    // Prefix-aware insertion: an unescaped `!` directly before the scheme would
-    // make the generated `[label](href)` parse as an image; an odd run of
-    // backslashes would make the generated opening bracket escaped (pseudo-link)
-    // and can cause nested rewrites on the next pass. Extend the edit over the
-    // prefix and re-emit it in a form that preserves the rendered prefix while
-    // keeping the link a real, idempotent Markdown link.
-    let editStart = start;
-    let replacement = linkMarkdown;
-    if (start > 0 && input[start - 1] === '!' && !isEscaped(input, start - 1)) {
-      editStart = start - 1;
-      replacement = `\\!${linkMarkdown}`;
-    } else if (start > 0 && input[start - 1] === '\\') {
-      let backslashes = 0;
-      while (start - 1 - backslashes >= 0 && input[start - 1 - backslashes] === '\\') {
-        backslashes += 1;
-      }
-      if (backslashes % 2 === 1) {
-        editStart = start - backslashes;
-        // An even run before `[` pairs into the same number of literal
-        // backslashes the odd run rendered, while leaving `[` unescaped.
-        replacement = `${'\\'.repeat(backslashes + 1)}${linkMarkdown}`;
-      }
-    }
-    edits.push({ start: editStart, end, replacement });
+    const edit = transformBareUrl(canonicalUrl, start, start + rawSlice.length, inTable);
+    if (edit) edits.push(edit);
   }
 
   if (edits.length === 0) return input;
@@ -775,3 +770,74 @@ export function protectCardMarkdownUrls(input: string): string {
   }
   return output + input.slice(cursor);
 }
+
+/**
+ * Protect HTTP(S) URLs in Feishu Card 2.0 Markdown:
+ * - Percent-encodes Markdown-breaking characters in explicit `[title](url)`
+ *   destinations while preserving `title` untouched; RFC 3986 unreserved
+ *   `_`/`~` remain raw so code-hosting links keep working (#4989).
+ * - Rewrites bare URLs containing Markdown-special characters into
+ *   `[shortLabel](url)` with a clean, backslash-free display title; the href
+ *   likewise keeps `_`/`~` raw and encodes only the link-breaking chars.
+ * - When `sidebarLinks.domains` is provided, rewrites matching explicit and
+ *   bare URLs into brand-aware `mode=sidebar-semi` AppLinks (strictly idempotent).
+ * - Leaves code blocks, inline code, images, tags, reference links/defs, and
+ *   plain URLs byte-for-byte untouched.
+ */
+export function protectCardMarkdownUrls(input: string, sidebarLinks?: SidebarLinkOptions): string {
+  if (!input || !/https?:\/\//i.test(input)) return input;
+  return rewriteCardMarkdownUrls(
+    input,
+    url => rewriteSidebarUrl(url, sidebarLinks)
+      ?? (!sidebarLinks?.onlySidebar && destinationNeedsEncoding(url) ? encodeLinkDestination(url) : undefined),
+    (canonicalUrl, start, end) => {
+      const sidebarHref = rewriteSidebarUrl(canonicalUrl, sidebarLinks);
+      if (!sidebarHref && (sidebarLinks?.onlySidebar || !BARE_URL_SPECIAL_RE.test(canonicalUrl))) {
+        return undefined;
+      }
+      const label = formatShortUrlLabel(canonicalUrl);
+      const href = sidebarHref ?? encodeLinkDestination(canonicalUrl);
+      const linkMarkdown = `[${label}](${href})`;
+      // Prefix-aware insertion: an unescaped `!` directly before the scheme would
+      // make the generated `[label](href)` parse as an image; an odd run of
+      // backslashes would make the generated opening bracket escaped (pseudo-link)
+      // and can cause nested rewrites on the next pass. Extend the edit over the
+      // prefix and re-emit it in a form that preserves the rendered prefix while
+      // keeping the link a real, idempotent Markdown link.
+      let editStart = start;
+      let replacement = linkMarkdown;
+      if (start > 0 && input[start - 1] === '!' && !isEscaped(input, start - 1)) {
+        editStart = start - 1;
+        replacement = `\\!${linkMarkdown}`;
+      } else if (start > 0 && input[start - 1] === '\\') {
+        let backslashes = 0;
+        while (start - 1 - backslashes >= 0 && input[start - 1 - backslashes] === '\\') {
+          backslashes += 1;
+        }
+        if (backslashes % 2 === 1) {
+          editStart = start - backslashes;
+          // An even run before `[` pairs into the same number of literal
+          // backslashes the odd run rendered, while leaving `[` unescaped.
+          replacement = `${'\\'.repeat(backslashes + 1)}${linkMarkdown}`;
+        }
+      }
+      return { start: editStart, end, replacement };
+    },
+  );
+}
+
+/** Unwrap `mode=sidebar-semi` AppLinks in inbound card Markdown back to their
+ *  original HTTP(S) URLs while leaving code spans/blocks and other AppLinks untouched. */
+export function unwrapSidebarAppLinksInMarkdown(input: string): string {
+  if (!input || !/applink\.(?:feishu\.cn|larksuite\.com)/i.test(input)) return input;
+  return rewriteCardMarkdownUrls(
+    input,
+    unwrapSidebarWebUrlAppLink,
+    (canonicalUrl, start, end, inTable) => {
+      const unwrapped = unwrapSidebarWebUrlAppLink(canonicalUrl);
+      if (!unwrapped) return undefined;
+      return { start, end, replacement: inTable ? unwrapped.replace(/\|/g, '\\|') : unwrapped };
+    },
+  );
+}
+

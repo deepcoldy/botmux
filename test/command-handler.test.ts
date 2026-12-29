@@ -112,6 +112,7 @@ vi.mock('../src/core/daemon-ipc-auth.js', async (importOriginal) => {
 
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: vi.fn(() => ({})),
+  readGlobalConfigBestEffort: vi.fn(() => ({})),
   readRawGlobalSessionEnv: vi.fn(() => undefined),
   // The empty machine config has no raw secret names to redact. Keep title
   // admission's real isolation checks active instead of failing on a missing mock export.
@@ -15529,6 +15530,34 @@ describe('handleCommand', () => {
 
     expect(sendCodexAppBtw).toHaveBeenCalledTimes(1);
     expect(addReaction).not.toHaveBeenCalled();
+  });
+
+  it('warns with actionable feedback when /btw receipt reaction is rejected with 231001 without blocking side-question dispatch', async () => {
+    const { sendCodexAppBtw } = await import('../src/core/worker-pool.js');
+    const { logger } = await import('../src/utils/logger.js');
+    const { LarkInvalidReactionError } = await import('../src/im/lark/lark-errors.js');
+    const previousGetBot = vi.mocked(getBot).getMockImplementation()!;
+    vi.mocked(getBot).mockImplementation(((id?: string) => {
+      const bot = previousGetBot(id as any) as any;
+      return { ...bot, config: { ...bot.config, receivedReactionEmoji: 'THUMBSDOWN' } };
+    }) as any);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(previousGetBot); });
+    vi.mocked(logger.warn).mockClear();
+    vi.mocked(addReaction).mockRejectedValueOnce(new LarkInvalidReactionError('THUMBSDOWN', { httpStatus: 400 }));
+
+    const ds = makeLegacyLarkSession({ session: makeSession({ cliId: 'codex-app', cliSessionId: 'native-parent' }) });
+    const deps = { ...makeDeps(ds), admitTaskPrompt: vi.fn(async () => true) };
+    const message = makeLarkMessage('/btw Check the logs', { chatId: CHAT_ID, messageId: 'om_side_bad_emoji' });
+
+    await handleCommand('/btw', ROOT_ID, message, deps, LARK_APP_ID);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(sendCodexAppBtw).toHaveBeenCalledTimes(1);
+    expect(addReaction).toHaveBeenCalledWith(LARK_APP_ID, 'om_side_bad_emoji', 'THUMBSDOWN');
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('231001'));
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('receivedReactionEmoji'));
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('THUMBSDOWN'));
   });
 
   it('rejects a /btw post that includes an embedded image', async () => {

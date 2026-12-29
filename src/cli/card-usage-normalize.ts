@@ -1,3 +1,4 @@
+import { normalizeReplyCostSnapshot } from '../services/reply-turn-cost.js';
 /**
  * card-usage-normalize.ts — `botmux send` 从 daemon IPC `/api/sessions/:id/usage`
  * 读回的用量快照的白名单式规范化。
@@ -141,6 +142,7 @@ export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | 
   }
   const extensionSegments = normalizeExtensionSegments(raw.extensionSegments);
   const credits = nonNegativeFinite(raw.credits) && raw.credits > 0 ? raw.credits : undefined;
+  const replyCost = normalizeReplyCostSnapshot(raw.replyCost);
   const cost = normalizeCardCost(raw.cost);
   return {
     context,
@@ -148,6 +150,7 @@ export function normalizeCardUsageSnapshot(value: unknown): CardUsageSnapshot | 
     ...(quota ? { quota } : {}),
     ...(credits !== undefined ? { credits } : {}),
     ...(cost ? { cost } : {}),
+    ...(replyCost ? { replyCost } : {}),
     ...(extensionSegments ? { extensionSegments } : {}),
     ...identity,
   };

@@ -239,6 +239,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.superAgentMaxInline',
       'botDefaults.superAgentMaxHandbacks',
       'botDefaults.superAgentStickyMs',
+      'botDefaults.superAgentRouterPromptMode',
       'botDefaults.superAgentRouterPrompt',
     ],
   },
@@ -341,8 +342,19 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.p2pOpen', 'botDefaults.allowArbitraryMention', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.workflowAutoApproveHumanGates',
       'botDefaults.autoApprovePermissionRequests', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
-      'botDefaults.grantRequestToOwnerDm', 'botDefaults.trustSameOwnerBots', 'botDefaults.grantDelegateBots',
+      'botDefaults.grantRequestToOwnerDm', 'botDefaults.p2pDeniedReply', 'botDefaults.trustSameOwnerBots', 'botDefaults.grantDelegateBots',
       'botDefaults.grantDurationDefault', 'botDefaults.quotaDefault',
+    ],
+  },
+  {
+    id: 'group-chat-policy',
+    tab: 'security',
+    titleKey: 'botDefaults.sectionGroupChatPolicy',
+    fieldKeys: [
+      'botDefaults.groupChatPolicyHumans',
+      'botDefaults.groupChatPolicyBots',
+      'botDefaults.groupChatPolicyBotRounds',
+      'botDefaults.groupChatPolicyMaxRounds',
     ],
   },
   { id: 'blocked-users', tab: 'security', titleKey: 'blocked.sectionTitle' },
@@ -360,11 +372,13 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.replyCardMermaidTitle', 'botDefaults.mermaidCount', 'botDefaults.mermaidSeconds', 'botDefaults.mermaidHours', 'botDefaults.mermaidWidth',
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.sessionHistoryLink', 'botDefaults.footerTiming', 'botDefaults.replyFooterCompact',
-      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
+      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.silentTurnReceipt', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
-      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterContextSharing', 'botDefaults.replyFooterVoice',
+      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterCost',
+      'botDefaults.turnCostMode', 'botDefaults.turnCurrency', 'botDefaults.turnSession',
+      'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterContextSharing', 'botDefaults.replyFooterVoice',
       'botDefaults.streamingButton.output', 'botDefaults.streamingButton.terminal',
       'botDefaults.streamingButton.writeLink', 'botDefaults.streamingButton.compact',
       'botDefaults.streamingButton.stop', 'botDefaults.streamingButton.close',
@@ -864,6 +878,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   showUsageQuota?: boolean;
   costDisplay?: 'off' | 'usd' | 'cny';
   /** Daemon advertises card cost display for this bot's CLI (absent on old daemons / unsupported CLIs). */
+  replyFooterCost?: import('../../services/reply-turn-cost.js').ReplyFooterCost;
+  replyFooterCostSupported?: boolean;
   costDisplaySupported?: boolean;
   usageQuotaSupported?: boolean;
   replyFooterEnabled?: boolean;
@@ -894,6 +910,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   receivedReactionEmoji?: string | null;
   doneReactionEmoji?: string | null;
   suppressResumeSuccessNotice?: boolean;
+  /** Effective default-on receipt switch; false means explicitly suppressed. */
+  silentTurnReceipt?: boolean;
   hideClosedCardWorkingDir?: boolean;
   hideClosedCardResumeCommand?: boolean;
   cardVisibilityWritePending?: boolean;
@@ -924,6 +942,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   botLoopBreaker?: { enabled?: boolean; limit?: number } | null;
   /** Resolved inherited value (global config + env + built-in default). */
   botLoopBreakerDefault?: { enabled: boolean; limit: number };
+  /** Per-bot default group free-talk & unattended bot-to-bot round policy. */
+  groupChatPolicy?: import('../../core/group-chat-policy.js').GroupChatPolicyConfig | null;
   /** Bot-level master switch for the native CoT (thinking process) message.
    *  Default ON — only an explicit false means disabled. */
   cotEnabled?: boolean;
@@ -1061,6 +1081,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   workflowAutoApproveHumanGates?: boolean;
   autoApprovePermissionRequests?: boolean;
   grantRequestToOwnerDm?: boolean;
+  p2pDeniedReply?: string | null;
   trustSameOwnerBots?: boolean;
   grantDelegateBots?: string[];
   grantDefaultDurationMs?: number | null;
@@ -1180,12 +1201,13 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['approval-compat', bot.autoAvoidApproval === false],
     ['grant', bot.allowArbitraryMention || bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
       || bot.autoApprovePermissionRequests || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
-      || bot.grantRequestToOwnerDm || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
+      || bot.grantRequestToOwnerDm || bot.p2pDeniedReply || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
       || bot.grantDefaultDurationMs != null || bot.messageQuotaDefaultLimit != null],
+    ['group-chat-policy', bot.groupChatPolicy != null],
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.silentTurnReceipt === false || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates === false || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')
@@ -1193,7 +1215,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.replyCardShowTools === false || bot.replyCardNativeCot || bot.replyCardMermaid
       || mermaidLimitKeys.some(key => bot[key] !== undefined && bot[key] !== mermaidLimits[key].initial)
       || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])
-      || Boolean(bot.replyFooterTemplate)],
+      || bot.replyFooterCost?.enabled === true || Boolean(bot.replyFooterTemplate)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes
       || bot.longTaskReminder.intervalMinutes !== DEFAULT_LONG_TASK_REMINDER.intervalMinutes)],

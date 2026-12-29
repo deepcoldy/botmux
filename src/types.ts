@@ -292,13 +292,35 @@ export interface SubstituteOwnerTurnPolicy {
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
    * default, legacy undefined may inherit the steward signature. */
   ownerSendSignature?: string;
+  /** Rendering is fixed at admission. Old turns retain the legacy payload. */
+  replyFormat?: import('./core/personal-substitute-config.js').PersonalSubstituteReplyFormat;
   /** Exact owner-answer channel selected at admission. Old turns without this
    * field remain on the legacy plugin channel and cannot change mid-turn. */
-  transport?: import('./core/personal-substitute-config.js').PersonalSubstituteTransport;
-  /** Authenticated owner identity frozen for a platform credential grant. */
+  transport?: import('./core/personal-substitute-config.js').PersonalSubstituteOwnerTransport;
+  /** Authenticated owner identity frozen for a platform/private-Bot credential. */
   personalOwner?: { openId?: string; unionId?: string };
+  /** Native P2P only: absent disables the receipt; present is the frozen emoji. */
+  privateBotReactionEmoji?: string;
   /** Provider/open chat aliases persisted for owner-echo evidence. */
-  personalBridge?: { providerChatId: string; openChatId?: string };
+  personalBridge?: {
+    providerChatId: string;
+    openChatId?: string;
+    /** Frozen at admission. Never reinterpret a delayed DM as a group reply. */
+    source?: {
+      chatType: 'group' | 'p2p'; messageId: string; rootMessageId?: string; ownerSelfChat?: true; internal?: true;
+      chatId?: string;
+      chatMode?: 'group' | 'topic' | 'direct';
+      parentMessageId?: string;
+      threadId?: string;
+      senderOpenId?: string;
+      p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
+      replyTarget?: FrozenSessionReplyTarget;
+      /** Only directly authored, authenticated questions with a configured prefix. */
+      prefixedRequest?: true;
+      /** Exact bridge that authenticated a status-eligible original question. */
+      reactionPluginId?: string;
+    };
+  };
 }
 
 /** Structured form of {@link Session.replyTargetsPrunedThrough}. */
@@ -998,6 +1020,10 @@ export interface Session {
   /** Failure cards / worker notices whose send hit a Feishu transport failure,
    * retried until delivered (bounded, pending ones only). */
   turnNotices?: import('./services/ordinary-recovery-notice.js').TurnNoticeRecord[];
+  /** Never-sent durable turn notices deferred when `turnNotices` is saturated
+   * with unsettled in-flight / pending-receipt rows. Drains automatically once
+   * any `turnNotices` slot settles to a terminal state (bounded independently). */
+  deferredTurnNotices?: import('./services/ordinary-recovery-notice.js').TurnNoticeRecord[];
   /**
    * Bounded, crash-recoverable proof that a durable-primary Inbox message
    * crossed the Remote Runner provider submission boundary. The turn id is the
@@ -1151,6 +1177,17 @@ export interface Session {
    *  button). Such a session is not resumed automatically when the topic gets a
    *  new message (core/topic-session-continuity.ts); cleared on reactivation. */
   userClosedAt?: string;
+  /** Human-confirmed switch to a new session in the same topic, with the handoff
+   *  the next session loads (core/session-rotate.ts). Cleared on reactivation. */
+  rotation?: {
+    id: string;
+    state: 'pending' | 'confirmed';
+    handoff: string;
+    requestedAt: number;
+    cardMessageId?: string;
+    confirmedBy?: string;
+    confirmedAt?: number;
+  };
   /** How this session relates to an earlier closed session of the same bot in
    *  the same topic (core/topic-session-continuity.ts). Absent for a first
    *  session. Shown in `botmux observe` so a lead can tell a continued
@@ -1291,6 +1328,8 @@ export interface Session {
   /** Host-persisted physical association version. Only explicit route/import
    * commits advance this, never a worker restart or ordinary new turn. */
   projectRouteRevision?: number;
+  /** One-shot CAS token for compensating a card claim that never reaches attach. */
+  projectImportClaimId?: string;
   projectImportSource?: 'relay' | 'bind' | 'adopt' | 'resume_import' | 'fork';
   /** Write-ahead recovery marker for an explicitly enabled project import.
    * Cleared only after durable outbox enqueue or a definite disabled policy. */
@@ -1392,6 +1431,14 @@ export interface Session {
    * restart). Local-terminal-created tasks carry turnId null and pin nothing.
    */
   cronTaskReplyAnchors?: Record<string, { turnId: string | null; createdAtMs: number }>;
+  /**
+   * Originating IM turns currently yielded on an Antigravity one-shot
+   * `schedule(DurationSeconds)` timer (`outputDisposition: 'scheduled_wait'`).
+   * Persisted so a daemon restart keeps the exact origin `(turnId, dispatchAttempt)`
+   * binding when the anchored `scheduled-*` wakeup, explicit final, or
+   * cancellation arrives in a later generation. Bounded to 64 entries.
+   */
+  scheduledWaitTurns?: Record<string, { dispatchAttempt?: number; updatedAtMs: number }>;
   /**
    * Durable receiver acknowledgement keyed by the exact inbound Lark
    * message_id. A receipt is written only after the worker has committed that
@@ -1554,6 +1601,16 @@ export interface Session {
    *  A turn that re-sends that failed input reuses the card when it fails
    *  the same way (services/failed-turn-rewind.ts). */
   lastFailureCard?: { turnId: string; messageId: string };
+  /** Bounded FIFO of turnIds whose legacy failure card was durably delivered
+   *  (max 64). Survives single-slot `lastFailureCard` overwrites and daemon
+   *  restarts so cross-process replay of an earlier interrupted turn does not
+   *  re-send its reminder. */
+  deliveredFailureCardTurnIds?: string[];
+  /** Bounded FIFO of turnIds whose legacy failure card had a commit-unknown
+   *  send whose Feishu UUID de-duplication window later closed (max 64).
+   *  Prevents subsequent replays or outbox compaction from starting a fresh
+   *  send that could post a duplicate card. */
+  uncertainFailureCardTurnIds?: string[];
   /** A failed input that was cut from the transcript and re-sent (alone or
    *  ahead of a newer input) as `turnId`. While that turn keeps failing
    *  without output, the chain's one card is updated in place with the count
@@ -2244,13 +2301,26 @@ export interface PersonalSubstituteTurnEvidence {
   bridge?: {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
+    prefixedRequest?: true;
+    selfMentionAfterPrefix?: string;
+    reactionPluginId?: string;
+    ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];
+    p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
+    threadId?: string;
+    parentMessageId?: string;
+    replyPlan?: import('./core/personal-substitute-reply-plan.js').PersonalReplyPlan;
+    forwarded?: boolean;
+    leadingMention?: boolean;
     chatName?: string;
     providerMessageId: string;
     openMessageId?: string;
+    rootMessageId?: string;
     providerChatId: string;
     openChatId?: string;
     /** Preferred routing alias, retained when openChatId is absent. */
     chatId?: string;
+    /** Daemon-polled user-token P2P, not a third-party bridge event. */
+    nativeP2p?: true;
   };
 }
 
@@ -2826,6 +2896,10 @@ export interface FrozenSessionReplyContext {
   /** Actual authenticated inbound requester; distinct from the quoted author. */
   requesterOpenId?: string;
   requesterIsBot?: boolean;
+  /** Feishu-stamped bot app_id when `requesterIsBot === true` (used for frozen delivery talk re-checks). */
+  requesterAppId?: string;
+  /** Feishu-stamped bot union_id when `requesterIsBot === true` (used for frozen delivery talk re-checks). */
+  requesterUnionId?: string;
   sourceMessageId?: string;
   quoteTargetId?: string;
   replyTargetSenderOpenId?: string;
@@ -2937,6 +3011,9 @@ export interface CliTurnPayload {
    *  payload so the durable activation journal and a later cold-fork `init`
    *  replay keep the original enqueue time instead of resetting to recovery. */
   enqueuedAt?: number;
+  /** Frozen serial-execution decision for durable native-P2P turns. Live
+   * promotion and cold-fork replay both preserve this exact admission choice. */
+  queueAfterActiveTurn?: true;
   /** Daemon-side provenance for a prompt built by buildFollowUpCliInput.
    *  Persisted with queued/replay records so a later cold fork can restore the
    *  once-per-process declarations without changing the live slim payload.
@@ -3809,6 +3886,10 @@ export type WorkerToDaemonBase =
      *  this supersession so an already-answered turn is not stuck on needs_you. */
     finalSendDelivered?: boolean;
   }
+  /** A one-shot wait was retired before any scheduled fire opened. Settles only
+   *  the exact originating IM attempt: remove its acknowledgement without DONE
+   *  and close its existing TurnResult as unavailable, never mint a new result. */
+  | { type: 'scheduled_wait_cancelled'; sessionId: string; turnId: string; dispatchAttempt?: number }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
@@ -4131,7 +4212,17 @@ export type WorkerToDaemonBase =
   | { type: 'thinking_update'; sessionId?: string; entries: CotEntry[]; turnId: string; dispatchAttempt?: number }
   /** A confirmed steer retired this exact timeline. Cosmetic only: this is
    * not a turn_terminal or a successful durable-delivery receipt. */
-  | { type: 'thinking_superseded'; sessionId: string; turnId: string; dispatchAttempt?: number }
+  | {
+      type: 'thinking_superseded';
+      sessionId: string;
+      turnId: string;
+      dispatchAttempt?: number;
+      /** Turn that replaced/steered this one when known from the structured queue. */
+      successorTurnId?: string;
+      successorDispatchAttempt?: number;
+      /** True when a local/terminal/scheduled turn replaced this IM turn. */
+      successorIsLocal?: true;
+    }
   /** Executor-observed Codex tier, bound to this worker + rollout generation.
    * `null` explicitly clears any previous generation's snapshot. */
   | { type: 'codex_service_tier'; snapshot: CodexServiceTierSnapshot | null }
@@ -4442,7 +4533,7 @@ export type WorkerToDaemonBase =
        *  RPC-hydration timeout path, which emits `completed` with no
        *  final_output after fs-lag and must NOT be read as silence or as a dead
        *  turn (that would mask a real, still-arriving answer). */
-      outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+      outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait';
       /** Wall-clock epoch ms at which the CLI turn actually reached its native
        *  terminal. Absent when the emitter cannot vouch for a real instant, in
        *  which case the recorder falls back to its own write time (which is NOT
@@ -4496,6 +4587,12 @@ export type WorkerToDaemonBase =
       /** Set on a structured-bridge turn (Codex/TraeX) whose final was already
        *  delivered under a proven superseded predecessor turn. */
       supersededFinalDelivered?: true;
+      /** Exact predecessor turn ID whose explicit final justified `supersededFinalDelivered`. */
+      supersededFinalSourceTurnId?: string;
+      /** Exact replacing turn ID when a superseded/rotated ambiguous turn was cut short by a known turn. */
+      supersededByTurnId?: string;
+      /** True when a local/terminal/scheduled turn cut short this ambiguous turn. */
+      supersededByLocal?: true;
     }
   | {
       /** Outcome of a message's {@link FailedTurnRewindDirective}, sent before

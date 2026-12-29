@@ -1,3 +1,4 @@
+import { P2P_DENIED_REPLY_MAX_CHARS } from '../../services/p2p-denied-reply.js';
 import { useOncallWrite } from './oncall-request.js';
 import { TraceViewer, TraceSettings, recordingConfigured, traceSettingsRemountKey } from './oncall-traces.js';
 import { OncallWorkbench, OncallSheet, type OncallReviewPanel, type OncallWorkbenchPage } from './oncall-workbench.js';
@@ -40,8 +41,10 @@ import {
 import {
   SUPERAGENT_GLOBAL_SCOPES,
   SUPERAGENT_LIMITS,
+  SUPERAGENT_ROUTER_PROMPT_MODES,
   SUPERAGENT_ROUTER_SESSION_MODES,
   type SuperAgentGlobalScope,
+  type SuperAgentRouterPromptMode,
   type SuperAgentRouterSessionMode,
 } from '../../core/superagent/model.js';
 import { DEFAULT_OWNER_REMINDER_QUIET_HOURS, normalizeOwnerReminderQuietHours } from '../../core/session-owner-reminder-quiet-hours.js';
@@ -50,6 +53,7 @@ import { normalizePassthroughCommand, parseCustomPassthroughInput } from '../../
 import type { OncallGroupBusinessTarget } from '../../services/oncall-group-client.js';
 import type { OncallCustomFormMode, OncallFormDisplay, OncallForwardMode, OncallGroupPolicy, OncallRouteOverrides } from '../../services/oncall-group-policy.js';
 import { FeishuMentionAgentRow } from './entry-agent-field.js';
+import { GroupChatPolicyBotSection } from './group-chat-policy-bot-section.js';
 import { EntryAgentStats } from './entry-agent-stats.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
@@ -172,6 +176,7 @@ import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.
 import { CardBehaviorExample } from './card-behavior-example.js';
 import { ReactionEmojiField } from './reaction-emoji-field.js';
 import { REACTION_EMOJI_KEYS, readReactionEmoji } from '../../core/reaction-emoji.js';
+import { ReplyCostSettings } from './reply-cost-settings.js';
 import { useT } from './react-hooks.js';
 import { MermaidSettingsGroup } from './mermaid-settings.js';
 import { mermaidPatch, type MermaidSettings } from '../../services/reply-mermaid-settings.js';
@@ -2650,6 +2655,9 @@ export function BotDefaultsCard(props: {
               <section className="bd-tile" id={botDefaultsSectionDomId('approval-compat')}><AutoAvoidApprovalSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('grant')}><GrantSection bot={bot} patchBot={patchBot} /><GlobalGrantsEditor larkAppId={bot.larkAppId} tr={tr} /></section>
+            {providerOf(bot) === 'lark' && !bot.apiOnly ? (
+              <section className="bd-tile" id={botDefaultsSectionDomId('group-chat-policy')}><GroupChatPolicyBotSection bot={bot} patchBot={patchBot} /></section>
+            ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('blocked-users')}><BlockedUsersEditor larkAppId={bot.larkAppId} tr={tr}
               onConfiguredChange={blockedUsersConfigured => patchBot(providerBotKey(bot), { blockedUsersConfigured })} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('slash-commands')}><SlashCommandPermissionsSection {...sectionProps.slashCommands} bot={bot} patchBot={patchBot} /></section>
@@ -11018,7 +11026,7 @@ export function CardBehaviorSection(props: {
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [footerTemplateDraft, setFooterTemplateDraft] = useState(() => bot.replyFooterTemplate ?? '');
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterCost, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
   // Sync the template draft only when the *saved* template changes. Keeping it
   // out of the boolean refresh effect preserves an unsaved draft when another
   // footer toggle is saved and the row is refreshed.
@@ -11054,6 +11062,7 @@ export function CardBehaviorSection(props: {
     ...(pendingReactionEmojis?.bot === bot ? pendingReactionEmojis.patch : {}),
   };
   const [quietResumeNotice, setQuietResumeNotice] = useState(bot.suppressResumeSuccessNotice === true);
+  const [silentReceipt, setSilentReceipt] = useState(bot.silentTurnReceipt !== false);
   const [localHideClosedDir, setHideClosedDir] = useState(bot.hideClosedCardWorkingDir === true);
   const [localHideClosedCommand, setHideClosedCommand] = useState(bot.hideClosedCardResumeCommand === true);
   const hideClosedDir = props.saveCardVisibility ? visibilityValues.hideClosedCardWorkingDir : localHideClosedDir;
@@ -11098,6 +11107,7 @@ export function CardBehaviorSection(props: {
     setPinStreamingCard(bot.pinStreamingCard === true);
     setSilentReactions(bot.silentTurnReactions === true);
     setQuietResumeNotice(bot.suppressResumeSuccessNotice === true);
+    setSilentReceipt(bot.silentTurnReceipt !== false);
     setWritableLink(bot.writableTerminalLinkInCard === true);
     setGoalStatusCard(bot.goalStatusCard === true);
     setFollowUpReply(bot.followUpReply === true);
@@ -11112,7 +11122,7 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
@@ -11357,6 +11367,20 @@ export function CardBehaviorSection(props: {
             }}
           />
           <ToggleRow
+            checked={silentReceipt}
+            disabled={busy !== null}
+            supported={supports('silentTurnReceipt')}
+            dataAction="toggle-silent-turn-receipt"
+            title={tr('botDefaults.silentTurnReceipt')}
+            description={tr('botDefaults.silentTurnReceiptDescription')}
+            help={tr('botDefaults.silentTurnReceiptHelp')}
+            onChange={checked => {
+              const previous = silentReceipt;
+              setSilentReceipt(checked);
+              void savePatch({ silentTurnReceipt: checked }, 'silent-turn-receipt', () => setSilentReceipt(previous));
+            }}
+          />
+          <ToggleRow
             checked={goalStatusCard}
             disabled={busy !== null}
             supported={supports('goalStatusCard')} dataAction="toggle-goal-status-card"
@@ -11575,6 +11599,19 @@ export function CardBehaviorSection(props: {
                 const previous = showTiming; setShowTiming(checked);
                 void savePatch({ showReplyTiming: checked }, 'showReplyTiming', () => setShowTiming(previous));
               }} />
+            {!props.supportedFields && bot.replyFooterCostSupported === true && (
+              <ReplyCostSettings key={bot.larkAppId} value={footerPrefs.replyFooterCost} disabled={busy !== null}
+                visible={footerPrefs.replyFooterEnabled !== false && footerPrefs.replyFooterUsage !== false}
+                onChange={next => {
+                  const previous = footerPrefs;
+                  setFooterPrefs({ ...footerPrefs, replyFooterCost: next });
+                  void savePatch({ replyFooterCost: next }, 'replyFooterCost', () => setFooterPrefs(previous));
+                }}
+                savePrice={ui.authed ? async edit => {
+                  const result = await sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/model-price`, edit);
+                  return result.ok && result.body?.ok === true;
+                } : undefined} />
+            )}
             {supports('replyFooterTemplate') && (
               <div className="bd-field" style={{ marginTop: 8 }}>
                 <FieldTitle help={tr('botDefaults.replyFooterTemplateHelp')}>{tr('botDefaults.replyFooterTemplate')}</FieldTitle>
@@ -13366,6 +13403,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
   const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
   const savedRouterPrompt = current?.routerPrompt ?? '';
+  const savedRouterPromptMode: SuperAgentRouterPromptMode = current?.routerPromptMode ?? 'append';
 
   const [routerSessionMode, setRouterSessionMode] = useState<SuperAgentRouterSessionMode>(savedRouterMode);
   const [routerHomeChatId, setRouterHomeChatId] = useState(savedRouterHomeChat);
@@ -13380,6 +13418,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
   const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
   const [routerPrompt, setRouterPrompt] = useState(savedRouterPrompt);
+  const [routerPromptMode, setRouterPromptMode] = useState<SuperAgentRouterPromptMode>(savedRouterPromptMode);
   const [chats, setChats] = useState<GroupChat[] | null>(null);
   const chatsGateRef = useRef(createOncePerKeyGate());
   const [busy, setBusy] = useState(false);
@@ -13405,11 +13444,12 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setMaxHandbacks(savedMaxHandbacks);
     setStickyWindowMs(savedStickyMs);
     setRouterPrompt(savedRouterPrompt);
+    setRouterPromptMode(savedRouterPromptMode);
     setFormStatus(null);
   }, [
     appId, savedRouterMode, savedRouterHomeChat, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
     savedGlobalChatsKey, savedExcludedChatsKey, savedFinalOnlyOriginChatsKey, savedInlineTickets, savedMaxHandbacks,
-    savedStickyMs, savedRouterPrompt,
+    savedStickyMs, savedRouterPrompt, savedRouterPromptMode,
   ]);
 
   useEffect(() => {
@@ -13441,6 +13481,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
       ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
       ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
       ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
+      routerPromptMode,
       maxInlineTickets: Number(maxInlineTickets) || SUPERAGENT_LIMITS.defaultInlineTickets,
       maxHandbacksPerMessage: Number(maxHandbacks) || SUPERAGENT_LIMITS.defaultHandbacksPerMessage,
       stickySingleActiveWindowMs: Math.max(0, Number(stickyWindowMs) || 0),
@@ -13645,6 +13686,25 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
               <FieldTitle>{tr('botDefaults.superAgentStickyMs')}</FieldTitle>
               <input type="number" min={0} max={86400000} disabled={busy} value={stickyWindowMs} onChange={e => setStickyWindowMs(e.currentTarget.value)} />
             </label>
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentRouterPromptModeHelp')}>{tr('botDefaults.superAgentRouterPromptMode')}</FieldTitle>
+            <div className="bd-tr-tier-group" role="radiogroup" aria-label={tr('botDefaults.superAgentRouterPromptMode')}>
+              {SUPERAGENT_ROUTER_PROMPT_MODES.map(modeOpt => (
+                <button
+                  key={modeOpt}
+                  type="button"
+                  role="radio"
+                  aria-checked={routerPromptMode === modeOpt}
+                  className={`bd-tr-tier-btn${routerPromptMode === modeOpt ? ' is-active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setRouterPromptMode(modeOpt)}
+                >
+                  {modeOpt === 'append' ? tr('botDefaults.superAgentRouterPromptModeAppend') : tr('botDefaults.superAgentRouterPromptModeReplace')}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="bd-field">
@@ -17088,6 +17148,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const tr = useT();
   const [autoCard, setAutoCard] = useState(props.bot.autoGrantRequestCards !== false);
   const [ownerDm, setOwnerDm] = useState(props.bot.grantRequestToOwnerDm === true);
+  const [deniedReplyInput, setDeniedReplyInput] = useState(props.bot.p2pDeniedReply ?? '');
   const [restrict, setRestrict] = useState(props.bot.restrictGrantCommands === true);
   const [p2pOpen, setP2pOpen] = useState(props.bot.p2pOpen === true);
   const [talkerSchedules, setTalkerSchedules] = useState(props.bot.scheduleCreateByTalkers === true);
@@ -17113,6 +17174,10 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   useEffect(() => {
     setOwnerDm(props.bot.grantRequestToOwnerDm === true);
   }, [props.bot.grantRequestToOwnerDm]);
+
+  useEffect(() => {
+    setDeniedReplyInput(props.bot.p2pDeniedReply ?? '');
+  }, [props.bot.p2pDeniedReply]);
 
   useEffect(() => {
     setRestrict(props.bot.restrictGrantCommands === true);
@@ -17160,6 +17225,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     patch: {
       autoGrantRequestCards?: boolean;
       grantRequestToOwnerDm?: boolean;
+      p2pDeniedReply?: string | null;
       restrictGrantCommands?: boolean;
       p2pOpen?: boolean;
       allowArbitraryMention?: boolean;
@@ -17203,10 +17269,13 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         if ('messageQuotaDefaultLimit' in patch) {
           setQuotaInput(nextQuota === null ? '' : String(nextQuota));
         }
+        const nextDeniedReply = typeof body.p2pDeniedReply === 'string' ? body.p2pDeniedReply : null;
+        if ('p2pDeniedReply' in patch) setDeniedReplyInput(nextDeniedReply ?? '');
         if ('grantDelegateBots' in patch) setDelegateBotsInput(nextDelegateBots.join(', '));
         props.patchBot(props.bot.larkAppId, {
           autoGrantRequestCards: body.autoGrantRequestCards !== false,
           grantRequestToOwnerDm: body.grantRequestToOwnerDm === true,
+          p2pDeniedReply: nextDeniedReply,
           restrictGrantCommands: body.restrictGrantCommands === true,
           p2pOpen: body.p2pOpen === true,
           allowArbitraryMention: body.allowArbitraryMention === true,
@@ -17272,6 +17341,17 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     }
     const previousInput = delegateBots.join(', ');
     void savePatch({ grantDelegateBots: parsed }, 'delegateBots', () => setDelegateBotsInput(previousInput));
+  }
+
+  function saveDeniedReply(): void {
+    const saved = props.bot.p2pDeniedReply ?? '';
+    const next = deniedReplyInput.trim();
+    setStatus(null);
+    if (next === saved) {
+      setDeniedReplyInput(saved);
+      return;
+    }
+    void savePatch({ p2pDeniedReply: next || null }, 'p2pDeniedReply', () => setDeniedReplyInput(saved));
   }
 
   const durationOptions: DropdownFieldOption<string>[] = [
@@ -17431,6 +17511,30 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           saveQuota();
         }}
       >
+        <div className="bd-row bd-grant-denied-reply">
+          <label>
+            <FieldTitle help={tr('botDefaults.p2pDeniedReplyHelp')}>{tr('botDefaults.p2pDeniedReply')}</FieldTitle>
+            <input
+              type="text"
+              data-input="p2pDeniedReply"
+              maxLength={P2P_DENIED_REPLY_MAX_CHARS}
+              placeholder={tr('botDefaults.p2pDeniedReplyPlaceholder')}
+              value={deniedReplyInput}
+              disabled={busy !== null}
+              aria-label={tr('botDefaults.p2pDeniedReply')}
+              onChange={event => {
+                setDeniedReplyInput(event.currentTarget.value);
+                setStatus(null);
+              }}
+              onBlur={saveDeniedReply}
+              onKeyDown={event => {
+                if (event.key !== 'Enter') return;
+                event.preventDefault();
+                event.currentTarget.blur();
+              }}
+            />
+          </label>
+        </div>
         <div className="bd-row bd-grant-delegate-bots">
           <label>
             <FieldTitle help={tr('botDefaults.grantDelegateBotsHelp')}>{tr('botDefaults.grantDelegateBots')}</FieldTitle>

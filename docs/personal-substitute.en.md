@@ -4,7 +4,15 @@ Personal substitute makes owner-identity replies a machine-wide capability: **at
 
 ## Setup
 
-Open Dashboard **Global Settings → Personal substitute**, select the target Bot, and check that an `im-user-bridge` is ready, authenticated and allowed to send. The status is visible before enabling; an unavailable bridge does not prevent saving a disabled draft.
+Open **Global Settings → Personal substitute** in the Dashboard. Choose a target Bot, an outbound channel and an inbound source, then configure the triggers. The default plugin route needs one authenticated, ready `imUserBridge` with both `send` and `inbound`. You can save a disabled draft while setting up the bridge.
+
+### Receive through a plugin and reply through the platform
+
+1. Enable one authenticated plugin with `inbound` for the target Bot. Add the group and person-to-person chat IDs to both allowlists.
+2. Set `transport` to `platform`, bind the owner and check the platform's `send_as_user` authorization. Set `inboundTransport` to `plugin` and enable the desired scenes. The plugin receives substitute messages even in groups that include the Bot. Direct Bot mentions and Bot DMs keep their ordinary routes.
+3. The `auto` option checks group and DM support separately. The official platform reader is still unavailable, so this mode requires exactly one ready inbound plugin. Select `plugin` to pin the reader again. An explicit `platform` inbound setting pauses substitute intake.
+
+Following the outbound channel removes `inboundTransport` and restores legacy behavior. Platform sends use Bot WebSocket intake in groups the Bot has joined. Plugin sends require the same bridge to receive and send. Changing the reader preserves the outbound channel. A failed platform grant or send stops delivery.
 
 Equivalent `~/.botmux/config.json` example:
 
@@ -22,6 +30,7 @@ Equivalent `~/.botmux/config.json` example:
     "dmRequirePrefix": false,
     "ownerPresencePauseMinutes": 30,
     "readOnlyTools": true,
+    "tieredAccessEnabled": false,
     "customPrompt": "Be concise. State uncertainty and never make commitments for the owner."
   }
 }
@@ -39,19 +48,119 @@ The global card and affected Bot page show a migration notice when legacy `reply
 
 Cleanup or online reload failures identify the affected Bots and can be retried. Global exclusion remains active after a partial failure. Migration does not silently switch an already-active global target.
 
+## Separate owner and guest access
+
+`personalSubstitute.tieredAccessEnabled` defaults to `false`. Omitting it preserves existing sessions and the `readOnlyTools` preference, except that `all_internal_human` DMs always enforce separate owner and guest access. Enable **Separate owner and guest access** in AI Twin to let colleagues run ordinary queries and ask you to approve sensitive actions.
+
+1. Choose a standalone local CLI, an explicit model and a trusted working directory. Bind exactly one human owner with an `openId` issued by the selected Bot's app. Display names, forwarded messages, quotes and message text cannot prove identity.
+2. For `transport: "platform"`, supply the same owner's `unionId`. With no inbound override, only groups are supported. The transport requires a bound platform that supports sending as the owner and valid authorization from that owner. The Dashboard checks readiness when saving. Tiered delivery checks identity and authorization again before sending and stops if verification fails.
+3. Open **View guest access by agent** and review the selected CLI's limits. The Dashboard asks for confirmation when enabling tiered access, switching the active Bot under this policy or restoring broader tool access. Cancel to discard the save. Turning off tiered access restores your previous read-only preference.
+
+In a verified internal chat, the bound owner uses a separate owner session. Each question from another verified user starts a fresh guest session. The guard permits recognized ordinary reads and pauses sensitive reads, writes and unclear actions that reach it. After replying with shareable findings, Botmux sends one private approval card to the owner for all pending actions. Questions starting with `/discuss` allow discussion and ordinary reads only, without approval requests.
+
+Use the card to approve once, reject or cancel. In a group you can also reply in the original topic with `/ok <task ID>`, `/reject <task ID>` or `/cancel <task ID>`. Omit the ID only when exactly one pending task matches. A requester may only cancel their own request in the original topic. Pending requests expire after 15 minutes by default. Approval starts a separate session that checks the tool, target, parameters and workspace for each operation. Each grant is single-use. A wider scope requires fresh approval. Other users and later questions inherit no grants. If execution is interrupted or times out with an uncertain outcome, check the result manually. Botmux does not retry the operation.
+
+### Tool coverage and risks
+
+| Entry | Checks before execution |
+| --- | --- |
+| Codex App | Native approval requests and PreToolUse callbacks delivered locally |
+| Codex CLI, Claude Code | Native PreToolUse with the CLI's sandbox or permissions |
+| Antigravity, some plugin or ACP entries | Partial coverage. An agy user hook can fail open |
+| Linbo and other prompt-only entries | The model reports actions for core approval. No hard pre-execution block |
+| Entries without independent sessions | Activation or launch fails without falling back to the owner's terminal |
+
+**Remote tools that skip callbacks may write before approval, even with the sentinel enabled.** For strict read-only access, keep the [existing read-only mode](./substitute-owner-read-only.en.md). Most native guest processes retain the host `HOME` so trusted business CLIs can use existing logins. Botmux filters inherited variables, blocks direct requests for credential and session directories, and does not switch accounts on permission errors. Linbo uses temporary `HOME` and XDG directories, so logins stored only in the host home are unavailable. Use accounts with appropriate permissions and directories suitable for guests. Without a configured working directory each Bot gets a separate directory under `~/.botmux-workspaces/`.
+
+### Optional daemon environment variables
+
+| Variable | Default and use |
+| --- | --- |
+| `BOTMUX_GUEST_SENTINEL_MODULE` | Off when unset. Absolute path to the [optional sentinel](../plugins/guest-sentinel/README.md) module `sentinel.mjs`. Its `guard` export can only tighten core decisions |
+| `BOTMUX_GUEST_TOOLS_MODULE` | No extra connector by default. Absolute path to a trusted module exporting `createGuestTools`. Native queries work without it |
+| `BOTMUX_GUEST_PUBLIC_WORKSPACE` | No published snapshot by default. Absolute path to a protected JSON file with `appId`, `chatIds` and a `files` map of public text keyed by `repo/relative-path` |
+| `BOTMUX_GUEST_AGY_PRINT_TIMEOUT_SECONDS` | agy print timeout in seconds. Default and maximum 360. Integers from 1 to 360 are valid. Other values use the default |
+
+Modules run with daemon privileges. Administrators should load them only from trusted directories. Files must belong to the current user or root, with no symlinks or group or world write access. Restart the daemon after replacing modules or snapshots and resubmit affected requests.
+
 ## Scenes and chat scope
 
 - `enableGroup`: regular and topic groups; default `true`.
-- `enableDm`: direct messages; default `false`. When off, the Bot keeps its existing DM behavior. Personal DM turns require this explicit opt-in.
-- `chatScope`: `all` (default), `allowlist`, or `blocklist`.
+- `enableDm` controls person-to-person DMs and defaults to `true`. It requires an available DM reader. The Bot handles its own DMs separately.
+- `chatScope` accepts `all` (default), `allowlist`, or `blocklist`. The config reader also accepts `whitelist` as an alias for `allowlist`.
+- Omit `dmScope` or choose `inherit` to follow the group scope. The config reader also accepts `follow_chat_scope`. Choose `allowlist` for a separate DM restriction.
+- With `owner_self_only`, enabling DMs requires a self-chat ID in `chats`. The plugin must verify that the signed-in owner, sender and peer match. Use a complete prefix in self-chat. Mentioning yourself is optional.
+- `all_internal_human` accepts verified self-chat and questions initiated by internal colleagues. It requires plugin intake, platform delivery and an explicit prefix. Outgoing messages to colleagues are ignored. Colleagues use the guest workflow even when tiered access is off for groups. Ordinary read-only queries can be answered directly. Sensitive reads and writes require approval through a card in the owner's Bot DM. A typed `/ok` in a DM cannot approve them.
 - `chats`: IDs used by `allowlist`.
 - `excludedChats`: hard deny-list. It always wins over the allowlist and cannot be overridden by `/substitute on`, a custom resume command, or duty mode.
 - `topicGroups`: include topic groups; default `true`.
 - `topicActiveSessionTrigger`: allow personal triggers in an active topic session; default `true`.
-- `replyMode`: `thread` (default) or `quote`.
+- `replyMode` accepts `thread` or `quote` and defaults to `quote`.
+- `dmReplyMode` independently selects `plain`, `quote`, or `thread` for DMs. Omit it to preserve existing behavior. Native threads keep their root. A quoted message alone does not establish a thread.
 - `disableControlCard`: suppress the existing substitute control card.
 
+## Native private-Bot DMs (optional)
+
+Native DM delivery is independent from the existing plugin/platform group transport and is off by default. Polling starts only when all of these conditions hold:
+
+- The global policy is enabled for this `targetBotAppId`, `enableDm !== false`, and `nativeP2pEnabled=true` is explicit.
+- Exactly one human owner has a valid `openId` issued by the target app. Multiple or incompletely identified owners fail closed.
+- That owner explicitly grants all on-demand scopes through **AI Twin → Direct-message rules → Authorize incrementally**: `im:chat:read`, `im:message.p2p_msg:get_as_user`, `im:message.send_as_user`, and `im:message.reactions:write_only`. The Dashboard shows each scope. This host-admin-only entry does not change the default `/login` scope bundle.
+
+The local daemon then calls Feishu OpenAPI directly with that owner's `user_access_token` on the private Bot. Neither a central platform nor a bridge plugin reads the DMs. Direct and hosted Bots share the same local token management. Tokens never enter polling state, logs, or Dashboard responses.
+
+```json
+{
+  "personalSubstitute": {
+    "enabled": true,
+    "targetBotAppId": "cli_target",
+    "targets": [{ "openId": "ou_owner" }],
+    "enableGroup": true,
+    "enableDm": true,
+    "nativeP2pEnabled": true,
+    "groupTriggerPrefixes": ["/group-ai"],
+    "dmTriggerPrefixes": ["/dm-ai"],
+    "groupRequirePrefix": true,
+    "dmRequirePrefix": false,
+    "nativeP2pReactionReceipts": true,
+    "nativeP2pReactionEmoji": "Get"
+  }
+}
+```
+
+Polling and delivery guarantees:
+
+- Discovery uses `GET /open-apis/im/v1/chats` with user identity, `types=p2p`, and active-time descending order. Incremental reads use `GET /open-apis/im/v1/messages` with `container_id_type=chat` and creation-time ascending order. Only rows explicitly marked `chat_mode=p2p` with verified internal/external metadata are accepted; groups never enter this path.
+- First activation persists the current watermark without replaying DM history. A newly discovered existing DM also starts at the current round. An ordinary daemon restart resumes the durable watermark. Disabling and later re-enabling native DM creates a fresh no-history generation. `nativeP2pEpoch` is server-managed and increases monotonically on activation, Bot changes, and owner changes; browsers cannot rewind it. A configuration read error stops polling without deleting cursors as if the feature were explicitly disabled. The `0600` state file contains only Bot, owner, chat, message IDs, and timestamps—not message bodies or tokens.
+- Messages receive a durable pending marker before daemon ingress. Native Session/FIFO/opening admission is recorded in `native_p2p_admissions` in the same SQLite transaction as the Session write. If admission committed but the cursor did not, recovery heals only the cursor instead of executing the prompt again. Native live-worker turns are serial: the frozen input first enters durable `queuedActivationTail` with its admission in the same transaction, then promotes to the worker. If the worker exits before IPC or its queue commit, or cleanup fails after admission, the cursor can settle from the durable admission while the existing FIFO owns recovery. Conclusive policy refusals settle normally as non-executions. Redelivery is allowed only when no admission is recorded; lookup failures fail closed.
+- Only `text` / `post` text turns execute today. Images, files, media, and messages containing those attachments settle explicitly as unsupported instead of creating an empty prompt. Attachments still pass through echo suppression, owner-presence, pause, and sender-policy observation, so an owner's attachment opens the same presence window as owner text. The same native-owned Bot WebSocket DM candidates yield the ordinary Bot route so one request cannot execute twice. When a prefix is required, a direct Bot DM without that personal prefix keeps its ordinary route.
+- Native direct-P2P keeps the legacy `replyMode`; `thread` maps to `plain` there. The newer `dmReplyMode` preference applies only to generic bridge DMs and cannot override the native choice. Initial admission and daemon revalidation share one reply planner.
+- Settled IDs deduplicate the second-precision overlap page and work with the existing `PersonalSubstituteMessageDedupLedger` across ingress paths. Active-overlap evidence is never capacity-evicted. Both message and discovery chains persist their continuation token, and a message page chain freezes its original `start_time`. More than two pages in one second or more than 200 chats therefore continue on later rounds instead of repeatedly restarting at the same page. If the provider rejects a continuation or returns an unusable continuation response, only that continuation is discarded and the query restarts from the existing watermark; settled IDs and pending markers are preserved.
+- Active periods use shorter intervals and quiet periods progressively lengthen them (1–15 seconds by default). HTTP 429, 5xx, and network failures use bounded exponential backoff with jitter (60-second default cap). Each serial round is capped at 2 discovery pages, 16 DMs, and 2 message pages per DM. Ordinary 4xx or ingress failures are isolated and backed off per chat instead of blocking healthy chats. Global rate limiting, revocation, configuration errors, and stop still abort the current round. Stop/disable aborts timers and in-flight requests.
+- Missing scopes stop before token resolution or OpenAPI access. Provider rejection or revocation stops provider polling until the local grant changes. There is no silent retry storm and no fallback to a Bot or another user identity.
+- Existing owner-presence pause, manual pause, read-only/tiered access, and isolated session lanes still apply. Owner-send echoes are suppressed before triggering; speech written personally by the owner still starts the configured presence window.
+- No Bot streaming, progress, or substitute control card is sent. With `nativeP2pReactionReceipts !== false`, processing adds `nativeP2pReactionEmoji` (default `Get`) as the owner and completion removes only that marker. Reaction failures are logged without blocking the answer. The final answer is a signed quote-block `post` reply sent as the owner, with durable echo evidence. Oversized posts use the existing text fallback instead of turning into an unsupported `reply.md` attachment on this native path.
+
+These browser captures use entirely fictional Bot, identity, and authorization data. They cover light/dark themes, desktop/narrow layouts, and ready/missing scope states:
+
+| Light | Dark |
+| --- | --- |
+| ![Native DM ready (light)](./images/personal-substitute-native-p2p-ready-light.png) | ![Native DM ready (dark)](./images/personal-substitute-native-p2p-ready-dark.png) |
+| ![Native DM authorization required (narrow, light)](./images/personal-substitute-native-p2p-unauthorized-light.png) | ![Native DM authorization required (narrow, dark)](./images/personal-substitute-native-p2p-unauthorized-dark.png) |
+
+## Reply format and progress reminders
+
+These options apply to verified internal requests matching `triggerPrefixes` when a plugin receives messages and the platform sends as the owner. The same options work with any configured prefix. Self-chat replies answer directly. Before delivery, Botmux removes redundant introductions and raw mention tags and applies the configured signature once.
+
+- Omit `replyFormat` or choose `legacy` for the existing format. The Dashboard lets you select rich text (`post`), a static card (`card`), or switch back. Cards show the conclusion first and collapse recognized detail sections. Narrow tables render natively and wide tables use labeled rows. Before sending, Botmux checks the 30,000-byte request limit, 200 elements and four native tables. It can fall back to rich text, then plain text. An uncertain send stops automatic retries.
+- Set `progressReminderSec` to an integer from 0 to 7200. The default is 0 (disabled); use a positive value to enable reminders. A running request with no substantive reply can receive one reminder in the original conversation or thread. Waiting for approval suppresses reminders. Eligible initial guest turns with reminders enabled have a 420-second deadline. A longer reminder interval does not extend that deadline.
+- With optional `react` support, the plugin adds `OnIt` on acceptance. Botmux removes it only by the reaction ID returned for this turn. Only confirmed final delivery earns `DONE`. Reminders, pending approvals, failures and cancellations leave the request unmarked as complete.
+
 ## Trigger rules
+
+With plugin intake and platform delivery, the bound owner can ask a prefixed question directly in an eligible internal group. Bot WebSocket routing yields to the plugin for these requests. Explicit Bot mentions keep their ordinary route. With all internal groups enabled, other users must mention the owner and supply a complete prefix. The [bridge policy](plugin-im-user-bridge.md) can further restrict intake.
+
+The platform sender records a claim for the original message and delivery phase before sending. Replays reuse confirmed receipts. Check the original conversation if a timeout, disconnect, server error or interrupted request leaves delivery uncertain. Botmux will neither resend automatically nor switch channels. Optional reactions remove only the current turn's acknowledged `OnIt` and mark `DONE` after confirmed final delivery.
 
 A group trigger requires both an explicit owner mention and a prefix by default:
 
@@ -63,10 +172,11 @@ The model receives `How should we answer this?` without `/ai`. A prefix must be 
 
 - `requireMention`: require an owner mention in groups; default `true`. Set false to allow prefix-only routing.
 - `triggerPrefixes`: default `['/ai', '!ai']`; Dashboard accepts comma- or whitespace-separated values. Built-in management commands, `/substitute`, and pause/resume commands are reserved. An explicitly saved empty array `[]` means **no trigger prefix is required**: `groupRequirePrefix` / `dmRequirePrefix` are then inactive (their preferences are retained and take effect again once prefixes are added), while the group `requireMention`, allow/block lists, sender filters, keywords, and owner-presence pause still apply. Omitting the field keeps the default prefixes.
+- `groupTriggerPrefixes` / `dmTriggerPrefixes`: independent group and DM overrides. An explicit `[]` relaxes only that scene. Legacy configurations without either split field fall back per scene to `triggerPrefixes`, preserving behavior.
 - `groupRequirePrefix`: require a prefix in groups; default `true`.
 - `dmRequirePrefix`: require a prefix in DMs; default `true`.
 - `keywords`: optional case-insensitive substring filter with the same semantics as legacy substitute keywords.
-- `ownerCommandChats` defaults to empty. For read-only platform replies with a single owner identified by app-scoped open ID, the owner can prefix any request with `!`, `！`, `!!` or `！！` (mixed widths and spaces between bangs are allowed) in listed groups without a self-mention or waiting for the presence timer. Manual pause, group scope and other senders’ existing rules still apply.
+- `ownerCommandChats` defaults to empty. For read-only or tiered platform replies with a single owner identified by app-scoped open ID, the owner can prefix any request with `!`, `！`, `!!` or `！！` (mixed widths and spaces between bangs are allowed) in listed groups without a self-mention or waiting for the presence timer. Manual pause, group scope and other senders’ existing rules still apply.
 - `trustedSenderOpenIds`: these senders may omit the prefix, but still need a mention when `requireMention=true`. This never bypasses authorization, read-only policy, deny-lists or external-chat boundaries.
 - `ignoredSenderOpenIds`: always ignore these senders.
 - `ignoreMentionsBetweenTargets`: suppress trigger loops between configured targets.
@@ -104,10 +214,11 @@ The effective precedence is: **deny-list/authorization/safety → manual pause �
 ## External chats
 
 - `allowExternal=false` (default): external chats, external contacts, and chats that cannot prove `external === false` stay silent.
-- `allowExternal=true`: explicitly permits external chats, but external/unknown evidence still forces the existing fail-closed read-only downgrade. Cross-chat Lark private-message, internal-document and contact-read tools are removed. Disabling the internal read-only preset does not unlock these tools externally.
+- `allowExternal=true` permits external chats with reduced read-only tools only when tiered access is off. With tiered access enabled, external or unverified chats cannot enter the tiered flow.
 
 ## Compatibility and live reload
 
 - While `personalSubstitute.enabled !== true`, legacy per-Bot `substituteMode.replyAsOwner` retains its previous behavior for installations that have not migrated.
 - With a valid active global target, that Bot uses the global policy. Other Bots lose only owner-identity delivery; Bot-identity substitute replies remain.
 - Existing global-config snapshots and BotRegistry hot reload apply changes without a restart. If a frozen owner turn no longer satisfies the global target, delivery fails closed rather than silently changing identity.
+- `nativeP2pEnabled`, split prefixes, and reaction settings are all optional. Omitting them starts no native polling and preserves existing `plugin` / `platform`, group, and legacy DM behavior. A native turn frozen for `private-bot` delivery never changes identity or destination when the group transport changes.

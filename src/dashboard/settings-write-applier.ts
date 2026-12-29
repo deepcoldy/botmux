@@ -10,6 +10,7 @@
  * funnelled through `deps`, so tests don't touch `~/.botmux`.
  */
 
+import { loosensGuestAccess } from '../core/guest-governance/capabilities.js';
 import type {
   DashboardGlobalConfig,
   GlobalConfig,
@@ -20,7 +21,9 @@ import type {
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title-mode.js';
-import { getLoadedConfigPath } from '../bot-registry.js';
+import { parseSidebarLinkDomains } from '../im/lark/lark-hosts.js';
+import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from '../core/host-overload-alert.js';
+import { getLoadedConfigPath, type SubstituteTarget } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
@@ -71,7 +74,10 @@ import { isAutoUpdateSupportedInstall } from '../utils/global-install.js';
 import { isValidTimeZone } from '../utils/timezone.js';
 import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../core/session-temp-config.js';
 import {
+  missingSelfChat,
   normalizePersonalSubstituteConfig,
+  nextPersonalSubstituteNativeP2pEpoch,
+  personalSubstituteNativeP2pOwner,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
 } from '../core/personal-substitute-config.js';
@@ -103,6 +109,7 @@ export interface ResolvedDashboardSettingsView {
   /** Default-OFF switch: local TCP peers auto-resolve as legacy owner. */
   trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  sidebarLinkDomains?: string[];
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
@@ -394,6 +401,7 @@ export type ApplySettingsWriteError =
   | 'invalid_publicReadOnly'
   | 'invalid_trustLocalPeer'
   | 'invalid_openTerminalInFeishu'
+  | 'invalid_sidebarLinkDomains'
   | 'invalid_taskProgressInCard'
   | 'invalid_taskProgressMinSteps'
   | 'invalid_enableLocalCliOpen'
@@ -414,6 +422,11 @@ export type ApplySettingsWriteError =
   | 'invalid_codexNotifier'
   | `personalSubstitute_${string}`
   | 'invalid_personalSubstitute'
+  | 'invalid_personalSubstitute_dmScope'
+  | 'invalid_personalSubstitute_dmReplyMode'
+  | 'invalid_personalSubstitute_progressReminderSec'
+  | 'invalid_personalSubstitute_replyFormat'
+  | 'personalSubstitute_self_chat_required'
   | 'invalid_codexNotifier_enabled'
   | 'invalid_codexNotifier_targetBotAppId'
   | 'invalid_codexNotifier_notifyWhen'
@@ -839,6 +852,13 @@ export async function applySettingsWrite(
     }
     patch.openTerminalInFeishu = obj.openTerminalInFeishu;
   }
+  if ('sidebarLinkDomains' in obj) {
+    const domains = parseSidebarLinkDomains(obj.sidebarLinkDomains);
+    if (!domains) {
+      return { ok: false, error: 'invalid_sidebarLinkDomains' };
+    }
+    patch.sidebarLinkDomains = domains.length > 0 ? domains : undefined;
+  }
   if ('taskProgressInCard' in obj) {
     if (typeof obj.taskProgressInCard !== 'boolean') {
       return { ok: false, error: 'invalid_taskProgressInCard' };
@@ -1034,14 +1054,13 @@ export async function applySettingsWrite(
     if ('enterLoadRatio' in incoming
       && incoming.enterLoadRatio !== null
       && incoming.enterLoadRatio !== undefined
-      && !(typeof incoming.enterLoadRatio === 'number' && Number.isFinite(incoming.enterLoadRatio) && incoming.enterLoadRatio > 0)) {
+      && !(typeof incoming.enterLoadRatio === 'number' && isValidEnterLoadRatio(incoming.enterLoadRatio))) {
       return { ok: false, error: 'invalid_hostOverloadAlert_enterLoadRatio' };
     }
     if ('enterMemUsedFrac' in incoming
       && incoming.enterMemUsedFrac !== null
       && incoming.enterMemUsedFrac !== undefined
-      && !(typeof incoming.enterMemUsedFrac === 'number' && Number.isFinite(incoming.enterMemUsedFrac)
-        && incoming.enterMemUsedFrac > 0 && incoming.enterMemUsedFrac <= 1)) {
+      && !(typeof incoming.enterMemUsedFrac === 'number' && isValidEnterMemUsedFrac(incoming.enterMemUsedFrac))) {
       return { ok: false, error: 'invalid_hostOverloadAlert_enterMemUsedFrac' };
     }
     if (!('enabled' in incoming) && !('targetBotAppId' in incoming)
@@ -1090,9 +1109,13 @@ export async function applySettingsWrite(
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return { ok: false, error: 'invalid_personalSubstitute' };
     }
-    const { revision, ...incoming } = raw as Record<string, unknown>;
+    const { revision, confirmAccessExpansion, ...incoming } = raw as Record<string, unknown>;
     // Deleting a window silently opens automatic replies all day. Require an explicit switch.
     if (incoming.activeHours === null) return { ok: false, error: 'invalid_personalSubstitute' };
+    // An explicit scope change is required to make DMs inherit a broader group policy.
+    if (incoming.dmScope === null) return { ok: false, error: 'invalid_personalSubstitute_dmScope' };
+    if (incoming.progressReminderSec === null) return { ok: false, error: 'invalid_personalSubstitute_progressReminderSec' };
+    if (incoming.replyFormat === null) return { ok: false, error: 'invalid_personalSubstitute_replyFormat' };
     // Preserve the legacy merge/default/delete rules, but reapply them to the
     // latest raw block in the write lock. Unknown keys from the REQUEST are
     // still dropped by strict normalization; unknown keys already on disk survive.
@@ -1104,11 +1127,39 @@ export async function applySettingsWrite(
         ...incoming,
         enabled: (incoming.enabled as boolean | undefined) ?? currentBlock.enabled ?? false,
       };
+      const nativeOwner = (value: unknown): string | undefined => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+        const block = value as Record<string, unknown>;
+        const targets = Array.isArray(block.targets)
+          ? block.targets.filter((target): target is SubstituteTarget => !!target && typeof target === 'object' && !Array.isArray(target))
+          : [];
+        return personalSubstituteNativeP2pOwner({ targets })?.openId;
+      };
+      const nativeAuthorityChanged = currentBlock.targetBotAppId !== merged.targetBotAppId
+        || nativeOwner(currentBlock) !== nativeOwner(merged);
+      // This is server-managed activation authority. Ignore a stale browser value,
+      // then increment only for an actual opt-in or Bot/owner transition.
+      if (currentBlock.nativeP2pEpoch !== undefined) merged.nativeP2pEpoch = currentBlock.nativeP2pEpoch;
+      else delete merged.nativeP2pEpoch;
+      const nativeActive = (block: Record<string, unknown>): boolean => block.enabled === true
+        && block.nativeP2pEnabled === true && block.enableDm !== false;
+      if (nativeActive(merged)
+          && (!nativeActive(currentBlock) || nativeAuthorityChanged)) {
+        merged.nativeP2pEpoch = nextPersonalSubstituteNativeP2pEpoch(currentBlock.nativeP2pEpoch);
+      }
       for (const [key, value] of Object.entries(incoming)) {
         if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
             || key === 'customPrompt') && value === '')) {
           delete merged[key];
         }
+      }
+      // A hidden preference cannot be edited through a stale full-form save.
+      if (merged.tieredAccessEnabled === true || (currentBlock.tieredAccessEnabled === true && !Object.hasOwn(incoming, 'readOnlyTools'))) {
+        if (currentBlock.readOnlyTools === undefined) delete merged.readOnlyTools;
+        else merged.readOnlyTools = currentBlock.readOnlyTools;
+      }
+      if (loosensGuestAccess(currentBlock, merged) && confirmAccessExpansion !== true) {
+        throw new Error('personalSubstitute_confirm_access_expansion');
       }
       if (incoming.targetBotAppId === null || incoming.targetBotAppId === '') delete merged.targetBotAppId;
       return merged;
@@ -1124,6 +1175,7 @@ export async function applySettingsWrite(
       return { ok: false, error: reason as ApplySettingsWriteError };
     }
     const revalidate: BlockValidation<PersonalSubstituteGlobalConfig> = async next => {
+      if (missingSelfChat(next)) return { ok: false, error: 'personalSubstitute_self_chat_required' };
       if (next.targetBotAppId && deps.validatePersonalSubstituteTarget) {
         const validation = await deps.validatePersonalSubstituteTarget(next.targetBotAppId, next);
         if (!validation.ok) return { ok: false, error: validation.error as ApplySettingsWriteError };

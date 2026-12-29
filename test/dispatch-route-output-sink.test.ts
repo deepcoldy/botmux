@@ -23,6 +23,7 @@ import { validateCodexAppManagedSendOrigin } from '../src/utils/codex-app-dispat
 import { DISPATCH_USER_DELIVERY_MAX_BYTES, directHumanForDispatchOnly, dispatchCallerFromReply } from '../src/core/dispatch-user-delegation.js';
 import { fallbackTurnId, frozenReplyContextForTurn } from '../src/core/reply-target.js';
 import { deliverWithDispatchTurnProtocol, selectDispatchKickoffContent } from '../src/core/dispatch-turn-protocol.js';
+import { neutralizeDispatchAtTags } from '../src/core/dispatch.js';
 import {
   isDispatchOriginNotSendableError,
   isolatedDispatchOutputSinkAllowed,
@@ -116,6 +117,7 @@ function run(
     },
     recordDispatchFollowThread: vi.fn(() => true),
     sendMessage, replyMessage, selectDispatchKickoffContent, deliverWithDispatchTurnProtocol, isRegisteredDispatchRoot: () => true,
+    neutralizeDispatchAtTags,
     loadOrCreateDispatchReportBindingSecret: () => 'secret',
     createDispatchReportBinding: () => ({}),
     recordDispatchRegistryEntry: vi.fn(async () => undefined),

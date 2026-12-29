@@ -435,7 +435,7 @@ async function createEndToEndHarness(opts: {
     noteDeferredMessage: vi.fn(),
     finalHandoffAdmissionEnabled: false,
     renderer: { markNewTurn: vi.fn(), snapshot: () => ({ content: 'screen' }), rawSnapshot: () => 'screen' },
-    usageLimitTracker: { beginTurn: vi.fn(() => 1) },
+    usageLimitTracker: { beginTurn: vi.fn(() => 1), currentTurn: () => 1 },
     currentUsageLimitSnapshot: () => '',
     tmuxScrolledHalfPages: 0,
     idleDetector: { reset: vi.fn(), adoptPromptReady: vi.fn(), isStartupPending: () => false },

@@ -27,6 +27,7 @@ import { config } from '../src/config.js';
 import * as botRegistry from '../src/bot-registry.js';
 import * as costCalculator from '../src/core/cost-calculator.js';
 import {
+  getDaemonReplyCardRenderSnapshot,
   getDaemonReplyCardUsageSnapshot,
   getDaemonSessionUsageSnapshot,
   getDaemonStreamingCardUsageSnapshot,
@@ -291,6 +292,45 @@ describe('statusline cost.total_cost_usd & worker-pool cost resolution', () => {
     config.session.dataDir = origDataDir;
     __testOnly_resetStatuslineCache();
     rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('shows an opt-in quote on the bound final reply only, without pulling hidden session usage', () => {
+    const settings = { enabled: true, mode: 'detailed', currency: 'usd', showSessionTotal: true } as const;
+    vi.spyOn(botRegistry, 'getBot').mockReturnValue({ config: { cliId: 'pi', replyFooterCost: settings } } as any);
+    vi.spyOn(botRegistry, 'resolveCostDisplay').mockReturnValue('off');
+    vi.spyOn(botRegistry, 'resolveUsageDisplay').mockReturnValue('streaming');
+    const read = vi.spyOn(costCalculator, 'getSessionUsageSnapshot').mockImplementation(q => ({
+      context: { usedTokens: 200 }, tokens: null, turnTokens: null,
+      ...(q.replyQuote?.startedAtMs === 100 ? { replyCost: {
+        mode: 'detailed', currency: 'usd', input: 8000, output: 500, cacheRead: 6000, amount: 0.0032, sessionAmount: 0.5,
+      } } : {}),
+    }));
+    const key = JSON.stringify(['current', 1]);
+    const starts = new Map([[key, { startedAtMs: 100, workerGeneration: 1, completed: false }]]);
+    const ds = { larkAppId: 'app_example', session: { sessionId: 'example', cliId: 'pi' },
+      replyExecutionStarts: starts, workerGeneration: 1 } as any;
+    const opts = { turnId: 'current', dispatchAttempt: 1 };
+    expect(getDaemonReplyCardRenderSnapshot(ds, opts).usage.replyCost).toBeUndefined();
+    expect(getDaemonReplyCardRenderSnapshot(ds, { ...opts, finalSend: true, dispatchAttempt: 2 }).usage.replyCost).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    const snapshot = getDaemonReplyCardRenderSnapshot(ds, { ...opts, finalSend: true });
+    const usage = normalizeCardUsageSnapshot(JSON.parse(JSON.stringify(snapshot.usage)))!;
+    expect(usage.context).toBeNull();
+    expect(usage.tokens).toBeNull();
+    const content = buildReplyCardFooter({ usage, locale: 'zh' })?.content;
+    expect(content).toContain('75%');
+    expect(content).toContain('$0.0032');
+    expect(content).toContain('$0.50');
+    expect(cardUsageFooterSegment(usage, 'en', 'streaming')).toBeNull();
+    const finalTiming = { executionStartedAtMs: 100, durationMs: 25 };
+    getDaemonReplyCardRenderSnapshot(ds, { ...opts, finalTiming });
+    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({
+      replyQuote: { settings, startedAtMs: 100, completedAtMs: 125 },
+    }));
+    starts.set(key, { startedAtMs: 100, workerGeneration: 1, completed: true });
+    expect(getDaemonReplyCardRenderSnapshot(ds, { ...opts, finalSend: true }).usage.replyCost).toBeUndefined();
+    starts.set('another', { startedAtMs: 130, workerGeneration: 1, completed: false });
+    expect(getDaemonReplyCardRenderSnapshot(ds, { ...opts, finalTiming }).usage.replyCost).toBeUndefined();
   });
 
   it('parses, persists, reads, and invalidates dedupe on Claude Code cost.total_cost_usd', () => {

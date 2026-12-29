@@ -1,3 +1,4 @@
+import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
@@ -9,6 +10,12 @@ import {
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
+import {
+  normalizeChatGroupChatPolicyMap,
+  normalizeGroupChatPolicyConfig,
+  type GroupChatPolicyConfig,
+  type GroupChatPolicyOverride,
+} from './core/group-chat-policy.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
@@ -2418,6 +2425,10 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   chatMentionModes?: { [chatId: string]: GroupMentionMode };
   /** Per-chat override of `soloGroupMentionBypass`; explicit true/false wins over the bot default. */
   chatSoloGroupMentionBypass?: { [chatId: string]: boolean };
+  /** Per-bot default Feishu group free-talk (humans/bots) and bot-to-bot round governance. */
+  groupChatPolicy?: GroupChatPolicyConfig;
+  /** Per-chat override of `groupChatPolicy` (`chat_id` → override); wins over bot default. */
+  chatGroupChatPolicies?: { [chatId: string]: GroupChatPolicyOverride };
   /**
    * Per-chat per-user grants: chat_id → 被授权的 open_id 列表。仅放行 canTalk，不给管理命令权。
    * 本字段及 globalGrants / quotaState / grantExpiryState / dispatchLaunchQuotaReceipts 是授权状态：
@@ -2541,6 +2552,12 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * 前提是 autoGrantRequestCards 未关闭。适合关掉 autoInviteOwnerOnGroupAdd、owner 不进群的用法。
    */
   grantRequestToOwnerDm?: boolean;
+  /**
+   * 没有对话权限的真人私聊本 bot 时回的一句话（比如告诉对方去哪个群 @）。未设 = 静默。
+   * 只回话，不放行、不起会话；同一个人 24 小时最多一次。黑名单仍静默；申请卡会转投
+   * owner 私聊时（grantRequestToOwnerDm 且未关 autoGrantRequestCards）以那条回执为准，不再回这句。
+   */
+  p2pDeniedReply?: string;
   /**
    * 信任同一 owner 的同机 Bot。默认开启（undefined = on），只有显式 false 才关。
    * 「同机 Bot」= 本机 bots.json 里登记的另一个 Bot，身份由飞书盖章的 union_id 精确对上；
@@ -2710,6 +2727,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterTokens?: boolean;
   /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
   replyFooterTemplate?: string;
+  replyFooterCost?: import('./services/reply-turn-cost.js').ReplyFooterCost;
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
@@ -2727,6 +2745,15 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * (undefined) keeps the streaming card. For users who find the live card noisy.
    */
   disableStreamingCard?: boolean;
+  /**
+   * When false, a turn that was explicitly @-mentioned but ended with
+   * BOTMUX_NOTHING_TO_SEND posts no 「已处理完毕」 auto receipt in the chat.
+   * Default (undefined/true) keeps the receipt: it closes the loop for human
+   * mentions so the sender can tell silence apart from a dead bot. Fleets with
+   * heavy bot-to-bot traffic usually turn this off — those receipts are noise.
+   * The required-reply-missing warning is NOT affected by this flag.
+   */
+  silentTurnReceipt?: boolean;
   /** Ordinary Claude Code/Codex replies. Absent preserves legacy delivery. */
   replyCardMode?: import('./services/turn-reply-card.js').ReplyCardMode;
   /** Main controls omitted from live streaming cards. Missing means show all. */
@@ -4926,14 +4953,16 @@ function warnAndCollectCyclicQuotaFallbackIds(
  * durable array index; filtering first would make a later ready bot load a
  * different App whenever concurrent onboarding left an earlier slot pending.
  */
-export function loadBotConfigAtIndex(index: number): BotConfig {
+export function loadBotConfigAtIndex(index: number, onRaw?: (raw: Buffer) => void): BotConfig {
   if (!Number.isInteger(index) || index < 0) {
     throw new Error(`Invalid bot config index: ${index}`);
   }
   const filePath = resolveBotConfigPath();
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
+    const raw = readFileSync(filePath);
+    onRaw?.(raw);
+    parsed = JSON.parse(raw.toString('utf-8'));
   } catch (err: any) {
     throw new Error(`Invalid JSON in bot config file (file: ${filePath}): ${err?.message ?? String(err)}`);
   }
@@ -5526,6 +5555,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       }
       if (Object.keys(out).length > 0) chatSoloGroupMentionBypass = out;
     }
+
+    const groupChatPolicy = normalizeGroupChatPolicyConfig(entry.groupChatPolicy);
+    const chatGroupChatPolicies = normalizeChatGroupChatPolicyMap(entry.chatGroupChatPolicies);
 
     // 授权状态五字段（chatGrants / globalGrants / quotaState / grantExpiryState /
     // dispatchLaunchQuotaReceipts）：daemon 用 SQLite 后端时启动即把它们并入授权库并从 bots.json
@@ -6141,6 +6173,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       chatReplyModes,
       chatMentionModes,
       chatSoloGroupMentionBypass,
+      groupChatPolicy,
+      chatGroupChatPolicies,
       chatGrants,
       globalGrants,
       // 只落显式 true（undefined = 关），与 restrictGrantCommands 同款，保持 bots.json 干净。
@@ -6168,6 +6202,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoGrantRequestCards: entry.autoGrantRequestCards === false ? false : undefined,
       // 默认关，只落显式 true。
       grantRequestToOwnerDm: entry.grantRequestToOwnerDm === true || undefined,
+      p2pDeniedReply: normalizeP2pDeniedReply(entry.p2pDeniedReply),
       // 默认开，只落显式 false。
       trustSameOwnerBots: entry.trustSameOwnerBots === false ? false : undefined,
       grantDelegateBots,
@@ -6217,6 +6252,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       disableStreamingCard: entry.disableStreamingCard === true || entry.replyCardMode === 'final-only' || undefined,
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
+      // Default ON: only an explicit false silences the explicit-@ no-reply auto receipt.
+      silentTurnReceipt: entry.silentTurnReceipt === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),

@@ -1,3 +1,4 @@
+import { quoteReplyCost, updateReplyRows, type ReplyCostSnapshot, type ReplyFooterCost } from '../services/reply-turn-cost.js';
 import { readOnlyLoopsCardUsage } from '../services/onlyloops-usage.js';
 /**
  * Session cost calculator — computes token usage from JSONL logs.
@@ -19,7 +20,7 @@ import {
   sessionTranscriptViewPath,
 } from '../services/transcript-resolver.js';
 import { scanJsonlBackward, scanJsonlFromFd, scanJsonlFromOffset, type JsonlCursor } from '../services/jsonl-cursor.js';
-import { estimateCostUsd, type ResolvedModelPricing, type TokenUsagePricingInput } from '../services/model-pricing.js';
+import { estimateCostUsd, resolveCardPricingConfig, type ResolvedModelPricing, type TokenUsagePricingInput } from '../services/model-pricing.js';
 import {
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
@@ -126,6 +127,7 @@ export interface SessionContextUsage {
  * `costCny` is the cumulative CNY estimate for the whole session (pricing-gated:
  * absent when no pricing is supplied or the session model is unpriced). */
 export interface SessionUsageSnapshot {
+  replyCost?: ReplyCostSnapshot;
   context: SessionContextUsage | null;
   tokens: SessionTokenUsage | null;
   turnTokens: { in: number; out: number } | null;
@@ -170,6 +172,7 @@ export interface SessionContextObservation {
 }
 
 export interface SessionTokenUsageQuery {
+  replyQuote?: { startedAtMs: number; completedAtMs?: number; settings: ReplyFooterCost };
   cliId?: CliId | 'unknown';
   sessionId: string;
   cliSessionId?: string;
@@ -195,15 +198,6 @@ export interface SessionTokenUsageQuery {
 
 export function getSessionJsonlPath(sessionId: string, cwd: string): string | null {
   return resolveSessionTranscriptPath({ cliId: 'claude-code', sessionId, cwd })?.path ?? null;
-}
-
-export function getSessionCost(sessionId: string, cwd: string): SessionCost | null {
-  const jsonlPath = getSessionJsonlPath(sessionId, cwd);
-  if (!jsonlPath) return null;
-  const read = readSessionTokenAggregateCached(jsonlPath, 'claude');
-  if (!read) return null;
-  const { inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens, model, turns } = read.agg;
-  return { inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens, model, turns };
 }
 
 function num(value: unknown): number {
@@ -396,6 +390,10 @@ interface TokenUsageAggregate {
   /** Prompt-side (input + cache) and output tokens accumulated for the CURRENT
    *  user turn — reset when a new user message is seen (Claude). Lets the card
    *  show a small "this turn" delta alongside the large cumulative total. */
+  // Native prompt boundary, separate from streaming and persisted ledger counters.
+  replyTurn?: { at: number; ordinal: number; rows: ModelTokenUsage[] };
+  piSessionRows?: ModelTokenUsage[];
+  codexSessionStart?: boolean;
   turnInputTokens: number;
   turnOutputTokens: number;
   reasoningEffort: string;
@@ -577,6 +575,10 @@ function applyClaudeMessageContribution(
   agg.turnOutputTokens += sign * contribution.outputTokens;
 
   if (!contribution.positive) return;
+  // Late replacements of a previous prompt's provisional usage only affect the session.
+  if (agg.replyTurn && contribution.firstOrdinal > agg.replyTurn.ordinal) {
+    agg.replyTurn = { ...agg.replyTurn, rows: updateReplyRows(agg.replyTurn.rows, contribution, sign) };
+  }
   if (contribution.model) {
     if (sign > 0 && !agg.model) agg.model = contribution.model;
     const previous = agg.modelTotals.get(contribution.model);
@@ -644,6 +646,8 @@ function foldClaudeLine(agg: TokenUsageAggregate, entry: any): void {
       isMeaningfulUserEvent(entry as TranscriptEvent)
       || isMeaningfulQueuedCommand(entry as TranscriptEvent)
     ) {
+      const at = entryTimestampMs(entry);
+      agg.replyTurn = at ? { at, ordinal: agg.lineOrdinal, rows: [] } : undefined;
       agg.turnInputTokens = 0;
       agg.turnOutputTokens = 0;
     }
@@ -726,6 +730,12 @@ function foldClaudeLine(agg: TokenUsageAggregate, entry: any): void {
  *  the latest snapshot counts. The active model rides on turn_context /
  *  session_meta payloads (latest wins — sessions can switch models). */
 function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSourceRecordGetter): void {
+  // Never turn a tail scan's first cumulative sample into a per-turn charge.
+  if (entry?.type === 'session_meta') agg.codexSessionStart = !entry.payload?.forked_from_id;
+  if (entry?.type === 'event_msg' && entry?.payload?.type === 'user_message') {
+    const at = entryTimestampMs(entry);
+    agg.replyTurn = at && (agg.latestCodexUsage || agg.codexSessionStart) ? { at, ordinal: 0, rows: [] } : undefined;
+  }
   const contextUsage = extractCodexContextUsage(entry);
   let source: UsageSourceRecord | null | undefined;
   const sourceForTrackedMetric = () => {
@@ -744,6 +754,21 @@ function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSou
   const codexUsage = extractCodexTokenCountUsage(entry);
   if (codexUsage) {
     const previous = agg.latestCodexUsage;
+    if (agg.replyTurn) {
+      const delta = {
+        model: agg.model.trim(),
+        inputTokens: codexUsage.inputTokens - (previous?.inputTokens ?? 0),
+        outputTokens: codexUsage.outputTokens - (previous?.outputTokens ?? 0),
+        cacheReadTokens: codexUsage.cacheReadTokens - (previous?.cacheReadTokens ?? 0),
+        cacheCreateTokens: codexUsage.cacheCreateTokens - (previous?.cacheCreateTokens ?? 0),
+      };
+      // A reset or rewrite breaks the baseline until the next prompt.
+      if (Math.min(delta.inputTokens, delta.outputTokens, delta.cacheReadTokens, delta.cacheCreateTokens) < 0) {
+        agg.replyTurn = undefined;
+      } else {
+        agg.replyTurn = { ...agg.replyTurn, rows: updateReplyRows(agg.replyTurn.rows, delta) };
+      }
+    }
     const hasPositiveDelta = previous
       ? codexUsage.inputTokens > previous.inputTokens
         || codexUsage.outputTokens > previous.outputTokens
@@ -1010,6 +1035,11 @@ function foldKimiLine(agg: TokenUsageAggregate, entry: any): void {
 const KIMI_USAGE_LINE_RE = /"(?:usage\.record|turn\.prompt|token_counting\.(?:measured|rebased)|llm\.request)"/;
 
 function foldPiLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, entry: any): void {
+  if (entry?.type === 'message' && entry?.message?.role === 'user') {
+    const at = entryTimestampMs(entry) ?? entryTimestampMs(entry.message);
+    agg.replyTurn = at ? { at, ordinal: 0, rows: [] } : undefined;
+    return;
+  }
   if (entry?.type !== 'message' || entry?.message?.role !== 'assistant') return;
   const msg = entry.message;
   const u = msg.usage;
@@ -1023,6 +1053,13 @@ function foldPiLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, entry
   agg.outputTokens += num(u.output);
   agg.cacheReadTokens += num(u.cacheRead);
   agg.cacheCreateTokens += num(u.cacheWrite);
+  const row = {
+    model: typeof msg.model === 'string' ? msg.model.trim() : '',
+    inputTokens: num(u.input), outputTokens: num(u.output),
+    cacheReadTokens: num(u.cacheRead), cacheCreateTokens: num(u.cacheWrite),
+  };
+  if (agg.replyTurn) agg.replyTurn = { ...agg.replyTurn, rows: updateReplyRows(agg.replyTurn.rows, row) };
+  agg.piSessionRows = updateReplyRows(agg.piSessionRows ?? [], row);
   // Pi 0.84+ native context accounting prefers usage.totalTokens; fall back to
   // the four-part sum (input + output + cacheRead + cacheWrite). input alone
   // excludes the current turn's output, which undercounts the real context.
@@ -3220,6 +3257,20 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     ...((q.cliId === 'grok' || q.cliId === 'zcode' || q.cliId === 'kimi') && agg?.reasoningEffort ? { reasoningEffort: agg.reasoningEffort } : {}),
     ...costs,
   };
+  // An unsettled Claude row may be reclassified as cached input. A delayed
+  // delivery must not pick up a local prompt written after this turn ended.
+  const turn = agg?.replyTurn;
+  if (q.replyQuote && agg && turn && read?.result
+    && turn.at >= q.replyQuote.startedAtMs && turn.at <= Math.min(Date.now(), q.replyQuote.completedAtMs ?? Infinity)) {
+    const unsettled = read.result.claudeProvisional && Array.from(agg.claudeMessages.values())
+      .some(row => row.provisional && row.firstOrdinal > turn.ordinal);
+    if (!unsettled) {
+      const session = read.result.claudeProvisional ? undefined
+        : agg.piSessionRows ? { ...read.result, models: agg.piSessionRows } : read.result;
+      const quote = quoteReplyCost(q.replyQuote.settings, turn.rows, session, q.pricing ?? resolveCardPricingConfig(undefined));
+      if (quote) snapshot.replyCost = quote;
+    }
+  }
   let usageObservedAtMs = agg?.latestUsageAtMs ?? null;
   if (usageObservedAtMs === null && read?.result && read.transcriptPath) {
     try { usageObservedAtMs = statSync(read.transcriptPath).mtimeMs; } catch { /* unknown */ }

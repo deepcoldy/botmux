@@ -293,7 +293,7 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 100_000);
 
-  it.each(['codex', 'codex-app', 'traex'])('retains a visible %s progress summary across direct progress sends', async cliId => {
+  it.each(['codex', 'codex-app', 'traex'])('keeps the latest %s progress visible across direct progress sends', async cliId => {
     const root = mkdtempSync(join(tmpdir(), 'codex-direct-summary-'));
     const dataDir = join(root, 'data');
     try {
@@ -320,7 +320,9 @@ describe('real CLI send into a running reply card', () => {
       }
       const card = JSON.parse(store.read(key)!.lastCard!);
       const visible = card.body.elements.filter((e: any) => e.expanded !== false);
-      expect(JSON.stringify(visible)).toMatch(/running checks.*isolated the issue/);
+      expect(JSON.stringify(visible)).toContain('running checks');
+      expect(JSON.stringify(visible)).not.toContain('isolated the issue');
+      expect(store.read(key)!.lastCard).toContain('isolated the issue');
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 75_000);
 
@@ -1821,19 +1823,24 @@ describe('normal CLI send reply rendering snapshot', () => {
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
           BOTMUX_DAEMON_IPC_PORT: '7951', BOTMUX_TEST_REPLY_RENDER_SNAPSHOT: JSON.stringify({
-            usage: { context: null, tokens: null }, footerPreferences: { replyFooterEnabled: !hidden, replyFooterSession: true },
+            usage: { context: null, tokens: null, replyCost: {
+              input: 500, output: 20, cacheRead: 300, mode: 'compact', currency: 'usd', amount: 0.0032,
+            } }, footerPreferences: { replyFooterEnabled: !hidden, replyFooterSession: true },
             shortSessionId: key.sessionId.slice(0, 8),
             consoleUrl: 'https://m-example.botmux.example/',
             timing: { executionDurationMs: 5000, waitingDurationMs: 2000, executionInProgress: true },
           }) }, timeout: 30_000,
       });
       expect(result.status, String(result.stderr)).toBe(0);
-      expect(String(result.stdout)).toContain('CAPTURE_RENDER_QUERY=?turnId=om_turn');
+      const query = new URLSearchParams(String(result.stdout).match(/CAPTURE_RENDER_QUERY=(.*)/)?.[1]);
+      expect(query.get('turnId')).toBe('om_turn');
+      expect(query.get('final')).toBe('1');
       const captured = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
         .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)));
       expect(captured).toHaveLength(1);
       const card = captured[0].body.content;
       expect(card).toContain('TIMED BODY');
+      expect(card.includes('$0.0032')).toBe(!hidden);
       expect(card.includes('执行至回复 5.0')).toBe(!hidden);
       expect(card.includes('等待 2.0')).toBe(!hidden);
       expect(card.includes('执行至回复')).toBe(!hidden);

@@ -173,7 +173,7 @@ export function pathMatchesBlockedPrefix(normalizedPath: string, normalizedPrefi
 export function collectReservedPluginCallbackEndpoints(contributions?: {
   cardActions?: { endpoint: string };
   commands?: { endpoint: string };
-  imUserBridge?: { endpoints?: { status?: string; send?: string; react?: string; inboundPoll?: string } };
+  imUserBridge?: { capabilities?: readonly string[]; endpoints?: { status?: string; send?: string; react?: string; inboundPoll?: string } };
   substituteIntent?: { endpoint: string };
   observations?: { endpoint?: string };
   cognitionTelemetry?: { endpoint?: string } | null;
@@ -187,7 +187,12 @@ export function collectReservedPluginCallbackEndpoints(contributions?: {
       // Fail closed if a tampered registry drops or corrupts endpoints.
       endpoints.push('/');
     } else {
-      endpoints.push(bridgeEndpoints.status as string, bridgeEndpoints.send as string);
+      endpoints.push(bridgeEndpoints.status as string);
+      const caps = contributions.imUserBridge.capabilities;
+      if (bridgeEndpoints.send !== undefined) endpoints.push(bridgeEndpoints.send);
+      else if (!Array.isArray(caps) || caps.includes('send') || !caps.includes('inbound') || !bridgeEndpoints.inboundPoll) {
+        endpoints.push('/');
+      }
       if (bridgeEndpoints.react !== undefined) endpoints.push(bridgeEndpoints.react as string);
       if (bridgeEndpoints.inboundPoll !== undefined) endpoints.push(bridgeEndpoints.inboundPoll as string);
     }

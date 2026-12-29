@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
-import type { DaemonToWorker, WorkerToDaemon } from '../types.js';
+import type { DaemonToWorker } from '../types.js';
 import * as sessionStore from '../services/session-store.js';
 import { logger } from '../utils/logger.js';
 import type { DaemonSession } from './types.js';
@@ -193,10 +193,76 @@ function workerHasExited(worker: ChildProcess): boolean {
     || (worker.signalCode !== null && worker.signalCode !== undefined);
 }
 
-function send(worker: ChildProcess, message: DaemonToWorker): boolean {
+const MAX_SAFE_TIMER_MS = 2_147_483_647;
+
+function isValidOptionalDeadlineMs(deadlineMs: number | undefined): boolean {
+  return deadlineMs === undefined || Number.isFinite(deadlineMs);
+}
+
+function isValidOptionalPositiveTimeoutMs(timeoutMs: number | undefined): boolean {
+  return timeoutMs === undefined || (Number.isFinite(timeoutMs)
+    && timeoutMs > 0
+    && timeoutMs <= MAX_SAFE_TIMER_MS);
+}
+
+function isValidOptionalNonNegativeTimeoutMs(timeoutMs: number | undefined): boolean {
+  return timeoutMs === undefined || (Number.isFinite(timeoutMs)
+    && timeoutMs >= 0
+    && timeoutMs <= MAX_SAFE_TIMER_MS);
+}
+
+function readFiniteNow(now: () => number): number | null {
+  let value: number;
+  try {
+    value = now();
+  } catch {
+    return null;
+  }
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function clampTimerMs(timeoutMs: number): number {
+  if (!Number.isFinite(timeoutMs)) return 1;
+  return Math.min(MAX_SAFE_TIMER_MS, Math.max(1, Math.trunc(timeoutMs)));
+}
+
+function findDuplicateSessionIds(sessionIds: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const duplicates: string[] = [];
+  const added = new Set<string>();
+  for (const sessionId of sessionIds) {
+    if (seen.has(sessionId)) {
+      if (!added.has(sessionId)) {
+        added.add(sessionId);
+        duplicates.push(sessionId);
+      }
+    } else {
+      seen.add(sessionId);
+    }
+  }
+  return duplicates;
+}
+
+/** A phase request can still be queued when send() reports backpressure with
+ * false. Keep its response/exit/disconnect listeners until an authoritative
+ * outcome instead of inventing a pre-fence refusal or dropping a successful ACK. */
+function sendPhaseRequest(worker: ChildProcess, message: DaemonToWorker): boolean {
+  if (worker.connected === false) return false;
   try {
     worker.send(message);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Commit has no result ACK. Retirement remains safe when a backpressured commit
+ * cannot be confirmed, so preserve the direct SIGTERM fallback for this path. */
+function sendCommit(worker: ChildProcess, message: DaemonToWorker): boolean {
+  if (worker.connected === false) return false;
+  try {
+    const accepted = worker.send(message);
+    return accepted !== false;
   } catch {
     return false;
   }
@@ -221,21 +287,37 @@ function requestPhase(
       clearTimeout(timer);
       worker.removeListener('message', onMessage);
       worker.removeListener('exit', onExit);
+      worker.removeListener('disconnect', onDisconnect);
       resolve(result);
     };
     const onMessage = (raw: unknown): void => {
-      const msg = raw as WorkerToDaemon;
-      if (msg?.type !== 'remote_shutdown_result'
+      if (!raw || typeof raw !== 'object') return;
+      const msg = raw as Record<string, unknown>;
+      if (msg.type !== 'remote_shutdown_result'
           || msg.requestId !== requestId
           || msg.phase !== phase) return;
-      if (ds.worker !== worker) {
-        finish({ ok: false, taskId: msg.taskId, error: 'stale_worker_generation' });
+      const okValid = typeof msg.ok === 'boolean';
+      const taskIdValid = msg.taskId === null
+        || (typeof msg.taskId === 'string' && msg.taskId.length > 0);
+      const errorValid = msg.error === undefined || typeof msg.error === 'string';
+      if (!okValid || !taskIdValid || !errorValid) {
+        finish({
+          ok: false,
+          taskId: null,
+          error: 'invalid_shutdown_result_payload',
+        });
         return;
       }
+      const taskId = msg.taskId as string | null;
+      if (ds.worker !== worker) {
+        finish({ ok: false, taskId, error: 'stale_worker_generation' });
+        return;
+      }
+      const error = msg.error as string | undefined;
       finish({
-        ok: msg.ok,
-        taskId: msg.taskId,
-        ...(msg.error ? { error: msg.error } : {}),
+        ok: msg.ok as boolean,
+        taskId,
+        ...(error ? { error } : {}),
       });
     };
     const onExit = (): void => finish({
@@ -243,14 +325,20 @@ function requestPhase(
       taskId: null,
       error: `worker_exited_during_shutdown_${phase}`,
     });
+    const onDisconnect = (): void => finish({
+      ok: false,
+      taskId: null,
+      error: `worker_disconnected_during_shutdown_${phase}`,
+    });
     const timer = setTimeout(() => finish({
       ok: false,
       taskId: null,
       error: `remote_shutdown_${phase}_timeout`,
-    }), timeoutMs);
+    }), clampTimerMs(timeoutMs));
     timer.unref?.();
     worker.on('message', onMessage);
     worker.once('exit', onExit);
+    worker.once('disconnect', onDisconnect);
     const message: DaemonToWorker = phase === 'prepare'
       ? {
           type: 'remote_shutdown_prepare',
@@ -263,7 +351,7 @@ function requestPhase(
           requestId,
           ...(backendOperationTimeoutMs !== undefined ? { operationTimeoutMs: backendOperationTimeoutMs } : {}),
         };
-    if (!send(worker, message)) {
+    if (!sendPhaseRequest(worker, message)) {
       finish({ ok: false, taskId: null, error: `remote_shutdown_${phase}_send_failed` });
     }
   });
@@ -355,15 +443,39 @@ async function abortWorkerPreparation(
     timeoutMs,
     shutdownProviderOperationTimeoutMs(ds),
   );
-  if (result.ok && exactTask && result.taskId !== exactTask.taskId) {
-    return {
-      ok: false,
-      taskId: result.taskId,
-      error: `abort_task_lineage_mismatch:expected=${exactTask.taskId ?? 'none'},`
-        + `actual=${result.taskId ?? 'none'}`,
-    };
-  }
-  if (result.ok && ds.remoteShutdownState?.requestId === requestId) {
+  if (result.ok) {
+    if (ds.worker !== worker) {
+      return {
+        ok: false,
+        taskId: result.taskId,
+        error: 'new_worker_generation',
+      };
+    }
+    if (workerHasExited(worker)) {
+      return {
+        ok: false,
+        taskId: result.taskId,
+        error: 'worker_exited_before_admission_restore',
+      };
+    }
+    if (ds.remoteShutdownState?.requestId !== requestId) {
+      return {
+        ok: false,
+        taskId: result.taskId,
+        error: 'shutdown_prepare_ownership_lost',
+      };
+    }
+    if (exactTask && result.taskId !== exactTask.taskId) {
+      return {
+        ok: false,
+        taskId: result.taskId,
+        error: `abort_task_lineage_mismatch:expected=${exactTask.taskId ?? 'none'},`
+          + `actual=${result.taskId ?? 'none'}`,
+      };
+    }
+    // remoteCloseState is an independent fence with its own rollback/commit
+    // lifecycle. This exact ACK proves shutdown admission was restored, so close
+    // activity must not strand the shutdown fence after the worker forgot it.
     ds.remoteShutdownState = undefined;
   }
   return result;
@@ -391,6 +503,18 @@ export async function prepareRemoteSessionForShutdown(
   ds: DaemonSession,
   options: RemoteShutdownPrepareOptions = {},
 ): Promise<RemoteShutdownPrepareResult> {
+  const now = options.now ?? Date.now;
+  if (!isValidOptionalDeadlineMs(options.deadlineMs)
+      || !isValidOptionalPositiveTimeoutMs(options.drainTimeoutMs)
+      || !isValidOptionalNonNegativeTimeoutMs(options.finalOutputDrainTimeoutMs)
+      || !isValidOptionalPositiveTimeoutMs(options.abortTimeoutMs)) {
+    return unfencedRefusal(ds, 'invalid_shutdown_clock_or_budget');
+  }
+  const nowBeforePrepare = readFiniteNow(now);
+  if (nowBeforePrepare === null) {
+    return unfencedRefusal(ds, 'invalid_shutdown_clock_or_budget');
+  }
+
   const frozenBackend = ds.initConfig?.backendType ?? ds.session.backendType;
   if (!frozenBackend || !isRemoteBackendType(frozenBackend)) {
     return unfencedRefusal(ds, 'not_remote_backend');
@@ -440,18 +564,24 @@ export async function prepareRemoteSessionForShutdown(
     );
   }
 
-  const now = options.now ?? Date.now;
   const operationTimeoutMs = shutdownOperationTimeoutMs(ds);
   const providerOperationTimeoutMs = shutdownProviderOperationTimeoutMs(ds);
   const abortReserveMs = options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds);
   let drainTimeoutMs = options.drainTimeoutMs ?? REMOTE_SHUTDOWN_DRAIN_TIMEOUT_MS;
   if (options.deadlineMs !== undefined) {
+    // The durable snapshot and owner checks above may consume the remaining
+    // budget. Sample again at the actual pre-IPC decision instead of using the
+    // function-entry clock after they complete.
+    const nowBeforeFence = readFiniteNow(now);
+    if (nowBeforeFence === null) {
+      return unfencedRefusal(ds, 'invalid_shutdown_clock_or_budget');
+    }
     const availableDrainMs = options.deadlineMs
-      - now()
+      - nowBeforeFence
       - REMOTE_SHUTDOWN_BATCH_PERSIST_TIMEOUT_MS
       - abortReserveMs
       - operationTimeoutMs;
-    if (availableDrainMs <= 0) {
+    if (!Number.isFinite(availableDrainMs) || availableDrainMs <= 0) {
       return unfencedRefusal(ds, 'insufficient_abort_budget_before_fence');
     }
     drainTimeoutMs = Math.min(drainTimeoutMs, availableDrainMs);
@@ -524,14 +654,15 @@ export async function prepareRemoteSessionForShutdown(
       worker,
     };
   }
-  if (ds.worker !== worker) {
+  if (ds.worker !== worker || workerHasExited(worker)) {
     return {
       ok: false,
       fence: 'possible',
       requestId,
       taskId: prepared.taskId,
-      error: 'stale_worker_generation',
+      error: workerHasExited(worker) ? 'worker_exited_during_shutdown_prepare' : 'stale_worker_generation',
       worker,
+      expectedAbortTaskId: prepared.taskId,
     };
   }
 
@@ -540,6 +671,18 @@ export async function prepareRemoteSessionForShutdown(
   // final_output before its prepare ACK on the same ordered IPC channel; wait
   // for that daemon-owned delivery while the exact worker generation remains
   // fenced, otherwise commit can retire it before attempt 0 even starts.
+  const nowBeforeFinalDrain = readFiniteNow(now);
+  if (nowBeforeFinalDrain === null) {
+    return {
+      ok: false,
+      fence: 'possible',
+      requestId,
+      taskId: prepared.taskId,
+      error: 'invalid_shutdown_clock_or_budget',
+      worker,
+      expectedAbortTaskId: prepared.taskId,
+    };
+  }
   const configuredFinalOutputDrainMs = options.finalOutputDrainTimeoutMs
     ?? REMOTE_SHUTDOWN_FINAL_OUTPUT_DRAIN_TIMEOUT_MS;
   const availableFinalOutputDrainMs = options.deadlineMs === undefined
@@ -547,7 +690,7 @@ export async function prepareRemoteSessionForShutdown(
     : Math.max(
         0,
         options.deadlineMs
-          - now()
+          - nowBeforeFinalDrain
           - REMOTE_SHUTDOWN_BATCH_PERSIST_TIMEOUT_MS
           - abortReserveMs,
       );
@@ -557,7 +700,7 @@ export async function prepareRemoteSessionForShutdown(
   );
   const finalOutputQuiesced = await waitForFinalOutputDeliveryDrain(
     ds,
-    now() + finalOutputDrainMs,
+    nowBeforeFinalDrain + finalOutputDrainMs,
     now,
   );
   if (!finalOutputQuiesced) {
@@ -570,6 +713,76 @@ export async function prepareRemoteSessionForShutdown(
       worker,
       expectedAbortTaskId: prepared.taskId,
     };
+  }
+  if (ds.remoteCloseState) {
+    return {
+      ok: false,
+      fence: 'possible',
+      requestId,
+      taskId: prepared.taskId,
+      error: 'explicit_close_in_progress',
+      worker,
+      expectedAbortTaskId: prepared.taskId,
+    };
+  }
+  if (ds.remoteShutdownState?.requestId !== requestId
+      || ds.remoteShutdownState.phase !== 'preparing') {
+    return {
+      ok: false,
+      fence: 'possible',
+      requestId,
+      taskId: prepared.taskId,
+      error: 'shutdown_prepare_ownership_lost',
+      worker,
+      expectedAbortTaskId: prepared.taskId,
+    };
+  }
+  if (ds.worker !== worker) {
+    return {
+      ok: false,
+      fence: 'possible',
+      requestId,
+      taskId: prepared.taskId,
+      error: 'stale_worker_generation',
+      worker,
+      expectedAbortTaskId: prepared.taskId,
+    };
+  }
+  if (workerHasExited(worker)) {
+    return {
+      ok: false,
+      fence: 'possible',
+      requestId,
+      taskId: prepared.taskId,
+      error: 'worker_exited_during_shutdown_prepare',
+      worker,
+      expectedAbortTaskId: prepared.taskId,
+    };
+  }
+  if (options.deadlineMs !== undefined) {
+    const nowAfterFinalDrain = readFiniteNow(now);
+    if (nowAfterFinalDrain === null) {
+      return {
+        ok: false,
+        fence: 'possible',
+        requestId,
+        taskId: prepared.taskId,
+        error: 'invalid_shutdown_clock_or_budget',
+        worker,
+        expectedAbortTaskId: prepared.taskId,
+      };
+    }
+    if (nowAfterFinalDrain >= options.deadlineMs) {
+      return {
+        ok: false,
+        fence: 'possible',
+        requestId,
+        taskId: prepared.taskId,
+        error: 'shutdown_deadline_elapsed_during_prepare',
+        worker,
+        expectedAbortTaskId: prepared.taskId,
+      };
+    }
   }
   ds.remoteShutdownState = { phase: 'prepared', requestId, taskId: prepared.taskId };
 
@@ -615,12 +828,34 @@ export async function prepareRemoteFleetForShutdown(
   options: RemoteFleetPrepareOptions = {},
 ): Promise<RemoteFleetPrepareEntry[]> {
   if (candidates.length === 0) return [];
+  const duplicateSessionIds = findDuplicateSessionIds(candidates.map(ds => ds.session.sessionId));
+  if (duplicateSessionIds.length > 0) {
+    const error = `duplicate_session_id_in_fleet:${duplicateSessionIds.join(',')}`;
+    return candidates.map(ds => ({ ds, result: unfencedRefusal(ds, error) }));
+  }
   const now = options.now ?? Date.now;
+  if (!isValidOptionalDeadlineMs(options.deadlineMs)
+      || !isValidOptionalPositiveTimeoutMs(options.drainTimeoutMs)
+      || !isValidOptionalNonNegativeTimeoutMs(options.finalOutputDrainTimeoutMs)
+      || !isValidOptionalPositiveTimeoutMs(options.abortTimeoutMs)
+      || !isValidOptionalPositiveTimeoutMs(options.snapshotTimeoutMs)) {
+    return candidates.map(ds => ({
+      ds,
+      result: unfencedRefusal(ds, 'invalid_shutdown_clock_or_budget'),
+    }));
+  }
+  const nowMs = readFiniteNow(now);
+  if (nowMs === null) {
+    return candidates.map(ds => ({
+      ds,
+      result: unfencedRefusal(ds, 'invalid_shutdown_clock_or_budget'),
+    }));
+  }
   const configuredSnapshotTimeout = options.snapshotTimeoutMs
     ?? REMOTE_SHUTDOWN_INITIAL_SNAPSHOT_TIMEOUT_MS;
   const remaining = options.deadlineMs === undefined
     ? configuredSnapshotTimeout
-    : Math.max(0, options.deadlineMs - now());
+    : Math.max(0, options.deadlineMs - nowMs);
   if (remaining <= 0) {
     return candidates.map(ds => ({
       ds,
@@ -748,7 +983,42 @@ export function persistPreparedRemoteShutdownFleet(
   } = {},
 ): RemoteFleetPersistenceResult {
   if (entries.length === 0) return { ok: true };
+  const duplicateSessionIds = findDuplicateSessionIds(entries.map(({ ds }) => ds.session.sessionId));
+  if (duplicateSessionIds.length > 0) {
+    return {
+      ok: false,
+      taskId: null,
+      error: `duplicate_session_id_in_fleet:${duplicateSessionIds.join(',')}`,
+      rollbackDisposition: 'retain_fence',
+      sessionIds: duplicateSessionIds,
+      retainFencedSessionIds: duplicateSessionIds,
+    };
+  }
   const now = options.now ?? Date.now;
+  if (!isValidOptionalDeadlineMs(options.deadlineMs)
+      || !isValidOptionalPositiveTimeoutMs(options.persistTimeoutMs)) {
+    const allSessionIds = entries.map(({ ds }) => ds.session.sessionId);
+    return {
+      ok: false,
+      taskId: null,
+      error: 'invalid_shutdown_clock_or_budget',
+      rollbackDisposition: 'retain_fence',
+      sessionIds: allSessionIds,
+      retainFencedSessionIds: allSessionIds,
+    };
+  }
+  const nowBeforePersist = readFiniteNow(now);
+  if (nowBeforePersist === null) {
+    const allSessionIds = entries.map(({ ds }) => ds.session.sessionId);
+    return {
+      ok: false,
+      taskId: null,
+      error: 'invalid_shutdown_clock_or_budget',
+      rollbackDisposition: 'retain_fence',
+      sessionIds: allSessionIds,
+      retainFencedSessionIds: allSessionIds,
+    };
+  }
 
   const validationFailures = entries
     .map(({ ds, result }) => ({
@@ -775,11 +1045,23 @@ export function persistPreparedRemoteShutdownFleet(
     };
   }
 
+  const nowBeforeWrite = readFiniteNow(now);
+  if (nowBeforeWrite === null) {
+    const allSessionIds = entries.map(({ ds }) => ds.session.sessionId);
+    return {
+      ok: false,
+      taskId: null,
+      error: 'invalid_shutdown_clock_or_budget',
+      rollbackDisposition: 'retain_fence',
+      sessionIds: allSessionIds,
+      retainFencedSessionIds: allSessionIds,
+    };
+  }
   const configuredPersistTimeout = options.persistTimeoutMs
     ?? REMOTE_SHUTDOWN_BATCH_PERSIST_TIMEOUT_MS;
   const remaining = options.deadlineMs === undefined
     ? configuredPersistTimeout
-    : Math.max(0, options.deadlineMs - now());
+    : Math.max(0, options.deadlineMs - nowBeforeWrite);
   if (remaining <= 0) {
     return {
       ok: false,
@@ -800,13 +1082,28 @@ export function persistPreparedRemoteShutdownFleet(
       expectedCurrentTaskIds: [result.durableTaskIdAtPrepare, result.taskId],
     })));
   } catch (error) {
+    const allSessionIds = entries.map(({ ds }) => ds.session.sessionId);
     const batchError = error instanceof sessionStore.RemoteLineageBatchError ? error : undefined;
     const stage = batchError?.stage ?? 'prewrite_io';
-    const retainFencedSessionIds = stage === 'postrename_ambiguity'
-      ? entries.map(({ ds }) => ds.session.sessionId)
-      : stage === 'prewrite_ownership'
-        ? [...(batchError?.sessionIds ?? [])]
-        : [];
+    const entrySessionIdSet = new Set(allSessionIds);
+    const matchedReportedIds = batchError
+      ? [...new Set(batchError.sessionIds.filter(id => entrySessionIdSet.has(id)))]
+      : [];
+    let retainFencedSessionIds: string[];
+    if (batchError) {
+      if (batchError.stage === 'prewrite_io') {
+        retainFencedSessionIds = [];
+      } else if (batchError.stage === 'prewrite_ownership' && matchedReportedIds.length > 0) {
+        retainFencedSessionIds = matchedReportedIds;
+      } else {
+        retainFencedSessionIds = allSessionIds;
+      }
+    } else {
+      retainFencedSessionIds = [];
+    }
+    const reportedSessionIds = batchError && batchError.sessionIds.length > 0
+      ? [...batchError.sessionIds]
+      : allSessionIds;
     return {
       ok: false,
       taskId: null,
@@ -814,7 +1111,7 @@ export function persistPreparedRemoteShutdownFleet(
         ? error.message
         : String(error)}`,
       rollbackDisposition: retainFencedSessionIds.length > 0 ? 'retain_fence' : 'abort_safe',
-      sessionIds: batchError?.sessionIds ?? entries.map(({ ds }) => ds.session.sessionId),
+      sessionIds: reportedSessionIds,
       retainFencedSessionIds,
     };
   }
@@ -823,16 +1120,21 @@ export function persistPreparedRemoteShutdownFleet(
     ds.session.riffParentTaskId = result.taskId ?? undefined;
     result.lineageVerified = true;
   }
-  if (options.deadlineMs !== undefined && now() >= options.deadlineMs) {
-    const sessionIds = entries.map(({ ds }) => ds.session.sessionId);
-    return {
-      ok: false,
-      taskId: null,
-      error: 'shutdown_deadline_elapsed_after_batch_persist',
-      rollbackDisposition: 'retain_fence',
-      sessionIds,
-      retainFencedSessionIds: sessionIds,
-    };
+  if (options.deadlineMs !== undefined) {
+    const nowAfterPersist = readFiniteNow(now);
+    if (nowAfterPersist === null || nowAfterPersist >= options.deadlineMs) {
+      const sessionIds = entries.map(({ ds }) => ds.session.sessionId);
+      return {
+        ok: false,
+        taskId: null,
+        error: nowAfterPersist === null
+          ? 'invalid_shutdown_clock_or_budget'
+          : 'shutdown_deadline_elapsed_after_batch_persist',
+        rollbackDisposition: 'retain_fence',
+        sessionIds,
+        retainFencedSessionIds: sessionIds,
+      };
+    }
   }
   const lost = entries
     .filter(({ ds, result }) => !isPreparedRemoteSessionCurrent(ds, result))
@@ -855,9 +1157,53 @@ export function persistPreparedRemoteShutdownFleet(
 export function persistPreparedRemoteShutdown(
   ds: DaemonSession,
   prepared: PreparedRemoteShutdown,
+  options: {
+    deadlineMs?: number;
+    now?: () => number;
+  } = {},
 ): { ok: true } | RemoteShutdownFailure {
+  const now = options.now ?? Date.now;
+  if (!isValidOptionalDeadlineMs(options.deadlineMs)) {
+    return {
+      ok: false,
+      requestId: prepared.requestId,
+      taskId: prepared.taskId,
+      error: 'invalid_shutdown_clock_or_budget',
+      rollbackDisposition: 'retain_fence',
+    };
+  }
+  const nowBeforePersist = readFiniteNow(now);
+  if (nowBeforePersist === null) {
+    return {
+      ok: false,
+      requestId: prepared.requestId,
+      taskId: prepared.taskId,
+      error: 'invalid_shutdown_clock_or_budget',
+      rollbackDisposition: 'retain_fence',
+    };
+  }
   const validation = validatePreparedRemoteShutdownForPersistence(ds, prepared);
   if (!validation.ok) return validation;
+
+  const nowBeforeWrite = readFiniteNow(now);
+  if (nowBeforeWrite === null) {
+    return {
+      ok: false,
+      requestId: prepared.requestId,
+      taskId: prepared.taskId,
+      error: 'invalid_shutdown_clock_or_budget',
+      rollbackDisposition: 'retain_fence',
+    };
+  }
+  if (options.deadlineMs !== undefined && nowBeforeWrite >= options.deadlineMs) {
+    return {
+      ok: false,
+      requestId: prepared.requestId,
+      taskId: prepared.taskId,
+      error: 'shutdown_deadline_elapsed_before_persist',
+      rollbackDisposition: 'abort_safe',
+    };
+  }
 
   try {
     sessionStore.persistActiveRemoteLineageExact(ds.session.sessionId, prepared.taskId, {
@@ -918,6 +1264,21 @@ export function persistPreparedRemoteShutdown(
   ds.session.riffParentTaskId = prepared.taskId ?? undefined;
   prepared.lineageVerified = true;
 
+  if (options.deadlineMs !== undefined) {
+    const nowAfterPersist = readFiniteNow(now);
+    if (nowAfterPersist === null || nowAfterPersist >= options.deadlineMs) {
+      return {
+        ok: false,
+        requestId: prepared.requestId,
+        taskId: prepared.taskId,
+        error: nowAfterPersist === null
+          ? 'invalid_shutdown_clock_or_budget'
+          : 'shutdown_deadline_elapsed_after_persist',
+        rollbackDisposition: 'retain_fence',
+      };
+    }
+  }
+
   if (!isPreparedRemoteSessionCurrent(ds, prepared)) {
     return {
       ok: false,
@@ -956,13 +1317,27 @@ export function canAbortVerifiedExitedRemotePreparation(
     && ds.remoteShutdownState?.requestId === prepared.requestId;
 }
 
-/** Roll back one prepared participant. State clears only after the exact worker
- * ACKs admission restoration; timeout/late ACK remains deliberately fail-closed. */
+/** Roll back one prepared participant. A live exact worker must ACK admission
+ * restoration; workerless and verified-exited ownership checks can instead roll
+ * back locally. Deadline budget gates only rollback that actually needs IPC. */
 export async function abortPreparedRemoteShutdown(
   ds: DaemonSession,
   prepared: PreparedRemoteShutdown,
-  options: { abortTimeoutMs?: number } = {},
+  options: {
+    abortTimeoutMs?: number;
+    deadlineMs?: number;
+    now?: () => number;
+  } = {},
 ): Promise<ShutdownPhaseResult> {
+  const now = options.now ?? Date.now;
+  if (!isValidOptionalPositiveTimeoutMs(options.abortTimeoutMs)
+      || !isValidOptionalDeadlineMs(options.deadlineMs)) {
+    return { ok: false, taskId: prepared.taskId, error: 'invalid_shutdown_clock_or_budget' };
+  }
+  const nowMs = readFiniteNow(now);
+  if (nowMs === null) {
+    return { ok: false, taskId: prepared.taskId, error: 'invalid_shutdown_clock_or_budget' };
+  }
   if (ds.remoteShutdownState?.requestId !== prepared.requestId) {
     return { ok: false, taskId: prepared.taskId, error: 'shutdown_prepare_ownership_lost' };
   }
@@ -983,11 +1358,24 @@ export async function abortPreparedRemoteShutdown(
       { taskId: prepared.taskId },
     );
   }
+
+  const configuredTimeout = options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds);
+  const remaining = options.deadlineMs === undefined
+    ? configuredTimeout
+    : Math.max(0, options.deadlineMs - nowMs);
+  const timeoutMs = Math.min(configuredTimeout, remaining);
+  if (timeoutMs <= 0) {
+    return {
+      ok: false,
+      taskId: prepared.taskId,
+      error: 'shutdown_deadline_elapsed_before_abort',
+    };
+  }
   return abortWorkerPreparation(
     ds,
     prepared.worker,
     prepared.requestId,
-    options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds),
+    timeoutMs,
     prepared.lineageVerified,
     { taskId: prepared.taskId },
   );
@@ -1038,13 +1426,62 @@ export async function abortRemoteShutdownFleet(
     now?: () => number;
   } = {},
 ): Promise<RemoteFleetAbortResult[]> {
+  if (entries.length === 0) return [];
   const now = options.now ?? Date.now;
+  if (!isValidOptionalDeadlineMs(options.deadlineMs)
+      || !isValidOptionalPositiveTimeoutMs(options.abortTimeoutMs)
+      || readFiniteNow(now) === null) {
+    return entries.map(({ ds, result: participant }) => ({
+      ds,
+      participant,
+      result: {
+        ok: false,
+        taskId: participant.taskId,
+        error: 'invalid_shutdown_clock_or_budget',
+      },
+    }));
+  }
+  const duplicateSet = new Set(findDuplicateSessionIds(entries.map(({ ds }) => ds.session.sessionId)));
 
   return Promise.all(entries.map(async ({ ds, result: participant }) => {
+    if (duplicateSet.has(ds.session.sessionId)) {
+      return {
+        ds,
+        participant,
+        result: {
+          ok: false,
+          taskId: participant.taskId,
+          error: `duplicate_session_id_in_abort_fleet:${ds.session.sessionId}`,
+        },
+      };
+    }
+    if (participant.ok) {
+      // Delegate prepared participants to the single-session policy so local
+      // workerless/verified-exited rollback is never blocked by an IPC deadline.
+      const result = await abortPreparedRemoteShutdown(ds, participant, {
+        abortTimeoutMs: options.abortTimeoutMs,
+        deadlineMs: options.deadlineMs,
+        now,
+      });
+      return { ds, participant, result };
+    }
+
     const configuredTimeout = options.abortTimeoutMs ?? admissionRestoreTimeoutMs(ds);
+    const nowMs = readFiniteNow(now);
+    if (nowMs === null) {
+      return {
+        ds,
+        participant,
+        result: {
+          ok: false,
+          taskId: participant.taskId,
+          error: 'invalid_shutdown_clock_or_budget',
+        },
+      };
+    }
     const remaining = options.deadlineMs === undefined
       ? configuredTimeout
-      : Math.max(0, options.deadlineMs - now());
+      : Math.max(0, options.deadlineMs - nowMs);
     const timeoutMs = Math.min(configuredTimeout, remaining);
     if (timeoutMs <= 0) {
       return {
@@ -1057,9 +1494,7 @@ export async function abortRemoteShutdownFleet(
         },
       };
     }
-    const result = participant.ok
-      ? await abortPreparedRemoteShutdown(ds, participant, { abortTimeoutMs: timeoutMs })
-      : await abortPossiblyFencedRemoteShutdown(ds, participant, timeoutMs);
+    const result = await abortPossiblyFencedRemoteShutdown(ds, participant, timeoutMs);
     return { ds, participant, result };
   }));
 }
@@ -1071,12 +1506,16 @@ export function commitPreparedRemoteShutdown(
   ds: DaemonSession,
   prepared: PreparedRemoteShutdown,
 ): boolean {
-  if (!isPreparedRemoteSessionCurrent(ds, prepared)) return false;
+  if (!prepared.lineageVerified
+      || ds.remoteCloseState
+      || !isPreparedRemoteSessionCurrent(ds, prepared)) {
+    return false;
+  }
   if (!prepared.worker) {
     clearWorkerlessShutdownState(ds, prepared.requestId);
     return true;
   }
-  if (!send(prepared.worker, { type: 'remote_shutdown_commit', requestId: prepared.requestId })) {
+  if (!sendCommit(prepared.worker, { type: 'remote_shutdown_commit', requestId: prepared.requestId })) {
     // Lineage is already durably fresh-verified. Direct retirement is safe even
     // if the final IPC channel closed between validation and send.
     try { prepared.worker.kill('SIGTERM'); } catch { /* already exited */ }
@@ -1090,7 +1529,13 @@ export function commitPreparedRemoteShutdown(
  * half-commit. */
 export async function detachRemoteWorkerForShutdown(
   ds: DaemonSession,
-  options: { drainTimeoutMs?: number; abortTimeoutMs?: number; deadlineMs?: number } = {},
+  options: {
+    drainTimeoutMs?: number;
+    finalOutputDrainTimeoutMs?: number;
+    abortTimeoutMs?: number;
+    deadlineMs?: number;
+    now?: () => number;
+  } = {},
 ): Promise<RemoteShutdownDetachOutcome> {
   const prepared = await prepareRemoteSessionForShutdown(ds, options);
   if (!prepared.ok) {
@@ -1110,18 +1555,27 @@ export async function detachRemoteWorkerForShutdown(
       requestId: prepared.requestId,
       taskId: prepared.taskId,
       error: prepared.error + abortSuffix,
+      ...(!aborted.result.ok ? { rollbackDisposition: 'retain_fence' as const } : {}),
     };
   }
-  const persisted = persistPreparedRemoteShutdown(ds, prepared);
+  const persisted = persistPreparedRemoteShutdown(ds, prepared, {
+    deadlineMs: options.deadlineMs,
+    now: options.now,
+  });
   if (!persisted.ok) {
     if (persisted.rollbackDisposition === 'retain_fence') return persisted;
-    const aborted = await abortPreparedRemoteShutdown(ds, prepared, options);
+    const aborted = await abortPreparedRemoteShutdown(ds, prepared, {
+      abortTimeoutMs: options.abortTimeoutMs,
+      deadlineMs: options.deadlineMs,
+      now: options.now,
+    });
     return {
       ok: false,
       requestId: prepared.requestId,
       taskId: prepared.taskId,
       error: persisted.error
         + (aborted.ok ? '' : `;admission_restore_failed:${aborted.error ?? 'unknown'}`),
+      ...(!aborted.ok ? { rollbackDisposition: 'retain_fence' as const } : {}),
     };
   }
   if (!commitPreparedRemoteShutdown(ds, prepared)) {

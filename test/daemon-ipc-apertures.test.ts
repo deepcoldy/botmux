@@ -235,3 +235,52 @@ describe('self-continue production IPC aperture', () => {
     expect(await staleSigned.json()).toEqual({ ok: false, error: 'active_turn_required' });
   });
 });
+
+describe('session rotate production IPC aperture', () => {
+  const CAP = 'c1d2e3f4'.repeat(8);
+  const SESSION_ID = 'sess-rotate-ipc';
+  const PATH = `/api/sessions/${SESSION_ID}/rotate`;
+  let handle: IpcServerHandle | null = null;
+  let ds: DaemonSession;
+
+  beforeEach(async () => {
+    setActiveSessionsRegistry(__testOnly_activeSessions);
+    ds = {
+      session: {
+        sessionId: SESSION_ID, chatId: 'oc_group', rootMessageId: 'om_root', chatType: 'group',
+        scope: 'chat', status: 'active',
+      },
+      larkAppId: 'app', chatId: 'oc_group', chatType: 'group', scope: 'chat',
+      managedTurnOrigin: { capability: CAP, turnId: 'turn-rotate' },
+    } as DaemonSession;
+    __testOnly_activeSessions.set(activeSessionKey(ds), ds);
+    setIpcAuthSecret('rotate-ipc-test-secret');
+    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+  });
+
+  afterEach(async () => {
+    if (handle) await handle.close();
+    handle = null;
+    __testOnly_activeSessions.clear();
+    setActiveSessionsRegistry(undefined);
+    setIpcAuthSecret(null);
+  });
+
+  const post = (path: string, body: Record<string, unknown>) => fetch(`http://127.0.0.1:${handle!.port}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+
+  it('serves only the caller\'s own live session and never confirms anything', async () => {
+    const claim = { originCapability: CAP, originTurnId: 'turn-rotate' };
+    const own = await post(PATH, { ...claim, handoff: 'notes', state: 'confirmed' });
+    // Reached the handler; a chat-scope session has no topic to continue in.
+    expect(own.status).toBe(409);
+    expect(await own.json()).toEqual({ ok: false, error: 'thread_scope_only' });
+    expect(ds.session.rotation).toBeUndefined();
+
+    expect((await post(PATH, { handoff: 'notes' })).status).toBe(403);
+    expect((await post(PATH, { originCapability: 'deadbeef'.repeat(8), handoff: 'notes' })).status).toBe(403);
+    expect((await post('/api/sessions/sess-someone-else/rotate', { ...claim, handoff: 'notes' })).status).toBe(403);
+    expect((await post(`${PATH}/confirm`, claim)).status).toBe(401);
+  });
+});

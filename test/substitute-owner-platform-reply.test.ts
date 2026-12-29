@@ -6,7 +6,7 @@ import { sendSubstituteOwnerFinal } from '../src/core/substitute-owner-reply.js'
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
-import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
+import { isPersonalSubstituteOwnerMessage, setPersonalSubstituteChatPaused } from '../src/services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat, setSubstituteEnabledForChat } from '../src/services/substitute-chat-toggle-store.js';
 
 const BOT = {
@@ -57,6 +57,137 @@ function forbiddenGateway() {
 }
 
 describe('platform owner-answer dispatch through the shared final-output path', () => {
+  it('registers both successful platform receipt identities in the original chat only', async () => {
+    const deps = platformDeps(vi.fn(async () => ({
+      status: 200, json: { code: 0, data: { message_id: '880011', open_message_id: 'om_platform_alias' } },
+    })));
+    await sendSubstituteOwnerFinal({ ...BASE, ownerPolicy: POLICY, platform: deps });
+    for (const id of ['880011', 'om_platform_alias']) {
+      expect(isPersonalSubstituteOwnerMessage(BOT.larkAppId, BASE.chatId, id)).toBe(true);
+      expect(isPersonalSubstituteOwnerMessage(BOT.larkAppId, 'oc_unrelated', id)).toBe(false);
+    }
+  });
+
+  it('revalidates an owner self chat before grant and POST, including scope revocation and receipt aliases', async () => {
+    const gateway = forbiddenGateway();
+    const platform = platformDeps(vi.fn(async () => ({
+      status: 200, json: { code: 0, data: { message_id: '990011', open_message_id: 'om_self_receipt' } },
+    })));
+    const owner = { openId: 'ou_self', unionId: 'on_owner' };
+    const personal = { ...GLOBAL.personalSubstitute, inboundTransport: 'auto' as const, enableDm: true,
+      targets: [owner], chatScope: 'allowlist' as const, chats: ['oc_self', 'oc_colleague'] };
+    const ownerPolicy = { ...POLICY, personalOwner: owner, personalBridge: {
+      providerChatId: 'oc_self', openChatId: 'oc_self',
+      source: { chatType: 'p2p' as const, messageId: 'om_self', ownerSelfChat: true as const },
+    } };
+    const input = { ...BASE, chatId: 'oc_self', target: { mode: 'plain' as const, chatId: 'oc_self' },
+      gateway, platform, ownerPolicy, global: { personalSubstitute: personal }, clientRequestId: 'self-chat-turn' };
+    for (const patch of [
+      { chatId: 'oc_colleague', target: { mode: 'plain' as const, chatId: 'oc_colleague' } },
+      { target: { mode: 'plain' as const, chatId: 'oc_colleague' } },
+      { target: { mode: 'thread' as const, rootMessageId: 'om_self' } },
+    ]) await expect(sendSubstituteOwnerFinal({ ...input, ...patch })).rejects.toMatchObject({ code: 'reply_target_mismatch' });
+    await expect(sendSubstituteOwnerFinal({ ...input, ownerPolicy: { ...ownerPolicy, transport: 'plugin' },
+      global: { personalSubstitute: { ...personal, transport: 'plugin' } } })).rejects.toMatchObject({ code: 'transport_changed' });
+    expect(platform.requestGrant).not.toHaveBeenCalled();
+    for (const change of [
+      { enableDm: false }, { chatScope: 'all' as const }, { chats: ['oc_colleague'] },
+      { targets: [owner, { openId: 'ou_other', unionId: 'on_other' }] },
+    ]) {
+      let revoked = false;
+      platform.requestGrant.mockImplementationOnce(async () => { revoked = true; return grant(); });
+      await expect(sendSubstituteOwnerFinal({ ...input, readLiveGlobal: () => ({
+        personalSubstitute: revoked ? { ...personal, ...change } : personal,
+      }) })).rejects.toMatchObject({ code: 'targets' in change ? 'owner_identity_unavailable' : 'not_enabled' });
+    }
+    expect(platform.post).not.toHaveBeenCalled();
+    await expect(sendSubstituteOwnerFinal(input)).resolves.toMatchObject({ messageId: '990011' });
+    expect(platform.post).toHaveBeenCalledOnce();
+    expect(platform.post.mock.calls[0][1]).toMatchObject({ receive_id: 'oc_self' });
+    for (const id of ['990011', 'om_self_receipt']) {
+      expect(isPersonalSubstituteOwnerMessage(BOT.larkAppId, 'oc_self', id)).toBe(true);
+      expect(isPersonalSubstituteOwnerMessage(BOT.larkAppId, 'oc_colleague', id)).toBe(false);
+    }
+    expect(gateway.send).not.toHaveBeenCalled();
+  });
+
+  it('separates internal groups and verified self DMs at grant and again before POST', async () => {
+    const owner = { openId: 'ou_self', unionId: 'on_owner' };
+    const personal = { ...GLOBAL.personalSubstitute, inboundTransport: 'plugin' as const, enableDm: true,
+      targets: [owner], chatScope: 'all' as const, allowExternal: false, dmScope: 'owner_self_only' as const,
+      chats: ['oc_self', 'oc_guest'], excludedChats: ['oc_blocked'] };
+    const gateway = forbiddenGateway();
+    const platform = platformDeps();
+    const input = (chatId: string, chatType: 'group' | 'p2p', proof: { ownerSelfChat?: true; internal?: true } = {}) => ({
+      ...BASE, chatId, gateway, platform, global: { personalSubstitute: personal },
+      target: chatType === 'p2p' ? { mode: 'plain' as const, chatId } : { mode: 'thread' as const, rootMessageId: 'om_root' },
+      ownerPolicy: { ...POLICY, personalOwner: owner, personalBridge: { providerChatId: chatId,
+        source: { chatType, messageId: 'om_inbound', rootMessageId: 'om_root', ...proof } } },
+    });
+    const colleague = input('oc_guest', 'p2p', { internal: true });
+    for (const turn of [colleague, input('oc_unlisted', 'p2p', { ownerSelfChat: true }), input('oc_unknown', 'group'),
+      input('oc_blocked', 'group', { internal: true })]) {
+      await expect(sendSubstituteOwnerFinal(turn)).rejects.toMatchObject({ code: 'not_enabled' });
+    }
+    expect(platform.requestGrant).not.toHaveBeenCalled();
+    let revoked = false;
+    const before = { ...personal, dmScope: 'allowlist' as const };
+    platform.requestGrant.mockImplementationOnce(async () => { revoked = true; return grant(); });
+    await expect(sendSubstituteOwnerFinal({ ...colleague, global: { personalSubstitute: before },
+      readLiveGlobal: () => ({ personalSubstitute: revoked ? personal : before }) })).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(platform.requestGrant).toHaveBeenCalledOnce();
+    expect(platform.post).not.toHaveBeenCalled();
+    await sendSubstituteOwnerFinal(input('oc_self', 'p2p', { ownerSelfChat: true, internal: true }));
+    await sendSubstituteOwnerFinal(input('oc_new', 'group', { internal: true }));
+    expect(platform.post).toHaveBeenCalledTimes(2);
+    expect(platform.post.mock.calls[0][1]).toMatchObject({ receive_id: 'oc_self' });
+    expect(platform.post.mock.calls[1][1]).toMatchObject({ reply_in_thread: true });
+    expect(gateway.send).not.toHaveBeenCalled();
+  });
+
+  it('checks bridge DM permission independently and refuses a different chat or message before grant', async () => {
+    const gateway = forbiddenGateway();
+    const platform = platformDeps();
+    const personal = { ...GLOBAL.personalSubstitute, inboundTransport: 'plugin' as const, enableDm: true, enableGroup: false,
+      targets: [{ unionId: 'on_owner' }], chatScope: 'allowlist' as const, chats: ['oc_dm', 'oc_other'] };
+    const ownerPolicy = { ...POLICY, personalBridge: { providerChatId: 'oc_dm',
+      source: { chatType: 'p2p' as const, messageId: 'om_dm' } } };
+    const input = { ...BASE, gateway, platform, ownerPolicy, global: { personalSubstitute: personal },
+      chatId: 'oc_dm', target: { mode: 'plain' as const, chatId: 'oc_dm' } };
+    for (const patch of [
+      { chatId: 'oc_other', target: { mode: 'plain' as const, chatId: 'oc_other' } },
+      { target: { mode: 'plain' as const, chatId: 'oc_other' } },
+      { target: { mode: 'thread' as const, rootMessageId: 'om_other' } },
+      { target: { mode: 'quote' as const, rootMessageId: 'om_other' } },
+    ]) {
+      await expect(sendSubstituteOwnerFinal({ ...input, ...patch })).rejects.toMatchObject({ code: 'reply_target_mismatch' });
+    }
+    expect(platform.requestGrant).not.toHaveBeenCalled();
+    await expect(sendSubstituteOwnerFinal({ ...input, ownerPolicy: undefined }))
+      .rejects.toMatchObject({ code: 'turn_policy_unavailable' });
+    await expect(sendSubstituteOwnerFinal({ ...input, readLiveGlobal: () => ({
+      personalSubstitute: { ...personal, targets: [{ unionId: 'on_new' }] },
+    }) })).rejects.toMatchObject({ code: 'owner_identity_unavailable' });
+    await expect(sendSubstituteOwnerFinal({ ...input, readLiveGlobal: () => ({
+      personalSubstitute: { ...personal, inboundTransport: 'platform' },
+    }) })).rejects.toMatchObject({ code: 'inbound_changed' });
+    platform.requestGrant.mockImplementationOnce(async () => { personal.enableDm = false; return grant(); });
+    await expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(platform.post).not.toHaveBeenCalled();
+    personal.enableDm = true;
+    try {
+      platform.requestGrant.mockImplementationOnce(async () => {
+        setPersonalSubstituteChatPaused(BOT.larkAppId, 'oc_dm', true);
+        return grant();
+      });
+      await expect(sendSubstituteOwnerFinal(input)).rejects.toMatchObject({ code: 'not_enabled' });
+      expect(platform.post).not.toHaveBeenCalled();
+    } finally { setPersonalSubstituteChatPaused(BOT.larkAppId, 'oc_dm', false); }
+    await expect(sendSubstituteOwnerFinal(input)).resolves.toMatchObject({ messageId: 'om_platform' });
+    expect(platform.post).toHaveBeenCalledOnce();
+    expect(gateway.send).not.toHaveBeenCalled();
+  });
+
   it('uses only the frozen platform channel, appends the personal signature once, and persists echo evidence', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-platform-owner-reply-'));
     vi.stubEnv('SESSION_DATA_DIR', directory);
@@ -129,7 +260,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     expect(body.msg_type).toBe('post');
     expect(JSON.parse(body.content).zh_cn.content).toEqual([
       [{ tag: 'text',
-        text: 'before <\u200bat user_id="on_target">Target<\u200b/at> after\n&lt;at user_id="on_literal"&gt;literal&lt;/at&gt;',
+        text: 'before Target after\nliteral',
         un_escape: true }],
       [{ tag: 'md', text: '> 本条消息由AI回答' }],
     ]);
@@ -192,11 +323,30 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     expect(requestGrant).not.toHaveBeenCalled();
   });
 
-  it('keeps a Lark HTTP failure uncertain in the real journal and blocks a duplicate retry', async () => {
+  it.each([
+    { name: 'network', expected: 'lark_send_network' },
+    { name: 'http-503', expected: 'lark_send_http_503' },
+    { name: 'http-408', expected: 'lark_send_http_408' },
+    { name: 'http-400-230049', expected: 'lark_send_transient_230049' },
+    { name: 'body-230049', expected: 'lark_send_transient_230049' },
+  ] as const)('replays an ambiguous %s attempt with the identical native uuid and body', async ({ name, expected }) => {
     const directory = mkdtempSync(join(tmpdir(), 'botmux-platform-owner-journal-'));
     const journal = new OutputDeliveryJournal(directory, 'cli_target');
     const gateway = forbiddenGateway();
-    const post = vi.fn(async () => ({ status: 503, json: { code: 503 } }));
+    const post = vi.fn();
+    if (name === 'network') {
+      post.mockRejectedValueOnce(Object.assign(new Error('socket closed'), { code: 'ECONNRESET' }));
+    } else if (name === 'http-503') {
+      post.mockResolvedValueOnce({ status: 503, json: { code: 503 } });
+    } else if (name === 'http-408') {
+      post.mockResolvedValueOnce({ status: 408, json: { code: 408 } });
+    } else if (name === 'http-400-230049') {
+      post.mockResolvedValueOnce({ status: 400, json: { code: 230049 } });
+    } else {
+      post.mockResolvedValueOnce({ status: 200, json: { code: 230049 } });
+    }
+    post.mockResolvedValue({ status: 200, json: { code: 0, data: { message_id: 'om_platform' } } });
+    const deps = platformDeps(post);
     try {
       const output = {
         type: 'final_output' as const, sessionId: 'session-platform', turnId: 'om_turn',
@@ -207,13 +357,25 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       });
       expect(journal.claim(record.id, 'owner')).toBe(true);
       const dispatch = (effectHooks: OutputProviderEffectHooks) => sendSubstituteOwnerFinal({
-        ...BASE, ownerPolicy: POLICY, gateway, platform: platformDeps(post), effectHooks,
+        ...BASE, ownerPolicy: POLICY, gateway, platform: deps, effectHooks,
       });
-      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch))
-        .rejects.toMatchObject({ code: 'lark_send_http_503' });
-      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch))
-        .rejects.toThrow('output_effect_unknown');
-      expect(post).toHaveBeenCalledOnce();
+      const options = { idempotentProvider: 'lark-send-as-user' as const };
+      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch, () => {}, options))
+        .rejects.toMatchObject({ code: expected });
+      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch, () => {}, options))
+        .resolves.toEqual({ messageId: 'om_platform' });
+
+      expect(post).toHaveBeenCalledTimes(2);
+      const [firstUrl, firstBody] = post.mock.calls[0];
+      const [retryUrl, retryBody] = post.mock.calls[1];
+      expect(retryUrl).toBe(firstUrl);
+      expect(JSON.stringify(retryBody)).toBe(JSON.stringify(firstBody));
+      expect(retryBody.uuid).toMatch(/^bm1_[a-f0-9]{46}$/);
+      expect(journal.hasDeliveredOwnerMessage('oc_group', 'om_platform')).toBe(true);
+      // A later recovery replays only the durable receipt, never a third POST.
+      await expect(journal.effect(record.id, 'owner', 'substitute-owner-final', dispatch, () => {}, options))
+        .resolves.toEqual({ messageId: 'om_platform' });
+      expect(post).toHaveBeenCalledTimes(2);
       expect(gateway.send).not.toHaveBeenCalled();
     } finally {
       journal.close();

@@ -10,6 +10,9 @@ import {
   type ReadOnlyToolOptions,
 } from '../core/read-only-tool-options.js';
 import { getBot } from '../bot-registry.js';
+import { readGlobalConfig } from '../global-config.js';
+import { composeEffectiveSubstituteMode } from '../core/personal-substitute-runtime.js';
+import { tieredForScene } from '../core/personal-substitute-config.js';
 import { logger } from '../utils/logger.js';
 import {
   findForbiddenReadWritePaths,
@@ -65,7 +68,16 @@ export async function updateBotSandboxMode(
     ? effectiveReadOnlyToolOptions(readOnlyTools ?? bot.config.readOnlyTools)
     : effectiveReadOnlyToolOptions(bot.config.readOnlyTools);
 
-  const r = await rmwBotEntry<SandboxMode>(larkAppId, (entry) => {
+  const r = await rmwBotEntry<SandboxMode | 'personalSubstitute_tiered_readonly_sandbox_unsupported'>(larkAppId, (entry) => {
+    if (mode === 'readonly') {
+      // Check the freshest personal policy inside the same write lock as the
+      // candidate bots.json entry. Reject before touching either disk or live state.
+      const personal = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
+      const effective = composeEffectiveSubstituteMode(larkAppId, entry.substituteMode, personal)?.personalSubstitute;
+      if (effective && tieredForScene(effective, 'p2p')) {
+        return { write: false, result: 'personalSubstitute_tiered_readonly_sandbox_unsupported' as const };
+      }
+    }
     if (mode === 'off') {
       delete entry.sandbox;
     } else {
@@ -86,6 +98,7 @@ export async function updateBotSandboxMode(
     return { write: true, result: mode };
   });
   if (!r.ok) return { ok: false, reason: r.reason };
+  if (r.result === 'personalSubstitute_tiered_readonly_sandbox_unsupported') return { ok: false, reason: r.result };
 
   const cfg = bot.config;
   if (mode === 'off') delete cfg.sandbox;

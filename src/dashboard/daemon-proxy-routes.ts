@@ -186,6 +186,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('hc-herdr-tabs'),
   // card-prefs：任意子集的 per-bot 行为布尔 / prompt 字符串。
   putBotConfig('card-prefs'),
+  // A price override also affects ledger and budget calculations.
+  { ...putBotConfig('model-price'), legacyOwnerOnly: true },
   { method: 'POST', path: botPath('mermaid-check'), upstream: '/api/bot-mermaid-check', body: NO_BODY },
   // quota-fallback-chain：`{ enabled, kinds, steps: [{ cliId, model? }] }`，同 Bot 额度耗尽切换 CLI / 模型。
   putBotConfig('quota-fallback-chain', { kind: 'json', maxBytes: 16 * 1024 }),
@@ -257,7 +259,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   // skill-injection：`{ skillInjection: 'global'|'prompt'|'off'|'' }`（内置 skill 如何到达 global-skillsDir 的 CLI）。
   putBotConfig('skill-injection'),
   // grant-prefs：任意子集的 restrictGrantCommands / autoGrantRequestCards / p2pOpen /
-  // grantRequestToOwnerDm / messageQuotaDefaultLimit / grantDefaultDurationMs /
+  // grantRequestToOwnerDm / p2pDeniedReply / messageQuotaDefaultLimit / grantDefaultDurationMs /
   // trustSameOwnerBots / grantDelegateBots。
   putBotConfig('grant-prefs'),
   // rename：`{ name }`；daemon 先走开放平台自动化，失败回落为 botmux 侧显示名并带 `warning`。
@@ -287,6 +289,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('provider-recovery'),
   // bot-loop-breaker：`{ botLoopBreaker: { enabled?, limit? } | null }`（null = 删除本 bot 覆盖、回落全局）。
   putBotConfig('bot-loop-breaker'),
+  // group-chat-policy：per-bot 普通群/话题群自由对话与无人智能体往返默认策略（null/{clear:true} 恢复系统默认）。
+  putBotConfig('group-chat-policy', { kind: 'json', maxBytes: 4096 }),
   // idle-suspend-minutes：`{ idleSuspendMinutes: number | null }`（null = 关闭空闲 TTL）。
   putBotConfig('idle-suspend-minutes'),
   // session-owner-reminder：per-bot 周期性 owner 提醒策略；owning daemon 校验、落盘并热更新。

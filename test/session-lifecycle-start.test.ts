@@ -157,6 +157,7 @@ vi.mock('../src/bot-registry.js', () => ({
     botName: 'TestBot',
   })),
   resolveBrandLabel: vi.fn(() => 'TestBot'),
+  getBotBrand: vi.fn(() => 'feishu'),
   getAllBots: vi.fn(() => []),
   getLoadedConfigPath: vi.fn(() => '/home/u/.botmux/bots.json'),
   // Provenance travels with the path (see core/config-dir.ts): 'loaded' = the
@@ -244,6 +245,7 @@ vi.mock('../src/core/dashboard-events.js', () => ({
 
 vi.mock('../src/core/dashboard-rows.js', () => ({
   composeRowFromActive: vi.fn(() => ({ tokenUsage: null })),
+  liveTraexHomeForDaemonSession: vi.fn(() => undefined),
 }));
 
 vi.mock('../src/skills/installer.js', () => ({
@@ -1037,6 +1039,19 @@ describe('new topics on the existing shared server', () => {
     expect(ds.initConfig).toMatchObject({
       cliSessionId: 'native-test', existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
       prompt: 'first', resume: true,
+    });
+  });
+
+  it('preserves native serial execution from a durable payload into cold-fork init', async () => {
+    const ds = setup();
+    // Use the ordinary local-fork branch, not this describe's shared-open path.
+    ds.session.sharedThreadOpening = undefined;
+    forkWorker(ds, { content: 'native serial', queueAfterActiveTurn: true }, {
+      resume: true, turnId: 'om_native_serial',
+    });
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledOnce());
+    expect(ds.initConfig).toMatchObject({
+      prompt: 'native serial', resume: true, queueAfterActiveTurn: true,
     });
   });
 
