@@ -7,6 +7,7 @@ import { FeishuImageLightbox, type LightboxImage } from './FeishuMediaRenderer.j
 import { FeishuPostRenderer } from './FeishuPostRenderer.js';
 import { FeishuQuoteBar } from './FeishuQuoteBar.js';
 import { FeishuReactionBar } from './FeishuReactionBar.js';
+import { buildNativeOwnerDraftSource, type NativeOwnerDraftSource } from './native-owner-draft.js';
 import {
   formatShortTime,
   formatTimeDivider,
@@ -133,6 +134,7 @@ function MessageRow(props: {
   onOpenMergeForward: (messageId: string, title?: string) => void;
   userBridge?: UserBridgeInfo | null;
   onReply?: (target: UserBridgeReplyTarget) => void;
+  onUseAsOwnerDraft?: (draft: NativeOwnerDraftSource) => void;
   onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
   onRefreshHistory?: () => Promise<void> | void;
 }): React.JSX.Element {
@@ -145,11 +147,14 @@ function MessageRow(props: {
     && props.onReply
     && userBridgeFeatureEnabled(props.userBridge, 'quote'),
   );
+  const ownerDraft = openMessage && props.onUseAsOwnerDraft
+    ? buildNativeOwnerDraftSource(m, sender.name)
+    : null;
   const handleReactionsChange = props.onReactionsChange
     ? (reactions: HistoryReaction[]) => props.onReactionsChange?.(messageId, reactions)
     : undefined;
   const interactiveActions = openMessage && (
-    canReply || userBridgeFeatureEnabled(props.userBridge, 'react')
+    canReply || Boolean(ownerDraft) || userBridgeFeatureEnabled(props.userBridge, 'react')
   ) ? (
     <div className="fh-msg-actions">
       <FeishuReactionBar
@@ -160,6 +165,18 @@ function MessageRow(props: {
         onReactionsChange={handleReactionsChange}
         onRefreshHistory={props.onRefreshHistory}
       />
+      {ownerDraft ? (
+        <button
+          type="button"
+          className="fh-reply-action fh-owner-draft-action"
+          data-action="use-as-owner-draft"
+          data-source-message-id={ownerDraft.messageId}
+          aria-label={t('nativeOwnerSend.useAsDraftAria', { sender: ownerDraft.senderName })}
+          onClick={() => props.onUseAsOwnerDraft?.(ownerDraft)}
+        >
+          {t('nativeOwnerSend.useAsDraft')}
+        </button>
+      ) : null}
       {canReply ? (
         <button
           type="button"
@@ -401,6 +418,7 @@ export interface FeishuHistoryViewProps {
   initialPinVersion?: number;
   userBridge?: UserBridgeInfo | null;
   onReply?: (target: UserBridgeReplyTarget) => void;
+  onUseAsOwnerDraft?: (draft: NativeOwnerDraftSource) => void;
   onReactionsChange?: (messageId: string, reactions: HistoryReaction[]) => void;
   onRefreshHistory?: () => Promise<void> | void;
 }
@@ -687,6 +705,7 @@ function SessionHistoryContent(props: FeishuHistoryViewProps): React.JSX.Element
                 onOpenMergeForward={handleOpenTopLevelMergeForward}
                 userBridge={props.userBridge}
                 onReply={props.onReply}
+                onUseAsOwnerDraft={props.onUseAsOwnerDraft}
                 onReactionsChange={props.onReactionsChange}
                 onRefreshHistory={props.onRefreshHistory}
               />

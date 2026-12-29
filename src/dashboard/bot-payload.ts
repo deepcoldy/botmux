@@ -30,6 +30,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
 import { resolveBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
 import { normalizeGroupChatPolicyConfig, type GroupChatPolicyConfig } from '../core/group-chat-policy.js';
+import { normalizeNativeOwnerSendEnabled } from '../core/native-owner-send-policy.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { mermaidSettings } from '../services/reply-mermaid-settings.js';
 import { replyCardRecapDefaultOn, resolveReplyCardRecap } from '../services/reply-card-recap-policy.js';
@@ -484,6 +485,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     providerRecovery: j?.providerRecovery && typeof j.providerRecovery === 'object' ? j.providerRecovery : null,
     botLoopBreaker: j?.botLoopBreaker && typeof j.botLoopBreaker === 'object' ? j.botLoopBreaker : null,
     groupChatPolicy: normalizeGroupChatPolicyConfig(j?.groupChatPolicy) ?? null,
+    nativeOwnerSendEnabled: normalizeNativeOwnerSendEnabled(j?.nativeOwnerSendEnabled) ?? null,
     restrictGrantCommands: j?.restrictGrantCommands === true,
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
@@ -618,6 +620,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   botToBotSerialInput: boolean | undefined;
   botLoopBreaker: { enabled?: boolean; limit?: number } | null;
   groupChatPolicy: GroupChatPolicyConfig | null;
+  nativeOwnerSendEnabled: boolean | null;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   superAgent: unknown;
@@ -710,6 +713,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
       ? rawEntry.botLoopBreaker
       : null,
     groupChatPolicy: normalizeGroupChatPolicyConfig(rawEntry?.groupChatPolicy) ?? null,
+    nativeOwnerSendEnabled: normalizeNativeOwnerSendEnabled(rawEntry?.nativeOwnerSendEnabled) ?? null,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),

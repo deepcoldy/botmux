@@ -15,6 +15,7 @@ import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-subs
 import { PersonalSubstituteNativeP2pStore } from '../services/personal-substitute-native-p2p-store.js';
 import { hasNativeP2pAdmission } from '../services/session-store.js';
 import type { OwnerBotUserBot } from './owner-bot-user-send.js';
+import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 import type { EffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { personalSubstituteNativeP2pOwner } from './personal-substitute-config.js';
 import type {
@@ -260,8 +261,11 @@ export class PersonalSubstituteNativeP2pPoller {
     let next: ActiveNativeP2pConfig | undefined;
     let key: string | null = '';
     try {
-      next = activeConfig(this.options.readMode(), this.options.larkAppId);
-      if (next) key = JSON.stringify([next.mode.personalSubstitute, next.mode.targets]);
+      const botConfig = this.bot();
+      if (evaluateNativeOwnerSendGate(botConfig, 'personal_substitute_private_bot').allowed) {
+        next = activeConfig(this.options.readMode(), this.options.larkAppId);
+        if (next) key = JSON.stringify([next.mode.personalSubstitute, next.mode.targets, botConfig.nativeOwnerSendEnabled ?? null]);
+      }
     } catch (error) {
       // Unknown authority stops in-flight work but is never a destructive reset.
       key = null;
@@ -299,6 +303,9 @@ export class PersonalSubstituteNativeP2pPoller {
     signal: AbortSignal,
   ): Promise<{ token: string; credentialKey: string } | undefined> {
     const bot = this.bot();
+    if (!evaluateNativeOwnerSendGate(bot, 'personal_substitute_private_bot').allowed) {
+      return undefined;
+    }
     const checked = this.scopeStatus(bot, active.owner.openId);
     const key = credentialKey(checked);
     if (this.blockedCredentialKey && this.blockedCredentialKey !== key) this.blockedCredentialKey = undefined;

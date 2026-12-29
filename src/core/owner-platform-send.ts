@@ -27,8 +27,15 @@ import {
 } from './owner-send-signature.js';
 import { ownerSignatureQuoteNode, stringifyOwnerPostContent, buildOwnerMarkdownPostPayload, neutralizeOwnerPostAtTags, type OwnerPostNode } from './owner-send-markdown-post.js';
 import { markdownLiteralRanges } from '../services/markdown-literal-ranges.js';
+import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
+import { config } from '../config.js';
+import {
+  clearOwnerSendProvenancePending,
+  noteOwnerSendProvenanceMessageId,
+  noteOwnerSendProvenancePrePost,
+} from '../services/owner-send-provenance-store.js';
 
-export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
+export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'nativeOwnerSendEnabled'>;
 
 export interface OwnerPlatformSendTarget {
   /** Required for a top-level chat message. Bot-name mentions only support this
@@ -61,6 +68,8 @@ export interface OwnerPlatformSendInput {
   /** Unsigned body, or an already-signed body for an idempotent upstream caller. */
   text: string;
   personalPost?: { chatIds?: readonly string[]; journaled?: boolean; replyFormat?: PersonalSubstituteReplyFormat; senderOpenId?: string; reminder?: boolean };
+  /** Pre-POST self-echo suppression for non-personalPost callers (e.g. native session-history owner send). */
+  echo?: { chatIds?: readonly string[]; owner?: { openId?: string; unionId?: string } };
   /** Configured signature; non-empty values add a final rich-post quote block. */
   ownerSendSignature?: string;
   /** Steward opt-out: preserve the legacy literal text/signed-post encoding. */
@@ -519,6 +528,9 @@ export async function requestOwnerPlatformGrant(
   input: OwnerPlatformGrantInput,
   overrides: Partial<OwnerPlatformSendDeps> = {},
 ): Promise<OwnerPlatformGrantOutcome> {
+  if (!evaluateNativeOwnerSendGate(input.bot, 'private_bot_direct').allowed) {
+    return { ok: false, code: 'native_owner_send_disabled', providerAttempted: false };
+  }
   const resolveOpenId = (openId: string): Promise<string | null> =>
     (overrides.resolveUnionId ?? defaultResolveUnionId)(input.bot.larkAppId, openId, input.signal);
   let unionId = input.owner?.unionId;
@@ -571,6 +583,9 @@ async function sendOwnerTextViaPlatformInner(
   overrides: Partial<OwnerPlatformSendDeps>,
   deadlineAt: number,
 ): Promise<OwnerPlatformSendOutcome> {
+  if (!evaluateNativeOwnerSendGate(input.bot, 'private_bot_direct').allowed) {
+    return { ok: false, code: 'native_owner_send_disabled', providerAttempted: false };
+  }
   try {
     input.beforeGrant?.();
   } catch (error) {
@@ -779,6 +794,28 @@ async function sendOwnerTextViaPlatformInner(
         return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
       } else logger.warn('[personal-substitute] failed to persist outbound echo evidence');
     }
+  } else if (input.echo) {
+    const echoChats = [...new Set(
+      [...(input.echo.chatIds ?? []), input.target.chatId]
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        .map(id => id.trim()),
+    )];
+    const echoOwner = input.echo.owner ?? input.owner;
+    if (echoChats.length > 0 && (echoOwner?.openId || echoOwner?.unionId)) {
+      try {
+        notePersonalSubstituteOwnerOutbound(
+          input.bot.larkAppId,
+          input.clientRequestId,
+          request.body.msg_type,
+          request.body.content,
+          echoChats,
+          echoOwner,
+          Date.now(),
+        );
+      } catch {
+        // Best-effort pre-POST echo evidence must never block an authorized send.
+      }
+    }
   }
   const requestIdentity: OutputProviderRequestIdentity = {
     provider: 'lark-send-as-user',
@@ -807,6 +844,21 @@ async function sendOwnerTextViaPlatformInner(
     if (input.signal?.aborted) {
       return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
     }
+    const provenanceChats = [...new Set(
+      [...(input.personalPost?.chatIds ?? []), input.target.chatId]
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
+    )];
+    if (provenanceChats.length > 0) {
+      noteOwnerSendProvenancePrePost(config.session.dataDir, {
+        requestKey: input.clientRequestId,
+        originAppId: input.bot.larkAppId,
+        kind: 'platform',
+        chatIds: provenanceChats,
+        msgType: body.msg_type,
+        content: body.content,
+        owner: input.owner,
+      });
+    }
     let response: { status: number; json: unknown };
     const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
     const postStartedAt = Date.now();
@@ -834,10 +886,21 @@ async function sendOwnerTextViaPlatformInner(
       : {};
     const businessCode = structuredLarkCode(rec);
     if (businessCode !== undefined && TRANSIENT_LARK_CODES.has(businessCode)) {
+      if (provenanceChats.length > 0) {
+        clearOwnerSendProvenancePending(config.session.dataDir, input.bot.larkAppId, input.clientRequestId);
+      }
       return providerFailure(`lark_send_transient_${businessCode}`);
     }
-    if (response.status < 200 || response.status >= 300) return providerFailure(`lark_send_http_${response.status}`);
+    if (response.status < 200 || response.status >= 300) {
+      if (provenanceChats.length > 0) {
+        clearOwnerSendProvenancePending(config.session.dataDir, input.bot.larkAppId, input.clientRequestId);
+      }
+      return providerFailure(`lark_send_http_${response.status}`);
+    }
     if (rec.code !== 0) {
+      if (provenanceChats.length > 0) {
+        clearOwnerSendProvenancePending(config.session.dataDir, input.bot.larkAppId, input.clientRequestId);
+      }
       // Only the non-replaying bridge journal retains a numeric rejection code.
       // Other callers depend on the exact terminal error class.
       const code = typeof rec.code === 'number' || typeof rec.code === 'string' ? String(rec.code) : '';
@@ -853,6 +916,15 @@ async function sendOwnerTextViaPlatformInner(
       ok: true as const, messageId: data.message_id,
       ...(typeof openMessageId === 'string' && /^om_[\w-]{1,251}$/.test(openMessageId) ? { openMessageId } : {}),
     };
+    if (provenanceChats.length > 0) {
+      noteOwnerSendProvenanceMessageId(config.session.dataDir, {
+        originAppId: input.bot.larkAppId,
+        kind: 'platform',
+        chatIds: provenanceChats,
+        messageIds: result.openMessageId ? [result.messageId, result.openMessageId] : [result.messageId],
+        requestKey: input.clientRequestId,
+      });
+    }
     if (!finish) return result;
     // Publish IDs and retire this fingerprint in one mutation before releasing
     // any early, opaque WS events. The journal will still confirm independently.

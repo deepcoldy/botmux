@@ -544,6 +544,10 @@ import {
 import {
   handlePersonalSubstitutePrivateBotP2pApi,
 } from './dashboard/personal-substitute-private-bot-p2p-api.js';
+import {
+  handleNativeOwnerSendDashboardRoutes,
+} from './dashboard/native-owner-send-api.js';
+import { NativeOwnerSendProbeCoordinator } from './core/native-owner-send-probe.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import {
   HostedTunnelStateReporter,
@@ -2949,6 +2953,9 @@ const personalSubstitutePlatformApiDeps = {
 const personalSubstitutePrivateBotP2pApiDeps = {
   loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
 };
+const offlineNativeOwnerSendProbeCoordinator = new NativeOwnerSendProbeCoordinator({
+  readGlobalConfig: () => readGlobalConfig(),
+});
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
   reloadLocaleOnAllDaemons,
@@ -8969,6 +8976,21 @@ const server = createServer(async (req, res) => {
       }
       res.writeHead(upstream.status, headers);
       res.end(body);
+      return;
+    }
+
+    if (await handleNativeOwnerSendDashboardRoutes(req, res, url, {
+      identity: requestIdentity,
+      csrfTokens: controlCsrfTokens,
+      loadBot: appId => loadBotConfigs().find(bot => bot.larkAppId === appId),
+      readGlobalConfig: () => readGlobalConfig(),
+      hasOnlineDaemon: appId => Boolean(registry.getByAppId(appId)),
+      ownerOfSession: sid => aggregator.ownerOf(sid),
+      proxyToDaemon,
+      readJsonBody,
+      isBodyTooLarge: err => err instanceof DashboardJsonBodyTooLargeError,
+      probeCoordinator: offlineNativeOwnerSendProbeCoordinator,
+    })) {
       return;
     }
 

@@ -5,6 +5,7 @@ import type { PersonalSubstituteGlobalConfig } from './personal-substitute-confi
 import { tieredForScene } from './personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './substitute-mode-policy.js';
 import { supportsTranscriptReplyDeliveryForBot } from './zero-prompt-support.js';
+import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 
 // Codex App delivers a signed runner final without a file transcript. Only
 // admit that exception for isolated substitutes, never ordinary CLI sessions.
@@ -27,6 +28,12 @@ export function validatePersonalSubstituteTargetBot(
 ): PersonalSubstituteTargetValidation {
   if (bot.apiOnly === true) return { ok: false, error: 'personalSubstitute_target_apiOnly' };
   if (personal.enabled === true) {
+    const usesNativePlatform = personal.transport === 'platform';
+    const usesNativePrivateBotP2p = personal.nativeP2pEnabled === true && personal.enableDm !== false;
+    if ((usesNativePlatform && !evaluateNativeOwnerSendGate(bot, 'personal_substitute_platform').allowed)
+        || (usesNativePrivateBotP2p && !evaluateNativeOwnerSendGate(bot, 'personal_substitute_private_bot').allowed)) {
+      return { ok: false, error: 'native_owner_send_disabled' };
+    }
     const tiered = tieredForScene(personal, 'p2p');
     const targets = personal.targets ?? bot.substituteMode?.targets ?? [];
     if (!targets.some(target => !!(target.openId || target.userId || target.unionId))) {
