@@ -510,6 +510,7 @@ import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsage
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
+import { buildHistoryMentionNames } from './im/lark/history-mention-names.js';
 import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn } from './services/group-context-runtime.js';
@@ -31544,8 +31545,13 @@ async function buildIndependentPublicContext(ds: DaemonSession): Promise<string>
     const raw = ds.scope === 'thread'
       ? await listThreadMessages(ds.larkAppId, ds.chatId, ds.session.rootMessageId, CROSS_PRINCIPAL_PUBLIC_CONTEXT_LIMIT)
       : await listChatMessages(ds.larkAppId, ds.chatId, CROSS_PRINCIPAL_PUBLIC_CONTEXT_LIMIT);
+    const mentionNames = buildHistoryMentionNames(ds.larkAppId, raw);
     const rows = raw
-      .map(item => parseApiMessage(item))
+      .map(item => parseApiMessage(item, undefined, {
+        resolveMentions: true,
+        larkAppId: ds.larkAppId,
+        mentionNames,
+      }))
       // Only human-authored, publicly visible text is copied. Bot/card output
       // can contain CLI/tool results and is deliberately excluded even though
       // it is visible in Lark.
@@ -32954,7 +32960,7 @@ async function runPassthroughCascade(args: {
       const bodyMentionNames: string[] = [];
       const bodyContent = resolveMentions(item.text, parsed.mentions, name => {
         if (name.trim()) bodyMentionNames.push(name.trim());
-      });
+      }, { enableLocalFill: false });
       await handleThreadReply(bodyData, { ...ctx, cascadeBodyReentry: true }, undefined, {
         parsed: { ...bodyParsed, msgType: 'text', content: bodyContent,
           ...(bodyMentionNames.length > 0 ? { renderedMentionNames: [...new Set(bodyMentionNames)] } : {}) },
@@ -48866,15 +48872,27 @@ export async function startDaemon(botIndex?: number): Promise<void> {
 
   // Session scratch and Gateway socket dirs outlive a daemon crash, SIGKILL or
   // a close that bypasses the worker pool (#1748/#1937). Reconcile them against
-  // every bot's active sessions at startup and every 30 minutes.
+  // every bot's active sessions after startup and roughly every 30 minutes,
+  // coordinated across all bot daemons sharing `dataDir` via cross-daemon lock +
+  // cooldown and staggered kickoff so fleet restarts do not stampede.
+  const SESSION_RUNTIME_SWEEP_INTERVAL_MS = 30 * 60_000;
+  const SESSION_RUNTIME_SWEEP_MIN_INTERVAL_MS = 25 * 60_000;
   const sweepSessionRuntimeDirs = createSessionRuntimeSweeper({
     dataDir: config.session.dataDir,
     ownActiveSessionIds: () => [...activeSessions.values()].map(ds => ds.session.sessionId),
+    minIntervalMs: SESSION_RUNTIME_SWEEP_MIN_INTERVAL_MS,
     log: { info: message => logger.info(message), warn: message => logger.warn(message) },
   });
-  const sessionRuntimeSweepTimer = setInterval(() => { void sweepSessionRuntimeDirs(); }, 30 * 60_000);
+  const sessionRuntimeSweepTimer = setInterval(
+    () => { void sweepSessionRuntimeDirs(); },
+    SESSION_RUNTIME_SWEEP_INTERVAL_MS + Math.floor(Math.random() * 120_000),
+  );
   sessionRuntimeSweepTimer.unref?.();
-  void sweepSessionRuntimeDirs();
+  const sessionRuntimeSweepKickoff = setTimeout(
+    () => { void sweepSessionRuntimeDirs(); },
+    15_000 + Math.floor(Math.random() * 45_000),
+  );
+  sessionRuntimeSweepKickoff.unref?.();
   // A turn mints its bytedcli identity once, but ByteCloud JWTs live ~2h; keep
   // long-running turns (nightly jobs, backfills) on fresh tokens of the same person.
   const bytedcliRenewalTimer = setInterval(() => {
@@ -50635,6 +50653,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(sessionOwnerReminderTimer);
     clearInterval(longTaskReminderTimer);
     clearInterval(grantExpirySweepTimer);
+    clearInterval(sessionRuntimeSweepTimer);
+    clearTimeout(sessionRuntimeSweepKickoff);
     clearInterval(bytedcliRenewalTimer);
     stopAllMeegoPollers();
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);
@@ -50938,6 +50958,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(sessionOwnerReminderTimer);
     clearInterval(longTaskReminderTimer);
     clearInterval(grantExpirySweepTimer);
+    clearInterval(sessionRuntimeSweepTimer);
+    clearTimeout(sessionRuntimeSweepKickoff);
     clearInterval(bytedcliRenewalTimer);
     stopAllMeegoPollers();
     oncallImprovement?.stop();
