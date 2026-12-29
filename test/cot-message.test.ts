@@ -23,7 +23,7 @@ import { tmpdir } from 'node:os';
 import {
   handleCotThinkingUpdate, finalizeCotMessage, cotMessageFinishStatus, abortCotMessage, sweepOrphanCotMessages,
   settleCotMessageForShutdown, prepareCotMessageBeforeReply, deferCodexAppDetails, codexAppDetailsButton,
-  openCodexAppDetails, handleCotThinkingSuperseded,
+  openCodexAppDetails, handleCotThinkingSuperseded, setCotAppendRetryDelaysForTest,
 } from '../src/im/lark/cot-message.js';
 import { getBot } from '../src/bot-registry.js';
 import { armSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
@@ -2506,6 +2506,79 @@ describe('AG-UI event ordering and tool call parent binding', () => {
       mergeDashboardConfig({ sidebarLinkDomains: undefined });
       invalidateGlobalConfigCache();
       vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
+    }
+  });
+
+  it('skips CoT creation for non-Lark virtual chatIds such as schedule-private:*', async () => {
+    const ds = makeDs({ chatId: 'schedule-private:52c23661' });
+    expect(handleCotThinkingUpdate(ds, upd([think('scheduled step')]))).toBe(false);
+    await flush();
+    expect(request).not.toHaveBeenCalled();
+    expect(existsSync(orphanDir) ? readdirSync(orphanDir) : []).toEqual([]);
+  });
+
+  it('retries transient PUT timeouts and socket errors instead of disabling CoT for the rest of the turn', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts === 2) {
+            const timeoutErr = Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ECONNABORTED' });
+            throw timeoutErr;
+          }
+          if (putAttempts === 3) {
+            const socketErr = Object.assign(new Error('Socket is closed'), { code: 'ERR_SOCKET_CLOSED' });
+            throw socketErr;
+          }
+        }
+        return { code: 0, data: {} };
+      });
+
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1')]))).toBe(true);
+      await flush();
+      await flush();
+      // Subsequent update must still succeed (turn was NOT disabled after transient failures).
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('step 2 after recovery')]))).toBe(true);
+      await flush();
+      await flush();
+      expect(pushedEvents().some(e => e.type === 'TEXT_MESSAGE_CONTENT' && e.content.delta === 'step 2 after recovery')).toBe(true);
+    } finally {
+      setCotAppendRetryDelaysForTest();
+    }
+  });
+
+  it('still disables CoT cleanly once transient PUT retries are exhausted', async () => {
+    setCotAppendRetryDelaysForTest([0, 0]);
+    try {
+      const ds = makeDs();
+      let putAttempts = 0;
+      request.mockImplementation(async (req: any) => {
+        if (req.method === 'POST' && req.url === '/open-apis/im/v1/message_cot') {
+          return { code: 0, data: { cot_id: 'cot1', message_id: 'om_cot_msg1' } };
+        }
+        if (req.method === 'PUT') {
+          putAttempts++;
+          if (putAttempts >= 2) {
+            throw Object.assign(new Error('timeout of 15000ms exceeded'), { code: 'ECONNABORTED' });
+          }
+        }
+        return { code: 0, data: {} };
+      });
+
+      handleCotThinkingUpdate(ds, upd([think('step 1')]));
+      await flush();
+      await flush();
+      // 1 prologue PUT + 1 initial entry PUT + 2 retries = 4 total PUT calls before giving up.
+      expect(putAttempts).toBe(4);
+      expect(handleCotThinkingUpdate(ds, upd([think('step 1'), say('too late')]))).toBe(false);
+    } finally {
+      setCotAppendRetryDelaysForTest();
     }
   });
 });
