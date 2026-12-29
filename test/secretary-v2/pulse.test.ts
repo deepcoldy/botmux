@@ -325,4 +325,40 @@ describe('local execution pulse', () => {
     world.deps.isUserInChat = async () => true;
     expect(await world.scan(4)).toBe(1);
   });
+
+  it('skips the write when the task changed in the ledger while its snapshot was in flight', async () => {
+    const world = fixture();
+    const source = world.source();
+    const originalSnapshot = source.snapshot.bind(source);
+    source.snapshot = async appId => {
+      updateTaskInStore(world.ctx, { ref: world.ref, note: 'owner progress', actorKind: 'owner', by: 'owner', now: start + 60_000 });
+      return originalSnapshot(appId);
+    };
+    await runSecretaryPulseSweep({ ...world.deps, now: () => new Date(start + 120_000) }, source);
+    expect(world.read().execution).toBeUndefined();
+    expect(world.read().log.some(entry => entry.by === 'auto')).toBe(false);
+  });
+
+  it.each([
+    ['p2p', { chatType: 'p2p' }],
+    ['silent schedule', { activeTurnSilentSchedule: true }],
+  ])('ignores %s rows instead of matching them to the topic task', async (_label, extra) => {
+    const world = fixture();
+    world.inputs.length = 0;
+    world.inputs.push({ ...row, ...extra });
+    await world.scan(0);
+    expect(world.read().execution?.state).toBe('waiting_pickup');
+    expect(world.read().execution?.sessionId).toBeUndefined();
+  });
+
+  it('never observes tasks on dm nodes even when a local session row exists', async () => {
+    const world = fixture();
+    ensureNodeInStore(world.ctx, { kind: 'dm', chatId: world.identity.dmChatId, name: 'DM' });
+    const dmRef = createTaskInStore(world.ctx, {
+      nodeId: world.identity.dmChatId, title: 'DM', assignee: { appId: executor, name: 'Exec' }, now: start,
+    }).task.ref;
+    world.inputs.push({ ...row, chatId: world.identity.dmChatId, scope: 'chat', sessionId: 'dm-session' });
+    await world.scan(0);
+    expect(world.read(dmRef).execution).toBeUndefined();
+  });
 });
