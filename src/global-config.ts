@@ -15,7 +15,7 @@ import {
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
 } from './core/personal-substitute-config.js';
-export type { PersonalSubstituteGlobalConfig } from './core/personal-substitute-config.js';
+export type { PersonalSubstituteGlobalConfig, PersonalSubstituteReplyFormat } from './core/personal-substitute-config.js';
 import { normalizeOwnerReadDelegationConfig, type OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
 import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from './core/host-overload-alert.js';
 export type { OwnerReadDelegationGlobalConfig } from './core/owner-read-delegation.js';
@@ -515,7 +515,8 @@ export interface GlobalConfig {
   /** 机器过载告警。机器级、默认关闭，由 Dashboard 管理;走所选「通知 Bot」发送。 */
   hostOverloadAlert?: HostOverloadAlertGlobalConfig;
   /** 个人替身（以本人身份代答）。机器级唯一目标 Bot，默认关闭；开启后压制其它
-   *  Bot 遗留的 replyAsOwner，Bot 自身身份代答仍走原 per-bot substituteMode。 */
+   *  Bot 遗留的 replyAsOwner，Bot 自身身份代答仍走原 per-bot substituteMode。私聊范围和回复方式沿用原配置，
+   *  未设置的 dmScope / dmReplyMode 不在这里补写默认值。 */
   personalSubstitute?: PersonalSubstituteGlobalConfig;
   /** 后端异常日志修复 Bot。机器级、默认关闭；supervisor 监听、所选 Bot 通知与诊断。 */
   bugfixBot?: BugfixBotGlobalConfig;

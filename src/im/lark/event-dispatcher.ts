@@ -153,11 +153,14 @@ import { isChatManager } from '../../services/chat-manager.js';
 import { resolveSubstituteAppMentions, substituteMentionIdentities } from './substitute-app-mentions.js';
 import { tryHandleSubstituteCommand } from './substitute-command.js';
 import { topicDecision } from '../../core/guest-governance/ingress.js';
+import { personalSubstituteInboundRoute, usesAllInternalGroups } from '../../core/personal-substitute-inbound-source.js';
+import { boundOwner } from '../../core/guest-governance/identity.js';
 import { tryHandlePersonalSubstituteCommand } from './personal-substitute-command.js';
 import {
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
+  matchUnifiedOwnerGroupQuestion,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
   matchesOwnerCommand,
@@ -183,6 +186,7 @@ import {
   personalSubstituteOwnerSpokeAt,
   isPersonalSubstituteOwnerMessage,
   isPersonalSubstituteOwnerOutboundEcho,
+  personalCardEchoStatus,
 } from '../../services/personal-substitute-state-store.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
@@ -3224,13 +3228,47 @@ function personalGateText(message: any): string {
   return stripLeadingMentions((extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? []).trim();
 }
 
+function isCardEnvelope(message: any): boolean {
+  const type = message?.message_type ?? message?.msg_type;
+  return type === 'interactive' || type === 'nonsupport';
+}
+
+function hasOwnerReceipt(appId: string, message: any): boolean {
+  return isPersonalSubstituteOwnerMessage(appId, message.chat_id, message.message_id)
+    || (!!message.open_message_id && isPersonalSubstituteOwnerMessage(appId, message.chat_id, message.open_message_id));
+}
+
+// Screen before human-input capture, listeners and thread continuation. Keep
+// ordinary WS admission synchronous. Only a pending card in this owner's chat
+// can require a readback, and only the exact provider row is evidence.
+function personalCardEcho(appId: string, data: any): boolean | Promise<boolean> {
+  const { message, sender } = data?.message ? data : data?.event ?? {};
+  if (!isCardEnvelope(message) || sender?.sender_type !== 'user') return false;
+  if (hasOwnerReceipt(appId, message)) return true;
+  const status = personalCardEchoStatus(appId, message, sender);
+  if (!status || status === 'match' || !message.message_id) return status === 'match';
+  return (async () => {
+    try {
+      const detail = await getMessageDetail(appId, message.message_id, { userCardContent: true, timeoutMs: 3000 });
+      const row = selectExactReadbackMessage(detail, message.message_id);
+      if (row && !row.deleted && (!row.chat_id || row.chat_id === message.chat_id) && isCardEnvelope(row)
+        && personalCardEchoStatus(appId, { ...message, content: row.body?.content ?? row.content }, sender) === 'match') return true;
+    } catch { /* A placeholder or failed lookup is never enough to swallow a human card. */ }
+    if (status.pending.length) {
+      if (hasOwnerReceipt(appId, message)) return true;
+      await Promise.all(status.pending);
+    }
+    return hasOwnerReceipt(appId, message);
+  })();
+}
+
 // A native signature @ also addresses the ordinary Bot. The receive event
 // can beat the send receipt, so reconstruct the signed suffix before routing.
-function isPersonalPostEcho(larkAppId: string, message: any, sender: any): boolean {
+function isPersonalReplyEcho(larkAppId: string, message: any, sender: any): boolean {
   const msgType = message.message_type ?? message.msg_type;
-  if ((msgType !== 'post' && msgType !== 'text') || sender?.sender_type !== 'user') return false;
+  if ((msgType !== 'post' && msgType !== 'text' && !isCardEnvelope(message)) || sender?.sender_type !== 'user') return false;
   // Provider IDs remain authoritative after a mode or owner change.
-  if (isPersonalSubstituteOwnerMessage(larkAppId, message.chat_id, message.message_id)) return true;
+  if (hasOwnerReceipt(larkAppId, message)) return true;
   // The exact pre-POST body closes the race before that ID is persisted, including
   // the oversized raw-text fallback. Only rich posts need signature reconstruction.
   if (isPersonalSubstituteOwnerOutboundEcho(larkAppId, message, sender)) return true;
@@ -3283,7 +3321,7 @@ function observePersonalSubstituteOwnerMessage(larkAppId: string, data: any): vo
   const signatureText = extractPostSignatureText(message) ?? text;
   let stewardSignature: string | undefined;
   try { stewardSignature = getBot(larkAppId).config.steward?.ownerSendSignature; } catch { /* ignored */ }
-  if (isSignedPersonalSubstituteMessage(mode, identity, signatureText, stewardSignature)) return;
+  if (!isCardEnvelope(message) && isSignedPersonalSubstituteMessage(mode, identity, signatureText, stewardSignature)) return;
   notePersonalSubstituteOwnerSpoke(larkAppId, message.chat_id, Number(message.create_time), Date.now());
 }
 
@@ -3317,10 +3355,11 @@ function shouldSilenceSubstituteMention(larkAppId: string, data: any): boolean {
 }
 
 export async function shouldSilenceSubstituteHistoryMessage(larkAppId: string, chatId: string, message: any): Promise<boolean> {
+  const data = larkReceiveEventFromHistoryMessage(message, chatId);
+  if (isCardEnvelope(data.message)) return personalCardEcho(larkAppId, data);
   const bot = getBot(larkAppId);
   const cfg = resolveEffectiveSubstituteMode(larkAppId);
   if (!cfg?.enabled || (!cfg.ignoreMentionsBetweenTargets && !cfg.ignoredSenderOpenIds?.length)) return false;
-  const data = larkReceiveEventFromHistoryMessage(message, chatId);
   if (data.sender.sender_type !== 'user' || !isSubstituteAllowedChat(cfg, chatId)
       || !SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(data.message.message_type)
       || messageMentionsBot(data.message, larkAppId, bot.botOpenId)) return false;
@@ -10262,7 +10301,7 @@ export function createLarkEventDispatcherRuntime(
       const chatId = message.chat_id;
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
-      if (isPersonalPostEcho(larkAppId, message, sender)) return;
+      if (isPersonalReplyEcho(larkAppId, message, sender)) return;
       if (handlers.handleGuestDecision && chatType === 'group' && message.root_id && message.message_type === 'text') {
         const reply = topicDecision(larkAppId, data);
         const mode = reply && resolveEffectiveSubstituteMode(larkAppId);
@@ -10275,6 +10314,22 @@ export function createLarkEventDispatcherRuntime(
           const owner = isPersonalSubstituteOwnerSender(mode, reply.input);
           if (!owner && reply.input.decision !== 'cancel') return;
           if (await handlers.handleGuestDecision(reply.id, reply.input) || !owner) return;
+        }
+      }
+      // Active Bot threads can resume before normal substitute classification.
+      // Reserve plugin questions before thread continuation or any WS lease.
+      if (chatType === 'group' && sender?.sender_type === 'user'
+          && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)) {
+        const mode = resolveEffectiveSubstituteMode(larkAppId);
+        const personal = mode?.personalSubstitute;
+        if (personal?.transport === 'platform' && personal.enableGroup !== false && isSubstituteAllowedChat(mode, chatId)) {
+          const ownerQuestion = matchUnifiedOwnerGroupQuestion(mode, chatId, {
+            senderType: sender.sender_type, openId: sender.sender_id?.open_id,
+          }, extractMessageTextForRouting(message) ?? '');
+          const owner = usesAllInternalGroups(personal) && mode && boundOwner(mode.targets);
+          const mentionedQuestion = owner && resolveSubstituteMention(mode, message)?.observedMention?.openId === owner
+            && matchPersonalSubstitutePrefix(personalGateText(message), personal.triggerPrefixes)?.text;
+          if ((ownerQuestion || mentionedQuestion) && !messageMentionsBot(message, larkAppId, getBot(larkAppId).botOpenId)) return;
         }
       }
       const visibleThreadReply = larkThreadReply(message);
@@ -11679,6 +11734,9 @@ export function createLarkEventDispatcherRuntime(
       const substituteCfg = resolveEffectiveSubstituteMode(larkAppId);
       if (isAllowed && chatType === 'p2p' && sender?.sender_type === 'user'
           && substituteCfg?.personalSubstitute?.transport === 'platform'
+          && substituteCfg.personalSubstitute.inboundTransport === undefined
+          && substituteCfg.personalSubstitute.dmScope !== 'owner_self_only'
+          && (substituteCfg.personalSubstitute.dmScope !== 'allowlist' || substituteCfg.personalSubstitute.chats?.includes(chatId))
           && substituteCfg.personalSubstitute.enableDm !== false) {
         const platformP2pText = stripLeadingMentions(
           (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
@@ -11840,10 +11898,16 @@ export function createLarkEventDispatcherRuntime(
       // request here has only the synthetic human target. Keep direct @Bot on
       // its ordinary identity route; @Bot + @target remains an intentional
       // substitute hand-off. Clear before creating the personal dedup claim.
-      if (explicitlyMentionedThisBot && personalMentionlessUnprefixedCandidate && !substituteCfg?.personalSubstitute?.tieredAccessEnabled) {
+      const personal = substituteCfg?.personalSubstitute;
+      const unified = personal?.transport === 'platform' && personalSubstituteInboundRoute(personal, 'group') === 'plugin';
+      if (explicitlyMentionedThisBot && !substituteMention && (unified
+          || (personalMentionlessUnprefixedCandidate && !personal?.tieredAccessEnabled))) {
         substituteTrigger = undefined;
-        personalOrdinaryRouteNeedsDedup = true;
+        personalOrdinaryRouteNeedsDedup = !unified;
       }
+      // Yield before the shared lease. Holding a WS claim even briefly can
+      // stall the bridge batch behind this group message, including later DMs.
+      if (substituteTrigger?.personalSubstitute && (unified || personal?.inboundTransport === 'platform')) return;
       if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence) {
         const evidence = substituteTrigger.personalEvidence;
         const claim = personalSubstituteMessageDedup(larkAppId).claimWithLease({
@@ -14105,7 +14169,7 @@ export function createLarkEventDispatcherRuntime(
     // botmux 不消费表情事件，注册显式 no-op 把这条噪声静默掉。
     'im.message.reaction.created_v1': () => {},
     'im.message.reaction.deleted_v1': () => {},
-    'im.message.receive_v1': receiveMessageEntry = function receiveMessage(rawData: any, privateReceiptSettled = false, internalChecked = false): any {
+    'im.message.receive_v1': receiveMessageEntry = function receiveMessage(rawData: any, privateReceiptSettled = false, internalChecked = false, cardChecked = false): any {
       threadPositionCache.markDirty(larkAppId, rawData?.message?.thread_id);
       threadPositionCache.observeMessage(larkAppId, rawData?.message?.thread_id, rawData?.message?.message_id);
       // Redact and unwrap `<p>…</p>` rich-text wrappers at the earliest synchronous
@@ -14115,6 +14179,13 @@ export function createLarkEventDispatcherRuntime(
       let data = privateReceiptSettled
         ? rawData
         : normalizeInboundTextEvent(redactProtectedLarkEvent(rawData, config.session.dataDir));
+      if (!runtimeOptions.enqueuePrimary && !cardChecked && isCardEnvelope(data?.message)) {
+        const echo = personalCardEcho(larkAppId, data);
+        if (typeof echo !== 'boolean') return echo.then(match => {
+          if (!match) return receiveMessage(data, privateReceiptSettled, internalChecked, true);
+        });
+        if (echo) return;
+      }
       observeSessionHistoryLive({ kind: 'message', source: 'inbound', larkAppId, message: data });
       // The SDK acknowledges when this callback returns. Capture before the
       // ordinary ACK-safe async scheduler, or a crash could lose accepted input.
@@ -14792,6 +14863,9 @@ export function createLarkEventDispatcherRuntime(
             }
           }
           if (message.eventType === 'lark.im.message.receive_v1') {
+            if (isCardEnvelope(rawMessage) && await personalCardEcho(larkAppId, message.data)) {
+              return { kind: 'ignored' as const, reason: 'personal owner card echo' };
+            }
             const pending = internalTaskIngress(message.data);
             const internal = pending && await pending;
             if (internal) return internal.kind === 'retry' ? internal

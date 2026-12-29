@@ -17,6 +17,8 @@ import {
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
+import { personalReplyPayloads } from '../src/core/personal-substitute-card.js';
+import { extractCardContent } from '../src/im/lark/message-parser.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const OUTBOUND_SENDER = { sender_type: 'user', sender_id: { open_id: 'ou_owner' } };
@@ -49,6 +51,57 @@ describe('personal substitute per-chat state store', () => {
     expect(isPersonalSubstituteChatPaused('cli_b', 'oc_1')).toBe(false);
     setPersonalSubstituteChatPaused('cli_a', 'oc_1', false);
     expect(isPersonalSubstituteChatPaused('cli_a', 'oc_1')).toBe(false);
+  });
+
+  it('matches card structure or complete projections across a restart, scoped to owner, aliases and time', () => {
+    const card = (answer: string) => personalReplyPayloads('card', answer, 'AI').next().value!.content;
+    const answer = '# 合成结论\n\n|项目|结果|\n|---|---|\n|回执|成功|\n\n## Evidence\n合成证据';
+    const content = card(answer);
+    const event = { ...outboundEvent(content, String(NOW), 'oc_open'), message_type: 'interactive' };
+    const matches = (value: string) =>
+      isPersonalSubstituteOwnerOutboundEcho('cli_a', { ...event, content: value }, OUTBOUND_SENDER);
+    notePersonalSubstituteOwnerOutbound('cli_a', 'legacy', 'post', outboundPost('legacy'), ['oc_1'], { openId: 'ou_owner' }, NOW);
+    notePersonalSubstituteOwnerOutbound('cli_a', 'card', 'interactive', content,
+      ['oc_1', 'oc_open'], { openId: 'ou_owner' }, NOW);
+    const persisted = readFileSync(join(dir, 'personal-substitute-state.json'), 'utf8');
+    expect(persisted).not.toContain('合成');
+    expect(matches(content)).toBe(true);
+    expect(matches(JSON.stringify({ user_dsl: content }))).toBe(true);
+    expect(matches(JSON.stringify({ __botmux_card_text__: extractCardContent(content) }))).toBe(true);
+    expect(matches(content.replace('结果', '状态'))).toBe(false);
+    expect(matches(content.replace('成功', '失败'))).toBe(false);
+    const altered = JSON.parse(content);
+    altered.body.elements.find(row => row.tag === 'table').columns[0].actions = [{ tag: 'button' }];
+    expect(matches(JSON.stringify(altered))).toBe(false);
+    expect(matches(JSON.stringify({ elements: ['合成结论', '项目', '结果', '回执', '成功', 'Evidence', '合成证据', 'AI']
+      .map(text => [{ tag: 'text', text }]) }))).toBe(true);
+    expect(matches(card(answer + ' 手动补充'))).toBe(false);
+    expect(matches(card('合成结论\nEvidence\n合成证据'))).toBe(false);
+    for (const raw of ['{}', '', 'broken', '{"title":"合成结论"}', '{"__botmux_card_text__":"AI"}']) {
+      expect(matches(raw)).toBe(false);
+    }
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_b', event, OUTBOUND_SENDER)).toBe(false);
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', event, {
+      sender_type: 'user', sender_id: { open_id: 'ou_other' },
+    })).toBe(false);
+    for (const patch of [{ chat_id: 'oc_other' }, { create_time: undefined },
+      { create_time: String(NOW - 60_000) }, { create_time: String(NOW + 16 * 60_000) }]) {
+      expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', { ...event, ...patch }, OUTBOUND_SENDER)).toBe(false);
+    }
+    const child = spawnSyncTsEvalWithRepoImports(`
+      import { isPersonalSubstituteOwnerOutboundEcho as matches } from './src/services/personal-substitute-state-store.js';
+      const sender = ${JSON.stringify(OUTBOUND_SENDER)};
+      console.log(JSON.stringify([
+        matches('cli_a', ${JSON.stringify({ ...event, message_type: 'nonsupport' })}, sender),
+        matches('cli_a', ${JSON.stringify(outboundEvent(outboundPost('legacy')))}, sender),
+      ]));
+    `, { cwd: process.cwd(), env: { ...process.env, SESSION_DATA_DIR: dir }, encoding: 'utf8' });
+    expect(child.status).toBe(0);
+    expect(JSON.parse(child.stdout.trim())).toEqual([true, true]);
+    notePersonalSubstituteOwnerMessageAliases('cli_a', ['oc_1', 'oc_open'], ['90001', 'om_open'], NOW, 'card');
+    expect(matches(content)).toBe(false);
+    expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_open', '90001')).toBe(true);
+    expect(isPersonalSubstituteOwnerMessage('cli_a', 'oc_1', 'om_open')).toBe(true);
   });
 
   it('uses event time, never lets an old replay create a fresh presence window', () => {

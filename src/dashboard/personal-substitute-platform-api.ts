@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { BotConfig } from '../bot-registry.js';
-import type { PersonalSubstituteGlobalConfig } from '../core/personal-substitute-config.js';
+import { isPersonalSubstituteDmScope, type PersonalSubstituteGlobalConfig } from '../core/personal-substitute-config.js';
+import { PlatformReadInboundSource } from '../core/personal-substitute-inbound-source.js';
 import type { PlatformBinding } from '../platform/binding.js';
 import {
   ownerSendReady,
@@ -23,6 +24,7 @@ export interface PersonalSubstitutePlatformStatus {
   /** True only when every configured human owner has a valid tenant-stable id. */
   ownerIdentityComplete: boolean;
   platform: LarkCapabilitiesProbe;
+  platformInbound: Record<'group' | 'p2p', ReturnType<PlatformReadInboundSource['probe']>>;
 }
 
 export type PersonalSubstitutePlatformQuery =
@@ -35,6 +37,9 @@ export async function validatePersonalSubstitutePlatformConfig(
   config: PersonalSubstituteGlobalConfig,
   deps: PersonalSubstitutePlatformApiDeps,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (config.dmScope !== undefined && !isPersonalSubstituteDmScope(config.dmScope)) {
+    return { ok: false, error: 'invalid_personalSubstitute_dmScope' };
+  }
   if (config.enabled !== true || config.transport !== 'platform') return { ok: true };
   const result = await queryPersonalSubstitutePlatformStatus(config, {}, deps);
   if (!result.ok) return result;
@@ -96,10 +101,12 @@ export async function queryPersonalSubstitutePlatformStatus(
       ? { reason: probes.find(probe => probe.reason)!.reason } : {}),
     ...(first.status !== undefined ? { status: first.status } : {}),
   };
+  const reader = new PlatformReadInboundSource(platform);
   return {
     ok: true,
     value: {
       targetBotAppId: appId,
+      platformInbound: { group: reader.probe('group'), p2p: reader.probe('p2p') },
       ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ownerIdentityComplete,
       platform,

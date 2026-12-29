@@ -19425,6 +19425,11 @@ form.dashboard-toolbar > input[type="text"]:focus {
   align-items: start;
 }
 
+.personal-substitute-two-column .settings-field-row > .settings-help {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
 .personal-substitute-group {
   min-width: 0;
   margin: 0;

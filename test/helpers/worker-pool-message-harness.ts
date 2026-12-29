@@ -301,6 +301,53 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('releaseBotRoundAdmittedTurn' in scope)) {
     scope.releaseBotRoundAdmittedTurn = () => {};
   }
+  // Personal-substitute final-output and lifecycle seams. Reply-card fixtures
+  // model ordinary Bot turns; provide inert defaults so extracted clauses can
+  // execute without the full worker-pool module graph. Tests that exercise
+  // substitute delivery can inject real spies through `scope`.
+  if (!('personalSubstituteReactions' in scope)) {
+    scope.personalSubstituteReactions = {
+      begin: () => {},
+      delivered: () => {},
+      end: () => {},
+      endWorkerTurn: () => {},
+      endSession: () => {},
+    };
+  }
+  if (!('personalSubstituteReminders' in scope)) {
+    scope.personalSubstituteReminders = {
+      begin: () => {},
+      end: () => {},
+      endSession: () => {},
+    };
+  }
+  if (!('personalFinalFormat' in scope)) scope.personalFinalFormat = () => undefined;
+  if (!('personalReplyPolicy' in scope)) scope.personalReplyPolicy = (policy: unknown) => policy;
+  if (!('isPersonalSubstituteTurn' in scope)) scope.isPersonalSubstituteTurn = () => false;
+  if (!('isSubstituteTurn' in scope)) scope.isSubstituteTurn = () => false;
+  if (!('substituteOwnerDeliveryDecision' in scope)) {
+    scope.substituteOwnerDeliveryDecision = () => 'not_requested';
+  }
+  if (!('resolveEffectiveSubstituteMode' in scope)) scope.resolveEffectiveSubstituteMode = () => undefined;
+  if (!('isPersonalSubstituteChatPaused' in scope)) scope.isPersonalSubstituteChatPaused = () => false;
+  if (!('substituteOwnerTextRequestExceedsLimit' in scope)) {
+    scope.substituteOwnerTextRequestExceedsLimit = () => false;
+  }
+  if (!('sendSubstituteOwnerFinal' in scope)) {
+    scope.sendSubstituteOwnerFinal = async () => ({ messageId: 'om_harness_substitute' });
+  }
+  if (!('SubstituteOwnerSendError' in scope)) {
+    scope.SubstituteOwnerSendError = class extends Error {
+      code = 'harness_substitute_error';
+      uncertain = false;
+    };
+  }
+  if (!('substituteOwnerFailureNoticeKey' in scope)) {
+    scope.substituteOwnerFailureNoticeKey = (code: string) => code;
+  }
+  if (!('terminalSubstituteOwnerSendFailure' in scope)) {
+    scope.terminalSubstituteOwnerSendFailure = () => false;
+  }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];
   function visit(node: ts.Node) {

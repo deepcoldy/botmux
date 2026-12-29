@@ -1,0 +1,68 @@
+import { larkThreadReply } from '../im/lark/thread-placement.js';
+import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
+import { tieredForScene, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import type { ImUserBridgeInboundMessage } from './plugins/im-user-bridge/protocol.js';
+
+export interface PersonalReplyPosition {
+  chatId: string;
+  messageId: string;
+  chatType: 'group' | 'p2p';
+  chatMode: 'group' | 'topic' | 'direct';
+  rootMessageId?: string;
+  parentMessageId?: string;
+  threadId?: string;
+  ownerSelfChat?: boolean;
+}
+
+export interface PersonalReplyPlan {
+  scope: 'chat' | 'thread';
+  anchor: string;
+  target: FrozenSessionReplyTarget;
+}
+
+/** A format preference alone never upgrades a legacy turn or a Bot answer. */
+export function personalFinalFormat(policy?: SubstituteOwnerTurnPolicy): 'card' | 'post' | undefined {
+  const source = policy?.personalBridge?.source;
+  if (!policy?.personal || policy.transport !== 'platform' || !policy.personalOwner?.openId
+      || !source?.prefixedRequest || !source.internal || !source.replyTarget) return;
+  return policy.replyFormat === 'card' || policy.replyFormat === 'post' ? policy.replyFormat : undefined;
+}
+
+/** Keep the CLI isolation key independent of the Lark reply operation. Only a
+ * native topic group supplies topic evidence without a thread identifier. */
+export function planPersonalReply(config: PersonalSubstituteGlobalConfig, source: PersonalReplyPosition): PersonalReplyPlan | undefined {
+  const { chatId, messageId, chatType, chatMode, rootMessageId, parentMessageId, threadId } = source;
+  const native = larkThreadReply({ root_id: rootMessageId, parent_id: parentMessageId, thread_id: threadId });
+  if (threadId !== undefined && (!native || !threadId.trim() || native.rootMessageId === messageId
+      || parentMessageId === messageId || (config.transport === 'platform' && !/^om_[\w-]+$/.test(native.rootMessageId)))) return;
+  // Older topic-group readers may only supply a parent. Keep that anchor
+  // local to topic groups so a timeline quote never becomes a thread.
+  const root = native?.rootMessageId ?? (chatMode === 'topic' ? rootMessageId ?? parentMessageId ?? messageId : undefined);
+  const dm = chatType === 'p2p';
+  const tiered = tieredForScene(config, chatType);
+  // Legacy self and tiered DMs were plain. Older non-tiered DMs quoted
+  // unless the group preference was thread.
+  const legacyDm = source.ownerSelfChat || tiered || config.replyMode === 'thread' ? 'plain' : 'quote';
+  const mode = root ? 'thread' : dm ? config.dmReplyMode ?? legacyDm : config.replyMode ?? 'quote';
+  const target: FrozenSessionReplyTarget = mode === 'plain'
+    ? { mode, chatId } : { mode, rootMessageId: root ?? messageId };
+  const isolated = !!root || (dm && mode === 'thread') || (tiered && !source.ownerSelfChat);
+  // A plain guest DM can refer back to a previous question without
+  // converting a timeline quote into a Lark thread. Self chat stays chat-wide.
+  const previous = dm && mode === 'plain' && isolated ? rootMessageId ?? parentMessageId : undefined;
+  return { scope: isolated ? 'thread' : 'chat', anchor: root ?? previous ?? (isolated ? messageId : chatId), target };
+}
+
+/** Reused at admission, in a persisted approval, at reaction selection and at
+ * the grant/POST boundary. An owner-authored message to a colleague is never inbound. */
+export function matchesPersonalPeer(peer: ImUserBridgeInboundMessage['p2pPeer'], chatId: string,
+  sender: string | undefined, owner: string | undefined, self: boolean): boolean {
+  return !!peer && peer.chatId === chatId && peer.isExternal === false && !!owner
+    && /^ou_[\w-]{1,125}$/.test(peer.peerOpenId) && peer.peerOpenId === sender
+    && peer.isOwnerSelfChat === self && self === (owner === sender);
+}
+
+export function samePersonalTarget(a: FrozenSessionReplyTarget, b: FrozenSessionReplyTarget): boolean {
+  return a.mode === 'plain' ? b.mode === 'plain' && b.chatId === a.chatId
+    : b.mode === a.mode && b.rootMessageId === a.rootMessageId;
+}

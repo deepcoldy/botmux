@@ -3112,6 +3112,34 @@ describe('bot-config store', () => {
     }
   });
 
+  it('rejects Bot read-only after DM-only tiered access without changing disk or live config', async () => {
+    const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
+    const personalSubstitute = {
+      enabled: true, tieredAccessEnabled: false, dmScope: 'all_internal_human', enableDm: true,
+      targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+    };
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ personalSubstitute }));
+    try {
+      const { registry } = await loaded({ larkAppId: 'cli_target', model: 'fixture' });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      const before = readFileSync(configPath, 'utf8');
+      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'readonly'))
+        .toEqual({ ok: false, reason: 'personalSubstitute_tiered_readonly_sandbox_unsupported' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(registry.getBot('cli_target').config.sandbox).not.toBe('readonly');
+
+      writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({
+        personalSubstitute: { ...personalSubstitute, enableDm: false },
+      }));
+      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'readonly')).toMatchObject({ ok: true, sandbox: 'readonly' });
+      expect(readConfig().sandbox).toBe('readonly');
+    } finally {
+      if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
+    }
+  });
+
   it('allows leaving Bot read-only while tiered access remains enabled', async () => {
     const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
     process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;

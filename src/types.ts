@@ -292,13 +292,33 @@ export interface SubstituteOwnerTurnPolicy {
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
    * default, legacy undefined may inherit the steward signature. */
   ownerSendSignature?: string;
+  /** Rendering is fixed at admission. Old turns retain the legacy payload. */
+  replyFormat?: import('./core/personal-substitute-config.js').PersonalSubstituteReplyFormat;
   /** Exact owner-answer channel selected at admission. Old turns without this
    * field remain on the legacy plugin channel and cannot change mid-turn. */
   transport?: import('./core/personal-substitute-config.js').PersonalSubstituteTransport;
   /** Authenticated owner identity frozen for a platform credential grant. */
   personalOwner?: { openId?: string; unionId?: string };
   /** Provider/open chat aliases persisted for owner-echo evidence. */
-  personalBridge?: { providerChatId: string; openChatId?: string };
+  personalBridge?: {
+    providerChatId: string;
+    openChatId?: string;
+    /** Frozen at admission. Never reinterpret a delayed DM as a group reply. */
+    source?: {
+      chatType: 'group' | 'p2p'; messageId: string; rootMessageId?: string; ownerSelfChat?: true; internal?: true;
+      chatId?: string;
+      chatMode?: 'group' | 'topic' | 'direct';
+      parentMessageId?: string;
+      threadId?: string;
+      senderOpenId?: string;
+      p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
+      replyTarget?: FrozenSessionReplyTarget;
+      /** Only directly authored, authenticated questions with a configured prefix. */
+      prefixedRequest?: true;
+      /** Exact bridge that authenticated a status-eligible original question. */
+      reactionPluginId?: string;
+    };
+  };
 }
 
 /** Structured form of {@link Session.replyTargetsPrunedThrough}. */
@@ -2279,9 +2299,20 @@ export interface PersonalSubstituteTurnEvidence {
   bridge?: {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
+    prefixedRequest?: true;
+    selfMentionAfterPrefix?: string;
+    reactionPluginId?: string;
+    ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];
+    p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
+    threadId?: string;
+    parentMessageId?: string;
+    replyPlan?: import('./core/personal-substitute-reply-plan.js').PersonalReplyPlan;
+    forwarded?: boolean;
+    leadingMention?: boolean;
     chatName?: string;
     providerMessageId: string;
     openMessageId?: string;
+    rootMessageId?: string;
     providerChatId: string;
     openChatId?: string;
     /** Preferred routing alias, retained when openChatId is absent. */
