@@ -208,7 +208,28 @@ const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 const RESOURCE_KEY_RE = /^[A-Za-z0-9._-]{1,256}$/;
 const URL_IN_TEXT_RE = /\bhttps?:\/\/[^\s<>"'`]+/gi;
 const AT_TAG_RE = /<at\b([^>]*?)(?:\/>|>((?:(?!<at\b)[\s\S])*?)<\/at>)/gi;
-const MENTION_PLACEHOLDER_RE = /@_user_\d+/g;
+
+function escapeMentionKeyRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Match every mention token that can occur in inline text: the standard
+ * `@_user_N` placeholders, the broadcast token, and any custom keys carried by
+ * the enriched mention metadata (e.g. a display-name key). Alternatives are
+ * ordered longest-first so a custom key containing `@_user_1` is matched whole.
+ */
+function buildMentionTokenRegex(mentions: readonly HistoryMention[]): RegExp {
+  const keys = new Set<string>(['@_user_\\d+', '@_all']);
+  for (const m of mentions) {
+    if (typeof m.key === 'string' && m.key.startsWith('@') && m.key.length > 1
+      && !/^@_user_\d+$/.test(m.key) && m.key !== '@_all') {
+      keys.add(escapeMentionKeyRegExp(m.key));
+    }
+  }
+  const alternatives = [...keys].sort((a, b) => b.length - a.length);
+  return new RegExp(alternatives.join('|'), 'g');
+}
 const ALLOWED_STYLES = new Set<HistoryTextStyle>(['bold', 'italic', 'underline', 'lineThrough', 'code']);
 
 export const MAX_MEDIA_PROXY_BYTES = 25 * 1024 * 1024; // 25 MiB
@@ -640,9 +661,9 @@ export function parseInlineTextParts(
     protectedSpans.some(span => start < span.end && end > span.start);
   const spans: MatchSpan[] = [];
 
-  MENTION_PLACEHOLDER_RE.lastIndex = 0;
+  const mentionTokenRe = buildMentionTokenRegex(mentions);
   let m: RegExpExecArray | null;
-  while ((m = MENTION_PLACEHOLDER_RE.exec(text)) !== null) {
+  while ((m = mentionTokenRe.exec(text)) !== null) {
     const key = m[0];
     if (insideProtectedSpan(m.index, m.index + key.length)) continue;
     const resolved = mentionByKey.get(key);
@@ -655,10 +676,16 @@ export function parseInlineTextParts(
           key,
           name: resolved.name,
           ...(resolved.id ? { id: resolved.id } : {}),
-          ...(resolved.id === 'all' ? { isAll: true } : {}),
+          ...(resolved.id === 'all' || key === '@_all' ? { isAll: true } : {}),
         },
       });
-    } else {
+    } else if (key === '@_all') {
+      spans.push({
+        start: m.index,
+        end: m.index + key.length,
+        part: { type: 'mention', name: '所有人', isAll: true },
+      });
+    } else if (/^@_user_\d+$/.test(key)) {
       // Mirror resolveMentions' unmatched-key removal + adjacent-space collapse.
       let end = m.index + key.length;
       if (text[m.index - 1] === ' ' && text[end] === ' ') end += 1;

@@ -575,6 +575,41 @@ describe('expandMergeForward: mention metadata', () => {
     expect(items[0]?.mentions).toHaveLength(1);
     expect(items[0]?.mentions[0]?.name).toBe('Release Scout');
   });
+
+  it('fills blank names on non-empty outer mentions by key/id instead of duplicating', async () => {
+    const fallbackCard = JSON.stringify({
+      elements: [{ tag: 'div', text: { content: '请升级至最新版本客户端，以查看内容' } }],
+    });
+    const realCard = JSON.stringify({
+      elements: [{ tag: 'markdown', content: '请 @_user_1 确认' }],
+    });
+    const parent = {
+      items: [{
+        message_id: 'om_card', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+        mentions: [{ key: '@_user_1', id: 'ou_scout', id_type: 'open_id', name: '' }],
+        body: { content: fallbackCard },
+      }],
+    };
+    const cardDetail = {
+      items: [{
+        message_id: 'om_card', msg_type: 'interactive',
+        mentions: [
+          { key: '@_user_1', id: 'ou_scout', id_type: 'open_id', name: 'Release Scout' },
+          { key: '@_user_2', id: 'ou_bob', id_type: 'open_id', name: 'Bob' },
+        ],
+        body: { content: realCard },
+      }],
+    };
+    getMessageDetailMock.mockImplementation(async (_app: string, messageId: string) =>
+      messageId === 'om_card' ? cardDetail : parent);
+
+    const items = await fetchMergeForwardItems('app_test', 'om_root');
+    const mentions = items[0]?.mentions ?? [];
+    expect(mentions).toHaveLength(2);
+    expect(mentions[0]).toMatchObject({ key: '@_user_1', name: 'Release Scout' });
+    expect(mentions[1]).toMatchObject({ key: '@_user_2', name: 'Bob' });
+  });
 });
 
 describe('expandMergeForward: failure paths', () => {

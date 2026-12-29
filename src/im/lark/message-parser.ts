@@ -866,8 +866,14 @@ export function parseApiMessage(
     ? (Array.isArray(msg?.mentions) ? msg.mentions as RawEventData['message']['mentions'] : [])
     : undefined;
   const mentionOptions: MentionNameResolutionOptions | undefined =
-    resolveEnabled && (options?.larkAppId || options?.mentionNames)
-      ? { larkAppId: options.larkAppId, mentionNames: options.mentionNames }
+    resolveEnabled && (
+      options?.larkAppId || options?.mentionNames || options?.enableLocalFill === false
+    )
+      ? {
+        larkAppId: options?.larkAppId,
+        mentionNames: options?.mentionNames,
+        ...(options?.enableLocalFill === false ? { enableLocalFill: false as const } : {}),
+      }
       : undefined;
   // sender_name is only present when the fetch opted in via with_sender_name=true
   // (all client.ts message read paths do). Covers bot senders too — the one case

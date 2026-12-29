@@ -600,6 +600,41 @@ describe('Feishu history read-back preserves mentions of the reading bot', () =>
     expect(parts.map(p => (p as any).text).join('')).toBe('请 确认');
   });
 
+  it('Dashboard parts match content for custom mention keys and @_all', () => {
+    const mentions = [
+      { key: '@Botmux开发者(Claude)', name: 'Scout', id: BOT_OPEN_ID, openId: BOT_OPEN_ID },
+      { key: '@_all', name: '所有人', id: 'all' },
+    ];
+    const parts = parseInlineTextParts('请 @Botmux开发者(Claude) 确认 @_all', mentions as any);
+    const names = parts
+      .filter(p => p.type === 'mention')
+      .map(p => (p as any).name);
+    expect(names).toEqual(['Scout', '所有人']);
+    expect(parts.filter(p => p.type === 'text').map(p => (p as any).text).join(''))
+      .not.toContain('@Botmux开发者(Claude)');
+    // The same custom key inside inline code stays literal (protected span).
+    const codeParts = parseInlineTextParts('`@Botmux开发者(Claude)`', mentions as any);
+    expect(codeParts.some(p => p.type === 'text' && (p as any).text.includes('@Botmux开发者(Claude)'))).toBe(true);
+  });
+
+  it('forwards enableLocalFill:false through parseApiMessage with and without larkAppId', () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    const msg = restMessage('om_no_fill', 'text', { text: '@_user_1 /status' }, {
+      mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+    });
+    const withoutApp = parseApiMessage(msg, undefined, { resolveMentions: true, enableLocalFill: false });
+    expect(withoutApp.content).toBe('/status');
+    const withApp = parseApiMessage(msg, undefined, {
+      resolveMentions: true,
+      enableLocalFill: false,
+      larkAppId: APP_ID,
+    });
+    expect(withApp.content).toBe('/status');
+    // Default history behavior still fills from the local registry.
+    const filled = parseApiMessage(msg, undefined, { resolveMentions: true });
+    expect(filled.content).toBe('@Scout /status');
+  });
+
   it('does not let the live card resolver borrow names from REST-detail mentions', async () => {
     const cardContent = JSON.stringify({
       schema: '2.0',

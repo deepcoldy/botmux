@@ -57,6 +57,63 @@ export function describeAxiosErr(err: any): string {
  * Shared between XML prompt rendering (`buildForwardedTree`) and the Dashboard
  * structured session-history viewer.
  */
+/** Stable identity for matching mention entries across the list payload and
+ *  the per-card refetch: key first, then the platform id (string or object). */
+function mentionIdentityKey(m: unknown): string | undefined {
+  if (!m || typeof m !== 'object') return undefined;
+  const entry = m as Record<string, unknown>;
+  const id = entry.id;
+  if (typeof id === 'string' && id) return `id:${id}`;
+  if (id && typeof id === 'object') {
+    const obj = id as Record<string, unknown>;
+    for (const k of ['open_id', 'app_id', 'union_id', 'user_id']) {
+      const v = obj[k];
+      if (typeof v === 'string' && v) return `id:${v}`;
+    }
+  }
+  for (const k of ['open_id', 'app_id', 'union_id', 'user_id']) {
+    const v = entry[k];
+    if (typeof v === 'string' && v) return `id:${v}`;
+  }
+  return undefined;
+}
+
+/** Merge outer-list mentions with refetched metadata by key/id. Outer entries
+ *  win for non-empty names; blank names are filled and unseen entries appended.
+ *  Returns undefined only when both sides are empty. */
+function mergeMentionMetadata(outer: unknown, refetched: unknown): unknown[] | undefined {
+  const base = Array.isArray(outer) ? outer.filter(Boolean) : [];
+  const extra = Array.isArray(refetched) ? refetched.filter(Boolean) : [];
+  if (extra.length === 0) return base.length > 0 ? base : undefined;
+  const merged = base.map(m => ({ ...(m as Record<string, unknown>) }));
+  const byKey = new Map<string, number>();
+  const byId = new Map<string, number>();
+  const indexEntry = (i: number, entry: Record<string, unknown>): void => {
+    if (typeof entry.key === 'string' && entry.key) byKey.set(entry.key, i);
+    const idk = mentionIdentityKey(entry);
+    if (idk) byId.set(idk, i);
+  };
+  merged.forEach((m, i) => indexEntry(i, m));
+  for (const raw of extra) {
+    const e = raw as Record<string, unknown>;
+    let idx = typeof e.key === 'string' && e.key ? byKey.get(e.key) : undefined;
+    if (idx === undefined) {
+      const idk = mentionIdentityKey(e);
+      if (idk) idx = byId.get(idk);
+    }
+    if (idx === undefined) {
+      const i = merged.length;
+      merged.push({ ...e });
+      indexEntry(i, e);
+      continue;
+    }
+    const cur = merged[idx]!;
+    const name = typeof e.name === 'string' ? e.name.trim() : '';
+    if (name && !(typeof cur.name === 'string' && cur.name.trim())) cur.name = e.name;
+  }
+  return merged;
+}
+
 export async function fetchMergeForwardItems(
   larkAppId: string,
   rootMessageId: string,
@@ -123,14 +180,11 @@ export async function fetchMergeForwardItems(
           const content = realItem?.body?.content;
           if (content && !isPureCardUpgradeFallback(content)) {
             m.body = { ...(m.body ?? {}), content };
-            // An explicit empty array is a placeholder, not authoritative
-            // metadata: accept the refetched mentions when the outer list has
-            // no usable entries.
-            const outerMentions = Array.isArray(m.mentions) ? m.mentions : undefined;
-            const refetchedMentions = Array.isArray(realItem?.mentions) ? realItem.mentions : undefined;
-            if ((!outerMentions || outerMentions.length === 0) && refetchedMentions && refetchedMentions.length > 0) {
-              m.mentions = refetchedMentions;
-            }
+            // Outer list mentions may be an empty placeholder or carry blank
+            // names while the per-card refetch has authoritative names; merge
+            // by key/id instead of discarding either side.
+            const mergedMentions = mergeMentionMetadata(m.mentions, realItem?.mentions);
+            if (mergedMentions) m.mentions = mergedMentions;
           }
         } catch (err) {
           logger.debug(`[merge_forward] per-sub card refetch failed for ${m.message_id}: ${describeAxiosErr(err)}`);
