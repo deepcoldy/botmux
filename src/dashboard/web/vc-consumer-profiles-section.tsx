@@ -828,7 +828,7 @@ export function VcConsumerProfilesSection(props: {
                         })}
                       </div>
                     </div>
-                    <label className="vc-bot-policy-cell" title={tr('settings.vcProfiles.botPolicies.listenerChatOwnerModeHelp')}>
+                    <div className="vc-bot-policy-cell" title={tr('settings.vcProfiles.botPolicies.listenerChatOwnerModeHelp')}>
                       <span>{tr('settings.vcProfiles.botPolicies.listenerChatOwnerMode')}</span>
                       <DropdownMenu
                         className="vc-bot-policy-select"
@@ -849,7 +849,7 @@ export function VcConsumerProfilesSection(props: {
                           });
                         }}
                       />
-                    </label>
+                    </div>
                     <span className="vc-bot-policy-effective hint">
                       {tr('settings.vcProfiles.botPolicies.effective')}
                       {' '}{row.vcEnabled
