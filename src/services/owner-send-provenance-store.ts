@@ -233,16 +233,43 @@ function readStoreUnlocked(path: string, now: number): ProvenanceStoreFile {
   }
 }
 
+function readStoreForMutationUnlocked(path: string, now: number): ProvenanceStoreFile {
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+      return { ...EMPTY_STORE, messages: {}, pending: {} };
+    }
+    // Fail closed on EACCES / EIO / EISDIR so a read fault can never silently
+    // wipe other bots' recorded provenance entries on rewrite.
+    throw err;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    // Throw so callers do not silently overwrite a corrupt provenance ledger.
+    const syntaxErr = new Error('corrupt_provenance_json');
+    (syntaxErr as NodeJS.ErrnoException).code = 'CORRUPT_PROVENANCE';
+    throw syntaxErr;
+  }
+  return parseStore(parsed, now);
+}
+
 function mutateStore(
   dataDir: string,
   now: number,
   fn: (store: ProvenanceStoreFile) => void,
+  lockMaxWaitMs = 5_000,
 ): void {
-  if (!dataDir) return;
+  if (!dataDir) {
+    throw new Error('missing_data_dir');
+  }
   const path = storePath(dataDir);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   withFileLockSync(path, () => {
-    const store = readStoreUnlocked(path, now);
+    const store = readStoreForMutationUnlocked(path, now);
     fn(store);
     const trimmedMessages = Object.entries(store.messages)
       .sort((a, b) => b[1].createdAt - a[1].createdAt)
@@ -256,7 +283,7 @@ function mutateStore(
       pending: Object.fromEntries(trimmedPending.reverse()),
     };
     atomicWriteFileSync(path, JSON.stringify(next), { mode: 0o600 });
-  }, { maxWaitMs: 5_000 });
+  }, { maxWaitMs: lockMaxWaitMs });
 }
 
 function retirePendingPrefix(store: ProvenanceStoreFile, originAppId: string, requestKey: string): void {
@@ -265,6 +292,10 @@ function retirePendingPrefix(store: ProvenanceStoreFile, originAppId: string, re
     if (key.startsWith(prefix)) delete store.pending[key];
   }
 }
+
+export type ProvenancePrePostResult =
+  | { ok: true }
+  | { ok: false; reason: string };
 
 export function noteOwnerSendProvenancePrePost(
   dataDir: string,
@@ -277,13 +308,16 @@ export function noteOwnerSendProvenancePrePost(
     content: string;
     owner?: { openId?: string; unionId?: string };
     now?: number;
+    lockMaxWaitMs?: number;
   },
-): void {
+): ProvenancePrePostResult {
+  if (!dataDir || !dataDir.trim()) return { ok: false, reason: 'missing_data_dir' };
   const now = input.now ?? Date.now();
   const digest = computeOwnerSendContentDigest(input.msgType, input.content);
-  if (!digest || !SAFE_ID_RE.test(input.originAppId)) return;
+  if (!digest) return { ok: false, reason: 'undigestible_payload' };
+  if (!SAFE_ID_RE.test(input.originAppId)) return { ok: false, reason: 'invalid_origin_app_id' };
   const chats = [...new Set(input.chatIds.filter(id => typeof id === 'string' && SAFE_ID_RE.test(id)))];
-  if (chats.length === 0) return;
+  if (chats.length === 0) return { ok: false, reason: 'missing_chat_id' };
   const keyBase = pendingKeyBase(input.originAppId, input.requestKey);
   try {
     mutateStore(dataDir, now, store => {
@@ -299,9 +333,17 @@ export function noteOwnerSendProvenancePrePost(
           createdAt: now,
         };
       }
-    });
-  } catch {
-    // Best-effort bookkeeping must never block an already-authorized send.
+    }, input.lockMaxWaitMs);
+    return { ok: true };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    const message = err instanceof Error ? err.message : String(err);
+    const reason = typeof code === 'string' && code
+      ? code
+      : /lock/i.test(message)
+        ? 'lock_timeout'
+        : 'write_failed';
+    return { ok: false, reason };
   }
 }
 

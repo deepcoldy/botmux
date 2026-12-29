@@ -20,7 +20,7 @@ import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.
 import { SEND_AS_USER_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
 import { generateAuthUrl } from '../utils/user-token.js';
 import { isUsableOpenId } from '../utils/open-id.js';
-import { parseNativeOwnerSendToggleBody } from '../core/native-owner-send-policy.js';
+import { extractAuthUrlScopes, parseNativeOwnerSendToggleBody } from '../core/native-owner-send-policy.js';
 import {
   NativeOwnerSendProbeCoordinator,
   type NativeOwnerProbeIdentity,
@@ -44,7 +44,7 @@ const APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/;
 const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 const MAX_BOT_BODY_BYTES = 8 * 1024;
 const MAX_PREVIEW_BODY_BYTES = 96 * 1024;
-const MAX_CONFIRM_BODY_BYTES = 8 * 1024;
+const MAX_CONFIRM_BODY_BYTES = 96 * 1024;
 const PROXY_STATUS_TIMEOUT_MS = 12_000;
 const PROXY_SEND_TIMEOUT_MS = 25_000;
 
@@ -286,12 +286,13 @@ export async function handleNativeOwnerSendDashboardRoutes(
           owner.openId,
           bot.openApiBaseUrl,
           bot.clientAssertion,
+          { includeDefaultScopes: false },
         );
         writeJson(res, 200, {
           ok: true,
           authUrl: authorization.authUrl,
           expiresAt: authorization.expiresAt,
-          requestedScopes: [...SEND_AS_USER_OAUTH_SCOPES],
+          requestedScopes: extractAuthUrlScopes(authorization.authUrl, SEND_AS_USER_OAUTH_SCOPES),
         });
       } catch {
         writeJson(res, 502, { ok: false, error: 'native_owner_send_authorization_unavailable' });

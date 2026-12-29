@@ -111,6 +111,7 @@ export type OwnerBotUserSendErrorCode =
   | 'missing_bot_user_scope'
   | 'request_cancelled'
   | 'bot_user_token_unavailable'
+  | 'provenance_unavailable'
   | 'lark_send_network'
   | `lark_send_http_${number}`
   | 'lark_send_rejected'
@@ -208,6 +209,7 @@ export interface OwnerBotUserDeps {
   del?: typeof deleteJson;
   noteOutbound?: typeof notePersonalSubstituteOwnerOutbound;
   provenanceDataDir?: string | null;
+  provenanceLockMaxWaitMs?: number;
 }
 
 interface ResolvedDeps {
@@ -217,6 +219,7 @@ interface ResolvedDeps {
   del: typeof deleteJson;
   noteOutbound: typeof notePersonalSubstituteOwnerOutbound;
   provenanceDataDir: string | null;
+  provenanceLockMaxWaitMs?: number;
 }
 
 function resolveDeps(overrides: OwnerBotUserDeps): ResolvedDeps {
@@ -229,6 +232,9 @@ function resolveDeps(overrides: OwnerBotUserDeps): ResolvedDeps {
     provenanceDataDir: overrides.provenanceDataDir !== undefined
       ? overrides.provenanceDataDir
       : config.session.dataDir,
+    ...(overrides.provenanceLockMaxWaitMs !== undefined
+      ? { provenanceLockMaxWaitMs: overrides.provenanceLockMaxWaitMs }
+      : {}),
   };
 }
 
@@ -458,6 +464,36 @@ export async function sendOwnerTextViaPrivateBot(
     return { ok: false, code: 'request_cancelled', providerAttempted: false };
   }
 
+  const provenanceChats = [...new Set(
+    [...(input.echo?.chatIds ?? []), ...(chatId ? [chatId] : [])]
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .map(id => id.trim()),
+  )];
+  const provenanceKind: OwnerSendProvenanceKind = input.provenanceKind ?? 'private_bot';
+  let provenanceWritten = false;
+  if (deps.provenanceDataDir !== null && provenanceChats.length > 0) {
+    const prov = noteOwnerSendProvenancePrePost(deps.provenanceDataDir, {
+      requestKey: input.clientRequestId,
+      originAppId: input.bot.larkAppId,
+      kind: provenanceKind,
+      chatIds: provenanceChats,
+      msgType: payload.msg_type,
+      content: payload.content,
+      owner: {
+        openId: input.openId,
+        ...(typeof input.echo?.owner?.unionId === 'string' && input.echo.owner.unionId
+          ? { unionId: input.echo.owner.unionId }
+          : {}),
+      },
+      ...(deps.provenanceLockMaxWaitMs !== undefined ? { lockMaxWaitMs: deps.provenanceLockMaxWaitMs } : {}),
+    });
+    if (!prov.ok) {
+      logger.warn(`[owner-bot-user-send] refusing send before POST: provenance persistence failed (${prov.reason})`);
+      return { ok: false, code: 'provenance_unavailable', providerAttempted: false };
+    }
+    provenanceWritten = true;
+  }
+
   const requestIdentity: OutputProviderRequestIdentity = {
     provider: 'lark-send-as-user',
     providerUuid: uuid,
@@ -466,6 +502,9 @@ export async function sendOwnerTextViaPrivateBot(
   try {
     input.beforeSend?.(requestIdentity);
   } catch (error) {
+    if (provenanceWritten && deps.provenanceDataDir !== null) {
+      clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
+    }
     if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
     const rawCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
       ? (error as { code: string }).code
@@ -520,27 +559,11 @@ export async function sendOwnerTextViaPrivateBot(
     }
   }
 
-  const provenanceChats = [...new Set(
-    [...(input.echo?.chatIds ?? []), ...(chatId ? [chatId] : [])]
-      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
-      .map(id => id.trim()),
-  )];
-  const provenanceKind: OwnerSendProvenanceKind = input.provenanceKind ?? 'private_bot';
-  if (deps.provenanceDataDir && provenanceChats.length > 0) {
-    noteOwnerSendProvenancePrePost(deps.provenanceDataDir, {
-      requestKey: input.clientRequestId,
-      originAppId: input.bot.larkAppId,
-      kind: provenanceKind,
-      chatIds: provenanceChats,
-      msgType: payload.msg_type,
-      content: payload.content,
-      owner: {
-        openId: input.openId,
-        ...(typeof input.echo?.owner?.unionId === 'string' && input.echo.owner.unionId
-          ? { unionId: input.echo.owner.unionId }
-          : {}),
-      },
-    });
+  if (input.signal?.aborted) {
+    if (provenanceWritten && deps.provenanceDataDir !== null) {
+      clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
+    }
+    return { ok: false, code: 'request_cancelled', providerAttempted: false };
   }
 
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -567,22 +590,19 @@ export async function sendOwnerTextViaPrivateBot(
     return { ok: false, code: 'lark_send_network', providerAttempted: true };
   }
 
+  // Once POST has been attempted, HTTP non-2xx or non-zero business errors do
+  // not prove absence of provider delivery; retain the bounded pre-receipt
+  // pending provenance until TTL or settlement by a valid message_id receipt.
   if (response.status < 200 || response.status >= 300) {
-    if (deps.provenanceDataDir && provenanceChats.length > 0) {
-      clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
-    }
     return { ok: false, code: `lark_send_http_${response.status}`, providerAttempted: true };
   }
   const rec = responseRecord(response.json);
   if (!rec || rec.code !== 0) {
-    if (deps.provenanceDataDir && provenanceChats.length > 0) {
-      clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
-    }
     return { ok: false, code: 'lark_send_rejected', providerAttempted: true };
   }
   const data = responseRecord(rec.data);
-  if (typeof data?.message_id === 'string' && data.message_id.length > 0) {
-    if (deps.provenanceDataDir && provenanceChats.length > 0) {
+  if (typeof data?.message_id === 'string' && data.message_id.trim().length > 0) {
+    if (deps.provenanceDataDir !== null && provenanceChats.length > 0) {
       noteOwnerSendProvenanceMessageId(deps.provenanceDataDir, {
         originAppId: input.bot.larkAppId,
         kind: provenanceKind,

@@ -207,8 +207,11 @@ describe('NativeOwnerSendService production workflow & adversarial safety', () =
       echoedInput: input,
     }));
     const noteAliases = vi.fn();
+    const ledgerDataDir = mkdtempSync(join(tmpdir(), 'botmux-nos-wf-'));
+    tempDirs.push(ledgerDataDir);
 
     const service = new NativeOwnerSendService({
+      ledgerDataDir,
       readBot: () => botState,
       readBotName: () => botState.name,
       readBotOpenId: () => 'ou_self_bot',

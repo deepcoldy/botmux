@@ -548,7 +548,7 @@ import {
   getBotNativeOwnerSendEnabled,
   setBotNativeOwnerSendEnabled,
 } from '../services/native-owner-send-store.js';
-import { parseNativeOwnerSendToggleBody } from './native-owner-send-policy.js';
+import { extractAuthUrlScopes, parseNativeOwnerSendToggleBody } from './native-owner-send-policy.js';
 import {
   NativeOwnerSendProbeCoordinator,
   type NativeOwnerProbeIdentity,
@@ -13077,6 +13077,7 @@ function getNativeOwnerSendService(): NativeOwnerSendService {
       }
     },
     probeCoordinator: nativeOwnerSendProbeCoordinator,
+    ledgerDataDir: config.session.dataDir,
     listLocalDaemons: listStewardLocalDaemons,
     readDaemonOwner: readStewardDaemonOwnerIdentity,
     queryDaemonAck: queryStewardDaemonMessageAck,
@@ -13140,12 +13141,13 @@ ipcRoute('POST', '/api/bot-native-owner-send/authorize', requireBoundBot(async (
       owner.openId,
       bot.openApiBaseUrl,
       bot.clientAssertion,
+      { includeDefaultScopes: false },
     );
     return jsonRes(res, 200, {
       ok: true,
       authUrl: authorization.authUrl,
       expiresAt: authorization.expiresAt,
-      requestedScopes: [...SEND_AS_USER_OAUTH_SCOPES],
+      requestedScopes: extractAuthUrlScopes(authorization.authUrl, SEND_AS_USER_OAUTH_SCOPES),
     });
   } catch {
     return jsonRes(res, 502, { ok: false, error: 'native_owner_send_authorization_unavailable' });
@@ -13205,8 +13207,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/native-owner-send/preview', requireBo
 ipcRoute('POST', '/api/sessions/:sessionId/native-owner-send/confirm', requireBoundBot(async (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
   let body: unknown;
-  try { body = await readJsonBody(req, 8 * 1024); }
-  catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
+  try { body = await readJsonBody(req, 96 * 1024); }
+  catch (err) {
+    return jsonRes(res, err instanceof JsonBodyTooLargeError ? 413 : 400, {
+      ok: false,
+      error: err instanceof JsonBodyTooLargeError ? 'body_too_large' : 'bad_json',
+    });
+  }
   const abortController = new AbortController();
   const onClose = () => { if (!res.writableEnded) abortController.abort(); };
   req.once('aborted', onClose);

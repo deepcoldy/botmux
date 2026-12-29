@@ -11,6 +11,7 @@ import { handleNativeOwnerSendDashboardRoutes } from '../src/dashboard/native-ow
 import { NativeOwnerSendProbeCoordinator, type NativeOwnerSendProbeDeps } from '../src/core/native-owner-send-probe.js';
 import { NativeOwnerSendService, NativeOwnerSendError } from '../src/core/native-owner-send.js';
 import { NATIVE_OWNER_SEND_SCOPE } from '../src/core/native-owner-send-policy.js';
+import { ownerPlatformMessageUuid } from '../src/core/owner-platform-send.js';
 import type { Session } from '../src/types.js';
 
 // 非文本断言：生产 CSS 供真实浏览器渲染，只验证可见性、交互与布局。
@@ -22,6 +23,7 @@ interface SentFeishuCall {
   text: string;
   mentions?: unknown;
   clientRequestId?: string;
+  providerUuid?: string;
 }
 
 let tempDir: string;
@@ -30,6 +32,8 @@ let server: Server;
 let browser: Browser;
 let origin: string;
 const sentCalls: SentFeishuCall[] = [];
+let failNextSendAsUncertain = false;
+let restartOwnerSendService!: () => void;
 
 function readBots(): BotConfig[] {
   return JSON.parse(readFileSync(botsJsonPath, 'utf8')) as BotConfig[];
@@ -163,7 +167,8 @@ beforeAll(async () => {
     status: 'active',
   } as Session;
 
-  const ownerSendService = new NativeOwnerSendService({
+  const buildOwnerSendService = () => new NativeOwnerSendService({
+    ledgerDataDir: tempDir,
     readBot: () => readBots().find(b => b.larkAppId === 'cli_demo_primary'),
     readBotName: () => '研发助手',
     readBotOpenId: () => 'ou_demo_sender_bot',
@@ -191,7 +196,16 @@ beforeAll(async () => {
         text: input.text,
         mentions: input.mentions,
         clientRequestId: input.clientRequestId,
+        providerUuid: input.clientRequestId ? ownerPlatformMessageUuid(input.clientRequestId) : undefined,
       });
+      if (failNextSendAsUncertain) {
+        failNextSendAsUncertain = false;
+        return {
+          ok: false,
+          code: 'lark_send_network',
+          providerAttempted: true,
+        };
+      }
       return {
         ok: true,
         messageId: `om_feishu_sent_${sentCalls.length}`,
@@ -214,6 +228,10 @@ beforeAll(async () => {
     }),
     ackSleep: async () => {},
   });
+  let ownerSendService = buildOwnerSendService();
+  restartOwnerSendService = () => {
+    ownerSendService = buildOwnerSendService();
+  };
 
   server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -407,6 +425,27 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       expect(await resultCard.locator('[data-nos-ack-status="consumed"]').isVisible()).toBe(true);
       await snap('03-session-history-dispatch-ack.png', '[data-testid="session-history-shell"]');
 
+      // 2b. Uncertain network receipt -> simulated daemon restart -> original preview retry reuses exact same Feishu uuid!
+      await textarea.fill('验证不确定回执后重启守护进程并沿用原请求键重试。');
+      await panel.locator('input[type="radio"][value="reply_origin_topic"]').check();
+      await panel.locator('[data-action="nos-preview-send"]').click();
+      await previewCard.waitFor({ state: 'visible' });
+      failNextSendAsUncertain = true;
+      await panel.locator('[data-action="nos-confirm-send"]').click();
+      const retryBtn = panel.locator('[data-action="nos-retry-same-request"]');
+      await retryBtn.waitFor({ state: 'visible' });
+      expect(sentCalls).toHaveLength(2);
+      const uncertainUuid = sentCalls[1]?.providerUuid;
+      expect(uncertainUuid).toMatch(/^bm1_[a-f0-9]{46}$/);
+
+      // Wipe in-memory service state (simulating daemon restart sharing tempDir ledger).
+      restartOwnerSendService();
+      await retryBtn.click();
+      await resultCard.waitFor({ state: 'visible' });
+      expect(sentCalls).toHaveLength(3);
+      expect(sentCalls[2]?.clientRequestId).toBe(sentCalls[1]?.clientRequestId);
+      expect(sentCalls[2]?.providerUuid).toBe(uncertainUuid);
+
       // 3. Toggle switch OFF -> reload confirms persisted OFF -> Session History preserves editable & copyable draft fallback with zero sends!
       await page.locator('[data-tab="bot-settings"]').click();
       await page.waitForSelector('[data-native-owner-send-bot="cli_demo_primary"][data-native-owner-send-overall="ready"]');
@@ -423,7 +462,7 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       expect(await panel.locator('[data-action="nos-preview-send"]').isDisabled()).toBe(true);
       expect(await panel.locator('[data-action="nos-copy-draft"]').isEnabled()).toBe(true);
       await textarea.fill('开关关闭时仍可自由编辑并复制草稿手动发送。');
-      expect(sentCalls).toHaveLength(1);
+      expect(sentCalls).toHaveLength(3);
       await snap('04-session-history-disabled-fallback.png', '[data-testid="session-history-shell"]');
 
       expect(pageErrors).toEqual([]);

@@ -42,6 +42,7 @@ function errorLabel(code: string, tr: ReturnType<typeof useT>): string {
     case 'confirmation_expired':
     case 'confirmation_not_found':
     case 'confirmation_mismatch':
+    case 'confirmation_repreview_required':
       return tr('nativeOwnerSend.err.confirmationStale');
     case 'send_in_progress':
       return tr('nativeOwnerSend.err.inProgress');
@@ -264,6 +265,7 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
           confirmationToken: activePreview.confirmationToken,
           clientRequestId: activePreview.clientRequestId,
           payloadDigest: activePreview.payloadDigest,
+          bodyText: activePreview.bodyText,
         },
         controlCsrfHeaders(),
       );
@@ -274,7 +276,9 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
         outcomeUnknown?: boolean;
       }) | null;
       if (!res.ok || body?.ok !== true) {
-        const isUncertain = body?.outcomeUnknown === true || res.status === 502 || res.status === 504;
+        const isUncertain = (body?.outcomeUnknown === true && body?.error !== 'confirmation_repreview_required')
+          || res.status === 502
+          || res.status === 504;
         if (isUncertain) {
           // Clear preview so the dedicated same-request-key retry button surfaces immediately.
           setPreview(null);

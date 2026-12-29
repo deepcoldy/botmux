@@ -90,6 +90,26 @@ export function resolveNativeOwnerSendSwitchState(
 }
 
 /**
+ * Extract the exact OAuth scopes present in a generated authorization URL so
+ * route disclosures always match what the user is actually asked to grant.
+ */
+export function extractAuthUrlScopes(
+  authUrl: string,
+  fallback: readonly string[] = SEND_AS_USER_OAUTH_SCOPES,
+): string[] {
+  try {
+    const raw = new URL(authUrl).searchParams.get('scope');
+    if (typeof raw === 'string') {
+      const scopes = raw.split(/\s+/).filter(Boolean);
+      if (scopes.length > 0) return scopes;
+    }
+  } catch {
+    // Fall through to declared fallback if an injected stub returned a non-URL.
+  }
+  return [...fallback];
+}
+
+/**
  * Authoritative server-side gate for every native `im:message.send_as_user`
  * entry point within a Bot's scope.
  */

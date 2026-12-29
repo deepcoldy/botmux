@@ -57,7 +57,26 @@ export interface OwnerPlatformMention {
   userId?: string;
   /** Exact display name of any same-tenant app bot in the target chat. */
   botName?: string;
+  /** Optional platform app ID frozen at preview time; rejects platform view drift before POST. */
+  expectedPlatformAppId?: string;
+  /** Optional platform-app-scoped bot `ou_` frozen at preview time; rejects same-name swaps before POST. */
+  expectedPlatformBotId?: string;
 }
+
+export interface OwnerPlatformResolvedBotMention {
+  botName: string;
+  platformBotId: string;
+}
+
+export interface OwnerPlatformBotRosterResult {
+  ok: true;
+  platformAppId: string;
+  bots: Array<{ id: string; name: string }>;
+}
+
+export type OwnerPlatformBotRosterOutcome =
+  | OwnerPlatformBotRosterResult
+  | { ok: false; code: string; authorizeUrl?: string };
 
 export interface OwnerPlatformSendInput {
   bot: OwnerPlatformBot;
@@ -86,6 +105,13 @@ export interface OwnerPlatformSendInput {
   beforeGrant?(): void;
   /** Optional tiered-access probe, after local size validation. */
   checkCapabilities?(): Promise<void>;
+  /** Optional post-platform-roster verification hook executed AFTER platform bot
+   * mentions resolve and BEFORE beforeSend/POST. Throwing aborts with providerAttempted: false. */
+  verifyBotMentions?(resolved: {
+    platformAppId: string;
+    roster: ReadonlyArray<{ id: string; name: string }>;
+    resolvedMentions: ReadonlyArray<OwnerPlatformResolvedBotMention>;
+  }): Promise<void> | void;
   /** Exact provider identity persisted by the output journal before the POST.
    * Replays must rebuild precisely this URL/body/uuid or the journal fails closed. */
   beforeSend?(identity: OutputProviderRequestIdentity): void;
@@ -96,6 +122,10 @@ export interface OwnerPlatformSendDeps {
   post: typeof postJson;
   get: typeof getJson;
   resolveUnionId(larkAppId: string, openId: string, signal?: AbortSignal): Promise<string | null>;
+  /** Override provenance storage directory (`null` opts out in pure policy tests; defaults to `config.session.dataDir`). */
+  provenanceDataDir?: string | null;
+  /** Override lock wait timeout for provenance pre-POST writes (injectable for fault tests). */
+  provenanceLockMaxWaitMs?: number;
 }
 
 export type OwnerPlatformSendOutcome =
@@ -574,6 +604,108 @@ export async function requestOwnerPlatformGrant(
   return { ok: true, grant: grant.value };
 }
 
+/**
+ * Read-only paginated `/open-apis/im/v1/chats/:chatId/members/bots` lookup in
+ * the platform OAuth app's own `open_id` namespace. Zero message side effects.
+ * Used at preview time to bind a verified source-Bot target to its platform-app
+ * identity (`LARKSUITE_CLI_APP_ID` + platform-scoped `bot_id`) without ever
+ * comparing `open_id` values across different Feishu apps.
+ */
+export async function fetchOwnerPlatformBotRoster(
+  input: {
+    bot: OwnerPlatformBot;
+    owner: { unionId?: string; openId?: string } | undefined;
+    sessionId: string;
+    chatId: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    beforeGrant?(): void;
+  },
+  overrides: Partial<OwnerPlatformSendDeps> = {},
+): Promise<OwnerPlatformBotRosterOutcome> {
+  if (!CHAT_ID_RE.test(input.chatId)) {
+    return { ok: false, code: 'chat_id_required' };
+  }
+  const granted = await requestOwnerPlatformGrant({
+    bot: input.bot,
+    owner: input.owner,
+    sessionId: input.sessionId,
+    mentions: [{ botName: 'roster_probe', name: 'roster_probe' }],
+    signal: input.signal,
+    beforeGrant: input.beforeGrant,
+  }, overrides);
+  if (!granted.ok) {
+    return { ok: false, code: granted.code, ...(granted.authorizeUrl ? { authorizeUrl: granted.authorizeUrl } : {}) };
+  }
+  const grant = granted.grant;
+  const platformAppId = typeof grant.variables.LARKSUITE_CLI_APP_ID === 'string'
+    ? grant.variables.LARKSUITE_CLI_APP_ID.trim()
+    : '';
+  const token = grant.variables.LARKSUITE_CLI_USER_ACCESS_TOKEN;
+  if (!platformAppId || !token) {
+    return { ok: false, code: 'target_bot_binding_unavailable' };
+  }
+  const origin = larkHosts(normalizeBrand(input.bot.brand), input.bot.openApiBaseUrl).openApi;
+  const timeoutMs = input.timeoutMs ?? 10_000;
+  const record = (value: unknown): Record<string, unknown> | undefined =>
+    value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  const bots: Array<{ id: string; name: string }> = [];
+  const pageTokens = new Set<string>();
+  let pageToken: string | undefined;
+  let complete = false;
+  for (let page = 0; page < BOT_LIST_MAX_PAGES; page++) {
+    const botsUrl = new URL(`${origin}/open-apis/im/v1/chats/${encodeURIComponent(input.chatId)}/members/bots`);
+    if (pageToken) botsUrl.searchParams.set('page_token', pageToken);
+    let response: { status: number; json: unknown };
+    try {
+      response = await withHardTimeout(
+        signal => (overrides.get ?? getJson)(botsUrl.toString(), {
+          headers: { authorization: `Bearer ${token}` },
+          timeoutMs,
+          freshConnection: true,
+          maxResponseBytes: BOT_LIST_RESPONSE_MAX_BYTES,
+          signal,
+        }),
+        timeoutMs,
+        input.signal,
+      );
+    } catch {
+      return { ok: false, code: 'mention_bot_lookup_failed' };
+    }
+    const rec = record(response.json);
+    if (rec?.code === 99991679 || rec?.code === '99991679') {
+      return { ok: false, code: 'owner_not_authorized' };
+    }
+    const data = response.status >= 200 && response.status < 300 && rec?.code === 0 ? record(rec.data) : undefined;
+    if (!data || !Array.isArray(data.items)
+      || (data.has_more !== undefined && typeof data.has_more !== 'boolean')) {
+      return { ok: false, code: 'mention_bot_lookup_failed' };
+    }
+    for (const raw of data.items) {
+      const item = record(raw);
+      if (!item || typeof item.bot_id !== 'string' || typeof item.bot_name !== 'string') {
+        return { ok: false, code: 'mention_bot_lookup_failed' };
+      }
+      bots.push({ id: item.bot_id, name: item.bot_name });
+    }
+    const next = data.page_token;
+    if (data.has_more !== true) {
+      if (next !== undefined && next !== null && next !== '') {
+        return { ok: false, code: 'mention_bot_lookup_failed' };
+      }
+      complete = true;
+      break;
+    }
+    if (typeof next !== 'string' || !next || pageTokens.has(next)) {
+      return { ok: false, code: 'mention_bot_lookup_failed' };
+    }
+    pageTokens.add(next);
+    pageToken = next;
+  }
+  if (!complete) return { ok: false, code: 'mention_bot_lookup_failed' };
+  return { ok: true, platformAppId, bots };
+}
+
 /** Send one text or signed rich-post message with a short-lived owner token. The
  * Lark POST is the point of no return: every result after it stays
  * provider-attempted. Neither grant variables nor provider response details are
@@ -608,7 +740,13 @@ async function sendOwnerTextViaPlatformInner(
     return pending;
   };
   const mentions: ResolvedMention[] = [];
-  const botMentions: Array<{ index: number; botName: string; name: string }> = [];
+  const botMentions: Array<{
+    index: number;
+    botName: string;
+    name: string;
+    expectedPlatformAppId?: string;
+    expectedPlatformBotId?: string;
+  }> = [];
   for (const mention of input.mentions ?? []) {
     if (mention.botName !== undefined) {
       const botName = normalizedBotName(mention.botName);
@@ -617,10 +755,19 @@ async function sendOwnerTextViaPlatformInner(
       if (identities.length !== 1 || !botName || typeof mention.name !== 'string' || !mention.name) {
         return { ok: false, code: 'invalid_mentions', providerAttempted: false };
       }
+      if (mention.expectedPlatformBotId !== undefined && !OPEN_ID_RE.test(mention.expectedPlatformBotId)) {
+        return { ok: false, code: 'invalid_mentions', providerAttempted: false };
+      }
       // A longest-valid-ID placeholder keeps the pre-grant size check
       // conservative. Every slot is replaced from the platform-view roster
       // before the exact provider body is rebuilt.
-      botMentions.push({ index: mentions.length, botName, name: mention.name });
+      botMentions.push({
+        index: mentions.length,
+        botName,
+        name: mention.name,
+        ...(mention.expectedPlatformAppId !== undefined ? { expectedPlatformAppId: mention.expectedPlatformAppId } : {}),
+        ...(mention.expectedPlatformBotId !== undefined ? { expectedPlatformBotId: mention.expectedPlatformBotId } : {}),
+      });
       mentions.push({ id: MAX_OPEN_ID_PLACEHOLDER, name: mention.name });
       continue;
     }
@@ -692,18 +839,12 @@ async function sendOwnerTextViaPlatformInner(
     return code === 99991679 || code === '99991679';
   };
 
-  if (needsSignatureBot) {
-    signatureBot = await resolveSignatureBot(
-      input.bot.larkAppId, input.target.chatId, origin, grant, input.signal, get,
-    );
-  }
-
-  if (botMentions.length) {
-    const targetChatId = input.target.chatId;
+  const fetchPlatformBots = async (
+    targetChatId: string,
+  ): Promise<{ ok: true; bots: Array<{ id: string; name: string }> } | { ok: false; code: string }> => {
     if (!CHAT_ID_RE.test(targetChatId)) {
-      return { ok: false, code: 'chat_id_required', providerAttempted: false };
+      return { ok: false, code: 'chat_id_required' };
     }
-
     const bots: Array<{ id: string; name: string }> = [];
     const pageTokens = new Set<string>();
     let pageToken: string | undefined;
@@ -715,21 +856,21 @@ async function sendOwnerTextViaPlatformInner(
       try {
         response = await get(botsUrl.toString());
       } catch {
-        return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+        return { ok: false, code: 'mention_bot_lookup_failed' };
       }
       if (permissionDenied(response)) {
-        return { ok: false, code: 'owner_not_authorized', providerAttempted: false };
+        return { ok: false, code: 'owner_not_authorized' };
       }
       const rec = record(response.json);
       const data = response.status >= 200 && response.status < 300 && rec?.code === 0 ? record(rec.data) : undefined;
       if (!data || !Array.isArray(data.items)
         || (data.has_more !== undefined && typeof data.has_more !== 'boolean')) {
-        return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+        return { ok: false, code: 'mention_bot_lookup_failed' };
       }
       for (const raw of data.items) {
         const item = record(raw);
         if (!item || typeof item.bot_id !== 'string' || typeof item.bot_name !== 'string') {
-          return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+          return { ok: false, code: 'mention_bot_lookup_failed' };
         }
         bots.push({ id: item.bot_id, name: item.bot_name });
       }
@@ -739,18 +880,37 @@ async function sendOwnerTextViaPlatformInner(
         // value, including a malformed non-string token, is not proof of a
         // complete roster and must never resolve uniqueness from this prefix.
         if (next !== undefined && next !== null && next !== '') {
-          return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+          return { ok: false, code: 'mention_bot_lookup_failed' };
         }
         complete = true;
         break;
       }
       if (typeof next !== 'string' || !next || pageTokens.has(next)) {
-        return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+        return { ok: false, code: 'mention_bot_lookup_failed' };
       }
       pageTokens.add(next);
       pageToken = next;
     }
-    if (!complete) return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+    if (!complete) return { ok: false, code: 'mention_bot_lookup_failed' };
+    return { ok: true, bots };
+  };
+
+  if (needsSignatureBot) {
+    signatureBot = await resolveSignatureBot(
+      input.bot.larkAppId, input.target.chatId, origin, grant, input.signal, get,
+    );
+  }
+
+  if (botMentions.length) {
+    const rosterRes = await fetchPlatformBots(input.target.chatId);
+    if (!rosterRes.ok) {
+      return { ok: false, code: rosterRes.code, providerAttempted: false };
+    }
+    const bots = rosterRes.bots;
+    const livePlatformAppId = typeof grant.variables.LARKSUITE_CLI_APP_ID === 'string'
+      ? grant.variables.LARKSUITE_CLI_APP_ID.trim()
+      : '';
+    const resolvedBotMentions: OwnerPlatformResolvedBotMention[] = [];
 
     for (const mention of botMentions) {
       const matches = bots.filter(bot => bot.name === mention.botName);
@@ -759,7 +919,27 @@ async function sendOwnerTextViaPlatformInner(
       if (!OPEN_ID_RE.test(matches[0]!.id)) {
         return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
       }
+      if (mention.expectedPlatformAppId !== undefined || mention.expectedPlatformBotId !== undefined) {
+        if (!livePlatformAppId || livePlatformAppId !== mention.expectedPlatformAppId) {
+          return { ok: false, code: 'mention_bot_identity_mismatch', providerAttempted: false };
+        }
+        if (!mention.expectedPlatformBotId || matches[0]!.id !== mention.expectedPlatformBotId) {
+          return { ok: false, code: 'mention_bot_identity_mismatch', providerAttempted: false };
+        }
+      }
       mentions[mention.index] = { id: matches[0]!.id, name: mention.name };
+      resolvedBotMentions.push({ botName: mention.botName, platformBotId: matches[0]!.id });
+    }
+    if (input.verifyBotMentions) {
+      try {
+        await input.verifyBotMentions({
+          platformAppId: livePlatformAppId,
+          roster: bots,
+          resolvedMentions: resolvedBotMentions,
+        });
+      } catch (error) {
+        return { ok: false, code: errorCode(error, 'mention_bot_identity_mismatch'), providerAttempted: false };
+      }
     }
   }
 
@@ -817,6 +997,33 @@ async function sendOwnerTextViaPlatformInner(
       }
     }
   }
+  const provenanceDataDir = overrides.provenanceDataDir !== undefined
+    ? overrides.provenanceDataDir
+    : config.session.dataDir;
+  const provenanceChats = [...new Set(
+    [...(input.personalPost?.chatIds ?? []), ...(input.echo?.chatIds ?? []), input.target.chatId]
+      .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      .map(id => id.trim()),
+  )];
+  let provenanceWritten = false;
+  if (provenanceDataDir !== null && provenanceChats.length > 0) {
+    const prov = noteOwnerSendProvenancePrePost(provenanceDataDir, {
+      requestKey: input.clientRequestId,
+      originAppId: input.bot.larkAppId,
+      kind: 'platform',
+      chatIds: provenanceChats,
+      msgType: request.body.msg_type,
+      content: request.body.content,
+      owner: input.owner,
+      ...(overrides.provenanceLockMaxWaitMs !== undefined ? { lockMaxWaitMs: overrides.provenanceLockMaxWaitMs } : {}),
+    });
+    if (!prov.ok) {
+      logger.warn(`[platform-owner-send] refusing send before POST: provenance persistence failed (${prov.reason})`);
+      return { ok: false, code: 'provenance_unavailable', providerAttempted: false };
+    }
+    provenanceWritten = true;
+  }
+
   const requestIdentity: OutputProviderRequestIdentity = {
     provider: 'lark-send-as-user',
     providerUuid: request.body.uuid,
@@ -825,6 +1032,9 @@ async function sendOwnerTextViaPlatformInner(
   try {
     input.beforeSend?.(requestIdentity);
   } catch (error) {
+    if (provenanceWritten && provenanceDataDir !== null) {
+      clearOwnerSendProvenancePending(provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
+    }
     // Journal fence errors are control-plane evidence, not a provider/session
     // outcome. Preserve them so the worker can fail closed as delivery_uncertain.
     if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
@@ -839,25 +1049,16 @@ async function sendOwnerTextViaPlatformInner(
     // but can exhaust the whole-operation budget before the event loop gets a
     // chance to fire the outer timer. Never start the provider after that point.
     if (Date.now() >= deadlineAt) {
+      if (provenanceWritten && provenanceDataDir !== null) {
+        clearOwnerSendProvenancePending(provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
+      }
       return { ok: false, code: 'steward_send_timeout', providerAttempted: false };
     }
     if (input.signal?.aborted) {
+      if (provenanceWritten && provenanceDataDir !== null) {
+        clearOwnerSendProvenancePending(provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
+      }
       return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
-    }
-    const provenanceChats = [...new Set(
-      [...(input.personalPost?.chatIds ?? []), input.target.chatId]
-        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
-    )];
-    if (provenanceChats.length > 0) {
-      noteOwnerSendProvenancePrePost(config.session.dataDir, {
-        requestKey: input.clientRequestId,
-        originAppId: input.bot.larkAppId,
-        kind: 'platform',
-        chatIds: provenanceChats,
-        msgType: body.msg_type,
-        content: body.content,
-        owner: input.owner,
-      });
     }
     let response: { status: number; json: unknown };
     const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
@@ -881,26 +1082,20 @@ async function sendOwnerTextViaPlatformInner(
     // a validated numeric business code and the structured message id cross
     // this boundary. Check the business code before HTTP status so legacy
     // frequency-control responses carried as HTTP 400 remain retryable.
+    // Once POST has been attempted, non-2xx HTTP or non-zero business errors do
+    // not prove absence of provider delivery; retain the bounded pre-receipt
+    // pending provenance until TTL or settlement by a valid message_id receipt.
     const rec = response.json && typeof response.json === 'object' && !Array.isArray(response.json)
       ? response.json as Record<string, unknown>
       : {};
     const businessCode = structuredLarkCode(rec);
     if (businessCode !== undefined && TRANSIENT_LARK_CODES.has(businessCode)) {
-      if (provenanceChats.length > 0) {
-        clearOwnerSendProvenancePending(config.session.dataDir, input.bot.larkAppId, input.clientRequestId);
-      }
       return providerFailure(`lark_send_transient_${businessCode}`);
     }
     if (response.status < 200 || response.status >= 300) {
-      if (provenanceChats.length > 0) {
-        clearOwnerSendProvenancePending(config.session.dataDir, input.bot.larkAppId, input.clientRequestId);
-      }
       return providerFailure(`lark_send_http_${response.status}`);
     }
     if (rec.code !== 0) {
-      if (provenanceChats.length > 0) {
-        clearOwnerSendProvenancePending(config.session.dataDir, input.bot.larkAppId, input.clientRequestId);
-      }
       // Only the non-replaying bridge journal retains a numeric rejection code.
       // Other callers depend on the exact terminal error class.
       const code = typeof rec.code === 'number' || typeof rec.code === 'string' ? String(rec.code) : '';
@@ -916,8 +1111,8 @@ async function sendOwnerTextViaPlatformInner(
       ok: true as const, messageId: data.message_id,
       ...(typeof openMessageId === 'string' && /^om_[\w-]{1,251}$/.test(openMessageId) ? { openMessageId } : {}),
     };
-    if (provenanceChats.length > 0) {
-      noteOwnerSendProvenanceMessageId(config.session.dataDir, {
+    if (provenanceDataDir !== null && provenanceChats.length > 0) {
+      noteOwnerSendProvenanceMessageId(provenanceDataDir, {
         originAppId: input.bot.larkAppId,
         kind: 'platform',
         chatIds: provenanceChats,
