@@ -1,4 +1,7 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { hasSharedCodexEndpoint, sharedCodexCatalogue } from './shared-codex-models.js';
+import { routeMenu, canPickDormantRoute } from '../../core/codex-model-route.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { resolveSessionLaunchModel, resolveSessionModelPinView } from '../../core/session-model.js';
 import { modelPinText } from '../../core/model-pin.js';
@@ -330,7 +333,17 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
   const configDir = session.cliConfigDir ?? (inheritsLaunchShape ? bot.cliConfigDir : undefined);
   const adopted = !!(ds.adoptedFrom || session.adoptedFrom || ds.initConfig?.adoptMode);
   const key = selectionKeyForBot(cliId, wrapper, launchMode);
-  const matchesBot = !adopted && !snapshot && !session.cliInstanceBinding && !session.existingAppServerEndpoint && !session.sharedServer && cliId === bot.cliId
+  // A migrated global Codex session still uses the host's original home.
+  // Honour explicit custom-only choices there, without probing a bound account
+  // or inheriting the bot catalogue across instance/profile boundaries.
+  const binding = session.cliInstanceBinding;
+  const legacyGlobal = bot.customModelsOnly === true && cliId === 'codex'
+    && binding?.source === 'legacy' && binding.cliId === 'codex' && binding.authMode === 'global'
+    && binding.instanceId === null && binding.codexHome === join(homedir(), '.codex')
+    && !configDir && !session.codexProfileHome && !session.codexProfile && !wrapper
+    && !bot.env?.CODEX_HOME && bot.codexAuthSync !== 'isolated';
+  const matchesBot = !adopted && !snapshot && (!binding || legacyGlobal)
+    && !session.existingAppServerEndpoint && !session.sharedServer && cliId === bot.cliId
     && (wrapper?.trim() || '') === (bot.wrapperCli?.trim() || '') && launchMode === bot.cliLaunchMode
     && (!!wrapper || executable === botExecutable) && configDir === bot.cliConfigDir
     && (session.codexProfile ?? undefined) === bot.codexProfile;
@@ -474,6 +487,8 @@ export function resolveEmptyModelHintKey(ds: DaemonSession): string {
 async function resolvedPickerCatalogue(
   appId: string, session?: DaemonSession,
 ): Promise<ResolvedPickerCatalogue> {
+  const local = routeMenu(appId, session?.session);
+  if (local) return local;
   const context = (config: BotConfig) => session ? sessionModelCatalogueContext(session, config) : {
     key: selectionKeyForBot(config.cliId, config.wrapperCli, config.cliLaunchMode),
     matchesBot: true,
@@ -656,6 +671,12 @@ async function resolvePickerData(
       canApply: live?.isCurrent ?? (() => false),
     };
   }
+  const local = routeMenu(appId, session?.session);
+  if (local) {
+    const isCurrent = () => JSON.stringify(local) === JSON.stringify(routeMenu(appId, session?.session));
+    return { ...local, customModelsOnly: true, cliConfigDir: getBot(appId).config.cliConfigDir ?? '',
+      load: unknownLoad, isCurrent, canApply: isCurrent };
+  }
   let source = pickerSource(appId, session, includeLoad);
   let live: {
     models: readonly string[] | null;
@@ -722,6 +743,8 @@ export function sessionModelChoices(ds: DaemonSession): Promise<readonly string[
  * 非 replace / 不可探测 / 任何异常均返回 null（调用方回退既有校验）。
  */
 export function readSessionStrictModels(ds: DaemonSession): readonly string[] | null {
+  const local = routeMenu(ds.larkAppId, ds.session);
+  if (local) return local.models;
   try {
     const config = getBot(ds.larkAppId).config;
     const ctx = sessionModelCatalogueContext(ds, config);
@@ -764,6 +787,8 @@ export function authorizeSessionPinModel(
   ds: DaemonSession,
   model: string,
 ): { reason: 'model_not_in_custom_picker' | 'config_selection_changed' } | null {
+  const local = routeMenu(ds.larkAppId, ds.session);
+  if (local) return local.models.includes(model) ? null : { reason: 'model_not_in_custom_picker' };
   try {
     const config = getBot(ds.larkAppId).config;
     const ctx = sessionModelCatalogueContext(ds, config);
@@ -956,7 +981,7 @@ export async function showSessionModelPicker(
     notice = t('cmd.session.transfer_in_progress', undefined, loc);
   } else if (sessionUsesClaudeCode(ds) && (!supportsClaudeSessionSettings(ds) || ds.session.principalLane)) {
     notice = t('card.session_settings.unsupported', undefined, loc);
-  } else if ((!ds.worker || ds.worker.killed) && !(supportsClaudeSessionSettings(ds) && ds.session.suspendedColdResume)) {
+  } else if ((!ds.worker || ds.worker.killed) && !canPickDormantRoute(ds) && !(supportsClaudeSessionSettings(ds) && ds.session.suspendedColdResume)) {
     notice = t('daemon.cmd_needs_active_cli', { cmd: '/models' }, loc);
   } else if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })) {
     notice = t('card.reply_actions.model_unsupported', undefined, loc);

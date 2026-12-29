@@ -8,7 +8,7 @@ import {
   resolveUserTokenWithScopes,
   type UserTokenScopeCheckResult,
 } from '../utils/user-token.js';
-import { PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
+import { privateBotP2pSubstituteScopes } from '../utils/lark-scope-catalog.js';
 import { larkScopeSatisfies } from '../utils/lark-scope-match.js';
 import { extractMessageTextForRouting } from '../im/lark/message-parser.js';
 import { isPersonalSubstituteOwnerOutboundEcho } from '../services/personal-substitute-state-store.js';
@@ -16,7 +16,11 @@ import { PersonalSubstituteNativeP2pStore } from '../services/personal-substitut
 import { hasNativeP2pAdmission } from '../services/session-store.js';
 import type { OwnerBotUserBot } from './owner-bot-user-send.js';
 import type { EffectiveSubstituteMode } from './personal-substitute-runtime.js';
-import { personalSubstituteNativeP2pOwner } from './personal-substitute-config.js';
+import {
+  personalSubstituteNativeP2pActive,
+  personalSubstituteNativeP2pOwner,
+  personalSubstituteNativeP2pOwnerTransport,
+} from './personal-substitute-config.js';
 import type {
   ImUserBridgeInboundIdentity,
   ImUserBridgeInboundMessage,
@@ -129,9 +133,8 @@ function credentialKey(result: UserTokenScopeCheckResult): string {
 }
 
 function activeConfig(mode: EffectiveSubstituteMode | undefined, larkAppId: string): ActiveNativeP2pConfig | undefined {
-  if (!mode?.personalSubstitute || mode.personalSubstitute.enabled !== true
-      || mode.personalSubstitute.targetBotAppId !== larkAppId
-      || mode.personalSubstitute.nativeP2pEnabled !== true || mode.personalSubstitute.enableDm === false) {
+  if (!mode?.personalSubstitute || mode.personalSubstitute.targetBotAppId !== larkAppId
+      || !personalSubstituteNativeP2pActive(mode.personalSubstitute)) {
     return undefined;
   }
   const owner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
@@ -288,9 +291,18 @@ export class PersonalSubstituteNativeP2pPoller {
     return this.options.bot?.() ?? getBot(this.options.larkAppId).config;
   }
 
-  private scopeStatus(bot: OwnerBotUserBot, ownerOpenId: string): UserTokenScopeCheckResult {
+  private requiredScopes(active: ActiveNativeP2pConfig): readonly string[] {
+    return privateBotP2pSubstituteScopes(
+      personalSubstituteNativeP2pOwnerTransport(active.mode.personalSubstitute),
+    );
+  }
+
+  private scopeStatus(
+    bot: OwnerBotUserBot,
+    active: ActiveNativeP2pConfig,
+  ): UserTokenScopeCheckResult {
     return (this.options.checkScopes ?? checkUserTokenScopes)(
-      bot.larkAppId, normalizeBrand(bot.brand), ownerOpenId, PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES,
+      bot.larkAppId, normalizeBrand(bot.brand), active.owner.openId, this.requiredScopes(active),
     );
   }
 
@@ -299,7 +311,8 @@ export class PersonalSubstituteNativeP2pPoller {
     signal: AbortSignal,
   ): Promise<{ token: string; credentialKey: string } | undefined> {
     const bot = this.bot();
-    const checked = this.scopeStatus(bot, active.owner.openId);
+    const requiredScopes = this.requiredScopes(active);
+    const checked = this.scopeStatus(bot, active);
     const key = credentialKey(checked);
     if (this.blockedCredentialKey && this.blockedCredentialKey !== key) this.blockedCredentialKey = undefined;
     if (checked.state !== 'ready') {
@@ -322,7 +335,7 @@ export class PersonalSubstituteNativeP2pPoller {
     }
     if (signal.aborted) return undefined;
     const granted = snapshot?.scopes ?? [];
-    if (!snapshot?.accessToken || !PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES.every(scope =>
+    if (!snapshot?.accessToken || !requiredScopes.every(scope =>
       granted.some(candidate => larkScopeSatisfies(scope, candidate)))) {
       this.blockedCredentialKey = key;
       this.log.warn(`[personal-substitute-native-p2p:${this.options.larkAppId}] resolved token is unavailable or narrower than the required grant`);

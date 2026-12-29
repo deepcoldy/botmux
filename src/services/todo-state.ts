@@ -247,6 +247,19 @@ export interface TodoFoldState {
   latestSnapshot: OpenTodos | null;
   /** Timestamp of the plan itself, never the file mtime or a later tool event. */
   planAtMs?: number;
+  /** True when the selected explicit input logically follows the scoped plan. */
+  agyInputAfterPlan?: boolean;
+  agyEventSeq?: number;
+  agyInputSeq?: number;
+  /** Exact/lower and upper timestamp bounds of the selected explicit input. */
+  agyInputAtMs?: number;
+  agyInputUpperMs?: number;
+  agyCurrentUserInputStep?: number;
+  /** Logically newest plan for scoped cards; latestSnapshot remains the physical Dashboard view. */
+  agyScopedSnapshot?: OpenTodos | null;
+  agyScopedPlanSeq?: number;
+  agyScopedPlanStep?: number;
+  agyScopedPlanAtMs?: number;
   /** Claude：与 latestSnapshot.items 逐项对应的完成时刻（未完成或无时间戳为 undefined）。 */
   snapshotCompletedAtMs?: Array<number | undefined>;
   /** Claude：与 latestSnapshot.items 对齐的未截断归一化全文，供 earlier 链按全文身份继承。 */
@@ -345,6 +358,39 @@ function abandonUnfinished(state: TodoFoldState, atMs: number | undefined): void
   }
 }
 
+/** A whole-second event can belong to a turn admitted later in that second. */
+export function antigravityEventUpperBound(raw: unknown): number | undefined {
+  if (typeof raw !== 'string') return;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms + (/\.\d+/.test(raw) ? 0 : 999) : undefined;
+}
+
+function antigravityEventLowerBound(raw: unknown): number | undefined {
+  if (typeof raw !== 'string') return;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function antigravityStep(entry: any): number | undefined {
+  return Number.isInteger(entry?.step_index) ? entry.step_index as number : undefined;
+}
+
+function updateAntigravityInputBoundary(state: TodoFoldState): void {
+  if (state.agyInputSeq === undefined) {
+    state.agyInputAfterPlan = false;
+    return;
+  }
+  if (state.agyScopedPlanSeq === undefined) {
+    state.agyInputAfterPlan = true;
+    return;
+  }
+  // A planner may be flushed before its owning input. When both carry steps,
+  // logical order decides; step-less legacy records retain physical best-effort.
+  state.agyInputAfterPlan = state.agyCurrentUserInputStep !== undefined && state.agyScopedPlanStep !== undefined
+    ? state.agyCurrentUserInputStep > state.agyScopedPlanStep
+    : state.agyInputSeq > state.agyScopedPlanSeq;
+}
+
 /** 把单条已解析记录折叠进状态（就地修改）。 */
 export function foldTodoEntry(state: TodoFoldState, entry: any): void {
   if (state.kind === 'claude') {
@@ -416,9 +462,38 @@ export function foldTodoEntry(state: TodoFoldState, entry: any): void {
     }
     return;
   }
+  if (state.kind === 'antigravity' && entry?.type === 'USER_INPUT'
+      && (entry.source === 'USER_EXPLICIT' || entry.source === undefined)) {
+    const inputStep = antigravityStep(entry);
+    // A physically late older input must not replace the established newer turn.
+    if (inputStep === undefined || state.agyCurrentUserInputStep === undefined
+      || inputStep >= state.agyCurrentUserInputStep) {
+      state.agyInputSeq = state.agyEventSeq = (state.agyEventSeq ?? 0) + 1;
+      state.agyCurrentUserInputStep = inputStep;
+      state.agyInputAtMs = antigravityEventLowerBound(entry.created_at);
+      state.agyInputUpperMs = antigravityEventUpperBound(entry.created_at);
+      updateAntigravityInputBoundary(state);
+    }
+  }
   const snap = todoSnapshotFromEntry(entry, state.kind);
   if (snap) {
     state.latestSnapshot = snap;
+    if (state.kind === 'antigravity') {
+      const planAtMs = antigravityEventUpperBound(entry.created_at);
+      const planStep = antigravityStep(entry);
+      state.planAtMs = planAtMs;
+      // Keep the physical latest snapshot above for unscoped Dashboard reads.
+      // Scoped cards use logical order, so an older delayed snapshot cannot
+      // displace an established newer plan.
+      if (planStep === undefined || state.agyScopedPlanStep === undefined
+        || planStep >= state.agyScopedPlanStep) {
+        state.agyScopedPlanSeq = state.agyEventSeq = (state.agyEventSeq ?? 0) + 1;
+        state.agyScopedSnapshot = snap;
+        state.agyScopedPlanStep = planStep;
+        state.agyScopedPlanAtMs = planAtMs;
+        updateAntigravityInputBoundary(state);
+      }
+    }
     if (state.kind === 'codex') state.planAtMs = Date.parse(entry.timestamp);
   }
 }
@@ -758,7 +833,11 @@ export function resolveTodoSessionTranscript(q: TodoTranscriptQuery) {
   return resolved ? { ...resolved, dialect } : null;
 }
 
-export function readSessionOpenTodos(q: TodoTranscriptQuery, sinceMs?: number): OpenTodos | null {
+export function readSessionOpenTodos(
+  q: TodoTranscriptQuery,
+  sinceMs?: number,
+  options: { agyNativeInputObserved?: boolean } = {},
+): OpenTodos | null {
   const resolved = resolveTodoSessionTranscript(q);
   if (!resolved) return null;
   const resolvedKind: TodoDialect | null =
@@ -778,6 +857,28 @@ export function readSessionOpenTodos(q: TodoTranscriptQuery, sinceMs?: number): 
   if (todos && sinceMs !== undefined && resolved.dialect === 'codex') {
     const at = todoFileCache.get(resolved.path)?.fold.planAtMs;
     if (at === undefined || !Number.isFinite(at) || at < sinceMs) return null;
+  }
+  // Antigravity can keep an unfinished plan across turns. Scoped cards use the
+  // logically newest snapshot, while the unscoped Dashboard keeps the physical one.
+  if (sinceMs !== undefined && resolved.dialect === 'antigravity') {
+    const fold = todoFileCache.get(resolved.path)?.fold;
+    if (!fold) return todos;
+    const scoped = fold.agyScopedSnapshot ?? null;
+    if (!scoped) return null;
+    if (scoped.remaining > 0) return scoped;
+
+    let expired = fold.agyInputAfterPlan === true
+      || (fold.agyScopedPlanAtMs !== undefined && fold.agyScopedPlanAtMs < sinceMs);
+    if (!expired && options.agyNativeInputObserved !== true && fold.agyInputSeq !== undefined) {
+      const inputAt = fold.agyInputAtMs;
+      const inputUpper = fold.agyInputUpperMs;
+      // Before exact native input proof establishes ownership, a whole-second
+      // interval containing admission cannot prove that a completed plan is current.
+      expired = (inputUpper !== undefined && inputUpper < sinceMs)
+        || (inputAt !== undefined && inputUpper !== undefined && inputAt < inputUpper
+          && inputAt <= sinceMs && inputUpper >= sinceMs);
+    }
+    return expired ? null : scoped;
   }
   // Claude 的清单跨整个会话累积：按轮去掉早先完成的，没做完的继续带着。
   if (todos && sinceMs !== undefined && resolved.dialect === 'claude') {

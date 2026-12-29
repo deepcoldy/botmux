@@ -19,6 +19,7 @@ import { OutputDeliveryJournal } from '../src/services/output-delivery-journal.j
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { personalReplyPayloads } from '../src/core/personal-substitute-card.js';
 import { extractCardContent } from '../src/im/lark/message-parser.js';
+import { buildOwnerMarkdownPostPayload } from '../src/core/owner-send-markdown-post.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const OUTBOUND_SENDER = { sender_type: 'user', sender_id: { open_id: 'ou_owner' } };
@@ -234,6 +235,54 @@ describe('personal substitute per-chat state store', () => {
     differentSignature.zh_cn.content[1][0].text = 'changed signature';
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(differentSignature), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(false);
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(projected), String(NOW + 15 * 60_000 + 1), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(false);
+  });
+
+  it('matches Markdown owner posts against styled GET compatibility nodes without relaxing identity or content', () => {
+    const outgoing = buildOwnerMarkdownPostPayload({
+      body: '# 标题\n\n**正文** [文档](https://example.org/doc) `x`', signature: 'signed',
+    }, [{ id: 'on_target' }]).content;
+    const projected: any = {
+      zh_cn: {
+        content: [
+          [
+            { tag: 'at', user_id: '@_user_1', user_name: 'Target', style: [] },
+            { tag: 'text', text: ' ', style: [] },
+            { tag: 'text', text: '标题', style: ['bold'] },
+          ],
+          [
+            { tag: 'text', text: '正文', style: ['bold'] },
+            { tag: 'text', text: ' ', style: [] },
+            { tag: 'a', text: '文档', href: 'https://example.org/doc' },
+            { tag: 'text', text: ' `x`', style: [] },
+          ],
+          [{ tag: 'text', text: 'signed', style: [] }],
+        ],
+        content_v2: [[{ tag: 'md', text: '<at user_id="on_target">Target</at> **标题**\n\n**正文** [文档](https://example.org/doc) `x`\n\n> signed' }]],
+      },
+    };
+    const mentions = [{ key: '@_user_1', id: { open_id: 'ou_target', union_id: 'on_target' } }];
+    notePersonalSubstituteOwnerOutbound('cli_a', 'markdown-get', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a',
+      outboundEvent(JSON.stringify(projected), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(true);
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a',
+      outboundEvent(JSON.stringify(projected), String(NOW), 'oc_1'), OUTBOUND_SENDER)).toBe(false);
+    const unstyled = structuredClone(projected);
+    unstyled.zh_cn.content[0][2].style = [];
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a',
+      outboundEvent(JSON.stringify(unstyled), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(false);
+    const wrongLink = structuredClone(projected);
+    wrongLink.zh_cn.content[1][2].href = 'https://example.org/other';
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a',
+      outboundEvent(JSON.stringify(wrongLink), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(false);
+  });
+
+  it('matches safely neutralized literal at text to its decoded provider projection', () => {
+    const outgoing = buildOwnerMarkdownPostPayload({
+      body: 'literal <at user_id="ou_fake">not-a-mention</at>', signature: '',
+    }).content;
+    const projected = JSON.stringify({ content: [[{ tag: 'text', text: 'literal <at user_id="ou_fake">not-a-mention</at>' }]] });
+    notePersonalSubstituteOwnerOutbound('cli_a', 'encoded-literal-at', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(projected), OUTBOUND_SENDER)).toBe(true);
   });
 
   it('settles body evidence with durable message IDs', () => {

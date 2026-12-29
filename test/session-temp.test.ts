@@ -20,11 +20,16 @@ import {
   sessionTempRootForSession,
   sweepOrphanSessionTempDirs,
   withSessionTempClaimLock,
+  withSessionTempClaimLockAsync,
 } from '../src/core/session-temp.js';
 import { defaultSessionTempCacheRoot } from '../src/core/session-temp-config.js';
 import { invalidateGlobalConfigCache, mergeGlobalConfig, readGlobalConfig } from '../src/global-config.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
 import { tmuxEnv } from '../src/setup/ensure-tmux.js';
+import {
+  tryAcquireDirLeaseLockOnce,
+  tryReclaimStaleDirLeaseLock,
+} from '../src/utils/dir-lease-lock.js';
 
 const roots: string[] = [];
 
@@ -888,6 +893,215 @@ describe('orphan scratch sweep (#1748)', () => {
     expect(existsSync(lock)).toBe(true);
     expect(readFileSync(join(lock, 'owner'), 'utf8')).toBe(successorToken);
     rmSync(lock, { recursive: true, force: true });
+  });
+
+  it('keeps the event loop responsive while waiting on async claim-lock contention and respects stolen ownership', async () => {
+    const dir = dataDir();
+    const target = join(dir, 'async-leaf');
+    mkdirSync(target, { recursive: true });
+    const lock = `${target}.claim-lock`;
+    mkdirSync(lock, { mode: 0o700 });
+    writeFileSync(join(lock, 'owner'), 'holder-1', { mode: 0o600 });
+
+    let timerTicks = 0;
+    const releaser = setTimeout(() => {
+      timerTicks++;
+      rmSync(lock, { recursive: true, force: true });
+    }, 30);
+
+    const successorToken = 'async-successor-owner';
+    try {
+      const value = await withSessionTempClaimLockAsync(target, async heartbeat => {
+        // Confirm the event loop ran while we were contending on the lock.
+        expect(timerTicks).toBeGreaterThan(0);
+        // Simulate a stale takeover replacing our lock while body is awaiting.
+        rmSync(lock, { recursive: true, force: true });
+        mkdirSync(lock, { mode: 0o700 });
+        writeFileSync(join(lock, 'owner'), successorToken, { mode: 0o600 });
+        expect(() => heartbeat()).toThrow(/ownership lost/);
+        return 'async-held';
+      });
+      expect(value).toBe('async-held');
+      expect(existsSync(lock)).toBe(true);
+      expect(readFileSync(join(lock, 'owner'), 'utf8')).toBe(successorToken);
+    } finally {
+      clearTimeout(releaser);
+      rmSync(lock, { recursive: true, force: true });
+    }
+  });
+
+  it('yields to the event loop while sweeping a multi-hundred-file dormant active tree', async () => {
+    const root = sweepRoot();
+    const data = dataDir();
+    const active = ensureSessionTempDir(data, 'active-large-yield', root);
+    for (let i = 0; i < 160; i++) {
+      writeFileSync(join(active, `f-${i}`), 'old');
+    }
+    oldTree(active);
+
+    let timerFiredDuringSweep = false;
+    let sweepSettled = false;
+    const sweepPromise = sweepOrphanSessionTempDirs(data, new Set(['active-large-yield']), {
+      root,
+      idleMaxDays: 7,
+      liveReferences: noLive,
+    }).finally(() => { sweepSettled = true; });
+    const timer = setTimeout(() => {
+      if (!sweepSettled) timerFiredDuringSweep = true;
+    }, 0);
+    const removed = await sweepPromise;
+    clearTimeout(timer);
+
+    expect(removed).toEqual([active]);
+    expect(existsSync(active)).toBe(false);
+    expect(timerFiredDuringSweep).toBe(true);
+  });
+
+  it('reclaims a dead-PID claim lock even when its mtime is in the future after clock rollback', async () => {
+    const root = sweepRoot();
+    const mine = dataDir();
+    const leaf = ensureSessionTempDir(mine, 'dead-pid-future-lock', root);
+    const lock = `${leaf}.claim-lock`;
+    mkdirSync(lock, { mode: 0o700 });
+    // PID 999999999 is well above Linux/macOS PID_MAX (guaranteed ESRCH).
+    writeFileSync(join(lock, 'owner'), '999999999-0123456789abcdef01234567', { mode: 0o600 });
+    const future = new Date(Date.now() + 60 * 60_000);
+    utimesSync(lock, future, future);
+
+    const entered = await withSessionTempClaimLockAsync(leaf, async () => 'reclaimed');
+    expect(entered).toBe('reclaimed');
+    expect(existsSync(lock)).toBe(false);
+
+    // Same dead-PID future-mtime lock is also cleaned by sweepOrphanSessionTempDirs.
+    mkdirSync(lock, { mode: 0o700 });
+    writeFileSync(join(lock, 'owner'), '999999999-0123456789abcdef01234567', { mode: 0o600 });
+    utimesSync(lock, future, future);
+    await sweepOrphanSessionTempDirs(mine, new Set(['dead-pid-future-lock']), { root, liveReferences: noLive });
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('reclaims a stale real lease lock and removes lease and reaping files', () => {
+    const dir = dataDir();
+    mkdirSync(dir, { recursive: true });
+    const lock = join(dir, 'real-lease.claim-lock');
+    const owner = '999999999-0123456789abcdef01234567';
+    const lease = tryAcquireDirLeaseLockOnce(lock, owner);
+    expect(lease).toBeDefined();
+    expect(readdirSync(lock).some(name => name.startsWith('lease-'))).toBe(true);
+
+    const stale = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, stale, stale);
+
+    const reclaimed = tryReclaimStaleDirLeaseLock(lock, {
+      nowMs: Date.now(),
+      staleMs: 5 * 60_000,
+      parsePid: raw => {
+        const match = /^(\d+)-[0-9a-f]{24}$/.exec(raw);
+        return match ? Number.parseInt(match[1]!, 10) : undefined;
+      },
+      isPidAlive: () => false,
+    });
+
+    expect(reclaimed).toBe(true);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('serializes concurrent stale claim-lock reclaimers without overlapping critical sections', async () => {
+    const dir = dataDir();
+    const target = join(dir, 'contended-stale-leaf');
+    mkdirSync(target, { recursive: true });
+    const lock = `${target}.claim-lock`;
+    mkdirSync(lock, { mode: 0o700 });
+    writeFileSync(join(lock, 'owner'), '999999999-0123456789abcdef01234567', { mode: 0o600 });
+    const aged = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, aged, aged);
+
+    let inCritical = 0;
+    let maxConcurrent = 0;
+    await Promise.all(Array.from({ length: 6 }, () => withSessionTempClaimLockAsync(target, async () => {
+      inCritical++;
+      maxConcurrent = Math.max(maxConcurrent, inCritical);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      inCritical--;
+    })));
+
+    expect(maxConcurrent).toBe(1);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it('does not delete a normal successor claim-lock acquired between stale recheck and teardown', async () => {
+    const dir = dataDir();
+    const target = join(dir, 'recheck-teardown-race');
+    mkdirSync(target, { recursive: true });
+    const lock = `${target}.claim-lock`;
+
+    // Old holder H acquires the lock, then its lock mtime ages past the stale window.
+    let active = 0;
+    let maxActive = 0;
+    let releaseOldHolder!: () => void;
+    let oldHolderInBody!: () => void;
+    const oldHolderEntered = new Promise<void>(resolve => { oldHolderInBody = resolve; });
+    const oldHolderDone = withSessionTempClaimLockAsync(target, async () => {
+      oldHolderInBody();
+      await new Promise<void>(resolve => { releaseOldHolder = resolve; });
+    });
+    await oldHolderEntered;
+
+    // Backdate H's lock so reclaimer R's stale recheck returns true.
+    const aged = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, aged, aged);
+
+    let releaseSuccessor!: () => void;
+    let successorPromise: Promise<void> | undefined;
+    let thirdPartyPromise: Promise<void> | undefined;
+    let hookRan = false;
+
+    // Reclaimer R starts; right AFTER its stale recheck passes and BEFORE
+    // teardown syscalls execute, old holder H exits/releases its lock and normal
+    // successor S acquires the lock synchronously on the uncontended fast path.
+    const reclaimerDone = withSessionTempClaimLockAsync(target, async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      active--;
+    }, {
+      onBeforeStaleTeardown: () => {
+        if (hookRan) return;
+        hookRan = true;
+        const entries = readdirSync(lock);
+        for (const name of entries) unlinkSync(join(lock, name));
+        rmSync(lock, { recursive: true, force: true });
+        // Normal successor S acquires synchronously before returning its Promise.
+        successorPromise = withSessionTempClaimLockAsync(target, async () => {
+          active++;
+          maxActive = Math.max(maxActive, active);
+          await new Promise<void>(resolve => { releaseSuccessor = resolve; });
+          active--;
+        });
+      },
+    });
+
+    await vi.waitFor(() => expect(hookRan).toBe(true));
+    expect(successorPromise).toBeDefined();
+    // Third claimant T arrives while S still holds the critical section.
+    thirdPartyPromise = withSessionTempClaimLockAsync(target, async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      active--;
+    });
+    // Give R and T several retry ticks while S is still inside critical section.
+    await new Promise(resolve => setTimeout(resolve, 45));
+    expect(active).toBe(1);
+    expect(maxActive).toBe(1);
+    expect(existsSync(lock)).toBe(true);
+
+    releaseSuccessor();
+    releaseOldHolder();
+    await Promise.all([oldHolderDone, successorPromise, reclaimerDone, thirdPartyPromise]);
+
+    expect(maxActive).toBe(1);
+    expect(existsSync(lock)).toBe(false);
   });
 
   it('lets a resumed session recreate the scratch the sweep removed', async () => {

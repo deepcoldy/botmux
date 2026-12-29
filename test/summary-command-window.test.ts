@@ -36,7 +36,7 @@ vi.mock('../src/bot-registry.js', () => ({
   getLoadedConfigPath: () => undefined,
   loadBotConfigs: () => [],
   getBot: () => undefined,
-  getAllBots: () => [],
+  getAllBots: () => [{ botOpenId: BOT_OPEN_ID, botName: 'BotA', config: { larkAppId: 'app' } }],
   getBotClient: () => undefined,
   // M3 起 client.ts 静态导入该名；Bun 整模块 mock 缺绑定会在加载期 SyntaxError。
   createDetachedLarkClient: () => undefined,
@@ -197,5 +197,22 @@ describe('regular-group /summary window (faithful stopper)', () => {
     expect(prompt).not.toContain('scan-1');
     expect(prompt).not.toContain('scan-2');
     expect(prompt).not.toContain('scan-3-should-not-be-fetched');
+  });
+
+  it('preserves inline and standalone self-mentions in /summary history instead of dropping them or emitting [text]', async () => {
+    chatPages.newestFirst = [
+      trigger,
+      msg('m_standalone', '@_user_1', T - 1 * 60 * 60_000, {
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+      msg('m_inline', '发布前先问 @_user_1 确认一下', T - 2 * 60 * 60_000, {
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id', name: 'Release BotA' }],
+      }),
+    ];
+
+    const prompt = await run();
+    expect(prompt).toContain('发布前先问 @Release BotA 确认一下');
+    expect(prompt).toContain('@BotA');
+    expect(prompt).not.toContain(': [text]');
   });
 });

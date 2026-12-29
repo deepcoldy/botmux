@@ -565,7 +565,8 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     ]] } });
     await handleThreadReply(event, makeCtx(anchor, 'om_effort_image_task'));
     expect(mocks.downloadResources).toHaveBeenCalledWith(APP, 'om_effort_image_task',
-      expect.arrayContaining([expect.objectContaining({ type: 'image', key: 'img_effort' })]), OWNER);
+      expect.arrayContaining([expect.objectContaining({ type: 'image', key: 'img_effort' })]), OWNER,
+      undefined, 'host', expect.objectContaining({ senderType: 'user', senderIsBot: false }));
     expect(mocks.sendWorkerInput).toHaveBeenCalledOnce();
   });
 

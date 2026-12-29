@@ -3,10 +3,12 @@ import { readdirSync, readFileSync, watch, type FSWatcher } from 'node:fs';
 import { join } from 'node:path';
 import { DAEMON_HEARTBEAT_STALE_MS } from '../utils/daemon-heartbeat.js';
 import { parseLarkConnectionHealth, type LarkConnectionHealth } from '../im/lark/transport/connection-health.js';
+import { parseLarkMonthlyQuotaHealth, type LarkMonthlyQuotaHealth } from '../im/lark/monthly-quota-health.js';
 import { isDaemonDescriptorFresh, isDaemonDescriptorOlder } from '../services/daemon-descriptor.js';
 
 export interface DaemonInfo {
   larkConnection?: LarkConnectionHealth | null;
+  larkMonthlyQuota?: LarkMonthlyQuotaHealth;
   larkAppId: string;
   botName: string;
   /** CLI adapter id from bots.json, e.g. codex / claude-code / traex. */
@@ -219,6 +221,9 @@ export class DaemonRegistry {
       try {
         const d = JSON.parse(readFileSync(join(this.dir, n), 'utf8')) as DaemonInfo;
         d.larkConnection = parseLarkConnectionHealth(d.larkConnection);
+        const monthlyQuota = parseLarkMonthlyQuotaHealth(d.larkMonthlyQuota);
+        if (monthlyQuota) d.larkMonthlyQuota = monthlyQuota;
+        else delete d.larkMonthlyQuota;
         if (typeof d.sessionStoreProtocol !== 'string' || !d.sessionStoreProtocol) {
           delete d.sessionStoreProtocol;
         }

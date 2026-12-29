@@ -537,7 +537,7 @@ import {
   recordedSessionWorkerAlive,
   signalRecordedSessionWorker,
 } from './core/session-worker-identity.js';
-import { DEFAULT_MAX_LIVE_WORKERS } from './core/idle-worker-sweeper.js';
+import { DEFAULT_MAX_LIVE_WORKERS } from './core/live-worker-cap.js';
 import {
   createWhiteboard,
   ensureDefaultWhiteboard,
@@ -5228,7 +5228,11 @@ async function cmdStatus(): Promise<void> {
     readFleetStatusSnapshot,
   } = await import('./core/fleet-runtime.js');
   const { RETRY_PROCESS_IDENTITY_TIMEOUT_MS } = await import('./utils/process-identity.js');
-  const { formatLarkConnectionStatus } = await import('./cli/lark-connection-status.js');
+  const {
+    activeLarkMonthlyQuota,
+    formatLarkConnectionStatus,
+    formatLarkMonthlyQuotaNotes,
+  } = await import('./cli/lark-connection-status.js');
   // The longer retry is opt-in for the one-shot status command only: shared
   // list/scan callers keep a single inspection per PID (see
   // InspectFleetProcessOptions).
@@ -5284,6 +5288,9 @@ async function cmdStatus(): Promise<void> {
           ? 'unknown'
           : formatLarkConnectionStatus({ ...r, alive: attestedAlive }, descriptor)
         : null;
+      const larkMonthlyQuota = r.appId && attestedAlive === true
+        ? activeLarkMonthlyQuota({ ...r, alive: true }, descriptor)
+        : undefined;
       return {
         name: r.name,
         kind: classifyFleetStatusMemberKind(r, DASHBOARD_PROCESS_NAME),
@@ -5297,6 +5304,7 @@ async function cmdStatus(): Promise<void> {
         version,
         ipcPort: descriptor?.ipcPort ?? null,
         larkWs,
+        ...(larkMonthlyQuota ? { larkMonthlyQuota } : {}),
       };
     });
     console.log(JSON.stringify(buildFleetStatusJsonPayload({
@@ -5333,6 +5341,7 @@ async function cmdStatus(): Promise<void> {
     const ws = r.appId ? formatLarkConnectionStatus(r, descriptorByApp.get(r.appId)) : '—';
     console.log(`  ${r.name.padEnd(nameW)}  ${pidCol.padStart(7)}  ${shown.padEnd(9)}  ${String(r.restarts).padStart(4)}  ${exitCol.padEnd(4)}  ${shownVerCells[i]!.padEnd(verW)}  ${ws}`);
   }
+  for (const note of formatLarkMonthlyQuotaNotes(status.rows, descriptorByApp)) console.log(note);
   // Why a WeCom connection is down when its gateway stopped it itself.
   if (hasWecomRows) {
     const { productionWecomStatusNoteDeps, wecomStatusNotes } = await import('./cli/wecom/status-notes.js');
@@ -13357,11 +13366,33 @@ async function cmdQuoted(rest: string[]): Promise<void> {
       ...(chatLocked ? { currentChatId: quotedSession.chatId } : {}),
     }, {
       getMessageDetail, expandMergeForward, resolveMergedCard: resolveMergedCardContent,
-      downloadResources: async (resAppId, resMessageId, resources) => {
-        const { downloadResources } = await import('./core/session-manager.js');
+      downloadResources: async (resAppId, resMessageId, resources, sender) => {
+        const [{ downloadResources }, { isNonHumanResourceSender }, { isKnownPeerBot }] = await Promise.all([
+          import('./core/session-manager.js'),
+          import('./utils/lark-sender.js'),
+          import('./im/lark/event-dispatcher.js'),
+        ]);
         lookup.checkCurrent();
-        // 个人助理模式：附件落在 owner 自己的桶
-        return downloadResources(resAppId, resMessageId, resources, undefined, (quotedSession as any).assistantOwnerOpenId, 'shared');
+        // 个人助理模式：附件落在 owner 自己的桶。机器人消息不能借用人类 OAuth。
+        const selfBotOpenId = getBot(resAppId).botOpenId;
+        const senderIsBot = isNonHumanResourceSender({
+          senderType: sender?.senderType,
+          senderOpenId: sender?.senderId,
+          senderAppId: sender?.senderAppId,
+          selfBotOpenId,
+          senderIsBot: sender?.senderId
+            ? isKnownPeerBot(config.session.dataDir, resAppId, sender.senderId)
+            : false,
+        });
+        return downloadResources(
+          resAppId,
+          resMessageId,
+          resources,
+          undefined,
+          (quotedSession as any).assistantOwnerOpenId,
+          'shared',
+          { senderType: sender?.senderType, senderIsBot },
+        );
       },
       decorate: message => {
         lookup.checkCurrent();

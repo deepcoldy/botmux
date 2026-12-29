@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../src/core/dismiss-command.js', () => ({ dismissSessionGroup: vi.fn() }));
+vi.mock('../src/core/closed-session-temp.js', () => ({ cleanupClosedSessionTemp: vi.fn() }));
 vi.mock('../src/core/worktree-cleanup-run.js', () => ({ cleanupDismissWorktrees: vi.fn() }));
 
 import {
@@ -14,10 +15,12 @@ import { daemonIpcAuthHeaders } from '../src/core/daemon-ipc-auth.js';
 import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import { dismissSessionGroup } from '../src/core/dismiss-command.js';
 import { cleanupDismissWorktrees } from '../src/core/worktree-cleanup-run.js';
+import { cleanupClosedSessionTemp } from '../src/core/closed-session-temp.js';
 
 const h = {
   dismiss: vi.mocked(dismissSessionGroup),
   cleanup: vi.mocked(cleanupDismissWorktrees),
+  cleanupClosed: vi.mocked(cleanupClosedSessionTemp),
 };
 
 const HOST_SECRET = 'test-group-dismiss-host-secret';
@@ -55,6 +58,16 @@ async function post(opts: {
   });
 }
 
+async function postClosedTemp(sessionId: string, opts: { signed?: boolean; authRequired?: boolean } = {}): Promise<Response> {
+  if (opts.authRequired ?? true) setIpcAuthSecret(HOST_SECRET);
+  handle = await startIpcServer({ port: 0, host: '127.0.0.1', ...((opts.authRequired ?? true) ? { authRequired: true } : {}) });
+  const path = `/api/sessions/${sessionId}/cleanup-closed-temp`;
+  const headers = opts.signed === false ? undefined : daemonIpcAuthHeaders({
+    secret: HOST_SECRET, port: handle.port, method: 'POST', path,
+  });
+  return fetch(`http://127.0.0.1:${handle.port}${path}`, { method: 'POST', headers });
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   setLarkAppId('app-host');
@@ -63,6 +76,7 @@ beforeEach(() => {
     status: 'closed', workingDirs: ['/wt/a'], cleanupWorkingDirs: ['/wt/a'], closedSessionCount: 1,
   });
   h.cleanup.mockResolvedValue({ worktreesRemoved: [], worktreesSkipped: [] });
+  h.cleanupClosed.mockResolvedValue(true);
 });
 
 afterEach(async () => {
@@ -163,5 +177,43 @@ describe('POST /api/groups/:chatId/dismiss', () => {
     expect(res.status).toBe(400);
     expect(await res.json()).toMatchObject({ ok: false, error: 'invalid_request' });
     expect(h.dismiss).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/sessions/:sessionId/cleanup-closed-temp', () => {
+  it('requires trusted-host authentication before any cleanup', async () => {
+    const res = await postClosedTemp('s-closed', { signed: false });
+    expect(res.status).toBe(401);
+    expect(h.cleanupClosed).not.toHaveBeenCalled();
+    expect(h.dismiss).not.toHaveBeenCalled();
+  });
+
+  it('rejects a request without the trusted-host marker when server auth is disabled', async () => {
+    const res = await postClosedTemp('s-closed', { signed: false, authRequired: false });
+    expect(res.status).toBe(403);
+    expect(h.cleanupClosed).not.toHaveBeenCalled();
+  });
+
+  it('cleans through the owning daemon without entering close or dismiss', async () => {
+    const res = await postClosedTemp('s-closed');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(h.cleanupClosed).toHaveBeenCalledExactlyOnceWith('s-closed');
+    expect(h.dismiss).not.toHaveBeenCalled();
+  });
+
+  it('reports a resumed or retiring session as a safe skip', async () => {
+    h.cleanupClosed.mockResolvedValue(false);
+    const res = await postClosedTemp('s-resumed');
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ ok: false, error: 'session_not_closed_or_busy' });
+  });
+
+  it('fails closed in durable primary mode', async () => {
+    process.env.BOTMUX_COORDINATION_MODE = 'primary';
+    const res = await postClosedTemp('s-primary');
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({ ok: false, error: 'durable_primary_unsupported' });
+    expect(h.cleanupClosed).not.toHaveBeenCalled();
   });
 });

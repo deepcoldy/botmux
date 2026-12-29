@@ -296,6 +296,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   { id: 'summary-trigger', tab: 'sessions', titleKey: 'botDefaults.sectionSummaryTrigger', fieldKeys: [
       'botDefaults.summaryMemory', 'botDefaults.summaryLimit', 'botDefaults.summarySinceHours', 'botDefaults.summaryMemoryPath',
     ] },
+  { id: 'guest-tool-policy', tab: 'security', titleKey: 'botDefaults.guestToolPolicy' },
   { id: 'sandbox', tab: 'security', titleKey: 'botDefaults.sectionSandbox' },
   { id: 'network-policy', tab: 'security', titleKey: 'botDefaults.networkPolicy', tile: 'sandbox' },
   { id: 'codex-auth', tab: 'security', titleKey: 'botDefaults.sectionCodexAuth', fieldKeys: ['botDefaults.codexAuthSyncLabel'] },
@@ -788,6 +789,12 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   sandbox?: boolean;
   /** Four-state selection ('off' absent historically → derive from sandbox). */
   sandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
+  guestLaunchSupported?: boolean;
+  /** Effective Bot-level visitor policy, including read-only legacy fallback. */
+  guestToolPolicy?: {
+    mode: import('../../core/guest-tool-policy.js').GuestToolPolicy;
+    source: import('../../core/guest-tool-policy.js').GuestToolPolicySource;
+  } | null;
   /** Effective six-category policy; absent from old daemons means all enabled. */
   readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
   scratchStorage?: 'tmpfs' | 'disk' | null;
@@ -1143,6 +1150,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
   const text = (value?: string | null) => Boolean(value?.trim());
   const fields = (value?: object | null) => Boolean(value && Object.keys(value).length);
   const follow = bot.ownerGroupFollow;
+  const footerCost = bot.replyFooterCost;
   const legacyAutomation = bot.apiOnly || bot.brand === 'lark';
   const tracesModified = text(bot.defaultOncall?.traceDir) || text(bot.defaultOncall?.traceGroupNameRegex)
     || bot.defaultOncall?.traceGroupNameRegexEnabled === true
@@ -1215,7 +1223,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.replyCardShowTools === false || bot.replyCardNativeCot || bot.replyCardMermaid
       || mermaidLimitKeys.some(key => bot[key] !== undefined && bot[key] !== mermaidLimits[key].initial)
       || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])
-      || bot.replyFooterCost?.enabled === true || Boolean(bot.replyFooterTemplate)],
+      || footerCost?.enabled || footerCost?.mode === 'detailed' || footerCost?.currency === 'cny'
+      || footerCost?.showSessionTotal || Boolean(bot.replyFooterTemplate)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes
       || bot.longTaskReminder.intervalMinutes !== DEFAULT_LONG_TASK_REMINDER.intervalMinutes)],

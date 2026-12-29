@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   normalizePersonalSubstituteConfig,
   personalSubstituteInboundTransport,
+  personalSubstituteNativeP2pActive,
+  personalSubstituteNativeP2pOwnerTransport,
   parsePersonalSubstitutePrefixText,
   personalSubstituteScopeRejection,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
@@ -185,6 +187,30 @@ describe('personalSubstitute config', () => {
       expect(() => normalizePersonalSubstituteConfig({ enabled: false, transport }))
         .toThrow('invalid_personalSubstitute_transport');
     }
+  });
+
+  it('activates native platform DMs from enableDm while preserving the plugin opt-in', () => {
+    for (const nativeP2pEnabled of [undefined, false, true]) {
+      expect(personalSubstituteNativeP2pActive({
+        enabled: true, transport: 'platform', enableDm: true, nativeP2pEnabled,
+      })).toBe(true);
+      expect(personalSubstituteNativeP2pActive({
+        enabled: true, transport: 'platform', enableDm: false, nativeP2pEnabled,
+      })).toBe(false);
+    }
+    expect(personalSubstituteNativeP2pActive({ enabled: true, transport: 'plugin', enableDm: true })).toBe(false);
+    expect(personalSubstituteNativeP2pActive({
+      enabled: true, transport: 'plugin', enableDm: true, nativeP2pEnabled: false,
+    })).toBe(false);
+    expect(personalSubstituteNativeP2pActive({
+      enabled: true, transport: 'plugin', enableDm: true, nativeP2pEnabled: true,
+    })).toBe(true);
+    expect(personalSubstituteNativeP2pActive({
+      enabled: false, transport: 'platform', enableDm: true,
+    })).toBe(false);
+    expect(personalSubstituteNativeP2pOwnerTransport({ transport: 'platform' })).toBe('platform');
+    expect(personalSubstituteNativeP2pOwnerTransport({ transport: 'plugin' })).toBe('private-bot');
+    expect(personalSubstituteNativeP2pOwnerTransport(undefined)).toBe('private-bot');
   });
 
   it('normalizes independent native P2P rules without enabling them by default', () => {

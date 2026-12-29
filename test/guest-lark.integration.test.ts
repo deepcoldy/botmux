@@ -150,19 +150,22 @@ it.each(['card', 'topic'])('completes one real dispatcher-to-daemon approval via
   expect(fixture.failed).not.toHaveBeenCalled();
 });
 
-it.each([fixture.owner, fixture.guest])('rejects an existing Bot read-only and tiered combination for %s', async sender => {
+it('keeps the isolated tiered guest route available with a legacy Bot readonly field', async () => {
+  const sender = fixture.guest;
   vi.clearAllMocks();
   const botConfig = getBot(fixture.app).config;
   const previous = botConfig.sandbox;
   botConfig.sandbox = 'readonly';
   fixture.failed.mockResolvedValue(undefined);
+  fixture.agent.mockResolvedValue('safe finding');
+  fixture.sent.mockResolvedValue({ messageId: 'om_tiered_answer' });
   const rootId = 'om_combo_' + sender;
   const messageId = rootId + '_input';
   const text = 'check and resolve';
   const data = {
     sender: { sender_type: 'user', sender_id: { open_id: sender } },
     message: { message_id: messageId, root_id: rootId, chat_id: 'oc_wire', chat_type: 'group', message_type: 'text',
-      create_time: String(Date.now()), content: JSON.stringify({ text }),
+      create_time: String(Date.now()), content: JSON.stringify({ text: `/ai ${text}` }),
       mentions: [{ key: '@_user_1', id: { open_id: fixture.owner }, name: 'Owner' }] },
   };
   try {
@@ -173,24 +176,83 @@ it.each([fixture.owner, fixture.guest])('rejects an existing Bot read-only and t
         disclosure: 'prefix', target: { openId: fixture.owner }, personalSubstitute: true, promptText: text,
         ownerPolicy: { personal: true, transport: 'plugin' }, sessionLane: sender === fixture.owner ? 'owner' : 'read-only',
         personalEvidence: { chatType: 'group', messageId, sender: { openId: sender, senderType: 'user' },
-          targetMentioned: true, gateText: text, keywordText: text },
+          targetMentioned: true, gateText: `/ai ${text}`, keywordText: `/ai ${text}` },
       },
     } as any);
-    expect(fixture.failed).toHaveBeenCalledOnce();
-    const notice = String(fixture.failed.mock.calls[0][2]);
-    expect(notice).toContain('主客分权');
-    expect(notice).toContain('只读工具');
-    expect(notice).not.toContain('bot_readonly_policy_changed');
-    expect(fixture.agent).not.toHaveBeenCalled();
-    expect(fixture.cards).not.toHaveBeenCalled();
-    expect(fixture.sent).not.toHaveBeenCalled();
+    expect(fixture.failed).not.toHaveBeenCalled();
+    expect(fixture.agent).toHaveBeenCalledOnce();
   } finally {
     if (previous === undefined) delete botConfig.sandbox;
     else botConfig.sandbox = previous;
   }
 });
 
-it('rejects the combination at generic post-routing admission without relying on the early guard', () => {
+it('keeps a legacy Bot read-only floor on a personal lane and lets explicit policy own it', () => {
+  const botConfig = getBot(fixture.app).config;
+  const previousSandbox = botConfig.sandbox;
+  const previousPolicy = botConfig.guestToolPolicy;
+  botConfig.sandbox = 'readonly';
+  const scope: Record<string, unknown> = {
+    botReadOnlyTurnDecision, getBot, getStrictOwnerOpenId: () => 'ou_someone_else', substituteReadOnlySupportReason,
+    resolveBotCodexRpcInput: () => false, config: { codexRpcInputDefault: false },
+    botReadOnlySessionLaneMatches, substituteReadOnlySessionAdmission, resolveEffectiveSubstituteMode, tieredForScene,
+  };
+  scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
+  const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
+  try {
+    const legacyDecision = botReadOnlyTurnDecision({
+      sandbox: 'readonly', guestToolPolicy: undefined, strictOwnerOpenId: 'ou_someone_else',
+      senderOpenId: fixture.owner, senderType: 'user',
+    });
+    expect(legacyDecision).toMatchObject({ readOnly: true, lane: 'read-only' });
+    expect(validate({
+      larkAppId: fixture.app, personalSubstituteSessionLane: 'unrestricted',
+      botReadOnly: legacyDecision,
+      botReadOnlySender: { openId: fixture.owner, senderType: 'user' },
+    }, undefined, { personalSubstitute: true, personalEvidence: { chatType: 'group' } })).toBeUndefined();
+
+    botConfig.guestToolPolicy = 'off';
+    expect(validate({
+      larkAppId: fixture.app, personalSubstituteSessionLane: 'unrestricted',
+      botReadOnlySender: { openId: fixture.owner, senderType: 'user' },
+    }, undefined, { personalSubstitute: true, personalEvidence: { chatType: 'group' } })).toBeUndefined();
+  } finally {
+    if (previousSandbox === undefined) delete botConfig.sandbox;
+    else botConfig.sandbox = previousSandbox;
+    if (previousPolicy === undefined) delete botConfig.guestToolPolicy;
+    else botConfig.guestToolPolicy = previousPolicy;
+  }
+});
+
+it('keeps an ordinary strict-owner request unrestricted under explicit tiered policy', () => {
+  const botConfig = getBot(fixture.app).config;
+  const previousPolicy = botConfig.guestToolPolicy;
+  botConfig.guestToolPolicy = 'tiered';
+  const scope: Record<string, unknown> = {
+    botReadOnlyTurnDecision, getBot, getStrictOwnerOpenId: () => fixture.owner,
+    substituteReadOnlySupportReason, resolveBotCodexRpcInput: () => false,
+    config: { codexRpcInputDefault: false }, botReadOnlySessionLaneMatches,
+    substituteReadOnlySessionAdmission, resolveEffectiveSubstituteMode, tieredForScene,
+  };
+  scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
+  const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
+  const decision = botReadOnlyTurnDecision({
+    sandbox: botConfig.sandbox, guestToolPolicy: 'tiered', strictOwnerOpenId: fixture.owner,
+    senderOpenId: fixture.owner, senderType: 'user',
+  });
+  try {
+    expect(validate({
+      larkAppId: fixture.app,
+      botReadOnly: decision,
+      botReadOnlySender: { openId: fixture.owner, senderType: 'user' },
+    }, undefined, undefined)).toBeUndefined();
+  } finally {
+    if (previousPolicy === undefined) delete botConfig.guestToolPolicy;
+    else botConfig.guestToolPolicy = previousPolicy;
+  }
+});
+
+it('allows the tiered owner lane at generic post-routing admission with a legacy readonly field', () => {
   const botConfig = getBot(fixture.app).config;
   const previous = botConfig.sandbox;
   botConfig.sandbox = 'readonly';
@@ -209,11 +271,16 @@ it('rejects the combination at generic post-routing admission without relying on
   scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
   const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
   try {
+    const ownerDecision = botReadOnlyTurnDecision({
+      sandbox: 'readonly', guestToolPolicy: undefined, strictOwnerOpenId: fixture.owner,
+      senderOpenId: fixture.owner, senderType: 'user',
+    });
+    expect(ownerDecision).toMatchObject({ readOnly: false, lane: 'unrestricted' });
     expect(validate({
       larkAppId: fixture.app,
+      botReadOnly: ownerDecision,
       botReadOnlySender: { openId: fixture.owner, senderType: 'user' },
-      botReadOnly: { active: true, readOnly: true, lane: 'read-only' },
-    }, undefined, { personalSubstitute: true, sessionLane: 'owner' })).toBe('tiered_readonly_sandbox_unsupported');
+    }, undefined, { personalSubstitute: true, sessionLane: 'owner' })).toBeUndefined();
   } finally {
     if (previous === undefined) delete botConfig.sandbox;
     else botConfig.sandbox = previous;
