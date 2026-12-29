@@ -717,7 +717,7 @@ describe("native subagent & dispatched subtopic progress extraction", () => {
         tool_calls: [{ name: "update_steps", args: { steps: JSON.stringify([{ title: "Review", status }]) } }],
       });
       const next = { ...session, turnReceivedAtMs: Date.parse("2026-12-29T03:21:19.817Z") };
-      const live = { ...next, turnStartedAtMs: next.turnReceivedAtMs + 80 };
+      const live = { ...next, turnStartedAtMs: next.turnReceivedAtMs + 80, turnNativeInputObserved: true };
       plan("done", "2026-12-28T13:42:20Z");
       expect(readSessionTaskProgress(session).todos?.done).toBe(1);
       expect(readSessionTaskProgress(next).todos).toBeNull();

@@ -1012,7 +1012,14 @@ export function readSessionTaskProgress(opts: {
   planSinceMs?: number | null;
   /** Claude: steps and children that finished before this belong to an earlier turn. */
   turnStartedAtMs?: number;
+  /** Antigravity: exact native USER_INPUT evidence resolves same-second ownership ambiguity. */
+  turnNativeInputObserved?: boolean;
 }): SessionTaskProgressSnapshot {
+  const turnSinceMs = opts.cliId === 'antigravity'
+    ? (opts.turnNativeInputObserved === true
+      ? opts.turnStartedAtMs ?? opts.turnReceivedAtMs
+      : opts.turnReceivedAtMs ?? opts.turnStartedAtMs)
+    : opts.turnStartedAtMs;
   const todos = opts.planSinceMs === null ? null : readSessionOpenTodos({
     cliId: opts.cliId,
     sessionId: opts.sessionId,
@@ -1020,9 +1027,7 @@ export function readSessionTaskProgress(opts: {
     cwd: opts.cwd,
     larkAppId: opts.larkAppId,
     fresh: opts.fresh,
-  }, opts.planSinceMs ?? (opts.cliId === 'antigravity'
-    ? opts.turnReceivedAtMs ?? opts.turnStartedAtMs
-    : opts.turnStartedAtMs));
+  }, opts.planSinceMs ?? turnSinceMs, { agyNativeInputObserved: opts.turnNativeInputObserved });
 
   const subtopics = opts.dataDir && opts.localAppIds
     ? collectDispatchedSubtopicProgress({
