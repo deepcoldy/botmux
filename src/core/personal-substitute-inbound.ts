@@ -40,6 +40,7 @@ import {
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
 } from './personal-substitute-session-lane.js';
+import { resolveRoutingBotReadOnly } from './bot-read-only-routing.js';
 import {
   createImUserBridgeGateway,
   type ImUserBridgeGateway,
@@ -913,6 +914,19 @@ export function createPersonalSubstituteInboundDelivery(
       const targetUserId = nonEmptyId(target.userId);
       const targetUnionId = nonEmptyId(target.unionId);
       const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
+      // Freeze the same Bot read-only evidence the WS ingress fills. Daemon
+      // admission recomputes the live decision and rejects any drift; omitting
+      // these fields made legacy sandbox:"readonly" Bots look policy-changed on
+      // every personal-bridge/native-P2P turn. `admission.readOnly` is the
+      // ingress trust result that prepareSubstituteModeAdmission revalidates
+      // before the gate runs, so the frozen lane matches post-admission state.
+      const botReadOnly = resolveRoutingBotReadOnly(
+        options.larkAppId,
+        sanitizedSender.openId,
+        sanitizedSender.senderType,
+        admission.readOnly,
+        true,
+      );
       const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
         target: {
           ...(targetName ? { name: targetName } : {}),
@@ -983,6 +997,15 @@ export function createPersonalSubstituteInboundDelivery(
         ...(nativeP2p ? { nativeP2pSubstituteInbound: true as const } : {}),
         ...(tiered ? { tieredSubstitute: true as const } : {}),
         ...(tiered || message.ownerSelfChat ? { personalSubstituteSessionLane: sessionLane } : {}),
+        ...(botReadOnly
+          ? {
+              botReadOnly,
+              botReadOnlySender: {
+                openId: sanitizedSender.openId,
+                senderType: sanitizedSender.senderType,
+              },
+            }
+          : {}),
         ingressAdmission: { admitted: false },
         ...(!topic && message.chatType === 'group' ? { regularGroupTopLevel: true } : {}),
         ...(!topic && admission.replyTarget.mode !== 'plain' && admission.replyTarget.rootMessageId

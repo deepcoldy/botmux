@@ -32,7 +32,7 @@ import {
 } from './transport/hosted-connection.js';
 import { createHostedFileCredentialProvider } from './hosted/hosted-credential.js';
 import type { LarkClientAssertionConfig } from './client-assertion.js';
-import { getBot, getAllBots, getBotBrand, getBotOpenId, findOncallChat, getOwnerOpenId, getStrictOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { resolveGroupChatPolicy } from '../../core/group-chat-policy.js';
 import {
@@ -176,8 +176,8 @@ import {
 } from '../../core/personal-substitute-session-lane.js';
 import {
   botReadOnlySessionRoutingAnchor,
-  botReadOnlyTurnDecision,
 } from '../../core/bot-read-only-admission.js';
+import { resolveRoutingBotReadOnly } from '../../core/bot-read-only-routing.js';
 import {
   personalSubstituteMessageDedup,
   type PersonalSubstituteMessageDedupClaim,
@@ -3415,28 +3415,6 @@ export async function shouldSilenceSubstituteHistoryMessage(larkAppId: string, c
     data.message = await resolveSubstituteAppMentions(larkAppId, data.message);
   }
   return shouldSilenceSubstituteMention(larkAppId, data);
-}
-
-export function resolveRoutingBotReadOnly(
-  larkAppId: string,
-  senderOpenId: string | undefined,
-  senderType: string | undefined,
-  substituteReadOnly: boolean,
-  personalSubstituteLane = false,
-) {
-  const botConfig = getBot(larkAppId).config;
-  // An explicit Bot policy owns the personal-substitute lane. Legacy configs
-  // without that field keep the old Bot sandbox floor until migration.
-  if (personalSubstituteLane && botConfig.guestToolPolicy !== undefined) return undefined;
-  const decision = botReadOnlyTurnDecision({
-    sandbox: botConfig.sandbox,
-    guestToolPolicy: botConfig.guestToolPolicy,
-    strictOwnerOpenId: getStrictOwnerOpenId(larkAppId),
-    senderOpenId,
-    senderType,
-  });
-  if (decision && substituteReadOnly) return { active: true as const, readOnly: true, lane: 'read-only' as const };
-  return decision;
 }
 
 export function resolveSubstituteTrigger(
