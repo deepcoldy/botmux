@@ -511,6 +511,32 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       .toBe('suppressed');
   });
 
+  it('does not let a V1 DSH follow-up resolve an HTTP wait left open by an empty first final', async () => {
+    const turnId = 'trg_dsh_wait_v1_empty';
+    const { ds, sessionReply } = armDshFollowUp(turnId, 'app_test', false);
+    const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    journal.rememberSink(ds.session.sessionId, turnId, { kind: 'http', mode: 'wait' });
+    const resolutions: string[] = [];
+    ds.pendingWaitPromises = new Map([[turnId, {
+      resolve: (text: string) => {
+        resolutions.push(text);
+        ds.pendingWaitPromises?.delete(turnId);
+      },
+    }]]);
+    // An empty first final is suppressed before delivery, so the HTTP waiter
+    // is still open when the autonomous follow-up arrives.
+    const empty = { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId, replyTurnId: turnId,
+      lastUuid: turnId, content: '   ' };
+    const followUp = { ...empty, ...dshFollowUpOutput(turnId) };
+    (ds.worker as any).emit('message', empty);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    (ds.worker as any).emit('message', followUp);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(resolutions).toEqual([]);
+    expect(sessionReply).not.toHaveBeenCalled();
+    expect(ds.pendingWaitPromises?.has(turnId)).toBe(true);
+  });
+
   it('does not overwrite a completed HTTP async result or notify twice for DSH autonomous output', async () => {
     const turnId = 'trg_dsh_goal';
     const { ds, sessionReply } = armDshFollowUp(turnId);
