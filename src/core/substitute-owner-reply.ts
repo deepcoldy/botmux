@@ -20,6 +20,11 @@ import {
 import { personalSubstituteTransport } from './personal-substitute-config.js';
 import { boundOwner } from './guest-governance/identity.js';
 import { ownerSendReady, probeLarkCapabilities } from '../platform/lark-capabilities-client.js';
+import {
+  sendOwnerTextViaPrivateBot,
+  type OwnerBotUserDeps,
+} from './owner-bot-user-send.js';
+import { personalSubstituteNativeP2pOwner } from './personal-substitute-config.js';
 
 export class SubstituteOwnerSendError extends Error {
   readonly code: string;
@@ -34,7 +39,7 @@ export class SubstituteOwnerSendError extends Error {
 }
 
 export interface SubstituteOwnerFinalInput {
-  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'plugins' | 'steward' | 'substituteMode' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'plugins' | 'steward' | 'substituteMode' | 'brand' | 'openApiBaseUrl' | 'larkTransport' | 'clientAssertion'>;
   global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>;
   sessionId: string;
   chatId: string;
@@ -47,6 +52,8 @@ export interface SubstituteOwnerFinalInput {
   gateway?: ImUserBridgeGateway;
   /** Injectable platform transport seams; production uses the real grant/HTTP clients. */
   platform?: Partial<SubstituteOwnerPlatformSendDeps> & { probe?: typeof probeLarkCapabilities };
+  /** Injectable private-Bot user-token transport; used only by native P2P. */
+  privateBot?: OwnerBotUserDeps;
   effectHooks?: OutputProviderEffectHooks;
   /** Production passes a fresh global reader so the provider-effect fence also
    * rejects a target switch that happened while the gateway was waiting. */
@@ -111,7 +118,21 @@ function assertOwnerSendEnabled(
     if (!isSubstituteEnabledForChat(input.bot.larkAppId, input.chatId)) {
       throw new SubstituteOwnerSendError('not_enabled');
     }
-    if (personalSubstituteTransport(personal) !== (input.ownerPolicy.transport ?? 'plugin')) {
+    const nativeP2p = input.ownerPolicy.transport === 'private-bot';
+    if (nativeP2p) {
+      const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
+      const owner = personalSubstituteNativeP2pOwner({ targets });
+      const chatIds = new Set([input.chatId, input.ownerPolicy.personalBridge?.providerChatId,
+        input.ownerPolicy.personalBridge?.openChatId].filter((id): id is string => !!id));
+      const matches = (configured: readonly string[] | undefined) =>
+        configured?.some(chatId => chatIds.has(chatId)) === true;
+      if (personal.nativeP2pEnabled !== true || personal.enableDm === false
+          || !owner?.openId || owner.openId !== input.ownerPolicy.personalOwner?.openId
+          || matches(personal.excludedChats)
+          || (personal.chatScope === 'allowlist' && !matches(personal.chats))) {
+        throw new SubstituteOwnerSendError('not_enabled');
+      }
+    } else if (personalSubstituteTransport(personal) !== (input.ownerPolicy.transport ?? 'plugin')) {
       throw new SubstituteOwnerSendError('transport_changed');
     }
     // Platform sends are group-only. A grant can outlive a chat policy edit.
@@ -180,14 +201,62 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     }
     // From this point every upstream HTTP status is ambiguous: the provider may
     // have accepted the owner message even when it answers 401/409/429/503.
-    // Only the native platform sender supplies a retry identity. Plugin bridges
+    // Direct Lark user-token senders supply a retry identity. Plugin bridges
     // call this hook without one and keep the journal's strict uncertainty fence.
     input.effectHooks?.providerRequestStarted(identity);
   };
 
   let delivered: { messageId: string; pluginId?: string };
   let messageIds: string[];
-  if (input.ownerPolicy?.personal === true && (input.ownerPolicy.transport ?? 'plugin') === 'platform') {
+  if (input.ownerPolicy?.personal === true && input.ownerPolicy.transport === 'private-bot') {
+    const openId = input.ownerPolicy.personalOwner?.openId;
+    if (!openId) {
+      reportNotDelivered();
+      throw new SubstituteOwnerSendError('owner_identity_unavailable');
+    }
+    if (input.attachments?.length) {
+      reportNotDelivered();
+      throw new SubstituteOwnerSendError('attachments_unsupported');
+    }
+    let outcome: Awaited<ReturnType<typeof sendOwnerTextViaPrivateBot>>;
+    try {
+      outcome = await sendOwnerTextViaPrivateBot({
+        bot: input.bot,
+        openId,
+        target: {
+          chatId: input.chatId,
+          ...(input.target.mode !== 'plain' ? {
+            replyToMessageId: input.target.rootMessageId,
+            replyInThread: input.target.mode === 'thread',
+          } : {}),
+        },
+        text: input.text,
+        ownerSendSignature: substituteOwnerSendSignature(input),
+        clientRequestId: input.clientRequestId,
+        echo: {
+          chatIds: [...new Set([input.chatId, input.ownerPolicy.personalBridge?.providerChatId,
+            input.ownerPolicy.personalBridge?.openChatId].filter((id): id is string => !!id))],
+          owner: input.ownerPolicy.personalOwner,
+        },
+        beforeSend,
+        ...(input.signal ? { signal: input.signal } : {}),
+      }, input.privateBot);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
+      reportNotDelivered();
+      throw error instanceof SubstituteOwnerSendError
+        ? error
+        : new SubstituteOwnerSendError('private_bot_send_failed');
+    }
+    if (!outcome.ok) {
+      if (!outcome.providerAttempted) reportNotDelivered();
+      logger.error(`[substitute] private Bot owner send failed code=${outcome.code} chat=${input.chatId} session=${input.sessionId}`);
+      throw new SubstituteOwnerSendError(outcome.code);
+    }
+    delivered = { messageId: outcome.messageId };
+    messageIds = [outcome.messageId];
+    logger.info(`[substitute] private Bot owner send succeeded chat=${input.chatId} session=${input.sessionId} message=${outcome.messageId}`);
+  } else if (input.ownerPolicy?.personal === true && (input.ownerPolicy.transport ?? 'plugin') === 'platform') {
     let outcome: Awaited<ReturnType<typeof sendSubstituteOwnerPlatform>>;
     try {
       // An outbox reply can outlive the authorization checked on save. Probe

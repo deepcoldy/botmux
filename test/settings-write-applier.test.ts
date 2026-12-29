@@ -1771,9 +1771,14 @@ describe('applySettingsWrite — personalSubstitute', () => {
       targets: [{ openId: 'ou_owner' }],
       enableGroup: true,
       alwaysOnChats: ['oc_example'],
-      enableDm: false,
+      enableDm: true,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
+      groupTriggerPrefixes: ['/group-ai'],
+      dmTriggerPrefixes: ['/dm-ai'],
+      nativeP2pEnabled: true,
+      nativeP2pReactionReceipts: false,
+      nativeP2pReactionEmoji: 'Get',
       groupRequirePrefix: true,
       ownerPresencePauseMinutes: 30,
       customPrompt: 'Answer briefly',
@@ -1781,8 +1786,37 @@ describe('applySettingsWrite — personalSubstitute', () => {
     };
     const result = await applySettingsWrite({ personalSubstitute }, deps);
     expect(result.ok).toBe(true);
-    expect(deps.validatePersonalSubstituteTarget).toHaveBeenCalledWith('cli_target', personalSubstitute);
-    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual(personalSubstitute);
+    expect(deps.validatePersonalSubstituteTarget).toHaveBeenCalledWith('cli_target', {
+      ...personalSubstitute, nativeP2pEpoch: expect.any(Number),
+    });
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({
+      ...personalSubstitute, nativeP2pEpoch: expect.any(Number),
+    });
+  });
+
+  it('advances native P2P epochs only on opt-in or Bot/owner changes and ignores stale client values', async () => {
+    const current = {
+      enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+      nativeP2pEnabled: true as boolean, nativeP2pEpoch: 100,
+    };
+    for (const testCase of [
+      { patch: { nativeP2pEnabled: true, nativeP2pEpoch: 1 }, expectedEpoch: 100 },
+      { current: { ...current, nativeP2pEnabled: false }, patch: { nativeP2pEnabled: true, nativeP2pEpoch: 1 }, advance: true },
+      { current: { ...current, enabled: false }, patch: { enabled: true }, advance: true },
+      { current: { ...current, enableDm: false }, patch: { enableDm: true }, advance: true },
+      { current: { ...current, enabled: false }, patch: { enabled: false }, expectedEpoch: 100 },
+      { current: { ...current, enableDm: false }, patch: { enableDm: false }, expectedEpoch: 100 },
+      { patch: { nativeP2pEnabled: false }, expectedEpoch: 100 },
+      { patch: { nativeP2pEnabled: true, targetBotAppId: 'cli_other' }, advance: true },
+      { patch: { nativeP2pEnabled: true, targets: [{ openId: 'ou_other' }] }, advance: true },
+    ]) {
+      const existing = testCase.current ?? current;
+      const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: existing }) });
+      expect((await applySettingsWrite({ personalSubstitute: testCase.patch }, deps)).ok).toBe(true);
+      const saved = composedLockedBlock(deps, 'personalSubstitute');
+      if (testCase.advance) expect(saved?.nativeP2pEpoch).toBeGreaterThan(100);
+      else expect(saved?.nativeP2pEpoch).toBe(testCase.expectedEpoch);
+    }
   });
 
   it('checks the editor revision again under the write lock and never persists it', async () => {

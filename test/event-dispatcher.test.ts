@@ -11238,6 +11238,34 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     }));
   });
 
+  it('personalSubstitute: mentionless routing uses the independent group prefix instead of the shared legacy list', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: ['/shared'],
+      groupTriggerPrefixes: ['/group-ai'], dmTriggerPrefixes: ['/dm-ai'],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const explicit = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'msg-group-split', rootId: 'om_group_split', content: JSON.stringify({ text: '/group-ai answer' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](explicit);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenLastCalledWith(explicit, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({ personalSubstitute: true, promptText: 'answer' }),
+    }));
+
+    const legacyOnly = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'msg-shared-legacy', rootId: 'om_shared_legacy', content: JSON.stringify({ text: '/shared ordinary' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](legacyOnly);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenLastCalledWith(legacyOnly, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
   it('personalSubstitute: mentionless ordinary chat keeps its normal Bot route', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {

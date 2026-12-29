@@ -1623,6 +1623,8 @@ import { resolveEnabledLarkOwnerSendMcpPluginIds } from './core/plugins/owner-se
 import { substituteReadOnlySessionAdmission, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { decideGuestTask, handleTieredTurn, startGuestGovernance } from './core/guest-governance/daemon.js';
 import { evaluatePersonalSubstituteGate, isPersonalSubstituteOwnerSender, personalSubstituteTargetIsCurrent, personalSubstituteTrustAdmission, resolveEffectiveSubstituteMode } from './core/personal-substitute-runtime.js';
+import { DEFAULT_NATIVE_P2P_REACTION_EMOJI, personalSubstituteNativeP2pOwner } from './core/personal-substitute-config.js';
+import { nativeP2pAdmissionWrite } from './core/personal-substitute-native-p2p-admission.js';
 import { personalSubstituteSessionLaneForReadOnly, personalSubstituteSessionLaneMatches } from './core/personal-substitute-session-lane.js';
 import {
   botReadOnlySessionLaneMatches,
@@ -1635,6 +1637,7 @@ import {
   createPersonalSubstituteInboundDelivery,
   PersonalSubstituteInboundPoller,
 } from './core/personal-substitute-inbound.js';
+import { PersonalSubstituteNativeP2pPoller } from './core/personal-substitute-native-p2p-poller.js';
 import {
   isPersonalSubstituteChatPaused,
   isPersonalSubstituteOwnerMessage,
@@ -5620,10 +5623,18 @@ async function prepareSubstituteModeAdmission(
       if (!personalSubstituteTargetIsCurrent(trigger.target, mode.targets)) {
         return 'personal_gate_target_changed';
       }
-      if ((trigger.ownerPolicy?.transport ?? 'plugin') !== (mode.personalSubstitute.transport ?? 'plugin')) {
+      const nativeP2p = evidence.bridge?.nativeP2p === true;
+      if (nativeP2p) {
+        const nativeOwner = personalSubstituteNativeP2pOwner({ targets: mode.targets });
+        if (evidence.chatType !== 'p2p' || mode.personalSubstitute.nativeP2pEnabled !== true
+            || mode.personalSubstitute.enableDm === false || !nativeOwner?.openId
+            || nativeOwner.openId !== trigger.target.openId) return 'personal_native_p2p_changed';
+      }
+      const expectedTransport = nativeP2p ? 'private-bot' : mode.personalSubstitute.transport ?? 'plugin';
+      if ((trigger.ownerPolicy?.transport ?? 'plugin') !== expectedTransport) {
         return 'personal_transport_changed';
       }
-      if (mode.personalSubstitute.transport === 'platform'
+      if ((mode.personalSubstitute.transport === 'platform' && !nativeP2p)
           && (trigger.target.appId || (!trigger.target.openId && !trigger.target.unionId))) {
         return 'personal_owner_identity_required';
       }
@@ -5693,7 +5704,13 @@ async function prepareSubstituteModeAdmission(
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
       ...(trigger.ownerPolicy?.ownerCommand ? { ownerCommand: true as const } : {}),
-      transport: mode.personalSubstitute.transport ?? 'plugin' as const,
+      transport: trigger.personalEvidence?.bridge?.nativeP2p === true
+        ? 'private-bot' as const
+        : mode.personalSubstitute.transport ?? 'plugin' as const,
+      ...(trigger.personalEvidence?.bridge?.nativeP2p === true
+          && mode.personalSubstitute.nativeP2pReactionReceipts !== false
+        ? { privateBotReactionEmoji: mode.personalSubstitute.nativeP2pReactionEmoji ?? DEFAULT_NATIVE_P2P_REACTION_EMOJI }
+        : {}),
       personalOwner: {
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
         ...(trigger.target.unionId ? { unionId: trigger.target.unionId } : {}),
@@ -5831,9 +5848,11 @@ export async function noteTurnReceived(
   // never reach this inbound-message acceptance point at all.
   let reactionId: string;
   try {
-    const pendingReaction = triggerMessageId.startsWith('secretary_') || ds.session.substitutePersonalBridge === true
+    const nativeP2pTurn = ds.session.replyTargets?.[_turnId ?? triggerMessageId]?.substituteOwnerPolicy?.transport === 'private-bot';
+    const pendingReaction = triggerMessageId.startsWith('secretary_')
+      || (ds.session.substitutePersonalBridge === true && !nativeP2pTurn)
       ? undefined
-      : startTurnReceivedReaction(ds, triggerMessageId, triggerMessageId, receivedReactionEmoji);
+      : startTurnReceivedReaction(ds, triggerMessageId, nativeP2pTurn ? _turnId ?? triggerMessageId : triggerMessageId, receivedReactionEmoji);
     if (!pendingReaction) return;
     const received = await pendingReaction;
     if (received === undefined) return;
@@ -29638,6 +29657,10 @@ function forkReservedInitialSession(
     observeForkAdmission(admissionOpts, admission => {
       openingAdmission = admission;
       openingTurn?.onForkAdmission(admission);
+      const nativeAdmission = admission === 'accepted' && turnId
+        ? nativeP2pAdmissionWrite(ds.session, turnId)
+        : undefined;
+      if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
     });
   }
   try {
@@ -34784,6 +34807,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // and keep their normal streaming card — no compensation needed there.
   const shouldSendSubstituteControlCard = substituteTrigger
     && scope === 'chat'
+    && !ctx.nativeP2pSubstituteInbound
     && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
     && !session.substituteControlCardSent;
 
@@ -46378,21 +46402,31 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       },
     };
     if (!cfg.apiOnly) stopInternalTaskConsumers.push(startGuestGovernance(cfg.larkAppId));
+    const deliverPersonalSubstituteInbound = createPersonalSubstituteInboundDelivery({
+      larkAppId: cfg.larkAppId,
+      resolveMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
+      handleGuestDecision: decideGuestTask,
+      ownsSession: anchor => activeSessions.has(sessionKey(anchor, cfg.larkAppId)),
+      handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
+      handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),
+    });
     const personalSubstituteInboundPoller = new PersonalSubstituteInboundPoller({
       larkAppId: cfg.larkAppId,
       readConfig: () => readGlobalConfig().personalSubstitute,
       enabledPluginIds: () => resolveEffectivePluginIds(getBot(cfg.larkAppId).config, readGlobalConfig()),
-      deliver: createPersonalSubstituteInboundDelivery({
-        larkAppId: cfg.larkAppId,
-        resolveMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
-        handleGuestDecision: decideGuestTask,
-        ownsSession: anchor => activeSessions.has(sessionKey(anchor, cfg.larkAppId)),
-        handleThreadReply: (data, ctx) => botEventHandlers.handleThreadReply(data, ctx),
-        handleNewTopic: (data, ctx) => botEventHandlers.handleNewTopic(data, ctx),
-      }),
+      deliver: deliverPersonalSubstituteInbound,
     });
     stopInternalTaskConsumers.push(() => { void personalSubstituteInboundPoller.stop(); });
     startEventDispatchers.push(() => personalSubstituteInboundPoller.start());
+    if (!cfg.apiOnly) {
+      const nativeP2pPoller = new PersonalSubstituteNativeP2pPoller({
+        larkAppId: cfg.larkAppId,
+        readMode: () => resolveEffectiveSubstituteMode(cfg.larkAppId),
+        deliver: deliverPersonalSubstituteInbound,
+      });
+      stopInternalTaskConsumers.push(() => { void nativeP2pPoller.stop(); });
+      startEventDispatchers.push(() => nativeP2pPoller.start());
+    }
     // 存起来供授权成功后重放消息用（replayGrantedMessage → replayMessageEvent）。
     botHandlers.set(cfg.larkAppId, botEventHandlers);
     // apiOnly bots never subscribe to Feishu events → no WSClient. This is the

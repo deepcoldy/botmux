@@ -20,7 +20,12 @@ import {
   type PersonalSubstituteGateResult,
   type PersonalSubstituteSenderIdentity,
 } from './personal-substitute-runtime.js';
-import { personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import {
+  effectivePersonalSubstituteSceneTriggerPrefixes,
+  personalSubstituteNativeP2pOwner,
+  personalSubstituteTransport,
+  type PersonalSubstituteGlobalConfig,
+} from './personal-substitute-config.js';
 import {
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
@@ -566,7 +571,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
     // bridge lease so the ordinary WS route can claim and deliver exactly once.
     if (message.chatType === 'group'
         && mode.personalSubstitute.requireMention === false
-        && mode.personalSubstitute.triggerPrefixes?.length === 0
+        && effectivePersonalSubstituteSceneTriggerPrefixes(mode.personalSubstitute, 'group').length === 0
         && !targetMentioned
         && deps.isDirectBotMention?.(message) === true) {
       claim.release();
@@ -716,6 +721,10 @@ export function buildPersonalBridgeWorkflowPrompt(
 export interface PersonalSubstituteInboundDeliveryContext {
   pluginId?: string;
   self?: ImUserBridgeInboundIdentity;
+  /** Internal-only native user-token P2P evidence; never parsed from plugin wire. */
+  nativeP2p?: true;
+  /** Exact pre-POST outbound body matched by the native poller. */
+  ownerOutboundEcho?: boolean;
 }
 
 /** Route one authenticated bridge message through the ordinary daemon ingress.
@@ -735,7 +744,13 @@ export function createPersonalSubstituteInboundDelivery(
   });
   return async (message, context) => {
     const mode = options.resolveMode();
-    if (!mode?.personalSubstitute || personalSubstituteTransport(mode.personalSubstitute) !== 'plugin') return;
+    const nativeP2p = context?.nativeP2p === true;
+    if (!mode?.personalSubstitute) return;
+    if (nativeP2p) {
+      if (message.chatType !== 'p2p' || message.chatMode !== 'direct'
+          || mode.personalSubstitute.nativeP2pEnabled !== true || mode.personalSubstitute.enableDm === false
+          || !personalSubstituteNativeP2pOwner({ targets: mode.targets })) return;
+    } else if (personalSubstituteTransport(mode.personalSubstitute) !== 'plugin') return;
     if (context?.self && hasContradictingTargetIds(mode.targets, normalizeIdentity(context.self))) {
       return;
     }
@@ -754,7 +769,12 @@ export function createPersonalSubstituteInboundDelivery(
       larkAppId: options.larkAppId,
       message,
       mode,
-      deps: { ...options.admissionDeps, isDirectBotMention },
+      deps: {
+        ...options.admissionDeps,
+        isKnownOwnerEcho: (chatIds, messageIds) => context?.ownerOutboundEcho === true
+          || (options.admissionDeps?.isKnownOwnerEcho?.(chatIds, messageIds) ?? defaultEcho(chatIds, messageIds, options.larkAppId)),
+        isDirectBotMention,
+      },
     });
     if (!admission.ok) {
       if (admission.reason === 'duplicate_pending') {
@@ -769,9 +789,11 @@ export function createPersonalSubstituteInboundDelivery(
 
     let ctx: RoutingContext | undefined;
     try {
-      const target = mode.targets.find(
-        item => !item.appId && (nonEmptyId(item.openId) || nonEmptyId(item.userId) || nonEmptyId(item.unionId)),
-      );
+      const target = nativeP2p
+        ? personalSubstituteNativeP2pOwner({ targets: mode.targets })
+        : mode.targets.find(
+          item => !item.appId && (nonEmptyId(item.openId) || nonEmptyId(item.userId) || nonEmptyId(item.unionId)),
+        );
       if (!target) {
         admission.completeClaim('ignored');
         return;
@@ -833,11 +855,12 @@ export function createPersonalSubstituteInboundDelivery(
             providerChatId,
             ...(openChatId ? { openChatId } : {}),
             chatId: preferredChatId,
+            ...(nativeP2p ? { nativeP2p: true as const } : {}),
           },
         },
         ownerPolicy: {
           personal: true,
-          transport: mode.personalSubstitute.transport ?? 'plugin',
+          transport: nativeP2p ? 'private-bot' : mode.personalSubstitute.transport ?? 'plugin',
           personalOwner: {
             ...(targetOpenId ? { openId: targetOpenId } : {}),
             ...(targetUnionId ? { unionId: targetUnionId } : {}),
@@ -855,6 +878,7 @@ export function createPersonalSubstituteInboundDelivery(
         larkAppId: options.larkAppId,
         substituteTrigger,
         personalBridgeInbound: true,
+        ...(nativeP2p ? { nativeP2pSubstituteInbound: true as const } : {}),
         ...(tiered ? { tieredSubstitute: true as const, personalSubstituteSessionLane: sessionLane } : {}),
         ingressAdmission: { admitted: false },
         ...(!topic && message.chatType === 'group' ? { regularGroupTopLevel: true } : {}),

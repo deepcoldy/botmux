@@ -314,6 +314,7 @@ import { personalReplyPolicy } from './personal-substitute-signature.js';
 import { sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import {
@@ -2027,6 +2028,7 @@ import { freezePrincipalLaneTurnBinding, readPrincipalLaneTurnBinding } from './
 import { settlePrincipalLaneOutboundProvenance } from './principal-lane-outbound-provenance.js';
 import { hasPendingSessionTurns } from './session-turn-queue.js';
 import { DONE_REACTION_EMOJI_TYPE } from './pending-response.js';
+import { deletePrivateBotP2pReaction, privateBotP2pReactionPolicy } from './turn-reaction-receipt.js';
 import { buildTerminalUrl, getTerminalProxyPort } from './terminal-url.js';
 import { hasNativeSessionWebLink, nativeSessionWebLink } from './native-session-web.js';
 import { isLocalAddressUrl } from '../im/lark/local-address-policy.js';
@@ -29971,7 +29973,7 @@ export function admitQueuedActivationTail(
   next.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   ds.session.queuedActivationTail = next;
   try {
-    sessionStore.updateSession(ds.session);
+    sessionStore.updateSession(ds.session, nativeP2pAdmissionWrite(ds.session, entry.turnId));
   } catch (err) {
     ds.session.queuedActivationTail = priorTail;
     throw err;
@@ -38250,7 +38252,7 @@ function setupWorkerHandlers(
           }
         });
         if (recordDispatchInputCommit(ds.session, msg.turnId, workerGeneration, undefined, msg.dispatchAttempt)) {
-          sessionStore.updateSession(ds.session);
+          sessionStore.updateSession(ds.session, nativeP2pAdmissionWrite(ds.session, msg.turnId));
           if (msg.turnId.startsWith('mlrp_turn_')) {
             markMessageListenerRunPreviewRunning(msg.turnId);
           }
@@ -50028,16 +50030,24 @@ async function swapAckReactionBatch(
   const silent = silentTurnReactions(ds);
   const doneEmoji = doneReactionEmojiFor(ds);
   for (const ack of list) {
+    const nativeP2p = privateBotP2pReactionPolicy(ds, ack.turnId ?? ack.messageId);
     if (!ack.pendingReactionId && terminal && !terminal.owns()) continue;
     const reactionId = ack.pendingReactionId ? await ack.pendingReactionId : ack.reactionId;
     if (ack.pendingReactionId && reactionId === undefined) continue;
     if (reactionId) {
       try {
-        await removeReaction(ds.larkAppId, ack.messageId, reactionId);
+        if (nativeP2p) {
+          await deletePrivateBotP2pReaction(ds, ack.messageId, ack.turnId ?? ack.messageId, reactionId);
+        } else {
+          await removeReaction(ds.larkAppId, ack.messageId, reactionId);
+        }
       } catch (err: any) {
         logger.debug(`[reaction] failed to remove received reaction ${reactionId}: ${err?.message ?? err}`);
       }
     }
+    // Native P2P removes only the processing marker. It never falls back to a
+    // Bot identity DONE reaction; receipt failures remain presentation-only.
+    if (nativeP2p) continue;
     if (silent || ack.owns?.() === false || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
     try {
       await addReaction(ds.larkAppId, ack.messageId, doneEmoji);
@@ -51132,8 +51142,10 @@ function deliverFinalOutput(
         : msg.userText;
       // Ordinary MiniMax IM finals may be up to 8 MB. Avoid parsing a whole
       // Markdown document into a card that can never fit the provider budget.
+      const nativePrivateBotFinal = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]
+        ?.substituteOwnerPolicy?.transport === 'private-bot';
       const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && !managedReceiver && !imOrigin
-        && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
+        && !nativePrivateBotFinal && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
       const mermaidWidths = new Map<string, number>();
       let renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
@@ -51673,7 +51685,7 @@ function deliverFinalOutput(
         && ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerQuote === true
         ? { mode: 'quote' as const, rootMessageId: msg.replyTurnId ?? msg.turnId }
         : durableReplyTarget;
-      if (substituteOwnerTurn && !sendReplyFile) {
+      if (substituteOwnerTurn && !sendReplyFile && ownerPolicy?.transport !== 'private-bot') {
         // The card's 30KB file fallback exists only for some CLIs. The owner
         // bridge has a separate 128KiB text envelope, so size that exact payload
         // (including signature and quote/thread target) for every CLI.
@@ -51738,7 +51750,8 @@ function deliverFinalOutput(
       const substituteOwnerDelivery = substituteOwnerTurn
         ? outputControl?.record.sink.kind === 'im'
           ? await outputControl.effect('substitute-owner-final', hooks => sendOwner(hooks),
-            ownerPolicy?.personal === true && (ownerPolicy.transport ?? 'plugin') === 'platform'
+            ownerPolicy?.personal === true && ((ownerPolicy.transport ?? 'plugin') === 'platform'
+              || ownerPolicy.transport === 'private-bot')
               ? { idempotentProvider: 'lark-send-as-user' }
               : undefined)
           : await sendOwner()

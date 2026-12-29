@@ -9,12 +9,14 @@ import { useT } from './react-hooks.js';
 import type { SubstituteTarget } from '../../bot-registry.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  DEFAULT_NATIVE_P2P_REACTION_EMOJI,
   DEFAULT_OWNER_COMMAND_PREFIXES,
   DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
   PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES,
   PERSONAL_SUBSTITUTE_PREFIX_MAX,
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
   parsePersonalSubstitutePrefixText,
+  personalSubstituteNativeP2pOwner,
   validatePersonalSubstituteCommandConflicts,
   validPersonalSubstituteHours,
   validatePersonalSubstitutePrefixText,
@@ -45,7 +47,7 @@ export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
   PersonalSubstituteGlobalConfig,
-  'targetBotAppId' | 'dutyMode' | 'activeHours'
+  'targetBotAppId' | 'dutyMode' | 'activeHours' | 'nativeP2pEpoch'
 >> & {
   activeHours?: PersonalSubstituteGlobalConfig['activeHours'];
   revision?: string;
@@ -86,6 +88,17 @@ type PlatformStatus = {
   ownerIdentityComplete?: boolean;
   probe?: LarkCapabilitiesProbe;
 };
+
+type NativeP2pStatus = {
+  kind: 'idle' | 'checking' | 'ready' | 'unavailable';
+  key?: string;
+  state?: string;
+  requiredScopes: string[];
+  grantedScopes: string[];
+  missingScopes: string[];
+};
+
+type NativeP2pAuthorization = { authUrl: string; expiresAt?: number } | null;
 
 type MigrationStatus = {
   kind: 'pending' | 'success' | 'partial' | 'error';
@@ -174,6 +187,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     ? source.dutyMode as Record<string, unknown>
     : {};
   const ownerPresence = source.ownerPresencePauseMinutes;
+  const legacyTriggerPrefixes = stringList(source.triggerPrefixes, [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES]);
   return {
     enabled: source.enabled === true,
     transport: source.transport === 'platform' ? 'platform' : 'plugin',
@@ -199,9 +213,15 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     topicActiveSessionTrigger: source.topicActiveSessionTrigger !== false,
     disableControlCard: source.disableControlCard === true,
     requireMention: source.requireMention !== false,
-    triggerPrefixes: stringList(source.triggerPrefixes, [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES]),
+    triggerPrefixes: legacyTriggerPrefixes,
+    groupTriggerPrefixes: stringList(source.groupTriggerPrefixes, legacyTriggerPrefixes),
+    dmTriggerPrefixes: stringList(source.dmTriggerPrefixes, legacyTriggerPrefixes),
     groupRequirePrefix: source.groupRequirePrefix !== false,
     dmRequirePrefix: source.dmRequirePrefix !== false,
+    nativeP2pEnabled: source.nativeP2pEnabled === true,
+    nativeP2pReactionReceipts: source.nativeP2pReactionReceipts !== false,
+    nativeP2pReactionEmoji: typeof source.nativeP2pReactionEmoji === 'string' && source.nativeP2pReactionEmoji
+      ? source.nativeP2pReactionEmoji : DEFAULT_NATIVE_P2P_REACTION_EMOJI,
     keywords: stringList(source.keywords),
     trustedSenderOpenIds: stringList(source.trustedSenderOpenIds),
     ignoredSenderOpenIds: stringList(source.ignoredSenderOpenIds),
@@ -293,8 +313,13 @@ export function personalSubstituteConfigForSave(
     disableControlCard: value.disableControlCard,
     requireMention: value.requireMention,
     triggerPrefixes: parsePersonalSubstitutePrefixText(value.triggerPrefixes.join('\n')),
+    groupTriggerPrefixes: parsePersonalSubstitutePrefixText(value.groupTriggerPrefixes.join('\n')),
+    dmTriggerPrefixes: parsePersonalSubstitutePrefixText(value.dmTriggerPrefixes.join('\n')),
     groupRequirePrefix: value.groupRequirePrefix,
     dmRequirePrefix: value.dmRequirePrefix,
+    nativeP2pEnabled: value.nativeP2pEnabled,
+    nativeP2pReactionReceipts: value.nativeP2pReactionReceipts,
+    nativeP2pReactionEmoji: value.nativeP2pReactionEmoji.trim(),
     keywords: normalizedList(value.keywords),
     trustedSenderOpenIds: normalizedList(value.trustedSenderOpenIds),
     ignoredSenderOpenIds: normalizedList(value.ignoredSenderOpenIds),
@@ -472,6 +497,12 @@ export function PersonalSubstituteSettingsEditor(props: {
   const [bridge, setBridge] = useState<BridgeStatus>({ kind: 'idle', count: 0, inboundCount: 0, bridges: [] });
   const [platform, setPlatform] = useState<PlatformStatus>({ kind: 'idle' });
   const [platformRefreshToken, setPlatformRefreshToken] = useState(0);
+  const [nativeP2p, setNativeP2p] = useState<NativeP2pStatus>({
+    kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [],
+  });
+  const [nativeP2pRefreshToken, setNativeP2pRefreshToken] = useState(0);
+  const [nativeAuthorization, setNativeAuthorization] = useState<NativeP2pAuthorization>(null);
+  const [nativeAuthorizationPending, setNativeAuthorizationPending] = useState(false);
   const [authorizationReturnPending, setAuthorizationReturnPending] = useState(false);
   const autoUnionResolutionAttempts = useRef(new Set<string>());
   const autoUnionResolutionTarget = useRef<string | null>(null);
@@ -530,6 +561,13 @@ export function PersonalSubstituteSettingsEditor(props: {
 
 
   const platformOwnerUnionIds = targetRows.map(row => targetForRow(row)?.unionId?.trim() ?? '');
+  const nativeP2pOwner = personalSubstituteNativeP2pOwner({
+    targets: targetRows.flatMap(row => {
+      const target = targetForRow(row);
+      return target ? [target] : [];
+    }),
+  });
+  const nativeP2pOwnerOpenId = nativeP2pOwner?.openId ?? '';
   const platformOwnerUnionKey = JSON.stringify(platformOwnerUnionIds);
   const automaticOwnerResolutionKey = JSON.stringify(targetRows.map(row => {
     const target = targetForRow(row);
@@ -612,6 +650,61 @@ export function PersonalSubstituteSettingsEditor(props: {
   }, [draft.targetBotAppId, draft.transport, platformOwnerUnionKey, platformRefreshToken]);
 
   useEffect(() => {
+    setNativeAuthorization(null);
+    setNativeAuthorizationPending(false);
+  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, draft.nativeP2pEnabled]);
+
+  useEffect(() => {
+    const targetBotAppId = draft.targetBotAppId;
+    if (!draft.nativeP2pEnabled || !targetBotAppId || !nativeP2pOwnerOpenId) {
+      setNativeP2p({ kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] });
+      return;
+    }
+    const controller = new AbortController();
+    const key = `${targetBotAppId}\0${nativeP2pOwnerOpenId}`;
+    setNativeP2p({ kind: 'checking', key, requiredScopes: [], grantedScopes: [], missingScopes: [] });
+    void (async () => {
+      try {
+        const query = new URLSearchParams({ appId: targetBotAppId, openId: nativeP2pOwnerOpenId });
+        const response = await fetch(`/api/settings/personal-substitute/private-bot-p2p-status?${query}`, {
+          cache: 'no-store', signal: controller.signal,
+        });
+        const body = await response.json().catch(() => null) as Record<string, unknown> | null;
+        if (controller.signal.aborted) return;
+        const list = (value: unknown) => Array.isArray(value)
+          ? value.filter((item): item is string => typeof item === 'string') : [];
+        const ready = response.ok && body?.ok === true && body.ready === true;
+        setNativeP2p(response.ok && body?.ok === true ? {
+          kind: 'ready', key,
+          ...(typeof body.state === 'string' ? { state: body.state } : {}),
+          requiredScopes: list(body.requiredScopes),
+          grantedScopes: list(body.grantedScopes),
+          missingScopes: list(body.missingScopes),
+        } : { kind: 'unavailable', key, requiredScopes: [], grantedScopes: [], missingScopes: [] });
+        if (ready) setNativeAuthorizationPending(false);
+      } catch {
+        if (!controller.signal.aborted) {
+          setNativeP2p({ kind: 'unavailable', key, requiredScopes: [], grantedScopes: [], missingScopes: [] });
+        }
+      }
+    })();
+    return () => controller.abort();
+  }, [draft.targetBotAppId, nativeP2pOwnerOpenId, draft.nativeP2pEnabled, nativeP2pRefreshToken]);
+
+  useEffect(() => {
+    if (!nativeAuthorizationPending || !draft.nativeP2pEnabled) return;
+    const recheck = () => setNativeP2pRefreshToken(token => token + 1);
+    const timer = globalThis.setInterval(recheck, 1500);
+    window.addEventListener('focus', recheck);
+    document.addEventListener('visibilitychange', recheck);
+    return () => {
+      globalThis.clearInterval(timer);
+      window.removeEventListener('focus', recheck);
+      document.removeEventListener('visibilitychange', recheck);
+    };
+  }, [nativeAuthorizationPending, draft.nativeP2pEnabled]);
+
+  useEffect(() => {
     if (!authorizationReturnPending || typeof window === 'undefined' || typeof document === 'undefined') return;
     let lastRequest = Number.NEGATIVE_INFINITY;
     const recheck = () => {
@@ -686,10 +779,14 @@ export function PersonalSubstituteSettingsEditor(props: {
     normalizedList(draft[field]).every(value => value.startsWith('ou_')));
   let commandError: string | null = null;
   try {
-    validatePersonalSubstitutePrefixText(draft.triggerPrefixes.join('\n'));
+    for (const prefixes of [draft.triggerPrefixes, draft.groupTriggerPrefixes, draft.dmTriggerPrefixes]) {
+      validatePersonalSubstitutePrefixText(prefixes.join('\n'));
+    }
     validatePersonalSubstituteCommandConflicts({
       enabled: candidate.enabled,
       triggerPrefixes: candidate.triggerPrefixes,
+      groupTriggerPrefixes: candidate.groupTriggerPrefixes,
+      dmTriggerPrefixes: candidate.dmTriggerPrefixes,
       groupRequirePrefix: candidate.groupRequirePrefix,
       dmRequirePrefix: candidate.dmRequirePrefix,
       pauseCommand: candidate.pauseCommand || undefined,
@@ -733,6 +830,12 @@ export function PersonalSubstituteSettingsEditor(props: {
           : !currentPlatform.probe.userAuthorizedSendAsUser
             ? 'platformAuthorization'
             : null;
+  const nativeP2pKey = `${draft.targetBotAppId ?? ''}\0${nativeP2pOwnerOpenId}`;
+  const currentNativeP2p: NativeP2pStatus = draft.nativeP2pEnabled && draft.targetBotAppId && nativeP2pOwnerOpenId
+    ? nativeP2p.key === nativeP2pKey ? nativeP2p : { kind: 'checking', key: nativeP2pKey, requiredScopes: [], grantedScopes: [], missingScopes: [] }
+    : { kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] };
+  const nativeP2pEmojiInvalid = draft.nativeP2pReactionReceipts
+    && !/^[A-Za-z0-9_]{1,128}$/u.test(draft.nativeP2pReactionEmoji.trim());
   const ownerCommandsInvalid = candidate.ownerCommandPrefixes?.some(prefix => !/^[!！]{1,2}$/u.test(prefix))
     || (draft.transport === 'platform' && candidate.ownerCommandEnabled
       && (!candidate.ownerCommandChats?.length || !candidate.ownerCommandPrefixes?.length));
@@ -764,7 +867,11 @@ export function PersonalSubstituteSettingsEditor(props: {
                 ? 'guestLaunch'
               : candidate.enabled && !candidate.tieredAccessEnabled && candidate.readOnlyTools !== false && selectedBot?.readOnlySupported === false
                 ? 'readOnly'
-                : commandError
+                : candidate.enabled && candidate.nativeP2pEnabled && !nativeP2pOwnerOpenId
+                  ? 'nativeOwner'
+                  : candidate.enabled && candidate.nativeP2pEnabled && nativeP2pEmojiInvalid
+                    ? 'nativeEmoji'
+                    : commandError
                   ? 'commands'
                   : platformError;
   const migrationFeedback: React.ReactNode = migration?.kind === 'success' ? (
@@ -798,8 +905,10 @@ export function PersonalSubstituteSettingsEditor(props: {
   }, [draft.botOptions, draft.targetBotAppId]);
   // The textarea keeps one raw string element; an empty/whitespace-only edit is
   // semantically "no prefix", so judge by the same token parser used on save.
-  const hasTriggerPrefixes = parsePersonalSubstitutePrefixText(draft.triggerPrefixes.join('\n')).length > 0;
-  const groupPrefixEffective = hasTriggerPrefixes && draft.groupRequirePrefix;
+  const hasGroupTriggerPrefixes = parsePersonalSubstitutePrefixText(draft.groupTriggerPrefixes.join('\n')).length > 0;
+  const hasDmTriggerPrefixes = parsePersonalSubstitutePrefixText(draft.dmTriggerPrefixes.join('\n')).length > 0;
+  const groupPrefixEffective = hasGroupTriggerPrefixes && draft.groupRequirePrefix;
+  const dmPrefixEffective = hasDmTriggerPrefixes && draft.dmRequirePrefix;
   const advancedSummary = [
     tr(draft.replyMode === 'quote'
       ? 'settings.personalSubstituteReplyModeQuote'
@@ -812,7 +921,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     tr(draft.requireMention && groupPrefixEffective
       ? 'settings.personalSubstituteAdvancedMentionPrefix'
       : draft.requireMention
-        ? (hasTriggerPrefixes
+        ? (hasGroupTriggerPrefixes
           ? 'settings.personalSubstituteAdvancedMention'
           : 'settings.personalSubstituteAdvancedMentionOnly')
         : groupPrefixEffective
@@ -824,7 +933,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   ].join(' · ');
 
   const listField = (
-    field: 'chats' | 'alwaysOnChats' | 'ownerCommandChats' | 'ownerCommandPrefixes' | 'excludedChats' | 'triggerPrefixes' | 'keywords' | 'trustedSenderOpenIds' | 'ignoredSenderOpenIds',
+    field: 'chats' | 'alwaysOnChats' | 'ownerCommandChats' | 'ownerCommandPrefixes' | 'excludedChats' | 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes' | 'keywords' | 'trustedSenderOpenIds' | 'ignoredSenderOpenIds',
     label: string,
     help: string,
     placeholder?: string,
@@ -1079,6 +1188,29 @@ export function PersonalSubstituteSettingsEditor(props: {
       const target = targetForRow(row);
       if (!target || target.unionId || row.resolving) continue;
       if (target.openId || row.idField === 'email') void resolveTargetRow(row.key);
+    }
+  }
+
+  async function authorizeNativeP2p(): Promise<void> {
+    const appId = draft.targetBotAppId;
+    const openId = nativeP2pOwnerOpenId;
+    if (!appId || !openId || controlsDisabled) return;
+    try {
+      const response = await fetch('/api/settings/personal-substitute/private-bot-p2p-authorize', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ appId, openId }),
+      });
+      const body = await response.json().catch(() => null) as { authUrl?: unknown; expiresAt?: unknown } | null;
+      if (!response.ok || typeof body?.authUrl !== 'string' || !body.authUrl) throw new Error('authorization_unavailable');
+      setNativeAuthorization({
+        authUrl: body.authUrl,
+        ...(typeof body.expiresAt === 'number' ? { expiresAt: body.expiresAt } : {}),
+      });
+      setNativeAuthorizationPending(true);
+      window.open(body.authUrl, '_blank', 'noopener,noreferrer');
+      setNativeP2pRefreshToken(token => token + 1);
+    } catch {
+      setNativeP2p({ kind: 'unavailable', requiredScopes: [], grantedScopes: [], missingScopes: [] });
     }
   }
 
@@ -1463,12 +1595,123 @@ export function PersonalSubstituteSettingsEditor(props: {
           ) : null}
         </fieldset>
 
+        <fieldset className="personal-substitute-group personal-substitute-group-chat" data-group="group">
+          <legend>{tr('settings.personalSubstituteGroupRules')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteGroupRulesHelp')}</p>
+          <ToggleRow title={tr('settings.personalSubstituteEnableGroup')} checked={draft.enableGroup} disabled={controlsDisabled} dataAction="personal-substitute-enable-group" onChange={enableGroup => patch({ enableGroup })} />
+          <ToggleRow title={tr('settings.personalSubstituteRequireMention')} checked={draft.requireMention} disabled={controlsDisabled} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
+          {listField('groupTriggerPrefixes', tr('settings.personalSubstituteGroupPrefixes'), tr('settings.personalSubstituteGroupPrefixesHelp'), '/ai\n!ai')}
+          <ToggleRow
+            title={tr('settings.personalSubstituteGroupPrefix')}
+            checked={groupPrefixEffective}
+            disabled={controlsDisabled || !hasGroupTriggerPrefixes}
+            description={hasGroupTriggerPrefixes ? undefined : tr('settings.personalSubstitutePrefixToggleEmptyHelp')}
+            dataAction="personal-substitute-group-prefix"
+            onChange={groupRequirePrefix => patch({ groupRequirePrefix })}
+          />
+        </fieldset>
+
+        <fieldset className="personal-substitute-group personal-substitute-group-dm" data-group="dm">
+          <legend>{tr('settings.personalSubstituteDmRules')}</legend>
+          <p className="settings-help">{tr('settings.personalSubstituteDmRulesHelp')}</p>
+          <ToggleRow title={tr('settings.personalSubstituteEnableDm')} checked={draft.enableDm} disabled={controlsDisabled} dataAction="personal-substitute-enable-dm" onChange={enableDm => patch({ enableDm })} />
+          <ToggleRow
+            title={tr('settings.personalSubstituteNativeP2p')}
+            help={tr('settings.personalSubstituteNativeP2pHelp')}
+            checked={draft.nativeP2pEnabled}
+            disabled={controlsDisabled}
+            dataAction="personal-substitute-native-p2p"
+            onChange={nativeP2pEnabled => patch({ nativeP2pEnabled, ...(nativeP2pEnabled ? { enableDm: true } : {}) })}
+          />
+          {listField('dmTriggerPrefixes', tr('settings.personalSubstituteDmPrefixes'), tr('settings.personalSubstituteDmPrefixesHelp'), '/ai\n!ai')}
+          <ToggleRow
+            title={tr('settings.personalSubstituteDmPrefix')}
+            checked={dmPrefixEffective}
+            disabled={controlsDisabled || !hasDmTriggerPrefixes}
+            description={hasDmTriggerPrefixes ? undefined : tr('settings.personalSubstitutePrefixToggleEmptyHelp')}
+            dataAction="personal-substitute-dm-prefix"
+            onChange={dmRequirePrefix => patch({ dmRequirePrefix })}
+          />
+          {draft.nativeP2pEnabled ? (
+            <div className="personal-substitute-native-p2p-panel" data-testid="personal-substitute-native-p2p-panel">
+              <p className="settings-help">{tr('settings.personalSubstituteNativeP2pNoCards')}</p>
+              <ToggleRow
+                title={tr('settings.personalSubstituteNativeP2pReactions')}
+                help={tr('settings.personalSubstituteNativeP2pReactionsHelp')}
+                checked={draft.nativeP2pReactionReceipts}
+                disabled={controlsDisabled}
+                dataAction="personal-substitute-native-p2p-reactions"
+                onChange={nativeP2pReactionReceipts => patch({ nativeP2pReactionReceipts })}
+              />
+              {draft.nativeP2pReactionReceipts ? (
+                <label className="personal-substitute-field">
+                  <FieldTitle help={tr('settings.personalSubstituteNativeP2pEmojiHelp')}>{tr('settings.personalSubstituteNativeP2pEmoji')}</FieldTitle>
+                  <input
+                    type="text"
+                    maxLength={128}
+                    data-testid="personal-substitute-native-p2p-emoji"
+                    aria-label={tr('settings.personalSubstituteNativeP2pEmoji')}
+                    value={draft.nativeP2pReactionEmoji}
+                    disabled={controlsDisabled}
+                    onChange={event => patch({ nativeP2pReactionEmoji: event.currentTarget.value })}
+                  />
+                </label>
+              ) : null}
+              <div
+                className={`personal-substitute-native-p2p-status is-${currentNativeP2p.kind}`}
+                data-testid="personal-substitute-native-p2p-status"
+                data-native-p2p-state={currentNativeP2p.kind === 'ready' ? currentNativeP2p.state ?? 'unknown' : currentNativeP2p.kind}
+                role="status"
+              >
+                <strong>{tr('settings.personalSubstituteNativeP2pScopes')}</strong>
+                <p className="settings-help">{tr('settings.personalSubstituteNativeP2pScopesHelp')}</p>
+                {currentNativeP2p.kind === 'checking' ? <p>{tr('settings.personalSubstituteNativeP2pChecking')}</p> : null}
+                {currentNativeP2p.kind === 'unavailable' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteNativeP2pUnavailable')}</p> : null}
+                {currentNativeP2p.kind === 'idle' ? <p>{tr('settings.personalSubstituteNativeP2pOwnerRequired')}</p> : null}
+                {currentNativeP2p.requiredScopes.length ? (
+                  <ul className="personal-substitute-native-p2p-scope-list">
+                    {currentNativeP2p.requiredScopes.map(scope => {
+                      const granted = currentNativeP2p.grantedScopes.includes(scope);
+                      return <li key={scope} className={granted ? 'is-ready' : 'is-unavailable'} data-scope={scope}>
+                        <code>{scope}</code>
+                        <span>{tr(granted ? 'settings.personalSubstituteNativeP2pScopeReady' : 'settings.personalSubstituteNativeP2pScopeMissing')}</span>
+                      </li>;
+                    })}
+                  </ul>
+                ) : null}
+                <div className="personal-substitute-platform-actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    data-testid="personal-substitute-native-p2p-authorize"
+                    disabled={controlsDisabled || !draft.targetBotAppId || !nativeP2pOwnerOpenId}
+                    onClick={() => void authorizeNativeP2p()}
+                  >{tr('settings.personalSubstituteNativeP2pAuthorize')}</button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    data-testid="personal-substitute-native-p2p-recheck"
+                    disabled={controlsDisabled || !nativeP2pOwnerOpenId}
+                    onClick={() => setNativeP2pRefreshToken(token => token + 1)}
+                  >{tr('settings.personalSubstituteNativeP2pRecheck')}</button>
+                </div>
+                {nativeAuthorization ? (
+                  <a className="btn-link" data-testid="personal-substitute-native-p2p-authorization-link" href={nativeAuthorization.authUrl} target="_blank" rel="noopener noreferrer">
+                    {tr('settings.personalSubstituteNativeP2pAuthorizationOpen')}
+                  </a>
+                ) : null}
+                {nativeAuthorizationPending && currentNativeP2p.state !== 'ready' ? (
+                  <p className="settings-help">{tr('settings.personalSubstituteNativeP2pAuthorizationPending')}</p>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+        </fieldset>
+
         <fieldset className="personal-substitute-group personal-substitute-group-core" data-group="core">
           <legend>{tr('settings.personalSubstituteCoreGroup')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteCoreGroupHelp')}</p>
           <div className="personal-substitute-toggle-grid">
-            <ToggleRow title={tr('settings.personalSubstituteEnableGroup')} checked={draft.enableGroup} disabled={controlsDisabled} dataAction="personal-substitute-enable-group" onChange={enableGroup => patch({ enableGroup })} />
-            <ToggleRow title={tr('settings.personalSubstituteEnableDm')} checked={draft.enableDm} disabled={controlsDisabled} dataAction="personal-substitute-enable-dm" onChange={enableDm => patch({ enableDm })} />
             <ToggleRow title={tr('settings.personalSubstituteAllowExternal')} help={tr('settings.personalSubstituteAllowExternalHelp')} checked={draft.allowExternal} disabled={controlsDisabled} dataAction="personal-substitute-allow-external" onChange={allowExternal => patch({ allowExternal })} />
           </div>
           <ToggleRow title={tr('settings.personalHours')} checked={hours.enabled} disabled={controlsDisabled}
@@ -1511,7 +1754,6 @@ export function PersonalSubstituteSettingsEditor(props: {
               {listField('ownerCommandPrefixes', tr('settings.ownerPrefixes'), tr('settings.ownerPrefixesHelp'))}
             </>}
           </>}
-          {listField('triggerPrefixes', tr('settings.personalSubstituteTriggerPrefixes'), tr('settings.personalSubstituteTriggerPrefixesHelp'), '/ai\n!ai')}
           <label className="personal-substitute-field">
             <FieldTitle help={tr('settings.personalSubstituteSignatureHelp')}>{tr('settings.personalSubstituteSignature')}</FieldTitle>
             <textarea rows={2} maxLength={OWNER_SEND_SIGNATURE_MAX} data-testid="personal-substitute-signature" aria-label={tr('settings.personalSubstituteSignature')} value={draft.ownerSendSignature} disabled={controlsDisabled} onChange={event => {
@@ -1741,23 +1983,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         <fieldset className="personal-substitute-group" data-group="triggers">
           <legend>{tr('settings.personalSubstituteTriggersGroup')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteTriggersGroupHelp')}</p>
-          <ToggleRow title={tr('settings.personalSubstituteRequireMention')} checked={draft.requireMention} disabled={controlsDisabled} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
-          <ToggleRow
-            title={tr('settings.personalSubstituteGroupPrefix')}
-            checked={groupPrefixEffective}
-            disabled={controlsDisabled || !hasTriggerPrefixes}
-            description={hasTriggerPrefixes ? undefined : tr('settings.personalSubstitutePrefixToggleEmptyHelp')}
-            dataAction="personal-substitute-group-prefix"
-            onChange={groupRequirePrefix => patch({ groupRequirePrefix })}
-          />
-          <ToggleRow
-            title={tr('settings.personalSubstituteDmPrefix')}
-            checked={hasTriggerPrefixes && draft.dmRequirePrefix}
-            disabled={controlsDisabled || !hasTriggerPrefixes}
-            description={hasTriggerPrefixes ? undefined : tr('settings.personalSubstitutePrefixToggleEmptyHelp')}
-            dataAction="personal-substitute-dm-prefix"
-            onChange={dmRequirePrefix => patch({ dmRequirePrefix })}
-          />
+          {listField('keywords', tr('settings.personalSubstituteKeywords'), tr('settings.personalSubstituteKeywordsHelp'))}
           {listField('keywords', tr('settings.personalSubstituteKeywords'), tr('settings.personalSubstituteKeywordsHelp'))}
         </fieldset>
 
@@ -1860,6 +2086,8 @@ export function PersonalSubstituteSettingsEditor(props: {
         {validation === 'resolving' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetResolving')}</p> : null}
         {validation === 'targetResolution' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteEmailResolutionRequired')}</p> : null}
         {validation === 'targets' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetsRequired')}</p> : null}
+        {validation === 'nativeOwner' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteNativeP2pOwnerRequired')}</p> : null}
+        {validation === 'nativeEmoji' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteNativeP2pEmojiInvalid')}</p> : null}
         {validation === 'commands' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteCommandsInvalid', { detail: commandError ?? '' })}</p> : null}
         {validation === 'platformChecking' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformChecking')}</p> : null}
         {validation === 'platformUnavailable' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePlatformSaveUnavailable')}</p> : null}

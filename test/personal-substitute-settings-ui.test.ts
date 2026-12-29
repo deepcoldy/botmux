@@ -127,8 +127,13 @@ describe('personal substitute settings projection', () => {
       disableControlCard: false,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
+      groupTriggerPrefixes: ['/ai', '!ai'],
+      dmTriggerPrefixes: ['/ai', '!ai'],
       groupRequirePrefix: true,
       dmRequirePrefix: true,
+      nativeP2pEnabled: false,
+      nativeP2pReactionReceipts: true,
+      nativeP2pReactionEmoji: 'Get',
       keywords: [],
       trustedSenderOpenIds: [],
       ignoredSenderOpenIds: [],
@@ -219,8 +224,13 @@ describe('personal substitute settings projection', () => {
       disableControlCard: true,
       requireMention: false,
       triggerPrefixes: ['/owner'],
+      groupTriggerPrefixes: ['/owner'],
+      dmTriggerPrefixes: ['/owner'],
       groupRequirePrefix: false,
       dmRequirePrefix: true,
+      nativeP2pEnabled: false,
+      nativeP2pReactionReceipts: true,
+      nativeP2pReactionEmoji: 'Get',
       keywords: ['urgent'],
       trustedSenderOpenIds: ['ou_trusted'],
       ignoredSenderOpenIds: ['ou_ignored'],
@@ -1092,16 +1102,19 @@ describe('PersonalSubstituteSettingsEditor', () => {
     ).triggerPrefixes).toEqual([]);
   });
 
-  it('saves an explicit empty prefix list, summarizes "@ only", and dims the prefix toggles without losing preferences', async () => {
+  it('saves explicit empty scene prefixes, summarizes "@ only", and dims the prefix toggles without losing preferences', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer, onSave } = await mountEditor(value({
       enabled: true,
       targets: [{ openId: 'ou_owner' }],
     }));
-    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' });
-    expect(prefixInput.props.value).toBe('/ai\n!ai');
+    const groupPrefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-groupTriggerPrefixes' });
+    const dmPrefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-dmTriggerPrefixes' });
+    expect(groupPrefixInput.props.value).toBe('/ai\n!ai');
+    expect(dmPrefixInput.props.value).toBe('/ai\n!ai');
 
-    act(() => prefixInput.props.onChange({ currentTarget: { value: '' } }));
+    act(() => groupPrefixInput.props.onChange({ currentTarget: { value: '' } }));
+    act(() => dmPrefixInput.props.onChange({ currentTarget: { value: '' } }));
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-summary' }).children.join(' '))
       .toContain('仅 @');
 
@@ -1110,12 +1123,12 @@ describe('PersonalSubstituteSettingsEditor', () => {
     await act(async () => save.props.onClick());
     expect(onSave).toHaveBeenCalledTimes(1);
     expect(onSave.mock.calls[0][0]).toMatchObject({
-      triggerPrefixes: [],
+      groupTriggerPrefixes: [],
+      dmTriggerPrefixes: [],
       groupRequirePrefix: true,
       dmRequirePrefix: true,
     });
 
-    openAdvanced(renderer);
     const groupInput = renderer.root.findByProps({ 'data-action': 'personal-substitute-group-prefix' });
     const dmInput = renderer.root.findByProps({ 'data-action': 'personal-substitute-dm-prefix' });
     expect(groupInput.props.checked).toBe(false);
@@ -1127,16 +1140,18 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(hint).toContain('尚未填写触发前缀');
 
     // Re-entering a prefix re-enables both switches with their stored preference.
-    act(() => prefixInput.props.onChange({ currentTarget: { value: '/ai' } }));
+    act(() => groupPrefixInput.props.onChange({ currentTarget: { value: '/ai' } }));
+    act(() => dmPrefixInput.props.onChange({ currentTarget: { value: '/ai' } }));
     expect(groupInput.props.checked).toBe(true);
     expect(groupInput.props.disabled).toBe(false);
     expect(dmInput.props.checked).toBe(true);
     expect(dmInput.props.disabled).toBe(false);
     expect(groupInput.parent.findAllByType('small')).toHaveLength(0);
 
-    closeAdvanced(renderer);
     await act(async () => save.props.onClick());
-    expect(onSave.mock.calls[1][0]).toMatchObject({ triggerPrefixes: ['/ai'] });
+    expect(onSave.mock.calls[1][0]).toMatchObject({
+      groupTriggerPrefixes: ['/ai'], dmTriggerPrefixes: ['/ai'],
+    });
   });
 
   it.each([
@@ -1148,7 +1163,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
       enabled: true,
       targets: [{ openId: 'ou_owner' }],
     }));
-    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' });
+    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-groupTriggerPrefixes' });
     act(() => prefixInput.props.onChange({ currentTarget: { value: raw } }));
 
     const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
@@ -1287,7 +1302,7 @@ describe('PersonalSubstituteSettingsEditor', () => {
     const { renderer, onSave } = await mountEditor(value({ targets: [{ openId: 'ou_owner' }] }));
 
     act(() => renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' }).props.onChange({ currentTarget: { checked: true } }));
-    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' }).props.onChange({ currentTarget: { value: '/owner\n!owner' } }));
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-groupTriggerPrefixes' }).props.onChange({ currentTarget: { value: '/owner\n!owner' } }));
     openAdvanced(renderer);
     act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-custom-prompt' }).props.onChange({ currentTarget: { value: 'Reply briefly' } }));
     expect(onSave).not.toHaveBeenCalled();
@@ -1303,7 +1318,8 @@ describe('PersonalSubstituteSettingsEditor', () => {
       enableGroup: true,
       enableDm: true,
       chatScope: 'all',
-      triggerPrefixes: ['/owner', '!owner'],
+      triggerPrefixes: ['/ai', '!ai'],
+      groupTriggerPrefixes: ['/owner', '!owner'],
       customPrompt: 'Reply briefly',
       readOnlyTools: true,
       targets: [{ openId: 'ou_owner' }],
@@ -1618,8 +1634,13 @@ describe('SettingsPage personal substitute integration', () => {
       disableControlCard: false,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
+      groupTriggerPrefixes: ['/ai', '!ai'],
+      dmTriggerPrefixes: ['/ai', '!ai'],
       groupRequirePrefix: true,
       dmRequirePrefix: true,
+      nativeP2pEnabled: false,
+      nativeP2pReactionReceipts: true,
+      nativeP2pReactionEmoji: 'Get',
       keywords: [],
       trustedSenderOpenIds: [],
       ignoredSenderOpenIds: [],

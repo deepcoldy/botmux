@@ -294,9 +294,11 @@ export interface SubstituteOwnerTurnPolicy {
   ownerSendSignature?: string;
   /** Exact owner-answer channel selected at admission. Old turns without this
    * field remain on the legacy plugin channel and cannot change mid-turn. */
-  transport?: import('./core/personal-substitute-config.js').PersonalSubstituteTransport;
-  /** Authenticated owner identity frozen for a platform credential grant. */
+  transport?: import('./core/personal-substitute-config.js').PersonalSubstituteOwnerTransport;
+  /** Authenticated owner identity frozen for a platform/private-Bot credential. */
   personalOwner?: { openId?: string; unionId?: string };
+  /** Native P2P only: absent disables the receipt; present is the frozen emoji. */
+  privateBotReactionEmoji?: string;
   /** Provider/open chat aliases persisted for owner-echo evidence. */
   personalBridge?: { providerChatId: string; openChatId?: string };
 }
@@ -2286,6 +2288,8 @@ export interface PersonalSubstituteTurnEvidence {
     openChatId?: string;
     /** Preferred routing alias, retained when openChatId is absent. */
     chatId?: string;
+    /** Daemon-polled user-token P2P, not a third-party bridge event. */
+    nativeP2p?: true;
   };
 }
 

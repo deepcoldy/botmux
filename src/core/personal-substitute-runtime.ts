@@ -7,6 +7,7 @@ import { matchesPersonalSignature } from './personal-substitute-signature.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_OWNER_COMMAND_PREFIXES,
+  effectivePersonalSubstituteSceneTriggerPrefixes,
   effectivePersonalSubstituteTriggerPrefixes,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
@@ -190,12 +191,12 @@ export function matchPersonalSubstitutePrefix(
  * a rejected candidate instead of letting it fall through to ordinary Bot
  * routing (parity with an explicit prefix candidate). */
 export function isUnprefixedMentionlessCandidate(
-  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'enableGroup' | 'triggerPrefixes'>,
+  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'enableGroup' | 'triggerPrefixes' | 'groupTriggerPrefixes'>,
 ): boolean {
   return config.requireMention === false
     && config.enableGroup !== false
-    && Array.isArray(config.triggerPrefixes)
-    && config.triggerPrefixes.length === 0;
+    && effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group').length === 0
+    && (config.groupTriggerPrefixes !== undefined || Array.isArray(config.triggerPrefixes));
 }
 
 export function isPersonalSubstituteDutyActive(
@@ -355,7 +356,7 @@ export function evaluatePersonalSubstituteGate(
   // An explicit empty list disables prefix matching; a missing field keeps the
   // legacy defaults. group/dmRequirePrefix are preferences that only apply
   // while at least one trigger prefix is configured.
-  const effectivePrefixes = effectivePersonalSubstituteTriggerPrefixes(config);
+  const effectivePrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(config, input.chatType);
   const configuredPrefix = matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
   const prefix = ownerCommand
     ? configuredPrefix ?? { text: input.text.trimStart().replace(OWNER_COMMAND_PREFIX, '').trim() }

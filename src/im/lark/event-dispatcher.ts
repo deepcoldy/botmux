@@ -269,6 +269,7 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
 import { larkThreadReply, larkTopicReply, type LarkTopicReply } from './thread-placement.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
+import { effectivePersonalSubstituteSceneTriggerPrefixes } from '../../core/personal-substitute-config.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
@@ -5618,6 +5619,8 @@ export interface RoutingContext {
   /** Authenticated generic imUserBridge ingress. Personal policy replaces Bot
    * canTalk/allowedUsers and no Bot chat metadata lookup is required. */
   personalBridgeInbound?: true;
+  /** Direct user-token P2P polling on the selected private Bot. */
+  nativeP2pSubstituteInbound?: true;
   /** 本轮由免@ 斜杠命令（commandTriggers）触发；带配置的模板与本条消息的参数。 */
   commandTrigger?: CommandTriggerMatch;
   /** 不 @ 的话题回复只因「本话题有接受文字作答的问题卡」被群聊闸放行：daemon 只拿它
@@ -11686,7 +11689,8 @@ export function createLarkEventDispatcherRuntime(
         const platformP2pSignatureText = extractPostSignatureText(message) ?? platformP2pText;
         // Explicit intent is consumed independently of the admission gates: a
         // paused/keyword-rejected personal request must never become a Bot turn.
-        if (matchPersonalSubstitutePrefix(platformP2pText, substituteCfg.personalSubstitute.triggerPrefixes)) {
+        if (matchPersonalSubstitutePrefix(platformP2pText,
+          effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'p2p'))) {
           const identity = {
             openId: sender.sender_id?.open_id,
             userId: sender.sender_id?.user_id,
@@ -11717,7 +11721,7 @@ export function createLarkEventDispatcherRuntime(
         && !substituteMention
         && !!matchPersonalSubstitutePrefix(
           personalGateText(message),
-          substituteCfg.personalSubstitute.triggerPrefixes,
+          effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'group'),
         );
       // Explicitly disabling both @mention and prefix requirements makes every
       // supported group message an intent candidate. Gate rejection must stay
@@ -11732,7 +11736,8 @@ export function createLarkEventDispatcherRuntime(
         && substituteCfg.targets.some(target => !target.appId && !!(target.openId || target.userId || target.unionId))
         && isUnprefixedMentionlessCandidate(substituteCfg.personalSubstitute);
       const personalEmptyPrefixGroupRoute = chatType === 'group'
-        && substituteCfg?.personalSubstitute?.triggerPrefixes?.length === 0
+        && !!substituteCfg?.personalSubstitute
+        && effectivePersonalSubstituteSceneTriggerPrefixes(substituteCfg.personalSubstitute, 'group').length === 0
         && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type);
       if (personalEmptyPrefixGroupRoute) {
         // A missing trigger conflates policy rejection with an owner echo. Check

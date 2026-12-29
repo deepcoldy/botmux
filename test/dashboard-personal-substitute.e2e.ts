@@ -154,7 +154,7 @@ describe('AI Twin settings visual evidence', () => {
         };
       });
       expect(audit.scrollWidth).toBeLessThanOrEqual(audit.width + 1);
-      expect(audit.groups.map(group => group.name)).toEqual(['target', 'core']);
+      expect(audit.groups.map(group => group.name)).toEqual(['target', 'group', 'dm', 'core']);
       for (const group of audit.groups) {
         expect(group.height, `${group.name} height`).toBeLessThan(1_200);
         expect(group.slack, `${group.name} slack`).toBeLessThan(100);
@@ -220,9 +220,11 @@ describe('AI Twin settings visual evidence', () => {
         '[data-testid="personal-substitute-target-row-0"] [data-input$=".id"]',
       ).inputValue()).toBe('ou_demo_owner');
 
-      const prefixes = page.locator('[data-testid="personal-substitute-triggerPrefixes"]');
+      const prefixes = page.locator('[data-testid="personal-substitute-groupTriggerPrefixes"]');
+      const dmPrefixes = page.locator('[data-testid="personal-substitute-dmTriggerPrefixes"]');
       await expect.poll(() => prefixes.inputValue()).toBe('/ai\n!ai');
       await prefixes.fill('');
+      await dmPrefixes.fill('');
       await expect.poll(() => page.locator('[data-testid="personal-substitute-advanced-summary"]').textContent())
         .toContain('仅 @');
       expect(await page.locator('[data-testid="personal-substitute-save"]').isDisabled()).toBe(false);
@@ -230,27 +232,26 @@ describe('AI Twin settings visual evidence', () => {
       await page.locator('[data-testid="personal-substitute-save"]').click();
       await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
       const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
-      expect(saves[0].personalSubstitute.triggerPrefixes).toEqual([]);
+      expect(saves[0].personalSubstitute.groupTriggerPrefixes).toEqual([]);
+      expect(saves[0].personalSubstitute.dmTriggerPrefixes).toEqual([]);
       expect(saves[0].personalSubstitute.groupRequirePrefix).toBe(true);
       await expect.poll(() => prefixes.inputValue()).toBe('');
 
-      const dialog = await openAdvanced(page);
       const groupSwitch = page.locator('[data-action="personal-substitute-group-prefix"]');
       const dmSwitch = page.locator('[data-action="personal-substitute-dm-prefix"]');
       await expect.poll(() => groupSwitch.isChecked()).toBe(false);
       await expect.poll(() => groupSwitch.isDisabled()).toBe(true);
       await expect.poll(() => dmSwitch.isChecked()).toBe(false);
       await expect.poll(() => dmSwitch.isDisabled()).toBe(true);
-      await expect.poll(() => dialog.textContent()).toContain('尚未填写触发前缀');
-      await closeAdvanced(page);
+      await expect.poll(() => page.locator('#settings-personal-substitute').textContent()).toContain('尚未填写触发前缀');
 
       // Reload against a GET response that explicitly keeps triggerPrefixes: [].
       await page.goto(`${origin}/?prefixes=empty`);
       await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
       await expect.poll(() => prefixes.inputValue()).toBe('');
+      await expect.poll(() => dmPrefixes.inputValue()).toBe('');
       await expect.poll(() => page.locator('[data-testid="personal-substitute-advanced-summary"]').textContent())
         .toContain('仅 @');
-      await openAdvanced(page);
       await expect.poll(() => groupSwitch.isChecked()).toBe(false);
       await expect.poll(() => groupSwitch.isDisabled()).toBe(true);
       expect(errors).toEqual([]);
@@ -270,7 +271,8 @@ describe('AI Twin settings visual evidence', () => {
       await card.waitFor({ state: 'visible' });
       await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
-      await expect.poll(() => page.locator('[data-testid="personal-substitute-triggerPrefixes"]').inputValue()).toBe('');
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-groupTriggerPrefixes"]').inputValue()).toBe('');
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-dmTriggerPrefixes"]').inputValue()).toBe('');
       await expect.poll(() => page.locator('[data-testid="personal-substitute-advanced-summary"]').textContent())
         .toContain('仅 @');
 
@@ -343,6 +345,73 @@ describe('AI Twin settings visual evidence', () => {
       await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
       const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
       expect(saves[0].personalSubstitute.customPrompt).toBe('窄屏高级草稿');
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+});
+
+describe('AI Twin native private-Bot DM visual evidence', () => {
+  const cases = (['light', 'dark'] as const).flatMap(theme => [
+    { scenario: 'native-ready', state: 'ready', granted: 4, theme, label: 'desktop', width: 1440, height: 1100 },
+    { scenario: 'native-unauthorized', state: 'missing', granted: 2, theme, label: 'narrow', width: 390, height: 844 },
+  ] as const);
+
+  it.each(cases)('renders $scenario in $theme $label without horizontal overflow', async testCase => {
+    const { scenario, state, granted, theme, width, height } = testCase;
+    const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce' });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+      await page.goto(`${origin}/?scenario=${scenario}`);
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      await forceAllContentVisible(page);
+      const card = page.locator('#settings-personal-substitute');
+      const status = page.locator(`[data-testid="personal-substitute-native-p2p-status"][data-native-p2p-state="${state}"]`);
+      await status.waitFor({ state: 'visible' });
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-groupTriggerPrefixes"]').inputValue()).toBe('/group-ai');
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-dmTriggerPrefixes"]').inputValue()).toBe('/dm-ai');
+      expect(await page.locator('[data-action="personal-substitute-native-p2p"]').isChecked()).toBe(true);
+      expect(await page.locator('[data-action="personal-substitute-native-p2p-reactions"]').isChecked()).toBe(true);
+      expect(await status.locator('[data-scope]').count()).toBe(4);
+      expect(await status.locator('[data-scope].is-ready').count()).toBe(granted);
+      expect(await status.textContent()).toContain('im:message.p2p_msg:get_as_user');
+      expect(await card.textContent()).toContain('原生私聊不发送 Bot 流式/进度状态卡');
+
+      if (scenario === 'native-unauthorized') {
+        await page.evaluate(() => { window.open = (() => null) as typeof window.open; });
+        await page.locator('[data-testid="personal-substitute-native-p2p-authorize"]').click();
+        const link = page.locator('[data-testid="personal-substitute-native-p2p-authorization-link"]');
+        await link.waitFor({ state: 'visible' });
+        expect(await link.getAttribute('href')).toBe('https://platform.example/authorize?state=fixture');
+      }
+
+      const geometry = await card.evaluate(element => ({
+        width: element.clientWidth,
+        scrollWidth: element.scrollWidth,
+        pageWidth: document.documentElement.clientWidth,
+        pageScrollWidth: document.documentElement.scrollWidth,
+        scopeOverflow: [...element.querySelectorAll<HTMLElement>('.personal-substitute-native-p2p-scope-list > li')]
+          .some(row => row.scrollWidth > row.clientWidth + 1),
+      }));
+      expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.width + 1);
+      expect(geometry.pageScrollWidth).toBeLessThanOrEqual(geometry.pageWidth + 1);
+      expect(geometry.scopeOverflow).toBe(false);
+
+      const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+      if (output) {
+        mkdirSync(output, { recursive: true });
+        // A tall card captured through a short viewport can contain unpainted
+        // tiles. Give the real page enough vertical space before taking evidence;
+        // width and the overflow assertions above remain the original viewport.
+        const fullHeight = await card.evaluate(element => element.getBoundingClientRect().height);
+        await page.setViewportSize({ width, height: Math.ceil(fullHeight + 120) });
+        await card.screenshot({
+          path: join(output, `personal-substitute-${scenario}-${theme}.png`),
+          animations: 'disabled',
+        });
+      }
       expect(errors).toEqual([]);
     } finally {
       await page.close();
