@@ -587,6 +587,35 @@ describe('buildCardBodyElements', () => {
       ]);
     });
 
+    it.each([
+      ['-', '1. A'],
+      ['1.', '2. A'],
+    ])('does not copy marker-like table headers after %s into the list prefix', (marker, header) => {
+      const out = buildCardBodyElements([
+        `${marker} ${header} | B`,
+        '    --- | ---',
+        '    x | y',
+      ].join('\n'));
+      expect(out).toMatchObject([
+        { tag: 'markdown', content: marker },
+        { tag: 'table', columns: [{ display_name: header }, { display_name: 'B' }], rows: [{ c0: 'x', c1: 'y' }] },
+      ]);
+    });
+
+    it.each(['- - -', '* * *', '- - - -'])('keeps lifted markers %s from becoming a thematic break', markers => {
+      const indent = ' '.repeat(markers.length + 1);
+      for (const block of ['> quote', `| A |\n${indent}| - |\n${indent}| x |`]) {
+        const out = buildCardBodyElements(`${markers} ${block}`);
+        const prefix = markdownContents(out)[0]!;
+        const tokens = parser.parse(prefix, {});
+        expect(tokens.some(token => token.type === 'hr')).toBe(false);
+        expect(tokens.find(token => token.type === 'inline')?.children?.map(token => token.content).join('')).toBe(markers);
+        expect(out[1]).toMatchObject(block.startsWith('>')
+          ? { tag: 'markdown', content: '> quote' }
+          : { tag: 'table', rows: [{ c0: 'x' }] });
+      }
+    });
+
     it('keeps a nested list when a tab crosses the dedent boundary', () => {
       const input = '- Outer\n  > Quote\n  - B\n\t  - C';
       const out = buildCardBodyElements(input);
