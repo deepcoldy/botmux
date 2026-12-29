@@ -176,3 +176,53 @@ describe('daemonUsageHasExtensionField — daemon extension authority', () => {
     expect(normalizeCardUsageSnapshot(emptyRaw)?.extensionSegments).toBeUndefined();
   });
 });
+
+describe('normalizeCardUsageSnapshot — replyCost 本轮摘要白名单', () => {
+  const valid = {
+    input: 8000, output: 500, cacheRead: 6000,
+    currency: 'usd', mode: 'detailed', amount: 0.04, sessionAmount: 0.16,
+  };
+
+  it('放行合法本轮摘要并保留金额字段', () => {
+    const out = normalizeCardUsageSnapshot({ replyCost: valid });
+    expect(out?.replyCost).toEqual(valid);
+  });
+
+  it('畸形计数、非法币种/模式与非安全整数整体丢弃', () => {
+    const bad = [
+      { ...valid, input: -1 },
+      { ...valid, cacheRead: 9000 }, // cacheRead 不能超过 input
+      { ...valid, input: 0, output: 0 },
+      { ...valid, currency: 'eur' },
+      { ...valid, mode: 'verbose' },
+      { ...valid, input: Number.MAX_SAFE_INTEGER + 1 },
+      null,
+      'nope',
+    ];
+    for (const replyCost of bad) {
+      const out = normalizeCardUsageSnapshot({ replyCost });
+      expect(out?.replyCost).toBeUndefined();
+    }
+  });
+
+  it('sessionAmount 小于本轮 amount 时只丢弃累计金额，保留本轮金额', () => {
+    const out = normalizeCardUsageSnapshot({
+      replyCost: { ...valid, amount: 0.2, sessionAmount: 0.05 },
+    });
+    expect(out?.replyCost).toMatchObject({ amount: 0.2 });
+    expect(out?.replyCost).not.toHaveProperty('sessionAmount');
+  });
+
+  it('金额非法但 token 计数合法时保留用量、丢弃金额', () => {
+    const out = normalizeCardUsageSnapshot({
+      replyCost: { input: 100, output: 10, cacheRead: 0, currency: 'cny', mode: 'compact', amount: Number.NaN },
+    });
+    expect(out?.replyCost).toEqual({ input: 100, output: 10, cacheRead: 0, currency: 'cny', mode: 'compact' });
+  });
+
+  it('负金额只丢弃金额字段，不影响计数展示', () => {
+    const out = normalizeCardUsageSnapshot({ replyCost: { ...valid, amount: -0.01 } });
+    expect(out?.replyCost).toMatchObject({ input: 8000 });
+    expect(out?.replyCost).not.toHaveProperty('amount');
+  });
+});
