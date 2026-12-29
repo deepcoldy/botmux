@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as registry from '../src/bot-registry.js';
 import * as catalogue from '../src/services/model-catalog.js';
@@ -957,3 +957,52 @@ describe('Relay 空模型卡的 /modelpin 指引', () => {
     expect(authorizeSessionPinModel(ds, 'model_api/anything-else')).toBeNull();
   });
 });
+
+function legacyCodexPicker() {
+  bot.cliId = 'codex';
+  bot.customModelsOnly = true;
+  bot.customModels = ['gateway/one', 'gateway/two'];
+  const ds = sessionFixture();
+  ds.session.cliId = 'codex';
+  ds.session.cliInstanceBinding = {
+    version: 1, source: 'legacy', instanceId: null, cliId: 'codex',
+    codexHome: join(homedir(), '.codex'), authMode: 'global',
+  };
+  return ds;
+}
+
+it('keeps a global legacy Codex binding on the explicit custom-only catalogue without probing', async () => {
+  const ds = legacyCodexPicker();
+  const picker = await sessionModelPickerData(ds);
+  expect(picker.models).toEqual(['gateway/one', 'gateway/two']);
+  expect(picker.customModelsOnly).toBe(true);
+  expect(picker.canApply()).toBe(true);
+  expect(authorizeSessionPinModel(ds, 'gateway/one')).toBeNull();
+  expect(authorizeSessionPinModel(ds, 'static-model')).toEqual({ reason: 'model_not_in_custom_picker' });
+  const card = buildSessionModelPickerCard(ds, 'om_test', picker.models, 'gateway/one', 'zh');
+  const select = JSON.parse(card).elements.flatMap((el: any) => el.actions ?? [])
+    .find((action: any) => action.tag === 'select_static');
+  expect(select.options.map((option: any) => option.value)).toEqual(picker.models);
+  bot.customModels = ['gateway/two'];
+  expect(picker.canApply()).toBe(false);
+  expect(authorizeSessionPinModel(ds, 'gateway/one')).toEqual({ reason: 'model_not_in_custom_picker' });
+  expect(detectModelsMock).not.toHaveBeenCalled();
+});
+
+it.each(['isolated', 'pool', 'profile', 'dir', 'adopt', 'bot-env', 'append'] as const)(
+  'does not infer a shared Codex catalogue for %s', async reason => {
+    const ds = legacyCodexPicker();
+    const binding = ds.session.cliInstanceBinding;
+    if (reason === 'isolated') binding.authMode = 'isolated';
+    if (reason === 'pool') binding.source = 'pool';
+    if (reason === 'profile') ds.session.codexProfileHome = '/other';
+    if (reason === 'dir') binding.codexHome = '/other';
+    if (reason === 'adopt') ds.adoptedFrom = 'pane';
+    if (reason === 'bot-env') bot.env = { CODEX_HOME: '/other' };
+    if (reason === 'append') bot.customModelsOnly = false;
+    const picker = await sessionModelPickerData(ds);
+    expect(picker.customModelsOnly).toBe(false);
+    expect(picker.models).not.toContain('gateway/one');
+    expect(detectModelsMock).not.toHaveBeenCalled();
+  },
+);

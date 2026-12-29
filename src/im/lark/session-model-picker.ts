@@ -1,3 +1,5 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { resolveSessionLaunchModel, resolveSessionModelPinView } from '../../core/session-model.js';
 import { modelPinText } from '../../core/model-pin.js';
@@ -329,7 +331,17 @@ function sessionModelCatalogueContext(ds: DaemonSession, bot: BotConfig) {
   const configDir = session.cliConfigDir ?? (inheritsLaunchShape ? bot.cliConfigDir : undefined);
   const adopted = !!(ds.adoptedFrom || session.adoptedFrom || ds.initConfig?.adoptMode);
   const key = selectionKeyForBot(cliId, wrapper, launchMode);
-  const matchesBot = !adopted && !snapshot && !session.cliInstanceBinding && !session.existingAppServerEndpoint && !session.sharedServer && cliId === bot.cliId
+  // A migrated global Codex session still uses the host's original home.
+  // Honour explicit custom-only choices there, without probing a bound account
+  // or inheriting the bot catalogue across instance/profile boundaries.
+  const binding = session.cliInstanceBinding;
+  const legacyGlobal = bot.customModelsOnly === true && cliId === 'codex'
+    && binding?.source === 'legacy' && binding.cliId === 'codex' && binding.authMode === 'global'
+    && binding.instanceId === null && binding.codexHome === join(homedir(), '.codex')
+    && !configDir && !session.codexProfileHome && !session.codexProfile && !wrapper
+    && !bot.env?.CODEX_HOME && bot.codexAuthSync !== 'isolated';
+  const matchesBot = !adopted && !snapshot && (!binding || legacyGlobal)
+    && !session.existingAppServerEndpoint && !session.sharedServer && cliId === bot.cliId
     && (wrapper?.trim() || '') === (bot.wrapperCli?.trim() || '') && launchMode === bot.cliLaunchMode
     && (!!wrapper || executable === botExecutable) && configDir === bot.cliConfigDir
     && (session.codexProfile ?? undefined) === bot.codexProfile;

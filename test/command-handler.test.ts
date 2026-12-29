@@ -18439,6 +18439,25 @@ describe('Codex App /effort command', () => {
     );
   });
 
+  it('rechecks the configured model list after /modelpin awaits the reasoning catalogue', async () => {
+    const catalogue = await import('../src/services/codex-bot-reasoning-catalog.js');
+    const config = { ...defaultGetBot().config, cliId: 'codex', customModelsOnly: true, customModels: ['gateway/one'] };
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({ ...defaultGetBot(id), config })) as any);
+    const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex', backendType: 'tmux' }) });
+    const deps = makeDeps(ds);
+    const load = vi.spyOn(catalogue, 'loadSessionCodexReasoningCatalog').mockImplementationOnce(async () => {
+      config.customModels = ['gateway/two'];
+      return null;
+    });
+    try {
+      await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin gateway/one high'), deps, LARK_APP_ID);
+      expect(load).toHaveBeenCalledOnce();
+      expect(writeSessionModelPin).not.toHaveBeenCalled();
+      expect(ds.session.modelPin).toBeUndefined();
+      expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toContain('customModels');
+    } finally { load.mockRestore(); }
+  });
+
   it('confirms /modelpin from the matching Codex App restart without another turn', async () => {
     vi.mocked(getBot).mockImplementation(((id?: string) => ({
       ...defaultGetBot(id), config: { ...defaultGetBot(id).config, cliId: 'codex-app' },
