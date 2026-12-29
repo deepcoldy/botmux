@@ -4,6 +4,7 @@ import { DropdownMenu, FieldTitle, LoadingState, ToggleRow as BaseToggleRow, dro
 import { VcConsumerProfilesGate } from './vc-consumer-profiles-section.js';
 import { useStoreSelector, useT } from './react-hooks.js';
 import { DEFAULT_SESSION_TITLE_MODE, isSessionTitleMode, SESSION_TITLE_MODES, type SessionTitleMode } from '../../core/session-title-mode.js';
+import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from '../../core/host-overload-alert.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
 import { store } from './store.js';
@@ -15,6 +16,8 @@ import {
   binaryProgressText,
   confirmLocalForceUpdate,
   localForceUpdateError,
+  fetchBotmuxUpdate,
+  updateActionErrorCode,
 } from './update-action.js';
 import { dashboardVersionStatus } from './version-status.js';
 import { ui } from './ui.js';
@@ -112,6 +115,7 @@ interface DashboardSettings {
   /** Default-OFF: local TCP peers (loopback / host NIC addresses) auto-owner. */
   trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  sidebarLinkDomains?: string[];
   taskProgressInCard?: boolean;
   taskProgressMinSteps?: number;
   enableLocalCliOpen: boolean;
@@ -309,6 +313,9 @@ export function parseSettings(s: any): DashboardSettings {
     publicReadOnly: s?.publicReadOnly === true,
     trustLocalPeer: s?.trustLocalPeer === true,
     openTerminalInFeishu: s?.openTerminalInFeishu === true,
+    sidebarLinkDomains: Array.isArray(s?.sidebarLinkDomains)
+      ? s.sidebarLinkDomains.filter((d: unknown): d is string => typeof d === 'string')
+      : [],
     taskProgressInCard: s?.taskProgressInCard === true,
     taskProgressMinSteps: typeof s?.taskProgressMinSteps === 'number'
       && Number.isFinite(s.taskProgressMinSteps)
@@ -934,7 +941,9 @@ export function SettingsPage() {
     } catch (e) {
       if (!mountedRef.current) return;
       setUpBusy(false);
-      setUpMsg({ text: tr('update.restartFailed', { detail: e instanceof Error ? e.message : String(e) }), cls: 'hint-warn-inline' });
+      setUpMsg({ text: updatePayload
+        ? tr('update.installedRestartFailed', { version: `v${updatePayload.newVersion}`, detail: e instanceof Error ? e.message : String(e) })
+        : tr('update.restartFailed', { detail: e instanceof Error ? e.message : String(e) }), cls: 'hint-warn-inline' });
       return;
     }
     pollReconnect();
@@ -987,14 +996,14 @@ export function SettingsPage() {
       updatePollStopRef.current = null;
     };
     // Standalone-binary updates download a ~174MB asset; surface measured byte
-    // progress from /api/update/status while the long POST is in flight.
+    // progress from /api/update/status while the background task is running.
     updatePollStopRef.current = pollUpdateStatus(fetch, snap => {
       if (mountedRef.current && snap.binaryUpdate) {
         setUpMsg({ text: binaryProgressText(snap.binaryUpdate, tr) });
       }
     }, 1000);
     try {
-      const r = await fetch('/api/update/run', installRelease ? {
+      const r = await fetchBotmuxUpdate(fetch, installRelease ? {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ installRelease: true, version: s.latest }),
       } : forceToken ? {
@@ -1088,7 +1097,9 @@ export function SettingsPage() {
       stopUpdatePoll();
       if (!mountedRef.current) return;
       setUpBusy(false);
-      setUpMsg({ text: tr('update.updateFailed', { detail: e instanceof Error ? e.message : String(e) }), cls: 'hint-warn-inline' });
+      setUpMsg({ text: updateActionErrorCode(e) === 'update_result_unknown'
+        ? tr('update.resultUnknown')
+        : tr('update.updateFailed', { detail: e instanceof Error ? e.message : String(e) }), cls: 'hint-warn-inline' });
     }
   }
 
@@ -1385,6 +1396,15 @@ export function SettingsBody(props: {
             checked={settings.openTerminalInFeishu}
             disabled={dis || savingKey === 'openTerminalInFeishu'}
             onChange={value => saveBoolean('openTerminalInFeishu', value)}
+          />
+          <SidebarLinkDomainsRow
+            value={settings.sidebarLinkDomains ?? []}
+            disabled={dis || savingKey === 'sidebarLinkDomains'}
+            onSave={domains => props.onSave(
+              'sidebarLinkDomains',
+              { sidebarLinkDomains: domains },
+              s => ({ ...s, sidebarLinkDomains: domains }),
+            )}
           />
           <ToggleRow
             title={tr('settings.taskProgressInCard')}
@@ -2770,13 +2790,15 @@ export function HostOverloadAlertSettingsEditor(props: {
 
   const commitLoad = () => {
     const n = Number(loadDraft);
-    if (Number.isFinite(n) && n > 0 && n !== props.value.enterLoadRatio) void props.onSave({ enterLoadRatio: n });
+    if (isValidEnterLoadRatio(n) && n !== props.value.enterLoadRatio) void props.onSave({ enterLoadRatio: n });
     else setLoadDraft(String(props.value.enterLoadRatio));
   };
   const commitMem = () => {
     const pct = Number(memDraft);
-    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && pct !== storedMemPct) {
-      void props.onSave({ enterMemUsedFrac: memPctToFrac(memDraft) });
+    const frac = memPctToFrac(memDraft);
+    if (Number.isFinite(pct) && pct > 0 && pct <= 100 && isValidEnterMemUsedFrac(frac)
+      && pct !== storedMemPct) {
+      void props.onSave({ enterMemUsedFrac: frac });
     } else {
       setMemDraft(String(storedMemPct));
     }
@@ -3100,6 +3122,51 @@ export function WorktreeRootRow(props: {
           onClick={submit}
         >
           {tr('settings.worktreeRootSave')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SidebarLinkDomainsRow(props: {
+  value: readonly string[];
+  disabled: boolean;
+  onSave(value: string[]): Promise<void> | void;
+}) {
+  const tr = useT();
+  const formatted = props.value.join(', ');
+  const [draft, setDraft] = useState(formatted);
+  useEffect(() => setDraft(formatted), [props.value, formatted]);
+
+  const parsed = draft.split(/[\s,，]+/).map(s => s.trim()).filter(Boolean);
+  const dirty = parsed.join(',') !== props.value.join(',');
+  const submit = () => {
+    if (props.disabled || !dirty) return;
+    void props.onSave(parsed);
+  };
+
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.sidebarLinkDomainsHelp')}>{tr('settings.sidebarLinkDomains')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          type="text"
+          value={draft}
+          placeholder={tr('settings.sidebarLinkDomainsPlaceholder')}
+          disabled={props.disabled}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <div className="actions">
+        <button
+          type="button"
+          className="page-primary-action"
+          disabled={props.disabled || !dirty}
+          onClick={submit}
+        >
+          {tr('settings.sidebarLinkDomainsSave')}
         </button>
       </div>
     </div>

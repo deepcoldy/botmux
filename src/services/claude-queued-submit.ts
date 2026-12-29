@@ -24,12 +24,15 @@ const RELEASE_GRACE_MS = 20_000;
 const LOOKBACK_BYTES = 8 * 1024 * 1024;
 
 export type ClaudeQueuedSubmitState = 'none' | 'queued' | 'absorbed';
+export type ClaudeQueuedSubmitProbe = ((transcriptPath: string) => ClaudeQueuedSubmitState) & {
+  dequeueAtMs(): number | undefined;
+};
 
 export function createClaudeQueuedSubmitProbe(options: {
   /** When the input was written; earlier enqueues belong to other inputs. */
   writtenAtMs: number;
   contentMatches: (content: string) => boolean;
-}): (transcriptPath: string) => ClaudeQueuedSubmitState {
+}): ClaudeQueuedSubmitProbe {
   const { writtenAtMs, contentMatches } = options;
   let path: string | undefined;
   let offset = 0;
@@ -38,6 +41,7 @@ export function createClaudeQueuedSubmitProbe(options: {
   let unidentifiedLeft = 0;
   let turnEndedAtMs: number | undefined;
   let releasedAtMs: number | undefined;
+  let dequeuedAtMs: number | undefined;
   let absorbed = false;
 
   // Claude drains its queue right after a turn ends. An item that outlives that
@@ -88,11 +92,18 @@ export function createClaudeQueuedSubmitProbe(options: {
       return;
     }
     if (event.operation === 'popAll') {
-      // The user took the whole queue back into the composer.
+      // The user took the whole queue back into the composer. This is not a
+      // dequeue and must not leave decisive dequeue evidence behind.
+      dequeuedAtMs = undefined;
       if (queue.some(item => item.maybeOurs)) releasedAtMs = atMs;
       queue = [];
       unidentifiedLeft = 0;
       return;
+    }
+    if (event.operation === 'remove') {
+      // A remove/absorption is a different release operation. Do not let an
+      // older dequeue timestamp outlive the latest ownership transition.
+      dequeuedAtMs = undefined;
     }
     let index = 0;
     if (event.operation === 'dequeue') {
@@ -115,6 +126,7 @@ export function createClaudeQueuedSubmitProbe(options: {
       }
     }
     const [left] = queue.splice(index, 1);
+    if (event.operation === 'dequeue' && left?.maybeOurs) dequeuedAtMs = atMs;
     if (left?.maybeOurs) releasedAtMs = atMs;
     settleUnidentified(atMs);
   };
@@ -130,6 +142,7 @@ export function createClaudeQueuedSubmitProbe(options: {
         unidentifiedLeft = 0;
         turnEndedAtMs = undefined;
         releasedAtMs = undefined;
+        dequeuedAtMs = undefined;
       }
       if (size === offset) return;
       const bytes = Buffer.alloc(size - offset);
@@ -146,7 +159,7 @@ export function createClaudeQueuedSubmitProbe(options: {
     }
   };
 
-  return transcriptPath => {
+  const probe = (transcriptPath: string): ClaudeQueuedSubmitState => {
     try { readAppended(transcriptPath); } catch { return 'none'; }
     if (absorbed) return 'absorbed';
     const nowMs = Date.now();
@@ -154,4 +167,11 @@ export function createClaudeQueuedSubmitProbe(options: {
     const justReleased = releasedAtMs !== undefined && nowMs - releasedAtMs < RELEASE_GRACE_MS;
     return justReleased || queue.some(item => item.maybeOurs) ? 'queued' : 'none';
   };
+  /** Actual dequeue evidence, exposed only once no potentially-owned item is
+   * left. A peer's dequeue must not make a later rejection decisive for us. */
+  return Object.assign(probe, {
+    dequeueAtMs: () => (queue.some(item => item.maybeOurs) || unidentifiedLeft > 0
+      ? undefined
+      : dequeuedAtMs),
+  });
 }

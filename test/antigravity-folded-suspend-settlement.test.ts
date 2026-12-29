@@ -562,7 +562,10 @@ describe('Antigravity folded follow-up + host final + manual_suspend settlement'
         turnId: FOLDED_TURN_ID,
         status: 'completed',
         outputDisposition: 'nothing_to_send',
-        mergedTurnMeta: { supersededFinalDelivered: true },
+        mergedTurnMeta: {
+          supersededFinalDelivered: true,
+          supersededFinalSourceTurnId: HOST_TURN_ID,
+        },
       },
     ]);
     expect(h.emittedMessages.filter(msg => msg.type === 'final_output')).toEqual([]);
@@ -595,7 +598,14 @@ describe('Antigravity folded follow-up + host final + manual_suspend settlement'
     expect(narrationHarness.emittedMessages.filter(m => m.type === 'final_output')).toEqual([]);
     expect(narrationHarness.emittedTerminals).toEqual([
       { turnId: HOST_TURN_ID, status: 'completed', outputDisposition: 'explicit_final_delivered' },
-      { turnId: FOLDED_TURN_ID, status: 'completed', mergedTurnMeta: { supersededFinalDelivered: true } },
+      {
+        turnId: FOLDED_TURN_ID,
+        status: 'completed',
+        mergedTurnMeta: {
+          supersededFinalDelivered: true,
+          supersededFinalSourceTurnId: HOST_TURN_ID,
+        },
+      },
     ]);
 
     const distinctAnswer = 'Answering your follow-up specifically: the cache key format is tenant:env:version.';
@@ -652,7 +662,10 @@ describe('Antigravity folded follow-up + host final + manual_suspend settlement'
       {
         turnId: FOLDED_TURN_ID,
         status: 'completed',
-        mergedTurnMeta: { supersededFinalDelivered: true },
+        mergedTurnMeta: {
+          supersededFinalDelivered: true,
+          supersededFinalSourceTurnId: HOST_TURN_ID,
+        },
       },
     ]);
   });
@@ -741,6 +754,7 @@ describe('Strict negative cases — never mask real interruptions or foreign/pro
       turnId: HOST_TURN_ID,
       status: 'ambiguous',
       errorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
+      mergedTurnMeta: { supersededByTurnId: FOLDED_TURN_ID },
     });
   });
 
@@ -755,6 +769,7 @@ describe('Strict negative cases — never mask real interruptions or foreign/pro
       turnId: HOST_TURN_ID,
       status: 'ambiguous',
       errorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
+      mergedTurnMeta: { supersededByTurnId: FOLDED_TURN_ID },
     });
   });
 
@@ -771,6 +786,7 @@ describe('Strict negative cases — never mask real interruptions or foreign/pro
       status: 'ambiguous',
       dispatchAttempt: 2,
       errorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
+      mergedTurnMeta: { supersededByTurnId: FOLDED_TURN_ID },
     });
   });
 
@@ -795,6 +811,7 @@ describe('Strict negative cases — never mask real interruptions or foreign/pro
       turnId: HOST_TURN_ID,
       status: 'ambiguous',
       errorCode: ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
+      mergedTurnMeta: { supersededByTurnId: FOLDED_TURN_ID },
     });
   });
 

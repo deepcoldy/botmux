@@ -123,6 +123,40 @@ describe('conservative Bun batch classification', () => {
     expect(classifyBunTestFile('test/documentation.test.ts', pureSource).batchable).toBe(true);
   });
 
+  it.each([
+    'config.session.dataDir = tempDir;',
+    '(config.session as any).dataDir = tempDir;',
+    "config['session']['dataDir'] = tempDir;",
+    'hostConfig.session.dataDir = tempDir;',
+    'const { session } = config; session.dataDir = tempDir;',
+  ])('isolates process-global session dataDir writes: %s', source => {
+    const result = classifyBunTestFile('test/data-dir-writer.test.ts', source);
+    expect(result.batchable).toBe(false);
+    expect(result.reasons).toContain('config.session.dataDir write maps to process-global SESSION_DATA_DIR');
+  });
+
+  it('keeps non-session dataDir fixture fields batchable (positive control)', () => {
+    const source = [
+      "const state = { dataDir: '/tmp/fixture' };",
+      'state.dataDir = tempDir;',
+      "const read = config.session.dataDir;",
+      'it("reads", () => expect(read).toBeTruthy());',
+    ].join('\n');
+    expect(classifyBunTestFile('test/data-dir-reader.test.ts', source).batchable).toBe(true);
+  });
+
+  it('isolates the adopt-only guard writer that tripped the shared Bun data-dir fence', () => {
+    // CI run 52083044599 shard 3/12: this file's beforeAll pointed
+    // config.session.dataDir at a mkdtemp sibling of the fence root; a later
+    // file's import-time guard rejected the whole shared batch. Pin the real
+    // file (not a synthetic copy) so a future reword of its setup cannot slip.
+    const file = 'test/existing-app-server-adopt-guard.test.ts';
+    const source = readFileSync(join(process.cwd(), file), 'utf8');
+    const result = classifyBunTestFile(file, source);
+    expect(result.batchable).toBe(false);
+    expect(result.reasons).toContain('config.session.dataDir write maps to process-global SESSION_DATA_DIR');
+  });
+
   it('partitions the exact --files-from selection without adding absent files', () => {
     const selection = selectBunTargetFiles(files, ['./test/b.test.ts', 'test/a.test.ts', 'test/missing.test.ts']);
     const sources: Record<string, string> = {

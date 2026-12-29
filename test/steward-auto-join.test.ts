@@ -84,7 +84,7 @@ describe('joinStewardsToNewChat', () => {
     // 标记必须写在加群之前：管家 daemon 的入群事件可能比 addBot 的返回先到。
     expect(deps.markSilentJoin.mock.invocationCallOrder[0]!).toBeLessThan(deps.addBot.mock.invocationCallOrder[0]!);
     expect(deps.lookupUnion).toHaveBeenCalledWith('ou_alice');
-    expect(deps.readAdminUnions).toHaveBeenCalledWith(STEWARD_A, configs[1]!.allowedUsers);
+    expect(deps.readAdminUnions).toHaveBeenCalledWith(STEWARD_A, configs[1]!.allowedUsers, configs[1]);
   });
 
   it('owner 按 union_id 直接在成员里时不再换 open_id；只是发起人（群主转让对象）也算', async () => {

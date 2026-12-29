@@ -26,8 +26,52 @@ export interface SessionScopeProbeOptions extends PidNamespaceProbeOptions {
 }
 
 const CAPABILITY_CACHE_MS = 60_000;
+const PID_NAMESPACE_RE = /^pid:\[\d+\]$/;
+const POSITIVE_PID_RE = /^[1-9]\d*$/;
+const ALLOWED_SYSTEMD_BUS_ENV_KEYS = new Set(['XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS']);
+const SAFE_PROBE_UNIT_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
 
 const readUtf8 = (path: string): string => readFileSync(path, 'utf8');
+
+function sanitizeControlGroupPath(controlGroup: string): string | undefined {
+  if (!controlGroup || !controlGroup.startsWith('/')) return undefined;
+  if (/[\0\r\n\\]/.test(controlGroup)) return undefined;
+  const segments: string[] = [];
+  for (const segment of controlGroup.split('/')) {
+    if (!segment) continue;
+    if (segment === '.' || segment === '..') return undefined;
+    segments.push(segment);
+  }
+  if (segments.length === 0) return undefined;
+  return `/${segments.join('/')}`;
+}
+
+function isSafeEnvValue(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && !/[\0\r\n]/.test(value);
+}
+
+function filterAllowedSystemdBusEnv(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+): Record<string, string> | undefined {
+  if (!env) return undefined;
+  const filtered: Record<string, string> = {};
+  for (const key of Object.keys(env)) {
+    if (!Object.prototype.hasOwnProperty.call(env, key)) continue;
+    if (!ALLOWED_SYSTEMD_BUS_ENV_KEYS.has(key)) continue;
+    const value = env[key];
+    if (isSafeEnvValue(value)) filtered[key] = value;
+  }
+  return Object.keys(filtered).length > 0 ? filtered : undefined;
+}
+
+/** Fields of `/proc/<pid>/stat` after `) `, starting at field 3 (state). */
+function parseProcStatTail(stat: string): string[] | undefined {
+  const close = stat.lastIndexOf(')');
+  if (close <= 0 || stat[close + 1] !== ' ') return undefined;
+  const tail = stat.slice(close + 2);
+  if (!tail) return undefined;
+  return tail.split(' ');
+}
 
 /** `readlink /proc/<pid>/ns/pid` inside the kernel's initial PID namespace: its
  *  inode is the fixed PROC_PID_INIT_INO (0xEFFFFFFC) on every Linux since 3.8. */
@@ -74,6 +118,9 @@ export function probeSystemdPidNamespace(options: PidNamespaceProbeOptions = {})
   };
   const own = namespaceOf('self');
   if (!own) return { shared: false, reason: 'cannot read this process\'s PID namespace (/proc/self/ns/pid)' };
+  if (!PID_NAMESPACE_RE.test(own)) {
+    return { shared: false, reason: `invalid PID namespace identifier (${own})` };
+  }
   if (own === INITIAL_PID_NAMESPACE) return { shared: true, basis: 'initial-namespace', namespace: own };
 
   const notShared = (why: string): SystemdPidNamespace => ({
@@ -84,13 +131,22 @@ export function probeSystemdPidNamespace(options: PidNamespaceProbeOptions = {})
   const readFile = options.readFile ?? readUtf8;
   let nspid: string[] = [];
   try {
-    nspid = /^NSpid:[ \t]*(.*)$/m.exec(readFile('/proc/self/status'))?.[1].trim().split(/\s+/) ?? [];
+    const rawNspid = /^NSpid:[ \t]*(.*)$/m.exec(readFile('/proc/self/status'))?.[1]?.trim() ?? '';
+    nspid = rawNspid ? rawNspid.split(/\s+/) : [];
   } catch { /* unreadable: decided below */ }
-  if (nspid.length !== 1) return notShared('/proc here does not number that namespace');
+  if (nspid.length !== 1 || !POSITIVE_PID_RE.test(nspid[0])) {
+    return notShared('/proc here does not number that namespace');
+  }
 
   const run = options.run ?? defaultRun;
   const status = run('busctl', ['--user', '--augment-creds=no', 'status']);
-  const peerPid = status.status === 0 ? /^PID=([1-9]\d*)$/m.exec(status.stdout ?? '')?.[1] : undefined;
+  let peerPid: string | undefined;
+  if (!status.error && status.status === 0) {
+    const pidLines = [...(status.stdout ?? '').matchAll(/^PID=(.*)\r?$/gm)];
+    if (pidLines.length === 1 && POSITIVE_PID_RE.test(pidLines[0][1])) {
+      peerPid = pidLines[0][1];
+    }
+  }
   if (!peerPid) return notShared('the user bus is served from outside it (no peer PID visible here)');
   const peerNamespace = namespaceOf(peerPid);
   if (peerNamespace !== own) {
@@ -101,7 +157,9 @@ export function probeSystemdPidNamespace(options: PidNamespaceProbeOptions = {})
     '--user', 'call', 'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
     'GetConnectionUnixProcessID', 's', 'org.freedesktop.systemd1',
   ]);
-  const managerPid = reply.status === 0 ? /^u ([1-9]\d*)$/.exec((reply.stdout ?? '').trim())?.[1] : undefined;
+  const managerPid = !reply.error && reply.status === 0
+    ? /^u ([1-9]\d*)$/.exec((reply.stdout ?? '').trim())?.[1]
+    : undefined;
   if (!managerPid) {
     const detail = reply.error?.message || reply.stderr?.trim() || reply.stdout?.trim() || `exit ${reply.status ?? 'unknown'}`;
     return notShared(`the bus did not tell the user systemd's PID (${detail})`);
@@ -123,8 +181,12 @@ export function systemdPidNamespace(
   probe: () => SystemdPidNamespace = probeSystemdPidNamespace,
   now: () => number = Date.now,
 ): SystemdPidNamespace {
-  if (cachedPidNamespace && (cachedPidNamespace.value.shared || now() - cachedPidNamespace.at < CAPABILITY_CACHE_MS)) {
-    return cachedPidNamespace.value;
+  if (cachedPidNamespace) {
+    if (cachedPidNamespace.value.shared) return cachedPidNamespace.value;
+    const elapsed = now() - cachedPidNamespace.at;
+    if (elapsed >= 0 && elapsed < CAPABILITY_CACHE_MS) {
+      return cachedPidNamespace.value;
+    }
   }
   const value = probe();
   cachedPidNamespace = { value, at: now() };
@@ -147,10 +209,7 @@ export function userSystemdBusEnv(options: {
     // scripts/fenced-run.ts exports exactly the bus its child may use, none by
     // default. Deriving /run/user/<uid>/bus here, even to complete a single
     // variable, would hand the fenced child the real user manager.
-    const declared: Record<string, string> = {};
-    if (env.XDG_RUNTIME_DIR) declared.XDG_RUNTIME_DIR = env.XDG_RUNTIME_DIR;
-    if (env.DBUS_SESSION_BUS_ADDRESS) declared.DBUS_SESSION_BUS_ADDRESS = env.DBUS_SESSION_BUS_ADDRESS;
-    return Object.keys(declared).length > 0 ? declared : undefined;
+    return filterAllowedSystemdBusEnv(env);
   }
   const uid = options.uid ?? process.getuid?.();
   if (uid === undefined || !Number.isSafeInteger(uid) || uid < 0) return undefined;
@@ -186,8 +245,10 @@ function controllerDelegated(
   // Deliberately require cgroup v2. On cgroup-v1/hybrid hosts an accepted
   // MemoryMax property can land only in name=systemd and provide no memory
   // containment; reporting that as enforceable would be a false guarantee.
+  const safeControlGroup = sanitizeControlGroupPath(controlGroup);
+  if (!safeControlGroup) return false;
   if (!exists('/sys/fs/cgroup/cgroup.controllers')) return false;
-  const path = `/sys/fs/cgroup${controlGroup}`.replace(/\/+$/, '');
+  const path = `/sys/fs/cgroup${safeControlGroup}`;
   try {
     const controllers = readFile(`${path}/cgroup.controllers`).trim().split(/\s+/);
     const enabled = readFile(`${path}/cgroup.subtree_control`).trim().split(/\s+/)
@@ -213,8 +274,10 @@ export function memoryControllerPlacementVerified(
   // The probe's systemd-run hands over its own PID; across namespaces the 16 MB
   // limit and the stop below would land on an unrelated process.
   if (!options.pidNamespace.shared) return false;
+  if (!SAFE_PROBE_UNIT_RE.test(probeUnit) || probeUnit.includes('..')) return false;
   const unit = `${probeUnit}-memory.scope`;
   const limit = '16777216';
+  let probeStarted = false;
   try {
     // systemd-run --scope waits for its payload, so start the disposable probe
     // in a background shell, then inspect the live scope's ACTUAL ControlGroup.
@@ -226,14 +289,17 @@ export function memoryControllerPlacementVerified(
       'sh',
       unit,
     ]);
-    if (started.status !== 0) return false;
+    if (started.error || started.status !== 0) return false;
+    probeStarted = true;
     for (let attempt = 0; attempt < 20; attempt++) {
       const shown = run('systemctl', [
         '--user', 'show', unit, '--property=ControlGroup', '--value',
       ]);
-      const controlGroup = shown.status === 0 ? shown.stdout.trim() : '';
-      if (controlGroup) {
-        const memoryMax = `/sys/fs/cgroup${controlGroup}/memory.max`;
+      const rawControlGroup = !shown.error && shown.status === 0 ? (shown.stdout ?? '').trim() : '';
+      if (rawControlGroup) {
+        const safeControlGroup = sanitizeControlGroupPath(rawControlGroup);
+        if (!safeControlGroup) return false;
+        const memoryMax = `/sys/fs/cgroup${safeControlGroup}/memory.max`;
         return exists(memoryMax) && readFile(memoryMax).trim() === limit;
       }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
@@ -242,7 +308,9 @@ export function memoryControllerPlacementVerified(
   } catch {
     return false;
   } finally {
-    run('systemctl', ['--user', 'stop', unit]);
+    if (probeStarted) {
+      run('systemctl', ['--user', 'stop', unit]);
+    }
   }
 }
 
@@ -265,7 +333,7 @@ export function probeSessionScopeCapabilities(
   const scope = run('systemd-run', [
     '--user', '--scope', '--quiet', '--collect', `--unit=${probeUnit}`, 'true',
   ]);
-  if (scope.status !== 0) {
+  if (scope.error || scope.status !== 0) {
     const detail = scope.error?.message || scope.stderr?.trim() || `exit ${scope.status ?? 'unknown'}`;
     return {
       cleanupSupported: false,
@@ -275,7 +343,7 @@ export function probeSessionScopeCapabilities(
   }
 
   const manager = run('systemctl', ['--user', 'show', '--property=ControlGroup', '--value']);
-  const controlGroup = manager.status === 0 ? manager.stdout.trim() : '';
+  const controlGroup = !manager.error && manager.status === 0 ? (manager.stdout ?? '').trim() : '';
   const exists = options.exists ?? existsSync;
   const readFile = options.readFile ?? readUtf8;
   const memoryControllerSupported = !!controlGroup
@@ -292,10 +360,18 @@ export function probeSessionScopeCapabilities(
 
 let cachedCapabilities: { value: SessionScopeCapabilities; at: number } | undefined;
 
-export function sessionScopeCapabilities(): SessionScopeCapabilities {
-  if (cachedCapabilities && Date.now() - cachedCapabilities.at < CAPABILITY_CACHE_MS) return cachedCapabilities.value;
-  const value = probeSessionScopeCapabilities();
-  cachedCapabilities = { value, at: Date.now() };
+export function sessionScopeCapabilities(
+  probe: () => SessionScopeCapabilities = probeSessionScopeCapabilities,
+  now: () => number = Date.now,
+): SessionScopeCapabilities {
+  if (cachedCapabilities) {
+    const elapsed = now() - cachedCapabilities.at;
+    if (elapsed >= 0 && elapsed < CAPABILITY_CACHE_MS) {
+      return cachedCapabilities.value;
+    }
+  }
+  const value = probe();
+  cachedCapabilities = { value, at: now() };
   return value;
 }
 
@@ -312,6 +388,12 @@ function sessionScopeUnitStem(sessionId: string): string {
  *  not stop (see {@link releaseSessionScopeForSpawn}). Worker pid + spawn
  *  generation keep it unique across worker restarts of the same session. */
 export function sessionScopeFallbackUnitName(sessionId: string, workerPid: number, generation: number): string {
+  if (!Number.isSafeInteger(workerPid) || workerPid < 0) {
+    throw new RangeError(`invalid workerPid for session scope fallback unit: ${workerPid}`);
+  }
+  if (!Number.isSafeInteger(generation) || generation < 0) {
+    throw new RangeError(`invalid generation for session scope fallback unit: ${generation}`);
+  }
   return `${sessionScopeUnitStem(sessionId)}-p${workerPid}g${generation}.scope`;
 }
 
@@ -353,10 +435,10 @@ export function isZombieProcess(
   pid: number,
   read: (path: string) => string = path => readFileSync(path, 'utf8'),
 ): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
-    const stat = read(`/proc/${pid}/stat`);
-    const close = stat.lastIndexOf(')');
-    const state = close >= 0 ? stat.slice(close + 2, close + 3) : '';
+    const fields = parseProcStatTail(read(`/proc/${pid}/stat`));
+    const state = fields?.[0];
     return state === 'Z' || state === 'X';
   } catch {
     return false;
@@ -375,13 +457,17 @@ const SCOPE_RUN_ARGS = ['systemd-run', '--user', '--scope', '--quiet', '--collec
 /** The unit a botmux scope supervisor (wrapCommandInSessionScope) was started
  *  for, read from its /proc cmdline; undefined for any other process. */
 function scopeSupervisorUnit(pid: string | number, read: (path: string) => string): string | undefined {
+  const pidStr = typeof pid === 'number'
+    ? (Number.isSafeInteger(pid) && pid > 0 ? String(pid) : '')
+    : pid;
+  if (!POSITIVE_PID_RE.test(pidStr)) return undefined;
   try {
-    const argv = read(`/proc/${pid}/cmdline`).split('\0');
+    const argv = read(`/proc/${pidStr}/cmdline`).split('\0');
     if (argv[0] !== '/bin/sh' || argv[1] !== '-c'
       || argv[2] !== SCOPE_PARENT_SCRIPT || argv[3] !== SCOPE_PARENT_NAME) return undefined;
     // Panes launched before the namespace check run systemd-run directly.
     const checked = argv[4] === '/bin/sh' && argv[5] === '-c' && argv[6] === SCOPE_PIDNS_SCRIPT
-      && argv[7] === SCOPE_PIDNS_NAME && /^pid:\[\d+\]$/.test(argv[8] ?? '');
+      && argv[7] === SCOPE_PIDNS_NAME && PID_NAMESPACE_RE.test(argv[8] ?? '');
     const run = checked ? 9 : 4;
     if (SCOPE_RUN_ARGS.some((arg, i) => argv[run + i] !== arg)) return undefined;
     return /^--unit=(botmux-session-[a-z0-9_.-]+\.scope)$/.exec(argv[run + SCOPE_RUN_ARGS.length] ?? '')?.[1];
@@ -400,6 +486,7 @@ export function sessionScopePayloadPid(panePid: number, options: {
   readProcEntries?: () => string[];
 } = {}): number {
   if ((options.platform ?? process.platform) !== 'linux') return panePid;
+  if (!Number.isSafeInteger(panePid) || panePid <= 1) return panePid;
   const read = options.readFile ?? (path => readFileSync(path, 'utf8'));
   if (!scopeSupervisorUnit(panePid, read)) return panePid;
   try {
@@ -444,6 +531,28 @@ export function wrapCommandInSessionScope(
       capabilities: { cleanupSupported: false, memoryControllerSupported: false, reason: scopesOffReason(namespace) },
     };
   }
+  if (!PID_NAMESPACE_RE.test(namespace.namespace)) {
+    return {
+      bin,
+      args: [...args],
+      capabilities: {
+        cleanupSupported: false,
+        memoryControllerSupported: false,
+        reason: `user systemd scopes are off: invalid PID namespace identifier (${namespace.namespace})`,
+      },
+    };
+  }
+  if (!isBotmuxSessionScopeUnit(unitName) || !isSessionScopeUnitFor(sessionId, unitName)) {
+    return {
+      bin,
+      args: [...args],
+      capabilities: {
+        cleanupSupported: false,
+        memoryControllerSupported: false,
+        reason: `refused invalid session scope unit for session ${sessionId}: ${unitName}`,
+      },
+    };
+  }
   const scopeArgs = [
     '--user',
     '--scope',
@@ -452,12 +561,19 @@ export function wrapCommandInSessionScope(
     `--unit=${unitName}`,
     '--property=KillMode=control-group',
   ];
-  if (capabilities.memoryControllerSupported && workerConfig?.sessionMemoryMaxBytes !== undefined) {
-    scopeArgs.push(`--property=MemoryMax=${workerConfig.sessionMemoryMaxBytes}`);
+  const memoryMaxBytes = workerConfig?.sessionMemoryMaxBytes;
+  if (
+    capabilities.memoryControllerSupported
+    && typeof memoryMaxBytes === 'number'
+    && Number.isSafeInteger(memoryMaxBytes)
+    && memoryMaxBytes > 0
+  ) {
+    scopeArgs.push(`--property=MemoryMax=${memoryMaxBytes}`);
   }
   scopeArgs.push('--', bin, ...args);
-  const envArgs = systemdEnv
-    ? Object.entries(systemdEnv).map(([key, value]) => `${key}=${value}`)
+  const safeSystemdEnv = filterAllowedSystemdBusEnv(systemdEnv);
+  const envArgs = safeSystemdEnv
+    ? Object.entries(safeSystemdEnv).map(([key, value]) => `${key}=${value}`)
     : [];
   return {
     // Put the bus address on the pane argv boundary. Persistent backends do not
@@ -494,15 +610,18 @@ export const SCOPE_FOREIGN_PROCESS_LEAD_MS = 5 * 60_000;
 
 /** Unit of `starttime` in /proc/<pid>/stat (USER_HZ) on every Linux ABI botmux runs on. */
 const PROC_STAT_TICKS_PER_SECOND = 100;
+const MAX_SAFE_START_TICKS = Math.floor(Number.MAX_SAFE_INTEGER / (1000 / PROC_STAT_TICKS_PER_SECOND));
 
 /** PIDs in a unit's cgroup, numbered in this namespace: cgroup v2, the hybrid
  *  unified mount, or the v1 `name=systemd` tree. */
 function scopeCgroupPids(controlGroup: string, readFile: (path: string) => string): string[] | undefined {
+  const safeControlGroup = sanitizeControlGroupPath(controlGroup);
+  if (!safeControlGroup) return undefined;
   for (const root of ['/sys/fs/cgroup', '/sys/fs/cgroup/unified', '/sys/fs/cgroup/systemd']) {
     let procs: string;
-    try { procs = readFile(`${root}${controlGroup}/cgroup.procs`); } catch { continue; }
+    try { procs = readFile(`${root}${safeControlGroup}/cgroup.procs`); } catch { continue; }
     // A process outside this PID namespace reads back as 0 (v2) or not at all (v1).
-    return procs.split(/\s+/).filter(pid => /^[1-9]\d*$/.test(pid));
+    return procs.split(/\s+/).filter(pid => POSITIVE_PID_RE.test(pid));
   }
   return undefined;
 }
@@ -518,9 +637,9 @@ function listProcesses(pids: readonly string[], readFile: (path: string) => stri
 
 /** /proc/<pid>/stat fields from the third (state) on. */
 function processStatFields(pid: string, readFile: (path: string) => string): string[] | undefined {
+  if (!POSITIVE_PID_RE.test(pid)) return undefined;
   try {
-    const stat = readFile(`/proc/${pid}/stat`);
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return parseProcStatTail(readFile(`/proc/${pid}/stat`));
   } catch {
     return undefined;
   }
@@ -536,9 +655,9 @@ function processStatFields(pid: string, readFile: (path: string) => string): str
  * input protection.
  */
 function processStatFieldsForParent(pid: string, readFile: (path: string) => string): string[] | undefined {
+  if (!POSITIVE_PID_RE.test(pid)) return undefined;
   try {
-    const stat = readFile(`/proc/${pid}/stat`);
-    return stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    return parseProcStatTail(readFile(`/proc/${pid}/stat`));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     throw error;
@@ -549,8 +668,12 @@ function processStatFieldsForParent(pid: string, readFile: (path: string) => str
  *  that origin; they part only across a suspend, and then a process looks
  *  younger than it is, never older. */
 function processStartMs(stat: readonly string[]): number | undefined {
-  const ticks = Number(stat[19]);
-  return Number.isSafeInteger(ticks) && ticks >= 0 ? ticks * 1000 / PROC_STAT_TICKS_PER_SECOND : undefined;
+  const raw = stat[19];
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return undefined;
+  const ticks = Number(raw);
+  return Number.isSafeInteger(ticks) && ticks >= 0 && ticks <= MAX_SAFE_START_TICKS
+    ? ticks * (1000 / PROC_STAT_TICKS_PER_SECOND)
+    : undefined;
 }
 
 /** Processes in `unit` that started more than SCOPE_FOREIGN_PROCESS_LEAD_MS
@@ -562,6 +685,7 @@ function foreignScopeProcesses(
   shown: { activeEnterTimestampMonotonic: string; controlGroup: string },
   readFile: (path: string) => string,
 ): string[] {
+  if (!/^\d+$/.test(shown.activeEnterTimestampMonotonic)) return [];
   const scopeStartedUs = Number(shown.activeEnterTimestampMonotonic);
   if (!shown.controlGroup || !Number.isSafeInteger(scopeStartedUs) || scopeStartedUs <= 0) return [];
   const cutoffMs = scopeStartedUs / 1000 - SCOPE_FOREIGN_PROCESS_LEAD_MS;
@@ -569,7 +693,7 @@ function foreignScopeProcesses(
     const stat = processStatFields(pid, readFile);
     if (!stat) return false;
     const startedMs = processStartMs(stat);
-    return startedMs !== undefined && startedMs < cutoffMs && scopeSupervisorUnit(stat[1], readFile) !== unit;
+    return startedMs !== undefined && startedMs < cutoffMs && scopeSupervisorUnit(stat[1] ?? '', readFile) !== unit;
   });
 }
 
@@ -579,17 +703,30 @@ type ScopeStop = { outcome: 'stopped' | 'failed' | 'absent' } | { outcome: 'refu
 /** `systemctl stop`, unless the scope holds processes botmux cannot have
  *  launched in it: then scope and processes are left alone. */
 function stopScope(unit: string, run: RunSync, readFile: (path: string) => string): ScopeStop {
+  if (!isBotmuxSessionScopeUnit(unit)) {
+    return {
+      outcome: 'refused',
+      message: `refused to stop invalid session scope unit: ${unit}`,
+    };
+  }
   const shown = run('systemctl', [
     '--user', 'show', unit,
     '--property=LoadState', '--property=ActiveEnterTimestampMonotonic', '--property=ControlGroup',
   ]);
-  const property = (name: string): string => (shown.status === 0
+  const property = (name: string): string => (!shown.error && shown.status === 0
     ? new RegExp(`^${name}=(.*)$`, 'm').exec(shown.stdout ?? '')?.[1].trim() ?? ''
     : '');
   if (property('LoadState') === 'not-found') return { outcome: 'absent' };
+  const controlGroup = property('ControlGroup');
+  if (controlGroup && !sanitizeControlGroupPath(controlGroup)) {
+    return {
+      outcome: 'refused',
+      message: `left ${unit} running: systemd reported an invalid ControlGroup path (${controlGroup})`,
+    };
+  }
   const foreign = foreignScopeProcesses(unit, {
     activeEnterTimestampMonotonic: property('ActiveEnterTimestampMonotonic'),
-    controlGroup: property('ControlGroup'),
+    controlGroup,
   }, readFile);
   if (foreign.length > 0) {
     return {
@@ -599,7 +736,8 @@ function stopScope(unit: string, run: RunSync, readFile: (path: string) => strin
         + `(${listProcesses(foreign, readFile)})`,
     };
   }
-  return { outcome: run('systemctl', ['--user', 'stop', unit]).status === 0 ? 'stopped' : 'failed' };
+  const stopped = run('systemctl', ['--user', 'stop', unit]);
+  return { outcome: !stopped.error && stopped.status === 0 ? 'stopped' : 'failed' };
 }
 
 export interface SessionScopeStopOptions {
@@ -626,6 +764,13 @@ export function stopSessionScope(
 ): boolean {
   if (!scopesReachable(options)) return false;
   const { run, readFile, warn } = scopeOps(options);
+  if (
+    options.unitName !== undefined
+    && (!isBotmuxSessionScopeUnit(options.unitName) || !isSessionScopeUnitFor(sessionId, options.unitName))
+  ) {
+    warn(`refused to stop scope unit not owned by session ${sessionId}: ${options.unitName}`);
+    return false;
+  }
   const stop = stopScope(options.unitName ?? sessionScopeUnitName(sessionId), run, readFile);
   if (stop.outcome === 'refused') warn(stop.message);
   return stop.outcome === 'stopped';
@@ -656,9 +801,13 @@ function scopeOps(options: Partial<ScopeOps>): ScopeOps {
   };
 }
 
+function isFreeActiveState(state: string | undefined): boolean {
+  return state === undefined || state === '' || state === 'inactive';
+}
+
 function scopeActiveState(unit: string, run: RunSync): string | undefined {
   const shown = run('systemctl', ['--user', 'show', unit, '--property=ActiveState', '--value']);
-  return shown.status === 0 ? shown.stdout.trim() : undefined;
+  return !shown.error && shown.status === 0 ? (shown.stdout ?? '').trim() : undefined;
 }
 
 /** A unit name systemd-run can create again: never loaded, or stopped. A
@@ -667,15 +816,16 @@ function scopeActiveState(unit: string, run: RunSync): string | undefined {
 function scopeNameFree(unit: string, run: RunSync): boolean {
   const state = scopeActiveState(unit, run);
   if (state === 'failed') {
-    run('systemctl', ['--user', 'reset-failed', unit]);
-    return scopeActiveState(unit, run) !== 'failed';
+    const reset = run('systemctl', ['--user', 'reset-failed', unit]);
+    if (reset.error || reset.status !== 0) return false;
+    return isFreeActiveState(scopeActiveState(unit, run));
   }
-  return state === undefined || state === '' || state === 'inactive';
+  return isFreeActiveState(state);
 }
 
 function describeScopeProcesses(unit: string, run: RunSync, readFile: (path: string) => string): string {
   const shown = run('systemctl', ['--user', 'show', unit, '--property=ControlGroup', '--value']);
-  const controlGroup = shown.status === 0 ? shown.stdout.trim() : '';
+  const controlGroup = !shown.error && shown.status === 0 ? (shown.stdout ?? '').trim() : '';
   const pids = controlGroup ? scopeCgroupPids(controlGroup, readFile) : undefined;
   if (!pids) return 'processes unknown';
   return pids.length === 0 ? 'no processes left' : listProcesses(pids, readFile);
@@ -687,9 +837,18 @@ function listSessionScopeFallbacks(sessionId: string, run: RunSync): string[] {
     '--user', 'list-units', '--all', '--plain', '--no-legend', '--full',
     `${sessionScopeUnitStem(sessionId)}-p*.scope`,
   ]);
-  if (listed.status !== 0) return [];
-  return listed.stdout.split('\n').map(line => line.trim().split(/\s+/)[0] ?? '')
-    .filter(unit => unit !== sessionScopeUnitName(sessionId) && isSessionScopeUnitFor(sessionId, unit));
+  if (listed.error || listed.status !== 0) return [];
+  const seen = new Set<string>();
+  const units: string[] = [];
+  for (const line of (listed.stdout ?? '').split('\n')) {
+    const unit = line.trim().split(/\s+/)[0] ?? '';
+    if (!unit || seen.has(unit)) continue;
+    if (unit !== sessionScopeUnitName(sessionId) && isSessionScopeUnitFor(sessionId, unit)) {
+      seen.add(unit);
+      units.push(unit);
+    }
+  }
+  return units;
 }
 
 /** Stop a scope; one that will not stop (payload ignoring SIGTERM) gets a
@@ -747,26 +906,39 @@ export function releaseSessionScopeForSpawn(
   if (!scopesReachable(options)) return { unitName };
   const ops = scopeOps(options);
   const { run, readFile, sleep, now } = ops;
-  const deadline = now() + (options.budgetMs ?? SESSION_SCOPE_RELEASE_BUDGET_MS);
+  const rawBudgetMs = options.budgetMs;
+  const effectiveBudgetMs = typeof rawBudgetMs === 'number' && Number.isFinite(rawBudgetMs)
+    ? Math.max(0, rawBudgetMs)
+    : SESSION_SCOPE_RELEASE_BUDGET_MS;
+  const startNow = now();
+  const deadline = startNow + effectiveBudgetMs;
   const fallbackUnitName = sessionScopeFallbackUnitName(sessionId, options.workerPid ?? process.pid, generation);
   const fallback = (why: string): SessionScopeRelease => ({
     unitName: fallbackUnitName,
     blocked: `${unitName} ${why} (${describeScopeProcesses(unitName, run, readFile)})`,
   });
+  const budgetExhausted = (): boolean => {
+    const currentNow = now();
+    return !Number.isFinite(currentNow) || currentNow < startNow || currentNow >= deadline;
+  };
   // Fallback scopes of an earlier worker of this session (its own
   // deterministic name was blocked) hold descendants too.
   for (const unit of listSessionScopeFallbacks(sessionId, run)) {
-    if (now() >= deadline) break;
+    if (budgetExhausted()) break;
     retireScope(unit, ops);
   }
-  if (now() >= deadline) return fallback('was not checked: scope cleanup ran out of time');
+  if (budgetExhausted()) return fallback('was not checked: scope cleanup ran out of time');
   const stop = stopScope(unitName, run, readFile);
   if (stop.outcome === 'refused') return { unitName: fallbackUnitName, blocked: stop.message };
   if (stop.outcome === 'absent' || scopeNameFree(unitName, run)) return { unitName };
   run('systemctl', ['--user', 'kill', '--signal=SIGKILL', unitName]);
-  while (now() < deadline) {
+  const maxIterations = Math.ceil(effectiveBudgetMs / 50) + 1;
+  for (let iteration = 0; iteration < maxIterations; iteration++) {
+    const currentNow = now();
+    if (!Number.isFinite(currentNow) || currentNow < startNow || currentNow >= deadline) break;
     if (scopeNameFree(unitName, run)) return { unitName };
-    sleep(50);
+    const remainingMs = deadline - currentNow;
+    sleep(Math.min(50, Math.max(1, remainingMs)));
   }
   return fallback(`is still ${scopeActiveState(unitName, run) || 'loaded'} after stop and SIGKILL`);
 }

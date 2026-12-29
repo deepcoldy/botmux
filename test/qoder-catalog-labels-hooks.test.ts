@@ -4,12 +4,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
-import { createDispatchModelDetector } from '../src/cli/dispatch-model-probe.js';
+import { createDispatchModelProbe } from '../src/cli/dispatch-model-probe.js';
 import { resolveDispatchLaunchSpec } from '../src/core/dispatch-launch-spec.js';
 import { isConversationTranscriptKind } from '../src/core/quota-fallback-chain-switch.js';
 import { catalogModelLabels } from '../src/dashboard/web/bot-defaults.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
-import { buildDefaultModelPickerCard, buildSessionModelPickerCard, disambiguateCardModelLabels, sanitizeCardModelLabel, truncateUtf8Bytes, fitModelPickerCardToBudget, MAX_CARD_MODEL_LABEL_CHARS, MAX_CARD_MODEL_LABEL_BYTES } from '../src/im/lark/session-model-picker.js';
+import { buildDefaultModelPickerCard, buildSessionModelPickerCard, disambiguateCardModelLabels, sanitizeCardModelLabel, truncateUtf8Bytes, fitModelPickerCardToBudget, MAX_CARD_MODEL_LABEL_CHARS } from '../src/im/lark/session-model-picker.js';
 import { turnReplyCardRequestBytes, TURN_REPLY_CARD_MAX_BYTES } from '../src/im/lark/turn-reply-card-size.js';
 import { getConfigCardData } from '../src/services/bot-config-store.js';
 import { buildModelChoicesResponse, createModelCatalog } from '../src/services/model-catalog.js';
@@ -163,7 +163,7 @@ printf "MODEL\\nSonus\\nGLM-5.4\\n"
     ]);
   });
 
-  it('rejects Qoder static fallback in resolveDispatchLaunchSpec and createDispatchModelDetector', async () => {
+  it('rejects Qoder static fallback in resolveDispatchLaunchSpec and createDispatchModelProbe', async () => {
     const dir = makeTempDir('botmux-qoder-dispatch-');
     const cfgDir = join(dir, 'qoder-cfg');
     mkdirSync(cfgDir, { recursive: true });
@@ -179,14 +179,14 @@ printf "MODEL\\nSonus\\nGLM-5.4\\n"
     });
     expect(directRes.ok).toBe(false);
 
-    // Dispatch detector also fails closed via cached model catalog.
-    const detector = createDispatchModelDetector({
+    // Dispatch probe also fails closed via cached model catalog.
+    const probe = createDispatchModelProbe({
       target: { larkAppId: 'cli_qoder_dispatch_offline', cliId: 'qodercli', env: { QODER_CONFIG_DIR: cfgDir } } as any,
       callerEnv: { PATH: process.env.PATH },
       adapter,
       catalog: createModelCatalog(),
     });
-    await expect(detector()).resolves.toBeNull();
+    await expect(probe()).resolves.toEqual({ status: 'static_fallback' });
   });
 });
 
@@ -468,7 +468,6 @@ describe('飞书模型卡标签 R2 硬化：重名消歧与超长/控制字符�
     // 码点不超 64 但 UTF-8 字节超 192（多字节放大）同样拒绝。
     expect(sanitizeCardModelLabel('😀'.repeat(48))).toBe('😀'.repeat(48)); // 192 bytes / 48 码点
     expect(sanitizeCardModelLabel('😀'.repeat(49))).toBeNull(); // 196 bytes
-    expect(MAX_CARD_MODEL_LABEL_BYTES).toBe(192);
     expect(truncateUtf8Bytes('abcdefgh', 6)).toBe('abc…'); // 截断到 3 ASCII + 省略号(3B) = 6B
     expect(Buffer.byteLength(truncateUtf8Bytes('abcdef', 4), 'utf8')).toBeLessThanOrEqual(4);
     expect(Buffer.byteLength(truncateUtf8Bytes('😀😀😀', 8), 'utf8')).toBeLessThanOrEqual(8);

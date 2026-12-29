@@ -472,6 +472,8 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `ownerOpenId` | 显式指定主管理员 `ou_xxx`。只有它仍在 `allowedUsers` 里时才算数；不填时取 `allowedUsers` 里第一个人 |
 | `ownerUnionId` | 用 `on_xxx` 显式指定主管理员，可在同一人的多个 bot 间复制。这个 `on_xxx` 必须同时写在 `allowedUsers` 里并解析成功才算数；与 `ownerOpenId` 同时填写时两者必须是同一个人，否则视为未指定主管理员 |
 | `allowedChatGroups` | 可对话的群（`oc_xxx`）。群里任何人都能和 bot 对话，管理操作仍只认 `allowedUsers` |
+| `groupChatPolicy` | 单个接收 Bot 的普通群/话题群默认策略：`{ "humans"?: "open" \| "restricted", "bots"?: "open" \| "restricted", "botRounds"?: { "mode": "unlimited" \| "confirm" \| "pause", "maxRounds"?: 1..1000 } }`。仅开放普通对话，不影响私聊和会话群，不扩张管理权限，防失控 `botLoopBreaker` 仍独立生效。配了自由对话时至少要有一个管理员。点过「继续 (+N)」后仅当 `maxRounds` 不变时延续该窗口；调高 `maxRounds` 立即按新上限放宽，调低 `maxRounds` 或切到 `pause` 立即按新上限收紧（不抹已完成轮数、不自动批准待确认消息） |
+| `chatGroupChatPolicies` | 按群覆盖的策略映射：`{ "oc_xxx": { "humans"?, "bots"?, "botRounds"? } }`。优先于 `groupChatPolicy`，支持按项继承或反向覆盖（如从 `open` 改回 `restricted`），清除对应键即恢复继承 |
 | `p2pOpen` | `true` 时飞书应用可用范围内的任何人都能私聊 bot（只能对话）。群聊不受影响 |
 | `oncallChats` | oncall 绑定：`[{ "chatId": "oc_xxx", "workingDir": "~/projects/foo" }]`。见 [oncall](/oncall) |
 | `defaultOncall` | 新群里第一个新话题自动绑定 oncall：`{ "enabled": true, "workingDir": "~/foo", "since": <毫秒时间戳> }`。`since` 之前就有的老群不受影响 |
@@ -482,6 +484,7 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `restrictGrantCommands` | `true` 时，只靠单人授权放进来的人不能用任何斜杠命令，只能普通对话 |
 | `canTalkDaemonCommands` | 把列出的 botmux 命令（如 `/status`）放开给「能对话」的人用，默认这些命令只有管理员能用。见[斜杠命令](/slash-commands) |
 | `autoGrantRequestCards` | 默认开启：没权限的人 @ bot 时，自动给管理员发授权申请卡。设 `false` 改为静默忽略 |
+| `p2pDeniedReply` | 默认不回。没有对话权限的人私聊 bot 时回的一句话（最多 500 字符），比如告诉对方去哪个群 @ 它。只回话不放行，同一个人 24 小时最多一次；见[权限与授权](/permissions) |
 | `grantRequestToOwnerDm` | 默认关闭。设 `true` 后，会话里没有能点申请卡的管理员时（比如管理员不在群里，或私聊被挡），申请卡改发到主管理员私聊 |
 | `trustSameOwnerBots` | 默认开启：本机上管理员相同的其它 bot 可以执行管理命令，它 @ 本 bot 时点名的人自动获得本群对话授权。设 `false` 后同机 bot 只能对话 |
 | `grantDelegateBots` | 额外信任的外部 bot 名单（`ou_` 或 `cli_`）。名单里的 bot @ 本 bot 时，同一条消息里被点名的人自动获得本群对话授权（只能对话）。默认为空 |
@@ -589,7 +592,7 @@ MCP 进程启动时，如果能力已关闭或未 provision、插件不在 `allo
 - 可选 `capabilities` 按能力逐项开关：`lark-user`（飞书用户身份，`lark-cli --as user`）、`bytecloud`（ByteCloud：bytedcli、codebase、git push、bitscli / bits-cli，同一个开关）、`meego`（仅 `bytedcli meego`，独立的 `meegle` 命令不受管）。写了不认识的值会直接报错。不写时由 `tools` 推导（`lark-cli` → `lark-user`，`bytedcli` → `bytecloud` + `meego`）。`bytecloud` / `meego` 没开时对应命令保持原生：直接用这台机器自己的登录态，botmux 不做任何干预。`lark-user` 没开时要分两种：只写 `tools` 的旧配置（不写 `capabilities`）行为与上游一致，`lark-cli --as user` 仍用当轮触发人自己的授权；只有**显式写了 `capabilities` 且不含 `lark-user`** 时，`lark-cli --as user` 才原生执行——用这台机器自己的 lark-cli 配置和登录，botmux 不注入凭据、不发授权请求（`botmux auth request` 对 lark-cli 返回 `lark_user_auth_disabled`）。
 - 没授权过的人调用时，命令会被拒绝，拒绝信息里附带授权链接。AI 也会自己用 `botmux auth request` 把链接发给这个人（见 [Agent 自助发起授权](/cli-commands#agent-auth-request)），或者让他在话题里发 `/login`。授权完成后重试即可。
 - 绝不会退回到 Bot 或其他人的身份代跑，也没有「退回机器登录态」的选项。旧配置里的 `fallback` 字段会被忽略。`bytedcli` 没有 Bot 身份，没授权就是失败。
-- 可选字段：`credentialSource`（`auto` 默认 / `platform` 只用[中心化平台](/platform) / `local` 只用本机扫码）、`delegateOnMention`（默认 `true`，见 [@ 交接带上发起人身份](/permissions#delegate-on-mention)）、`allowSpeakerSwitch`（默认 `false`：设为 `true` 后，多人话题里才能在某一条命令前加 `BOTMUX_AS=<open_id>` 用本轮另一位发言人的身份执行；默认关闭时 `BOTMUX_AS` 一律被拒）、`gitHost`（让该代码平台的 git 推送也按当轮身份鉴权）。
+- 可选字段：`credentialSource`（`auto` 默认 / `platform` 只用[中心化平台](/platform) / `local` 只用本机扫码）、`delegateOnMention`（默认 `true`，见 [@ 交接带上发起人身份](/permissions#delegate-on-mention)）、`allowSpeakerSwitch`（默认 `false`：设为 `true` 后，多人话题里才能在某一条命令前加 `BOTMUX_AS=<open_id>` 用本轮另一位发言人的身份执行；默认关闭时 `BOTMUX_AS` 一律被拒）、`allowTalkPrincipal`（默认 `false`：后台任务、唤醒等没有发送人的调用，沿用会话里上一位发起人的身份；默认只认能操作机器人的人。设为 `true` 后，只有对话权限的人也可以；其中靠群授权、oncall 或单群授权获得对话权限的，每次使用都会现查是否仍在该群，已退群或查不到就拒绝。托管接入的机器人本来就允许，不需要设）、`gitHost`（让该代码平台的 git 推送也按当轮身份鉴权）。
 - 共享 Linux 开发机可设置 `triggerUserAuth.gitCommitIdentity: true`。会话 PATH 中的 Git 包装器会在每次执行 `commit`、`commit-tree`、`merge`、`cherry-pick`、`revert`、`rebase`、`am` 和 `pull` 时核验本轮触发人，用其邮箱作为默认作者与提交者。核验失败会拒绝这些操作（包括快进 pull）。Git 保留重放提交的原作者，显式指定身份仍按 Git 规则生效；受管路径上会清理环境中的 `GIT_AUTHOR_*` / `GIT_COMMITTER_*` 身份变量，shell 配置里的导出不能覆盖已核验的触发人。绝对路径与 Git 别名不在覆盖范围内。受管命令暂不支持 `BOTMUX_AS`，会拒绝执行；oncall 禁网或 slirp 隔离 daemon loopback 时，该组合会在会话启动时被拒绝。此项默认关闭，启动会话时生效，也可在 Dashboard 该 Bot 设置的「安全」区开关。
 
 #### 升级注意：旧格式授权要重新 `/login` {#legacy-user-token}
@@ -660,7 +663,7 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{contextSharing}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterSession` | 关 | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 |
-| `replyFooterContextSharing` | 开 | 回复页脚和实时状态卡显示本机器人在本群的上下文共享状态；私聊不显示 |
+| `replyFooterContextSharing` | 开 | 回复页脚和实时状态卡显示本机器人在本群的漏读提示与历史查阅状态；仅 `/context-sharing` 为 on/strict 时渲染，off 自动隐藏；私聊不显示。该键只控制展示 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
 | `replyFooterCompact` | 关 | 精简页脚：缩短品牌、耗时和推理强度（medium → med、minimal → min），等待时间改用 ⏳ 符号，会话名或短会话 ID（开启 `replyFooterSession` 时）排在最前，保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
 | `showReplyTiming` | 关 | 等待和执行耗时；缺少可靠计时时不显示 |

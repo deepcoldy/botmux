@@ -1,3 +1,4 @@
+import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
@@ -9,6 +10,12 @@ import {
 import { parseAgentAliases, type AgentAlias } from './core/agent-template-selector.js';
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
+import {
+  normalizeChatGroupChatPolicyMap,
+  normalizeGroupChatPolicyConfig,
+  type GroupChatPolicyConfig,
+  type GroupChatPolicyOverride,
+} from './core/group-chat-policy.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
 import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
@@ -46,6 +53,12 @@ import {
   normalizeScratchStorage,
   type SandboxMode,
 } from './adapters/cli/sandbox-mode.js';
+import {
+  normalizeReadOnlyExtensions,
+  normalizeReadOnlyToolOptions,
+  type ReadOnlyExtensionConfig,
+  type ReadOnlyToolOptions,
+} from './core/read-only-tool-options.js';
 import type { BackendType, HerdrBackendConfig } from './adapters/backend/types.js';
 import { normalizeHerdrBackendConfig, normalizeHerdrIdlePollMaxMs, MIN_HERDR_IDLE_POLL_MAX_MS, MAX_HERDR_IDLE_POLL_MAX_MS, DEFAULT_HERDR_IDLE_POLL_MAX_MS } from './adapters/backend/types.js';
 import { normalizeMojoConfig, type MojoConfig } from './adapters/backend/mojo-types.js';
@@ -2112,6 +2125,9 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   sessionKeyProof?: boolean;
   /**
    * Local file sandbox selection.
+   *   "readonly" — non-owner turns use managed read-only tools, deterministic
+   *     host credential masks and CLI write denial without a bwrap/Seatbelt
+   *     wrapper. Owner turns use a separate unrestricted session lane.
    *   true/"oncall" — per-session deny-by-default three-tier whitelist
    *     (Linux bwrap + macOS Seatbelt, identical semantics; see
    *     adapters/cli/fs-policy.ts): the agent can read/write the project + its
@@ -2127,7 +2143,14 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * (testing/global); unset/0/false means no force and never turns this off
    * (see resolveSandboxMode).
    */
-  sandbox?: boolean | 'oncall' | 'scratch' | 'off';
+  sandbox?: boolean | 'readonly' | 'oncall' | 'scratch' | 'off';
+  /** Six flat read-only tool categories. Missing/partial objects default each
+   * category to true; explicit false values are preserved. Kept when the mode
+   * changes so returning to readonly does not erase the administrator's choices. */
+  readOnlyTools?: ReadOnlyToolOptions;
+  /** Optional administrator-reviewed host CLI read extensions. Not editable by
+   * chat users or exposed as a general-purpose shell. */
+  readOnlyExtensions?: ReadOnlyExtensionConfig[];
   /**
    * Scratch-mode upper storage (ignored by the other modes). "tmpfs" (default):
    * the upper lives in RAM and dies with the machine; "disk": it survives a
@@ -2402,6 +2425,10 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   chatMentionModes?: { [chatId: string]: GroupMentionMode };
   /** Per-chat override of `soloGroupMentionBypass`; explicit true/false wins over the bot default. */
   chatSoloGroupMentionBypass?: { [chatId: string]: boolean };
+  /** Per-bot default Feishu group free-talk (humans/bots) and bot-to-bot round governance. */
+  groupChatPolicy?: GroupChatPolicyConfig;
+  /** Per-chat override of `groupChatPolicy` (`chat_id` → override); wins over bot default. */
+  chatGroupChatPolicies?: { [chatId: string]: GroupChatPolicyOverride };
   /**
    * Per-chat per-user grants: chat_id → 被授权的 open_id 列表。仅放行 canTalk，不给管理命令权。
    * 本字段及 globalGrants / quotaState / grantExpiryState / dispatchLaunchQuotaReceipts 是授权状态：
@@ -2525,6 +2552,12 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * 前提是 autoGrantRequestCards 未关闭。适合关掉 autoInviteOwnerOnGroupAdd、owner 不进群的用法。
    */
   grantRequestToOwnerDm?: boolean;
+  /**
+   * 没有对话权限的真人私聊本 bot 时回的一句话（比如告诉对方去哪个群 @）。未设 = 静默。
+   * 只回话，不放行、不起会话；同一个人 24 小时最多一次。黑名单仍静默；申请卡会转投
+   * owner 私聊时（grantRequestToOwnerDm 且未关 autoGrantRequestCards）以那条回执为准，不再回这句。
+   */
+  p2pDeniedReply?: string;
   /**
    * 信任同一 owner 的同机 Bot。默认开启（undefined = on），只有显式 false 才关。
    * 「同机 Bot」= 本机 bots.json 里登记的另一个 Bot，身份由飞书盖章的 union_id 精确对上；
@@ -2697,7 +2730,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
-  /** 页脚和状态卡显示本机器人在本群的上下文共享状态，默认开。 */
+  /** 页脚和状态卡显示本机器人在本群的漏读提示/历史查阅状态（仅 on/strict 渲染，off 隐藏），显示开关默认开。 */
   replyFooterContextSharing?: boolean;
   replyFooterVoice?: boolean;
 
@@ -3186,6 +3219,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   /** Keep regular-group substitute conversations scoped to the source topic. */
   substituteTopicSessions?: boolean;
   codexAppSubstituteSteer?: boolean;
+  codexAppMixedSubstituteSteer?: boolean;
   /**
    * 飞书文档评论监听（/watch-comment；/subscribe-lark-doc 也复用）新绑定的默认触发范围：
    *   • 'mention-only'（或 undefined）— 仅评论里 @bot 才触发（默认，防噪声）
@@ -4857,7 +4891,7 @@ function pathEntryExists(path: string): boolean {
 /** stat(file) said ENOENT/ENOTDIR: true only when the file entry is absent
  *  and its nearest existing ancestor is a real directory. Read faults on the way
  *  (EACCES, EIO, …) throw. */
-function defaultConfigProvenAbsent(file: string, statCode: string): boolean {
+export function defaultConfigProvenAbsent(file: string, statCode: string): boolean {
   if (statCode !== 'ENOENT' || pathEntryExists(file)) return false;
   // Walk up to the nearest entry that exists: the file is absent only if that
   // entry resolves to a real directory (a dangling link anywhere on the way —
@@ -4918,14 +4952,16 @@ function warnAndCollectCyclicQuotaFallbackIds(
  * durable array index; filtering first would make a later ready bot load a
  * different App whenever concurrent onboarding left an earlier slot pending.
  */
-export function loadBotConfigAtIndex(index: number): BotConfig {
+export function loadBotConfigAtIndex(index: number, onRaw?: (raw: Buffer) => void): BotConfig {
   if (!Number.isInteger(index) || index < 0) {
     throw new Error(`Invalid bot config index: ${index}`);
   }
   const filePath = resolveBotConfigPath();
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(filePath, 'utf-8'));
+    const raw = readFileSync(filePath);
+    onRaw?.(raw);
+    parsed = JSON.parse(raw.toString('utf-8'));
   } catch (err: any) {
     throw new Error(`Invalid JSON in bot config file (file: ${filePath}): ${err?.message ?? String(err)}`);
   }
@@ -5297,6 +5333,14 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     } catch (e) {
       throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
     }
+    let readOnlyTools: ReadOnlyToolOptions | undefined;
+    let readOnlyExtensions: ReadOnlyExtensionConfig[] | undefined;
+    try {
+      readOnlyTools = normalizeReadOnlyToolOptions(entry.readOnlyTools);
+      readOnlyExtensions = normalizeReadOnlyExtensions(entry.readOnlyExtensions);
+    } catch (e) {
+      throw new Error(`Bot config [${i}]: ${(e as Error).message}`);
+    }
     const scratchStorage = entry.scratchStorage !== undefined
       ? normalizeScratchStorage(entry.scratchStorage)
       : undefined;
@@ -5510,6 +5554,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       }
       if (Object.keys(out).length > 0) chatSoloGroupMentionBypass = out;
     }
+
+    const groupChatPolicy = normalizeGroupChatPolicyConfig(entry.groupChatPolicy);
+    const chatGroupChatPolicies = normalizeChatGroupChatPolicyMap(entry.chatGroupChatPolicies);
 
     // 授权状态五字段（chatGrants / globalGrants / quotaState / grantExpiryState /
     // dispatchLaunchQuotaReceipts）：daemon 用 SQLite 后端时启动即把它们并入授权库并从 bots.json
@@ -6028,8 +6075,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       larkUserOwnerFallback: typeof entry.larkUserOwnerFallback === 'boolean' ? entry.larkUserOwnerFallback : undefined,
       sessionKeyProof: entry.sessionKeyProof,
       // Wire representation stays backwards compatible: oncall = legacy `true`;
-      // only scratch is a string; off serializes as false.
-      sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' ? 'scratch' : false,
+      // readonly/scratch use their explicit strings; off serializes as false.
+      sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' || sandboxMode === 'readonly' ? sandboxMode : false,
+      readOnlyTools,
+      readOnlyExtensions,
       scratchStorage,
       scratchTmpfsSizeMb,
       scratchDenyPaths,
@@ -6123,6 +6172,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       chatReplyModes,
       chatMentionModes,
       chatSoloGroupMentionBypass,
+      groupChatPolicy,
+      chatGroupChatPolicies,
       chatGrants,
       globalGrants,
       // 只落显式 true（undefined = 关），与 restrictGrantCommands 同款，保持 bots.json 干净。
@@ -6150,6 +6201,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       autoGrantRequestCards: entry.autoGrantRequestCards === false ? false : undefined,
       // 默认关，只落显式 true。
       grantRequestToOwnerDm: entry.grantRequestToOwnerDm === true || undefined,
+      p2pDeniedReply: normalizeP2pDeniedReply(entry.p2pDeniedReply),
       // 默认开，只落显式 false。
       trustSameOwnerBots: entry.trustSameOwnerBots === false ? false : undefined,
       grantDelegateBots,
@@ -6420,6 +6472,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       substituteIntentPlugin: isValidPluginId(entry.substituteIntentPlugin) ? entry.substituteIntentPlugin : undefined,
       substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,
       codexAppSubstituteSteer: entry.codexAppSubstituteSteer === true,
+      codexAppMixedSubstituteSteer: entry.codexAppMixedSubstituteSteer === true,
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,

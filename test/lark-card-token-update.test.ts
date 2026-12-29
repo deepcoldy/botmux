@@ -58,6 +58,16 @@ describe('updateInteractiveCardByToken', () => {
       .toEqual({ action: 'faas.confirm', __bm_cb: 1 });
   });
 
+  it('uses a single transport attempt for the last update in a shared token budget', async () => {
+    await updateInteractiveCardByToken('app', 'c_last_update', {
+      schema: '2.0', body: { elements: [] },
+    }, { singleAttempt: true });
+
+    expect(mocks.gate).toHaveBeenCalledOnce();
+    expect(mocks.gate.mock.calls[0][3]).toEqual({ retryMaxAttempts: 0 });
+    expect(mocks.request).toHaveBeenCalledOnce();
+  });
+
   it('surfaces a nonzero Lark acknowledgement instead of reporting success', async () => {
     mocks.request.mockResolvedValueOnce({ code: 300040, msg: 'token usage exhausted' });
     await expect(updateInteractiveCardByToken('app', 'c_used', { schema: '2.0', body: { elements: [] } }))

@@ -47,10 +47,16 @@ import {
 } from './scheduler.js';
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
+import {
+  ResourceDownloadRefusedError,
+  cloneSanitizedAttachmentRefusals,
+  type LarkResourceRefusalReason,
+  type ResourceDownloadRefusal,
+} from '../im/lark/lark-errors.js';
 import { logger } from '../utils/logger.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
-import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
+import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
 import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
@@ -100,6 +106,7 @@ import {
 import type { PersistentBackendTarget } from '../adapters/backend/types.js';
 import { adoptTargetLabel, validateAdoptTargetState } from './session-discovery.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
+import { modelMentions, personalAnswerInstruction, personalSelfChat } from './personal-substitute-prompt.js';
 import { getBot, getAllBots, getOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir } from '../bot-registry.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { CliId } from '../adapters/cli/types.js';
@@ -446,7 +453,7 @@ async function resumeRestoredPendingRepoSetup(
   ensureSessionWhiteboard(ds);
   if (setup.rawInput) {
     rememberLastCliInput(ds, setup.rawInput, setup.rawInput, setup.turnId);
-    forkWorker(ds, '', { resume: false, turnId: setup.turnId });
+    await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: false, turnId: setup.turnId }));
   } else {
     const bot = getBot(ds.larkAppId);
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
@@ -476,6 +483,7 @@ async function resumeRestoredPendingRepoSetup(
         acceptedInput: ds.pendingAcceptedInput,
         codexAppApplicationContext: ds.pendingCodexAppApplicationContext,
         codexAppMessageContext: ds.pendingCodexAppMessageContext,
+        ...(ds.pendingAttachmentRefusals?.length ? { attachmentRefusals: ds.pendingAttachmentRefusals } : {}),
         // This recovery completes the original fresh pending-repo launch.
         // `hasHistory` may be true after daemon restore, but the paired
         // forkWorker call below is authoritatively resume:false.
@@ -490,7 +498,7 @@ async function resumeRestoredPendingRepoSetup(
         bot.botOpenId,
       ));
     }
-    forkWorker(ds, input, { resume: false, turnId: setup.turnId });
+    await retrySessionWorkerSpawn(ds, () => forkWorker(ds, input, { resume: false, turnId: setup.turnId }));
   }
   logger.info(`[${ds.session.sessionId.substring(0, 8)}] Resumed durable pending repo opening without selectable projects`);
 }
@@ -895,6 +903,14 @@ export function getProjectScanDirs(ds?: DaemonSession): string[] {
 
 // ─── Attachment download ─────────────────────────────────────────────────────
 
+export type { ResourceDownloadRefusal };
+
+export interface DownloadResourcesResult {
+  attachments: LarkAttachment[];
+  needLogin: boolean;
+  refusals?: ResourceDownloadRefusal[];
+}
+
 export async function downloadResources(
   larkAppId: string,
   messageId: string,
@@ -902,7 +918,7 @@ export async function downloadResources(
   senderOpenId?: string,
   assistantOwnerOpenId?: string,
   storage: 'host' | 'shared' = 'host',
-): Promise<{ attachments: LarkAttachment[]; needLogin: boolean }> {
+): Promise<DownloadResourcesResult> {
   if (resources.length === 0) return { attachments: [], needLogin: false };
 
   const attachments: LarkAttachment[] = [];
@@ -923,8 +939,11 @@ export async function downloadResources(
     return { attachments: [], needLogin: false };
   }
   let needLogin = false;
+  const refusals: ResourceDownloadRefusal[] = [];
+  let imgIndex = 0, fileIndex = 0, videoIndex = 0;
 
   for (const res of resources) {
+    const index = res.type === 'image' ? ++imgIndex : res.type === 'video' ? ++videoIndex : ++fileIndex;
     const savePath = join(dir, safeAttachmentFileName(res.name, res.key));
     try {
       const resMessageId = res.messageId ?? messageId;
@@ -935,7 +954,7 @@ export async function downloadResources(
         { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(),
           ...(process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' ? { realRootAnchor: config.session.dataDir } : {}),
           ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
-      const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key };
+      const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key, index };
       // Sniffing is best-effort: a successfully downloaded attachment must remain available.
       try {
         attachments.push(await normalizeImageAttachment(attachment));
@@ -949,19 +968,30 @@ export async function downloadResources(
       // A strict substitute root is a security boundary, not an optional
       // best-effort bucket: containment/symlink/provider failures must reach the
       // structured MCP error path instead of looking like "no attachments".
-      // Missing user authorization retains the existing needLogin DTO below.
-      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' && !(err instanceof UserTokenMissingError)) throw err;
+      // Missing user authorization and deterministic Feishu policy refusals
+      // (234009 external group / 234038 restricted mode) retain their
+      // structured DTO fields (`needLogin` / `refusals`) below so readable text
+      // and available sibling attachments stay intact.
+      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1'
+        && !(err instanceof UserTokenMissingError)
+        && !(err instanceof ResourceDownloadRefusedError)) {
+        throw err;
+      }
       // Only prompt /login when the token is genuinely missing or rejected
       // (UserTokenMissingError). A plain download failure — cross-tenant /
       // card-image / withdrawn resource that 4xx/5xx's even WITH a valid token
       // — must NOT be misreported as "missing User Token". (Previously this was
       // a substring match on the error message, which caught downloadWithUserToken's
       // own "User Token download failed" text and produced a false /login prompt.)
-      if (err instanceof UserTokenMissingError) needLogin = true;
+      if (err instanceof UserTokenMissingError) {
+        needLogin = true;
+      } else if (err instanceof ResourceDownloadRefusedError) {
+        refusals.push({ type: res.type, index, reason: err.reason, code: err.code });
+      }
     }
   }
 
-  return { attachments, needLogin };
+  return refusals.length > 0 ? { attachments, needLogin, refusals } : { attachments, needLogin };
 }
 
 // ─── Prompts ─────────────────────────────────────────────────────────────────
@@ -1137,8 +1167,10 @@ export function renderBufferedSenderBlock(
   return note ? `${tag}\n${note}` : tag;
 }
 
-function substituteInstruction(disclosure: NonNullable<SubstituteTrigger['disclosure']>): string {
-  return disclosure === 'none'
+function substituteInstruction(trigger: SubstituteTrigger): string {
+  const personal = personalAnswerInstruction(trigger.ownerPolicy);
+  if (personal) return personal;
+  return trigger.disclosure === 'none'
     ? 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target when appropriate.'
     : 'This turn was triggered by a configured substitute target mention. Answer on behalf of that target and clearly disclose that you are answering for them.';
 }
@@ -1185,12 +1217,12 @@ function renderLegacySubstituteTarget(trigger: SubstituteTrigger): string {
  * terminal CLIs; Codex App uses the two trust-separated renderers below. */
 function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = trigger.disclosure ?? 'prefix';
+  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_trigger>',
-    `  ${renderLegacySubstituteTarget(trigger)}`,
+    ...(personalSelfChat(trigger.ownerPolicy) ? [] : [`  ${renderLegacySubstituteTarget(trigger)}`]),
     `  <disclosure>${xmlEscape(disclosure)}</disclosure>`,
-    `  <instruction>${xmlEscape(substituteInstruction(disclosure))}</instruction>`,
+    `  <instruction>${xmlEscape(substituteInstruction(trigger))}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
     '</substitute_trigger>',
   ].join('\n');
@@ -1200,12 +1232,12 @@ function renderSubstituteTrigger(trigger?: SubstituteTrigger): string {
  * this block because Codex App promotes it to developer-role context. */
 function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
   if (!trigger) return '';
-  const disclosure = trigger.disclosure ?? 'prefix';
+  const disclosure = personalAnswerInstruction(trigger.ownerPolicy) ? 'none' : trigger.disclosure ?? 'prefix';
   return [
     '<substitute_policy>',
     `  <match>${trigger.personalSubstitute === true ? 'personal_global_trigger' : 'configured_target_mention'}</match>`,
     `  <disclosure>${disclosure}</disclosure>`,
-    `  <instruction>${substituteInstruction(disclosure)}</instruction>`,
+    `  <instruction>${substituteInstruction(trigger)}</instruction>`,
     ...(trigger.customPrompt ? [`  <custom_prompt>${xmlEscape(trigger.customPrompt)}</custom_prompt>`] : []),
     '</substitute_policy>',
   ].join('\n');
@@ -1215,7 +1247,7 @@ function renderSubstitutePolicy(trigger?: SubstituteTrigger): string {
  * saved Lark profile or the current event. Keep the two sources distinct so a
  * matching user_id cannot make conflicting observed IDs look canonical. */
 function renderSubstituteTarget(trigger?: SubstituteTrigger): string {
-  if (!trigger) return '';
+  if (!trigger || personalSelfChat(trigger.ownerPolicy)) return '';
   const observedMention = renderSubstituteIdentity('observed_mention', trigger.observedMention);
   return [
     '<substitute_target>',
@@ -1233,7 +1265,18 @@ export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: L
   let imgN = 0, fileN = 0, videoN = 0;
   const items = attachments.map(a => {
     const tag = a.type;
-    const n = a.type === 'image' ? ++imgN : a.type === 'video' ? ++videoN : ++fileN;
+    const explicitN = typeof a.index === 'number' && Number.isInteger(a.index) && a.index > 0 ? a.index : undefined;
+    let n: number;
+    if (a.type === 'image') {
+      n = explicitN ?? (imgN + 1);
+      imgN = Math.max(imgN, n);
+    } else if (a.type === 'video') {
+      n = explicitN ?? (videoN + 1);
+      videoN = Math.max(videoN, n);
+    } else {
+      n = explicitN ?? (fileN + 1);
+      fileN = Math.max(fileN, n);
+    }
     const mime = a.mimeType ? ` mime_type="${xmlEscape(a.mimeType)}"` : '';
     const sequenceHint = imageSequenceHint(a);
     const hint = sequenceHint ? ` hint="${xmlEscape(sequenceHint)}"` : '';
@@ -1246,6 +1289,66 @@ export function formatAttachmentsHint(attachments?: LarkAttachment[], locale?: L
     ? `\n  <video_hint>${xmlEscape(t(cliId === 'kimi' ? 'ai.attach.videoHintKimi' : 'ai.attach.videoHint', undefined, locale))}</video_hint>`
     : '';
   return `<attachments hint="${xmlEscape(t('ai.attach.hint', undefined, locale))}">\n${items.join('\n')}${videoHint}\n</attachments>`;
+}
+
+/** Deduplicated user-facing notice for deterministic Feishu download refusals. */
+export function formatAttachmentRefusalsNotice(
+  refusals?: readonly ResourceDownloadRefusal[],
+  locale?: Locale,
+): string {
+  if (!refusals || refusals.length === 0) return '';
+  const seen = new Set<LarkResourceRefusalReason>();
+  const lines: string[] = [];
+  for (const r of refusals) {
+    if (seen.has(r.reason)) continue;
+    seen.add(r.reason);
+    lines.push(t(
+      r.reason === 'external_group'
+        ? 'daemon.download_refused_external_group'
+        : 'daemon.download_refused_restricted',
+      undefined,
+      locale,
+    ));
+  }
+  return lines.join('\n');
+}
+
+/** Structured CLI prompt note for attachments refused by Feishu policy so the
+ *  assistant neither asks the user to resend nor encourages bypassing restrictions. */
+export function formatAttachmentRefusalsHint(
+  refusals?: readonly ResourceDownloadRefusal[],
+  locale?: Locale,
+): string {
+  if (!refusals || refusals.length === 0) return '';
+  const items = refusals.map(r => {
+    const detail = t(
+      r.reason === 'external_group'
+        ? 'ai.attach.refused_external_group'
+        : 'ai.attach.refused_restricted',
+      undefined,
+      locale,
+    );
+    return `  <${r.type} n="${r.index}" reason="${xmlEscape(r.reason)}" code="${r.code}">${xmlEscape(detail)}</${r.type}>`;
+  });
+  return `<unavailable_attachments hint="${xmlEscape(t('ai.attach.unavailableHint', undefined, locale))}">\n${items.join('\n')}\n</unavailable_attachments>`;
+}
+
+/** Pure factual refusal lines for zero-prompt-injection mode (no instructions or file names). */
+export function formatZeroPromptAttachmentRefusals(
+  refusals?: readonly ResourceDownloadRefusal[],
+  locale?: Locale,
+): string {
+  if (!refusals || refusals.length === 0) return '';
+  return refusals.map(r => {
+    const detail = t(
+      r.reason === 'external_group'
+        ? 'ai.attach.refused_external_group'
+        : 'ai.attach.refused_restricted',
+      undefined,
+      locale,
+    );
+    return `[${r.type} ${r.index}: ${detail}]`;
+  }).join('\n');
 }
 
 interface RoleRenderOptions {
@@ -1605,10 +1708,12 @@ export function buildCodexAppTurnInput(opts: {
   responseStyleBlock?: string;
   formattingBlock?: string;
   whiteboardBlock?: string;
+  messageLocationBlock?: string;
   senderBlock?: string;
   substitutePolicyBlock?: string;
   substituteTargetBlock?: string;
   attachmentBlock?: string;
+  unavailableAttachmentsBlock?: string;
   mentionBlock?: string;
   availableBotsBlock?: string;
   chatContextPolicyBlock?: string;
@@ -1626,10 +1731,12 @@ export function buildCodexAppTurnInput(opts: {
   addCodexAppContext(additionalContext, 'botmux_response_style', opts.responseStyleBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_formatting', opts.formattingBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_whiteboard', opts.whiteboardBlock ?? '', 'application');
+  addCodexAppContext(additionalContext, 'botmux_messageLocation', opts.messageLocationBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_sender', opts.senderBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_substitute_policy', opts.substitutePolicyBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_substitute_target', opts.substituteTargetBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_attachments', opts.attachmentBlock ?? '', 'untrusted');
+  addCodexAppContext(additionalContext, 'botmux_unavailable_attachments', opts.unavailableAttachmentsBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_mentions', opts.mentionBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_available_bots', opts.availableBotsBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_chat_context_policy', opts.chatContextPolicyBlock ?? '', 'application');
@@ -1699,6 +1806,7 @@ function buildCodexRpcStructuredInput<K extends string>(
     cliId?: CliId;
     zeroInjection?: boolean;
     substituteTrigger?: SubstituteTrigger;
+    unavailableAttachmentsBlock?: string;
     applicationContextBlock?: string;
     messageContextBlock?: string;
     bufferedFollowUpsBlock?: string;
@@ -1745,6 +1853,7 @@ function buildCodexRpcStructuredInput<K extends string>(
     addCodexAppContext(additionalContext, 'botmux_substitute_target',
       renderSubstituteTarget(opts.substituteTrigger), 'untrusted');
   }
+  addCodexAppContext(additionalContext, 'botmux_unavailable_attachments', opts.unavailableAttachmentsBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_application_context', opts.applicationContextBlock ?? '', 'application');
   addCodexAppContext(additionalContext, 'botmux_message_context', opts.messageContextBlock ?? '', 'untrusted');
   addCodexAppContext(additionalContext, 'botmux_buffered_followups', opts.bufferedFollowUpsBlock ?? '', 'untrusted');
@@ -2071,6 +2180,7 @@ function previewHintFeatures(preview: PromptPreviewTurnOverrides | undefined): P
  *  sidecar 绑定；sessionBackendType 取会话冻结的后端类型（远端后端无本地 hook 进程）。 */
 export type NewTopicOpts = {
   compactDecision?: RoleRenderOptions['compactDecision'];
+  messageLocation?: InboundMessageLocation;
   /** A workflow node session (design 2026-11-03 §4.2): no workflow discovery
    *  hint and no workflow skill family in the opening input. */
   workflowNodeSession?: boolean;
@@ -2102,6 +2212,8 @@ export type NewTopicOpts = {
   solo?: boolean;
   /** solo 裸文本时用于剥掉开头的自 @（同 buildBridgeInputContent）。 */
   selfMention?: { name?: string | null; openId?: string | null };
+  /** Deterministic Feishu policy refusals (`234009` / `234038`) for this turn. */
+  attachmentRefusals?: readonly ResourceDownloadRefusal[];
   /** Force the compact first-turn envelope for a TraeX RPC session. */
   traexRpcContextEnabled?: boolean;
   preview?: PromptPreviewTurnOverrides;
@@ -2109,12 +2221,17 @@ export type NewTopicOpts = {
 
 export type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' | 'sessionId' | 'role' | 'steward'
   | 'summaryMemory' | 'responseStyle' | 'formatting' | 'whiteboard' | 'groupJoin' | 'chatContextPolicy' | 'chatContext' | 'groupHistory'
-  | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
+  | 'relatedTopics' | 'messageLocation' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
 
 const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
-  'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics',
+  'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics', 'messageLocation',
 ]);
+
+function renderPromptMessageLocation(location: InboundMessageLocation | undefined, replyDelivery: ReplyDelivery): string {
+  // Transcript delivery routes same-chat turns itself. Keep cross-chat guidance.
+  return replyDelivery === 'send' || location?.crossChatOrigin ? renderInboundMessageLocation(location) : '';
+}
 
 /** Fixed declarations an inline-prompt CLI (Codex) reads once per conversation.
  *  Claude-family CLIs get the same text through their system prompt, so these
@@ -2237,7 +2354,11 @@ export function buildNewTopicBlocks(
   hookMode = false,
 ): Array<{ key: NewTopicBlockKey; text: string }> {
   if (zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection)) {
-    const zeroInput = buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments);
+    const baseZero = buildZeroPromptInput([userMessage, ...(followUps ?? [])].join('\n\n'), attachments);
+    const refusalLines = formatZeroPromptAttachmentRefusals(opts?.attachmentRefusals, locale);
+    const zeroInput = refusalLines && !baseZero.includes(refusalLines)
+      ? `${baseZero}\n\n${refusalLines}`
+      : baseZero;
     const stewardBlock = renderStewardContextBlock(opts?.larkAppId, opts?.chatId);
     if (hookMode && stewardBlock) {
       return [{ key: 'steward', text: stewardBlock }, { key: 'userMessage', text: zeroInput }];
@@ -2454,6 +2575,10 @@ export function buildNewTopicBlocks(
   const chatContextPolicyBlock = renderChatContextPolicyBlock(opts?.chatContext, locale);
   const chatContextBlock = renderChatContextBlock(opts?.chatContext);
 
+  if (personalSelfChat(opts?.substituteTrigger?.ownerPolicy)) {
+    sender = undefined;
+    mentions = modelMentions(mentions, opts?.substituteTrigger?.ownerPolicy);
+  }
   const mentionBlock = renderMentionBlock(mentions);
   const botBlock = renderAvailableBotsBlock(availableBots, mentions, locale);
 
@@ -2528,6 +2653,8 @@ export function buildNewTopicBlocks(
   if (chatContextBlock) blocks.push({ key: 'chatContext', text: chatContextBlock });
   if (opts?.sharedGroupContext) blocks.push({ key: 'groupHistory', text: opts.sharedGroupContext });
   if (opts?.relatedTopics) blocks.push({ key: 'relatedTopics', text: opts.relatedTopics });
+  const messageLocation = noTransport ? '' : renderPromptMessageLocation(opts?.messageLocation, replyDelivery);
+  if (messageLocation) blocks.push({ key: 'messageLocation', text: messageLocation });
 
   blocks.push({ key: 'userMessage', text: userBlock });
 
@@ -2600,6 +2727,7 @@ export function buildNewTopicCliInput(
     promptInjection?: PromptInjection;
     larkAppId?: string;
     chatId?: string;
+    messageLocation?: InboundMessageLocation;
     whiteboardId?: string;
     relatedTopics?: string;
     substituteTrigger?: SubstituteTrigger;
@@ -2610,6 +2738,7 @@ export function buildNewTopicCliInput(
     codexAppMessageContext?: string;
     codexAppFollowUps?: string[];
     codexAppFollowUpContexts?: string[];
+    attachmentRefusals?: readonly ResourceDownloadRefusal[];
     chatContext?: ChatContext;
     groupJoinContext?: GroupJoinContext;
     sharedGroupContext?: string;
@@ -2644,6 +2773,10 @@ export function buildNewTopicCliInput(
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, cliId),
     workflowNodeSession: opts?.workflowNodeSession ?? isWorkflowNodeSessionRow(sessionId),
   };
+  if (personalSelfChat(opts.substituteTrigger?.ownerPolicy)) {
+    sender = undefined;
+    mentions = modelMentions(mentions, opts.substituteTrigger?.ownerPolicy);
+  }
   const background = backgroundForInput(sessionId, cliId, opts);
   if (background) {
     opts = { ...opts, sharedGroupContext: background.body };
@@ -2733,6 +2866,12 @@ export function buildNewTopicCliInput(
     );
   }
   const zeroInjection = zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection);
+  const noTransport = sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
+  const replyDelivery = zeroInjection ? 'send' : replyDeliveryFor(
+    opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined,
+    opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined
+      || frozenSessionSubstituteTranscriptDelivery(sessionId),
+  );
   const roleBlock = zeroInjection
     ? renderStewardContextBlock(opts?.larkAppId, opts?.chatId)
     : renderApplicationRoleBlock(opts?.larkAppId, opts?.chatId, {
@@ -2742,8 +2881,8 @@ export function buildNewTopicCliInput(
   const whiteboardBlock = zeroInjection ? '' : renderWhiteboardBlock({
     cliId,
     whiteboardId: opts?.whiteboardId,
-    noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
-    replyDelivery: replyDeliveryFor(opts?.larkAppId, cliId, opts?.promptInjection, undefined, undefined, opts?.substituteTrigger?.replyAsOwner === true || opts?.substituteTrigger?.readOnly !== undefined || frozenSessionSubstituteTranscriptDelivery(sessionId)),
+    noTransport,
+    replyDelivery,
     locale,
   });
   const summaryMemoryBlock = zeroInjection ? '' : renderSummaryMemoryBlock(opts?.larkAppId, locale);
@@ -2752,12 +2891,17 @@ export function buildNewTopicCliInput(
   // Codex App clean sidecar: carry the optional response-style contract under
   // the same noTransport / zero-injection gates as the block envelope above.
   const responseStyleBlock = renderResponseStyleBlock(locale, {
-    noTransport: sessionIsNoTransport(opts?.larkAppId, opts?.chatId),
+    noTransport,
     zeroInjection,
   });
   const substituteTargetBlock = zeroInjection ? '' : renderSubstituteTarget(opts?.substituteTrigger);
   const substitutePolicyBlock = zeroInjection ? '' : renderSubstitutePolicy(opts?.substituteTrigger);
   const attachmentBlock = formatAttachmentsHint(attachments, locale, cliId);
+  const unavailableAttachmentsBlock = opts?.attachmentRefusals?.length
+    ? (zeroInjection
+        ? formatZeroPromptAttachmentRefusals(opts.attachmentRefusals, locale)
+        : formatAttachmentRefusalsHint(opts.attachmentRefusals, locale))
+    : '';
   const mentionBlock = zeroInjection ? '' : renderMentionBlock(mentions);
   const availableBotsBlock = zeroInjection ? '' : renderAvailableBotsBlock(availableBots, mentions, locale);
   const chatContextPolicyBlock = zeroInjection ? '' : renderChatContextPolicyBlock(opts?.chatContext, locale);
@@ -2777,6 +2921,7 @@ export function buildNewTopicCliInput(
         cliId,
         zeroInjection,
         substituteTrigger: opts?.substituteTrigger,
+        unavailableAttachmentsBlock,
         applicationContextBlock: zeroInjection ? undefined : opts?.codexAppApplicationContext,
         messageContextBlock: zeroInjection ? undefined : opts?.codexAppMessageContext,
         bufferedFollowUpsBlock: zeroInjection ? undefined : opts?.codexAppFollowUpContexts?.filter(Boolean).join('\n\n'),
@@ -2787,10 +2932,12 @@ export function buildNewTopicCliInput(
       roleBlock: [roleBlock, summaryMemoryBlock, groupJoinContextBlock].filter(Boolean).join('\n\n'),
       responseStyleBlock,
       whiteboardBlock,
+      messageLocationBlock: zeroInjection || noTransport ? '' : renderPromptMessageLocation(opts?.messageLocation, replyDelivery),
       senderBlock,
       substitutePolicyBlock,
       substituteTargetBlock,
       attachmentBlock,
+      unavailableAttachmentsBlock,
       mentionBlock,
       availableBotsBlock,
       chatContextPolicyBlock,
@@ -2832,6 +2979,7 @@ export type FollowUpOpts = {
   messageLocation?: InboundMessageLocation;
   promptInjection?: PromptInjection;
   attachments?: LarkAttachment[];
+  attachmentRefusals?: readonly ResourceDownloadRefusal[];
   mentions?: LarkMention[];
   isAdoptMode?: boolean;
   cliId?: CliId;
@@ -2968,8 +3116,13 @@ function buildFollowUpBlocksResult(
   opts?: FollowUpOpts,
   hookMode = false,
 ): FollowUpBlocksResult {
+  opts = followUpModelView(opts);
   if (zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection)) {
-    const zeroInput = buildZeroPromptInput(content, opts?.attachments);
+    const baseZero = buildZeroPromptInput(content, opts?.attachments);
+    const refusalLines = formatZeroPromptAttachmentRefusals(opts?.attachmentRefusals, opts?.locale);
+    const zeroInput = refusalLines && !baseZero.includes(refusalLines)
+      ? `${baseZero}\n\n${refusalLines}`
+      : baseZero;
     const stewardBlock = renderStewardContextBlock(opts?.larkAppId, opts?.chatId);
     if (hookMode && stewardBlock) {
       return { blocks: [{ key: 'steward', text: stewardBlock }, { key: 'userMessage', text: zeroInput }] };
@@ -3369,7 +3522,7 @@ function plannedSandboxFromSession(
 ): BotConfig['sandbox'] {
   if (session?.sandbox !== undefined) {
     if (session.sandbox === true || session.sandbox === 'oncall') return 'oncall';
-    return session.sandbox === 'scratch' ? 'scratch' : 'off';
+    return session.sandbox === 'scratch' || session.sandbox === 'readonly' ? session.sandbox : 'off';
   }
   if (session?.pendingForkSession === true) return 'off';
   return botConfig.sandbox;
@@ -3800,13 +3953,18 @@ function finalizeCliTurnInput(
   };
 }
 
+function followUpModelView(opts?: FollowUpOpts): FollowUpOpts | undefined {
+  const policy = opts?.substituteTrigger?.ownerPolicy;
+  return personalSelfChat(policy) ? { ...opts, sender: undefined, mentions: modelMentions(opts?.mentions, policy) } : opts;
+}
+
 /** Follow-up counterpart of buildNewTopicCliInput. */
 function buildFollowUpCliInputUnmarked(
   content: string,
   sessionId: string,
   opts?: FollowUpOpts,
 ): CliTurnPayload {
-  opts = { ...opts,
+  opts = { ...followUpModelView(opts),
     compactDecision: {},
     relatedTopics: opts?.relatedTopics ?? relatedTopicsForInput(sessionId),
     promptInjection: opts?.promptInjection ?? inputPromptInjection(sessionId, opts?.larkAppId, opts?.cliId) };
@@ -3927,6 +4085,11 @@ function buildFollowUpCliInputUnmarked(
   const substitutePolicyBlock = zeroInjection ? '' : renderSubstitutePolicy(opts.substituteTrigger);
   const substituteTargetBlock = zeroInjection ? '' : renderSubstituteTarget(opts.substituteTrigger);
   const attachmentBlock = formatAttachmentsHint(opts.attachments, opts.locale, opts.cliId);
+  const unavailableAttachmentsBlock = opts.attachmentRefusals?.length
+    ? (zeroInjection
+        ? formatZeroPromptAttachmentRefusals(opts.attachmentRefusals, opts.locale)
+        : formatAttachmentRefusalsHint(opts.attachmentRefusals, opts.locale))
+    : '';
   const mentionBlock = zeroInjection ? '' : renderMentionBlock(opts.mentions);
   const sessionHistoryHint = zeroInjection ? '' : followUpSessionHistoryHint(sessionStore.getSession(sessionId), opts, noTransport);
   const structuredInput = codexRpcStructured
@@ -3939,6 +4102,7 @@ function buildFollowUpCliInputUnmarked(
       cliId: opts.cliId,
       zeroInjection,
       substituteTrigger: opts.substituteTrigger,
+      unavailableAttachmentsBlock,
       applicationContextBlock: zeroInjection ? undefined : opts.codexAppApplicationContext,
       messageContextBlock: zeroInjection ? undefined : opts.codexAppMessageContext,
     })
@@ -3952,6 +4116,7 @@ function buildFollowUpCliInputUnmarked(
       substitutePolicyBlock,
       substituteTargetBlock,
       attachmentBlock,
+      unavailableAttachmentsBlock,
       mentionBlock,
       applicationContextBlock: zeroInjection ? undefined : [opts.codexAppApplicationContext, sessionHistoryHint].filter(Boolean).join('\n\n'),
       attentionPolicyBlock: !zeroInjection && !noTransport && opts.attentionSendSupported === false
@@ -4121,6 +4286,7 @@ export function buildReforkCliInput(
     codexAppText?: string;
     codexAppApplicationContext?: string;
     codexAppMessageContext?: string;
+    attachmentRefusals?: readonly ResourceDownloadRefusal[];
     turnId?: string;
     /** Forwarded to buildFollowUpCliInput for special-turn suppression that
      *  must precede persistence of the turn's delivery target. */
@@ -4164,6 +4330,7 @@ export function buildReforkCliInput(
     acceptedInput: opts?.acceptedInput,
     codexAppApplicationContext: opts?.codexAppApplicationContext,
     codexAppMessageContext: opts?.codexAppMessageContext,
+    ...(opts?.attachmentRefusals?.length ? { attachmentRefusals: opts.attachmentRefusals } : {}),
     solo: ds.soloSession,
     selfMention: opts?.selfMention,
     traexRpcContext: traexRpcContextForSession(ds, ds.session.cliLaunchSnapshot?.cliId ?? opts?.cliId ?? ds.session.cliId),
@@ -4658,6 +4825,16 @@ export function shouldAutoForkOnRestore(backendType: BackendType): boolean {
 const RECOVERY_FORK_BATCH_SIZE = config.daemon?.recoveryForkBatchSize ?? 5;
 const RECOVERY_FORK_DELAY_MS = config.daemon?.recoveryForkDelayMs ?? 250;
 
+function retrySessionWorkerSpawn<T>(
+  ds: DaemonSession,
+  operation: (attempt: number) => T,
+  stillOwned: () => boolean = () => ds.session.status === 'active',
+): Promise<T> {
+  return withWorkerSpawnRetry(ds, operation, {
+    shouldRetry: () => stillOwned() && ds.session.status === 'active',
+  });
+}
+
 /**
  * Re-fork the given restored sessions to re-attach their surviving panes, but
  * staggered to avoid a thundering-herd CPU/IO spike when many sessions survive a
@@ -4670,7 +4847,7 @@ const RECOVERY_FORK_DELAY_MS = config.daemon?.recoveryForkDelayMs ?? 250;
  */
 export async function staggeredRecoveryFork(
   sessions: readonly DaemonSession[],
-  fork: (ds: DaemonSession) => void,
+  fork: (ds: DaemonSession) => void | Promise<void>,
   batchSize: number = RECOVERY_FORK_BATCH_SIZE,
   delayMs: number = RECOVERY_FORK_DELAY_MS,
   stillOwned: (ds: DaemonSession) => boolean = ds => ds.session.status === 'active',
@@ -4681,7 +4858,7 @@ export async function staggeredRecoveryFork(
     // exact object while we sleep. Never resurrect a closed or orphaned ds.
     if (ds.worker || ds.session.status !== 'active' || !stillOwned(ds)) continue;
     try {
-      fork(ds);
+      await fork(ds);
     } catch (err) {
       // One malformed/stale pane or synchronous init-IPC failure must not
       // abort recovery for every later durable owner. forkWorker compensates
@@ -5259,7 +5436,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       // as an ordinary session, NOT an adopt row. Doing the conversion here (not
       // via a worker-pool side-effect after announceSessionRow) keeps daemon
       // orchestration state consistent.
-      let adoptBotCfg: { sandbox?: boolean | 'off' | 'oncall' | 'scratch'; readIsolation?: boolean; apiOnly?: boolean } = {};
+      let adoptBotCfg: { sandbox?: boolean | 'off' | 'readonly' | 'oncall' | 'scratch'; readIsolation?: boolean; apiOnly?: boolean } = {};
       try { adoptBotCfg = getBot(session.larkAppId ?? '').config; } catch { /* unknown bot → only the frozen decision matters */ }
       if (adoptSandboxBlocked(adoptBotCfg, session)) {
         logger.warn(`[${session.sessionId.substring(0, 8)}] isolated/no-transport session persisted as adopt — converting to cold-start (a sandbox / apiOnly bot can't wrap a live external CLI)`);
@@ -5402,7 +5579,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         }
         restoredByThisInvocation.push(ds);
         announceSessionRow(ds, bulkDashboardRowOptions);
-        forkAdoptWorker(ds, { restoredFromMetadata: true });
+        await retrySessionWorkerSpawn(ds, () => forkAdoptWorker(ds, { restoredFromMetadata: true }));
         logger.info(`[${session.sessionId.substring(0, 8)}] Restored adopt session (target: ${adoptTargetLabel(adopted)}, scope: ${scope})`);
         continue;
       }
@@ -5435,6 +5612,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
             queuedPrompt: session.queuedPrompt,
             queuedCodexAppText: session.queuedCodexAppText,
             queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
+            queuedAttachmentRefusals: session.queuedAttachmentRefusals,
             pendingRepoSetup: session.pendingRepoSetup,
             cancelledPreparationTurnIds: session.cancelledPreparationTurnIds
               ? [...session.cancelledPreparationTurnIds]
@@ -5452,6 +5630,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
           session.queuedPrompt = undefined;
           session.queuedCodexAppText = undefined;
           session.queuedCodexAppMessageContext = undefined;
+          session.queuedAttachmentRefusals = undefined;
           session.pendingRepoSetup = undefined;
           try {
             sessionStore.updateSession(session);
@@ -5501,6 +5680,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
         pendingCodexAppText: session.queuedCodexAppText,
         pendingCodexAppMessageContext: session.queuedCodexAppMessageContext,
         pendingAttachments: session.queuedAttachments,
+        pendingAttachmentRefusals: cloneSanitizedAttachmentRefusals(session.queuedAttachmentRefusals),
         currentTurnTitle: session.currentTurnTitle ?? session.title,
       };
       restoreQueuedActivationRawInput(ds);
@@ -5622,6 +5802,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       session.queuedPrompt = undefined;
       session.queuedCodexAppText = undefined;
       session.queuedCodexAppMessageContext = undefined;
+      session.queuedAttachmentRefusals = undefined;
       const retainedTopicStartRetrySetup = session.pendingRepoSetup?.requiresConfirmation === true
         && session.pendingRepoSetup.prompt === ''
         && session.pendingRepoSetup.turnId === undefined;
@@ -5645,6 +5826,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
       }
       ds.pendingPrompt = undefined;
       ds.pendingPromptEnqueuedAt = undefined;
+      ds.pendingAttachmentRefusals = undefined;
       ds.initialStartPending = false;
       sessionStore.updateSession(session);
       if (session.pendingRepoSetup?.requiresConfirmation && (session.queuedActivationTail?.length ?? 0) > 0) {
@@ -6148,7 +6330,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // only, no new turn — same as the old per-session eager fork.
   await staggeredRecoveryFork(
     toReattach,
-    (ds) => {
+    async (ds) => {
       // A quarantined tail-only owner (restore promotion failed transiently) is
       // handled by the CENTRAL guard inside forkWorker: this blank fork retries
       // the old head's promotion first and, if it still fails, refuses to fork
@@ -6165,7 +6347,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
           const caller = restorePreparedCodexAppWorker(ds, owner, liveBackendReattach.has(ds), caller =>
             canTalk(ds.larkAppId, ds.chatId, caller.requestUserOpenId, undefined, caller.requestUserUnionId, ds.chatType));
           if (caller) {
-            forkWorker(ds, '', { resume: true, trustedCaller: caller }, { memoryNoticeAudience: 'owner-only' });
+            await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, trustedCaller: caller }, { memoryNoticeAudience: 'owner-only' }), () => stillOwnsRestoreRegistration(ds));
             return;
           }
         } catch (error) {
@@ -6184,9 +6366,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
             dispatchAttempt: ds.session.queuedActivationDispatchAttempt,
           }
         : true;
-      if (liveBackendReattach.has(ds)) forkWorker(ds, prompt, resume, {
+      if (liveBackendReattach.has(ds)) await retrySessionWorkerSpawn(ds, () => forkWorker(ds, prompt, resume, {
         reattachLiveBackend: true, memoryNoticeAudience: 'owner-only',
-      });
+      }), () => stillOwnsRestoreRegistration(ds));
       else {
         const candidate = deploymentContinuationCandidate(ds.session);
         if (candidate && !recoverExactNonCodex) {
@@ -6207,13 +6389,13 @@ async function restoreActiveSessionsBeforeCapacityReady(
             }
           };
           try {
-            forkWorker(ds, '', { resume: true, onIpcDispatchAttempted: () => { ipcAttempted = true; } }, {
+            await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, onIpcDispatchAttempted: () => { ipcAttempted = true; } }, {
               deploymentContinuation: claimed,
               memoryNoticeAudience: 'owner-only',
               onAdmission: admission => { if (admission === 'rejected') releaseUndispatchedClaim(); },
-            });
+            }), () => stillOwnsRestoreRegistration(ds));
           } catch (error) { releaseUndispatchedClaim(); throw error; }
-        } else forkWorker(ds, prompt, resume, { memoryNoticeAudience: 'owner-only' });
+        } else await retrySessionWorkerSpawn(ds, () => forkWorker(ds, prompt, resume, { memoryNoticeAudience: 'owner-only' }), () => stillOwnsRestoreRegistration(ds));
       }
     },
     RECOVERY_FORK_BATCH_SIZE,
@@ -6296,10 +6478,16 @@ export function __resetTerminalMissingDirThrottleForTest(): void {
  * its own fork-time directory check already ran. Exported so the predicate is
  * testable on both runners without mocking the worker pool.
  */
-export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undefined {
+type TerminalWakeDirectoryInspection =
+  | { status: 'recoverable' }
+  | { status: 'missing-working-dir'; dir: string }
+  | { status: 'unsupported' }
+  | { status: 'unavailable' };
+
+function inspectTerminalWakeWorkingDir(ds: DaemonSession): TerminalWakeDirectoryInspection {
   // Mirror the production live-worker predicate used by the fork path
   // (`!killed && connected !== false`); a disconnected worker is not serving.
-  if (ds.worker && !ds.worker.killed && ds.worker.connected !== false) return undefined;
+  if (ds.worker && !ds.worker.killed && ds.worker.connected !== false) return { status: 'recoverable' };
   let dir: string | undefined;
   try {
     dir = getSessionWorkingDir(ds);
@@ -6307,13 +6495,43 @@ export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undef
       dir = resolveColdDefault(ds, getSessionWorkingDir) ?? dir;
     }
   } catch {
-    // Resolution failure (e.g. bot deregistered mid-shutdown) is ignorance, not
-    // a missing directory: fail open to the pre-gate wake path, which has its
-    // own guards and error collapse. Never turn a passive poll into a new error.
-    return undefined;
+    return { status: 'unavailable' };
   }
-  if (dir && !existsSync(dir)) return dir;
-  return undefined;
+  if (dir && !existsSync(dir)) return { status: 'missing-working-dir', dir };
+  return { status: 'recoverable' };
+}
+
+export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undefined {
+  const inspected = inspectTerminalWakeWorkingDir(ds);
+  // The legacy passive-wake gate deliberately fails open on resolution errors;
+  // its caller retains the fork path's own guards and error collapse.
+  return inspected.status === 'missing-working-dir' ? inspected.dir : undefined;
+}
+
+/** Render-only wakeability check: a missing persistent backend cannot be cold
+ * woken, and an adopted session must not cold-create a replacement pane. The
+ * legacy `terminalWakeMissingWorkingDir` gate intentionally keeps its own
+ * narrower fail-open behavior for passive polls. */
+function persistentBackingRecoveryStatus(
+  ds: DaemonSession,
+): 'recoverable' | 'unsupported' | 'unavailable' {
+  if (!getSessionPersistentBackendType(ds)) return 'unsupported';
+  if (!ds.adoptedFrom && !ds.session.adoptedFrom) return 'recoverable';
+  const target = persistentBackendTargetForSession(ds);
+  if (!target) return 'unsupported';
+  const probe = probePersistentBackendTarget(target);
+  if (probe === 'missing') return 'unsupported';
+  if (probe === 'unknown') return 'unavailable';
+  return 'recoverable';
+}
+
+/** Rendering and explicit wake need a stronger contract than the legacy passive
+ * probe: an unresolvable directory or an impossible adopted cold wake must not
+ * produce a button that cannot work. */
+export function terminalWakeRecoveryStatus(ds: DaemonSession): 'recoverable' | 'missing-working-dir' | 'unsupported' | 'unavailable' {
+  const inspected = inspectTerminalWakeWorkingDir(ds);
+  if (inspected.status !== 'recoverable') return inspected.status;
+  return persistentBackingRecoveryStatus(ds);
 }
 
 /**
@@ -6408,7 +6626,7 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
       // Carry the hold through deferred admission retries. The worker-pool arms it
       // at the actual attach, which may happen after the original fork returned.
       const forkOptions = terminalWakeHold ? { terminalWakeHold } : { reattachLiveBackend: true };
-      if (!forkWorker(ds, '', true, forkOptions)) {
+      if (!await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', true, forkOptions))) {
         logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
         return undefined;
       }
@@ -6641,7 +6859,7 @@ export async function takeOverDurableActiveRemoteSession(
     let started = false;
     try {
       const resumeMode = options?.remoteResumeMode ?? 'reattach';
-      started = forkWorker(ds, '', { resume: true }, {
+      started = await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true }, {
         remoteResumeMode: resumeMode,
         ...(options?.failureBudget ? {
           onPreReadyExit: () => options.failureBudget!.budget.recordFailure(options.failureBudget!.sessionKey),
@@ -6649,7 +6867,7 @@ export async function takeOverDurableActiveRemoteSession(
         } : {}),
         deferDuringDeviceIsolation: false,
         onAdmission: value => { admission = value; },
-      });
+      }), () => activeSessions.get(key) === ds);
     } catch (error) {
       logger.warn(
         `[${expectedSessionId.substring(0, 8)}] Active canonical takeover worker failed to start: `
@@ -6983,12 +7201,12 @@ export async function resumeSession(
     };
     let started = false;
     try {
-      started = forkWorker(ds, '', { resume: true, remoteResumeMode: 'rebuild' }, {
+      started = await retrySessionWorkerSpawn(ds, () => forkWorker(ds, '', { resume: true, remoteResumeMode: 'rebuild' }, {
         deferDuringDeviceIsolation: false,
         onAdmission: value => { admission = value; },
         onPreReadyExit: () => { rollbackUnstartedRemoteResume(); },
         onRemoteBackendStartupExit: reconcileStartedRemoteResumeExit,
-      });
+      }), () => activeSessions.get(key) === ds);
     } catch (error) {
       logger.warn(
         `Remote resume ${sessionId.substring(0, 8)} failed to start: `
@@ -9019,6 +9237,7 @@ async function forkOrShowRepoCard(
       codexAppMessageContext: ds.pendingCodexAppMessageContext,
       codexAppFollowUps: ds.pendingCodexAppFollowUps,
       codexAppFollowUpContexts: ds.pendingCodexAppFollowUpContexts,
+      ...(ds.pendingAttachmentRefusals?.length ? { attachmentRefusals: ds.pendingAttachmentRefusals } : {}),
       // createSession's direct/pending-repo launch is fresh. Any continuation
       // was handled before this builder is reached.
       larkToolResume: false,
@@ -9115,6 +9334,7 @@ async function forkOrShowRepoCard(
     ds.pendingGroupJoinContext = undefined;
     ds.pendingTrustedCaller = undefined;
     ds.pendingAttachments = undefined;
+    ds.pendingAttachmentRefusals = undefined;
     ds.pendingInlineMention = undefined;
     ds.pendingMentions = undefined;
     ds.pendingSender = undefined;
@@ -9492,6 +9712,7 @@ export async function activateQueuedSession(ds: DaemonSession): Promise<{ ok: bo
     ds.session.queuedCodexAppText = undefined;
     ds.session.queuedCodexAppMessageContext = undefined;
     ds.session.queuedAttachments = undefined;
+    ds.session.queuedAttachmentRefusals = undefined;
     ds.session.queuedActivationPending = undefined;
     ds.session.queuedActivationToken = undefined;
     ds.session.queuedActivationInput = undefined;
@@ -9532,6 +9753,7 @@ export async function activateQueuedSession(ds: DaemonSession): Promise<{ ok: bo
     ds.pendingCodexAppText ??= ds.session.queuedCodexAppText;
     ds.pendingCodexAppMessageContext ??= ds.session.queuedCodexAppMessageContext;
     ds.pendingAttachments ??= ds.session.queuedAttachments;
+    ds.pendingAttachmentRefusals ??= cloneSanitizedAttachmentRefusals(ds.session.queuedAttachmentRefusals);
     let outcome: 'forked' | 'pending_repo';
     try {
       const exactRetry = ds.session.queuedActivationInput;

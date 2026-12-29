@@ -46,6 +46,17 @@ function harness(bots: any[]) {
 }
 
 describe('personal substitute one-click migration', () => {
+  it('keeps the format on an older form retry and allows an explicit switch', async () => {
+    const h = harness([bot('cli_a', true)]);
+    const migrate = (config: PersonalSubstituteGlobalConfig) =>
+      migratePersonalSubstitute({ targetBotAppId: 'cli_a', config }, h.deps);
+    await migrate({ enabled: true, replyFormat: 'card' });
+    await migrate({ enabled: true });
+    expect(h.current()?.replyFormat).toBe('card');
+    await migrate({ enabled: true, replyFormat: 'post' });
+    expect(h.current()?.replyFormat).toBe('post');
+  });
+
   it('rejects a stale migration before global write or legacy cleanup', async () => {
     const h = harness([bot('cli_a', true)]);
     await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a', revision: 'stale' }, h.deps))
@@ -135,7 +146,7 @@ describe('personal substitute one-click migration', () => {
   });
 
   it('validates target existence and read-only launch support before writing', async () => {
-    const bots = [bot('cli_a', true, { cliId: 'codex' })];
+    const bots = [bot('cli_a', true, { cliId: 'opencode' })];
     const h = harness(bots);
     await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_missing' }, h.deps))
       .rejects.toThrow('personalSubstitute_target_unknown');
@@ -143,9 +154,22 @@ describe('personal substitute one-click migration', () => {
       .rejects.toThrow('personalSubstitute_read_only_cli_unsupported');
     expect(h.calls).toEqual([]);
 
+    bots[0].cliId = 'codex';
     bots[0].substituteMode.readOnlyTools = false;
     const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps);
     expect(result.config.readOnlyTools).toBe(false);
+  });
+
+  it('accepts Codex App isolated delivery but rejects ordinary Codex read-only mode', async () => {
+    const accepted = harness([bot('cli_a', true, { cliId: 'codex-app' })]);
+    const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, accepted.deps);
+    expect(result.config.readOnlyTools).toBe(true);
+    expect(accepted.calls).toEqual(['global', 'clear:cli_a']);
+
+    const rejected = harness([bot('cli_a', true, { cliId: 'codex' })]);
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, rejected.deps))
+      .rejects.toThrow('personalSubstitute_read_only_cli_unsupported');
+    expect(rejected.calls).toEqual([]);
   });
 
   it('shares apiOnly and transcript capability rejection with ordinary settings', async () => {
@@ -253,4 +277,18 @@ describe('personal substitute one-click migration', () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+});
+
+it('preserves explicit DM options during migration without enabling them for legacy targets', async () => {
+  const migrate = async (config?: PersonalSubstituteGlobalConfig, botPatch: Record<string, unknown> = {}) =>
+    (await migratePersonalSubstitute({ targetBotAppId: 'cli_a', config }, harness([bot('cli_a', true, botPatch)]).deps)).config;
+  const legacy = await migrate();
+  expect(legacy.enableDm).toBe(false);
+  expect(legacy.dmScope).toBeUndefined();
+  expect(legacy.dmReplyMode).toBeUndefined();
+  const options = { enabled: true, enableDm: true, chatScope: 'all', dmScope: 'all_internal_human',
+    replyMode: 'quote', dmReplyMode: 'thread', chats: [] } as const;
+  await expect(migrate({ ...options, chats: [] })).rejects.toThrow('personalSubstitute_guest_launch_unsupported');
+  expect(await migrate({ ...options, chats: [] }, { model: 'fixture' })).toMatchObject(options);
+  await expect(migrate({ ...options, dmScope: 'owner_self_only', chats: [] })).rejects.toThrow('personalSubstitute_self_chat_required');
 });

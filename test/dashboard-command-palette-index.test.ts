@@ -77,6 +77,7 @@ const BOT_CONFIG_SOURCE_FILES = [
   'bot-defaults-page.tsx', 'mermaid-settings.tsx', 'blocked-users-editor.tsx', 'session-env-editor.tsx', 'prompt-cache-editor.tsx',
   'provider-recovery-editor.tsx', 'execution-concurrency-editor.tsx',
   'traex-auto-model-editor.tsx', 'quiet-preset-section.tsx',
+  'group-chat-policy-bot-section.tsx',
   'wecom-bot-defaults-card.tsx', 'bot-profile-ui.tsx',
 ];
 
@@ -544,7 +545,7 @@ describe('⌘K index coverage', () => {
     const headings: string[] = [];
     // 标题可能写在随区块拆分出的组件里（oncall-traces）；h3 上的 data-oc-section
     // 等导航属性不影响“这是区块标题”的判定。
-    const headingFiles = ['bot-defaults-page.tsx', 'wecom-bot-defaults-card.tsx', 'blocked-users-editor.tsx', 'bot-profile-ui.tsx', 'oncall-traces.tsx'];
+    const headingFiles = ['bot-defaults-page.tsx', 'wecom-bot-defaults-card.tsx', 'blocked-users-editor.tsx', 'group-chat-policy-bot-section.tsx', 'bot-profile-ui.tsx', 'oncall-traces.tsx'];
     for (const file of headingFiles) {
       const source = readBotConfigSource(file);
       // 区块标题是带 bd-section-title class 的 <h3>，或不带 class/id 的裸 <h3>（含

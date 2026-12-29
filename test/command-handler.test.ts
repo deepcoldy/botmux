@@ -112,6 +112,7 @@ vi.mock('../src/core/daemon-ipc-auth.js', async (importOriginal) => {
 
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: vi.fn(() => ({})),
+  readGlobalConfigBestEffort: vi.fn(() => ({})),
   readRawGlobalSessionEnv: vi.fn(() => undefined),
   // The empty machine config has no raw secret names to redact. Keep title
   // admission's real isolation checks active instead of failing on a missing mock export.
@@ -1923,6 +1924,26 @@ describe('/context-sharing live card refresh', () => {
       makeLarkMessage('/context-sharing on', { chatId: CHAT_ID }), deps, LARK_APP_ID);
 
     expect(vi.mocked(scheduleActiveRuntimePatch).mock.calls.map(call => call[0])).toEqual([target, sameGroup]);
+  });
+
+  it('uses direct missed-message wording and states that off hides the card segment', async () => {
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id), resolvedAllowedUsers: ['ou_sender'],
+    })) as any);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as any); });
+    vi.mocked(runGroupContextSlashCommand).mockResolvedValueOnce({
+      kind: 'updated', enabled: false, changed: true, settings: { enabled: false },
+    } as any);
+    onTestFinished(() => { vi.mocked(runGroupContextSlashCommand).mockReset(); });
+
+    const deps = makeDeps();
+    await handleCommand('/context-sharing', ROOT_ID,
+      makeLarkMessage('/context-sharing off', { chatId: CHAT_ID }), deps, LARK_APP_ID);
+
+    const reply = vi.mocked(deps.sessionReply).mock.calls[0]![1] as string;
+    expect(reply).toContain('漏读提示');
+    expect(reply).toContain('不再显示');
+    expect(reply).not.toContain('上下文共享');
   });
 });
 
@@ -14184,6 +14205,33 @@ describe('handleCommand', () => {
       const reply = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(reply).toContain('会话已恢复');
       expect(reply).not.toContain('tmux pane');
+    });
+
+    it.each(['/adopt', '/resume'])('%s closes the exact restoration when readonly revalidation fails', async command => {
+      const scratch = makeDaemonSession({
+        hasHistory: false,
+        session: makeSession({ sessionId: 'scratch-session', cliId: undefined }),
+      });
+      const restored = makeDaemonSession({
+        session: makeSession({
+          sessionId: 'ad24e30d-25fa-4450-8e84-9e108cb74c92',
+          status: 'active', cliId: 'claude-code', cliSessionId: 'ad24e30d-25fa-4450-8e84-9e108cb74c92',
+        }),
+      });
+      const closed = { ...restored.session, status: 'closed' as const, rootMessageId: ROOT_ID };
+      vi.mocked(sessionStore.getOwnedSession).mockReturnValueOnce(closed);
+      vi.mocked(resumeSession).mockResolvedValueOnce({ ok: true, ds: restored });
+      const deps = {
+        ...makeDeps(command === '/adopt' ? scratch : undefined),
+        revalidateReadOnly: vi.fn(() => 'bot_readonly_session_lane_mismatch'),
+      };
+
+      await handleCommand(command, ROOT_ID, makeLarkMessage(`${command} ${closed.sessionId}`), deps, LARK_APP_ID);
+
+      expect(resumeSession).toHaveBeenCalledWith(closed.sessionId, deps.activeSessions);
+      expect(closeWorkerPoolSession).toHaveBeenCalledWith(closed.sessionId);
+      const replies = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls.map(call => String(call[1]));
+      expect(replies.every(reply => !reply.includes('会话已恢复'))).toBe(true);
     });
 
     it('/adopt <id> suppresses the ordinary resume receipt when the bot opted in', async () => {

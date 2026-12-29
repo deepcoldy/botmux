@@ -4830,6 +4830,17 @@ describe('PUT /api/bot-grant-prefs — grantRequestToOwnerDm (申请卡转投 ow
       expect(await off.json()).toMatchObject({ ok: true, grantRequestToOwnerDm: false });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].grantRequestToOwnerDm).toBeUndefined();
 
+      expect(initial.p2pDeniedReply).toBeNull();
+      for (const [sent, stored] of [['请到群里找我', '请到群里找我'], [null, null]] as const) {
+        const saved = await fetch(`${base}/api/bot-grant-prefs`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ p2pDeniedReply: sent }),
+        });
+        expect(await saved.json()).toMatchObject({ ok: true, p2pDeniedReply: stored });
+        expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).p2pDeniedReply).toBe(stored);
+      }
+
       const bogus = await fetch(`${base}/api/bot-grant-prefs`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
@@ -5593,6 +5604,55 @@ describe('PUT + GET /api/bot-trigger-user-auth — 开关刷新回显', () => {
       expect(stored()).not.toHaveProperty('delegateOnMention');
       expect(stored()).toMatchObject({ gitHost: 'code.example.com' });
       expect(getBot(appId).config.triggerUserAuth).not.toHaveProperty('delegateOnMention');
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('stores allowTalkPrincipal only when turned on and preserves it across older saves', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-trigger-user-auth-talk-principal-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-trigger-user-auth-talk-principal-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId, larkAppSecret: 'secret', cliId: 'codex',
+        triggerUserAuth: { enabled: true, tools: ['bytedcli'], gitHost: 'code.example.com' },
+      }], null, 2));
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const put = (triggerUserAuth: unknown) => fetch(`${base}/api/bot-trigger-user-auth`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ triggerUserAuth }),
+      });
+      const stored = () => JSON.parse(readFileSync(configPath, 'utf-8'))[0].triggerUserAuth;
+
+      expect((await put({ enabled: true, tools: ['bytedcli'], allowTalkPrincipal: true })).status).toBe(200);
+      expect(stored()).toMatchObject({ allowTalkPrincipal: true, gitHost: 'code.example.com' });
+      expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).triggerUserAuth)
+        .toMatchObject({ allowTalkPrincipal: true });
+
+      // An older Dashboard bundle omits the field; the server merge must keep it.
+      expect((await put({ enabled: true, tools: ['bytedcli'] })).status).toBe(200);
+      expect(stored()).toMatchObject({ allowTalkPrincipal: true });
+
+      // Turning it off sends false; the parser stores only explicit true.
+      expect((await put({ enabled: true, tools: ['bytedcli'], allowTalkPrincipal: false })).status).toBe(200);
+      expect(stored()).not.toHaveProperty('allowTalkPrincipal');
+      expect(stored()).toMatchObject({ gitHost: 'code.example.com' });
+
+      await put({ enabled: true, tools: ['bytedcli'], allowTalkPrincipal: true });
+      const invalid = await put({ enabled: true, tools: ['bytedcli'], allowTalkPrincipal: 'yes' });
+      expect(invalid.status).toBe(400);
+      expect(stored()).toMatchObject({ allowTalkPrincipal: true });
     } finally {
       if (handle) await handle.close();
       handle = null;
@@ -13530,6 +13590,27 @@ describe('GET/PUT /api/bot-description', () => {
 });
 
 describe('GET /api/groups (Phase B)', () => {
+  const defaultGroupChatPolicy = (chatId: string) => ({
+    chatId,
+    override: null,
+    botDefault: null,
+    resolved: {
+      humans: { effective: 'restricted', source: 'default', override: null, botDefault: 'restricted' },
+      bots: { effective: 'restricted', source: 'default', override: null, botDefault: 'restricted' },
+      botRounds: {
+        effective: { mode: 'unlimited', maxRounds: 10 },
+        source: 'default',
+        override: null,
+        botDefault: { mode: 'unlimited', maxRounds: 10 },
+      },
+      hasAnyOverride: false,
+    },
+    isSessionGroup: false,
+    legacyWholeChatGranted: false,
+    isOncallChat: false,
+    botLoopBreaker: { enabled: true, limit: 100 },
+  });
+
   it('returns 503 when larkAppId not set', async () => {
     setLarkAppId('');
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
@@ -13565,6 +13646,7 @@ describe('GET /api/groups (Phase B)', () => {
       serialInput: false,
       idleClose: { enabled: false, duration: 1, unit: 'days' },
       replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+      groupChatPolicy: defaultGroupChatPolicy('oc_1'),
       mentionMode: 'always',
       firstSeenAt: null,
       hasRole: false,
@@ -13610,6 +13692,7 @@ describe('GET /api/groups (Phase B)', () => {
         serialInput: false,
         idleClose: { enabled: false, duration: 1, unit: 'days' },
         replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+        groupChatPolicy: defaultGroupChatPolicy('oc_master_off'),
         mentionMode: 'always',
         firstSeenAt: null,
         hasRole: false,
@@ -13661,6 +13744,7 @@ describe('GET /api/groups (Phase B)', () => {
         serialInput: false,
         idleClose: { enabled: false, duration: 1, unit: 'days' },
         replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+        groupChatPolicy: defaultGroupChatPolicy('oc_master_off_chat_off'),
         mentionMode: 'always',
         firstSeenAt: null,
         hasRole: false,
@@ -13702,6 +13786,7 @@ describe('GET /api/groups (Phase B)', () => {
         serialInput: false,
         idleClose: { enabled: false, duration: 1, unit: 'days' },
         replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+        groupChatPolicy: defaultGroupChatPolicy('oc_config_missing'),
         mentionMode: 'always',
         firstSeenAt: null,
         hasRole: false,
@@ -13756,6 +13841,7 @@ describe('GET /api/groups (Phase B)', () => {
           serialInput: false,
           idleClose: { enabled: false, duration: 1, unit: 'days' },
           replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+          groupChatPolicy: defaultGroupChatPolicy('oc_master_off'),
           mentionMode: 'always',
           firstSeenAt: null,
           hasRole: false,
@@ -13777,6 +13863,7 @@ describe('GET /api/groups (Phase B)', () => {
           serialInput: false,
           idleClose: { enabled: false, duration: 1, unit: 'days' },
           replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+          groupChatPolicy: defaultGroupChatPolicy('oc_master_on_chat_off'),
           mentionMode: 'always',
           firstSeenAt: null,
           hasRole: false,
@@ -13798,6 +13885,7 @@ describe('GET /api/groups (Phase B)', () => {
           serialInput: false,
           idleClose: { enabled: false, duration: 1, unit: 'days' },
           replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+          groupChatPolicy: defaultGroupChatPolicy('oc_master_on_chat_on'),
           mentionMode: 'always',
           firstSeenAt: null,
           hasRole: false,

@@ -201,6 +201,28 @@ describe('herdr-core pinned archive and managed installation', () => {
     }
   });
 
+  it('uses a compatible pre-existing hc without claiming it or ignoring a conflicting manifest', async () => {
+    const { root, env, target } = harness();
+    const bin = managedHcBin(env);
+    const script = "#!/bin/sh\necho 'hc 0.1.22'\n";
+    const installHc = vi.fn(async () => ({ ok: false as const, reason: 'unexpected install' }));
+    try {
+      mkdirSync(join(root, 'botmux', 'bin'), { recursive: true });
+      writeFileSync(bin, script, { mode: 0o755 });
+      resetHcAvailabilityCache();
+      expect(inspectManagedHc(env, [target]).state).toBe('foreign');
+      await expect(prepareHc({ env, target, installHc })).resolves.toMatchObject({ ok: true, bin });
+      expect(installHc).not.toHaveBeenCalled();
+      expect(readFileSync(bin, 'utf8')).toBe(script);
+      expect(existsSync(managedHcManifestPath(env))).toBe(false);
+      writeFileSync(managedHcManifestPath(env), '{}');
+      await expect(prepareHc({ env, target, allowDownload: false })).resolves.toMatchObject({ ok: false });
+    } finally {
+      resetHcAvailabilityCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('repairs a partial managed install through the production prepareHc entry', async () => {
     const { root, env, io } = harness();
     const binary = Buffer.from(`#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'hc ${HC_PREBUILT_VERSION}'; fi\nexit 0\n`);

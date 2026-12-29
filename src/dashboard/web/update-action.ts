@@ -9,6 +9,8 @@ export interface BotmuxUpdateResult {
   restarted: boolean;
   /** Populated when the update succeeded but the restart handoff failed. */
   restartError?: string;
+  /** The restart POST may have reached the host; observe reconnection first. */
+  restartUnconfirmed?: boolean;
   /** True when a restart was already in progress (another driver claimed the lease). */
   alreadyScheduled?: boolean;
 }
@@ -82,6 +84,110 @@ function responseError(response: Response, body: Record<string, unknown>): Error
   // (join/observe the running update) without matching on message text.
   if (typeof body.error === 'string') error.code = body.error;
   return error;
+}
+
+function unknownUpdateResult(): Error & { code: string } {
+  return Object.assign(new Error('The update result could not be confirmed. Check its status before updating again.'), {
+    code: 'update_result_unknown',
+  });
+}
+
+async function readUpdateResponse(fetchImpl: FetchLike, path: string, init: RequestInit, signal?: AbortSignal): Promise<{
+  response: Response;
+  body: Record<string, unknown>;
+}> {
+  if (signal?.aborted) throw unknownUpdateResult();
+  const attempt = new AbortController();
+  let rejectRequest: ((error: Error) => void) | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const abort = (): void => { attempt.abort(); rejectRequest?.(new Error('Request cancelled')); };
+  signal?.addEventListener('abort', abort, { once: true });
+  const bounded = new Promise<never>((_resolve, reject) => {
+    rejectRequest = reject;
+    timer = setTimeout(() => { attempt.abort(); reject(new Error('Request timed out')); }, 15_000);
+  });
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => fetchImpl(path, { ...init, signal: attempt.signal })).then(async response => ({
+        response, body: await responseBody(response.clone()),
+      })),
+      bounded,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+/** Start once and read the result by ID. Lost acknowledgements (gateway 504 or
+ * disconnected clients) never cause another installation POST. Older backends
+ * ignore the query and their completed synchronous response still works. */
+export async function fetchBotmuxUpdate(fetchImpl: FetchLike, init: RequestInit = { method: 'POST' }): Promise<Response> {
+  // getRandomValues is also available on private-network HTTP dashboards,
+  // where randomUUID requires a secure context.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('');
+  const requestedId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  let operationId: string = requestedId;
+  const controller = new AbortController();
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  let delayTimer: ReturnType<typeof setTimeout> | undefined;
+  let finishDelay: (() => void) | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    deadlineTimer = setTimeout(() => {
+      controller.abort();
+      reject(unknownUpdateResult());
+    }, 10 * 60_000);
+  });
+  const request = (path: string, options: RequestInit = {}) => readUpdateResponse(fetchImpl, path, options, controller.signal);
+  const run = async (): Promise<Response> => {
+    let acknowledgement: Awaited<ReturnType<typeof request>> | undefined;
+    try { acknowledgement = await request(`/api/update/run?async=1&operationId=${requestedId}`, init); }
+    catch { /* The POST may have reached the host. Query that ID only. */ }
+    if (acknowledgement) {
+      const { response, body } = acknowledgement;
+      if (response.status === 202 && body.ok === true && typeof body.operationId === 'string') {
+        operationId = body.operationId;
+      } else if (![408, 502, 503, 504].includes(response.status)
+        || body.error === 'version_lookup_failed' || body.error === 'update_operation_capacity') {
+        return response;
+      }
+    }
+    while (!controller.signal.aborted) {
+      try {
+        const { response: status, body } = await request(`/api/update/operations/${encodeURIComponent(operationId)}`, { cache: 'no-store' });
+        if (status.ok && body.ok === true && body.operationId === operationId && body.state === 'completed') {
+          if (!isObject(body.result) || !Number.isInteger(body.result.status)
+            || Number(body.result.status) < 200 || Number(body.result.status) > 599 || !isObject(body.result.body)) {
+            throw new Error('Invalid update response');
+          }
+          return Response.json(body.result.body, { status: Number(body.result.status) });
+        }
+        if (status.status === 401 || status.status === 403) throw unknownUpdateResult();
+      } catch (error) {
+        if (error instanceof Error && error.message === 'Invalid update response') throw error;
+        // Auth loss is terminal for this session; do not burn the full deadline
+        // polling a result the caller cannot read.
+        if (error instanceof Error && (error as { code?: unknown }).code === 'update_result_unknown') throw error;
+        // A missing result after a Dashboard restart and transient failures are
+        // unknown outcomes, not evidence that the installer failed.
+      }
+      if (!controller.signal.aborted) await new Promise<void>(resolve => {
+        finishDelay = resolve;
+        delayTimer = setTimeout(resolve, 1000);
+      });
+    }
+    throw unknownUpdateResult();
+  };
+  try { return await Promise.race([run(), deadline]); }
+  finally {
+    controller.abort();
+    clearTimeout(deadlineTimer);
+    clearTimeout(delayTimer);
+    finishDelay?.();
+  }
 }
 
 // ── Live progress for standalone-binary updates (~174MB asset) ─────────────────
@@ -262,13 +368,13 @@ export async function updateAndRestartBotmux(
   targetVersion?: string,
 ): Promise<BotmuxUpdateResult> {
   onPhase('updating');
-  const updateResponse = await fetchImpl(targetVersion ? '/api/update/rollback' : '/api/update/run', targetVersion
-    ? {
+  const updateResponse = targetVersion
+    ? await fetchImpl('/api/update/rollback', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ version: targetVersion }),
-      }
-    : { method: 'POST' });
+      })
+    : await fetchBotmuxUpdate(fetchImpl);
   const update = await responseBody(updateResponse);
   if (!updateResponse.ok || update.ok === false) throw responseError(updateResponse, update);
   if (
@@ -300,22 +406,27 @@ export async function updateAndRestartBotmux(
   // there is deliberately no client-side /restart gap for maintenance to race.
   if (targetVersion) return { ...result, restarted: true };
 
-  const restartResponse = await fetchImpl('/api/update/restart', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      update: { oldVersion: result.oldVersion, newVersion: result.newVersion },
-    }),
-  });
-  const restart = await responseBody(restartResponse);
+  let restartResponse: Response;
+  let restart: Record<string, unknown>;
+  try {
+    ({ response: restartResponse, body: restart } = await readUpdateResponse(fetchImpl, '/api/update/restart', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ update: { oldVersion: result.oldVersion, newVersion: result.newVersion } }),
+    }));
+  } catch (error) {
+    return { ...result, restarted: false, restartUnconfirmed: true,
+      restartError: error instanceof Error ? error.message : String(error) };
+  }
   if (!restartResponse.ok || restart.ok === false) {
     // The update itself succeeded — the new version is already installed.
     // Return restarted:false instead of throwing so the caller can surface a
     // "please restart manually" message rather than treating it as a full
     // update failure (which would tempt the user to re-run the install).
-    return { ...result, restarted: false, restartError: responseError(restartResponse, restart).message };
+    return { ...result, restarted: false, restartError: responseError(restartResponse, restart).message,
+      ...([408, 502, 503, 504].includes(restartResponse.status) ? { restartUnconfirmed: true } : {}) };
   }
-  if (restart.ok !== true) throw new Error('Invalid restart response');
+  if (restart.ok !== true) return { ...result, restarted: false, restartUnconfirmed: true, restartError: 'Invalid restart response' };
   const alreadyScheduled = restart.alreadyScheduled === true;
   return alreadyScheduled
     ? { ...result, restarted: true, alreadyScheduled: true }

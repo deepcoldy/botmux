@@ -391,7 +391,7 @@ export function createTraexAdapter(pathOverride?: string): CliAdapter {
         : [];
       let hookTrustFlag = !disableCliBypass && !!bypassHookTrust;
       if (hookTrustFlag) {
-        const support = probeTraexHookTrustSupport(resolvedBin());
+        const support = probeTraexHookTrustSupport(resolvedBin(), { cwd: workingDir });
         if (support.status === 'unsupported') {
           hookTrustFlag = false;
           launchNotice = {

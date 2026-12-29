@@ -218,6 +218,25 @@ async function reopenDm({ agent, page }: BrowserSession, bot: ChatModeBot): Prom
   await openChat(page, agent, bot);
 }
 
+interface SessionGroupRecoveryOps {
+  reopenDm: () => Promise<void>;
+  openGroup: () => Promise<void>;
+}
+
+/** Reload the DM, then reopen the original session group to render late replies. */
+export async function reopenSessionGroup(
+  session: BrowserSession,
+  bot: ChatModeBot,
+  groupName: string,
+  ops: SessionGroupRecoveryOps = {
+    reopenDm: () => reopenDm(session, bot),
+    openGroup: () => openSessionGroup(session, groupName),
+  },
+): Promise<void> {
+  await ops.reopenDm();
+  await ops.openGroup();
+}
+
 async function setDmMode(session: BrowserSession, bot: ChatModeBot, label: string): Promise<void> {
   const { agent, page } = session;
   // `topic` is reported as `new-topic`; `/reply-mode new-topic` is accepted too.
@@ -310,7 +329,7 @@ async function dmThreadMode(session: BrowserSession, bot: ChatModeBot): Promise<
 }
 
 /** group: a DM births a dedicated 1-user + 1-bot group that hosts the session. */
-async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<void> {
+export async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<void> {
   const { agent, page } = session;
   await withDmMode(session, bot, 'group', async () => {
     // The group is named after the first 20 characters of the DM (run-e2e
@@ -322,7 +341,7 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
     await withRestore(
       async () => {
         await openSessionGroup(session, groupName);
-        await waitForReplyLine(page, line(p1), { agent });
+        await waitForReplyLine(page, line(p1), { agent, reopen: () => reopenSessionGroup(session, bot, groupName) });
         await agent.aiAssert(
           `当前打开的是群聊"${groupName}"；群里有一条说明"从私聊发起了本次会话"的消息，` +
             `并且机器人以普通消息回复了包含"${expectedReplyMarker(p1)}"的内容`,
@@ -330,30 +349,115 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
         // Solo group with a live session: no @ needed, same session continues.
         const p2 = probe(`sg2-${slug(bot)}`);
         await typeChatMessage(agent, page, p2);
-        await waitForReplyLine(page, line(p2, p1), { agent });
+        await waitForReplyLine(page, line(p2, p1), { agent, reopen: () => reopenSessionGroup(session, bot, groupName) });
       },
       () => dismissSessionGroup(session, bot, groupName),
     );
   });
 }
 
+/** Midscene's bounded wait rejects with a `waitFor timeout:` message. */
+function isVisionWaitTimeout(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current; depth += 1) {
+    const message = current instanceof Error ? current.message : String(current);
+    if (/waitFor\s+timeout/i.test(message)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/** Total budget for opening the DM-born group: the original card-wait window. */
+export const SESSION_GROUP_CARD_WAIT_MS = 90_000;
+
 /**
  * Open the session group the DM just created. The bot quote-replies the DM
  * with a group card; a group created seconds ago is often not searchable yet,
  * so the card is tried before the chat list.
  */
-async function openSessionGroup({ agent, page }: BrowserSession, groupName: string): Promise<void> {
-  try {
-    await agent.aiWaitFor(
-      `私聊里机器人回复了一张群名片（群名为"${groupName}"或以它开头），或一条"已为本次会话创建专属群"的消息`,
-      { timeoutMs: 90_000, checkIntervalMs: 5_000 },
-    );
+export async function openSessionGroup({ agent, page }: BrowserSession, groupName: string): Promise<void> {
+  const opened = `右侧聊天区域打开了群聊"${groupName}"（标题栏显示该群名）`;
+  const cardPrompt = `私聊里机器人回复了一张群名片（群名为"${groupName}"或以它开头），或一条"已为本次会话创建专属群"的消息`;
+  // The bot creates the group and posts the receipt asynchronously after Enter
+  // (typeChatMessage only waits 1s). Poll the real link role for the whole
+  // shared budget so a late card is still clicked; coordinate with the vision
+  // detector in bounded slices, which also covers the plain-text applink receipt
+  // sent when share_chat is rejected (that receipt has no group-name link).
+  // Every click/confirmation is capped by the same deadline.
+  const CLICK_TIMEOUT_MS = 10_000;
+  const TITLE_TIMEOUT_MS = 20_000;
+  const POLL_INTERVAL_MS = 3_000;
+  const VISION_SLICE_MS = 10_000;
+  const deadline = Date.now() + SESSION_GROUP_CARD_WAIT_MS;
+  const links = page.getByRole('link', { name: groupName, exact: false });
+
+  const tryOpenViaLink = async (): Promise<'opened' | 'present-failed' | 'absent'> => {
+    const linkCount = await links.count().catch(() => 0);
+    let sawVisibleLink = false;
+    for (let i = linkCount - 1; i >= 0; i--) {
+      if (Date.now() >= deadline) break;
+      const link = links.nth(i);
+      if (!(await link.isVisible().catch(() => false))) continue;
+      sawVisibleLink = true;
+      const clickMs = Math.min(CLICK_TIMEOUT_MS, deadline - Date.now());
+      if (clickMs <= 0) break;
+      try {
+        await link.click({ timeout: clickMs });
+        const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
+        if (confirmMs <= 0) return 'present-failed';
+        await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
+        return 'opened';
+      } catch {
+        // Try the previous visible link, then use the vision fallbacks below.
+      }
+    }
+    return sawVisibleLink ? 'present-failed' : 'absent';
+  };
+
+  const clickViaVision = async (): Promise<void> => {
+    if (deadline - Date.now() <= 0) {
+      throw new Error('card deadline expired before the vision click');
+    }
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
-    await agent.aiWaitFor(`右侧聊天区域打开了群聊"${groupName}"（标题栏显示该群名）`, {
-      timeoutMs: 20_000,
-      checkIntervalMs: 3_000,
-    });
-    return;
+    const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
+    if (confirmMs <= 0) throw new Error('card deadline expired before title confirmation');
+    await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
+  };
+
+  const waitViaVision = async (timeoutMs: number): Promise<void> => {
+    await agent.aiWaitFor(cardPrompt, { timeoutMs, checkIntervalMs: 5_000 });
+  };
+
+  try {
+    while (Date.now() < deadline) {
+      const dom = await tryOpenViaLink();
+      if (dom === 'opened') return;
+      if (dom === 'present-failed') {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await waitViaVision(remaining);
+        await clickViaVision();
+        return;
+      }
+      // No group-name link yet. Give vision a bounded slice for the text
+      // receipt; a timeout means keep polling the DOM for a late card.
+      const remaining = deadline - Date.now();
+      const sliceMs = Math.min(VISION_SLICE_MS, remaining);
+      try {
+        await waitViaVision(sliceMs);
+      } catch (error) {
+        // Only a detection timeout is worth another DOM poll. Fatal errors
+        // (auth/model failure) must fall through to search instead of spinning.
+        if (!isVisionWaitTimeout(error)) throw error;
+        const waitMs = Math.min(POLL_INTERVAL_MS, deadline - Date.now());
+        if (waitMs > 0) await page.waitForTimeout(waitMs);
+        continue;
+      }
+      if ((await tryOpenViaLink()) === 'opened') return;
+      if (deadline - Date.now() <= 0) break;
+      await clickViaVision();
+      return;
+    }
   } catch (error) {
     console.warn(`[chat-modes] Session group card did not open the group: ${(error as Error).message}`);
   }
@@ -365,6 +469,10 @@ async function dismissSessionGroup(session: BrowserSession, bot: ChatModeBot, gr
   const { agent, page } = session;
   let uiError: unknown;
   try {
+    // A failed reply recovery may have left the browser in the DM or search
+    // view. /dismiss is group-scoped, so never type it until the exact original
+    // group is open again; if that cannot be proven, let OpenAPI decide cleanup.
+    await openGroupChat(page, agent, groupName, { lease: false, timeoutMs: 90_000 });
     await typeChatMessage(agent, page, '/dismiss');
     const confirm = page.getByText(DISMISS_CONFIRM_LABEL).last();
     const deadline = Date.now() + 60_000;

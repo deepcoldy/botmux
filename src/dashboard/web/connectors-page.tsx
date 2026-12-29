@@ -147,14 +147,137 @@ const emptyForm: CreateForm = {
   storePayload: true,
 };
 
+const CONNECTOR_TOPIC_MESSAGE_MAX_LENGTH = 200;
+const CONNECTOR_TOPIC_EXTRACTORS_MAX_COUNT = 20;
+const CONNECTOR_TOPIC_EXTRACTOR_ALIAS_PATTERN = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const CONNECTOR_TOPIC_EXTRACTOR_PATH_PATTERN = /^(?:\$\.)?[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/;
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
+
+export interface ConnectorLoadPayload {
+  bots: BotOpt[];
+  groups: GroupOpt[];
+  connectors: Connector[];
+}
+
+export type ConnectorLoadResolution =
+  | { ok: true; data: ConnectorLoadPayload }
+  | { ok: false; error: string };
+
+function isApiResultOk(result: { status: number; body: any }): boolean {
+  return result.status >= 200 && result.status < 300 && result.body?.ok !== false;
+}
+
+function apiResultError(result: { status: number; body: any }): string {
+  const err = result.body?.error;
+  if (typeof err === 'string' && err.trim()) return err.trim();
+  return `HTTP ${result.status}`;
+}
+
+function formatErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  return 'network_error';
+}
+
+export function resolveConnectorLoadResult(
+  botsRes: { status: number; body: any },
+  connectorsRes: { status: number; body: any },
+  groupsRes: { status: number; body: any },
+): ConnectorLoadResolution {
+  for (const res of [botsRes, connectorsRes, groupsRes]) {
+    if (!isApiResultOk(res)) {
+      return { ok: false, error: apiResultError(res) };
+    }
+  }
+  const nextBots = (Array.isArray(botsRes.body?.bots) ? botsRes.body.bots : []).map((b: any) => ({
+    larkAppId: b.larkAppId,
+    botName: b.botName || b.larkAppId,
+  })) as BotOpt[];
+  const nextGroups = (Array.isArray(groupsRes.body?.chats) ? groupsRes.body.chats : []).map((c: any) => ({
+    chatId: c.chatId,
+    name: c.name || '',
+    bots: (c.memberBots || []).filter((mb: any) => mb.inChat).map((mb: any) => mb.larkAppId),
+  })) as GroupOpt[];
+  const nextConnectors = Array.isArray(connectorsRes.body?.connectors)
+    ? (connectorsRes.body.connectors as Connector[])
+    : [];
+  return { ok: true, data: { bots: nextBots, groups: nextGroups, connectors: nextConnectors } };
+}
+
+function isSafeExtractorPath(path: string): boolean {
+  if (!CONNECTOR_TOPIC_EXTRACTOR_PATH_PATTERN.test(path)) return false;
+  const normalized = path.startsWith('$.') ? path.slice(2) : path;
+  return normalized.split('.').every(segment => !UNSAFE_OBJECT_KEYS.has(segment));
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function escapePosixSingleQuoted(value: string): string {
+  return value.replace(/'/g, "'\\''");
+}
+
+function encodeChatIdForUrl(value: string): string {
+  // API-written chat IDs are normally ASCII, but a lone surrogate can reach
+  // the stored connector and make encodeURIComponent throw. Replace invalid
+  // code units so the one-time credential panel can still render.
+  const wellFormed = Array.from(value, character => {
+    const codePoint = character.codePointAt(0) ?? 0;
+    return codePoint >= 0xd800 && codePoint <= 0xdfff ? '\uFFFD' : character;
+  }).join('');
+  return encodeURIComponent(wellFormed);
+}
+
+function normalizeFormForDirtyCheck(form: CreateForm): unknown {
+  return {
+    agent: entryAgentKey(form.agent),
+    agentAliases: form.agentAliases ?? null,
+    agentAliasPath: form.agentAliasPath || null,
+    name: form.name,
+    botId: form.botId,
+    additionalBotIds: [...form.additionalBotIds],
+    kind: form.kind,
+    workflowId: form.workflowId,
+    mode: form.mode,
+    chatId: form.chatId,
+    manualChat: form.manualChat,
+    manualChatId: form.manualChatId,
+    allowChats: [...form.allowChats],
+    deduplicate: form.deduplicate,
+    dedup: form.dedup,
+    groupNameMode: form.groupNameMode,
+    groupNameText: form.groupNameText,
+    instruction: form.instruction,
+    topicMessageMode: form.topicMessageMode,
+    topicMessageText: form.topicMessageText,
+    topicMessageExtractors: form.topicMessageExtractors,
+    suppressFinalOutput: form.suppressFinalOutput,
+    hideThinking: form.hideThinking,
+    trustPayload: form.trustPayload,
+    verify: form.verify,
+    secret: form.secret,
+    storePayload: form.storePayload,
+  };
+}
+
+export function isConnectorFormDirty(baseline: CreateForm | null, current: CreateForm): boolean {
+  if (!baseline) return false;
+  return JSON.stringify(normalizeFormForDirtyCheck(baseline))
+    !== JSON.stringify(normalizeFormForDirtyCheck(current));
+}
+
 export function buildConnectorTopicMessageConfig(
   mode: CreateForm['topicMessageMode'],
   rawText: string,
   rawExtractors: string,
 ):
   | { ok: true; value: NonNullable<Connector['topicMessage']> }
-  | { ok: false; error: 'connectors.errTopicExtractors' } {
+  | { ok: false; error: 'connectors.errTopicExtractors' | 'connectors.errTopicMessageTooLong' } {
   const text = rawText.trim();
+  if ((mode === 'custom' || mode === 'template') && Array.from(text).length > CONNECTOR_TOPIC_MESSAGE_MAX_LENGTH) {
+    return { ok: false, error: 'connectors.errTopicMessageTooLong' };
+  }
   if (mode !== 'template') {
     return {
       ok: true,
@@ -164,10 +287,45 @@ export function buildConnectorTopicMessageConfig(
 
   try {
     const parsed = JSON.parse(rawExtractors) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (!isPlainRecord(parsed)) {
       return { ok: false, error: 'connectors.errTopicExtractors' };
     }
-    const extractors = parsed as Record<string, ConnectorTopicMessageExtractor>;
+    const keys = Object.getOwnPropertyNames(parsed);
+    if (keys.length > CONNECTOR_TOPIC_EXTRACTORS_MAX_COUNT) {
+      return { ok: false, error: 'connectors.errTopicExtractors' };
+    }
+    const extractors: Record<string, ConnectorTopicMessageExtractor> = {};
+    for (const alias of keys) {
+      if (!CONNECTOR_TOPIC_EXTRACTOR_ALIAS_PATTERN.test(alias)) {
+        return { ok: false, error: 'connectors.errTopicExtractors' };
+      }
+      const entry = parsed[alias];
+      if (!isPlainRecord(entry)) {
+        return { ok: false, error: 'connectors.errTopicExtractors' };
+      }
+      const kind = entry.kind;
+      if (kind !== 'text' && kind !== 'mention') {
+        return { ok: false, error: 'connectors.errTopicExtractors' };
+      }
+      const path = typeof entry.path === 'string' ? entry.path.trim() : '';
+      if (!isSafeExtractorPath(path)) {
+        return { ok: false, error: 'connectors.errTopicExtractors' };
+      }
+      const identityPath = typeof entry.identityPath === 'string' ? entry.identityPath.trim() : undefined;
+      const namePath = typeof entry.namePath === 'string' ? entry.namePath.trim() : undefined;
+      if (kind === 'text' && (identityPath || namePath)) {
+        return { ok: false, error: 'connectors.errTopicExtractors' };
+      }
+      if ((identityPath && !isSafeExtractorPath(identityPath)) || (namePath && !isSafeExtractorPath(namePath))) {
+        return { ok: false, error: 'connectors.errTopicExtractors' };
+      }
+      extractors[alias] = {
+        path,
+        kind,
+        ...(identityPath ? { identityPath } : {}),
+        ...(namePath ? { namePath } : {}),
+      };
+    }
     return { ok: true, value: { mode, text, extractors } };
   } catch {
     return { ok: false, error: 'connectors.errTopicExtractors' };
@@ -186,7 +344,9 @@ export function buildConnectorLifecycleGroupNameConfig(
   | { ok: false; error: 'connectors.errGroupName' | 'connectors.errGroupNameTemplate' } {
   const text = rawText.trim();
   if (mode === 'default') return { ok: true, value: { mode } };
-  if (!text) return { ok: false, error: 'connectors.errGroupName' };
+  if (!text || Array.from(text).length > CONNECTOR_LIFECYCLE_GROUP_NAME_MAX_LENGTH) {
+    return { ok: false, error: 'connectors.errGroupName' };
+  }
   if (mode === 'template' && !isValidConnectorLifecycleGroupNameTemplate(text)) {
     return { ok: false, error: 'connectors.errGroupNameTemplate' };
   }
@@ -233,7 +393,42 @@ export function buildConnectorTargetBody(form: Pick<CreateForm,
 }
 
 function webhookUrl(id: string): string {
-  return `${location.origin}/webhook/${encodeURIComponent(id)}`;
+  const origin = typeof location !== 'undefined' && location?.origin && /^https?:\/\//i.test(location.origin)
+    ? location.origin
+    : '';
+  return `${origin}/webhook/${encodeURIComponent(id)}`;
+}
+
+export function sanitizeWebhookUrl(rawUrl: string | undefined, fallbackId: string): string {
+  const fallback = webhookUrl(fallbackId);
+  const candidate = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!candidate || /[\u0000-\u001f\u007f\s]/.test(candidate)) return fallback;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return fallback;
+    }
+    return parsed.href;
+  } catch {
+    return fallback;
+  }
+}
+
+export function buildWebhookCurlCommand(
+  url: string,
+  isDynamic: boolean,
+  exampleChat: string,
+): string {
+  let callUrl = url;
+  if (isDynamic) {
+    const trimmedChat = exampleChat.trim();
+    const encodedChat = !trimmedChat || trimmedChat === '<chatId>'
+      ? '<chatId>'
+      : encodeChatIdForUrl(trimmedChat);
+    const sep = callUrl.includes('?') ? '&' : '?';
+    callUrl = `${callUrl}${sep}chatId=${encodedChat}`;
+  }
+  return `curl -X POST '${escapePosixSingleQuoted(callUrl)}' -H 'content-type: application/json' -d '{}'`;
 }
 
 function ConnectorDropdown<T extends string>(props: {
@@ -258,6 +453,22 @@ function ConnectorDropdown<T extends string>(props: {
 
 function botGroups(groups: GroupOpt[], botId: string): GroupOpt[] {
   return groups.filter(g => g.bots.includes(botId));
+}
+
+function buildAllowlistGroups(
+  editingConnector: Connector | null,
+  botId: string,
+  groupsForBot: GroupOpt[],
+  tr: (key: string, params?: Record<string, string | number>) => string,
+): Array<{ chatId: string; name: string }> {
+  const savedTarget = editingConnector?.target;
+  if (savedTarget?.mode !== 'dynamic' || savedTarget.botId !== botId) return groupsForBot;
+  const listed = new Set(groupsForBot.map(group => group.chatId));
+  const storedOnly = [...new Set(savedTarget.allowChats ?? [])].filter(chatId => !listed.has(chatId));
+  return [...groupsForBot, ...storedOnly.map(chatId => ({
+    chatId,
+    name: tr('connectors.allowSavedGroupUnavailable', { id: chatId }),
+  }))];
 }
 
 function formFromConnector(connector: Connector, groups: GroupOpt[]): CreateForm {
@@ -314,10 +525,23 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadSeqRef = useRef(0);
+  const hasLoadedOnceRef = useRef(false);
+  const createOpenRef = useRef(false);
+  const editingConnectorRef = useRef<Connector | null>(null);
+  const formBaselineRef = useRef<CreateForm | null>(null);
+  const formRef = useRef<CreateForm>(emptyForm);
+  const createdRef = useRef<CreatedConnector | null>(null);
+  const submittingRef = useRef(false);
+  const closeConfirmingRef = useRef(false);
+  const pendingIdsRef = useRef<Set<string>>(new Set());
+  const prevBotIdRef = useRef(emptyForm.botId);
   const [bots, setBots] = useState<BotOpt[]>([]);
   const [groups, setGroups] = useState<GroupOpt[]>([]);
   const [connectors, setConnectors] = useState<Connector[]>([]);
   const [loading, setLoading] = useState(true);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [form, setForm] = useState<CreateForm>(emptyForm);
   const [createMsg, setCreateMsg] = useState<{ text: string; error?: boolean } | null>(null);
   const [created, setCreated] = useState<CreatedConnector | null>(null);
@@ -326,20 +550,20 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   const [editingConnector, setEditingConnector] = useState<Connector | null>(null);
   const [editMsg, setEditMsg] = useState<{ id: string; text: string; error?: boolean } | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [pendingIds, setPendingIds] = useState<ReadonlySet<string>>(() => new Set());
+
+  formRef.current = form;
+  createdRef.current = created;
+  createOpenRef.current = createOpen;
+  editingConnectorRef.current = editingConnector;
 
   const instruction = form.instruction.trim();
   const instructionTooLong = instruction.length > CONNECTOR_INSTRUCTION_MAX_LENGTH;
   const groupsForBot = useMemo(() => botGroups(groups, form.botId), [groups, form.botId]);
-  const allowlistGroups = useMemo(() => {
-    const savedTarget = editingConnector?.target;
-    if (savedTarget?.mode !== 'dynamic' || savedTarget.botId !== form.botId) return groupsForBot;
-    const listed = new Set(groupsForBot.map(group => group.chatId));
-    const storedOnly = [...new Set(savedTarget.allowChats ?? [])].filter(chatId => !listed.has(chatId));
-    return [...groupsForBot, ...storedOnly.map(chatId => ({
-      chatId,
-      name: tr('connectors.allowSavedGroupUnavailable', { id: chatId }),
-    }))];
-  }, [editingConnector, form.botId, groupsForBot, tr, locale]);
+  const allowlistGroups = useMemo(
+    () => buildAllowlistGroups(editingConnector, form.botId, groupsForBot, tr),
+    [editingConnector, form.botId, groupsForBot, tr, locale],
+  );
   const additionalBotOptions = useMemo(() => bots.filter(bot => bot.larkAppId !== form.botId), [bots, form.botId]);
   const additionalBotGroups = useMemo(
     () => additionalBotOptions.map(bot => ({ chatId: bot.larkAppId, name: bot.botName || bot.larkAppId, bots: [] })),
@@ -384,7 +608,11 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
     [groupLabelMap],
   );
 
-  const normalizeFormForLoadedData = useCallback((nextBots: BotOpt[], nextGroups: GroupOpt[]) => {
+  const normalizeFormForLoadedData = useCallback((
+    nextBots: BotOpt[],
+    nextGroups: GroupOpt[],
+    options: { syncBaseline?: boolean } = {},
+  ) => {
     setForm(cur => {
       const botId = cur.botId && nextBots.some(b => b.larkAppId === cur.botId)
         ? cur.botId
@@ -394,35 +622,57 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
         ? cur.chatId
         : (availableGroups[0]?.chatId ?? '');
       const botSet = new Set(nextBots.map(b => b.larkAppId));
-      return {
+      const next = {
         ...cur,
         botId,
         additionalBotIds: cur.additionalBotIds.filter(id => id !== botId && botSet.has(id)),
         chatId,
       };
+      // Automatic selection while the user has not edited the form must not
+      // make the untouched draft look dirty when it is closed.
+      if (options.syncBaseline) formBaselineRef.current = next;
+      return next;
     });
   }, []);
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const load = useCallback(async (options?: { silent?: boolean }): Promise<boolean> => {
+    const seq = ++loadSeqRef.current;
+    if (!options?.silent) setLoading(true);
     try {
       const [bl, cl, gl] = await Promise.all([jget('/api/bots'), jget('/api/connectors'), jget('/api/groups')]);
-      if (!mountedRef.current) return;
-      const nextBots = (bl.body?.bots || []).map((b: any) => ({
-        larkAppId: b.larkAppId,
-        botName: b.botName || b.larkAppId,
-      })) as BotOpt[];
-      const nextGroups = (gl.body?.chats || []).map((c: any) => ({
-        chatId: c.chatId,
-        name: c.name || '',
-        bots: (c.memberBots || []).filter((mb: any) => mb.inChat).map((mb: any) => mb.larkAppId),
-      })) as GroupOpt[];
-      setBots(nextBots);
-      setGroups(nextGroups);
-      setConnectors(Array.isArray(cl.body?.connectors) ? cl.body.connectors : []);
-      normalizeFormForLoadedData(nextBots, nextGroups);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return false;
+      const resolved = resolveConnectorLoadResult(bl, cl, gl);
+      if (!resolved.ok) {
+        setLoadError(resolved.error);
+        return false;
+      }
+      hasLoadedOnceRef.current = true;
+      setHasLoaded(true);
+      setLoadError(null);
+      setBots(resolved.data.bots);
+      setGroups(resolved.data.groups);
+      setConnectors(resolved.data.connectors);
+      const isPristineCreate = createOpenRef.current
+        && editingConnectorRef.current === null
+        && !formRef.current.botId
+        && !isConnectorFormDirty(formBaselineRef.current, formRef.current);
+      const canNormalizeForm = !createOpenRef.current
+        || isPristineCreate
+        || (editingConnectorRef.current === null && !formRef.current.botId);
+      if (canNormalizeForm) {
+        normalizeFormForLoadedData(resolved.data.bots, resolved.data.groups, {
+          syncBaseline: isPristineCreate,
+        });
+      }
+      return true;
+    } catch (error) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return false;
+      setLoadError(formatErrorMessage(error));
+      return false;
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [normalizeFormForLoadedData]);
 
@@ -436,6 +686,10 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   }, [load]);
 
   useEffect(() => {
+    const botChanged = prevBotIdRef.current !== form.botId;
+    prevBotIdRef.current = form.botId;
+    if (createOpenRef.current && !botChanged) return;
+    if (!hasLoadedOnceRef.current && !botChanged) return;
     const valid = new Set(groupsForBot.map(g => g.chatId));
     const allowlistIds = new Set(allowlistGroups.map(group => group.chatId));
     setForm(cur => ({
@@ -444,7 +698,30 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       chatId: cur.chatId && valid.has(cur.chatId) ? cur.chatId : (groupsForBot[0]?.chatId ?? ''),
       allowChats: cur.allowChats.filter(id => allowlistIds.has(id)),
     }));
-  }, [allowlistGroups, groupsForBot]);
+  }, [allowlistGroups, form.botId, groupsForBot]);
+
+  function acquirePending(id: string): boolean {
+    if (pendingIdsRef.current.has(id)) return false;
+    pendingIdsRef.current.add(id);
+    setPendingIds(new Set(pendingIdsRef.current));
+    return true;
+  }
+
+  function releasePending(id: string): void {
+    if (!pendingIdsRef.current.delete(id)) return;
+    if (mountedRef.current) setPendingIds(new Set(pendingIdsRef.current));
+  }
+
+  function resetAndCloseModal(): void {
+    createOpenRef.current = false;
+    editingConnectorRef.current = null;
+    createdRef.current = null;
+    formBaselineRef.current = null;
+    setCreateOpen(false);
+    setCreateMsg(null);
+    setCreated(null);
+    setEditingConnector(null);
+  }
 
   function modeLabel(m: string): string {
     return m === 'fixed'
@@ -459,43 +736,80 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   }
 
   function patchForm(patch: Partial<CreateForm>): void {
-    setForm(cur => ({ ...cur, ...patch }));
+    setForm(cur => {
+      const next = { ...cur, ...patch };
+      formRef.current = next;
+      return next;
+    });
   }
 
   function openCreateModal(): void {
     setCreateMsg(null);
+    createdRef.current = null;
     setCreated(null);
+    editingConnectorRef.current = null;
     setEditingConnector(null);
-    setForm(cur => {
-      const botId = cur.botId || bots[0]?.larkAppId || '';
-      return {
-        ...emptyForm,
-        botId,
-        chatId: botGroups(groups, botId)[0]?.chatId || '',
-      };
-    });
+    const botId = formRef.current.botId || bots[0]?.larkAppId || '';
+    const initialForm: CreateForm = {
+      ...emptyForm,
+      botId,
+      chatId: botGroups(groups, botId)[0]?.chatId || '',
+    };
+    prevBotIdRef.current = initialForm.botId;
+    formBaselineRef.current = initialForm;
+    formRef.current = initialForm;
+    setForm(initialForm);
+    createOpenRef.current = true;
     setCreateOpen(true);
   }
 
   function openEditModal(connector: Connector): void {
+    if (pendingIdsRef.current.has(connector.id)) return;
     setCreateMsg(null);
+    createdRef.current = null;
     setCreated(null);
     setEditMsg(null);
+    editingConnectorRef.current = connector;
     setEditingConnector(connector);
-    setForm(formFromConnector(connector, groups));
+    const initialForm = formFromConnector(connector, groups);
+    prevBotIdRef.current = initialForm.botId;
+    formBaselineRef.current = initialForm;
+    formRef.current = initialForm;
+    setForm(initialForm);
+    createOpenRef.current = true;
     setCreateOpen(true);
   }
 
-  function closeCreateModal(): void {
-    if (creating) return;
-    setCreateOpen(false);
-    setCreateMsg(null);
-    setCreated(null);
-    setEditingConnector(null);
+  async function closeCreateModal(source: 'explicit' | 'dismiss' = 'explicit'): Promise<void> {
+    if (submittingRef.current || creating) return;
+    if (createdRef.current) {
+      if (source === 'dismiss') return;
+      resetAndCloseModal();
+      return;
+    }
+    if (isConnectorFormDirty(formBaselineRef.current, formRef.current)) {
+      if (closeConfirmingRef.current) return;
+      closeConfirmingRef.current = true;
+      try {
+        const discard = await confirm({
+          title: tr('workspaceAgents.discardTitle'),
+          message: tr('workspaceAgents.discard'),
+          confirmLabel: tr('workspaceAgents.discardConfirm'),
+          cancelLabel: tr('common.cancel'),
+          danger: true,
+        });
+        if (!discard || !mountedRef.current) return;
+      } finally {
+        closeConfirmingRef.current = false;
+      }
+    }
+    resetAndCloseModal();
   }
 
   async function submitConnector(): Promise<void> {
+    if (submittingRef.current) return;
     setCreateMsg(null);
+    createdRef.current = null;
     setCreated(null);
     const name = form.name.trim();
     const botId = form.botId;
@@ -505,7 +819,13 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       setCreateMsg({ text: tr('connectors.errLegacyWorkflowRetired'), error: true });
       return;
     }
-    if (instructionTooLong) return;
+    if (instructionTooLong) {
+      setCreateMsg({
+        text: tr('connectors.errInstructionTooLong', { max: CONNECTOR_INSTRUCTION_MAX_LENGTH }),
+        error: true,
+      });
+      return;
+    }
     const topicMessageText = form.topicMessageText.trim();
     if ((form.topicMessageMode === 'custom' || form.topicMessageMode === 'template') && !topicMessageText) {
       setCreateMsg({ text: tr('connectors.errTopicMessage'), error: true });
@@ -517,7 +837,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
       form.topicMessageExtractors,
     );
     if (!topicMessage.ok) {
-      setCreateMsg({ text: tr(topicMessage.error), error: true });
+      setCreateMsg({ text: tr(topicMessage.error, { max: CONNECTOR_TOPIC_MESSAGE_MAX_LENGTH }), error: true });
       return;
     }
 
@@ -562,6 +882,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
     }
     if (form.secret.trim()) body.secret = form.secret.trim();
 
+    submittingRef.current = true;
     setCreating(true);
     setCreateMsg({ text: tr(editingConnector ? 'connectors.saving' : 'connectors.creating') });
     try {
@@ -583,14 +904,13 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
           // and a token-mode connector can never be triggered again.
           const rotatedSecret = r.body.secret ?? body.secret;
           if (rotatedSecret) {
-            const editUrl = r.body.webhookUrl || webhookUrl(updated.id);
+            const editUrl = sanitizeWebhookUrl(r.body.webhookUrl, updated.id);
             const editIsToken = (updated.verify?.type ?? 'token') === 'token';
             const editIsDynamic = updated.target.mode === 'dynamic';
             const editExampleChat = editIsDynamic
               ? (updated.target.allowChats?.[0] || '<chatId>')
               : '';
-            setCreateMsg(null);
-            setCreated({
+            const nextCreated: CreatedConnector = {
               name,
               mode: updated.target.mode,
               chatId: updated.target.chatId,
@@ -600,23 +920,25 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               isDynamic: editIsDynamic,
               exampleChat: editExampleChat,
               rotated: true,
-            });
+            };
+            setCreateMsg(null);
+            createdRef.current = nextCreated;
+            setCreated(nextCreated);
+            formBaselineRef.current = null;
             // Keep editingConnector set so the modal header still reads "edit";
             // closeCreateModal clears it when the user dismisses the panel.
-            await load();
+            await load({ silent: true });
             return;
           }
           setEditMsg({ id: editedId, text: tr('connectors.updated') });
-          setCreateOpen(false);
-          setEditingConnector(null);
+          resetAndCloseModal();
           return;
         }
-        const url = r.body.webhookUrl || webhookUrl(r.body.connector.id);
+        const url = sanitizeWebhookUrl(r.body.webhookUrl, r.body.connector.id);
         const isToken = (r.body.connector?.verify?.type ?? 'token') === 'token';
         const isDynamic = form.mode === 'dynamic';
         const exampleChat = isDynamic ? (body.target.allowChats?.[0] || '<chatId>') : '';
-        setCreateMsg(null);
-        setCreated({
+        const nextCreated: CreatedConnector = {
           name,
           mode: form.mode,
           chatId: body.target.chatId,
@@ -625,28 +947,26 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
           isToken,
           isDynamic,
           exampleChat,
+        };
+        setCreateMsg(null);
+        createdRef.current = nextCreated;
+        setCreated(nextCreated);
+        formBaselineRef.current = null;
+        setForm(cur => {
+          const reset: CreateForm = {
+            ...emptyForm,
+            agent: undefined,
+            agentAliases: undefined,
+            agentAliasPath: undefined,
+            botId: cur.botId,
+            mode: cur.mode,
+            chatId: cur.chatId,
+            verify: cur.verify,
+          };
+          formRef.current = reset;
+          return reset;
         });
-        setForm(cur => ({
-          ...cur,
-          name: '',
-          workflowId: '',
-          manualChatId: '',
-          dedup: '',
-          groupNameMode: 'default',
-          groupNameText: '',
-          secret: '',
-          instruction: '',
-          additionalBotIds: [],
-          topicMessageMode: 'default',
-          topicMessageText: '',
-          topicMessageExtractors: '{}',
-          suppressFinalOutput: false,
-          hideThinking: false,
-          trustPayload: false,
-          allowChats: [],
-          storePayload: true,
-        }));
-        await load();
+        await load({ silent: true });
       } else {
         const code = r.body?.error;
         const e = code === 'instruction_too_long'
@@ -658,51 +978,87 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
               : code ?? r.status;
         setCreateMsg({ text: tr(editingConnector ? 'connectors.saveFailed' : 'connectors.createFailed', { error: String(e) }), error: true });
       }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setCreateMsg({
+        text: tr(editingConnector ? 'connectors.saveFailed' : 'connectors.createFailed', { error: formatErrorMessage(error) }),
+        error: true,
+      });
     } finally {
+      submittingRef.current = false;
       if (mountedRef.current) setCreating(false);
     }
   }
 
   async function toggleConnector(connector: Connector): Promise<void> {
+    if (!acquirePending(connector.id)) return;
     setEditMsg({ id: connector.id, text: tr(connector.enabled ? 'connectors.disabling' : 'connectors.enabling') });
-    const r = await jsend('PATCH', `/api/connectors/${encodeURIComponent(connector.id)}`, { enabled: !connector.enabled });
-    if (!mountedRef.current) return;
-    if (r.status === 200 && r.body?.ok) {
-      setEditMsg(null);
-      await load();
-    } else {
-      const e = r.body?.error || r.status;
-      setEditMsg({ id: connector.id, text: tr('connectors.toggleFailed', { error: String(e) }), error: true });
+    try {
+      const r = await jsend('PATCH', `/api/connectors/${encodeURIComponent(connector.id)}`, { enabled: !connector.enabled });
+      if (!mountedRef.current) return;
+      if (r.status === 200 && r.body?.ok) {
+        setEditMsg(null);
+        await load({ silent: true });
+      } else {
+        const e = r.body?.error || r.status;
+        setEditMsg({ id: connector.id, text: tr('connectors.toggleFailed', { error: String(e) }), error: true });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setEditMsg({ id: connector.id, text: tr('connectors.toggleFailed', { error: formatErrorMessage(error) }), error: true });
+    } finally {
+      releasePending(connector.id);
     }
   }
 
   async function togglePayloadLogging(connector: Connector): Promise<void> {
+    if (!acquirePending(connector.id)) return;
     const current = connector.loggingPolicy?.storePayload !== false;
     setEditMsg({ id: connector.id, text: tr('connectors.saving') });
-    const r = await jsend('PUT', `/api/connectors/${encodeURIComponent(connector.id)}`, {
-      loggingPolicy: { storePayload: !current },
-    });
-    if (!mountedRef.current) return;
-    if (r.status === 200 && r.body?.ok) {
-      setEditMsg(null);
-      await load();
-    } else {
-      const e = r.body?.error || r.status;
-      setEditMsg({ id: connector.id, text: tr('connectors.saveFailed', { error: String(e) }), error: true });
+    try {
+      const r = await jsend('PUT', `/api/connectors/${encodeURIComponent(connector.id)}`, {
+        loggingPolicy: { storePayload: !current },
+      });
+      if (!mountedRef.current) return;
+      if (r.status === 200 && r.body?.ok) {
+        setEditMsg(null);
+        await load({ silent: true });
+      } else {
+        const e = r.body?.error || r.status;
+        setEditMsg({ id: connector.id, text: tr('connectors.saveFailed', { error: String(e) }), error: true });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setEditMsg({ id: connector.id, text: tr('connectors.saveFailed', { error: formatErrorMessage(error) }), error: true });
+    } finally {
+      releasePending(connector.id);
     }
   }
 
   async function deleteConnector(connector: Connector): Promise<void> {
-    if (!await confirm({ title: tr('connectors.deleteTitle'), message: tr('connectors.delConfirm'), danger: true })) return;
-    setEditMsg({ id: connector.id, text: tr('connectors.deleting') });
-    const r = await jsend('DELETE', `/api/connectors/${encodeURIComponent(connector.id)}`);
-    if (!mountedRef.current) return;
-    if (r.status === 200 && r.body?.ok) {
-      setEditMsg(null);
-      await load();
-    } else {
-      const e = r.body?.error || r.status;
-      setEditMsg({ id: connector.id, text: tr('connectors.deleteFailed', { error: String(e) }), error: true });
+    if (!acquirePending(connector.id)) return;
+    try {
+      if (!await confirm({ title: tr('connectors.deleteTitle'), message: tr('connectors.delConfirm'), danger: true })) return;
+      if (!mountedRef.current) return;
+      setEditMsg({ id: connector.id, text: tr('connectors.deleting') });
+      const r = await jsend('DELETE', `/api/connectors/${encodeURIComponent(connector.id)}`);
+      if (!mountedRef.current) return;
+      if (r.status === 200 && r.body?.ok) {
+        setEditMsg(null);
+        setConnectors(current => current.filter(item => item.id !== connector.id));
+        if (editingConnectorRef.current?.id === connector.id) {
+          resetAndCloseModal();
+        }
+        await load({ silent: true });
+      } else {
+        const e = r.body?.error || r.status;
+        setEditMsg({ id: connector.id, text: tr('connectors.deleteFailed', { error: String(e) }), error: true });
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      setEditMsg({ id: connector.id, text: tr('connectors.deleteFailed', { error: formatErrorMessage(error) }), error: true });
+    } finally {
+      releasePending(connector.id);
     }
   }
 
@@ -741,9 +1097,9 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
         <>
           <ModalDialog
             open={createOpen}
+            backdropClose={false}
             className="connector-create-modal"
-            onClose={closeCreateModal}
-            onRequestClose={closeCreateModal}
+            onRequestClose={() => void closeCreateModal('dismiss')}
             onOpen={dialog => {
               const body = dialog.querySelector<HTMLElement>('.connector-modal-body');
               if (body) body.scrollTop = 0;
@@ -758,7 +1114,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
                   aria-label={tr('connectors.close')}
                   title={tr('connectors.close')}
                   disabled={creating}
-                  onClick={closeCreateModal}
+                  onClick={() => void closeCreateModal('explicit')}
                 >
                   <span aria-hidden="true">&times;</span>
                 </button>
@@ -784,12 +1140,20 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
                 // Stored-only selections belong to the original bot. When a
                 // user changes bots, keep only groups seen in both rosters.
                 const visible = new Set(botGroups(groups, cur.botId).map(group => group.chatId));
-                return {
+                const nextGroups = botGroups(groups, botId);
+                const nextValid = new Set(nextGroups.map(group => group.chatId));
+                const nextAllowlist = new Set(
+                  buildAllowlistGroups(editingConnector, botId, nextGroups, tr).map(group => group.chatId),
+                );
+                const next: CreateForm = {
                   ...cur,
                   botId,
-                  allowChats: cur.allowChats.filter(id => visible.has(id)),
+                  chatId: cur.chatId && nextValid.has(cur.chatId) ? cur.chatId : (nextGroups[0]?.chatId ?? ''),
+                  allowChats: cur.allowChats.filter(id => visible.has(id) && nextAllowlist.has(id)),
                   additionalBotIds: cur.additionalBotIds.filter(id => id !== botId),
                 };
+                formRef.current = next;
+                return next;
               })}
             />
           </div>
@@ -1174,10 +1538,10 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
                   // only dismiss the shown-once token and lose it. Offer just
                   // "close" so the credential can't be discarded by a misleading
                   // button. This footer is shared by create + edit success paths.
-                  <button type="button" className="primary" onClick={closeCreateModal}>{tr('connectors.close')}</button>
+                  <button type="button" className="primary" onClick={() => void closeCreateModal('explicit')}>{tr('connectors.close')}</button>
                 ) : (
                   <>
-                    <button type="button" disabled={creating} onClick={closeCreateModal}>
+                    <button type="button" disabled={creating} onClick={() => void closeCreateModal('explicit')}>
                       {tr('connectors.cancel')}
                     </button>
                     <button id="cn-create" type="button" className="primary" disabled={creating} onClick={() => void submitConnector()}>
@@ -1191,12 +1555,30 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
 
           <section className="overview-block connector-section connector-list-section">
             <div className="card connector-list-card">
-            {loading ? <LoadingState className="connector-list-loading" label={tr('connectors.loading')} compact /> : (
+            {loadError ? (
+              <div className="connector-load-error" role="alert">
+                <span className="err">
+                  {tr(hasLoaded ? 'docWatches.loadFailedStale' : 'docWatches.loadFailed', { error: loadError })}
+                </span>
+                <button
+                  type="button"
+                  className="ghost connector-retry-button"
+                  disabled={loading}
+                  onClick={() => void load()}
+                >
+                  {tr('pageError.retry')}
+                </button>
+              </div>
+            ) : null}
+            {loading && !hasLoaded ? (
+              <LoadingState className="connector-list-loading" label={tr('connectors.loading')} compact />
+            ) : loadError && !hasLoaded ? null : (
               <ConnectorList
                 connectors={connectors}
                 bots={bots}
                 copiedId={copiedId}
                 editMsg={editMsg}
+                pendingIds={pendingIds}
                 groupName={groupName}
                 modeLabel={modeLabel}
                 kindLabel={kindLabel}
@@ -1206,7 +1588,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
                 onTogglePayloadLogging={connector => void togglePayloadLogging(connector)}
                 onDelete={connector => void deleteConnector(connector)}
               />
-              )}
+            )}
             </div>
           </section>
         </>
@@ -1220,7 +1602,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
 function CreatedPanel(props: { created: CreatedConnector; groupName(chatId: string): string }) {
   const tr = useT();
   const c = props.created;
-  const callUrl = c.isDynamic ? `${c.url}?chatId=${c.exampleChat}` : c.url;
+  const curlCommand = buildWebhookCurlCommand(c.url, c.isDynamic, c.exampleChat);
   const dynamicGroupName = c.exampleChat !== '<chatId>' ? `（${props.groupName(c.exampleChat)}）` : '';
 
   return (
@@ -1241,19 +1623,19 @@ function CreatedPanel(props: { created: CreatedConnector; groupName(chatId: stri
         {c.isToken && c.isDynamic ? (
           <>
             <p className="muted connector-created-help">{tr('connectors.usageDynamicLede', { gn: dynamicGroupName })}</p>
-            <pre><code>{`curl -X POST '${callUrl}' -H 'content-type: application/json' -d '{}'`}</code></pre>
+            <pre><code>{curlCommand}</code></pre>
             <p className="muted connector-created-help" dangerouslySetInnerHTML={{ __html: tr('connectors.usageDynamicNote') }} />
           </>
         ) : c.isToken && c.mode === 'new-group' ? (
           <>
             <p className="muted connector-created-help">{tr('connectors.usageNewGroupLede')}</p>
-            <pre><code>{`curl -X POST '${callUrl}' -H 'content-type: application/json' -d '{}'`}</code></pre>
+            <pre><code>{curlCommand}</code></pre>
             <p className="muted connector-created-help" dangerouslySetInnerHTML={{ __html: tr('connectors.usageNewGroupNote') }} />
           </>
         ) : c.isToken ? (
           <>
             <p className="muted connector-created-help">{tr('connectors.usageTokenLede')}</p>
-            <pre><code>{`curl -X POST '${callUrl}' -H 'content-type: application/json' -d '{}'`}</code></pre>
+            <pre><code>{curlCommand}</code></pre>
             <p className="muted connector-created-help" dangerouslySetInnerHTML={{ __html: tr('connectors.usageTokenNote') }} />
           </>
         ) : (
@@ -1269,6 +1651,7 @@ function ConnectorList(props: {
   bots: BotOpt[];
   copiedId: string | null;
   editMsg: { id: string; text: string; error?: boolean } | null;
+  pendingIds: ReadonlySet<string>;
   groupName(chatId: string): string;
   modeLabel(mode: string): string;
   kindLabel(kind: string): string;
@@ -1292,6 +1675,7 @@ function ConnectorList(props: {
         const destLabel = c.target.mode === 'fixed' && c.target.chatId ? tr('connectors.dest', { name: props.groupName(c.target.chatId) }) : '';
         const editMsg = props.editMsg?.id === c.id ? props.editMsg : null;
         const copied = props.copiedId === c.id;
+        const isPending = props.pendingIds.has(c.id);
         return (
           <div key={c.id} className="card connector-item-card">
             <div className="connector-item-head">
@@ -1339,10 +1723,10 @@ function ConnectorList(props: {
             </div>
             {editMsg ? <div className={editMsg.error ? 'err connector-item-note' : 'muted connector-item-note'}>{editMsg.text}</div> : null}
             <div className="connector-item-actions">
-              <button className="ghost" type="button" onClick={() => props.onEdit(c)}>{tr('connectors.btnEdit')}</button>
-              <button className="ghost" type="button" onClick={() => props.onTogglePayloadLogging(c)}>{c.loggingPolicy?.storePayload !== false ? tr('connectors.btnDisablePayloadLog') : tr('connectors.btnEnablePayloadLog')}</button>
-              <button className="ghost" type="button" onClick={() => props.onToggle(c)}>{c.enabled ? tr('connectors.btnDisable') : tr('connectors.btnEnable')}</button>
-              <button className="ghost" type="button" onClick={() => props.onDelete(c)}>{tr('connectors.btnDel')}</button>
+              <button className="ghost" type="button" disabled={isPending} onClick={() => props.onEdit(c)}>{tr('connectors.btnEdit')}</button>
+              <button className="ghost" type="button" disabled={isPending} onClick={() => props.onTogglePayloadLogging(c)}>{c.loggingPolicy?.storePayload !== false ? tr('connectors.btnDisablePayloadLog') : tr('connectors.btnEnablePayloadLog')}</button>
+              <button className="ghost" type="button" disabled={isPending} onClick={() => props.onToggle(c)}>{c.enabled ? tr('connectors.btnDisable') : tr('connectors.btnEnable')}</button>
+              <button className="ghost" type="button" disabled={isPending} onClick={() => props.onDelete(c)}>{tr('connectors.btnDel')}</button>
             </div>
           </div>
         );

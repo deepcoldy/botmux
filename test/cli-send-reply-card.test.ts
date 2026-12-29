@@ -293,7 +293,7 @@ describe('real CLI send into a running reply card', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 100_000);
 
-  it.each(['codex', 'codex-app', 'traex'])('retains a visible %s progress summary across direct progress sends', async cliId => {
+  it.each(['codex', 'codex-app', 'traex'])('keeps the latest %s progress visible across direct progress sends', async cliId => {
     const root = mkdtempSync(join(tmpdir(), 'codex-direct-summary-'));
     const dataDir = join(root, 'data');
     try {
@@ -320,7 +320,9 @@ describe('real CLI send into a running reply card', () => {
       }
       const card = JSON.parse(store.read(key)!.lastCard!);
       const visible = card.body.elements.filter((e: any) => e.expanded !== false);
-      expect(JSON.stringify(visible)).toMatch(/running checks.*isolated the issue/);
+      expect(JSON.stringify(visible)).toContain('running checks');
+      expect(JSON.stringify(visible)).not.toContain('isolated the issue');
+      expect(store.read(key)!.lastCard).toContain('isolated the issue');
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 75_000);
 
@@ -1844,10 +1846,11 @@ describe('normal CLI send reply rendering snapshot', () => {
   });
 
   it.concurrent.each([
-    { name: 'home chat', args: [], shown: true },
-    { name: '--chat-id elsewhere', args: ['--top-level', '--chat-id', 'oc_other'], shown: false },
-    { name: '--quote', args: ['--quote', 'om_foreign'], shown: false },
-  ])('shows context sharing status only in the home chat: $name', async ({ args, shown }) => {
+    { name: 'home chat', args: [], shown: true, sharing: 'on' },
+    { name: 'off status hidden in home chat', args: [], shown: false, sharing: 'off' },
+    { name: '--chat-id elsewhere', args: ['--top-level', '--chat-id', 'oc_other'], shown: false, sharing: 'on' },
+    { name: '--quote', args: ['--quote', 'om_foreign'], shown: false, sharing: 'on' },
+  ])('shows context sharing status only in the home chat: $name', async ({ args, shown, sharing }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-sharing-'));
     const dataDir = join(root, 'data');
     try {
@@ -1865,13 +1868,14 @@ describe('normal CLI send reply rendering snapshot', () => {
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
           BOTMUX_DAEMON_IPC_PORT: '7951', BOTMUX_TEST_REPLY_RENDER_SNAPSHOT: JSON.stringify({
-            usage: { context: null, tokens: null }, footerPreferences: {}, contextSharing: 'on',
+            usage: { context: null, tokens: null }, footerPreferences: {}, contextSharing: sharing,
           }) }, timeout: 30_000,
       });
       const output = `${String(result.stdout)}${String(result.stderr)}`;
       expect(result.status, output).toBe(0);
       expect(output).toContain('SHARING BODY');
       expect(output.includes(t('card.context_sharing.on', undefined, 'zh'))).toBe(shown);
+      expect(output.includes(t('card.context_sharing.off', undefined, 'zh'))).toBe(false);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
 

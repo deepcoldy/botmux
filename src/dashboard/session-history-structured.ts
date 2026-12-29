@@ -189,6 +189,9 @@ export interface SessionHistorySessionRecord {
   cliId?: Session['cliId'];
   cliSessionId?: string;
   workingDir?: string;
+  backendType?: Session['backendType'];
+  /** Non-persisted live launch projection supplied by the daemon route. */
+  traeHome?: string;
   scheduledRun?: Session['scheduledRun'];
   scheduledRuns?: Session['scheduledRuns'];
 }
@@ -2350,6 +2353,9 @@ export async function handleSessionHistoryCardsGet(
 ): Promise<void> {
   const session = deps.findSessionRecord(sessionId);
   if (!session) return sendJson(res, 404, { ok: false, error: 'session_not_found' });
+  if (isSchedulePrivateSessionChatId(session.chatId)) {
+    return sendJson(res, 200, { ok: true, source: 'local', cardsByMessageId: {} });
+  }
   const appId = deps.resolveAppId(session);
   if (!appId) return sendJson(res, 422, { ok: false, error: 'no_lark_app' });
   if (!deps.isTransportEnabled(session, appId)) {

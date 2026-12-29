@@ -239,6 +239,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.superAgentMaxInline',
       'botDefaults.superAgentMaxHandbacks',
       'botDefaults.superAgentStickyMs',
+      'botDefaults.superAgentRouterPromptMode',
       'botDefaults.superAgentRouterPrompt',
     ],
   },
@@ -251,7 +252,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteExcludedChats', 'botDefaults.substituteReplyMode', 'botDefaults.substituteDisclosure',
       'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
       'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
-      'botDefaults.substituteTopicSessions', 'botDefaults.codexAppSubstituteSteer', 'botDefaults.substituteIntentPlugin',
+      'botDefaults.substituteTopicSessions', 'botDefaults.codexAppSubstituteSteer', 'botDefaults.codexAppMixedSubstituteSteer', 'botDefaults.substituteIntentPlugin',
       'botDefaults.substituteReplyAsOwner', 'botDefaults.substituteReadOnlyTools', 'botDefaults.substituteOwnerSendSignature',
     ],
   },
@@ -310,6 +311,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.triggerUserAuthSourceDefault',
     'botDefaults.triggerUserAuthDelegateOnMention',
     'botDefaults.triggerUserAuthAllowSpeakerSwitch',
+    'botDefaults.triggerUserAuthAllowTalkPrincipal',
     'botDefaults.triggerUserAuthAllowBotActorOwner',
     'botDefaults.triggerUserAuthGitCommitIdentity',
     'botDefaults.larkBotDocumentDeliveryToggle',
@@ -340,8 +342,19 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.p2pOpen', 'botDefaults.allowArbitraryMention', 'botDefaults.scheduleCreateByTalkers', 'botDefaults.workflowAutoApproveHumanGates',
       'botDefaults.autoApprovePermissionRequests', 'botDefaults.restrictGrant', 'botDefaults.autoGrantCard',
-      'botDefaults.grantRequestToOwnerDm', 'botDefaults.trustSameOwnerBots', 'botDefaults.grantDelegateBots',
+      'botDefaults.grantRequestToOwnerDm', 'botDefaults.p2pDeniedReply', 'botDefaults.trustSameOwnerBots', 'botDefaults.grantDelegateBots',
       'botDefaults.grantDurationDefault', 'botDefaults.quotaDefault',
+    ],
+  },
+  {
+    id: 'group-chat-policy',
+    tab: 'security',
+    titleKey: 'botDefaults.sectionGroupChatPolicy',
+    fieldKeys: [
+      'botDefaults.groupChatPolicyHumans',
+      'botDefaults.groupChatPolicyBots',
+      'botDefaults.groupChatPolicyBotRounds',
+      'botDefaults.groupChatPolicyMaxRounds',
     ],
   },
   { id: 'blocked-users', tab: 'security', titleKey: 'blocked.sectionTitle' },
@@ -761,8 +774,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   localSandboxApplies?: boolean | null;
   /** 当前后端是否接受文件沙盒（herdr/zellij/zmx/orca/无远端证明的本地 mojo 为 false；null = daemon 太旧）。 */
   sandboxCapable?: boolean | null;
-  /** Worker spawn 实际生效的沙盒模式（含全局 env / legacy readIsolation；null = daemon 太旧）。 */
-  effectiveSandboxMode?: 'off' | 'oncall' | 'scratch' | null;
+  /** Worker spawn 实际生效的沙盒/工具策略模式（含全局 env / legacy readIsolation；null = daemon 太旧）。 */
+  effectiveSandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
   /** daemon 环境变量 BOTMUX_SANDBOX 对所有 bot 的强制模式（null = 未强制 / daemon 太旧）。 */
   sandboxEnvForce?: 'oncall' | 'scratch' | null;
   brandLabel?: string | null;
@@ -771,8 +784,10 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   /** Per-bot ask option layout; null means the built-in compact default. */
   askOptionLayout?: AskOptionLayout | null;
   sandbox?: boolean;
-  /** Tri-state sandbox selection ('off' absent historically → derive from sandbox). */
-  sandboxMode?: 'off' | 'oncall' | 'scratch' | null;
+  /** Four-state selection ('off' absent historically → derive from sandbox). */
+  sandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
+  /** Effective six-category policy; absent from old daemons means all enabled. */
+  readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
   scratchStorage?: 'tmpfs' | 'disk' | null;
   /** Whether the tmpfs/disk storage segmented control applies (Linux only;
    *  macOS scratch is always APFS-clonefile backed). */
@@ -813,6 +828,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
     delegateOnMention?: boolean;
     /** One command can run as another speaker of a multi-person turn. Absent = off. */
     allowSpeakerSwitch?: boolean;
+    /** Talk-only chat members may be the no-sender session principal. Absent = off. */
+    allowTalkPrincipal?: boolean;
     gitHost?: string;
     gitCommitIdentity?: boolean;
     gitTokenExchangeUrl?: string;
@@ -919,6 +936,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   botLoopBreaker?: { enabled?: boolean; limit?: number } | null;
   /** Resolved inherited value (global config + env + built-in default). */
   botLoopBreakerDefault?: { enabled: boolean; limit: number };
+  /** Per-bot default group free-talk & unattended bot-to-bot round policy. */
+  groupChatPolicy?: import('../../core/group-chat-policy.js').GroupChatPolicyConfig | null;
   /** Bot-level master switch for the native CoT (thinking process) message.
    *  Default ON — only an explicit false means disabled. */
   cotEnabled?: boolean;
@@ -984,6 +1003,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   /** 普通群替身问题是否按消息开独立话题会话；缺省/false = 共享群会话。 */
   substituteTopicSessions?: boolean;
   codexAppSubstituteSteer?: boolean;
+  codexAppMixedSubstituteSteer?: boolean;
   feedback?: FeedbackPolicyLayer | null;
   oncallGroup?: import('../../services/oncall-group-policy.js').OncallGroupPolicy | null;
   /** 管家（决策看板）配置；null / 缺省 = 未开启。 */
@@ -1055,6 +1075,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   workflowAutoApproveHumanGates?: boolean;
   autoApprovePermissionRequests?: boolean;
   grantRequestToOwnerDm?: boolean;
+  p2pDeniedReply?: string | null;
   trustSameOwnerBots?: boolean;
   grantDelegateBots?: string[];
   grantDefaultDurationMs?: number | null;
@@ -1074,7 +1095,7 @@ export type LoadBotsResult = {
   error: string | null;
 };
 
-function configuredSandboxMode(bot: BotDefaultsRow): 'off' | 'oncall' | 'scratch' {
+function configuredSandboxMode(bot: BotDefaultsRow): 'off' | 'readonly' | 'oncall' | 'scratch' {
   return bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off');
 }
 
@@ -1174,8 +1195,9 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['approval-compat', bot.autoAvoidApproval === false],
     ['grant', bot.allowArbitraryMention || bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
       || bot.autoApprovePermissionRequests || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
-      || bot.grantRequestToOwnerDm || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
+      || bot.grantRequestToOwnerDm || bot.p2pDeniedReply || bot.trustSameOwnerBots === false || bot.grantDelegateBots?.length
       || bot.grantDefaultDurationMs != null || bot.messageQuotaDefaultLimit != null],
+    ['group-chat-policy', bot.groupChatPolicy != null],
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length

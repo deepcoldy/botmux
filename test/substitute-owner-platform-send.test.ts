@@ -4,7 +4,9 @@ import {
   substituteOwnerPlatformUuid,
   type SubstituteOwnerPlatformSendInput,
 } from '../src/core/substitute-owner-platform-send.js';
+import { sendOwnerTextViaPlatform } from '../src/core/owner-platform-send.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
+import { logger } from '../src/utils/logger.js';
 
 vi.mock('../src/bot-registry.js', () => ({
   getAllBots: () => [{ config: { larkAppId: 'cli_target' }, botName: 'Demo', botOpenId: 'ou_self' }],
@@ -130,7 +132,7 @@ describe('substitute owner platform OpenAPI transport', () => {
       ownerSendSignature: '-- signed',
     }), { requestGrant: vi.fn(async () => grantResult()), resolveUnionId, post });
     expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content).toEqual([
-      [{ tag: 'text', text: 'before <\u200bat user_id="ou_target">Target<\u200b/at> after\n&lt;at user_id="ou_literal"&gt;literal&lt;/at&gt;', un_escape: true }],
+      [{ tag: 'text', text: 'before Target after\nliteral', un_escape: true }],
       [{ tag: 'md', text: '> -- signed' }],
     ]);
     expect(resolveUnionId).not.toHaveBeenCalled();
@@ -151,7 +153,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(get).toHaveBeenCalledTimes(appId === 'cli_target' ? 0 : 1);
     const rows = JSON.parse(post.mock.calls[0][1].content).zh_cn.content;
     expect(rows[0]).toEqual([{ tag: 'text',
-      text: 'Example @{{bot}} <\u200bat user_id="all">all<\u200b/at>', un_escape: true }]);
+      text: 'Example @{{bot}} all', un_escape: true }]);
     const expectedId = appId === 'cli_target' ? 'ou_self' : 'ou_platform';
     expect(rows.at(-1)).toEqual([{ tag: 'md',
       text: `> 🤖 <at user_id="${expectedId}">Demo</at> 回复 · by Model` }]);
@@ -176,7 +178,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     });
     expect(post.mock.calls[0][1].msg_type).toBe('text');
     expect(JSON.parse(post.mock.calls[0][1].content)).toEqual({
-      text: 'before <\u200bat user_id="on_target">Target<\u200b/at> after',
+      text: 'before Target after',
     });
   });
 
@@ -190,7 +192,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     const body = post.mock.calls[0]![1] as any;
     expect(body.msg_type).toBe('text');
     expect(JSON.parse(body.content).text.endsWith('\n\n-- signed')).toBe(true);
-    expect(JSON.parse(body.content).text).toContain('<\u200bat user_id="on_target">Target<\u200b/at>');
+    expect(JSON.parse(body.content).text).toBe('x'.repeat(31 * 1024) + 'Target\n\n-- signed');
   });
 
   it.each(['-- signed', '🤖 @{{bot}}'])('rejects a text request above 150 KB before grant or provider effects (signature=%s)', async ownerSendSignature => {
@@ -286,6 +288,50 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(beforeSend).toHaveBeenCalledOnce();
   });
 
+  it('does not start the provider after synchronous pre-send work crosses the real total deadline', async () => {
+    const post = successPost();
+    const beforeSend = vi.fn(() => {
+      const until = Date.now() + 35;
+      while (Date.now() < until) { /* synchronous journal/storage stall */ }
+    });
+    const result = await sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_target', larkAppSecret: 'not-used' },
+      owner: { unionId: 'on_owner' }, sessionId: 'session-deadline',
+      target: { chatId: 'oc_group' }, text: 'still working', clientRequestId: 'deadline-real-clock',
+      totalTimeoutMs: 20, beforeGrant: vi.fn(), beforeSend,
+    }, { requestGrant: vi.fn(async () => grantResult()), post });
+    expect(result).toEqual({ ok: false, code: 'steward_send_timeout', providerAttempted: false });
+    expect(beforeSend).toHaveBeenCalledOnce();
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('logs sanitized network diagnostics without serializing the request or exception message', async () => {
+    const warning = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const error = Object.assign(new Error('fetch https://example.invalid/private?access_token=user-token-must-not-leak failed'), {
+      name: 'TypeError',
+      code: 'ECONNRESET',
+      cause: { code: 'EAI_AGAIN' },
+      headers: { authorization: 'Bearer user-token-must-not-leak' },
+      body: 'private-body-must-not-leak',
+    });
+    try {
+      const result = await sendSubstituteOwnerPlatform(input(), {
+        requestGrant: vi.fn(async () => grantResult()), post: vi.fn(async () => { throw error; }),
+      });
+      expect(result).toEqual({ ok: false, code: 'lark_send_network', providerAttempted: true });
+      const line = warning.mock.calls.map(call => String(call[0]))
+        .find(message => message.includes('[platform-owner-send]'));
+      expect(line).toContain('name=TypeError');
+      expect(line).toContain('code=ECONNRESET');
+      expect(line).toContain('causeCode=EAI_AGAIN');
+      expect(line).toMatch(/elapsedMs=\d+/);
+      expect(line).not.toContain('user-token-must-not-leak');
+      expect(line).not.toContain('example.invalid');
+      expect(line).not.toContain('private-body-must-not-leak');
+      expect(line).not.toContain('authorization');
+    } finally { warning.mockRestore(); }
+  });
+
   it.each([
     { status: 503, json: { code: 503, msg: 'user-token-must-not-leak' } },
     { status: 200, json: { code: 999, msg: 'user-token-must-not-leak' } },
@@ -297,6 +343,37 @@ describe('substitute owner platform OpenAPI transport', () => {
     });
     expect(result).toMatchObject({ ok: false, providerAttempted: true });
     expect(JSON.stringify(result)).not.toContain('user-token-must-not-leak');
+  });
+
+  it.each([
+    { status: 400, code: 230049 },
+    { status: 400, code: 230020 },
+    { status: 400, code: 99991400 },
+    { status: 200, code: 230049 },
+    { status: 200, code: 230020 },
+    { status: 200, code: 99991400 },
+  ])('classifies transient Lark code %s before HTTP status or generic rejection', async response => {
+    const result = await sendSubstituteOwnerPlatform(input(), {
+      requestGrant: vi.fn(async () => grantResult()),
+      post: vi.fn(async () => ({ status: response.status, json: { code: response.code, msg: 'private-message' } })),
+    });
+    expect(result).toEqual({
+      ok: false,
+      code: `lark_send_transient_${response.code}`,
+      providerAttempted: true,
+    });
+    expect(JSON.stringify(result)).not.toContain('private-message');
+  });
+
+  it.each([
+    { status: 400, code: 230002, expected: 'lark_send_http_400' },
+    { status: 200, code: 230002, expected: 'lark_send_rejected' },
+  ])('keeps non-transient business code %s terminal under its carrier status', async response => {
+    const result = await sendSubstituteOwnerPlatform(input(), {
+      requestGrant: vi.fn(async () => grantResult()),
+      post: vi.fn(async () => ({ status: response.status, json: { code: response.code } })),
+    });
+    expect(result).toEqual({ ok: false, code: response.expected, providerAttempted: true });
   });
 
   it('rejects a missing reply root before the provider effect starts', async () => {

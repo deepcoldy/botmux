@@ -147,6 +147,18 @@ function contextPointForUsage(turnIndex: number, msg: any): TurnContextPoint | u
   };
 }
 
+/** Terminal settlement rows (non-empty `stop_reason`) supersede null
+ *  placeholders under the same message.id; within one class the later row wins.
+ *  Mirrors the grouping rule in core/cost-calculator.ts. */
+function usageRowIsTerminal(msg: any): boolean {
+  const stopReason = msg?.stop_reason;
+  return typeof stopReason === 'string' && stopReason.trim().length > 0;
+}
+
+function usageRowShouldReplace(existingTerminal: boolean, incomingTerminal: boolean): boolean {
+  return incomingTerminal || !existingTerminal;
+}
+
 export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}): InsightParseResult {
   const read = readCompleteJsonlObjects(path, {
     maxBytes: opts.maxTranscriptBytes,
@@ -161,7 +173,12 @@ export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}
   const turnActivityMs: Array<number | undefined> = [];
   const turnContext: TurnContextPoint[] = [];
   const sayBuf: string[][] = [];
-  const seenUsageMessageIds = new Set<string>();
+  // Per-turn usage points in fold order. Same message.id lines (proxy
+  // placeholder → terminal settlement) occupy ONE slot that is replaced
+  // wholesale by the winning row, so a placeholder's inflated input_tokens is
+  // never field-merged with the settlement's cache_read_tokens.
+  const turnUsageSources = new Map<number, Array<{ point: TurnContextPoint; terminal: boolean }>>();
+  const messageUsageSlots = new Map<string, { turnIndex: number; index: number; terminal: boolean }>();
 
   for (const entry of read.entries) {
     const ms = tsMs(entry.timestamp);
@@ -176,12 +193,32 @@ export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}
 
     if (entry?.type === 'assistant') {
       if (currentTurn >= 0 && ms !== undefined) turnActivityMs[currentTurn] = Math.max(ms, turnActivityMs[currentTurn] ?? ms);
-      const messageId = typeof entry?.message?.id === 'string' ? entry.message.id : '';
-      if (!messageId || !seenUsageMessageIds.has(messageId)) {
-        const point = contextPointForUsage(currentTurn, entry.message);
-        if (point) {
-          turnContext[point.turnIndex] = { ...(turnContext[point.turnIndex] ?? {}), ...point };
-          if (messageId) seenUsageMessageIds.add(messageId);
+      const point = contextPointForUsage(currentTurn, entry.message);
+      if (point) {
+        const terminal = usageRowIsTerminal(entry.message);
+        const messageId = typeof entry?.message?.id === 'string' ? entry.message.id : '';
+        if (messageId) {
+          const slot = messageUsageSlots.get(messageId);
+          if (slot) {
+            const sources = turnUsageSources.get(slot.turnIndex);
+            const target = sources?.[slot.index];
+            if (target && usageRowShouldReplace(slot.terminal, terminal)) {
+              target.point = point;
+              target.terminal = terminal;
+              slot.terminal = terminal;
+            }
+          } else {
+            const sources = turnUsageSources.get(point.turnIndex) ?? [];
+            const index = sources.length;
+            sources.push({ point, terminal });
+            turnUsageSources.set(point.turnIndex, sources);
+            messageUsageSlots.set(messageId, { turnIndex: point.turnIndex, index, terminal });
+          }
+        } else {
+          // No message.id: every usage line is a distinct source, as before.
+          const sources = turnUsageSources.get(point.turnIndex) ?? [];
+          sources.push({ point, terminal });
+          turnUsageSources.set(point.turnIndex, sources);
         }
       }
     }
@@ -248,6 +285,17 @@ export function parseClaudeInsight(path: string, opts: InsightReaderOptions = {}
     const p = safeTextPreview(chunks.join('\n\n'), AGENT_SAY_MAX);
     if (p) turnAgentSay[i] = { text: p.text, truncated: p.truncated };
   });
+
+  // Merge each turn's winning usage points in fold order. Replaced same-id
+  // slots contribute their final row wholesale, so fields can never be mixed
+  // across a placeholder and its settlement.
+  for (const [turnIndex, sources] of turnUsageSources) {
+    let merged: TurnContextPoint | undefined;
+    for (const source of sources) {
+      merged = { ...(merged ?? {}), ...source.point };
+    }
+    if (merged) turnContext[turnIndex] = merged;
+  }
 
   return {
     spans,

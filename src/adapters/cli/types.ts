@@ -101,6 +101,10 @@ export type SubmitRecheckResult = boolean | {
    *  queue. Weak evidence, only good for postponing the verdict: it neither
    *  confirms this submit nor says anything about resending it. */
   maybeQueued?: boolean;
+  /** Epoch ms when this write's potentially-owned item was observed leaving
+   *  the CLI queue with `queue-operation dequeue`. Unlike maybeQueued, this
+   *  distinguishes post-dequeue grace from an input still waiting in the queue. */
+  queueDequeueAtMs?: number;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -417,6 +421,8 @@ export interface CliAdapter {
     /** Dedicated substitute read-only session. Adapters that cannot hard-enforce
      * the policy reject it at admission; no adapter may silently ignore it. */
     substituteReadOnly?: boolean;
+    /** Frozen six-category manifest for a hard read-only session. */
+    readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
     /** Lead-only chat manager session (claude-code only; ignored by other CLIs): block
      *  file/web/agent tools, mount the dedicated lead-only guard plugin dir, append the lead-only prompt. */
     leadOnly?: boolean;

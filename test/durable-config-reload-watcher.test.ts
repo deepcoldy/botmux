@@ -25,10 +25,14 @@ function inspection(
   };
 }
 
+function applyProof(value: DurableConfigInspection): { fileSha256: string } {
+  return { fileSha256: value.fileSha256 };
+}
+
 describe('durable config reload watcher', () => {
   it.each(DURABLE_CONFIG_SCOPES)('observes the complete %s runtime config authority', async scope => {
     const current = inspection(1, 'a'.repeat(64), 'in_sync', scope);
-    const apply = vi.fn(async () => undefined);
+    const apply = vi.fn(async (value: DurableConfigInspection) => applyProof(value));
     const watcher = startDurableConfigReloadWatcher({
       inspect: async () => current,
       apply,
@@ -44,11 +48,29 @@ describe('durable config reload watcher', () => {
     await watcher.stop();
   });
 
+  it('refuses to advance when apply has no proof of consumed bytes', async () => {
+    const current = inspection(2, 'b'.repeat(64));
+    const watcher = startDurableConfigReloadWatcher({
+      inspect: async () => current,
+      apply: async () => undefined as unknown as { fileSha256: string },
+      initialApplied: inspection(1, 'a'.repeat(64)),
+      intervalMs: 60_000,
+    });
+    await watcher.ready;
+    expect(watcher.status()).toMatchObject({
+      state: 'error',
+      appliedRecordRevision: 1,
+      appliedFileSha256: 'a'.repeat(64),
+      error: 'durable_config_reload_apply_proof_mismatch',
+    });
+    await watcher.stop();
+  });
+
   it('skips the already-applied generation and hot-applies a later commit once', async () => {
     const one = inspection(1, 'a'.repeat(64));
     const two = inspection(2, 'b'.repeat(64));
     let current = one;
-    const apply = vi.fn(async () => undefined);
+    const apply = vi.fn(async (value: DurableConfigInspection) => applyProof(value));
     const watcher = startDurableConfigReloadWatcher({
       inspect: async () => current,
       apply,
@@ -76,7 +98,7 @@ describe('durable config reload watcher', () => {
     'never applies a blocked %s generation',
     async status => {
       const blocked = inspection(2, 'b'.repeat(64), status);
-      const apply = vi.fn(async () => undefined);
+      const apply = vi.fn(async (value: DurableConfigInspection) => applyProof(value));
       const watcher = startDurableConfigReloadWatcher({
         inspect: async () => blocked,
         apply,
@@ -96,7 +118,7 @@ describe('durable config reload watcher', () => {
     const applied = inspection(99, 'a'.repeat(64));
     const later = inspection(111, 'a'.repeat(64));
     let current = applied;
-    const apply = vi.fn(async () => undefined);
+    const apply = vi.fn(async (value: DurableConfigInspection) => applyProof(value));
     const watcher = startDurableConfigReloadWatcher({
       inspect: async () => current,
       apply,
@@ -124,7 +146,7 @@ describe('durable config reload watcher', () => {
       const errors: unknown[] = [];
       const watcher = startDurableConfigReloadWatcher({
         inspect: async () => next,
-        apply: async () => gate,
+        apply: async (value: DurableConfigInspection) => { await gate; return applyProof(value); },
         initialApplied: inspection(1, 'a'.repeat(64)),
         intervalMs: 60_000,
         stallAfterMs: 5_000,
@@ -154,7 +176,7 @@ describe('durable config reload watcher', () => {
       const inspect = vi.fn()
         .mockImplementationOnce(() => new Promise<DurableConfigInspection>(resolve => { releaseHung = resolve; }))
         .mockImplementation(async () => next);
-      const apply = vi.fn(async () => undefined);
+      const apply = vi.fn(async (value: DurableConfigInspection) => applyProof(value));
       const errors: string[] = [];
       const watcher = startDurableConfigReloadWatcher({
         inspect,
@@ -189,7 +211,7 @@ describe('durable config reload watcher', () => {
       let release!: () => void;
       const gate = new Promise<void>(resolve => { release = resolve; });
       const inspect = vi.fn(async () => next);
-      const apply = vi.fn(async () => gate);
+      const apply = vi.fn(async (value: DurableConfigInspection) => { await gate; return applyProof(value); });
       const watcher = startDurableConfigReloadWatcher({
         inspect,
         apply,
@@ -218,7 +240,7 @@ describe('durable config reload watcher', () => {
       const inspect = vi.fn(() => new Promise<DurableConfigInspection>(resolve => { releases.push(resolve); }));
       const watcher = startDurableConfigReloadWatcher({
         inspect,
-        apply: async () => undefined,
+        apply: async (value: DurableConfigInspection) => applyProof(value),
         initialApplied: inspection(1, 'a'.repeat(64)),
         intervalMs: 1_000,
         stallAfterMs: 5_000,
@@ -239,7 +261,7 @@ describe('durable config reload watcher', () => {
     const next = inspection(3, 'c'.repeat(64));
     const apply = vi.fn()
       .mockRejectedValueOnce(new Error('reload failed'))
-      .mockResolvedValueOnce(undefined);
+      .mockResolvedValueOnce(applyProof(next));
     const errors: string[] = [];
     const watcher = startDurableConfigReloadWatcher({
       inspect: async () => next,
@@ -260,7 +282,7 @@ describe('durable config reload watcher', () => {
     const next = inspection(4, 'd'.repeat(64));
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const apply = vi.fn(async () => gate);
+    const apply = vi.fn(async (value: DurableConfigInspection) => { await gate; return applyProof(value); });
     const watcher = startDurableConfigReloadWatcher({
       inspect: async () => next,
       apply,
@@ -282,7 +304,7 @@ describe('durable config reload watcher', () => {
     const inspect = vi.fn(async () => blocked);
     const watcher = startDurableConfigReloadWatcher({
       inspect,
-      apply: async () => undefined,
+      apply: async (value: DurableConfigInspection) => applyProof(value),
       intervalMs: 100,
       blockedRetryMs: 1_000,
       now: () => now,

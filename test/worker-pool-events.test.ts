@@ -5,6 +5,7 @@
  *  - CLI no-progress notice timer & generation fencing
  */
 import { EventEmitter } from 'node:events';
+import { personalSubstituteReminders } from '../src/core/substitute-owner-reply.js';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -406,6 +407,34 @@ describe('CLI progress timer at actual worker IPC seam', () => {
   beforeEach(() => { vi.useFakeTimers({ now: 1_000_000 }); vi.clearAllMocks(); policy.enabled = true; policy.cliEnabled = true; asks.length = 0; });
   afterEach(() => { progressConfig.cotEnabled = true; vi.clearAllTimers(); vi.useRealTimers(); });
 
+  it.each(['codex-app', 'claude-code'])('binds personal progress to the active %s execution, excluding pending asks and terminal events', async cli => {
+    const { ds, worker, start, reply } = setup('p2p', cli);
+    const ownerPolicy = { personal: true, transport: 'platform' };
+    ds.session.substitutePersonalBridge = true;
+    ds.session.replyTargets = { om_turn: { substituteOwnerPolicy: ownerPolicy } } as any;
+    const begin = vi.spyOn(personalSubstituteReminders, 'begin').mockImplementation(() => {});
+    const end = vi.spyOn(personalSubstituteReminders, 'end');
+    try {
+      start();
+      await advance(1);
+      const [execution] = begin.mock.calls[0];
+      expect(execution).toMatchObject({ turnId: 'om_turn', ownerPolicy, sessionId: ds.session.sessionId });
+      expect(execution.current()).toBe(true);
+      asks.push({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId });
+      expect(execution.current()).toBe(false);
+      asks.length = 0;
+      expect(execution.current()).toBe(true);
+      worker.emit('message', { type: 'turn_terminal', sessionId: 'sid-notice', turnId: 'om_turn', status: 'cancelled' });
+      await advance(1);
+      expect(end).toHaveBeenCalledWith(ds.larkAppId, ds.chatId, 'om_turn');
+      expect(execution.current()).toBe(false);
+      expect(reply).not.toHaveBeenCalled();
+    } finally {
+      begin.mockRestore();
+      end.mockRestore();
+    }
+  });
+
   it('projects a rejected steer on the matching live card without an extra chat reply', async () => {
     const { ds, worker, reply } = setup('p2p', 'codex-app', false, false, {
       streamCardReplyTargetKey: 'thread:om_original',
@@ -572,7 +601,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.reply).not.toHaveBeenCalled();
   });
 
-  it.each(['codex-app', 'codex'])('summarizes recent public %s milestones on both reminders, never on recovery', async cliId => {
+  it.each(['codex-app', 'codex'])('shows the latest public %s progress on both reminders, never on recovery', async cliId => {
     const h = setup('p2p', cliId, false, false, { currentTurnId: 'om_turn' });
     h.start();
     expect(notePublicCommentary(h.ds, 'om_turn', undefined, '已确认复现路径')).toBe(true);
@@ -582,7 +611,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     for (const call of h.reply.mock.calls) {
       const text = JSON.parse(call[1]).body.elements.find((e: any) => e.tag === 'div')?.text;
       expect(text?.tag).toBe('plain_text');
-      expect(text?.content).toMatch(/任务总结[\s\S]*▶ 当前 · 跑回归测试[\s\S]*✓ 结果 · 已确认复现路径/);
+      expect(text?.content).toBe('正在跑回归测试');
     }
     h.worker.emit('message', { type: 'turn_progress', turnId: 'om_turn', stage: 'model_output' });
     await advance(15_000);

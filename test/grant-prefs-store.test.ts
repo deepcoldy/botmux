@@ -167,6 +167,7 @@ describe('grant-prefs store', () => {
       autoGrantRequestCards: true,
       p2pOpen: false,
       grantRequestToOwnerDm: false,
+      p2pDeniedReply: null,
       messageQuotaDefaultLimit: null,
       grantDefaultDurationMs: null,
       trustSameOwnerBots: true,
@@ -276,6 +277,35 @@ describe('grant-prefs store', () => {
     expect(disk.autoGrantRequestCards).toBe(false);
     expect(disk.grantRequestToOwnerDm).toBe(true);
     expect(registry.getBot('app_default').config.grantRequestToOwnerDm).toBe(true);
+  });
+
+  it('stores p2pDeniedReply trimmed, syncs memory, clears on blank and rejects over-long text', async () => {
+    writeConfig();
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    expect(store.getBotGrantPrefs('app_default').p2pDeniedReply).toBeNull();
+
+    expect(await store.updateBotGrantPrefs('app_default', { p2pDeniedReply: '  请到群里 @ 我  ' }))
+      .toMatchObject({ ok: true, prefs: { p2pDeniedReply: '请到群里 @ 我' } });
+    expect(readConfig().p2pDeniedReply).toBe('请到群里 @ 我');
+    expect(registry.getBot('app_default').config.p2pDeniedReply).toBe('请到群里 @ 我');
+
+    expect(await store.updateBotGrantPrefs('app_default', { p2pDeniedReply: 'x'.repeat(501) }))
+      .toEqual({ ok: false, reason: 'bad_p2p_denied_reply' });
+    expect(readConfig().p2pDeniedReply).toBe('请到群里 @ 我');
+
+    await store.updateBotGrantPrefs('app_default', { p2pDeniedReply: ' ' });
+    expect(readConfig()).not.toHaveProperty('p2pDeniedReply');
+    expect(registry.getBot('app_default').config.p2pDeniedReply).toBeUndefined();
+  });
+
+  it('reads p2pDeniedReply from bots.json and ignores invalid values', async () => {
+    for (const [raw, expected] of [['去群里找我', '去群里找我'], [true, null], ['  ', null], ['x'.repeat(501), null]] as const) {
+      writeConfig({ p2pDeniedReply: raw });
+      const { registry, store } = await freshModules();
+      registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+      expect(store.getBotGrantPrefs('app_default').p2pDeniedReply).toBe(expected);
+    }
   });
 
   it('defaults trustSameOwnerBots to true when unset (also for an unknown bot)', async () => {

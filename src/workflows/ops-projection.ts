@@ -32,6 +32,7 @@ import {
   replay,
   type ActivityState,
   type NodeState,
+  type ReplayOptions,
   type RunState,
   type Snapshot,
 } from './events/replay.js';
@@ -43,6 +44,24 @@ import {
 } from './attempt-terminal.js';
 
 export const TERMINAL_RUN_STATUSES = new Set(['succeeded', 'failed', 'cancelled']);
+
+/**
+ * The archive/dashboard readers already load and parse the complete journal.
+ * Replay's hard caps protect direct callers from pathological input, but must
+ * not reject a historical journal that the producer could legally write.  The
+ * number of attempts and loop iterations cannot exceed the event count.
+ */
+function archiveReplayOptions(events: WorkflowEvent[]): ReplayOptions {
+  const eventCount = events.length;
+  return {
+    maxEvents: eventCount,
+    maxAttemptsPerActivity: eventCount,
+    maxLoopIterations: eventCount,
+    // The parser has already accepted the journal; cloning is iterative, so
+    // there is no recursion-depth cap to reject schema-valid nested records.
+    maxCloneDepth: Number.POSITIVE_INFINITY,
+  };
+}
 
 /**
  * runId allowlist — must be passed BEFORE concatenating into a path.
@@ -155,7 +174,7 @@ export async function listRuns(
 
     let snap: Snapshot;
     try {
-      snap = replay(events);
+      snap = replay(events, archiveReplayOptions(events));
     } catch {
       continue;
     }
@@ -386,7 +405,7 @@ export async function readRunSnapshot(
   if (!events || events.length === 0) return null;
   let snap: Snapshot;
   try {
-    snap = replay(events);
+    snap = replay(events, archiveReplayOptions(events));
   } catch {
     return null;
   }

@@ -68,6 +68,9 @@ import { localeForBot, t } from '../../i18n/index.js';
 import type { TurnReplyCardMode } from '../../services/turn-reply-card.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressText } from './local-address-policy.js';
 import { localAddressContextForBot } from './local-address-context.js';
+import { readGlobalConfigBestEffort } from '../../global-config.js';
+import { normalizeBrand, type Brand } from './lark-hosts.js';
+import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import type { CotEntry, WorkerToDaemon } from '../../types.js';
 import type { DaemonSession } from '../../core/types.js';
 
@@ -252,22 +255,26 @@ function rememberRecentState(ds: DaemonSession, state: CotState): void {
  * done 只表示旧时间线的展示结束，不证明旧任务执行成功；steer 会把工作合入新回合。
  * 若上一轮曾经推送失败（disabled），走显式 complete 让它停止转圈。
  */
-function settleSupersededState(ds: DaemonSession, state: CotState): void {
+function settleSupersededState(
+  ds: DaemonSession,
+  state: CotState,
+  finishStatus: 'done' | 'interrupted' = 'done',
+): void {
   if (state.settled) return;
   if (state.disabled) {
     if (state.cotId) {
-      state.finishStatus = state.recovery ? 'done' : 'interrupted';
+      state.finishStatus = finishStatus === 'interrupted' ? 'interrupted' : (state.recovery ? 'done' : 'interrupted');
       recordCotOrphanMarker(ds, state);
       state.settled = true;
-      void completeAndClear(ds, state, state.recovery ? 'done' : 'error');
+      void completeAndClear(ds, state, state.finishStatus === 'done' ? 'done' : 'error');
     }
     return;
   }
   if (!state.finishStatus) {
-    state.finishStatus = 'done';
+    state.finishStatus = finishStatus;
     state.pausedForRestore = false;
     recordCotOrphanMarker(ds, state);
-    logger.info(`[cot] superseded by a newer turn, finishing cot=${state.cotId ?? '(creating)'} turn=${state.turnId.substring(0, 24)} as done`);
+    logger.info(`[cot] superseded by a newer turn, finishing cot=${state.cotId ?? '(creating)'} turn=${state.turnId.substring(0, 24)} as ${finishStatus}`);
     void pump(ds, state);
   }
 }
@@ -1580,6 +1587,14 @@ function thinkingPlaceholderEvents(ds: DaemonSession, state: CotState): CotEvent
  *    node (`parentMessageId`), preceded by the placeholder reasoning node only
  *    when thinking is enabled and no parent node exists yet;
  *  - `tool_result` → RESULT in code style (or compact completion marker). */
+function rewriteCotSidebarLinks(text: string, larkAppId: string): string {
+  const domains = readGlobalConfigBestEffort().dashboard?.sidebarLinkDomains;
+  if (!domains?.length) return text;
+  let brand: Brand = 'feishu';
+  try { brand = normalizeBrand(getBot(larkAppId)?.config?.brand); } catch { /* unregistered in tests */ }
+  return protectCardMarkdownUrls(text, { domains, brand, onlySidebar: true });
+}
+
 function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index: number): CotEvent[] {
   if (entry.kind === 'thinking') {
     if (!cotThinkingEnabled(ds)) return [];
@@ -1594,9 +1609,12 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     // Sanitize local addresses on the whole string BEFORE chunking so patterns
     // straddling the 3600-byte split point are still redacted and any label
     // expansion stays inside the 4096-byte single-event ceiling.
-    const safeText = sanitizeLocalAddressText(
-      entry.text,
-      localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+    const safeText = rewriteCotSidebarLinks(
+      sanitizeLocalAddressText(
+        entry.text,
+        localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+      ),
+      ds.larkAppId,
     );
     events.push(
       ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }, state),
@@ -1615,9 +1633,12 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       state.reasoningOpenId = undefined;
     }
     state.lastParentId = mid;
-    const safeText = sanitizeLocalAddressText(
-      text,
-      localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+    const safeText = rewriteCotSidebarLinks(
+      sanitizeLocalAddressText(
+        text,
+        localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+      ),
+      ds.larkAppId,
     );
     events.push(
       ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }, state),
@@ -2167,8 +2188,10 @@ export function hasCotMessageForTurn(ds: DaemonSession, binding: { turnId: strin
 export function handleCotThinkingSuperseded(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'thinking_superseded' }>,
+  opts?: { finishStatus?: 'done' | 'interrupted' },
 ): boolean {
   if (msg.sessionId !== ds.session.sessionId) return false;
+  const finishStatus = opts?.finishStatus ?? 'done';
   const key = turnKeyOf(msg);
   retireKey(ds, key);
   const details = appDetails.get(ds);
@@ -2179,9 +2202,9 @@ export function handleCotThinkingSuperseded(
   let state = states.get(ds);
   if (state?.turnKey !== key) state = recentStates.get(ds)?.get(key);
   if (!state || state.turnKey !== key) return false;
-  state.mergedIntoNewerTurn = true;
+  if (finishStatus === 'done') state.mergedIntoNewerTurn = true;
   // Still close a created bubble if /cot was turned off after its last update.
-  settleSupersededState(ds, state);
+  settleSupersededState(ds, state, finishStatus);
   return true;
 }
 

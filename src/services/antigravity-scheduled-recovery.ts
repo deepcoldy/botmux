@@ -93,6 +93,7 @@ export function reapplyAntigravityScheduledFireRouting(
     turnId: string;
     isScheduled?: boolean;
     replyAnchorTurnId?: string;
+    replyAnchorDispatchAttempt?: number;
     replyContextTurnId?: string;
   }[],
   entries: readonly BridgeTurnJournalEntry[],
@@ -105,6 +106,8 @@ export function reapplyAntigravityScheduledFireRouting(
     if (!turn) continue;
     if (fire.replyAnchorTurnId !== undefined) turn.replyAnchorTurnId = fire.replyAnchorTurnId;
     else delete turn.replyAnchorTurnId;
+    if (fire.replyAnchorDispatchAttempt !== undefined) turn.replyAnchorDispatchAttempt = fire.replyAnchorDispatchAttempt;
+    else delete turn.replyAnchorDispatchAttempt;
     if (fire.replyContextTurnId !== undefined) turn.replyContextTurnId = fire.replyContextTurnId;
     else delete turn.replyContextTurnId;
   }

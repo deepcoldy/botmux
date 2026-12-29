@@ -14,10 +14,79 @@ import { entrySchema, docSchema, finalEntry, groupEntry, inboundEntry, kindPrior
   type Entry, type TopicDocument, type AnchorLookup } from './documents.js';
 
 const APPLICATION_ID = 0x42545331;
-const SCHEMA_VERSION = 6;
+const SCHEMA_VERSION = 7;
 const TABLES = ['sync_meta', 'sources', 'gc_chat_state', 'gc_pending', 'entries', 'source_sessions', 'docs', 'recalled',
   'session_tags', 'topic_tags',
-  'docs_fts', 'docs_fts_data', 'docs_fts_idx', 'docs_fts_docsize', 'docs_fts_config'];
+  'docs_fts', 'docs_fts_data', 'docs_fts_idx', 'docs_fts_docsize', 'docs_fts_config',
+  'docs_short', 'docs_short_data', 'docs_short_idx', 'docs_short_docsize', 'docs_short_config'];
+
+// Hex tokens keep SQLite's tokenizer from folding, splitting, or normalizing
+// CJK characters. Prefix queries on one encoded point match every bigram
+// starting with it as well as the last single point of each run.
+const CJK_POINT = /^[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}]$/u;
+export function isIndexedCjkTerm(term: string): boolean {
+  const points = Array.from(term);
+  return points.length >= 1 && points.length <= 2 && points.every(point => CJK_POINT.test(point));
+}
+export function cjkToken(term: string): string {
+  return 'x' + Array.from(term, point => point.codePointAt(0)!.toString(16).padStart(6, '0')).join('');
+}
+function shortTokens(text: string): string {
+  // SQLite LIKE stops at NUL, even when Bun exposes subsequent text; every
+  // token family must follow the same visible prefix as the LIKE predicates.
+  const visible = text.split('\u0000')[0];
+  const tokens: string[] = [];
+  let previous = '';
+  for (const point of visible) {
+    if (CJK_POINT.test(point)) {
+      if (previous) tokens.push(cjkToken(previous + point));
+      previous = point;
+    } else {
+      if (previous) tokens.push(cjkToken(previous));
+      previous = '';
+    }
+  }
+  if (previous) tokens.push(cjkToken(previous));
+  const words = new Set<string>();
+  for (const match of visible.matchAll(/[A-Za-z0-9_]+/g)) {
+    if (/^[A-Za-z0-9]{1,2}$/.test(match[0])) words.add('w' + match[0].toLowerCase());
+  }
+  return [...tokens, ...words].join(' ');
+}
+const SHORT_SCHEMA = `CREATE VIRTUAL TABLE docs_short USING fts5(tokens,content='',contentless_delete=1,detail=none)`;
+// A connection opened by a v6 process before migration can otherwise continue
+// writing docs after the schema changes. Require every text mutation to follow
+// the v7 short-index protocol; stale writers fail in the same transaction.
+const SHORT_WRITE_GUARDS = `
+CREATE TRIGGER IF NOT EXISTS topic_docs_short_insert AFTER INSERT ON docs
+WHEN NOT EXISTS (SELECT 1 FROM docs_short WHERE rowid=NEW.id)
+BEGIN SELECT RAISE(ABORT, 'topic_index_stale_writer'); END;
+CREATE TRIGGER IF NOT EXISTS topic_docs_short_update BEFORE UPDATE OF text ON docs
+WHEN NEW.text IS NOT OLD.text AND EXISTS (SELECT 1 FROM docs_short WHERE rowid=OLD.id)
+BEGIN SELECT RAISE(ABORT, 'topic_index_stale_writer'); END;
+CREATE TRIGGER IF NOT EXISTS topic_docs_short_delete BEFORE DELETE ON docs
+WHEN EXISTS (SELECT 1 FROM docs_short WHERE rowid=OLD.id)
+BEGIN SELECT RAISE(ABORT, 'topic_index_stale_writer'); END;`;
+const DROP_SHORT_WRITE_GUARDS = `
+DROP TRIGGER IF EXISTS topic_docs_short_insert;
+DROP TRIGGER IF EXISTS topic_docs_short_update;
+DROP TRIGGER IF EXISTS topic_docs_short_delete;`;
+
+function migrateV6ToV7(db: DatabaseSyncLike): void {
+  db.exec(SHORT_SCHEMA);
+  const insert = db.prepare('INSERT INTO docs_short(rowid,tokens) VALUES(?,?)');
+  let cursor = 0;
+  for (;;) {
+    const rows = db.prepare('SELECT id,CAST(text AS BLOB) AS text_bytes FROM docs WHERE id>? ORDER BY id LIMIT 500').all(cursor);
+    if (!rows.length) break;
+    for (const raw of rows) {
+      const row = z.object({ id: z.number(), text_bytes: z.instanceof(Uint8Array) }).parse(raw);
+      insert.run(row.id, shortTokens(Buffer.from(row.text_bytes).toString('utf8')));
+      cursor = row.id;
+    }
+  }
+  db.exec('PRAGMA user_version=7');
+}
 
 /** Canonical tag paths use trimmed, whitespace-normalized segments. Invalid
  * persisted values are ignored rather than broadening a visibility query. */
@@ -63,7 +132,9 @@ CREATE TABLE topic_tags(source_path TEXT NOT NULL,session_id TEXT NOT NULL,ancho
  seq INTEGER NOT NULL,PRIMARY KEY(source_path,session_id,tag_prefix)) STRICT;
 CREATE INDEX ix_topic_tags_prefix ON topic_tags(tag_prefix,anchor,session_id);
 CREATE INDEX ix_topic_tags_anchor ON topic_tags(anchor,session_id);
-CREATE VIRTUAL TABLE docs_fts USING fts5(text,content='docs',content_rowid='id',tokenize='trigram');`;
+CREATE VIRTUAL TABLE docs_fts USING fts5(text,content='docs',content_rowid='id',tokenize='trigram');
+${SHORT_SCHEMA};
+${SHORT_WRITE_GUARDS}`;
 export const sourceSchema = z.object({ path: z.string(), kind: z.enum(['queue','turn_sends','session_store','group_context','output_journal']),
   dev: z.number().nullable(), ino: z.number().nullable(), size: z.number().nullable(), mtime_ms: z.number().nullable(),
   wal_size: z.number().nullable(), wal_mtime_ms: z.number().nullable(), offset: z.number(),
@@ -118,7 +189,7 @@ function migrateV5ToV6(db: DatabaseSyncLike): boolean {
     db.exec('ALTER TABLE docs DROP COLUMN related_session_ids');
     droppedLegacy = true;
   }
-  db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
+  db.exec(`PRAGMA user_version=6`);
   return droppedLegacy;
 }
 function validateIdentity(db: DatabaseSyncLike): void {
@@ -188,12 +259,18 @@ export function openTopicIndex(dataDir: string, options: { readOnly?: boolean; b
       const currentVersion = version(db);
       if (currentVersion === 5) {
         migratedLegacyRelations = migrateV5ToV6(db);
+      }
+      if (currentVersion === 5 || currentVersion === 6) {
+        migrateV6ToV7(db);
       } else if (currentVersion !== SCHEMA_VERSION) {
+        db.exec(DROP_SHORT_WRITE_GUARDS);
         db.exec('DROP TABLE IF EXISTS docs_fts');
+        db.exec('DROP TABLE IF EXISTS docs_short');
         for (const name of ['topic_tags','session_tags','recalled','docs','source_sessions','entries','gc_pending','gc_chat_state','sources','sync_meta']) db.exec(`DROP TABLE IF EXISTS ${name}`);
         db.exec(SCHEMA);
         db.exec(`PRAGMA user_version=${SCHEMA_VERSION}`);
       }
+      db.exec(SHORT_WRITE_GUARDS);
     });
     if (migratedLegacyRelations) {
       try { db.exec('VACUUM'); } catch { /* Best-effort compaction after dropping legacy per-row relation payloads. */ }
@@ -282,16 +359,20 @@ function mergeDocuments(db: DatabaseSyncLike, touched: ReadonlySet<string>): voi
   }
   const isRecalled = db.prepare('SELECT 1 FROM recalled WHERE message_id=? LIMIT 1');
   const deleteFts = db.prepare("INSERT INTO docs_fts(docs_fts,rowid,text) VALUES('delete',?,?)");
+  const deleteShort = db.prepare("DELETE FROM docs_short WHERE rowid=?");
+  const insertShort = db.prepare('INSERT INTO docs_short(rowid,tokens) VALUES(?,?)');
   const deleteDoc = db.prepare('DELETE FROM docs WHERE id=?');
   const updateDoc = db.prepare(`UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
     sender_type=?,sender_id=?,sender_name=?,time_ms=? WHERE id=?`);
   const updateDocWithText = db.prepare(`UPDATE docs SET anchor=?,kind=?,sources=?,message_id=?,session_id=?,lark_app_id=?,
     sender_type=?,sender_id=?,sender_name=?,time_ms=?,text=? WHERE id=?`);
-  const insertDoc = db.prepare(`INSERT INTO docs(anchor,dedup_key,kind,sources,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`);
+  const nextDocId = db.prepare('SELECT COALESCE(MAX(id),0)+1 AS id FROM docs');
+  const insertDoc = db.prepare(`INSERT INTO docs(id,anchor,dedup_key,kind,sources,message_id,session_id,lark_app_id,sender_type,sender_id,sender_name,time_ms,text)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const insertFts = db.prepare('INSERT INTO docs_fts(rowid,text) VALUES(?,?)');
   const deleteDocument = (doc: TopicDocument): void => {
     deleteFts.run(doc.id,doc.text);
+    deleteShort.run(doc.id);
     deleteDoc.run(doc.id);
   };
   for (const key of touched) {
@@ -332,15 +413,20 @@ function mergeDocuments(db: DatabaseSyncLike, touched: ReadonlySet<string>): voi
       // Indexed text changed: remove old FTS entry, update docs in place to
       // keep rowid ordering stable, then insert the new FTS entry.
       deleteFts.run(oldDoc.id,oldDoc.text);
+      deleteShort.run(oldDoc.id);
       updateDocWithText.run(winner.anchor,winner.kind,sourcesJson,winner.message_id,winner.session_id,
         winner.lark_app_id,winner.sender_type,winner.sender_id,winner.sender_name,winner.time_ms,winner.text,oldDoc.id);
       insertFts.run(oldDoc.id,winner.text);
+      insertShort.run(oldDoc.id,shortTokens(winner.text));
       continue;
     }
     for (const doc of oldDocs) deleteDocument(doc);
-    const inserted = insertDoc.run(winner.anchor,key,winner.kind,sourcesJson,winner.message_id,winner.session_id,
+    // The surrounding IMMEDIATE transaction serializes rowid allocation.
+    const id = z.object({ id: z.number().int() }).parse(nextDocId.get()).id;
+    insertShort.run(id,shortTokens(winner.text));
+    insertDoc.run(id,winner.anchor,key,winner.kind,sourcesJson,winner.message_id,winner.session_id,
       winner.lark_app_id,winner.sender_type,winner.sender_id,winner.sender_name,winner.time_ms,winner.text);
-    insertFts.run(inserted.lastInsertRowid,winner.text);
+    insertFts.run(id,winner.text);
   }
 }
 
@@ -615,6 +701,7 @@ export async function syncTopicIndex(dataDir: string, options: {
     indexTransaction(db, () => {
       if (options.rebuild) {
         db.exec("INSERT INTO docs_fts(docs_fts) VALUES('delete-all')");
+        db.exec("INSERT INTO docs_short(docs_short) VALUES('delete-all')");
         for (const table of ['entries','source_sessions','docs','recalled','gc_pending','gc_chat_state','sources','session_tags','topic_tags']) db.exec(`DELETE FROM ${table}`);
       }
       db.prepare('UPDATE sync_meta SET last_sync_started_at=? WHERE singleton=1').run(Date.now());

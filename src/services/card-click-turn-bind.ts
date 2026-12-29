@@ -437,7 +437,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     evaluateTalk: (appId, chatId, openId, chatType, unionId) =>
       evaluateTalk(appId, chatId, openId, undefined, unionId, chatType),
     canOperate: (appId, chatId, openId, unionId) => canOperate(appId, chatId, openId, unionId),
-    grantCommandRestriction: (appId, chatId, openId) => grantCommandRestriction(appId, chatId, openId),
+    grantCommandRestriction: (appId, chatId, openId, chatType) => grantCommandRestriction(appId, chatId, openId, chatType),
     findSession,
     createSession,
     discardCreatedSession,

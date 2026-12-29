@@ -6,7 +6,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
-import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
+import { openDatabaseSyncNow, type DatabaseSyncLike } from '../src/services/sqlite-compat.js';
 import { publishCliSessionIdToDaemon } from '../src/core/cli-session-id-publisher.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
@@ -121,11 +121,18 @@ async function waitFor<T>(read: () => T, predicate: (value: T) => boolean, timeo
   return value;
 }
 
+/** The worker polls this rollback-journal store, so a fixture write can meet its read lock: wait instead of failing with SQLITE_BUSY. */
+function openFixtureDb(dbPath: string): DatabaseSyncLike {
+  const db = openDatabaseSyncNow(dbPath);
+  if (!db) throw new Error('sqlite engine unavailable in test runtime');
+  db.exec('PRAGMA busy_timeout = 5000');
+  return db;
+}
+
 // Minimal opencode v1 schema subset that detectNewSubmit / snapPartBaseline use.
 function createOpenCodeDb(dbPath: string): void {
   mkdirSync(join(dbPath, '..'), { recursive: true });
-  const db = openDatabaseSyncNow(dbPath);
-  if (!db) throw new Error('sqlite engine unavailable in test runtime');
+  const db = openFixtureDb(dbPath);
   db.exec(`
     CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, time_created INTEGER, directory TEXT);
     CREATE TABLE message (
@@ -146,8 +153,7 @@ function createOpenCodeDb(dbPath: string): void {
 }
 
 function insertUserPart(dbPath: string, content: string, sessionId: string, directory: string): void {
-  const db = openDatabaseSyncNow(dbPath);
-  if (!db) throw new Error('sqlite engine unavailable in test runtime');
+  const db = openFixtureDb(dbPath);
   const now = Date.now();
   db.prepare('INSERT INTO session VALUES (?, NULL, ?, ?)').run(sessionId, now, directory);
   db.prepare('INSERT INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)')
@@ -405,7 +411,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       // Same-text models the old generation writing the same logical envelope
       // before this spawn's marked --prompt lands. It must never steal attach.
       const siblingText = scenario === 'same-text' ? prompt : 'hello';
-      const sibling = openDatabaseSyncNow(dbPath)!;
+      const sibling = openFixtureDb(dbPath);
       try {
         const now = Date.now();
         sibling.prepare('INSERT INTO session VALUES (?, NULL, ?, ?)').run('ses_other', now, dataDir);
@@ -451,7 +457,7 @@ describe('OpenCode argv-baked first prompt start gate', () => {
       await waitForLog(logs, child, 'Argv-baked first prompt completed', EVENT_TIMEOUT_MS);
     }
     // No further PTY output. The database alone must deliver the response.
-    const db = openDatabaseSyncNow(dbPath)!;
+    const db = openFixtureDb(dbPath);
     try {
       const now = Date.now();
       db.prepare('INSERT INTO message VALUES (?, ?, ?, ?)').run('msg-2', 'ses_test_opencode_1', now,

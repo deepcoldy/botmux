@@ -28,6 +28,10 @@ import {
   resolveQoderHome,
 } from '../../../services/qoder-paths.js';
 import { readMaterializedPlugin } from '../materializer.js';
+import {
+  antigravityLegacyMcpConfigPathFor,
+  ensureAntigravityMcpConfigSafe,
+} from '../../../services/antigravity-mcp-config.js';
 import { readGlobalConfig } from '../../../global-config.js';
 import {
   MCP_GATEWAY_FORWARDED_ENV_KEYS,
@@ -627,8 +631,13 @@ function ensureManagedJsonServerEntry(
   throw new Error('cli_mcp_json_config_changed');
 }
 
-function ensureAntigravityEntry(path: string, entry: GatewayEntry): boolean {
-  return ensureManagedJsonServerEntry(path, antigravityGatewayJsonValue(entry));
+function ensureAntigravityEntry(path: string, entry: GatewayEntry): { changed: boolean; repairWarning?: string } {
+  const repair = ensureAntigravityMcpConfigSafe(homedir(), { canonicalPath: path });
+  const changed = ensureManagedJsonServerEntry(path, antigravityGatewayJsonValue(entry));
+  return {
+    changed,
+    ...(repair.action !== 'ok' ? { repairWarning: `antigravity_mcp_config_${repair.action}` } : {}),
+  };
 }
 
 function removeManagedJsonServerEntry(
@@ -668,6 +677,7 @@ function removeManagedJsonServerEntry(
 }
 
 function removeAntigravityEntry(path: string): boolean {
+  ensureAntigravityMcpConfigSafe(homedir(), { canonicalPath: path });
   return removeManagedJsonServerEntry(path);
 }
 
@@ -1161,6 +1171,27 @@ export function removeGatewayEntry(
  * A session with required=false may clean up, but cannot force a removal
  * over another worker's registered MCP contribution.
  */
+/** Whether an Antigravity config entry needs reconciliation under the file lock.
+ *  `existsSync` follows symlinks and reports false for an ELOOP loop, so use
+ *  `lstatSync` for the canonical leaf (including broken/looping symlinks) and
+ *  also detect a looping sibling legacy link. */
+function antigravityConfigNeedsReconcile(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') return true;
+  }
+  const legacy = antigravityLegacyMcpConfigPathFor(path);
+  if (!legacy) return false;
+  try {
+    statSync(legacy);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'ELOOP';
+  }
+}
+
 export function syncGatewayEntry(
   adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
   opts?: { entry?: GatewayEntry; required?: boolean; lockConfig?: boolean },
@@ -1180,7 +1211,9 @@ export function syncGatewayEntry(
       }
       const path = configPath(spec);
       const required = opts?.required ?? hasRegisteredPluginMcpServers();
-      if (!required && !existsSync(path)) {
+      if (!required && !(spec.format === 'antigravity-json'
+        ? antigravityConfigNeedsReconcile(path)
+        : existsSync(path))) {
         return { cliId: adapter.id, state: 'absent', configPath: path };
       }
       mkdirSync(dirname(path), { recursive: true });
@@ -1238,6 +1271,7 @@ export function ensureGatewayEntry(
   const path = configPath(spec);
   try {
     let changed: boolean;
+    let repairWarning: string | undefined;
     switch (spec.format) {
       case 'codex-toml':
         changed = ensureCodexEntry(path, entry);
@@ -1245,9 +1279,12 @@ export function ensureGatewayEntry(
       case 'claude-json':
         changed = ensureClaudeEntry(path, entry);
         break;
-      case 'antigravity-json':
-        changed = ensureAntigravityEntry(path, entry);
+      case 'antigravity-json': {
+        const result = ensureAntigravityEntry(path, entry);
+        changed = result.changed;
+        repairWarning = result.repairWarning;
         break;
+      }
       case 'atomcode-json':
         changed = ensureAtomcodeEntry(path, entry);
         break;
@@ -1262,7 +1299,12 @@ export function ensureGatewayEntry(
         throw new Error(`unsupported_mcp_gateway_format:${String(_exhaustive)}`);
       }
     }
-    return { cliId: adapter.id, state: changed ? 'installed' : 'unchanged', configPath: path };
+    return {
+      cliId: adapter.id,
+      state: changed ? 'installed' : 'unchanged',
+      configPath: path,
+      ...(repairWarning ? { warning: repairWarning } : {}),
+    };
   } catch (err) {
     return {
       cliId: adapter.id,

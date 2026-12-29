@@ -151,6 +151,82 @@ describe('bounded Messenger loading', () => {
     expect(close).not.toHaveBeenCalled();
   });
 
+  it('allows a bounded final hydration wait before classifying a slow-but-alive page', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    const timeout = new Error('page.waitForFunction: Timeout 45000ms exceeded');
+    timeout.name = 'TimeoutError';
+    const close = vi.fn(async () => {});
+    const reload = vi.fn(async () => {});
+    const page = {
+      goto: vi.fn(async () => {}),
+      reload,
+      url: () => 'https://tenant.feishu.cn/next/messenger',
+      isClosed: () => false,
+      title: vi.fn(async () => 'Messenger'),
+      waitForFunction: vi.fn()
+        .mockRejectedValueOnce(timeout)
+        .mockRejectedValueOnce(timeout)
+        .mockResolvedValueOnce(undefined),
+      context: () => ({ close }),
+    } as any;
+    await expect(navigateToMessenger(page)).resolves.toBeUndefined();
+    // The first two waits time out, but the page hydrates during the final
+    // bounded stage. Keep the same context and avoid another full navigation.
+    expect(page.waitForFunction).toHaveBeenCalledTimes(3);
+    expect(page.goto).toHaveBeenCalledOnce();
+    expect(reload).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it('classifies a slow-but-alive context before the queue backstop when title diagnostics stall', async () => {
+    vi.useFakeTimers();
+    try {
+      process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+      const timeout = new Error('bounded browser operation timed out');
+      timeout.name = 'TimeoutError';
+      const close = vi.fn(async () => {});
+      const canvas = createCanvas(64, 64);
+      const context2d = canvas.getContext('2d');
+      context2d.fillStyle = '#f7f8fa';
+      context2d.fillRect(0, 0, 64, 64);
+      context2d.fillStyle = '#f3f4f6';
+      context2d.fillRect(8, 8, 48, 24);
+      const png = canvas.toBuffer('image/png');
+      const delayedRejection = (delayMs: number) => new Promise<never>((_, reject) => {
+        setTimeout(() => reject(timeout), delayMs);
+      });
+      const page = {
+        goto: vi.fn(() => delayedRejection(15_000)),
+        reload: vi.fn(() => delayedRejection(15_000)),
+        waitForFunction: vi.fn((_fn: unknown, _arg: unknown, opts: { timeout: number }) =>
+          delayedRejection(opts.timeout)),
+        evaluate: vi.fn(() => new Promise<boolean>((resolve) => {
+          setTimeout(() => resolve(false), 5_000);
+        })),
+        screenshot: vi.fn(async () => png),
+        title: vi.fn(() => new Promise<string>((resolve) => {
+          setTimeout(() => resolve('Messenger'), 20_001);
+        })),
+        url: () => 'https://tenant.feishu.cn/next/messenger',
+        isClosed: () => false,
+        context: () => ({ close }),
+      } as any;
+      const navigation = navigateToMessenger(page).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      await vi.advanceTimersByTimeAsync(160_001);
+      const error = await navigation;
+      // At 160.001s an unbounded title read loses to the queue backstop. The
+      // classified slow-loading error must win instead, retaining the warm lane.
+      expect(error).toBeInstanceOf(MessengerNavigationError);
+      expect(error).toMatchObject({ contextDiscarded: false });
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     new ReferenceError('__name is not defined'),
     new Error('page.waitForFunction: ReferenceError: __name is not defined'),
@@ -627,6 +703,56 @@ describe('topic navigation budgets', () => {
     expect(waitTimeouts[0]).toBe(10_000);
     expect(waitTimeouts[1]).toBe(4_000);
     expect(now).toBeLessThanOrEqual(20_000 + 100);
+  });
+
+  it('clamps the topic confirmation poll interval below a sub-three-second remaining budget', async () => {
+    process.env.FEISHU_TEST_GROUP_URL = 'https://tenant.feishu.cn/next/messenger/oc_test';
+    let now = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const advance = (ms: number) => { now += ms; };
+    const { page, agent } = budgetPage(() => now, advance);
+    let reloaded = false;
+    let opened = false;
+    const topicTitle = {
+      box: { x: 220, y: 134, width: 330, height: 20 },
+      row: { x: 210, y: 128, width: 380, height: 48 },
+    };
+    const mainRoot = {
+      box: { x: 668, y: 112, width: 1190, height: 20 },
+      row: { x: 640, y: 90, width: 1240, height: 60 },
+    };
+    const header = { x: 680, y: 18, width: 34, height: 20 };
+    page.evaluate = vi.fn(async (fn: unknown) => {
+      if (typeof fn === 'function') return true;
+      const source = String(fn);
+      if (source.includes('data.includes(tag)')) {
+        if (!reloaded) return [];
+        return opened ? [topicTitle, mainRoot] : [topicTitle];
+      }
+      if (source.includes('labels.includes(text)')) return opened ? [header] : [];
+      return [];
+    });
+    page.goto = vi.fn(async () => {
+      reloaded = true;
+      // The late reload leaves 1.5s for click settle and 1.375s for the outer
+      // confirmation, exercising the real final-read path.
+      now = 117_125;
+    });
+    page.url = () => 'about:blank';
+    page.isClosed = () => false;
+    page.mouse.click = vi.fn(async () => { opened = true; });
+    agent.aiWaitFor = vi.fn(async (_prompt: string, opts?: { timeoutMs: number; checkIntervalMs: number }) => {
+      if (opts && opts.checkIntervalMs > opts.timeoutMs) {
+        throw new Error(`wrong config for waitFor: checkIntervalMs=${opts.checkIntervalMs}, timeoutMs=${opts.timeoutMs}`);
+      }
+    });
+
+    await expect(openThreadForMessage(agent, { page, msgHint: tag, timeoutMs: 120_000 }))
+      .resolves.toBeUndefined();
+    const options = agent.aiWaitFor.mock.calls[0][1];
+    expect(options.timeoutMs).toBeGreaterThan(0);
+    expect(options.timeoutMs).toBeLessThan(3_000);
+    expect(options.checkIntervalMs).toBeLessThanOrEqual(options.timeoutMs);
   });
 });
 

@@ -194,6 +194,8 @@ export interface CurrentDeferredSubmitConfirmationSettlement {
   settleConsumed?: () => void;
   /** The CLI may still hold the input in its own queue (see SubmitRecheckResult). */
   maybeQueued?: boolean;
+  /** Exact dequeue observation for this write, if the adapter can prove it. */
+  queueDequeueAtMs?: number;
   recheckError?: unknown;
   lifecycle: 'confirmed' | 'verification-finished' | 'unchanged';
 }
@@ -287,6 +289,7 @@ export async function settleDeferredSubmitConfirmation(
   let proveConsumed: (() => { cliSessionId?: string } | undefined) | undefined;
   let settleConsumed: (() => void) | undefined;
   let maybeQueued = false;
+  let queueDequeueAtMs: number | undefined;
   let recheckError: unknown;
   if (input.recheck) {
     try {
@@ -315,6 +318,10 @@ export async function settleDeferredSubmitConfirmation(
         ? result.settleConsumed
         : undefined;
       maybeQueued = !recheckSubmitted && typeof result === 'object' && result?.maybeQueued === true;
+      queueDequeueAtMs = !recheckSubmitted && typeof result === 'object' && result
+        && typeof result.queueDequeueAtMs === 'number'
+        && Number.isFinite(result.queueDequeueAtMs)
+        ? result.queueDequeueAtMs : undefined;
     } catch (err) {
       recheckError = err;
     }
@@ -359,6 +366,7 @@ export async function settleDeferredSubmitConfirmation(
     ...(proveConsumed ? { proveConsumed } : {}),
     ...(settleConsumed ? { settleConsumed } : {}),
     ...(maybeQueued ? { maybeQueued: true } : {}),
+    ...(queueDequeueAtMs !== undefined ? { queueDequeueAtMs } : {}),
     ...(recheckError !== undefined ? { recheckError } : {}),
     lifecycle,
   };

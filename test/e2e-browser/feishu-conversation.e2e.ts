@@ -16,6 +16,7 @@ import { describe, it, beforeAll, afterAll } from './midscene-suite.js';
 import type { Browser, Page, BrowserContext } from 'playwright';
 import { PlaywrightAgent } from '@midscene/web/playwright';
 import {
+  awaitCommandReply,
   followUpMessage,
   expectedRecallMarker,
   sendMessage,
@@ -25,6 +26,7 @@ import {
   waitForReplyLine,
   reopenTopic,
   recordTextEvidence,
+  replyAfterCommand,
   scrollThreadToBottom,
   scrollConversation,
 } from './helpers.js';
@@ -60,6 +62,7 @@ async function startTopic({ agent, page }: BrowserSession, msg: string): Promise
 // `/status` prints `Session: <uuid>`; session ids are randomUUID().
 const STATUS_SESSION_PATTERN =
   /Session:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+const STATUS_REPLY_PATTERN = new RegExp(STATUS_SESSION_PATTERN.source, 'i');
 
 async function visibleStatusSessions(page: Page): Promise<Set<string>> {
   const text = await page.locator('body').innerText();
@@ -70,25 +73,41 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
  * Wait for a `/status` reply naming a session id not in `seen`, and return it.
  * Reads the DOM: the id is an opaque string that must be compared exactly,
  * which a vision model may misread. Comparing against ids already on the page
- * keeps older `/status` replies and topic-list previews from matching.
+ * keeps older `/status` replies and topic-list previews from matching. A stale
+ * view reopens through awaitCommandReply without relaxing that exact-id rule.
  */
-async function waitForNewStatusSession(
+export async function waitForNewStatusSession(
   page: Page,
   seen: Set<string>,
   timeoutMs = 60_000,
+  reopen?: () => Promise<void>,
 ): Promise<string> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    for (const id of await visibleStatusSessions(page)) {
-      if (!seen.has(id)) {
-        seen.add(id);
-        return id;
-      }
-    }
-    await scrollConversation(page);
-    await page.waitForTimeout(2_000);
-  }
-  throw new Error(`No /status reply with a new session id appeared within ${timeoutMs}ms`);
+  const match = await awaitCommandReply(
+    {
+      read: () => page.locator('body').innerText(),
+      nudge: () => scrollConversation(page),
+      reopen,
+      isPageClosed: () => page.isClosed(),
+      now: () => Date.now(),
+      sleep: (ms) => page.waitForTimeout(ms),
+      log: (message) => console.warn(`[e2e] ${message}`),
+    },
+    '/status',
+    STATUS_SESSION_PATTERN,
+    timeoutMs,
+    (text) => {
+      // Restrict the candidate to the answer after the latest command echo:
+      // reopening can hydrate older, previously unseen replies elsewhere in the
+      // body, but they do not prove this /status changed the session.
+      const candidate = replyAfterCommand(text, '/status', STATUS_REPLY_PATTERN);
+      if (!candidate || seen.has(candidate[1].toLowerCase())) return null;
+      return candidate;
+    },
+  );
+  if (!match) throw new Error(`No /status reply with a new session id appeared within ${timeoutMs}ms`);
+  const id = match[1].toLowerCase();
+  seen.add(id);
+  return id;
 }
 
 /** The `/status` reply naming `sessionId` reports `Status: <expected>`. */
@@ -151,11 +170,13 @@ export function registerMidsceneSuites(): void {
     it('/status reports the live session and /close ends it', async () => {
       const live = session!;
       const { agent, page } = live;
-      await startTopic(live, followUpMessage('cmd'));
+      const first = followUpMessage('cmd');
+      await startTopic(live, first);
+      const reopen = reopenTopic(agent, page, first);
 
       const seen = await visibleStatusSessions(page);
       await typeThreadReply(agent, page, '/status');
-      const liveSession = await waitForNewStatusSession(page, seen);
+      const liveSession = await waitForNewStatusSession(page, seen, 60_000, reopen);
       // An idle CLI may be suspended between turns, so a live session reports
       // either state; what /close must change is the session id.
       await expectStatusLine(page, liveSession, ['运行中', '等待中']);
@@ -173,7 +194,7 @@ export function registerMidsceneSuites(): void {
       // started a CLI: a different id, and 「等待中」 instead of 「运行中」.
       await typeThreadReply(agent, page, '/status');
       // A new id alone proves the closed session no longer owns the topic.
-      const placeholder = await waitForNewStatusSession(page, seen);
+      const placeholder = await waitForNewStatusSession(page, seen, 60_000, reopen);
       await expectStatusLine(page, placeholder, ['等待中']);
 
       // Close the placeholder too so the topic leaves no session behind.

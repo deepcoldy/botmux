@@ -154,6 +154,11 @@ export const BUN_ISOLATED_FILES = new Set([
   // processes and needs clean per-process proof state (batch-only in CI
   // shard 1; the cross-session borrow assertion fails only in the batch).
   'test/assistant-cli-session-lookup.test.ts',
+  // Launches the full dist/cli.js bundle three times for supervisor spawn
+  // settlement; shared-batch CPU/startup contention made the first child exceed
+  // its spawnSync timeout in CI run 52184642930 shard 1, while isolated retry
+  // passed. Keep the real-CLI suite outside a 50-file Bun batch.
+  'test/fleet-cli-spawn-settlement.test.ts',
   // v2 plugin + v1 CLI turn-idle version skew spawns real plugin/CLI
   // processes with lifecycle/afterEach ordering disturbed by batch siblings.
   'test/turn-idle-version-skew.test.ts',
@@ -406,6 +411,7 @@ export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_F
   const sourceFile = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const calls = new Set();
   let globalWrite = false;
+  let sessionDataDirWrite = false;
   let importsWorkerHarness = false;
   const visit = node => {
     // The worker-function harness spawns real workers/daemons and holds
@@ -436,9 +442,26 @@ export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_F
     }
     if (ts.isBinaryExpression(node)
       && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-      && GLOBAL_ROOTS.has(rootOf(accessPath(node.left)))) {
-      globalWrite = true;
+      && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
+      const assignedPath = accessPath(node.left);
+      if (GLOBAL_ROOTS.has(rootOf(assignedPath))) {
+        globalWrite = true;
+      }
+      // `config.session.dataDir = dir` maps through its setter onto the
+      // process-global SESSION_DATA_DIR (src/config.ts), and the write is
+      // invisible to the GLOBAL_ROOTS rule because the root identifier is
+      // `config`. Under `bun test` every file shares one process and the
+      // data-dir helper's per-file capture is process-global, so a writer's
+      // mkdtemp sibling stays visible to a later file's import-time
+      // require-fenced-data-dir check ("refusing to run: data-dir fence not
+      // active", CI run 52083044599 shard 3/12). Any `<root>.session.dataDir`
+      // assignment is treated conservatively — including `(config.session as
+      // any).dataDir`, bracket access and import aliases — because the cost of
+      // a false positive is only one extra process boundary, never a false
+      // green. Plain fixture fields such as `state.dataDir` do not match.
+      if (assignedPath && /(^|\.)session\.dataDir$/.test(assignedPath)) {
+        sessionDataDirWrite = true;
+      }
     }
     if (ts.isDeleteExpression(node) && GLOBAL_ROOTS.has(rootOf(accessPath(node.expression)))) {
       globalWrite = true;
@@ -448,6 +471,7 @@ export function classifyBunTestFile(file, source, isolatedFiles = BUN_ISOLATED_F
   visit(sourceFile);
   reasons.push(...[...calls].sort().map(call => `stateful call ${call}`));
   if (globalWrite) reasons.push('global/process write');
+  if (sessionDataDirWrite) reasons.push('config.session.dataDir write maps to process-global SESSION_DATA_DIR');
   if (importsWorkerHarness) reasons.push('imports worker-function-harness (process-spawning harness needs its own process)');
   return { file, batchable: reasons.length === 0, reasons };
 }
