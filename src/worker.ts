@@ -40795,6 +40795,37 @@ async function handleTrustedCodexAppMarker(
     return true;
   }
 
+  // DSH can start an autonomous native turn after the originating Botmux turn
+  // already settled (Goal rounds, or a legacy server without session/wait).
+  // Carry that answer as presentation-only final_output under its ORIGINAL turn:
+  // never settle the currently active user turn a second time, and never emit a
+  // second turn_terminal for the already-completed origin. A distinct followUpId
+  // gives each native continuation its own provider idempotency key.
+  if (kind === 'follow_up' && lastInitConfig?.cliId === 'dsh' && lastInitConfig.dshRuntime !== 'tui') {
+    const turnId = typeof payload.turnId === 'string' && payload.turnId.length > 0 && payload.turnId.length <= 512
+      ? payload.turnId : undefined;
+    const followUpId = typeof payload.followUpId === 'string' && payload.followUpId.length > 0 && payload.followUpId.length <= 512
+      ? payload.followUpId : undefined;
+    const content = typeof payload.content === 'string' ? bridgePostText(payload.content, false) : '';
+    if (!turnId || !followUpId || !content.trim()) {
+      log('dsh rejected malformed or empty autonomous follow-up marker');
+      return true;
+    }
+    const finalUsage = normalizeFinalUsage(payload.usage);
+    const failed = payload.errorCode === 'execution_failed';
+    send({
+      type: 'final_output',
+      content,
+      lastUuid: `dsh-follow-up:${followUpId}`,
+      turnId: `late-recovery-dsh-${followUpId}`,
+      replyTurnId: turnId,
+      dshFollowUp: true,
+      ...(finalUsage ? { usage: finalUsage } : {}),
+      ...(failed ? { turnFailed: true, turnFailureCode: 'execution_failed', turnFailureNotice: content } : {}),
+    });
+    return true;
+  }
+
   if (kind === 'final' && typeof payload.content === 'string') {
     const finalContent = payload.content;
     const outcome = runnerFinalOutcome(lastInitConfig?.cliId, payload.errorCode);

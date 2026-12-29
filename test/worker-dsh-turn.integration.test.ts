@@ -217,6 +217,97 @@ describe('dsh worker final_output integration', () => {
     }
   }, 60_000);
 
+  it('delivers an autonomous follow-up under its origin without settling a newer user turn', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-worker-dsh-autonomous-'));
+    tempDirs.add(root);
+    const fakeDsh = join(root, 'fake-dsh-server');
+    copyFileSync(resolve('test/fixtures/fake-dsh-server.mjs'), fakeDsh);
+    chmodSync(fakeDsh, 0o755);
+    const fakeLog = join(root, 'fake-dsh.jsonl');
+    const release = join(root, 'release-autonomous');
+    const finish = join(root, 'finish-autonomous');
+
+    const sessionId = `${randomBytes(4).toString('hex')}-dsh-auto-${process.pid}`;
+    tmuxSessions.add(`bmx-${sessionId.slice(0, 8)}`);
+    const logs: string[] = [];
+    const messages: WorkerToDaemon[] = [];
+    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
+      cwd: resolve('.'),
+      env: {
+        ...process.env,
+        HOME: root,
+        DSH_HOME: join(root, '.dsh'),
+        NODE_ENV: 'test',
+        NODE_OPTIONS: [process.env.NODE_OPTIONS, '--import=tsx'].filter(Boolean).join(' '),
+        BOTMUX_TEST_DSH_RUNNER_PATH: resolve('src/dsh-runner.ts'),
+        SESSION_DATA_DIR: root,
+        BOTMUX_SESSION_ID: sessionId,
+        LARK_APP_ID: 'app_dsh_auto',
+        LARK_APP_SECRET: 'secret',
+        FAKE_DSH_SCENARIO: 'autonomous-goal',
+        FAKE_DSH_LOG: fakeLog,
+        FAKE_DSH_AUTONOMOUS_RELEASE: release,
+        FAKE_DSH_AUTONOMOUS_FINISH: finish,
+        FAKE_DSH_FINAL_TEXT: '新用户问题的独立答复',
+      },
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+    });
+    children.add(child);
+    child.stdout?.on('data', chunk => logs.push(chunk.toString()));
+    child.stderr?.on('data', chunk => logs.push(chunk.toString()));
+    child.on('message', raw => messages.push(raw as WorkerToDaemon));
+    const finals = () => messages.filter(
+      (m): m is Extract<WorkerToDaemon, { type: 'final_output' }> => m.type === 'final_output',
+    );
+    const terminals = () => messages.filter(
+      (m): m is Extract<WorkerToDaemon, { type: 'turn_terminal' }> => m.type === 'turn_terminal',
+    );
+    const promptCount = () => existsSync(fakeLog)
+      ? readFileSync(fakeLog, 'utf8').split('\n').filter(line => line.includes('"prompt"')).length
+      : 0;
+
+    try {
+      child.send({
+        type: 'init', sessionId, chatId: 'oc_dsh_auto', rootMessageId: 'om_dsh_auto_root',
+        workingDir: resolve('.'), cliId: 'dsh', cliPathOverride: fakeDsh, backendType: 'tmux',
+        prompt: '<user_message>启动 Goal</user_message>', larkAppId: 'app_dsh_auto', larkAppSecret: 'secret',
+        turnId: 'om_dsh_auto_turn_1',
+      } satisfies DaemonToWorker);
+      await waitFor(child, logs, () => finals().length === 1 && terminals().length === 1);
+      writeFileSync(release, '1');
+      await waitFor(child, logs, () => existsSync(fakeLog) && readFileSync(fakeLog, 'utf8').includes('"autonomousStarted"'));
+
+      child.send({
+        type: 'message', content: '<user_message>中途的新问题</user_message>', turnId: 'om_dsh_auto_turn_2',
+      } satisfies DaemonToWorker);
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 120));
+      expect(promptCount()).toBe(1);
+      expect(finals()).toHaveLength(1);
+
+      writeFileSync(finish, '1');
+      await waitFor(child, logs, () => finals().length === 3 && terminals().length === 2);
+      expect(finals().map(final => ({ turnId: final.turnId, replyTurnId: final.replyTurnId, content: final.content }))).toEqual([
+        { turnId: 'om_dsh_auto_turn_1', replyTurnId: undefined, content: '首轮 Goal 过渡答复' },
+        {
+          turnId: `late-recovery-dsh-session-${sessionId}:2`, replyTurnId: 'om_dsh_auto_turn_1',
+          content: 'Goal 自主续跑最终答复',
+        },
+        { turnId: 'om_dsh_auto_turn_2', replyTurnId: undefined, content: '新用户问题的独立答复' },
+      ]);
+      expect(finals()[1].dshFollowUp).toBe(true);
+      expect(finals()[1].lastUuid).not.toBe(finals()[0].lastUuid);
+      expect(finals()[1].usage).toEqual({
+        inputTokens: 20, outputTokens: 7, cacheReadTokens: 2, cacheCreateTokens: 3,
+      });
+      expect(terminals().map(terminal => terminal.turnId)).toEqual([
+        'om_dsh_auto_turn_1', 'om_dsh_auto_turn_2',
+      ]);
+      expect(promptCount()).toBe(2);
+    } finally {
+      await stopChild(child);
+    }
+  }, 60_000);
+
   it('does not replay a turn the runner already finalized after its watchdog timed out', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-dsh-timeout-'));
     tempDirs.add(root);
