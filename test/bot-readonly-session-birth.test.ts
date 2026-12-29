@@ -82,6 +82,19 @@ describe('Bot readonly session birth persistence', () => {
     });
   });
 
+  it('does not freeze an authenticated owner personal lane for slash-command cold start', () => {
+    registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'tiered' });
+    const created = store.createSession('oc_chat', 'om_owner_cmd', '/ok', 'group', 'thread', {
+      source: 'ordinary-feishu',
+      personalSubstituteSessionLane: 'owner',
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId)!;
+    expect(restored.personalSubstituteSessionLane).toBe('owner');
+    expect(restored.readOnlySessionLane).toBeUndefined();
+    expect(restored.substituteReadOnly).toBeUndefined();
+  });
+
   it('does not derive an ordinary read-only marker for a substitute-triggered session', () => {
     registry.registerBot({ ...botConfig(), sandbox: false, guestToolPolicy: 'tiered' });
     const created = store.createSession('oc_chat', 'om_tiered_personal', 'substitute task', 'group', 'thread', {

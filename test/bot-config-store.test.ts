@@ -3132,7 +3132,7 @@ describe('bot-config store', () => {
     }
   });
 
-  it('allows leaving Bot read-only while tiered access remains enabled', async () => {
+  it('requires consent before removing the legacy sandbox floor while substitute policy remains', async () => {
     const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
     process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
     writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ personalSubstitute: {
@@ -3141,7 +3141,12 @@ describe('bot-config store', () => {
     try {
       await loaded({ larkAppId: 'cli_target', model: 'fixture', sandbox: 'readonly' });
       const sandboxStore = await import('../src/services/sandbox-store.js');
-      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'off')).toMatchObject({ ok: true, sandbox: 'off' });
+      const before = readFileSync(configPath, 'utf8');
+      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'off'))
+        .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(await sandboxStore.updateBotSandboxMode('cli_target', 'off', undefined, undefined, true))
+        .toMatchObject({ ok: true, sandbox: 'off' });
       expect(readConfig().sandbox).toBeUndefined();
     } finally {
       if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
@@ -3254,6 +3259,28 @@ describe('bot-config store', () => {
     expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly', undefined, true))
       .toMatchObject({ ok: true, sandbox: 'readonly' });
     expect(readConfig()).toMatchObject({ sandbox: 'readonly', guestToolPolicy: 'readonly', readIsolation: true });
+  });
+
+  it('requires confirmation when explicit tiered migrates DM-only legacy access to groups', async () => {
+    const previousGlobal = process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+    process.env.BOTMUX_GLOBAL_CONFIG_FILE = `${configPath}.global.json`;
+    writeFileSync(process.env.BOTMUX_GLOBAL_CONFIG_FILE, JSON.stringify({ personalSubstitute: {
+      enabled: true, tieredAccessEnabled: false, dmScope: 'all_internal_human', enableDm: true,
+      targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+    } }));
+    try {
+      await loaded({ larkAppId: 'cli_target', model: 'fixture' });
+      const sandboxStore = await import('../src/services/sandbox-store.js');
+      const before = readFileSync(configPath, 'utf8');
+      expect(await sandboxStore.updateBotGuestToolPolicy('cli_target', 'tiered'))
+        .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+      expect(await sandboxStore.updateBotGuestToolPolicy('cli_target', 'tiered', undefined, true))
+        .toMatchObject({ ok: true, policy: { mode: 'tiered', source: 'configured' } });
+    } finally {
+      if (previousGlobal === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
+      else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobal;
+    }
   });
 
   it('requires consent before the legacy sandbox endpoint removes its read-only floor', async () => {

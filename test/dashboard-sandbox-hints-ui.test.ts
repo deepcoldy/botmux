@@ -19,6 +19,7 @@ vi.mock('../src/dashboard/web/confirm-modal.js', () => ({
 }));
 
 import {
+  BotOverviewPanel,
   CardBehaviorSection,
   CodexIsolatedConfigInfo,
   PromptInjectionSection,
@@ -253,6 +254,20 @@ describe('SandboxSection — confirm before switching the sandbox on', () => {
     }));
   });
 
+  it('overview sandbox switch opens the guest policy editor for legacy readonly', async () => {
+    const onLocate = vi.fn();
+    const view = mount(React.createElement(BotOverviewPanel, {
+      bot: bot({ sandboxMode: 'readonly', guestToolPolicy: { mode: 'readonly', source: 'legacy-sandbox' } }),
+      cliLabel: 'Claude Code', active: true, supportsOncall: true, patchBot: vi.fn(),
+      putCardPref: vi.fn(async () => ({ ok: true })), onTabChange: vi.fn(), onLocate,
+    }));
+    const cell = view.root.findByProps({ 'data-bd-cap': 'sandbox' });
+    const toggle = cell.findAllByType('button').find(node => node.props.role === 'switch')!;
+    await act(async () => { await toggle.props.onClick(); });
+    expect(onLocate).toHaveBeenCalledWith('guest-tool-policy');
+    expect(sandboxPuts()).toHaveLength(0);
+  });
+
   it('a zero-injection rejection of scratch shows the existing scratch zero-injection note', async () => {
     confirmMock.mockResolvedValue(true);
     responder = () => ({ status: 400, body: { ok: false, error: 'zero_prompt_unsupported' } });
@@ -396,6 +411,30 @@ describe('GuestToolPolicySection — unified visitor tool permissions', () => {
     expect(confirmMock.mock.calls[0]![0].message).toContain('文件沙盒');
     expect(confirmMock.mock.calls[0]![0].message).not.toContain('关闭限制');
     expect(JSON.parse(guestPolicyPuts().at(-1)!.body!)).toMatchObject({ mode: 'readonly', confirmAccessExpansion: true });
+  });
+
+  it('requires confirmation when readIsolation makes the file sandbox effectively oncall', async () => {
+    confirmMock.mockResolvedValue(true);
+    responder = () => ({ body: { ok: true, sandbox: true, sandboxMode: 'oncall', guestToolPolicy: policy('readonly'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS } });
+    const view = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'off', readIsolation: true, guestToolPolicy: policy('off') }),
+      patchBot: vi.fn(),
+    }));
+    await click(view, 'guest-tool-policy-readonly');
+    expect(confirmMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toMatchObject({ mode: 'readonly', confirmAccessExpansion: true });
+  });
+
+  it('requires confirmation when legacy DM-only tiered policy is explicitly saved', async () => {
+    confirmMock.mockResolvedValue(true);
+    responder = () => ({ body: { ok: true, sandbox: false, sandboxMode: 'off', guestToolPolicy: policy('tiered'), readOnlyTools: DEFAULT_READ_ONLY_TOOLS } });
+    const view = mount(React.createElement(GuestToolPolicySection, {
+      bot: bot({ cliId: 'claude-code', sandboxMode: 'off', guestToolPolicy: policy('tiered', 'legacy-substitute') }),
+      patchBot: vi.fn(),
+    }));
+    await click(view, 'guest-tool-policy-tiered');
+    expect(confirmMock).toHaveBeenCalledOnce();
+    expect(JSON.parse(guestPolicyPuts()[0]!.body!)).toMatchObject({ mode: 'tiered', confirmAccessExpansion: true });
   });
 });
 

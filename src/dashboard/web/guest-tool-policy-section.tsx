@@ -72,9 +72,15 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
     const previous = selected;
     const previousTools = readOnlyTools;
     const replacesFileSandbox = next === 'readonly'
-      && (bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch' || bot.sandbox === true);
-    if (guestToolPolicyChangeRequiresConfirmation(previous, next)
-        || replacesFileSandbox) {
+      && (bot.readIsolation === true
+        || bot.sandboxMode === 'oncall'
+        || bot.sandboxMode === 'scratch'
+        || bot.sandbox === true);
+    const legacyTieredMigration = next === 'tiered' && savedPolicy.source !== 'configured';
+    const requiresConfirmation = guestToolPolicyChangeRequiresConfirmation(previous, next)
+      || legacyTieredMigration
+      || replacesFileSandbox;
+    if (requiresConfirmation) {
       const message = next === 'tiered'
         ? [profile.label, capability, tr('settings.guestCapability.risk'), tr('botDefaults.guestToolPolicyConfirmTiered')].join('\n')
         : replacesFileSandbox
@@ -93,9 +99,7 @@ export function GuestToolPolicySection(props: { bot: BotDefaultsRow; patchBot: P
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/guest-tool-policy`, {
         mode: next,
         ...(next === 'readonly' ? { readOnlyTools: nextTools } : {}),
-        ...(guestToolPolicyChangeRequiresConfirmation(previous, next)
-          || (next === 'readonly' && (bot.sandboxMode === 'oncall' || bot.sandboxMode === 'scratch' || bot.sandbox === true))
-          ? { confirmAccessExpansion: true } : {}),
+        ...(requiresConfirmation ? { confirmAccessExpansion: true } : {}),
       }),
       setStatus,
       setBusy,

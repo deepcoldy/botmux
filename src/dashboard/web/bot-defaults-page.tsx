@@ -2189,6 +2189,7 @@ export function BotOverviewPanel(props: {
   const sandbox = summary.sandbox !== 'off';
   const cards = bot.disableStreamingCard !== true;
   const openSandbox = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('sandbox');
+  const openGuestPolicy = () => bot.cliId === 'riff' ? onTabChange('security') : onLocate('guest-tool-policy');
   const openOncall = () => supportsOncall ? onTabChange('oncall') : onLocate('working-dir');
   const openMention = () => onLocate('agent', 'entryAgent.feishu');
   const advancedCount = agentAdvancedModifiedCount(bot);
@@ -2209,6 +2210,7 @@ export function BotOverviewPanel(props: {
   function toggleSandbox() {
     if (props.locked || bot.cliId === 'riff' || bot.localSandboxApplies === false
       || bot.sandboxCapable === false || bot.sandboxEnvForce || bot.readIsolation) return openSandbox();
+    if (bot.sandboxMode === 'readonly') return openGuestPolicy();
     const mode = sandbox ? 'off' : 'oncall';
     return save('sandbox', () => sendJson('PUT', base + '/sandbox', { mode }), body => {
       props.patchBot(bot.larkAppId, {

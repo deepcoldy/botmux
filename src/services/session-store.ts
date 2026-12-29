@@ -2847,6 +2847,8 @@ export interface SessionBirthIntent extends SessionCreationIntent {
   /** Substitute launch/delivery authority frozen in the same transaction as the
    * initial row; a later updateSession is not part of the safety boundary. */
   substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner' | 'ownerPolicy'>;
+  /** Authenticated personal-substitute lane selected before session birth. */
+  personalSubstituteSessionLane?: import('../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
   /** Generic Bot read-only launch authority. Missing while sandbox=readonly
    * deliberately means restricted, so an unannotated cold start cannot run unrestricted. */
   botReadOnly?: import('../core/bot-read-only-admission.js').BotReadOnlyTurnDecision;
@@ -3133,15 +3135,22 @@ function buildNewSession(
       ? structuredClone(intent.inherit!.readOnlyExtensions) : undefined;
     session.substituteTranscriptDelivery = intent.inherit!.substituteTranscriptDelivery;
   } else {
-    const ordinaryGuestPolicyRestricted = !intent.substituteTrigger
+    const personalLane = intent.personalSubstituteSessionLane;
+    if (personalLane) session.personalSubstituteSessionLane = personalLane;
+    const ordinaryGuestPolicyRestricted = !intent.substituteTrigger && !personalLane
       && (bot?.guestToolPolicy === 'readonly' || bot?.guestToolPolicy === 'tiered');
-    const botReadOnly = intent.botReadOnly ?? ((bot?.sandbox === 'readonly' || ordinaryGuestPolicyRestricted)
-      ? { active: true as const, readOnly: true, lane: 'read-only' as const }
-      : undefined);
+    const personalReadOnly = personalLane === 'read-only';
+    const botReadOnly = intent.botReadOnly
+      ?? (personalReadOnly
+        ? { active: true as const, readOnly: true, lane: 'read-only' as const }
+        : ((bot?.sandbox === 'readonly' || ordinaryGuestPolicyRestricted)
+          ? { active: true as const, readOnly: true, lane: 'read-only' as const }
+          : undefined));
     freezeBotReadOnlySessionPolicy(session, botReadOnly);
-    if (botReadOnly && (bot?.sandbox === 'readonly' || ordinaryGuestPolicyRestricted)) {
-      session.readOnlyTools = effectiveReadOnlyToolOptions(bot.readOnlyTools);
-      session.readOnlyExtensions = structuredClone(bot.readOnlyExtensions ?? []);
+    if (botReadOnly && (bot?.sandbox === 'readonly'
+      || ordinaryGuestPolicyRestricted || personalReadOnly)) {
+      session.readOnlyTools = effectiveReadOnlyToolOptions(bot?.readOnlyTools);
+      session.readOnlyExtensions = structuredClone(bot?.readOnlyExtensions ?? []);
     }
   }
   freezeSubstituteSessionPolicy(session, intent.substituteTrigger);

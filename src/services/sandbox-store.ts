@@ -17,6 +17,7 @@ import {
   type GuestToolPolicy,
   type ResolvedGuestToolPolicy,
 } from '../core/guest-tool-policy.js';
+import { tieredForScene } from '../core/personal-substitute-config.js';
 import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -83,23 +84,12 @@ export async function updateBotSandboxMode(
     ? effectiveReadOnlyToolOptions(readOnlyTools ?? bot.config.readOnlyTools)
     : effectiveReadOnlyToolOptions(bot.config.readOnlyTools);
 
-  const r = await rmwBotEntry<{ mode: SandboxMode } | string>(larkAppId, async (entry) => {
-    let personal;
-    try {
-      personal = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
-    } catch {
-      return { write: false, result: 'personalSubstitute_config_invalid' };
-    }
-    // Only the legacy file-sandbox layer is being removed when no explicit Bot
-    // policy owns it. A legacy global substitute policy still supplies its own
-    // read-only/tiered floor and does not need this confirmation.
-    const current = {
-      larkAppId,
-      sandbox: entry.sandbox,
-      guestToolPolicy: entry.guestToolPolicy,
-      substituteMode: entry.substituteMode,
-    };
-    if (resolveGuestToolPolicy(current, personal).source === 'legacy-sandbox'
+  const r = await rmwBotEntry<{ mode: SandboxMode } | string>(larkAppId, (entry) => {
+    // Without an explicit Bot policy, sandbox:"readonly" is still the ordinary
+    // visitor floor. A global substitute policy does not protect non-substitute
+    // traffic, so removing this file sandbox must require consent too.
+    if (entry.guestToolPolicy === undefined
+        && entry.sandbox === 'readonly'
         && mode !== 'readonly'
         && !confirmAccessExpansion) {
       return { write: false, result: 'guest_tool_policy_confirm_access_expansion' };
@@ -180,10 +170,18 @@ export async function updateBotGuestToolPolicy(
     }
     const current = { ...bot.config, ...diskConfig, larkAppId } as BotConfig;
     const before = resolveGuestToolPolicy(current, personal);
+    const legacyDmOnlyTiered = before.mode === 'tiered'
+      && before.source === 'legacy-substitute'
+      && personal?.enabled === true
+      && personal.targetBotAppId === larkAppId
+      && !tieredForScene(personal, 'group');
+    const groupTieredExpansion = mode === 'tiered' && legacyDmOnlyTiered;
     const replacesFileSandbox = mode === 'readonly'
       && (current.readIsolation === true
         || current.sandbox === true || current.sandbox === 'oncall' || current.sandbox === 'scratch');
-    if ((guestToolPolicyChangeRequiresConfirmation(before.mode, mode) || replacesFileSandbox) && !confirmAccessExpansion) {
+    if ((guestToolPolicyChangeRequiresConfirmation(before.mode, mode)
+        || groupTieredExpansion
+        || replacesFileSandbox) && !confirmAccessExpansion) {
       return { write: false, result: 'guest_tool_policy_confirm_access_expansion' };
     }
     const candidate: BotConfig = {

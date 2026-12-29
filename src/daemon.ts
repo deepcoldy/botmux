@@ -5633,11 +5633,6 @@ function resolveDaemonBotReadOnly(
       && (trigger?.personalSubstitute || ctx.personalSubstituteSessionLane)) {
     return undefined;
   }
-  const personal = resolveEffectiveSubstituteMode(ctx.larkAppId)?.personalSubstitute;
-  if (explicitGuestPolicy && personal
-      && tieredForScene(personal, trigger?.personalEvidence?.chatType ?? ctx.chatType)) {
-    return undefined;
-  }
   const decision = botReadOnlyTurnDecision({
     sandbox: botConfig.sandbox,
     guestToolPolicy: botConfig.guestToolPolicy,
@@ -35588,6 +35583,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     ...(messageListener ? { messageListenerExecution: retargetMessageListenerExecution(replyAnchorId, messageListener.execution) } : {}),
     substituteTrigger,
     botReadOnly: ctx.botReadOnly,
+    personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
   });
   if (ctx.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -36403,6 +36399,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
         substituteTrigger,
         botReadOnly: ctx.botReadOnly,
+        personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
         creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
           trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId),
       });
@@ -39883,6 +39880,7 @@ async function handleThreadReplyAdmittedInner(
         trustedCallerForTurn(larkAppId, senderOId, senderUId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId),
       substituteTrigger,
       botReadOnly: ctx.botReadOnly,
+      personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
     });
     if (ctx.personalSubstituteSessionLane) {
       session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
@@ -42369,6 +42367,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           source: cmd === '/adopt' ? 'external' : 'ordinary-feishu',
           ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
           botReadOnly: ctx.botReadOnly,
+          personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
           substituteTrigger,
           creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
             trustedCallerForTurn(larkAppId, senderOpenId, data?.sender?.sender_id?.union_id, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId),

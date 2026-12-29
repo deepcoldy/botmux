@@ -224,6 +224,34 @@ it('keeps a legacy Bot read-only floor on a personal lane and lets explicit poli
   }
 });
 
+it('keeps an ordinary strict-owner request unrestricted under explicit tiered policy', () => {
+  const botConfig = getBot(fixture.app).config;
+  const previousPolicy = botConfig.guestToolPolicy;
+  botConfig.guestToolPolicy = 'tiered';
+  const scope: Record<string, unknown> = {
+    botReadOnlyTurnDecision, getBot, getStrictOwnerOpenId: () => fixture.owner,
+    substituteReadOnlySupportReason, resolveBotCodexRpcInput: () => false,
+    config: { codexRpcInputDefault: false }, botReadOnlySessionLaneMatches,
+    substituteReadOnlySessionAdmission, resolveEffectiveSubstituteMode, tieredForScene,
+  };
+  scope.resolveDaemonBotReadOnly = loadDaemonFunction('resolveDaemonBotReadOnly', scope);
+  const validate = loadDaemonFunction('validateBotReadOnlyAdmission', scope);
+  const decision = botReadOnlyTurnDecision({
+    sandbox: botConfig.sandbox, guestToolPolicy: 'tiered', strictOwnerOpenId: fixture.owner,
+    senderOpenId: fixture.owner, senderType: 'user',
+  });
+  try {
+    expect(validate({
+      larkAppId: fixture.app,
+      botReadOnly: decision,
+      botReadOnlySender: { openId: fixture.owner, senderType: 'user' },
+    }, undefined, undefined)).toBeUndefined();
+  } finally {
+    if (previousPolicy === undefined) delete botConfig.guestToolPolicy;
+    else botConfig.guestToolPolicy = previousPolicy;
+  }
+});
+
 it('allows the tiered owner lane at generic post-routing admission with a legacy readonly field', () => {
   const botConfig = getBot(fixture.app).config;
   const previous = botConfig.sandbox;
