@@ -872,6 +872,8 @@ export const zh = {
   'monitoring.wsSince': '状态开始时间',
   'monitoring.wsAttempts': '本轮尝试次数',
   'monitoring.wsLastInbound': '最近入站帧',
+  'monitoring.wsMonthlyQuotaBadge': '月度额度已耗尽 (99991403)',
+  'monitoring.wsMonthlyQuotaHint': '飞书月度 OpenAPI 调用额度已用尽（非短期限流），无法主动发送或更新消息；请联系企业管理员升级版本或等待次月刷新。',
   'monitoring.replicas.title': '多副本资源池',
   'monitoring.replicas.hint': '统一查看所有主协调副本的存活、负载与排空状态，支持管理员远程排空或恢复接单。',
   'monitoring.replicas.online': '在线副本',

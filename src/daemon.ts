@@ -162,6 +162,12 @@ import { creatorFactsFromTrustedCaller } from './services/creator-birth.js';
 import { readFileSync, readdirSync, existsSync, mkdirSync, unlinkSync, realpathSync } from 'node:fs';
 import { installDaemonRejectionGuard } from './utils/daemon-rejection-guard.js';
 import { getLarkConnectionHealth, type LarkConnectionHealth } from './im/lark/transport/connection-health.js';
+import {
+  clearLarkMonthlyQuotaHealth,
+  getLarkMonthlyQuotaHealth,
+  onLarkMonthlyQuotaChange,
+  type LarkMonthlyQuotaHealth,
+} from './im/lark/monthly-quota.js';
 import { atomicWriteFileSync } from './utils/atomic-write.js';
 import { readPeerCrossRef } from './services/peer-cross-ref-store.js';
 import { botsInfoObjectEntries, isBotsInfoNameEntry, normalizeBotsInfoRouteEntries } from './services/bots-info-shape.js';
@@ -8291,6 +8297,7 @@ const DAEMON_REGISTRY_DIR = join(resolveBotmuxDataDir(), 'dashboard-daemons');
 
 interface DaemonDescriptor {
   readonly larkConnection?: LarkConnectionHealth | null;
+  readonly larkMonthlyQuota?: LarkMonthlyQuotaHealth;
   larkAppId: string;
   botName: string;
   /** CLI adapter id from bots.json, used by dashboard roster before any sessions exist. */
@@ -44503,6 +44510,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     get larkConnection() {
       return cfg.apiOnly ? null : getLarkConnectionHealth(cfg.larkAppId);
     },
+    get larkMonthlyQuota() {
+      return cfg.apiOnly ? undefined : getLarkMonthlyQuotaHealth(cfg.larkAppId);
+    },
     larkAppId: cfg.larkAppId,
     // Until this process's first /bot/v3/info fetch lands, show the last-known
     // Feishu name (bots-info.json) rather than the raw app id.
@@ -46299,6 +46309,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     for (const publisher of adminUnionsPublishers.values()) void publisher.publish();
   }, 30_000);
   if (typeof descriptorHeartbeat.unref === 'function') descriptorHeartbeat.unref();
+  const offMonthlyQuotaChange = cfg.apiOnly
+    ? undefined
+    : onLarkMonthlyQuotaChange(cfg.larkAppId, () => {
+        desc.lastHeartbeat = Date.now();
+        try { writeDaemonDescriptor(desc); } catch { /* best effort */ }
+      });
 
   // Single reverse-proxy port that fronts every session's web terminal under
   // /s/{sessionId}, so dev-machine users forward one port (proxyBasePort+idx)
@@ -50603,6 +50619,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     for (const key of [...vcMeetingPendingInvites.keys()]) deleteVcMeetingPendingInvite(key);
     setPermanentStartupFailureHandler(undefined);
     clearInterval(descriptorHeartbeat);
+    offMonthlyQuotaChange?.();
+    clearLarkMonthlyQuotaHealth(cfg.larkAppId);
     clearInterval(takeoverTimer);
     takeoverIngress.close();
     takeoverIngressByApp.delete(cfg.larkAppId);
@@ -50904,6 +50922,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     setCrossPrincipalInterruptionDisableHandler(null);
     setPermanentStartupFailureHandler(undefined);
     clearInterval(descriptorHeartbeat);
+    offMonthlyQuotaChange?.();
+    clearLarkMonthlyQuotaHealth(cfg.larkAppId);
     clearInterval(takeoverTimer);
     takeoverIngress.close();
     takeoverIngressByApp.delete(cfg.larkAppId);

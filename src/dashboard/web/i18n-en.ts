@@ -868,6 +868,8 @@ export const en: Record<keyof typeof zh, string> = {
   'monitoring.wsSince': 'Since',
   'monitoring.wsAttempts': 'Attempts this cycle',
   'monitoring.wsLastInbound': 'Last inbound frame',
+  'monitoring.wsMonthlyQuotaBadge': 'Monthly quota exhausted (99991403)',
+  'monitoring.wsMonthlyQuotaHint': 'Feishu/Lark monthly OpenAPI call quota is used up (not a short-term rate limit), so outbound replies and card updates are blocked. Ask an org admin to upgrade the plan or wait for the next monthly reset.',
   'monitoring.replicas.title': 'Replica Pool',
   'monitoring.replicas.hint': 'Inspect liveness, load, and drain state across primary replicas, and remotely drain or resume admission.',
   'monitoring.replicas.online': 'Online',

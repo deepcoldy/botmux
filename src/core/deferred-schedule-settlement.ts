@@ -116,6 +116,7 @@ function clearCancelledActivationJournal(ds: DaemonSession, turnIds: ReadonlySet
   ds.session.queuedActivationResume = undefined;
   ds.session.queuedActivationRawInput = undefined;
   ds.session.queuedActivationRawTurnId = undefined;
+  ds.session.queuedActivationLocalRejection = undefined;
   ds.initialStartPending = false;
   ds.pendingPrompt = undefined;
   ds.pendingPromptEnqueuedAt = undefined;
@@ -133,6 +134,7 @@ const CANCELLATION_SNAPSHOT_KEYS = [
   'queuedActivationResume',
   'queuedActivationRawInput',
   'queuedActivationRawTurnId',
+  'queuedActivationLocalRejection',
 ] as const;
 type CancellationSnapshot = ReadonlyArray<readonly [typeof CANCELLATION_SNAPSHOT_KEYS[number], unknown]>;
 
