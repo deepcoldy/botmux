@@ -103,6 +103,13 @@ export type DispatchLaunchBindingApplyResult =
   | { status: 'applied'; binding: DispatchLaunchBinding }
   | { status: 'rejected'; errorCode: DispatchLaunchErrorCode; reason: string; message: string };
 
+function sessionConflict(): DispatchLaunchBindingApplyResult {
+  return {
+    status: 'rejected', errorCode: 'ROOT_CONFLICT', reason: 'session_conflict',
+    message: 'dispatch launch cannot be claimed by this session',
+  };
+}
+
 function isBotConfigTarget(value: BotConfig | DispatchLaunchPolicyV1 | undefined): value is BotConfig {
   return Boolean(value && typeof value === 'object' && 'cliId' in value && 'larkAppId' in value);
 }
@@ -116,6 +123,7 @@ function isBotConfigTarget(value: BotConfig | DispatchLaunchPolicyV1 | undefined
  * falling back to the target bot's default model.
  */
 export function evaluateDispatchLaunchBindingApplication(
+  persistSession: (session: Session) => boolean,
   dataDir: string,
   session: Session,
   targetLarkAppId: string,
@@ -135,7 +143,7 @@ export function evaluateDispatchLaunchBindingApplication(
       return { status: 'none' };
     }
     if (binding.sessionId && binding.sessionId !== session.sessionId) {
-      throw new Error('dispatch launch binding is already owned by another session');
+      return sessionConflict();
     }
     if (binding.sourceLarkAppId && senderAppId !== binding.sourceLarkAppId) {
       logger.warn(
@@ -194,10 +202,8 @@ export function evaluateDispatchLaunchBindingApplication(
       }
     }
 
-    if (!binding.sessionId) {
-      binding.sessionId = session.sessionId;
-      write(path, file);
-    }
+    const previousSpec = session.dispatchLaunchSpec;
+    const previousEffort = session.reasoningEffort;
     session.dispatchLaunchSpec = {
       version: 1,
       targetLarkAppId: binding.targetLarkAppId,
@@ -209,6 +215,27 @@ export function evaluateDispatchLaunchBindingApplication(
       expiresAt: binding.expiresAt,
     };
     session.reasoningEffort = binding.effective.reasoningEffort;
+    // Still under the binding lock: never publish an owner whose launch
+    // settings have only been applied to the daemon's in-memory copy.
+    let saved = false;
+    try {
+      saved = persistSession(session);
+      if (!saved) return sessionConflict();
+    } catch {
+      return {
+        status: 'rejected', errorCode: 'INTERNAL_ERROR', reason: 'session_write_failed',
+        message: 'could not save the dispatch launch settings',
+      };
+    } finally {
+      if (!saved) {
+        session.dispatchLaunchSpec = previousSpec;
+        session.reasoningEffort = previousEffort;
+      }
+    }
+    if (!binding.sessionId) {
+      binding.sessionId = session.sessionId;
+      write(path, file);
+    }
     return { status: 'applied', binding };
   });
 }
