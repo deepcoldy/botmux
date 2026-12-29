@@ -714,12 +714,14 @@ export async function sendMessage(
   msgType: string = 'text',
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void },
+  options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void; requireExactText?: boolean },
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendMessage');
+  const approvedText = content;
   content = guardReplyFooterSessionName({ chatId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
+  if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
   const explicitUuid = Boolean(uuid && uuid.trim());
   return executeWithLarkGate(larkAppId, 'sendMessage', async () => {

@@ -5,6 +5,7 @@
  */
 
 import { listChats, renameChat } from '../services/groups-store.js';
+import type { SecretaryOrigin } from './unified.js';
 import {
   InvalidSessionHistoryCursorError,
   findCurrentChatUserMembers,
@@ -38,6 +39,7 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
     appId: larkAppId,
     isBotInChat: chatId => isBotInChat(larkAppId, chatId),
     isUserInChat: async (chatId, openId) => (await findCurrentChatUserMembers(larkAppId, chatId, [openId])).has(openId),
+    quotedMessage: messageId => getMessageDetail(larkAppId, messageId, { userCardContent: false, timeoutMs: 5000 }),
     topicRoot: async messageId => {
       const item = (await getMessageDetail(larkAppId, messageId, { userCardContent: false }))?.items?.[0];
       if (!item || typeof item.chat_id !== 'string') return null;
@@ -80,10 +82,10 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
       }
     },
     groupContextReadState: chatId => readGroupContextPolicyFromStore(larkAppId, chatId, dataDir),
-    send: ({ chatId, topicId, text, uuid, beforeWrite }) => topicId
+    send: ({ chatId, topicId, text, uuid, beforeWrite, requireExactText }) => topicId
       // 话题里回复进线程；不带 groupContextAuthorOrigin，消息照常进群时间线、不算下级已读。
-      ? replyMessage(larkAppId, topicId, text, 'text', true, uuid, { chatId }, { singleAttempt: true, beforeWrite })
-      : sendMessage(larkAppId, chatId, text, 'text', uuid, undefined, { singleAttempt: true, beforeWrite }),
+      ? replyMessage(larkAppId, topicId, text, 'text', true, uuid, { chatId }, { singleAttempt: true, beforeWrite, requireExactText })
+      : sendMessage(larkAppId, chatId, text, 'text', uuid, undefined, { singleAttempt: true, beforeWrite, requireExactText }),
     larkErrorCode: error => getLarkErrorCode(error),
     botAppIdForUnionId: unionId => uniqueBotAppIdForUnionId(unionId, {
       // 本机全部候选（不先压成一个值），与联邦候选合并后再判唯一。
@@ -110,6 +112,7 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
       return undefined;
     },
     selfOpenId: () => getBotOpenId(larkAppId),
+    chatBotMembers: chatId => listCurrentChatBotMembers(larkAppId, chatId),
     chatBotOpenIds: async chatId => new Set((await listCurrentChatBotMembers(larkAppId, chatId)).map(bot => bot.openId)),
     localBotOpenIdInChat: async (chatId, appId) => {
       if (!loadBotConfigsCached().some(cfg => cfg.larkAppId === appId)) return { local: false };
@@ -198,6 +201,7 @@ export function uniqueBotAppIdForUnionId(
  */
 export function secretaryFactsForInbound(input: {
   data: any;
+  source?: SecretaryOrigin;
   chatId: string;
   scope: 'chat' | 'thread';
   anchor: string;
@@ -220,7 +224,12 @@ export function secretaryFactsForInbound(input: {
     // 以飞书事件里消息真正所在的会话为准：跨会话回流（如私聊会话发进群的话题根被回复）时，
     // 路由给的是会话所在 chat，但范围必须按消息实际来源的群/话题判定。
     chatId: typeof message.chat_id === 'string' && message.chat_id ? message.chat_id : input.chatId,
+    ...(input.source?.deliveryIntent && input.source.chatId === input.chatId && input.source.messageId === message.message_id
+      && message.chat_type === 'p2p' && message.chat_id === input.chatId ? { deliveryIntent: input.source.deliveryIntent } : {}),
     ...(topicId ? { topicId } : {}),
+    ...(message.chat_type === 'group' && /^secretary_[a-f0-9]{24}$/.test(message.message_id)
+      && isOm(message.secretaryQuotedMessageId) && /^om_[\w-]{1,97}$/.test(message.secretaryQuotedMessageId)
+      ? { quote: { messageId: message.secretaryQuotedMessageId, threadId: message.thread_id } } : {}),
     ...(mentionedBots.length ? { mentionedBots } : {}),
     caller: {
       ...(senderType ? { senderType } : {}),
@@ -268,7 +277,9 @@ export function secretaryFactsForLiveTurn(input: {
   return {
     ...base,
     chatId: record.chatId,
+    ...(record.deliveryIntent && input.origin?.turnId === turnId ? { deliveryIntent: record.deliveryIntent } : {}),
     ...(record.topicId ? { topicId: record.topicId } : {}),
+    ...(record.quote ? { quote: record.quote } : {}),
     caller: {
       ...(record.senderType ? { senderType: record.senderType } : {}),
       ...(record.unionId ? { unionId: record.unionId } : {}),

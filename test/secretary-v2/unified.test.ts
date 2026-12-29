@@ -34,6 +34,7 @@ function input(chatId?: string, messageId?: string, topic?: boolean) {
 
 function delivery(): SecretaryDelivery {
   return {
+    internalGroup: async () => true,
     isUserInChat: async () => true, isBotInChat: async () => true, canOperate: () => true,
     topicRoot: async () => ({ chatId: 'oc_group' }),
     reply: vi.fn(async (origin, _body, kind, _uuid, check) => { await check(); return `om_${kind}_${origin.messageId}`; }),
@@ -55,6 +56,27 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
   rmSync(dataDir, { recursive: true, force: true });
+});
+
+it('rejects old buttons and quoted approvals after a group reply is edited', async () => {
+  const { origin } = input();
+  const deps = delivery();
+  requests.open(origin);
+  requests.preview(origin.requestId, '原稿');
+  const first = requests.reviewCard(origin.requestId);
+  first.bind('om_original');
+  const approval = requests.quotedDecision('om_original', true)!;
+  requests.preview(origin.requestId, '改稿');
+  const second = requests.reviewCard(origin.requestId);
+  second.bind('om_changed');
+  first.bind('om_delayed');
+  expect(requests.quotedDecision('om_original', true)).toBeUndefined();
+  expect(requests.quotedDecision('om_delayed', true)).toBeUndefined();
+  await expect(requests.decide(approval.requestId, approval.proof, true, deps, approval.reviewId)).rejects.toThrow();
+  expect(deps.reply).not.toHaveBeenCalled();
+  const current = requests.quotedDecision('om_changed', true)!;
+  await requests.decide(current.requestId, current.proof, true, deps, current.reviewId);
+  expect(deps.reply).toHaveBeenCalledExactlyOnceWith(origin, '改稿', 'text', expect.any(String), expect.any(Function));
 });
 
 describe('owner intake', () => {
@@ -326,7 +348,106 @@ describe('request-bound delivery', () => {
     expect(await requests.inspect(origin.requestId, false, deps)).toContain('om_text_om_question');
   });
 
-  it('does not release old requests, drafts, other bots, or sensitive prompts and replies', async () => {
+  it('binds public reply replay to the exact mention list and rejects invalid targets before claiming', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    const deps = delivery();
+    deps.selfOpenId = () => 'ou_self';
+    deps.chatBotMembers = async () => [{ openId: 'ou_exec', displayName: 'Exec' }, { openId: 'ou_self', displayName: 'Self' }];
+    for (const selectors of [['Self'], ['@all'], ['ou_other'], ['Exec', 'ou_exec']]) {
+      await expect(requests.publish(origin.requestId, '测试', deps, () => true, selectors)).rejects.toThrow();
+    }
+    await expect(requests.publish(origin.requestId, '<at user_id="all"></at>', deps, () => true, ['Exec'])).rejects.toThrow();
+    expect(deps.reply).not.toHaveBeenCalled();
+    await requests.publish(origin.requestId, '测试', deps, () => true, ['Exec']);
+    expect(requests.publicTarget(origin.requestId, '测试', ['Exec'])).toEqual(origin);
+    expect(() => requests.publicTarget(origin.requestId, '测试', ['ou_owner'])).toThrow();
+    expect(() => requests.publicTarget(origin.requestId, '测试')).toThrow();
+  });
+
+  it('rechecks a named bot before a public reply crosses the wire', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    const deps = delivery();
+    deps.selfOpenId = () => 'ou_self';
+    deps.chatBotMembers = vi.fn().mockResolvedValueOnce([{ openId: 'ou_exec', displayName: 'Exec' }]).mockResolvedValue([]);
+    await expect(requests.publish(origin.requestId, '测试', deps, () => true, ['Exec'])).rejects.toThrow();
+    expect(deps.chatBotMembers).toHaveBeenCalledTimes(2);
+    expect(await requests.inspect(origin.requestId, false, deps)).toContain('未完成');
+  });
+
+  it.each(['external', 'unknown', 'requested'])('keeps %s group delivery in the original topic after private approval', async reason => {
+    const { origin } = input('oc_group', 'om_question', true);
+    requests.open(origin);
+    requests.admit(origin.requestId);
+    const deps = delivery();
+    deps.selfOpenId = () => 'ou_self';
+    deps.chatBotMembers = async () => [{ openId: 'ou_exec', displayName: 'Exec' }];
+    deps.topicRoot = async messageId => ({ chatId: origin.chatId, threadId: origin.threadId, rootId: messageId === origin.messageId ? origin.topicId : undefined });
+    deps.listAuthorizedCandidateChats = async () => [{ chatId: origin.chatId, name: '项目群', chatMode: 'group' }];
+    deps.internalGroup = async () => {
+      if (reason === 'unknown') throw new Error('chat_facts_unknown');
+      return reason !== 'external';
+    };
+    deps.send = vi.fn();
+    deps.review = async (chatId, card, _uuid, check) => {
+      await check();
+      expect(chatId).toBe(owner.dmChatId);
+      expect(card).toContain('om_root');
+      expect(card).toContain('ou_exec');
+      return 'om_review';
+    };
+    const text = '请搭建框架';
+    const deliver = (chat: string) => requests.deliver(`secretary_${origin.requestId}`, { revision: binding.revision },
+      { chat, text }, deps, () => {}, { mentions: ['Exec'], confirm: reason === 'requested' });
+    await expect(deliver('oc_other')).rejects.toThrow('secretary_delivery_origin_invalid');
+    await deliver(origin.chatId);
+    expect(deps.reply).not.toHaveBeenCalled();
+    const approval = requests.quotedDecision('om_review', true)!;
+    await requests.decide(approval.requestId, approval.proof, true, deps, 'om_review');
+    expect(deps.reply).toHaveBeenCalledWith(expect.objectContaining({ topicId: 'om_root', messageId: 'om_question' }),
+      `<at user_id="ou_exec"></at> ${text}`, 'text', `reply-${approval.requestId}`, expect.any(Function));
+    expect(deps.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['external', 'unknown', 'missing'])('previews %s public replies with bound mentions and only sends on approval', async reason => {
+    const { origin } = input();
+    requests.open(origin);
+    requests.admit(origin.requestId);
+    const deps = delivery();
+    deps.internalGroup = reason === 'missing' ? undefined : async () => {
+      if (reason === 'unknown') throw new Error('chat_facts_unknown');
+      return false;
+    };
+    deps.selfOpenId = () => 'ou_self';
+    deps.chatBotMembers = async () => [{ openId: 'ou_exec', displayName: 'Exec' }];
+    const prepare = (name = 'Exec') => requests.preparePublic(origin.requestId, '请跟进', deps, () => true, [name]);
+    const preview = await prepare();
+    expect(preview).toContain('@Exec (ou_exec)');
+    const review = requests.reviewCard(origin.requestId);
+    expect(review.card).toContain('@Exec (ou_exec)');
+    review.bind('om_review');
+    deps.internalGroup = async () => true;
+    expect(await prepare()).toBe(preview);
+    await expect(prepare('ou_owner')).rejects.toThrow();
+    await expect(requests.publish(origin.requestId, '请跟进', deps, () => true, ['Exec'])).rejects.toThrow();
+    expect(deps.reply).not.toHaveBeenCalled();
+    const approval = requests.quotedDecision('om_review', true)!;
+    await requests.decide(origin.requestId, approval.proof, true, deps, 'om_review');
+    expect(deps.reply).toHaveBeenCalledWith(origin, '<at user_id="ou_exec"></at> 请跟进', 'text', `reply-${origin.requestId}`, expect.any(Function));
+  });
+
+  it('rechecks the audience immediately before writing a public reply', async () => {
+    const { origin } = input();
+    requests.open(origin);
+    requests.admit(origin.requestId);
+    const deps = delivery();
+    await expect(requests.preparePublic(origin.requestId, '进度', deps, () => true)).resolves.toBeUndefined();
+    deps.internalGroup = async () => false;
+    await expect(requests.publish(origin.requestId, '进度', deps, () => true)).rejects.toThrow('secretary_audience_changed');
+  });
+
+  it('does not infer visibility from words or formatting, but blocks unsafe payloads, old requests and drafts', async () => {
     const old = input().origin;
     delete old.allowPublicReply;
     requests.open(old);
@@ -336,10 +457,12 @@ describe('request-bound delivery', () => {
     data.message.content = JSON.stringify({ text: '刚才私聊说了什么？' });
     const secret = secretaryInput(binding, data, ctx, true)!.origin;
     requests.open(secret);
-    expect(requests.publicTarget(secret.requestId, '这句话本身没有标记')).toBeUndefined();
+    for (const text of ['预算是 50 万', '其他群聊的事', '```text\n版本 1234567890123\n```', 'demo@example.org', '请负责跟进，不要改线上']) {
+      expect(requests.publicTarget(secret.requestId, text)).toEqual(secret);
+    }
     const fresh = input('oc_group', 'om_fresh').origin;
     requests.open(fresh);
-    for (const text of ['预算是 50 万', '其他群聊的事', 'API_KEY=abcdef12345678', '验 证 码 123456']) {
+    for (const text of ['API_KEY=abcdef12345678', '控制\u0001字符', '<at user_id="ou_exec"></at>', '@所有人', ' ', 'x'.repeat(16001)]) {
       expect(requests.publicTarget(fresh.requestId, text)).toBeUndefined();
       await expect(requests.publish(fresh.requestId, text, deps, () => true)).rejects.toThrow();
     }
