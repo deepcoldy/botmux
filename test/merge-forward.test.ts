@@ -789,6 +789,46 @@ describe('expandMergeForward: mention metadata', () => {
     expect(parsed.content).not.toContain('Erin');
     expect(parsed.content).not.toContain('Frank');
   });
+
+  it('filters ambiguous and duplicate refetched entries even when outer mentions are empty', async () => {
+    const fallbackCard = JSON.stringify({
+      elements: [{ tag: 'div', text: { content: '请升级至最新版本客户端，以查看内容' } }],
+    });
+    const realCard = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '请审核' }] },
+    });
+    const parent = {
+      items: [{
+        message_id: 'om_card_empty_base', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+        mentions: [],
+        body: { content: fallbackCard },
+      }],
+    };
+    const cardDetail = {
+      items: [{
+        message_id: 'om_card_empty_base', msg_type: 'interactive',
+        mentions: [
+          { key: '@_user_1', id: 'ou_a', id_type: 'open_id', name: 'Alice' },
+          { key: '@_user_1', id: 'ou_b', id_type: 'open_id', name: 'Bob' },
+          { id: 'ou_a', id_type: 'open_id', name: 'Alice' },
+          { id: 'ou_a', id_type: 'open_id', name: 'Alice' },
+        ],
+        body: { content: realCard },
+      }],
+    };
+    getMessageDetailMock.mockImplementation(async (_app: string, messageId: string) =>
+      messageId === 'om_card_empty_base' ? cardDetail : parent);
+
+    const items = await fetchMergeForwardItems('app_test', 'om_root');
+    const mentions = items[0]?.mentions ?? [];
+    // Conflicting same-key Alice/Bob group is dropped fail-closed; the two
+    // keyless identical IDs dedupe to one entry.
+    expect(mentions).toHaveLength(1);
+    expect(mentions[0]).toMatchObject({ id: 'ou_a', name: 'Alice' });
+    expect(mentions.some((m: any) => m.key === '@_user_1')).toBe(false);
+  });
 });
 
 describe('expandMergeForward: failure paths', () => {

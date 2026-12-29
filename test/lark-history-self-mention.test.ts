@@ -20,6 +20,7 @@ import {
   parseApiMessage,
   parseEventMessage,
   resolveEventCard,
+  resolveMentions,
   resolveMergedCardContent,
   stripBotMentions,
   stripCommandLaneMentions,
@@ -1017,5 +1018,22 @@ describe('Feishu history read-back preserves mentions of the reading bot', () =>
       senderIsBot: false,
       acceptSlashFromBots: false,
     })).toEqual({ kind: 'forward', reason: 'no_slash' });
+  });
+
+  it('consumes a nameless placeholder slot before positional <at> fallback', () => {
+    const mentions = [
+      { key: '@_user_1', id: 'ou_unknown', id_type: 'open_id' },
+      { key: '@_user_2', id: BOT_OPEN_ID, id_type: 'open_id', name: 'Alice' },
+    ];
+    // Single tag: the nameless @_user_1 slot is consumed by the literal key,
+    // so the only remaining named slot (Alice) binds to the tag.
+    expect(resolveMentions('@_user_1 <at id="ou_cross_a"></at>', mentions as any))
+      .toBe('@Alice');
+    // Two tags: Alice binds to the FIRST tag in document order; the extra tag
+    // stays unresolved instead of Alice being shifted onto the second tag.
+    expect(resolveMentions(
+      '@_user_1 <at id="ou_cross_a"></at> 和 <at id="ou_cross_b"></at>',
+      mentions as any,
+    )).toBe('@Alice 和');
   });
 });

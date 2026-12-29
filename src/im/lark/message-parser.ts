@@ -1358,6 +1358,16 @@ export function resolveMentions(
     const consumed = new Set<any>();
 
     const byKey = new Map<string, typeof mentionList[number]>();
+    // Every non-broadcast slot keyed by its declared key, including nameless
+    // entries: a literal `@_user_N` placeholder in the source consumes its
+    // positional slot even when it renders to nothing, so later <at> tags must
+    // not reuse that slot and shift a named participant onto the wrong tag.
+    const slotByKey = new Map<string, any>();
+    for (const slot of positionalSlots) {
+      if (typeof slot?.key === 'string' && slot.key.startsWith('@') && !slotByKey.has(slot.key)) {
+        slotByKey.set(slot.key, slot);
+      }
+    }
     for (const mention of mentionList) {
       if (typeof mention.key === 'string' && mention.key.startsWith('@') && !byKey.has(mention.key)) {
         byKey.set(mention.key, mention);
@@ -1394,10 +1404,11 @@ export function resolveMentions(
     if (AT_TAG_RE.test(source)) {
       AT_TAG_RE.lastIndex = 0;
       // Only explicit keys actually present in the source claim entries before
-      // cross-app tags fall back to the remaining structured mentions.
+      // cross-app tags fall back to the remaining structured mentions. Consume
+      // the slot regardless of whether its name could be resolved.
       for (const [key] of source.matchAll(keys)) {
-        const member = byKey.get(key);
-        if (member) consumed.add(member);
+        const slot = slotByKey.get(key);
+        if (slot) consumed.add(slot);
       }
 
       interface TagMatch {
@@ -1508,6 +1519,18 @@ export function resolveMentions(
             consumed.add(m);
             if (typeof m?.name === 'string' && m.name.trim()) {
               tag.resolved = `@${m.name.trim()}`;
+            }
+          } else if (remainingTags.length > remainingSlots.length) {
+            // More tags than remaining slots: do not drop the unique named slot
+            // or shift it onto a later tag. Bind it to the first unresolved tag
+            // in document order; the extra tags stay unresolved.
+            const namedSlots = remainingSlots.filter(
+              (m: any) => m && typeof m.name === 'string' && m.name.trim().length > 0,
+            );
+            if (namedSlots.length === 1) {
+              const m = namedSlots[0]!;
+              consumed.add(m);
+              remainingTags[0]!.resolved = `@${m.name.trim()}`;
             }
           }
         }

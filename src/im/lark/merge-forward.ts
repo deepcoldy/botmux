@@ -115,8 +115,9 @@ function mergeMentionMetadata(outer: unknown, refetched: unknown): unknown[] | u
   const base = Array.isArray(outer) ? outer.filter(m => m && typeof m === 'object') : [];
   const extra = Array.isArray(refetched) ? refetched.filter(m => m && typeof m === 'object') : [];
   if (extra.length === 0) return base.length > 0 ? base : undefined;
-  if (base.length === 0) return extra.map(m => ({ ...(m as Record<string, unknown>) }));
-
+  // An empty outer list still goes through ambiguity filtering and keyless-ID
+  // deduplication below; adopting refetched entries wholesale would keep
+  // conflicting same-key entries and duplicate keyless mentions.
   const extraEntries = extra as Record<string, unknown>[];
   // Group refetched entries by key and flag any key with conflicting display
   // names, same-kind ID conflicts, or disjoint typed IDs so both key-only outer
