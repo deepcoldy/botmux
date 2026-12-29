@@ -1,5 +1,7 @@
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { decideDashboardAuth, decideWorkbenchH5Auth } from '../src/dashboard/auth.js';
 import { ResourceTooLargeError } from '../src/im/lark/resource-range-download.js';
@@ -11,7 +13,7 @@ import {
   getCardSnapshotEntry,
   recordCardSnapshot,
 } from '../src/dashboard/session-history-card-cache.js';
-import { getDaemonSessionHistoryCache } from '../src/dashboard/session-history-cache.js';
+import { DaemonSessionHistoryCache, getDaemonSessionHistoryCache } from '../src/dashboard/session-history-cache.js';
 import { config } from '../src/config.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 import {
@@ -1300,6 +1302,177 @@ describe('session history routes: compatibility, pagination, reactions, merge-fo
     expect(JSON.stringify(localOnly.json())).not.toContain('PRE_FENCE_PRELOAD_SECRET');
     expect(listSessionMessagesPage).toHaveBeenCalledTimes(2);
     expect(storeRemote).not.toHaveBeenCalled();
+  });
+
+  it('revalidates memory cache hits after a real protection delivery completes between reads', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-history-delivered-cache-'));
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const protection = new ProtectedResultStore(config.session.dataDir);
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-real-delivered-cache', chatId: 'oc_real_delivered_cache', scope: 'chat', larkAppId: 'cli_real_delivered',
+    };
+    const secret = 'REAL_DELIVERED_PRE_FENCE_RAW';
+    const raw = {
+      message_id: 'om_real_delivered_secret', chat_id: session.chatId, msg_type: 'text', create_time: '1000',
+      sender: { id: 'ou_sender', sender_type: 'user', sender_name: 'Sender' },
+      body: { content: JSON.stringify({ text: secret }) },
+    };
+    const context: ProtectedResultContext = {
+      appId: 'cli_real_delivered', pluginId: 'test-plugin', sessionId: session.sessionId,
+      turnId: 'om_real_delivered_turn', ownerUnionId: 'on_owner', chatId: session.chatId,
+    };
+    const listPage = vi.fn(async () => ({ messages: [raw], hasMore: false }));
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => session.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: String,
+      listSessionMessagesPage: listPage as any,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      redactMessage: (message, chatId) => protection.redactMessage(message, chatId),
+      chatFenceActive: chatId => protection.hasActiveChatFence(chatId),
+      historyCache: cache,
+    };
+    const get = async (query: string) => {
+      const out = makeMockRes();
+      await handleSessionHistoryGet(
+        makeMockReq(`/api/sessions/${session.sessionId}/history?${query}`), out.res, session.sessionId, deps,
+      );
+      return out;
+    };
+    try {
+      const warm = await get('preload=1');
+      expect(warm.json().messages[0].content).toBe(secret);
+      await vi.waitFor(async () => {
+        expect(JSON.stringify(await cache.read(session, session.larkAppId!))).toContain(secret);
+      });
+
+      protection.begin(context, 'receipt_real_delivered', 'd'.repeat(64));
+      protection.update(context, 'receipt_real_delivered', {
+        message: { messageId: raw.message_id, kind: 'primary' },
+      });
+      const pendingPrefer = await get('cache=prefer&preload=1');
+      expect(pendingPrefer.json().messages[0].content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+      expect(JSON.stringify(pendingPrefer.json())).not.toContain(secret);
+      const pendingOnly = await get('cache=only&preload=1');
+      expect(pendingOnly.json()).toMatchObject({ cacheMiss: true, messages: [] });
+      expect(JSON.stringify(pendingOnly.json())).not.toContain(secret);
+
+      // No write race is needed: the whole delivery completes between reads.
+      // A current-fence-only boolean now reads false, but the durable message
+      // record must still prevent the pre-fence memory page from being served.
+      protection.update(context, 'receipt_real_delivered', { status: 'delivered' });
+      const deliveredPrefer = await get('cache=prefer&preload=1');
+      expect(deliveredPrefer.json().messages[0]).toMatchObject({
+        content: PROTECTED_RESULT_PLACEHOLDER, protectedRedacted: true,
+      });
+      expect(JSON.stringify(deliveredPrefer.json())).not.toContain(secret);
+      const deliveredOnly = await get('cache=only&preload=1');
+      expect(deliveredOnly.json()).toMatchObject({ cacheMiss: true, messages: [] });
+      expect(JSON.stringify(deliveredOnly.json())).not.toContain(secret);
+      expect(listPage).toHaveBeenCalledTimes(3);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('rechecks the durable ledger inside storeRemote after its last awaited read', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-history-store-fence-'));
+    const cache = new DaemonSessionHistoryCache({ directory, writeDebounceMs: 60_000 });
+    const protection = new ProtectedResultStore(config.session.dataDir);
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess-real-store-fence', chatId: 'oc_real_store_fence', scope: 'chat', larkAppId: 'cli_real_store',
+    };
+    const secret = 'REAL_STORE_WINDOW_PRE_FENCE_RAW';
+    const raw = {
+      message_id: 'om_real_store_window_secret', chat_id: session.chatId, msg_type: 'text', create_time: '1000',
+      sender: { id: 'ou_sender', sender_type: 'user', sender_name: 'Sender' },
+      body: { content: JSON.stringify({ text: secret }) },
+    };
+    const context: ProtectedResultContext = {
+      appId: 'cli_real_store', pluginId: 'test-plugin', sessionId: session.sessionId,
+      turnId: 'om_real_store_turn', ownerUnionId: 'on_owner', chatId: session.chatId,
+    };
+    const originalRead = cache.read.bind(cache);
+    const originalStoreRemote = cache.storeRemote.bind(cache);
+    let readCalls = 0;
+    let releaseSecondRead = () => {};
+    const secondReadGate = new Promise<void>(resolve => { releaseSecondRead = resolve; });
+    let markSecondReadStarted = () => {};
+    const secondReadStarted = new Promise<void>(resolve => { markSecondReadStarted = resolve; });
+    cache.read = (async (...args: Parameters<typeof cache.read>) => {
+      readCalls += 1;
+      if (readCalls === 2) {
+        markSecondReadStarted();
+        await secondReadGate;
+      }
+      return originalRead(...args);
+    }) as typeof cache.read;
+    let firstStoreResult: boolean | undefined;
+    let storeCalls = 0;
+    let markFirstStoreDone = () => {};
+    const firstStoreDone = new Promise<void>(resolve => { markFirstStoreDone = resolve; });
+    cache.storeRemote = (async (...args: Parameters<typeof cache.storeRemote>) => {
+      const result = await originalStoreRemote(...args);
+      storeCalls += 1;
+      if (storeCalls === 1) {
+        firstStoreResult = result;
+        markFirstStoreDone();
+      }
+      return result;
+    }) as typeof cache.storeRemote;
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => session.larkAppId,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [], getSelfIdentity: () => undefined, errorText: String,
+      listSessionMessagesPage: vi.fn(async () => ({ messages: [raw], hasMore: false })) as any,
+      getUserProfile: vi.fn(async () => null) as any,
+      listChatBotMembers: vi.fn(async () => []) as any,
+      redactMessage: (message, chatId) => protection.redactMessage(message, chatId),
+      chatFenceActive: chatId => protection.hasActiveChatFence(chatId),
+      historyCache: cache,
+    };
+    const get = async (query: string) => {
+      const out = makeMockRes();
+      await handleSessionHistoryGet(
+        makeMockReq(`/api/sessions/${session.sessionId}/history?${query}`), out.res, session.sessionId, deps,
+      );
+      return out;
+    };
+    try {
+      const warm = await get('preload=1');
+      expect(warm.json().messages[0].content).toBe(secret);
+      await secondReadStarted;
+
+      // The response and its fence preflight have completed. Open the durable
+      // fence while the serialized store is paused at its final awaited read.
+      protection.begin(context, 'receipt_real_store_window', 'e'.repeat(64));
+      protection.update(context, 'receipt_real_store_window', {
+        message: { messageId: raw.message_id, kind: 'primary' },
+      });
+      releaseSecondRead();
+      await firstStoreDone;
+      expect(firstStoreResult).toBe(false);
+
+      const pendingPrefer = await get('cache=prefer&preload=1');
+      expect(pendingPrefer.json().messages[0].content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+      expect(JSON.stringify(pendingPrefer.json())).not.toContain(secret);
+      const pendingOnly = await get('cache=only&preload=1');
+      expect(pendingOnly.json()).toMatchObject({ cacheMiss: true, messages: [] });
+      expect(JSON.stringify(pendingOnly.json())).not.toContain(secret);
+
+      protection.update(context, 'receipt_real_store_window', { status: 'delivered' });
+      const deliveredPrefer = await get('cache=prefer&preload=1');
+      expect(deliveredPrefer.json().messages[0].content).toBe(PROTECTED_RESULT_PLACEHOLDER);
+      expect(JSON.stringify(deliveredPrefer.json())).not.toContain(secret);
+      const deliveredOnly = await get('cache=only&preload=1');
+      expect(deliveredOnly.json()).toMatchObject({ cacheMiss: true, messages: [] });
+      expect(JSON.stringify(deliveredOnly.json())).not.toContain(secret);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('covers the resolver A-side text with the redactor when B-side is an upgrade fallback', async () => {

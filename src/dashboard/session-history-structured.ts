@@ -1989,12 +1989,16 @@ export async function handleSessionHistoryGet(
     } catch {
       // Any malformed cache projection is a miss, never a terminal history error.
     }
-    if (cachedPage && deps.chatFenceActive) {
-      // Memory/unflushed hits do not run the disk snapshot's authority check.
-      // A fence may have started after that raw page was cached, so gate every
-      // cached response before sending it. Production exposes a synchronous
-      // check: in that form there is no await between the final decision and
-      // sendJson. A failed check is a miss; cache=only still never calls Feishu.
+    if (cachedPage && typeof historyCache.isProtectedProjection === 'function') {
+      // The real cache checks the whole page against one CURRENT durable ledger
+      // snapshot, not just the transient fence. This covers memory/unflushed
+      // hits whose protection began AND delivered between reads. No await is
+      // allowed between this final authority check and sendJson below.
+      if (historyCache.isProtectedProjection(session, cachedPage)) cachedPage = undefined;
+    } else if (cachedPage && deps.chatFenceActive) {
+      // Compatibility for lightweight injected cache doubles. Production uses
+      // the full synchronous authority check above; retain the older async fence
+      // contract for isolated route tests and alternate cache implementations.
       try {
         const check = deps.chatFenceActive(session.chatId);
         const active = typeof check === 'boolean' ? check : await check;
