@@ -12,6 +12,7 @@
  * - 任何结果/日志都不携带 token、密钥或提供商响应正文。
  */
 import type { BotConfig } from '../bot-registry.js';
+import { createHash } from 'node:crypto';
 import { logger } from '../utils/logger.js';
 import { larkHosts, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { isUsableOpenId } from '../utils/open-id.js';
@@ -30,6 +31,7 @@ import {
   buildOwnerTextPayloadWithSignature,
 } from './owner-send-payload.js';
 import { notePersonalSubstituteOwnerOutbound } from '../services/personal-substitute-state-store.js';
+import type { OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 
 export type OwnerBotUserBot = Pick<
   BotConfig,
@@ -66,6 +68,8 @@ export interface SendOwnerTextViaPrivateBotInput {
   clientRequestId: string;
   /** Register outbound echo evidence before the POST (personal-substitute guard). */
   echo?: OwnerBotUserEchoRegistration;
+  /** Final authority + durable provider-attempt fence, after token resolution. */
+  beforeSend?(identity: OutputProviderRequestIdentity): void;
   signal?: AbortSignal;
   timeoutMs?: number;
 }
@@ -83,6 +87,7 @@ export type OwnerBotUserSendErrorCode =
   | 'lark_send_network'
   | `lark_send_http_${number}`
   | 'lark_send_rejected'
+  | 'session_not_current'
   | 'lark_invalid_response';
 
 export type OwnerBotUserAuthErrorCode =
@@ -358,6 +363,18 @@ export async function sendOwnerTextViaPrivateBot(
   if ('ok' in authorized) return authorized;
   if (input.signal?.aborted) {
     return { ok: false, code: 'request_cancelled', providerAttempted: false };
+  }
+
+  const requestIdentity: OutputProviderRequestIdentity = {
+    provider: 'lark-send-as-user',
+    providerUuid: uuid,
+    requestFingerprint: createHash('sha256').update(JSON.stringify([url, requestBody])).digest('hex'),
+  };
+  try {
+    input.beforeSend?.(requestIdentity);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
+    return { ok: false, code: 'session_not_current', providerAttempted: false };
   }
 
   // Register the exact provider body before the POST, mirroring the platform

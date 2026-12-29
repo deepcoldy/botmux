@@ -187,12 +187,14 @@ const dashboardSetup = defineProjectSetup<DashboardContext>({
 
 export default defineTestProject<DashboardContext>({
   test: {
-    maxConcurrency: 1,
+    maxConcurrentProjects: 1,
+    maxConcurrentFiles: 1,
     testTimeout: 5 * 60_000,
   },
   projects: [
     {
       name: 'dashboard-smoke',
+      maxConcurrentFiles: 1,
       retry: process.env.CI ? 1 : 0,
       files: { include: ['cases/dashboard-smoke.yaml'] },
       setup: dashboardSetup,

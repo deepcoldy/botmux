@@ -339,7 +339,7 @@ Rules:
 
 - At most 4 segments of at most 40 characters each, shown as plain text (Markdown is escaped).
 - Run with `/bin/sh -c`, 3-second timeout, stdin closed, non-zero exit counts as failure. The environment includes `BOTMUX_LARK_APP_ID`, `BOTMUX_CLI_ID` and `BOTMUX_BOT_NAME` (the bot's configured CLI).
-- No timer: a background refresh starts only while cards are rendered and the result is older than `refreshSeconds` (default 60, range 10–3600); rendering never waits for the command. All of a bot's sessions share one result.
+- Once configured, the daemon warms the result at startup and refreshes it on a background timer every `refreshSeconds` (default 60, range 10–3600); no timer is installed without this configuration, and rendering never waits for the command. All of a bot's sessions share one result.
 - On failure the last good result is kept; once the last success is older than 10 minutes nothing is shown.
 - Works for every CLI; follows `usageDisplay` and is hidden with it under `off`.
 

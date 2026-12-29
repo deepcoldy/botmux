@@ -495,4 +495,25 @@ describe('personal substitute gate with an explicit empty prefix list', () => {
       requireMention: false, enableGroup: true, triggerPrefixes: ['/ai'],
     })).toBe(false);
   });
+
+  it('applies independent group/DM prefixes and falls back to the shared legacy list per scene', () => {
+    const split = mode({
+      triggerPrefixes: ['/shared'],
+      groupTriggerPrefixes: ['/group'],
+      dmTriggerPrefixes: [],
+      dmRequirePrefix: true,
+    });
+    expect(gate({ mode: split, text: '/group hello' })).toMatchObject({ ok: true, promptText: 'hello' });
+    expect(gate({ mode: split, text: '/shared hello' }).reason).toBe('prefix_required');
+    expect(gate({ mode: split, chatType: 'p2p', text: 'hello', targetMentioned: false }))
+      .toMatchObject({ ok: true, promptText: 'hello', explicitPrefix: false });
+
+    const groupOnly = mode({ triggerPrefixes: ['/shared'], groupTriggerPrefixes: [] });
+    expect(gate({ mode: groupOnly, chatType: 'p2p', text: '/shared hello' }))
+      .toMatchObject({ ok: true, promptText: 'hello' });
+    expect(isUnprefixedMentionlessCandidate({
+      requireMention: false, enableGroup: true,
+      triggerPrefixes: ['/shared'], groupTriggerPrefixes: [],
+    })).toBe(true);
+  });
 });

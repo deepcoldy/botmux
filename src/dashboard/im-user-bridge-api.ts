@@ -624,12 +624,13 @@ export function parseReactAsUserClientBody(raw: unknown): ParseReactAsUserInputR
   if (!messageId.startsWith('om_') || !SAFE_ID_RE.test(messageId)) {
     return { ok: false, status: 400, code: 'invalid_message_id', message: 'messageId 格式非法' };
   }
+  const invalidEmojiMessage = 'emojiType 格式非法：请传入区分大小写的飞书表情编码（如 THUMBSUP、ThumbsDown、Fire、Hundred）';
   if (typeof raw.emojiType !== 'string') {
-    return { ok: false, status: 400, code: 'invalid_emoji_type', message: 'emojiType 格式非法' };
+    return { ok: false, status: 400, code: 'invalid_emoji_type', message: invalidEmojiMessage };
   }
   const emojiType = raw.emojiType.trim();
   if (!SAFE_EMOJI_TYPE_RE.test(emojiType)) {
-    return { ok: false, status: 400, code: 'invalid_emoji_type', message: 'emojiType 格式非法' };
+    return { ok: false, status: 400, code: 'invalid_emoji_type', message: invalidEmojiMessage };
   }
   const action = raw.action ?? 'add';
   if (action !== 'add' && action !== 'remove') {

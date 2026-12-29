@@ -471,16 +471,17 @@ import { globalConfigPath, readGlobalConfig, isDispatchTaskTreeCardEnabled, isWo
 import { archiveCodexForCleanup, codexCleanupArchiveEnabled } from '../services/codex-cleanup-archive.js';
 import {
   clearChatReplyMode,
-  getChatReplyModeState,
+  getChatReplyModeStateFromConfig,
   isChatReplyModeInheritArg,
   normalizeChatReplyMode,
   normalizeGroupMentionMode,
-  resolveGroupMentionMode,
+  resolveGroupMentionModeFromConfig,
   setChatMentionMode,
   setChatReplyMode,
   type ChatReplyMode,
 } from '../services/chat-reply-mode-store.js';
 import {
+  createChatGroupChatPolicyStateContext,
   getBotGroupChatPolicy,
   getChatGroupChatPolicyState,
   updateBotGroupChatPolicy,
@@ -489,6 +490,11 @@ import {
 
 import * as chatFirstSeenStore from '../services/chat-first-seen-store.js';
 import * as scheduler from './scheduler.js';
+import {
+  mutateOwnedSchedule,
+  type OwnerScheduleExecutionPosition,
+  type OwnerScheduleMutationDeps,
+} from '../dashboard/schedule-owner-mutation.js';
 import {
   createTaskWithOptionalPrecondition,
   removeTaskWithPrecondition,
@@ -755,7 +761,7 @@ import {
 import { getAskSnapshot, listPendingAsks, submitAskFromDesktop } from './ask-broker.js';
 import { isHookPermissionAsk, PERMISSION_ALLOW_ALWAYS_KEY, permissionAnswerAllowsAlways } from './ask-hook/types.js';
 import { setBotAutoApprovePermissionRequests } from '../services/permission-auto-approve-store.js';
-import { getGlobalMessageListenerConfig, getGroupMessageListenerMode, getMessageListenerConfig, hasUntrustedPrecheckField, messageListenerConfigFromUpdate, sanitizeMessageListenerUpdate, saveCustomGroupMessageListener, updateGlobalMessageListenerConfig, updateGroupMessageListenerMode, updateMessageListenerConfig, validateMessageListenerUpdate } from '../services/message-listener-store.js';
+import { getGlobalMessageListenerConfig, getGroupMessageListenerMode, getMessageListenerConfig, getMessageListenerConfigFromConfig, hasUntrustedPrecheckField, messageListenerConfigFromUpdate, sanitizeMessageListenerUpdate, saveCustomGroupMessageListener, updateGlobalMessageListenerConfig, updateGroupMessageListenerMode, updateMessageListenerConfig, validateMessageListenerUpdate } from '../services/message-listener-store.js';
 import { MESSAGE_LISTENER_CREATOR_HEADER, resolveMessageListenerCreator, retargetMessageListenerExecution,
   type MessageListenerExecution } from '../services/message-listener-identity.js';
 import { getCommandTriggerConfig, setCommandTriggerChatEnabled, updateCommandTriggerConfig } from '../services/command-trigger-store.js';
@@ -14599,35 +14605,46 @@ ipcRoute('POST', '/api/schedules/precondition/test', requireBoundBot(async (req,
   }
 }, NOT_BOUND_BODY.okFalse));
 
+function ownerScheduleMutationDeps(): OwnerScheduleMutationDeps {
+  return {
+    getTask: id => scheduler.getRuntimeTask(id, cachedLarkAppId || undefined),
+    effectiveAppId: task => (task as { larkAppId?: string } | null)?.larkAppId ?? cachedLarkAppId,
+    setEnabled: (id, enabled) => scheduler.setEnabled(id, enabled),
+    updateDelivery: (id, executionPosition, effectiveAppId) =>
+      updateTaskWithOptionalPrecondition(id, { executionPosition }, effectiveAppId),
+    toggleDelivery: (id, effectiveAppId) => toggleTaskDeliveryWithPrecondition(id, effectiveAppId),
+  };
+}
+
 ipcRoute('POST', '/api/schedules/:id/run',    (_req, res, p) => jsonRes(res, 200, scheduler.runNow(p.id)));
-ipcRoute('POST', '/api/schedules/:id/pause',  (_req, res, p) => jsonRes(res, 200, scheduler.setEnabled(p.id, false)));
-ipcRoute('POST', '/api/schedules/:id/resume', (_req, res, p) => jsonRes(res, 200, scheduler.setEnabled(p.id, true)));
+ipcRoute('POST', '/api/schedules/:id/pause',  async (_req, res, p) => {
+  const result = await mutateOwnedSchedule(p.id, 'pause', undefined, ownerScheduleMutationDeps());
+  return jsonRes(res, result.status, result.body);
+});
+ipcRoute('POST', '/api/schedules/:id/resume', async (_req, res, p) => {
+  const result = await mutateOwnedSchedule(p.id, 'resume', undefined, ownerScheduleMutationDeps());
+  return jsonRes(res, result.status, result.body);
+});
 // Backward-compatible route used by Lark cards and cached dashboard clients.
 // Modern callers send an exact target; body-less legacy callers keep the
 // historical toggle behavior, now cycling topic → top-level → fresh topic →
-// dedicated task topic.
+// dedicated task topic. Every caller shares the owner-side read-check-write.
 ipcRoute('POST', '/api/schedules/:id/delivery', async (req, res, p) => {
   let body: unknown;
   try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'invalid_json' }); }
-  const task = scheduleStore.getTask(p.id);
-  if (!task) return jsonRes(res, 200, { ok: false, error: 'not_found' });
-  const effectiveAppId = task.larkAppId ?? cachedLarkAppId;
-  if (!effectiveAppId) return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
   const requested = body && typeof body === 'object'
     ? (body as Record<string, unknown>).executionPosition
     : undefined;
-  if (requested !== undefined) {
-    if (requested !== 'top-level' && requested !== 'topic' && requested !== 'new-topic' && requested !== 'task') {
-      return jsonRes(res, 400, { ok: false, error: 'invalid_execution_position', field: 'executionPosition' });
-    }
-    const result = updateTaskWithOptionalPrecondition(
-      p.id,
-      { executionPosition: requested },
-      effectiveAppId,
-    );
-    return jsonRes(res, 200, result.ok ? { ...result, executionPosition: requested } : result);
+  if (requested !== undefined && requested !== 'top-level' && requested !== 'topic' && requested !== 'new-topic' && requested !== 'task') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_execution_position', field: 'executionPosition' });
   }
-  return jsonRes(res, 200, toggleTaskDeliveryWithPrecondition(p.id, effectiveAppId));
+  const result = await mutateOwnedSchedule(
+    p.id,
+    'delivery',
+    requested as OwnerScheduleExecutionPosition | undefined,
+    ownerScheduleMutationDeps(),
+  );
+  return jsonRes(res, result.status, result.body);
 });
 
 type DashboardScheduleWorkingDir =
@@ -15886,9 +15903,15 @@ ipcRoute('PUT', '/api/group-default-models/:chatId', requireBoundBot(async (req,
   return jsonRes(res, result.ok ? 200 : badRequest ? 400 : 500, result);
 }, NOT_BOUND_BODY.okFalse));
 
-ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
+ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
   try {
+    const compact = new URL(req.url ?? '/', 'http://127.0.0.1').searchParams.get('compact');
     const chats = await groupsStore.listChats(cachedLarkAppId);
+    // Plugin deduplication only needs the Lark-owned identity fields. Return the
+    // store projection verbatim before first-seen writes or any per-chat reads.
+    if (compact === '1' || compact === 'true') return jsonRes(res, 200, { chats });
+
+    let botConfig: BotConfig | undefined;
     let agentDefaults: { agentCliId?: string; agentModel?: string; agentReasoningEffort?: string; agentServiceTier?: string } = {};
     let groupDefaultModels: Record<string, import('./group-default-models.js').GroupDefaultModels> = {};
     let groupSerialInput: Record<string, boolean> = {};
@@ -15900,7 +15923,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
     let effectiveMessageListenerForChat: ((chatId: string) => boolean) | undefined;
     try {
       const botState = getBot(cachedLarkAppId);
-      const botConfig = botState.config;
+      botConfig = botState.config;
       agentDefaults = { agentCliId: botConfig.cliId, agentModel: botConfig.model, agentReasoningEffort: botConfig.reasoningEffort, agentServiceTier: botConfig.serviceTier };
       groupDefaultModels = botConfig.groupDefaultModels ?? {};
       groupSerialInput = botConfig.groupSerialInput ?? {};
@@ -15913,7 +15936,16 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
     } catch {
       // Fail open for the groups board when config lookup is unavailable:
       // rows still render with safe defaults instead of dropping the whole list.
+      botConfig = undefined;
     }
+    // Refresh oncall once per request instead of once (formerly twice) per chat.
+    // Array.find historically kept the first duplicate binding; preserve that
+    // behavior instead of letting Map construction silently select the last.
+    const oncallByChatId = new Map<string, ReturnType<typeof listOncallChats>[number]>();
+    for (const oncall of listOncallChats(cachedLarkAppId)) {
+      if (!oncallByChatId.has(oncall.chatId)) oncallByChatId.set(oncall.chatId, oncall);
+    }
+    const groupChatPolicyContext = createChatGroupChatPolicyStateContext(cachedLarkAppId, { botConfig });
     // Stamp a firstSeenAt timestamp for every chat (preserve existing values,
     // backfill new ones with Date.now()). Lark doesn't expose chat create_time
     // anywhere, so the dashboard sorts by this client-side proxy instead.
@@ -15924,7 +15956,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
     // matrix can show toggle state without a second round-trip.
     const enriched = chats.map(c => {
       const sgFields = sessionGroupFields(c.chatId);
-      const oncall = oncallStore.getOncallStatus(cachedLarkAppId, c.chatId);
+      const oncall = oncallByChatId.get(c.chatId);
       const hasRole = resolveRoleFile(cachedLarkAppId, c.chatId) !== null;
       const hasMessageListener = effectiveMessageListenerForChat?.(c.chatId) ?? false;
       // /introduce 记录的外部 botmux 机器人（按名字）——dashboard 团队看板用
@@ -15940,16 +15972,18 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (_req, res) => {
         ...agentDefaults,
         serialInput: groupSerialInput[c.chatId] === true,
         idleClose: groupIdleClose[c.chatId] ?? DEFAULT_GROUP_IDLE_CLOSE,
-        replyMode: getChatReplyModeState(cachedLarkAppId, c.chatId),
+        replyMode: getChatReplyModeStateFromConfig(botConfig, c.chatId),
         groupChatPolicy: getChatGroupChatPolicyState(cachedLarkAppId, c.chatId, {
+          context: groupChatPolicyContext,
           isSessionGroup: sgFields.sessionGroup === true,
+          oncall: oncall ?? null,
         }),
-        mentionMode: resolveGroupMentionMode(cachedLarkAppId, c.chatId),
+        mentionMode: resolveGroupMentionModeFromConfig(cachedLarkAppId, botConfig, c.chatId),
         ...(groupDefaultModels[c.chatId] ? { defaultModels: groupDefaultModels[c.chatId] } : {}),
         firstSeenAt: seenMap.get(c.chatId) ?? null,
         hasRole,
         hasMessageListener,
-        hasMessageListenerConfig: getMessageListenerConfig(cachedLarkAppId, c.chatId) !== null || hasMessageListener,
+        hasMessageListenerConfig: getMessageListenerConfigFromConfig(botConfig, c.chatId) !== null || hasMessageListener,
         observedBotNames,
         pinStreamingCardMasterEnabled,
         pinStreamingCardChatEnabled,
@@ -17912,6 +17946,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     streamingCardAutoTitle: cardPrefs.streamingCardAutoTitle,
     pinStreamingCard: cardPrefs.pinStreamingCard,
     silentTurnReactions: cardPrefs.silentTurnReactions,
+    silentTurnReceipt: cardPrefs.silentTurnReceipt,
     receivedReactionEmoji: cardPrefs.receivedReactionEmoji,
     doneReactionEmoji: cardPrefs.doneReactionEmoji,
     suppressResumeSuccessNotice: cardPrefs.suppressResumeSuccessNotice,
@@ -18234,7 +18269,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: unknown;
     receivedReactionEmoji?: unknown;
     doneReactionEmoji?: unknown;
-    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
+    disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; silentTurnReceipt?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
     autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; topicStartConfirm?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
@@ -18266,7 +18301,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyCardMode?: import('../services/turn-reply-card.js').ReplyCardMode;
     receivedReactionEmoji?: string | null;
     doneReactionEmoji?: string | null;
-    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
+    disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; silentTurnReceipt?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
     botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
     autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; topicStartConfirm?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
@@ -18350,6 +18385,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   if (typeof body.pinStreamingCard === 'boolean') patch.pinStreamingCard = body.pinStreamingCard;
   if (typeof body.botToBotSameDir === 'boolean') patch.botToBotSameDir = body.botToBotSameDir;
   if (typeof body.silentTurnReactions === 'boolean') patch.silentTurnReactions = body.silentTurnReactions;
+  if (typeof body.silentTurnReceipt === 'boolean') patch.silentTurnReceipt = body.silentTurnReceipt;
   for (const key of REACTION_EMOJI_KEYS) {
     if (body[key] === undefined) continue;
     const parsed = parseReactionEmoji(body[key]);

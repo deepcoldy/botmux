@@ -62,6 +62,33 @@ export function matchesPersonalPeer(peer: ImUserBridgeInboundMessage['p2pPeer'],
     && peer.isOwnerSelfChat === self && self === (owner === sender);
 }
 
+/** Single planner for initial admission and daemon revalidation. Generic bridge
+ * traffic uses the new DM plan above. Native direct-P2P deliberately keeps the
+ * original native contract: legacy replyMode=thread is plain, while the newer
+ * dmReplyMode preference belongs only to generic bridge traffic. */
+export function planPersonalReplyForAdmission(
+  config: PersonalSubstituteGlobalConfig,
+  source: PersonalReplyPosition,
+  options: { nativeP2p?: true } = {},
+): PersonalReplyPlan | undefined {
+  if (options.nativeP2p !== true) return planPersonalReply(config, source);
+  const { chatId, messageId, chatMode, rootMessageId, parentMessageId } = source;
+  const tiered = tieredForScene(config, source.chatType);
+  const topic = chatMode === 'topic' || tiered;
+  const target: FrozenSessionReplyTarget = chatMode === 'topic'
+    ? { mode: 'thread', rootMessageId: rootMessageId ?? parentMessageId ?? messageId }
+    : config.replyMode === 'thread'
+      ? { mode: 'plain', chatId }
+      : { mode: 'quote', rootMessageId: messageId };
+  return {
+    scope: topic ? 'thread' : 'chat',
+    anchor: tiered
+      ? rootMessageId ?? parentMessageId ?? messageId
+      : topic ? target.mode === 'thread' ? target.rootMessageId : messageId : chatId,
+    target,
+  };
+}
+
 export function samePersonalTarget(a: FrozenSessionReplyTarget, b: FrozenSessionReplyTarget): boolean {
   return a.mode === 'plain' ? b.mode === 'plain' && b.chatId === a.chatId
     : b.mode === a.mode && b.rootMessageId === a.rootMessageId;
