@@ -23,7 +23,28 @@ export const COMMON_HISTORY_EMOJIS = [
   'MUSCLE',
 ] as const;
 
-function reactionErrorText(status: number, body: Record<string, any>, tr: typeof t = t): string {
+const INVALID_REACTION_ERROR_CODES = new Set([
+  'invalid_emoji_type',
+  '231001',
+  'lark_231001',
+]);
+
+export function isInvalidReactionErrorBody(body: Record<string, any> | null | undefined): boolean {
+  if (!body || typeof body !== 'object') return false;
+  if (body.larkCode === 231001 || body.code === 231001) return true;
+  for (const field of [body.code, body.error]) {
+    if (typeof field === 'string' && INVALID_REACTION_ERROR_CODES.has(field.trim().toLowerCase())) {
+      return true;
+    }
+  }
+  const message = typeof body.message === 'string' ? body.message : '';
+  return /\bcode\s*[:=]\s*231001\b/i.test(message) || /\breaction\s+type\s+is\s+invalid\b/i.test(message);
+}
+
+export function reactionErrorText(status: number, body: Record<string, any>, tr: typeof t = t): string {
+  if (isInvalidReactionErrorBody(body)) {
+    return tr('bridge.reaction.invalidType');
+  }
   const detail = typeof body?.message === 'string' && body.message.trim()
     ? body.message.trim()
     : typeof body?.error === 'string' && body.error.trim()

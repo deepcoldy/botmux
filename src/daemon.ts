@@ -242,6 +242,11 @@ import { settleTurnReplyCards, sweepInterruptedReplyCards, sweepSettledReplyCard
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
 import { startOncallHandoffRecovery } from './im/lark/oncall-group.js';
+import {
+  startCardFooterExtensionPoller,
+  withCardFooterExtensionStartupGate,
+  type CardFooterExtensionPoller,
+} from './services/card-footer-extension.js';
 import { startOncallImprovement } from './services/oncall-improvement/runtime.js';
 import { startOwnerGroupFollow } from './services/owner-group-follow-runtime.js';
 import { startMaintenance, stopMaintenance, globalInstallUpdateLockTarget } from './core/maintenance.js';
@@ -42901,6 +42906,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     : undefined;
   let durableReplicaPoolRuntime: DurableReplicaPoolRuntime | undefined;
   let daemonShuttingDown = false;
+  // Stable holder: durable config watchers and shutdown/exit hooks share the same poller.
+  let cardFooterExtensionPoller: CardFooterExtensionPoller | undefined;
   const syncPrimaryInboxClaims = (): void | Promise<void> => {
     const shouldPause = daemonShuttingDown || Boolean(durableReplicaPoolRuntime?.shouldPauseClaims());
     return setDurablePrimaryInboxClaimsPaused(durablePrimaryRuntimes, shouldPause);
@@ -43111,6 +43118,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     }
   }
   registerBot(cfg);
+  // 在会话恢复、清卡和事件入口之前就开始首轮预热；恢复放行前由 startup gate
+  // 做有界等待。后续 bots 热重载通过同一 holder kick，未配置时不挂定时器。
+  cardFooterExtensionPoller = startCardFooterExtensionPoller(() =>
+    getAllBots().map(bot => ({
+      ctx: { larkAppId: bot.config.larkAppId, cliId: bot.config.cliId, botName: bot.config.name },
+      extension: bot.config.cardFooterExtension,
+    })),
+  );
+  // 预热早于 daemon 原 exit 总清理；启动中途失败也必须同步取消 detached 命令。
+  process.once('exit', () => cardFooterExtensionPoller?.stop());
   selfDaemonLarkAppId = cfg.larkAppId;
   // Recover committed reports and card projections independently of the driving CLI.
   let projectingSharedRuns = false;
@@ -43243,6 +43260,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   appliedFileSha256 = createHash('sha256').update(raw).digest('hex');
                 }));
               const changed = hotReloadBotConfigSnapshot(cfg.larkAppId, latest);
+              void cardFooterExtensionPoller?.handleConfigReload(changed.changedKeys);
               if (changed.changedKeys.includes('steward') || changed.changedKeys.includes('cliId') || changed.changedKeys.includes('cliConfigDir')) {
                 syncStewardBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
               }
@@ -47104,8 +47122,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   if (!cfg.apiOnly) normalizeDocNativeSubscriptionsBeforeSessionRestore(cfg.larkAppId);
   warnPluginCommandsShadowedByPassthrough(cfg.larkAppId);
 
-  // Restore active sessions from previous run
-  const startupXpiQuarantineNotices = await restoreSessionsAndScheduleStartupRecovery({
+  // Restore active sessions only after the bounded initial footer-extension gate.
+  // Every later sweep/dispatcher/recovery release is downstream of this same await.
+  const startupXpiQuarantineNotices = await withCardFooterExtensionStartupGate(
+    cardFooterExtensionPoller,
+    () => restoreSessionsAndScheduleStartupRecovery({
     larkAppId: cfg.larkAppId,
     restoreSessions: () => restoreActiveSessions(activeSessions, idempotencyQuarantinedSessionIds, {
       prepareTurn: (ds, turnId) => prepareTurnCliIdentity(ds, turnId),
@@ -47122,7 +47143,13 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     },
     driveRestoredXpiGroup: groupId => { void driveNextXpiSharedCwdTurn(groupId); },
     driveRestoredPrincipalLane: ds => { driveNextPrincipalLaneTurn(ds); },
-  });
+    }),
+    {
+      onTimeout: () => logger.warn(
+        `[card-footer:${cfg.larkAppId}] initial extension refresh exceeded the startup gate; continuing with cache-only reads`,
+      ),
+    },
+  );
   // Completion Proposal may resume an accepted pending decision immediately.
   // Schedule it only after restore populated activeSessions; doing this before
   // the awaited startup I/O deterministically marks every pending record failed.
@@ -49688,6 +49715,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     ownerGroupFollower?.stop();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();
+    cardFooterExtensionPoller?.stop();
     for (const session of vcMeetingSessions.values()) cleanupVcMeetingDaemonSession(session, 'daemon-shutdown');
     vcMeetingSessions.clear();
     for (const closing of vcMeetingClosingConsumerSessions.values()) {
@@ -50025,6 +50053,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     stopPluginObservationDispatcher();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();
+    cardFooterExtensionPoller?.stop();
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);
     setDurableBridgeFinalOutputHandler(undefined);
     setDurableSessionSendHandler(null);
