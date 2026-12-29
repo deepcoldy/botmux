@@ -436,6 +436,38 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     }
   });
 
+  it('suppresses an in-flight receipt when the opt-out flips off before the write boundary', async () => {
+    // The entry gate only decides once; the config can change while the receipt
+    // routes through async delivery. beforeWrite must re-read live config.
+    delete getBot(APP).config.silentTurnReceipt;
+    let sent = 0;
+    sessionReplyMock.mockImplementation(async (...args: any[]) => {
+      const opts = args[5] as { beforeWrite?: () => void } | undefined;
+      getBot(APP).config.silentTurnReceipt = false; // flip after routing started
+      opts?.beforeWrite?.(); // must throw receiptSuppressedBeforeWrite
+      sent += 1; // reached only if the write boundary accepted the send
+      return 'om_sent';
+    });
+    try {
+      const { ds, turnId } = await startFirstTurn(
+        newTopicEvent('om_first_turn_live_off', { mentionBot: true }),
+        newTopicCtx('om_first_turn_live_off'),
+      );
+
+      silentTerminal(ds, turnId, 1);
+      await vi.waitFor(() => expect(ds.silentIdleTurnId).toBe(turnId));
+      await vi.waitFor(() => expect(sessionReplyMock).toHaveBeenCalled());
+      // Let the rejected write-boundary promise settle through its catch.
+      await new Promise(r => setTimeout(r, 20));
+
+      expect(sent).toBe(0);
+    } finally {
+      delete getBot(APP).config.silentTurnReceipt;
+      sessionReplyMock.mockReset();
+      sessionReplyMock.mockResolvedValue('om_receipt');
+    }
+  });
+
   it('keys the receipt on the forked turn id when it differs from the inbound message id', async () => {
     // Session-group birth re-enters with the in-group intro as the reply anchor:
     // the first turn runs as that id while messageId stays the original message.
