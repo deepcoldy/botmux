@@ -979,7 +979,7 @@ import { readPlatformOwnerSessionMessages, readPlatformOwnerSessions } from '../
 import { scanCredentialBearingMcpServers, credentialBearingMcpAdvisory } from '../services/credential-bearing-mcp.js';
 import { clampSessionTagName, defaultSessionTagName } from '../services/feed-group-tagger.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
-import { getIdentity, resolveVerifiedUserIdentity } from '../im/lark/identity-cache.js';
+import { getIdentity, resolveVerifiedUserIdentity, searchIdentityCache } from '../im/lark/identity-cache.js';
 import { isValidLarkScopeSyntax } from '../utils/lark-scope-catalog.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
 import { missingManagedToolsAdvisory, clearSessionIdentity, recallProvenIdentityContent, recallProvenIdentitySnapshot, refreshSessionIdentity, renderIdentityEnv, sessionIdentityMaterialPresent } from './cli-identity.js';
@@ -18635,7 +18635,7 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
   const { targets, resolution, invalidAppId } = await substituteModeStore.resolveSubstituteTargets(
     cachedLarkAppId,
     rec.targets,
-    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict },
+    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict, searchByKeyword: searchIdentityCache },
   );
   if (invalidAppId) return jsonRes(res, 400, { ok: false, error: 'invalid_app_id', resolution });
   const chats = Array.isArray(rec.chats)
@@ -18696,7 +18696,7 @@ ipcRoute('POST', '/api/bot-substitute-targets/resolve', requireBoundBot(async (r
   const { resolution } = await substituteModeStore.resolveSubstituteTargets(
     cachedLarkAppId,
     [target],
-    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict },
+    { resolveRaw: resolveAllowedUsersWithMap, getProfile: getUserProfileStrict, searchByKeyword: searchIdentityCache },
   );
   jsonRes(res, 200, { ok: true, resolution: resolution[0] ?? null });
 }));

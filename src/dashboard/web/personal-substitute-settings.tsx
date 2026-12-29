@@ -38,6 +38,7 @@ import type { LarkCapabilitiesProbe } from '../../platform/lark-capabilities-cli
 import { botDefaultsHref } from './bot-defaults.js';
 import { mergeVerifiedPersonalSubstituteOwnerUnionId } from '../personal-substitute-owner-identity.js';
 import { applyGuestToolPolicyToPersonalSubstitute, type GuestToolPolicy } from '../../core/guest-tool-policy.js';
+import { PersonalSubstituteSenderIdentities } from './personal-substitute-sender-identities.js';
 
 const GUEST_POLICY_TEXT_KEYS: Record<GuestToolPolicy, string> = {
   off: 'settings.personalSubstituteGuestPolicyOff',
@@ -231,6 +232,8 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
     ...(validPersonalSubstituteHours(source.activeHours) ? { activeHours: source.activeHours } : {}),
     enableDm: source.enableDm !== false,
     chatScope: source.chatScope === 'allowlist' || source.chatScope === 'blocklist' ? source.chatScope : 'all',
+    // Direct/legacy documents without the field retain inherited scope. The
+    // server supplies all_internal_human only for a genuinely fresh deployment.
     dmScope: isPersonalSubstituteDmScope(source.dmScope) ? source.dmScope : 'inherit',
     chats: stringList(source.chats),
     alwaysOnChats: stringList(source.alwaysOnChats),
@@ -556,6 +559,9 @@ export function PersonalSubstituteSettingsEditor(props: {
   const [migration, setMigration] = useState<MigrationStatus>(null);
   const [migrationPolicyEdited, setMigrationPolicyEdited] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  // Reset/authoritative reload remounts both picker trees, invalidating every
+  // in-flight lookup through their unmount cleanup instead of reviving a draft.
+  const [senderEditorEpoch, setSenderEditorEpoch] = useState(0);
   const advancedTitleId = useId();
   const advancedDescriptionId = useId();
   const advancedDialogId = useId();
@@ -858,6 +864,7 @@ export function PersonalSubstituteSettingsEditor(props: {
       return;
     }
     setBase(props.value);
+    setSenderEditorEpoch(epoch => epoch + 1);
     ownerRefreshEpoch.current += 1;
     setDraft(props.value);
     setTargetRows(rowsFromValue(props.value));
@@ -935,9 +942,6 @@ export function PersonalSubstituteSettingsEditor(props: {
     : { kind: 'idle', requiredScopes: [], grantedScopes: [], missingScopes: [] };
   const nativeP2pEmojiInvalid = draft.nativeP2pReactionReceipts
     && !/^[A-Za-z0-9_]{1,128}$/u.test(draft.nativeP2pReactionEmoji.trim());
-  const ownerCommandsInvalid = candidate.ownerCommandPrefixes?.some(prefix => !/^[!！]{1,2}$/u.test(prefix))
-    || (draft.transport === 'platform' && candidate.ownerCommandEnabled
-      && (!candidate.ownerCommandChats?.length || !candidate.ownerCommandPrefixes?.length));
   const hours = draft.activeHours ?? { enabled: false, start: '21:00', end: '10:00' };
   const ranges = [{ start: hours.start, end: hours.end }, ...(hours.additional ?? [])];
   const setRanges = ([first, ...additional]: typeof ranges) => {
@@ -951,7 +955,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     || (!configuredGuestPolicyMode && candidate.enableDm && candidate.dmScope === 'all_internal_human');
   const effectiveGuestPolicy: GuestToolPolicy = configuredGuestPolicyMode
     ?? (candidateTiered ? 'tiered' : candidate.readOnlyTools !== false ? 'readonly' : 'off');
-  const validation = !validProgressReminderSec(draft.progressReminderSec) ? 'reminder' : missingSelfChat(candidate) ? 'missingSelfChat' : invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
+  const validation = !validProgressReminderSec(draft.progressReminderSec) ? 'reminder' : missingSelfChat(candidate) ? 'missingSelfChat' : invalidHours ? 'hours' : !presenceValid
     ? 'presence'
     : !openIdsValid
       ? 'openIds'
@@ -1041,7 +1045,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   ].join(' · ');
 
   const listField = (
-    field: 'chats' | 'alwaysOnChats' | 'ownerCommandChats' | 'ownerCommandPrefixes' | 'excludedChats' | 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes' | 'keywords' | 'trustedSenderOpenIds' | 'ignoredSenderOpenIds',
+    field: 'chats' | 'alwaysOnChats' | 'excludedChats' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes' | 'keywords',
     label: string,
     help: string,
     placeholder?: string,
@@ -1049,7 +1053,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     <label className="personal-substitute-field">
       <FieldTitle help={help}>{label}</FieldTitle>
       <textarea
-        rows={field === 'ownerCommandPrefixes' ? 4 : field === 'ownerCommandChats' ? 2 : 3}
+        rows={3}
         data-testid={`personal-substitute-${field}`}
         data-input={`personalSubstitute.${field}`}
         aria-label={label}
@@ -1396,19 +1400,19 @@ export function PersonalSubstituteSettingsEditor(props: {
       aria-busy={props.saving || migration?.kind === 'pending'}
     >
       <p className="settings-help">{tr('settings.personalSubstituteIntro')}</p>
-      <ToggleRow
-        title={tr('settings.personalSubstituteEnabled')}
-        help={tr('settings.personalSubstituteEnabledHelp')}
-        checked={draft.enabled}
-        disabled={controlsDisabled}
-        dataAction="toggle-personal-substitute"
-        onChange={enabled => patch({ enabled })}
-      />
 
-      <div className="personal-substitute-policy-grid">
+      <div className="personal-substitute-policy-grid" data-testid="personal-substitute-main-grid">
         <fieldset className="personal-substitute-group personal-substitute-group-target" data-group="target">
           <legend>{tr('settings.personalSubstituteTargetGroup')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteTargetGroupHelp')}</p>
+          <ToggleRow
+            title={tr('settings.personalSubstituteEnabled')}
+            help={tr('settings.personalSubstituteEnabledHelp')}
+            checked={draft.enabled}
+            disabled={controlsDisabled}
+            dataAction="toggle-personal-substitute"
+            onChange={enabled => patch({ enabled })}
+          />
           <div className="settings-field-row">
             <FieldTitle help={tr('settings.personalSubstituteTargetHelp')}>{tr('settings.personalSubstituteTarget')}</FieldTitle>
             <select
@@ -1789,6 +1793,11 @@ export function PersonalSubstituteSettingsEditor(props: {
               ? { enableDm: true }
               : { enableDm: false, nativeP2pEnabled: false })}
           />
+          {!dmInboundAvailable && draft.enableDm ? (
+            <p className="hint-warn-inline" data-testid="personal-substitute-dm-inbound-warning">
+              {tr('settings.personalSubstituteDmInboundRequired')}
+            </p>
+          ) : null}
           {draft.transport === 'plugin' ? (
             <ToggleRow
               title={tr('settings.personalSubstituteNativeP2p')}
@@ -1928,8 +1937,6 @@ export function PersonalSubstituteSettingsEditor(props: {
             ))}
             <button type="button" className="secondary" disabled={controlsDisabled} data-testid="personal-hours-add"
               onClick={() => setRanges([...ranges, { start: '', end: '' }])}>{tr('settings.personalHoursAdd')}</button>
-            {draft.enableGroup && listField('alwaysOnChats', tr('settings.personalAlwaysOnChats'),
-              tr('settings.personalAlwaysOnChatsHelp'), 'oc_xxx\noc_yyy')}
             <p className="settings-help">{tr('settings.personalHoursHelp')}</p>
             {invalidHours && <p role="alert" className="hint-warn-inline">{tr('settings.personalHoursInvalid')}</p>}
           </>}
@@ -1946,21 +1953,6 @@ export function PersonalSubstituteSettingsEditor(props: {
                 <option value="post">{tr('settings.personalSubstituteFormatPost')}</option>
               </select>
             </label>
-            <label className="personal-substitute-field">
-              <FieldTitle help={tr('settings.personalProgressReminderHelp')}>{tr('settings.personalProgressReminder')}</FieldTitle>
-              <input type="number" min={0} max={MAX_PROGRESS_REMINDER_SEC} step={1}
-                data-testid="personal-substitute-progress-reminder" disabled={controlsDisabled}
-                value={Number.isFinite(draft.progressReminderSec) ? draft.progressReminderSec : ''}
-                onChange={event => patch({ progressReminderSec: event.currentTarget.valueAsNumber })} />
-              {validation === 'reminder' && <span role="alert">{tr('settings.personalProgressReminderInvalid')}</span>}
-            </label>
-            <ToggleRow title={tr('settings.ownerCommands')} help={tr('settings.ownerCommandsHelp')}
-              checked={draft.ownerCommandEnabled} disabled={controlsDisabled} dataAction="personal-substitute-owner-commands"
-              onChange={ownerCommandEnabled => patch({ ownerCommandEnabled })} />
-            {draft.ownerCommandEnabled && <>
-              {listField('ownerCommandChats', tr('settings.ownerChats'), tr('settings.ownerChatsHelp'), 'oc_…')}
-              {listField('ownerCommandPrefixes', tr('settings.ownerPrefixes'), tr('settings.ownerPrefixesHelp'))}
-            </>}
           </>}
           <label className="personal-substitute-field">
             <FieldTitle help={tr('settings.personalSubstituteSignatureHelp')}>{tr('settings.personalSubstituteSignature')}</FieldTitle>
@@ -1970,11 +1962,10 @@ export function PersonalSubstituteSettingsEditor(props: {
             }} />
           </label>
         </fieldset>
-      </div>
 
-      <div className="personal-substitute-advanced-launcher">
+      <fieldset className="personal-substitute-group personal-substitute-advanced-launcher" data-group="advanced">
+        <legend>{tr('settings.personalSubstituteAdvancedSummaryTitle')}</legend>
         <div>
-          <strong>{tr('settings.personalSubstituteAdvancedSummaryTitle')}</strong>
           <p className="settings-help" data-testid="personal-substitute-advanced-summary">{advancedSummary}</p>
         </div>
         <button
@@ -1990,6 +1981,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         >
           {tr('settings.personalSubstituteAdvancedOpen')}
         </button>
+      </fieldset>
       </div>
 
       <ModalDialog
@@ -2033,8 +2025,6 @@ export function PersonalSubstituteSettingsEditor(props: {
           <legend>{tr('settings.personalSubstituteScopesGroup')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteScopesGroupHelp')}</p>
           <div className="personal-substitute-toggle-grid">
-            <ToggleRow title={tr('settings.personalSubstituteTopicGroups')} checked={draft.topicGroups} disabled={controlsDisabled} dataAction="personal-substitute-topic-groups" onChange={topicGroups => patch({ topicGroups })} />
-            <ToggleRow title={tr('settings.personalSubstituteTopicActive')} checked={draft.topicActiveSessionTrigger} disabled={controlsDisabled || !draft.topicGroups} dataAction="personal-substitute-topic-active" onChange={topicActiveSessionTrigger => patch({ topicActiveSessionTrigger })} />
             <ToggleRow title={tr('settings.personalSubstituteDisableControlCard')} checked={draft.disableControlCard} disabled={controlsDisabled} dataAction="personal-substitute-disable-control-card" onChange={disableControlCard => patch({ disableControlCard })} />
           </div>
           <div className="personal-substitute-two-column">
@@ -2049,27 +2039,30 @@ export function PersonalSubstituteSettingsEditor(props: {
                 <option value="blocklist">{tr('settings.personalSubstituteChatScopeBlocklist')}</option>
               </select>
             </div>
-            <div className="settings-field-row">
-              <FieldTitle>{tr('settings.personalSubstituteDmScope')}</FieldTitle>
-              <select aria-label={tr('settings.personalSubstituteDmScope')} data-testid="personal-substitute-dm-scope"
-                value={draft.dmScope} disabled={controlsDisabled} onChange={event => {
-                  const value = event.currentTarget.value;
-                  if (isPersonalSubstituteDmScope(value)) patch({ dmScope: value });
-                }}>
-                <option value="inherit">{tr('settings.personalSubstituteDmInherit')}</option>
-                <option value="all_internal_human">{tr('settings.personalSubstituteDmInternal')}</option>
-                <option value="owner_self_only">{tr('settings.personalSubstituteDmSelf')}</option>
-                <option value="allowlist">{tr('settings.personalSubstituteDmAllowlist')}</option>
-              </select>
-              <p className="settings-help">{tr(draft.dmScope === 'all_internal_human' ? 'settings.personalSubstituteDmInternalHelp'
-                : draft.dmScope === 'inherit' && draft.chatScope === 'all' ? 'settings.personalSubstituteDmInheritHelp'
-                  : 'settings.personalSubstituteDmScopeHelp')}</p>
-              {!dmInboundAvailable && (
-                <p className="hint-warn-inline" data-testid="personal-substitute-dm-inbound-warning">
-                  {tr('settings.personalSubstituteDmInboundRequired')}
+            {draft.dmScope !== 'all_internal_human' ? (
+              <div className="settings-field-row personal-substitute-legacy-scope" data-testid="personal-substitute-dm-legacy-scope">
+                <FieldTitle>{tr('settings.personalSubstituteDmScope')}</FieldTitle>
+                <p role="status">
+                  {tr('settings.personalSubstituteDmLegacyActive', {
+                    mode: tr(draft.dmScope === 'inherit'
+                      ? 'settings.personalSubstituteDmInherit'
+                      : draft.dmScope === 'owner_self_only'
+                        ? 'settings.personalSubstituteDmSelf'
+                        : 'settings.personalSubstituteDmAllowlist'),
+                  })}
                 </p>
-              )}
-            </div>
+                <p className="settings-help">{tr('settings.personalSubstituteDmLegacyHelp')}</p>
+                <button
+                  type="button"
+                  className="secondary"
+                  data-testid="personal-substitute-dm-reset-default"
+                  disabled={controlsDisabled}
+                  onClick={() => patch({ dmScope: 'all_internal_human' })}
+                >
+                  {tr('settings.personalSubstituteDmResetDefault')}
+                </button>
+              </div>
+            ) : null}
             <div className="settings-field-row">
               <FieldTitle>{tr('settings.personalSubstituteReplyMode')}</FieldTitle>
               <select aria-label={tr('settings.personalSubstituteReplyMode')} data-testid="personal-substitute-reply-mode" value={draft.replyMode} disabled={controlsDisabled} onChange={event => {
@@ -2097,7 +2090,24 @@ export function PersonalSubstituteSettingsEditor(props: {
             </div>
             {listField('chats', tr('settings.personalSubstituteChats'), tr('settings.personalSubstituteChatsHelp'), 'oc_xxx\noc_yyy')}
             {listField('excludedChats', tr('settings.personalSubstituteExcludedChats'), tr('settings.personalSubstituteExcludedChatsHelp'), 'oc_xxx\noc_yyy')}
+            {listField('alwaysOnChats', tr('settings.personalAlwaysOnChats'), tr('settings.personalAlwaysOnChatsHelp'), 'oc_xxx\noc_yyy')}
           </div>
+
+          {draft.ownerCommandEnabled ? (
+            <div className="personal-substitute-legacy-owner-commands" data-testid="personal-substitute-owner-commands-legacy" role="note">
+              <strong>{tr('settings.personalSubstituteOwnerCommandsLegacyTitle')}</strong>
+              <p className="settings-help">{tr('settings.personalSubstituteOwnerCommandsLegacyHelp')}</p>
+              <button
+                type="button"
+                className="secondary"
+                data-testid="personal-substitute-owner-commands-disable"
+                disabled={controlsDisabled}
+                onClick={() => patch({ ownerCommandEnabled: false })}
+              >
+                {tr('settings.personalSubstituteOwnerCommandsDisable')}
+              </button>
+            </div>
+          ) : null}
 
           <div className="personal-substitute-targets">
             <FieldTitle help={tr('settings.personalSubstituteTargetsHelp')}>{tr('settings.personalSubstituteTargets')}</FieldTitle>
@@ -2218,8 +2228,26 @@ export function PersonalSubstituteSettingsEditor(props: {
           </div>
 
           <div className="personal-substitute-two-column">
-            {listField('trustedSenderOpenIds', tr('settings.personalSubstituteTrustedSenders'), tr('settings.personalSubstituteTrustedSendersHelp'), 'ou_xxx')}
-            {listField('ignoredSenderOpenIds', tr('settings.personalSubstituteIgnoredSenders'), tr('settings.personalSubstituteIgnoredSendersHelp'), 'ou_xxx')}
+            <PersonalSubstituteSenderIdentities
+              key={`trusted-${senderEditorEpoch}`}
+              field="trustedSenderOpenIds"
+              targetBotAppId={draft.targetBotAppId}
+              values={draft.trustedSenderOpenIds}
+              disabled={controlsDisabled}
+              label={tr('settings.personalSubstituteTrustedSenders')}
+              help={tr('settings.personalSubstituteTrustedSendersHelp')}
+              onChange={trustedSenderOpenIds => patch({ trustedSenderOpenIds })}
+            />
+            <PersonalSubstituteSenderIdentities
+              key={`ignored-${senderEditorEpoch}`}
+              field="ignoredSenderOpenIds"
+              targetBotAppId={draft.targetBotAppId}
+              values={draft.ignoredSenderOpenIds}
+              disabled={controlsDisabled}
+              label={tr('settings.personalSubstituteIgnoredSenders')}
+              help={tr('settings.personalSubstituteIgnoredSendersHelp')}
+              onChange={ignoredSenderOpenIds => patch({ ignoredSenderOpenIds })}
+            />
           </div>
           <ToggleRow title={tr('settings.personalSubstituteIgnoreMutual')} help={tr('settings.personalSubstituteIgnoreMutualHelp')} checked={draft.ignoreMentionsBetweenTargets} disabled={controlsDisabled} dataAction="personal-substitute-ignore-mutual" onChange={ignoreMentionsBetweenTargets => patch({ ignoreMentionsBetweenTargets })} />
         </fieldset>
@@ -2228,6 +2256,14 @@ export function PersonalSubstituteSettingsEditor(props: {
           <legend>{tr('settings.personalSubstituteTriggersGroup')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteTriggersGroupHelp')}</p>
           {listField('keywords', tr('settings.personalSubstituteKeywords'), tr('settings.personalSubstituteKeywordsHelp'))}
+          <label className="personal-substitute-field">
+            <FieldTitle help={tr('settings.personalProgressReminderHelp')}>{tr('settings.personalProgressReminder')}</FieldTitle>
+            <input type="number" min={0} max={MAX_PROGRESS_REMINDER_SEC} step={1}
+              data-testid="personal-substitute-progress-reminder" disabled={controlsDisabled}
+              value={Number.isFinite(draft.progressReminderSec) ? draft.progressReminderSec : ''}
+              onChange={event => patch({ progressReminderSec: event.currentTarget.valueAsNumber })} />
+            {validation === 'reminder' && <span role="alert">{tr('settings.personalProgressReminderInvalid')}</span>}
+          </label>
         </fieldset>
 
         <fieldset className="personal-substitute-group" data-group="duty">
@@ -2318,7 +2354,6 @@ export function PersonalSubstituteSettingsEditor(props: {
         {validation === 'presence' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePresenceInvalid', { max: PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES })}</p> : null}
         {validation === 'openIds' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOpenIdsInvalid')}</p> : null}
         {conflict && <p role="alert" className="hint-warn-inline">{tr('settings.ownerDraftConflict')}</p>}
-        {ownerCommandsInvalid && <p className="hint-warn-inline">{tr('settings.ownerCommandsInvalid')}</p>}
         {validation === 'ownerRefresh' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOwnerRefreshSaveBlocked')}</p> : null}
         {validation === 'target' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetRequired')}</p> : null}
         {validation === 'resolving' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteTargetResolving')}</p> : null}
@@ -2343,6 +2378,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         </span>
         {dirty ? (
           <button type="button" className="secondary" data-action="reset-personal-substitute" disabled={controlsDisabled} onClick={() => {
+            setSenderEditorEpoch(epoch => epoch + 1);
             ownerRefreshEpoch.current += 1;
             setBase(props.value);
             setDraft(props.value);
