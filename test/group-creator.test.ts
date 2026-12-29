@@ -80,7 +80,7 @@ import { join } from 'node:path';
 import { createGroupWithBots, transferGroupOwner } from '../src/services/group-creator.js';
 import { invalidateGlobalConfigCache, setGroupOwnerNoticeEnabled } from '../src/global-config.js';
 import { isStewardSilentJoin } from '../src/services/steward-auto-join.js';
-import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
+import { adminListFingerprint, adminOwnerConfigFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
 import { config } from '../src/config.js';
 
 const CREATOR = 'cli_creator_app';
@@ -1125,7 +1125,8 @@ describe('createGroupWithBots', () => {
         stewardBot({ enabled: true, chatId: 'oc_steward_home' }),
       ]);
       writeBotAdminUnions(config.session.dataDir, STEWARD, {
-        fingerprint: adminListFingerprint(STEWARD_ADMINS), admins: ['on_alice'], exact: true, owner: 'on_alice', updatedAt: 1,
+        fingerprint: adminListFingerprint(STEWARD_ADMINS), admins: ['on_alice'], exact: true,
+        owner: 'on_alice', ownerOpenId: 'ou_alice', ownerConfigFingerprint: adminOwnerConfigFingerprint(), updatedAt: 1,
       });
       mockResolveUnionIdStrict.mockReset().mockImplementation(async (_app: string, openId: string) =>
         (openId === USER_OPEN_ID ? { status: 'resolved', unionId: 'on_alice' } : { status: 'unavailable' }));

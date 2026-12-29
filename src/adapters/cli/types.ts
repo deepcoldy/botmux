@@ -101,6 +101,10 @@ export type SubmitRecheckResult = boolean | {
    *  queue. Weak evidence, only good for postponing the verdict: it neither
    *  confirms this submit nor says anything about resending it. */
   maybeQueued?: boolean;
+  /** Epoch ms when this write's potentially-owned item was observed leaving
+   *  the CLI queue with `queue-operation dequeue`. Unlike maybeQueued, this
+   *  distinguishes post-dequeue grace from an input still waiting in the queue. */
+  queueDequeueAtMs?: number;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */

@@ -4830,6 +4830,17 @@ describe('PUT /api/bot-grant-prefs — grantRequestToOwnerDm (申请卡转投 ow
       expect(await off.json()).toMatchObject({ ok: true, grantRequestToOwnerDm: false });
       expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].grantRequestToOwnerDm).toBeUndefined();
 
+      expect(initial.p2pDeniedReply).toBeNull();
+      for (const [sent, stored] of [['请到群里找我', '请到群里找我'], [null, null]] as const) {
+        const saved = await fetch(`${base}/api/bot-grant-prefs`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ p2pDeniedReply: sent }),
+        });
+        expect(await saved.json()).toMatchObject({ ok: true, p2pDeniedReply: stored });
+        expect((await (await fetch(`${base}/api/bot-default-oncall`)).json()).p2pDeniedReply).toBe(stored);
+      }
+
       const bogus = await fetch(`${base}/api/bot-grant-prefs`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
@@ -13579,6 +13590,27 @@ describe('GET/PUT /api/bot-description', () => {
 });
 
 describe('GET /api/groups (Phase B)', () => {
+  const defaultGroupChatPolicy = (chatId: string) => ({
+    chatId,
+    override: null,
+    botDefault: null,
+    resolved: {
+      humans: { effective: 'restricted', source: 'default', override: null, botDefault: 'restricted' },
+      bots: { effective: 'restricted', source: 'default', override: null, botDefault: 'restricted' },
+      botRounds: {
+        effective: { mode: 'unlimited', maxRounds: 10 },
+        source: 'default',
+        override: null,
+        botDefault: { mode: 'unlimited', maxRounds: 10 },
+      },
+      hasAnyOverride: false,
+    },
+    isSessionGroup: false,
+    legacyWholeChatGranted: false,
+    isOncallChat: false,
+    botLoopBreaker: { enabled: true, limit: 100 },
+  });
+
   it('returns 503 when larkAppId not set', async () => {
     setLarkAppId('');
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
@@ -13614,6 +13646,7 @@ describe('GET /api/groups (Phase B)', () => {
       serialInput: false,
       idleClose: { enabled: false, duration: 1, unit: 'days' },
       replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+      groupChatPolicy: defaultGroupChatPolicy('oc_1'),
       mentionMode: 'always',
       firstSeenAt: null,
       hasRole: false,
@@ -13659,6 +13692,7 @@ describe('GET /api/groups (Phase B)', () => {
         serialInput: false,
         idleClose: { enabled: false, duration: 1, unit: 'days' },
         replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+        groupChatPolicy: defaultGroupChatPolicy('oc_master_off'),
         mentionMode: 'always',
         firstSeenAt: null,
         hasRole: false,
@@ -13710,6 +13744,7 @@ describe('GET /api/groups (Phase B)', () => {
         serialInput: false,
         idleClose: { enabled: false, duration: 1, unit: 'days' },
         replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+        groupChatPolicy: defaultGroupChatPolicy('oc_master_off_chat_off'),
         mentionMode: 'always',
         firstSeenAt: null,
         hasRole: false,
@@ -13751,6 +13786,7 @@ describe('GET /api/groups (Phase B)', () => {
         serialInput: false,
         idleClose: { enabled: false, duration: 1, unit: 'days' },
         replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+        groupChatPolicy: defaultGroupChatPolicy('oc_config_missing'),
         mentionMode: 'always',
         firstSeenAt: null,
         hasRole: false,
@@ -13805,6 +13841,7 @@ describe('GET /api/groups (Phase B)', () => {
           serialInput: false,
           idleClose: { enabled: false, duration: 1, unit: 'days' },
           replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+          groupChatPolicy: defaultGroupChatPolicy('oc_master_off'),
           mentionMode: 'always',
           firstSeenAt: null,
           hasRole: false,
@@ -13826,6 +13863,7 @@ describe('GET /api/groups (Phase B)', () => {
           serialInput: false,
           idleClose: { enabled: false, duration: 1, unit: 'days' },
           replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+          groupChatPolicy: defaultGroupChatPolicy('oc_master_on_chat_off'),
           mentionMode: 'always',
           firstSeenAt: null,
           hasRole: false,
@@ -13847,6 +13885,7 @@ describe('GET /api/groups (Phase B)', () => {
           serialInput: false,
           idleClose: { enabled: false, duration: 1, unit: 'days' },
           replyMode: { override: null, default: 'chat-topic', effective: 'chat-topic', inherited: true },
+          groupChatPolicy: defaultGroupChatPolicy('oc_master_on_chat_on'),
           mentionMode: 'always',
           firstSeenAt: null,
           hasRole: false,

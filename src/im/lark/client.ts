@@ -2640,18 +2640,25 @@ export async function updateMessage(
   }, maxRateLimitRetries !== undefined ? { maxRateLimitRetries } : undefined);
 }
 
+/** What every card going out as a click's result passes through, whichever way it travels. */
+export function prepareClickedCard(larkAppId: string, card: Record<string, unknown>): Record<string, unknown> {
+  let cardJson = JSON.stringify(card);
+  cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
+  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
+  return JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
+}
+
 export async function updateInteractiveCardByToken(
   larkAppId: string,
   token: string,
   card: Record<string, unknown>,
+  options?: { singleAttempt?: boolean },
 ): Promise<void> {
   assertLarkTransport(larkAppId, 'updateInteractiveCardByToken');
-  let cardJson = JSON.stringify(card);
-  cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
-  cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
-  const stampedCard = JSON.parse(stampBotmuxCallbackMarkers(cardJson)) as Record<string, unknown>;
-  // A callback token permits at most two delayed updates: one initial request
-  // plus one retry. The generic gate default (three retries) can exhaust it.
+  const stampedCard = prepareClickedCard(larkAppId, card);
+  // A callback token permits at most two delayed updates. The generic gate
+  // default (three retries) can exhaust it; the post-lock caller marks its last
+  // permitted request singleAttempt so nested retries cannot add a third use.
   return executeWithLarkGate(larkAppId, 'updateInteractiveCardByToken', async () => {
     const c = getBotClient(larkAppId);
     const res: any = await c.request({
@@ -2660,7 +2667,7 @@ export async function updateInteractiveCardByToken(
       data: { token, card: stampedCard },
     });
     if (res.code !== 0) throw larkApiError('update interactive card by token', res);
-  }, { retryMaxAttempts: 1 });
+  }, { retryMaxAttempts: options?.singleAttempt ? 0 : 1 });
 }
 
 export interface CardStreamingSettings {

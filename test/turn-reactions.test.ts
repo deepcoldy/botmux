@@ -49,6 +49,8 @@ vi.mock('../src/core/turn-cli-identity.js', async () => {
   return { ...actual, publishTurnCliIdentity: mocks.publishTurnCliIdentity };
 });
 
+import { personalSubstituteReactions } from '../src/core/personal-substitute-reactions.js';
+import * as bridgeGateway from '../src/core/plugins/im-user-bridge/gateway.js';
 import { getBot, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { beginReplyTargetTurn } from '../src/core/reply-target.js';
@@ -282,6 +284,18 @@ describe('two-phase turn reactions', () => {
     expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_a', 'GoGoGo');
     expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_b', 'GoGoGo');
     expect(ds.pendingAckReactions?.map(a => a.messageId)).toEqual(['om_a', 'om_b']);
+  });
+
+  it('never creates Bot reactions for a personal bridge session even with card-off reactions enabled', async () => {
+    registerWith(true);
+    const ds = makeDs();
+    ds.session.substitutePersonalBridge = true;
+    await noteTurnReceived(ds, 'om_question', undefined, undefined, undefined, 'Get');
+    ds.worker = Object.assign(new EventEmitter(), { killed: false }) as unknown as DaemonSession['worker'];
+    observeAutoWorktreeOpeningReaction(ds, 'om_auto', 'om_auto', () => true).onAdmission?.('accepted');
+    expect(ds.pendingAckReactions).toBeUndefined();
+    expect(mocks.addReaction).not.toHaveBeenCalled();
+    expect(mocks.removeReaction).not.toHaveBeenCalled();
   });
 
   it('can use Get as the received reaction for substitute turns', async () => {
@@ -655,6 +669,36 @@ describe('turn reaction screen_update behavioral gate', () => {
     await flush();
     expect(mocks.removeReaction).toHaveBeenCalledWith(APP, 'om_old', 'rid_old');
     expect(mocks.addReaction).toHaveBeenCalledWith(APP, 'om_old', 'DONE');
+  });
+
+  it.each(['cancelled', 'failed', 'completed'] as const)('withdraws a personal ack on %s without a platform receipt', async status => {
+    getBot(APP).config.cliId = 'traex';
+    const session = sessionStore.createSession('oc_x', 'om_root', 'fixture', 'group', 'chat');
+    session.substitutePersonalBridge = true;
+    const worker = makeFakeWorker();
+    const ds = makeDs({ session, worker, workerPort: 9999 });
+    const turnId = 'om_personal_' + status;
+    const react = vi.fn(async (_platform, _payload, opts) => {
+      opts.onDispatch?.();
+      return { ok: true, pluginId: 'fixture', reactionId: 'rx_created' };
+    });
+    const gateway = vi.spyOn(bridgeGateway, 'createImUserBridgeGateway').mockReturnValue({ react } as unknown as bridgeGateway.ImUserBridgeGateway);
+    try {
+      __testOnly_setupWorkerHandlers(ds, worker);
+      personalSubstituteReactions.begin(APP, ds.chatId, turnId, {
+        personal: true, transport: 'platform', personalBridge: { providerChatId: ds.chatId, source: {
+          chatType: 'group', messageId: turnId, internal: true, reactionPluginId: 'fixture',
+        } },
+      }, session.sessionId);
+      await flush();
+      worker.emit('message', { type: 'turn_terminal', sessionId: session.sessionId, turnId, status });
+      await flush();
+      expect(react.mock.calls.map(([, p]) => [p.action, p.emojiType, p.reactionId])).toEqual([
+        ['add', 'OnIt', undefined], ['remove', 'OnIt', 'rx_created'],
+      ]);
+      expect(mocks.addReaction).not.toHaveBeenCalled();
+      expect(mocks.removeReaction).not.toHaveBeenCalled();
+    } finally { gateway.mockRestore(); }
   });
 
   it('delivered partial output never becomes DONE', async () => {

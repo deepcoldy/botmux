@@ -19,7 +19,7 @@ async function fixture() {
   writeFileSync(path, JSON.stringify({ lang: 'zh', secret: 'must-not-leak' }) + '\n');
   const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'));
   const real = createDurableConfigCoordinator({ store, ownerId: 'reload-source-test' });
-  await real.run({ scope: 'global', path, mutation: async () => undefined });
+  await real.run({ scope: 'global', path, mutation: async _boundPath => undefined });
   const fileReads = vi.fn();
   const coordinator = {
     ...real,
@@ -31,7 +31,7 @@ async function fixture() {
   const write = (lang: string) => coordinator.run({
     scope: 'global',
     path,
-    mutation: async () => {
+    mutation: async _boundPath => {
       const config = JSON.parse(readFileSync(path, 'utf8'));
       config.lang = lang;
       writeFileSync(path, JSON.stringify(config) + '\n');
@@ -45,7 +45,7 @@ describe('config reload source', () => {
     const { path, store, coordinator, fileReads, write } = await fixture();
     const initial = await coordinator.inspect({ scope: 'global', path });
     fileReads.mockClear();
-    const apply = vi.fn(async () => undefined);
+    const apply = vi.fn(async (value: DurableConfigInspection) => ({ fileSha256: value.fileSha256 }));
     const watcher = startDurableConfigReloadWatcher({
       initialApplied: initial,
       inspect: committedConfigInspector({ coordinator, scope: 'global', path, initial }),

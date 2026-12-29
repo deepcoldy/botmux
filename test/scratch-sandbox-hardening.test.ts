@@ -25,6 +25,7 @@ import {
   unmountAny,
   validateScratchMeta,
 } from '../src/adapters/backend/scratch-sandbox.js';
+import { probeScratchCapability } from '../src/adapters/backend/scratch-capability.js';
 import {
   chmodSync,
   existsSync,
@@ -233,7 +234,14 @@ describe('sessionId, meta boundary, and VARTMP_ROOT/slot safety', () => {
     });
   });
 
-  it.skipIf(process.platform !== 'linux')('prepare refuses a symlinked sessionRoot before writing into the target', () => {
+  // prepare() checks sandbox dependencies before the symlinked-root write, so on
+  // non-root runners without fuse-overlayfs it stops with deps-missing and never
+  // reaches this boundary (issue #6670). Skip where disk storage is unavailable;
+  // GitHub-hosted runners and provisioned self-hosted slots still execute it.
+  const diskDepsMissing = process.platform === 'linux'
+    && probeScratchCapability().storages.disk.problems.includes('fuse-overlayfs-missing');
+
+  it.skipIf(process.platform !== 'linux' || diskDepsMissing)('prepare refuses a symlinked sessionRoot before writing into the target', () => {
     withTempDir('sbx-symroot-', root => {
       const dataDir = join(root, 'data');
       const victim = join(root, 'victim');

@@ -7,6 +7,7 @@
 import { getBot, getOwnerOpenId } from '../bot-registry.js';
 import { republishResolvedAllowedUsersDescriptor } from '../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../core/bot-allowlist.js';
+import { normalizeChatGroupChatPolicyMap, normalizeGroupChatPolicyConfig } from '../core/group-chat-policy.js';
 import { rmwBotEntry } from './config-store.js';
 import { mutateBotEntryAndGrantState, mutateGrantState } from './grant-state-store.js';
 import { objectGrantTx, parseGrantKey, type GrantTx } from './grant-state.js';
@@ -70,6 +71,8 @@ function removeGlobalGrantTx(
       allowedChatGroups: entry.allowedChatGroups,
       ownerOpenId: entry.ownerOpenId,
       p2pOpen: entry.p2pOpen,
+      groupChatPolicy: normalizeGroupChatPolicyConfig(entry.groupChatPolicy),
+      chatGroupChatPolicies: normalizeChatGroupChatPolicyMap(entry.chatGroupChatPolicies),
       globalGrants: remainingGlobal,
     };
     // 本进程 live 快照：另一写者可能已把锚点（含新的 globalGrants 成员）落盘但尚未

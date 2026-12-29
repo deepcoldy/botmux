@@ -11,6 +11,7 @@ import {
   parseImUserBridgeInboundMessage,
   parseImUserBridgeInboundPollRequest,
   parseImUserBridgeInboundPollResponse,
+  parseImUserBridgeStatusResponse,
   parsePluginImUserBridgeContribution,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_MESSAGES,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
@@ -95,6 +96,33 @@ function inboundResponse(messages: unknown[]): Record<string, unknown> {
 }
 
 describe('generic imUserBridge inbound protocol', () => {
+  it('accepts an inbound-only service but never selects it for explicit or automatic sends', async () => {
+    const contribution = parsePluginImUserBridgeContribution({
+      schemaVersion: 1, platforms: ['lark'], capabilities: ['status', 'inbound'],
+      endpoints: { status: '/status', inboundPoll: '/poll' },
+    });
+    expect(contribution.endpoints).not.toHaveProperty('send');
+    const status = { ok: true, ready: true, authenticated: true };
+    expect(parseImUserBridgeStatusResponse({
+      ...status, capabilities: ['status', 'inbound', 'send'],
+    }, 'lark', contribution.capabilities).capabilities).toEqual(['status', 'inbound']);
+    for (const capabilities of [['status'], ['inbound'], ['send', 'status']]) {
+      expect(() => parseImUserBridgeStatusResponse({ ...status, capabilities }, 'lark', contribution.capabilities)).toThrow();
+    }
+    expect(() => parsePluginImUserBridgeContribution({ ...contribution, capabilities: ['status', 'send'] })).toThrow();
+    const records = registry(true);
+    records.plugins.bridge.contributions!.imUserBridge = contribution;
+    const request = vi.fn();
+    const bridge = createImUserBridgeGateway({ readRegistry: () => records, request });
+    for (const bridgePluginId of [undefined, 'bridge']) {
+      const result = await bridge.send('lark', {
+        platform: 'lark', sessionId: 'session', chatId: 'oc_group', scope: 'chat', text: 'hello',
+      }, { enabledPluginIds: ['bridge'], bridgePluginId });
+      expect(result).toMatchObject({ ok: false, code: bridgePluginId ? 'bridge_plugin_not_found' : 'no_bridge_available' });
+    }
+    expect(request).not.toHaveBeenCalled();
+  });
+
   it('keeps legacy status+send declarations valid and requires an endpoint only for inbound', () => {
     expect(parsePluginImUserBridgeContribution({
       schemaVersion: 1,
@@ -118,6 +146,17 @@ describe('generic imUserBridge inbound protocol', () => {
     }, 'lark')).toMatchObject({ cursor: 'cursor-2', self: { userId: 'owner-user' }, messages: [{ eventId: 'event-1' }] });
     expect(() => parseImUserBridgeInboundPollRequest({ ...requestBody, waitSec: 61 })).toThrow('invalid_plugin_im_user_bridge_inbound_request');
     expect(() => parseImUserBridgeInboundMessage({ ...inboundMessage, sender: { ...inboundMessage.sender, isSelf: 'yes' } })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
+  });
+
+  it('rejects self-chat evidence copied to a different peer, chat, or group', () => {
+    const ownerSelfChat = { chatId: 'oc_self', peerOpenId: 'ou_me' };
+    const dm = { ...inboundMessage, chatId: 'oc_self', openChatId: 'oc_self', providerChatId: 'oc_self',
+      chatType: 'p2p', chatMode: 'direct', ownerSelfChat, sender: { openId: 'ou_me', isSelf: true, senderType: 'user' } };
+    expect(parseImUserBridgeInboundMessage(dm).ownerSelfChat).toEqual(ownerSelfChat);
+    for (const patch of [
+      { ownerSelfChat: true }, { ownerSelfChat: { ...ownerSelfChat, chatId: 'oc_elsewhere' } },
+      { ownerSelfChat: { ...ownerSelfChat, peerOpenId: 'ou_elsewhere' } }, { chatType: 'group', chatMode: 'group' },
+    ]) expect(() => parseImUserBridgeInboundMessage({ ...dm, ...patch })).toThrow('invalid_plugin_im_user_bridge_inbound_message');
   });
 
   it('isolates malformed entries while preserving valid messages and the batch cursor', () => {

@@ -23,6 +23,7 @@ let handle: IpcServerHandle;
 let active: any;
 let other: any;
 let listLocalSessions: ReturnType<typeof vi.fn>;
+let queryDaemonAck: ReturnType<typeof vi.fn>;
 let send: ReturnType<typeof vi.fn>;
 
 beforeEach(async () => {
@@ -36,6 +37,7 @@ beforeEach(async () => {
   };
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === SID ? active : id === OTHER_SID ? other : undefined);
   listLocalSessions = vi.fn(async () => []);
+  queryDaemonAck = vi.fn(async () => ({ found: false }));
   send = vi.fn(async () => ({ ok: true, messageId: 'om_sent' }));
   setStewardHostService(new StewardHostService({
     bot: () => ({ larkAppId: APP, larkAppSecret: '', steward: { enabled: true, chatId: 'oc_steward' } }),
@@ -43,6 +45,9 @@ beforeEach(async () => {
     localMachineId: () => 'machine_local',
     listLocalSessions,
     readLocalSessionMessages: async () => ({ status: 404, body: { ok: false, error: 'session_not_found' } }),
+    listLocalDaemons: async () => [{ botAppId: APP, ipcPort: handle?.port ?? 0, botName: 'Steward' }],
+    readDaemonOwner: () => ({ appId: APP, unionId: 'on_owner' }),
+    queryDaemonAck,
     platformCredentialsUrl: () => null,
     send,
   }));
@@ -189,5 +194,45 @@ describe('Steward daemon IPC authority', () => {
     expect(observedSignal).toBeDefined();
     clientRequest.destroy();
     await vi.waitFor(() => { expect(observedSignal?.aborted).toBe(true); });
+  });
+
+  it('attaches a consumed ack receipt to a successful owner send without changing ok/messageId', async () => {
+    queryDaemonAck.mockResolvedValueOnce({
+      found: true,
+      record: {
+        messageId: 'om_sent', status: 'consumed', botAppId: APP, sessionId: SID,
+        stage: 'enqueued_to_worker', observedAt: 1, updatedAt: 2,
+      },
+    });
+    const response = await post({
+      host: true,
+      capability: CAP,
+      body: {
+        action: 'send-as-owner', text: 'body', chatId: 'oc_target', replyInThread: false,
+        mentions: [], clientRequestId: 'ack-route-1', waitAck: true, waitAckTimeoutMs: 1000,
+      },
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, messageId: 'om_sent' });
+    expect(body.ack).toMatchObject({ status: 'consumed', botAppId: APP, sessionId: SID });
+    expect(send).toHaveBeenCalledOnce();
+    expect(queryDaemonAck).toHaveBeenCalledOnce();
+  });
+
+  it('keeps ok:true with messageId when the ack window times out', async () => {
+    const response = await post({
+      host: true,
+      capability: CAP,
+      body: {
+        action: 'send-as-owner', text: 'body', chatId: 'oc_target', replyInThread: false,
+        mentions: [], clientRequestId: 'ack-route-timeout', waitAck: true, waitAckTimeoutMs: 500,
+      },
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.ok).toBe(true);
+    expect(body.messageId).toBe('om_sent');
+    expect(body.ack.status).toBe('unconfirmed_timeout');
   });
 });

@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { sendSubstituteOwnerFinal, type SubstituteOwnerFinalInput } from '../src/core/substitute-owner-reply.js';
+import { personalOwnerDeliveryRequestId, sendSubstituteOwnerFinal, type SubstituteOwnerFinalInput } from '../src/core/substitute-owner-reply.js';
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
+import { ownerPlatformMessageUuid } from '../src/core/owner-platform-send.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 
 const EFFECT_OPTIONS = { idempotentProvider: 'lark-send-as-user' as const };
@@ -133,6 +134,48 @@ describe('platform owner idempotent journal recovery', () => {
     await expect(newEffect).resolves.toEqual({ messageId: 'om_committed' });
     expect(post).toHaveBeenCalledTimes(1);
     expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_committed')).toBe(true);
+  });
+
+  it('recovers a legacy dual-receipt crash through one idempotent authority', async () => {
+    const dir = directory();
+    const first = journal(dir);
+    const saved = record(first);
+    expect(first.claim(saved.id, 'old-owner')).toBe(true);
+    const source = { chatType: 'p2p' as const, messageId: 'om_legacy_source', internal: true as const };
+    const patch: Partial<SubstituteOwnerFinalInput> = {
+      global: { plugins: [], personalSubstitute: {
+        enabled: true, targetBotAppId: 'cli_target', transport: 'platform', inboundTransport: 'plugin',
+        targets: [{ unionId: 'on_owner' }],
+      } },
+      ownerPolicy: {
+        personal: true, transport: 'platform', personalOwner: { unionId: 'on_owner' },
+        personalBridge: { providerChatId: 'oc_group', source },
+      },
+    };
+    const requestId = personalOwnerDeliveryRequestId('cli_target', 'on_owner', 'oc_group', source.messageId, 'final');
+    const target = JSON.stringify(['plain', 'oc_group']);
+    expect(first.beginPersonalDelivery(requestId, 'oc_group', 'final', target)).toBe(true);
+    first.confirmPersonalDelivery(requestId, 'om_preexisting');
+
+    const post = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'ECONNRESET' }))
+      .mockResolvedValueOnce({ status: 200, json: { code: 0, data: { message_id: 'om_preexisting' } } });
+    const sender = dispatch(post, patch);
+    await expect(first.effect(saved.id, 'old-owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS))
+      .rejects.toMatchObject({ code: 'lark_send_network' });
+    // This is the identity produced by the legacy dual-journal implementation,
+    // not the worker's original publication UUID.
+    expect((post.mock.calls[0][1] as { uuid: string }).uuid).toBe(ownerPlatformMessageUuid(requestId));
+    expect((post.mock.calls[0][1] as { uuid: string }).uuid).not.toBe(ownerPlatformMessageUuid(BASE.clientRequestId));
+
+    const recovered = journal(dir);
+    expect(recovered.claim(saved.id, 'new-owner', Date.now() + 61_000)).toBe(true);
+    await expect(recovered.effect(saved.id, 'new-owner', 'substitute-owner-final', sender.run, () => {}, EFFECT_OPTIONS))
+      .resolves.toEqual({ messageId: 'om_preexisting' });
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(post.mock.calls[1][1])).toBe(JSON.stringify(post.mock.calls[0][1]));
+    expect(recovered.personalDelivery(requestId)).toMatchObject({ state: 'delivered', messageId: 'om_preexisting' });
+    expect(recovered.hasDeliveredOwnerMessage('oc_group', 'om_preexisting')).toBe(true);
   });
 
   it.each([
