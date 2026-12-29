@@ -244,11 +244,68 @@ describe('secretary v2 turn injection', () => {
     bind(world);
     await run(world, ownerFacts(DM), { action: 'task.new', title: 'exec job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
     await run(world, ownerFacts(DM), { action: 'task.new', title: 'someone else', assignee: 'cli_other', chat: GROUP, topic: TOPIC });
-    const board = await secretaryBoardContextForTurn(world.deps, execFacts(GROUP, TOPIC));
+    const board = await secretaryBoardContextForTurn(world.deps, execFacts(GROUP, TOPIC), { groupBotSender: true });
     expect(board).toContain('scope=executor_task');
+    expect(board).toContain('BOTMUX_NOTHING_TO_SEND');
     expect(board).toContain('exec job');
     expect(board).not.toContain('someone else');
     expect(await secretaryBoardContextForTurn(world.deps, execFacts(GROUP, SIBLING_TOPIC))).toBe('');
+  });
+
+  it('gives a group bot outside its task only role rules, without granting board access', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    await run(world, ownerFacts(DM), { action: 'task.new', title: 'private job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    const sibling = execFacts(GROUP, SIBLING_TOPIC);
+    const peer = { ...execFacts(GROUP), caller: { senderType: 'bot' as const, unionId: 'on_unknown' } };
+    for (const facts of [sibling, peer]) {
+      const prompt = await secretaryBoardContextForTurn(world.deps, facts, { groupBotSender: true });
+      expect(prompt).toContain('<secretary_rules>');
+      expect(prompt).toContain('BOTMUX_NOTHING_TO_SEND');
+      expect(prompt).toContain(`botmux send --mention ${OWNER_OPEN}`);
+      expect(prompt).not.toContain('<secretary_board>');
+      expect(prompt).not.toContain('private job');
+      expect(prompt).not.toContain(DM);
+      expect(prompt).not.toContain(OWNER_UNION);
+      expect(await codeOf(run(world, facts, { action: 'node.show' }))).toBe('secretary_unauthorized');
+    }
+    world.ownerChats.delete(GROUP);
+    const afterLeave = await secretaryBoardContextForTurn(world.deps, peer, { groupBotSender: true });
+    expect(afterLeave).toContain('<secretary_rules>');
+    expect(afterLeave).not.toContain(OWNER_OPEN);
+    expect(afterLeave).not.toContain('<secretary_board>');
+    world.deps.isUserInChat = async () => { throw new Error('lookup unavailable'); };
+    const unavailable = await secretaryBoardContextForTurn(world.deps, peer, { groupBotSender: true });
+    expect(unavailable).not.toContain(OWNER_OPEN);
+    expect(unavailable).not.toContain('<secretary_board>');
+  });
+
+  it('keeps the group bot fallback out of DMs, human turns and zero-injection mode', async () => {
+    const world = makeWorld(makeDataDir());
+    const opts = { groupBotSender: true };
+    expect(await secretaryBoardContextForTurn(world.deps, execFacts(GROUP), opts)).toBe('');
+    bind(world);
+    const stranger = { ...ownerFacts(GROUP), caller: { senderType: 'user' as const, unionId: 'on_stranger' } };
+    expect(await secretaryBoardContextForTurn(world.deps, stranger, opts)).toBe('');
+    expect(await secretaryBoardContextForTurn(world.deps, execFacts(DM), opts)).toBe('');
+    const quiet = execFacts(GROUP);
+    expect(await secretaryBoardContextForTurn(world.deps, quiet, { ...opts, inject: false })).toBe('');
+    expect(secretaryInboundFor(APP, quiet.turnId)).toMatchObject({ senderType: 'bot', chatId: GROUP });
+  });
+
+  it('drops the role prompt when the owner disables the binding during membership lookup', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    world.deps.isUserInChat = async () => {
+      handleSecretaryBindingCommand(world.deps, {
+        action: 'off', chatType: 'p2p', chatId: DM, senderType: 'user', senderOpenId: OWNER_OPEN, senderUnionId: OWNER_UNION,
+      });
+      return true;
+    };
+    const opts = { groupBotSender: true };
+    expect(await secretaryBoardContextForTurn(world.deps, execFacts(GROUP), opts)).toBe('');
+    expect(getBinding(world.deps.dataDir, APP)?.status).toBe('off');
+    expect(await secretaryBoardContextForTurn(world.deps, execFacts(GROUP), opts)).toBe('');
   });
 });
 
