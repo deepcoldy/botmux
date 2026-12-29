@@ -1614,7 +1614,15 @@ export function PersonalSubstituteSettingsEditor(props: {
         <fieldset className="personal-substitute-group personal-substitute-group-dm" data-group="dm">
           <legend>{tr('settings.personalSubstituteDmRules')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteDmRulesHelp')}</p>
-          <ToggleRow title={tr('settings.personalSubstituteEnableDm')} checked={draft.enableDm} disabled={controlsDisabled} dataAction="personal-substitute-enable-dm" onChange={enableDm => patch({ enableDm })} />
+          <ToggleRow
+            title={tr('settings.personalSubstituteEnableDm')}
+            checked={draft.enableDm}
+            disabled={controlsDisabled}
+            dataAction="personal-substitute-enable-dm"
+            onChange={enableDm => patch(enableDm
+              ? { enableDm: true }
+              : { enableDm: false, nativeP2pEnabled: false })}
+          />
           <ToggleRow
             title={tr('settings.personalSubstituteNativeP2p')}
             help={tr('settings.personalSubstituteNativeP2pHelp')}
@@ -1983,7 +1991,6 @@ export function PersonalSubstituteSettingsEditor(props: {
         <fieldset className="personal-substitute-group" data-group="triggers">
           <legend>{tr('settings.personalSubstituteTriggersGroup')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteTriggersGroupHelp')}</p>
-          {listField('keywords', tr('settings.personalSubstituteKeywords'), tr('settings.personalSubstituteKeywordsHelp'))}
           {listField('keywords', tr('settings.personalSubstituteKeywords'), tr('settings.personalSubstituteKeywordsHelp'))}
         </fieldset>
 

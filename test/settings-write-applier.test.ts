@@ -1819,6 +1819,23 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }
   });
 
+  it('keeps the native P2P epoch stable across async validation and locked recomposition', async () => {
+    const current = {
+      enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+      nativeP2pEnabled: false, nativeP2pEpoch: 100,
+    };
+    const deps = makeDeps({
+      readGlobalConfig: () => ({ personalSubstitute: current }),
+      validatePersonalSubstitutePlatform: vi.fn(async () => {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return { ok: true };
+      }),
+    });
+    const result = await applySettingsWrite({ personalSubstitute: { nativeP2pEnabled: true } }, deps);
+    expect(result.ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toMatchObject({ nativeP2pEpoch: 101 });
+  });
+
   it('checks the editor revision again under the write lock and never persists it', async () => {
     const original = { enabled: false, ownerCommandChats: ['oc_group'] };
     const revision = personalSubstituteRevision(original);

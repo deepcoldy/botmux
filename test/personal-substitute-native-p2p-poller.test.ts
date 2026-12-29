@@ -663,6 +663,23 @@ describe('native P2P shared admission', () => {
     };
   }
 
+  it('keeps the generic plugin bridge out of DMs owned by native P2P', async () => {
+    const handleNewTopic = vi.fn(async () => {});
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_native',
+      resolveMode: () => nativeMode({ dmTriggerPrefixes: [] }),
+      ownsSession: () => false,
+      handleNewTopic,
+      handleThreadReply: vi.fn(),
+      admissionDeps: { dedup: new PersonalSubstituteMessageDedupLedger() },
+    });
+    await deliver(message('om_plugin_dm', '/ai hello'), {
+      pluginId: 'im-user-bridge',
+      self: { openId: OWNER.openId },
+    });
+    expect(handleNewTopic).not.toHaveBeenCalled();
+  });
+
   it('suppresses exact outbound echoes, records owner presence, and freezes private-Bot delivery for guests', async () => {
     const handleNewTopic = vi.fn(async () => {});
     const noteOwnerSpoke = vi.fn();

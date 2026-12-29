@@ -358,11 +358,14 @@ export function personalSubstituteNativeP2pOwner(
   return openIds.size === 1 ? humans[0] : undefined;
 }
 
-export function nextPersonalSubstituteNativeP2pEpoch(current: unknown, now = Date.now()): number {
+export function nextPersonalSubstituteNativeP2pEpoch(current: unknown): number {
   const previous = typeof current === 'number' && Number.isSafeInteger(current) && current >= 0 ? current : 0;
-  const next = Math.max(previous + 1, Math.max(1, Math.floor(now)));
-  if (!Number.isSafeInteger(next)) throw new Error('personalSubstitute_native_p2p_epoch_exhausted');
-  return next;
+  // The settings writer evaluates its merge function once for validation and
+  // again under the write lock. A wall-clock value would make those candidates
+  // differ after an async capability probe. Equality is the only runtime check,
+  // so a deterministic monotonic generation is sufficient.
+  if (previous >= Number.MAX_SAFE_INTEGER) throw new Error('personalSubstitute_native_p2p_epoch_exhausted');
+  return previous + 1;
 }
 
 const PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR = /[\s,，]+/u;

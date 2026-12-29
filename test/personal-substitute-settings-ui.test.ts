@@ -1154,6 +1154,24 @@ describe('PersonalSubstituteSettingsEditor', () => {
     });
   });
 
+  it('turns native P2P off when DM replies are disabled', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+      enableDm: true,
+      nativeP2pEnabled: true,
+    }));
+    const dmToggle = renderer.root.findByProps({ 'data-action': 'personal-substitute-enable-dm' });
+    act(() => dmToggle.props.onChange({ currentTarget: { checked: false } }));
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    await act(async () => save.props.onClick());
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      enableDm: false,
+      nativeP2pEnabled: false,
+    }));
+  });
+
   it.each([
     { label: 'a single invalid token', raw: 'x'.repeat(33) },
     { label: 'an invalid token mixed with a valid prefix', raw: `/ai\n${'x'.repeat(33)}` },

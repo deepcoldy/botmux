@@ -751,6 +751,14 @@ export function createPersonalSubstituteInboundDelivery(
           || mode.personalSubstitute.nativeP2pEnabled !== true || mode.personalSubstitute.enableDm === false
           || !personalSubstituteNativeP2pOwner({ targets: mode.targets })) return;
     } else if (personalSubstituteTransport(mode.personalSubstitute) !== 'plugin') return;
+    // Native P2P owns the DM lane when enabled. The generic bridge poller also
+    // reports direct messages; letting it claim first would send through the
+    // plugin identity/transport instead of the user-token native channel.
+    if (!nativeP2p && message.chatType === 'p2p'
+        && mode.personalSubstitute.nativeP2pEnabled === true
+        && mode.personalSubstitute.enableDm !== false) {
+      return;
+    }
     if (context?.self && hasContradictingTargetIds(mode.targets, normalizeIdentity(context.self))) {
       return;
     }
