@@ -302,6 +302,7 @@ import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } f
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
+import { logTurnReactionAddFailure } from './turn-reaction-receipt.js';
 import {
   externalAuthorizationTerminalReceiptKindFor,
   notifyExternalAuthorizationWaitCard,
@@ -49482,8 +49483,14 @@ async function swapAckReactionBatch(
     if (silent || ack.owns?.() === false || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
     try {
       await addReaction(ds.larkAppId, ack.messageId, doneEmoji);
-    } catch (err: any) {
-      logger.debug(`[reaction] failed to add done reaction to ${ack.messageId}: ${err?.message ?? err}`);
+    } catch (error) {
+      logTurnReactionAddFailure({
+        larkAppId: ds.larkAppId,
+        messageId: ack.messageId,
+        stage: 'done',
+        emojiType: doneEmoji,
+        error,
+      });
     }
   }
 }

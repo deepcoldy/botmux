@@ -9075,6 +9075,7 @@ export const en: Record<keyof typeof zh, string> = {
   'bridge.link.urlLabel': 'Link URL',
   'bridge.reaction.listAria': 'Reactions',
   'bridge.reaction.failed': 'Reaction failed: {detail}',
+  'bridge.reaction.invalidType': 'Feishu does not support this reaction (emoji_type is case-sensitive; try THUMBSUP, ThumbsDown, Fire, Hundred, or another Feishu reaction name).',
   'bridge.reaction.addedNoRemoveAria': 'Added {emoji} reaction (removal unsupported by current bridge)',
   'bridge.reaction.addedNoRemoveCountAria': 'Added {emoji} reaction (removal unsupported by current bridge), {count} total',
   'bridge.reaction.removeAria': 'Remove {emoji} reaction',

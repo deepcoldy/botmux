@@ -58,6 +58,9 @@ export const LARK_CODE_MESSAGE_INVISIBLE = 230050;
 export const LARK_CODE_CHAT_RATE_LIMITED = 230020;
 /** 卡片内容被拒（含 ErrCode 200570 的无效图片 key 子类，见 card-image-fallback）。 */
 export const LARK_CODE_CARD_CONTENT_REJECTED = 230099;
+/** 飞书 IM 表情回应 `emoji_type` 不受支持或大小写不匹配（reaction type is invalid）。
+ *  确定性参数错误：重试无意义，也不应计入熔断。 */
+export const LARK_CODE_REACTION_TYPE_INVALID = 231001;
 /** 消息内容超出长度上限（"The length of the message content reaches its limit."），
  *  同一份内容重试永远发不出去。 */
 export const LARK_CODE_MESSAGE_CONTENT_TOO_LONG = 230025;
@@ -208,6 +211,39 @@ export function larkApiError(
   return new LarkApiError(`Failed to ${action}: ${msg} (code: ${res?.code})`, res?.code, res?.msg);
 }
 
+function sanitizeReactionEmojiForNotice(emojiType: string): string {
+  return emojiType.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 128) || '(empty)';
+}
+
+/**
+ * Thrown when Feishu rejects an IM reaction `emoji_type` with code `231001`
+ * ("reaction type is invalid"), such as an unsupported name or wrong casing
+ * (`THUMBSDOWN` vs `ThumbsDown`, `FIRE` vs `Fire`, `HUNDRED` vs `Hundred`).
+ * Deterministic failure: never retryable and never trips the circuit breaker.
+ */
+export class LarkInvalidReactionError extends LarkApiError {
+  readonly emojiType: string;
+  readonly httpStatus: number | undefined;
+
+  constructor(
+    emojiType: string,
+    options?: { larkMsg?: string; httpStatus?: number },
+  ) {
+    const safeEmoji = sanitizeReactionEmojiForNotice(emojiType);
+    super(
+      `Feishu rejected reaction emoji_type "${safeEmoji}" (code: ${LARK_CODE_REACTION_TYPE_INVALID}): unsupported or wrong case. `
+        + 'Feishu emoji_type names are case-sensitive (e.g. THUMBSUP, ThumbsDown, Fire, Hundred, GoGoGo, DONE).',
+      LARK_CODE_REACTION_TYPE_INVALID,
+      options?.larkMsg,
+    );
+    this.name = 'LarkInvalidReactionError';
+    this.emojiType = safeEmoji;
+    this.httpStatus = typeof options?.httpStatus === 'number' && Number.isFinite(options.httpStatus)
+      ? options.httpStatus
+      : undefined;
+  }
+}
+
 // ─── 错误码提取 ──────────────────────────────────────────────────────────────
 
 type ErrorLike = {
@@ -260,6 +296,13 @@ const CHAT_UNAVAILABLE_CODES: ReadonlySet<number> = new Set([
 export function larkChatUnavailableCode(err: unknown): number | undefined {
   const code = extractLarkBusinessCode(err);
   return code !== undefined && CHAT_UNAVAILABLE_CODES.has(code) ? code : undefined;
+}
+
+/** Whether a Lark error specifically reports an invalid/unsupported reaction
+ *  `emoji_type` (`231001`, "reaction type is invalid"). */
+export function isInvalidReactionLarkError(err: unknown): boolean {
+  return err instanceof LarkInvalidReactionError
+    || extractLarkBusinessCode(err) === LARK_CODE_REACTION_TYPE_INVALID;
 }
 
 /** Whether a Feishu send/reply/patch error specifically reports an invalid user
