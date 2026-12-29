@@ -115,8 +115,9 @@ export class GuestWorkflow {
     // The ordinary guest deadline coincides with the five-minute notice.
     // Give only authenticated, initial prefixed requests the existing long guest
     // budget. Never extend an approved operation or an explicit deadline.
+    const reminderSec = this.services.progressReminderSec?.();
     const timeoutMs = this.services.timeoutMs ?? guestTurnTimeoutMs(origin.cliId, !!approved,
-      !approved && reminderEligible(origin.delivery?.ownerPolicy) && this.services.progressReminderSec?.() !== 0);
+      !approved && reminderEligible(origin.delivery?.ownerPolicy) && typeof reminderSec === 'number' && reminderSec > 0);
     const controller = new AbortController();
     const signal = controller.signal;
 

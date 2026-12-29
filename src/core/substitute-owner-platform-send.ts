@@ -55,12 +55,16 @@ export async function sendSubstituteOwnerPlatform(
   const source = bridge?.source;
   if (source) {
     const target = input.target;
+    const anchorMessageIds = [source.messageId, source.rootMessageId, source.parentMessageId]
+      .filter((id): id is string => !!id);
+    const validSourceMessageId = target.mode === 'plain'
+      ? /^(?:om_[\w-]+|[1-9]\d{0,31})$/.test(source.messageId)
+      : /^om_[\w-]+$/.test(source.messageId);
     const sameMessage = target.mode === 'plain'
       ? target.chatId === input.chatId && source.chatType === 'p2p'
-      : /^om_[\w-]+$/.test(target.rootMessageId) && (target.rootMessageId === source.messageId
-        || (target.mode === 'thread' && target.rootMessageId === source.rootMessageId));
+      : /^om_[\w-]+$/.test(target.rootMessageId) && anchorMessageIds.includes(target.rootMessageId);
     if ((source.replyTarget && !samePersonalTarget(target, source.replyTarget))
-        || (source.chatId && source.chatId !== input.chatId) || !sameMessage || !/^om_[\w-]+$/.test(source.messageId) || !/^oc_[\w-]+$/.test(input.chatId)
+        || (source.chatId && source.chatId !== input.chatId) || !sameMessage || !validSourceMessageId || !/^oc_[\w-]+$/.test(input.chatId)
         || input.chatId !== (bridge.openChatId ?? bridge.providerChatId)) {
       return { ok: false, code: 'reply_target_mismatch', providerAttempted: false };
     }

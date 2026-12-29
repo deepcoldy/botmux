@@ -182,10 +182,14 @@ function assertOwnerSendEnabled(
           }
         }
         if (source.p2pPeer || (source.chatType === 'p2p' && personal.dmScope === 'all_internal_human' && !source.ownerSelfChat)) {
+          const dmPeerScopeAllowed = source.ownerSelfChat === true
+            || personal.dmScope === 'all_internal_human'
+            || personal.dmScope === 'allowlist'
+            || personal.dmScope === undefined
+            || personal.dmScope === 'inherit';
           if (source.chatType !== 'p2p' || !source.internal || bridge.providerChatId !== input.chatId
               || (bridge.openChatId && bridge.openChatId !== input.chatId)
-              || boundOwner(targets) !== owner.openId || (!source.ownerSelfChat && personal.dmScope !== 'all_internal_human'
-                && (personal.dmScope !== 'allowlist' || !personal.chats?.includes(input.chatId)))
+              || boundOwner(targets) !== owner.openId || !dmPeerScopeAllowed
               || !matchesPersonalPeer(source.p2pPeer, input.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat)) {
             throw new SubstituteOwnerSendError('not_enabled');
           }

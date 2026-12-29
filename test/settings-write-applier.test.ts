@@ -1754,6 +1754,16 @@ describe('applySettingsWrite — personalSubstitute', () => {
     }
   });
 
+  it('clears DM reply mode when the dashboard selects the legacy default', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', transport: 'platform' as const,
+      inboundTransport: 'plugin' as const, chatScope: 'all' as const, enableDm: true, chats: ['oc_self'],
+      dmScope: 'owner_self_only' as const, dmReplyMode: 'thread' as const,
+      targets: [{ unionId: 'on_owner', openId: 'ou_owner' }] };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    expect((await applySettingsWrite({ personalSubstitute: { dmReplyMode: null } }, deps)).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, dmReplyMode: undefined });
+  });
+
   it('validates, persists and clears independent inbound selection without losing outbound, DM or scope', async () => {
     const original = {
       enabled: true, transport: 'platform' as const, targetBotAppId: 'cli_target', enableDm: true,

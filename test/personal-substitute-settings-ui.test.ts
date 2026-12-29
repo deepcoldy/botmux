@@ -140,7 +140,7 @@ describe('personal substitute settings projection', () => {
         allowMentionWithoutPrefix: true,
         allowDmWithoutPrefix: false,
       },
-      progressReminderSec: 300,
+      progressReminderSec: 0,
       ownerPresencePauseMinutes: 0,
       explicitPrefixBypassesPresencePause: true,
       pauseCommand: '',
@@ -1676,7 +1676,7 @@ describe('SettingsPage personal substitute integration', () => {
       ignoredSenderOpenIds: [],
       ignoreMentionsBetweenTargets: false,
       dutyMode: { enabled: false, allowMentionWithoutPrefix: true, allowDmWithoutPrefix: false },
-      progressReminderSec: 300,
+      progressReminderSec: 0,
       ownerPresencePauseMinutes: 0,
       explicitPrefixBypassesPresencePause: true,
       pauseCommand: '',
@@ -1779,9 +1779,14 @@ it('shows the loaded scopes, warns about a narrower reader and protects the self
   expect(field('reply-mode').props.value).toBe('thread');
   closeAdvanced(renderer);
   await act(async () => field('save').props.onClick());
-  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ dmReplyMode: 'plain', replyMode: 'thread',
+  const plainSave = onSave.mock.calls.at(-1)![0] as Record<string, unknown>;
+  openAdvanced(renderer);
+  change('dm-reply-mode', '');
+  closeAdvanced(renderer);
+  await act(async () => field('save').props.onClick());
+  expect(onSave).toHaveBeenLastCalledWith(expect.objectContaining({ dmReplyMode: null, replyMode: 'thread',
     dmScope: config.dmScope, chats: [] }));
-  const reload = await mountEditor(value({ ...config, ...onSave.mock.calls[0][0] }));
+  const reload = await mountEditor(value({ ...config, ...plainSave }));
   openAdvanced(reload.renderer);
   expect(reload.renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-reply-mode' }).props.value).toBe('plain');
 });

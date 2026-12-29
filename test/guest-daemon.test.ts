@@ -321,6 +321,7 @@ it.each(['running', 'awaiting approval', 'disabled', 'cancelled'])('handles a pr
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   state.humanDm = true;
   if (scenario === 'disabled') state.reminderSec = 0;
+  else state.reminderSec = 300;
   const { data, ctx } = peerQuestion();
   ctx.substituteTrigger!.ownerPolicy!.personalBridge!.source!.prefixedRequest = true;
   let release!: (answer: string) => void;

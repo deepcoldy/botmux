@@ -243,7 +243,7 @@ it.each(['card', 'post', 'legacy', 'text'] as const)('sanitizes the provider-vis
 
 function noticeHarness(m = message(true), options: Partial<PersonalSubstituteGlobalConfig> = {}) {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
-  const { input, post, requestGrant } = sendInput(m, { replyFormat: 'card', replyMode: 'thread', ...options });
+  const { input, post, requestGrant } = sendInput(m, { replyFormat: 'card', replyMode: 'thread', progressReminderSec: 300, ...options });
   const turnId = m.openMessageId!;
   const signal = new AbortController();
   let active = true;
@@ -632,4 +632,31 @@ it('fences both provider aliases even if the journal receipt fails, with no seco
   await expect(sendSubstituteOwnerFinal({ ...input, ownerPolicy: { ...input.ownerPolicy!, replyFormat: 'legacy' } }))
     .rejects.toMatchObject({ uncertain: true });
   expect(post).toHaveBeenCalledOnce();
+});
+
+it('sends a legacy parent-only topic anchor to the parent reply endpoint', async () => {
+  const m = message(false, false);
+  m.chatMode = 'topic';
+  m.parentMessageId = 'om_parent';
+  const { input, post } = sendInput(m, { replyFormat: 'card' });
+  await sendSubstituteOwnerFinal(input);
+  expect(post).toHaveBeenCalledOnce();
+  const [url, body] = post.mock.calls[0] as [string, { reply_in_thread?: boolean }];
+  expect(url).toContain('/messages/om_parent/reply');
+  expect(body.reply_in_thread).toBe(true);
+});
+
+it.each([undefined, 'inherit'] as const)('keeps an admitted colleague DM sendable when dmScope=%s', async dmScope => {
+  const { input, post } = sendInput(message(false), { dmScope });
+  await sendSubstituteOwnerFinal(input);
+  expect(post).toHaveBeenCalledOnce();
+});
+
+it('allows a numeric provider message id for a plain DM delivery', async () => {
+  const { input, post } = sendInput(message(true), { dmReplyMode: 'plain' });
+  const bridge = input.ownerPolicy!.personalBridge!;
+  bridge.source!.messageId = '80001';
+  await sendSubstituteOwnerFinal(input);
+  expect(post).toHaveBeenCalledOnce();
+  expect(post.mock.calls[0]?.[0]).toContain('/messages?receive_id_type=chat_id');
 });

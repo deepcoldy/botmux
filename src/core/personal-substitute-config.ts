@@ -3,7 +3,7 @@ import { COMMANDS } from './command-schema.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from './owner-send-signature.js';
 import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.js';
 
-export const DEFAULT_PROGRESS_REMINDER_SEC = 300;
+export const DEFAULT_PROGRESS_REMINDER_SEC = 0;
 export const MAX_PROGRESS_REMINDER_SEC = 7200;
 export function validProgressReminderSec(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_PROGRESS_REMINDER_SEC;

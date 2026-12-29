@@ -123,7 +123,7 @@ describe('AI Twin settings visual evidence', () => {
         await expect.poll(() => format.inputValue({ timeout: 5000 })).toBe(expected);
       };
       await load('legacy', true);
-      expect(await reminder.inputValue()).toBe('300');
+      expect(await reminder.inputValue()).toBe('0');
       await reminder.fill('7201');
       expect(await page.getByTestId('personal-substitute-save').isDisabled()).toBe(true);
       for (const [value, seconds] of [['card', '300'], ['post', '0'], ['legacy', '7200']]) {

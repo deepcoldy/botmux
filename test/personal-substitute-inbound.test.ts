@@ -10,7 +10,7 @@ import {
 } from '../src/core/personal-substitute-inbound.js';
 import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
-import { personalSubstituteInboundRoute, PlatformReadInboundSource, PluginInboundSource } from '../src/core/personal-substitute-inbound-source.js';
+import { inboundPolicy, personalSubstituteInboundRoute, PlatformReadInboundSource, PluginInboundSource } from '../src/core/personal-substitute-inbound-source.js';
 import {
   parseImUserBridgeInboundMessage,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
@@ -1555,5 +1555,29 @@ describe('PR #6013 long inbound text keeps full text for safety classification',
       passthrough: new Set(), coldStartPassthrough: new Set(),
       senderIsBot: false, acceptSlashFromBots: false, cliId: 'claude',
     })).toEqual({ kind: 'forward', reason: 'discussion' });
+  });
+});
+
+describe('inbound effective policy', () => {
+  it.each([
+    [{ chatScope: 'all' as const }, 'all_internal', 'inherit', undefined],
+    [{ chatScope: 'all' as const, dmScope: 'all_internal_human' as const }, 'all_internal', 'all_internal_human', undefined],
+    [{ chatScope: 'allowlist' as const, chats: ['oc_group'] }, 'allowlist', 'allowlist', ['oc_group']],
+    [{ chatScope: 'allowlist' as const, dmScope: 'all_internal_human' as const, chats: ['oc_group'] },
+      'allowlist', 'all_internal_human', undefined],
+    [{ chatScope: 'all' as const, dmScope: 'allowlist' as const, chats: ['oc_dm'] },
+      'all_internal', 'allowlist', undefined],
+  ] as const)('does not send a shared allowlist for open/mixed scopes', (patch, groupScope, dmScope, allowChatIds) => {
+    const policy = inboundPolicy({
+      enabled: true, enableGroup: true, enableDm: true, triggerPrefixes: ['ask'],
+      ...patch,
+    });
+    expect(policy.groupScope).toBe(groupScope);
+    expect(policy.dmScope).toBe(dmScope);
+    if (allowChatIds) {
+      expect(policy.allowChatIds).toEqual(allowChatIds);
+    } else {
+      expect(policy).not.toHaveProperty('allowChatIds');
+    }
   });
 });

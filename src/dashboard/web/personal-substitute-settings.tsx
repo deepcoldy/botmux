@@ -47,16 +47,17 @@ export interface PersonalSubstituteBotOption {
   defaultOwnerTarget?: SubstituteTarget;
 }
 
-export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
+export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId' | 'dmReplyMode'> & {
   targetBotAppId: string | null;
   confirmAccessExpansion?: true;
+  dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'] | null;
 };
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
   PersonalSubstituteGlobalConfig,
   'targetBotAppId' | 'dutyMode' | 'activeHours' | 'inboundTransport' | 'dmReplyMode'
 >> & {
-  dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'];
+  dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'] | null;
   inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'];
   activeHours?: PersonalSubstituteGlobalConfig['activeHours'];
   revision?: string;
@@ -309,7 +310,7 @@ export function personalSubstituteConfigForSave(
     replyMode: value.replyMode,
     replyFormat: value.replyFormat,
     progressReminderSec: value.progressReminderSec,
-    ...(value.dmReplyMode ? { dmReplyMode: value.dmReplyMode } : {}),
+    ...(value.dmReplyMode !== undefined ? { dmReplyMode: value.dmReplyMode } : {}),
     topicGroups: value.topicGroups,
     topicActiveSessionTrigger: value.topicActiveSessionTrigger,
     disableControlCard: value.disableControlCard,
@@ -473,7 +474,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   disabled: boolean;
   saving: boolean;
   onSave(config: Omit<PersonalSubstituteSaveConfig, 'inboundTransport'> & {
-    dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'];
+    dmReplyMode?: PersonalSubstituteGlobalConfig['dmReplyMode'] | null;
   inboundTransport?: PersonalSubstituteGlobalConfig['inboundTransport'] | null;
     revision?: string;
   }): Promise<void> | void;
@@ -591,6 +592,8 @@ export function PersonalSubstituteSettingsEditor(props: {
   };
   const pluginInbound = personalSubstituteInboundRoute(draft, 'group') === 'plugin'
     || personalSubstituteInboundRoute(draft, 'p2p') === 'plugin';
+  const dmInboundAvailable = draft.enableDm !== false
+    && personalSubstituteInboundRoute(draft, 'p2p') === 'plugin';
   const independentInbound = draft.transport === 'platform' && pluginInbound;
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
@@ -1720,6 +1723,11 @@ export function PersonalSubstituteSettingsEditor(props: {
               <p className="settings-help">{tr(draft.dmScope === 'all_internal_human' ? 'settings.personalSubstituteDmInternalHelp'
                 : draft.dmScope === 'inherit' && draft.chatScope === 'all' ? 'settings.personalSubstituteDmInheritHelp'
                   : 'settings.personalSubstituteDmScopeHelp')}</p>
+              {!dmInboundAvailable && (
+                <p className="hint-warn-inline" data-testid="personal-substitute-dm-inbound-warning">
+                  {tr('settings.personalSubstituteDmInboundRequired')}
+                </p>
+              )}
             </div>
             <div className="settings-field-row">
               <FieldTitle>{tr('settings.personalSubstituteReplyMode')}</FieldTitle>
@@ -1736,9 +1744,10 @@ export function PersonalSubstituteSettingsEditor(props: {
               <select aria-label={tr('settings.personalSubstituteDmReplyMode')} data-testid="personal-substitute-dm-reply-mode"
                 value={draft.dmReplyMode ?? ''} disabled={controlsDisabled} onChange={event => {
                   const value = event.currentTarget.value;
-                  if (isPersonalSubstituteDmReplyMode(value)) patch({ dmReplyMode: value });
+                  if (value === '') patch({ dmReplyMode: null });
+                  else if (isPersonalSubstituteDmReplyMode(value)) patch({ dmReplyMode: value });
                 }}>
-                {!draft.dmReplyMode && <option value="" disabled>{tr('settings.personalSubstituteDmLegacy')}</option>}
+                <option value="">{tr('settings.personalSubstituteDmLegacy')}</option>
                 <option value="plain">{tr('settings.personalSubstituteDmPlain')}</option>
                 <option value="quote">{tr('settings.personalSubstituteReplyModeQuote')}</option>
                 <option value="thread">{tr('settings.personalSubstituteReplyModeThread')}</option>
