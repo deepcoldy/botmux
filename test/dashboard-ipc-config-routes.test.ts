@@ -1181,6 +1181,30 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(await shown()).toBe(false);
   });
 
+  it('/api/bot-card-prefs silentTurnReceipt round-trips through PUT, disk and the defaults GET', async () => {
+    const shown = async (): Promise<unknown> => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(res.status).toBe(200);
+      return (await res.json()).silentTurnReceipt;
+    };
+    // Default on: an unset field projects as true.
+    expect(await shown()).toBe(true);
+
+    const off = await put('/api/bot-card-prefs', '{"silentTurnReceipt":false}');
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ ok: true, silentTurnReceipt: false });
+    expect(persistedBot().silentTurnReceipt).toBe(false);
+    expect(getBot(APP_ID).config.silentTurnReceipt).toBe(false);
+    expect(await shown()).toBe(false);
+
+    const on = await put('/api/bot-card-prefs', '{"silentTurnReceipt":true}');
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, silentTurnReceipt: true });
+    expect(persistedBot()).not.toHaveProperty('silentTurnReceipt');
+    expect(getBot(APP_ID).config.silentTurnReceipt).toBeUndefined();
+    expect(await shown()).toBe(true);
+  });
+
   it('/api/bot-card-prefs botToBotSerialInput tri-state round-trips through PUT, disk and the defaults GET', async () => {
     // 三态开关的在线投影必须与写路径一致：Dashboard 刷新后聚合行取自
     // GET /api/bot-default-oncall 的显式字段枚举；漏投影会让已保存的

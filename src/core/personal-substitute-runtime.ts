@@ -10,6 +10,7 @@ import { personalSubstituteInboundRoute, usesAllInternalGroups } from './persona
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   DEFAULT_OWNER_COMMAND_PREFIXES,
+  effectivePersonalSubstituteSceneTriggerPrefixes,
   effectivePersonalSubstituteTriggerPrefixes,
   tieredForScene,
   personalSubstituteScopeRejection,
@@ -212,12 +213,12 @@ export function matchUnifiedOwnerGroupQuestion(
  * a rejected candidate instead of letting it fall through to ordinary Bot
  * routing (parity with an explicit prefix candidate). */
 export function isUnprefixedMentionlessCandidate(
-  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'enableGroup' | 'triggerPrefixes'>,
+  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'enableGroup' | 'triggerPrefixes' | 'groupTriggerPrefixes'>,
 ): boolean {
   return config.requireMention === false
     && config.enableGroup !== false
-    && Array.isArray(config.triggerPrefixes)
-    && config.triggerPrefixes.length === 0;
+    && effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group').length === 0
+    && (config.groupTriggerPrefixes !== undefined || Array.isArray(config.triggerPrefixes));
 }
 
 export function isPersonalSubstituteDutyActive(
@@ -265,7 +266,7 @@ export interface PersonalSubstituteGateInput {
   chatId: string;
   /** Authenticated open/provider/preferred aliases for the same bridge chat. */
   chatIds?: readonly string[];
-  bridge?: Pick<NonNullable<PersonalSubstituteTurnEvidence['bridge']>, 'external' | 'chatMode' | 'forwarded' | 'leadingMention' | 'selfMentionAfterPrefix' | 'ownerSelfChat' | 'p2pPeer'>;
+  bridge?: Pick<NonNullable<PersonalSubstituteTurnEvidence['bridge']>, 'external' | 'chatMode' | 'forwarded' | 'leadingMention' | 'selfMentionAfterPrefix' | 'ownerSelfChat' | 'p2pPeer' | 'nativeP2p'>;
   sender: PersonalSubstituteSenderIdentity;
   /** Routing text after leading Lark mentions have been removed. */
   text: string;
@@ -369,9 +370,14 @@ export function evaluatePersonalSubstituteGate(
 
   // An owner-authored DM may be addressed to a colleague or Bot. Require
   // independent peer evidence, even for a trusted sender or an active duty.
-  const ownerDm = input.chatType === 'p2p' && config.transport === 'platform' && (ownerSender || sender.isSelf);
+  // Authenticated native direct-P2P has its own REST sender evidence instead of
+  // plugin peer metadata; scope, sender, prefix, pause and trust checks still run.
+  const nativeDirectP2p = input.chatType === 'p2p'
+    && input.bridge?.nativeP2p === true && input.bridge.chatMode === 'direct';
+  const ownerDm = input.chatType === 'p2p' && !nativeDirectP2p
+    && config.transport === 'platform' && (ownerSender || sender.isSelf);
   const peer = input.bridge?.p2pPeer;
-  if (humanDm || peer) {
+  if ((humanDm || peer) && !nativeDirectP2p) {
     const owner = boundOwner(mode.targets);
     if (input.chatType !== 'p2p' || input.bridge?.chatMode !== 'direct' || input.bridge.external !== false
         || input.bridge.forwarded || input.bridge.leadingMention || input.hasAttachments
@@ -406,7 +412,7 @@ export function evaluatePersonalSubstituteGate(
   // An explicit empty list disables prefix matching; a missing field keeps the
   // legacy defaults. group/dmRequirePrefix are preferences that only apply
   // while at least one trigger prefix is configured.
-  const effectivePrefixes = effectivePersonalSubstituteTriggerPrefixes(config);
+  const effectivePrefixes = effectivePersonalSubstituteSceneTriggerPrefixes(config, input.chatType);
   const configuredPrefix = ownerPrefix ?? matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
   if ((selfChat || humanDm) && !configuredPrefix?.text) return denied('prefix_required');
   if (input.chatType === 'group' && input.bridge && usesAllInternalGroups(config)) {

@@ -2,6 +2,7 @@ import type { SubstituteTarget } from '../bot-registry.js';
 import { COMMANDS } from './command-schema.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from './owner-send-signature.js';
 import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.js';
+import { isUsableOpenId } from '../utils/open-id.js';
 
 export const DEFAULT_PROGRESS_REMINDER_SEC = 0;
 export const MAX_PROGRESS_REMINDER_SEC = 7200;
@@ -15,6 +16,7 @@ export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
 export const DEFAULT_OWNER_COMMAND_PREFIXES = ['!', '！', '!!', '！！'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES = ['/ai', '!ai'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE = '本条消息由AI回答';
+export const DEFAULT_NATIVE_P2P_REACTION_EMOJI = 'Get';
 
 /** Effective trigger tokens for storage projection and runtime admission.
  * An explicit empty list is a supported "no prefix" policy and must survive
@@ -23,6 +25,16 @@ export function effectivePersonalSubstituteTriggerPrefixes(
   config: Pick<PersonalSubstituteGlobalConfig, 'triggerPrefixes'> | undefined,
 ): string[] {
   return config?.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES];
+}
+
+/** Independent scene rules fall back field-by-field to the legacy shared list.
+ * An explicit empty override remains meaningful and never resurrects defaults. */
+export function effectivePersonalSubstituteSceneTriggerPrefixes(
+  config: Pick<PersonalSubstituteGlobalConfig, 'triggerPrefixes' | 'groupTriggerPrefixes' | 'dmTriggerPrefixes'> | undefined,
+  chatType: 'group' | 'p2p',
+): string[] {
+  const override = chatType === 'group' ? config?.groupTriggerPrefixes : config?.dmTriggerPrefixes;
+  return override ?? effectivePersonalSubstituteTriggerPrefixes(config);
 }
 
 export interface PersonalSubstituteDutyMode {
@@ -36,6 +48,9 @@ export interface PersonalSubstituteDutyMode {
 /** Machine-wide owner-identity substitute policy. Missing fields deliberately
  * stay missing on disk; runtime defaults live in personal-substitute-runtime. */
 export type PersonalSubstituteTransport = 'plugin' | 'platform';
+/** Native P2P is a per-turn delivery choice, never a value of the legacy global
+ * transport field. Group/plugin/platform configuration therefore stays intact. */
+export type PersonalSubstituteOwnerTransport = PersonalSubstituteTransport | 'private-bot';
 export type PersonalSubstituteInboundTransport = PersonalSubstituteTransport | 'auto';
 export type PersonalSubstituteDmScope = 'inherit' | 'owner_self_only' | 'allowlist' | 'all_internal_human';
 export type PersonalSubstituteDmReplyMode = 'plain' | 'quote' | 'thread';
@@ -153,8 +168,17 @@ export interface PersonalSubstituteGlobalConfig {
   disableControlCard?: boolean;
   requireMention?: boolean;
   triggerPrefixes?: string[];
+  groupTriggerPrefixes?: string[];
+  dmTriggerPrefixes?: string[];
   groupRequirePrefix?: boolean;
   dmRequirePrefix?: boolean;
+  /** Opt-in local user-token poller. Missing/false preserves legacy DM routing. */
+  nativeP2pEnabled?: boolean;
+  /** Managed monotonic activation generation; 0/missing is the legacy draft. */
+  nativeP2pEpoch?: number;
+  /** Default ON only while nativeP2pEnabled is true; never enables the poller. */
+  nativeP2pReactionReceipts?: boolean;
+  nativeP2pReactionEmoji?: string;
   keywords?: string[];
   trustedSenderOpenIds?: string[];
   ignoredSenderOpenIds?: string[];
@@ -176,7 +200,8 @@ export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
   'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'dmScope', 'chats', 'alwaysOnChats',
   'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'dmReplyMode', 'topicGroups',
   'replyFormat', 'progressReminderSec', 'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
-  'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
+  'triggerPrefixes', 'groupTriggerPrefixes', 'dmTriggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix',
+  'nativeP2pEnabled', 'nativeP2pEpoch', 'nativeP2pReactionReceipts', 'nativeP2pReactionEmoji', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
   'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
   'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools', 'tieredAccessEnabled',
@@ -269,6 +294,7 @@ export function normalizePersonalSubstituteConfig(
     'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
     'groupRequirePrefix', 'dmRequirePrefix', 'ignoreMentionsBetweenTargets',
     'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'tieredAccessEnabled', 'ownerCommandEnabled',
+    'nativeP2pEnabled', 'nativeP2pReactionReceipts',
   ] as const) {
     read(key, typeof input[key] === 'boolean' ? input[key] as boolean : undefined, value => { out[key] = value; });
   }
@@ -298,12 +324,21 @@ export function normalizePersonalSubstituteConfig(
     out.ownerCommandPrefixes = value;
   });
   read('targets', normalizeTargets(input.targets), value => { out.targets = value; });
-  read('triggerPrefixes', normalizeStringList(input.triggerPrefixes, { maxItemLength: PERSONAL_SUBSTITUTE_PREFIX_MAX }),
-    value => {
-      const normalized = value.map(normalizeToken);
-      if (normalized.some(prefix => !prefix)) { fail('invalid_personalSubstitute_triggerPrefixes'); return; }
-      out.triggerPrefixes = [...new Set(normalized as string[])];
-    });
+  for (const key of ['triggerPrefixes', 'groupTriggerPrefixes', 'dmTriggerPrefixes'] as const) {
+    read(key, normalizeStringList(input[key], { maxItemLength: PERSONAL_SUBSTITUTE_PREFIX_MAX }),
+      value => {
+        const normalized = value.map(normalizeToken);
+        if (normalized.some(prefix => !prefix)) { fail(`invalid_personalSubstitute_${key}`); return; }
+        out[key] = [...new Set(normalized as string[])];
+      });
+  }
+  read('nativeP2pReactionEmoji', typeof input.nativeP2pReactionEmoji === 'string'
+    && /^[A-Za-z0-9_]{1,128}$/.test(input.nativeP2pReactionEmoji.trim())
+    ? input.nativeP2pReactionEmoji.trim() : undefined,
+  value => { out.nativeP2pReactionEmoji = value; });
+  read('nativeP2pEpoch', typeof input.nativeP2pEpoch === 'number'
+    && Number.isSafeInteger(input.nativeP2pEpoch) && input.nativeP2pEpoch >= 0
+    ? input.nativeP2pEpoch : undefined, value => { out.nativeP2pEpoch = value; });
   read('ownerPresencePauseMinutes', typeof input.ownerPresencePauseMinutes === 'number'
     && Number.isSafeInteger(input.ownerPresencePauseMinutes)
     && input.ownerPresencePauseMinutes >= 0
@@ -365,7 +400,10 @@ export function normalizePersonalSubstituteConfig(
 }
 
 export function validatePersonalSubstituteCommandConflicts(config: PersonalSubstituteGlobalConfig): void {
-  const prefixes = config.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES];
+  const prefixes = [...new Set([
+    ...effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group'),
+    ...effectivePersonalSubstituteSceneTriggerPrefixes(config, 'p2p'),
+  ])];
   const seen = new Set<string>();
   for (const prefix of prefixes) {
     const normalized = normalizeToken(prefix);
@@ -388,6 +426,27 @@ export function validatePersonalSubstituteCommandConflicts(config: PersonalSubst
   // group mention / chat scope / pause gates still protect admission. The
   // group/dmRequirePrefix preferences stay stored so re-adding prefixes makes
   // them effective again without a second save in the advanced dialog.
+}
+
+/** Native P2P reads and writes with one app-scoped user token. Multiple or
+ * partially identified owners are ambiguous and therefore fail closed. */
+export function personalSubstituteNativeP2pOwner(
+  config: Pick<PersonalSubstituteGlobalConfig, 'targets'> | undefined,
+): SubstituteTarget | undefined {
+  const humans = (config?.targets ?? []).filter(target => !target.appId);
+  if (humans.length === 0 || humans.some(target => !isUsableOpenId(target.openId))) return undefined;
+  const openIds = new Set(humans.map(target => target.openId));
+  return openIds.size === 1 ? humans[0] : undefined;
+}
+
+export function nextPersonalSubstituteNativeP2pEpoch(current: unknown): number {
+  const previous = typeof current === 'number' && Number.isSafeInteger(current) && current >= 0 ? current : 0;
+  // The settings writer evaluates its merge function once for validation and
+  // again under the write lock. A wall-clock value would make those candidates
+  // differ after an async capability probe. Equality is the only runtime check,
+  // so a deterministic monotonic generation is sufficient.
+  if (previous >= Number.MAX_SAFE_INTEGER) throw new Error('personalSubstitute_native_p2p_epoch_exhausted');
+  return previous + 1;
 }
 
 const PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR = /[\s,，]+/u;

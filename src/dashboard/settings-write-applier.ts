@@ -23,7 +23,7 @@ import { homedir } from 'node:os';
 import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title-mode.js';
 import { parseSidebarLinkDomains } from '../im/lark/lark-hosts.js';
 import { isValidEnterLoadRatio, isValidEnterMemUsedFrac } from '../core/host-overload-alert.js';
-import { getLoadedConfigPath } from '../bot-registry.js';
+import { getLoadedConfigPath, type SubstituteTarget } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
@@ -76,6 +76,8 @@ import { isValidSessionTmpIdleMaxDays, validateSessionTmpRootWrite } from '../co
 import {
   missingSelfChat,
   normalizePersonalSubstituteConfig,
+  nextPersonalSubstituteNativeP2pEpoch,
+  personalSubstituteNativeP2pOwner,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
 } from '../core/personal-substitute-config.js';
@@ -1125,6 +1127,26 @@ export async function applySettingsWrite(
         ...incoming,
         enabled: (incoming.enabled as boolean | undefined) ?? currentBlock.enabled ?? false,
       };
+      const nativeOwner = (value: unknown): string | undefined => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+        const block = value as Record<string, unknown>;
+        const targets = Array.isArray(block.targets)
+          ? block.targets.filter((target): target is SubstituteTarget => !!target && typeof target === 'object' && !Array.isArray(target))
+          : [];
+        return personalSubstituteNativeP2pOwner({ targets })?.openId;
+      };
+      const nativeAuthorityChanged = currentBlock.targetBotAppId !== merged.targetBotAppId
+        || nativeOwner(currentBlock) !== nativeOwner(merged);
+      // This is server-managed activation authority. Ignore a stale browser value,
+      // then increment only for an actual opt-in or Bot/owner transition.
+      if (currentBlock.nativeP2pEpoch !== undefined) merged.nativeP2pEpoch = currentBlock.nativeP2pEpoch;
+      else delete merged.nativeP2pEpoch;
+      const nativeActive = (block: Record<string, unknown>): boolean => block.enabled === true
+        && block.nativeP2pEnabled === true && block.enableDm !== false;
+      if (nativeActive(merged)
+          && (!nativeActive(currentBlock) || nativeAuthorityChanged)) {
+        merged.nativeP2pEpoch = nextPersonalSubstituteNativeP2pEpoch(currentBlock.nativeP2pEpoch);
+      }
       for (const [key, value] of Object.entries(incoming)) {
         if (value === null || ((key === 'pauseCommand' || key === 'resumeCommand'
             || key === 'customPrompt') && value === '')) {
