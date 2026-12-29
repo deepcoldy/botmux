@@ -432,7 +432,10 @@ describe('startCardFooterExtensionPoller', () => {
       expect(counts.get('slow')).toBe(2);
 
       stop();
+      // 同时钉住 clearTimeout：仅靠 stopped 标志时，待触发的定时器仍留在 fake timer 队列里。
+      expect(vi.getTimerCount()).toBe(0);
       stop(); // idempotent
+      expect(vi.getTimerCount()).toBe(0);
       await vi.advanceTimersByTimeAsync(120_000);
       expect(counts.get('fast')).toBe(4);
       expect(counts.get('slow')).toBe(2);
@@ -462,6 +465,8 @@ describe('startCardFooterExtensionPoller', () => {
     }
   });
 
+  // 源码结构护栏(K3)：startDaemon 是无法离线驱动的巨型闭包，守轮询器启动接线与
+  // graceful shutdown / process exit 两处清理——漏清理会让后台定时器及其命令在退出路径残留。
   it('wires daemon startup and both shutdown/exit cleanup hooks', () => {
     const daemonSource = readFileSync(new URL('../src/daemon.ts', import.meta.url), 'utf8');
     expect(daemonSource).toContain('startCardFooterExtensionPoller(');
