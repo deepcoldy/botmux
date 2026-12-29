@@ -379,6 +379,7 @@ import {
   enqueueDurableInboxExhaustedNotice,
   enqueueDurableInboxRetryNotice,
 } from './services/durable-inbox-retry-notice.js';
+import { reapplyRetainedRecoveryCancellation } from './services/ordinary-turn-recovery.js';
 import { collectRecentRecoveryChats, PRIMARY_RECOVERY_ACTIVE_DAYS } from './services/primary-recovery-chats.js';
 import { botInChat } from './services/groups-store.js';
 import {
@@ -37835,12 +37836,26 @@ async function handlePrincipalLaneLiveMessage(
         throw new Error(`principal-lane identity resolution failed: ${resolved.status}:${resolved.reason}`);
       }
 
-      const hydrated = await sessionStore.hydratePrincipalLaneForIngress(
-        sourceDs.session.sessionId,
-        laneId,
-      );
+      const sourceSession = sourceDs.session;
+      const sourceSessionId = sourceSession.sessionId;
+      let recoveryAtRead = sourceSession.ordinaryTurnRecovery;
+      let hydrated = await sessionStore.hydratePrincipalLaneForIngress(sourceSessionId, laneId);
+      // A stop or continuation may commit during hydration. Re-read the
+      // entire validated row (including inherited reply targets) once.
+      if (laneId === 'source' && hydrated.status === 'ready'
+          && sourceSession.ordinaryTurnRecovery !== recoveryAtRead) {
+        recoveryAtRead = sourceSession.ordinaryTurnRecovery;
+        hydrated = await sessionStore.hydratePrincipalLaneForIngress(sourceSessionId, laneId);
+      }
       if (hydrated.status !== 'ready') {
         throw new Error(`principal-lane hydrate failed: ${hydrated.status}:${hydrated.reason}`);
+      }
+      // Do not bind a stale source's admission alias to its replacement.
+      if (laneId === 'source' && (activeSessions.get(sessionKey(ctx.anchor, ctx.larkAppId)) !== sourceDs
+          || sourceDs.session !== sourceSession || sourceSession.status !== 'active'
+          || sourceSession.sessionId !== hydrated.session.sessionId
+          || sourceSession.ordinaryTurnRecovery !== recoveryAtRead)) {
+        throw new Error('principal-lane source changed during hydration');
       }
       const runtimeAdmissionKey = principalLaneRuntimeAdmissionKey({
         larkAppId: ctx.larkAppId,
@@ -37850,8 +37865,11 @@ async function handlePrincipalLaneLiveMessage(
 
       let laneDs: DaemonSession;
       if (laneId === 'source') {
+        reapplyRetainedRecoveryCancellation(hydrated.session, sourceSession);
         laneDs = sourceDs;
-        laneDs.session = hydrated.session;
+        // The live recovery coordinator and its timers are bound to this
+        // exact session object. Refresh the row without detaching the owner.
+        syncXpiSession(laneDs, hydrated.session);
         laneDs.runtimeRoutingAnchor = hydrated.runtimeRoutingAnchor;
       } else {
         const runtimeKey = sessionKey(hydrated.runtimeRoutingAnchor, ctx.larkAppId);

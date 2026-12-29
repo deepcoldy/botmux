@@ -6,6 +6,7 @@ import {
   disposeOrdinaryTurnRecovery,
   handleOrdinaryTurnRecoveryTerminal,
   ordinaryTurnRecoveryArmed,
+  reapplyRetainedRecoveryCancellation,
   ordinaryTurnRecoveryHandlesTerminal,
   ordinaryTurnRecoverySilentTurnIds,
   requireOrdinaryTurnRecoveryAttention,
@@ -1151,6 +1152,33 @@ describe('restricted capacity-recovery policy', () => {
     expect(enqueue).toHaveBeenCalledOnce();
     expect(session.ordinaryTurnRecovery).toMatchObject({ status: 'running', continuationsStarted: 1 });
     disposeOrdinaryTurnRecovery(session);
+  });
+  it('only carries an unpersisted cancellation over its exact pre-stop row and attachment (#6834)', () => {
+    const live = { sessionId: 'source-stop', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
+    const before = structuredClone(live);
+    const persist = vi.fn().mockImplementationOnce(() => { throw new Error('stop failed'); });
+    attach(live, { persist });
+    try {
+      cancelOrdinaryTurnRecoveryForUserInput(live, 'om_next');
+      const stale = structuredClone(before);
+      reapplyRetainedRecoveryCancellation(stale, live);
+      expect(stale.ordinaryTurnRecovery.status).toBe('cancelled');
+      for (const changed of [
+        state({ ...before.ordinaryTurnRecovery, logicalTurnId: 'om_other' }),
+        state({ ...before.ordinaryTurnRecovery, currentTurnId: 'om_retry' }),
+        state({ status: 'completed' }),
+      ]) {
+        const row = { sessionId: live.sessionId, ordinaryTurnRecovery: structuredClone(changed) };
+        reapplyRetainedRecoveryCancellation(row, live);
+        expect(row.ordinaryTurnRecovery).toEqual(changed);
+      }
+      disposeOrdinaryTurnRecovery(live);
+      attach(live);
+      reapplyRetainedRecoveryCancellation(before, live);
+      expect(before.ordinaryTurnRecovery.status).toBe('backoff');
+    } finally {
+      disposeOrdinaryTurnRecovery(live);
+    }
   });
   it('keeps the replacement backoff armed when the previous session is disposed late', () => {
     const original = { sessionId: 'capacity-replace', ordinaryTurnRecovery: state({ status: 'backoff', nextAttemptAt: 16_000 }) };
