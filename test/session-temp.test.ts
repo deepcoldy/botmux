@@ -999,6 +999,81 @@ describe('orphan scratch sweep (#1748)', () => {
     expect(existsSync(lock)).toBe(false);
   });
 
+  it('does not delete a normal successor claim-lock acquired between stale recheck and teardown', async () => {
+    const dir = dataDir();
+    const target = join(dir, 'recheck-teardown-race');
+    mkdirSync(target, { recursive: true });
+    const lock = `${target}.claim-lock`;
+
+    // Old holder H acquires the lock, then its lock mtime ages past the stale window.
+    let active = 0;
+    let maxActive = 0;
+    let releaseOldHolder!: () => void;
+    let oldHolderInBody!: () => void;
+    const oldHolderEntered = new Promise<void>(resolve => { oldHolderInBody = resolve; });
+    const oldHolderDone = withSessionTempClaimLockAsync(target, async () => {
+      oldHolderInBody();
+      await new Promise<void>(resolve => { releaseOldHolder = resolve; });
+    });
+    await oldHolderEntered;
+
+    // Backdate H's lock so reclaimer R's stale recheck returns true.
+    const aged = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, aged, aged);
+
+    let releaseSuccessor!: () => void;
+    let successorPromise: Promise<void> | undefined;
+    let thirdPartyPromise: Promise<void> | undefined;
+    let hookRan = false;
+
+    // Reclaimer R starts; right AFTER its stale recheck passes and BEFORE
+    // teardown syscalls execute, old holder H exits/releases its lock and normal
+    // successor S acquires the lock synchronously on the uncontended fast path.
+    const reclaimerDone = withSessionTempClaimLockAsync(target, async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      active--;
+    }, {
+      onBeforeStaleTeardown: () => {
+        if (hookRan) return;
+        hookRan = true;
+        const entries = readdirSync(lock);
+        for (const name of entries) unlinkSync(join(lock, name));
+        rmSync(lock, { recursive: true, force: true });
+        // Normal successor S acquires synchronously before returning its Promise.
+        successorPromise = withSessionTempClaimLockAsync(target, async () => {
+          active++;
+          maxActive = Math.max(maxActive, active);
+          await new Promise<void>(resolve => { releaseSuccessor = resolve; });
+          active--;
+        });
+      },
+    });
+
+    await vi.waitFor(() => expect(hookRan).toBe(true));
+    expect(successorPromise).toBeDefined();
+    // Third claimant T arrives while S still holds the critical section.
+    thirdPartyPromise = withSessionTempClaimLockAsync(target, async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise(resolve => setTimeout(resolve, 10));
+      active--;
+    });
+    // Give R and T several retry ticks while S is still inside critical section.
+    await new Promise(resolve => setTimeout(resolve, 45));
+    expect(active).toBe(1);
+    expect(maxActive).toBe(1);
+    expect(existsSync(lock)).toBe(true);
+
+    releaseSuccessor();
+    releaseOldHolder();
+    await Promise.all([oldHolderDone, successorPromise, reclaimerDone, thirdPartyPromise]);
+
+    expect(maxActive).toBe(1);
+    expect(existsSync(lock)).toBe(false);
+  });
+
   it('lets a resumed session recreate the scratch the sweep removed', async () => {
     const root = sweepRoot();
     const data = dataDir();

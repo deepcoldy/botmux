@@ -20,11 +20,18 @@
  * rewind again.
  */
 import { randomBytes } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, rmdirSync, rmSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as sessionStore from '../services/session-store.js';
 import { readGlobalConfig } from '../global-config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import {
+  defaultIsProcessAlive,
+  isDirLeaseLockStale,
+  tryAcquireDirLeaseLockOnce,
+  tryReclaimStaleDirLeaseLock,
+  type AcquiredDirLease,
+} from '../utils/dir-lease-lock.js';
 import { findLiveProcessReferences, type LiveReferenceProbe } from '../utils/dir-process-probe.js';
 import { sweepOrphanSessionMcpGatewayDirs } from './plugins/mcp/socket-dir.js';
 import { sweepOrphanSessionTempDirs } from './session-temp.js';
@@ -32,13 +39,10 @@ import { sweepOrphanRiffHostReceiptDirs } from './riff-host-receipt-cleanup.js';
 import { sweepRewindBackups } from './rewind-backup-retention.js';
 
 const RUNTIME_SWEEP_LOCK_DIRNAME = '.runtime-sweep.lock';
-const RUNTIME_SWEEP_RECLAIM_DIRNAME = '.runtime-sweep.reclaim';
 const RUNTIME_SWEEP_LAST_FILENAME = '.runtime-sweep.last';
-const RUNTIME_SWEEP_OWNER_FILENAME = 'owner';
 const RUNTIME_SWEEP_LOCK_STALE_MS = 10 * 60_000;
 const RUNTIME_SWEEP_LOCK_HEARTBEAT_MS = 60_000;
 const RUNTIME_SWEEP_LOCK_INIT_GRACE_MS = 5_000;
-const RUNTIME_SWEEP_RECLAIM_STALE_MS = 30_000;
 const RUNTIME_SWEEP_ERROR_RETRY_MS = 5 * 60_000;
 
 export interface SessionRuntimeSweepDeps {
@@ -59,137 +63,21 @@ export interface SessionRuntimeSweepDeps {
   now?: () => number;
   /** PID liveness probe override for deterministic tests. */
   isPidAlive?: (pid: number) => boolean;
+  /** Test seam invoked after stale recheck passes and immediately before stale lock teardown. */
+  onBeforeStaleTeardown?: () => void;
   sweepScratch?: typeof sweepOrphanSessionTempDirs;
   sweepGateway?: typeof sweepOrphanSessionMcpGatewayDirs;
   sweepRiffReceipts?: typeof sweepOrphanRiffHostReceiptDirs;
   log: { info(message: string): void; warn(message: string): void };
 }
 
-function defaultIsPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
-  }
-}
-
-function parseOwnerPid(raw: string | undefined): number | undefined {
-  if (!raw) return undefined;
+function parseOwnerPid(raw: string): number | undefined {
   const colon = raw.indexOf(':');
   if (colon <= 0) return undefined;
   const pidPart = raw.slice(0, colon);
   if (!/^\d+$/.test(pidPart)) return undefined;
   const pid = Number.parseInt(pidPart, 10);
   return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
-}
-
-function readLockOwner(ownerFile: string): string | undefined {
-  try { return readFileSync(ownerFile, 'utf8').trim(); } catch { return undefined; }
-}
-
-function releaseOwnerLockDir(lockPath: string, ownerFile: string, expectedOwner: string, expectedIno?: number): void {
-  try {
-    const stat = lstatSync(lockPath);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return;
-    if (expectedIno !== undefined && stat.ino !== expectedIno) return;
-  } catch { return; }
-  if (readLockOwner(ownerFile) !== expectedOwner) return;
-  try { unlinkSync(ownerFile); } catch { /* already gone */ }
-  try { rmdirSync(lockPath); } catch { /* non-empty: successor took over */ }
-}
-
-function isSweepLockStale(
-  lockPath: string,
-  ownerFile: string,
-  nowMs: number,
-  isPidAlive: (pid: number) => boolean,
-  staleMs: number,
-): boolean {
-  let stat;
-  try { stat = lstatSync(lockPath); } catch { return false; }
-  if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-  const ageMs = nowMs - stat.mtimeMs;
-  // Also reclaim locks whose mtime sits beyond `staleMs` in the future (e.g. a
-  // backward NTP clock step after a holder hung or had its PID recycled); a
-  // healthy live holder stamps mtime back to `now()` on every heartbeat.
-  if (ageMs > staleMs || ageMs < -staleMs) return true;
-  const owner = readLockOwner(ownerFile);
-  if (!owner) return ageMs > RUNTIME_SWEEP_LOCK_INIT_GRACE_MS || ageMs < -RUNTIME_SWEEP_LOCK_INIT_GRACE_MS;
-  const pid = parseOwnerPid(owner);
-  if (pid === undefined) {
-    return ageMs > RUNTIME_SWEEP_LOCK_INIT_GRACE_MS || ageMs < -RUNTIME_SWEEP_LOCK_INIT_GRACE_MS;
-  }
-  return !isPidAlive(pid);
-}
-
-function tryAcquireOwnerLockDirOnce(lockPath: string, ownerFile: string, ownerValue: string, nowMs: number): boolean {
-  try {
-    mkdirSync(lockPath, { mode: 0o700 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    return false;
-  }
-  try {
-    writeFileSync(ownerFile, ownerValue, { mode: 0o600, flag: 'wx' });
-  } catch {
-    try { rmdirSync(lockPath); } catch { /* non-empty or already replaced */ }
-    return false;
-  }
-  const t = new Date(nowMs);
-  try { utimesSync(lockPath, t, t); } catch { /* best-effort */ }
-  return true;
-}
-
-function tryReclaimStaleSweepLock(
-  dataDir: string,
-  lockPath: string,
-  ownerFile: string,
-  nowMs: number,
-  isPidAlive: (pid: number) => boolean,
-  staleMs: number,
-): boolean {
-  const reclaimPath = join(dataDir, RUNTIME_SWEEP_RECLAIM_DIRNAME);
-  const reclaimOwnerFile = join(reclaimPath, RUNTIME_SWEEP_OWNER_FILENAME);
-  const reclaimOwnerValue = `${process.pid}:${randomBytes(12).toString('hex')}`;
-  let acquired = false;
-  try {
-    acquired = tryAcquireOwnerLockDirOnce(reclaimPath, reclaimOwnerFile, reclaimOwnerValue, nowMs);
-  } catch {
-    return false;
-  }
-  if (!acquired && isSweepLockStale(reclaimPath, reclaimOwnerFile, nowMs, isPidAlive, RUNTIME_SWEEP_RECLAIM_STALE_MS)) {
-    const staleReclaimOwner = readLockOwner(reclaimOwnerFile);
-    let staleReclaimIno: number | undefined;
-    try {
-      const stat = lstatSync(reclaimPath);
-      if (stat.isDirectory() && !stat.isSymbolicLink()) staleReclaimIno = stat.ino;
-    } catch { /* vanished */ }
-    if (staleReclaimIno !== undefined) {
-      if (staleReclaimOwner !== undefined) {
-        releaseOwnerLockDir(reclaimPath, reclaimOwnerFile, staleReclaimOwner, staleReclaimIno);
-      } else {
-        try { rmdirSync(reclaimPath); } catch { /* raced or non-empty */ }
-      }
-    }
-    try {
-      acquired = tryAcquireOwnerLockDirOnce(reclaimPath, reclaimOwnerFile, reclaimOwnerValue, nowMs);
-    } catch {
-      return false;
-    }
-  }
-  if (!acquired) return false;
-  let reclaimIno: number | undefined;
-  try { reclaimIno = lstatSync(reclaimPath).ino; } catch { /* vanished */ }
-  try {
-    if (!isSweepLockStale(lockPath, ownerFile, nowMs, isPidAlive, staleMs)) return false;
-    if (readLockOwner(reclaimOwnerFile) !== reclaimOwnerValue) return false;
-    try { rmSync(lockPath, { recursive: true, force: true }); } catch { return false; }
-    return true;
-  } finally {
-    releaseOwnerLockDir(reclaimPath, reclaimOwnerFile, reclaimOwnerValue, reclaimIno);
-  }
 }
 
 type SweepLockLease =
@@ -207,38 +95,39 @@ function tryAcquireSweepLock(
   now: () => number,
   isPidAlive: (pid: number) => boolean,
   staleMs: number,
+  onBeforeStaleTeardown?: () => void,
 ): SweepLockLease {
   const lockPath = join(dataDir, RUNTIME_SWEEP_LOCK_DIRNAME);
-  const ownerFile = join(lockPath, RUNTIME_SWEEP_OWNER_FILENAME);
   const ownerValue = `${process.pid}:${randomBytes(12).toString('hex')}`;
+  const staleOpts = () => ({
+    nowMs: now(),
+    staleMs,
+    parsePid: parseOwnerPid,
+    isPidAlive,
+    initGraceMs: RUNTIME_SWEEP_LOCK_INIT_GRACE_MS,
+    reclaimFutureMtime: true,
+    ...(onBeforeStaleTeardown ? { onBeforeStaleTeardown } : {}),
+  });
   for (let attempt = 0; attempt < 2; attempt++) {
-    let acquired: boolean;
+    let acquired: AcquiredDirLease | undefined;
     try {
-      acquired = tryAcquireOwnerLockDirOnce(lockPath, ownerFile, ownerValue, now());
+      acquired = tryAcquireDirLeaseLockOnce(lockPath, ownerValue, now());
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'ENOENT' || code === 'ENOTDIR') return { status: 'no-dir' };
       return { status: 'busy' };
     }
     if (acquired) {
-      let lockIno: number | undefined;
-      try { lockIno = lstatSync(lockPath).ino; } catch { /* vanished */ }
-      const stillOwned = (): boolean => readLockOwner(ownerFile) === ownerValue;
+      const lease = acquired;
       return {
         status: 'acquired',
-        stillOwned,
-        heartbeat: () => {
-          if (!stillOwned()) return;
-          const t = new Date(now());
-          try { utimesSync(lockPath, t, t); } catch { /* best-effort */ }
-        },
-        release: () => {
-          releaseOwnerLockDir(lockPath, ownerFile, ownerValue, lockIno);
-        },
+        stillOwned: () => lease.stillOwned(),
+        heartbeat: () => { lease.heartbeat(now()); },
+        release: () => { lease.release(); },
       };
     }
-    if (attempt === 0 && isSweepLockStale(lockPath, ownerFile, now(), isPidAlive, staleMs)) {
-      if (tryReclaimStaleSweepLock(dataDir, lockPath, ownerFile, now(), isPidAlive, staleMs)) continue;
+    if (attempt === 0 && isDirLeaseLockStale(lockPath, staleOpts())) {
+      if (tryReclaimStaleDirLeaseLock(lockPath, staleOpts())) continue;
     }
     return { status: 'busy' };
   }
@@ -303,7 +192,7 @@ export function createSessionRuntimeSweeper(deps: SessionRuntimeSweepDeps): () =
   const lockStaleMs = deps.lockStaleMs ?? RUNTIME_SWEEP_LOCK_STALE_MS;
   const heartbeatIntervalMs = Math.max(25, Math.min(RUNTIME_SWEEP_LOCK_HEARTBEAT_MS, Math.floor(lockStaleMs / 3)));
   const now = deps.now ?? Date.now;
-  const isPidAlive = deps.isPidAlive ?? defaultIsPidAlive;
+  const isPidAlive = deps.isPidAlive ?? defaultIsProcessAlive;
   const sweepScratch = deps.sweepScratch ?? sweepOrphanSessionTempDirs;
   const sweepGateway = deps.sweepGateway ?? sweepOrphanSessionMcpGatewayDirs;
   const sweepRiffReceipts = deps.sweepRiffReceipts ?? sweepOrphanRiffHostReceiptDirs;
@@ -318,7 +207,7 @@ export function createSessionRuntimeSweeper(deps: SessionRuntimeSweepDeps): () =
       const idleMaxDays = readIdleMaxDays();
       const configKey = JSON.stringify({ idleMaxDays: idleMaxDays ?? 0, root: readSessionTmpRoot() ?? '' });
       if (isWithinSweepCooldown(deps.dataDir, minIntervalMs, configKey, now())) return;
-      lease = tryAcquireSweepLock(deps.dataDir, now, isPidAlive, lockStaleMs);
+      lease = tryAcquireSweepLock(deps.dataDir, now, isPidAlive, lockStaleMs, deps.onBeforeStaleTeardown);
       if (lease.status === 'busy') return;
       if (lease.status === 'acquired') {
         const acquiredLease = lease;

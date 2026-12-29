@@ -320,6 +320,67 @@ describe('readonly session scratch removal', () => {
     expect(existsSync(leaf)).toBe(false);
   });
 
+  it('skips an entire profile when root/<profile> itself is a submount during default orphan sweep and close cleanup', async () => {
+    const data = join(home, 'data');
+    const path = ensureSessionTempDir(data, 'orphan-under-mounted-profile');
+    aliases.push(dirname(dirname(path)));
+    const root = realpathSync(join(home, '.cache', 'botmux', 'session-tmp'));
+    const leaf = realpathSync(path);
+    const profileDir = dirname(leaf);
+    const artifact = join(leaf, 'bind-source-file');
+    writeFileSync(artifact, 'must-survive');
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(artifact, old, old);
+    utimesSync(leaf, old, old);
+    mountControl.root = profileDir;
+    mountControl.enabled = true;
+    const probe = vi.fn(async () => new Set<string>());
+    fsControl.readdirCalls = [];
+
+    // Default idleMaxDays = 0 orphan sweep must not touch anything under mounted profileDir.
+    const removed = await sweepOrphanSessionTempDirs(data, new Set(), {
+      root,
+      liveReferences: probe,
+    });
+
+    expect(removed).toEqual([]);
+    expect(probe).not.toHaveBeenCalled();
+    expect(fsControl.readdirCalls.some(p => p === profileDir || p.startsWith(`${profileDir}/`))).toBe(false);
+    expect(readFileSync(artifact, 'utf8')).toBe('must-survive');
+
+    // Close cleanup must also refuse to retire a leaf under a mounted profileDir.
+    await expect(cleanupSessionTempDir(data, 'orphan-under-mounted-profile')).rejects.toMatchObject({ code: 'EBUSY' });
+    expect(readFileSync(artifact, 'utf8')).toBe('must-survive');
+  });
+
+  it('skips only the mounted session while still sweeping unmounted siblings in the same profile', async () => {
+    const data = join(home, 'data');
+    const mounted = ensureSessionTempDir(data, 'sibling-mounted');
+    const unmounted = ensureSessionTempDir(data, 'sibling-unmounted');
+    aliases.push(dirname(dirname(mounted)));
+    const root = realpathSync(join(home, '.cache', 'botmux', 'session-tmp'));
+    const mountedLeaf = realpathSync(mounted);
+    const unmountedLeaf = realpathSync(unmounted);
+    const submount = join(mountedLeaf, 'sub', 'merged');
+    mkdirSync(submount, { recursive: true });
+    writeFileSync(join(submount, 'keep'), 'mounted');
+    writeFileSync(join(unmountedLeaf, 'drop'), 'orphan');
+    const old = new Date(Date.now() - 10 * 60_000);
+    utimesSync(mountedLeaf, old, old);
+    utimesSync(unmountedLeaf, old, old);
+    mountControl.root = submount;
+    mountControl.enabled = true;
+
+    const removed = await sweepOrphanSessionTempDirs(data, new Set(), {
+      root,
+      liveReferences: async () => new Set<string>(),
+    });
+
+    expect(removed).toEqual([unmountedLeaf]);
+    expect(existsSync(unmountedLeaf)).toBe(false);
+    expect(readFileSync(join(submount, 'keep'), 'utf8')).toBe('mounted');
+  });
+
   it('refuses to detach and recursively remove a tree that is still mounted', async () => {
     const data = join(home, 'data');
     const path = ensureSessionTempDir(data, 'mounted-close');

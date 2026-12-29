@@ -384,6 +384,114 @@ describe('session runtime sweep (#1748)', () => {
     expect(scratch).toHaveBeenCalledTimes(2);
   });
 
+  it('does not delete a normal successor sweep lock acquired between stale recheck and teardown', async () => {
+    const data = dataDir();
+    let clock = 80_000_000;
+    const lockDir = join(data, '.runtime-sweep.lock');
+
+    let active = 0;
+    let maxActive = 0;
+    let releaseOld!: () => void;
+    let oldEntered!: () => void;
+    const oldStarted = new Promise<void>(resolve => { oldEntered = resolve; });
+
+    const makeSweeper = (
+      onScratch: () => Promise<string[]>,
+      onBeforeStaleTeardown?: () => void,
+    ) => createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      now: () => clock,
+      onBeforeStaleTeardown,
+      sweepScratch: vi.fn(onScratch),
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+
+    // Old holder H acquires the real sweep lock.
+    const oldSweeper = makeSweeper(async () => {
+      oldEntered();
+      await new Promise<void>(resolve => { releaseOld = resolve; });
+      return [];
+    });
+    const oldRun = oldSweeper();
+    await oldStarted;
+
+    // Advance clock past stale window so reclaimer R sees H's lock as stale.
+    clock += 15 * 60_000;
+
+    let releaseSuccessor!: () => void;
+    let successorEnteredResolve!: () => void;
+    const successorEntered = new Promise<void>(resolve => { successorEnteredResolve = resolve; });
+    let successorRun: Promise<void> | undefined;
+    let hookRan = false;
+    const successorSweeper = makeSweeper(async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      successorEnteredResolve();
+      await new Promise<void>(resolve => { releaseSuccessor = resolve; });
+      active--;
+      return [];
+    });
+    const reclaimerScratch = vi.fn(async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      active--;
+      return [] as string[];
+    });
+    const reclaimerSweeper = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      now: () => clock,
+      onBeforeStaleTeardown: () => {
+        hookRan = true;
+        // Between R's stale recheck and teardown, H releases and normal
+        // successor S acquires the lock synchronously on the uncontended path.
+        rmSync(lockDir, { recursive: true, force: true });
+        successorRun = successorSweeper();
+      },
+      sweepScratch: reclaimerScratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+
+    // R executes: its teardown must fail cleanly without touching S's live lock.
+    await reclaimerSweeper();
+    await successorEntered;
+    expect(hookRan).toBe(true);
+    expect(reclaimerScratch).not.toHaveBeenCalled();
+    expect(existsSync(lockDir)).toBe(true);
+
+    // Third daemon T tries to sweep while S is still active: must see S's intact lock and skip.
+    const thirdScratch = vi.fn(async () => [] as string[]);
+    const thirdSweeper = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      now: () => clock,
+      sweepScratch: thirdScratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+    await thirdSweeper();
+    expect(thirdScratch).not.toHaveBeenCalled();
+    expect(maxActive).toBe(1);
+
+    releaseSuccessor();
+    releaseOld();
+    await Promise.all([oldRun, successorRun]);
+    expect(maxActive).toBe(1);
+    expect(existsSync(lockDir)).toBe(false);
+  });
+
   it('does not record cooldown when a round is skipped because stores are unreadable', async () => {
     const data = dataDir();
     mkdirSync(join(data, 'session-stores', 'appA'), { recursive: true });
