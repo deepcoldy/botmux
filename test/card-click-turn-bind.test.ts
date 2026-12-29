@@ -36,9 +36,9 @@ vi.mock('../src/im/lark/identity-cache.js', () => ({
 }));
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
   isKnownPeerBot: () => false,
-  evaluateTalk: () => ({ allowed: true, reason: 'allowedUser' }),
+  evaluateTalk: (...args: unknown[]) => mocks.evaluateTalk(...args),
   canOperate: () => true,
-  grantCommandRestriction: () => ({ blocked: false }),
+  grantCommandRestriction: (...args: unknown[]) => ({ blocked: mocks.grantBlocked(...args) }),
   isTrustedSameOwnerSiblingBot: () => false,
 }));
 vi.mock('../src/services/team-bots-store.js', () => ({
@@ -81,6 +81,8 @@ afterEach(() => {
   mocks.getIdentity.mockReset();
   mocks.isTeamBot.mockReset();
   mocks.isTeamBot.mockReturnValue(false);
+  mocks.evaluateTalk.mockReset().mockReturnValue({ allowed: true, reason: 'allowedUser' });
+  mocks.grantBlocked.mockReset().mockReturnValue(false);
   mocks.createSession.mockReset();
   mocks.closeSession.mockReset();
   mocks.secretPaths.length = 0;
@@ -514,6 +516,75 @@ describe('card click turn binder', () => {
     expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
     expect(ds.activeInteractiveTurn).toBeUndefined();
     expect(ds.session.lastCallerOpenId).toBeUndefined();
+  });
+
+  it('re-checks talk permission after awaits and refuses a revocation before delivery', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'card-click-recheck-'));
+    dirs.push(dataDir);
+    const ds = session();
+    let revoked = false;
+    const binder = createCardClickTurnBinder({
+      activeSessions: new Map([['oc_chat::cli_app', ds]]),
+      dataDir: () => dataDir,
+      noteTurnReceived: async () => {
+        // The user is blocked while identity/turn-receipt awaits are in flight.
+        if (!revoked) {
+          revoked = true;
+          mocks.evaluateTalk.mockReturnValue({ allowed: false, reason: 'blocked' });
+        }
+      },
+      beginNewTurn: () => undefined,
+      trustedCallerForInboundTurn: async (_app, openId) => ({
+        requestUserOpenId: openId, requestLarkAppId: 'cli_app', senderType: 'user' as const,
+      }),
+    });
+    const issued = issueCardClickTurn({
+      secret: 'secret', larkAppId: 'cli_app', prompt: 'do the thing', chatId: 'oc_chat',
+      workingDir: '/tmp', now: Date.now(), nonce: 'nonce-recheck-block-1',
+    });
+    if (!issued.ok) throw new Error(issued.error);
+    const input = { larkAppId: 'cli_app', operatorOpenId: 'ou_clicker', callbackChatId: 'oc_chat', payload: issued.payload, sig: issued.sig };
+    const accepted = await binder.accept(input);
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+    expect(await accepted.run()).toEqual({ ok: false, reason: 'blocked' });
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
+
+    // The failed delivery released the single-use token; restoring talk allows a retry.
+    mocks.evaluateTalk.mockReturnValue({ allowed: true, reason: 'allowedUser' });
+    const retry = await binder.accept(input);
+    expect(retry.ok).toBe(true);
+    if (!retry.ok) return;
+    expect(await retry.run()).toEqual({ ok: true, turnId: expect.any(String) });
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-checks the grant-command restriction after awaits before delivery', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'card-click-recheck-grant-'));
+    dirs.push(dataDir);
+    const ds = session();
+    const binder = createCardClickTurnBinder({
+      activeSessions: new Map([['oc_chat::cli_app', ds]]),
+      dataDir: () => dataDir,
+      noteTurnReceived: async () => { mocks.grantBlocked.mockReturnValue(true); },
+      beginNewTurn: () => undefined,
+      trustedCallerForInboundTurn: async (_app, openId) => ({
+        requestUserOpenId: openId, requestLarkAppId: 'cli_app', senderType: 'user' as const,
+      }),
+    });
+    const issued = issueCardClickTurn({
+      secret: 'secret', larkAppId: 'cli_app', prompt: 'do the thing', chatId: 'oc_chat',
+      workingDir: '/tmp', now: Date.now(), nonce: 'nonce-recheck-grant-1',
+    });
+    if (!issued.ok) throw new Error(issued.error);
+    const accepted = await binder.accept({
+      larkAppId: 'cli_app', operatorOpenId: 'ou_clicker', callbackChatId: 'oc_chat',
+      payload: issued.payload, sig: issued.sig,
+    });
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+    expect(await accepted.run()).toEqual({ ok: false, reason: 'grant_blocked' });
+    expect(mocks.sendWorkerInput).not.toHaveBeenCalled();
   });
 
   it('rolls back a failed delivery so the session has no ghost turn', async () => {

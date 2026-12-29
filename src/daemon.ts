@@ -11354,6 +11354,23 @@ const cardClickTurns = createCardClickTurnBinder({
       // A literal false here would vouch for a team bot as a person.
       cardClickOperatorIsBotOrApp(config.session.dataDir, larkAppId, senderOpenId ?? '', senderUnionId),
     ),
+  // A p2pOpen guest clicking「下一步」is admitted like an ordinary DM message:
+  // the same prompt.submit gate and per-user quota charge run before delivery.
+  // Generic card clicks keep their canOperate gate and never reach this hook.
+  enforceTurnQuota: ({ larkAppId, chatId, anchor, senderOpenId, memberUnionId, messageId, prompt }) =>
+    enforceMessageQuotaForCliInput(
+      larkAppId,
+      chatId,
+      senderOpenId,
+      messageId,
+      anchor,
+      undefined,
+      memberUnionId,
+      'p2p',
+      false,
+      { promptContent: prompt },
+    ),
+  abortTurnQuota: (larkAppId, messageId) => abortCharge(larkAppId, messageId),
 });
 setCardClickTurnPoster((larkAppId, body) => cardClickTurns.post(larkAppId, body));
 

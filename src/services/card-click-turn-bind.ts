@@ -75,6 +75,10 @@ export interface CardClickTurnBinderDeps {
     senderOpenId: string,
     senderUnionId: string | undefined,
   ) => Promise<TrustedCaller | undefined>;
+  /** Quota + prompt.submit gate for a talk-only p2p continuation click. */
+  enforceTurnQuota?: CardClickTurnRuntimeDeps['enforceTalkQuota'];
+  /** Roll back a quota charge after a provably undelivered continuation. */
+  abortTurnQuota?: CardClickTurnRuntimeDeps['abortTalkQuota'];
 }
 
 function boundFrom(ds: DaemonSession): CardClickBoundSession {
@@ -326,6 +330,21 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       if (mayRollback()) rollback();
       return { ok: false, reason: 'delivery_failed' };
     }
+    // Identity/turn-receipt awaits above can cross a talk/grant revocation
+    // (blocklist, p2pOpen flip, grant expiry, restrictGrantCommands). Re-check
+    // the same predicates the synchronous admission used, immediately before
+    // IPC — mirroring the ordinary message path's canTalk recheck in daemon.ts.
+    const recheckTalk = evaluateTalk(
+      ds.larkAppId, ds.chatId, senderOpenId, undefined, args.memberUnionId, ds.chatType,
+    );
+    if (!recheckTalk.allowed) {
+      if (mayRollback()) rollback();
+      return { ok: false, reason: recheckTalk.reason === 'blocked' ? 'blocked' : 'not_allowed' };
+    }
+    if (grantCommandRestriction(ds.larkAppId, ds.chatId, senderOpenId, ds.chatType).blocked) {
+      if (mayRollback()) rollback();
+      return { ok: false, reason: 'grant_blocked' };
+    }
     const bot = getBot(ds.larkAppId);
     const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
     const live = !!ds.worker && !ds.worker.killed;
@@ -455,6 +474,8 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     },
     nextStepCurrent,
     assistantGroupAdmitted: assistantGroupAllowed,
+    enforceTalkQuota: deps.enforceTurnQuota,
+    abortTalkQuota: deps.abortTurnQuota,
     startTurn,
   });
 
@@ -466,6 +487,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       payload?: string;
       sig?: string;
       editedPrompt?: unknown;
+      callbackChatId?: string;
     }) {
       return acceptCardClickTurn(input, runtimeDeps(input.larkAppId));
     },

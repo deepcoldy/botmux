@@ -7,6 +7,7 @@ import { resolve as resolvePath } from 'node:path';
 import {
   admitCardClickSender,
   CARD_CLICK_TURN_MAX_EDITED_PROMPT_CHARS,
+  CARD_CLICK_TURN_PURPOSE_NEXT_STEP,
   readCardClickTurnClaims,
   type CardClickNonceConsume,
   type CardClickTurnClaims,
@@ -52,6 +53,26 @@ export interface CardClickTurnRuntimeDeps {
   nextStepCurrent?(session: CardClickBoundSession, turnId: string): boolean;
   /** 个人助理模式不允许多人群时：这个群现在能不能干活（恰好只有主人一个真人）。没注入 = 不限。 */
   assistantGroupAdmitted?(larkAppId: string, chatId: string, chatType: 'group' | 'p2p'): Promise<boolean>;
+  /**
+   * The same prompt.submit gate + message quota charge an ordinary p2p
+   * message runs before delivery. Invoked only for a signed, chat-bound p2p
+   *「下一步」continuation. The charge is keyed by `messageId` (the nonce) and
+   * {@link abortTalkQuota} clears the in-memory dedupe mark so a provably
+   * undelivered turn can be retried; it does NOT refund the persisted grant
+   * counter, matching the ordinary message path.
+   */
+  enforceTalkQuota?(input: {
+    larkAppId: string;
+    chatId: string;
+    anchor: string;
+    senderOpenId: string;
+    memberUnionId?: string;
+    chatType: 'p2p';
+    messageId: string;
+    prompt: string;
+  }): Promise<boolean>;
+  /** Clear the charge dedupe mark after a provably undelivered continuation. */
+  abortTalkQuota?(larkAppId: string, messageId: string): void;
   startTurn(
     session: CardClickBoundSession,
     args: { senderOpenId: string; memberUnionId?: string; prompt: string; responseToTurnId?: string },
@@ -77,6 +98,8 @@ export type CardClickTurnFailure =
   | 'chat_type_mismatch'
   | 'delivery_failed'
   | 'app_mismatch'
+  | 'chat_mismatch'
+  | 'quota_denied'
   | 'principal_lane'
   | 'cross_principal'
   | 'assistant_group';
@@ -97,6 +120,8 @@ export async function acceptCardClickTurn(
     payload?: string;
     sig?: string;
     editedPrompt?: unknown;
+    /** Feishu-stamped `context.open_chat_id` of the callback envelope. */
+    callbackChatId?: string;
   },
   deps: CardClickTurnRuntimeDeps,
 ): Promise<{ ok: true; chatId: string; sessionId: string; anchorId?: string; prompt: string; run: () => Promise<{ ok: true; turnId: string } | { ok: false; reason: string }> }
@@ -123,6 +148,28 @@ export async function acceptCardClickTurn(
   const chatType = session?.chatType ?? claims.chatType ?? 'group';
   const unionId = memberUnionId(input.operatorUnionId);
 
+  // Only a token the issuer signed as a「下一步」continuation (or a legacy
+  // editable token carrying the signed responseToTurnId slot) may use the
+  // talk-only p2p path. The unsigned card `notice` field is never consulted.
+  const signedNextStep = claims.purpose === CARD_CLICK_TURN_PURPOSE_NEXT_STEP
+    || (claims.purpose === undefined && claims.responseToTurnId !== undefined);
+  if (signedNextStep) {
+    // The button must be clicked in the exact chat its session belongs to.
+    // Feishu stamps context.open_chat_id on the callback; a forwarded card
+    // clicked in another DM/group fails here regardless of the clicker's
+    // talk/operate standing.
+    const callbackChatId = typeof input.callbackChatId === 'string' ? input.callbackChatId : '';
+    if (!session || !callbackChatId || callbackChatId !== session.chatId
+      || (claims.chatId !== undefined && claims.chatId !== session.chatId)) {
+      return { ok: false, reason: 'chat_mismatch' };
+    }
+    // Continuation tokens never create sessions or assign working directories.
+    if (claims.workingDir) return { ok: false, reason: 'working_dir_mismatch' };
+  }
+  // The relaxation is p2p-only. Group「下一步」buttons keep canOperate, and
+  // generic click-turn tokens never reach this branch at all.
+  const p2pNextStep = signedNextStep && session?.chatType === 'p2p';
+
   const talk = deps.evaluateTalk(input.larkAppId, chatId, openId, chatType, unionId);
   const grant = deps.grantCommandRestriction(input.larkAppId, chatId, openId, chatType);
   const operate = deps.canOperate(input.larkAppId, chatId, openId, unionId);
@@ -132,6 +179,7 @@ export async function acceptCardClickTurn(
     talk,
     canOperate: operate,
     grantBlocked: grant.blocked,
+    requireOperate: !p2pNextStep,
   });
   if (!admitted.ok) return admitted;
 
@@ -174,6 +222,36 @@ export async function acceptCardClickTurn(
   if (consumed === 'expired') return { ok: false, reason: 'expired' };
   if (consumed === 'replayed') return { ok: false, reason: 'replayed' };
 
+  // A talk-only p2p continuation must pass the same prompt.submit content gate
+  // and per-user quota charge as an ordinary DM message. The nonce is consumed
+  // first so concurrent clicks cannot both charge; a gate denial releases it
+  // so the same button can be used after the limit is lifted.
+  let quotaChargeId: string | undefined;
+  if (p2pNextStep) {
+    quotaChargeId = `cardclick:${claims.nonce}`;
+    let quotaAllowed = false;
+    if (deps.enforceTalkQuota) {
+      try {
+        quotaAllowed = await deps.enforceTalkQuota({
+          larkAppId: input.larkAppId,
+          chatId,
+          anchor: session?.anchorId ?? chatId,
+          senderOpenId: admitted.senderOpenId,
+          ...(unionId ? { memberUnionId: unionId } : {}),
+          chatType: 'p2p',
+          messageId: quotaChargeId,
+          prompt,
+        });
+      } catch {
+        quotaAllowed = false;
+      }
+    }
+    if (!quotaAllowed) {
+      try { deps.nonces.release?.(claims.nonce); } catch { /* the button stays used */ }
+      return { ok: false, reason: 'quota_denied' };
+    }
+  }
+
   let assignDir: string | undefined;
   let createdSession: CardClickBoundSession | undefined;
   if (!session) {
@@ -207,19 +285,39 @@ export async function acceptCardClickTurn(
         deps.setWorkingDir(bound, assignDir);
         bound.workingDir = assignDir;
       }
-      const started = await deps.startTurn(bound, {
-        senderOpenId: admitted.senderOpenId,
-        ...(unionId ? { memberUnionId: unionId } : {}),
-        prompt,
-        ...(responseToTurnId !== undefined ? { responseToTurnId } : {}),
-      });
+      let started: { ok: true; turnId: string } | { ok: false; reason: string };
+      try {
+        started = await deps.startTurn(bound, {
+          senderOpenId: admitted.senderOpenId,
+          ...(unionId ? { memberUnionId: unionId } : {}),
+          prompt,
+          ...(responseToTurnId !== undefined ? { responseToTurnId } : {}),
+        });
+      } catch {
+        // The binder normalizes pre-dispatch failures into { ok: false }; a
+        // throw escaping here is likewise treated as "nothing provably reached
+        // the session": release the single-use token and the charge dedupe mark
+        // so the button stays retryable instead of dying silently for its TTL.
+        try { deps.nonces.release?.(claims.nonce); } catch { /* the button stays used */ }
+        if (quotaChargeId) {
+          try { deps.abortTalkQuota?.(input.larkAppId, quotaChargeId); } catch { /* best effort */ }
+        }
+        return { ok: false, reason: 'delivery_failed' };
+      }
       if (!started.ok) {
         // startTurn reports failure only after rolling back: nothing reached
         // the session, so the same button may be clicked again.
         if (createdSession) await deps.discardCreatedSession(createdSession).catch(() => {});
         try { deps.nonces.release?.(claims.nonce); } catch { /* the button stays used */ }
+        if (quotaChargeId) {
+          try { deps.abortTalkQuota?.(input.larkAppId, quotaChargeId); } catch { /* best effort */ }
+        }
         const reason = started.reason;
-        return { ok: false, reason: reason === 'stale_next_step' || reason === 'expired' ? reason : 'delivery_failed' };
+        if (reason === 'stale_next_step' || reason === 'expired'
+          || reason === 'blocked' || reason === 'not_allowed' || reason === 'grant_blocked') {
+          return { ok: false, reason };
+        }
+        return { ok: false, reason: 'delivery_failed' };
       }
       return started;
     },

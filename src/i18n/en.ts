@@ -2363,6 +2363,8 @@ export const messages: Record<string, string> = {
   'card.click_turn.working_dir_required': 'A new session needs an existing working directory',
   'card.click_turn.working_dir_missing': 'The working directory does not exist',
   'card.click_turn.chat_type_mismatch': 'The button\'s chat type does not match this session',
+  'card.click_turn.chat_mismatch': 'This button belongs to a different chat; open it in the original DM topic',
+  'card.click_turn.quota_denied': 'This turn was blocked by the quota or content policy',
   'card.click_turn.delivery_failed': 'The turn could not be delivered to the session',
   'card.click_turn.unavailable': 'This button is currently unavailable',
   'card.next_step.started': 'Got it, starting: {text}',

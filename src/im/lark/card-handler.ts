@@ -333,6 +333,9 @@ export interface CardHandlerDeps {
     payload?: string;
     sig?: string;
     editedPrompt?: unknown;
+    /** Feishu-stamped chat where the card was clicked; binding check for
+     *  signed「下一步」continuation tokens. */
+    callbackChatId?: string;
   }) => Promise<{ ok: true; chatId: string; sessionId?: string; anchorId?: string; prompt?: string; run: () => Promise<unknown> } | { ok: false; reason: string }>;
 }
 
@@ -2649,6 +2652,8 @@ function cardClickTurnToastKey(reason: string): string {
     case 'working_dir_missing': return 'card.click_turn.working_dir_missing';
     case 'chat_type_mismatch': return 'card.click_turn.chat_type_mismatch';
     case 'delivery_failed': return 'card.click_turn.delivery_failed';
+    case 'chat_mismatch': return 'card.click_turn.chat_mismatch';
+    case 'quota_denied': return 'card.click_turn.quota_denied';
     case 'principal_lane': return 'card.click_turn.principal_lane';
     case 'cross_principal': return 'card.click_turn.cross_principal';
     case 'assistant_group': return 'card.click_turn.assistant_group';
@@ -3735,6 +3740,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       operatorUnionId: typeof data?.operator?.union_id === 'string' ? data.operator.union_id : undefined,
       payload: value.payload,
       sig: value.sig,
+      callbackChatId: typeof data?.context?.open_chat_id === 'string'
+        ? data.context.open_chat_id
+        : typeof (data as Record<string, unknown> | undefined)?.open_chat_id === 'string'
+          ? (data as Record<string, string>).open_chat_id
+          : undefined,
       ...(action?.form_value?.[NEXT_STEP_PROMPT_FIELD] !== undefined
         ? { editedPrompt: action.form_value[NEXT_STEP_PROMPT_FIELD] } : {}),
     });
@@ -3752,8 +3762,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         try { result = await accepted.run(); } catch (err) { release?.(false); throw err; }
         const failed = result && typeof result === 'object' && 'ok' in result && result.ok === false;
         let frozen = false;
-        const failureKey = failed && result && typeof result === 'object' && 'reason' in result && (result.reason === 'stale_next_step' || result.reason === 'expired')
-          ? cardClickTurnToastKey(result.reason) : 'card.click_turn.delivery_failed';
+        const knownTurnFailures = new Set([
+          'stale_next_step', 'expired', 'blocked', 'not_allowed', 'grant_blocked',
+          'chat_mismatch', 'quota_denied', 'session_not_found', 'working_dir_mismatch',
+          'working_dir_required', 'working_dir_missing', 'chat_type_mismatch',
+          'principal_lane', 'cross_principal', 'assistant_group',
+        ]);
+        const failureReason = failed && result && typeof result === 'object' && 'reason' in result
+          ? String(result.reason) : undefined;
+        const failureKey = failureReason && knownTurnFailures.has(failureReason)
+          ? cardClickTurnToastKey(failureReason) : 'card.click_turn.delivery_failed';
         if (nextStep && !failed && cardMessageId) {
           try {
             const store = new TurnReplyCardStore(config.session.dataDir);
