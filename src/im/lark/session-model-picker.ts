@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { hasSharedCodexEndpoint, sharedCodexCatalogue } from './shared-codex-models.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { resolveSessionLaunchModel, resolveSessionModelPinView } from '../../core/session-model.js';
 import { modelPinText } from '../../core/model-pin.js';
@@ -644,6 +645,7 @@ function pickerModels(
 }
 
 export interface ResolvedPickerData extends ResolvedPickerCatalogue {
+  sharedCodex?: { binding: string; current: string };
   load: ModelPickerLoad;
   customModelsOnly: boolean;
   cliConfigDir: string;
@@ -656,6 +658,16 @@ export interface ResolvedPickerData extends ResolvedPickerCatalogue {
 async function resolvePickerData(
   appId: string, session: DaemonSession | undefined, includeLoad: boolean,
 ): Promise<ResolvedPickerData> {
+  if (session && hasSharedCodexEndpoint(session)) {
+    const live = await sharedCodexCatalogue(session);
+    return {
+      models: live?.models ?? [], replaceBuiltIn: false, load: unknownLoad,
+      customModelsOnly: false, cliConfigDir: '',
+      sharedCodex: live && { binding: live.binding, current: live.current },
+      isCurrent: live?.isCurrent ?? (() => hasSharedCodexEndpoint(session)),
+      canApply: live?.isCurrent ?? (() => false),
+    };
+  }
   let source = pickerSource(appId, session, includeLoad);
   let live: {
     models: readonly string[] | null;
@@ -686,7 +698,8 @@ async function resolvePickerData(
   // After repeated changes display only the current configured/static choices.
   // A card callback can wait for the bot mutation gate after this read.
   const choiceKey = source.choiceKey;
-  const isCurrent = () => pickerSource(appId, session, includeLoad).choiceKey === choiceKey;
+  const isCurrent = () => !(session && hasSharedCodexEndpoint(session))
+    && pickerSource(appId, session, includeLoad).choiceKey === choiceKey;
   const catalogue = pickerModels(source, stable ? live : null, session);
   return {
     models: catalogue.models,
@@ -808,14 +821,16 @@ export function buildSessionModelPickerCard(
   load?: ModelPickerLoad,
   privateRecipient?: string,
   modelLabels?: Readonly<Record<string, string>>,
+  sharedBinding?: string,
 ): string {
+  const shared = hasSharedCodexEndpoint(ds);
   // Only render slugs the inject path would accept: a live-detected catalogue
   // entry with exotic characters must not render into a dead option.
   const cliId = sessionCliId(ds);
   const claude = sessionUsesClaudeCode(ds);
   const claudeEffort = claude ? sessionReasoningControl(ds) : undefined;
   const botConfig = claude || ds.session.modelPin ? getBot(ds.larkAppId).config : undefined;
-  const pin = ds.session.modelPin;
+  const pin = shared ? undefined : ds.session.modelPin;
   const pinView = pin ? resolveSessionModelPinView(ds, botConfig) : undefined;
   const selection = claude ? pin?.model ?? resolveSessionLaunchModel(ds, botConfig) : currentModel;
   const observedModel = claude ? ds.activeModel : currentModel;
@@ -829,7 +844,7 @@ export function buildSessionModelPickerCard(
   const labelScope = selection && !safeModels.includes(selection) ? [selection, ...safeModels] : safeModels;
   const resolvedLabels = resolveModelChoiceLabels(cliId, labelScope, modelLabels);
   const labels = disambiguateCardModelLabels(labelScope, resolvedLabels) ?? resolvedLabels;
-  const effort = !claude && action === 'session_model_pick' ? topicReasoningControl(ds) : undefined;
+  const effort = !shared && !claude && action === 'session_model_pick' ? topicReasoningControl(ds) : undefined;
   // 最终文案（含「当前」标记）再做一轮唯一性保证，避免装饰后缀与某个原始名相撞。
   const currentSuffix = observationIsCurrent ? ` ${t('card.reply_actions.model_current', undefined, loc)}` : '';
   const sessionOptions = uniquifyOptionTexts(safeModels.map(model => ({
@@ -838,6 +853,7 @@ export function buildSessionModelPickerCard(
   })));
   const binding = {
     session_id: ds.session.sessionId, root_id: rootId, lark_app_id: ds.larkAppId, chat_id: ds.chatId,
+    ...(sharedBinding ? { shared_codex_binding: sharedBinding } : {}),
     ...(claude ? { claude_settings_version: claudeSettingsPickerVersion(ds), picker_action: action,
       ...(privateRecipient ? { private_recipient: privateRecipient } : {}) } : {}),
   };
@@ -877,7 +893,8 @@ export function buildSessionModelPickerCard(
         }, loc) } },
         { tag: 'div', text: { tag: 'plain_text', content: t('card.session_settings.scope', undefined, loc) } },
         { tag: 'div', text: { tag: 'plain_text', content: t('card.session_settings.model', undefined, loc) } },
-      ] : [{ tag: 'div', text: { tag: 'plain_text', content: loc === 'en'
+      ] : shared ? [{ tag: 'div', text: { tag: 'plain_text', content: t('card.models.shared_codex', undefined, loc) } }]
+        : [{ tag: 'div', text: { tag: 'plain_text', content: loc === 'en'
         ? 'Choosing a model saves a topic pin. Higher-priority launch overrides remain in effect; otherwise the CLI restarts with conversation history and background terminal tasks stop.'
         : '选择模型会保存话题固定；存在更高优先级覆盖时保留覆盖，否则重启 CLI 并保留对话上下文，后台终端任务会停止。' } }]),
       ...(safeModels.length ? [{
@@ -889,7 +906,7 @@ export function buildSessionModelPickerCard(
           options: sessionOptions.map(option => ({ text: { tag: 'plain_text', content: option.text }, value: option.value })),
           value: { action, ...binding },
         }],
-      }] : [{ tag: 'markdown', content: t(resolveEmptyModelHintKey(ds), undefined, loc) }]),
+      }] : [{ tag: 'markdown', content: t(shared ? 'card.models.shared_unavailable' : resolveEmptyModelHintKey(ds), undefined, loc) }]),
       ...(startupModelOverride ? [{ tag: 'div', text: { tag: 'plain_text',
         content: t('card.session_settings.startup_model_override', undefined, loc) } }] : []),
       ...(pin ? [
@@ -923,7 +940,8 @@ export async function deliverSessionModelPicker(
   reply: (rootId: string, content: string, msgType?: string) => Promise<string>,
 ): Promise<void> {
   const render = (recipient?: string) => buildSessionModelPickerCard(ds, rootId, data.models,
-    ds.activeModel?.trim() || ds.session.model?.trim() || undefined, loc, action, data.load, recipient, data.modelLabels);
+    data.sharedCodex ? data.sharedCodex.current : ds.activeModel?.trim() || ds.session.model?.trim() || undefined,
+    loc, action, hasSharedCodexEndpoint(ds) ? undefined : data.load, recipient, data.modelLabels, data.sharedCodex?.binding);
   const changed = () => reply(rootId, t('card.models.changed', undefined, loc));
   if (!data.isCurrent()) { await changed(); return; }
   const privateRecipient = sessionUsesClaudeCode(ds) && ds.scope === 'chat' && ds.chatType !== 'p2p'
