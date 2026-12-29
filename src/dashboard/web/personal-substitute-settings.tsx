@@ -826,7 +826,9 @@ export function PersonalSubstituteSettingsEditor(props: {
     const target = value.botOptions.find(bot => bot.larkAppId === config.targetBotAppId);
     return applyGuestToolPolicyToPersonalSubstitute(config, {
       larkAppId: config.targetBotAppId ?? '',
-      guestToolPolicy: target?.guestToolPolicy?.mode,
+      guestToolPolicy: target?.guestToolPolicy?.source === 'configured'
+        ? target.guestToolPolicy.mode
+        : undefined,
     });
   };
   const dirty = JSON.stringify(candidate) !== JSON.stringify(savedConfig);
@@ -932,9 +934,12 @@ export function PersonalSubstituteSettingsEditor(props: {
     if (first) patch({ activeHours: { ...hours, ...first, additional: additional.length ? additional : undefined } });
   };
   const invalidHours = !validPersonalSubstituteHours(hours);
-  const candidateTiered = (selectedBot?.guestToolPolicy?.mode ?? (candidate.tieredAccessEnabled ? 'tiered' : undefined)) === 'tiered'
-    || (!selectedBot?.guestToolPolicy && candidate.enableDm && candidate.dmScope === 'all_internal_human');
-  const effectiveGuestPolicy: GuestToolPolicy = selectedBot?.guestToolPolicy?.mode
+  const configuredGuestPolicyMode = selectedBot?.guestToolPolicy?.source === 'configured'
+    ? selectedBot.guestToolPolicy.mode
+    : undefined;
+  const candidateTiered = (configuredGuestPolicyMode ?? (candidate.tieredAccessEnabled ? 'tiered' : undefined)) === 'tiered'
+    || (!configuredGuestPolicyMode && candidate.enableDm && candidate.dmScope === 'all_internal_human');
+  const effectiveGuestPolicy: GuestToolPolicy = configuredGuestPolicyMode
     ?? (candidateTiered ? 'tiered' : candidate.readOnlyTools !== false ? 'readonly' : 'off');
   const validation = !validProgressReminderSec(draft.progressReminderSec) ? 'reminder' : missingSelfChat(candidate) ? 'missingSelfChat' : invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
     ? 'presence'

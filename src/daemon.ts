@@ -33264,6 +33264,7 @@ async function startInitialPassthroughSession(args: {
       trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, resolvedSenderIsBotTriState), messageId),
     substituteTrigger,
     botReadOnly: args.botReadOnly,
+    personalSubstituteSessionLane: args.personalSubstituteSessionLane,
   });
   if (args.personalSubstituteSessionLane) {
     session.personalSubstituteSessionLane = args.personalSubstituteSessionLane;
@@ -45839,6 +45840,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           title: operation.kickoff.payload.title, chatType: admission.chatType ?? 'group',
           workingDir: admission.workingDir, larkAppId: cfg.larkAppId,
           sandbox: getBot(cfg.larkAppId).config.sandbox,
+          guestToolPolicy: getBot(cfg.larkAppId).config.guestToolPolicy,
           requestedOverride: operation.requestedOverride,
           effectiveOverride: operation.effectiveOverride,
           createdAt: operation.createdAt,

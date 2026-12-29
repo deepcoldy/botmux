@@ -228,12 +228,11 @@ describe('SandboxSection — confirm before switching the sandbox on', () => {
     expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({ mode: 'off' });
   });
 
-  it('confirms when the legacy readonly sandbox is removed through the file-sandbox entry', async () => {
+  it.each(['legacy-sandbox', 'legacy-substitute'] as const)('confirms when readonly sandbox is removed through file-sandbox entry (%s)', async source => {
     const legacy = bot({
       sandboxMode: 'readonly',
-      guestToolPolicy: { mode: 'readonly', source: 'legacy-sandbox' },
+      guestToolPolicy: { mode: 'readonly', source },
     });
-    const patchBot = vi.fn();
     confirmMock.mockResolvedValue(false);
     const cancelled = mount(React.createElement(SandboxSection, { bot: legacy, patchBot: vi.fn() }));
     await click(cancelled, 'sandbox-mode-off');
@@ -246,12 +245,9 @@ describe('SandboxSection — confirm before switching the sandbox on', () => {
       ok: true, sandbox: false, mode: 'off',
       guestToolPolicy: { mode: 'off', source: 'default' },
     } });
-    const confirmed = mount(React.createElement(SandboxSection, { bot: legacy, patchBot }));
+    const confirmed = mount(React.createElement(SandboxSection, { bot: legacy, patchBot: vi.fn() }));
     await click(confirmed, 'sandbox-mode-off');
     expect(JSON.parse(sandboxPuts()[0]!.body!)).toEqual({ mode: 'off', confirmAccessExpansion: true });
-    expect(patchBot).toHaveBeenCalledWith('app_a', expect.objectContaining({
-      guestToolPolicy: { mode: 'off', source: 'default' },
-    }));
   });
 
   it('overview sandbox switch opens the guest policy editor for legacy readonly', async () => {

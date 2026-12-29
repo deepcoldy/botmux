@@ -10087,8 +10087,7 @@ export function SandboxSection(props: { bot: BotDefaultsRow; patchBot: PatchBot;
   // 切到 oncall / scratch 前先弹一次确认；取消即不保存。旧文件沙盒 readonly
   // 还是访客只读来源时，切到任意非 readonly 模式都属于放宽权限，需要确认。
   async function selectMode(next: SandboxMode): Promise<void> {
-    const removingLegacyReadOnly = configuredMode === 'readonly'
-      && bot.guestToolPolicy?.source === 'legacy-sandbox';
+    const removingLegacyReadOnly = configuredMode === 'readonly';
     if (next !== 'off' && next !== selected) {
       const modeLabel = tr(next === 'scratch' ? 'botDefaults.sandboxModeScratch' : 'botDefaults.sandboxModeOncall');
       const message = tr(next === 'scratch' ? 'botDefaults.sandboxConfirmScratch' : 'botDefaults.sandboxConfirmOncall');

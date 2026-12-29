@@ -13,6 +13,7 @@ import { limitModelOptions } from '../src/core/model-value-pattern.js';
 import { validateCodexServiceTier } from '../src/services/codex-service-tier-catalog.js';
 import { resolveEffectiveFeedbackPolicy, type FeedbackPolicyLayer } from '../src/services/feedback-policy-resolver.js';
 import { claudeConfigIdentity } from '../src/adapters/cli/claude-model-catalog.js';
+import { botConfigSandboxMode } from '../src/adapters/cli/sandbox-mode.js';
 
 vi.mock('../src/services/codex-service-tier-catalog.js', () => ({
   validateCodexServiceTier: vi.fn(async () => ({ ok: true })),
@@ -3258,7 +3259,9 @@ describe('bot-config store', () => {
 
     expect(await sandboxStore.updateBotGuestToolPolicy('app_default', 'readonly', undefined, true))
       .toMatchObject({ ok: true, sandbox: 'readonly' });
-    expect(readConfig()).toMatchObject({ sandbox: 'readonly', guestToolPolicy: 'readonly', readIsolation: true });
+    expect(readConfig()).toMatchObject({ sandbox: 'readonly', guestToolPolicy: 'readonly' });
+    expect(readConfig()).not.toHaveProperty('readIsolation');
+    expect(botConfigSandboxMode(registry.getBot('app_default').config)).toBe('readonly');
   });
 
   it('requires confirmation when explicit tiered migrates DM-only legacy access to groups', async () => {
@@ -3298,10 +3301,12 @@ describe('bot-config store', () => {
     expect(readConfig().sandbox).toBe('oncall');
   });
 
-  it('does not require sandbox consent when an explicit Bot policy already owns access', async () => {
+  it('requires consent when removing an OS readonly sandbox despite explicit off policy', async () => {
     await loaded({ sandbox: 'readonly', guestToolPolicy: 'off' });
     const sandboxStore = await import('../src/services/sandbox-store.js');
     expect(await sandboxStore.updateBotSandboxMode('app_default', 'off'))
+      .toEqual({ ok: false, reason: 'guest_tool_policy_confirm_access_expansion' });
+    expect(await sandboxStore.updateBotSandboxMode('app_default', 'off', undefined, undefined, true))
       .toMatchObject({ ok: true, sandbox: 'off' });
   });
 

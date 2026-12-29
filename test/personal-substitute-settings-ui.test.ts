@@ -1270,6 +1270,25 @@ describe('PersonalSubstituteSettingsEditor', () => {
       .toBe('#/bot-defaults?bot=cli_target&tab=security&section=guest-tool-policy');
   });
 
+  it('does not treat a legacy guest policy as an explicit override when DM scope expands', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer } = await mountEditor(value({
+      enabled: true,
+      enableDm: true,
+      targets: [{ openId: 'ou_owner' }],
+      botOptions: [{ larkAppId: 'cli_target', cliId: 'claude-code', readOnlySupported: true,
+        guestLaunchSupported: true,
+        guestToolPolicy: { mode: 'readonly', source: 'legacy-substitute' } }],
+    }));
+    openAdvanced(renderer);
+    const summary = () => renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-guest-policy' })[0]!;
+    expect(summary().props['data-policy']).toBe('readonly');
+    act(() => renderer.root.findByProps({ 'data-testid': 'personal-substitute-dm-scope' }).props.onChange({
+      currentTarget: { value: 'all_internal_human' },
+    }));
+    expect(summary().props['data-policy']).toBe('tiered');
+  });
+
   it.each([
     [{ openId: 'ou_a' }, { openId: 'ou_b' }],
     [{ unionId: 'on_portable' }],

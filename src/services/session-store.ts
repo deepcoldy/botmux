@@ -3313,13 +3313,16 @@ export function createDispatchLaunchSession(input: {
   workingDir: string;
   larkAppId: string;
   sandbox: import('../bot-registry.js').BotConfig['sandbox'];
+  guestToolPolicy?: import('../core/guest-tool-policy.js').GuestToolPolicy;
   requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | null;
   effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | null;
   createdAt: string;
   expiresAt: string;
 }): Session {
-  if (input.sandbox === 'readonly') {
-    throw new Error('dispatch launch does not support readonly sandbox sessions');
+  if (input.sandbox === 'readonly'
+      || input.guestToolPolicy === 'readonly'
+      || input.guestToolPolicy === 'tiered') {
+    throw new Error('dispatch launch does not support readonly or tiered guest tool policy sessions');
   }
   loadForWrite();
   const session: Session = {

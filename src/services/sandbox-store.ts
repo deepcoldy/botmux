@@ -88,8 +88,9 @@ export async function updateBotSandboxMode(
     // Without an explicit Bot policy, sandbox:"readonly" is still the ordinary
     // visitor floor. A global substitute policy does not protect non-substitute
     // traffic, so removing this file sandbox must require consent too.
-    if (entry.guestToolPolicy === undefined
-        && entry.sandbox === 'readonly'
+    // sandbox:"readonly" independently restricts ordinary visitor traffic even
+    // when an explicit guestToolPolicy says off. Removing it must be confirmed.
+    if (entry.sandbox === 'readonly'
         && mode !== 'readonly'
         && !confirmAccessExpansion) {
       return { write: false, result: 'guest_tool_policy_confirm_access_expansion' };
@@ -188,6 +189,7 @@ export async function updateBotGuestToolPolicy(
       ...current,
       guestToolPolicy: mode,
       readOnlyTools: nextReadOnlyTools,
+      readIsolation: mode === 'readonly' ? undefined : current.readIsolation,
       sandbox: mode === 'readonly' ? 'readonly' : current.sandbox === 'readonly' ? false : current.sandbox,
     };
     if (personal?.enabled === true && personal.targetBotAppId === larkAppId) {
@@ -198,6 +200,9 @@ export async function updateBotGuestToolPolicy(
     if (mode === 'readonly') {
       entry.sandbox = 'readonly';
       entry.readOnlyTools = nextReadOnlyTools;
+      // The old readIsolation/oncall mode would take precedence at spawn and
+      // make the promised read-only file sandbox ineffective.
+      delete entry.readIsolation;
     } else if (entry.sandbox === 'readonly') {
       delete entry.sandbox;
     }
@@ -211,6 +216,7 @@ export async function updateBotGuestToolPolicy(
   cfg.guestToolPolicy = mode;
   if (mode === 'readonly') {
     cfg.sandbox = 'readonly';
+    delete cfg.readIsolation;
     cfg.readOnlyTools = nextReadOnlyTools;
   } else if (committedSandbox === undefined) {
     delete cfg.sandbox;
