@@ -4,6 +4,7 @@ import type { BotConfig } from '../bot-registry.js';
 import type { PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 import { tieredForScene } from './personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './substitute-mode-policy.js';
+import { applyGuestToolPolicyToPersonalSubstitute } from './guest-tool-policy.js';
 import { supportsTranscriptReplyDeliveryForBot } from './zero-prompt-support.js';
 import { evaluateNativeOwnerSendGate } from './native-owner-send-policy.js';
 
@@ -28,6 +29,7 @@ export function validatePersonalSubstituteTargetBot(
 ): PersonalSubstituteTargetValidation {
   if (bot.apiOnly === true) return { ok: false, error: 'personalSubstitute_target_apiOnly' };
   if (personal.enabled === true) {
+    personal = applyGuestToolPolicyToPersonalSubstitute(personal, bot);
     const usesNativePlatform = personal.transport === 'platform';
     const usesNativePrivateBotP2p = personal.nativeP2pEnabled === true && personal.enableDm !== false;
     if ((usesNativePlatform && !evaluateNativeOwnerSendGate(bot, 'personal_substitute_platform').allowed)
@@ -42,11 +44,8 @@ export function validatePersonalSubstituteTargetBot(
     if (tiered && !boundOwner(targets)) {
       return { ok: false, error: 'personalSubstitute_unique_owner_required' };
     }
-    // Bot-level read-only and tiered approvals have independent trust models.
-    // Refuse the combination until owner lanes and guest write semantics are unified.
-    if (tiered && bot.sandbox === 'readonly') {
-      return { ok: false, error: 'personalSubstitute_tiered_readonly_sandbox_unsupported' };
-    }
+    // The Bot-level policy is the single source of truth. Tiered guests use their
+    // own isolated workflow; the legacy read-only sandbox is not a second switch.
     // Tiered guest finals are delivered by GuestWorkflow's own outbox.
     if (tiered) return supportsGuestLaunch(bot) ? { ok: true }
       : { ok: false, error: 'personalSubstitute_guest_launch_unsupported' };

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { codexRouteArgs } from './services/codex-route-args.js';
 import { matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { InternalParentParkControl, type InternalParkControlRequest } from './core/internal-parent-park-control.js';
 import { resolveCurrentInternalTaskAuthority, type CurrentInternalTaskAuthorityDocument } from './cli/current-execution.js';
@@ -25,6 +26,8 @@ import { executeSubstituteSessionReadTool } from './core/substitute-session-read
 import { substituteReadOnlyAttachmentsRoot } from './core/substitute-read-only-files.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
 import { resolveDetachedSubstituteChatTrust as resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
+import { applyGuestToolPolicyToPersonalSubstitute } from './core/guest-tool-policy.js';
+import { tieredForScene } from './core/personal-substitute-config.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
@@ -3071,6 +3074,17 @@ function bindSessionBackendExit<T extends (...args: any[]) => any>(callback: T):
 function bindSessionObservation<T extends (...args: any[]) => any>(callback: T): T {
   return workerSessionEventScope ? workerSessionEventScope.bindObservation(callback) : callback;
 }
+function wireBackendAccessUrl(observedBackend: SessionBackend): void {
+  // A late sandbox URL must not inherit the replacement backend's live turn.
+  observedBackend.onAccessUrl?.(bindSessionRuntimeCallback(fenceToGeneration(observedBackend, () => backend, (url: string) => {
+    send({
+      type: 'riff_access_url',
+      accessUrl: url,
+      turnId: currentBotmuxTurnId,
+      dispatchAttempt: currentBotmuxDispatchAttempt,
+    });
+  })));
+}
 function handleBackendTaskDone(observedBackend: unknown): void {
   if (fatalWorkerErrorPending) return;
   // The marker belongs to the retired turn whose final/failure just arrived.
@@ -4569,8 +4583,11 @@ async function assertSubstituteReadOnlyExecutionTrust(): Promise<void> {
   if (!cfg) return;
   // Tiered guest turns belong exclusively to the daemon-controlled one-shot
   // adapter. A restored, previously read-only pane cannot accept new input.
-  const policy = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
-  if (policy?.enabled && policy.tieredAccessEnabled && policy.targetBotAppId === cfg.larkAppId) {
+  const rawPolicy = readGlobalConfig({ fresh: true, strict: true }).personalSubstitute;
+  const bot = loadBotConfigs().find(candidate => candidate.larkAppId === cfg.larkAppId);
+  const policy = applyGuestToolPolicyToPersonalSubstitute(rawPolicy, bot ?? { larkAppId: cfg.larkAppId });
+  if (policy?.enabled && policy.targetBotAppId === cfg.larkAppId
+      && tieredForScene(policy, cfg.chatType ?? 'group')) {
     throw new Error('tiered_guest_requires_isolated_dispatch');
   }
   await assertSubstituteReadOnlyExecutionPolicy(
@@ -28030,6 +28047,7 @@ function currentDoubaoExportRecoveryView(): DoubaoRecoveryView | undefined {
 }
 
 const doubaoExportRecovery = new DoubaoExportRecovery({
+  deadlineMs: parseTestMsEnv('BOTMUX_TEST_DOUBAO_EXPORT_DEADLINE_MS'),
   view: currentDoubaoExportRecoveryView,
   readExport: (nativeId, frontier) => exportDoubaoSession(cliAdapter!.resolvedBin, nativeId, {
     cwd: lastInitConfig?.workingDir,
@@ -50960,12 +50978,19 @@ function startScreenUpdates(): void {
       }
     })();
   };
+  let lastSampleBinding: RuntimeEventBinding | undefined;
   screenUpdateTimer = setInterval(() => {
     // This worker-wide timer starts before spawn; pin each sample, not the timer,
     // to the runtime it observes so delayed frames retain their original fence.
     const scope = workerSessionEventScope;
     const binding = scope?.currentBinding();
     if (scope && !binding) return;
+    // A rebind can fence out the last frame while the daemon flushes it.
+    // Publish the new binding's first observation even on a quiet screen.
+    if (binding !== lastSampleBinding) {
+      lastSampleBinding = binding;
+      lastSentStatus = undefined;
+    }
     if (scope && binding) scope.run(binding, sample);
     else sample();
   }, SCREEN_UPDATE_INTERVAL_MS);
@@ -53225,14 +53250,7 @@ async function spawnCliBody(
     setupAdoptIdleDetection(cfg, 'herdr');
 
     backend.onData(bindSessionRuntimeCallback(onPtyData, true));
-    backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
-      send({
-        type: 'riff_access_url',
-        accessUrl: url,
-        turnId: currentBotmuxTurnId,
-        dispatchAttempt: currentBotmuxDispatchAttempt,
-      });
-    }));
+    wireBackendAccessUrl(herdrBe);
     backend.onExit(bindSessionBackendExit((code, signal) => {
       log(`Adopted herdr stream ended (code: ${code}, signal: ${signal})`);
       backend = null;
@@ -53296,14 +53314,7 @@ async function spawnCliBody(
     setupAdoptInputAdapter(cfg);
 
     backend.onData(bindSessionRuntimeCallback(onPtyData, true));
-    backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
-      send({
-        type: 'riff_access_url',
-        accessUrl: url,
-        turnId: currentBotmuxTurnId,
-        dispatchAttempt: currentBotmuxDispatchAttempt,
-      });
-    }));
+    wireBackendAccessUrl(observeBe);
     backend.onExit(bindSessionBackendExit((code, signal) => {
       log(`Adopted pipe-pane stream ended (code: ${code}, signal: ${signal})`);
       backend = null;
@@ -56574,6 +56585,11 @@ async function spawnCliBody(
     launchPath: launchEnv?.PATH,
     traceEnv: identityShellEnv,
   });
+  const wrapperCliConfigured = !!cfg.wrapperCli && !!cfg.wrapperCli.trim();
+  const wrapperInsideSandbox = wrapperCliConfigured && sandboxRequested
+    && (effectiveBackendType === 'tmux' || effectiveBackendType === 'hc');
+  const piLauncher = cfg.cliId === 'pi' && wrapperCliConfigured && (!sandboxRequested || wrapperInsideSandbox)
+    ? wrapperIdentityTokens(cfg.wrapperCli) : [];
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -56633,6 +56649,7 @@ async function spawnCliBody(
     leadOnly: cfg.leadOnly,
     locale: cfg.locale,
     model: ttadkGateway ? undefined : cfg.model,
+    ...(piLauncher[0] === 'cjadk' && piLauncher[1] === 'pi' ? { piLauncher: 'cjadk' } : {}),
     modelProviderBaseUrlOverride: codexProtectedProviderBridge
       ? {
           providerId: codexProtectedProviderBridge.providerId,
@@ -56693,6 +56710,16 @@ async function spawnCliBody(
       ? nativeSubagentRuntimeHookCommand()
       : undefined,
   });
+  // A backend can downgrade predicted reattach to fresh at its final boundary.
+  // A true reattach ignores argv, but that fresh launch needs the entire route.
+  if (cfg.cliId === 'codex' && cfg.codexModelRoute && cfg.model === cfg.codexModelRoute.model) {
+    if (ttadkGateway || remoteWsUrl || cfg.protectedHttpEgressPolicy || cfg.codexProfile || cfg.wrapperCli || cfg.codexRpcInput) {
+      throw new Error('The selected Codex provider requires a managed local terminal');
+    }
+    const home = (cfg.cliInstanceBinding?.source !== 'legacy' ? cfg.cliInstanceBinding?.codexHome : undefined)
+      ?? isolatedCodexHome ?? configuredCodexHome ?? process.env.CODEX_HOME?.trim() ?? join(homedir(), '.codex');
+    args.unshift(...codexRouteArgs(cfg.codexModelRoute, home));
+  }
   if (isolatedAtomcodeHome) {
     const dataDirIdx = args.indexOf('--data-dir');
     if (dataDirIdx === -1 || args[dataDirIdx + 1] !== isolatedAtomcodeHome) {
@@ -57674,9 +57701,6 @@ async function spawnCliBody(
     }
     return { applied: !!launch.bin, aidenCodexShimDir };
   };
-  const wrapperCliConfigured = !!cfg.wrapperCli && !!cfg.wrapperCli.trim();
-  const wrapperInsideSandbox = wrapperCliConfigured && sandboxRequested
-    && (effectiveBackendType === 'tmux' || effectiveBackendType === 'hc');
   let sandboxWrapperLaunch: SandboxWrapperLaunch | undefined;
   sandboxWrapperAwaitingFirstPrompt = undefined;
   if (buildsSandboxWrapperLaunch({
@@ -62212,14 +62236,7 @@ async function spawnCliBody(
     if (typeof traexNativeViewportEvidence !== 'undefined') traexNativeViewportEvidence.clear();
     rebaseTmuxReadOnlyFollowersAfterExternalResize();
   }), true));
-  backend.onAccessUrl?.(bindSessionRuntimeCallback((url) => {
-    send({
-      type: 'riff_access_url',
-      accessUrl: url,
-      turnId: currentBotmuxTurnId,
-      dispatchAttempt: currentBotmuxDispatchAttempt,
-    });
-  }));
+  wireBackendAccessUrl(observedBackend);
   // Remote-task turn boundary (riff/mojo): flushPending() marks the session busy on
   // every write and these backends have no PTY output, so the idle detector never
   // re-arms prompt-ready — without this hook a follow-up arriving mid-task would

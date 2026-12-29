@@ -156,7 +156,7 @@ Both grant talk only, and neither has a quota. The difference is the working dir
 
 ### Why must I mention the bot in groups?
 
-The default policy is `always`: in regular groups the bot replies only when explicitly @-mentioned, so bots don't talk over each other in groups with several bots or people. Send `/mention-mode` in the group to change it:
+The default policy is `always`: in groups the bot replies only when explicitly @-mentioned, so bots don't talk over each other in groups with several bots or people. Send `/mention-mode` in the group to change it:
 
 | Mode | Effect |
 |------|------|

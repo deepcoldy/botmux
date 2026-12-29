@@ -94,6 +94,21 @@ describe('offerDaemonResourceDownloadAuthorization listener silence', () => {
     expect(sessionReply.mock.calls[0]?.[5]?.beforeWrite).toEqual(expect.any(Function));
   });
 
+  it('forwards explicit bot-sender classification to the authorization core', async () => {
+    const { wrapper, offer } = loadWrapper(new Map());
+    await wrapper({
+      ...baseInput,
+      anchor: 'om_bot_sender',
+      senderType: 'app',
+      senderIsBot: true,
+    });
+    expect(offer).toHaveBeenCalledOnce();
+    expect(offer.mock.calls[0]?.[0]).toMatchObject({
+      senderType: 'app',
+      senderIsBot: true,
+    });
+  });
+
   it('keeps the private card flow for an ordinary group session', async () => {
     const anchor = 'om_normal_root';
     const sessions = new Map([

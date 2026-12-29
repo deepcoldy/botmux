@@ -11,6 +11,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { withLarkCallTimeout } from '../im/lark/lark-get.js';
 import {
   downloadMessageResource,
   getMessageDetail,
@@ -63,6 +64,7 @@ import { isSchedulePrivateSessionChatId } from '../core/types.js';
 import { InvalidLocalHistoryCursorError } from './session-history-local.js';
 import type { Session } from '../types.js';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER } from '../services/protected-result-store.js';
+import { listObservedBots as listLocalObservedBots } from '../services/observed-bots-store.js';
 
 // Lazily shared default protection boundary for direct reaction/card probes
 // that do not inject a checker. Reads the same durable index the daemon writer
@@ -1793,6 +1795,7 @@ export interface HistoryEnrichContext {
   botInfosRaw?: unknown;
   getUserProfile?: typeof getUserProfile;
   listChatBotMembers?: typeof listChatBotMembers;
+  listObservedBots?: typeof listLocalObservedBots;
 }
 
 function collectHumanSenderIds(messages: readonly StructuredHistoryMessage[], out: Set<string>): void {
@@ -1818,6 +1821,28 @@ function applyEnrichmentRecursive(
   }));
 }
 
+// Sender metadata is presentation-only. Never let one slow contact or bot probe
+// hold the first paint hostage to the much longer general Lark request timeout.
+const HISTORY_ENRICHMENT_TIMEOUT_MS = 2_000;
+
+function observedHistoryBotMembers(ctx: HistoryEnrichContext): ChatBotMember[] {
+  try {
+    const listObserved = ctx.listObservedBots ?? listLocalObservedBots;
+    return listObserved(config.session.dataDir, ctx.appId, ctx.chatId).map(observed => ({
+      larkAppId: '',
+      openId: observed.openId,
+      name: observed.name,
+      displayName: observed.name,
+      source: 'introduce',
+      hasTeamRole: false,
+      mentionable: true,
+      mentionSource: 'observed',
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function enrichStructuredMessages(
   messages: StructuredHistoryMessage[],
   ctx: HistoryEnrichContext,
@@ -1828,14 +1853,27 @@ export async function enrichStructuredMessages(
   const profileFetcher = ctx.getUserProfile ?? getUserProfile;
   const membersFetcher = ctx.listChatBotMembers ?? listChatBotMembers;
 
+  // Start both legs before awaiting either one. The display-cache opt-in is
+  // deliberately scoped to history rendering; membership-mutation callers keep
+  // their live reads and strict authorization lookups never use this cache.
+  const botMembersPromise = withLarkCallTimeout(
+    Promise.resolve().then(() => membersFetcher(ctx.appId, ctx.chatId, { cache: true })),
+    HISTORY_ENRICHMENT_TIMEOUT_MS,
+    'history bot sender enrichment',
+  ).catch(() => observedHistoryBotMembers(ctx));
   const senders = new Map<string, { name: string; avatarUrl?: string } | null>();
-  await Promise.all([
-    ...[...humanIds].map(async id => {
-      senders.set(id, await profileFetcher(ctx.appId, id).catch(() => null));
-    }),
-  ]);
+  const profilesPromise = Promise.all([...humanIds].map(async id => {
+    const profile = await withLarkCallTimeout(
+      Promise.resolve().then(() => profileFetcher(ctx.appId, id, 'open_id', {
+        timeoutMs: HISTORY_ENRICHMENT_TIMEOUT_MS,
+      })),
+      HISTORY_ENRICHMENT_TIMEOUT_MS,
+      'history user sender enrichment',
+    ).catch(() => null);
+    senders.set(id, profile);
+  }));
 
-  const resolvedBotMembers = await membersFetcher(ctx.appId, ctx.chatId).catch(() => [] as ChatBotMember[]);
+  const [, resolvedBotMembers] = await Promise.all([profilesPromise, botMembersPromise]);
   const { botMembers, botInfos } = seedSessionHistoryIdentity(
     ctx.appId,
     ctx.self,
@@ -2028,6 +2066,24 @@ export async function handleSessionHistoryGet(
       }
     } catch {
       // Any malformed cache projection is a miss, never a terminal history error.
+    }
+    if (cachedPage && typeof historyCache.isProtectedProjection === 'function') {
+      // The real cache checks the whole page against one CURRENT durable ledger
+      // snapshot, not just the transient fence. This covers memory/unflushed
+      // hits whose protection began AND delivered between reads. No await is
+      // allowed between this final authority check and sendJson below.
+      if (historyCache.isProtectedProjection(session, cachedPage)) cachedPage = undefined;
+    } else if (cachedPage && deps.chatFenceActive) {
+      // Compatibility for lightweight injected cache doubles. Production uses
+      // the full synchronous authority check above; retain the older async fence
+      // contract for isolated route tests and alternate cache implementations.
+      try {
+        const check = deps.chatFenceActive(session.chatId);
+        const active = typeof check === 'boolean' ? check : await check;
+        if (active) cachedPage = undefined;
+      } catch {
+        cachedPage = undefined;
+      }
     }
     if (cachedPage) {
       sendJson(res, 200, cachedPage);
@@ -2311,7 +2367,9 @@ export async function handleSessionHistoryGet(
       ...(deferredCardCount > 0 ? { deferredCardCount, deferredCardIds } : {}),
     };
     sendJson(res, 200, responseBody);
-    if (!pageToken && (preferCache || forceRefresh)) {
+    if (!pageToken && (preferCache || forceRefresh || preload)) {
+      // A remote preload is also a cache warm: it deliberately skips cold card
+      // resolution, but its final protected list projection is still reusable.
       // Projection and disk I/O happen after the response. The bounded memory
       // copy is immediately visible to the next cache-preferred open. Resolve the
       // current fence state at merge time so a pre-fence stale page cannot clear
@@ -2324,6 +2382,14 @@ export async function handleSessionHistoryGet(
           } catch {
             fenceActive = true;
           }
+        }
+        if (fenceActive) {
+          // The response was already finalized before this asynchronous check.
+          // It may contain raw rows that predate the fence; reconcileRemotePage
+          // can preserve an existing mask but cannot make such a new raw row safe.
+          // Drop the whole projection and let the next read take the live,
+          // authoritatively redacted path instead of caching a pre-fence page.
+          return;
         }
         try {
           await historyCache.storeRemote(session, appId, responseBody, { cardFenceBaseline, fenceActive });

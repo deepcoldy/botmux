@@ -296,6 +296,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   { id: 'summary-trigger', tab: 'sessions', titleKey: 'botDefaults.sectionSummaryTrigger', fieldKeys: [
       'botDefaults.summaryMemory', 'botDefaults.summaryLimit', 'botDefaults.summarySinceHours', 'botDefaults.summaryMemoryPath',
     ] },
+  { id: 'guest-tool-policy', tab: 'security', titleKey: 'botDefaults.guestToolPolicy' },
   { id: 'sandbox', tab: 'security', titleKey: 'botDefaults.sectionSandbox' },
   { id: 'network-policy', tab: 'security', titleKey: 'botDefaults.networkPolicy', tile: 'sandbox' },
   { id: 'codex-auth', tab: 'security', titleKey: 'botDefaults.sectionCodexAuth', fieldKeys: ['botDefaults.codexAuthSyncLabel'] },
@@ -794,6 +795,12 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   sandbox?: boolean;
   /** Four-state selection ('off' absent historically → derive from sandbox). */
   sandboxMode?: 'off' | 'readonly' | 'oncall' | 'scratch' | null;
+  guestLaunchSupported?: boolean;
+  /** Effective Bot-level visitor policy, including read-only legacy fallback. */
+  guestToolPolicy?: {
+    mode: import('../../core/guest-tool-policy.js').GuestToolPolicy;
+    source: import('../../core/guest-tool-policy.js').GuestToolPolicySource;
+  } | null;
   /** Effective six-category policy; absent from old daemons means all enabled. */
   readOnlyTools?: import('../../core/read-only-tool-options.js').ReadOnlyToolOptions;
   scratchStorage?: 'tmpfs' | 'disk' | null;

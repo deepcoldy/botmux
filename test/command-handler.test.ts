@@ -671,6 +671,13 @@ vi.mock('../src/core/zellij-adopt-discovery.js', () => ({
   validateZellijAdoptTarget: vi.fn(() => true),
 }));
 
+// Keep the final /adopt discovery backend isolated too. On Linux the
+// executable named orca can be a desktop screen reader that never exits.
+vi.mock('../src/core/orca-adopt-discovery.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/orca-adopt-discovery.js')>(),
+  discoverAdoptableOrcaSessions: vi.fn(async () => []),
+}));
+
 vi.mock('../src/services/codex-app-threads.js', () => ({
   listCodexAppThreads: vi.fn(async () => []),
 }));
@@ -3941,7 +3948,8 @@ describe('handleCommand', () => {
         expect(vi.mocked(replyMessage).mock.calls.filter(([, target]) => target === 'card-msg-id')).toEqual([]);
       }
       expect(downloadResources).toHaveBeenLastCalledWith(LARK_APP_ID, 'msg_001',
-        [{ type: 'image', key: 'img_source', name: 'img_source.jpg' }], 'ou_sender');
+        [{ type: 'image', key: 'img_source', name: 'img_source.jpg' }], 'ou_sender', undefined, 'host',
+        expect.objectContaining({ senderType: 'user', senderIsBot: false }));
       const options = vi.mocked(forkSession).mock.calls[0][5]!;
       options.buildInitialPrompt?.('child-sess-1');
       expect(vi.mocked(buildNewTopicCliInput).mock.calls.at(-1)?.[4]).toEqual(attachments);
@@ -15002,6 +15010,33 @@ describe('handleCommand', () => {
 
       afterEach(() => { resumeStore.list = undefined; });
 
+      it('lists and imports only the bot Codex home for /adopt and /adopt <id>', async () => {
+        const { codexAdoptHomes } = await import('./helpers/codex-adopt-home.js');
+        const { bot, daemon, cleanup } = await codexAdoptHomes();
+        const previous = vi.mocked(getBot).getMockImplementation();
+        const config = defaultGetBot(LARK_APP_ID);
+        vi.mocked(getBot).mockReturnValue({
+          ...config, config: { ...config.config, cliId: 'codex', cliConfigDir: bot.home },
+        });
+        try {
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex' }) });
+          const deps = makeDeps(ds);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt'), deps, LARK_APP_ID);
+          const rows = vi.mocked(buildAdoptSelectCard).mock.calls.at(-1)?.[3];
+          expect(rows?.map(row => row.cliSessionId)).toEqual([bot.id]);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${daemon.id}`), deps, LARK_APP_ID);
+          expect(forkWorker).not.toHaveBeenCalled();
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${bot.id}`), deps, LARK_APP_ID);
+          expect(ds.session.cliSessionId).toBe(bot.id);
+          expect(ds.workingDir).toBe(bot.home);
+          expect(process.env.CODEX_HOME).toBe(daemon.home);
+        } finally {
+          if (previous) vi.mocked(getBot).mockImplementation(previous);
+          else vi.mocked(getBot).mockReset();
+          cleanup();
+        }
+      });
+
       it('folds extraExclude into the adapter exclude set; without it the set is unchanged', async () => {
         const list = fakeResumeStore([]);
         const activeSessions = new Map<string, DaemonSession>([
@@ -18540,6 +18575,25 @@ describe('Codex App /effort command', () => {
       ROOT_ID,
       t('cmd.effort.task_not_submitted', { task: '复查结果' }),
     );
+  });
+
+  it('rechecks the configured model list after /modelpin awaits the reasoning catalogue', async () => {
+    const catalogue = await import('../src/services/codex-bot-reasoning-catalog.js');
+    const config = { ...defaultGetBot().config, cliId: 'codex', customModelsOnly: true, customModels: ['gateway/one'] };
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({ ...defaultGetBot(id), config })) as any);
+    const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex', backendType: 'tmux' }) });
+    const deps = makeDeps(ds);
+    const load = vi.spyOn(catalogue, 'loadSessionCodexReasoningCatalog').mockImplementationOnce(async () => {
+      config.customModels = ['gateway/two'];
+      return null;
+    });
+    try {
+      await handleCommand('/modelpin', ROOT_ID, makeLarkMessage('/modelpin gateway/one high'), deps, LARK_APP_ID);
+      expect(load).toHaveBeenCalledOnce();
+      expect(writeSessionModelPin).not.toHaveBeenCalled();
+      expect(ds.session.modelPin).toBeUndefined();
+      expect(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]).toContain('customModels');
+    } finally { load.mockRestore(); }
   });
 
   it('confirms /modelpin from the matching Codex App restart without another turn', async () => {

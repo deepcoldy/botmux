@@ -240,6 +240,21 @@ describe('requestSessionRestart live-worker branch carries model (behavioral)', 
     expect(send.mock.calls[0][0].model).toBeNull();
   });
 
+  it('preserves both model and gateway on a registry miss at restart and parked recovery', () => {
+    getBotMock.mockImplementation(() => { throw new Error('gone'); });
+    const gateway = { model: 'extra/model', provider: 'primary', port: 9123 };
+    const { ds, send } = makeDs({ model: gateway.model }, { initConfig: {
+      cliId: 'codex', model: gateway.model, codexModelRoute: gateway,
+    } });
+    requestSessionRestart(ds, observer());
+    const parked = loadWorkerPoolFunction('parkedModelPatch', { latestModelForRespawn })(ds);
+    for (const patch of [send.mock.calls[0][0], parked]) {
+      expect(patch.model).toBeUndefined();
+      expect(patch.codexModelRoute).toBeUndefined();
+    }
+    expect(ds.initConfig.codexModelRoute).toEqual(gateway);
+  });
+
   it('sends model:undefined when bot lookup fails (= legacy message, no model key)', () => {
     getBotMock.mockImplementation(() => { throw new Error('gone'); });
     const { ds, send } = makeDs();

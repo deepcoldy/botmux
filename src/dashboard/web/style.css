@@ -19533,6 +19533,26 @@ form.dashboard-toolbar > input[type="text"]:focus {
   color: var(--warning);
 }
 
+.personal-substitute-guest-policy {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-md, 10px);
+  background: var(--surface-muted);
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.personal-substitute-guest-policy > p { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.personal-substitute-guest-policy > strong { color: var(--fg); }
+.personal-substitute-guest-policy.is-off { border-left-color: var(--warning); }
+.personal-substitute-guest-policy.is-off > strong { color: var(--warning); }
+.personal-substitute-guest-policy .btn-link { justify-self: start; }
+
 .personal-substitute-bridge-status {
   display: grid;
   align-items: start;

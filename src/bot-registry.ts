@@ -1,4 +1,5 @@
 import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
+import { normalizeGuestToolPolicy } from './core/guest-tool-policy.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import { validInternalTaskHostConfig } from './services/internal-agent-registry.js';
@@ -23,6 +24,7 @@ import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig 
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
 import type { PermissionRequestApprovalPolicy, WorkflowHumanGatePolicy } from './types.js';
+import { parseCodexModelRoute, type CodexModelRoute } from './core/codex-route-config.js';
 import { normalizeCustomModels } from './core/model-value-pattern.js';
 import { normalizeOwnerGroupFollowConfig, type OwnerGroupFollowConfig } from './services/owner-group-follow-policy.js';
 import { validateSessionGroupCollaborationConfig, type SessionGroupCollaborationConfig } from './services/collab-group-config.js';
@@ -1839,6 +1841,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   modelDisplayNames?: ModelDisplayNames;
   /** Limit Feishu's model pickers for the configured runtime to customModels. */
   customModelsOnly?: boolean;
+  /** Optional session-only alternate provider for managed Codex terminals. */
+  codexModelRoute?: CodexModelRoute;
   /** Experimental TraeX-only ordered model allowlist used when model=`auto`.
    * The first entry is the core model; later entries are capacity fallbacks.
    * Missing keeps the feature off. */
@@ -2150,6 +2154,9 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * (see resolveSandboxMode).
    */
   sandbox?: boolean | 'readonly' | 'oncall' | 'scratch' | 'off';
+  /** Authoritative visitor tool policy once explicitly configured. Missing keeps
+   * legacy sandbox/personal-substitute semantics; see core/guest-tool-policy.ts. */
+  guestToolPolicy?: import('./core/guest-tool-policy.js').GuestToolPolicy;
   /** Six flat read-only tool categories. Missing/partial objects default each
    * category to true; explicit false values are preserved. Kept when the mode
    * changes so returning to readonly does not erase the administrator's choices. */
@@ -5349,7 +5356,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     }
     let readOnlyTools: ReadOnlyToolOptions | undefined;
     let readOnlyExtensions: ReadOnlyExtensionConfig[] | undefined;
+    let guestToolPolicy: BotConfig['guestToolPolicy'];
     try {
+      guestToolPolicy = normalizeGuestToolPolicy(entry.guestToolPolicy);
       readOnlyTools = normalizeReadOnlyToolOptions(entry.readOnlyTools);
       readOnlyExtensions = normalizeReadOnlyExtensions(entry.readOnlyExtensions);
     } catch (e) {
@@ -6007,6 +6016,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       customModels: normalizeCustomModels(entry.customModels),
       modelDisplayNames: normalizeModelDisplayNames(entry.modelDisplayNames),
       customModelsOnly: entry.customModelsOnly === true || undefined,
+      codexModelRoute: parseCodexModelRoute(entry.codexModelRoute),
       traexAutoModel,
       groupDefaultModels: normalizeGroupDefaultModels(entry.groupDefaultModels),
       groupSerialInput: normalizeGroupSerialInput(entry.groupSerialInput),
@@ -6092,6 +6102,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Wire representation stays backwards compatible: oncall = legacy `true`;
       // readonly/scratch use their explicit strings; off serializes as false.
       sandbox: sandboxMode === 'oncall' ? true : sandboxMode === 'scratch' || sandboxMode === 'readonly' ? sandboxMode : false,
+      guestToolPolicy,
       readOnlyTools,
       readOnlyExtensions,
       scratchStorage,

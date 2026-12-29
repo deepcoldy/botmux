@@ -1,3 +1,4 @@
+import { markRoutePin, rememberRoutedPin, stampRoute, workerRoute } from './codex-model-route.js';
 import { codexAppRootCanReceiveSteer, codexAppSteerFields } from '../utils/codex-app-steerable.js';
 import { effectiveReadOnlyToolOptions } from './read-only-tool-options.js';
 import { frozenReadOnlyWorkerInitFields } from './bot-read-only-admission.js';
@@ -7455,7 +7456,7 @@ export function ensureReadonlyTaskContinuationAttached(
           content: dispatch.prompt,
           turnId: dispatch.turnId,
           dispatchAttempt: dispatch.dispatchAttempt,
-          ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+          ...(ds.crashDiagnosticParked ? { ...parkedModelPatch(ds), ...latestLaunchCommandsForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
           ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
           trustedCaller: current.trustedCaller,
@@ -7584,7 +7585,8 @@ function recordLaunchModel(
     sessionStore.updateSession(ds.session);
     return;
   }
-  if (!recordedNativeLaunch && ds.session.model === model) return;
+  const marked = ds.session.cliId === 'codex' && rememberRoutedPin(ds.session, model);
+  if (!marked && !recordedNativeLaunch && ds.session.model === model) return;
   ds.session.model = model;   // undefined clears a stale record
   sessionStore.updateSession(ds.session);
   if (ds.initConfig) ds.initConfig.model = model;
@@ -14503,6 +14505,14 @@ function sessionMojoBlockEnv(ds: DaemonSession): Record<string, string> {
   }
 }
 
+function respawnGateway(ds: DaemonSession, model: string | null | undefined) {
+  // Undefined means the registry could not resolve a launch. Retain BOTH
+  // fields of the worker snapshot; null means a successful explicit clear.
+  if (model === undefined || (ds.session.cliId !== 'codex' && !ds.initConfig?.codexModelRoute)) return {};
+  const gateway = workerRoute(ds.session);
+  return gateway || ds.initConfig?.codexModelRoute ? { codexModelRoute: gateway ?? null } : {};
+}
+
 /**
  * Live-worker /restart 携带的最新模型（与 env 同一条通道、同一套三分态）。
  *
@@ -14535,6 +14545,11 @@ export function latestModelForRespawn(
   // `record: false` and let requestSessionRestart record at dispatch time.
   if (opts.record !== false) recordLaunchModel(ds, model);
   return model ?? null;
+}
+
+function parkedModelPatch(ds: DaemonSession) {
+  const model = latestModelForRespawn(ds);
+  return { model, ...respawnGateway(ds, model) };
 }
 
 export function latestPinEffortForRespawn(
@@ -14634,6 +14649,7 @@ export function writeSessionModelPin(
         ? `模型 ${pin.model} 不支持推理强度 ${pin.effort}` : undefined);
     if (error) throw new Error(error);
   }
+  if (pin) pin = markRoutePin(ds.session, pin);
   const before = ds.session.modelPin;
   const beforeQoderIntent = ds.session.qoderEffortIntent;
   if (opts.compareAndSet) {
@@ -15395,6 +15411,7 @@ export function requestSessionRestart(
           // Only Qoder sessions carry these keys; spreading an explicit
           // undefined/false onto other CLIs would change the exact restart IPC
           // shape asserted by crash-loop tests.
+          const restartGateway = sharedClient ? {} : respawnGateway(ds, model);
           const restartQoderMode = opts.topicEffort ? undefined : latestQoderPermissionModeForRespawn(ds);
           const restartQoderBypass = opts.topicEffort ? undefined : latestDisableCliBypassForRespawn(ds);
           const restartQoderPatch: { qoderPermissionMode?: import('../services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean } = restartQoderMode !== undefined
@@ -15412,6 +15429,7 @@ export function requestSessionRestart(
           // Post-send snapshot mirror + ledger confirmation. Runs only once the
           // restart IPC has actually been handed to the ordered transport.
           const settleRestartDispatch = (): void => {
+            if (ds.initConfig) applyRespawnConfigPatch(ds.initConfig, restartGateway);
             const adoptedRestartSession = isAdoptedActiveSession(ds);
             const traexRestartSession = isTraexActiveSession(ds);
             // Preserve the still-running generation's home BEFORE the optimistic
@@ -15498,7 +15516,7 @@ export function requestSessionRestart(
             try {
               // A shared client must resume its frozen binding without applying bot launch defaults.
               const launch = sharedClient ? { reason: 'operator' as const } : {
-                ...restartIpcReason(observer.source), ...cwdMove,
+                ...restartIpcReason(observer.source), ...cwdMove, ...restartGateway,
                 ...(opts.launchSettingChange ? { launchSettingChange: true as const } : {}),
                 ...(opts.topicEffort ? {} : { ...restartEnv, ...pinEffort, ...(opts.preserveClaudeAdvisor ? preservedClaudeAdvisorForRespawn(ds) : latestClaudeAdvisorForRespawn(ds)) }), model, codexModelPinApply,
                 ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
@@ -29057,7 +29075,7 @@ function sendWorkerInputUnmetered(
     // refresh its launch snapshot — so carry the current model on the message
     // itself. Only while parked: an ordinary turn changes no launch config, and
     // an unconditional field would be pure noise on every message.
-    ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+    ...(ds.crashDiagnosticParked ? { ...parkedModelPatch(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
     ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
@@ -29899,7 +29917,7 @@ export function promoteQueuedActivationTail(
       ...(promotedTitlePlan?.nativeTitle ? { nativeSessionTitle: promotedTitlePlan.nativeTitle } : {}),
       ...(promotedTitlePlan?.nativePrompt ? { nativeSessionTitlePrompt: promotedTitlePlan.nativePrompt } : {}),
       // Same parked-worker launch-snapshot refresh as the ordinary send.
-      ...(ds.crashDiagnosticParked ? { model: latestModelForRespawn(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
+      ...(ds.crashDiagnosticParked ? { ...parkedModelPatch(ds), ...latestPinEffortForRespawn(ds), ...latestClaudeAdvisorForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { larkToolBinding: latestLarkToolBindingForRespawn(ds), triggerUserAuth: latestTriggerUserAuthForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? { replyDelivery: latestReplyDeliveryForRespawn(ds) } : {}),
       ...(ds.crashDiagnosticParked ? latestQoderLaunchPatchForRespawn(ds) : {}),
@@ -30774,14 +30792,19 @@ export function resolveQuarantinedForkPlan(
  */
 export function freezeSessionSandboxDecision(
   ds: DaemonSession,
-  botCfg: Pick<BotConfig, 'sandbox' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
+  botCfg: Pick<BotConfig, 'sandbox' | 'guestToolPolicy' | 'readIsolation' | 'readOnlyTools' | 'readOnlyExtensions' | 'sandboxPaths' | 'sandboxHidePaths' | 'sandboxReadonlyPaths' | 'sandboxNetwork' | 'sandboxNetworkPolicy' | 'sandboxWithholdBotSecret' | 'protectedResults' | 'protectedResultTools' | 'scratchStorage' | 'scratchTmpfsSizeMb' | 'scratchDenyPaths'>,
   opts: { resume?: boolean } = {},
 ): void {
   if (ds.session.sandbox !== undefined) return;
   if (!opts.resume) {
     const resolved = botConfigSandboxMode(botCfg);
+    ds.session.guestToolPolicy = botCfg.guestToolPolicy;
     ds.session.sandbox = resolved === 'scratch' || resolved === 'readonly' ? resolved : resolved === 'oncall' ? true : false;
-    if (resolved === 'readonly') {
+    // Grant snapshots belong to the restricted tool policy, not the OS sandbox
+    // shape. oncall/readIsolation may wrap the same read-only marker.
+    if (resolved === 'readonly'
+        || botCfg.guestToolPolicy === 'readonly'
+        || botCfg.guestToolPolicy === 'tiered') {
       ds.session.readOnlyTools ??= effectiveReadOnlyToolOptions(botCfg.readOnlyTools);
       ds.session.readOnlyExtensions ??= structuredClone(botCfg.readOnlyExtensions ?? []);
     }
@@ -32307,6 +32330,7 @@ function forkWorkerPrepared(
   };
   const bot = preparedBot ?? getBot(ds.larkAppId);
   const botCfg = internalTaskWorkerBotConfig(ds, bot.config);
+  stampRoute(ds.session, prompt);
   const launchChoice = resolveSessionLaunchModelChoice(ds, botCfg);
   if (launchChoice.blocked && !opts.reattachLiveBackend && !isSharedAdoptSession(ds)) {
     const blockedTurnId = fallbackTurnId(ds, initTurnId);
@@ -33871,6 +33895,7 @@ function forkWorkerPrepared(
     // subsequent restarts must never re-inject bot/agent defaults over a model
     // changed externally in WebUI / SSH CLI.
     model: sharedServer ? undefined : agentCfg.model,
+    codexModelRoute: agentCfg.cliId === 'codex' && !sharedServer ? workerRoute(ds.session) : undefined,
     codexAppResumePin: agentCfg.codexAppResumePin,
     traexAutoModel: agentCfg.traexAutoModel,
     ...(agentCfg.traexAutoModel?.enabled ? { traexModelLoadCache: true as const } : {}),

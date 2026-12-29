@@ -61,7 +61,7 @@ import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
 import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getStrictOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
-import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
+import { resolveAdoptDiscoveryEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability, type TriggerUserAuthCredentialSource } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
 import { startBytedcliLogin, completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, hasBytedcliHome } from '../services/bytedcli-auth.js';
@@ -114,6 +114,7 @@ import { createReplyCard } from '../im/lark/md-card.js';
 import { chatAppLink, threadAppLink, normalizeBrand } from '../im/lark/lark-hosts.js';
 import { claimPairing } from '../services/pairing-store.js';
 import { logger } from '../utils/logger.js';
+import { isNonHumanResourceSender } from '../utils/lark-sender.js';
 import { isStoreFileUnavailableError } from '../utils/json-file.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from './restart-status-card.js';
 import { normalizeBotsInfoRouteEntries } from '../services/bots-info-shape.js';
@@ -3632,21 +3633,21 @@ export async function handleCommand(
           // R22/R24：直接 /modelpin 命令与卡片路径同源，落 pin 前过会话级
           // 写入授权（遵循 adopt/冻结形态边界；customOnly 校验 Bot 名单，
           // settings replace 校验当前名单；清除/--follow-bot 放行）。
-          if (args[0] !== '--follow-bot') {
-            const denial = authorizeSessionPinModel(ds, args[0]!);
-            if (denial) {
-              const hint = denial.reason === 'model_not_in_custom_picker'
-                ? `模型 ${args[0]} 不在 Bot 自定义模型名单（customModels）内；请改用名单内模型或调整配置。`
-                : `模型 ${args[0]} 不在当前 Claude settings modelPicker 允许名单内；请调整设置或改用名单内模型。`;
-              await sessionReply(rootId, hint);
-              break;
-            }
+          const pinDenial = () => args[0] === '--follow-bot' ? null : authorizeSessionPinModel(ds, args[0]!);
+          let denial = pinDenial();
+          let reasoningCatalog = null;
+          if (!denial && args[0] !== '--follow-bot' && args[1]) {
+            reasoningCatalog = await loadSessionCodexReasoningCatalog(ds.session, botCfg);
+            // The configured picker can change while the live catalogue is in flight.
+            denial = pinDenial();
           }
-          // A pinned Codex level is judged against the live catalogue of the
-          // runtime this session launches (its frozen CLI/runtime/profile).
-          const reasoningCatalog = args[0] !== '--follow-bot' && args[1]
-            ? await loadSessionCodexReasoningCatalog(ds.session, botCfg)
-            : null;
+          if (denial) {
+            const hint = denial.reason === 'model_not_in_custom_picker'
+              ? `模型 ${args[0]} 不在 Bot 自定义模型名单（customModels）内；请改用名单内模型或调整配置。`
+              : `模型 ${args[0]} 不在当前 Claude settings modelPicker 允许名单内；请调整设置或改用名单内模型。`;
+            await sessionReply(rootId, hint);
+            break;
+          }
           const changed = writeSessionModelPin(ds, args[0] === '--follow-bot' ? undefined : {
             model: resolvedPinModel!, ...(args[1] ? { effort: args[1] as import('../services/codex-reasoning-effort.js').CodexReasoningEffort } : {}),
             source: 'command', setBy: message.senderId, setAt: new Date().toISOString(),
@@ -8511,10 +8512,9 @@ export async function handleCommand(
         // collectAdoptCandidates folds live-pane + disk-resume discovery into
         // one snapshot; we cache it (by root message id) so the V2 picker's
         // search / page re-renders don't re-shell-out to tmux each click.
-        const { collectAdoptCandidates, cacheAdoptCandidates } = await import('../services/adopt-picker.js');
-        const adoptBotEnv = (botCliId === 'atomcode' || botCliId === 'qodercli')
-          ? resolveAtomcodeAdoptEnv(process.env, botCfgForAdopt, ds?.session)
-          : undefined;
+        const { collectAdoptCandidates, cacheAdoptCandidates, adoptPickerCacheKey } = await import('../services/adopt-picker.js');
+        const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfgForAdopt, ds?.session);
+        const pickerKey = adoptPickerCacheKey(rootId, botCliId, ds, adoptBotEnv);
         const targetedDirectCollect = Boolean(directTarget && (botCliId === 'atomcode' || botCliId === 'qodercli'));
         const collectOpts = (adoptBotEnv || targetedDirectCollect)
           ? {
@@ -8593,7 +8593,7 @@ export async function handleCommand(
 
         // Cache the snapshot so the picker's search / page clicks reuse it
         // (confirm re-discovers to re-validate the live pane).
-        cacheAdoptCandidates(rootId, candidates, Date.now());
+        cacheAdoptCandidates(pickerKey, candidates, Date.now());
         const cardJson = buildAdoptSelectCard(
           sessions,
           rootId,
@@ -11679,7 +11679,12 @@ export async function discoverResumableSessionsForBot(
   targetId?: string,
 ): Promise<ResumableSession[]> {
   let adapter: ReturnType<typeof createCliAdapterSync>;
-  try { adapter = createCliAdapterSync(cliId, cliPathOverride); } catch { return []; }
+  try {
+    // Codex captures its data home at adapter construction, not in listResumableSessions.
+    adapter = cliId === 'codex' && botEnv?.CODEX_HOME
+      ? createCliAdapterSync(cliId, cliPathOverride, { configDir: botEnv.CODEX_HOME })
+      : createCliAdapterSync(cliId, cliPathOverride);
+  } catch { return []; }
   if (!adapter.listResumableSessions) return [];
   // Exclude every session botmux already manages — live OR closed — so the
   // picker surfaces only genuinely external sessions (a CLI the user ran
@@ -12080,6 +12085,14 @@ export async function startForkSubtopicSession(
   const chatId = parentDs.chatId;
   const brand = normalizeBrand(botCfg.brand);
   const senderIsBot = message.senderType === 'app' || message.senderType === 'bot';
+  const downloadSenderIsBot = isNonHumanResourceSender({
+    senderType: message.senderType,
+    senderOpenId: message.senderId,
+    senderAppId: message.senderAppId,
+    selfBotOpenId: bot.botOpenId,
+    senderIsBot: !!message.senderId
+      && isKnownPeerBot(config.session.dataDir, appId, message.senderId),
+  });
   const triggerSender: ResolvedSender = {
     openId: message.senderId,
     type: senderIsBot ? 'bot' : 'user',
@@ -12172,7 +12185,15 @@ export async function startForkSubtopicSession(
       : chatAppLink(chatId, brand);
 
     const presentation = await prepareForkTopic(taskText, message, {
-      download: resources => downloadResources(appId, message.messageId, resources, message.senderId),
+      download: resources => downloadResources(
+        appId,
+        message.messageId,
+        resources,
+        message.senderId,
+        undefined,
+        'host',
+        { senderType: message.senderType, senderIsBot: downloadSenderIsBot },
+      ),
       upload: path => uploadImage(appId, path),
       imageUnavailable: t('cmd.fork.image_unavailable', undefined, loc),
       fallbackTitle: t('cmd.fork.task_title', undefined, loc),

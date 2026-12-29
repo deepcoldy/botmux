@@ -16,7 +16,7 @@ const legacyEmailScenario = fixtureParams.get('scenario') === 'legacy-email';
 const platformScenarioName = fixtureParams.get('scenario') ?? '';
 const platformScenario = [
   'platform-ready', 'platform-follow-off', 'platform-unauthorized', 'platform-unsupported',
-  'platform-missing-identity', 'platform-probe-failed',
+  'platform-missing-identity', 'platform-probe-failed', 'native-ready', 'native-unauthorized',
 ].includes(platformScenarioName);
 const platformMissingIdentity = platformScenarioName === 'platform-missing-identity';
 const platformProbeFailed = platformScenarioName === 'platform-probe-failed';
@@ -27,7 +27,12 @@ const followEnabled = fixtureParams.get('scenario') === 'platform-ready';
 const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
 const emptyPrefixesScenario = fixtureParams.get('prefixes') === 'empty';
 const nativeP2pScenario = ['native-ready', 'native-unauthorized'].includes(fixtureParams.get('scenario') ?? '');
-const nativeP2pReady = fixtureParams.get('scenario') === 'native-ready';
+const nativeP2pReady = nativeP2pScenario
+  ? fixtureParams.get('scenario') === 'native-ready'
+  : platformScenario && platformReady;
+const guestPolicyParam = fixtureParams.get('policy');
+const guestPolicy = guestPolicyParam === 'off' || guestPolicyParam === 'readonly' || guestPolicyParam === 'tiered'
+  ? { mode: guestPolicyParam, source: 'configured' as const } : undefined;
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
   ? ownerScenarioParam
@@ -60,7 +65,8 @@ const personalSubstitute = {
   dmRequirePrefix: true,
   groupTriggerPrefixes: nativeP2pScenario ? ['/group-ai'] : undefined,
   dmTriggerPrefixes: nativeP2pScenario ? ['/dm-ai'] : undefined,
-  nativeP2pEnabled: nativeP2pScenario,
+  // Platform mode follows enableDm even when this historical switch is false.
+  nativeP2pEnabled: false,
   nativeP2pReactionReceipts: true,
   nativeP2pReactionEmoji: 'Get',
   keywords: ['请代答', '帮忙回复'],
@@ -87,6 +93,8 @@ const personalSubstitute = {
     online: true,
     legacyReplyAsOwner: platformScenario ? false : true,
     readOnlySupported: true,
+    guestLaunchSupported: true,
+    ...(guestPolicy ? { guestToolPolicy: guestPolicy } : {}),
     ownerGroupFollow: { enabled: followEnabled },
     ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
   }, {
@@ -96,6 +104,8 @@ const personalSubstitute = {
     online: true,
     legacyReplyAsOwner: platformScenario ? false : true,
     readOnlySupported: true,
+    guestLaunchSupported: true,
+    ...(guestPolicy ? { guestToolPolicy: guestPolicy } : {}),
     ownerGroupFollow: { enabled: followEnabled },
     defaultOwnerTarget: { openId: 'ou_demo_other_owner', name: '另一示例机主' },
   }],
@@ -132,7 +142,6 @@ window.fetch = async (input, init) => {
     const requiredScopes = [
       'im:chat:read',
       'im:message.p2p_msg:get_as_user',
-      'im:message.send_as_user',
       'im:message.reactions:write_only',
     ];
     const grantedScopes = nativeP2pReady ? requiredScopes : requiredScopes.slice(0, 2);
@@ -151,8 +160,7 @@ window.fetch = async (input, init) => {
       authUrl: 'https://platform.example/authorize?state=fixture',
       expiresAt: 1_800_000_000_000,
       requestedScopes: [
-        'im:chat:read', 'im:message.p2p_msg:get_as_user',
-        'im:message.send_as_user', 'im:message.reactions:write_only',
+        'im:chat:read', 'im:message.p2p_msg:get_as_user', 'im:message.reactions:write_only',
       ],
     });
   }

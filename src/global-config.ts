@@ -2481,7 +2481,7 @@ type TaskRoutingConfigWriteResult =
   | { ok: true; value: TaskRoutingGlobalConfig | undefined }
   | { ok: false; reason: string };
 
-function withGlobalConfigFileLock<T>(fn: () => T): T {
+export function withGlobalConfigFileLock<T>(fn: () => T): T {
   const path = globalConfigPath();
   const dir = dirname(path);
   // Skip the syscall when the directory already exists: an unconditional

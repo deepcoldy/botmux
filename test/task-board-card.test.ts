@@ -127,9 +127,27 @@ describe('task board card', () => {
     expect(row.columns[0].elements[0].content).toContain('\\[click\\]\\(javascript:bad\\) &lt;at id=all&gt;');
     expect(row.columns[1].elements[0].content).toContain("<text_tag color='orange'>");
     expect(row.columns[1].elements[0].content).toContain('&lt;b&gt;review&lt;/b&gt;');
-    expect(row.columns[2].elements[0].content).toContain('01-15 08:00');
-    expect(row.columns[2].elements[0].content).toContain('3小时');
+    expect(row.columns[2].elements[0].content).toBe('更新 刚刚（01-15 08:00）\n已进行 3小时');
     expect(row.columns.at(-1).elements[0].behaviors[0].value.seq).toBe(42);
+  });
+
+  it.each([
+    ['state', -1, '刚刚', 'just now'],
+    ['originThread', 59_999, '刚刚', 'just now'],
+    ['stateAndOriginThread', 60_000, '1分钟前', '1 minute ago'],
+    ['state', 5 * 60_000, '5分钟前', '5 minutes ago'],
+    ['originThread', 3_600_000, '1小时前', '1 hour ago'],
+    ['stateAndOriginThread', 2 * 3_600_000, '2小时前', '2 hours ago'],
+    ['state', 86_400_000, '1天前', '1 day ago'],
+    ['originThread', 3 * 86_400_000, '3天前', '3 days ago'],
+  ] as const)('renders update age and local clock for %s at %i ms independently of elapsed time', (groupBy, age, zh, en) => {
+    const task = entry(42, 0, 'decide');
+    const renderAt = task.item.updatedAt + age;
+    task.item.createdAt = renderAt - 5 * 86_400_000;
+    const options = { now: renderAt, timeZone: 'Asia/Shanghai' };
+    const config = { groupBy, columns: ['time'] };
+    expect(left(rows(table([task], config, options))[1])).toBe(`更新 ${zh}（01-15 16:00）\n已进行 5天`);
+    expect(left(rows(table([task], config, { ...options, locale: 'en' }))[1])).toBe(`Updated ${en} (01-15 16:00)\nElapsed 5 days`);
   });
 
   it('separates steward topics from multiple dispatch topics, deduplicates refs and defaults to latest', () => {

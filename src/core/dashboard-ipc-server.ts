@@ -284,6 +284,8 @@ import { findForbiddenReadWritePaths, findReadOnlyLauncherMountCovers } from '..
 import { sandboxBoolValue } from '../adapters/cli/sandbox-mode.js';
 import { envSandboxMode, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { normalizeReadOnlyToolOptions } from './read-only-tool-options.js';
+import { normalizeGuestToolPolicy } from './guest-tool-policy.js';
+import { supportsGuestLaunch } from './guest-governance/capabilities.js';
 import { resolveLocalSandboxMode, localSandboxApplies } from '../adapters/backend/sandbox.js';
 import { backendSandboxCompatibilityError } from '../adapters/backend/session-backend-selector.js';
 import { doubaoTransportForEntry, zeroPromptBackendChangeError } from '../services/bot-config-invariants.js';
@@ -5102,6 +5104,12 @@ function parsePromptKeyCandidates(
   return out;
 }
 
+// One Codex input may run both the CODEX_HOME and working-directory hooks.
+// Only pair opposite copies after a successful worker send. Never infer a
+// duplicate from prompt text, timing, or the mere presence of a second hook.
+const codexPromptReports = new WeakMap<NonNullable<DaemonSession['worker']>, Map<string, boolean>>();
+const CODEX_SUBMISSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 /**
  * Host-side atomic claim/pop for the UserPromptSubmit hook（#794 方向 B）。
  *
@@ -5126,6 +5134,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     nativeWakeRequestId?: unknown;
     nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
+    codexSubmissionId?: unknown;
+    codexExtraCopy?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
@@ -5134,6 +5144,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     nativeWakeRequestId?: unknown;
     nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
+    codexSubmissionId?: unknown;
+    codexExtraCopy?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
   // claim 只读 daemon 自有本轮非凭证上下文（reminder/whiteboard），receiver 会话
@@ -5284,23 +5296,39 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // submission once: it takes a second report for a prompt typed in the terminal.
   let submissionReported = body.submissionReported === true;
   if (!submissionReported && ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
-    try {
-      w.send({
-        type: 'prompt_submitted', at,
-        fingerprint,
-        ...(prefix ? { prefix } : {}),
-        // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
-        // 单候选保持旧消息形状。
-        ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
-      } satisfies DaemonToWorker, () => {
-        /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
-      });
+    const extraCopy = body.codexExtraCopy;
+    const key = (ds.initConfig?.cliId ?? ds.session.cliId) === 'codex' && typeof extraCopy === 'boolean'
+      && typeof body.codexSubmissionId === 'string' && CODEX_SUBMISSION_ID.test(body.codexSubmissionId)
+      ? `${params.sessionId}:${body.codexSubmissionId}:${fingerprint}` : undefined;
+    const reports = codexPromptReports.get(w);
+    if (key && reports?.has(key) && reports.get(key) !== extraCopy) {
+      reports.delete(key);
       submissionReported = true;
-    } catch { /* IPC gone */ }
+    } else {
+      try {
+        w.send({
+          type: 'prompt_submitted', at,
+          fingerprint,
+          ...(prefix ? { prefix } : {}),
+          // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
+          // 单候选保持旧消息形状。
+          ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
+        } satisfies DaemonToWorker, () => {
+          /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
+        });
+        submissionReported = true;
+        if (key && typeof extraCopy === 'boolean') {
+          const pending = reports ?? new Map<string, boolean>();
+          if (!reports) codexPromptReports.set(w, pending);
+          pending.set(key, extraCopy);
+          if (pending.size > 64) pending.delete(pending.keys().next().value!);
+        }
+      } catch { /* IPC gone */ }
+    }
   }
   const notFound = (error: string): void =>
     jsonRes(res, 404, { ok: false, error, ...(submissionReported ? { submissionReported } : {}) });
-  // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 turnId，因此
+  // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 Botmux turnId，因此
   // 只有全局唯一精确/前缀匹配才能领取；同正文多候选必须 fail-open，不能按队序猜。
   const turnId = ds?.managedTurnOrigin?.turnId;
   if (!turnId) return notFound('no_active_turn');
@@ -16097,9 +16125,12 @@ ipcRoute('PUT', '/api/group-chat-policy/:chatId', requireBoundBot(async (req, re
   return jsonRes(res, 200, { ok: true, ...result.state });
 }, NOT_BOUND_BODY.okFalse));
 
-// Per-chat @ policy companion to /api/group-reply-mode. Host clients and local
-// E2E teardown can restore a baseline without another fragile round of browser
-// commands. Same HMAC, topology and hot-write path as /mention-mode.
+// Per-chat @ policy companion to the regular-group reply-mode route. Host
+// clients and local E2E teardown can restore a baseline without another
+// fragile round of browser commands. Same HMAC and hot-write path as
+// /mention-mode; regular groups and topic groups both read this per-chat policy
+// (topic groups use it for no-@ continuation/ambient rules), while DMs and
+// unconfirmed topology stay rejected.
 ipcRoute('PUT', '/api/group-mention-mode/:chatId', async (req, res, p) => {
   if (!cachedLarkAppId) return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
@@ -16109,7 +16140,7 @@ ipcRoute('PUT', '/api/group-mention-mode/:chatId', async (req, res, p) => {
   if (!mode) return jsonRes(res, 400, { ok: false, error: 'invalid_mode' });
   const chatMode = await getChatModeStrict(cachedLarkAppId, p.chatId);
   if (chatMode === 'unknown') return jsonRes(res, 503, { ok: false, error: 'chat_mode_unconfirmed' });
-  if (chatMode !== 'group') return jsonRes(res, 409, { ok: false, error: 'regular_group_required' });
+  if (chatMode !== 'group' && chatMode !== 'topic') return jsonRes(res, 409, { ok: false, error: 'regular_group_required' });
   if (isSessionGroup(p.chatId)) return jsonRes(res, 409, { ok: false, error: 'session_group_not_configurable' });
   const result = await setChatMentionMode(cachedLarkAppId, p.chatId, mode);
   if (!result.ok) return jsonRes(res, 500, { ok: false, error: result.reason });
@@ -18180,6 +18211,8 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     askOptionLayout,
     sandbox: sandboxStore.getBotSandbox(cachedLarkAppId),
     sandboxMode: sandboxStore.getBotSandboxMode(cachedLarkAppId),
+    guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
+    guestLaunchSupported: (() => { try { return supportsGuestLaunch(getBot(cachedLarkAppId).config); } catch { return false; } })(),
     readOnlyTools: sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
     // Machine-wide BOTMUX_SANDBOX force the worker applies over this bot's own
     // selection (null = none). Lets the page say why "关闭" is not what runs.
@@ -22198,7 +22231,7 @@ botConfigPutRoute('/api/bot-skills', 'skills', {
 // readonly = host-mediated read-only tools for non-owner sessions; oncall =
 // per-session bwrap/Seatbelt whitelist; scratch = full-root COW throwaway sandbox.
 ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown }>(req, res);
+  const body = await readJsonBodyOrBadJson<{ enabled?: unknown; mode?: unknown; readOnlyTools?: unknown; scratchStorage?: unknown; scratchTmpfsSizeMb?: unknown; scratchDenyPaths?: unknown; confirmAccessExpansion?: unknown }>(req, res);
   if (body === BAD_JSON) return;
 
   let mode: SandboxMode;
@@ -22262,9 +22295,12 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
   // File-sandbox policy is frozen onto each Session at creation and reused on
   // restore; this selection is intentionally next-session-only and cannot
   // mutate a live pane's profile.
-  const r = await sandboxStore.updateBotSandboxMode(cachedLarkAppId, mode, scratch, readOnlyTools);
+  const r = await sandboxStore.updateBotSandboxMode(
+    cachedLarkAppId, mode, scratch, readOnlyTools, body.confirmAccessExpansion === true,
+  );
   if (!r.ok) {
-    const status = r.reason === 'codex_browser_config_conflict'
+    const status = r.reason === 'guest_tool_policy_confirm_access_expansion'
+      || r.reason === 'codex_browser_config_conflict'
       || r.reason === 'existing_app_server_sandbox_conflict' ? 409 : 400;
     return jsonRes(res, status, { ok: false, error: r.reason });
   }
@@ -22272,7 +22308,45 @@ ipcRoute('PUT', '/api/bot-sandbox', requireBoundBot(async (req, res) => {
     ok: true,
     sandbox: r.sandbox !== 'off',
     mode: r.sandbox,
+    guestToolPolicy: sandboxStore.getBotGuestToolPolicy(cachedLarkAppId),
     readOnlyTools: r.readOnlyTools ?? sandboxStore.getBotReadOnlyTools(cachedLarkAppId),
+  });
+}));
+
+// Unified per-Bot visitor tool policy. Body:
+//   { mode: 'off'|'readonly'|'tiered', readOnlyTools?, confirmAccessExpansion? }
+// The writer re-resolves legacy policy under the bots.json lock and never treats
+// an absent legacy field as permission to disable the old default-on protection.
+ipcRoute('PUT', '/api/bot-guest-tool-policy', requireBoundBot(async (req, res) => {
+  const body = await readJsonBodyOrBadJson<{
+    mode?: unknown;
+    readOnlyTools?: unknown;
+    confirmAccessExpansion?: unknown;
+  }>(req, res);
+  if (body === BAD_JSON) return;
+  let mode: ReturnType<typeof normalizeGuestToolPolicy>;
+  let readOnlyTools: ReturnType<typeof normalizeReadOnlyToolOptions>;
+  try {
+    mode = normalizeGuestToolPolicy(body.mode);
+    readOnlyTools = normalizeReadOnlyToolOptions(body.readOnlyTools);
+  } catch {
+    return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });
+  }
+  if (!mode) return jsonRes(res, 400, { ok: false, error: 'bad_guest_tool_policy' });
+  const result = await sandboxStore.updateBotGuestToolPolicy(
+    cachedLarkAppId, mode, readOnlyTools, body.confirmAccessExpansion === true,
+  );
+  if (!result.ok) {
+    return jsonRes(res, result.reason === 'guest_tool_policy_confirm_access_expansion' ? 409 : 400, {
+      ok: false, error: result.reason,
+    });
+  }
+  jsonRes(res, 200, {
+    ok: true,
+    guestToolPolicy: result.policy,
+    sandbox: result.sandbox !== 'off',
+    sandboxMode: result.sandbox,
+    readOnlyTools: result.readOnlyTools,
   });
 }));
 

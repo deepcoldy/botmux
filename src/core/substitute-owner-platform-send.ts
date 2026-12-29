@@ -85,6 +85,7 @@ export async function sendSubstituteOwnerPlatform(
           journaled: !!source,
           senderOpenId: source?.senderOpenId,
           reminder: input.phase === 'reminder',
+          ...(source?.nativeP2p === true ? { nativeP2p: true as const } : {}),
           replyFormat: input.phase !== 'draft' ? personalFinalFormat(input.ownerPolicy) : undefined }
       : undefined,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),

@@ -11,7 +11,11 @@ export function reminderEligible(policy?: SubstituteOwnerTurnPolicy): boolean {
   const source = policy?.personalBridge?.source;
   const owner = policy?.personalOwner;
   if (!policy?.personal || policy.transport !== 'platform' || !owner?.openId || !owner.unionId
-      || !source?.internal || !source.prefixedRequest || !source.replyTarget || !source.chatId || !source.senderOpenId) return false;
+      || !source?.internal || (!source.prefixedRequest && source.nativeP2p !== true)
+      || !source.replyTarget || !source.chatId || !source.senderOpenId) return false;
+  if (source.nativeP2p === true) {
+    return source.chatType === 'p2p' && source.chatMode === 'direct' && !source.p2pPeer;
+  }
   if (source.chatType === 'group') return !source.ownerSelfChat && !source.p2pPeer;
   if (source.ownerSelfChat && source.senderOpenId === owner.openId && !source.p2pPeer) return true;
   return matchesPersonalPeer(source.p2pPeer, source.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat);

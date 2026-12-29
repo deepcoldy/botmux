@@ -175,6 +175,26 @@ export class ResourceDownloadRefusedError extends Error {
   }
 }
 
+/**
+ * The receiving app token was definitively denied access to a message
+ * resource (HTTP 400/403, e.g. cross-app/card-image resources) and the caller
+ * opted out of User Token fallback (non-human senders, passive history,
+ * internal tasks). Callers may skip just this resource and keep processing
+ * siblings; this is an upstream permission failure, NOT a local containment
+ * or filesystem error, so strict attachment-root callers can continue.
+ */
+export class ResourceAppTokenPermissionError extends Error {
+  readonly code: number | undefined;
+  readonly status: number;
+
+  constructor(status: number, code?: number, options?: { cause?: unknown }) {
+    super(`App Token download denied for message resource (HTTP ${status}${code !== undefined ? `, code: ${code}` : ''})`, options);
+    this.name = 'ResourceAppTokenPermissionError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 // ─── 带结构化 code 的错误类型 ────────────────────────────────────────────────
 
 /**
