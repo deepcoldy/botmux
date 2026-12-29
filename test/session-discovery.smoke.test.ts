@@ -11,7 +11,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { copyFileSync, mkdtempSync, rmSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import {
   __testOnly_readComm,
@@ -19,6 +19,12 @@ import {
   __testOnly_getChildPids,
   cliIdFromCommArgv,
 } from '../src/core/session-discovery.js';
+
+// Match claude-live-session-identity.test.ts. Linux wraps before pid_max;
+// macOS uses PIDs up to 99,999. A large in-range PID can belong to another job.
+const missingPid = process.platform === 'linux'
+  ? Number(readFileSync('/proc/sys/kernel/pid_max', 'utf8'))
+  : 99_999 + 1;
 
 let child: ChildProcessWithoutNullStreams;
 let childCwd: string;
@@ -127,8 +133,7 @@ describe('readComm', () => {
   });
 
   it('对不存在的 PID 返回 undefined', () => {
-    // 取一个明显不存在的大 PID。ps / /proc 都读不到。
-    expect(__testOnly_readComm(2_000_000)).toBeUndefined();
+    expect(__testOnly_readComm(missingPid)).toBeUndefined();
   });
 });
 
@@ -140,7 +145,7 @@ describe('readCwd', () => {
   });
 
   it('对不存在的 PID 返回 undefined', () => {
-    expect(__testOnly_readCwd(2_000_000)).toBeUndefined();
+    expect(__testOnly_readCwd(missingPid)).toBeUndefined();
   });
 });
 
@@ -151,6 +156,6 @@ describe('getChildPids', () => {
   });
 
   it('对不存在的 PID 返回空数组', () => {
-    expect(__testOnly_getChildPids(2_000_000)).toEqual([]);
+    expect(__testOnly_getChildPids(missingPid)).toEqual([]);
   });
 });
