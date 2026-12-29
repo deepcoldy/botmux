@@ -372,7 +372,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.replyCardMermaidTitle', 'botDefaults.mermaidCount', 'botDefaults.mermaidSeconds', 'botDefaults.mermaidHours', 'botDefaults.mermaidWidth',
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.sessionHistoryLink', 'botDefaults.footerTiming', 'botDefaults.replyFooterCompact',
-      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
+      'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.silentTurnReceipt', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
@@ -906,6 +906,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   receivedReactionEmoji?: string | null;
   doneReactionEmoji?: string | null;
   suppressResumeSuccessNotice?: boolean;
+  /** Effective default-on receipt switch; false means explicitly suppressed. */
+  silentTurnReceipt?: boolean;
   hideClosedCardWorkingDir?: boolean;
   hideClosedCardResumeCommand?: boolean;
   cardVisibilityWritePending?: boolean;
@@ -1201,7 +1203,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['blocked-users', bot.blockedUsersConfigured !== false],
     ['slash-commands', text(bot.canTalkDaemonCommands) || text(bot.customPassthroughCommands) || text(bot.disabledPassthroughCommands) || bot.bareRenamePassthrough],
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
-      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
+      || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.silentTurnReceipt === false || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates === false || bot.privateCard || bot.writableTerminalLinkInCard
       || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')

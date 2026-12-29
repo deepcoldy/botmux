@@ -408,6 +408,35 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
     }
   });
 
+  it('子任务种子消息标题以【T-N】开头，并发 route 各自拿到不撞号的工单号', async () => {
+    const h = setupHarness();
+    try {
+      const caller = {
+        sessionId: 'sess_router', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p' as const,
+        ownerOpenId: 'ou_owner',
+      };
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '核对下周二扩容项线上机房完成情况', brief: '核对扩容进度' },
+        caller,
+      );
+      expect((routed.ticket as { ticketId?: string }).ticketId).toBe('T-1');
+      const firstSeed = h.sentTexts.find(item => item.chatId === 'oc_worker_pool');
+      expect(firstSeed?.text.split('\n')[0]).toBe('🧵 【T-1】[Super-Agent 子任务] 核对下周二扩容项线上机房完成情况');
+
+      const [first, second] = await Promise.all([
+        h.service.handleCli({ action: 'route', isNew: true, title: '并发一', brief: '一' }, caller),
+        h.service.handleCli({ action: 'route', isNew: true, title: '并发二', brief: '二' }, caller),
+      ]);
+      expect([first, second].map(r => (r.ticket as { ticketId?: string }).ticketId)).toEqual(['T-2', 'T-3']);
+      const seeds = h.sentTexts.filter(item => item.chatId === 'oc_worker_pool');
+      expect(seeds).toHaveLength(3);
+      expect(seeds[1].text.split('\n')[0]).toBe('🧵 【T-2】[Super-Agent 子任务] 并发一');
+      expect(seeds[2].text.split('\n')[0]).toBe('🧵 【T-3】[Super-Agent 子任务] 并发二');
+    } finally {
+      h.service.close();
+    }
+  });
+
   it('私聊无独立承载群时：用户点开私聊子回复串直接打字（routingScope=chat）可零噪音直通进子 Worker', async () => {
     const h = setupHarness({
       enabled: true,

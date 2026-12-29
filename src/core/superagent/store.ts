@@ -59,6 +59,8 @@ export interface CreateTicketInput {
   workerSessionId?: string;
   workingDir?: string;
   initialSubscriptions?: Array<{ kind: SuperAgentSubscriptionKind; chatId: string; refId: string }>;
+  /** 由 reserveTicketId 预占的工单号；提供时不再自增序号（用于种子消息标题提前带工单号）。 */
+  reservedTicketId?: string;
   now?: number;
 }
 
@@ -806,6 +808,34 @@ export class SuperAgentStore {
     return this.runInTx(() => this.createTicketInTx(input));
   }
 
+  /**
+   * 预占下一个工单号（T-N）。发种子消息前需要先拿到编号，飞书话题标题才能以【T-N】开头；
+   * 事务内自增保证并发 route 不会撞号。预占后建单失败也不回收编号，允许序号出现空洞。
+   */
+  reserveTicketId(routerAppId: string): string {
+    return this.runInTx(() => this.allocateTicketSeqInTx(routerAppId).ticketId);
+  }
+
+  private allocateTicketSeqInTx(routerAppId: string): { ticketId: string; seq: number } {
+    const seqRow = this.db
+      .prepare('SELECT next_seq FROM sa_ticket_seq WHERE router_app_id = ?')
+      .get(routerAppId) as { next_seq?: number } | undefined;
+    const seq = seqRow ? Number(seqRow.next_seq) : 1;
+    // SQLite INTEGER 经 JS Number 读取；越过安全整数后工单 ID 无法被
+    // normalizeTicketId 寻址，且 seq+1 会停止递增触发唯一键冲突。显式耗尽，不写精度丢失的计数器。
+    if (!Number.isSafeInteger(seq) || seq >= MAX_SAFE_TICKET_SEQ) {
+      throw new Error(`superagent ticket sequence exhausted for ${routerAppId} at seq ${seq}`);
+    }
+    this.db
+      .prepare(`
+        INSERT INTO sa_ticket_seq (router_app_id, next_seq)
+        VALUES (?, ?)
+        ON CONFLICT(router_app_id) DO UPDATE SET next_seq = excluded.next_seq
+      `)
+      .run(routerAppId, seq + 1);
+    return { ticketId: `T-${seq}`, seq };
+  }
+
   private createTicketInTx(input: CreateTicketInput): SuperAgentTicket {
     const now = input.now ?? Date.now();
     const title = truncateField(input.title, SUPERAGENT_LIMITS.maxTitleChars) || '未命名任务';
@@ -813,24 +843,28 @@ export class SuperAgentStore {
     const status: SuperAgentTicketStatus = input.status ?? 'running';
 
     {
-      const seqRow = this.db
-        .prepare('SELECT next_seq FROM sa_ticket_seq WHERE router_app_id = ?')
-        .get(input.routerAppId) as { next_seq?: number } | undefined;
-      const seq = seqRow ? Number(seqRow.next_seq) : 1;
-      // SQLite INTEGER 经 JS Number 读取；越过安全整数后工单 ID 无法被
-      // normalizeTicketId 寻址，且 seq+1 会停止递增触发唯一键冲突。显式耗尽，不写精度丢失的计数器。
-      if (!Number.isSafeInteger(seq) || seq >= MAX_SAFE_TICKET_SEQ) {
-        throw new Error(`superagent ticket sequence exhausted for ${input.routerAppId} at seq ${seq}`);
+      const reservedMatch = input.reservedTicketId ? /^T-([1-9][0-9]*)$/.exec(input.reservedTicketId) : null;
+      if (input.reservedTicketId && !reservedMatch) {
+        throw new Error(`invalid reserved ticket id: ${input.reservedTicketId}`);
       }
-      this.db
-        .prepare(`
-          INSERT INTO sa_ticket_seq (router_app_id, next_seq)
-          VALUES (?, ?)
-          ON CONFLICT(router_app_id) DO UPDATE SET next_seq = excluded.next_seq
-        `)
-        .run(input.routerAppId, seq + 1);
-
-      const ticketId = `T-${seq}`;
+      const reservedSeq = reservedMatch ? Number(reservedMatch[1]) : null;
+      if (reservedSeq !== null && (!Number.isSafeInteger(reservedSeq) || reservedSeq >= MAX_SAFE_TICKET_SEQ)) {
+        throw new Error(`invalid reserved ticket id: ${input.reservedTicketId}`);
+      }
+      const allocated = reservedMatch
+        ? { ticketId: input.reservedTicketId!, seq: reservedSeq! }
+        : this.allocateTicketSeqInTx(input.routerAppId);
+      const { ticketId, seq } = allocated;
+      if (reservedMatch) {
+        // 预占编号可能来自旧库或跨进程恢复，确保序号表不会落后于已使用的编号。
+        this.db
+          .prepare(`
+            INSERT INTO sa_ticket_seq (router_app_id, next_seq)
+            VALUES (?, ?)
+            ON CONFLICT(router_app_id) DO UPDATE SET next_seq = MAX(next_seq, excluded.next_seq)
+          `)
+          .run(input.routerAppId, seq + 1);
+      }
       this.db
         .prepare(`
           INSERT INTO sa_tickets (

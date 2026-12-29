@@ -11418,6 +11418,34 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     }));
   });
 
+  it('personalSubstitute: mentionless routing uses the independent group prefix instead of the shared legacy list', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: ['/shared'],
+      groupTriggerPrefixes: ['/group-ai'], dmTriggerPrefixes: ['/dm-ai'],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const explicit = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'msg-group-split', rootId: 'om_group_split', content: JSON.stringify({ text: '/group-ai answer' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](explicit);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenLastCalledWith(explicit, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({ personalSubstitute: true, promptText: 'answer' }),
+    }));
+
+    const legacyOnly = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'msg-shared-legacy', rootId: 'om_shared_legacy', content: JSON.stringify({ text: '/shared ordinary' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](legacyOnly);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenLastCalledWith(legacyOnly, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
   it('personalSubstitute: mentionless ordinary chat keeps its normal Bot route', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {
@@ -12055,6 +12083,70 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(prefixedForHumanBridge, expect.objectContaining({
       substituteTrigger: undefined,
     }));
+  });
+
+  it('personalSubstitute native: a native-owned Bot WS DM yields to exactly one native execution', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], p2pMode: 'group' });
+    const personal: NonNullable<typeof personalRuntimeFixture.global> = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      enableDm: true, nativeP2pEnabled: true, dmRequirePrefix: true,
+    };
+    personalRuntimeFixture.global = personal;
+    const { createPersonalSubstituteInboundDelivery, PersonalSubstituteMessageDedupLedger } = await import('../src/core/personal-substitute-inbound.js');
+    const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+
+    const runPair = async (messageId: string, text: string) => {
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatType: 'p2p', messageId,
+        content: JSON.stringify({ text }),
+      });
+      event.header = { event_id: `evt_${messageId}` };
+      event.message.create_time = String(Date.now());
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+
+      const nativeNew = vi.fn(async () => {});
+      const nativeReply = vi.fn(async () => {});
+      const deliverNative = createPersonalSubstituteInboundDelivery({
+        larkAppId: MY_APP_ID,
+        resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+        ownsSession: () => false, handleNewTopic: nativeNew, handleThreadReply: nativeReply,
+        admissionDeps: {
+          dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false, isPaused: () => false,
+        },
+      });
+      await deliverNative({
+        eventId: event.header.event_id, providerMessageId: messageId, openMessageId: messageId,
+        chatId: event.message.chat_id, providerChatId: event.message.chat_id, openChatId: event.message.chat_id,
+        chatType: 'p2p', chatMode: 'direct', isExternal: false,
+        sender: { openId: USER_OPEN_ID, senderType: 'user', isSelf: false },
+        mentions: [], text, hasAttachments: false, createdAtMs: Number(event.message.create_time),
+      }, {
+        nativeP2p: true, self: { openId: 'ou_sub' }, ownerOutboundEcho: false,
+      });
+      const wsCalls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls]
+        .filter(([data]) => data.message.message_id === messageId);
+      return { wsCalls, nativeCalls: [...nativeNew.mock.calls, ...nativeReply.mock.calls] };
+    };
+
+    const explicit = await runPair('om_native_ws_explicit', '/ai native answer');
+    expect(explicit.wsCalls).toHaveLength(0);
+    expect(explicit.nativeCalls).toHaveLength(1);
+    expect(explicit.nativeCalls[0][1]).toMatchObject({
+      nativeP2pSubstituteInbound: true,
+      substituteTrigger: { ownerPolicy: { transport: 'private-bot' } },
+    });
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+
+    const ordinary = await runPair('om_native_ws_prefix_required', 'ordinary direct Bot question');
+    expect(ordinary.wsCalls).toHaveLength(1);
+    expect(ordinary.wsCalls[0][1].substituteTrigger).toBeUndefined();
+    expect(ordinary.nativeCalls).toHaveLength(0);
+
+    personal.dmRequirePrefix = false;
+    const unprefixed = await runPair('om_native_ws_unprefixed', 'native answer without a prefix');
+    expect(unprefixed.wsCalls).toHaveLength(0);
+    expect(unprefixed.nativeCalls).toHaveLength(1);
   });
 
   it('personalSubstitute platform: explains unsupported personal DMs only for an explicit personal request', async () => {
