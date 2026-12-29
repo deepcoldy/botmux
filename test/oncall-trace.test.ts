@@ -2681,6 +2681,256 @@ describe('Oncall session trace files', () => {
     });
   });
 
+  it('round12 first record, normal append and same-turn continuation advance without markers', async () => {
+    const path = prepare();
+    appendTranscript([user('虚构第一条')]);
+    await record('round12-normal');
+    appendTranscript([user('虚构后补')]);
+    await record('round12-normal');
+    appendTranscript([user('虚构下一轮')]);
+    await record('round12-next');
+    const events = readEvents(path);
+    expect(events.map(event => (event.conversationDelta as { replayThrough?: number }).replayThrough)).toEqual([undefined, undefined, undefined]);
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-normal')!.messages.map(message => message.text)).toEqual(['虚构第一条', '虚构后补']);
+    expect(turns.find(turn => turn.turnId === 'round12-next')!.messages.map(message => message.text)).toEqual(['虚构下一轮']);
+  });
+
+  it('round12 failed projection does not reset replay and later new content remains readable', async () => {
+    const path = prepare();
+    appendTranscript([user('虚构旧内容')]); await record('round12-failure-old');
+    await record('round12-failure', 1, { ...session, cliId: 'grok' });
+    const failed = readEvents(path).find(event => event.turnId === 'round12-failure')!.conversationDelta as Record<string, unknown>;
+    expect(failed).toMatchObject({ status: 'unsupported_cli', messages: [] });
+    expect(failed).not.toHaveProperty('replayThrough');
+    appendTranscript([user('虚构新内容')]); await record('round12-failure-new');
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-failure')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'round12-failure-new')!.messages.map(message => message.text)).toEqual(['虚构新内容']);
+  });
+
+  it('round12 partial shrink waits for a complete reset before capturing new messages', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 10 }, () => user('好')));
+    await record('round12-partial-old');
+    writeFileSync(transcript, Array.from({ length: 3 }, () => JSON.stringify(user('好'))).join('\n') + '\n{"unfinished":');
+    await record('round12-partial-short');
+    const partial = readEvents(path).find(event => event.turnId === 'round12-partial-short')!.conversationDelta as Record<string, unknown>;
+    expect(partial).toMatchObject({ status: 'ok', partial: true, messages: [] });
+    expect(partial).not.toHaveProperty('replayThrough');
+    writeFileSync(transcript, Array.from({ length: 3 }, () => JSON.stringify(user('好'))).join('\n') + '\n');
+    await record('round12-partial-complete');
+    appendTranscript([user('好')]);
+    await record('round12-partial-new');
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-partial-short')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'round12-partial-complete')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'round12-partial-new')!.messages.map(message => message.text)).toEqual(['好']);
+  });
+
+  it('round12 partial prefix drift has no marker and keeps distinct messages', async () => {
+    const path = prepare();
+    appendTranscript([user('旧甲'), user('旧乙')]); await record('round12-drift-old');
+    writeFileSync(transcript, [user('新甲'), user('新乙')].map(entry => JSON.stringify(entry)).join('\n') + '\n{"unfinished":');
+    await record('round12-drift-partial');
+    const partial = readEvents(path).find(event => event.turnId === 'round12-drift-partial')!.conversationDelta as Record<string, unknown>;
+    expect(partial).toMatchObject({ status: 'ok', partial: true, fromOffset: 0, throughOffset: 2 });
+    expect(partial).not.toHaveProperty('replayThrough');
+    writeFileSync(transcript, [user('新甲'), user('新乙'), user('新丙')].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    await record('round12-drift-new');
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-drift-partial')!.messages.map(message => message.text)).toEqual(['新甲', '新乙']);
+    expect(turns.find(turn => turn.turnId === 'round12-drift-new')!.messages.map(message => message.text)).toEqual(['新丙']);
+  });
+
+  it('round12 full prefix drift marks replay and retains changed and later messages', async () => {
+    const path = prepare();
+    appendTranscript([user('虚构旧甲'), user('虚构相同')]); await record('round12-full-drift-old');
+    writeFileSync(transcript, [user('虚构新甲'), user('虚构相同'), user('虚构新丙')]
+      .map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    await record('round12-full-drift-reset');
+    appendTranscript([user('虚构新丁')]); await record('round12-full-drift-new');
+    expect(readEvents(path).find(event => event.turnId === 'round12-full-drift-reset')!.conversationDelta)
+      .toMatchObject({ fromOffset: 0, throughOffset: 3, replayThrough: 3 });
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-full-drift-reset')!.messages.map(message => message.text))
+      .toEqual(['虚构新甲', '虚构新丙']);
+    expect(turns.find(turn => turn.turnId === 'round12-full-drift-new')!.messages.map(message => message.text)).toEqual(['虚构新丁']);
+  });
+
+  it('round12 protected checkpoint closes replay and keeps the next identical message', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 100 }, () => user('好')));
+    await record('round12-old');
+    session.protectedResults = true;
+    writeFileSync(transcript, Array.from({ length: 3 }, () => JSON.stringify(user('好'))).join('\n') + '\n');
+    await record('round12-protected');
+    session.protectedResults = false;
+    await record('round12-checkpoint');
+    appendTranscript([user('好')]);
+    await record('round12-new');
+    const events = readEvents(path);
+    expect(events.find(event => event.turnId === 'round12-protected')).toMatchObject({ type: 'turn_redacted' });
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-new')!.messages.map(message => message.text)).toEqual(['好']);
+    expect(events.find(event => event.turnId === 'round12-checkpoint')!.conversationDelta)
+      .toMatchObject({ fromOffset: 3, throughOffset: 3, replayThrough: 3, messages: [] });
+    expect(turns.find(turn => turn.turnId === 'round12-checkpoint')!.messages).toHaveLength(0);
+  });
+
+  it('round12 protected recovery waits for a complete projection before recording new content', async () => {
+    const path = prepare();
+    appendTranscript([user('虚构旧消息')]); await record('round12-gap-old');
+    session.protectedResults = true;
+    appendTranscript([user('虚构受保护内容')]); await record('round12-gap-protected');
+    session.protectedResults = false;
+    appendFileSync(transcript, '{"unfinished":');
+    await record('round12-gap-partial');
+    const partial = readEvents(path).find(event => event.turnId === 'round12-gap-partial')!.conversationDelta as Record<string, unknown>;
+    expect(partial).toMatchObject({ status: 'ok', partial: true, messages: [] });
+    expect(partial).not.toHaveProperty('replayThrough');
+    writeFileSync(transcript, [user('虚构旧消息'), user('虚构受保护内容')].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    await record('round12-gap-complete');
+    appendTranscript([user('虚构新消息')]); await record('round12-gap-new');
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-gap-partial')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'round12-gap-complete')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'round12-gap-new')!.messages.map(message => message.text)).toEqual(['虚构新消息']);
+    expect(readFileSync(join(path, 'events.jsonl'), 'utf8')).not.toContain('虚构受保护内容');
+  });
+
+  it('round12 repeated protected receipt does not clear the gap before a later checkpoint', async () => {
+    const path = prepare();
+    appendTranscript([user('虚构旧消息')]); await record('round12-repeat-old');
+    session.protectedResults = true;
+    appendTranscript([user('虚构受保护消息')]); await record('round12-repeat-protected');
+    await record('round12-repeat-protected');
+    session.protectedResults = false;
+    await record('round12-repeat-protected');
+    expect(readEvents(path).filter(event => event.turnId === 'round12-repeat-protected')).toHaveLength(1);
+    expect(readMeta(path)).toMatchObject({ protectedGap: true });
+    await record('round12-repeat-checkpoint');
+    appendTranscript([user('虚构新消息')]); await record('round12-repeat-new');
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-repeat-checkpoint')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'round12-repeat-new')!.messages.map(message => message.text)).toEqual(['虚构新消息']);
+    expect(readFileSync(join(path, 'events.jsonl'), 'utf8')).not.toContain('虚构受保护消息');
+  });
+
+  it('round12 retention recovery waits for a complete projection before recording new content', async () => {
+    const path = prepare();
+    appendTranscript([user('虚构过期内容')]); await record('round12-expiry-old');
+    await recordOncallTraceClosed({ bot, session, reason: 'closed', now: later });
+    const closed = { ...session, status: 'closed' as const, closedAt: later.toISOString() };
+    bot.defaultOncall!.traceRetentionDays = 7;
+    await expireOncallTraces(bot, [closed], () => closed, later.getTime() + 8 * 86400000);
+    expect(prepare()).toBe(path);
+    appendFileSync(transcript, '{"unfinished":');
+    await record('round12-expiry-partial');
+    const partial = readEvents(path).find(event => event.turnId === 'round12-expiry-partial')!.conversationDelta as Record<string, unknown>;
+    expect(partial).toMatchObject({ status: 'ok', partial: true, messages: [] });
+    expect(partial).not.toHaveProperty('replayThrough');
+    writeFileSync(transcript, JSON.stringify(user('虚构过期内容')) + '\n');
+    await record('round12-expiry-complete');
+    appendTranscript([user('虚构新消息')]); await record('round12-expiry-new');
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-expiry-partial')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'round12-expiry-complete')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'round12-expiry-new')!.messages.map(message => message.text)).toEqual(['虚构新消息']);
+    expect(readFileSync(join(path, 'events.jsonl'), 'utf8')).not.toContain('虚构过期内容');
+  });
+
+// Insert in Oncall session trace files describe.
+  it('round12 checkpoint then partial reset does not re-extract old positions', async () => {
+    const path = prepare();
+    const old = Array.from({ length: 100 }, (_, i) => user(`虚构旧${i}`));
+    appendTranscript(old); await record('independent-old');
+    session.protectedResults = true;
+    writeFileSync(transcript, old.slice(0, 3).map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    await record('independent-protected');
+    session.protectedResults = false;
+    await record('independent-checkpoint');
+    appendTranscript([user('虚构新消息')]); await record('independent-new');
+    writeFileSync(transcript, old.map(entry => JSON.stringify(entry)).join('\n') + '\n{"unfinished":');
+    await record('independent-partial');
+    const events = readEvents(path);
+    const delta = events.find(event => event.turnId === 'independent-partial')!.conversationDelta as Record<string, unknown>;
+    expect(delta).toMatchObject({ status: 'ok', partial: true, fromOffset: 0, throughOffset: 100 });
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    const repeated = turns.find(turn => turn.turnId === 'independent-partial')!.messages;
+    expect(repeated).toHaveLength(0);
+  });
+
+
+// Insert in Oncall session trace files describe.
+  it('round12 consecutive checkpoints keep distinct new text during full reset', async () => {
+    const path = prepare();
+    const old = [user('虚构旧零'), user('虚构旧一'), user('虚构旧二')];
+    appendTranscript(old); await record('double-old');
+    session.protectedResults = true;
+    writeFileSync(transcript, old.slice(0, 2).map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    await record('double-protected-a');
+    session.protectedResults = false; await record('double-checkpoint-a');
+    appendTranscript([user('虚构公开二')]); await record('double-visible');
+    session.protectedResults = true; await record('double-protected-b');
+    session.protectedResults = false; await record('double-checkpoint-b');
+    writeFileSync(transcript, [old[0], old[1], user('虚构全新二')].map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    await record('double-reset');
+    const events = readEvents(path);
+    expect(events.find(event => event.turnId === 'double-reset')!.conversationDelta)
+      .toMatchObject({ status: 'ok', fromOffset: 0, throughOffset: 3, replayThrough: 3 });
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'double-visible')!.messages.map(message => message.text)).toEqual(['虚构公开二']);
+    const observed = turns.find(turn => turn.turnId === 'double-reset')!.messages.map(message => message.text);
+    expect(observed).toEqual(['虚构全新二']);
+  });
+
+
+// Insert in Oncall session trace files describe.
+  it('round12 reset before checkpoint preserves all earlier versions', async () => {
+    const path = prepare();
+    const old = Array.from({length: 10}, (_, i) => user(`虚构初始${i}`));
+    appendTranscript(old); await record('history-old');
+    const changed = old.slice(); changed[3] = user('虚构替代值');
+    writeFileSync(transcript, changed.map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    await record('history-changed');
+    session.protectedResults = true;
+    writeFileSync(transcript, old.slice(0,3).map(entry => JSON.stringify(entry)).join('\n') + '\n');
+    await record('history-protected');
+    session.protectedResults = false; await record('history-checkpoint');
+    appendTranscript([user('虚构检查点后新值')]); await record('history-new');
+    writeFileSync(transcript, old.map(entry => JSON.stringify(entry)).join('\n') + '\n{"unfinished":');
+    await record('history-partial');
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    const repeated = turns.find(turn => turn.turnId === 'history-partial')!.messages.map(message => message.text);
+    expect(repeated).toEqual([]);
+  });
+
+
+  it('round12 retention checkpoint closes a previous replay after real cleanup', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 100 }, () => user('好')));
+    await record('round12-expired');
+    await recordOncallTraceClosed({ bot, session, reason: 'closed', now: later });
+    const closed = { ...session, status: 'closed' as const, closedAt: later.toISOString() };
+    bot.defaultOncall!.traceRetentionDays = 7;
+    await expireOncallTraces(bot, [closed], () => closed, later.getTime() + 8 * 86400000);
+    expect(prepare()).toBe(path);
+    writeFileSync(transcript, JSON.stringify(user('好')) + '\n');
+    await record('round12-retention-first');
+    appendTranscript(Array.from({ length: 99 }, () => user('好')));
+    await record('round12-retention-visible');
+    writeFileSync(transcript, Array.from({ length: 3 }, () => JSON.stringify(user('好'))).join('\n') + '\n');
+    await record('round12-retention-checkpoint');
+    appendTranscript([user('好')]);
+    await record('round12-retention-new');
+    const events = readEvents(path);
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'round12-retention-new')!.messages.map(message => message.text)).toEqual(['好']);
+    expect(events.find(event => event.turnId === 'round12-retention-checkpoint')!.conversationDelta)
+      .toMatchObject({ fromOffset: 3, throughOffset: 3, replayThrough: 3, messages: [] });
+  });
+
   it('round11 retains an identical new message after a real transcript shrink', async () => {
     session.chatDisplayName = 'replayThrough';
     const path = prepare();

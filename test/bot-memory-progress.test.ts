@@ -252,6 +252,39 @@ describe('round7 bounded progress history', () => {
 });
 
 describe('incremental trace records', () => {
+  it('round12 repeated checkpoints preserve old evidence at positions overwritten by newer messages', () => {
+    const make = (turnId: string, fromOffset: number, texts: string[], extras: Record<string, unknown> = {}) => JSON.stringify({
+      type: 'turn', turnId, at: '2026-01-01T00:00:00Z', senderOpenId: 'ou_owner',
+      conversationDelta: { status: 'ok', fromOffset, throughOffset: fromOffset + texts.length, ...extras,
+        messages: texts.map((text, i) => ({ role: 'user', text, turnIndex: fromOffset + i })) },
+    });
+    const turns = parseMemoryTraceTurns([
+      make('old', 0, ['虚构旧甲']), make('checkpoint-a', 0, [], { replayThrough: 0 }),
+      make('new', 0, ['虚构新乙']), make('checkpoint-b', 1, [], { replayThrough: 1 }),
+      make('partial', 0, ['虚构旧甲'], { partial: true }), make('later', 1, ['虚构新丙']), '',
+    ].join('\n')).turns;
+    expect(turns.find(turn => turn.turnId === 'new')!.messages.map(message => message.text)).toEqual(['虚构新乙']);
+    expect(turns.find(turn => turn.turnId === 'partial')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'later')!.messages.map(message => message.text)).toEqual(['虚构新丙']);
+  });
+
+  it.each(['marked', 'legacy'])('round12 empty checkpoint clears a %s replay window and resets its high-water mark', previousKind => {
+    const make = (id: string, from: number, count: number, extras: Record<string, unknown> = {}, text = '好') => JSON.stringify({
+      type: 'turn', turnId: id, at: '2026-01-01T00:00:00Z', senderOpenId: 'ou_owner',
+      conversationDelta: { status: 'ok', fromOffset: from, throughOffset: from + count, ...extras,
+        messages: Array.from({ length: count }, (_, i) => ({ role: 'user', text, turnIndex: from + i })) },
+    });
+    const lines = [make('old', 0, 100),
+      make('replay', 0, 20, previousKind === 'marked' ? { replayThrough: 30 } : {}),
+      make('checkpoint', 3, 0, { replayThrough: 3 }), make('after', 3, 1),
+      make('partial', 0, 2, { partial: true }), make('rest', 2, 2), make('new', 4, 1, {}, '虚构不同的新消息'), ''];
+    const turns = parseMemoryTraceTurns(lines.join('\n')).turns;
+    expect(turns.find(turn => turn.turnId === 'after')!.messages.map(message => message.text)).toEqual(['好']);
+    expect(turns.find(turn => turn.turnId === 'partial')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'rest')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'new')!.messages.map(message => message.text)).toEqual(['虚构不同的新消息']);
+  });
+
   function round11Event(turnId: string, from: number, count: number, extras: Record<string, unknown> = {}) {
     return JSON.stringify({ type: 'turn', turnId, at: '2026-01-01T00:00:00Z', senderOpenId: 'ou_owner',
       conversationDelta: { status: 'ok', fromOffset: from, throughOffset: from + count, ...extras,

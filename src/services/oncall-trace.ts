@@ -1372,7 +1372,8 @@ function traceConversationRange(
       cursor = { transcript, offset, prefixSha256 };
       gapCleared = true;
     }
-    return { cursor, offset, messages, prefixSha256, gapCleared, replayThrough: undefined };
+    return { cursor, offset, messages, prefixSha256, gapCleared,
+      replayThrough: gapCleared ? available.length : undefined };
   }
   if (offset > 0 && projection?.status === 'ok') {
     if (available.length < offset) {

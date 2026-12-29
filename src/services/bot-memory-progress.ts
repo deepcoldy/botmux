@@ -99,9 +99,15 @@ export function parseMemoryTraceTurns(jsonl: string): MemoryTraceTurns {
   const previousMessages = new Map<number, string>();
   let previousThrough: number | undefined;
   let maxRecordedThrough = 0;
+  // Preserve overwritten values for a later replay across a checkpoint. Most
+  // positions never change, so only allocate a set when values differ twice.
+  let checkpointThrough = 0;
+  let checkpointObserved = false;
+  const checkpointMessages = new Map<number, string | Set<string>>();
   let replayUntil: number | undefined;
   let markedReplayWindow = false;
   let replayMessages: Map<number, string> | undefined;
+  let replayCheckpoint = false;
   let previousKey: string | undefined;
   let offset = 0;
   let complete = jsonl.length === 0 || jsonl.endsWith('\n');
@@ -149,27 +155,41 @@ export function parseMemoryTraceTurns(jsonl: string): MemoryTraceTurns {
       && Number(delta.fromOffset) >= 0 && Number.isSafeInteger(delta.throughOffset)
       && delta.throughOffset === Number(delta.fromOffset) + rawMessages.length
       ? Number(delta.fromOffset) : undefined;
+    const checkpoint = from !== undefined && rawMessages.length === 0 && delta?.partial !== true
+      && Number.isSafeInteger(delta?.replayThrough) && delta!.replayThrough === from;
     const markedReplay = from === 0 && delta?.partial !== true && Number.isSafeInteger(delta?.replayThrough)
       && Number(delta!.replayThrough) >= Number(delta!.throughOffset);
-    if (markedReplay) {
+    if (checkpoint) {
+      checkpointThrough = Math.max(checkpointThrough, maxRecordedThrough);
+      checkpointObserved = true;
+      replayUntil = undefined;
+      replayMessages = undefined;
+      markedReplayWindow = false;
+      replayCheckpoint = false;
+      maxRecordedThrough = from;
+    } else if (markedReplay) {
       replayUntil = Number(delta!.replayThrough);
       markedReplayWindow = true;
       replayMessages = new Map(previousMessages);
+      replayCheckpoint = checkpointObserved;
     } else if (from !== undefined && previousThrough !== undefined && from < previousThrough) {
       // A partial reset supersedes a marked window, but may still replay any
       // older recorded position beyond the last completed chunk.
       replayUntil = delta?.partial === true && markedReplayWindow
-        ? maxRecordedThrough : Math.max(replayUntil ?? 0, previousThrough);
+        ? Math.max(maxRecordedThrough, checkpointThrough) : Math.max(replayUntil ?? 0, previousThrough, checkpointThrough);
       markedReplayWindow = false;
       replayMessages = new Map(previousMessages);
+      replayCheckpoint = checkpointObserved;
     }
     for (const [messageIndex, message] of rawMessages.entries()) {
       if (!isObject(message)) continue;
       if (!['user', 'assistant', 'agent', 'a2a_agent'].includes(String(message.role)) || typeof message.text !== 'string') continue;
       const messageKey = JSON.stringify([message.role, message.text]);
       const position = from === undefined ? undefined : from + messageIndex;
+      const earlier = position === undefined ? undefined : checkpointMessages.get(position);
       const replayed = position !== undefined && replayUntil !== undefined && position < replayUntil
-        && replayMessages?.get(position) === messageKey;
+        && (replayMessages?.get(position) === messageKey || replayCheckpoint
+          && (typeof earlier === 'string' ? earlier === messageKey : earlier?.has(messageKey)));
       if (!replayed) {
         record.messages.push({
           role: message.role === 'assistant' || message.role === 'agent' ? 'assistant' : 'user',
@@ -178,7 +198,15 @@ export function parseMemoryTraceTurns(jsonl: string): MemoryTraceTurns {
           ...(message.truncated === true ? { truncated: true } : {}),
         });
       }
-      if (position !== undefined) previousMessages.set(position, messageKey);
+      if (position !== undefined) {
+        const previous = previousMessages.get(position);
+        if (previous !== undefined && previous !== messageKey) {
+          if (earlier === undefined) checkpointMessages.set(position, previous);
+          else if (typeof earlier === 'string' && earlier !== previous) checkpointMessages.set(position, new Set([earlier, previous]));
+          else if (earlier instanceof Set) earlier.add(previous);
+        }
+        previousMessages.set(position, messageKey);
+      }
     }
     turn.messages.push(...record.messages);
     if (from !== undefined) {
@@ -186,7 +214,7 @@ export function parseMemoryTraceTurns(jsonl: string): MemoryTraceTurns {
       maxRecordedThrough = Math.max(maxRecordedThrough, previousThrough);
     }
     if (replayUntil !== undefined && previousThrough !== undefined && previousThrough >= replayUntil) {
-      replayUntil = undefined; replayMessages = undefined; markedReplayWindow = false;
+      replayUntil = undefined; replayMessages = undefined; markedReplayWindow = false; replayCheckpoint = false;
     }
   }
   return { turns, complete };
