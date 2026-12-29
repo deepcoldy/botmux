@@ -236,6 +236,7 @@ const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,128}$/u;
 const APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/u;
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/u;
 const ROOT_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/u;
+const CLAIM_ID_RE = /^[a-f0-9-]{36}$/u;
 
 function tryGetBot(appId: string): ReturnType<typeof getBot> | undefined {
   try { return getBot(appId); } catch { return undefined; }
@@ -279,6 +280,12 @@ export interface ClaimOwnerlessProjectSourceInput {
   claimantLarkAppId: string;
   claimantOpenId: string;
   via: 'human_turn_attach' | 'topic_card_confirm';
+  /** In-process authority fence used when source and coordinator share a daemon. */
+  authorizationStillValid?: () => boolean;
+  /** Opaque coordinator snapshot; peer daemons validate it over trusted host IPC. */
+  claimAuthoritySnapshot?: string;
+  /** One-shot token persisted with a new owner, used only for failed-attach CAS compensation. */
+  claimId?: string;
 }
 
 export type ClaimOwnerlessProjectSourceResult =
@@ -319,6 +326,44 @@ async function resolveClaimantOpenIdOnSourceApp(
   return resolveHumanOpenIdOnApp(sourceLarkAppId, claimantUnionId);
 }
 
+/** Linearize card-claim authorization before the source daemon's durable write.
+ * A local callback never crosses IPC; a peer sends only the opaque snapshot and
+ * asks the coordinator daemon to compare it with its current trusted state. */
+async function claimAuthorizationStillValid(input: ClaimOwnerlessProjectSourceInput): Promise<boolean> {
+  if (input.authorizationStillValid) {
+    try {
+      return input.authorizationStillValid();
+    } catch {
+      return false;
+    }
+  }
+  if (input.claimAuthoritySnapshot === undefined) return true;
+  if (typeof input.claimAuthoritySnapshot !== 'string'
+    || !input.claimAuthoritySnapshot || input.claimAuthoritySnapshot.length > 4096) return false;
+  const coordinator = findOnlineDaemon(input.claimantLarkAppId);
+  if (!coordinator) return false;
+  const response = await fetchDaemonIpc(coordinator.ipcPort, '/api/project-workstream/claim-authority', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      sourceLarkAppId: input.sourceLarkAppId,
+      sourceSessionId: input.sourceSessionId,
+      chatId: input.chatId,
+      rootMessageId: input.rootMessageId,
+      expectedRouteRevision: input.expectedRouteRevision,
+      claimantUnionId: input.claimantUnionId,
+      claimantLarkAppId: input.claimantLarkAppId,
+      claimantOpenId: input.claimantOpenId,
+      via: input.via,
+      claimAuthoritySnapshot: input.claimAuthoritySnapshot,
+    }),
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => undefined);
+  if (!response?.ok) return false;
+  const body = await response.json().catch(() => undefined) as { valid?: boolean } | undefined;
+  return response.ok && body?.valid === true;
+}
+
 /**
  * Execute an ownerless source-session claim on the daemon that owns `sourceLarkAppId`.
  * Returns `undefined` when this process does not host `sourceLarkAppId` / `sourceSessionId`.
@@ -333,7 +378,8 @@ export async function localClaimOwnerlessProjectSource(
   if (!APP_ID_RE.test(sourceLarkAppId) || !APP_ID_RE.test(claimantLarkAppId)
     || !CHAT_ID_RE.test(chatId) || !ROOT_ID_RE.test(rootMessageId)
     || !UNION_ID_RE.test(claimantUnionId) || !OPEN_ID_RE.test(claimantOpenId)
-    || !sourceSessionId || sourceSessionId.length > 256) {
+    || !sourceSessionId || sourceSessionId.length > 256
+    || (input.claimId !== undefined && !CLAIM_ID_RE.test(input.claimId))) {
     return { ok: false, error: 'invalid_workstream_source' };
   }
   if (!tryGetBot(sourceLarkAppId)) return undefined;
@@ -351,13 +397,21 @@ export async function localClaimOwnerlessProjectSource(
   };
 
   const dataDir = config.session.dataDir;
+  const resolvedSourceOpenId = await resolveClaimantOpenIdOnSourceApp(
+    sourceLarkAppId, claimantUnionId, claimantLarkAppId, claimantOpenId,
+  );
+  if (!(await claimAuthorizationStillValid(input))) {
+    auditDeny('source_claim_authority_stale');
+    return { ok: false, error: 'project_attachment_turn_stale' };
+  }
+  // The new-owner path must not add another await between this fence and
+  // updateSession: its identity, route and ownerless checks share one synchronous
+  // critical section with the durable write. The already-claimed branch below is
+  // read-only and may await its refreshed source snapshot.
   if (isTeamBot(dataDir, claimantUnionId) || isPlatformTeamBot(dataDir, claimantUnionId)) {
     auditDeny('actor_nonhuman');
     return { ok: false, error: 'actor_nonhuman' };
   }
-  const resolvedSourceOpenId = await resolveClaimantOpenIdOnSourceApp(
-    sourceLarkAppId, claimantUnionId, claimantLarkAppId, claimantOpenId,
-  );
   if (resolvedSourceOpenId) {
     const cachedIdentity = getIdentity(sourceLarkAppId, resolvedSourceOpenId);
     if (cachedIdentity?.type === 'bot' || cachedIdentity?.type === 'app') {
@@ -415,9 +469,11 @@ export async function localClaimOwnerlessProjectSource(
 
   const prevOwnerUnionId = session.ownerUnionId;
   const prevOwnerOpenId = session.ownerOpenId;
+  const prevClaimId = session.projectImportClaimId;
   const prevDsOwnerOpenId = currentLive?.ownerOpenId;
   try {
     session.ownerUnionId = claimantUnionId;
+    if (input.claimId) session.projectImportClaimId = input.claimId;
     if (resolvedSourceOpenId) {
       session.ownerOpenId = resolvedSourceOpenId;
       if (currentLive) currentLive.ownerOpenId = resolvedSourceOpenId;
@@ -426,6 +482,7 @@ export async function localClaimOwnerlessProjectSource(
   } catch (error) {
     session.ownerUnionId = prevOwnerUnionId;
     session.ownerOpenId = prevOwnerOpenId;
+    session.projectImportClaimId = prevClaimId;
     if (currentLive) currentLive.ownerOpenId = prevDsOwnerOpenId;
     auditDeny('source_claim_persist_failed');
     return { ok: false, error: error instanceof Error ? error.message : 'source_claim_persist_failed' };
@@ -441,6 +498,130 @@ export async function localClaimOwnerlessProjectSource(
     + `coordinator_open=${claimantOpenId} source_open=${resolvedSourceOpenId ?? 'unresolved'} at=${new Date().toISOString()}`,
   );
   return { ok: true, alreadyClaimed: false, source: claimedSource };
+}
+
+export type ProjectSourceClaimRollbackResult = { ok: true } | { ok: false; error: string };
+type ClaimSettlementMode = 'rollback' | 'consume';
+
+/** Settle only the exact new claim. Rollback clears owner only before any
+ * matching attachment exists; consume requires a real active attachment and
+ * clears just the one-shot token. Once attached, phase/state history never
+ * reopens rollback, including close + resume after a daemon restart. */
+async function settleProjectSourceClaim(
+  input: ClaimOwnerlessProjectSourceInput & { claimId: string },
+  mode: ClaimSettlementMode,
+): Promise<ProjectSourceClaimRollbackResult | undefined> {
+  const {
+    sourceLarkAppId, sourceSessionId, chatId, rootMessageId, expectedRouteRevision,
+    claimantUnionId, claimantLarkAppId, claimantOpenId, claimId,
+  } = input;
+  if (!APP_ID_RE.test(sourceLarkAppId) || !APP_ID_RE.test(claimantLarkAppId)
+    || !CHAT_ID_RE.test(chatId) || !ROOT_ID_RE.test(rootMessageId)
+    || !UNION_ID_RE.test(claimantUnionId) || !OPEN_ID_RE.test(claimantOpenId)
+    || !sourceSessionId || sourceSessionId.length > 256 || !CLAIM_ID_RE.test(claimId)) {
+    return { ok: false, error: 'invalid_workstream_source' };
+  }
+  if (!tryGetBot(sourceLarkAppId)) return undefined;
+  const currentLive = findActiveBySessionId(sourceSessionId);
+  const currentDurable = sessionStore.getOwnedSession(sourceSessionId);
+  const session = currentLive?.session ?? currentDurable;
+  if (!session) return undefined;
+  if (session.larkAppId !== sourceLarkAppId
+    || session.chatId !== chatId || session.rootMessageId !== rootMessageId
+    || (session.scope ?? 'thread') !== 'thread'
+    || (expectedRouteRevision !== undefined && (session.projectRouteRevision ?? 1) !== expectedRouteRevision)
+    || session.ownerUnionId !== claimantUnionId || session.projectImportClaimId !== claimId
+    || (currentDurable && (currentDurable.ownerUnionId !== claimantUnionId || currentDurable.projectImportClaimId !== claimId))) {
+    return { ok: false, error: 'source_claim_cas_conflict' };
+  }
+  const attachment = readProjectAttachmentRecord(config.session.dataDir, chatId, rootMessageId);
+  const matchingAttachment = attachment && attachment.source.sessionId === sourceSessionId
+    && attachment.source.larkAppId === sourceLarkAppId
+    && attachment.source.routeRevision === (session.projectRouteRevision ?? 1)
+    ? attachment
+    : undefined;
+  if (mode === 'rollback' && matchingAttachment) {
+    return { ok: false, error: 'source_claim_already_attached' };
+  }
+  if (mode === 'consume' && (!matchingAttachment
+    || matchingAttachment.phase !== 'active' || matchingAttachment.state !== 'active'
+    || matchingAttachment.coordinatorLarkAppId !== claimantLarkAppId
+    || matchingAttachment.coordinatorOwnerKey !== `union:${claimantUnionId}`)) {
+    return { ok: false, error: 'source_claim_not_attached' };
+  }
+
+  const previous = {
+    ownerUnionId: session.ownerUnionId,
+    ownerOpenId: session.ownerOpenId,
+    claimId: session.projectImportClaimId,
+    liveOwnerOpenId: currentLive?.ownerOpenId,
+  };
+  try {
+    if (mode === 'rollback') {
+      session.ownerUnionId = undefined;
+      session.ownerOpenId = undefined;
+      if (currentLive) currentLive.ownerOpenId = undefined;
+    }
+    session.projectImportClaimId = undefined;
+    sessionStore.updateSession(session);
+  } catch {
+    session.ownerUnionId = previous.ownerUnionId;
+    session.ownerOpenId = previous.ownerOpenId;
+    session.projectImportClaimId = previous.claimId;
+    if (currentLive) currentLive.ownerOpenId = previous.liveOwnerOpenId;
+    return { ok: false, error: `source_claim_${mode}_persist_failed` };
+  }
+  if (mode === 'rollback') noteProjectAssociationChanged(session);
+  logger.info(
+    `[project-workstream-claim] outcome=${mode === 'rollback' ? 'rolled_back' : 'consumed'} via=${input.via} `
+    + `session=${sourceSessionId} app=${sourceLarkAppId} chat=${chatId} root=${rootMessageId} `
+    + `routeRevision=${session.projectRouteRevision ?? 1} operator_union=${claimantUnionId} at=${new Date().toISOString()}`,
+  );
+  return { ok: true };
+}
+
+export function localRollbackOwnerlessProjectSourceClaim(
+  input: ClaimOwnerlessProjectSourceInput & { claimId: string },
+): Promise<ProjectSourceClaimRollbackResult | undefined> {
+  return settleProjectSourceClaim(input, 'rollback');
+}
+
+export function localConsumeOwnerlessProjectSourceClaim(
+  input: ClaimOwnerlessProjectSourceInput & { claimId: string },
+): Promise<ProjectSourceClaimRollbackResult | undefined> {
+  return settleProjectSourceClaim(input, 'consume');
+}
+
+async function settleProjectSourceClaimOverIpc(
+  input: ClaimOwnerlessProjectSourceInput & { claimId: string },
+  mode: ClaimSettlementMode,
+): Promise<ProjectSourceClaimRollbackResult> {
+  const local = await settleProjectSourceClaim(input, mode);
+  if (local) return local;
+  const peer = findOnlineDaemon(input.sourceLarkAppId);
+  if (!peer) return { ok: false, error: 'source_session_unavailable' };
+  const response = await fetchDaemonIpc(peer.ipcPort, `/api/project-workstream/${mode === 'rollback' ? 'rollback-claim' : 'consume-claim'}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => undefined);
+  if (!response) return { ok: false, error: 'source_session_unavailable' };
+  const body = await response.json().catch(() => undefined) as { ok?: boolean; error?: string } | undefined;
+  if (response.ok && body?.ok === true) return { ok: true };
+  return { ok: false, error: body?.error || `source_claim_${mode}_failed` };
+}
+
+export function rollbackOwnerlessProjectSourceClaim(
+  input: ClaimOwnerlessProjectSourceInput & { claimId: string },
+): Promise<ProjectSourceClaimRollbackResult> {
+  return settleProjectSourceClaimOverIpc(input, 'rollback');
+}
+
+export function consumeOwnerlessProjectSourceClaim(
+  input: ClaimOwnerlessProjectSourceInput & { claimId: string },
+): Promise<ProjectSourceClaimRollbackResult> {
+  return settleProjectSourceClaimOverIpc(input, 'consume');
 }
 
 export async function claimOwnerlessProjectSource(

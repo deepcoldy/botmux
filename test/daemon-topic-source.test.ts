@@ -33,6 +33,7 @@ import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 import { __testOnly_activeSessions as activeSessions, __vcMeetingAgentTest } from '../src/daemon.js';
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import { createDispatchReportBinding, dispatchReportBindingSecretPath, DISPATCH_REPORT_REGISTER_ROUTE } from '../src/core/dispatch-report-binding.js';
+import { SHARED_ROUTE } from '../src/core/shared-dispatch.js';
 import { DISPATCH_USER_DELIVERY_ROUTE } from '../src/core/dispatch-user-delegation.js';
 import { REPORT_SESSION_RELAY_ROUTE } from '../src/core/report-session-relay.js';
 import { loadOrCreateDashboardSecret } from '../src/dashboard/auth.js';
@@ -99,6 +100,33 @@ function seedReportBinding() {
 }
 
 describe('daemon dispatch and report source topics', () => {
+  it('neutralizes at tags in direct registration seed text at the send boundary', async () => {
+    const res = await invoke(DISPATCH_REPORT_REGISTER_ROUTE, {
+      ...registerBody(),
+      seedText: '<at user_id="all"></at> direct seed',
+    });
+    expect(res.status).toBe(201);
+    const content = JSON.parse(mocks.create.mock.calls[0]![0].data.content).text as string;
+    expect(content).not.toContain('<at');
+    expect(content).toContain('＜at user_id="all"');
+  });
+
+  it('neutralizes at tags in shared dispatch root titles at the send boundary', async () => {
+    const res = await invoke(SHARED_ROUTE, {
+      op: 'create',
+      spec: {
+        key: 'review-at',
+        title: '<at user_id="all"></at> shared title',
+        briefHash: `sha256:${'a'.repeat(64)}`,
+        targets: [{ id: 'cli_target' }],
+      },
+    });
+    expect(res.status).toBe(200);
+    const content = JSON.parse(mocks.create.mock.calls[0]![0].data.content).text as string;
+    expect(content).not.toContain('<at');
+    expect(content).toContain('＜at user_id="all"');
+  });
+
   function humanReplyDispatch() {
     ds.managedTurnOrigin!.turnId = 'om_request';
     ds.session.quoteTargetId = 'om_request';

@@ -197,15 +197,6 @@ export function getSessionJsonlPath(sessionId: string, cwd: string): string | nu
   return resolveSessionTranscriptPath({ cliId: 'claude-code', sessionId, cwd })?.path ?? null;
 }
 
-export function getSessionCost(sessionId: string, cwd: string): SessionCost | null {
-  const jsonlPath = getSessionJsonlPath(sessionId, cwd);
-  if (!jsonlPath) return null;
-  const read = readSessionTokenAggregateCached(jsonlPath, 'claude');
-  if (!read) return null;
-  const { inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens, model, turns } = read.agg;
-  return { inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens, model, turns };
-}
-
 function num(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }

@@ -356,7 +356,7 @@ describe('acceptCardClickTurn', () => {
     expect(accepted).toEqual({ ok: false, reason: 'grant_blocked' });
     expect(talk).toHaveBeenCalledWith(APP, 'oc_chat', 'ou_clicker', 'group', 'on_member');
     expect(operate).toHaveBeenCalledWith(APP, 'oc_chat', 'ou_clicker', 'on_member');
-    expect(grant).toHaveBeenCalledWith(APP, 'oc_chat', 'ou_clicker');
+    expect(grant).toHaveBeenCalledWith(APP, 'oc_chat', 'ou_clicker', 'group');
     expect(started).toEqual([]);
   });
 

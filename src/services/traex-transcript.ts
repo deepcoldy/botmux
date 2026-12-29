@@ -75,6 +75,7 @@ import {
 } from './bridge-fallback-gate.js';
 import { isInternalCodexSessionMeta } from './codex-session-meta.js';
 import { openDatabaseSyncNow } from './sqlite-compat.js';
+import { lstatNoFollowUnderRoot, openSafeRegularFileFd } from './safe-transcript-open.js';
 import { isBotmuxInjectedPrompt } from './resumable-session-discovery.js';
 import { isBotmuxGoalObjective } from '../workflows/v3/contract.js';
 import { stripBotmuxDisplayBlocks } from '../utils/prompt-display-strip.js';
@@ -204,7 +205,14 @@ type StatementSyncLike = {
   all(...params: unknown[]): any[];
 };
 
-function withTraeDb<T>(fn: (db: DatabaseSyncLike) => T, dbPath = traeStateDbPath()): T | null {
+export interface TraexTranscriptLookupOptions {
+  /** Trusted directory ABOVE an agent-writable TraeX home. When supplied, every
+   *  component below it is no-follow checked and SQLite is opened through a
+   *  non-blocking regular-file descriptor rather than a mutable path. */
+  noFollowRoot?: string;
+}
+
+function withTraeDb<T>(fn: (db: DatabaseSyncLike) => T, dbPath = traeStateDbPath(), opts?: TraexTranscriptLookupOptions): T | null {
   if (!existsSync(dbPath)) return null;
   // Runtime-agnostic open: `node:sqlite` on Node, `bun:sqlite` on the compiled
   // single-file binary. This MUST NOT go back to requiring `node:sqlite`
@@ -218,14 +226,34 @@ function withTraeDb<T>(fn: (db: DatabaseSyncLike) => T, dbPath = traeStateDbPath
   // logic had moved here from the traex adapter — where the Bun fix lived. A
   // clean merge is not a correct merge; re-check this call whenever the file
   // moves again.
-  const db = openDatabaseSyncNow(dbPath, { readOnly: true }) as DatabaseSyncLike | null;
-  if (!db) return null;
+  // An agent-writable home needs a stronger open than the ordinary trusted
+  // default: a FIFO can block the daemon in SQLite open(), and a symlink can
+  // redirect the read. Pin ancestors and leaf, then keep that regular-file
+  // descriptor alive for the database's whole lifetime.
+  let safeFd: number | undefined;
+  let db: DatabaseSyncLike | null = null;
   try {
+    if (opts?.noFollowRoot) {
+      safeFd = openSafeRegularFileFd(dbPath, opts.noFollowRoot).fd;
+      const descriptorPath = process.platform === 'linux'
+        ? `/proc/self/fd/${safeFd}`
+        : process.platform === 'darwin'
+          ? `/dev/fd/${safeFd}`
+          : undefined;
+      if (!descriptorPath) return null;
+      db = openDatabaseSyncNow(descriptorPath, { readOnly: true }) as DatabaseSyncLike | null;
+    } else {
+      db = openDatabaseSyncNow(dbPath, { readOnly: true }) as DatabaseSyncLike | null;
+    }
+    if (!db) return null;
     return fn(db);
   } catch {
     return null;
   } finally {
-    try { db.close(); } catch { /* ignore */ }
+    try { db?.close(); } catch { /* ignore */ }
+    if (safeFd !== undefined) {
+      try { closeSync(safeFd); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -2377,28 +2405,42 @@ function isCanonicalTraexRolloutPath(
     && parts[3]!.startsWith('rollout-');
 }
 
+function regularTraexRollout(path: string, opts?: TraexTranscriptLookupOptions): boolean {
+  if (opts?.noFollowRoot) {
+    let fd: number | undefined;
+    try {
+      fd = openSafeRegularFileFd(path, opts.noFollowRoot).fd;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  }
+  try { return statSync(path).isFile(); } catch { return false; }
+}
+
 function findIndexedTraexRollout(
   cliSessionId: string,
   sessionsRoot: string,
   dbPath?: string,
+  opts?: TraexTranscriptLookupOptions,
 ): string | undefined {
   const rows = withTraeDb((db) => db.prepare(
     'SELECT rollout_path AS rolloutPath FROM threads WHERE id = ? LIMIT 1',
-  ).all(cliSessionId) as { rolloutPath?: string }[], dbPath) ?? [];
+  ).all(cliSessionId) as { rolloutPath?: string }[], dbPath, opts) ?? [];
   const path = rows[0]?.rolloutPath;
   if (typeof path !== 'string'
     || !isCanonicalTraexRolloutPath(path, sessionsRoot)
     || traexSessionIdFromRolloutPath(path)?.toLowerCase() !== cliSessionId.toLowerCase()) {
     return undefined;
   }
-  try {
-    return statSync(path).isFile() ? path : undefined;
-  } catch {
-    return undefined;
-  }
+  return regularTraexRollout(path, opts) ? path : undefined;
 }
 
-function findTraexRolloutInDateTree(sessionsRoot: string, cliSessionId: string): string | undefined {
+function findTraexRolloutInDateTree(sessionsRoot: string, cliSessionId: string, opts?: TraexTranscriptLookupOptions): string | undefined {
   const years = readTraexDirectory(sessionsRoot)
     .filter((entry) => entry.isDirectory() && TRAEX_YEAR_DIR_RE.test(entry.name))
     .sort((a, b) => b.name.localeCompare(a.name));
@@ -2421,7 +2463,10 @@ function findTraexRolloutInDateTree(sessionsRoot: string, cliSessionId: string):
           .sort((a, b) => b.name.localeCompare(a.name))
           .find((entry) => traexSessionIdFromRolloutPath(entry.name)?.toLowerCase()
             === cliSessionId.toLowerCase());
-        if (rollout) return join(dayPath, rollout.name);
+        if (rollout) {
+          const candidate = join(dayPath, rollout.name);
+          return !opts?.noFollowRoot || regularTraexRollout(candidate, opts) ? candidate : undefined;
+        }
       }
     }
   }
@@ -2462,24 +2507,26 @@ function recordTraexRolloutLookupMiss(key: string, nowMs: number): void {
  * `rollout-blobs`), whose contents cannot be top-level sessions and may span
  * gigabytes. Repeated fallback misses are backed off, while the cheap indexed
  * lookup remains live on every late-attach tick. */
-export function findTraexRolloutBySessionId(cliSessionId: string, traeHomePath?: string): string | undefined {
+export function findTraexRolloutBySessionId(cliSessionId: string, traeHomePath?: string, opts?: TraexTranscriptLookupOptions): string | undefined {
   if (!cliSessionId) return undefined;
   const sessionsRoot = traeHomePath ? join(traeHomePath, 'cli', 'sessions') : traeSessionsRoot();
   const dbPath = traeHomePath ? join(traeHomePath, 'cli', 'state_5.sqlite') : traeStateDbPath();
   const missKey = `${sessionsRoot}\0${cliSessionId.toLowerCase()}`;
 
-  const indexed = findIndexedTraexRollout(cliSessionId, sessionsRoot, dbPath);
+  const indexed = findIndexedTraexRollout(cliSessionId, sessionsRoot, dbPath, opts);
   if (indexed) {
     traexRolloutLookupMisses.delete(missKey);
     return indexed;
   }
-  if (!existsSync(sessionsRoot)) return undefined;
+  if (opts?.noFollowRoot) {
+    if (!lstatNoFollowUnderRoot(opts.noFollowRoot, sessionsRoot, 'directory')) return undefined;
+  } else if (!existsSync(sessionsRoot)) return undefined;
 
   const nowMs = Date.now();
   const miss = traexRolloutLookupMisses.get(missKey);
   if (miss && nowMs < miss.nextFilesystemScanAtMs) return undefined;
 
-  const scanned = findTraexRolloutInDateTree(sessionsRoot, cliSessionId);
+  const scanned = findTraexRolloutInDateTree(sessionsRoot, cliSessionId, opts);
   if (scanned) {
     traexRolloutLookupMisses.delete(missKey);
     return scanned;
@@ -2513,6 +2560,7 @@ export function traexResumeTargetLeftInDefaultHome(cliSessionId: string): string
 export function findTraexSessionIdByBotmuxSessionId(
   botmuxSessionId: string,
   dbPath = traeStateDbPath(),
+  opts?: TraexTranscriptLookupOptions,
 ): string | undefined {
   if (!botmuxSessionId) return undefined;
   return withTraeDb((db) => {
@@ -2538,7 +2586,7 @@ export function findTraexSessionIdByBotmuxSessionId(
       if (typeof r.firstMessage === 'string' && r.firstMessage.includes(botmuxSessionId)) return r.id;
     }
     return undefined;
-  }, dbPath) ?? undefined;
+  }, dbPath, opts) ?? undefined;
 }
 
 /** One exact-id resolution path for launch arguments and resume receipts. */

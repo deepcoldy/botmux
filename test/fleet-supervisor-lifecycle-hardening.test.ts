@@ -1179,12 +1179,13 @@ describe('FleetSupervisor stopOne, stopOneBot, and stopAll hardening', () => {
       expect(state.supervisorPid).toBe(0);
       expect(state.procs.find((p) => p.name === healthySpec.name)).toMatchObject({ status: 'stopped', pid: 0 });
       expect(state.procs.find((p) => p.name === stuckSpec.name)).toMatchObject({ status: 'online', pid: stuckPid });
-      expect(pidAlive(healthyPid)).toBe(false);
       expect(pidAlive(stuckPid)).toBe(true);
     } finally {
       ChildProcess.prototype.kill = origKill;
       vi.useRealTimers();
     }
+    // stopAll counts a zombie as gone; kill(0) still sees it until Node reaps it.
+    expect(await waitFor(() => !pidAlive(healthyPid))).toBe(true);
 
     // A retry after the EPERM fault clears stops the remaining child cleanly.
     await sup.stopAll();

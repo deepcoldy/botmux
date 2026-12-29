@@ -8,9 +8,10 @@
  * 把 ou_ 换成 union_id 必须用签发它的那个应用自己的凭证，所以由每个 daemon 用自己的凭证
  * 解析自己的管理员，写到 `{dataDir}/bot-admin-unions/<appId>.json`；兄弟 daemon 只读。
  *
- * 快照带 allowedUsers 原文的指纹：读方拿 bots.json 里的现值核对，对不上（刚改过 owner、
- * 还没重新发布）就当没有。文件缺失 / 损坏 / 指纹不符一律返回 undefined，调用方据此不授信
- * （fail closed）——只会退回「同机 bot 只能对话」的旧行为，不会多放行。
+ * 快照带 allowedUsers 原文指纹；owner 另带显式 owner 配置代际与 resolved ownerOpenId。
+ * 读方拿当前配置核对，对不上（刚改过名单或 owner、还没重新发布）就不返回对应信息；
+ * 管理员集合与 owner 的代际独立，旧 owner 不会在 allowlist 未变时混入新 owner 身份。
+ * 文件缺失 / 损坏 / 指纹不符一律不授信（fail closed）——只会退回「同机 bot 只能对话」的旧行为，不会多放行。
  */
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -30,7 +31,16 @@ export interface BotAdminUnionsSnapshot {
   exact: boolean;
   /** 本 bot 当前 owner（getOwnerOpenId）的 union_id；没换出来就没有。管家拉群按它认 owner。 */
   owner?: string;
+  /** owner union 对应的 app-scoped open_id；与 union 在同一次发布中写入。 */
+  ownerOpenId?: string;
+  /** 发布时显式 owner 配置的代际指纹；旧快照没有此字段时不得返回 owner。 */
+  ownerConfigFingerprint?: string;
   updatedAt: number;
+}
+
+export interface BotAdminUnionsOwnerConfig {
+  ownerOpenId?: string;
+  ownerUnionId?: string;
 }
 
 export interface BotAdminUnions {
@@ -56,6 +66,15 @@ export function adminListFingerprint(rawAllowedUsers: readonly string[]): string
   return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
 }
 
+/** Explicit owner selectors are a separate generation: allowedUsers can stay
+ * unchanged while ownerOpenId/ownerUnionId switches to another principal. */
+export function adminOwnerConfigFingerprint(config: BotAdminUnionsOwnerConfig = {}): string {
+  return createHash('sha256').update(JSON.stringify([
+    config.ownerOpenId ?? null,
+    config.ownerUnionId ?? null,
+  ])).digest('hex');
+}
+
 /**
  * 由本 bot 自己的解析结果算出管理员 union_id 快照。
  *
@@ -75,6 +94,7 @@ export async function computeBotAdminUnions(
   lookupUnion: (openId: string) => Promise<string | null | undefined>,
   now: number = Date.now(),
   ownerOpenId?: string,
+  ownerConfig: BotAdminUnionsOwnerConfig = {},
 ): Promise<{ snapshot: BotAdminUnionsSnapshot; complete: boolean }> {
   const admins: string[] = [];
   let owner: string | undefined;
@@ -94,7 +114,14 @@ export async function computeBotAdminUnions(
     if (!admins.includes(union)) admins.push(union);
   }
   return {
-    snapshot: { fingerprint: adminListFingerprint(entries), admins, exact, ...(owner ? { owner } : {}), updatedAt: now },
+    snapshot: {
+      fingerprint: adminListFingerprint(entries),
+      admins,
+      exact,
+      ownerConfigFingerprint: adminOwnerConfigFingerprint(ownerConfig),
+      ...(owner && ownerOpenId ? { owner, ownerOpenId } : {}),
+      updatedAt: now,
+    },
     complete,
   };
 }
@@ -107,13 +134,20 @@ export function writeBotAdminUnions(dataDir: string, larkAppId: string, snapshot
 }
 
 /**
- * 读某个 bot 发布的管理员 union_id。`currentRawAllowedUsers` 是该 bot **此刻**在配置里的
- * allowedUsers 原文；与快照指纹不符时返回 undefined。
+ * 读某个 bot 发布的管理员 union_id。`currentRawAllowedUsers` 与 `ownerConfig`
+ * 分别是该 bot 此刻的名单与显式 owner 配置；旧快照的 admins 可按名单指纹读取，
+ * owner union 还必须通过 owner 代际校验。当前 app 调用方可再要求 resolved open_id 一致。
  */
 export function readBotAdminUnions(
   dataDir: string,
   larkAppId: string,
   currentRawAllowedUsers: readonly string[] | undefined,
+  options: {
+    ownerConfig?: BotAdminUnionsOwnerConfig;
+    currentOwnerOpenId?: string;
+    /** Current-app readers must prove the resolved owner, not merely its config. */
+    requireCurrentOwnerOpenId?: boolean;
+  } = {},
 ): BotAdminUnions | undefined {
   const fp = filePath(dataDir, larkAppId);
   if (!fp || !currentRawAllowedUsers?.length) return undefined;
@@ -127,8 +161,18 @@ export function readBotAdminUnions(
     ? snap.admins.filter((u: unknown): u is string => typeof u === 'string' && u.startsWith('on_'))
     : [];
   const exact = snap.exact === true && Array.isArray(snap.admins) && admins.length === snap.admins.length;
-  // owner 必须是快照里的管理员之一：手改文件塞进一个别人的 union_id 不会被当成 owner。
-  const owner = typeof snap.owner === 'string' && admins.includes(snap.owner) ? snap.owner : undefined;
+  // Admin unions remain useful when an owner generation is stale, but owner
+  // union itself is fail-closed until config and (for the current app) the
+  // resolved open_id match the same atomic publication.
+  const ownerGenerationMatches = typeof snap.ownerConfigFingerprint === 'string'
+    && snap.ownerConfigFingerprint === adminOwnerConfigFingerprint(options.ownerConfig);
+  const snapshotOwnerOpenId = typeof snap.ownerOpenId === 'string' && /^ou_[A-Za-z0-9_-]{1,125}$/.test(snap.ownerOpenId)
+    ? snap.ownerOpenId : undefined;
+  const resolvedOwnerMatches = options.requireCurrentOwnerOpenId
+    ? !!options.currentOwnerOpenId && options.currentOwnerOpenId === snapshotOwnerOpenId
+    : true;
+  const owner = ownerGenerationMatches && resolvedOwnerMatches && snapshotOwnerOpenId
+    && typeof snap.owner === 'string' && admins.includes(snap.owner) ? snap.owner : undefined;
   return { admins: new Set(admins), exact, ...(owner ? { owner } : {}) };
 }
 
@@ -136,7 +180,12 @@ export interface BotAdminUnionsPublisherDeps {
   dataDir: string;
   larkAppId: string;
   /** 本 bot 此刻的 allowedUsers 原文、解析结果与当前 owner；拿不到（bot 不在了）返回 undefined。 */
-  readState: () => { rawAllowedUsers: readonly string[]; resolution: ReadonlyMap<string, string>; ownerOpenId?: string } | undefined;
+  readState: () => {
+    rawAllowedUsers: readonly string[];
+    resolution: ReadonlyMap<string, string>;
+    ownerOpenId?: string;
+    ownerConfig?: BotAdminUnionsOwnerConfig;
+  } | undefined;
   /** 同 {@link computeBotAdminUnions} 的 lookupUnion。 */
   lookupUnion: (openId: string) => Promise<string | null | undefined>;
   onError?: (err: unknown) => void;
@@ -165,10 +214,15 @@ export function createBotAdminUnionsPublisher(deps: BotAdminUnionsPublisherDeps)
         // 调用方都是 `void publish()`（启动一次 + 每个心跳），任何异常都必须在这里接住。
         const state = deps.readState();
         if (!state) return;
-        const key = JSON.stringify([state.rawAllowedUsers, [...state.resolution], state.ownerOpenId ?? null]);
+        const key = JSON.stringify([
+          state.rawAllowedUsers,
+          [...state.resolution],
+          state.ownerOpenId ?? null,
+          adminOwnerConfigFingerprint(state.ownerConfig),
+        ]);
         if (key === publishedKey) return;
         const { snapshot, complete } = await computeBotAdminUnions(
-          state.rawAllowedUsers, state.resolution, lookup, Date.now(), state.ownerOpenId);
+          state.rawAllowedUsers, state.resolution, lookup, Date.now(), state.ownerOpenId, state.ownerConfig);
         writeBotAdminUnions(deps.dataDir, deps.larkAppId, snapshot);
         if (complete) publishedKey = key;
       } catch (err) {

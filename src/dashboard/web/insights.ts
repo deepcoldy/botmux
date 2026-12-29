@@ -33,7 +33,7 @@ export type InsightRecord = {
 
 export type ScopeOpts = { project?: string; sinceMs?: number; analyzableOnly?: boolean };
 export type SessSort = 'recent' | 'review' | 'spans' | 'fails' | 'slow' | 'agent';
-export type DetailTab = 'spans' | 'ledger' | 'convo';
+export type DetailTab = 'spans' | 'ledger' | 'convo' | 'trajectory';
 export type LedgerSender = 'all' | 'user' | 'a2a_agent' | 'system';
 
 export type ConvoState = {
@@ -206,7 +206,7 @@ export function cliIdOf(rec: InsightRecord): string {
   return String(rec.session.cliId ?? 'unknown');
 }
 
-const CLI_FILTER_ORDER = ['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'antigravity', 'qodercli'];
+const CLI_FILTER_ORDER = ['claude-code', 'seed', 'relay', 'aiden', 'codex', 'traex', 'dsh', 'antigravity', 'oh-my-pi', 'pi', 'qodercli'];
 export function cliCounts(records: InsightRecord[]): Array<{ id: string; count: number }> {
   const m = new Map<string, number>();
   for (const rec of records) {

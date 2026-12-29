@@ -41,7 +41,8 @@ describe('bot-memory proposal/state two-file settlement recovery (EIO fault inje
   beforeEach(() => {
     faultState.failStateRenameWithEio = false;
     __testOnly_setBotMemoryStateWriter((path, data, options) => {
-      if (faultState.failStateRenameWithEio && /bot-memory-state-[a-f0-9]+\.json$/.test(path)) {
+      if (faultState.failStateRenameWithEio && /bot-memory-state-[a-f0-9]+\.json$/.test(path)
+        && typeof JSON.parse(String(data)).lastSettledProposalId === 'string') {
         throw Object.assign(new Error('EIO: simulated state rename failure'), { code: 'EIO' });
       }
       atomicWriteFileSync(path, data, options);

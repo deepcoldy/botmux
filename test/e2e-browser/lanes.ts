@@ -24,6 +24,15 @@ export function laneProject(file: string): string {
   return `feishu-${laneStem(file)}`;
 }
 
+/**
+ * Number of lanes (Midscene projects) that run at once. `FEISHU_E2E_CONCURRENCY`
+ * overrides the default of 2; missing, zero or negative values fall back to it.
+ */
+export function resolveLaneConcurrency(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number.parseInt(env.FEISHU_E2E_CONCURRENCY ?? '', 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 2;
+}
+
 /** Lane stem → case file (relative to this directory) for opt-in lanes. */
 export const OPT_IN_LANES: Readonly<Record<string, string>> = {
   // Needs a TraeX bot in an ambient-mode group (see feishu-traex-ambient.e2e.ts).
@@ -47,9 +56,10 @@ export function selectedCaseFiles(selection?: string): string[] {
 
 /**
  * Lanes that start before the others. Midscene starts projects in list order,
- * `maxConcurrency` at a time, so a long serial lane listed late finishes the
- * whole job late: the group-mode lane (16 cases, one group, ~65–75 min) began
- * 8–25 min after the others and alone decided when the job ended.
+ * up to `test.maxConcurrentProjects` lanes at a time, so a long serial lane
+ * listed late finishes the whole job late: the group-mode lane (16 cases, one
+ * group, ~65–75 min) began 8–25 min after the others and alone decided when the
+ * job ended.
  */
 export const LONG_LANES_FIRST: readonly string[] = ['core-group-modes'];
 

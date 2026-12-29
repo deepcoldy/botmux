@@ -9,11 +9,10 @@
 
 import type { LarkMessage } from '../../types.js';
 import { localeForBot, t, type Locale } from '../../i18n/index.js';
-import { buildSchedulesCard } from '../../im/lark/schedules-card.js';
+import { buildSchedulesCard, parseSchedulesListResponse } from '../../im/lark/schedules-card.js';
 import { createDaemonClientFor } from '../../daemon-internal-client-wrapper.js';
 import { sendUserMessage as defaultSendUserMessage } from '../../im/lark/client.js';
 import type { DaemonClient } from '../../dashboard/daemon-internal-client.js';
-import type { ScheduleCardTaskInput } from '../../dashboard/schedule-card-model.js';
 import type { CommandHandlerDeps } from '../command-handler.js';
 
 export interface DashboardSchedulesCommandDeps {
@@ -51,23 +50,22 @@ export async function handleDashboardSchedules(
     return;
   }
 
-  if (snap.status !== 200) {
-    const reason = String((snap.body as any)?.error ?? `http_${snap.status}`);
+  const parsed = parseSchedulesListResponse(snap);
+  if (!parsed.ok) {
     await deps.sessionReply(
       rootId,
-      t('card.dashboard.schedules.list_failed', { reason }, locale),
+      t('card.dashboard.schedules.list_failed', { reason: parsed.reason }, locale),
       undefined, larkAppId,
     );
     return;
   }
 
-  const tasks = ((snap.body as { schedules?: ReadonlyArray<ScheduleCardTaskInput> })?.schedules) ?? [];
   const nowMs = testDeps.nowMs ? testDeps.nowMs() : Date.now();
   // Thread global scope through callbacks so refresh/page/detail/back/actions
   // keep the global view and route writes to the row's true owner.
   const cardJson = buildSchedulesCard(
-    tasks,
-    { invokerOpenId: adminOpenId, locale, page: 1, scope: 'global' },
+    parsed.tasks,
+    { invokerOpenId: adminOpenId, locale, page: 1, scope: 'global', droppedTaskCount: parsed.droppedTaskCount },
     nowMs,
   );
 

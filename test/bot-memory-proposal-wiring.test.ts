@@ -52,12 +52,12 @@ describe('handleBotMemoryProxy proposal routes', () => {
   let server: Server;
   let baseUrl = '';
   let csrfTokens: ControlCsrfTokens;
-  let identity: Pick<DashboardRequestIdentity, 'canManageHost' | 'authSessionId'> | null;
+  let identity: Pick<DashboardRequestIdentity, 'canManageHost' | 'authSessionId' | 'kind' | 'principalUnionId'> | null;
   let proxySpy: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     csrfTokens = new ControlCsrfTokens();
-    identity = { canManageHost: true, authSessionId: 'sess-1' };
+    identity = { canManageHost: true, authSessionId: 'sess-1', kind: 'legacy-dashboard' };
     proxySpy = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }));
     server = createServer(async (req, res) => {
       const url = new URL(req.url ?? '/', baseUrl);
@@ -200,7 +200,8 @@ describe('handleCardAction BOT_MEMORY_PROPOSAL_ACTION', () => {
   function makeEvent(overrides: {
     operatorOpenId?: string;
     messageId?: string;
-    decision?: 'approve' | 'reject';
+    decision?: 'approve' | 'reject' | 'submit' | 'never_all';
+    formValue?: Record<string, string>;
     proposalId?: string;
     nonce?: string;
   } = {}) {
@@ -208,6 +209,7 @@ describe('handleCardAction BOT_MEMORY_PROPOSAL_ACTION', () => {
       operator: { open_id: overrides.operatorOpenId ?? 'ou_owner' },
       context: { open_message_id: overrides.messageId ?? 'om_card_1' },
       action: {
+        form_value: overrides.formValue,
         value: {
           action: BOT_MEMORY_PROPOSAL_ACTION,
           decision: overrides.decision ?? 'approve',
@@ -265,6 +267,64 @@ describe('handleCardAction BOT_MEMORY_PROPOSAL_ACTION', () => {
       cardNonce: baseProposal.nonce,
       cardMessageId: 'om_card_1',
     });
+  });
+
+  it('round10 routes all-never separately from legacy ignore and preserves saved-choice guards', async () => {
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [{}, {}, {}] });
+    const all = await handleCardAction(makeEvent({ decision: 'never_all' }), deps, 'cli_bot');
+    expect(all.toast.type).toBe('info');
+    await all.afterAck();
+    expect(mockApproveBotMemoryProposal).toHaveBeenCalledWith('cli_bot', baseProposal.id,
+      expect.objectContaining({ choices: ['never', 'never', 'never'] }));
+    expect(mockRejectBotMemoryProposal).not.toHaveBeenCalled();
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [{}, {}, {}], submittedChoices: ['never', 'never', 'never'] });
+    const retry = await handleCardAction(makeEvent({ decision: 'never_all' }), deps, 'cli_bot');
+    expect(retry.toast.type).toBe('info');
+    await retry.afterAck();
+    const legacy = await handleCardAction(makeEvent({ decision: 'reject' }), deps, 'cli_bot');
+    expect(legacy.toast.type).toBe('warning');
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [{}, {}, {}] });
+    const oldCard = await handleCardAction(makeEvent({ decision: 'reject' }), deps, 'cli_bot');
+    await oldCard.afterAck();
+    expect(mockRejectBotMemoryProposal).toHaveBeenCalledTimes(1);
+  });
+
+  it('round11 rejects a stale never-all action on a note-only proposal', async () => {
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [], processedInboxPaths: ['inbox/fictional.md'] });
+    const result = await handleCardAction(makeEvent({ decision: 'never_all' }), deps, 'cli_bot');
+    expect(result.toast.type).toBe('warning');
+    expect(result.afterAck).toBeUndefined();
+    expect(mockApproveBotMemoryProposal).not.toHaveBeenCalled();
+    const ignore = await handleCardAction(makeEvent({ decision: 'reject' }), deps, 'cli_bot');
+    await ignore.afterAck();
+    expect(mockRejectBotMemoryProposal).toHaveBeenCalledTimes(1);
+  });
+
+  it('submits the owner form choices and rejects missing or invalid fields', async () => {
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [{}, {}, {}] });
+    const formValue = { memory_choice_0: 'write', memory_choice_1: 'never', memory_choice_2: 'skip' };
+    const result = await handleCardAction(makeEvent({ decision: 'submit', formValue }), deps, 'cli_bot');
+    expect(result.toast.type).toBe('info');
+    await result.afterAck();
+    expect((mockApproveBotMemoryProposal.mock.calls[0] as unknown[])[2]).toMatchObject({ choices: ['write', 'never', 'skip'] });
+    const invalid = await handleCardAction(makeEvent({ decision: 'submit', formValue: { memory_choice_0: 'write' } }), deps, 'cli_bot');
+    expect(invalid.toast.type).toBe('warning');
+    expect(invalid.afterAck).toBeUndefined();
+  });
+
+  it('round4-6 warns when a card requests choices different from a saved decision', async () => {
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [{}], submittedChoices: ['never'] });
+    for (const decision of ['approve', 'reject'] as const) {
+      const result = await handleCardAction(makeEvent({ decision }), deps, 'cli_bot');
+      expect(result.toast.type).toBe('warning');
+      expect(result.toast.content).toMatch(/之前提交的选择不同|different selection/i);
+      expect(result.afterAck).toBeUndefined();
+    }
+    const same = await handleCardAction(makeEvent({ decision: 'submit', formValue: { memory_choice_0: 'never' } }), deps, 'cli_bot');
+    expect(same.toast.type).toBe('info');
+    await same.afterAck();
+    expect(mockApproveBotMemoryProposal).toHaveBeenCalledTimes(1);
+    expect(mockRejectBotMemoryProposal).not.toHaveBeenCalled();
   });
 
   it('skips duplicate updateMessage on proposal_conflict but refreshes on non-conflict errors', async () => {

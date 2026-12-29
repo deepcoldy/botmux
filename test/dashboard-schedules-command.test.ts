@@ -8,6 +8,7 @@ import type { CommandHandlerDeps } from '../src/core/command-handler.js';
 import { handleDashboardCommand } from '../src/core/dashboard-command/index.js';
 import { handleDashboardSchedules } from '../src/core/dashboard-command/schedules.js';
 import type { LarkMessage } from '../src/types.js';
+import { t } from '../src/i18n/index.js';
 
 const LARK_APP_ID = 'cli_test';
 const OWNER = 'ou_owner';
@@ -133,6 +134,53 @@ describe('handleDashboardSchedules (command path)', () => {
 
     expect(dm.calls.length).toBe(0);
     expect((deps.sessionReply as any).mock.calls[0][1]).toContain('http_500');
+  });
+
+  it.each([
+    ['missing schedules', { ok: true }, 'invalid_schedules'],
+    ['object schedules', { schedules: { bad: true } }, 'invalid_schedules'],
+    ['non-boolean ack', { ok: 0, schedules: [] }, 'invalid_response'],
+  ])('Route B 200 with %s → explicit list error, NO DM', async (_label, body, reason) => {
+    const deps = makeDeps();
+    const dm = captureDM();
+    const createClient = vi.fn(() => ({
+      request: async () => ({ status: 200, body, raw: '' }),
+    } as any));
+
+    await handleDashboardSchedules(
+      makeMessage(), '', 'om_root', 'oc_test', deps, LARK_APP_ID, OWNER,
+      { createClient, sendUserMessage: dm.sendUserMessage, locale: 'zh' },
+    );
+
+    expect(dm.calls).toHaveLength(0);
+    expect((deps.sessionReply as any).mock.calls[0][1]).toContain(reason);
+  });
+
+  it('partially malformed list keeps valid row ids and renders a partial-data note', async () => {
+    const deps = makeDeps();
+    const dm = captureDM();
+    const createClient = vi.fn(() => ({
+      request: async () => ({ status: 200, body: { schedules: [sampleTask(), null] }, raw: '' }),
+    } as any));
+
+    await handleDashboardSchedules(
+      makeMessage(), '', 'om_root', 'oc_test', deps, LARK_APP_ID, OWNER,
+      { createClient, sendUserMessage: dm.sendUserMessage, locale: 'zh' },
+    );
+
+    expect(dm.calls).toHaveLength(1);
+    const card = JSON.parse(dm.calls[0].content);
+    const detailIds = card.elements
+      .filter((element: any) => element.tag === 'action')
+      .flatMap((element: any) => element.actions ?? [])
+      .filter((action: any) => action.value?.schedule_id)
+      .map((action: any) => action.value.schedule_id);
+    expect(detailIds).toEqual(['s_1']);
+    const notes = card.elements
+      .filter((element: any) => element.tag === 'note')
+      .flatMap((element: any) => element.elements ?? [])
+      .map((element: any) => element.content);
+    expect(notes).toContain(t('card.dashboard.schedules.partial_data', { count: '1' }, 'zh'));
   });
 
   it('DM send failure → topic gets dm_failed with reason', async () => {

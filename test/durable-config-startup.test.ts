@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -26,7 +27,7 @@ describe('durable config startup with real CAS storage', () => {
   it('rejects a file whose writer crashed between prepared write and final commit', async () => {
     const { path, store, coordinator } = fixture('config-startup-prepared');
     writeFileSync(path, '{"lang":"zh"}\n');
-    await coordinator.run({ scope: 'global', path, mutation: async () => undefined });
+    await coordinator.run({ scope: 'global', path, mutation: async _boundPath => undefined });
 
     const originalWrite = store.writeAuxiliaryState.bind(store);
     let writes = 0;
@@ -38,7 +39,7 @@ describe('durable config startup with real CAS storage', () => {
     await expect(coordinator.run({
       scope: 'global',
       path,
-      mutation: async () => { writeFileSync(path, '{"lang":"en"}\n'); },
+      mutation: async _boundPath => { writeFileSync(path, '{"lang":"en"}\n'); },
     })).rejects.toThrow('simulated commit loss');
     const inspected = await coordinator.inspect({ scope: 'global', path });
     expect(inspected).toMatchObject({ status: 'prepared', phase: 'prepared' });
@@ -51,7 +52,7 @@ describe('durable config startup with real CAS storage', () => {
   it('applies once when the in-memory document predates the boot inspection generation', async () => {
     const { path, store, coordinator } = fixture('config-startup-generation');
     writeFileSync(path, '{"lang":"zh"}\n');
-    await coordinator.run({ scope: 'global', path, mutation: async () => undefined });
+    await coordinator.run({ scope: 'global', path, mutation: async _boundPath => undefined });
     const memory = { lang: readFileSync(path, 'utf8') };
 
     // Another replica commits after this replica loaded its memory snapshot but
@@ -59,12 +60,16 @@ describe('durable config startup with real CAS storage', () => {
     await coordinator.run({
       scope: 'global',
       path,
-      mutation: async () => { writeFileSync(path, '{"lang":"en"}\n'); },
+      mutation: async _boundPath => { writeFileSync(path, '{"lang":"en"}\n'); },
     });
     const inspectedAtBoot = await coordinator.inspect({ scope: 'global', path });
     expect(inspectedAtBoot).toMatchObject({ status: 'in_sync' });
     const initialApplied = initialAppliedForDurableConfigStartup('global', inspectedAtBoot);
-    const apply = vi.fn(async () => { memory.lang = readFileSync(path, 'utf8'); });
+    const apply = vi.fn(async () => {
+      const raw = readFileSync(path, 'utf8');
+      memory.lang = raw;
+      return { fileSha256: createHash('sha256').update(raw).digest('hex') };
+    });
     const watcher = startDurableConfigReloadWatcher({
       initialApplied,
       intervalMs: 60_000,

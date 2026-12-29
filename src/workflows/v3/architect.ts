@@ -12,6 +12,7 @@ import { join } from 'node:path';
 
 import { createEphemeralPool, type EphemeralPoolDeps } from './ephemeral-pool.js';
 import { readAndValidateManifest, ManifestValidationError } from './manifest.js';
+import { renderGoalFile } from './goal-file.js';
 import {
   GOAL_ENV,
   SPEC_SCHEMA_VERSION,
@@ -102,9 +103,12 @@ export function buildArchitectGoal(
     '- Compile the spec into a valid botmux v3 DAG JSON.',
     '- Resolve the exact output directory from `$BOTMUX_GOAL_OUTPUT_DIR`; do not infer it from `$BOTMUX_GOAL_MANIFEST_PATH`, the attempt directory, or previous runs.',
     '- Write exactly two primary files under `$BOTMUX_GOAL_OUTPUT_DIR`:',
-    '  1. `$BOTMUX_GOAL_OUTPUT_DIR/dag.json`',
-    '  2. `$BOTMUX_GOAL_OUTPUT_DIR/architect-notes.md`',
-    '- Write the manifest only to `$BOTMUX_GOAL_MANIFEST_PATH`. Every `files[].path` in the manifest is relative to `$BOTMUX_GOAL_OUTPUT_DIR`, not relative to the manifest directory.',
+    '  1. `$BOTMUX_GOAL_OUTPUT_DIR/dag.json` — the DAG itself (the DAG schema uses `"schemaVersion": 2`).',
+    '  2. `$BOTMUX_GOAL_OUTPUT_DIR/architect-notes.md` — human review notes.',
+    '- Write the manifest only to `$BOTMUX_GOAL_MANIFEST_PATH`, following the exact manifest contract rendered below (the same `schemaVersion`/`status`/`summary`/`files[]` shape as every v3 goal node). The manifest `schemaVersion` is `1` — do NOT copy the DAG\'s `2` into it. Every `files[].path` is relative to `$BOTMUX_GOAL_OUTPUT_DIR` itself, not relative to the manifest directory.',
+    '- Both primary files MUST be listed in the success manifest, each with a complete entry: `name`, `path`, `kind`, `bytes`, `sha256`, and a NON-EMPTY `mime` string. The host validator rejects the manifest when `mime` is missing/empty, and rejected entries can leave `status "ok"` with no accepted files. For this node the exact values are:',
+    '  - `dag.json`: `"kind": "json"`, `"mime": "application/json"` (compute real `bytes` and `sha256`).',
+    '  - `architect-notes.md`: `"kind": "markdown"`, `"mime": "text/markdown"` (compute real `bytes` and `sha256`).',
     '- Do not start or run the workflow. Do not call botmux v3 run.',
     '- The host will validate dag.json with botmux v3 DAG validation and ask the human to review it.',
     '',
@@ -292,6 +296,21 @@ export function allocateArchitectAttempt(runDir: string): ArchitectAttempt {
   }
 }
 
+/**
+ * Render the Architect goal through the shared manifest contract, but without
+ * the runtime human-ask escape hatch. The Architect host stage has no ask.json
+ * card and no answer-injection re-run (a failed ask only retreats to
+ * spec_approved with the question recorded as a previous problem), so offering
+ * that protocol here would let the worker pause on an answer that never arrives
+ * and re-ask on every attempt. Unresolved decisions belong in
+ * architect-notes.md for the Gate-2 human review.
+ */
+export function renderArchitectGoal(rawGoal: string): string {
+  return renderGoalFile(rawGoal, undefined, undefined, undefined, false, undefined, {
+    humanAsk: false,
+  });
+}
+
 export async function runArchitect(input: RunArchitectInput): Promise<RunArchitectResult> {
   const { attemptId, attemptDir } = input.attempt;
   const outputDir = join(attemptDir, 'work');
@@ -300,7 +319,14 @@ export async function runArchitect(input: RunArchitectInput): Promise<RunArchite
   const goalPath = join(attemptDir, 'goal.txt');
   mkdirSync(outputDir, { recursive: true });
 
-  const goal = buildArchitectGoal(input.specPath, input.specJsonPath, input.botAssignment, input.previousProblems);
+  const architectGoal = buildArchitectGoal(input.specPath, input.specJsonPath, input.botAssignment, input.previousProblems);
+  // Render through the shared goal-file contract so the Architect worker gets
+  // the same complete manifest template (schemaVersion/status/files[].mime/…)
+  // as ordinary v3 goal nodes — a hand-rolled goal here omitted the required
+  // `mime` field and produced manifests rejected by manifest.ts. The human-ask
+  // section is omitted: this host has no answer injection (see
+  // renderArchitectGoal).
+  const goal = renderArchitectGoal(architectGoal);
   const inputs = {
     inputs: [
       { from: 'grill', name: 'spec.json', path: input.specJsonPath, kind: 'json' },

@@ -5,10 +5,11 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { outputDeliveryJournal } from './output-delivery-journal.js';
 import { resolvePostBody } from '../im/lark/message-parser.js';
+import { personalCardFingerprint, storedCardFingerprint } from './personal-substitute-card-echo.js';
 
 type OwnerOutboundEntry = {
   chatIds: string[];
-  msgType: 'text' | 'post';
+  msgType: 'text' | 'post' | 'interactive';
   contentKey: string;
   owner?: { openId?: string; unionId?: string };
   /** Explicit frozen identity aliases for a trusted signature bot. */
@@ -40,6 +41,21 @@ type PendingOwnerMessageBatch = {
   keys: string[];
 };
 const pendingOwnerMessages = new Map<string, PendingOwnerMessageBatch>();
+// A content-free WS placeholder can arrive while the same process is still
+// waiting for its bounded HTTP request. Wait only for matching active sends.
+const activeCardPosts = new Map<string, Promise<void>>();
+const activeCardKey = (appId: string, requestId: string) => JSON.stringify([filePath(), appId, requestId]);
+
+export function beginPersonalCardPost(appId: string, requestId: string): () => void {
+  const key = activeCardKey(appId, requestId);
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  activeCardPosts.set(key, pending);
+  return () => {
+    if (activeCardPosts.get(key) === pending) activeCardPosts.delete(key);
+    finish();
+  };
+}
 const MAX_PENDING_OWNER_MESSAGES = 4_096;
 const MAX_OWNER_OUTBOX_ENTRIES = 32;
 // Match the provider echo by its original event time, not by how long a stale
@@ -138,28 +154,46 @@ function normalize(raw: unknown): Store {
     for (const [appId, requests] of Object.entries(record.ownerOutbox as Record<string, unknown>)) {
       if (!appId || !requests || typeof requests !== 'object' || Array.isArray(requests)) invalid();
       for (const [clientRequestId, value] of Object.entries(requests as Record<string, unknown>)) {
-        if (!clientRequestId || !value || typeof value !== 'object' || Array.isArray(value)) invalid();
+        // Echo evidence is best-effort and TTL-bounded: one unusable entry
+        // (empty key/chat ids, wrong shape) must not make pause/spoke state
+        // unreadable for the whole process. Drop just that entry on read.
+        if (!clientRequestId || !value || typeof value !== 'object' || Array.isArray(value)) continue;
         const entry = value as Record<string, unknown>;
         if (!Array.isArray(entry.chatIds) || entry.chatIds.length === 0
           || entry.chatIds.some(chatId => typeof chatId !== 'string' || !chatId.trim())
-          || (entry.msgType !== 'text' && entry.msgType !== 'post')
+          || (entry.msgType !== 'text' && entry.msgType !== 'post' && entry.msgType !== 'interactive')
           || typeof entry.contentKey !== 'string'
-          || typeof entry.createdAt !== 'number' || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0) invalid();
+          || typeof entry.createdAt !== 'number' || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0) {
+          continue;
+        }
         const chatIds = [...new Set<string>((entry.chatIds as string[]).map(chatId => chatId.trim()))];
         let owner: OwnerOutboundEntry['owner'];
         if (entry.owner !== undefined) {
-          if (!entry.owner || typeof entry.owner !== 'object' || Array.isArray(entry.owner)) invalid();
+          if (!entry.owner || typeof entry.owner !== 'object' || Array.isArray(entry.owner)) continue;
           const source = entry.owner as Record<string, unknown>;
           if ((source.openId !== undefined && typeof source.openId !== 'string')
-            || (source.unionId !== undefined && typeof source.unionId !== 'string')) invalid();
+            || (source.unionId !== undefined && typeof source.unionId !== 'string')) continue;
           owner = {
             ...(typeof source.openId === 'string' ? { openId: source.openId } : {}),
             ...(typeof source.unionId === 'string' ? { unionId: source.unionId } : {}),
           };
         }
-        const mentionAliases = normalizeMentionAliases(entry.mentionAliases);
+        if (entry.msgType === 'interactive') {
+          try { if (!storedCardFingerprint(JSON.parse(entry.contentKey as string))) continue; }
+          catch { continue; }
+        }
+        let mentionAliases: Record<string, string[]> | undefined;
+        try {
+          mentionAliases = normalizeMentionAliases(entry.mentionAliases);
+        } catch {
+          // A malformed alias map can never be used for identity matching.
+          // Drop the whole entry rather than stripping aliases and keeping an
+          // entry whose mention identity is unverifiable; the throw must not
+          // abort normalization of the remaining paused/outbox state.
+          continue;
+        }
         (ownerOutbox[appId] ??= {})[clientRequestId] = {
-          chatIds, msgType: entry.msgType as 'text' | 'post', contentKey: entry.contentKey as string,
+          chatIds, msgType: entry.msgType as OwnerOutboundEntry['msgType'], contentKey: entry.contentKey as string,
           ...(owner ? { owner } : {}), ...(mentionAliases ? { mentionAliases } : {}),
           createdAt: entry.createdAt as number,
         };
@@ -188,18 +222,18 @@ function readStore(): Store {
   }
 }
 
-function writeStore(path: string, store: Store): void {
-  atomicWriteFileSync(path, JSON.stringify(store, null, 2) + '\n', { mode: 0o600 });
+function writeStore(path: string, store: Store, durable: boolean): void {
+  atomicWriteFileSync(path, JSON.stringify(store, null, 2) + '\n', { mode: 0o600, durable });
   lastValid.set(path, structuredClone(store));
 }
 
-function mutate<T>(fn: (store: Store) => T): T {
+function mutate<T>(fn: (store: Store) => T, durable = false): T {
   const path = filePath();
   mkdirSync(dirname(path), { recursive: true });
   return withFileLockSync(path, () => {
     const store = readStore();
     const result = fn(store);
-    writeStore(path, store);
+    writeStore(path, store, durable);
     return result;
   });
 }
@@ -551,19 +585,42 @@ function ownerOutboundStoredContentMatches(
   catch { return false; }
 }
 
+export function personalCardEvidence(content: string, ownerOpenId?: string, chatIds?: readonly string[]): string | undefined {
+  if (!ownerOpenId || !chatIds?.some(Boolean)) return;
+  try {
+    const card = personalCardFingerprint(content);
+    if (storedCardFingerprint(card)) return JSON.stringify(card);
+  } catch { /* Malformed card candidates must fall back before the claim. */ }
+  return;
+}
+
 /** Persist the exact provider-bound body before the first POST. This closes the
  * receive-event-beats-receipt window without depending on a later message ID. */
 export function notePersonalSubstituteOwnerOutbound(
   larkAppId: string,
   clientRequestId: string,
-  msgType: 'text' | 'post',
+  msgType: OwnerOutboundEntry['msgType'],
   content: string,
   chatIds: readonly string[],
   owner?: { openId?: string; unionId?: string },
   now = Date.now(),
   mentionAliases?: Record<string, readonly string[]>,
 ): void {
-  const contentKey = ownerOutboundContentKey(msgType, content);
+  // An entry with an empty key or no routable chat can never be matched later,
+  // and normalize() rejects such records — writing one would poison the whole
+  // store on the next cold read. Drop the evidence instead.
+  if (!larkAppId || !clientRequestId || !clientRequestId.trim()) return;
+  const normalizedChatIds = [...new Set(
+    (chatIds ?? [])
+      .filter((chatId): chatId is string => typeof chatId === 'string' && chatId.trim().length > 0)
+      .map(chatId => chatId.trim()),
+  )];
+  if (normalizedChatIds.length === 0) return;
+  const card = msgType === 'interactive' ? personalCardEvidence(content, owner?.openId, normalizedChatIds) : undefined;
+  if (msgType === 'interactive' && !card) {
+    throw new Error('invalid_card_evidence');
+  }
+  const contentKey = card ?? ownerOutboundContentKey(msgType, content);
   const normalizedAliases = normalizeMentionAliases(mentionAliases);
   mutate(store => {
     const outbox = store.ownerOutbox[larkAppId] ?? {};
@@ -571,28 +628,62 @@ export function notePersonalSubstituteOwnerOutbound(
     // order without adding another persisted sequence counter.
     delete outbox[clientRequestId];
     outbox[clientRequestId] = {
-      chatIds: [...new Set(chatIds.filter(Boolean))], msgType, contentKey,
+      chatIds: normalizedChatIds, msgType, contentKey,
       ...(owner ? { owner } : {}), ...(normalizedAliases ? { mentionAliases: normalizedAliases } : {}),
       createdAt: now,
     };
+    // Small fixed-size card digests must survive bursts of unrelated posts.
+    let cards = 0, others = 0;
     const newestFirst = Object.entries(outbox).reverse()
       .sort((a, b) => b[1].createdAt - a[1].createdAt)
-      .slice(0, MAX_OWNER_OUTBOX_ENTRIES);
+      .filter(([, entry]) => entry.msgType === 'interactive'
+        ? ++cards <= MAX_OWNER_MESSAGES_PER_BOT : ++others <= MAX_OWNER_OUTBOX_ENTRIES);
     store.ownerOutbox[larkAppId] = Object.fromEntries(newestFirst.reverse());
-  });
+    if (card && !store.ownerOutbox[larkAppId][clientRequestId]) throw new Error('card_evidence_evicted');
+  }, !!card);
+}
+
+type EchoMessage = {
+  message_type?: string; msg_type?: string; chat_id: string; content: string; create_time?: string;
+  mentions?: readonly OwnerOutboundMention[];
+};
+type EchoSender = { sender_type?: string; sender_id?: { open_id?: string; union_id?: string } };
+
+/** A placeholder is a reason to check the provider's exact message detail,
+ * never evidence to silence an event. Recheck the receipt after any await. */
+export function personalCardEchoStatus(
+  larkAppId: string, message: EchoMessage, sender: EchoSender,
+): 'match' | { pending: Promise<void>[] } | undefined {
+  const type = message.message_type ?? message.msg_type;
+  const owner = sender?.sender_id?.open_id;
+  if ((type !== 'interactive' && type !== 'nonsupport') || sender?.sender_type !== 'user' || !owner) return;
+  const eventAt = Number(message.create_time);
+  if (!Number.isSafeInteger(eventAt) || eventAt < 0) return;
+  const candidates = Object.entries(readStore().ownerOutbox[larkAppId] ?? {}).filter(([, entry]) =>
+    entry.msgType === 'interactive' && entry.owner?.openId === owner && entry.chatIds.includes(message.chat_id)
+    && eventAt - entry.createdAt >= -OWNER_OUTBOX_CLOCK_SKEW_MS
+    && eventAt - entry.createdAt <= OWNER_OUTBOX_EVENT_WINDOW_MS);
+  if (!candidates.length) return;
+  try {
+    const actual = personalCardFingerprint(message.content);
+    if (actual && candidates.some(([, entry]) => {
+      const expected = JSON.parse(entry.contentKey) as NonNullable<ReturnType<typeof personalCardFingerprint>>;
+      return actual.layout ? actual.layout === expected.layout : actual.texts.some(text => expected.texts.includes(text));
+    })) return 'match';
+    if (actual?.layout) return;
+  } catch { /* An opaque WS envelope may still have a readable user_dsl. */ }
+  return { pending: candidates.flatMap(([id]) => activeCardPosts.get(activeCardKey(larkAppId, id)) ?? []) };
 }
 
 /** Match an inbound echo against a frozen pre-POST body and aliases, before any
  * live personal config/owner lookup. Unknown content never becomes a silent echo. */
 export function isPersonalSubstituteOwnerOutboundEcho(
   larkAppId: string,
-  message: {
-    message_type?: string; msg_type?: string; chat_id: string; content: string; create_time?: string;
-    mentions?: readonly OwnerOutboundMention[];
-  },
-  sender: { sender_type?: string; sender_id?: { open_id?: string; union_id?: string } },
+  message: EchoMessage,
+  sender: EchoSender,
 ): boolean {
   const msgType = message.message_type ?? message.msg_type;
+  if (msgType === 'interactive' || msgType === 'nonsupport') return personalCardEchoStatus(larkAppId, message, sender) === 'match';
   if ((msgType !== 'post' && msgType !== 'text') || sender?.sender_type !== 'user') return false;
   const eventAt = Number(message.create_time);
   if (!Number.isSafeInteger(eventAt) || eventAt < 0) return false;
@@ -601,7 +692,7 @@ export function isPersonalSubstituteOwnerOutboundEcho(
     const openId = sender.sender_id?.open_id;
     const unionId = sender.sender_id?.union_id;
     return Object.values(readStore().ownerOutbox[larkAppId] ?? {}).some(entry =>
-      eventAt - entry.createdAt >= -OWNER_OUTBOX_CLOCK_SKEW_MS
+      entry.msgType === msgType && eventAt - entry.createdAt >= -OWNER_OUTBOX_CLOCK_SKEW_MS
       && eventAt - entry.createdAt <= OWNER_OUTBOX_EVENT_WINDOW_MS
       && entry.chatIds.includes(message.chat_id)
       && ownerOutboundStoredContentMatches(entry.contentKey, inbound, entry.mentionAliases)

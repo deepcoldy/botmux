@@ -115,6 +115,29 @@ describe('group-context card projection', () => {
     expect(projectGroupContextCard(simplified(raw))).toEqual({ kind: 'unresolved' });
   });
 
+  it('strips structured plan activity runtime nodes when sharing a final while working', () => {
+    const final = JSON.parse(buildCanonicalFinalReplyCard({ markdown: 'FINAL_PUBLIC' }));
+    const raw = buildTurnReplyCard(record({ finalCard: JSON.stringify(final) }), presentation);
+    const card = JSON.parse(raw);
+    for (const elementId of ['botmux_turn_plan_activity', 'botmux_stream_plan_activity']) {
+      card.body.elements.unshift({
+        tag: 'column_set', element_id: elementId, flex_mode: 'none',
+        columns: [{ tag: 'column', width: 'weighted', elements: [
+          { tag: 'markdown', content: "▶ 当前" },
+          { tag: 'div', text: { tag: 'plain_text', content: '运行测试' } },
+        ] }],
+      });
+    }
+    const projected = conversation(JSON.stringify(card));
+    expect(projected.text).toContain('FINAL_PUBLIC');
+    expect(projected.text).not.toContain('运行测试');
+    // The runtime node must also be absent from the projected card body itself,
+    // not only from the text extracted by the downstream parser.
+    expect(projected.content).not.toContain('botmux_turn_plan_activity');
+    expect(projected.content).not.toContain('botmux_stream_plan_activity');
+    expect(projected.content).not.toContain('运行测试');
+  });
+
   it('removes runtime images and any premerged text before generic text/resource extraction', () => {
     const raw = JSON.parse(buildTurnReplyCard(record({ finalCard: buildCanonicalFinalReplyCard({ markdown: 'FINAL_PUBLIC' }) }), presentation));
     const process = raw.body.elements.find((element: any) => element.element_id === 'botmux_turn_process');

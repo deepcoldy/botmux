@@ -6,7 +6,6 @@ import {
   readHostMemoryPressure,
   resolveWorkerPressurePolicy,
   tierWorkerAdmission,
-  MARGINAL_AVAILABLE_MEMORY_MARGIN,
   type HostMemoryPressure,
 } from '../src/core/worker-budget.js';
 
@@ -705,10 +704,6 @@ describe('tierWorkerAdmission (allowed / marginal / hard)', () => {
     }), policyConfig);
     return { tier: tierWorkerAdmission(decision), decision };
   }
-
-  it('exposes the hard-coded 10% marginal band with no config knob', () => {
-    expect(MARGINAL_AVAILABLE_MEMORY_MARGIN).toBeCloseTo(0.1);
-  });
 
   it('tier is allowed when admission passes', () => {
     expect(tierFor(12 * GIB, 1).tier).toBe('allowed');

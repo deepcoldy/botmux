@@ -151,6 +151,24 @@ describe('handleDashboardOverview (command path)', () => {
     expect(dm.calls[0].content).not.toContain('applink');
   });
 
+  it('Route B 200 without schedules → explicit overview error, NO DM', async () => {
+    const deps = makeDeps();
+    const dm = captureDM();
+    const body = { ...defaultSnapshotBody() } as Record<string, unknown>;
+    delete body.schedules;
+    const createClient = vi.fn(() => ({
+      request: async () => ({ status: 200, body, raw: '' }),
+    } as any));
+
+    await handleDashboardOverview(
+      makeMessage(), '', 'om_root', 'oc_test', deps, LARK_APP_ID, OWNER,
+      { createClient, sendUserMessage: dm.sendUserMessage, locale: 'zh' },
+    );
+
+    expect(dm.calls).toHaveLength(0);
+    expect((deps.sessionReply as any).mock.calls[0][1]).toContain('invalid_schedules');
+  });
+
   it('Route B throws → topic overview_failed, NO DM', async () => {
     const deps = makeDeps();
     const dm = captureDM();

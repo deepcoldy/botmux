@@ -5,6 +5,7 @@ import { decideQueuedReadyTransition } from '../src/core/queued-ready-transition
 import { ActiveTurnAuthority } from '../src/core/active-turn-authority.js';
 import { BackgroundTurnAuthorityHold } from '../src/core/background-turn-authority.js';
 import { BackgroundTaskTracker } from '../src/services/claude-transcript.js';
+import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import {
   isQueuedScheduleRun,
   mergeQueuedCliInput,
@@ -17,6 +18,7 @@ import {
   visibleTurnInputAllowsTypeAhead,
 } from '../src/utils/pending-input-queue.js';
 import { shouldWriteNow } from '../src/utils/input-gate.js';
+import { bridgeTurnOutcome, createUsageLimitTracker } from '../src/utils/usage-limit-tracker.js';
 import { shouldAllowTypeAheadOnReattach } from '../src/services/queued-activation-reconcile.js';
 import { programStatusBlockHoldsTypeAhead } from '../src/core/program-status-gate.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -26,6 +28,9 @@ import { WorkerSessionEventScope } from '../src/services/session-event-scope.js'
 import { CodexRunnerFreshnessInputQueue } from '../src/services/codex-runner-freshness.js';
 import { normalizeMojoLivePatch } from '../src/adapters/backend/mojo-types.js';
 import { loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
+import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
+import { DirectSubmitBindingTracker } from '../src/services/direct-submit-binding.js';
 
 function harness(cliId = 'codex') {
   const caller = { requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const };
@@ -1830,6 +1835,281 @@ describe('scheduled admission at the real worker drain', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  const failedTurnId = 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc';
+  const failedAt = Date.parse('2026-05-01T12:09:00Z');
+  const nextNoon = Date.parse('2026-05-02T12:00:00Z');
+  it.each([
+    { name: 'admits the next daily Codex run', cliId: 'codex', previous: failedTurnId, enqueuedAt: nextNoon, admit: true },
+    { name: 'holds the pre-failure backlog', cliId: 'codex', previous: failedTurnId, enqueuedAt: failedAt - 1, admit: false },
+    { name: 'does not replay the failed turn', cliId: 'codex', previous: turnId, enqueuedAt: nextNoon, admit: false },
+    { name: 'preserves the Claude quota hold', cliId: 'claude-code', previous: failedTurnId, enqueuedAt: nextNoon, admit: false },
+  ])('after quota exhaustion, $name', async ({ cliId, previous, enqueuedAt, admit }) => {
+    vi.useFakeTimers({ now: nextNoon });
+    try {
+      const h = ready();
+      h.lastInitConfig.cliId = cliId;
+      h.currentBotmuxTurnId = previous;
+      h.lastTurnFailureSurfacedAtMs = failedAt;
+      const tick = { ...scheduled(), enqueuedAt };
+      h.pendingMessages = [tick];
+      const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+      tracker.beginTurn('');
+      // The previous turn's retry hint is still in the future when the next tick arrives.
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 60_000,
+        retryLabel: '12:01 PM', retryReady: false });
+      tracker.noteTurnCompleted('failed');
+      h.usageLimitTracker = tracker;
+      h.lastTurnFailureSurfacedTurnId = previous;
+      h.lastTurnFailureSurfacedTurnSeq = tracker.currentTurn();
+      h.requestScheduledInputAdmission = vi.fn(async () => 'allow');
+
+      await h.flushPending();
+      expect(h.requestScheduledInputAdmission).toHaveBeenCalledTimes(admit ? 1 : 0);
+      expect(h.freshnessInputQueue.takeNormal).toHaveBeenCalledTimes(admit ? 1 : 0);
+      expect(h.pendingMessages).toEqual(admit ? [] : [tick]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a fresh Codex tick admissible after a limited current turn answers and completes', async () => {
+    vi.useFakeTimers({ now: nextNoon });
+    try {
+      const { scope, submitFailureChains } = workerSubmitHarness();
+      const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+      tracker.beginTurn('');
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 60_000,
+        retryLabel: '12:01 PM', retryReady: false });
+      tracker.noteTurnCompleted('failed');
+      const item = { ...scheduled(), enqueuedAt: nextNoon };
+      scope.pendingMessages.splice(0, scope.pendingMessages.length, item);
+      Object.assign(scope, {
+        lastInitConfig: { cliId: 'codex' }, usageLimitTracker: tracker,
+        currentBotmuxTurnId: failedTurnId, lastTurnFailureSurfacedAtMs: failedAt,
+        lastTurnFailureSurfacedTurnId: failedTurnId, lastTurnFailureSurfacedTurnSeq: tracker.currentTurn(),
+        currentCodexObservedPid: () => {}, directSubmitBindingTracker: new DirectSubmitBindingTracker(),
+        sessionId: 'sid', kimiActivityObserver: undefined, thinkingTurn: undefined,
+        traexQuotaPending: undefined, traexModelAccessSwitchNotice: undefined,
+        submitFailureChains, cancelSubmitFailureChainForTerminal: vi.fn(),
+        emittedTurnTerminals: new TurnTerminalDeduper(), traexAutoModelController: undefined,
+        turnExecutionClock: { settle: () => undefined, forget: vi.fn() },
+        releaseActiveTurnAuthority: () => true, scheduleConsumedQueuedTurnAdvance: vi.fn(),
+        retireTerminatedQueuedTurn: vi.fn(), terminalReleasesDurableTurn: () => false,
+        remoteRunnerRecoveredTurnInFlight: false, sandboxRelayCapability: null,
+        completeManagedTurnOriginRevocation: vi.fn(),
+        cliAdapter: { reliableTurnTerminal: true, writeInput: vi.fn(async () => ({ submitted: true })) },
+      });
+      const emitTerminal = loadWorkerFunction<any>('emitTurnTerminal', scope);
+      scope.requestScheduledInputAdmission = vi.fn(async () => 'allow');
+
+      // T1 starts limited, then produces an answer and a completed terminal.
+      scope.currentBotmuxTurnId = 'om_t1_human';
+      tracker.beginTurn('');
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 120_000,
+        retryLabel: '12:02 PM', retryReady: false });
+      tracker.noteTurnCompleted('answered');
+      emitTerminal('om_t1_human', 'completed');
+      expect(tracker.classify('', 'idle')).toEqual({ status: 'idle' });
+      expect(tracker.detectedThisTurn(tracker.currentTurn())).toBe(true);
+      expect(tracker.limitActiveThisTurn(tracker.currentTurn())).toBe(false);
+
+      await scope.flushPending();
+
+      // Queue-head and write-edge admission both run; no later beginTurn is needed.
+      expect(scope.requestScheduledInputAdmission).toHaveBeenCalledTimes(2);
+      expect(scope.pendingMessages).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a fresh Codex tick admissible after the same failed turn retires capture identity', async () => {
+    vi.useFakeTimers({ now: nextNoon });
+    try {
+      const { scope } = workerSubmitHarness();
+      const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+      tracker.beginTurn('');
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 60_000,
+        retryLabel: '12:01 PM', retryReady: false });
+      tracker.noteTurnCompleted('failed');
+      const item = { ...scheduled(), enqueuedAt: nextNoon };
+      const humanFailedTurn = 'om_t0_human';
+      scope.pendingMessages.splice(0, scope.pendingMessages.length, item);
+      Object.assign(scope, {
+        lastInitConfig: { cliId: 'codex' }, usageLimitTracker: tracker,
+        currentBotmuxTurnId: humanFailedTurn, lastTurnFailureSurfacedAtMs: failedAt,
+        lastTurnFailureSurfacedTurnId: humanFailedTurn, lastTurnFailureSurfacedTurnSeq: tracker.currentTurn(),
+        currentCodexObservedPid: () => {}, currentBotmuxLinkRefMode: undefined,
+        currentVcMeetingImTurnOrigin: undefined, currentTurnSteerPromoted: false,
+        turnExecutionClock: { forget: vi.fn() }, releaseActiveTurnAuthority: vi.fn(),
+        markTurnRetired: vi.fn((id: string) => scope.retiredTurnIds.add(id)),
+        writeCliPidMarker: vi.fn(), traexNativeContinuation: { noteBotmuxTurnRetired: vi.fn() },
+        captureIdentityAnnounced: false, captureRevision: 0,
+        cliAdapter: { reliableTurnTerminal: true, writeInput: vi.fn(async () => ({ submitted: true })) },
+      });
+      scope.setCaptureIdentity = loadWorkerFunction('setCaptureIdentity', scope);
+      const retire = loadWorkerFunction<any>('retireStructuredTurnAttribution', scope);
+      scope.requestScheduledInputAdmission = vi.fn(async () => 'allow');
+
+      // Real post-terminal retirement clears capture without opening a new turn.
+      retire([{ turnId: humanFailedTurn }]);
+      expect(scope.currentBotmuxTurnId).toBeUndefined();
+      expect(tracker.currentTurn()).toBe(1);
+      expect(tracker.limitActiveThisTurn(1)).toBe(true);
+
+      await scope.flushPending();
+
+      expect(scope.requestScheduledInputAdmission).toHaveBeenCalledTimes(2);
+      expect(scope.pendingMessages).toEqual([]);
+      expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    { terminalStatus: 'completed', mapped: false }, { terminalStatus: 'completed', mapped: true },
+    { terminalStatus: 'failed', mapped: false }, { terminalStatus: 'failed', mapped: true },
+  ] as const)('a late predecessor $terminalStatus answer cannot clear the current limited turn (mapped=$mapped)', async ({ terminalStatus, mapped }) => {
+    const tick = { ...scheduled(), enqueuedAt: nextNoon };
+    const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+    const t0Seq = tracker.beginTurn('');
+    const queue = new CodexBridgeQueue();
+    queue.mark('om_t0', 'older question', failedAt);
+    queue.ingest([
+      { uuid: 'u-t0', kind: 'user', text: 'older question', timestampMs: failedAt + 1 },
+      { uuid: 'a-t0', kind: 'assistant_final', text: '', timestampMs: failedAt + 2,
+        terminalStatus, ...(terminalStatus === 'failed' ? { terminalErrorCode: 'provider_failed' } : {}) },
+    ]);
+    const { scope } = workerSubmitHarness();
+    scope.usageLimitTracker = tracker;
+    if (mapped) {
+      const marked = queue.peek().find(turn => turn.turnId === 'om_t0');
+      loadWorkerFunction<any>('rememberBridgeTurnUsageSeq', scope)(marked);
+    }
+    const t1Seq = tracker.beginTurn('');
+    tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 120_000,
+      retryLabel: '12:02 PM', retryReady: false });
+    scope.pendingMessages.splice(0, scope.pendingMessages.length, tick);
+    Object.assign(scope, {
+      sessionId: 'sid', universalOutputHandoff: false,
+      bridgeGateInputForTurn: (_sid: unknown, _turn: unknown, gate: unknown) => gate,
+      codexBridgeQueue: queue,
+      checkpointCodexAdoptRecovery: vi.fn(), checkpointStructuredBridgeRecovery: vi.fn(),
+      recoverTraexQuotaTurn: () => false, armPostTerminalInputFence: vi.fn(),
+      lastInitConfig: { cliId: 'codex', adoptMode: false },
+      isExistingAppServerSharedBridge: () => false, readSendMarkers: () => [],
+      zeroPromptTerminalSync: () => false, structuredBridgeIs: () => false,
+      structuredFallbackKind: () => 'none', replyDeliveryMode: () => 'explicit', bridgeTurnOutcome,
+      notifyExplicitRepliesObserved: vi.fn(), attributableExplicitReplyMarkersForTurnWindow: () => [],
+      attributableBridgeReplyMarkers: () => [], usageLimitTracker: tracker,
+      releaseInputDeliveryQuarantineForStructuredTerminal: vi.fn(),
+      retireRpcLifecycleFromStructuredTerminal: vi.fn(), emitTurnTerminal: vi.fn(),
+      retireStructuredTurnAttribution: vi.fn(), send: vi.fn(), log: vi.fn(),
+      currentBotmuxTurnId: 'om_t1', lastTurnFailureSurfacedAtMs: failedAt,
+      lastTurnFailureSurfacedTurnId: 'om_t0', lastTurnFailureSurfacedTurnSeq: t0Seq,
+      currentCodexObservedPid: () => {}, codexBridgeFallbackActive: () => false,
+      cliAdapter: { reliableTurnTerminal: true, writeInput: vi.fn(async () => ({ submitted: true })) },
+    });
+    scope.requestScheduledInputAdmission = vi.fn(async () => 'allow');
+
+    loadWorkerFunction('emitReadyCodexTurns', scope)();
+
+    expect(tracker.detectedThisTurn(t1Seq)).toBe(true);
+    expect(tracker.limitActiveThisTurn(t1Seq)).toBe(true);
+    await scope.flushPending();
+    expect(scope.requestScheduledInputAdmission).not.toHaveBeenCalled();
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(scope.pendingMessages).toEqual([tick]);
+  });
+
+  it.each([false, true])('binds a local answer to its captured tracker seq (successor limited=%s)', successorLimited => {
+    const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+    const localSeq = tracker.beginTurn('');
+    tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 60_000,
+      retryLabel: '12:01 PM', retryReady: false });
+    const localTurn = { turnId: 'codex-local-u0', dispatchAttempt: undefined };
+    const scope: Record<string, any> = {
+      usageLimitTracker: tracker, currentBotmuxTurnId: 'om_previous', currentBotmuxDispatchAttempt: undefined,
+    };
+    const remember = loadWorkerFunction<any>('rememberBridgeTurnUsageSeq', scope);
+    const complete = loadWorkerFunction<any>('noteBridgeTurnCompleted', scope);
+    remember(localTurn);
+    if (successorLimited) {
+      tracker.beginTurn('');
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 120_000,
+        retryLabel: '12:02 PM', retryReady: false });
+    }
+
+    complete(localTurn, 'answered');
+
+    expect(tracker.limitActiveThisTurn(successorLimited ? localSeq + 1 : localSeq)).toBe(successorLimited);
+  });
+
+  it('lets an authorized human past a fresh Codex tick before that tick requests admission', async () => {
+    vi.useFakeTimers({ now: nextNoon });
+    try {
+      const h = ready();
+      const tick = { ...scheduled(), enqueuedAt: nextNoon };
+      const human = { turnId: 'om_human', content: 'urgent question', trustedCaller: {
+        requestUserOpenId: 'owner', requestLarkAppId: 'app', senderType: 'user' as const,
+      } };
+      h.pendingMessages = [tick, human];
+      h.currentBotmuxTurnId = failedTurnId;
+      h.lastTurnFailureSurfacedAtMs = failedAt;
+      const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+      tracker.beginTurn('');
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 60_000,
+        retryLabel: '12:01 PM', retryReady: false });
+      tracker.noteTurnCompleted('failed');
+      h.usageLimitTracker = tracker;
+      h.lastTurnFailureSurfacedTurnId = failedTurnId;
+      h.lastTurnFailureSurfacedTurnSeq = tracker.currentTurn();
+      h.requestScheduledInputAdmission = vi.fn(async () => 'allow');
+      const dequeued: string[] = [];
+      h.freshnessInputQueue = { takeNormal: vi.fn(() => {
+        const item = h.pendingMessages.shift();
+        if (item) dequeued.push(item.turnId);
+        return undefined;
+      }) };
+
+      await h.flushPending();
+
+      expect(dequeued).toEqual(['om_human']);
+      expect(h.pendingMessages).toEqual([tick]);
+      expect(h.requestScheduledInputAdmission).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['allow', 'reject'] as const)('rechecks an %s admission after another limited turn opens during the await', async decision => {
+    vi.useFakeTimers({ now: nextNoon });
+    try {
+      const h = ready();
+      const tick = { ...scheduled(), enqueuedAt: nextNoon };
+      h.pendingMessages = [tick];
+      h.currentBotmuxTurnId = failedTurnId;
+      h.lastTurnFailureSurfacedAtMs = failedAt;
+      const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+      tracker.beginTurn('');
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 60_000,
+        retryLabel: '12:01 PM', retryReady: false });
+      tracker.noteTurnCompleted('failed');
+      h.usageLimitTracker = tracker;
+      h.lastTurnFailureSurfacedTurnId = failedTurnId;
+      h.lastTurnFailureSurfacedTurnSeq = tracker.currentTurn();
+      h.requestScheduledInputAdmission = vi.fn(async () => {
+        h.currentBotmuxTurnId = 'om_t1_human';
+        tracker.beginTurn('');
+        tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 120_000,
+          retryLabel: '12:02 PM', retryReady: false });
+        return decision;
+      });
+
+      await h.flushPending();
+
+      expect(h.requestScheduledInputAdmission).toHaveBeenCalledOnce();
+      expect(h.freshnessInputQueue.takeNormal).not.toHaveBeenCalled();
+      expect(h.pendingMessages).toEqual(decision === 'allow' ? [tick] : []);
+      if (decision === 'reject') {
+        expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'turn_input_rejected', turnId }));
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
   it('does not drain an automatic backlog while a confirmed quota limit remains active', async () => {
     const h = ready(); h.usageLimitTracker = { currentTurn: () => 4, detectedThisTurn: () => true };
     h.requestScheduledInputAdmission = vi.fn(async () => 'allow');
@@ -2009,6 +2289,89 @@ describe('adopt scheduled queue recovery', () => {
   const adoptTurn = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
   const automatic = () => ({ turnId: adoptTurn, content: 'automatic',
     scheduledRun: { taskId: 'a1b2c3d4', runId: 'run-1', turnId: adoptTurn, trigger: 'scheduler' as const } });
+
+  it.each(['logical-turn', 'tracker-turn', 'logical-and-tracker-turn'] as const)(
+    'does not reuse T0 failure freshness after %s changes without a terminal', async changed => {
+    const failedAt = Date.parse('2026-05-01T12:09:00Z');
+    const nextNoon = Date.parse('2026-05-02T12:00:00Z');
+    const failedTurn = 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc';
+    const currentHumanTurn = 'om_t1_human';
+    const tick = { ...automatic(), enqueuedAt: nextNoon };
+    const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+    tracker.beginTurn('');
+    tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 60_000,
+      retryLabel: '12:01 PM', retryReady: false });
+    tracker.noteTurnCompleted('failed');
+    const failedTurnSeq = tracker.currentTurn();
+    if (changed !== 'logical-turn') {
+      tracker.beginTurn('');
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 120_000,
+        retryLabel: '12:02 PM', retryReady: false });
+    }
+    const backend = { write: vi.fn() };
+    const scope: Record<string, any> = {
+      backend, cliAdapter: {}, lastInitConfig: { cliId: 'codex', adoptMode: true },
+      currentBotmuxTurnId: currentHumanTurn, lastTurnFailureSurfacedAtMs: failedAt,
+      lastTurnFailureSurfacedTurnId: changed === 'logical-turn' ? failedTurn : currentHumanTurn,
+      lastTurnFailureSurfacedTurnSeq: changed === 'logical-turn' ? tracker.currentTurn() : failedTurnSeq,
+      usageLimitTracker: tracker,
+      rememberTurnLinkRefMode: () => {}, captureAdoptWriteFence: () => ({ backend }),
+      adoptWriteFenceIsCurrent: () => true, send: vi.fn(), renderer: { markNewTurn: vi.fn() },
+      requestScheduledInputAdmission: vi.fn(async () => 'reject'),
+    };
+    const write = loadWorkerFunction<any>('writeAdoptMessage', scope);
+
+    const result = await write(tick.content, tick.turnId, undefined, undefined, undefined, undefined,
+      undefined, undefined, true, tick.scheduledRun, tick);
+
+    expect(result).toBe('stale-before-write');
+    expect(scope.requestScheduledInputAdmission).not.toHaveBeenCalled();
+    expect(backend.write).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 2])('rechecks a fresh tick after adopt admission call %s when another limited turn opens during the await', async failingCall => {
+    const failedAt = Date.parse('2026-05-01T12:09:00Z');
+    const nextNoon = Date.parse('2026-05-02T12:00:00Z');
+    const failedTurn = 'schedule:a1b2c3d4:aaaaaaaa-1234-1234-1234-123456789abc';
+    const tick = { ...automatic(), enqueuedAt: nextNoon };
+    const { scope } = workerSubmitHarness();
+    const tracker = createUsageLimitTracker({ isRateKindSuppressed: () => true });
+    tracker.beginTurn('');
+    tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 60_000,
+      retryLabel: '12:01 PM', retryReady: false });
+    tracker.noteTurnCompleted('failed');
+    Object.assign(scope, {
+      lastInitConfig: { cliId: 'codex', adoptMode: true }, usageLimitTracker: tracker,
+      currentBotmuxTurnId: failedTurn, lastTurnFailureSurfacedAtMs: failedAt,
+      lastTurnFailureSurfacedTurnId: failedTurn, lastTurnFailureSurfacedTurnSeq: tracker.currentTurn(),
+      rememberTurnLinkRefMode: vi.fn(), captureAdoptWriteFence: () => ({ backend: scope.backend }),
+      adoptWriteFenceIsCurrent: () => true, renderer: { markNewTurn: vi.fn() },
+      markTurnRetired: vi.fn(), supersedeBackgroundAuthorityHold: vi.fn(),
+      adoptComposerConflict: () => undefined, codexBridgeFallbackActive: () => false,
+      isStructuredBridgeAdoptInputCli: () => true,
+      cliAdapter: { writeInput: vi.fn(async () => ({ submitted: true })) },
+    });
+    let admissionCalls = 0;
+    scope.requestScheduledInputAdmission = vi.fn(async () => {
+      admissionCalls++;
+      if (admissionCalls !== failingCall) return 'allow';
+      // T1 starts and is limited while T0's fresh tick is awaiting admission.
+      scope.currentBotmuxTurnId = 'om_t1_human';
+      tracker.beginTurn('');
+      tracker.noteStructuredLimit({ limited: true, kind: 'usage', retryAtMs: nextNoon + 120_000,
+        retryLabel: '12:02 PM', retryReady: false });
+      return 'allow';
+    });
+    const write = loadWorkerFunction<any>('writeAdoptMessage', scope);
+
+    const result = await write(tick.content, tick.turnId, undefined, undefined, undefined, undefined,
+      undefined, undefined, true, tick.scheduledRun, tick);
+
+    expect(result).toBe('stale-before-write');
+    expect(scope.requestScheduledInputAdmission).toHaveBeenCalledTimes(failingCall);
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(scope.renderer.markNewTurn).not.toHaveBeenCalled();
+  });
 
   it('lets an authorized human past a quota-held automatic adopt head', async () => {
     const h = harness(); h.activeTurnAuthority.clear();

@@ -759,7 +759,8 @@ describe('dashboard bot payload helpers', () => {
 
   it('defaults owner-DM request forwarding off and preserves explicit on', () => {
     const daemon = { larkAppId: 'app_a', botName: 'BotA', cliId: 'codex' };
-    expect(botDefaultsPayload(daemon, {})).toMatchObject({ grantRequestToOwnerDm: false });
+    expect(botDefaultsPayload(daemon, {})).toMatchObject({ grantRequestToOwnerDm: false, p2pDeniedReply: null });
+    expect(botDefaultsPayload(daemon, { p2pDeniedReply: '去群里找我' })).toMatchObject({ p2pDeniedReply: '去群里找我' });
     expect(botDefaultsPayload(daemon, { grantRequestToOwnerDm: true })).toMatchObject({
       grantRequestToOwnerDm: true,
     });

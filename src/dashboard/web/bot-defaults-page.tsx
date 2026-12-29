@@ -1,3 +1,4 @@
+import { P2P_DENIED_REPLY_MAX_CHARS } from '../../services/p2p-denied-reply.js';
 import { useOncallWrite } from './oncall-request.js';
 import { TraceViewer, TraceSettings, recordingConfigured, traceSettingsRemountKey } from './oncall-traces.js';
 import { OncallWorkbench, OncallSheet, type OncallReviewPanel, type OncallWorkbenchPage } from './oncall-workbench.js';
@@ -40,8 +41,10 @@ import {
 import {
   SUPERAGENT_GLOBAL_SCOPES,
   SUPERAGENT_LIMITS,
+  SUPERAGENT_ROUTER_PROMPT_MODES,
   SUPERAGENT_ROUTER_SESSION_MODES,
   type SuperAgentGlobalScope,
+  type SuperAgentRouterPromptMode,
   type SuperAgentRouterSessionMode,
 } from '../../core/superagent/model.js';
 import { DEFAULT_OWNER_REMINDER_QUIET_HOURS, normalizeOwnerReminderQuietHours } from '../../core/session-owner-reminder-quiet-hours.js';
@@ -50,6 +53,7 @@ import { normalizePassthroughCommand, parseCustomPassthroughInput } from '../../
 import type { OncallGroupBusinessTarget } from '../../services/oncall-group-client.js';
 import type { OncallCustomFormMode, OncallFormDisplay, OncallForwardMode, OncallGroupPolicy, OncallRouteOverrides } from '../../services/oncall-group-policy.js';
 import { FeishuMentionAgentRow } from './entry-agent-field.js';
+import { GroupChatPolicyBotSection } from './group-chat-policy-bot-section.js';
 import { EntryAgentStats } from './entry-agent-stats.js';
 import { SessionGroupNamingRow } from './session-group-naming-row.js';
 import { SubstituteRoutesPanel } from './substitute-routes-panel.js';
@@ -2650,6 +2654,9 @@ export function BotDefaultsCard(props: {
               <section className="bd-tile" id={botDefaultsSectionDomId('approval-compat')}><AutoAvoidApprovalSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('grant')}><GrantSection bot={bot} patchBot={patchBot} /><GlobalGrantsEditor larkAppId={bot.larkAppId} tr={tr} /></section>
+            {providerOf(bot) === 'lark' && !bot.apiOnly ? (
+              <section className="bd-tile" id={botDefaultsSectionDomId('group-chat-policy')}><GroupChatPolicyBotSection bot={bot} patchBot={patchBot} /></section>
+            ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('blocked-users')}><BlockedUsersEditor larkAppId={bot.larkAppId} tr={tr}
               onConfiguredChange={blockedUsersConfigured => patchBot(providerBotKey(bot), { blockedUsersConfigured })} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('slash-commands')}><SlashCommandPermissionsSection {...sectionProps.slashCommands} bot={bot} patchBot={patchBot} /></section>
@@ -13366,6 +13373,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
   const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
   const savedRouterPrompt = current?.routerPrompt ?? '';
+  const savedRouterPromptMode: SuperAgentRouterPromptMode = current?.routerPromptMode ?? 'append';
 
   const [routerSessionMode, setRouterSessionMode] = useState<SuperAgentRouterSessionMode>(savedRouterMode);
   const [routerHomeChatId, setRouterHomeChatId] = useState(savedRouterHomeChat);
@@ -13380,6 +13388,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
   const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
   const [routerPrompt, setRouterPrompt] = useState(savedRouterPrompt);
+  const [routerPromptMode, setRouterPromptMode] = useState<SuperAgentRouterPromptMode>(savedRouterPromptMode);
   const [chats, setChats] = useState<GroupChat[] | null>(null);
   const chatsGateRef = useRef(createOncePerKeyGate());
   const [busy, setBusy] = useState(false);
@@ -13405,11 +13414,12 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setMaxHandbacks(savedMaxHandbacks);
     setStickyWindowMs(savedStickyMs);
     setRouterPrompt(savedRouterPrompt);
+    setRouterPromptMode(savedRouterPromptMode);
     setFormStatus(null);
   }, [
     appId, savedRouterMode, savedRouterHomeChat, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
     savedGlobalChatsKey, savedExcludedChatsKey, savedFinalOnlyOriginChatsKey, savedInlineTickets, savedMaxHandbacks,
-    savedStickyMs, savedRouterPrompt,
+    savedStickyMs, savedRouterPrompt, savedRouterPromptMode,
   ]);
 
   useEffect(() => {
@@ -13441,6 +13451,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
       ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
       ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
       ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
+      routerPromptMode,
       maxInlineTickets: Number(maxInlineTickets) || SUPERAGENT_LIMITS.defaultInlineTickets,
       maxHandbacksPerMessage: Number(maxHandbacks) || SUPERAGENT_LIMITS.defaultHandbacksPerMessage,
       stickySingleActiveWindowMs: Math.max(0, Number(stickyWindowMs) || 0),
@@ -13645,6 +13656,25 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
               <FieldTitle>{tr('botDefaults.superAgentStickyMs')}</FieldTitle>
               <input type="number" min={0} max={86400000} disabled={busy} value={stickyWindowMs} onChange={e => setStickyWindowMs(e.currentTarget.value)} />
             </label>
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentRouterPromptModeHelp')}>{tr('botDefaults.superAgentRouterPromptMode')}</FieldTitle>
+            <div className="bd-tr-tier-group" role="radiogroup" aria-label={tr('botDefaults.superAgentRouterPromptMode')}>
+              {SUPERAGENT_ROUTER_PROMPT_MODES.map(modeOpt => (
+                <button
+                  key={modeOpt}
+                  type="button"
+                  role="radio"
+                  aria-checked={routerPromptMode === modeOpt}
+                  className={`bd-tr-tier-btn${routerPromptMode === modeOpt ? ' is-active' : ''}`}
+                  disabled={busy}
+                  onClick={() => setRouterPromptMode(modeOpt)}
+                >
+                  {modeOpt === 'append' ? tr('botDefaults.superAgentRouterPromptModeAppend') : tr('botDefaults.superAgentRouterPromptModeReplace')}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="bd-field">
@@ -17088,6 +17118,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   const tr = useT();
   const [autoCard, setAutoCard] = useState(props.bot.autoGrantRequestCards !== false);
   const [ownerDm, setOwnerDm] = useState(props.bot.grantRequestToOwnerDm === true);
+  const [deniedReplyInput, setDeniedReplyInput] = useState(props.bot.p2pDeniedReply ?? '');
   const [restrict, setRestrict] = useState(props.bot.restrictGrantCommands === true);
   const [p2pOpen, setP2pOpen] = useState(props.bot.p2pOpen === true);
   const [talkerSchedules, setTalkerSchedules] = useState(props.bot.scheduleCreateByTalkers === true);
@@ -17113,6 +17144,10 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
   useEffect(() => {
     setOwnerDm(props.bot.grantRequestToOwnerDm === true);
   }, [props.bot.grantRequestToOwnerDm]);
+
+  useEffect(() => {
+    setDeniedReplyInput(props.bot.p2pDeniedReply ?? '');
+  }, [props.bot.p2pDeniedReply]);
 
   useEffect(() => {
     setRestrict(props.bot.restrictGrantCommands === true);
@@ -17160,6 +17195,7 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     patch: {
       autoGrantRequestCards?: boolean;
       grantRequestToOwnerDm?: boolean;
+      p2pDeniedReply?: string | null;
       restrictGrantCommands?: boolean;
       p2pOpen?: boolean;
       allowArbitraryMention?: boolean;
@@ -17203,10 +17239,13 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
         if ('messageQuotaDefaultLimit' in patch) {
           setQuotaInput(nextQuota === null ? '' : String(nextQuota));
         }
+        const nextDeniedReply = typeof body.p2pDeniedReply === 'string' ? body.p2pDeniedReply : null;
+        if ('p2pDeniedReply' in patch) setDeniedReplyInput(nextDeniedReply ?? '');
         if ('grantDelegateBots' in patch) setDelegateBotsInput(nextDelegateBots.join(', '));
         props.patchBot(props.bot.larkAppId, {
           autoGrantRequestCards: body.autoGrantRequestCards !== false,
           grantRequestToOwnerDm: body.grantRequestToOwnerDm === true,
+          p2pDeniedReply: nextDeniedReply,
           restrictGrantCommands: body.restrictGrantCommands === true,
           p2pOpen: body.p2pOpen === true,
           allowArbitraryMention: body.allowArbitraryMention === true,
@@ -17272,6 +17311,17 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
     }
     const previousInput = delegateBots.join(', ');
     void savePatch({ grantDelegateBots: parsed }, 'delegateBots', () => setDelegateBotsInput(previousInput));
+  }
+
+  function saveDeniedReply(): void {
+    const saved = props.bot.p2pDeniedReply ?? '';
+    const next = deniedReplyInput.trim();
+    setStatus(null);
+    if (next === saved) {
+      setDeniedReplyInput(saved);
+      return;
+    }
+    void savePatch({ p2pDeniedReply: next || null }, 'p2pDeniedReply', () => setDeniedReplyInput(saved));
   }
 
   const durationOptions: DropdownFieldOption<string>[] = [
@@ -17431,6 +17481,30 @@ export function GrantSection(props: { bot: BotDefaultsRow; patchBot: PatchBot })
           saveQuota();
         }}
       >
+        <div className="bd-row bd-grant-denied-reply">
+          <label>
+            <FieldTitle help={tr('botDefaults.p2pDeniedReplyHelp')}>{tr('botDefaults.p2pDeniedReply')}</FieldTitle>
+            <input
+              type="text"
+              data-input="p2pDeniedReply"
+              maxLength={P2P_DENIED_REPLY_MAX_CHARS}
+              placeholder={tr('botDefaults.p2pDeniedReplyPlaceholder')}
+              value={deniedReplyInput}
+              disabled={busy !== null}
+              aria-label={tr('botDefaults.p2pDeniedReply')}
+              onChange={event => {
+                setDeniedReplyInput(event.currentTarget.value);
+                setStatus(null);
+              }}
+              onBlur={saveDeniedReply}
+              onKeyDown={event => {
+                if (event.key !== 'Enter') return;
+                event.preventDefault();
+                event.currentTarget.blur();
+              }}
+            />
+          </label>
+        </div>
         <div className="bd-row bd-grant-delegate-bots">
           <label>
             <FieldTitle help={tr('botDefaults.grantDelegateBotsHelp')}>{tr('botDefaults.grantDelegateBots')}</FieldTitle>

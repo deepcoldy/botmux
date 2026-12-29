@@ -1,4 +1,4 @@
-import { readPlatformBinding } from './binding.js';
+import { readPlatformBinding, readPlatformBindingByUrl } from './binding.js';
 import { withHardTimeout } from './credential-grant-client.js';
 import { getJson } from './platform-http.js';
 
@@ -46,9 +46,17 @@ export interface LarkCapabilitiesProbe {
 
 export interface LarkCapabilitiesClientOptions {
   binding?: { platformUrl: string; machineToken: string; machineId?: string } | null;
+  /** Select the same machine binding as the subsequent hosted grant. */
+  platformUrl?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
   http?: { get: typeof getJson };
+}
+
+export function ownerSendReady(probe: LarkCapabilitiesProbe): boolean {
+  return probe.bound === true && probe.endpointDeployed === true && !probe.reason
+    && probe.larkUserScopesStatus === 'known' && !probe.larkUserScopesError
+    && probe.sendAsUserSupported === true && probe.userAuthorizedSendAsUser === true;
 }
 
 function unavailable(
@@ -126,7 +134,8 @@ export async function probeLarkCapabilities(
 ): Promise<LarkCapabilitiesProbe> {
   let stored: LarkCapabilitiesClientOptions['binding'];
   try {
-    stored = options.binding === undefined ? readPlatformBinding() : options.binding;
+    stored = options.binding !== undefined ? options.binding
+      : options.platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(options.platformUrl);
   } catch {
     return unavailable({ bound: true, endpointDeployed: false }, 'binding_unavailable');
   }
@@ -192,6 +201,9 @@ export async function probeLarkCapabilities(
       larkUserScopesStatus: 'unknown',
       ...(safeScopeError(rec.larkUserScopesError) ? { larkUserScopesError: safeScopeError(rec.larkUserScopesError) } : {}),
     };
+  }
+  if (personScoped && rec.userAuthorizedSendAsUser === true && rec.larkUserScopesError) {
+    return unavailable({ bound: true, endpointDeployed: true }, 'invalid_response', response.status);
   }
   const credentialsUrl = platformCredentialsUrl(stored.platformUrl, rec.platformCredentialsUrl, rec.sendAsUserSupported);
   return {
