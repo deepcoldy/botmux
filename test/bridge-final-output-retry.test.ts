@@ -567,6 +567,39 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner_file'));
   });
 
+  it.each(['minimax', 'atomcode', 'qodercli'])('keeps an oversized native private-Bot final as user-token text without reply.md (%s)', async cliId => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'chat';
+    ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.cliId = cliId;
+    ds.session.replyTargets = {
+      'turn-1': {
+        rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true, updatedAt: new Date().toISOString(),
+        substituteOwnerPolicy: { personal: true, transport: 'private-bot', personalOwner: { openId: 'ou_owner' } },
+      },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId, substituteMode: { replyAsOwner: true } },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_native_long' });
+    const sessionReply = vi.fn(async () => 'om_bot_should_not_exist');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const content = 'x'.repeat(30_001);
+    deliver(ds, { ...finalOutputMsg(), content }, 'tag', 0, complete);
+    await vi.runAllTimersAsync();
+
+    const input = substituteOwnerMocks.send.mock.calls[0]?.[0];
+    expect(input.text).toBe(content);
+    expect(input.attachments).toBeUndefined();
+    expect(sessionReply).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_native_long'), { timeout: 10_000 });
+  });
+
   it('hides personal work cards even at cold start and keeps ordinary topic cards', async () => {
     const { freezeSubstituteSessionPolicy } = await import('../src/core/substitute-mode-policy.js');
     const { streamingStatusCardSuppressed } = await import('../src/core/worker-pool.js');
