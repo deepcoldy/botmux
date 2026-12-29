@@ -25,6 +25,7 @@ import {
   forkWorker,
   sendWorkerInput,
   requestSessionRestart,
+  withStartupSandboxGuidance,
   __testOnly_resetRestartCoordinator,
   resumeExecutionCapacityQueue,
 } from '../src/core/worker-pool.js';
@@ -384,5 +385,110 @@ describe('CLI startup circuit bwrap namespace and frozen-sandbox guidance', () =
     expect(replies[1]).toContain(sandboxNamespaceNotice('user', 'zh'));
     expect(replies[1]).toContain('白名单隔离');
     expect(replies[1]).not.toContain('PRIVATE_ENV_TOKEN_DO_NOT_LEAK');
+  });
+
+  it('does not give ineffective /close advice when BOTMUX_SANDBOX is invalid, for every frozen mode', () => {
+    for (const frozen of ['oncall', 'scratch'] as const) {
+      const guidance = startupSandboxGuidance({
+        frozenSandbox: frozen,
+        botCfg: { sandbox: 'off' },
+        envSandbox: 'bogus',
+        sandboxNamespace: 'user',
+        locale: 'zh',
+      });
+      expect(guidance).toContain('BOTMUX_SANDBOX');
+      expect(guidance).toContain('bogus');
+      expect(guidance).toContain(sandboxNamespaceNotice('user', 'zh'));
+      // The frozen/close remedy cannot fix a daemon-wide invalid force value.
+      expect(guidance).not.toContain('/close');
+      expect(guidance).not.toContain('已固定文件沙盒');
+    }
+
+    // A remote backend never resolves the local sandbox env force.
+    const remote = startupSandboxGuidance({
+      frozenSandbox: 'oncall',
+      botCfg: { sandbox: 'oncall' },
+      envSandbox: 'bogus',
+      localSandboxEligible: false,
+      locale: 'zh',
+    });
+    expect(remote).toBeUndefined();
+  });
+
+  it('surfaces legacy readIsolation as the active generation mode with its own remedy', () => {
+    const guidance = startupSandboxGuidance({
+      frozenSandbox: 'off',
+      effectiveSandboxMode: 'oncall',
+      generationReadIsolation: true,
+      botCfg: { readIsolation: true },
+      locale: 'zh',
+    });
+    expect(guidance).toContain('readIsolation');
+    expect(guidance).toContain('白名单隔离');
+    expect(guidance).toContain('/close');
+
+    // Without an explicit effective mode the legacy flag still implies oncall.
+    const fallback = startupSandboxGuidance({
+      frozenSandbox: 'off',
+      generationReadIsolation: true,
+      botCfg: { readIsolation: true },
+      locale: 'en',
+    });
+    expect(fallback).toContain('readIsolation');
+    expect(fallback).toContain('Allowlist isolation');
+  });
+
+  it('computes mojo local-sandbox eligibility from the failed init snapshot, not live config', () => {
+    const ds = {
+      larkAppId: APP_SBX,
+      session: { sandbox: 'oncall', backendType: 'mojo' },
+      initConfig: {
+        backendType: 'mojo',
+        sandbox: 'oncall',
+        readIsolation: false,
+        // Unprovable launcher env keeps the generation locally sandboxed even
+        // after the live bot config drops mojo.env.PATH.
+        backendConfig: { cloud: true, env: { PATH: '/tmp/launch-only' } },
+      },
+    } as unknown as DaemonSession;
+    registerBot(makeBotConfig({ sandbox: 'off', mojo: { cloud: true } } as Partial<BotConfig>));
+
+    const stillLocal = withStartupSandboxGuidance(ds, makeBotConfig({ sandbox: 'off' }), 'start failed', 'zh');
+    expect(stillLocal).toContain('白名单隔离');
+    expect(stillLocal).toContain('/close');
+
+    // Reverse drift: the init generation was provably remote (no unprovable env),
+    // while the live config later adds an env key that would look local.
+    const remoteDs = {
+      larkAppId: APP_SBX,
+      session: { sandbox: 'oncall', backendType: 'mojo' },
+      initConfig: {
+        backendType: 'mojo',
+        sandbox: 'oncall',
+        readIsolation: false,
+        backendConfig: { cloud: true },
+      },
+    } as unknown as DaemonSession;
+    registerBot(makeBotConfig({ sandbox: 'oncall', mojo: { cloud: true, env: { PATH: '/live-only' } } } as Partial<BotConfig>));
+
+    const remote = withStartupSandboxGuidance(remoteDs, makeBotConfig({ sandbox: 'oncall' }), 'start failed', 'zh');
+    expect(remote).toBe('start failed');
+  });
+
+  it('resolves legacy readIsolation from the init snapshot even when session.sandbox is off', () => {
+    const ds = {
+      larkAppId: APP_SBX,
+      session: { sandbox: 'off' },
+      initConfig: {
+        backendType: 'tmux',
+        sandbox: undefined,
+        readIsolation: true,
+      },
+    } as unknown as DaemonSession;
+    registerBot(makeBotConfig({ readIsolation: true }));
+
+    const guidance = withStartupSandboxGuidance(ds, makeBotConfig({ readIsolation: true }), 'start failed', 'zh');
+    expect(guidance).toContain('readIsolation');
+    expect(guidance).toContain('白名单隔离');
   });
 });

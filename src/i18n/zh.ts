@@ -2472,6 +2472,8 @@ export const messages: Record<string, string> = {
   'worker.sandbox_frozen_hint': '💡 本会话已固定文件沙盒（{sessionMode}）；若在 Dashboard 调整沙盒配置，需新开话题或先发送 /close 关闭本会话后才会生效。',
   'worker.sandbox_frozen_drifted': '💡 本会话创建时已固定文件沙盒（{sessionMode}），而机器人当前配置已改为「{currentMode}」；在原会话重发仍会沿用旧沙盒，请新开话题或先发送 /close 关闭本会话后再试。',
   'worker.sandbox_env_forced': '💡 当前进程通过环境变量 BOTMUX_SANDBOX 强制启用了文件沙盒（{forcedMode}）；Dashboard 沙盒开关与 /close 均无法关闭，需在宿主环境修改 BOTMUX_SANDBOX 后重启 daemon。',
+  'worker.sandbox_env_invalid': '💡 环境变量 BOTMUX_SANDBOX 的值「{value}」无效（仅支持 1 / oncall / scratch；留空或 0、false 表示不强制）。该强制对所有会话生效，需在 daemon 宿主环境修正后重启 daemon；新开话题不会绕过它。',
+  'worker.sandbox_legacy_readisolation_hint': '💡 本会话由旧版 readIsolation 配置启用文件沙盒（{sessionMode}）；仅 /close 或新开话题不会关闭它，需先关闭该旧配置或在 Dashboard 调整沙盒模式。配置不变时，/close 后新会话仍会进入同一沙盒。',
   'worker.mojo_lineage_quarantined': '⚠️ 这个会话创建于 botmux 记录 mojo 控制面（endpoint / workspace）之前，因此无法确认它此前的远端会话跑在哪里。\n该远端会话已被暂存而非丢弃：原有上下文不会延续，本次输入使用当前配置上的新 mojo 会话。暂存的 id 保留在会话上以便人工清理：{lineage}',
   'worker.mojo_legacy_pinned': '⚠️ 本 mojo 会话创建于「本机执行」升级之前，已被固定在旧的沙箱回退模式——这里的工具和回复基本不可用。这是刻意为之（升级绝不能把活跃会话悄悄切到本机执行）。\n请关闭本会话（❌ 按钮或 /close），再发一条新消息即可用新行为开启全新会话。',
   'worker.start_failed': '⚠️ {cliName} 会话启动失败：{reason}\n会话 {sessionId}，详细日志见本机 {logPath}\n请检查 Dashboard 的 Agent / 后端配置和 daemon 所在机器的安装环境，修复后重发消息即可重试。',

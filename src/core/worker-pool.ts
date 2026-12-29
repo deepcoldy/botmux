@@ -213,7 +213,7 @@ import { sessionPromptInjection, type PromptInjection } from './prompt-injection
 import { SessionPromptInjectionUpdater } from './session-prompt-injection-update.js';
 import { zeroPromptInjectionUnsupportedReason } from './zero-prompt-support.js';
 import { inheritSessionLaunchConfiguration, sessionRuntimeAnchorForVisibleTarget } from './session-launch-inheritance.js';
-import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
+import { sandboxBoolValue, normalizeScratchStorage, frozenSessionSandboxMode, sessionCardSandboxMode, botConfigSandboxMode, sandboxWithholdsBotSecret, resolveSandboxMode, type SandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { fileSandboxOnlyMode } from '../adapters/cli/file-sandbox-mode.js';
 /**
  * Worker pool — manages forking, killing, and lifecycle of worker processes.
@@ -590,7 +590,7 @@ import { applyClaudeEffortObservation } from './claude-effort-observation.js';
 import { applyNativeReasoningObservation } from './native-reasoning-observation.js';
 import { terminalEffortPreferenceKey } from '../services/terminal-effort-choice.js';
 import { persistTerminalEffortChoice, terminalEffortChoiceWasSaved, noteExplicitEffortPreferenceEdit, hasConfirmedNativeGrokEffort } from './terminal-effort-writeback.js';
-import { localSandboxApplies, sandboxEnabled } from '../adapters/backend/sandbox.js';
+import { localSandboxApplies, resolveLocalSandboxMode, sandboxEnabled } from '../adapters/backend/sandbox.js';
 import { teardownSessionSandboxTree } from '../adapters/backend/sandbox-tree-teardown.js';
 import {
   isStrongManagedHerdrAgentName,
@@ -5084,7 +5084,7 @@ function tag(ds: DaemonSession): string {
 
 const parkedWorkerStartupNoticeReset = new WeakMap<ChildProcess, () => void>();
 
-function withStartupSandboxGuidance(
+export function withStartupSandboxGuidance(
   ds: DaemonSession,
   fallbackBotCfg: BotConfig,
   reason: string,
@@ -5096,21 +5096,53 @@ function withStartupSandboxGuidance(
     currentBotCfg = getBot(ds.larkAppId).config;
   } catch { /* fall back to the fork-time snapshot */ }
   const effectiveCfg = currentBotCfg ?? fallbackBotCfg;
-  const backendType = ds.initConfig?.backendType ?? ds.session.backendType ?? effectiveCfg?.backendType ?? 'pty';
-  const localEligible = localSandboxApplies(
-    backendType,
-    backendType === 'mojo'
-      ? buildEffectiveMojoConfig(sessionMojoConfig(ds, effectiveCfg, { freeze: false }).config, {
-          cliPathOverride: ds.initConfig?.cliPathOverride ?? effectiveCfg?.cliPathOverride,
-          env: ds.initConfig?.env,
-          wrapperCli: ds.initConfig?.wrapperCli ?? effectiveCfg?.wrapperCli,
-        })
-      : undefined,
-  );
+  // The failed generation's frozen init snapshot is the source of truth for
+  // backend proof and sandbox mode: in-worker restart patches explicitly omit
+  // backendConfig/sandbox/readIsolation, while the LIVE bot config may have
+  // changed (e.g. mojo.env.PATH removed) and would contradict that generation.
+  const init = ds.initConfig;
+  const backendType = init?.backendType
+    ?? ds.session.backendType
+    ?? effectiveCfg?.backendType
+    ?? 'pty';
+  const mojoProof = backendType === 'mojo'
+    ? buildEffectiveMojoConfig(
+      (init?.backendConfig ?? {}) as MojoConfig,
+      {
+        cliPathOverride: init?.cliPathOverride ?? effectiveCfg?.cliPathOverride,
+        env: init?.env,
+        wrapperCli: init?.wrapperCli ?? effectiveCfg?.wrapperCli,
+      },
+    )
+    : undefined;
+  const localEligible = localSandboxApplies(backendType, mojoProof);
+  const envValue = process.env.BOTMUX_SANDBOX;
+  let effectiveMode: SandboxMode | undefined;
+  // Resolve from the frozen init snapshot only. Without one (unit fixtures /
+  // early paths), the notice falls back to the session's frozen decision rather
+  // than the live bot config, which may already have been toggled.
+  if (localEligible && init) {
+    // Invalid env is reported as its own remedy by the notice; only resolve the
+    // mode when the force value is valid (resolveSandboxMode throws on invalid).
+    try {
+      effectiveMode = resolveLocalSandboxMode({
+        backendType,
+        mojoConfig: mojoProof,
+        // The init message only carries the legacy boolean/scratch shape; fall
+        // back to the session's frozen decision (same source) for its string
+        // spellings and early fixtures.
+        configSandbox: init.sandbox ?? ds.session.sandbox,
+        readIsolation: init.readIsolation,
+        envValue,
+      });
+    } catch { /* invalid config/env: the notice falls back to frozen mode */ }
+  }
   const guidance = startupSandboxGuidance({
     frozenSandbox: ds.session.sandbox,
+    effectiveSandboxMode: effectiveMode,
+    generationReadIsolation: init?.readIsolation === true,
     botCfg: currentBotCfg,
-    envSandbox: process.env.BOTMUX_SANDBOX,
+    envSandbox: envValue,
     localSandboxEligible: localEligible,
     ...(sandboxNamespace ? { sandboxNamespace } : {}),
     locale: loc,
