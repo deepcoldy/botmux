@@ -28,6 +28,16 @@ export function ensureBytedcliPrivateDirectory(path: string, sync: (fd: number) 
   if ((stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) throw new Error('unsafe_private_root');
 }
 
+/** Re-validate the opened leaf descriptor after the no-follow open. This closes
+ * the lstat→open window in which the leaf (or an ancestor that redirects the
+ * path) could be replaced; dev/ino must still identify the lstat'ed directory. */
+export function assertOpenedBytedcliPrivateDirectory(fd: number, leafStat: Stats): void {
+  const opened = fstatSync(fd);
+  if (!opened.isDirectory() || (opened.mode & 0o077) !== 0
+    || (process.getuid && opened.uid !== process.getuid())
+    || opened.dev !== leafStat.dev || opened.ino !== leafStat.ino) throw new Error('unsafe_private_root');
+}
+
 /** Verify a host-precreated private directory without opening ancestor
  * directories for reading. macOS Seatbelt allowlists grant only
  * `file-read-metadata` on ancestors (`lstat` succeeds; `open(O_DIRECTORY)`
@@ -52,10 +62,7 @@ export function verifyExistingBytedcliPrivateDirectory(path: string, sync: (fd: 
   }
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
-    const opened = fstatSync(fd);
-    if (!opened.isDirectory() || (opened.mode & 0o077) !== 0
-      || (process.getuid && opened.uid !== process.getuid())
-      || opened.dev !== leafStat.dev || opened.ino !== leafStat.ino) throw new Error('unsafe_private_root');
+    assertOpenedBytedcliPrivateDirectory(fd, leafStat);
     sync(fd);
   } finally { closeSync(fd); }
 }

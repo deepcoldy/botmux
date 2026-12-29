@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, fsyncSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdtempSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, fsyncSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnTsScript } from './helpers/ts-runner.js';
@@ -10,7 +10,7 @@ import { bytedcliAuditCommand } from '../src/core/bytedcli-audit-command.js';
 import { prepareTriggerUserCliEnv, publishActiveTurn, resolveBytedcliAuditRunnerRuntime, writeSessionIdentity } from '../src/core/cli-identity.js';
 import { readDashboardBytedcliAudit, handleBytedcliAuditApi } from '../src/dashboard/bytedcli-audit-api.js';
 import { runBytedcliAuditCommand } from '../src/cli/bytedcli-audit.js';
-import { bytedcliAuditCommitLockRoot, bytedcliAuditLockTarget, ensureBytedcliPrivateDirectory, verifyExistingBytedcliPrivateDirectory, withBytedcliAuditCommitLockSync } from '../src/core/bytedcli-audit-lock.js';
+import { assertOpenedBytedcliPrivateDirectory, bytedcliAuditCommitLockRoot, bytedcliAuditLockTarget, ensureBytedcliPrivateDirectory, verifyExistingBytedcliPrivateDirectory, withBytedcliAuditCommitLockSync } from '../src/core/bytedcli-audit-lock.js';
 import { buildFsPolicy, compileToSeatbelt } from '../src/adapters/cli/fs-policy.js';
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach(root => rmSync(root, { recursive: true, force: true })));
@@ -299,4 +299,17 @@ describe('actual session bytedcli invocation records', () => {
     expect(refused.stderr).toContain('bytedcli: invocation audit unavailable; command was not executed');
     expect(existsSync(marker)).toBe(false);
   }, 30_000);
+
+  it('rejects an opened commit root whose identity changed after lstat (TOCTOU)', () => {
+    const data = root();
+    const commitRoot = bytedcliAuditCommitLockRoot(data);
+    ensureBytedcliPrivateDirectory(commitRoot);
+    const leafStat = lstatSync(commitRoot);
+    const fd = openSync(commitRoot, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      expect(() => assertOpenedBytedcliPrivateDirectory(fd, leafStat)).not.toThrow();
+      const swapped = { ...leafStat, dev: leafStat.dev + 1, ino: leafStat.ino + 1 } as Stats;
+      expect(() => assertOpenedBytedcliPrivateDirectory(fd, swapped)).toThrow('unsafe_private_root');
+    } finally { closeSync(fd); }
+  });
 });
