@@ -4199,6 +4199,14 @@ export function streamCardLabel(ds: DaemonSession, now: number = Date.now()): St
     };
   }
   if (execLabel) return execLabel;
+  if (idle !== 'failed' && ds.lastScreenStatus === 'idle' && (ds.activeOneShotTimerCount ?? 0) > 0) {
+    return {
+      scheduledTimers: ds.activeOneShotTimerCount!,
+      ...(deliveries ? { deliveries } : {}),
+      ...(todos ? { todos } : {}),
+      ...(idle ? { idleLabel: idle } : {}),
+    };
+  }
   if (deliveries) return { deliveries };
   return todos ? { ...(idle ? { idleLabel: idle } : {}), todos } : idle;
 }
@@ -14010,6 +14018,7 @@ function clearTransferWorkerState(
   // readiness with its own prompt_ready.
   ds.cliReady = false;
   ds.localProcessAttestation = undefined;
+  ds.activeOneShotTimerCount = undefined;
   // The accepted-input queue belongs to the CLI generation being retired.
   clearAcceptedInputTurns(ds);
   ds.protectedLoopbackProxyAttestation = undefined;
@@ -19905,6 +19914,7 @@ function settleBackgroundStateOnCliLoss(ds: DaemonSession): boolean {
   ds.backgroundTaskCount = undefined;
   ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
+  ds.activeOneShotTimerCount = undefined;
   const held = ds.cotHeldForBackground;
   if (held) {
     ds.cotHeldForBackground = undefined;
@@ -20123,6 +20133,7 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   ds.backgroundTaskCount = undefined;
   ds.backgroundOnly = undefined;
   ds.turnReactionsDeferredForBackground = undefined;
+  ds.activeOneShotTimerCount = undefined;
   releaseHeldCotMessage(ds);
   failRequiredReplyCotHolds(ds);
   ds.awaySummaryPending = undefined;
@@ -37415,6 +37426,19 @@ function setupWorkerHandlers(
         ds.backgroundTaskPinnedTurnIds = normalizeBackgroundTaskPins(msg.turnIds);
         break;
       }
+      case 'antigravity_oneshot_timers_sync': {
+        // Display-only count of live Antigravity one-shot schedule(DurationSeconds)
+        // timers. Never alters execution capacity, idle suspend, or close-busy
+        // gating. Stale generations are rejected by the enclosing
+        // `ds.worker !== worker` guard.
+        const nextCount = typeof msg.count === 'number' && Number.isSafeInteger(msg.count) && msg.count > 0
+          ? Math.min(msg.count, 999)
+          : undefined;
+        if (ds.activeOneShotTimerCount === nextCount) break;
+        ds.activeOneShotTimerCount = nextCount;
+        if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
+        break;
+      }
       case 'persistent_backend_target': {
         const ackPersisted = () => {
           if (msg.persistId) worker.send({ type: 'persistent_backend_target_ack', persistId: msg.persistId });
@@ -42911,6 +42935,7 @@ function setupWorkerHandlers(
           // A clean exit after an already idle/completed turn is not a failed
           // task. It still must not inherit a stale working projection.
           const exitStatus = msg.code === 0 && idleAtExit ? 'idle' : 'interrupted';
+          const hadOneShotTimers = (ds.activeOneShotTimerCount ?? 0) > 0;
           const hadBackgroundTaskCount = settleBackgroundStateOnCliLoss(ds);
           const wasSilentSchedule = ds.lastPublishedActiveTurnSilentSchedule === true;
           ds.lastScreenStatus = exitStatus;
@@ -42920,6 +42945,9 @@ function setupWorkerHandlers(
           ds.lastPublishedActiveTurnSilentSchedule = false;
           bumpStreamCardStatusRevision(ds);
           clearUsageRefreshTimer(ds);
+          if (hadOneShotTimers && exitStatus === 'idle' && typeof scheduleActiveRuntimePatch === 'function') {
+            scheduleActiveRuntimePatch(ds);
+          }
           dashboardEventBus.publish({ type: 'session.update', body: {
             sessionId: ds.session.sessionId,
             patch: {
@@ -48902,6 +48930,7 @@ function setupWorkerHandlers(
       ds.backgroundTaskCount = undefined;
       ds.backgroundOnly = undefined;
       ds.turnReactionsDeferredForBackground = undefined;
+      ds.activeOneShotTimerCount = undefined;
       if (exitedPreviewTarget !== undefined) publishSessionPreviewCleared(ds.session.sessionId);
       dashboardEventBus.publish({
         type: 'session.update',

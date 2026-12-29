@@ -333,6 +333,7 @@ export const messages: Record<string, string> = {
   'card.status.idle_failed': '执行失败',
   'card.status.idle_completed': '✓ 本轮已结束 · 等待输入',
   'card.status.background_wait': '⏳ 主回合已结束 · 后台子任务运行中（{count}）',
+  'card.status.scheduled_timer_wait': '⏳ 定时等待中（{count}） · 可随时输入',
   'card.status.recovery_wait': '⏳ 上游暂不可用 · 预计 {at} 自动续跑',
   'card.status.recovery_wait_due': '⏳ 上游暂不可用 · 即将自动续跑',
   'card.status.dormant': '休眠',
