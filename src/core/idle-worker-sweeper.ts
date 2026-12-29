@@ -15,6 +15,7 @@ import {
   suspendWorker,
   suspendWorkerAsync,
 } from './worker-pool.js';
+import { DEFAULT_MAX_LIVE_WORKERS } from './live-worker-cap.js';
 import { oldestFinalOutputDeliveryStartedAt } from './final-output-delivery-drain.js';
 import {
   getSessionPersistentBackendType,
@@ -33,15 +34,7 @@ import { isSharedAdoptSession } from './shared-adopt.js';
 import { lookupLatestSettledResultStrict } from '../services/async-trigger-store.js';
 import { CODEX_RATE_LIMIT_ERROR_CODE } from '../services/codex-transcript.js';
 
-/**
- * Default per-bot live-session cap applied when a bot has no explicit
- * `maxLiveWorkers` configured. Keeps memory bounded out of the box: beyond this
- * many live sessions, the least-recently-used ones are suspended (CLI freed,
- * cold-resumes from transcript on the next message). A bot can override it from
- * the dashboard. NOTE: the dashboard help copy hardcodes this number
- * ('botDefaults.maxLiveWorkers*' i18n) — keep them in sync.
- */
-export const DEFAULT_MAX_LIVE_WORKERS = 30;
+export { DEFAULT_MAX_LIVE_WORKERS };
 export const IDLE_WORKER_SWEEP_MUTATION_ACQUIRE_TIMEOUT_MS = 1_000;
 const RATE_LIMITED_CAP_EFFECT_TIMEOUT_MS = 1_000;
 /** Maximum confirmed idle suspends in one bot's marginal admission reclaim. */

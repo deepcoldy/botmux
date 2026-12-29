@@ -33,7 +33,7 @@ async function waitUntil(check: () => boolean, logs: string[], timeoutMs = 20_00
   throw new Error(`Timed out\n${logs.join('')}`);
 }
 
-function bootWorker(fastTimeout = false) {
+function bootWorker({ fastTimeout = false, cjadk = false }: { fastTimeout?: boolean; cjadk?: boolean } = {}) {
   root = mkdtempSync(join(tmpdir(), 'botmux-pi-submit-ready-'));
   mkdirSync(join(root, '.botmux'), { mode: 0o700 });
   const dataDir = join(root, 'data');
@@ -46,9 +46,12 @@ function bootWorker(fastTimeout = false) {
   const release = join(root, 'release-startup');
   const rawInput = join(root, 'raw-input');
   const submissions = join(root, 'submissions.jsonl');
-  const fakePi = join(root, 'fake-pi');
+  const argvFile = join(root, 'launcher-argv.json');
+  if (cjadk) writeFileSync(join(root, '.pi', 'agent', 'settings.json'), JSON.stringify({ defaultProvider: 'local-provider' }));
+  const fakePi = join(root, cjadk ? 'cjadk' : 'fake-pi');
   writeFileSync(fakePi, `#!/usr/bin/env node
 const fs = require('node:fs');
+if (process.argv[2] === 'pi') fs.writeFileSync(${JSON.stringify(argvFile)}, JSON.stringify(process.argv.slice(2)));
 const release = ${JSON.stringify(release)};
 const rawInput = ${JSON.stringify(rawInput)};
 const submissions = ${JSON.stringify(submissions)};
@@ -97,6 +100,7 @@ process.stdin.on('data', chunk => {
     cwd: resolve('.'),
     env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
       BOTMUX_SESSION_ID: 'sid-pi-submit-ready', LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
+      ...(cjadk ? { PI_CODING_AGENT_DIR: join(root, '.pi', 'agent') } : {}),
       ...(fastTimeout ? { BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '100', BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: '300' } : {}) },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
@@ -106,11 +110,12 @@ process.stdin.on('data', chunk => {
   child.send({
     type: 'init', sessionId: 'sid-pi-submit-ready', chatId: 'oc_test', rootMessageId: 'om_root',
     workingDir: dataDir, cliId: 'pi', cliPathOverride: fakePi, cliSessionId,
+    ...(cjadk ? { wrapperCli: `"${fakePi}" pi`, model: 'example-model' } : {}),
     backendType: 'tmux', prompt: 'first task\nsecond line',
     larkAppId: 'app_test', larkAppSecret: 'test-only', turnId: 'om_first', dispatchAttempt: 1,
   } satisfies DaemonToWorker);
   return {
-    logs, messages, release,
+    logs, messages, release, argvFile,
     raw: () => existsSync(rawInput) ? readFileSync(rawInput, 'utf8') : '',
     accepted: () => existsSync(submissions)
       ? readFileSync(submissions, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [],
@@ -123,6 +128,15 @@ async function queueSecond(logs: string[]) {
 }
 
 describe('Pi cold startup: real worker input delivery', () => {
+  it('passes a configured short model name unchanged to cjadk pi', async () => {
+    const h = bootWorker({ cjadk: true });
+    await waitUntil(() => existsSync(h.argvFile) && readFileSync(h.argvFile, 'utf8').endsWith(']'), h.logs, 45_000);
+    const args: string[] = JSON.parse(readFileSync(h.argvFile, 'utf8'));
+    expect(args[0]).toBe('pi');
+    expect(args.filter(arg => arg === '--model')).toHaveLength(1);
+    expect(args[args.indexOf('--model') + 1]).toBe('example-model');
+  }, 60_000);
+
   it('keeps the editor untouched until native startup, then submits the first and queued messages separately', async () => {
     const h = bootWorker();
     await waitUntil(() => h.logs.join('').includes('Idle detected but holding the first prompt for Pi native session_start')
@@ -137,7 +151,7 @@ describe('Pi cold startup: real worker input delivery', () => {
   }, 60_000);
 
   it('notifies once at the hard cap without submitting, and preserves the queue for a late native proof', async () => {
-    const h = bootWorker(true);
+    const h = bootWorker({ fastTimeout: true });
     const notices = () => h.messages.filter(msg => msg.type === 'user_notify');
     // Worker ready follows CLI spawn and initial enqueue. It does not imply
     // Pi session_start, which the fixture still withholds until release.

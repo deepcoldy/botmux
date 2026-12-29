@@ -7270,15 +7270,13 @@ function dispatchProtocolApplicationContext(larkAppId: string, chatId: string,
   });
 }
 
-/** Secretary v2：本 Bot 绑定为秘书时，登记入站事实并注入 `<secretary_board>` 与秘书规则。
- *  未绑定、或发送者不是主人/有任务的执行者时返回 ''，对原有链路零影响。 */
 async function secretaryV2ApplicationContext(larkAppId: string, chatId: string, scope: 'chat' | 'thread',
-  anchor: string, data: any, zeroInjection: boolean): Promise<string> {
+  anchor: string, data: any, zeroInjection: boolean, isForeignBot: boolean, hostAutomation = false): Promise<string> {
   try {
     return await secretaryBoardContextForTurn(
       createSecretaryV2Deps(larkAppId, config.session.dataDir),
-      secretaryFactsForInbound({ data, chatId, scope, anchor }),
-      { inject: !zeroInjection },
+      secretaryFactsForInbound({ data, chatId, scope, anchor, senderIsBot: isForeignBot }),
+      { inject: !zeroInjection, groupBotSender: isForeignBot && data.message?.chat_type === 'group', hostAutomation },
     );
   } catch (error) {
     logger.warn(`[secretary-v2] board context unavailable: ${error instanceof Error ? error.message : String(error)}`);
@@ -35358,7 +35356,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       false, needsGroupNameForTraceScope(botCfg.defaultOncall) ? await traceChatNamePromise : undefined))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, chatId, parsed, zeroPromptInjectionForBot(larkAppId))
-    + await secretaryV2ApplicationContext(larkAppId, chatId, scope, anchor, data, zeroPromptInjectionForBot(larkAppId));
+    + await secretaryV2ApplicationContext(larkAppId, chatId, scope, anchor, data, zeroPromptInjectionForBot(larkAppId), isForeignBotSender, !!messageListener);
   // 话题入站上下文与空 @ 引导（纯同步、零首轮网络探测）：用权威的 thread_id 话题
   // 判定（避免普通群主时间线引用误判成话题回复，同时覆盖根消息被撤回 / 根恢复），
   // 遵循 `/context-sharing` 查阅策略（normal / on-demand / strict），按 session
@@ -38180,7 +38178,8 @@ async function handleThreadReplyAdmittedInner(
         inputSession?.session.chatDisplayName ?? (openingTraceName && await openingTraceName)))
     + ingressGapApplicationContext(ctx.ingressGapDelivery)
     + await dispatchProtocolApplicationContext(larkAppId, ctxChatId, parsed, zeroInjection)
-    + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, boardData, zeroInjection);
+    + await secretaryV2ApplicationContext(larkAppId, ctxChatId, scope, anchor, boardData, zeroInjection, isForeignBot,
+      !!ctx.messageListener || !!workflowHandoff);
   const taskText = ctx.substituteTrigger?.promptText ?? stripCrossPrincipalAsToken(parsed.content).text;
   let workflowPrompt: string | undefined;
   if (!prepared && !ctx.cascadeBodyReentry && !ctx.completionProposalContinuation) {

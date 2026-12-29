@@ -25,7 +25,8 @@ import {
   splitOwnerSendSignature,
   type OwnerSendSignatureParts,
 } from './owner-send-signature.js';
-import { ownerSignatureQuoteNode, stringifyOwnerPostContent } from './owner-send-payload.js';
+import { ownerSignatureQuoteNode, stringifyOwnerPostContent, buildOwnerMarkdownPostPayload, neutralizeOwnerPostAtTags, type OwnerPostNode } from './owner-send-markdown-post.js';
+import { markdownLiteralRanges } from '../services/markdown-literal-ranges.js';
 
 export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
 
@@ -60,8 +61,10 @@ export interface OwnerPlatformSendInput {
   /** Unsigned body, or an already-signed body for an idempotent upstream caller. */
   text: string;
   personalPost?: { chatIds?: readonly string[]; journaled?: boolean; replyFormat?: PersonalSubstituteReplyFormat; senderOpenId?: string; reminder?: boolean };
-  /** Configured signature; non-empty values switch to a rich-post quote block. */
+  /** Configured signature; non-empty values add a final rich-post quote block. */
   ownerSendSignature?: string;
+  /** Steward opt-out: preserve the legacy literal text/signed-post encoding. */
+  plain?: boolean;
   /** Explicit mentions. Human open_id values are converted first; bot names are
    * resolved to the platform app's own open_id view after the scoped grant. */
   mentions?: readonly OwnerPlatformMention[];
@@ -224,6 +227,7 @@ async function resolveMention(
 function inlineMentionCandidates(text: string): InlineMentionCandidate[] {
   const out: InlineMentionCandidate[] = [];
   const lower = text.toLowerCase();
+  const literals = markdownLiteralRanges(text, { includeOpenFences: true, multiline: true });
   let acceptedEnd = 0;
   for (const match of text.matchAll(INLINE_AT_RE)) {
     const start = match.index;
@@ -241,6 +245,8 @@ function inlineMentionCandidates(text: string): InlineMentionCandidate[] {
       name = inner || sourceId;
       end = close + '</at>'.length;
     }
+    if (/\r?\n/.test(text.slice(start, end))
+        || literals.some(range => start < range.end && end > range.start)) continue;
     out.push({ start, end, sourceId, id: sourceId, name });
     acceptedEnd = end;
   }
@@ -286,12 +292,7 @@ function ownerSignatureWithBot(signature: string, bot: SignatureBot | undefined,
   return signature.replaceAll('@{{bot}}', replacement);
 }
 
-interface PostNode {
-  tag: 'text' | 'at' | 'md';
-  text?: string;
-  user_id?: string;
-  un_escape?: boolean;
-}
+type PostNode = OwnerPostNode;
 
 function renderTextBody(
   body: string,
@@ -304,11 +305,11 @@ function renderTextBody(
   let rendered = mentionText ? `${mentionText} ` : '';
   let cursor = 0;
   for (const mention of inlineMentions) {
-    rendered += body.slice(cursor, mention.start);
+    rendered += neutralizeOwnerPostAtTags(body.slice(cursor, mention.start));
     rendered += `<at user_id="${mention.id}">${encodeMentionName(mention.name)}</at>`;
     cursor = mention.end;
   }
-  rendered += body.slice(cursor);
+  rendered += neutralizeOwnerPostAtTags(body.slice(cursor));
   return rendered;
 }
 
@@ -347,7 +348,7 @@ function ownerPlatformContent(
   let cursor = 0;
   let prefix = parts.body && mentions.length ? ' ' : '';
   const pushText = (text: string): void => {
-    if (text) bodyNodes.push({ tag: 'text', text, un_escape: true });
+    if (text) bodyNodes.push({ tag: 'text', text: neutralizeOwnerPostAtTags(text), un_escape: true });
   };
   for (const mention of inlineMentions) {
     pushText(`${prefix}${parts.body.slice(cursor, mention.start)}`);
@@ -370,7 +371,7 @@ type OwnerPlatformRequestResult =
 /** Build and size the exact provider request. Shared by the real POST and the
  * no-send preflight so nested JSON escaping cannot drift between the two. */
 function buildOwnerPlatformRequest(
-  input: Pick<OwnerPlatformSendInput, 'target' | 'clientRequestId' | 'personalPost' | 'owner'>,
+  input: Pick<OwnerPlatformSendInput, 'target' | 'clientRequestId' | 'personalPost' | 'owner' | 'plain'>,
   contentParts: OwnerSendSignatureParts,
   resolved: readonly ResolvedMention[],
   inlineMentions: readonly InlineMention[],
@@ -383,7 +384,8 @@ function buildOwnerPlatformRequest(
     ? { ...payloadValue, reply_in_thread: input.target.replyInThread === true, uuid }
     : { receive_id: input.target.chatId, ...payloadValue, uuid };
   const format = input.personalPost?.replyFormat;
-  if ((format === 'card' || format === 'post') && !resolved.length) {
+  const hasMentions = resolved.length > 0 || inlineMentions.length > 0;
+  if (!input.plain && input.personalPost && (format === 'card' || format === 'post') && !hasMentions) {
     const chatIds = input.personalPost?.chatIds ?? [input.target.chatId];
     for (const payload of personalReplyPayloads(skipCard ? 'post' : format, contentParts)) {
       if (payload.msg_type === 'interactive' && !personalCardEvidence(payload.content, input.owner?.openId, chatIds)) continue;
@@ -393,11 +395,16 @@ function buildOwnerPlatformRequest(
     }
     return { ok: false, code: 'text_too_large' };
   }
-  let payload = ownerPlatformContent(contentParts, resolved, inlineMentions, signatureBot);
+  let payload = !input.plain && (!input.personalPost || format === 'post' || (format === 'card' && hasMentions))
+    ? buildOwnerMarkdownPostPayload({
+      body: contentParts.body,
+      signature: ownerSignatureWithBot(contentParts.signature, signatureBot, true),
+    }, resolved, inlineMentions)
+    : ownerPlatformContent(contentParts, resolved, inlineMentions, signatureBot);
   let body = buildRequestBody(payload);
   if (payload.msg_type === 'post' && Buffer.byteLength(JSON.stringify(body), 'utf8') > POST_REQUEST_MAX_BYTES) {
     // Feishu caps post requests at 30 KB while text requests allow 150 KB.
-    payload = input.personalPost && !resolved.length
+    payload = input.personalPost && !resolved.length && !inlineMentions.length
       ? { msg_type: 'text', content: JSON.stringify({ text: signedPersonalText({
         body: contentParts.body, signature: ownerSignatureWithBot(contentParts.signature, signatureBot, false),
       }) }) }
@@ -417,7 +424,7 @@ const MAX_CHAT_ID_PLACEHOLDER = `oc_${'x'.repeat(128)}`;
 /** Conservative no-I/O size/mention preflight for Steward's neutralized text.
  * Unknown provider-side bot/open_id mappings use the longest legal IDs. */
 export function checkOwnerPlatformTextRequest(
-  input: Pick<OwnerPlatformSendInput, 'target' | 'text' | 'ownerSendSignature' | 'mentions' | 'clientRequestId'>,
+  input: Pick<OwnerPlatformSendInput, 'target' | 'text' | 'ownerSendSignature' | 'mentions' | 'clientRequestId' | 'plain'>,
 ): { ok: true } | { ok: false; code: 'text_too_large' | 'invalid_mentions' } {
   const resolved: ResolvedMention[] = [];
   for (const mention of input.mentions ?? []) {
@@ -443,6 +450,7 @@ export function checkOwnerPlatformTextRequest(
       ? input.target
       : { chatId: MAX_CHAT_ID_PLACEHOLDER },
     clientRequestId: input.clientRequestId,
+    plain: input.plain,
   }, parts, resolved, []);
   return result.ok ? { ok: true } : result;
 }
@@ -606,8 +614,8 @@ async function sendOwnerTextViaPlatformInner(
     mentions.push(resolved);
   }
   const format = input.personalPost?.replyFormat;
-  const rich = (format === 'card' || format === 'post') && !mentions.length;
-  const name = rich || input.personalPost?.reminder ? getAllBots().find(b => b.config.larkAppId === input.bot.larkAppId)?.botName || 'bot' : undefined;
+  const rich = !input.plain && (format === 'card' || format === 'post');
+  const name = (rich && !mentions.length) || input.personalPost?.reminder ? getAllBots().find(b => b.config.larkAppId === input.bot.larkAppId)?.botName || 'bot' : undefined;
   const contentParts = input.personalPost
     ? sanitizePersonalAnswer(input.text, input.ownerSendSignature,
       [input.owner?.openId, input.owner?.unionId, input.personalPost.senderOpenId].filter((id): id is string => !!id), name)
@@ -615,7 +623,7 @@ async function sendOwnerTextViaPlatformInner(
   if (input.personalPost && !rich) {
     contentParts.body = inertPersonalText(personalFlatMarkdown(contentParts.body, 'text'));
   }
-  const inlineMentions = contentParts.signature && !input.personalPost
+  const inlineMentions = !input.personalPost
     ? await resolveInlineMentions(contentParts.body, resolveOpenId)
     : { ok: true as const, value: [] as InlineMention[] };
   if (!inlineMentions.ok) return { ok: false, code: inlineMentions.code, providerAttempted: false };
@@ -630,7 +638,7 @@ async function sendOwnerTextViaPlatformInner(
     : `${origin}/open-apis/im/v1/messages?receive_id_type=chat_id`;
   let signatureBot: SignatureBot | undefined;
   const chatIds = input.personalPost?.chatIds ?? [input.target.chatId];
-  const needsSignatureBot = !rich && !!input.personalPost && contentParts.signature.includes('@{{bot}}');
+  const needsSignatureBot = (!rich || mentions.length > 0) && !!input.personalPost && contentParts.signature.includes('@{{bot}}');
   const prepareRequest = (resolved: readonly ResolvedMention[], skipCard = false) =>
     buildOwnerPlatformRequest(input, contentParts, resolved, inlineMentions.value, signatureBot, skipCard);
   // Conservative preflight uses longest-valid unknown bot IDs; the exact

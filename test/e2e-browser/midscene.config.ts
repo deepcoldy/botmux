@@ -123,6 +123,12 @@ export default defineTestProject({
     // Mode cases may wait for a chat lease (chat-lease.ts) before they start.
     testTimeout: 30 * 60_000,
   },
+  output: {
+    // Keep native screenshots as separate files. The 1.21 single-HTML report
+    // embedded hundreds of images and exceeded GitHub's 100 MB file ceiling;
+    // directory mode preserves the same evidence without an oversized push.
+    reportFormat: 'html-and-external-assets',
+  },
   nodes: [
     runScenario,
     openAndSendNode,

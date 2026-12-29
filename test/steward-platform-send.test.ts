@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { StewardHostService, StewardRequestError, freshExpectedWorktreeBindingMatches, type StewardHostBot } from '../src/core/steward/service.js';
 import { sendOwnerTextViaPlatform } from '../src/core/owner-platform-send.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
+import { buildOwnerSignedPayload } from '../src/core/owner-send-payload.js';
 
 const GRANT = {
   ok: true as const,
@@ -162,7 +163,7 @@ describe('Steward platform owner send', () => {
     expect(post.content).toEqual([
       [
         { tag: 'at', user_id: 'on_target' },
-        { tag: 'text', text: ' hello &lt;at user_id="ou_not_explicit">not-a-mention&lt;/at&gt;', un_escape: true },
+        { tag: 'text', text: ' hello &lt;at user_id="ou_not_explicit"&gt;not-a-mention&lt;/at&gt;', un_escape: true },
       ],
       [{ tag: 'md', text: '> -- signed' }],
     ]);
@@ -255,9 +256,95 @@ describe('Steward platform owner send', () => {
     expect(f.post).not.toHaveBeenCalled();
   });
 
-  it('keeps the legacy text payload without a signature and accepts stable user_id/union_id mentions', async () => {
+  it('defaults an unsigned Steward send to Markdown post with structured leading mentions', async () => {
     const f = fixture('');
     await f.service.handle(sendBody({
+      text: '# 结论\n\n**正文**',
+      mentions: [{ unionId: 'on_other', name: 'Target' }],
+    }), f.ctx);
+    const body = f.post.mock.calls[0]![1] as any;
+    expect(body.msg_type).toBe('post');
+    expect(JSON.parse(body.content).zh_cn.content).toEqual([
+      [
+        { tag: 'at', user_id: 'on_other' },
+        { tag: 'text', text: ' ', un_escape: true },
+        { tag: 'text', text: '结论', style: ['bold'], un_escape: true },
+      ],
+      [{ tag: 'md', text: '**正文**' }],
+    ]);
+    expect(f.resolveUnionId).not.toHaveBeenCalled();
+  });
+
+  it('keeps signed --plain bodies literal while retaining structured mentions and the signature', async () => {
+    const f = fixture();
+    await f.service.handle(sendBody({
+      plain: true, text: '**literal**',
+      mentions: [{ unionId: 'on_other', name: 'Target' }],
+    }), f.ctx);
+    const body = f.post.mock.calls[0]![1] as any;
+    expect(JSON.parse(body.content).zh_cn.content).toEqual([
+      [
+        { tag: 'at', user_id: 'on_other' },
+        { tag: 'text', text: ' **literal**', un_escape: true },
+      ],
+      [{ tag: 'md', text: '> -- signed' }],
+    ]);
+  });
+
+  it('resolves inline mentions outside code for the shared unsigned sender', async () => {
+    const post = vi.fn(async () => ({ status: 200, json: { code: 0, data: { message_id: 'om_inline' } } }));
+    const resolveUnionId = vi.fn(async () => 'on_target');
+    await sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_steward', larkAppSecret: 'not-used' },
+      owner: { unionId: 'on_owner' }, sessionId: 'sess_steward',
+      target: { chatId: 'oc_target' },
+      text: '**前** <at user_id="ou_target">Target</at> **后**\n\n`<at user_id="ou_code">literal</at>`',
+      clientRequestId: 'inline-without-signature',
+    }, { requestGrant: vi.fn(async () => GRANT), resolveUnionId, post });
+    expect(resolveUnionId).toHaveBeenCalledOnce();
+    expect(resolveUnionId).toHaveBeenCalledWith('cli_steward', 'ou_target', undefined);
+    const content = JSON.parse((post.mock.calls[0]![1] as any).content).zh_cn.content;
+    expect(content[0]).toEqual([
+      { tag: 'text', text: '前', style: ['bold'], un_escape: true },
+      { tag: 'text', text: ' ', un_escape: true },
+      { tag: 'at', user_id: 'on_target' },
+      { tag: 'text', text: ' ', un_escape: true },
+      { tag: 'text', text: '后', style: ['bold'], un_escape: true },
+    ]);
+    expect(content[1][0].tag).toBe('md');
+    expect(content[1][0].text).toContain('&lt;at user_id="ou_code"&gt;');
+  });
+
+  it.each([false, true])('rebuilds byte-identical URL, body, uuid and beforeSend identity with plain=%s', async plain => {
+    const requests: Array<{ url: string; body: unknown; identity: unknown }> = [];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let identity: unknown;
+      const post = vi.fn(async (url: string, body: unknown) => {
+        requests.push({ url, body, identity });
+        return { status: 200, json: { code: 0, data: { message_id: 'om_replay' } } };
+      });
+      await sendOwnerTextViaPlatform({
+        bot: { larkAppId: 'cli_steward', larkAppSecret: 'not-used' },
+        owner: { unionId: 'on_owner' }, sessionId: 'sess_steward',
+        target: { chatId: 'oc_target' }, text: '# 标题\n\n**正文**',
+        ownerSendSignature: '-- signed', plain,
+        mentions: [{ unionId: 'on_target', name: 'Target' }],
+        clientRequestId: 'deterministic-owner-request',
+        beforeSend: value => { identity = value; },
+      }, { requestGrant: vi.fn(async () => GRANT), post });
+    }
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.url).toBe(requests[1]!.url);
+    expect(JSON.stringify(requests[0]!.body)).toBe(JSON.stringify(requests[1]!.body));
+    expect((requests[0]!.body as any).uuid).toBe((requests[1]!.body as any).uuid);
+    expect(requests[0]!.identity).toEqual(requests[1]!.identity);
+    expect(requests[0]!.identity).toMatchObject({ provider: 'lark-send-as-user' });
+  });
+
+  it('keeps the --plain text payload without a signature and accepts stable user_id/union_id mentions', async () => {
+    const f = fixture('');
+    await f.service.handle(sendBody({
+      plain: true,
       text: 'first\nsecond',
       mentions: [
         { userId: 'tenant_user_1', name: 'A & <B> "C"' },
@@ -278,7 +365,7 @@ describe('Steward platform owner send', () => {
     const body = f.post.mock.calls[0]![1] as any;
     expect(body.msg_type).toBe('post');
     expect(JSON.parse(body.content).zh_cn.content).toEqual([
-      [{ tag: 'text', text: 'first\nsecond', un_escape: true }],
+      [{ tag: 'md', text: 'first\nsecond' }],
       [{ tag: 'md', text: '> -- signed\n> 第二行' }],
     ]);
   });
@@ -393,6 +480,22 @@ describe('Steward platform owner send', () => {
     expect(content.text.endsWith('\n\n-- signed')).toBe(true);
     expect(Buffer.byteLength((body as any).content, 'utf8')).toBeLessThan(150 * 1024);
     expect(f.requestGrant).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back when nested JSON escaping pushes only the complete request above 30 KB', async () => {
+    const f = fixture();
+    const text = '"'.repeat(10_000);
+    const rich = buildOwnerSignedPayload({ body: text, signature: '-- signed' });
+    expect(Buffer.byteLength(rich.content, 'utf8')).toBeLessThan(30 * 1024);
+    const richRequest = {
+      receive_id: 'oc_target', ...rich, uuid: 'u'.repeat(50),
+    };
+    expect(Buffer.byteLength(JSON.stringify(richRequest), 'utf8')).toBeGreaterThan(30 * 1024);
+
+    await f.service.handle(sendBody({ text }), f.ctx);
+    const body = f.post.mock.calls[0]![1] as any;
+    expect(body.msg_type).toBe('text');
+    expect(JSON.parse(body.content).text).toBe(`${text}\n\n-- signed`);
   });
 
   it('preserves the resolved platform bot_id in long-text fallback after one bot listing', async () => {
@@ -523,6 +626,14 @@ describe('Steward platform owner send', () => {
     expect(f.post).not.toHaveBeenCalled();
   });
 
+  it('rejects a non-boolean plain flag before grant or provider effects', async () => {
+    const f = fixture();
+    await expect(f.service.handle(sendBody({ plain: 'yes' }), f.ctx))
+      .rejects.toMatchObject({ code: 'invalid_plain_flag', status: 400 });
+    expect(f.requestGrant).not.toHaveBeenCalled();
+    expect(f.post).not.toHaveBeenCalled();
+  });
+
   it('propagates parent cancellation through the shared sender immediately before POST', async () => {
     const controller = new AbortController();
     const get = vi.fn(async () => botPage([{ bot_id: 'ou_platform_bot', bot_name: 'Bot' }]));
@@ -588,7 +699,9 @@ describe('Steward platform owner send', () => {
     const [url, body] = f.post.mock.calls[0]!;
     expect(url).toBe('https://open.feishu.cn/open-apis/im/v1/messages/om_root/reply');
     expect(body).toMatchObject({ reply_in_thread: expected });
-    expect(JSON.parse((body as any).content).text).toBe('body');
+    expect(JSON.parse((body as any).content).zh_cn.content).toEqual([
+      [{ tag: 'md', text: 'body' }],
+    ]);
   });
 
   it('fails closed for non-Steward bots and non-Steward chats before grant or send', async () => {
@@ -680,6 +793,8 @@ describe('Steward platform owner send', () => {
     expect(f.post).toHaveBeenCalledTimes(1);
     expect(f.requestGrant).toHaveBeenCalledTimes(1);
     await expect(f.service.handle(sendBody({ text: 'changed' }), f.ctx))
+      .rejects.toMatchObject({ code: 'client_request_id_reused', status: 409 });
+    await expect(f.service.handle(sendBody({ plain: true }), f.ctx))
       .rejects.toMatchObject({ code: 'client_request_id_reused', status: 409 });
     expect(f.post).toHaveBeenCalledTimes(1);
   });

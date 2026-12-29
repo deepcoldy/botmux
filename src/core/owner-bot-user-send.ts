@@ -62,7 +62,7 @@ export interface SendOwnerTextViaPrivateBotInput {
   target: OwnerBotUserSendTarget;
   /** Unsigned body, or a body already carrying the configured signature. */
   text: string;
-  /** Configured signature; non-empty values switch to a rich-post quote block. */
+  /** Configured signature; non-empty values add a final Markdown quote block. */
   ownerSendSignature?: string;
   /** Stable per logical request; hashed into the provider uuid. */
   clientRequestId: string;
@@ -297,7 +297,7 @@ function responseRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-/** Send one text or signed rich-post message as the authorizing user. */
+/** Send Markdown as the authorizing user, with deterministic text fallback. */
 export async function sendOwnerTextViaPrivateBot(
   input: SendOwnerTextViaPrivateBotInput,
   overrides: OwnerBotUserDeps = {},

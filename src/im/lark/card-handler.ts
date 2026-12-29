@@ -33,6 +33,8 @@ import { sessionPromptInjection, CodexAppAdoptZeroInjectionError } from '../../c
 import { plannedOpeningBackendType } from '../../core/opening-backend.js';
 import { prepareHookEnvelopeForReplay } from '../../core/prompt-hook-replay.js';
 import { normalizeCardActionData } from './card-action-data.js';
+import { resolveCardOperatorUnionId } from './card-operator-identity.js';
+export { resolveCardOperatorUnionId };
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { existsSync } from 'node:fs';
 import { basename as pathBasename, join, resolve as resolvePath } from 'node:path';
@@ -46,7 +48,7 @@ import { remoteReplyCardCanStop, replyCardKey, updateTurnReplyCard } from '../..
 import { TurnReplyCardStore, replyCardIsTerminal } from '../../services/turn-reply-card.js';
 import { effectiveBotDisplayName, getBot, getAllBots, getOwnerOpenId, getConfiguredOwnerOpenId, getStrictOwnerOpenId, loadBotConfigsCached, type BotConfig } from '../../bot-registry.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
-import { resolveAtomcodeAdoptEnv } from '../../core/session-env-resolve.js';
+import { resolveAdoptDiscoveryEnv } from '../../core/session-env-resolve.js';
 import { NEXT_STEP_CLICK_NOTICE, NEXT_STEP_ELEMENT_ID, NEXT_STEP_PROMPT_FIELD, submittedNextStepElement } from './next-step-card.js';
 import { serializeCardWrite } from '../../core/card-element-writes.js';
 import { holdNextStepSubmission } from '../../core/next-step-suggestion.js';
@@ -83,7 +85,7 @@ import {
 import type { CoHostedPeerPolicy } from '../../services/bot-round-guard.js';
 import { CLI_RUNTIME_UPGRADE_ACTION, handleCliRuntimeUpgradeClick } from '../../core/cli-runtime-update.js';
 import { handleTmuxUpgradeCardAction, isTmuxUpgradeAction } from '../../core/tmux-upgrade.js';
-import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, findChatUserMember, resolveUserUnionId as defaultResolveUserUnionId, resolveCardKitId, replaceCardElement } from './client.js';
+import { updateMessage, deleteMessage, replyMessage, sendMessage, sendUserMessage, sendEphemeralCard, deleteEphemeralCard, getMessageDetail, getChatModeStrict, getCachedChatModeStrict, isHumanOpenId, findChatUserMember, resolveCardKitId, replaceCardElement } from './client.js';
 import { buildSessionCard, buildStreamingCard, buildTuiPromptCard, buildTuiPromptProcessingCard, buildGrantResultCard, buildGrantRequesterNoticeCard, getCliDisplayName, truncateContent, buildConfigCard, buildConfigQuotaCard, buildConfigTextCard, CONFIG_UNSET, buildRepoSelectCard, frozenIdleLabel, STREAMING_CARD_PATCH_VERSION } from './card-builder.js';
 import type { GrantCardDelivery, GrantTargetEntry } from './card-builder.js';
 import { normalizeGrantTargetIdentity, normalizeGrantTargetName, type GrantTargetIdentity } from './grant-target.js';
@@ -381,68 +383,7 @@ export interface CardActionData {
   message_id?: string;
 }
 
-/** Resolved operator identity returned by `resolveCardOperatorUnionId`. */
-export interface CardOperatorIdentity {
-  /** Verified `on_`-prefixed union_id, or `undefined` when verification fails. */
-  unionId?: string;
-  /** The verified `operator.open_id` echoed back for audit/log purposes. Never
-   *  used as an authn/authz proxy when `unionId` is absent. */
-  openId?: string;
-}
-
-/** Optional deps for `resolveCardOperatorUnionId` — production omits, tests
- *  inject a fake `resolveUserUnionId` to avoid hitting the Lark contact API. */
-export interface ResolveCardOperatorUnionIdDeps {
-  resolveUserUnionId?: (larkAppId: string, openId: string) => Promise<{ unionId?: string; name?: string }>;
-}
-
-/**
- * Resolve the verified `union_id` of the operator who clicked a card button.
- *
- * Three-state semantics:
- *  1. `operator.union_id` starts with `on_` → trust it directly.
- *  2. `operator.union_id` is present but does NOT start with `on_` (e.g.
- *     `ou_xxx`, malformed) → reject; do NOT fallback. Trusting `open_id`
- *     after a malformed verified field would be a bypass.
- *  3. `operator.union_id` is absent → fall back to
- *     `resolveUserUnionId(larkAppId, openId)`, accepting only `on_`-prefixed
- *     results.
- *
- * In every failure mode (missing open_id, fallback returns no unionId,
- * fallback throws) the function returns `{ openId }` with `unionId` left
- * undefined, so callers fail closed.
- *
- * `action.value` is NEVER read here — see the unit tests that pin that
- * contract.
- */
-export async function resolveCardOperatorUnionId(
-  data: CardActionData,
-  larkAppId: string,
-  deps: ResolveCardOperatorUnionIdDeps = {},
-): Promise<CardOperatorIdentity> {
-  const openId = data.operator?.open_id;
-  if (!openId) return {};
-  const verified = data.operator?.union_id;
-  if (typeof verified === 'string') {
-    // Verified field present — must be on_ prefix or we reject. Fallback is
-    // deliberately skipped: a malformed verified identity is a stronger
-    // negative signal than its absence.
-    if (verified.startsWith('on_')) return { unionId: verified, openId };
-    return { openId };
-  }
-  // Verified field absent — fallback to the contact API. Wrapped in try/catch
-  // so resolver errors don't bubble up and surprise card-callback paths.
-  const resolver = deps.resolveUserUnionId ?? defaultResolveUserUnionId;
-  try {
-    const { unionId } = await resolver(larkAppId, openId);
-    if (typeof unionId === 'string' && unionId.startsWith('on_')) {
-      return { unionId, openId };
-    }
-    return { openId };
-  } catch {
-    return { openId };
-  }
-}
+export type { CardOperatorIdentity, ResolveCardOperatorUnionIdDeps } from './card-operator-identity.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
 
@@ -3649,6 +3590,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const loc = localeForBot(larkAppId);
     const chatId = String(value.chat_id ?? '');
     const confirmationState = String(value.confirmation_state ?? '');
+    const keepChat = String(value.keep_chat) === 'true';
     if (!chatId || !/^[a-f0-9]{64}$/.test(confirmationState) || !larkAppId || !operatorOpenId) {
       return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, loc) } };
     }
@@ -3661,7 +3603,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     // card first, then run the same path as a typed `/dismiss --confirm=`,
     // which re-checks permission and state and reports into the group.
     return {
-      card: { type: 'raw', data: buildDismissSubmittedCard(loc, String(value.ordinary_group) === 'true') },
+      card: { type: 'raw', data: buildDismissSubmittedCard(loc, String(value.ordinary_group) === 'true', keepChat) },
       afterAck: () => handleCommand('/dismiss', chatId, {
         messageId: cardMessageId ?? `dismiss-confirm-${chatId}`,
         rootId: chatId,
@@ -3670,7 +3612,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         senderId: operatorOpenId,
         senderType: 'user',
         msgType: 'interactive',
-        content: `/dismiss --confirm=${confirmationState}`,
+        content: `/dismiss ${keepChat ? '--keep-chat ' : ''}--confirm=${confirmationState}`,
         createTime: String(Date.now()),
       }, {
         activeSessions,
@@ -5051,16 +4993,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const botCfg = getBot(ds.larkAppId).config;
     const {
       collectAdoptCandidates,
+      adoptPickerCacheKey,
       cacheAdoptCandidates,
       getCachedAdoptCandidates,
       ADOPT_CALLBACK_COLLECT_BUDGET_MS,
     } = await import('../../services/adopt-picker.js');
-    let candidates = getCachedAdoptCandidates(rootId, Date.now());
+    const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfg, ds.session);
+    const pickerKey = adoptPickerCacheKey(rootId, botCfg.cliId, ds, adoptBotEnv);
+    let candidates = getCachedAdoptCandidates(pickerKey, Date.now());
     if (!candidates) {
       const { discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT } = await import('../../core/command-handler.js');
-      const adoptBotEnv = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
-        ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
-        : undefined;
       candidates = await collectAdoptCandidates(
         botCfg.cliId, botCfg.cliPathOverride, activeSessions,
         discoverResumableSessionsForBot, ADOPT_RESUME_LIMIT,
@@ -5072,11 +5014,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           ...(adoptBotEnv ? { botEnv: adoptBotEnv } : {}),
         },
       );
-      cacheAdoptCandidates(rootId, candidates, Date.now());
+      cacheAdoptCandidates(pickerKey, candidates, Date.now());
     } else if (value.action === 'adopt_pick') {
       // A pick usually precedes confirm, and the resume confirm reads this
       // snapshot: renew it so a pick just before the TTL still reaches confirm.
-      cacheAdoptCandidates(rootId, candidates, Date.now());
+      cacheAdoptCandidates(pickerKey, candidates, Date.now());
     }
     const { buildAdoptSelectCard } = await import('./card-builder.js');
     const cardJson = buildAdoptSelectCard(
@@ -5151,7 +5093,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
 
     const botCfg = getBot(ds.larkAppId).config;
-    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds } = await import('../../services/adopt-picker.js');
+    const { clearAdoptCandidates, getCachedAdoptCandidates, collectLiveSessionIds, adoptPickerCacheKey } = await import('../../services/adopt-picker.js');
+
+    const adoptBotEnv = resolveAdoptDiscoveryEnv(process.env, botCfg, ds.session);
+    const pickerKey = adoptPickerCacheKey(rootId, botCfg.cliId, ds, adoptBotEnv);
 
     // ── Resume-import path (key = "resume:<cliSessionId>") ──────────────
     if (entryKey.startsWith('resume:')) {
@@ -5161,12 +5106,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // with, or entries that filled the cap in place of live duplicates would
       // be cut off. Panes are not re-scanned here (3s callback budget); an
       // expired snapshot falls back to the query without live ids.
-      const snapshot = getCachedAdoptCandidates(rootId, Date.now());
+      const snapshot = getCachedAdoptCandidates(pickerKey, Date.now());
       const liveSessionIds = snapshot
         ? (snapshot.liveSessionIds ?? collectLiveSessionIds(snapshot.sessions))
-        : undefined;
-      const adoptBotEnv = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
-        ? resolveAtomcodeAdoptEnv(process.env, botCfg, ds.session)
         : undefined;
       const resumable = (botCfg.cliId === 'atomcode' || botCfg.cliId === 'qodercli')
         ? await discoverResumableSessionsForBot(
@@ -5184,12 +5126,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const target = resumable.find(r => r.cliSessionId === cliSessionId);
       if (!target) {
         await pickerReply(t('cmd.adopt.resume_not_found', undefined, localeForBot(ds.larkAppId)));
-        clearAdoptCandidates(rootId);
+        clearAdoptCandidates(pickerKey);
         if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
         return;
       }
       await startResumeImportSession(target, ds, { ...pickerDeps, getActiveCount: () => 0 }, larkAppId);
-      clearAdoptCandidates(rootId);
+      clearAdoptCandidates(pickerKey);
       if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
       return;
     }
@@ -5256,13 +5198,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     }
     if (!target) {
       await pickerReply(t('cmd.adopt.target_exited', undefined, localeForBot(ds.larkAppId)));
-      clearAdoptCandidates(rootId);
+      clearAdoptCandidates(pickerKey);
       if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
       return;
     }
     const { startAdoptSession } = await import('../../core/command-handler.js');
     await startAdoptSession(target, ds, { ...pickerDeps, getActiveCount: () => 0 }, larkAppId);
-    clearAdoptCandidates(rootId);
+    clearAdoptCandidates(pickerKey);
     if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
     return;
   }

@@ -507,6 +507,7 @@ import { legacyTMatesResidualForRow } from './legacy-tmates.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
 import { dismissSessionGroup, type DismissResult } from './dismiss-command.js';
+import { cleanupClosedSessionTemp } from './closed-session-temp.js';
 import { cleanupDismissWorktrees } from './worktree-cleanup-run.js';
 import { absorbedHostForTurn, sameMergedTurnGroup } from './turn-absorption-state.js';
 import {
@@ -4533,6 +4534,29 @@ ipcRoute('POST', `/api/sessions/:sessionId/${DEFERRED_TOPIC_CLAIM_ROUTE}`, async
   }
 });
 
+/** Host-only cleanup of scratch left by an already-closed historical session.
+ *  Unlike the close route this can never close an active replacement. The
+ *  owning daemon checks its live registry, retiring workers and fresh durable
+ *  row while holding the same admission gate as close. */
+ipcRoute('POST', '/api/sessions/:sessionId/cleanup-closed-temp', requireBoundBot(async (req, res, params) => {
+  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (coordinationModeIsPrimary()) {
+    return jsonRes(res, 409, { ok: false, error: 'durable_primary_unsupported' });
+  }
+  try {
+    const cleaned = await withBotTurnMutation(cachedLarkAppId,
+      () => cleanupClosedSessionTemp(params.sessionId));
+    return jsonRes(res, cleaned ? 200 : 409, cleaned
+      ? { ok: true }
+      : { ok: false, error: 'session_not_closed_or_busy' });
+  } catch (error) {
+    return jsonRes(res, 503, {
+      ok: false,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}));
+
 /** Canonical daemon-side close used by the dashboard and `botmux delete`.
  *  Host callers authenticate with HMAC; a read-isolated CLI may close only its
  *  exact live session with the rotating per-turn capability. */
@@ -5063,6 +5087,12 @@ function parsePromptKeyCandidates(
   return out;
 }
 
+// One Codex input may run both the CODEX_HOME and working-directory hooks.
+// Only pair opposite copies after a successful worker send. Never infer a
+// duplicate from prompt text, timing, or the mere presence of a second hook.
+const codexPromptReports = new WeakMap<NonNullable<DaemonSession['worker']>, Map<string, boolean>>();
+const CODEX_SUBMISSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 /**
  * Host-side atomic claim/pop for the UserPromptSubmit hook（#794 方向 B）。
  *
@@ -5087,6 +5117,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     nativeWakeRequestId?: unknown;
     nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
+    codexSubmissionId?: unknown;
+    codexExtraCopy?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
@@ -5095,6 +5127,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     nativeWakeRequestId?: unknown;
     nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
+    codexSubmissionId?: unknown;
+    codexExtraCopy?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
   // claim 只读 daemon 自有本轮非凭证上下文（reminder/whiteboard），receiver 会话
@@ -5245,23 +5279,39 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // submission once: it takes a second report for a prompt typed in the terminal.
   let submissionReported = body.submissionReported === true;
   if (!submissionReported && ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
-    try {
-      w.send({
-        type: 'prompt_submitted', at,
-        fingerprint,
-        ...(prefix ? { prefix } : {}),
-        // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
-        // 单候选保持旧消息形状。
-        ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
-      } satisfies DaemonToWorker, () => {
-        /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
-      });
+    const extraCopy = body.codexExtraCopy;
+    const key = (ds.initConfig?.cliId ?? ds.session.cliId) === 'codex' && typeof extraCopy === 'boolean'
+      && typeof body.codexSubmissionId === 'string' && CODEX_SUBMISSION_ID.test(body.codexSubmissionId)
+      ? `${params.sessionId}:${body.codexSubmissionId}:${fingerprint}` : undefined;
+    const reports = codexPromptReports.get(w);
+    if (key && reports?.has(key) && reports.get(key) !== extraCopy) {
+      reports.delete(key);
       submissionReported = true;
-    } catch { /* IPC gone */ }
+    } else {
+      try {
+        w.send({
+          type: 'prompt_submitted', at,
+          fingerprint,
+          ...(prefix ? { prefix } : {}),
+          // 多候选（raw + 一层 unwrapped）时交给 worker 台账做同样的候选消歧；
+          // 单候选保持旧消息形状。
+          ...(keyCandidates.length > 1 ? { keyCandidates } : {}),
+        } satisfies DaemonToWorker, () => {
+          /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
+        });
+        submissionReported = true;
+        if (key && typeof extraCopy === 'boolean') {
+          const pending = reports ?? new Map<string, boolean>();
+          if (!reports) codexPromptReports.set(w, pending);
+          pending.set(key, extraCopy);
+          if (pending.size > 64) pending.delete(pending.keys().next().value!);
+        }
+      } catch { /* IPC gone */ }
+    }
   }
   const notFound = (error: string): void =>
     jsonRes(res, 404, { ok: false, error, ...(submissionReported ? { submissionReported } : {}) });
-  // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 turnId，因此
+  // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 Botmux turnId，因此
   // 只有全局唯一精确/前缀匹配才能领取；同正文多候选必须 fail-open，不能按队序猜。
   const turnId = ds?.managedTurnOrigin?.turnId;
   if (!turnId) return notFound('no_active_turn');
@@ -15785,9 +15835,12 @@ ipcRoute('PUT', '/api/group-chat-policy/:chatId', requireBoundBot(async (req, re
   return jsonRes(res, 200, { ok: true, ...result.state });
 }, NOT_BOUND_BODY.okFalse));
 
-// Per-chat @ policy companion to /api/group-reply-mode. Host clients and local
-// E2E teardown can restore a baseline without another fragile round of browser
-// commands. Same HMAC, topology and hot-write path as /mention-mode.
+// Per-chat @ policy companion to the regular-group reply-mode route. Host
+// clients and local E2E teardown can restore a baseline without another
+// fragile round of browser commands. Same HMAC and hot-write path as
+// /mention-mode; regular groups and topic groups both read this per-chat policy
+// (topic groups use it for no-@ continuation/ambient rules), while DMs and
+// unconfirmed topology stay rejected.
 ipcRoute('PUT', '/api/group-mention-mode/:chatId', async (req, res, p) => {
   if (!cachedLarkAppId) return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
@@ -15797,7 +15850,7 @@ ipcRoute('PUT', '/api/group-mention-mode/:chatId', async (req, res, p) => {
   if (!mode) return jsonRes(res, 400, { ok: false, error: 'invalid_mode' });
   const chatMode = await getChatModeStrict(cachedLarkAppId, p.chatId);
   if (chatMode === 'unknown') return jsonRes(res, 503, { ok: false, error: 'chat_mode_unconfirmed' });
-  if (chatMode !== 'group') return jsonRes(res, 409, { ok: false, error: 'regular_group_required' });
+  if (chatMode !== 'group' && chatMode !== 'topic') return jsonRes(res, 409, { ok: false, error: 'regular_group_required' });
   if (isSessionGroup(p.chatId)) return jsonRes(res, 409, { ok: false, error: 'session_group_not_configurable' });
   const result = await setChatMentionMode(cachedLarkAppId, p.chatId, mode);
   if (!result.ok) return jsonRes(res, 500, { ok: false, error: result.reason });

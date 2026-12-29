@@ -19,10 +19,12 @@ import {
   awaitCommandReply,
   followUpMessage,
   expectedRecallMarker,
+  messageTag,
   sendMessage,
   typeThreadReply,
   openChat,
   openThreadForMessage,
+  openNativeTopicForMessage,
   waitForReplyLine,
   reopenTopic,
   recordTextEvidence,
@@ -48,6 +50,34 @@ async function releaseBrowser(session: Partial<BrowserSession>): Promise<void> {
 }
 
 /**
+ * Try the established topic-list path first. If its virtualized list stays
+ * stale, open the exact root message already visible in the main conversation
+ * through its native topic toolbar instead of declaring the topic missing.
+ */
+export async function openTopicForConversation(
+  agent: PlaywrightAgent,
+  page: Page,
+  msg: string,
+  ops: { openFromList?: () => Promise<void>; openNative?: () => Promise<void> } = {},
+): Promise<void> {
+  const openFromList = ops.openFromList
+    ?? (() => openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page }));
+  const openNative = ops.openNative ?? (() => openNativeTopicForMessage(agent, page, msg));
+  try {
+    await openFromList();
+  } catch (listError) {
+    try {
+      await openNative();
+    } catch (nativeError) {
+      throw new AggregateError(
+        [listError, nativeError],
+        `Could not open topic ${messageTag(msg)} from the list or its root message`,
+      );
+    }
+  }
+}
+
+/**
  * Open a new topic with a recall probe and wait for its reply. The reply line
  * (`ACK-<tag> RECALL ACK-<tag>`) exists only in the bot's answer — counting a
  * bare ACK marker is not enough, because the topic list previews the prompt.
@@ -55,7 +85,7 @@ async function releaseBrowser(session: Partial<BrowserSession>): Promise<void> {
  */
 async function startTopic({ agent, page }: BrowserSession, msg: string): Promise<void> {
   await sendMessage(agent, msg, page);
-  await openThreadForMessage(agent, { timeoutMs: 120_000, msgHint: msg, page });
+  await openTopicForConversation(agent, page, msg);
   await waitForReplyLine(page, expectedRecallMarker(msg, msg), { agent, reopen: reopenTopic(agent, page, msg) });
 }
 

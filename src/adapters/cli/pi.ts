@@ -1140,6 +1140,7 @@ export function createPiAdapter(
       initialPrompt,
       nativeSessionTitle,
       model,
+      piLauncher,
       reasoningEffort,
       botName,
       botOpenId,
@@ -1211,9 +1212,12 @@ export function createPiAdapter(
         env.BOTMUX_APPEND_SYSTEM_PROMPT = botmuxAppendPrompt;
       }
 
-      // Resolve against the child env (per-bot env wins over daemon env), the
-      // same env pi sees, so an agent-dir overlay / HOME redirect is honored.
-      const resolvedModel = resolvePiModelForSpawn(model, { ...process.env, ...env });
+      // CJADK selects the model before starting Pi. Adding native Pi's
+      // defaultProvider here can turn a valid launcher id into an unknown one.
+      // Keep explicitly qualified ids intact on both paths.
+      const resolvedModel = piLauncher === 'cjadk'
+        ? model?.trim()
+        : resolvePiModelForSpawn(model, { ...process.env, ...env });
 
       // Same defense as the claude adapter's `--effort` filter: the saved
       // config only ever carries a level the service layer vouched for, but a
