@@ -55,6 +55,7 @@ export type PersonalSubstituteInboundTransport = PersonalSubstituteTransport | '
 export type PersonalSubstituteDmScope = 'inherit' | 'owner_self_only' | 'allowlist' | 'all_internal_human';
 export type PersonalSubstituteDmReplyMode = 'plain' | 'quote' | 'thread';
 export type PersonalSubstituteReplyFormat = 'legacy' | 'post' | 'card';
+export const DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT = 'post' satisfies PersonalSubstituteReplyFormat;
 
 export function isPersonalSubstituteReplyFormat(value: unknown): value is PersonalSubstituteReplyFormat {
   return value === 'legacy' || value === 'post' || value === 'card';
@@ -159,7 +160,7 @@ export interface PersonalSubstituteGlobalConfig {
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
   replyMode?: 'thread' | 'quote';
-  /** Only authenticated prefixed platform replies opt into rich rendering. */
+  /** Eligible platform replies default to Markdown post; legacy remains an explicit opt-out. */
   replyFormat?: PersonalSubstituteReplyFormat;
   /** One notice per verified, prefixed platform turn. Zero disables it. */
   progressReminderSec?: number;

@@ -7915,6 +7915,36 @@ export function findActiveSessionsByChatStrict(chatId: string): Session[] {
   return [...matches.values()];
 }
 
+/** Durable closed rows in one chat across every local Bot store. This is a
+ * destructive-cleanup inventory, so unreadable and known-unmigrated stores fail
+ * closed rather than silently narrowing the candidates. Only fresh disk rows
+ * count: an in-memory closed projection is not deletion authority. */
+export function findClosedSessionsByChatStrict(chatId: string): Session[] {
+  load();
+  if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
+  const dataDir = config.session.dataDir;
+  const pending = listUnmigratedAppIds(dataDir).filter(id => id && id !== currentAppId);
+  if (pending.length > 0) {
+    const known = knownBotAppIds({ dataDir, strict: true });
+    const unmigrated = pending.filter(id => known.has(id));
+    if (unmigrated.length > 0) {
+      throw new SessionStoreUnmigratedError(
+        `会话库尚未迁移到 SQLite（${unmigrated.map(id => storeJsonFileName(id)).join('、')} 仍在，对应 sessions.db 不存在）`,
+      );
+    }
+  }
+  const matches = new Map<string, Session>();
+  for (const ref of listStoreRefs(dataDir, { strict: true })) {
+    for (const [, session] of readStoreEntries(ref, true)) {
+      if (session.chatId !== chatId || session.status !== 'closed') continue;
+      // The store directory owns rows written before larkAppId persistence.
+      const stamped = { ...session, larkAppId: ref.appId ?? session.larkAppId };
+      matches.set(`${stamped.larkAppId ?? ''}\0${session.sessionId}`, stamped);
+    }
+  }
+  return [...matches.values()];
+}
+
 export function findActiveSessionsByWorkingDir(workingDir: string): Session[] {
   return findActiveSessionsMatching(s => s.workingDir === workingDir);
 }

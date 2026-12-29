@@ -14,6 +14,8 @@ export const h = {
   retained: vi.fn(async (): Promise<true | undefined> => true),
   owns: vi.fn(async (): Promise<LocalBotOnlyChatProof> => ({ ok: true, multiBot: false, onlinePeers: [] })),
   inventory: vi.fn<() => Session[]>(),
+  closedInventory: vi.fn<() => Session[]>(),
+  cleanupTemp: vi.fn<(sessionId: string, dataDir?: string) => Promise<boolean>>(),
   remove: vi.fn(),
   online: vi.fn((app: string): { larkAppId: string; ipcPort: number } | null => ({ larkAppId: app, ipcPort: 4100 })),
   ipc: vi.fn(),

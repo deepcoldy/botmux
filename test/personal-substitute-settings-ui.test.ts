@@ -122,7 +122,7 @@ describe('personal substitute settings projection', () => {
       allowExternal: false,
       targets: [],
       replyMode: 'quote',
-      replyFormat: 'legacy',
+      replyFormat: 'post',
       topicGroups: true,
       topicActiveSessionTrigger: true,
       disableControlCard: false,

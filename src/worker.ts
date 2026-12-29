@@ -3186,7 +3186,8 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
     || msg.type === 'turn_input_superseded' || msg.type === 'turn_native_anchor'
     || msg.type === 'antigravity_eligibility_recovery'
     || msg.type === 'antigravity_eligibility_recovery_cancel'
-    || msg.type === 'scheduled_wait_cancelled') {
+    || msg.type === 'scheduled_wait_cancelled'
+    || msg.type === 'antigravity_oneshot_timers_sync') {
     delete context.scope.execution;
     delete context.scope.runtime;
     delete context.scope.operationId;
@@ -5121,12 +5122,13 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
     requestProtectedSecretChannel: requestProtectedSecretChannel,
     protectedMcpPolicy: lastInitConfig?.substituteReadOnly ? undefined : lastInitConfig?.protectedMcpPolicy,
     protectedEgressSocketPath: sessionProtectedHttpEgressHost?.socketPath,
+    onStarted: host => writeMcpGatewayLaunchRecord(config.session.dataDir, sessionId, host.socketPath),
     onError: error => log(`[mcp-gateway] host error: ${error.message}`),
   });
   // The NEXT worker generation reads this record to decide whether a surviving
   // persistent pane can be reattached (relay reconnects to the same path)
-  // instead of killed for a cold-resume.
-  writeMcpGatewayLaunchRecord(config.session.dataDir, sessionId, sessionMcpGatewayHost.socketPath);
+  // instead of killed for a cold-resume. startSessionMcpGatewayHost publishes
+  // it through onStarted while still holding the Gateway lifecycle lock.
 }
 
 /** v2 read isolation — provision a bot's PER-BOT config dir under its BOT_HOME so the
@@ -21373,6 +21375,7 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
       && codexBridgeQueue.peekRetiredOneShotScheduleOwners().length > 0) {
       flushRetiredOneShotScheduleOwners();
     }
+    if (typeof syncAntigravityOneShotTimersToDaemon === 'function') syncAntigravityOneShotTimersToDaemon();
   } catch (error) {
     log(`Antigravity daemon reconciliation failed: ${String(error)}`);
     // Unanchored sessions may never have had a cron; keep the failure in logs.
@@ -21402,6 +21405,40 @@ function syncCronTaskAnchorsToDaemon(): void {
     send({ type: 'cron_task_anchors_sync', anchors });
   } catch (err: any) {
     log(`Cron task anchor sync failed (${err.message})`);
+  }
+}
+
+let lastSyncedAntigravityOneShotTimerCount: number | undefined;
+
+/** Sync live, non-killing Antigravity one-shot `schedule(DurationSeconds)`
+ *  timer count to the daemon whenever it changes. Strictly display-only for
+ *  the idle streaming card header; skips initial zero (daemon defaults to
+ *  undefined) and retains the prior dedupe value if IPC send throws. */
+function syncAntigravityOneShotTimersToDaemon(): void {
+  if (typeof send !== 'function') return;
+  let count = 0;
+  if ((typeof structuredBridgeIs !== 'function' || structuredBridgeIs('antigravity'))
+    && lastInitConfig?.adoptMode !== true) {
+    const state = typeof antigravityBridgeState === 'function' ? antigravityBridgeState() : undefined;
+    if (state?.oneShotScheduleTaskIds?.length) {
+      const pendingKills = new Set((state.pendingDaemonKills ?? []).map(entry => entry.taskId));
+      const liveIds = new Set<string>();
+      for (const id of state.oneShotScheduleTaskIds) {
+        if (id && !pendingKills.has(id)) liveIds.add(id);
+      }
+      count = liveIds.size;
+    }
+  }
+  if (lastSyncedAntigravityOneShotTimerCount === undefined) {
+    if (count === 0) return;
+  } else if (count === lastSyncedAntigravityOneShotTimerCount) {
+    return;
+  }
+  try {
+    send({ type: 'antigravity_oneshot_timers_sync', count });
+    lastSyncedAntigravityOneShotTimerCount = count;
+  } catch (err: any) {
+    log(`Antigravity one-shot timer count sync failed (${err.message})`);
   }
 }
 
@@ -28760,6 +28797,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
   if (mode === 'baseline-existing' && !scheduledRecoveryUsed && existsSync(rolloutPath)) {
     reconcileAntigravityDaemonStateAfterAttach(rolloutPath);
   }
+  if (typeof syncAntigravityOneShotTimersToDaemon === 'function') syncAntigravityOneShotTimersToDaemon();
   try {
     codexBridgeWatcher = fsWatch(rolloutPath, { persistent: false }, () => {
       try { codexBridgeIngest(); } catch (err: any) { log(`Codex bridge ingest error: ${err.message}`); }
@@ -29143,6 +29181,7 @@ function codexBridgeDetachFile(): void {
   codexBridgePendingTail = '';
   codexBridgeBaselineDone = false;
   structuredBridgeDriverState = undefined;
+  if (typeof syncAntigravityOneShotTimersToDaemon === 'function') syncAntigravityOneShotTimersToDaemon();
   ompQuietCandidateKey = undefined;
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
@@ -30658,6 +30697,9 @@ function codexBridgeIngest(opts: {
   }
   if (structuredBridgeIs('antigravity') && typeof syncAntigravityBaselineTurnDaemons === 'function') {
     syncAntigravityBaselineTurnDaemons();
+  }
+  if (structuredBridgeIs('antigravity') && typeof syncAntigravityOneShotTimersToDaemon === 'function') {
+    syncAntigravityOneShotTimersToDaemon();
   }
   let traexNativeContinuationObservation: TraexNativeContinuationObservation | undefined;
   if (structuredBridgeIs('traex') && !lastInitConfig?.adoptMode) {
@@ -33815,6 +33857,7 @@ function stopCodexBridge(): void {
   codexBridgePendingTail = '';
   codexBridgeBaselineDone = false;
   structuredBridgeDriverState = undefined;
+  if (typeof syncAntigravityOneShotTimersToDaemon === 'function') syncAntigravityOneShotTimersToDaemon();
   ompQuietCandidateKey = undefined;
   ompQuietCandidateCompleteOffset = undefined;
   antigravityQuietCandidateKey = undefined;
@@ -50922,12 +50965,19 @@ function startScreenUpdates(): void {
       }
     })();
   };
+  let lastSampleBinding: RuntimeEventBinding | undefined;
   screenUpdateTimer = setInterval(() => {
     // This worker-wide timer starts before spawn; pin each sample, not the timer,
     // to the runtime it observes so delayed frames retain their original fence.
     const scope = workerSessionEventScope;
     const binding = scope?.currentBinding();
     if (scope && !binding) return;
+    // A rebind can fence out the last frame while the daemon flushes it.
+    // Publish the new binding's first observation even on a quiet screen.
+    if (binding !== lastSampleBinding) {
+      lastSampleBinding = binding;
+      lastSentStatus = undefined;
+    }
     if (scope && binding) scope.run(binding, sample);
     else sample();
   }, SCREEN_UPDATE_INTERVAL_MS);

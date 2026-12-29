@@ -16263,6 +16263,8 @@ describe('im.message.receive_v1 — stale topic detection (topic → group conve
     mockGetChatMode.mockImplementation(async (_appId: string, _chatId: string, options?: { forceRefresh?: boolean }) => {
       return options?.forceRefresh ? 'group' : 'topic';
     });
+    mockGetChatMode.mockClear();
+    logger.info.mockClear();
     handlers.isSessionOwner.mockReturnValue(false);
 
     const event = makeUserMessageEvent({
@@ -16285,6 +16287,20 @@ describe('im.message.receive_v1 — stale topic detection (topic → group conve
       larkAppId: MY_APP_ID,
     }));
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // The self-heal must still pay exactly one forceRefresh chat.get and log
+    // the confirmed flip with the reroute outcome (#6783 source gate).
+    const forceRefreshCalls = mockGetChatMode.mock.calls.filter(
+      ([, , options]) => (options as { forceRefresh?: boolean } | undefined)?.forceRefresh === true,
+    );
+    expect(forceRefreshCalls).toHaveLength(1);
+    const infoLines = logger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLines.some(line =>
+      line.includes('[chat-mode-converted]')
+      && line.includes("flipped 'topic' → 'group'")
+      && line.includes('rerouting')
+      && line.includes('as chat-scope'),
+    )).toBe(true);
   });
 
   it('keeps thread-scope on topic-cache flip-back when regular group thread replies are enabled', async () => {
@@ -16292,6 +16308,8 @@ describe('im.message.receive_v1 — stale topic detection (topic → group conve
     mockGetChatMode.mockImplementation(async (_appId: string, _chatId: string, options?: { forceRefresh?: boolean }) => {
       return options?.forceRefresh ? 'group' : 'topic';
     });
+    mockGetChatMode.mockClear();
+    logger.info.mockClear();
     handlers.isSessionOwner.mockReturnValue(false);
 
     const event = makeUserMessageEvent({
@@ -16312,6 +16330,101 @@ describe('im.message.receive_v1 — stale topic detection (topic → group conve
       larkAppId: MY_APP_ID,
     }));
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // The cached topic really flipped (forceRefresh still runs), but new-topic
+    // returns the same {thread, messageId} shape — the log must describe the
+    // routing as kept, not claim a reroute to a different scope (#6783).
+    const forceRefreshCalls = mockGetChatMode.mock.calls.filter(
+      ([, , options]) => (options as { forceRefresh?: boolean } | undefined)?.forceRefresh === true,
+    );
+    expect(forceRefreshCalls).toHaveLength(1);
+    const infoLines = logger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLines.some(line =>
+      line.includes('[chat-mode-converted]')
+      && line.includes("flipped 'topic' → 'group'")
+      && line.includes('keeping thread-scope routing'),
+    )).toBe(true);
+    expect(infoLines.some(line => line.includes('rerouting msg=') && line.includes('as thread-scope'))).toBe(false);
+  });
+
+  it('does NOT forceRefresh or log a conversion for a regular-group new-topic seed cached as group (#6783)', async () => {
+    // The exact false positive from #6783: the group is a plain 普通群 whose
+    // cached mode is 'group'; its `new-topic` reply mode deliberately produces
+    // the same {thread, anchor=messageId} shape as a stale topic-chat seed.
+    setupBotState({ regularGroupReplyMode: 'new-topic' });
+    mockGetChatMode.mockImplementation(async () => 'group');
+    mockGetChatMode.mockClear();
+    logger.info.mockClear();
+    handlers.isSessionOwner.mockReturnValue(false);
+
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA top-level in a flat regular group' }),
+      messageId: 'msg-newtopic-plain-group',
+      chatId: 'chat-newtopic-plain-group',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    // Routing is the intended new-topic thread seed...
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread',
+      anchor: 'msg-newtopic-plain-group',
+      larkAppId: MY_APP_ID,
+    }));
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // ...but no redundant forceRefresh chat.get and no bogus flip log.
+    const forceRefreshCalls = mockGetChatMode.mock.calls.filter(
+      ([, , options]) => (options as { forceRefresh?: boolean } | undefined)?.forceRefresh === true,
+    );
+    expect(forceRefreshCalls).toHaveLength(0);
+    const infoLines = logger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLines.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
+  });
+
+  it('does NOT reverse-refresh when a message listener owns the thread route (source gate equivalence)', async () => {
+    // A listener with replyPolicy=thread rewrites routingSource to
+    // 'topic-chat' even in a plain group; the explicit !messageListener clause
+    // must keep it out of the stale-topic reverse conversion guard (#6783).
+    setupBotState({
+      messageListeners: {
+        'chat-listener-6783': {
+          enabled: true,
+          prompt: 'handle listener messages',
+          senderPolicy: { mode: 'all_except_excluded' },
+          messagePolicy: { includeMsgTypes: ['text'], scope: 'all' },
+          replyPolicy: { mode: 'thread', sessionMode: 'per_message' },
+        },
+      },
+    });
+    mockGetChatMode.mockImplementation(async () => 'topic');
+    mockGetChatMode.mockClear();
+    logger.info.mockClear();
+    handlers.isSessionOwner.mockReturnValue(false);
+
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: 'listener eligible top-level report' }),
+      messageId: 'msg-listener-thread-6783',
+      chatId: 'chat-listener-6783',
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    // Positive control: the listener really matched and took the route.
+    const infoLines = logger.info.mock.calls.map(args => String(args[0]));
+    expect(infoLines.some(line => line.includes(`[message-listener:${MY_APP_ID}] matched`))).toBe(true);
+    const forceRefreshCalls = mockGetChatMode.mock.calls.filter(
+      ([, , options]) => (options as { forceRefresh?: boolean } | undefined)?.forceRefresh === true,
+    );
+    expect(forceRefreshCalls).toHaveLength(0);
+    expect(infoLines.some(line => line.includes('[chat-mode-converted]'))).toBe(false);
   });
 
   it('keeps thread-scope when reverify confirms still 话题群 (no flip-back)', async () => {

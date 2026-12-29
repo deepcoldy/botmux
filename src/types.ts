@@ -292,7 +292,7 @@ export interface SubstituteOwnerTurnPolicy {
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
    * default, legacy undefined may inherit the steward signature. */
   ownerSendSignature?: string;
-  /** Rendering is fixed at admission. Old turns retain the legacy payload. */
+  /** Explicit rendering is frozen at admission; an eligible missing value uses the Markdown-post default. */
   replyFormat?: import('./core/personal-substitute-config.js').PersonalSubstituteReplyFormat;
   /** Exact owner-answer channel selected at admission. Old turns without this
    * field remain on the legacy plugin channel and cannot change mid-turn. */
@@ -3903,6 +3903,10 @@ export type WorkerToDaemonBase =
    *  the exact originating IM attempt: remove its acknowledgement without DONE
    *  and close its existing TurnResult as unavailable, never mint a new result. */
   | { type: 'scheduled_wait_cancelled'; sessionId: string; turnId: string; dispatchAttempt?: number }
+  /** Display-only snapshot of live Antigravity one-shot `schedule(DurationSeconds)`
+   *  timers on this worker. Drives the idle streaming card's timer-wait header
+   *  without affecting execution capacity, idle suspend, or close-busy gating. */
+  | { type: 'antigravity_oneshot_timers_sync'; count: number }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
