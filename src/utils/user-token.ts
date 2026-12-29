@@ -2055,33 +2055,203 @@ type AuthorizedUser =
    *  must say what failed rather than just "failed". */
   | { ok: false; reason: string };
 
-async function fetchAuthorizedUser(
+// user_info 是授权码被消费之后的纯只读幂等回读：重试它不会再次兑换 code，也不会
+// 改变「以实际授权人落盘」的判定。线上观察到 Bun 新建连接偶发 ECONNRESET（报错
+// 形如 "The socket connection was closed unexpectedly"），立即重试即可拿到 200；
+// 不重试会把已经换到的 access_token 白白丢弃。只对「结果未知」的传输/网关故障做
+// 有界重试；确定性失败（401/403、业务 code 非 0、缺 open_id、Abort）立即 fail-closed。
+const USER_INFO_MAX_ATTEMPTS = 3;
+/** 第 1、2 次失败后的退避；最后一次失败后不再等待。 */
+const USER_INFO_RETRY_DELAYS_MS = [300, 800] as const;
+const USER_INFO_RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const USER_INFO_TRANSPORT_CODES = new Set([
+  'ECONNABORTED', 'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN',
+  'ENETUNREACH', 'EHOSTUNREACH', 'ENOTFOUND', 'EPIPE', 'ERR_NETWORK',
+]);
+// undici/Bun 会把结构化 code 放在顶层或 cause 链上；部分层只在 message 里保留文本
+// （Node: "fetch failed" + cause.code=UND_ERR_SOCKET；Bun: 顶层 code=ECONNRESET +
+// "socket connection was closed unexpectedly"）。刻意不匹配裸 "timeout"/"aborted"：
+// 前者可能是任意 API 错误，后者必须立即停止。
+const USER_INFO_TRANSPORT_TEXT_RE = /\b(?:ECONNABORTED|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENOTFOUND|EPIPE|ERR_NETWORK|UND_ERR_[A-Z0-9_]+)\b|socket (?:hang up|disconnected|connection was closed)|connection (?:reset|refused|timed out|closed)|network error|timeout of \d+ms exceeded|fetch failed/i;
+
+interface UserInfoErrorLayer {
+  name?: unknown;
+  code?: unknown;
+  status?: unknown;
+  response?: { status?: unknown } | null;
+  message?: unknown;
+  cause?: unknown;
+}
+
+/** Walk the bounded cause chain: fetch/SDK wrappers may hide the real code. */
+function userInfoErrorLayers(error: unknown): UserInfoErrorLayer[] {
+  const layers: UserInfoErrorLayer[] = [];
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 6; depth++) {
+    const layer = current as UserInfoErrorLayer;
+    layers.push(layer);
+    current = layer.cause;
+  }
+  return layers;
+}
+
+function userInfoLayerStatus(layer: UserInfoErrorLayer): number | undefined {
+  const status = layer?.status ?? layer?.response?.status;
+  return typeof status === 'number' && Number.isInteger(status) ? status : undefined;
+}
+
+export function isRetryableUserInfoHttpStatus(status: number): boolean {
+  return USER_INFO_RETRYABLE_HTTP_STATUSES.has(status);
+}
+
+/**
+ * 判定一次「抛异常」的 user_info 请求是否值得重试。HTTP 非 2xx 状态走 Response
+ * 分支（见 fetchAuthorizedUser），这里额外兼容把状态挂在 error 上的形态。
+ * 显式 HTTP 状态优先于传输文案：401/403/404 等是确定性裁决，不能被内层的
+ * ECONNRESET 文本翻成可重试；429/502/503/504 则按政策重试。Abort 一律不重试。
+ */
+export function isTransientUserInfoError(error: unknown): boolean {
+  const layers = userInfoErrorLayers(error);
+  if (layers.some(layer => layer?.name === 'AbortError')) return false;
+
+  const statuses = layers
+    .map(userInfoLayerStatus)
+    .filter((status): status is number => status !== undefined);
+  if (statuses.length > 0) {
+    const definitiveClientError = statuses.some(status =>
+      status >= 400 && status < 500 && !USER_INFO_RETRYABLE_HTTP_STATUSES.has(status));
+    if (definitiveClientError) return false;
+    return statuses.some(status => USER_INFO_RETRYABLE_HTTP_STATUSES.has(status));
+  }
+
+  if (layers.some(layer => {
+    const code = layer?.code;
+    return typeof code === 'string'
+      && (USER_INFO_TRANSPORT_CODES.has(code.toUpperCase())
+        || /^UND_ERR_[A-Z0-9_]+$/.test(code.toUpperCase()));
+  })) {
+    return true;
+  }
+  if (layers.some(layer => layer?.name === 'TimeoutError' || layer?.name === 'LarkCallTimeoutError')) {
+    return true;
+  }
+  return layers.some(layer => typeof layer?.message === 'string'
+    && USER_INFO_TRANSPORT_TEXT_RE.test(layer.message));
+}
+
+function userInfoErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  return String(error);
+}
+
+function abortFailureReason(signal?: AbortSignal): string {
+  if (signal?.aborted) {
+    const reason = signal.reason;
+    return reason instanceof Error ? reason.message : '请求已中止';
+  }
+  return '请求已中止';
+}
+
+/** 可中断的退避等待；假时钟 harness 与真实定时器都能工作。 */
+function userInfoSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason instanceof Error ? signal.reason : new Error('aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export interface FetchUserInfoOptions {
+  maxAttempts?: number;
+  /** 每次重试前的等待；缺省 300ms、800ms（最后一次失败后不等待）。 */
+  delaysMs?: readonly number[];
+  /** 注入等待（测试用记录型 no-op 可避免真实等待）。 */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** 回调链路无法从外部传参，用测试钩子注入短延迟；生产保持 null。 */
+let userInfoRetryOptionsForTest: FetchUserInfoOptions | null = null;
+export function __setUserInfoRetryOptionsForTest(options: FetchUserInfoOptions | null): void {
+  userInfoRetryOptionsForTest = options;
+}
+
+export async function fetchAuthorizedUser(
   accessToken: string,
   brand: Brand,
   signal?: AbortSignal,
   openApiBaseUrl?: string,
+  options?: FetchUserInfoOptions,
 ): Promise<AuthorizedUser> {
-  try {
-    const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v1/user_info`, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      ...(signal ? { signal } : {}),
-    });
-    if (!res.ok) return { ok: false, reason: `user_info HTTP ${res.status}` };
-    const body = await res.json() as { code?: number; msg?: string; data?: { open_id?: string; name?: string } };
-    if (body.code !== 0 || !body.data) {
-      return { ok: false, reason: `user_info code ${body.code ?? 'unknown'}${body.msg ? `: ${body.msg}` : ''}` };
+  const config: FetchUserInfoOptions = { ...userInfoRetryOptionsForTest, ...options };
+  const maxAttempts = Math.max(1, config.maxAttempts ?? USER_INFO_MAX_ATTEMPTS);
+  const delays = config.delaysMs ?? USER_INFO_RETRY_DELAYS_MS;
+  const sleep = config.sleep ?? userInfoSleep;
+  let lastReason = 'user_info 请求失败';
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (signal?.aborted) {
+      return { ok: false, reason: abortFailureReason(signal) };
     }
-    if (!isUsableOpenId(body.data.open_id)) {
-      return { ok: false, reason: 'user_info 未返回可用的 open_id' };
+
+    let retryable = false;
+    try {
+      const res = await fetch(`${larkHosts(brand, openApiBaseUrl).openApi}/open-apis/authen/v1/user_info`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        ...(signal ? { signal } : {}),
+      });
+      if (res.ok) {
+        const body = await res.json() as { code?: number; msg?: string; data?: { open_id?: string; name?: string } };
+        if (body.code !== 0 || !body.data) {
+          return { ok: false, reason: `user_info code ${body.code ?? 'unknown'}${body.msg ? `: ${body.msg}` : ''}` };
+        }
+        if (!isUsableOpenId(body.data.open_id)) {
+          return { ok: false, reason: 'user_info 未返回可用的 open_id' };
+        }
+        return {
+          ok: true,
+          openId: body.data.open_id,
+          ...(body.data.name ? { userName: body.data.name } : {}),
+        };
+      }
+      lastReason = `user_info HTTP ${res.status}`;
+      retryable = isRetryableUserInfoHttpStatus(res.status);
+    } catch (error) {
+      // 中止（无论来自 signal 还是 fetch 自身）是调用方的明确决定，立即停止，
+      // 不能把 AbortError 当成瞬态网络故障重试。
+      if (signal?.aborted
+        || userInfoErrorLayers(error).some(layer => layer?.name === 'AbortError')) {
+        return { ok: false, reason: abortFailureReason(signal) || userInfoErrorMessage(error) };
+      }
+      lastReason = userInfoErrorMessage(error);
+      retryable = isTransientUserInfoError(error);
     }
-    return {
-      ok: true,
-      openId: body.data.open_id,
-      ...(body.data.name ? { userName: body.data.name } : {}),
-    };
-  } catch (e) {
-    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
+
+    if (!retryable || attempt === maxAttempts - 1) {
+      return { ok: false, reason: lastReason };
+    }
+
+    logger.warn(
+      `[user-token] user_info 瞬时失败，将重试 ${attempt + 1}/${maxAttempts - 1}：${lastReason}`,
+    );
+    const delayMs = delays[attempt] ?? delays[delays.length - 1] ?? 0;
+    try {
+      await sleep(delayMs, signal);
+    } catch (error) {
+      return { ok: false, reason: abortFailureReason(signal) || userInfoErrorMessage(error) };
+    }
   }
+
+  return { ok: false, reason: lastReason };
 }
 
 /**
@@ -2269,7 +2439,8 @@ export async function handleCallbackUrlDetailed(
       logger.warn(`[user-token] 放弃保存：无法确认授权人（${authorized.reason}）`);
       return failed(
         `❌ 授权未完成：拿到了 token，但无法确认是谁完成的授权（${authorized.reason}），`
-          + `为避免记到错误的人名下，本次没有保存。请重新 /login。`,
+          + '为避免记到错误的人名下，本次没有保存。请重新发起授权（重新走一次授权链接，'
+          + '或在飞书发送 /login）。',
         'authorization_identity_unverified',
       );
     }
