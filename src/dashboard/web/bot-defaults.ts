@@ -1150,6 +1150,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
   const text = (value?: string | null) => Boolean(value?.trim());
   const fields = (value?: object | null) => Boolean(value && Object.keys(value).length);
   const follow = bot.ownerGroupFollow;
+  const footerCost = bot.replyFooterCost;
   const legacyAutomation = bot.apiOnly || bot.brand === 'lark';
   const tracesModified = text(bot.defaultOncall?.traceDir) || text(bot.defaultOncall?.traceGroupNameRegex)
     || bot.defaultOncall?.traceGroupNameRegexEnabled === true
@@ -1222,7 +1223,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.replyCardShowTools === false || bot.replyCardNativeCot || bot.replyCardMermaid
       || mermaidLimitKeys.some(key => bot[key] !== undefined && bot[key] !== mermaidLimits[key].initial)
       || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])
-      || bot.replyFooterCost?.enabled === true || Boolean(bot.replyFooterTemplate)],
+      || footerCost?.enabled || footerCost?.mode === 'detailed' || footerCost?.currency === 'cny'
+      || footerCost?.showSessionTotal || Boolean(bot.replyFooterTemplate)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes
       || bot.longTaskReminder.intervalMinutes !== DEFAULT_LONG_TASK_REMINDER.intervalMinutes)],
