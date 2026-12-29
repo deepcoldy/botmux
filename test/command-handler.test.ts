@@ -14899,6 +14899,33 @@ describe('handleCommand', () => {
 
       afterEach(() => { resumeStore.list = undefined; });
 
+      it('lists and imports only the bot Codex home for /adopt and /adopt <id>', async () => {
+        const { codexAdoptHomes } = await import('./helpers/codex-adopt-home.js');
+        const { bot, daemon, cleanup } = await codexAdoptHomes();
+        const previous = vi.mocked(getBot).getMockImplementation();
+        const config = defaultGetBot(LARK_APP_ID);
+        vi.mocked(getBot).mockReturnValue({
+          ...config, config: { ...config.config, cliId: 'codex', cliConfigDir: bot.home },
+        });
+        try {
+          const ds = makeDaemonSession({ session: makeSession({ cliId: 'codex' }) });
+          const deps = makeDeps(ds);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt'), deps, LARK_APP_ID);
+          const rows = vi.mocked(buildAdoptSelectCard).mock.calls.at(-1)?.[3];
+          expect(rows?.map(row => row.cliSessionId)).toEqual([bot.id]);
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${daemon.id}`), deps, LARK_APP_ID);
+          expect(forkWorker).not.toHaveBeenCalled();
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt ${bot.id}`), deps, LARK_APP_ID);
+          expect(ds.session.cliSessionId).toBe(bot.id);
+          expect(ds.workingDir).toBe(bot.home);
+          expect(process.env.CODEX_HOME).toBe(daemon.home);
+        } finally {
+          if (previous) vi.mocked(getBot).mockImplementation(previous);
+          else vi.mocked(getBot).mockReset();
+          cleanup();
+        }
+      });
+
       it('folds extraExclude into the adapter exclude set; without it the set is unchanged', async () => {
         const list = fakeResumeStore([]);
         const activeSessions = new Map<string, DaemonSession>([
