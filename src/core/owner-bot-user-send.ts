@@ -72,6 +72,8 @@ export interface OwnerBotUserEchoRegistration {
   /** Chats the outbound message is expected in; defaults to the top-level target chat. */
   chatIds?: readonly string[];
   owner?: { openId?: string; unionId?: string };
+  /** Defaults to `true` (mandatory fail-closed for personal-substitute P2P); non-P2P callers with independent fail-closed provenance may set `false`. */
+  required?: boolean;
 }
 
 export interface SendOwnerTextViaPrivateBotInput {
@@ -284,6 +286,21 @@ function buildMentionedOwnerTextPayload(
     : { msg_type: 'text', content: JSON.stringify({ text: combined }) };
 }
 
+function mapBeforeHookErrorCode(error: unknown): OwnerBotUserSendErrorCode {
+  const rawCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : undefined;
+  return rawCode === 'native_owner_send_disabled'
+    || rawCode === 'native_owner_send_not_enabled'
+    || rawCode === 'owner_changed'
+    || rawCode === 'authorization_revoked'
+    || rawCode === 'self_bot_identity_unknown'
+    || rawCode === 'target_bot_not_in_chat'
+    || rawCode === 'request_cancelled'
+    ? rawCode
+    : 'session_not_current';
+}
+
 function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null;
 }
@@ -474,7 +491,9 @@ export async function sendOwnerTextViaPrivateBot(
 
   if (input.echo) {
     try { input.beforeEcho?.(); }
-    catch { return { ok: false, code: 'session_not_current', providerAttempted: false }; }
+    catch (error) {
+      return { ok: false, code: mapBeforeHookErrorCode(error), providerAttempted: false };
+    }
   }
 
   const provenanceChats = [...new Set(
@@ -511,40 +530,46 @@ export async function sendOwnerTextViaPrivateBot(
   // the platform sender. Native polling can beat the receipt alias, so an echo
   // registration supplied by the personal substitute is mandatory, not advisory.
   if (input.echo) {
+    const echoRequired = input.echo.required !== false;
     const echoChatIds = [...new Set(
       (input.echo.chatIds ?? (chatId ? [chatId] : []))
         .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
         .map(id => id.trim()),
     )];
     if (echoChatIds.length === 0) {
-      if (provenanceWritten && deps.provenanceDataDir !== null) {
-        clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
+      if (echoRequired) {
+        if (provenanceWritten && deps.provenanceDataDir !== null) {
+          clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
+        }
+        return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
       }
-      return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
-    }
-    // The token's authorizing open_id is authoritative; a caller-supplied
-    // different id must not weaken or break sender matching.
-    const registeredOwner = {
-      openId: input.openId,
-      ...(typeof input.echo.owner?.unionId === 'string' && input.echo.owner.unionId
-        ? { unionId: input.echo.owner.unionId }
-        : {}),
-    };
-    try {
-      deps.noteOutbound(
-        input.bot.larkAppId,
-        input.clientRequestId,
-        payload.msg_type,
-        payload.content,
-        echoChatIds,
-        registeredOwner,
-        Date.now(),
-      );
-    } catch {
-      if (provenanceWritten && deps.provenanceDataDir !== null) {
-        clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
+    } else {
+      // The token's authorizing open_id is authoritative; a caller-supplied
+      // different id must not weaken or break sender matching.
+      const registeredOwner = {
+        openId: input.openId,
+        ...(typeof input.echo.owner?.unionId === 'string' && input.echo.owner.unionId
+          ? { unionId: input.echo.owner.unionId }
+          : {}),
+      };
+      try {
+        deps.noteOutbound(
+          input.bot.larkAppId,
+          input.clientRequestId,
+          payload.msg_type,
+          payload.content,
+          echoChatIds,
+          registeredOwner,
+          Date.now(),
+        );
+      } catch {
+        if (echoRequired) {
+          if (provenanceWritten && deps.provenanceDataDir !== null) {
+            clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
+          }
+          return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
+        }
       }
-      return { ok: false, code: 'echo_evidence_unavailable', providerAttempted: false };
     }
   }
 
@@ -560,19 +585,7 @@ export async function sendOwnerTextViaPrivateBot(
       clearOwnerSendProvenancePending(deps.provenanceDataDir, input.bot.larkAppId, input.clientRequestId);
     }
     if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
-    const rawCode = error && typeof error === 'object' && typeof (error as { code?: unknown }).code === 'string'
-      ? (error as { code: string }).code
-      : undefined;
-    const code: OwnerBotUserSendErrorCode = rawCode === 'native_owner_send_disabled'
-      || rawCode === 'native_owner_send_not_enabled'
-      || rawCode === 'owner_changed'
-      || rawCode === 'authorization_revoked'
-      || rawCode === 'self_bot_identity_unknown'
-      || rawCode === 'target_bot_not_in_chat'
-      || rawCode === 'request_cancelled'
-      ? rawCode
-      : 'session_not_current';
-    return { ok: false, code, providerAttempted: false };
+    return { ok: false, code: mapBeforeHookErrorCode(error), providerAttempted: false };
   }
 
   if (input.signal?.aborted) {

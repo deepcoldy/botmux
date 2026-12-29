@@ -9973,6 +9973,7 @@ export const en: Record<keyof typeof zh, string> = {
   'nativeOwnerSend.err.targetBotBindingUnavailable': 'Could not establish a reliable target Bot identity binding; send blocked. Recheck the group Bot roster or use private-Bot direct send.',
   'nativeOwnerSend.err.targetBotAmbiguous': 'Multiple Bots in this group share the same display name; send blocked to prevent misrouting.',
   'nativeOwnerSend.err.storageUnavailable': 'Local idempotency or provenance storage is unavailable; send was refused to prevent duplicates or unsafe echo. Try again later.',
+  'nativeOwnerSend.err.ledgerFull': 'Local 10-minute idempotency ledger is at capacity; new sends are blocked to protect unexpired records. Wait for older entries to expire and retry.',
   'nativeOwnerSend.err.targetBotRequired': 'Select a verified target Bot in this group first.',
   'nativeOwnerSend.err.regularGroupOnly': 'Top-level @Bot dispatch is only available in regular groups, not topic groups. Reply in the original topic or copy the draft.',
   'nativeOwnerSend.err.privateChatUnsupported': 'Native owner-send is not available for private chats or session groups. You can still edit and copy the draft.',

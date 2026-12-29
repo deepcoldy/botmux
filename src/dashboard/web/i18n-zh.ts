@@ -9984,6 +9984,7 @@ export const zh = {
   'nativeOwnerSend.err.targetBotBindingUnavailable': '未能建立可靠的目标 Bot 身份绑定，已阻止发送；请重新核对群内 Bot 列表或改用私有 Bot 直连。',
   'nativeOwnerSend.err.targetBotAmbiguous': '群内存在同名 Bot 歧义，无法唯一确认目标，已阻止发送。',
   'nativeOwnerSend.err.storageUnavailable': '本地防重或溯源存储暂不可用，为防重复发出或越权回流已拒绝发送，请稍后重试。',
+  'nativeOwnerSend.err.ledgerFull': '本地 10 分钟防重账本已达容量上限，为避免误删未过期防重记录已拒绝新发送；请稍后待旧记录过期后重试。',
   'nativeOwnerSend.err.targetBotRequired': '请先选择一位群内已核验的目标 Bot。',
   'nativeOwnerSend.err.regularGroupOnly': '当前为话题群，不支持顶层 @Bot 派单；可改用「回复原话题」或复制草稿。',
   'nativeOwnerSend.err.privateChatUnsupported': '私聊或会话群不支持此原生代发，可编辑并复制草稿手动发送。',

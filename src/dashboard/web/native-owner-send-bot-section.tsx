@@ -230,8 +230,17 @@ export function NativeOwnerSendBotSection(props: {
   const [authUrl, setAuthUrl] = useState<string | null>(null);
   const [awaitingAuthReturn, setAwaitingAuthReturn] = useState(false);
 
+  const persistedRef = useRef<boolean | null>(persisted ?? null);
+  persistedRef.current = persisted ?? null;
+  const patchBotRef = useRef(props.patchBot);
+  patchBotRef.current = props.patchBot;
   const requestSeqRef = useRef(0);
+  const appSessionRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const authSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const saveAbortRef = useRef<AbortController | null>(null);
+  const authAbortRef = useRef<AbortController | null>(null);
   const currentAppRef = useRef(appId);
   const lastFocusRefreshAtRef = useRef(0);
 
@@ -257,6 +266,16 @@ export function NativeOwnerSendBotSection(props: {
         return;
       }
       setProbe(body.probe);
+      // Reconcile parent Bot row if server-side switch state diverged (e.g. an
+      // earlier aborted save committed server-side before returning to this Bot).
+      const livePersisted: boolean | null = body.probe.switchState === 'enabled'
+        ? true
+        : body.probe.switchState === 'disabled'
+          ? false
+          : null;
+      if (livePersisted !== persistedRef.current) {
+        patchBotRef.current(targetAppId, { nativeOwnerSendEnabled: livePersisted });
+      }
       if (body.probe.userAuth.state === 'authorized') {
         setAwaitingAuthReturn(false);
       }
@@ -274,16 +293,33 @@ export function NativeOwnerSendBotSection(props: {
 
   useEffect(() => {
     currentAppRef.current = appId;
+    appSessionRef.current += 1;
     requestSeqRef.current += 1;
+    saveSeqRef.current += 1;
+    authSeqRef.current += 1;
+    lastFocusRefreshAtRef.current = 0;
     abortRef.current?.abort();
+    saveAbortRef.current?.abort();
+    saveAbortRef.current = null;
+    authAbortRef.current?.abort();
+    authAbortRef.current = null;
     setProbe(null);
     setProbeError(null);
+    setSaving(false);
     setSaveStatus(null);
+    setAuthorizing(false);
     setAuthUrl(null);
     setAwaitingAuthReturn(false);
     void runProbe(false);
     return () => {
+      appSessionRef.current += 1;
+      saveSeqRef.current += 1;
+      authSeqRef.current += 1;
       abortRef.current?.abort();
+      saveAbortRef.current?.abort();
+      saveAbortRef.current = null;
+      authAbortRef.current?.abort();
+      authAbortRef.current = null;
     };
   }, [appId, runProbe]);
 
@@ -307,6 +343,11 @@ export function NativeOwnerSendBotSection(props: {
 
   async function persistToggle(nextEnabled: boolean): Promise<void> {
     const targetAppId = appId;
+    const session = appSessionRef.current;
+    const seq = ++saveSeqRef.current;
+    saveAbortRef.current?.abort();
+    const controller = new AbortController();
+    saveAbortRef.current = controller;
     setSaving(true);
     setSaveStatus(null);
     try {
@@ -315,13 +356,25 @@ export function NativeOwnerSendBotSection(props: {
         `/api/bots/${encodeURIComponent(targetAppId)}/native-owner-send`,
         { enabled: nextEnabled },
         controlCsrfHeaders(),
+        controller.signal,
       );
-      if (currentAppRef.current !== targetAppId) return;
+      if (
+        controller.signal.aborted
+        || session !== appSessionRef.current
+        || seq !== saveSeqRef.current
+        || currentAppRef.current !== targetAppId
+      ) {
+        return;
+      }
       const body = res.body as { ok?: boolean; error?: string; nativeOwnerSendEnabled?: boolean } | null;
       if (!res.ok || body?.ok !== true || typeof body.nativeOwnerSendEnabled !== 'boolean') {
         throw new Error(body?.error ?? `HTTP ${res.status}`);
       }
       props.patchBot(targetAppId, { nativeOwnerSendEnabled: body.nativeOwnerSendEnabled });
+      if (!body.nativeOwnerSendEnabled) {
+        setAwaitingAuthReturn(false);
+        setAuthUrl(null);
+      }
       setSaveStatus({
         text: body.nativeOwnerSendEnabled
           ? tr('botDefaults.nativeOwnerSendSavedOn')
@@ -330,7 +383,14 @@ export function NativeOwnerSendBotSection(props: {
       });
       void runProbe(false);
     } catch (error) {
-      if (currentAppRef.current !== targetAppId) return;
+      if (
+        controller.signal.aborted
+        || session !== appSessionRef.current
+        || seq !== saveSeqRef.current
+        || currentAppRef.current !== targetAppId
+      ) {
+        return;
+      }
       setSaveStatus({
         text: tr('botDefaults.nativeOwnerSendSaveFailed', {
           error: error instanceof Error ? error.message : String(error),
@@ -338,12 +398,24 @@ export function NativeOwnerSendBotSection(props: {
         ok: false,
       });
     } finally {
-      if (currentAppRef.current === targetAppId) setSaving(false);
+      if (saveAbortRef.current === controller) saveAbortRef.current = null;
+      if (
+        session === appSessionRef.current
+        && seq === saveSeqRef.current
+        && currentAppRef.current === targetAppId
+      ) {
+        setSaving(false);
+      }
     }
   }
 
   async function handleAuthorize(): Promise<void> {
     const targetAppId = appId;
+    const session = appSessionRef.current;
+    const seq = ++authSeqRef.current;
+    authAbortRef.current?.abort();
+    const controller = new AbortController();
+    authAbortRef.current = controller;
     setAuthorizing(true);
     setSaveStatus(null);
     try {
@@ -352,8 +424,16 @@ export function NativeOwnerSendBotSection(props: {
         `/api/bots/${encodeURIComponent(targetAppId)}/native-owner-send/authorize`,
         {},
         controlCsrfHeaders(),
+        controller.signal,
       );
-      if (currentAppRef.current !== targetAppId) return;
+      if (
+        controller.signal.aborted
+        || session !== appSessionRef.current
+        || seq !== authSeqRef.current
+        || currentAppRef.current !== targetAppId
+      ) {
+        return;
+      }
       const body = res.body as { ok?: boolean; error?: string; authUrl?: string } | null;
       if (!res.ok || body?.ok !== true || typeof body.authUrl !== 'string' || !body.authUrl) {
         throw new Error(body?.error ?? `HTTP ${res.status}`);
@@ -364,7 +444,14 @@ export function NativeOwnerSendBotSection(props: {
         window.open(body.authUrl, '_blank', 'noopener,noreferrer');
       }
     } catch (error) {
-      if (currentAppRef.current !== targetAppId) return;
+      if (
+        controller.signal.aborted
+        || session !== appSessionRef.current
+        || seq !== authSeqRef.current
+        || currentAppRef.current !== targetAppId
+      ) {
+        return;
+      }
       setSaveStatus({
         text: tr('botDefaults.nativeOwnerSendAuthFailed', {
           error: error instanceof Error ? error.message : String(error),
@@ -372,7 +459,14 @@ export function NativeOwnerSendBotSection(props: {
         ok: false,
       });
     } finally {
-      if (currentAppRef.current === targetAppId) setAuthorizing(false);
+      if (authAbortRef.current === controller) authAbortRef.current = null;
+      if (
+        session === appSessionRef.current
+        && seq === authSeqRef.current
+        && currentAppRef.current === targetAppId
+      ) {
+        setAuthorizing(false);
+      }
     }
   }
 

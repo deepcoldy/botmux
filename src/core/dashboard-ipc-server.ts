@@ -550,6 +550,7 @@ import {
   getBotNativeOwnerSendEnabled,
   setBotNativeOwnerSendEnabled,
 } from '../services/native-owner-send-store.js';
+import { isValidNativeOwnerSendSessionId } from '../services/native-owner-send-ledger.js';
 import { extractAuthUrlScopes, parseNativeOwnerSendToggleBody } from './native-owner-send-policy.js';
 import {
   NativeOwnerSendProbeCoordinator,
@@ -13184,6 +13185,7 @@ ipcRoute('POST', '/api/bot-native-owner-send/authorize', requireBoundBot(async (
 
 ipcRoute('GET', '/api/sessions/:sessionId/native-owner-send/context', requireBoundBot(async (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!isValidNativeOwnerSendSessionId(params.sessionId)) return jsonRes(res, 400, { ok: false, error: 'invalid_session_id' });
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const refresh = url.searchParams.get('refresh') === '1';
   const abortController = new AbortController();
@@ -13209,6 +13211,7 @@ ipcRoute('GET', '/api/sessions/:sessionId/native-owner-send/context', requireBou
 
 ipcRoute('POST', '/api/sessions/:sessionId/native-owner-send/preview', requireBoundBot(async (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!isValidNativeOwnerSendSessionId(params.sessionId)) return jsonRes(res, 400, { ok: false, error: 'invalid_session_id' });
   let body: unknown;
   try { body = await readJsonBody(req, 96 * 1024); }
   catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
@@ -13234,6 +13237,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/native-owner-send/preview', requireBo
 
 ipcRoute('POST', '/api/sessions/:sessionId/native-owner-send/confirm', requireBoundBot(async (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!isValidNativeOwnerSendSessionId(params.sessionId)) return jsonRes(res, 400, { ok: false, error: 'invalid_session_id' });
   let body: unknown;
   try { body = await readJsonBody(req, 96 * 1024); }
   catch (err) {
@@ -13264,6 +13268,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/native-owner-send/confirm', requireBo
 
 ipcRoute('GET', '/api/sessions/:sessionId/native-owner-send/ack', requireBoundBot(async (req, res, params) => {
   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+  if (!isValidNativeOwnerSendSessionId(params.sessionId)) return jsonRes(res, 400, { ok: false, error: 'invalid_session_id' });
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   const messageId = url.searchParams.get('messageId') ?? '';
   try {

@@ -32,6 +32,7 @@ import {
   parseNativeOwnerSendPreviewBody,
 } from '../core/native-owner-send.js';
 import { setBotNativeOwnerSendEnabled } from '../services/native-owner-send-store.js';
+import { isValidNativeOwnerSendSessionId } from '../services/native-owner-send-ledger.js';
 import {
   controlRequestOriginState,
   guardControlRequest,
@@ -359,12 +360,12 @@ export async function handleNativeOwnerSendDashboardRoutes(
   if (sessionMatch) {
     let sessionId: string;
     try {
-      sessionId = decodeURIComponent(sessionMatch[1]!).trim();
+      sessionId = decodeURIComponent(sessionMatch[1]!);
     } catch {
       writeJson(res, 400, { ok: false, error: 'invalid_session_id' });
       return true;
     }
-    if (!sessionId || sessionId.length > 256 || /[\u0000-\u001f\u007f/]/.test(sessionId)) {
+    if (!isValidNativeOwnerSendSessionId(sessionId)) {
       writeJson(res, 400, { ok: false, error: 'invalid_session_id' });
       return true;
     }

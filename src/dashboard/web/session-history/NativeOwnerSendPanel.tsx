@@ -60,6 +60,8 @@ function errorLabel(code: string, tr: ReturnType<typeof useT>): string {
     case 'provenance_unavailable':
     case 'native_owner_send_ledger_unavailable':
       return tr('nativeOwnerSend.err.storageUnavailable');
+    case 'native_owner_send_ledger_full':
+      return tr('nativeOwnerSend.err.ledgerFull');
     case 'dispatch_regular_group_only':
       return tr('nativeOwnerSend.err.regularGroupOnly');
     case 'private_chat_unsupported':
@@ -138,11 +140,16 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
   const confirmingRef = useRef(false);
   const contextAbortRef = useRef<AbortController | null>(null);
   const contextSeqRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const previewSeqRef = useRef(0);
   const draftEpochRef = useRef(0);
 
   // Reset draft when a new source AI message or session is chosen.
   useEffect(() => {
     draftEpochRef.current += 1;
+    previewSeqRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
     confirmingRef.current = false;
     setText(props.draft.text);
     setPreview(null);
@@ -154,6 +161,12 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
     setPreviewing(false);
     setConfirming(false);
     setRefreshingAck(false);
+    return () => {
+      draftEpochRef.current += 1;
+      previewSeqRef.current += 1;
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+    };
   }, [props.sessionId, props.draft.messageId, props.draft.text]);
 
   const loadContext = useCallback(async (refresh = false): Promise<void> => {
@@ -163,6 +176,16 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
     contextAbortRef.current = controller;
     setLoadingContext(true);
     setContextError(null);
+    setContext(prev => (prev && prev.sessionId === props.sessionId ? prev : null));
+    if (refresh) {
+      draftEpochRef.current += 1;
+      previewSeqRef.current += 1;
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      setPreviewing(false);
+      setPreview(null);
+      setUncertainPreview(null);
+    }
     try {
       const url = `/api/sessions/${encodeURIComponent(props.sessionId)}/native-owner-send/context${refresh ? '?refresh=1' : ''}`;
       const body = await requestJson<{ ok?: boolean; error?: string; context?: NativeOwnerSendSessionContext }>(
@@ -178,20 +201,40 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
       const nextCtx = body.context;
       setContext(nextCtx);
       setMode(prev => {
-        if (prev === 'reply_origin_topic' && !nextCtx.capabilities.replyOriginTopic.supported && nextCtx.capabilities.dispatchGroupBot.supported) {
-          return 'dispatch_group_bot';
+        const nextMode = prev === 'reply_origin_topic' && !nextCtx.capabilities.replyOriginTopic.supported && nextCtx.capabilities.dispatchGroupBot.supported
+          ? 'dispatch_group_bot'
+          : prev === 'dispatch_group_bot' && !nextCtx.capabilities.dispatchGroupBot.supported && nextCtx.capabilities.replyOriginTopic.supported
+            ? 'reply_origin_topic'
+            : prev;
+        if (nextMode !== prev) {
+          draftEpochRef.current += 1;
+          previewSeqRef.current += 1;
+          previewAbortRef.current?.abort();
+          previewAbortRef.current = null;
+          setPreviewing(false);
+          setPreview(null);
+          setUncertainPreview(null);
         }
-        if (prev === 'dispatch_group_bot' && !nextCtx.capabilities.dispatchGroupBot.supported && nextCtx.capabilities.replyOriginTopic.supported) {
-          return 'reply_origin_topic';
-        }
-        return prev;
+        return nextMode;
       });
       setTargetBotId(prev => {
-        if (prev && nextCtx.targetBots.some(bot => bot.targetBotId === prev)) return prev;
-        return nextCtx.targetBots[0]?.targetBotId ?? '';
+        const nextBotId = prev && nextCtx.targetBots.some(bot => bot.targetBotId === prev)
+          ? prev
+          : (nextCtx.targetBots[0]?.targetBotId ?? '');
+        if (nextBotId !== prev) {
+          draftEpochRef.current += 1;
+          previewSeqRef.current += 1;
+          previewAbortRef.current?.abort();
+          previewAbortRef.current = null;
+          setPreviewing(false);
+          setPreview(null);
+          setUncertainPreview(null);
+        }
+        return nextBotId;
       });
     } catch (error) {
       if (controller.signal.aborted || seq !== contextSeqRef.current) return;
+      setContext(null);
       setContextError(error instanceof Error ? error.message : String(error));
     } finally {
       if (seq === contextSeqRef.current) setLoadingContext(false);
@@ -206,6 +249,11 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
   }, [loadContext]);
 
   const invalidateDraftPreview = () => {
+    draftEpochRef.current += 1;
+    previewSeqRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    setPreviewing(false);
     if (preview) setPreview(null);
     if (uncertainPreview) setUncertainPreview(null);
     if (errorText) setErrorText(null);
@@ -226,6 +274,10 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
       return;
     }
     const epoch = draftEpochRef.current;
+    const seq = ++previewSeqRef.current;
+    previewAbortRef.current?.abort();
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
     setPreviewing(true);
     setErrorText(null);
     setErrorCode(null);
@@ -251,8 +303,9 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
         `/api/sessions/${encodeURIComponent(props.sessionId)}/native-owner-send/preview`,
         payload,
         controlCsrfHeaders(),
+        controller.signal,
       );
-      if (epoch !== draftEpochRef.current) return;
+      if (controller.signal.aborted || epoch !== draftEpochRef.current || seq !== previewSeqRef.current) return;
       const body = res.body as { ok?: boolean; error?: string; preview?: NativeOwnerSendPreview } | null;
       if (!res.ok || body?.ok !== true || !body.preview) {
         const code = body?.error ?? `HTTP_${res.status}`;
@@ -262,11 +315,12 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
       }
       setPreview(body.preview);
     } catch (error) {
-      if (epoch !== draftEpochRef.current) return;
+      if (controller.signal.aborted || epoch !== draftEpochRef.current || seq !== previewSeqRef.current) return;
       setErrorCode(null);
       setErrorText(error instanceof Error ? error.message : String(error));
     } finally {
-      if (epoch === draftEpochRef.current) setPreviewing(false);
+      if (previewAbortRef.current === controller) previewAbortRef.current = null;
+      if (epoch === draftEpochRef.current && seq === previewSeqRef.current) setPreviewing(false);
     }
   }
 
@@ -363,6 +417,8 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
     : context?.capabilities.dispatchGroupBot.reason;
   const probeCanSend = context?.probe.canSend === true;
   const canRequestPreview = !loadingContext
+    && !contextError
+    && context?.sessionId === props.sessionId
     && !previewing
     && !confirming
     && Boolean(text.trim())

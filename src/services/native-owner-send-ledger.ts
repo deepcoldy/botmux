@@ -23,11 +23,23 @@ import { withFileLockSync } from '../utils/file-lock.js';
 export const NATIVE_OWNER_SEND_RETENTION_MS = 10 * 60_000;
 /** Must exceed platform total send timeout (80s) so live slow sends are never prematurely stolen. */
 export const NATIVE_OWNER_SEND_IN_FLIGHT_LEASE_MS = 90_000;
-const MAX_LEDGER_ENTRIES = 512;
+export const NATIVE_OWNER_SEND_MAX_LEDGER_ENTRIES = 512;
+/**
+ * Unified `sessionId` contract shared across Dashboard HTTP edge, online Daemon
+ * IPC, `NativeOwnerSendService`, and `NativeOwnerSendLedger` read/write paths.
+ */
+export const NATIVE_OWNER_SEND_SESSION_ID_MAX_LEN = 256;
+export const NATIVE_OWNER_SEND_SESSION_ID_RE = /^[A-Za-z0-9_.:-]{1,256}$/;
+
 const MAX_TICKETS_PER_RECORD = 32;
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
+const MESSAGE_ID_SAFE_RE = /^[A-Za-z0-9_.:-]{1,256}$/;
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const PROVIDER_UUID_RE = /^bm1_[a-f0-9]{46}$/;
+
+export function isValidNativeOwnerSendSessionId(value: unknown): value is string {
+  return typeof value === 'string' && NATIVE_OWNER_SEND_SESSION_ID_RE.test(value);
+}
 
 export interface DurableTargetBotRef {
   targetBotId: string;
@@ -123,19 +135,20 @@ function parseTargetBot(raw: unknown): DurableTargetBotRef | undefined {
   ) {
     return undefined;
   }
+  if (
+    (rec.localBotAppId !== undefined && (typeof rec.localBotAppId !== 'string' || !SAFE_ID_RE.test(rec.localBotAppId)))
+    || (rec.platformAppId !== undefined && (typeof rec.platformAppId !== 'string' || !SAFE_ID_RE.test(rec.platformAppId)))
+    || (rec.platformBotId !== undefined && (typeof rec.platformBotId !== 'string' || !SAFE_ID_RE.test(rec.platformBotId)))
+  ) {
+    return undefined;
+  }
   return {
     targetBotId: rec.targetBotId,
     displayName: rec.displayName,
-    ...(typeof rec.localBotAppId === 'string' && SAFE_ID_RE.test(rec.localBotAppId)
-      ? { localBotAppId: rec.localBotAppId }
-      : {}),
+    ...(typeof rec.localBotAppId === 'string' ? { localBotAppId: rec.localBotAppId } : {}),
     sameMachineAckSupported: rec.sameMachineAckSupported,
-    ...(typeof rec.platformAppId === 'string' && SAFE_ID_RE.test(rec.platformAppId)
-      ? { platformAppId: rec.platformAppId }
-      : {}),
-    ...(typeof rec.platformBotId === 'string' && SAFE_ID_RE.test(rec.platformBotId)
-      ? { platformBotId: rec.platformBotId }
-      : {}),
+    ...(typeof rec.platformAppId === 'string' ? { platformAppId: rec.platformAppId } : {}),
+    ...(typeof rec.platformBotId === 'string' ? { platformBotId: rec.platformBotId } : {}),
   };
 }
 
@@ -171,7 +184,7 @@ function parseRecord(raw: unknown): DurableOwnerSendRecord | undefined {
     || typeof rec.providerUuid !== 'string' || !PROVIDER_UUID_RE.test(rec.providerUuid)
     || typeof rec.operationKey !== 'string' || !SHA256_RE.test(rec.operationKey)
     || typeof rec.appId !== 'string' || !SAFE_ID_RE.test(rec.appId)
-    || typeof rec.sessionId !== 'string' || !SAFE_ID_RE.test(rec.sessionId)
+    || !isValidNativeOwnerSendSessionId(rec.sessionId)
     || typeof rec.ownerOpenId !== 'string' || !SAFE_ID_RE.test(rec.ownerOpenId)
     || typeof rec.authEpoch !== 'number' || !Number.isSafeInteger(rec.authEpoch) || rec.authEpoch < 0
     || (rec.channel !== 'private-bot' && rec.channel !== 'platform')
@@ -187,7 +200,7 @@ function parseRecord(raw: unknown): DurableOwnerSendRecord | undefined {
   }
   const targetBot = parseTargetBot(rec.targetBot);
   if (rec.mode === 'dispatch_group_bot' && !targetBot) return undefined;
-  const messageId = typeof rec.messageId === 'string' && SAFE_ID_RE.test(rec.messageId)
+  const messageId = typeof rec.messageId === 'string' && MESSAGE_ID_SAFE_RE.test(rec.messageId)
     ? rec.messageId
     : undefined;
   if (rec.state === 'succeeded' && !messageId) return undefined;
@@ -215,7 +228,7 @@ function parseRecord(raw: unknown): DurableOwnerSendRecord | undefined {
     mode: rec.mode,
     chatId: rec.chatId,
     chatMode: rec.chatMode,
-    ...(typeof rec.originRootMessageId === 'string' && SAFE_ID_RE.test(rec.originRootMessageId)
+    ...(typeof rec.originRootMessageId === 'string' && MESSAGE_ID_SAFE_RE.test(rec.originRootMessageId)
       ? { originRootMessageId: rec.originRootMessageId }
       : {}),
     ...(targetBot ? { targetBot } : {}),
@@ -223,7 +236,7 @@ function parseRecord(raw: unknown): DurableOwnerSendRecord | undefined {
     state: rec.state,
     ...(inFlightOwner ? { inFlightOwner } : {}),
     ...(messageId ? { messageId } : {}),
-    ...(typeof rec.openMessageId === 'string' && SAFE_ID_RE.test(rec.openMessageId) ? { openMessageId: rec.openMessageId } : {}),
+    ...(typeof rec.openMessageId === 'string' && MESSAGE_ID_SAFE_RE.test(rec.openMessageId) ? { openMessageId: rec.openMessageId } : {}),
     createdAt: rec.createdAt,
     // Clamp retentionExpiresAt defensively so a tampered file can never exceed createdAt + 10m.
     retentionExpiresAt: Math.min(rec.retentionExpiresAt, rec.createdAt + NATIVE_OWNER_SEND_RETENTION_MS),
@@ -296,7 +309,7 @@ export type SettleSucceededResult =
   | { settled: true; authoritativeRecord: DurableOwnerSendRecord }
   | {
       settled: false;
-      reason: 'already_succeeded' | 'owner_mismatch' | 'not_found' | 'storage_error';
+      reason: 'already_succeeded' | 'owner_mismatch' | 'not_found' | 'invalid_record' | 'storage_error';
       authoritativeRecord?: DurableOwnerSendRecord;
     };
 
@@ -307,12 +320,16 @@ export interface LedgerOwnershipMutationResult {
 
 export class NativeOwnerSendLedger {
   private readonly isPidAlive: (pid: number) => boolean;
+  private readonly maxEntries: number;
 
   constructor(
     private readonly dataDir: string,
-    options: { isPidAlive?: (pid: number) => boolean } = {},
+    options: { isPidAlive?: (pid: number) => boolean; maxEntries?: number } = {},
   ) {
     this.isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+    this.maxEntries = Number.isSafeInteger(options.maxEntries) && (options.maxEntries ?? 0) > 0
+      ? options.maxEntries!
+      : NATIVE_OWNER_SEND_MAX_LEDGER_ENTRIES;
   }
 
   private path(): string {
@@ -361,19 +378,20 @@ export class NativeOwnerSendLedger {
   }
 
   private writeUnlocked(file: LedgerFile): void {
-    const entries = Object.entries(file.records);
-    let nextRecords = file.records;
-    if (entries.length > MAX_LEDGER_ENTRIES) {
-      // Keep all live in_flight entries first, then newest records up to cap.
-      const inFlight = entries.filter(([, rec]) => rec.state === 'in_flight');
-      const others = entries
-        .filter(([, rec]) => rec.state !== 'in_flight')
-        .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
-        .slice(0, Math.max(0, MAX_LEDGER_ENTRIES - inFlight.length));
-      nextRecords = Object.fromEntries([...inFlight, ...others.reverse()]);
+    // Never silently evict unexpired idempotency records; capacity is enforced
+    // fail-closed in `claimInFlight` before inserting any new logical operation.
+    // Re-validate every entry with `parseRecord` so no write can ever poison
+    // the shared ledger file for other Bots on the same host.
+    const verified: Record<string, DurableOwnerSendRecord> = {};
+    for (const [key, val] of Object.entries(file.records)) {
+      const parsed = parseRecord(val);
+      if (!parsed || parsed.clientRequestId !== key) {
+        throw new NativeOwnerSendLedgerError('invalid_record');
+      }
+      verified[key] = parsed;
     }
     try {
-      atomicWriteFileSync(this.path(), JSON.stringify({ schemaVersion: 1, records: nextRecords }), { mode: 0o600 });
+      atomicWriteFileSync(this.path(), JSON.stringify({ schemaVersion: 1, records: verified }), { mode: 0o600 });
     } catch (err) {
       throw new NativeOwnerSendLedgerError('write_failed', err);
     }
@@ -476,12 +494,81 @@ export class NativeOwnerSendLedger {
     }
   }
 
+  isAtCapacity(now: number, operationKey?: string): boolean {
+    if (!existsSync(this.path())) return false;
+    try {
+      return this.withLockedLedger(file => {
+        const dirty = this.reconcile(file, now);
+        if (operationKey) {
+          for (const rec of Object.values(file.records)) {
+            if (rec.operationKey === operationKey) {
+              return { write: dirty, result: false };
+            }
+          }
+        }
+        return { write: dirty, result: Object.keys(file.records).length >= this.maxEntries };
+      });
+    } catch {
+      // Best-effort pre-check at preview time; strict fail-closed storage and
+      // capacity enforcement always runs atomically in `claimInFlight`.
+      return false;
+    }
+  }
+
   /**
    * Atomically claim `in_flight` occupancy on disk BEFORE sending to Feishu.
-   * Throws {@link NativeOwnerSendLedgerError} on any storage/corruption fault
-   * so callers fail closed without issuing a provider POST.
+   * Throws {@link NativeOwnerSendLedgerError} on any validation, capacity, or
+   * storage/corruption fault so callers fail closed without issuing a POST.
    */
   claimInFlight(input: ClaimInFlightInput, now: number): ClaimInFlightResult {
+    // Enforce the exact same schema contract as `parseRecord` BEFORE locking or
+    // mutating the shared ledger so malformed inputs can never poison disk.
+    if (
+      typeof input.tokenHash !== 'string' || !SHA256_RE.test(input.tokenHash)
+      || typeof input.payloadDigest !== 'string' || !SHA256_RE.test(input.payloadDigest)
+      || !Number.isFinite(input.ticketExpiresAt)
+      || !Number.isFinite(now)
+      || (input.ticketClientRequestId !== undefined && (typeof input.ticketClientRequestId !== 'string' || !SAFE_ID_RE.test(input.ticketClientRequestId)))
+      || !Number.isSafeInteger(input.pid) || input.pid <= 0
+      || typeof input.instanceId !== 'string' || !SAFE_ID_RE.test(input.instanceId)
+      || (input.ownerUnionId !== undefined && (typeof input.ownerUnionId !== 'string' || !SAFE_ID_RE.test(input.ownerUnionId)))
+      || (input.originRootMessageId !== undefined && (typeof input.originRootMessageId !== 'string' || !MESSAGE_ID_SAFE_RE.test(input.originRootMessageId)))
+      || (input.targetBot !== undefined && !parseTargetBot(input.targetBot))
+    ) {
+      throw new NativeOwnerSendLedgerError('invalid_record');
+    }
+    const candidateNew = parseRecord({
+      clientRequestId: input.clientRequestId,
+      providerUuid: input.providerUuid,
+      operationKey: input.operationKey,
+      appId: input.appId,
+      sessionId: input.sessionId,
+      ownerOpenId: input.ownerOpenId,
+      ...(input.ownerUnionId ? { ownerUnionId: input.ownerUnionId } : {}),
+      authEpoch: input.authEpoch,
+      channel: input.channel,
+      mode: input.mode,
+      chatId: input.chatId,
+      chatMode: input.chatMode,
+      ...(input.originRootMessageId ? { originRootMessageId: input.originRootMessageId } : {}),
+      ...(input.targetBot ? { targetBot: { ...input.targetBot } } : {}),
+      tickets: {
+        [input.tokenHash]: {
+          payloadDigest: input.payloadDigest,
+          authEpoch: input.authEpoch,
+          expiresAt: input.ticketExpiresAt,
+        },
+      },
+      state: 'in_flight',
+      inFlightOwner: { pid: input.pid, instanceId: input.instanceId, claimedAt: now },
+      createdAt: input.createdAt,
+      retentionExpiresAt: Math.min(input.retentionExpiresAt, input.createdAt + NATIVE_OWNER_SEND_RETENTION_MS),
+      updatedAt: now,
+    });
+    if (!candidateNew || !candidateNew.inFlightOwner || !candidateNew.tickets[input.tokenHash]) {
+      throw new NativeOwnerSendLedgerError('invalid_record');
+    }
+
     return this.withLockedLedger<ClaimInFlightResult>(file => {
       const dirty = this.reconcile(file, now);
       let existing = file.records[input.clientRequestId];
@@ -533,38 +620,16 @@ export class NativeOwnerSendLedger {
         };
       }
 
-      const created: DurableOwnerSendRecord = {
-        clientRequestId: input.clientRequestId,
-        providerUuid: input.providerUuid,
-        operationKey: input.operationKey,
-        appId: input.appId,
-        sessionId: input.sessionId,
-        ownerOpenId: input.ownerOpenId,
-        ...(input.ownerUnionId ? { ownerUnionId: input.ownerUnionId } : {}),
-        authEpoch: input.authEpoch,
-        channel: input.channel,
-        mode: input.mode,
-        chatId: input.chatId,
-        chatMode: input.chatMode,
-        ...(input.originRootMessageId ? { originRootMessageId: input.originRootMessageId } : {}),
-        ...(input.targetBot ? { targetBot: { ...input.targetBot } } : {}),
-        tickets: {
-          [input.tokenHash]: {
-            payloadDigest: input.payloadDigest,
-            authEpoch: input.authEpoch,
-            expiresAt: input.ticketExpiresAt,
-          },
-        },
-        state: 'in_flight',
-        inFlightOwner: { pid: input.pid, instanceId: input.instanceId, claimedAt: now },
-        createdAt: input.createdAt,
-        retentionExpiresAt: Math.min(input.retentionExpiresAt, input.createdAt + NATIVE_OWNER_SEND_RETENTION_MS),
-        updatedAt: now,
-      };
-      file.records[created.clientRequestId] = created;
+      // Never evict unexpired idempotency records: refuse brand-new operations
+      // fail-closed once the active ledger reaches its configured capacity.
+      if (Object.keys(file.records).length >= this.maxEntries) {
+        throw new NativeOwnerSendLedgerError('capacity_exceeded');
+      }
+
+      file.records[candidateNew.clientRequestId] = candidateNew;
       return {
         write: true,
-        result: { status: 'claimed', record: structuredClone(created), previousState: 'none' },
+        result: { status: 'claimed', record: structuredClone(candidateNew), previousState: 'none' },
       };
     });
   }
@@ -576,6 +641,17 @@ export class NativeOwnerSendLedger {
     openMessageId: string | undefined,
     now: number,
   ): SettleSucceededResult {
+    if (
+      !SAFE_ID_RE.test(clientRequestId)
+      || !SAFE_ID_RE.test(instanceId)
+      || typeof messageId !== 'string' || !MESSAGE_ID_SAFE_RE.test(messageId)
+      || !Number.isFinite(now)
+    ) {
+      return { settled: false, reason: 'invalid_record' };
+    }
+    const safeOpenMessageId = typeof openMessageId === 'string' && MESSAGE_ID_SAFE_RE.test(openMessageId)
+      ? openMessageId
+      : undefined;
     try {
       return this.withLockedLedger<SettleSucceededResult>(file => {
         const entry = file.records[clientRequestId];
@@ -598,14 +674,21 @@ export class NativeOwnerSendLedger {
             result: { settled: false, reason: 'owner_mismatch', authoritativeRecord: structuredClone(entry) },
           };
         }
-        entry.state = 'succeeded';
-        entry.messageId = messageId;
-        if (openMessageId) entry.openMessageId = openMessageId;
-        delete entry.inFlightOwner;
-        entry.updatedAt = now;
+        const candidate = parseRecord({
+          ...entry,
+          state: 'succeeded',
+          messageId,
+          ...(safeOpenMessageId ? { openMessageId: safeOpenMessageId } : {}),
+          inFlightOwner: undefined,
+          updatedAt: now,
+        });
+        if (!candidate) {
+          return { write: false, result: { settled: false, reason: 'invalid_record' } };
+        }
+        file.records[clientRequestId] = candidate;
         return {
           write: true,
-          result: { settled: true, authoritativeRecord: structuredClone(entry) },
+          result: { settled: true, authoritativeRecord: structuredClone(candidate) },
         };
       });
     } catch {

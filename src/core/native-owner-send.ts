@@ -25,6 +25,7 @@ import {
 import { config } from '../config.js';
 import {
   hashConfirmationToken,
+  isValidNativeOwnerSendSessionId,
   NATIVE_OWNER_SEND_RETENTION_MS,
   NativeOwnerSendLedger,
   NativeOwnerSendLedgerError,
@@ -621,7 +622,7 @@ export class NativeOwnerSendService {
       for (const item of res.page.items) {
         const id = nonEmptyString(item.botId);
         const name = nonEmptyString(item.botName);
-        if (!id || !isUsableOpenId(id) || !name) {
+        if (!id || !isUsableOpenId(id) || !name || name.length > 200) {
           return { ok: false, error: 'target_bot_roster_malformed' };
         }
         if (!seenIds.has(id)) {
@@ -761,6 +762,9 @@ export class NativeOwnerSendService {
     sessionId: string,
     options: { refresh?: boolean; signal?: AbortSignal } = {},
   ): Promise<NativeOwnerSendSessionContext> {
+    if (!isValidNativeOwnerSendSessionId(sessionId)) {
+      throw new NativeOwnerSendError('invalid_session_id', 400, { providerAttempted: false });
+    }
     const bot = this.deps.readBot();
     if (!bot) throw new NativeOwnerSendError('bot_not_found', 404);
     const owner = this.deps.readOwner();
@@ -840,6 +844,9 @@ export class NativeOwnerSendService {
     rawBody: unknown,
     options: { signal?: AbortSignal } = {},
   ): Promise<NativeOwnerSendPreview> {
+    if (!isValidNativeOwnerSendSessionId(sessionId)) {
+      throw new NativeOwnerSendError('invalid_session_id', 400, { providerAttempted: false });
+    }
     this.sweepConfirmations();
     const parsed = parseNativeOwnerSendPreviewBody(rawBody);
     const bot = this.deps.readBot();
@@ -1014,6 +1021,25 @@ export class NativeOwnerSendService {
     // extends the 10-minute window and never auto-sends.
     const existingOp = this.findInMemoryActiveOperation(operationKey, now)
       ?? this.ledger?.findActiveByOperation(operationKey, now);
+    if (!existingOp && this.ledger) {
+      let atCapacity = false;
+      try {
+        atCapacity = this.ledger.isAtCapacity(now, operationKey);
+      } catch (err) {
+        if (err instanceof NativeOwnerSendLedgerError) {
+          throw new NativeOwnerSendError('native_owner_send_ledger_unavailable', 503, {
+            providerAttempted: false,
+            reason: err.reason,
+          });
+        }
+        throw err;
+      }
+      if (atCapacity) {
+        throw new NativeOwnerSendError('native_owner_send_ledger_full', 503, {
+          providerAttempted: false,
+        });
+      }
+    }
     const clientRequestId = existingOp?.clientRequestId ?? `nos_${randomBytes(16).toString('hex')}`;
     const createdAt = existingOp?.createdAt ?? now;
     const retentionExpiresAt = existingOp?.retentionExpiresAt ?? (createdAt + CONFIRMATION_RETENTION_MS);
@@ -1073,6 +1099,13 @@ export class NativeOwnerSendService {
 
     this.confirmations.set(confirmationToken, record);
     if (this.confirmations.size > MAX_CONFIRMATIONS) {
+      // Evict only non-in_flight pending tickets first so active uncertain/succeeded
+      // entries remain warm in RAM.
+      for (const [key, entry] of this.confirmations) {
+        if (this.confirmations.size <= MAX_CONFIRMATIONS) break;
+        if (entry.state !== 'pending') continue;
+        this.confirmations.delete(key);
+      }
       for (const [key, entry] of this.confirmations) {
         if (this.confirmations.size <= MAX_CONFIRMATIONS) break;
         if (entry.state === 'in_flight') continue;
@@ -1125,6 +1158,9 @@ export class NativeOwnerSendService {
     rawBody: unknown,
     options: { signal?: AbortSignal } = {},
   ): Promise<NativeOwnerSendConfirmResult> {
+    if (!isValidNativeOwnerSendSessionId(sessionId)) {
+      throw new NativeOwnerSendError('invalid_session_id', 400, { providerAttempted: false });
+    }
     const parsed = parseNativeOwnerSendConfirmBody(rawBody);
     const tokenHash = hashConfirmationToken(parsed.confirmationToken);
     // Sweep expired uncertain/succeeded records BEFORE lookup so behavior past
@@ -1565,6 +1601,12 @@ export class NativeOwnerSendService {
           }, this.now());
         } catch (err) {
           if (err instanceof NativeOwnerSendLedgerError) {
+            if (err.reason === 'capacity_exceeded') {
+              throw new NativeOwnerSendError('native_owner_send_ledger_full', 503, {
+                providerAttempted: false,
+                reason: err.reason,
+              });
+            }
             throw new NativeOwnerSendError('native_owner_send_ledger_unavailable', 503, {
               providerAttempted: false,
               reason: err.reason,
@@ -1660,6 +1702,10 @@ export class NativeOwnerSendService {
               openId: record.ownerOpenId,
               ...(record.ownerUnionId ? { unionId: record.ownerUnionId } : {}),
             },
+            required: false,
+          },
+          beforeEcho: () => {
+            assertLiveAuthority();
           },
           beforeSend: () => {
             assertLiveAuthority();
@@ -1813,7 +1859,7 @@ export class NativeOwnerSendService {
             // preserve that authoritative receipt in RAM for all future replays,
             // while still returning this completed call's own messageId.
             authoritativeMessageId = settle.authoritativeRecord.messageId;
-          } else if (settle.reason === 'storage_error') {
+          } else if (settle.reason === 'storage_error' || settle.reason === 'invalid_record') {
             // Feishu accepted the send and no ownership takeover was observed:
             // retain RAM receipt so same-process retries do not re-POST.
             keepInMemoryReceipt = true;
@@ -1942,6 +1988,9 @@ export class NativeOwnerSendService {
     messageId: string,
     options: { signal?: AbortSignal } = {},
   ): Promise<{ messageId: string; ack: StewardAckResult }> {
+    if (!isValidNativeOwnerSendSessionId(sessionId)) {
+      throw new NativeOwnerSendError('invalid_session_id', 400);
+    }
     const cleanId = nonEmptyString(messageId);
     if (!cleanId || !MESSAGE_ID_RE.test(cleanId)) {
       throw new NativeOwnerSendError('invalid_message_id', 400);

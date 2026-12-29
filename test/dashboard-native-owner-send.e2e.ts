@@ -86,6 +86,14 @@ beforeAll(async () => {
       allowedUsers: ['ou_demo_owner'],
       ownerOpenId: 'ou_demo_owner',
     },
+    {
+      larkAppId: 'cli_demo_needs_auth',
+      larkAppSecret: 'sec_demo_needs_auth',
+      name: '待授权助手',
+      brand: 'feishu',
+      allowedUsers: ['ou_demo_owner'],
+      ownerOpenId: 'ou_demo_owner',
+    },
   ]);
 
   const bundle = await build({
@@ -121,7 +129,7 @@ beforeAll(async () => {
     fetchApplicationScopes: async () => ({ ok: false }),
     lookupAppVersionReview: async () => ({ status: 'none' }),
     inspectTokenMetadata: (appId) => {
-      if (appId === 'cli_demo_unauth') {
+      if (appId === 'cli_demo_unauth' || appId === 'cli_demo_needs_auth') {
         return {
           exists: false,
           accessValid: false,
@@ -256,7 +264,7 @@ beforeAll(async () => {
       csrfTokens,
       loadBot: appId => readBots().find(b => b.larkAppId === appId),
       readGlobalConfig: () => ({}),
-      hasOnlineDaemon: appId => appId === 'cli_demo_primary',
+      hasOnlineDaemon: appId => appId === 'cli_demo_primary' || appId === 'cli_demo_needs_auth',
       ownerOfSession: id => (id === 'sess_demo_1' ? 'cli_demo_primary' : undefined),
       probeCoordinator,
       probeDeps,
@@ -289,6 +297,14 @@ beforeAll(async () => {
             writeBots(bots);
             probeCoordinator.invalidate(larkAppId);
             return new Response(JSON.stringify({ ok: true, nativeOwnerSendEnabled: target.nativeOwnerSendEnabled }), { status: 200 });
+          }
+          if (method === 'POST' && dUrl.pathname === '/api/bot-native-owner-send/authorize') {
+            return new Response(JSON.stringify({
+              ok: true,
+              authUrl: `https://open.feishu.cn/mock-auth/${larkAppId}?scope=${encodeURIComponent(NATIVE_OWNER_SEND_SCOPE)}`,
+              expiresAt: Date.now() + 300_000,
+              requestedScopes: [NATIVE_OWNER_SEND_SCOPE],
+            }), { status: 200 });
           }
           if (method === 'GET' && dUrl.pathname === '/api/sessions/sess_demo_1/native-owner-send/context') {
             const context = await ownerSendService.getSessionContext('sess_demo_1', {
@@ -514,6 +530,185 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       await textarea.fill('开关关闭时仍可自由编辑并复制草稿手动发送。');
       expect(sentCalls).toHaveLength(3);
       await snap('04-session-history-disabled-fallback.png', '[data-testid="session-history-shell"]');
+
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  }, 60_000);
+
+  it('invalidates in-flight preview when editing draft text and prevents A->B->A toggle/authorize races in real Chromium', async () => {
+    const page = await browser.newPage({ viewport: { width: 1120, height: 900 } });
+    const pageErrors: string[] = [];
+    page.on('pageerror', err => pageErrors.push(err.message));
+
+    try {
+      // Ensure cli_demo_primary is enabled before testing preview invalidation.
+      const bots = readBots();
+      const primary = bots.find(b => b.larkAppId === 'cli_demo_primary')!;
+      primary.nativeOwnerSendEnabled = true;
+      writeBots(bots);
+      await page.addInitScript(() => {
+        (window as any).__openedAuthUrls = [];
+        window.open = ((url?: string | URL) => {
+          (window as any).__openedAuthUrls.push(String(url ?? ''));
+          return null;
+        }) as typeof window.open;
+      });
+
+      await page.goto(origin);
+      await page.waitForSelector('[data-native-owner-send-bot="cli_demo_primary"][data-native-owner-send-overall="ready"]');
+
+      // --- Review #3 in Chromium: edit draft while preview POST is delayed -> stale preview MUST NOT mount ---
+      await page.locator('[data-tab="session-history"]').click();
+      const useDraftBtn = page.locator('[data-action="use-as-owner-draft"][data-source-message-id="om_ai_reply_200"]');
+      await useDraftBtn.waitFor({ state: 'visible' });
+      await useDraftBtn.click();
+      const panel = page.locator('[data-testid="native-owner-send-panel"]');
+      await panel.waitFor({ state: 'visible' });
+      const textarea = panel.locator('[data-input="nos-draft-text"]');
+      await textarea.fill('OLD_TEXT_A');
+
+      let releaseStalePreview!: () => void;
+      const stalePreviewHit = new Promise<void>(resolve => {
+        let count = 0;
+        void page.route('**/api/sessions/sess_demo_1/native-owner-send/preview', async route => {
+          count += 1;
+          if (count === 1) {
+            resolve();
+            await new Promise<void>(res => { releaseStalePreview = res; });
+          }
+          await route.continue().catch(() => {});
+        });
+      });
+
+      await panel.locator('[data-action="nos-preview-send"]').click();
+      await stalePreviewHit;
+      // Edit textarea while preview #1 is still in flight!
+      await textarea.fill('NEWER_EDITOR_TEXT_B');
+      releaseStalePreview();
+      await page.waitForTimeout(150);
+      expect(await panel.locator('[data-testid="native-owner-send-preview"]').count()).toBe(0);
+
+      // Fresh preview for NEWER_EDITOR_TEXT_B works cleanly and displays NEWER_EDITOR_TEXT_B!
+      await panel.locator('[data-action="nos-preview-send"]').click();
+      const previewCard = panel.locator('[data-testid="native-owner-send-preview"]');
+      await previewCard.waitFor({ state: 'visible' });
+      expect(await previewCard.locator('[data-nos-preview-body]').textContent()).toBe('NEWER_EDITOR_TEXT_B');
+      await page.unroute('**/api/sessions/sess_demo_1/native-owner-send/preview');
+
+      // --- Review #4 in Chromium: toggle save A->B->A + OAuth authorize A->B->A ---
+      await page.locator('[data-tab="bot-settings"]').click();
+      await page.waitForSelector('[data-native-owner-send-bot="cli_demo_primary"][data-native-owner-send-overall="ready"]');
+      const toggle = page.locator('[data-input="nativeOwnerSendEnabled"]');
+
+      let releaseSave1!: () => void;
+      let releaseSave2!: () => void;
+      let saveReqCount = 0;
+      let markSave1Hit!: () => void;
+      let markSave2Hit!: () => void;
+      const save1Hit = new Promise<void>(r => { markSave1Hit = r; });
+      const save2Hit = new Promise<void>(r => { markSave2Hit = r; });
+      await page.route('**/api/bots/cli_demo_primary/native-owner-send', async route => {
+        if (route.request().method() !== 'PUT') return route.continue();
+        saveReqCount += 1;
+        if (saveReqCount === 1) {
+          markSave1Hit();
+          await new Promise<void>(r => { releaseSave1 = r; });
+          await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, nativeOwnerSendEnabled: false }) }).catch(() => {});
+          return;
+        }
+        if (saveReqCount === 2) {
+          markSave2Hit();
+          await new Promise<void>(r => { releaseSave2 = r; });
+          await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ ok: true, nativeOwnerSendEnabled: true }) }).catch(() => {});
+          return;
+        }
+        await route.continue();
+      });
+
+      // Start delayed Save #1 on Bot A -> switch to Bot B -> Bot B checkbox MUST immediately be enabled!
+      await toggle.click();
+      await save1Hit;
+      await page.locator('[data-select-bot="cli_demo_needs_auth"]').click();
+      await page.waitForSelector('[data-native-owner-send-bot="cli_demo_needs_auth"][data-native-owner-send-overall="needs_authorization"]');
+      expect(await toggle.isDisabled()).toBe(false);
+
+      // Switch back B -> A -> start Save #2 on A -> release stale Save #1 -> Save #2 MUST remain disabled=true!
+      await page.locator('[data-select-bot="cli_demo_primary"]').click();
+      await page.waitForSelector('[data-native-owner-send-bot="cli_demo_primary"][data-native-owner-send-overall="ready"]');
+      expect(await toggle.isDisabled()).toBe(false);
+      await toggle.click();
+      await save2Hit;
+      expect(await toggle.isDisabled()).toBe(true);
+      releaseSave1();
+      await page.waitForTimeout(100);
+      expect(await toggle.isDisabled()).toBe(true);
+      releaseSave2();
+      await expect.poll(() => toggle.isDisabled()).toBe(false);
+      await page.unroute('**/api/bots/cli_demo_primary/native-owner-send');
+
+      // Now test OAuth authorize A->B->A on cli_demo_needs_auth!
+      await page.locator('[data-select-bot="cli_demo_needs_auth"]').click();
+      await page.waitForSelector('[data-native-owner-send-bot="cli_demo_needs_auth"][data-native-owner-send-overall="needs_authorization"]');
+      const authBtn = page.locator('[data-action="native-owner-send-authorize"]');
+      await authBtn.waitFor({ state: 'visible' });
+
+      let releaseAuth1!: () => void;
+      let releaseAuth2!: () => void;
+      let authReqCount = 0;
+      let markAuth1Hit!: () => void;
+      let markAuth2Hit!: () => void;
+      const auth1Hit = new Promise<void>(r => { markAuth1Hit = r; });
+      const auth2Hit = new Promise<void>(r => { markAuth2Hit = r; });
+      await page.route('**/api/bots/cli_demo_needs_auth/native-owner-send/authorize', async route => {
+        authReqCount += 1;
+        if (authReqCount === 1) {
+          markAuth1Hit();
+          await new Promise<void>(r => { releaseAuth1 = r; });
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true, authUrl: 'https://open.feishu.cn/stale-auth-1', expiresAt: Date.now() + 60_000, requestedScopes: [NATIVE_OWNER_SEND_SCOPE] }),
+          }).catch(() => {});
+          return;
+        }
+        if (authReqCount === 2) {
+          markAuth2Hit();
+          await new Promise<void>(r => { releaseAuth2 = r; });
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ ok: true, authUrl: 'https://open.feishu.cn/fresh-auth-2', expiresAt: Date.now() + 60_000, requestedScopes: [NATIVE_OWNER_SEND_SCOPE] }),
+          }).catch(() => {});
+          return;
+        }
+        await route.continue();
+      });
+
+      await authBtn.click();
+      await auth1Hit;
+      // Switch away to cli_demo_primary, then back to cli_demo_needs_auth, and start Auth #2!
+      await page.locator('[data-select-bot="cli_demo_primary"]').click();
+      await page.waitForSelector('[data-native-owner-send-bot="cli_demo_primary"][data-native-owner-send-overall="ready"]');
+      await page.locator('[data-select-bot="cli_demo_needs_auth"]').click();
+      await page.waitForSelector('[data-native-owner-send-bot="cli_demo_needs_auth"][data-native-owner-send-overall="needs_authorization"]');
+      expect(await authBtn.isDisabled()).toBe(false);
+      await authBtn.click();
+      await auth2Hit;
+      expect(await authBtn.isDisabled()).toBe(true);
+
+      // Release stale Auth #1 while Auth #2 is pending -> MUST NOT open stale URL or clear Auth #2's disabled state!
+      releaseAuth1();
+      await page.waitForTimeout(100);
+      expect(await page.evaluate(() => (window as any).__openedAuthUrls)).toEqual([]);
+      expect(await authBtn.isDisabled()).toBe(true);
+
+      // Release Auth #2 -> opens ONLY fresh-auth-2 and re-enables button!
+      releaseAuth2();
+      await expect.poll(() => authBtn.isDisabled()).toBe(false);
+      expect(await page.evaluate(() => (window as any).__openedAuthUrls)).toEqual(['https://open.feishu.cn/fresh-auth-2']);
+      await page.unroute('**/api/bots/cli_demo_needs_auth/native-owner-send/authorize');
 
       expect(pageErrors).toEqual([]);
     } finally {
