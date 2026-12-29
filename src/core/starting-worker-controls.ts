@@ -2,6 +2,8 @@ import type { ChildProcess } from 'node:child_process';
 
 interface HeldControl {
   key?: string;
+  /** 重启类 hold：它在 ready 前尚未登记进 restartCoordinator，但会占住重启槽。 */
+  restart?: boolean;
   /** 点完之后才发给会话的消息，停止不能撤它们。 */
   later: string[];
   run: (later: string[]) => void;
@@ -29,11 +31,18 @@ export class StartingWorkerControls {
   constructor(readonly worker: ChildProcess) {}
 
   /** `key` 相同、中间又没来新消息的只留一个。共用一个时限，从最后一次点击算起：几次重启共用一张状态卡，不能有的先报失败。 */
-  hold(run: (later: string[]) => void, lost: () => void, key?: string): void {
-    if (key === undefined || !this.held.some(item => item.key === key && item.later.length === 0)) this.held.push({ key, later: [], run, lost });
+  hold(run: (later: string[]) => void, lost: () => void, key?: string, restart = false): void {
+    if (key === undefined || !this.held.some(item => item.key === key && item.later.length === 0)) {
+      this.held.push({ key, restart, later: [], run, lost });
+    }
     clearTimeout(this.timer);
     this.timer = setTimeout(() => this.settle('lost'), STARTING_WORKER_CONTROL_WAIT_MS);
     this.timer.unref?.();
+  }
+
+  /** 已有一个等 ready 的重启（还没向 worker 发 IPC、restartCoordinator 也看不到它）。 */
+  hasHeldRestart(): boolean {
+    return this.held.some(item => item.restart);
   }
 
   noteInput(turnId: string): void {

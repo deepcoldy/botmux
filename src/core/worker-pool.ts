@@ -15235,6 +15235,17 @@ export function isSessionRestartInFlight(ds: DaemonSession): boolean {
 }
 
 /**
+ * A restart was requested while the worker process had not reported ready yet,
+ * so it is held in StartingWorkerControls and has no coordinator attempt / IPC
+ * yet. Callers that mutate state carried by the restart (e.g. cwd_move) must
+ * treat this like an in-flight attempt and refuse before mutating, otherwise a
+ * later join would drop the mutation.
+ */
+export function hasHeldStartingRestart(ds: DaemonSession): boolean {
+  return ds.startingWorker?.hasHeldRestart() === true;
+}
+
+/**
  * Join or start one correlated physical restart for a session.
  *
  * This is the ONLY daemon-side sender of the in-worker `restart` IPC. The
@@ -15265,7 +15276,8 @@ export function requestSessionRestart(
   }
   const starting = ds.startingWorker;
   if (starting && starting.worker === ds.worker && !isSessionRestartInFlight(ds)
-    && (observer.source === 'slash' || observer.source === 'card' || observer.source === 'dashboard')) {
+    && (observer.source === 'slash' || observer.source === 'card' || observer.source === 'dashboard'
+      || observer.source === 'cwd_move')) {
     // 同一个会话进程上等着的几次点击合成一次重启，也共用一张状态卡。
     const attemptId = `starting-${ds.workerGeneration ?? 0}`;
     let told: Promise<unknown> = Promise.resolve();
@@ -15280,7 +15292,7 @@ export function requestSessionRestart(
         notify: status => status === 'in_progress' ? undefined : tell(status),
       };
       if (!requestSessionRestart(ds, relay, opts)) void tell('failed');
-    }, () => { void tell('failed'); });
+    }, () => { void tell('failed'); }, undefined, true);
     logger.info(`[${tag(ds)}] Restart held until the starting worker is ready`);
     return { attemptId, joined: false };
   }
