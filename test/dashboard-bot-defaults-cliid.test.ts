@@ -2821,6 +2821,23 @@ describe('Codex App history switch', () => {
   });
 });
 
+it('lets a Lark bot opt into adaptive replies without changing streaming preferences', async () => {
+  const putCardPref = vi.fn(async (patch: Record<string, boolean>) => ({
+    ok: true, status: 200, body: { ok: true, ...patch },
+  }));
+  let renderer!: TestRenderer.ReactTestRenderer;
+  act(() => {
+    renderer = TestRenderer.create(React.createElement(CardBehaviorSection, {
+      bot: { larkAppId: 'cli_adaptive' }, putCardPref,
+    }));
+  });
+  const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-adaptive-replies' });
+  expect(toggle().props.checked).toBe(false);
+  await act(async () => { toggle().props.onChange({ currentTarget: { checked: true } }); });
+  expect(putCardPref).toHaveBeenCalledWith({ adaptiveReplies: true });
+  expect(toggle().props.checked).toBe(true);
+});
+
 describe('reply-card usage display mode', () => {
   it('defaults to streaming and persists explicit footer/off changes', async () => {
     const putCardPref = vi.fn(async (patch: Record<string, string>) => ({

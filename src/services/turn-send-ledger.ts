@@ -45,7 +45,8 @@ export interface TurnSendLedgerKey {
   dispatchAttempt?: number;
 }
 
-interface StandaloneCard { content: string; uuid: string }
+// Old snapshots have no msgType and always contain interactive cards.
+interface StandaloneCard { content: string; uuid: string; msgType?: 'text' | 'post' }
 export interface TurnSendDispatchContext {
   reusedPublication: boolean;
   standaloneCard?: StandaloneCard;
@@ -554,6 +555,8 @@ export class TurnSendLedger {
       || (record.publication.standaloneCard !== undefined
         && (typeof record.publication.standaloneCard?.content !== 'string'
           || !record.publication.standaloneCard.content
+          || (record.publication.standaloneCard.msgType !== undefined
+            && !['text', 'post'].includes(record.publication.standaloneCard.msgType))
           || typeof record.publication.standaloneCard.uuid !== 'string'
           || !/^[A-Za-z0-9_-]{1,50}$/.test(record.publication.standaloneCard.uuid)))
       || (record.publication.scheduleResultEventAtMs !== undefined

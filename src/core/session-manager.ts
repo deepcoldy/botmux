@@ -76,6 +76,7 @@ import { cliSupportsConfigDir } from './cli-config-dir.js';
 import { plannedOpeningBackendType } from './opening-backend.js';
 import { resolveEffectivePluginIds } from './plugins/effective.js';
 import { collectProtectedHttpEgressPolicies } from './protected-http-egress.js';
+import { adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { buildBotmuxShellHints, buildManagedLarkToolPromptBlocks, buildTurnSpeakersBlock, feishuReplyPresentationGuidance, nativeGatewayIdentityBlock, needsFollowUpSessionIdMarker, transcriptPromptTeachesSend, type PromptHintFeatureOverrides } from '../adapters/cli/shared-hints.js';
 export { needsFollowUpSessionIdMarker };
 import type { TriggerUserAuthConfig } from '../services/trigger-user-auth.js';
@@ -1934,10 +1935,17 @@ function sessionIsNoTransport(larkAppId?: string, chatId?: string): boolean {
  *  gates the rest of the Botmux-owned envelope copy honours. */
 function renderResponseStyleBlock(
   locale: Locale | undefined,
-  state: { noTransport: boolean; zeroInjection: boolean },
+  state: { noTransport: boolean; zeroInjection: boolean; larkAppId?: string; chatId?: string },
 ): string {
   if (state.noTransport || state.zeroInjection) return '';
-  const contract = resolveResponseStyleContract(locale ?? getDefaultLocale());
+  let contract = resolveResponseStyleContract(locale ?? getDefaultLocale());
+  if (state.larkAppId && state.chatId?.startsWith('oc_')) {
+    try {
+      if (adaptiveRepliesEnabled(getBot(state.larkAppId).config)) {
+        contract = [contract, t('ai.adaptive_replies', undefined, locale)].filter(Boolean).join('\n');
+      }
+    } catch { /* unregistered preview bot */ }
+  }
   // The contract is operator free text rendered into an XML-like envelope.
   // Escape tag-like content so a rule that quotes <user_message> or a closing
   // envelope tag cannot be parsed as envelope structure by Mir's extractor,
@@ -2432,6 +2440,7 @@ export function buildNewTopicBlocks(
   const noTransportOpening = opts?.preview?.noTransport ?? sessionIsNoTransport(opts?.larkAppId, opts?.chatId);
   const zeroInjectionOpening = zeroPromptInjectionForBot(opts?.larkAppId, cliId, opts?.promptInjection);
   const responseStyleBlock = renderResponseStyleBlock(locale, {
+    larkAppId: opts?.larkAppId, chatId: opts?.chatId,
     noTransport: noTransportOpening,
     zeroInjection: zeroInjectionOpening,
   });
@@ -2939,6 +2948,7 @@ export function buildNewTopicCliInput(
   // Codex App clean sidecar: carry the optional response-style contract under
   // the same noTransport / zero-injection gates as the block envelope above.
   const responseStyleBlock = renderResponseStyleBlock(locale, {
+    larkAppId: opts?.larkAppId, chatId: opts?.chatId,
     noTransport,
     zeroInjection,
   });
@@ -3248,6 +3258,7 @@ function buildFollowUpBlocksResult(
   // zero-injection rules as the opening turn) so the same text reaches the
   // model on every turn without the caller having to repeat it.
   const responseStyleBlock = renderResponseStyleBlock(opts?.locale, {
+    larkAppId: opts?.larkAppId, chatId: opts?.chatId,
     noTransport,
     zeroInjection: zeroPromptInjectionForBot(opts?.larkAppId, opts?.cliId, opts?.promptInjection),
   });
@@ -3447,6 +3458,7 @@ function buildFollowUpContentResult(
     return { content: buildServiceUserPrompt(
       [opts?.sharedGroupContext, content].filter(Boolean).join('\n\n'),
       renderResponseStyleBlock(opts.locale, {
+        larkAppId: opts?.larkAppId, chatId: opts?.chatId,
         noTransport,
         zeroInjection: zeroPromptInjectionForBot(opts.larkAppId, opts.cliId, opts.promptInjection),
       }),
@@ -4117,6 +4129,7 @@ function buildFollowUpCliInputUnmarked(
   // Codex App carries the response-style contract in its clean sidecar, not the
   // visible text, so it rides the same noTransport / zero-injection gates.
   const responseStyleBlock = renderResponseStyleBlock(opts.locale, {
+    larkAppId: opts?.larkAppId, chatId: opts?.chatId,
     noTransport: sessionIsNoTransport(opts.larkAppId, opts.chatId),
     zeroInjection,
   });
