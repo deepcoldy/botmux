@@ -47,6 +47,7 @@ import { applyConfigField, coerceConfigValue, findConfigField } from '../src/ser
 import { addGlobalGrant, removeGlobalGrant } from '../src/services/grant-store.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import {
+  createChatGroupChatPolicyStateContext,
   getBotGroupChatPolicy,
   getChatGroupChatPolicyState,
   updateBotGroupChatPolicy,
@@ -364,6 +365,24 @@ describe('group-chat-policy-store persistence & hot updates', () => {
     expect(cleared.state.resolved.humans.effective).toBe('open');
     expect(cleared.state.resolved.humans.source).toBe('bot');
     expect(cleared.state.resolved.botRounds.effective).toEqual({ mode: 'confirm', maxRounds: 10 });
+  });
+
+  it('keeps every policy field identical when a caller reuses the request-scoped context', async () => {
+    await updateBotGroupChatPolicy('cli_store_alpha', {
+      humans: 'open', bots: 'open', botRounds: { mode: 'confirm', maxRounds: 12 },
+    });
+    await updateChatGroupChatPolicy('cli_store_alpha', 'oc_strict', {
+      humans: 'restricted', botRounds: { mode: 'pause', maxRounds: 3 },
+    });
+
+    const direct = getChatGroupChatPolicyState('cli_store_alpha', 'oc_strict');
+    const context = createChatGroupChatPolicyStateContext('cli_store_alpha', {
+      botConfig: getBot('cli_store_alpha').config,
+    });
+    const reused = getChatGroupChatPolicyState('cli_store_alpha', 'oc_strict', {
+      context, isSessionGroup: false, oncall: null,
+    });
+    expect(reused).toEqual(direct);
   });
 
   it('refuses per-chat policy writes on session groups (p2pMode=group)', async () => {

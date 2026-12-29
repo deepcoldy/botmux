@@ -31,6 +31,7 @@ import {
   computeButtonAvailability,
   paginateSchedules,
   nextScheduleExecutionPosition,
+  normalizeScheduleCardTaskList,
   resolveScheduleExecutionPlacement,
   toScheduleDetailDto,
   toScheduleRowDto,
@@ -49,6 +50,152 @@ export const SCHEDULES_ACTION_RESUME = 'dash_schedules_resume' as const;
 export const SCHEDULES_ACTION_DELIVERY = 'dash_schedules_delivery' as const;
 export const SCHEDULES_ACTION_BACK_TO_LIST = 'dash_schedules_back_to_list' as const;
 
+/** Hard cap on per-page row count for schedules cards to keep card payloads
+ *  within Lark's element and size budgets. */
+const MAX_CARD_PAGE_SIZE = 20;
+
+/** Per-schedule in-flight write lock preventing concurrent pause/resume/delivery
+ *  callbacks from racing across the read-check-write window. */
+const inFlightScheduleWrites = new Set<string>();
+
+async function withScheduleWriteLock(
+  writeKey: string,
+  locale: Locale,
+  fn: () => Promise<SchedulesCardHandlerResult>,
+): Promise<SchedulesCardHandlerResult> {
+  if (inFlightScheduleWrites.has(writeKey)) {
+    return ackToast('card.session_settings.busy', locale);
+  }
+  inFlightScheduleWrites.add(writeKey);
+  try {
+    return await fn();
+  } finally {
+    inFlightScheduleWrites.delete(writeKey);
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readOwnString(obj: unknown, key: string): string | undefined {
+  if (!isPlainObject(obj) || !Object.hasOwn(obj, key)) return undefined;
+  const raw = obj[key];
+  return typeof raw === 'string' ? raw : undefined;
+}
+
+function safeString(raw: unknown, fallback = ''): string {
+  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  if (typeof raw === 'boolean') return String(raw);
+  return fallback;
+}
+
+/** Reject path-traversal segments, separators, whitespace, control characters,
+ *  and overly long routing keys before interpolating into daemon URLs. */
+function isSafeScheduleId(id: unknown): id is string {
+  if (typeof id !== 'string') return false;
+  if (id.length === 0 || id.length > 256) return false;
+  if (id === '.' || id === '..') return false;
+  if (/[/\\?#%\s\u0000-\u001f\u007f]/.test(id)) return false;
+  return true;
+}
+
+function parseStrictPositiveInt(raw: string | undefined, max?: number): number | undefined {
+  if (typeof raw !== 'string' || !/^\d{1,9}$/.test(raw)) return undefined;
+  const n = Number.parseInt(raw, 10);
+  if (!Number.isSafeInteger(n) || n < 1) return undefined;
+  return typeof max === 'number' ? Math.min(n, max) : n;
+}
+
+function clampCardPageSize(pageSize: number | undefined): number {
+  if (typeof pageSize !== 'number' || !Number.isFinite(pageSize) || pageSize < 1) {
+    return DASH_PAGE_SIZE;
+  }
+  return Math.min(MAX_CARD_PAGE_SIZE, Math.floor(pageSize));
+}
+
+function extractErrorReason(body: unknown, fallback: string): string {
+  if (isPlainObject(body) && Object.hasOwn(body, 'error')) {
+    const raw = body.error;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) return trimmed;
+    } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return String(raw);
+    } else if (typeof raw === 'boolean') {
+      return String(raw);
+    }
+  }
+  return fallback;
+}
+
+function formatCaughtError(err: unknown): string {
+  if (err instanceof Error && typeof err.message === 'string') {
+    const trimmed = err.message.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  if (isPlainObject(err) && Object.hasOwn(err, 'message') && typeof err.message === 'string') {
+    const trimmed = err.message.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  if (typeof err === 'number' && Number.isFinite(err)) return String(err);
+  if (typeof err === 'boolean') return String(err);
+  return 'unknown_error';
+}
+
+/** Sanitize user-controlled text for inline `lark_md` rendering: collapse
+ *  newlines/control chars so text cannot break out of bold or `<font>` lines,
+ *  apply base HTML/markdown escaping, and neutralize link/image delimiters. */
+function sanitizeLarkMdInline(raw: unknown): string {
+  const collapsed = safeString(raw).replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ');
+  return escapeLarkMd(collapsed).replace(/([[\]()])/g, '\\$1');
+}
+
+/** Render a schedule id as a CommonMark inline code span using a backtick fence
+ *  strictly longer than any run inside the content, preventing backtick breakout
+ *  while stripping control characters and escaping angle brackets. */
+function formatLarkInlineCode(raw: unknown): string {
+  const cleaned = safeString(raw)
+    .replace(/[\r\n\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  let maxRun = 0;
+  for (const match of cleaned.matchAll(/`+/g)) {
+    if (match[0].length > maxRun) maxRun = match[0].length;
+  }
+  const fence = '`'.repeat(maxRun + 1);
+  const needsSpacePadding =
+    cleaned.length === 0
+    || cleaned.startsWith('`')
+    || cleaned.endsWith('`')
+    || (cleaned.startsWith(' ') && cleaned.endsWith(' ') && cleaned.trim().length > 0);
+  return needsSpacePadding ? `${fence} ${cleaned} ${fence}` : `${fence}${cleaned}${fence}`;
+}
+
+function formatRepeatText(repeat: unknown): string | undefined {
+  if (!isPlainObject(repeat)) return undefined;
+  const completedRaw = Object.hasOwn(repeat, 'completed') ? repeat.completed : undefined;
+  const completedStr =
+    typeof completedRaw === 'number' && Number.isFinite(completedRaw)
+      ? String(completedRaw)
+      : safeString(completedRaw);
+  if (completedStr.length === 0) return undefined;
+  const timesRaw = Object.hasOwn(repeat, 'times') ? repeat.times : undefined;
+  const timesStr =
+    timesRaw === null || timesRaw === undefined
+      ? '∞'
+      : typeof timesRaw === 'number' && Number.isFinite(timesRaw)
+        ? String(timesRaw)
+        : safeString(timesRaw, '∞');
+  return `${completedStr}/${timesStr}`;
+}
+
 function toneIcon(tone: string): string {
   switch (tone) {
     case 'success': return '🟢';
@@ -62,29 +209,88 @@ function toneIcon(tone: string): string {
 
 type DaemonClientResponse = Awaited<ReturnType<DaemonClient['request']>>;
 
-function routeBWriteFailureReason(resp: DaemonClientResponse): string | undefined {
-  const body = (resp.body ?? {}) as Record<string, unknown>;
-  if (resp.status !== 200) return String(body.error ?? `http_${resp.status}`);
-  if (body.ok === false) return String(body.error ?? 'ok_false');
+function routeBWriteFailureReason(resp: DaemonClientResponse | null | undefined): string | undefined {
+  if (!isPlainObject(resp)) return 'invalid_response';
+  const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : undefined;
+  if (status !== 200) {
+    return extractErrorReason(resp.body, status === undefined ? 'invalid_response' : `http_${status}`);
+  }
+  if (!isPlainObject(resp.body)) return 'invalid_response';
+  if (Object.hasOwn(resp.body, 'ok') && resp.body.ok === false) {
+    return extractErrorReason(resp.body, 'ok_false');
+  }
+  // The owner daemon's successful pause/resume/delivery responses all carry
+  // an explicit ok:true. A 200 without that acknowledgement is not proof of a
+  // mutation and must never trigger a synthetic success redraw.
+  if (resp.body.ok !== true) return 'invalid_response';
   return undefined;
+}
+
+export interface SchedulesListData {
+  tasks: ScheduleCardTaskInput[];
+  droppedTaskCount: number;
+}
+
+export type SchedulesListParseResult =
+  | ({ ok: true } & SchedulesListData)
+  | { ok: false; reason: string };
+
+/** Shared response boundary for the initial command, overview and callbacks.
+ *  A malformed container is an error; malformed rows are returned as an
+ *  explicit partial-data count rather than silently disappearing. */
+export function parseSchedulesListBody(body: unknown): SchedulesListParseResult {
+  if (!isPlainObject(body)) return { ok: false, reason: 'invalid_response' };
+  if (Object.hasOwn(body, 'ok') && body.ok !== true) {
+    if (body.ok === false) return { ok: false, reason: extractErrorReason(body, 'ok_false') };
+    return { ok: false, reason: 'invalid_response' };
+  }
+  const rawSchedules = Object.hasOwn(body, 'schedules') ? body.schedules : undefined;
+  if (!Array.isArray(rawSchedules)) return { ok: false, reason: 'invalid_schedules' };
+  const normalized = normalizeScheduleCardTaskList(rawSchedules);
+  return { ok: true, tasks: normalized.tasks, droppedTaskCount: normalized.droppedCount };
+}
+
+export function parseSchedulesListResponse(response: unknown): SchedulesListParseResult {
+  if (!isPlainObject(response)) return { ok: false, reason: 'invalid_response' };
+  const status = typeof response.status === 'number' && Number.isFinite(response.status)
+    ? response.status
+    : undefined;
+  if (status !== 200) {
+    return {
+      ok: false,
+      reason: extractErrorReason(response.body, status === undefined ? 'invalid_response' : `http_${status}`),
+    };
+  }
+  return parseSchedulesListBody(response.body);
+}
+
+function parseSortableTimestamp(value: unknown): number {
+  if (typeof value !== 'string' || value.length === 0) return Number.NaN;
+  return Date.parse(value);
 }
 
 /**
  * Sort schedules per the Web UI semantics:
  *  - enabled first (paused tasks sink),
- *  - then by earliest `nextRunAt` (ISO string compare works because ISO
- *    strings sort lexicographically same as chronologically).
- *  - tasks without `nextRunAt` sort last within their enabled group.
+ *  - then by earliest valid `nextRunAt` epoch timestamp,
+ *  - tasks without a valid `nextRunAt` sort last within their enabled group,
+ *  - stable tie-break by `id`.
  */
 function sortForList(tasks: ReadonlyArray<ScheduleCardTaskInput>): ScheduleCardTaskInput[] {
   return tasks.slice().sort((a, b) => {
-    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
-    const an = a.nextRunAt ?? '';
-    const bn = b.nextRunAt ?? '';
-    if (an === bn) return 0;
-    if (!an) return 1;
-    if (!bn) return -1;
-    return an < bn ? -1 : 1;
+    const aEnabled = Boolean(a.enabled);
+    const bEnabled = Boolean(b.enabled);
+    if (aEnabled !== bEnabled) return aEnabled ? -1 : 1;
+    const aMs = parseSortableTimestamp(a.nextRunAt);
+    const bMs = parseSortableTimestamp(b.nextRunAt);
+    const aValid = Number.isFinite(aMs);
+    const bValid = Number.isFinite(bMs);
+    if (aValid !== bValid) return aValid ? -1 : 1;
+    if (aValid && bValid && aMs !== bMs) return aMs < bMs ? -1 : 1;
+    const aId = safeString(a.id);
+    const bId = safeString(b.id);
+    if (aId === bId) return 0;
+    return aId < bId ? -1 : 1;
   });
 }
 
@@ -101,6 +307,9 @@ export interface BuildSchedulesCardOpts {
   /** Dashboard scope. `'global'` shows schedules from every bot and threads
    *  `?scope=global` through reads/writes so row-owner routing is preserved. */
   scope?: 'global';
+  /** Invalid rows omitted by the shared response parser. Render an explicit
+   *  partial-data warning whenever this is positive. */
+  droppedTaskCount?: number;
 }
 
 /** Build the schedules list card JSON. Pure (sorts + paginates + renders). */
@@ -109,21 +318,29 @@ export function buildSchedulesCard(
   opts: BuildSchedulesCardOpts,
   nowMs: number,
 ): string {
-  const effectivePageSize =
-    typeof opts.pageSize === 'number' && Number.isFinite(opts.pageSize) && opts.pageSize > 0
-      ? Math.floor(opts.pageSize)
-      : DASH_PAGE_SIZE;
-  const sorted = sortForList(tasks);
-  const { items, total, page, totalPages } = paginateSchedules(sorted, opts.page, effectivePageSize);
+  const safeNowMs = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+  const effectivePageSize = clampCardPageSize(opts.pageSize);
+  const normalized = normalizeScheduleCardTaskList(tasks);
+  const droppedTaskCount = normalized.droppedCount + (
+    typeof opts.droppedTaskCount === 'number' && Number.isFinite(opts.droppedTaskCount)
+      ? Math.max(0, Math.floor(opts.droppedTaskCount))
+      : 0
+  );
+  const sorted = sortForList(normalized.tasks);
+  const { items, total, page, totalPages, pageSize: actualPageSize } = paginateSchedules(
+    sorted,
+    opts.page,
+    effectivePageSize,
+  );
 
   // Plumb origin + page_size + scope onto every button.value so refresh/
   // page/detail/detail-back rebuilds keep the same drilldown state.
   const navFields: Record<string, string> = {};
   if (opts.origin === 'overview') navFields.origin = 'overview';
-  if (effectivePageSize !== DASH_PAGE_SIZE) navFields.page_size = String(effectivePageSize);
+  if (actualPageSize !== DASH_PAGE_SIZE) navFields.page_size = String(actualPageSize);
   if (opts.scope === 'global') navFields.dashboard_scope = 'global';
 
-  const enabledCount = sorted.filter(t => t.enabled).length;
+  const enabledCount = sorted.filter(t => Boolean(t.enabled)).length;
   const pausedCount = total - enabledCount;
 
   const elements: unknown[] = [];
@@ -145,6 +362,16 @@ export function buildSchedulesCard(
     },
   });
 
+  if (droppedTaskCount > 0) {
+    elements.push({
+      tag: 'note',
+      elements: [{
+        tag: 'lark_md',
+        content: t('card.dashboard.schedules.partial_data', { count: String(droppedTaskCount) }, opts.locale),
+      }],
+    });
+  }
+
   elements.push({ tag: 'hr' });
 
   if (items.length === 0) {
@@ -157,7 +384,7 @@ export function buildSchedulesCard(
     });
   } else {
     for (const task of items) {
-      const dto = toScheduleRowDto(task, { nowMs });
+      const dto = toScheduleRowDto(task, { nowMs: safeNowMs });
       // Row text element.
       elements.push(renderRow(dto, opts.locale, opts.scope === 'global'));
       // Per-row action element holding ONLY the "📂 详情" button.
@@ -284,24 +511,20 @@ export function buildSchedulesCard(
 }
 
 function renderRow(row: ScheduleRowDto, locale: Locale, showBotLabel: boolean): unknown {
-  const icon = toneIcon(row.dot.tone);
-  const errorGlyph = row.errorIndicator ? ' ⚠️' : '';
+  const icon = toneIcon(safeString(row?.dot?.tone));
+  const errorGlyph = row?.errorIndicator ? ' ⚠️' : '';
   // Primary: status icon + bold name + short id (8 chars) for traceability —
   // schedules can share names (e.g. two `daily-ping` cron tasks in different
   // chats), so we surface a stable disambiguator.
   // Secondary: kind · displayExpr · next · last (· repeat counter if finite)
-  const shortId = row.id ? row.id.slice(0, 8) : '';
-  const repeatStr =
-    row.repeat
-      ? row.repeat.times === null
-        ? `${row.repeat.completed}/∞`
-        : `${row.repeat.completed}/${row.repeat.times}`
-      : undefined;
+  const rawId = safeString(row?.id);
+  const shortId = rawId ? rawId.slice(0, 8) : '';
+  const repeatStr = formatRepeatText(row?.repeat);
   const secondaryParts: string[] = [
-    row.kind,
-    row.displayExpr,
-    t('card.dashboard.schedules.next_label', { rel: row.nextRunRelative }, locale),
-    t('card.dashboard.schedules.last_label', { rel: row.lastRunRelative }, locale),
+    safeString(row?.kind),
+    safeString(row?.displayExpr),
+    t('card.dashboard.schedules.next_label', { rel: safeString(row?.nextRunRelative, '—') }, locale),
+    t('card.dashboard.schedules.last_label', { rel: safeString(row?.lastRunRelative, '—') }, locale),
   ];
   if (repeatStr) {
     secondaryParts.push(t('card.dashboard.schedules.repeat_label', { repeat: repeatStr }, locale));
@@ -314,43 +537,47 @@ function renderRow(row: ScheduleRowDto, locale: Locale, showBotLabel: boolean): 
     secondaryParts.unshift(t('card.dashboard.schedules.bot_label', { bot: botLabel }, locale));
   }
 
-  const idSuffix = shortId ? ` <font color="grey">${escapeLarkMd(shortId)}</font>` : '';
+  const idSuffix = shortId ? ` <font color="grey">${sanitizeLarkMdInline(shortId)}</font>` : '';
   return {
     tag: 'div',
     text: {
       tag: 'lark_md',
       content:
-        `${icon} **${escapeLarkMd(row.name)}**${idSuffix}${errorGlyph}` +
-        `\n<font color="grey">${escapeLarkMd(secondaryParts.join(' · '))}</font>`,
+        `${icon} **${sanitizeLarkMdInline(row?.name)}**${idSuffix}${errorGlyph}` +
+        `\n<font color="grey">${sanitizeLarkMdInline(secondaryParts.join(' · '))}</font>`,
     },
   };
 }
 
 /** Resolve the human label for a schedule's owning bot. */
 function botLabelFromRow(row: ScheduleRowDto): string {
-  const raw = row.raw as { botName?: string; larkAppId?: string };
-  if (typeof raw.botName === 'string' && raw.botName.length > 0) return raw.botName;
-  if (typeof raw.larkAppId === 'string' && raw.larkAppId.length > 0) {
-    return `bot:${raw.larkAppId.slice(-6)}`;
+  const raw = isPlainObject(row?.raw) ? row.raw : undefined;
+  const botName = readOwnString(raw, 'botName');
+  if (botName && botName.length > 0) return botName;
+  const larkAppId = readOwnString(raw, 'larkAppId');
+  if (larkAppId && larkAppId.length > 0) {
+    return `bot:${larkAppId.slice(-6)}`;
   }
   return '—';
 }
 
 /** Resolve the owning bot label for a schedule detail row. */
-function botLabelFromDetail(detail: ScheduleDetailDto): string {
-  const raw = detail.raw as { botName?: string; larkAppId?: string };
-  if (typeof raw.botName === 'string' && raw.botName.length > 0) return raw.botName;
-  if (typeof detail.larkAppId === 'string' && detail.larkAppId.length > 0) {
+function botLabelFromDetail(detail: ScheduleDetailDto, safeRaw: ScheduleCardTaskInput): string {
+  const raw = isPlainObject(safeRaw) ? safeRaw : undefined;
+  const botName = readOwnString(raw, 'botName');
+  if (botName && botName.length > 0) return botName;
+  if (typeof detail?.larkAppId === 'string' && detail.larkAppId.length > 0) {
     return `bot:${detail.larkAppId.slice(-6)}`;
   }
-  if (typeof raw.larkAppId === 'string' && raw.larkAppId.length > 0) {
-    return `bot:${raw.larkAppId.slice(-6)}`;
+  const rawAppId = readOwnString(raw, 'larkAppId');
+  if (rawAppId && rawAppId.length > 0) {
+    return `bot:${rawAppId.slice(-6)}`;
   }
   return '—';
 }
 
-function deliveryLabel(detail: ScheduleDetailDto, locale: Locale): string {
-  switch (resolveScheduleExecutionPlacement(detail.raw)) {
+function deliveryLabel(raw: ScheduleCardTaskInput, locale: Locale): string {
+  switch (resolveScheduleExecutionPlacement(raw)) {
     case 'thread':
       return t('card.dashboard.schedules.delivery.thread', undefined, locale);
     case 'local':
@@ -396,37 +623,55 @@ export function buildSchedulesDetailCard(
   detail: ScheduleDetailDto,
   opts: BuildSchedulesDetailCardOpts,
 ): string {
+  const safeDetail = (isPlainObject(detail) ? detail : {}) as Partial<ScheduleDetailDto>;
+  const detailId = safeString(safeDetail.id);
+  const detailName = safeString(safeDetail.name);
+  const detailEnabled = Boolean(safeDetail.enabled);
+  const safeRaw: ScheduleCardTaskInput = isPlainObject(safeDetail.raw)
+    ? (safeDetail.raw as unknown as ScheduleCardTaskInput)
+    : ({
+        id: detailId,
+        name: detailName,
+        enabled: detailEnabled,
+        deliver: safeDetail.deliver,
+        chatId: safeDetail.chatId,
+        larkAppId: safeDetail.larkAppId,
+        parsed: { kind: 'once', display: safeString(safeDetail.displayExpr) },
+      } as unknown as ScheduleCardTaskInput);
+  const safeNextRuns = Array.isArray(safeDetail.nextRuns) ? safeDetail.nextRuns : [];
+
   const elements: unknown[] = [];
 
   // ─── Title — status dot + bold name + id monospace ─────────────────────
-  const enabledIcon = detail.enabled
-    ? (detail.errorIndicator ? '🔴' : '🟢')
+  const enabledIcon = detailEnabled
+    ? (safeDetail.errorIndicator ? '🔴' : '🟢')
     : '⚪';
   elements.push({
     tag: 'div',
     text: {
       tag: 'lark_md',
       content:
-        `${enabledIcon} **${escapeLarkMd(detail.name)}**` +
-        `\n\`${escapeLarkMd(detail.id)}\``,
+        `${enabledIcon} **${sanitizeLarkMdInline(detailName)}**` +
+        `\n${formatLarkInlineCode(detailId)}`,
     },
   });
 
   elements.push({ tag: 'hr' });
 
   // ─── Key/value block ───────────────────────────────────────────────────
-  const enabledLabel = detail.enabled
+  const enabledLabel = detailEnabled
     ? t('card.dashboard.schedules.detail.enabled.active', undefined, opts.locale)
     : t('card.dashboard.schedules.detail.enabled.paused', undefined, opts.locale);
   const infoLines: string[] = [];
   infoLines.push(
-    t('card.dashboard.schedules.detail.name_label', { name: escapeLarkMd(detail.name) }, opts.locale),
+    t('card.dashboard.schedules.detail.name_label', { name: sanitizeLarkMdInline(detailName) }, opts.locale),
   );
-  if ((detail.executionPlacement === 'new-topic' || detail.executionPlacement === 'task') && detail.raw.topicTitle) {
+  const topicTitle = readOwnString(safeRaw, 'topicTitle');
+  if ((safeDetail.executionPlacement === 'new-topic' || safeDetail.executionPlacement === 'task') && topicTitle) {
     infoLines.push(
       t(
         'card.dashboard.schedules.detail.topic_title_label',
-        { title: escapeLarkMd(detail.raw.topicTitle) },
+        { title: sanitizeLarkMdInline(topicTitle) },
         opts.locale,
       ),
     );
@@ -435,19 +680,19 @@ export function buildSchedulesDetailCard(
     t('card.dashboard.schedules.detail.enabled_label', { status: enabledLabel }, opts.locale),
   );
   infoLines.push(
-    t('card.dashboard.schedules.detail.kind_label', { kind: escapeLarkMd(detail.kind) }, opts.locale),
+    t('card.dashboard.schedules.detail.kind_label', { kind: sanitizeLarkMdInline(safeDetail.kind) }, opts.locale),
   );
   infoLines.push(
     t(
       'card.dashboard.schedules.detail.display_label',
-      { expr: escapeLarkMd(detail.displayExpr) },
+      { expr: sanitizeLarkMdInline(safeDetail.displayExpr) },
       opts.locale,
     ),
   );
   infoLines.push(
     t(
       'card.dashboard.schedules.detail.delivery_label',
-      { delivery: escapeLarkMd(deliveryLabel(detail, opts.locale)) },
+      { delivery: sanitizeLarkMdInline(deliveryLabel(safeRaw, opts.locale)) },
       opts.locale,
     ),
   );
@@ -456,8 +701,8 @@ export function buildSchedulesDetailCard(
       t(
         'card.dashboard.schedules.detail.owner_label',
         {
-          bot: escapeLarkMd(botLabelFromDetail(detail)),
-          chat: escapeLarkMd(detail.chatId ?? '—'),
+          bot: sanitizeLarkMdInline(botLabelFromDetail(safeDetail as ScheduleDetailDto, safeRaw)),
+          chat: sanitizeLarkMdInline(safeDetail.chatId ?? '—'),
         },
         opts.locale,
       ),
@@ -466,14 +711,14 @@ export function buildSchedulesDetailCard(
   infoLines.push(
     t(
       'card.dashboard.schedules.detail.next_label',
-      { time: escapeLarkMd(detail.nextRunAt ?? '—') },
+      { time: sanitizeLarkMdInline(safeDetail.nextRunAt ?? '—') },
       opts.locale,
     ),
   );
   infoLines.push(
     t(
       'card.dashboard.schedules.detail.last_label',
-      { time: escapeLarkMd(detail.lastRunAt ?? '—') },
+      { time: sanitizeLarkMdInline(safeDetail.lastRunAt ?? '—') },
       opts.locale,
     ),
   );
@@ -481,24 +726,31 @@ export function buildSchedulesDetailCard(
   // an until-done task `ok` only means a check was dispatched, so keeping both
   // would print two contradictory "last result" rows. Its execution-position
   // line is skipped because the card already has that row above.
-  infoLines.push(...scheduleSupportLines(detail.raw, opts.locale).slice(1).map(escapeLarkMd));
-  if (detail.repeat) {
-    const repeatStr =
-      detail.repeat.times === null
-        ? `${detail.repeat.completed}/∞`
-        : `${detail.repeat.completed}/${detail.repeat.times}`;
+  try {
+    const supportInput = isPlainObject(safeRaw)
+      ? {
+          ...safeRaw,
+          notify: Array.isArray(safeRaw.notify) ? safeRaw.notify : undefined,
+        }
+      : {};
+    infoLines.push(...scheduleSupportLines(supportInput, opts.locale).slice(1).map(sanitizeLarkMdInline));
+  } catch {
+    // Malformed support metadata should never crash the whole detail card.
+  }
+  const repeatStr = formatRepeatText(safeDetail.repeat);
+  if (repeatStr) {
     infoLines.push(
-      t('card.dashboard.schedules.detail.repeat_label', { repeat: repeatStr }, opts.locale),
+      t('card.dashboard.schedules.detail.repeat_label', { repeat: sanitizeLarkMdInline(repeatStr) }, opts.locale),
     );
   }
-  if (detail.prompt) {
+  if (typeof safeDetail.prompt === 'string' && safeDetail.prompt.length > 0) {
     // `detail.prompt` is already truncated by `toScheduleDetailDto`. When the
     // raw prompt was longer than `promptTruncateAt` the DTO appends `…`, so
     // we can render it verbatim and rely on that visible marker.
     infoLines.push(
       t(
         'card.dashboard.schedules.detail.prompt_label',
-        { prompt: escapeLarkMd(detail.prompt) },
+        { prompt: sanitizeLarkMdInline(safeDetail.prompt) },
         opts.locale,
       ),
     );
@@ -512,7 +764,7 @@ export function buildSchedulesDetailCard(
   });
 
   // ─── Next runs section (if any) ────────────────────────────────────────
-  if (detail.nextRuns.length > 0) {
+  if (safeNextRuns.length > 0) {
     elements.push({ tag: 'hr' });
     elements.push({
       tag: 'div',
@@ -520,7 +772,7 @@ export function buildSchedulesDetailCard(
         tag: 'lark_md',
         content:
           `**${t('card.dashboard.schedules.detail.next_runs_header', undefined, opts.locale)}**\n` +
-          detail.nextRuns.map(iso => `- ${escapeLarkMd(iso)}`).join('\n'),
+          safeNextRuns.map(iso => `- ${sanitizeLarkMdInline(iso)}`).join('\n'),
       },
     });
   }
@@ -534,23 +786,24 @@ export function buildSchedulesDetailCard(
   if (typeof opts.sourcePage === 'number' && Number.isFinite(opts.sourcePage) && opts.sourcePage >= 1) {
     navFields.page = String(Math.floor(opts.sourcePage));
   }
-  if (
-    typeof opts.pageSize === 'number'
-    && Number.isFinite(opts.pageSize)
-    && opts.pageSize > 0
-    && opts.pageSize !== DASH_PAGE_SIZE
-  ) {
-    navFields.page_size = String(Math.floor(opts.pageSize));
+  if (typeof opts.pageSize === 'number' && Number.isFinite(opts.pageSize) && opts.pageSize >= 1) {
+    const clampedPageSize = clampCardPageSize(opts.pageSize);
+    if (clampedPageSize !== DASH_PAGE_SIZE) {
+      navFields.page_size = String(clampedPageSize);
+    }
   }
   if (opts.scope === 'global') navFields.dashboard_scope = 'global';
 
   // ─── Action row — pause / resume + execution position + back ──────────
-  const pauseEnabled = detail.actions.pause.enabled === true;
-  const resumeEnabled = detail.actions.resume.enabled === true;
-  const currentPlacement = resolveScheduleExecutionPlacement(detail.raw);
+  const actionsObj = isPlainObject(safeDetail.actions) ? safeDetail.actions : undefined;
+  const pauseAction = actionsObj && isPlainObject(actionsObj.pause) ? actionsObj.pause : undefined;
+  const resumeAction = actionsObj && isPlainObject(actionsObj.resume) ? actionsObj.resume : undefined;
+  const pauseEnabled = pauseAction?.enabled === true;
+  const resumeEnabled = resumeAction?.enabled === true;
+  const currentPlacement = resolveScheduleExecutionPlacement(safeRaw);
   const showDeliveryButton = currentPlacement !== 'local';
-  const deliveryTarget = nextScheduleExecutionPosition(detail.raw);
-  const deliveryButtonState = computeDeliveryButtonAvailability(detail.raw, deliveryTarget);
+  const deliveryTarget = nextScheduleExecutionPosition(safeRaw);
+  const deliveryButtonState = computeDeliveryButtonAvailability(safeRaw, deliveryTarget);
   const deliveryEnabled = deliveryButtonState.enabled === true;
   const pauseButton: Record<string, unknown> = {
     tag: 'button',
@@ -559,7 +812,7 @@ export function buildSchedulesDetailCard(
     value: {
       action: SCHEDULES_ACTION_PAUSE,
       invoker_open_id: opts.invokerOpenId,
-      schedule_id: detail.id,
+      schedule_id: detailId,
       ...navFields,
     },
   };
@@ -571,7 +824,7 @@ export function buildSchedulesDetailCard(
     value: {
       action: SCHEDULES_ACTION_RESUME,
       invoker_open_id: opts.invokerOpenId,
-      schedule_id: detail.id,
+      schedule_id: detailId,
       ...navFields,
     },
   };
@@ -596,7 +849,7 @@ export function buildSchedulesDetailCard(
     value: {
       action: SCHEDULES_ACTION_DELIVERY,
       invoker_open_id: opts.invokerOpenId,
-      schedule_id: detail.id,
+      schedule_id: detailId,
       target_position: deliveryTarget,
       ...navFields,
     },
@@ -625,7 +878,7 @@ export function buildSchedulesDetailCard(
   // are mutually exclusive today, but render both branches defensively in case
   // the matrix evolves.
   if (!pauseEnabled) {
-    const reasonKey = mapPauseDisabledReason(detail.actions.pause.reasonKey);
+    const reasonKey = mapPauseDisabledReason(readOwnString(pauseAction, 'reasonKey'));
     if (reasonKey) {
       elements.push({
         tag: 'note',
@@ -636,7 +889,7 @@ export function buildSchedulesDetailCard(
     }
   }
   if (!resumeEnabled) {
-    const reasonKey = mapResumeDisabledReason(detail.actions.resume.reasonKey);
+    const reasonKey = mapResumeDisabledReason(readOwnString(resumeAction, 'reasonKey'));
     if (reasonKey) {
       elements.push({
         tag: 'note',
@@ -716,6 +969,23 @@ function mapDeliveryDisabledReason(reasonKey: string | undefined): string | unde
   }
 }
 
+export function synthesizeScheduleDeliveryFallback(
+  before: ScheduleCardTaskInput,
+  responsePosition: 'top-level' | 'topic' | 'new-topic' | 'task',
+): ScheduleCardTaskInput {
+  // Delivery toggle succeeded upstream but the refetch was stale/missing.
+  // Clear an inherited root when entering an unmaterialized dedicated task
+  // topic, otherwise the card would misrender it as the previous thread.
+  const wasMaterializedTask = before.executionPosition === 'task' && Boolean(before.rootMessageId);
+  const shouldClearRoot = responsePosition === 'task' && !wasMaterializedTask;
+  return {
+    ...before,
+    scope: responsePosition === 'topic' || responsePosition === 'task' ? 'thread' : 'chat',
+    executionPosition: responsePosition,
+    ...(shouldClearRoot ? { rootMessageId: undefined } : {}),
+  };
+}
+
 /** ─── Handler ─────────────────────────────────────────────────────────── */
 
 export interface SchedulesCardHandlerDeps {
@@ -736,16 +1006,18 @@ export async function handleSchedulesCardAction(
   deps: SchedulesCardHandlerDeps,
 ): Promise<SchedulesCardHandlerResult> {
   const locale: Locale = deps.locale ?? 'zh';
-  const value = (data.action?.value ?? {}) as Record<string, string>;
-  const operatorOpenId = data.operator?.open_id;
-  const action = value.action;
+  const actionObj = isPlainObject(data) && isPlainObject(data.action) ? data.action : undefined;
+  const value = actionObj && isPlainObject(actionObj.value) ? actionObj.value : undefined;
+  const operatorObj = isPlainObject(data) && isPlainObject(data.operator) ? data.operator : undefined;
+  const operatorOpenId = readOwnString(operatorObj, 'open_id');
+  const action = readOwnString(value, 'action');
 
   // ─── 1) Invoker lock — fail-closed ──────────────────────────────────
-  const invokerOpenId = value.invoker_open_id;
-  if (typeof invokerOpenId !== 'string' || !invokerOpenId) {
+  const invokerOpenId = readOwnString(value, 'invoker_open_id');
+  if (!invokerOpenId) {
     return ackToast('card.dashboard.settings.not_invoker', locale);
   }
-  if (typeof operatorOpenId !== 'string' || !operatorOpenId) {
+  if (!operatorOpenId) {
     return ackToast('card.dashboard.settings.not_invoker', locale);
   }
   if (invokerOpenId !== operatorOpenId) {
@@ -768,38 +1040,40 @@ export async function handleSchedulesCardAction(
     SCHEDULES_ACTION_DELIVERY,
     SCHEDULES_ACTION_BACK_TO_LIST,
   ]);
-  if (!validActions.has(action)) {
+  if (!action || !validActions.has(action)) {
     return ackToast('card.dashboard.settings.invalid_action', locale);
   }
-
-  const client = deps.createClient(larkAppId);
-  const now = (): number => (deps.nowMs ? deps.nowMs() : Date.now());
 
   // ─── Nav state (overview drilldown + global scope) ──────────────────
   // Threaded by buildSchedulesCard onto every button.value; we parse here
   // so the rebuild path keeps the same shape (5/page + 🔙 返回总览 +
   // global scope).
-  const navOrigin: 'overview' | undefined = value.origin === 'overview' ? 'overview' : undefined;
-  const parsedPageSize = Number.parseInt(value.page_size ?? '', 10);
-  const navPageSize: number | undefined =
-    Number.isFinite(parsedPageSize) && parsedPageSize > 0 ? parsedPageSize : undefined;
-  const parsedNavPage = Number.parseInt(value.page ?? '', 10);
-  const navPage: number | undefined =
-    Number.isFinite(parsedNavPage) && parsedNavPage >= 1 ? parsedNavPage : undefined;
-  const navScope: 'global' | undefined = value.dashboard_scope === 'global' ? 'global' : undefined;
+  const navOrigin: 'overview' | undefined = readOwnString(value, 'origin') === 'overview' ? 'overview' : undefined;
+  const navPageSize = parseStrictPositiveInt(readOwnString(value, 'page_size'), MAX_CARD_PAGE_SIZE);
+  const navPage = parseStrictPositiveInt(readOwnString(value, 'page'));
+  const navScope: 'global' | undefined = readOwnString(value, 'dashboard_scope') === 'global' ? 'global' : undefined;
   const listPathSuffix = navScope === 'global' ? '?scope=global' : '';
   const writePathSuffix = navScope === 'global' ? '?scope=global' : '';
 
+  const now = (): number => {
+    const rawNow = deps.nowMs ? deps.nowMs() : Date.now();
+    return typeof rawNow === 'number' && Number.isFinite(rawNow) ? rawNow : Date.now();
+  };
+
   // ─── 3a) DETAIL — open the per-schedule detail card ─────────────────
   if (action === SCHEDULES_ACTION_DETAIL) {
-    const scheduleId = value.schedule_id;
-    if (typeof scheduleId !== 'string' || !scheduleId) {
+    const scheduleId = readOwnString(value, 'schedule_id');
+    if (!isSafeScheduleId(scheduleId)) {
       return errorToast('card.dashboard.schedules.schedule_not_found', undefined, locale);
     }
+    const client = deps.createClient(larkAppId);
     const r = await safeGetSchedulesList(client, locale, listPathSuffix);
     if ('errorResult' in r) return r.errorResult;
     const row = r.tasks.find(t => t.id === scheduleId);
     if (!row) {
+      if (r.droppedTaskCount > 0) {
+        return errorToast('card.dashboard.schedules.list_failed', { reason: 'invalid_schedule_rows' }, locale);
+      }
       return errorToast('card.dashboard.schedules.schedule_not_found', undefined, locale);
     }
     const detail = toScheduleDetailDto(row, { nowMs: now() });
@@ -816,8 +1090,8 @@ export async function handleSchedulesCardAction(
 
   // ─── 3b) PAUSE / RESUME — synchronous toggle ────────────────────────
   if (action === SCHEDULES_ACTION_PAUSE || action === SCHEDULES_ACTION_RESUME) {
-    const scheduleId = value.schedule_id;
-    if (typeof scheduleId !== 'string' || !scheduleId) {
+    const scheduleId = readOwnString(value, 'schedule_id');
+    if (!isSafeScheduleId(scheduleId)) {
       return errorToast('card.dashboard.schedules.schedule_not_found', undefined, locale);
     }
     const verb = action === SCHEDULES_ACTION_PAUSE ? 'pause' : 'resume';
@@ -826,53 +1100,90 @@ export async function handleSchedulesCardAction(
         ? 'card.dashboard.schedules.pause_failed'
         : 'card.dashboard.schedules.resume_failed';
 
-    // Pre-POST snapshot — needed both to confirm the schedule still exists
-    // AND to synthesize the new-state row in-process so we don't pay the
-    // cost (or race) of a second GET on the happy pause path.
-    const pre = await safeGetSchedulesList(client, locale, listPathSuffix);
-    if ('errorResult' in pre) return pre.errorResult;
-    const before = pre.tasks.find(t => t.id === scheduleId);
-    if (!before) {
-      return errorToast('card.dashboard.schedules.schedule_not_found', undefined, locale);
-    }
+    // Scope only changes Route B routing, not the schedule identity; keying by
+    // scope would let a crafted callback race the same row through two suffixes.
+    const writeKey = `${larkAppId}\0${scheduleId}`;
+    return withScheduleWriteLock(writeKey, locale, async () => {
+      const client = deps.createClient(larkAppId);
+      // Pre-POST snapshot — needed both to confirm the schedule still exists
+      // AND to synthesize the new-state row in-process so we don't pay the
+      // cost (or race) of a second GET on the happy pause path.
+      const pre = await safeGetSchedulesList(client, locale, listPathSuffix);
+      if ('errorResult' in pre) return pre.errorResult;
+      const before = pre.tasks.find(t => t.id === scheduleId);
+      if (!before) {
+        return errorToast('card.dashboard.schedules.schedule_not_found', undefined, locale);
+      }
 
-    // Client-side `disabled` is UX only; replayed or crafted callbacks can
-    // still arrive. Re-run the same availability matrix server-side and
-    // fail closed before POSTing.
-    const beforeMatrix = computeButtonAvailability(before);
-    const buttonState = verb === 'pause' ? beforeMatrix.pause : beforeMatrix.resume;
-    if (buttonState.enabled !== true) {
-      // Reuse the same reasonKey → i18n mapping the builder uses
-      // for the inline disabled-button note so toast text matches what
-      // the user already sees on the card. NEVER POST; NEVER redraw.
-      const mappedKey = verb === 'pause'
-        ? mapPauseDisabledReason(buttonState.reasonKey) ?? failedKey
-        : mapResumeDisabledReason(buttonState.reasonKey) ?? failedKey;
-      return errorToast(mappedKey, undefined, locale);
-    }
+      // Client-side `disabled` is UX only; replayed or crafted callbacks can
+      // still arrive. Re-run the same availability matrix server-side and
+      // fail closed before POSTing.
+      const beforeMatrix = computeButtonAvailability(before);
+      const buttonState = verb === 'pause' ? beforeMatrix.pause : beforeMatrix.resume;
+      if (buttonState.enabled !== true) {
+        // Reuse the same reasonKey → i18n mapping the builder uses
+        // for the inline disabled-button note so toast text matches what
+        // the user already sees on the card. NEVER POST; NEVER redraw.
+        const mappedKey = verb === 'pause'
+          ? mapPauseDisabledReason(buttonState.reasonKey) ?? failedKey
+          : mapResumeDisabledReason(buttonState.reasonKey) ?? failedKey;
+        return errorToast(mappedKey, undefined, locale);
+      }
 
-    // Route B owner routing is the authority on whether this schedule can be
-    // toggled; the IM layer only sanitizes the routing key and state matrix.
-    let resp: Awaited<ReturnType<DaemonClient['request']>>;
-    try {
-      resp = await client.request({
-        method: 'POST',
-        path: `/__daemon/schedules/${encodeURIComponent(scheduleId)}/${verb}${writePathSuffix}`,
-      });
-    } catch (e) {
-      return errorToast(failedKey, { reason: (e as Error).message }, locale);
-    }
-    const failureReason = routeBWriteFailureReason(resp);
-    if (failureReason) {
-      // Preserve user state — do NOT redraw card on failure.
-      return errorToast(failedKey, { reason: failureReason }, locale);
-    }
+      // Route B owner routing is the authority on whether this schedule can be
+      // toggled; the IM layer only sanitizes the routing key and state matrix.
+      let resp: Awaited<ReturnType<DaemonClient['request']>>;
+      try {
+        resp = await client.request({
+          method: 'POST',
+          path: `/__daemon/schedules/${encodeURIComponent(scheduleId)}/${verb}${writePathSuffix}`,
+        });
+      } catch (e) {
+        return errorToast(failedKey, { reason: formatCaughtError(e) }, locale);
+      }
+      const failureReason = routeBWriteFailureReason(resp);
+      if (failureReason) {
+        // Preserve user state — do NOT redraw card on failure.
+        return errorToast(failedKey, { reason: failureReason }, locale);
+      }
 
-    if (verb === 'pause') {
-      // Pause makes nextRunAt irrelevant — the scheduler stops emitting
-      // until the task is resumed — so an in-process overlay is safe.
-      const synth: ScheduleCardTaskInput = { ...before, enabled: false };
-      const detail = toScheduleDetailDto(synth, { nowMs: now() });
+      if (verb === 'pause') {
+        // Pause makes nextRunAt irrelevant — the scheduler stops emitting
+        // until the task is resumed — so an in-process overlay is safe.
+        const synth: ScheduleCardTaskInput = { ...before, enabled: false };
+        const detail = toScheduleDetailDto(synth, { nowMs: now() });
+        const cardJson = buildSchedulesDetailCard(detail, {
+          invokerOpenId: operatorOpenId,
+          locale,
+          origin: navOrigin,
+          pageSize: navPageSize,
+          sourcePage: navPage,
+          scope: navScope,
+        });
+        return { card: { type: 'raw', data: JSON.parse(cardJson) as Record<string, unknown> } };
+      }
+
+      // RESUME — nextRunAt MUST be recomputed by the real scheduler's
+      // computeNextRun (cron / interval logic lives in scheduler.ts). We
+      // do a 2nd GET to read the freshly-recomputed row. If that GET
+      // fails or the row is missing, fall back to a `{...before, enabled:
+      // true}` synth — the row will still be functional, just with a
+      // possibly-stale nextRunAt for one render cycle. The next user
+      // interaction (refresh / back-to-list / another detail click) will
+      // converge it.
+      const postRefetch = await safeGetSchedulesList(client, locale, listPathSuffix);
+      let after: ScheduleCardTaskInput | undefined;
+      if ('errorResult' in postRefetch) {
+        after = undefined;
+      } else {
+        after = postRefetch.tasks.find(t => t.id === scheduleId);
+      }
+      if (!after) {
+        // Resume succeeded upstream but refetch could not surface the new row.
+        // Render a valid card; nextRunAt may be stale until the next refresh.
+        after = { ...before, enabled: true };
+      }
+      const detail = toScheduleDetailDto(after, { nowMs: now() });
       const cardJson = buildSchedulesDetailCard(detail, {
         invokerOpenId: operatorOpenId,
         locale,
@@ -882,123 +1193,98 @@ export async function handleSchedulesCardAction(
         scope: navScope,
       });
       return { card: { type: 'raw', data: JSON.parse(cardJson) as Record<string, unknown> } };
-    }
-
-    // RESUME — nextRunAt MUST be recomputed by the real scheduler's
-    // computeNextRun (cron / interval logic lives in scheduler.ts). We
-    // do a 2nd GET to read the freshly-recomputed row. If that GET
-    // fails or the row is missing, fall back to a `{...before, enabled:
-    // true}` synth — the row will still be functional, just with a
-    // possibly-stale nextRunAt for one render cycle. The next user
-    // interaction (refresh / back-to-list / another detail click) will
-    // converge it.
-    const postRefetch = await safeGetSchedulesList(client, locale, listPathSuffix);
-    let after: ScheduleCardTaskInput | undefined;
-    if ('errorResult' in postRefetch) {
-      after = undefined;
-    } else {
-      after = postRefetch.tasks.find(t => t.id === scheduleId);
-    }
-    if (!after) {
-      // Resume succeeded upstream but refetch could not surface the new row.
-      // Render a valid card; nextRunAt may be stale until the next refresh.
-      after = { ...before, enabled: true };
-    }
-    const detail = toScheduleDetailDto(after, { nowMs: now() });
-    const cardJson = buildSchedulesDetailCard(detail, {
-      invokerOpenId: operatorOpenId,
-      locale,
-      origin: navOrigin,
-      pageSize: navPageSize,
-      sourcePage: navPage,
-      scope: navScope,
     });
-    return { card: { type: 'raw', data: JSON.parse(cardJson) as Record<string, unknown> } };
   }
 
   // ─── 3c) DELIVERY — switch origin ↔ new-topic synchronously ──────────
   if (action === SCHEDULES_ACTION_DELIVERY) {
-    const scheduleId = value.schedule_id;
-    if (typeof scheduleId !== 'string' || !scheduleId) {
+    const scheduleId = readOwnString(value, 'schedule_id');
+    if (!isSafeScheduleId(scheduleId)) {
       return errorToast('card.dashboard.schedules.schedule_not_found', undefined, locale);
     }
-    const legacyTarget = value.target_delivery === 'origin'
+    const rawTargetDelivery = readOwnString(value, 'target_delivery');
+    const rawTargetPosition = readOwnString(value, 'target_position');
+    const legacyTarget = rawTargetDelivery === 'origin'
       ? 'topic'
-      : value.target_delivery === 'new-topic' ? 'top-level' : undefined;
+      : rawTargetDelivery === 'new-topic' ? 'top-level' : undefined;
     const targetPosition =
-      value.target_position === 'top-level' || value.target_position === 'topic' || value.target_position === 'new-topic' || value.target_position === 'task'
-        ? value.target_position
+      rawTargetPosition === 'top-level'
+      || rawTargetPosition === 'topic'
+      || rawTargetPosition === 'new-topic'
+      || rawTargetPosition === 'task'
+        ? rawTargetPosition
         : legacyTarget;
     if (!targetPosition) {
       return ackToast('card.dashboard.settings.invalid_action', locale);
     }
     const failedKey = 'card.dashboard.schedules.delivery_failed';
 
-    const pre = await safeGetSchedulesList(client, locale, listPathSuffix);
-    if ('errorResult' in pre) return pre.errorResult;
-    const before = pre.tasks.find(t => t.id === scheduleId);
-    if (!before) {
-      return errorToast('card.dashboard.schedules.schedule_not_found', undefined, locale);
-    }
+    // Scope only changes Route B routing, not the schedule identity; keying by
+    // scope would let a crafted callback race the same row through two suffixes.
+    const writeKey = `${larkAppId}\0${scheduleId}`;
+    return withScheduleWriteLock(writeKey, locale, async () => {
+      const client = deps.createClient(larkAppId);
+      const pre = await safeGetSchedulesList(client, locale, listPathSuffix);
+      if ('errorResult' in pre) return pre.errorResult;
+      const before = pre.tasks.find(t => t.id === scheduleId);
+      if (!before) {
+        return errorToast('card.dashboard.schedules.schedule_not_found', undefined, locale);
+      }
 
-    // Server-side action matrix for delivery mirrors pause/resume: the card
-    // paint is UX only. Re-read the latest row and verify this exact target
-    // is still a legal transition before calling the owner daemon.
-    const deliveryState = computeDeliveryButtonAvailability(before, targetPosition);
-    if (deliveryState.enabled !== true) {
-      const mappedKey = mapDeliveryDisabledReason(deliveryState.reasonKey) ?? failedKey;
-      return errorToast(mappedKey, undefined, locale);
-    }
+      // Server-side action matrix for delivery mirrors pause/resume: the card
+      // paint is UX only. Re-read the latest row and verify this exact target
+      // is still a legal transition before calling the owner daemon.
+      const deliveryState = computeDeliveryButtonAvailability(before, targetPosition);
+      if (deliveryState.enabled !== true) {
+        const mappedKey = mapDeliveryDisabledReason(deliveryState.reasonKey) ?? failedKey;
+        return errorToast(mappedKey, undefined, locale);
+      }
 
-    let resp: Awaited<ReturnType<DaemonClient['request']>>;
-    try {
-      resp = await client.request({
-        method: 'POST',
-        path: `/__daemon/schedules/${encodeURIComponent(scheduleId)}/delivery${writePathSuffix}`,
-        body: { executionPosition: targetPosition },
+      let resp: Awaited<ReturnType<DaemonClient['request']>>;
+      try {
+        resp = await client.request({
+          method: 'POST',
+          path: `/__daemon/schedules/${encodeURIComponent(scheduleId)}/delivery${writePathSuffix}`,
+          body: { executionPosition: targetPosition },
+        });
+      } catch (e) {
+        return errorToast(failedKey, { reason: formatCaughtError(e) }, locale);
+      }
+      const failureReason = routeBWriteFailureReason(resp);
+      if (failureReason) {
+        return errorToast(failedKey, { reason: failureReason }, locale);
+      }
+
+      const responsePositionBody = readOwnString(resp.body, 'executionPosition');
+      const responsePosition =
+        responsePositionBody === 'topic'
+        || responsePositionBody === 'top-level'
+        || responsePositionBody === 'new-topic'
+        || responsePositionBody === 'task'
+          ? responsePositionBody
+          : targetPosition;
+      const postRefetch = await safeGetSchedulesList(client, locale, listPathSuffix);
+      let after: ScheduleCardTaskInput | undefined;
+      if (!('errorResult' in postRefetch)) {
+        after = postRefetch.tasks.find(t => t.id === scheduleId);
+      }
+      if (!after) {
+        after = synthesizeScheduleDeliveryFallback(before, responsePosition);
+      }
+      const detail = toScheduleDetailDto(after, { nowMs: now() });
+      const cardJson = buildSchedulesDetailCard(detail, {
+        invokerOpenId: operatorOpenId,
+        locale,
+        origin: navOrigin,
+        pageSize: navPageSize,
+        sourcePage: navPage,
+        scope: navScope,
       });
-    } catch (e) {
-      return errorToast(failedKey, { reason: (e as Error).message }, locale);
-    }
-    const failureReason = routeBWriteFailureReason(resp);
-    if (failureReason) {
-      return errorToast(failedKey, { reason: failureReason }, locale);
-    }
-
-    const responsePositionBody = (resp.body as { executionPosition?: unknown } | undefined)?.executionPosition;
-    const responsePosition =
-      responsePositionBody === 'topic' ||
-      responsePositionBody === 'top-level' ||
-      responsePositionBody === 'new-topic' ||
-      responsePositionBody === 'task'
-        ? responsePositionBody as 'topic' | 'top-level' | 'new-topic' | 'task'
-        : targetPosition;
-    const postRefetch = await safeGetSchedulesList(client, locale, listPathSuffix);
-    let after: ScheduleCardTaskInput | undefined;
-    if (!('errorResult' in postRefetch)) {
-      after = postRefetch.tasks.find(t => t.id === scheduleId);
-    }
-    if (!after) {
-      // Delivery toggle succeeded upstream but the refetch was stale/missing.
-      // Keep the card interactive by rendering a synth row with the known
-      // target position; the next refresh converges to the owner snapshot.
-      after = {
-        ...before,
-        scope: responsePosition === 'topic' || responsePosition === 'task' ? 'thread' : 'chat',
-        executionPosition: responsePosition,
-      };
-    }
-    const detail = toScheduleDetailDto(after, { nowMs: now() });
-    const cardJson = buildSchedulesDetailCard(detail, {
-      invokerOpenId: operatorOpenId,
-      locale,
-      origin: navOrigin,
-      pageSize: navPageSize,
-      sourcePage: navPage,
-      scope: navScope,
+      return { card: { type: 'raw', data: JSON.parse(cardJson) as Record<string, unknown> } };
     });
-    return { card: { type: 'raw', data: JSON.parse(cardJson) as Record<string, unknown> } };
   }
+
+  const client = deps.createClient(larkAppId);
 
   // ─── 3d) BACK TO LIST — rebuild list card at the source page ─────────
   if (action === SCHEDULES_ACTION_BACK_TO_LIST) {
@@ -1013,6 +1299,7 @@ export async function handleSchedulesCardAction(
         pageSize: navPageSize,
         origin: navOrigin,
         scope: navScope,
+        droppedTaskCount: r.droppedTaskCount,
       },
       now(),
     );
@@ -1025,11 +1312,13 @@ export async function handleSchedulesCardAction(
   let page = 1;
   if (action === SCHEDULES_ACTION_PAGE) {
     // Page comes from value.page (prev/next button) OR action.option
-    // (select_static "jump to page" picker). Same action key, different
-    // dispatch field — handler converges on one branch.
-    const raw = value.page ?? (data.action as { option?: string } | undefined)?.option ?? '1';
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isFinite(parsed) && parsed >= 1) page = parsed;
+    // (select_static "jump to page" picker). Only prefer value.page when it is
+    // a non-empty string so an empty value.page never masks action.option.
+    const rawValuePage = readOwnString(value, 'page');
+    const rawOptionPage = readOwnString(actionObj, 'option');
+    const raw = rawValuePage && rawValuePage.length > 0 ? rawValuePage : rawOptionPage;
+    const parsed = parseStrictPositiveInt(raw);
+    if (parsed !== undefined) page = parsed;
   }
 
   const r = await safeGetSchedulesList(client, locale, listPathSuffix);
@@ -1043,6 +1332,7 @@ export async function handleSchedulesCardAction(
       pageSize: navPageSize,
       origin: navOrigin,
       scope: navScope,
+      droppedTaskCount: r.droppedTaskCount,
     },
     now(),
   );
@@ -1052,31 +1342,29 @@ export async function handleSchedulesCardAction(
 }
 
 /**
- * GET `/__daemon/schedules-list` and surface non-200 / network errors as
- * caller-facing error toasts. Returns either `{ tasks }` or
+ * GET `/__daemon/schedules-list` and surface non-200 / malformed / network
+ * errors as caller-facing error toasts. Returns either `{ tasks }` or
  * `{ errorResult }` — exactly one is set.
  *
  * createDaemonClient.request does NOT throw on 4xx/5xx — it resolves with
- * the response. If we only catch throws we'd silently render an empty list
- * when Route B returns 500/401, masking a real backend failure as "no
- * schedules". So check `status !== 200` explicitly and surface as an
- * error toast.
+ * the response. Check response structure, `status === 200`, `body.ok !== false`,
+ * and `schedules` array shape explicitly so backend errors never degrade into a
+ * fake empty list or uncaught runtime exception.
  */
 async function safeGetSchedulesList(
   client: DaemonClient,
   locale: Locale,
   pathSuffix: string = '',
-): Promise<{ tasks: ReadonlyArray<ScheduleCardTaskInput> } | { errorResult: SchedulesCardHandlerResult }> {
-  let r: Awaited<ReturnType<DaemonClient['request']>>;
+): Promise<(SchedulesListData & { tasks: ReadonlyArray<ScheduleCardTaskInput> }) | { errorResult: SchedulesCardHandlerResult }> {
+  let response: Awaited<ReturnType<DaemonClient['request']>>;
   try {
-    r = await client.request({ method: 'GET', path: `/__daemon/schedules-list${pathSuffix}` });
+    response = await client.request({ method: 'GET', path: `/__daemon/schedules-list${pathSuffix}` });
   } catch (e) {
-    return { errorResult: errorToast('card.dashboard.schedules.list_failed', { reason: (e as Error).message }, locale) };
+    return { errorResult: errorToast('card.dashboard.schedules.list_failed', { reason: formatCaughtError(e) }, locale) };
   }
-  if (r.status !== 200) {
-    const reason = String((r.body as Record<string, unknown> | undefined)?.error ?? `http_${r.status}`);
-    return { errorResult: errorToast('card.dashboard.schedules.list_failed', { reason }, locale) };
+  const parsed = parseSchedulesListResponse(response);
+  if (!parsed.ok) {
+    return { errorResult: errorToast('card.dashboard.schedules.list_failed', { reason: parsed.reason }, locale) };
   }
-  const tasks = ((r.body as { schedules?: ReadonlyArray<ScheduleCardTaskInput> })?.schedules) ?? [];
-  return { tasks };
+  return { tasks: parsed.tasks, droppedTaskCount: parsed.droppedTaskCount };
 }

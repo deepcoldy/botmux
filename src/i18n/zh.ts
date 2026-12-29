@@ -3015,6 +3015,7 @@ export const messages: Record<string, string> = {
   'card.dashboard.schedules.dm_sent': '📬 Dashboard 定时任务列表已私信给你。',
   'card.dashboard.schedules.dm_failed': '⚠️ 给你发送定时任务列表失败：{reason}',
   'card.dashboard.schedules.list_failed': '⚠️ 拉取定时任务列表失败：{reason}',
+  'card.dashboard.schedules.partial_data': '⚠️ 部分数据：{count} 条异常任务未显示，请刷新或检查任务数据。',
   // schedules card (PR3 slice 2a) — detail card + pause/resume actions
   'card.dashboard.schedules.row_detail': '📂 详情',
   'card.dashboard.schedules.detail.title': '⏰ 定时任务详情',
