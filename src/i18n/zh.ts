@@ -2362,6 +2362,8 @@ export const messages: Record<string, string> = {
   'card.click_turn.working_dir_required': '新会话需要指定已存在的工作目录',
   'card.click_turn.working_dir_missing': '工作目录不存在',
   'card.click_turn.chat_type_mismatch': '按钮上的会话类型与当前会话不一致',
+  'card.click_turn.chat_mismatch': '这个按钮不属于当前会话，请在原私聊话题中点击',
+  'card.click_turn.quota_denied': '本轮发送被额度或安全策略拦截',
   'card.click_turn.delivery_failed': '没能把这一轮送进会话',
   'card.click_turn.unavailable': '这个按钮当前不可用',
   'card.next_step.started': '收到并开始执行：{text}',

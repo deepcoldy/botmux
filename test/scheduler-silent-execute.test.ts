@@ -1586,7 +1586,9 @@ describe('executeScheduledTask — live-session injection', () => {
     const fire = (runId: string, silent = true, admit = true) => executeScheduledTask(
       baseTask({ rootMessageId: scope === 'chat' ? undefined : ROOT, scope, silent }), activeSessions, refreshCliVersion, undefined,
       { runId, onBeforeDispatch: () => admit });
-    const accept = () => binder.accept({ larkAppId: APP, operatorOpenId: 'ou_owner', ...token, editedPrompt: 'continue' });
+    const accept = () => binder.accept({
+      larkAppId: APP, operatorOpenId: 'ou_owner', callbackChatId: CHAT, ...token, editedPrompt: 'continue',
+    });
     const finish = (turnId: string, delivered = false) => recordTurnOutcome(ds, { turnId, status: 'completed' },
       { recoveryHandled: false, isFinalDelivered: () => delivered });
     return { ds, activeSessions, fire, finish, accept };

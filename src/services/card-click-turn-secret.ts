@@ -6,7 +6,7 @@
  */
 import { join } from 'node:path';
 import { loadOrCreateDashboardSecret } from '../dashboard/auth.js';
-import { issueCardClickTurn } from './card-click-turn.js';
+import { CARD_CLICK_TURN_PURPOSE_NEXT_STEP, issueCardClickTurn } from './card-click-turn.js';
 
 const APP_ID_RE = /^[A-Za-z0-9_]{4,64}$/;
 
@@ -25,6 +25,10 @@ export function issueSessionCardClickTurn(input: {
   dataDir: string;
   larkAppId: string;
   sessionId: string;
+  /** The chat the reply card lives in; signed so a forwarded card cannot be
+   *  clicked against another chat's session. */
+  chatId: string;
+  chatType: 'group' | 'p2p';
   prompt: string;
   ttlMs?: number;
   responseToTurnId?: string;
@@ -32,8 +36,11 @@ export function issueSessionCardClickTurn(input: {
   const issued = issueCardClickTurn({
     secret: cardClickTurnSecret(input.dataDir, input.larkAppId),
     larkAppId: input.larkAppId,
+    chatId: input.chatId,
     sessionId: input.sessionId,
+    chatType: input.chatType,
     prompt: input.prompt,
+    purpose: CARD_CLICK_TURN_PURPOSE_NEXT_STEP,
     responseToTurnId: input.responseToTurnId,
     ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
   });
