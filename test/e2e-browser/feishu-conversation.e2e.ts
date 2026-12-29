@@ -99,22 +99,41 @@ async function visibleStatusSessions(page: Page): Promise<Set<string>> {
   return new Set([...text.matchAll(STATUS_SESSION_PATTERN)].map((match) => match[1].toLowerCase()));
 }
 
+/** Read only the topic that owns this probe, never another /status conversation. */
+async function readStatusTopicText(page: Page, rootMessage: string): Promise<string> {
+  const tag = messageTag(rootMessage);
+  return page.getByText(tag, { exact: false }).last().evaluate((root, command) => {
+    for (let current: HTMLElement | SVGElement | null = root; current; current = current.parentElement) {
+      const text = 'innerText' in current ? current.innerText : '';
+      if (text.includes(command)) {
+        // A body-wide match cannot prove which topic the answer belongs to.
+        if (typeof document !== 'undefined' && (current === document.body || current === document.documentElement)) return '';
+        return text;
+      }
+    }
+    return '';
+  }, '/status').catch(() => '');
+}
+
 /**
  * Wait for a `/status` reply naming a session id not in `seen`, and return it.
  * Reads the DOM: the id is an opaque string that must be compared exactly,
  * which a vision model may misread. Comparing against ids already on the page
  * keeps older `/status` replies and topic-list previews from matching. A stale
  * view reopens through awaitCommandReply without relaxing that exact-id rule.
+ * When rootMessage is present, the echo and UUID must also belong to that
+ * probe's own topic, not a hidden or unrelated /status conversation.
  */
 export async function waitForNewStatusSession(
   page: Page,
   seen: Set<string>,
   timeoutMs = 60_000,
   reopen?: () => Promise<void>,
+  rootMessage?: string,
 ): Promise<string> {
   const match = await awaitCommandReply(
     {
-      read: () => page.locator('body').innerText(),
+      read: () => rootMessage ? readStatusTopicText(page, rootMessage) : page.locator('body').innerText(),
       nudge: () => scrollConversation(page),
       reopen,
       isPageClosed: () => page.isClosed(),
@@ -206,7 +225,7 @@ export function registerMidsceneSuites(): void {
 
       const seen = await visibleStatusSessions(page);
       await typeThreadReply(agent, page, '/status');
-      const liveSession = await waitForNewStatusSession(page, seen, 60_000, reopen);
+      const liveSession = await waitForNewStatusSession(page, seen, 60_000, reopen, first);
       // An idle CLI may be suspended between turns, so a live session reports
       // either state; what /close must change is the session id.
       await expectStatusLine(page, liveSession, ['运行中', '等待中']);
@@ -224,7 +243,7 @@ export function registerMidsceneSuites(): void {
       // started a CLI: a different id, and 「等待中」 instead of 「运行中」.
       await typeThreadReply(agent, page, '/status');
       // A new id alone proves the closed session no longer owns the topic.
-      const placeholder = await waitForNewStatusSession(page, seen, 60_000, reopen);
+      const placeholder = await waitForNewStatusSession(page, seen, 60_000, reopen, first);
       await expectStatusLine(page, placeholder, ['等待中']);
 
       // Close the placeholder too so the topic leaves no session behind.

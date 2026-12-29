@@ -20,9 +20,28 @@ function pageWithText(readText: () => string): any {
   };
 }
 
+function pageWithScopedText(rootMessage: string, scoped: string, body: string, bodyScope = false): any {
+  const page = pageWithText(() => body);
+  const scopeParent = { innerText: scoped, parentElement: null };
+  const root = {
+    innerText: `${rootMessage}\n`,
+    parentElement: bodyScope ? globalThis.document.body : scopeParent,
+  };
+  page.getByText = vi.fn(() => ({
+    count: vi.fn(async () => 0),
+    last: () => ({
+      evaluate: async (fn: (root: any, command: string) => string, command: string) => fn(root, command),
+    }),
+  }));
+  return page;
+}
+
+const ROOT_MESSAGE = 'e2e-cmd-1798578993948 RECALL_FIRST_MARKER probe';
+
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('status session reply recovery', () => {
@@ -71,5 +90,40 @@ describe('status session reply recovery', () => {
     await vi.advanceTimersByTimeAsync(80_001);
     await assertion;
     expect(reopen).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a historical unseen echo outside the current probe topic', async () => {
+    const scoped = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
+    const body = `${scoped}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
+    const page = pageWithScopedText(ROOT_MESSAGE, scoped, body);
+    const reopen = vi.fn(async () => {});
+
+    await expect(waitForNewStatusSession(page, new Set(), 60_000, reopen, ROOT_MESSAGE))
+      .resolves.toBe(NEW_SESSION);
+    expect(reopen).not.toHaveBeenCalled();
+  });
+
+  it('does not accept a historical unseen reply after the current empty echo', async () => {
+    vi.useFakeTimers();
+    const scoped = `${ROOT_MESSAGE}\n/status\n`;
+    const body = `${scoped}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
+    const page = pageWithScopedText(ROOT_MESSAGE, scoped, body);
+    const reopen = vi.fn(async () => {});
+    const waiting = waitForNewStatusSession(page, new Set(), 60_000, reopen, ROOT_MESSAGE);
+    const assertion = expect(waiting).rejects.toThrow(/No \/status reply with a new session id/);
+    await vi.advanceTimersByTimeAsync(80_001);
+    await assertion;
+  });
+
+  it('fails closed when only a body-wide match could prove the reply', async () => {
+    vi.useFakeTimers();
+    const scoped = `${ROOT_MESSAGE}\n/status\nSession: ${NEW_SESSION}\nStatus: 运行中`;
+    const body = `${scoped}\n/status\nSession: ${HISTORICAL_SESSION}\nStatus: 等待中`;
+    vi.stubGlobal('document', { body: { innerText: body, parentElement: null }, documentElement: {} });
+    const page = pageWithScopedText(ROOT_MESSAGE, scoped, body, true);
+    const waiting = waitForNewStatusSession(page, new Set(), 60_000, undefined, ROOT_MESSAGE);
+    const assertion = expect(waiting).rejects.toThrow(/No \/status reply with a new session id/);
+    await vi.advanceTimersByTimeAsync(80_001);
+    await assertion;
   });
 });
