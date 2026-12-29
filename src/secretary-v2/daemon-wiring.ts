@@ -217,6 +217,9 @@ export function secretaryFactsForInbound(input: {
   const rawSenderType = sender.sender_type === 'user' ? 'user'
     : sender.sender_type === 'app' || sender.sender_type === 'bot' ? 'bot' : undefined;
   const senderType = input.senderIsBot === true ? 'bot' : rawSenderType;
+  // cross-ref 只证明 open_id 属于已知 peer。平台同时盖成 user/未知时，原始 app/union
+  // 不得借这次分类修正升级为 executor 授权凭据；只有平台明确盖 app|bot 才保留。
+  const stripCrossRefOnlyCredentials = input.senderIsBot === true && rawSenderType !== 'bot';
   return {
     sessionId: '',
     turnId: String(message.message_id ?? ''),
@@ -228,9 +231,10 @@ export function secretaryFactsForInbound(input: {
     ...(mentionedBots.length ? { mentionedBots } : {}),
     caller: {
       ...(senderType ? { senderType } : {}),
-      ...(typeof sender.sender_id?.union_id === 'string' ? { unionId: sender.sender_id.union_id } : {}),
+      ...(typeof sender.sender_id?.union_id === 'string' && !stripCrossRefOnlyCredentials ? { unionId: sender.sender_id.union_id } : {}),
       ...(typeof sender.sender_id?.open_id === 'string' ? { openId: sender.sender_id.open_id } : {}),
-      ...(typeof sender.sender_id?.app_id === 'string' && sender.sender_id.app_id ? { appId: sender.sender_id.app_id } : {}),
+      ...(typeof sender.sender_id?.app_id === 'string' && sender.sender_id.app_id && !stripCrossRefOnlyCredentials
+        ? { appId: sender.sender_id.app_id } : {}),
     },
   };
 }
