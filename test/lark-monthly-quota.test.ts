@@ -8,6 +8,8 @@ import React from 'react';
 import TestRenderer, { act, type ReactTestInstance } from 'react-test-renderer';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { registerBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
+import { config } from '../src/config.js';
+import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import { spawnTsScript, tsEvalArgs } from './helpers/ts-runner.js';
 import {
@@ -73,12 +75,12 @@ type MockRouteReply =
 
 interface MockFeishuServer {
   baseUrl: string;
-  setHandler(fn: (req: IncomingMessage, bodyText: string) => MockRouteReply): void;
+  setHandler(fn: (req: IncomingMessage, bodyText: string) => MockRouteReply | Promise<MockRouteReply>): void;
   close(): Promise<void>;
 }
 
 async function startMockFeishuServer(): Promise<MockFeishuServer> {
-  let handler: (req: IncomingMessage, bodyText: string) => MockRouteReply = () => ({
+  let handler: (req: IncomingMessage, bodyText: string) => MockRouteReply | Promise<MockRouteReply> = () => ({
     kind: 'json',
     status: 200,
     body: { code: 0, msg: 'ok', data: { message_id: 'om_default' } },
@@ -87,7 +89,7 @@ async function startMockFeishuServer(): Promise<MockFeishuServer> {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk) => chunks.push(chunk as Buffer));
-    req.on('end', () => {
+    req.on('end', async () => {
       const url = req.url ?? '';
       if (url.includes('/auth/v3/tenant_access_token/internal')) {
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -99,7 +101,7 @@ async function startMockFeishuServer(): Promise<MockFeishuServer> {
         }));
         return;
       }
-      const reply = handler(req, Buffer.concat(chunks).toString('utf8'));
+      const reply = await Promise.resolve(handler(req, Buffer.concat(chunks).toString('utf8')));
       if (reply.kind === 'destroy') {
         req.socket.destroy();
         return;
@@ -429,6 +431,139 @@ describe('Feishu/Lark monthly OpenAPI quota detection (99991403) via real SDK se
     const genAfter = beginLarkMonthlyQuotaAttempt(appId);
     expect(observeLarkMonthlyQuotaSuccess(appId, genAfter, { op: 'sendMessage' })).toBe(true);
     expect(getLarkMonthlyQuotaHealth(appId)).toBeUndefined();
+  });
+
+  it('generation-fences a late 99991403 error from an attempt started before recovery (A/B/C overlap)', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const appId = 'cli_late_error_race_0001';
+    const quotaError = () => new LarkApiError(
+      'monthly quota exceeded (code: 99991403)', LARK_CODE_MONTHLY_QUOTA_EXCEEDED,
+    );
+
+    // A starts and stays in flight.
+    let rejectA!: (err: unknown) => void;
+    let markAEntered!: () => void;
+    const aEntered = new Promise<void>((resolve) => { markAEntered = resolve; });
+    const reqA = executeWithLarkGate(appId, 'sendMessage', () => new Promise<string>((_resolve, reject) => {
+      markAEntered();
+      rejectA = reject;
+    }), { singleAttempt: true });
+    await aEntered;
+
+    // B refuses quota while A is still in flight.
+    await expect(executeWithLarkGate(appId, 'sendMessage', async () => {
+      throw quotaError();
+    }, { singleAttempt: true })).rejects.toBeInstanceOf(LarkApiError);
+    expect(getLarkMonthlyQuotaHealth(appId)?.status).toBe('exhausted');
+    const warnsAfterB = warnSpy.mock.calls.filter((call) => String(call[0]).includes('[lark-quota]')).length;
+
+    // C starts after the refusal and succeeds: state recovers.
+    await expect(executeWithLarkGate(appId, 'sendMessage', async () => 'ok-c', { singleAttempt: true }))
+      .resolves.toBe('ok-c');
+    expect(getLarkMonthlyQuotaHealth(appId)).toBeUndefined();
+
+    // A's late refusal must NOT re-pollute the recovered state or log again.
+    rejectA(quotaError());
+    await expect(reqA).rejects.toBeInstanceOf(LarkApiError);
+    expect(getLarkMonthlyQuotaHealth(appId)).toBeUndefined();
+    expect(warnSpy.mock.calls.filter((call) => String(call[0]).includes('[lark-quota]'))).toHaveLength(warnsAfterB);
+  });
+
+  it.each(['send', 'reply'] as const)(
+    'real protected-final receipt short-circuit keeps quota exhausted for %s (no SDK request)',
+    async (method) => {
+      vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '0');
+      const dataDir = makeTempDir('botmux-quota-receipt-');
+      const previousDataDir = process.env.SESSION_DATA_DIR;
+      process.env.SESSION_DATA_DIR = dataDir;
+      const mockServer = await startMockFeishuServer();
+      const appId = `cli_receipt_${method}_0001`;
+      const bot = registerBot({ larkAppId: appId, larkAppSecret: 'sec_receipt', cliId: 'claude-code' });
+      const eject = redirectSdkOriginTo(bot, mockServer.baseUrl);
+      const chatId = 'oc_receipt_chat';
+      let serverHits = 0;
+      try {
+        mockServer.setHandler((req, body) => {
+          if (body.includes('QUOTA_CANARY')) {
+            return { kind: 'json', status: 429, body: { code: LARK_CODE_MONTHLY_QUOTA_EXCEEDED, msg: 'quota' } };
+          }
+          return { kind: 'json', status: 200, body: { code: 0, data: { message_id: 'om_default' } } };
+        });
+        await expect(sendMessage(appId, chatId, 'QUOTA_CANARY', 'text')).rejects.toBeDefined();
+        expect(getLarkMonthlyQuotaHealth(appId)?.status).toBe('exhausted');
+
+        // A delivered protected final exists for this turn.
+        const store = new ProtectedResultStore(config.session.dataDir);
+        const context = {
+          appId, pluginId: 'reference-reporter', sessionId: 'sess_receipt',
+          turnId: 'om_turn_receipt', ownerUnionId: 'on_owner', chatId,
+        };
+        const deliveryId = 'receipt_fixture';
+        store.begin(context, deliveryId, 'a'.repeat(64));
+        store.update(context, deliveryId, { message: { messageId: 'om_completed_receipt', kind: 'primary' } });
+        store.update(context, deliveryId, { status: 'delivered' });
+        const hookContext = { sessionId: 'sess_receipt', turnId: 'om_turn_receipt', protectedFinal: true };
+
+        // The receipt path must not reach the provider.
+        mockServer.setHandler(() => {
+          serverHits += 1;
+          return { kind: 'json', status: 200, body: { code: 0, data: { message_id: 'om_unexpected' } } };
+        });
+
+        const receiptId = method === 'send'
+          ? await sendMessage(appId, chatId, 'receipt body', 'text', undefined, hookContext)
+          : await replyMessage(appId, 'om_source', 'receipt body', 'text', true, undefined, hookContext);
+
+        expect(receiptId).toBe('om_completed_receipt');
+        expect(serverHits).toBe(0);
+        expect(getLarkMonthlyQuotaHealth(appId)?.status).toBe('exhausted');
+      } finally {
+        if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = previousDataDir;
+        eject();
+        await mockServer.close();
+      }
+    },
+  );
+
+  it('generation-fences a stale in-flight deleteMessage error after recovery', async () => {
+    vi.stubEnv('BOTMUX_LARK_GATE_RETRY_MAX_ATTEMPTS', '0');
+    const mockServer = await startMockFeishuServer();
+    const appId = 'cli_delete_stale_0001';
+    const bot = registerBot({ larkAppId: appId, larkAppSecret: 'sec_delete', cliId: 'claude-code' });
+    const eject = redirectSdkOriginTo(bot, mockServer.baseUrl);
+    let releaseDelete!: (reply: MockRouteReply) => void;
+    let markDeleteEntered!: () => void;
+    const deleteEntered = new Promise<void>((resolve) => { markDeleteEntered = resolve; });
+    try {
+      mockServer.setHandler((req) => {
+        if (req.method === 'DELETE' || (req.url ?? '').includes('/messages/om_delete_stale')) {
+          markDeleteEntered();
+          return new Promise<MockRouteReply>((resolve) => { releaseDelete = resolve; });
+        }
+        return { kind: 'json', status: 200, body: { code: 0, data: { message_id: 'om_default' } } };
+      });
+
+      const deletePromise = deleteMessage(appId, 'om_delete_stale');
+      await deleteEntered;
+
+      // B refuses quota; C recovers while the delete is still in flight.
+      mockServer.setHandler((_req, body) => body.includes('QUOTA_CANARY')
+        ? { kind: 'json', status: 429, body: { code: LARK_CODE_MONTHLY_QUOTA_EXCEEDED, msg: 'quota' } }
+        : { kind: 'json', status: 200, body: { code: 0, data: { message_id: 'om_ok' } } });
+      await expect(sendMessage(appId, 'oc_chat_1', 'QUOTA_CANARY', 'text')).rejects.toBeDefined();
+      expect(getLarkMonthlyQuotaHealth(appId)?.status).toBe('exhausted');
+      await sendMessage(appId, 'oc_chat_1', 'after-recovery', 'text');
+      expect(getLarkMonthlyQuotaHealth(appId)).toBeUndefined();
+
+      // The stale delete finally returns 99991403; it must not re-pollute.
+      releaseDelete({ kind: 'json', status: 429, body: { code: LARK_CODE_MONTHLY_QUOTA_EXCEEDED, msg: 'quota' } });
+      await expect(deletePromise).resolves.toBe(false);
+      expect(getLarkMonthlyQuotaHealth(appId)).toBeUndefined();
+    } finally {
+      eject();
+      await mockServer.close();
+    }
   });
 });
 

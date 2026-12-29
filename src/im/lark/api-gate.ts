@@ -437,6 +437,10 @@ export interface LarkGateAttemptContext {
   /** Mark this attempt as resolved locally or with a swallowed provider error
    *  so it does not falsely clear an active monthly quota exhaustion notice. */
   skipQuotaRecovery: () => void;
+  /** Record a provider error observed inside `fn` (e.g. a swallowed failure)
+   *  with this attempt's generation fence and mark recovery as skipped, so a
+   *  stale attempt cannot re-pollute state after a newer recovery. */
+  observeQuotaError: (err: unknown, opts?: { op?: string }) => boolean;
 }
 
 export async function executeWithLarkGate<T>(
@@ -486,6 +490,13 @@ export async function executeWithLarkGate<T>(
     let allowQuotaRecovery = true;
     const attemptCtx: LarkGateAttemptContext = {
       skipQuotaRecovery: () => { allowQuotaRecovery = false; },
+      observeQuotaError: (err, opts) => {
+        allowQuotaRecovery = false;
+        return observeLarkMonthlyQuotaError(larkAppId, err, {
+          op: opts?.op,
+          attemptGeneration: quotaAttemptGen,
+        });
+      },
     };
     try {
       const result = await fn(attemptCtx);
@@ -499,7 +510,7 @@ export async function executeWithLarkGate<T>(
       }
       return result;
     } catch (err) {
-      observeLarkMonthlyQuotaError(larkAppId, err, { op });
+      observeLarkMonthlyQuotaError(larkAppId, err, { op, attemptGeneration: quotaAttemptGen });
       const retryable = isRetryableLarkError(err);
       const effectiveMaxAttempts = isLarkRateLimitError(err) && maxRateLimitRetries !== undefined
         ? Math.min(retryMaxAttempts, maxRateLimitRetries)

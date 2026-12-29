@@ -104,15 +104,22 @@ export function beginLarkMonthlyQuotaAttempt(larkAppId: string): number {
 
 /** Observe a failed Feishu OpenAPI attempt. Records per-app monthly quota
  *  exhaustion only when `err` carries explicit structured code `99991403` and
- *  did not originate from a hosted proxy error. Returns true if `99991403` was
- *  confirmed. */
+ *  did not originate from a hosted proxy error. When `attemptGeneration` is
+ *  supplied it must match the generation captured when the attempt started:
+ *  an error from a stale in-flight request (whose generation already advanced
+ *  via a newer refusal, recovery, or teardown) must not re-pollute a recovered
+ *  state. Returns true if `99991403` was confirmed and accepted. */
 export function observeLarkMonthlyQuotaError(
   larkAppId: string,
   err: unknown,
-  opts?: { op?: string; now?: number },
+  opts?: { op?: string; now?: number; attemptGeneration?: number },
 ): boolean {
   if (!larkAppId || hasHostedProxyErrorHeader(err) || !isLarkMonthlyQuotaExceededError(err)) {
     return false;
+  }
+  if (opts?.attemptGeneration !== undefined) {
+    const currentGeneration = entries.get(larkAppId)?.generation ?? 0;
+    if (currentGeneration !== opts.attemptGeneration) return false;
   }
   const now = safeNow(opts?.now);
   const op = sanitizeLarkQuotaOp(opts?.op);

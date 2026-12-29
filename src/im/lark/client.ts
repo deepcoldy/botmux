@@ -31,7 +31,6 @@ import { prepareLocalAddressContent, sanitizeLocalAddressNode } from './local-ad
 import { prepareLarkMentionContent, prepareLarkMentionNode } from './mention-policy.js';
 import { linkFieldContext } from './local-address-context.js';
 import { executeWithLarkGate } from './api-gate.js';
-import { observeLarkMonthlyQuotaError } from './monthly-quota.js';
 import { getHostedProxyError } from './hosted/hosted-axios-adapter.js';
 import { readMessageWithinContext } from './message-read-context.js';
 import { ProtectedResultStore } from '../../services/protected-result-store.js';
@@ -2377,8 +2376,7 @@ export async function deleteMessage(
       if (options?.beforeWrite) await options.beforeWrite();
       const res: any = await c.im.v1.message.delete({ path: { message_id: messageId } });
       if (res && typeof res.code === 'number' && res.code !== 0) {
-        gateCtx.skipQuotaRecovery();
-        observeLarkMonthlyQuotaError(larkAppId, larkApiError('delete message', res), { op: 'deleteMessage' });
+        gateCtx.observeQuotaError(larkApiError('delete message', res), { op: 'deleteMessage' });
         logger.debug(`Delete message ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         if (withdrawalConfirmed(res.code)) emitRecallTombstone();
         return outcomeFor(res.code);
@@ -2386,8 +2384,7 @@ export async function deleteMessage(
       emitRecallTombstone();
       return true;
     } catch (err) {
-      gateCtx.skipQuotaRecovery();
-      observeLarkMonthlyQuotaError(larkAppId, err, { op: 'deleteMessage' });
+      gateCtx.observeQuotaError(err, { op: 'deleteMessage' });
       logger.debug(`Failed to delete message ${messageId}: ${err}`);
       const code = getLarkErrorCode(err);
       if (withdrawalConfirmed(code)) emitRecallTombstone();
@@ -2575,16 +2572,14 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
         data: { message_id: messageId },
       });
       if (res && typeof res.code === 'number' && res.code !== 0) {
-        gateCtx.skipQuotaRecovery();
-        observeLarkMonthlyQuotaError(larkAppId, larkApiError('delete ephemeral card', res), { op: 'deleteEphemeralCard' });
+        gateCtx.observeQuotaError(larkApiError('delete ephemeral card', res), { op: 'deleteEphemeralCard' });
         if (options?.acceptWithdrawn && res.code === LARK_CODE_EPHEMERAL_DELETED) return true;
         logger.debug(`Delete ephemeral card ${messageId} returned non-zero code: ${res.code} ${res.msg ?? ''}`);
         return false;
       }
       return true;
     } catch (err) {
-      gateCtx.skipQuotaRecovery();
-      observeLarkMonthlyQuotaError(larkAppId, err, { op: 'deleteEphemeralCard' });
+      gateCtx.observeQuotaError(err, { op: 'deleteEphemeralCard' });
       if (options?.acceptWithdrawn && getLarkErrorCode(err) === LARK_CODE_EPHEMERAL_DELETED) return true;
       logger.debug(`Failed to delete ephemeral card ${messageId}: ${err}`);
       return false;
