@@ -4,7 +4,7 @@
  * `bots.json` and immediately updates the in-memory bot registry so changes
  * take effect without restarting the daemon.
  */
-import { getBot, type BotConfig } from '../bot-registry.js';
+import { getBot, type BotConfig, type OncallChat } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
 import { botHasConfiguredAllowlist } from '../core/bot-allowlist.js';
 import { resolveBotLoopBreaker, type ResolvedBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
@@ -90,6 +90,55 @@ export function getBotGroupChatPolicy(larkAppId: string): GroupChatPolicyConfig 
   }
 }
 
+export interface ChatGroupChatPolicyStateContext {
+  globalBreaker: ReturnType<typeof readGlobalConfig>['botLoopBreaker'];
+  botConfig?: BotConfig;
+  botDefault: GroupChatPolicyConfig | null;
+  chatMap: Record<string, GroupChatPolicyOverride> | undefined;
+  botLoopBreaker: ResolvedBotLoopBreaker;
+  fallbackBotLoopBreaker: ResolvedBotLoopBreaker;
+}
+
+/**
+ * Prepare the bot/global half of the display projection once per request.
+ * Passing `{ botConfig }` (including an explicit undefined) reuses the caller's
+ * registry lookup; omitting the property preserves the standalone lookup path.
+ */
+export function createChatGroupChatPolicyStateContext(
+  larkAppId: string,
+  options: { botConfig?: BotConfig | null } = {},
+): ChatGroupChatPolicyStateContext {
+  let globalBreaker: ReturnType<typeof readGlobalConfig>['botLoopBreaker'];
+  try {
+    globalBreaker = readGlobalConfig().botLoopBreaker;
+  } catch {
+    globalBreaker = undefined;
+  }
+  const fallbackBotLoopBreaker = resolveBotLoopBreaker({ global: globalBreaker });
+  try {
+    const botConfig = Object.prototype.hasOwnProperty.call(options, 'botConfig')
+      ? options.botConfig ?? undefined
+      : getBot(larkAppId).config;
+    if (!botConfig) throw new Error('bot_not_registered');
+    return {
+      globalBreaker,
+      botConfig,
+      botDefault: normalizeGroupChatPolicyConfig(botConfig.groupChatPolicy) ?? null,
+      chatMap: normalizeChatGroupChatPolicyMap(botConfig.chatGroupChatPolicies),
+      botLoopBreaker: resolveBotLoopBreaker({ global: globalBreaker, bot: botConfig.botLoopBreaker }),
+      fallbackBotLoopBreaker,
+    };
+  } catch {
+    return {
+      globalBreaker,
+      botDefault: null,
+      chatMap: undefined,
+      botLoopBreaker: fallbackBotLoopBreaker,
+      fallbackBotLoopBreaker,
+    };
+  }
+}
+
 export interface GetChatGroupChatPolicyStateOptions {
   /**
    * Pre-resolved session-group flag from a caller that already probed the
@@ -97,6 +146,10 @@ export interface GetChatGroupChatPolicyStateOptions {
    * circuit breaker). Avoids duplicating or re-probing a failed registry read.
    */
   isSessionGroup?: boolean;
+  /** Request-scoped output of createChatGroupChatPolicyStateContext. */
+  context?: ChatGroupChatPolicyStateContext;
+  /** Known oncall binding; null explicitly suppresses another registry lookup. */
+  oncall?: OncallChat | null;
 }
 
 function probeSessionGroupForDisplay(chatId: string, preResolved?: boolean): boolean {
@@ -113,34 +166,26 @@ export function getChatGroupChatPolicyState(
   chatId: string,
   opts?: GetChatGroupChatPolicyStateOptions,
 ): ChatGroupChatPolicyState {
-  let globalBreaker: ReturnType<typeof readGlobalConfig>['botLoopBreaker'];
-  try {
-    globalBreaker = readGlobalConfig().botLoopBreaker;
-  } catch {
-    globalBreaker = undefined;
-  }
+  const context = opts?.context ?? createChatGroupChatPolicyStateContext(larkAppId);
   const sessionGroup = probeSessionGroupForDisplay(chatId, opts?.isSessionGroup);
   try {
-    const bot = getBot(larkAppId);
-    const botDefault = normalizeGroupChatPolicyConfig(bot.config.groupChatPolicy) ?? null;
-    const chatMap = normalizeChatGroupChatPolicyMap(bot.config.chatGroupChatPolicies);
-    const override = chatMap?.[chatId] ?? null;
-    const resolved = resolveGroupChatPolicy(bot.config, chatId);
-    const legacyWholeChatGranted = Boolean(bot.config.allowedChatGroups?.includes(chatId));
-    const isOncallChat = !sessionGroup && Boolean(getOncallStatus(larkAppId, chatId));
-    const botLoopBreaker = resolveBotLoopBreaker({
-      global: globalBreaker,
-      bot: bot.config.botLoopBreaker,
-    });
+    const botConfig = context.botConfig;
+    if (!botConfig) throw new Error('bot_not_registered');
+    const override = context.chatMap?.[chatId] ?? null;
+    const resolved = resolveGroupChatPolicy(botConfig, chatId);
+    const legacyWholeChatGranted = Boolean(botConfig.allowedChatGroups?.includes(chatId));
+    const isOncallChat = !sessionGroup && (opts?.oncall !== undefined
+      ? Boolean(opts.oncall)
+      : Boolean(getOncallStatus(larkAppId, chatId)));
     return {
       chatId,
       override,
-      botDefault,
+      botDefault: context.botDefault,
       resolved,
       isSessionGroup: sessionGroup,
       legacyWholeChatGranted,
       isOncallChat,
-      botLoopBreaker,
+      botLoopBreaker: context.botLoopBreaker,
     };
   } catch {
     return {
@@ -151,7 +196,7 @@ export function getChatGroupChatPolicyState(
       isSessionGroup: sessionGroup,
       legacyWholeChatGranted: false,
       isOncallChat: false,
-      botLoopBreaker: resolveBotLoopBreaker({ global: globalBreaker }),
+      botLoopBreaker: context.fallbackBotLoopBreaker,
     };
   }
 }
