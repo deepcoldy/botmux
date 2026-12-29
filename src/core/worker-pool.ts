@@ -44687,9 +44687,13 @@ function setupWorkerHandlers(
         }
         // What a resumed CLI lost to a backend outage goes on the topic's one
         // outage status card instead of a separate message.
+        const noticeTurnId = msg.turnId ?? msg.interruptedTurnId;
         if (msg.kind === 'restart_interruption'
-            && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+            && !managedAuxUiSuppressed(noticeTurnId, msg.dispatchAttempt)
             && backendOutage.absorbNotice(ds.session.sessionId, msg.message)) break;
+        // The resumed CLI was told and carries on in the topic itself. Only an
+        // undelivered note needs someone there to tell it to continue.
+        if (msg.kind === 'restart_interruption' && msg.noteDelivered) break;
         // The card already asks about this dialog. Fork agents and sessions
         // without the hook get no card and keep this notice.
         if (msg.kind === 'claude_permission_prompt') {
@@ -44715,7 +44719,7 @@ function setupWorkerHandlers(
             message: msg.message,
           });
         }
-        if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
+        if (managedAuxUiSuppressed(noticeTurnId, msg.dispatchAttempt)) break;
         if (msg.kind === 'structured_turn_not_collected' && msg.turnId && ownsLifecycleMutation()) {
           try {
             if (await retireReplyCardDisplay(ds, { ...msg, turnId: msg.turnId },

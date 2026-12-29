@@ -189,7 +189,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     await waitUntil(() => inputSubmitted(env.processInput(1)), w.logs);
     expect(env.processInput(1)).toContain(TURN_NOTE);
     expect(env.processInput(1)).not.toContain('review PR 1650');
-    expect(w.notices()).toHaveLength(1);
+    await waitUntil(() => w.notices().length === 1, w.logs);
     expect(w.notices()[0]).toMatchObject({ turnId: 'om_turn1' });
     expect(w.notices()[0].message).toBe(piNotice(true));
   }, 120_000);
@@ -273,7 +273,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     expect(resumed.indexOf(TURN_NOTE)).toBeGreaterThanOrEqual(0);
     expect(resumed.indexOf(TURN_NOTE)).toBeLessThan(resumed.indexOf('review PR 2072'));
     expect(resumed.split(TURN_NOTE)).toHaveLength(2);
-    expect(w.notices()).toHaveLength(2);
+    await waitUntil(() => w.notices().length === 2, w.logs);
     expect(w.notices()[1]).toMatchObject({ turnId: 'om_turn1' });
     expect(w.notices()[1].message).toBe(piNotice(true));
   }, 120_000);
@@ -298,7 +298,7 @@ describe('worker restart interruption notice (real worker, fake Pi)', () => {
     const resumed = env.processInput(1)!;
     expect(resumed).toContain(TURN_NOTE);
     expect(resumed).not.toContain('keep going');
-    expect(w.notices()).toHaveLength(2);
+    await waitUntil(() => w.notices().length === 2, w.logs);
     expect(w.notices()[1]).toMatchObject({ turnId: 'om_turn2' });
     expect(w.notices()[1].message).toBe(piNotice(true));
   }, 120_000);
