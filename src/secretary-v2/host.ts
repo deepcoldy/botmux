@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { boardDirFor, disableBinding, enableBinding, getBinding } from './bindings.js';
 import { desiredGroupTitleLabel, groupTitleEnabledFromEnv, loadGroupTitles, mergeGroupTitles, withStatusPrefix } from './group-title.js';
 import { formatBeijingIso, nodeIdFor } from './fs-atomic.js';
+import { nextPulse, pulseLabel, pulseThresholds, scopePulseSnapshot, type ExecutionPulseSource, type PulseSnapshot } from './pulse.js';
 import {
   authorizeOperation,
   canViewNode,
@@ -42,6 +43,7 @@ import { advanceInboxCursor, ensureInboxBaseline, inboxScopeKey, isNestedThreadR
 import { escapeUntrustedText, neutralizeSecretaryTags, renderPromptBoardInjection } from './render.js';
 import {
   attachNodeParent,
+  applyExecutionPulses,
   archiveNodeInStore,
   claimDueEscalations,
   markEscalationCrossed,
@@ -833,7 +835,7 @@ function field(value: unknown): string {
 }
 
 function formatTask(task: SecretaryTask, node: SecretaryNode): string {
-  const lines = [`${field(task.ref)} [${field(task.status)}] ${field(task.title)} — ${field(task.assignee.name)}(${field(task.assignee.appId)}) @ ${field(node.name)} (${field(node.id)})`];
+  const lines = [`${field(task.ref)} [${field(task.status)}] ${field(task.title)} — ${field(task.assignee.name)}(${field(task.assignee.appId)}) @ ${field(node.name)} (${field(node.id)})${pulseLabel(task)}`];
   if (task.deliveredAt) lines.push(`  交付：${field(task.deliveredAt)}${task.autoCompleteAfter ? `，自动完成截止 ${field(task.autoCompleteAfter)}` : ''}`);
   for (const [key, value] of Object.entries(task.artifacts)) if (value) lines.push(`  ${field(key)}: ${field(value)}`);
   for (const entry of task.log.slice(-5)) lines.push(`  · ${field(entry.at)} ${field(entry.by)}: ${field(entry.text)}`);
@@ -1058,7 +1060,7 @@ export async function executeSecretaryV2Action(
         const node = run.state.nodes[id];
         if (!node || !canViewNode(run.token, run.state, host, node)) return;
         lines.push(`${'  '.repeat(depth)}- ${field(node.name)} (${field(node.id)})${node.archived ? ' [已归档]' : ''}${node.summary ? `：${field(node.summary)}` : ''}`);
-        for (const task of node.tasks) lines.push(`${'  '.repeat(depth + 1)}· ${field(task.ref)} [${field(task.status)}] ${field(task.title)} — ${field(task.assignee.name)}`);
+        for (const task of node.tasks) lines.push(`${'  '.repeat(depth + 1)}· ${field(task.ref)} [${field(task.status)}] ${field(task.title)} — ${field(task.assignee.name)}${pulseLabel(task)}`);
         for (const child of Object.values(run.state.nodes).filter(n => n.parentId === id)) visit(child.id, depth + 1);
       };
       visit(nodeId, 0);
@@ -1554,4 +1556,43 @@ export function runSecretaryV2Maintenance(dataDir: string, appId: string): { aut
   const binding = getBinding(dataDir, appId);
   if (!binding || binding.status !== 'on') return { autoCompletedRefs: [], autoArchivedNodeIds: [] };
   return runMaintenanceSweep({ dataDir, secretaryAppId: appId, ownerUnionId: binding.ownerUnionId });
+}
+
+export async function runSecretaryPulseSweep(
+  deps: SecretaryV2HostDeps, source: ExecutionPulseSource, signal?: AbortSignal,
+): Promise<number> {
+  if (deps.assistantMode || signal?.aborted) return 0;
+  const binding = liveBinding(deps);
+  if (!binding) return 0;
+  const state = loadStateIfAny(deps, binding);
+  if (!state) return 0;
+  const targets = Object.values(state.nodes).filter(node => !node.archived && node.kind !== 'dm')
+    .flatMap(node => node.tasks.filter(task => task.status === 'doing').map(task => ({ node, task })));
+  const snapshots = new Map<string, Promise<PulseSnapshot>>();
+  const access = new Map<string, Promise<boolean>>();
+  const unknown = { kind: 'unobserved' } as const;
+  for (const { node, task } of targets) {
+    const appId = task.assignee.appId;
+    if (appId === deps.appId || !source.isLocal(appId) || readGroupPolicy(deps, node.chatId).policy === 'strict') continue;
+    if (!snapshots.has(appId)) snapshots.set(appId, source.snapshot(appId).catch(() => unknown));
+  }
+  if (!snapshots.size && !targets.some(({ task }) => task.execution)) return 0;
+  await Promise.all(snapshots.values());
+  if (signal?.aborted || liveBinding(deps)?.revision !== binding.revision) return 0;
+  const now = deps.now?.().getTime() ?? Date.now();
+  const thresholds = pulseThresholds();
+  const observations = await Promise.all(targets.map(async ({ node, task }) => {
+    const snapshot = readGroupPolicy(deps, node.chatId).policy === 'strict'
+      ? unknown : scopePulseSnapshot(state, node, task, await snapshots.get(task.assignee.appId) ?? unknown);
+    if (nextPulse(node, task, snapshot, now, thresholds).alert) {
+      if (!access.has(node.chatId)) access.set(node.chatId, chatAccess(deps, binding, node.chatId, 0));
+      if (!await access.get(node.chatId)) return { nodeId: node.id, task, snapshot: unknown };
+    }
+    return { nodeId: node.id, task, snapshot };
+  }));
+  if (signal?.aborted || liveBinding(deps)?.revision !== binding.revision) return 0;
+  for (const row of observations) {
+    if (readGroupPolicy(deps, state.nodes[row.nodeId].chatId).policy === 'strict') row.snapshot = unknown;
+  }
+  return applyExecutionPulses(storeCtx(deps, binding), binding.revision, observations, now);
 }

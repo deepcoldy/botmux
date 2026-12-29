@@ -4,6 +4,7 @@
  */
 
 import { canViewNode, resolveTurnScope, tokenNodeId, type LiveHostSnapshot } from './permissions.js';
+import { pulseLabel } from './pulse.js';
 import {
   MAX_BOARD_INJECTION_CHARS,
   type LiveTurnToken,
@@ -47,7 +48,7 @@ function formatArtifactsInline(task: SecretaryTask): string {
 function formatTaskLines(task: SecretaryTask): string[] {
   const lines: string[] = [];
   const head = `- ${task.ref} [${task.status}] ${escapeUntrustedText(task.title, 120)} (assignee=${escapeUntrustedText(task.assignee.name, 40)}/${task.assignee.appId})${formatArtifactsInline(task)}`;
-  lines.push(head);
+  lines.push(head + pulseLabel(task));
   if (task.status === 'delivered' && task.deliveredAt) {
     const autoNote = task.autoCompleteAfter ? `，自动完成截止 ${task.autoCompleteAfter}` : '，无自动完成截止';
     lines.push(`  交付时间：${task.deliveredAt}${autoNote}`);
@@ -197,7 +198,7 @@ export function renderPromptBoardInjection(
       const sum = node.summary ? escapeUntrustedText(node.summary, 140) : '(无摘要)';
       lines.push(`- ${escapeUntrustedText(node.name, 80)} (${node.id}) [活跃=${node.tasks.length}, 待处理=${pendingCount}] ${sum}`);
       for (const task of node.tasks) {
-        lines.push(`  · ${task.ref} [${task.status}] ${escapeUntrustedText(task.title, 100)} (${escapeUntrustedText(task.assignee.name, 30)})`);
+        lines.push(`  · ${task.ref} [${task.status}] ${escapeUntrustedText(task.title, 100)} (${escapeUntrustedText(task.assignee.name, 30)})${pulseLabel(task)}`);
       }
     }
   }

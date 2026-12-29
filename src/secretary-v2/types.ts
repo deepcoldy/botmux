@@ -111,6 +111,20 @@ export interface TaskEscalation {
   pending: { level: EscalationLevel; claimId: string; uuid: string; claimedAt: string; crossedAt?: string; ownerReplyAt?: string } | null;
 }
 
+export type PulseReason = 'no_pickup' | 'interrupted' | 'attention' | 'tui_prompt' | 'pending_repo' | 'limited' | 'stalled' | 'daemon_offline' | 'silent_idle';
+
+export interface TaskExecutionPulse {
+  dispatchedAt: number;
+  observedAt: number;
+  since: number;
+  state: 'unobserved' | 'waiting_pickup' | 'working' | 'needs_you' | 'delivered_idle' | 'closed' | 'daemon_offline';
+  reason?: PulseReason;
+  sessionId?: string;
+  turnId?: string;
+  lastAlertFingerprint?: string;
+  lastAlertAt?: number;
+}
+
 export interface SecretaryTask {
   ref: string;
   /** Unique per active lifecycle; regenerated on `task new` and every `reopen`. */
@@ -129,6 +143,7 @@ export interface SecretaryTask {
   /** waiting_you 时的升级状态；旧数据没有这两个字段，按未升级处理。 */
   escalation?: TaskEscalation | null;
   escalationGeneration?: number;
+  execution?: TaskExecutionPulse;
 }
 
 export interface ClosedTaskSnapshot {

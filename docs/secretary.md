@@ -43,6 +43,20 @@
 
 默认开启；在宿主环境变量里设 `BOTMUX_SECRETARY_GROUP_TITLE=off` 可关闭。
 
+## 同机执行状态观察
+
+秘书每分钟查看一次本机其他执行 Bot 的群、话题 `doing` 任务。状态来自本机 daemon 的只读会话接口，不监听 CLI 文件。心跳缺失时，本地会话库只用于辅助关联，不能证明执行者仍在工作。跨机、严格模式、IPC 超时、多个任务共用一个执行会话或只有群活动而无法确认话题时，显示 `unobserved`，不会据此告警。
+
+| 观察到的异常 | 默认持续时间 | 环境变量（正整数秒） |
+| --- | --- | --- |
+| 派发后未见新活动 | 3 分钟 | `BOTMUX_SECRETARY_PULSE_NO_PICKUP_SECONDS` |
+| 中断、请求协助、限流 | 30 秒 | `BOTMUX_SECRETARY_PULSE_URGENT_SECONDS` |
+| 交互弹窗、等待选仓库、停滞 | 2 分钟 | `BOTMUX_SECRETARY_PULSE_BLOCKED_SECONDS` |
+| 本机执行者心跳缺失 | 2 分钟 | `BOTMUX_SECRETARY_PULSE_OFFLINE_SECONDS` |
+| 已有活动后空闲或关闭，任务仍无进展 | 5 分钟 | `BOTMUX_SECRETARY_PULSE_IDLE_SECONDS` |
+
+达到阈值后的下一次扫描才会提示。新增告警前按群复验成员资格，同一故障只记一次自动日志。秘书在下一次有权限的总账注入或 `botmux secretary node show` 中看到标签，应先用 `botmux secretary read <ref>` 核实。标签不含会话正文、终端输出或内部会话编号。观察结果不是接单或交付凭证，不会主动唤醒模型、催办或修改任务状态。
+
 ## 更早的按群开启的群秘书（非私聊绑定）
 
 本版本用新版秘书**替换**了旧版按群开启的群秘书（在群里 `/secretary on`、Bot 设置里的「群秘书」开关；bots.json 的 `groupSecretaryEnabled` 不再生效），**不迁移旧数据**：

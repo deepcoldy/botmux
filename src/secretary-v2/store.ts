@@ -28,6 +28,7 @@ import {
   writeTextAtomic,
 } from './fs-atomic.js';
 import { renderBoardMarkdown } from './render.js';
+import { nextPulse, pulseThresholds, resetPulse, scopePulseSnapshot, type PulseSnapshot } from './pulse.js';
 import { logger } from '../utils/logger.js';
 import {
   AUTO_COMPLETE_DELAY_MS,
@@ -473,6 +474,7 @@ function reconcileConfirmedNudgesUnlocked(
           feishuMessageId: pending.feishuMessageId,
         });
         found.task.updatedAt = nowIso;
+        if (found.task.status === 'doing') found.task.execution = resetPulse(Date.parse(pending.crossedAt ?? nowIso));
         found.node.updatedAt = nowIso;
       }
     }
@@ -1086,6 +1088,8 @@ export function updateTaskInStore(
     }
     task.updatedAt = nowIso;
     node.updatedAt = nowIso;
+    if (input.status && input.status !== 'doing') delete task.execution;
+    if (input.status === 'doing' && task.status !== 'doing') task.execution = resetPulse(nowDate.getTime());
 
     if (input.status !== undefined && isTerminalTaskStatus(input.status)) {
       const closed: ClosedTaskSnapshot = {
@@ -1229,6 +1233,7 @@ export function reopenTaskInStore(
       artifacts: { ...batch.task.artifacts },
       createdAt: batch.task.createdAt,
       updatedAt: nowIso,
+      execution: resetPulse(Date.parse(nowIso)),
     };
 
     targetNode.tasks.push(reopenedTask);
@@ -1357,6 +1362,43 @@ export function runMaintenanceSweep(
     }
 
     return { autoCompletedRefs, autoArchivedNodeIds };
+  });
+}
+
+export function applyExecutionPulses(
+  ctx: StoreContext, revision: number,
+  observations: Array<{ nodeId: string; task: SecretaryTask; snapshot: PulseSnapshot }>, now: number,
+): number {
+  if (!observations.length) return 0;
+  const boardDir = boardDirFor(ctx.dataDir, ctx.secretaryAppId, ctx.ownerUnionId);
+  const thresholds = pulseThresholds();
+  return withDirLock(boardDir, () => {
+    const binding = getBinding(ctx.dataDir, ctx.secretaryAppId);
+    if (binding?.status !== 'on' || binding.ownerUnionId !== ctx.ownerUnionId || binding.revision !== revision) return 0;
+    const state = loadAndRecoverStateUnlocked(ctx, boardDir);
+    let changed = false;
+    let alerts = 0;
+    for (const { nodeId, task: expected, snapshot } of observations) {
+      const node = state.nodes[nodeId];
+      if (!node || node.archived) continue;
+      const task = node.tasks.find(candidate => candidate.ref === expected.ref);
+      if (!task || task.status !== 'doing' || task.taskBatchId !== expected.taskBatchId
+        || task.assignee.appId !== expected.assignee.appId || task.updatedAt !== expected.updatedAt
+        || canonicalJson(task.execution) !== canonicalJson(expected.execution)) continue;
+      const { pulse, alert } = nextPulse(node, task, scopePulseSnapshot(state, node, task, snapshot), now, thresholds);
+      if (pulse.state === 'unobserved' && (!task.execution || task.execution.state === 'unobserved')) continue;
+      task.execution = pulse;
+      changed = true;
+      if (alert) {
+        appendTaskLog(task, { at: formatBeijingIso(now), by: 'auto', text: `执行观察：${alert}，请先用 secretary read 核实现场。` });
+        alerts++;
+      }
+    }
+    if (changed) {
+      commitStateUnlocked(boardDir, state, ctx.faults);
+      refreshProjectionsAfterCommit(boardDir, state, 'board');
+    }
+    return alerts;
   });
 }
 

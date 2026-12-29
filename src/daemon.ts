@@ -179,6 +179,8 @@ import { SecretaryRequests, dispatchSecretaryInput, secretaryIdentityAnomaly, se
 import { ensureInboxBaseline } from './secretary-v2/inbox-store.js';
 import { normalizeSecretaryV2Action, SECRETARY_V2_ROUTE } from './secretary-v2/cli.js';
 import { SecretaryV2Error } from './secretary-v2/types.js';
+import { runSecretaryPulseSweep } from './secretary-v2/host.js';
+import { localPulseSource } from './secretary-v2/pulse-local.js';
 import { attestCurrentExecutionLoopbackPeer, resolveLoopbackPeerProcesses } from './core/current-actor-attestation.js';
 import { createBotProfileRefresher } from './services/bot-profile-refresh.js';
 import { createBotDisplayNameLookup, lastKnownBotName } from './services/bot-display-name.js';
@@ -48646,6 +48648,29 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   federationHubRefreshTimer.unref?.();
   refreshFederationHubs();
 
+  const pulseShutdown = new AbortController();
+  let pulseBusy = false;
+  const scanSecretaryPulses = async () => {
+    if (pulseBusy || pulseShutdown.signal.aborted || cfg.assistantMode || cfg.apiOnly) return;
+    pulseBusy = true;
+    try {
+      if (getSecretaryV2Binding(config.session.dataDir, cfg.larkAppId)?.status !== 'on') return;
+      const source = localPulseSource({
+        dataDir: config.session.dataDir,
+        localAppIds: new Set(loadBotConfigsCached({ strictRead: true }).filter(bot => !bot.apiOnly).map(bot => bot.larkAppId)),
+        offlineSessions: sessionStore.readBotSessionsStrict,
+      });
+      const count = await runSecretaryPulseSweep(createSecretaryV2Deps(cfg.larkAppId, config.session.dataDir), source, pulseShutdown.signal);
+      if (count) logger.info(`[secretary-v2] pulse alerts=${count}`);
+    } catch {
+      logger.warn('[secretary-v2] pulse scan unavailable');
+    } finally {
+      pulseBusy = false;
+    }
+  };
+  const secretaryPulseTimer = setInterval(scanSecretaryPulses, 60_000);
+  secretaryPulseTimer.unref?.();
+
   // Secretary v2：24h 自动完成 / 14 天闲置归档。启动时补扫一次，之后每 10 分钟一次。
   const sweepSecretaryV2 = () => {
     try {
@@ -50563,6 +50588,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(orphanSessionSweepTimer);
     clearTimeout(orphanSessionSweepKickoff);
     clearInterval(federationHubRefreshTimer);
+    pulseShutdown.abort();
+    clearInterval(secretaryPulseTimer);
     clearInterval(secretaryV2SweepTimer);
     clearInterval(secretaryV2EscalationTimer);
     clearInterval(sessionOwnerReminderTimer);
@@ -50868,6 +50895,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(orphanSessionSweepTimer);
     clearTimeout(orphanSessionSweepKickoff);
     clearInterval(federationHubRefreshTimer);
+    pulseShutdown.abort();
+    clearInterval(secretaryPulseTimer);
     clearInterval(secretaryV2SweepTimer);
     clearInterval(secretaryV2EscalationTimer);
     clearInterval(sessionOwnerReminderTimer);
