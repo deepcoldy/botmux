@@ -1922,6 +1922,7 @@ function setupBotState(opts?: {
 	  substituteIntentPlugin?: string;
   cliId?: 'claude-code' | 'codex-app';
   substituteTopicSessions?: boolean;
+  reactionEventTrigger?: import('../src/im/lark/reaction-event.js').ReactionEventTriggerConfig;
   substituteMode?: {
 	    enabled: boolean;
 	    targets: Array<{ appId?: string; openId?: string; userId?: string; unionId?: string; name?: string }>;
@@ -1977,6 +1978,7 @@ function setupBotState(opts?: {
 	      clientAssertion: opts?.clientAssertion,
 	      substituteIntentPlugin: opts?.substituteIntentPlugin,
       substituteTopicSessions: opts?.substituteTopicSessions,
+      reactionEventTrigger: opts?.reactionEventTrigger,
       substituteMode: opts?.substituteMode,
 	    },
     botName: opts?.botName,
@@ -26689,5 +26691,93 @@ describe('Bot readonly tools process lanes', () => {
       botReadOnlySender: { openId: 'ou_member', senderType: 'user' },
     });
     expect(owner.runtimeRoutingAnchor).not.toBe(member.runtimeRoutingAnchor);
+  });
+});
+
+describe('im.message.reaction.created_v1 event wiring', () => {
+  async function flushReactionWork() {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+
+  it('remains a no-op when reactionEventTrigger is not enabled (default)', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID] });
+    __resetEventClaimsForTest();
+    const handleReactionCreated = vi.fn(async () => {});
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleReactionCreated });
+
+    await capturedHandlers['im.message.reaction.created_v1']({
+      event_id: 'evt-reaction-off',
+      message_id: 'om_bot_msg_1',
+      reaction_type: { emoji_type: 'OK' },
+      operator_type: 'user',
+      user_id: { open_id: USER_OPEN_ID },
+      action_time: '1700000000000',
+    });
+    await flushReactionWork();
+    expect(handleReactionCreated).not.toHaveBeenCalled();
+  });
+
+  it('forwards matching human reactions after ACK, filters non-matching emojis, and dedupes redelivered event_ids', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      reactionEventTrigger: { enabled: true, emojis: ['OK'] },
+    });
+    __resetEventClaimsForTest();
+    const handleReactionCreated = vi.fn(async () => {});
+    startLarkEventDispatcher(MY_APP_ID, 'secret', { ...makeHandlers(), handleReactionCreated });
+
+    // Filtered out synchronously before scheduling/claiming
+    await capturedHandlers['im.message.reaction.created_v1']({
+      event_id: 'evt-reaction-skip',
+      message_id: 'om_bot_msg_1',
+      reaction_type: { emoji_type: 'THUMBSUP' },
+      operator_type: 'user',
+      user_id: { open_id: USER_OPEN_ID },
+      action_time: '1700000000000',
+    });
+    await flushReactionWork();
+    expect(handleReactionCreated).not.toHaveBeenCalled();
+
+    // App/bot reactions are ignored
+    await capturedHandlers['im.message.reaction.created_v1']({
+      event_id: 'evt-reaction-app',
+      message_id: 'om_bot_msg_1',
+      reaction_type: { emoji_type: 'OK' },
+      operator_type: 'app',
+      app_id: MY_APP_ID,
+      user_id: { open_id: USER_OPEN_ID },
+    });
+    await flushReactionWork();
+    expect(handleReactionCreated).not.toHaveBeenCalled();
+
+    // Matching human reaction forwards once and dedupes redelivery
+    const okPayload = {
+      event_id: 'evt-reaction-ok-1',
+      message_id: 'om_bot_msg_1',
+      reaction_type: { emoji_type: 'OK' },
+      operator_type: 'user',
+      user_id: { open_id: USER_OPEN_ID, union_id: 'on_user' },
+      action_time: '1700000000123',
+    };
+    await capturedHandlers['im.message.reaction.created_v1'](okPayload);
+    await flushReactionWork();
+    expect(handleReactionCreated).toHaveBeenCalledTimes(1);
+    expect(handleReactionCreated).toHaveBeenCalledWith(
+      {
+        messageId: 'om_bot_msg_1',
+        emojiType: 'OK',
+        operatorType: 'user',
+        operatorOpenId: USER_OPEN_ID,
+        operatorUnionId: 'on_user',
+        actionTime: '1700000000123',
+        eventId: 'evt-reaction-ok-1',
+      },
+      MY_APP_ID,
+    );
+
+    await capturedHandlers['im.message.reaction.created_v1'](okPayload);
+    await flushReactionWork();
+    expect(handleReactionCreated).toHaveBeenCalledTimes(1);
   });
 });

@@ -44,6 +44,9 @@ export {
   resolveNextPersistedApprovalDeferredScopes,
 } from './approval-scope-resolver.js';
 
+/** 消息表情回复新增事件名（用户在会话内给消息贴表情回应时推送）。 */
+export const MESSAGE_REACTION_CREATED_EVENT = 'im.message.reaction.created_v1';
+
 /**
  * All non-VC events (application identity) that the botmux dispatcher consumes.
  * `card.action.trigger` is intentionally NOT here: the Open Platform treats it
@@ -55,7 +58,7 @@ export const BOT_BASELINE_APP_EVENTS = [
   'im.chat.member.bot.added_v1',
   'im.chat.member.bot.deleted_v1',
   'drive.notice.comment_add_v1',
-  'im.message.reaction.created_v1',
+  MESSAGE_REACTION_CREATED_EVENT,
   'im.message.reaction.deleted_v1',
 ] as const;
 
