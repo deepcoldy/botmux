@@ -3087,7 +3087,7 @@ export async function getMessageThreadId(
  * token authorized for this bot), which is what the paths without a per-turn
  * sender still rely on.
  */
-export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; realRootAnchor?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean }): Promise<void> {
+export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; realRootAnchor?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean; classifyPermissionDenied?: boolean }): Promise<void> {
   // apiOnly hard-gate BEFORE the app→user token fallback. Without this, the
   // App Token attempt (getBotClient) throws LarkTransportDisabledError, gets
   // caught below as a "failed app download", and silently falls through to the
@@ -3205,9 +3205,15 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
       // siblings; transient/ownership failures (503, 234003, local write
       // errors) stay hard failures.
       if (options?.allowUserTokenFallback === false) {
-        const deniedStatus = resourceHttpStatus(appErr);
-        if (deniedStatus === 400 || deniedStatus === 403) {
-          throw new ResourceAppTokenPermissionError(deniedStatus, errorCode, { cause: appErr });
+        // Opt-in classification for callers that need to distinguish a
+        // definitive provider permission denial from hard failures while
+        // keeping the original error-object propagation contract for all
+        // other app-only callers (passive history, internal tasks, etc.).
+        if (options?.classifyPermissionDenied) {
+          const deniedStatus = resourceHttpStatus(appErr);
+          if (deniedStatus === 400 || deniedStatus === 403) {
+            throw new ResourceAppTokenPermissionError(deniedStatus, errorCode, { cause: appErr });
+          }
         }
         throw appErr;
       }

@@ -974,6 +974,7 @@ export async function downloadResources(
       await downloadMessageResource(larkAppId, resMessageId, res.key, res.type, savePath, senderOpenId,
         { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(),
           allowUserTokenFallback,
+          ...(senderIsBot ? { classifyPermissionDenied: true } : {}),
           ...(process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' ? { realRootAnchor: config.session.dataDir } : {}),
           ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
       const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key, index };
