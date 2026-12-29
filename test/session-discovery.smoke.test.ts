@@ -22,9 +22,20 @@ import {
 
 // Match claude-live-session-identity.test.ts. Linux wraps before pid_max;
 // macOS uses PIDs up to 99,999. A large in-range PID can belong to another job.
-const missingPid = process.platform === 'linux'
-  ? Number(readFileSync('/proc/sys/kernel/pid_max', 'utf8'))
-  : 99_999 + 1;
+// Some hardened sandboxes hide /proc/sys while leaving /proc/<pid> accessible;
+// 2^22 is the documented Linux pid_max ceiling and stays outside allocation.
+const LINUX_PID_MAX_LIMIT = 4_194_304;
+function readMissingPid(): number {
+  if (process.platform !== 'linux') return 99_999 + 1;
+  try {
+    const pidMax = Number(readFileSync('/proc/sys/kernel/pid_max', 'utf8').trim());
+    if (Number.isInteger(pidMax) && pidMax > 0) return pidMax;
+  } catch {
+    // Fall through to the platform-wide ceiling.
+  }
+  return LINUX_PID_MAX_LIMIT;
+}
+const missingPid = readMissingPid();
 
 let child: ChildProcessWithoutNullStreams;
 let childCwd: string;
