@@ -163,4 +163,13 @@ describe('Feishu lane recovery after a failed navigation', () => {
     expect(browser.close).toHaveBeenCalledOnce();
     await closing;
   });
+
+  it('rejects lane teardown when browser.close rejects with a falsy reason', async () => {
+    await openFeishuSession(undefined, { laneKey: 'lane-falsy-rejection' });
+    fake.browsers[0].close.mockRejectedValueOnce(undefined);
+
+    // A rejected promise can carry undefined; failure must be decided by the
+    // rejection flag, not the truthiness of the reason.
+    await expect(closeAllFeishuLanes()).rejects.toBeUndefined();
+  });
 });

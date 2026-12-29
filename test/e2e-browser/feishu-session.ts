@@ -112,23 +112,27 @@ async function closeLaneBrowser(laneKey: string, lane: LaneBrowser): Promise<voi
   // failure is harmless once the owned browser is closed or force-killed; a
   // browser failure that forced kill could not recover leaves a live
   // Chromium behind and must reject so Midscene records a failed teardown
-  // instead of reporting a clean lane.
-  let contextError: unknown;
+  // instead of reporting a clean lane. Booleans (not truthiness) decide
+  // failure because a rejected promise can carry a falsy reason.
+  const cleanupErrors: unknown[] = [];
   try {
     await boundedCleanup('Feishu lane context close', async () => { await lane.context?.close(); });
   } catch (error) {
-    contextError = error;
+    cleanupErrors.push(error);
     console.error('[e2e] Lane context close failed:', error);
   }
+  let browserFailed = false;
   let browserError: unknown;
   try {
     await lane.browser?.close();
   } catch (error) {
+    browserFailed = true;
     browserError = error;
+    cleanupErrors.push(error);
     console.error('[e2e] Lane browser close failed:', error);
   }
-  if (browserError && !ownedProcessWasReaped(browserError)) {
-    if (contextError) throw new AggregateError([contextError, browserError], 'Lane browser cleanup failed');
+  if (browserFailed && !ownedProcessWasReaped(browserError)) {
+    if (cleanupErrors.length > 1) throw new AggregateError(cleanupErrors, 'Lane browser cleanup failed');
     throw browserError;
   }
 }
@@ -184,8 +188,9 @@ export async function openFeishuSession(
           // Dropping the map entry is not enough when context.close() hangs or
           // omits its event: the detached Chromium would survive every rebuild.
           // closeLaneBrowser is idempotent and also closes that owned browser.
-          // A cleanup failure must not replace the original navigation error;
-          // the definitive browser failure is also surfaced by project teardown.
+          // This generation is detached from the map, so the later project
+          // teardown no longer sees it; log a cleanup failure here instead of
+          // replacing the original navigation error that fails the case.
           await closeLaneBrowser(laneKey, lane).catch((cleanupError) => {
             console.error('[e2e] Lane cleanup after navigation failure failed:', cleanupError);
           });
