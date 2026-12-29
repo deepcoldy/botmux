@@ -34,6 +34,7 @@ import {
 } from './services/precheck-runner.js';
 import { normalizeLongTaskReminderConfig, type LongTaskReminderConfig } from './services/long-task-reminder-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
+import { normalizeVcMeetingListenerChatPolicy, type VcMeetingListenerChatPolicy } from './services/vc-meeting-listener-chat-policy.js';
 import { normalizeReplyFooter, parseReplyFooterEnv, type ReplyFooterPreferences } from './services/reply-footer.js';
 import { parseGroupCreationDefaults, type GroupCreationDefaults } from './services/group-creation-options.js';
 import { parseInviteConfig, type InviteConfig } from './services/invite-config.js';
@@ -598,6 +599,8 @@ function normalizeVcMeetingAgentConfig(raw: unknown): VcMeetingAgentConfig | und
   const out: VcMeetingAgentConfig = {};
   const listenerPolicy = normalizeVcMeetingListenerPolicy(entry.listenerPolicy);
   if (listenerPolicy) out.listenerPolicy = listenerPolicy;
+  const listenerChatPolicy = normalizeVcMeetingListenerChatPolicy(entry.listenerChatPolicy);
+  if (listenerChatPolicy) out.listenerChatPolicy = listenerChatPolicy;
   // VC 默认对每个连着飞书的 bot 生效(vcMeetingAgentConfigActive:enabled!==false),
   // 所以 enabled:false 是**显式退出**,必须原样保留——只留 true 会把 false round-trip
   // 成 undefined(=默认开),让"关掉这个 bot 的会议"重载即失效。
@@ -1529,6 +1532,8 @@ export interface SubstituteModeConfig {
 
 export interface VcMeetingAgentConfig {
   listenerPolicy?: Partial<VcMeetingListenerPolicy>;
+  /** Controls who is invited to a newly created `会议监听-*` group and who receives group ownership. */
+  listenerChatPolicy?: Partial<VcMeetingListenerChatPolicy>;
   /** Owner opt-in: verified inviters may manage only the invited meeting. Default false. */
   inviterManagementEnabled?: boolean;
   inviterManagementEnabledAt?: number;
@@ -2727,6 +2732,7 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterTokens?: boolean;
   /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
   replyFooterTemplate?: string;
+  replyFooterCost?: import('./services/reply-turn-cost.js').ReplyFooterCost;
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
@@ -2744,6 +2750,15 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * (undefined) keeps the streaming card. For users who find the live card noisy.
    */
   disableStreamingCard?: boolean;
+  /**
+   * When false, a turn that was explicitly @-mentioned but ended with
+   * BOTMUX_NOTHING_TO_SEND posts no 「已处理完毕」 auto receipt in the chat.
+   * Default (undefined/true) keeps the receipt: it closes the loop for human
+   * mentions so the sender can tell silence apart from a dead bot. Fleets with
+   * heavy bot-to-bot traffic usually turn this off — those receipts are noise.
+   * The required-reply-missing warning is NOT affected by this flag.
+   */
+  silentTurnReceipt?: boolean;
   /** Ordinary Claude Code/Codex replies. Absent preserves legacy delivery. */
   replyCardMode?: import('./services/turn-reply-card.js').ReplyCardMode;
   /** Main controls omitted from live streaming cards. Missing means show all. */
@@ -6242,6 +6257,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       disableStreamingCard: entry.disableStreamingCard === true || entry.replyCardMode === 'final-only' || undefined,
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
+      // Default ON: only an explicit false silences the explicit-@ no-reply auto receipt.
+      silentTurnReceipt: entry.silentTurnReceipt === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),

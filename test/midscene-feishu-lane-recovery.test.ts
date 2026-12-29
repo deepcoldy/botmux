@@ -3,6 +3,7 @@
 import './helpers/require-fenced-data-dir.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MessengerNavigationError } from './e2e-browser/helpers.js';
+import { SCENARIO_CLEANUP_TIMEOUT_MS } from './e2e-browser/scenario-lifecycle.js';
 
 // Fakes node:fs so the storage-state prerequisite passes without a real login state.
 vi.mock('node:fs', async (importOriginal) => {
@@ -22,6 +23,7 @@ const fake = vi.hoisted(() => ({
   // When true the lane context reports closed even though the mock close event
   // never fires, exercising the isClosed() race conjunct.
   contextClosed: false,
+  contextClose: undefined as undefined | (() => Promise<void>),
 }));
 
 vi.mock('./e2e-browser/e2e-video.js', () => ({
@@ -38,7 +40,7 @@ vi.mock('./e2e-browser/helpers.js', async (importOriginal) => {
       // close() resolves for teardown but deliberately never dispatches the
       // 'close' event, so the lane cannot be retired by the event listener.
       once: () => {},
-      close: async () => {},
+      close: () => fake.contextClose?.() ?? Promise.resolve(),
       isClosed: () => fake.contextClosed,
     };
     fake.contexts.push(context);
@@ -73,6 +75,8 @@ afterEach(async () => {
   fake.pages.length = 0;
   fake.navigate.mockReset();
   fake.contextClosed = false;
+  fake.contextClose = undefined;
+  vi.useRealTimers();
 });
 
 describe('Feishu lane recovery after a failed navigation', () => {
@@ -142,5 +146,30 @@ describe('Feishu lane recovery after a failed navigation', () => {
     expect(fake.browsers[0].close).toHaveBeenCalledOnce();
     expect(fake.contexts).toHaveLength(2);
     expect(second.context).not.toBe(fake.contexts[0]);
+  });
+
+  it('still closes the owned browser when the context close wedges', async () => {
+    vi.useFakeTimers();
+    await openFeishuSession(undefined, { laneKey: 'lane-wedged-teardown' });
+    const browser = fake.browsers[0];
+    fake.contextClose = () => new Promise<void>(() => {});
+
+    const closing = closeAllFeishuLanes();
+    await vi.advanceTimersByTimeAsync(SCENARIO_CLEANUP_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // The context has its own bound; its failure must not prevent the browser's
+    // independent graceful-close/forced-kill fallback from running.
+    expect(browser.close).toHaveBeenCalledOnce();
+    await closing;
+  });
+
+  it('rejects lane teardown when browser.close rejects with a falsy reason', async () => {
+    await openFeishuSession(undefined, { laneKey: 'lane-falsy-rejection' });
+    fake.browsers[0].close.mockRejectedValueOnce(undefined);
+
+    // A rejected promise can carry undefined; failure must be decided by the
+    // rejection flag, not the truthiness of the reason.
+    await expect(closeAllFeishuLanes()).rejects.toBeUndefined();
   });
 });

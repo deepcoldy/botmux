@@ -169,13 +169,16 @@ export async function handleResourceMonitorApi(
   res: ServerResponse,
   url: URL,
   service: ResourceMonitorService,
-  listOnline: () => Pick<DaemonInfo, 'larkAppId' | 'botName' | 'larkConnection'>[] = () => [],
+  listOnline: () => Pick<DaemonInfo, 'larkAppId' | 'botName' | 'larkConnection' | 'larkMonthlyQuota'>[] = () => [],
 ): Promise<boolean> {
   if (req.method === 'GET' && url.pathname === '/api/resources/current') {
     // Transport health comes from daemon heartbeats, even on hosts without a
     // process sampler. Project only operator-visible fields from the descriptor.
-    const larkConnections = listOnline().map(({ larkAppId, botName, larkConnection }) => ({
-      larkAppId, botName, larkConnection,
+    const larkConnections = listOnline().map(({ larkAppId, botName, larkConnection, larkMonthlyQuota }) => ({
+      larkAppId,
+      botName,
+      larkConnection,
+      ...(larkMonthlyQuota ? { larkMonthlyQuota } : {}),
     }));
     json(res, 200, { ...service.current(), larkConnections });
     return true;

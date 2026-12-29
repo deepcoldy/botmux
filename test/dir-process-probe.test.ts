@@ -185,6 +185,54 @@ describe('findLiveProcessReferences', () => {
     expect([...(found ?? [])].sort()).toEqual(['/scratch/p/fifo', '/scratch/p/k1', '/scratch/p/k2', 'bmcp-0-aaaa']);
   });
 
+  it('matches large prefixed needle sets, overlapping prefixes, deleted fds, and yields to the event loop', async () => {
+    const proc = tempDir();
+    for (let i = 1; i <= 40; i++) {
+      fakeProcess(proc, String(1000 + i), { argv: ['worker', `--id=${i}`], env: ['PATH=/usr/bin'] });
+    }
+    fakeProcess(proc, '2001', {
+      // Truly overlapping prefix: `/a/a/` starts at offset 0 AND offset 2 (< prefix.length = 5).
+      argv: ['sh', '/a/a/a/b'],
+      env: ['TMPDIR=/scratch/p/hit-env-1234567890'],
+    });
+    fakeProcess(proc, '2002', {});
+    mkdirSync(join(proc, '2002', 'fd'));
+    symlinkSync('/scratch/p/hit-deleted/sub/file (deleted)', join(proc, '2002', 'fd', '3'));
+    // Direct deleted-needle fd: only matches when trailing " (deleted)" is stripped.
+    symlinkSync('/scratch/p/hit-deleted-exact (deleted)', join(proc, '2002', 'fd', '5'));
+    symlinkSync('socket:[99999]', join(proc, '2002', 'fd', '4'));
+    fakeProcess(proc, '2003', { argv: ['cat'], cwd: '/scratch/p/trailing/' });
+
+    const needles = [
+      '/a/a/b',
+      '/scratch/p/hit-env-1234567890',
+      '/scratch/p/hit-deleted',
+      '/scratch/p/hit-deleted-exact',
+      '/scratch/p/trailing/',
+      '/scratch/p/miss',
+      ...Array.from({ length: 500 }, (_, i) => `/scratch/p/bulk-${String(i).padStart(4, '0')}`),
+    ];
+
+    let timerFiredDuringProbe = false;
+    let probeDone = false;
+    const probePromise = findLiveProcessReferences(needles, { platform: 'linux', procRoot: proc })
+      .finally(() => { probeDone = true; });
+    const timer = setTimeout(() => {
+      if (!probeDone) timerFiredDuringProbe = true;
+    }, 0);
+    const found = await probePromise;
+    clearTimeout(timer);
+
+    expect([...(found ?? [])].sort()).toEqual([
+      '/a/a/b',
+      '/scratch/p/hit-deleted',
+      '/scratch/p/hit-deleted-exact',
+      '/scratch/p/hit-env-1234567890',
+      '/scratch/p/trailing/',
+    ]);
+    expect(timerFiredDuringProbe).toBe(true);
+  });
+
   it('answers "cannot tell" when there is no process table to read', async () => {
     expect(await findLiveProcessReferences(['/x'], { platform: 'linux', procRoot: join(tempDir(), 'missing') })).toBeNull();
   });

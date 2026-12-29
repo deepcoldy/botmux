@@ -186,7 +186,7 @@ import {
 import { privateReplyEnabled } from './private-reply.js';
 import { scheduledResultDeliveryForTurn } from './schedule-result-delivery.js';
 import { GoalStatusCardController, goalStatusCardOrigin } from './goal-status-card.js';
-import { codexPlanStart, currentTurnStartedAtMs, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
+import { codexPlanStart, currentTurnNativeInputObserved, currentTurnStartedAtMs, isBotTaskProgressEnabled, readRenderableSessionTaskProgress, resolveBotTaskProgressConfig } from './task-progress-display.js';
 import { readSessionOpenTodos } from '../services/todo-state.js';
 import { codexProgressSummary } from '../im/lark/task-progress-elements.js';
 import { taskProgressDigest } from '../services/session-task-progress.js';
@@ -316,6 +316,7 @@ import { personalSubstituteReactions } from './personal-substitute-reactions.js'
 import { personalSubstituteReminders, sendSubstituteOwnerFinal, substituteOwnerTextRequestExceedsLimit, SubstituteOwnerSendError } from './substitute-owner-reply.js';
 import { substituteOwnerFailureNoticeKey, terminalSubstituteOwnerSendFailure } from './substitute-owner-send-policy.js';
 import { resolveEffectiveSubstituteMode } from './personal-substitute-runtime.js';
+import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admission.js';
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import { logTurnReactionAddFailure } from './turn-reaction-receipt.js';
@@ -1212,13 +1213,19 @@ function prepareLocalReplyImages(
   });
 }
 
+interface CardUsageReadOptions {
+  fresh?: boolean;
+  preferTranscriptCost?: boolean;
+  replyQuote?: import('./cost-calculator.js').SessionTokenUsageQuery['replyQuote'];
+}
+
 /** Read one frozen native-usage snapshot at the reply boundary. Card delivery
  * remains best-effort even when a CLI has no supported transcript or a usage
  * resolver fails. */
 export function getDaemonSessionUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   const snapshot = readDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
   // bots.json `cardFooterExtension`：按 bot 缓存的外部命令输出，追加在用量段末尾。
@@ -1265,7 +1272,7 @@ function resolveExpectedStatuslineModel(ds: DaemonSession): string | undefined {
 function readDaemonSessionUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   try {
     const resolvedCliId = effectiveCliId ?? (
@@ -1334,6 +1341,7 @@ function readDaemonSessionUsageSnapshot(
       fresh: opts?.fresh ?? true,
       // 卡片费用展示开启时回退 BUILT_IN_MODEL_PRICES（合并 bot pricing 覆盖）；
       // 关闭时保持严格 pricing 门控（未配置时 undefined，costCny 缺省）。
+      ...(opts?.replyQuote ? { replyQuote: opts.replyQuote } : {}),
       pricing: costDisplay !== 'off'
         ? resolveCardPricingConfig(botPricing)
         : resolvePricingConfig(botPricing),
@@ -1400,7 +1408,7 @@ function selectCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId: CliId | undefined,
   showUsage: boolean,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean; includeTokens?: boolean; includeExtras?: boolean },
+  opts?: CardUsageReadOptions & { includeTokens?: boolean; includeExtras?: boolean },
 ): CardUsageSnapshot {
   if (showUsage) {
     return getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
@@ -1409,7 +1417,7 @@ function selectCardUsageSnapshot(
   try { costDisplay = resolveCostDisplay(ds.larkAppId); } catch { /* default: off */ }
   const includeTokens = opts?.includeTokens === true;
   const includeExtras = opts?.includeExtras === true;
-  if (costDisplay !== 'off' || includeTokens || includeExtras) {
+  if (costDisplay !== 'off' || includeTokens || includeExtras || opts?.replyQuote) {
     const full = getDaemonSessionUsageSnapshot(ds, effectiveCliId, opts);
     return selectFooterUsageFields(full, {
       includeTokens,
@@ -1429,7 +1437,7 @@ function selectCardUsageSnapshot(
 export function getDaemonReplyCardUsageSnapshot(
   ds: DaemonSession,
   effectiveCliId?: CliId,
-  opts?: { fresh?: boolean; preferTranscriptCost?: boolean },
+  opts?: CardUsageReadOptions,
 ): CardUsageSnapshot {
   let showUsage = false;
   try { showUsage = resolveUsageDisplay(ds.larkAppId) === 'footer'; } catch { /* default: streaming */ }
@@ -1453,6 +1461,7 @@ export function getDaemonReplyCardRenderSnapshot(
     /** 只用于判断页脚带不带会话名的轮次；不参与耗时归属（历史卡片不计本轮耗时）。 */
     footerTurnId?: string;
     dispatchAttempt?: number;
+    finalSend?: boolean;
     finalTiming?: { durationMs?: number; executionStartedAtMs?: number; enqueuedAt?: number };
     replyModel?: string;
     replyReasoningEffort?: string;
@@ -1479,7 +1488,19 @@ export function getDaemonReplyCardRenderSnapshot(
   }) : undefined;
   const consoleUrl = buildReplyConsoleUrl();
   const traceUrl = buildReplyTraceUrl(ds.session.sessionId);
-  const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId);
+  // Only the final reply to the current attempt can claim the latest native
+  // prompt. Never look up a newer prompt for a replayed/delayed delivery.
+  const settings = footerPrefs.replyFooterCost;
+  const canQuote = settings?.enabled && footerPolicy.usage && (!footerPolicy.template || footerPolicy.templateReqs.needsCost)
+    && options.turnId && (options.finalTiming || (options.finalSend && observation && !observation.completed))
+    && startedAtMs !== undefined && startedAtMs > 0 && startedAtMs <= Date.now()
+    && (!observation || (observation.workerGeneration === ds.workerGeneration && observation.startedAtMs === startedAtMs))
+    && !Array.from(ds.replyExecutionStarts?.values() ?? []).some(other =>
+      other !== observation && other.startedAtMs >= startedAtMs);
+  const duration = options.finalTiming?.durationMs;
+  const usage = getDaemonReplyCardUsageSnapshot(ds, effectiveCliId, canQuote
+    ? { replyQuote: { startedAtMs, settings, completedAtMs: duration === undefined ? undefined : startedAtMs + duration } }
+    : undefined);
   if (options.replyModel) {
     usage.model = options.replyModel;
     if (effectiveCliId === 'codex' || options.replyReasoningEffort) {
@@ -1630,6 +1651,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     planSinceMs: codexPlanStart(ds, resolvedCli),
     turnStartedAtMs: currentTurnStartedAtMs(ds),
     turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
+    turnNativeInputObserved: currentTurnNativeInputObserved(ds),
   });
   return {
     ...withDaemonModelDisplayName(ds, withCardRuntimeIdentity(codexAppCardRuntime(ds, effectiveCliId), snapshot, effectiveCliId)),
@@ -2031,6 +2053,7 @@ import { freezePrincipalLaneTurnBinding, readPrincipalLaneTurnBinding } from './
 import { settlePrincipalLaneOutboundProvenance } from './principal-lane-outbound-provenance.js';
 import { hasPendingSessionTurns } from './session-turn-queue.js';
 import { DONE_REACTION_EMOJI_TYPE } from './pending-response.js';
+import { deletePrivateBotP2pReaction, privateBotP2pReactionPolicy } from './turn-reaction-receipt.js';
 import { buildTerminalUrl, getTerminalProxyPort } from './terminal-url.js';
 import { hasNativeSessionWebLink, nativeSessionWebLink } from './native-session-web.js';
 import { isLocalAddressUrl } from '../im/lark/local-address-policy.js';
@@ -27175,6 +27198,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   | 'queuedActivationTurnId'
   | 'queuedActivationDispatchAttempt'
   | 'queuedActivationResume'
+  | 'queuedActivationLocalRejection'
   | 'queuedPrompt'
   | 'queuedCodexAppText'
   | 'queuedCodexAppMessageContext'
@@ -27193,6 +27217,9 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
     queuedActivationTurnId: session.queuedActivationTurnId,
     queuedActivationDispatchAttempt: session.queuedActivationDispatchAttempt,
     queuedActivationResume: session.queuedActivationResume,
+    queuedActivationLocalRejection: session.queuedActivationLocalRejection
+      ? { ...session.queuedActivationLocalRejection }
+      : undefined,
     queuedPrompt: session.queuedPrompt,
     queuedCodexAppText: session.queuedCodexAppText,
     queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
@@ -27223,6 +27250,7 @@ function clearQueuedActivationJournal(session: Session): void {
   session.queuedActivationTurnId = undefined;
   session.queuedActivationDispatchAttempt = undefined;
   session.queuedActivationResume = undefined;
+  session.queuedActivationLocalRejection = undefined;
   session.queuedPrompt = undefined;
   session.queuedCodexAppText = undefined;
   session.queuedCodexAppMessageContext = undefined;
@@ -27270,6 +27298,7 @@ function rollbackWorkerForkPreInit(
     // marker/token are rolled back with the fenced child.
     ds.session.queuedActivationPending = undefined;
     ds.session.queuedActivationToken = undefined;
+    ds.session.queuedActivationLocalRejection = undefined;
     ds.session.queuedActivationInput = exactActivationInput;
     ds.session.queuedActivationTurnId = exactActivationTurnId;
     ds.session.queuedActivationDispatchAttempt = exactActivationDispatchAttempt;
@@ -27486,9 +27515,15 @@ export async function prepareFailedTurnRecoveryIdentity(ds: DaemonSession, turnI
 /** Send one normal (non-raw) worker turn while applying the per-bot Codex App
  * clean-input gate at message acceptance time. This freezes the sidecar onto
  * the IPC item, so later config flips do not mutate an already queued turn. */
-function prepareInputTitle(ds: DaemonSession, input: string | CliTurnPayload, cliId: CliId, fresh = false): AutomaticSessionTitlePlan | undefined {
+function prepareInputTitle(
+  ds: DaemonSession,
+  input: string | CliTurnPayload,
+  cliId: CliId,
+  fresh = false,
+  botOverride?: ReturnType<typeof getBot>,
+): AutomaticSessionTitlePlan | undefined {
   if (ds.adoptedFrom || isSharedAdoptSession(ds)) return undefined;
-  const bot = getBot(ds.larkAppId);
+  const bot = botOverride ?? getBot(ds.larkAppId);
   const payload = typeof input === 'string' ? { content: input } : input;
   return prepareAutomaticSessionTitle(ds.session, payload.codexAppInput?.text ?? payload.content, {
     native: supportsBotmuxLarkNativeSessionTitle(cliId), fresh,
@@ -28770,7 +28805,9 @@ function sendWorkerInputUnmetered(
   let nativeSessionTitlePrompt: string | undefined;
   let nativeSessionTitle: string | undefined;
 
-  if (hasQueuedActivationAdmissionGate(ds)) {
+  const queuedActivationAdmission = hasQueuedActivationAdmissionGate(ds);
+  const nativeDurableAdmission = nativeP2pAdmissionWrite(ds.session, effectiveTurnId);
+  if (queuedActivationAdmission || nativeDurableAdmission) {
     // Derive Qoder image paths (including the attachments-only fallback)
     // BEFORE staging into the durable activation tail: the tail copy below only
     // persists `localImages`, and this branch returns before the later
@@ -28785,6 +28822,7 @@ function sendWorkerInputUnmetered(
         userPrompt: normalized.content,
         cliInput: {
           content: normalized.content,
+          ...(nativeDurableAdmission ? { queueAfterActiveTurn: true as const } : {}),
           ...(normalized.displayText ? { displayText: normalized.displayText } : {}),
           ...(normalized.isFollowUp ? { isFollowUp: true as const } : {}),
           ...(normalized.dshFollowUpDelivery
@@ -28815,6 +28853,19 @@ function sendWorkerInputUnmetered(
       logger.info(
         `[${tag(ds)}] Staged turn ${queuedTurnId} behind queued activation ACK`,
       );
+      if (nativeDurableAdmission && !queuedActivationAdmission) {
+        // Native P2P must return only after a durable FIFO owns the exact input.
+        // Promotion is immediate for an ordinary live session; if its journal
+        // write loses a transient race, one queued retry runs without letting
+        // the poller deliver a second copy. The durable tail survives either way.
+        if (promoteQueuedActivationTail(ds)) return true;
+        queueMicrotask(() => {
+          if (!canForkRegisteredSession(ds)) return;
+          if (!promoteQueuedActivationTail(ds)) {
+            logger.warn(`[${tag(ds)}] Native P2P activation ${queuedTurnId} remains durably queued`);
+          }
+        });
+      }
       opts.onDeferred?.();
       recordAdmittedOrdinaryUserTurn(ds, queuedTurnId, {
         beginRecovery: false,
@@ -29567,7 +29618,17 @@ export function promoteQueuedActivationTail(
     pruneCancelledQueuedActivationTail(ds);
     return false;
   }
-  if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
+  try {
+    if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
+  } catch (err) {
+    // Admission config reads are still before every journal mutation and IPC.
+    // Let the ACK release's established false-result retry re-run the preflight.
+    logger.warn(
+      `[${tag(ds)}] Failed activation tail admission preflight; `
+      + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
 
   const priorJournal = snapshotQueuedActivationJournal(ds.session);
   const priorTail = ds.session.queuedActivationTail?.map(entry => ({
@@ -29592,7 +29653,22 @@ export function promoteQueuedActivationTail(
   // a true→false toggle between N+1 admission and N's ACK would otherwise
   // discard N+1's exact sidecar/hidden context. Only fill the deterministic id
   // for legacy entries persisted before admission began stamping it.
-  const promotionBotConfig = getBot(ds.larkAppId).config;
+  const promotionBot = (() => {
+    try {
+      return getBot(ds.larkAppId);
+    } catch (err) {
+      // This read precedes every journal mutation and worker IPC. Returning the
+      // established false result is therefore safe for the ACK release retry;
+      // errors after either boundary must keep their separate recovery paths.
+      logger.warn(
+        `[${tag(ds)}] Failed to read config before activation tail promotion; `
+        + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return undefined;
+    }
+  })();
+  if (!promotionBot) return false;
+  const promotionBotConfig = promotionBot.config;
   const promotionCliId = sessionCliId(ds, promotionBotConfig);
   const promotionDshRuntime = promotionCliId === 'dsh'
     ? ds.worker && !ds.worker.killed && ds.initConfig?.cliId === 'dsh'
@@ -29608,6 +29684,7 @@ export function promoteQueuedActivationTail(
   );
   let exactInput: CliTurnPayload = {
     content: deliveryInput.content,
+    ...(deliveryInput.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     // Carry the original enqueue time into the durable queuedActivationInput
     // journal so a crash/daemon-restart cold fork replays init with the same
     // timestamp instead of stamping the recovery moment.
@@ -29638,19 +29715,37 @@ export function promoteQueuedActivationTail(
   // admitted. This prevents stale, never-delivered group URLs entering the
   // companion/ledger while keeping rollout changes from mutating queued work.
   commitGroupContextDispatch(ds, exactInput, head.turnId);
-  const admittedLinkRefs = exactInput.linkRefs
-    ? prepareAdmittedLinkRefPayload({
-        ds,
-        payload: exactInput,
-        turnId: head.turnId,
-        dispatchAttempt: head.dispatchAttempt,
-        frozenMode: exactInput.linkRefs.mode,
-      })
-    : { payload: exactInput, mode: 'disabled' as const };
+  let admittedLinkRefs: ReturnType<typeof prepareAdmittedLinkRefPayload>;
+  try {
+    admittedLinkRefs = exactInput.linkRefs
+      ? prepareAdmittedLinkRefPayload({
+          ds,
+          payload: exactInput,
+          turnId: head.turnId,
+          dispatchAttempt: head.dispatchAttempt,
+          frozenMode: exactInput.linkRefs.mode,
+        })
+      : { payload: exactInput, mode: 'disabled' as const };
+  } catch (err) {
+    // Legacy source-bearing entries may still need live bot/global LinkRef
+    // configuration here. This is before journal mutation and worker IPC, so the
+    // established false-result retry can safely re-run the exact promotion.
+    logger.warn(
+      `[${tag(ds)}] Failed to prepare activation tail LinkRefs; `
+      + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
   exactInput = freezeAdmittedPayloadInPlace(exactInput, admittedLinkRefs.payload);
   codexAppInput = cloneFrozenCodexAppInput(exactInput.codexAppInput, head.turnId);
 
-  const promotedTitlePlan = prepareInputTitle(ds, exactInput, sessionCliId(ds, getBot(ds.larkAppId).config));
+  const promotedTitlePlan = prepareInputTitle(
+    ds,
+    exactInput,
+    sessionCliId(ds, promotionBotConfig),
+    false,
+    promotionBot,
+  );
   let promotedTitleUpdate: ReturnType<typeof applyPreparedInputTitle>;
   ds.session.queued = false;
   ds.session.queuedActivationPending = true;
@@ -29752,6 +29847,7 @@ export function promoteQueuedActivationTail(
     ds.worker!.send({
       type: 'message',
       content: exactInput.content,
+      ...(exactInput.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
       ...(exactInput.displayText ? { displayText: exactInput.displayText } : {}),
       ...(promotedTitlePlan?.nativeTitle ? { nativeSessionTitle: promotedTitlePlan.nativeTitle } : {}),
       ...(promotedTitlePlan?.nativePrompt ? { nativeSessionTitlePrompt: promotedTitlePlan.nativePrompt } : {}),
@@ -29965,6 +30061,7 @@ export function admitQueuedActivationTail(
     ...(fifoReservation.ownerRuntime ? { ownerRuntime: fifoReservation.ownerRuntime } : {}),
     cliInput: {
       content: frozenInput.content,
+      ...(frozenInput.queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
       ...(frozenInput.displayText ? { displayText: frozenInput.displayText } : {}),
       ...(frozenInput.isFollowUp ? { isFollowUp: true as const } : {}),
       ...(frozenInput.dshFollowUpDelivery
@@ -29989,7 +30086,9 @@ export function admitQueuedActivationTail(
   next.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   ds.session.queuedActivationTail = next;
   try {
-    sessionStore.updateSession(ds.session);
+    const nativeAdmission = nativeP2pAdmissionWrite(ds.session, entry.turnId);
+    if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+    else sessionStore.updateSession(ds.session);
   } catch (err) {
     ds.session.queuedActivationTail = priorTail;
     throw err;
@@ -30031,6 +30130,48 @@ export function publishQueuedActivationStatePatch(ds: DaemonSession): void {
       },
     });
   } catch { /* best-effort dashboard telemetry */ }
+}
+
+/** Persist a worker-observed local rejection before its activation ACK. This is
+ * deliberately a separate write: a crash before the ACK must leave enough
+ * durable evidence for recovery to reconcile without replaying the input. */
+export function handleQueuedActivationLocalRejection(deps: {
+  ds: DaemonSession;
+  msg: Extract<WorkerToDaemon, { type: 'queued_activation_local_rejection' }>;
+  tag: string;
+  ownsLifecycleMutation: () => boolean;
+  updateSession: (session: Session) => void;
+}): boolean {
+  const { ds, msg, tag: t, ownsLifecycleMutation, updateSession } = deps;
+  if (!ownsLifecycleMutation() || msg.sessionId !== ds.session.sessionId) return false;
+  if (!ds.session.queuedActivationPending
+    || !ds.session.queuedActivationToken
+    || ds.session.queuedActivationToken !== msg.activationToken
+    || !msg.command
+    || !msg.rejectionKey) {
+    logger.warn(`[${t}] Ignored stale or malformed queued activation rejection ${msg.activationToken.substring(0, 8)}`);
+    return false;
+  }
+  const previous = ds.session.queuedActivationLocalRejection;
+  if (previous?.activationToken === msg.activationToken) {
+    return previous.command === msg.command && previous.rejectionKey === msg.rejectionKey;
+  }
+  ds.session.queuedActivationLocalRejection = {
+    activationToken: msg.activationToken,
+    command: msg.command,
+    rejectionKey: msg.rejectionKey,
+  };
+  try {
+    updateSession(ds.session);
+    return true;
+  } catch (err) {
+    ds.session.queuedActivationLocalRejection = previous;
+    logger.error(
+      `[${t}] Failed to persist queued activation local rejection; retained journal: `
+      + `${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
 }
 
 export interface HandleQueuedActivationAckDeps {
@@ -30240,6 +30381,7 @@ export function settleOfflineReconciledQueuedActivation(
     const contract = readPersistedExecutionContract(ds, effective.turnId, effective.dispatchAttempt);
     const decision = classifyOfflineColdRestoreSettlement({
       queuedActivationPending: ds.session.queuedActivationPending === true,
+      queuedActivationToken: ds.session.queuedActivationToken,
       isCodexApp: opts.isCodexApp,
       isRemoteBackend: opts.isRemoteBackend,
       isDurableArgvCli: opts.isDurableArgvCli,
@@ -30250,6 +30392,8 @@ export function settleOfflineReconciledQueuedActivation(
       hasContract: contract.hasContract,
       turnId: effective.turnId,
       contractPhase: contract.phase,
+      hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (decision !== 'settle_offline') {
       return settledAny ? 'promoted_replay' : 'not_applicable';
@@ -31982,6 +32126,9 @@ function forkWorkerPrepared(
   } else {
     resume = resumeOrTurnId;
   }
+  // Durable native-P2P input carries its serial admission choice on the payload;
+  // a cold-fork init must not silently drop it when replaying the exact journal.
+  initQueueAfterActiveTurn ??= promptPayload.queueAfterActiveTurn;
   if (opts.executionCapacityReceipt) {
     const receipt = Object.freeze({ ...opts.executionCapacityReceipt });
     const previousBeforeIpc = onIpcDispatchAttempted;
@@ -33058,6 +33205,8 @@ function forkWorkerPrepared(
       dispatchAttempt: effectiveActivation.dispatchAttempt,
       hasContract: activationContract.hasContract,
       contractPhase: activationContract.phase,
+      hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (activationPlan.action === 'reconcile_already_submitted' || activationPlan.action === 'probe_submission') {
       const submittedText = effectiveActivation.isRawInput
@@ -38282,15 +38431,25 @@ function setupWorkerHandlers(
             cb.onTriggerTurnStarted?.(target, title, turnId);
           }
         });
-        if (recordDispatchInputCommit(ds.session, msg.turnId, workerGeneration, undefined, msg.dispatchAttempt)) {
-          sessionStore.updateSession(ds.session);
+        const nativeAdmission = nativeP2pAdmissionWrite(ds.session, msg.turnId);
+        const dispatchInputCommitted = recordDispatchInputCommit(
+          ds.session, msg.turnId, workerGeneration, undefined, msg.dispatchAttempt,
+        );
+        if (dispatchInputCommitted || nativeAdmission) {
+          // Native plain-P2P turns deliberately have no generic reply root. Their
+          // exact frozen owner policy is sufficient admission evidence even when
+          // the generic root-bound dispatch receipt must stay unwritten.
+          if (nativeAdmission) sessionStore.updateSession(ds.session, nativeAdmission);
+          else sessionStore.updateSession(ds.session);
+        }
+        if (dispatchInputCommitted) {
           if (msg.turnId.startsWith('mlrp_turn_')) {
             markMessageListenerRunPreviewRunning(msg.turnId);
           }
           if (ds.session.workflowNode) {
             cb.onWorkflowNodeInputCommitted?.(ds, { turnId: msg.turnId, committedAt: Date.now() });
           }
-        } else {
+        } else if (!nativeAdmission) {
           logger[unboundInputCommitLogLevel(msg.turnId, frozenReplyContextForTurn(ds, msg.turnId))](`[${t}] Ignored unbound input commit turn=${msg.turnId.slice(0, 16)}`);
         }
         if (!managedAuxUiSuppressed(msg.turnId)) {
@@ -38497,6 +38656,16 @@ function setupWorkerHandlers(
           clearQoderLiveMetadata(ds);
         }
         if (retiredReasoning) scheduleActiveRuntimePatch(ds);
+        break;
+      }
+      case 'queued_activation_local_rejection': {
+        handleQueuedActivationLocalRejection({
+          ds,
+          msg,
+          tag: t,
+          ownsLifecycleMutation,
+          updateSession: session => sessionStore.updateSession(session),
+        });
         break;
       }
       case 'queued_activation_submitted': {
@@ -41145,6 +41314,7 @@ function setupWorkerHandlers(
             planSinceMs: codexPlanStart(ds, effectiveCliId),
             turnStartedAtMs: currentTurnStartedAtMs(ds),
             turnReceivedAtMs: ds.currentTurnId ? ds.turnReceivedAtMs?.get(ds.currentTurnId) : undefined,
+            turnNativeInputObserved: currentTurnNativeInputObserved(ds),
           }) ?? null;
           const digest = taskProgressDigest(nextProg);
           if ((ds as any).lastTaskProgressDigest !== digest) {
@@ -46218,6 +46388,15 @@ function setupWorkerHandlers(
          * to this receipt; a failure releases that claim too, so a replayed
          * terminal routes — and falls back here — again. */
         const postSilentTextReceipt = (fromStaleRoute = false): void => {
+          // Opt-out for the 「已处理完毕」 auto receipt on explicitly-@-mentioned
+          // turns that end with BOTMUX_NOTHING_TO_SEND. Fleets with heavy
+          // bot-to-bot traffic read those receipts as pure noise. The
+          // required-reply-missing warning is an error signal and stays
+          // unaffected by this flag. Re-read live at the write boundary too:
+          // the switch may flip after routing started (see receiptNoLongerNeeded).
+          const silentReceiptOptedOut = () => !requiresReply
+            && getBot(ds.larkAppId).config.silentTurnReceipt === false;
+          if (silentReceiptOptedOut()) return;
           // Use this turn's requester, never the newest sender. The receipt
           // route falls back here only after it has already detected staleness.
           // A direct text send may also become stale during transport setup.
@@ -46229,7 +46408,8 @@ function setupWorkerHandlers(
           // delivered at the same position also satisfies the receipt.
           const internalBotCrossChatReceipt = () => terminalReplyContext?.requesterIsBot === true
             && !!terminalReplyContext?.crossChatOrigin;
-          const receiptNoLongerNeeded = () => supersededBotReceipt()
+          const receiptNoLongerNeeded = () => silentReceiptOptedOut()
+            || supersededBotReceipt()
             || internalBotCrossChatReceipt()
             || ownFinalAlreadyDelivered()
             || (terminalReplyContext?.requesterIsBot === true
@@ -47962,11 +48142,12 @@ function setupWorkerHandlers(
       }
       if ((msg.type === 'managed_turn_origin' || msg.type === 'managed_turn_origin_revoked' || msg.type === 'session_identity_decision'
         || msg.type === 'terminal_turn_started' || msg.type === 'restart_result' || msg.type === 'queued_activation_submitted'
+        || msg.type === 'queued_activation_local_rejection'
         || msg.type === 'ready' || msg.type === 'turn_input_received' || msg.type === 'turn_input_committed' || msg.type === 'session_ready_ack'
         || msg.type === 'antigravity_eligibility_recovery' || msg.type === 'antigravity_eligibility_recovery_cancel') && ds.worker === worker) {
         const detail = msg.type === 'restart_result'
           ? `attempt=${msg.attemptId.slice(0, 8)} status=${msg.status}`
-          : msg.type === 'queued_activation_submitted'
+          : (msg.type === 'queued_activation_submitted' || msg.type === 'queued_activation_local_rejection')
             ? `token=${msg.activationToken.slice(0, 8)}`
             : msg.type === 'session_ready_ack'
               ? `request=${msg.requestId.slice(0, 8)}`
@@ -50077,16 +50258,24 @@ async function swapAckReactionBatch(
   const silent = silentTurnReactions(ds);
   const doneEmoji = doneReactionEmojiFor(ds);
   for (const ack of list) {
+    const nativeP2p = privateBotP2pReactionPolicy(ds, ack.turnId ?? ack.messageId);
     if (!ack.pendingReactionId && terminal && !terminal.owns()) continue;
     const reactionId = ack.pendingReactionId ? await ack.pendingReactionId : ack.reactionId;
     if (ack.pendingReactionId && reactionId === undefined) continue;
     if (reactionId) {
       try {
-        await removeReaction(ds.larkAppId, ack.messageId, reactionId);
+        if (nativeP2p) {
+          await deletePrivateBotP2pReaction(ds, ack.messageId, ack.turnId ?? ack.messageId, reactionId);
+        } else {
+          await removeReaction(ds.larkAppId, ack.messageId, reactionId);
+        }
       } catch (err: any) {
         logger.debug(`[reaction] failed to remove received reaction ${reactionId}: ${err?.message ?? err}`);
       }
     }
+    // Native P2P removes only the processing marker. It never falls back to a
+    // Bot identity DONE reaction; receipt failures remain presentation-only.
+    if (nativeP2p) continue;
     if (silent || ack.owns?.() === false || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
     try {
       await addReaction(ds.larkAppId, ack.messageId, doneEmoji);
@@ -51195,6 +51384,8 @@ function deliverFinalOutput(
         : msg.userText;
       // Ordinary MiniMax IM finals may be up to 8 MB. Avoid parsing a whole
       // Markdown document into a card that can never fit the provider budget.
+      const nativePrivateBotFinal = ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]
+        ?.substituteOwnerPolicy?.transport === 'private-bot';
       // Platform owner replies send one complete body, never a Bot card or a
       // plugin attachment. Only the platform sender knows its exact wire size.
       const ownerTurn = ds.session.replyTargets?.[replyTurnId];
@@ -51202,7 +51393,7 @@ function deliverFinalOutput(
         && !msg.turnFailed && ownerTurn?.substituteOwnerDelivery === true
         && ownerTurn.substituteOwnerPolicy?.personal && ownerTurn.substituteOwnerPolicy.transport === 'platform';
       const staticOwnerReply = personalPlatform && !!personalFinalFormat(ownerTurn.substituteOwnerPolicy);
-      const canSendReplyFile = !personalPlatform && !managedReceiver && !imOrigin
+      const canSendReplyFile = !personalPlatform && !nativePrivateBotFinal && !managedReceiver && !imOrigin
         && (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli')
         && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
@@ -51748,7 +51939,7 @@ function deliverFinalOutput(
         && ds.session.replyTargets?.[msg.replyTurnId ?? msg.turnId]?.substituteOwnerQuote === true
         ? { mode: 'quote' as const, rootMessageId: msg.replyTurnId ?? msg.turnId }
         : durableReplyTarget);
-      if (substituteOwnerTurn && !sendReplyFile && !personalPlatform) {
+      if (substituteOwnerTurn && !sendReplyFile && ownerPolicy?.transport !== 'private-bot' && !personalPlatform) {
         // The card's 30KB file fallback exists only for some CLIs. The owner
         // bridge has a separate 128KiB text envelope, so size that exact payload
         // (including signature and quote/thread target) for every CLI.
@@ -51813,7 +52004,8 @@ function deliverFinalOutput(
       const substituteOwnerDelivery = substituteOwnerTurn
         ? outputControl?.record.sink.kind === 'im' && !(ownerPolicy?.transport === 'platform' && ownerPolicy.personalBridge?.source?.replyTarget)
           ? await outputControl.effect('substitute-owner-final', hooks => sendOwner(hooks),
-            ownerPolicy?.personal === true && (ownerPolicy.transport ?? 'plugin') === 'platform'
+            ownerPolicy?.personal === true && ((ownerPolicy.transport ?? 'plugin') === 'platform'
+              || ownerPolicy.transport === 'private-bot')
               ? { idempotentProvider: 'lark-send-as-user' }
               : undefined)
           : await sendOwner()

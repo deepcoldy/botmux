@@ -1,4 +1,5 @@
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
+import { normalizeReplyFooterCost } from './reply-turn-cost.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -19,6 +20,9 @@ import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normali
  *                                  the trigger message in card-off sessions, and
  *                                  suppress Codex App steer acknowledgement
  *                                  messages in any card mode
+ *   • silentTurnReceipt         — drop the explicit-@ 「已处理完毕」 text receipt
+ *                                  when a turn ends with nothing_to_send; the
+ *                                  required-reply-missing warning still sends
  *   • suppressResumeSuccessNotice — omit the ordinary "session resumed" text
  *                                  receipt from the resume button, /resume,
  *                                  /adopt <id> and Dashboard resume; card
@@ -108,6 +112,10 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   streamingCardAutoTitle: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
+  /** Explicit-@ turns ending with BOTMUX_NOTHING_TO_SEND still post the
+   * 「已处理完毕」 text receipt. Default true; only an explicit false persists.
+   *  The required-reply-missing warning is unaffected. */
+  silentTurnReceipt: boolean;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
   /** Suppress the ordinary Feishu "session resumed" success receipt.
@@ -248,6 +256,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       streamingCardAutoTitle: c.streamingCardAutoTitle === true,
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
+      silentTurnReceipt: c.silentTurnReceipt !== false,
       receivedReactionEmoji: readReactionEmoji(c.receivedReactionEmoji),
       doneReactionEmoji: readReactionEmoji(c.doneReactionEmoji),
       suppressResumeSuccessNotice: c.suppressResumeSuccessNotice === true,
@@ -321,6 +330,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       streamingCardAutoTitle: false,
       pinStreamingCard: false,
       silentTurnReactions: false,
+      silentTurnReceipt: true,
       receivedReactionEmoji: null,
       doneReactionEmoji: null,
       suppressResumeSuccessNotice: false,
@@ -484,6 +494,17 @@ async function updateBotCardPrefsInternal(
     if (normalized) entry.replyFooterTemplate = normalized;
     else delete entry.replyFooterTemplate;
   };
+  // 本轮费用摘要默认关闭；与默认值完全一致的配置删键，保持 bots.json 稀疏。
+  const applyReplyCost = (entry: any, val: ReplyFooterPreferences['replyFooterCost'] | undefined) => {
+    if (val === undefined) return;
+    const normalized = normalizeReplyFooterCost(val);
+    if (!normalized || (!normalized.enabled && normalized.mode === 'compact'
+      && normalized.currency === 'usd' && !normalized.showSessionTotal)) {
+      delete entry.replyFooterCost;
+    } else {
+      entry.replyFooterCost = normalized;
+    }
+  };
   const applyHiddenButtons = (entry: any, val: StreamingCardButtonId[] | undefined) => {
     if (val === undefined) return;
     const normalized = normalizeHiddenStreamingCardButtons(val);
@@ -495,6 +516,8 @@ async function updateBotCardPrefsInternal(
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   let committedTopicStartConfirm: boolean | undefined;
+  let committedReplyCost: ReplyFooterPreferences['replyFooterCost'];
+  let committedSilentTurnReceipt: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     Object.assign(entry, diagrams);
     if (diagrams.replyCardMermaid === false) delete entry.replyCardMermaid;
@@ -507,6 +530,8 @@ async function updateBotCardPrefsInternal(
       (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
     }
     applyFooterTemplate(entry, patch.replyFooterTemplate);
+    applyReplyCost(entry, patch.replyFooterCost);
+    committedReplyCost = normalizeReplyFooter(entry).replyFooterCost;
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
@@ -523,6 +548,10 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'streamingCardAutoTitle', patch.streamingCardAutoTitle);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
+    applyDefaultTrue(entry, 'silentTurnReceipt', patch.silentTurnReceipt);
+    // Capture the actual committed value for ordered memory publication in
+    // onCommitted; a delayed older continuation must not resurrect false.
+    committedSilentTurnReceipt = entry.silentTurnReceipt === false ? false : undefined;
     for (const key of REACTION_EMOJI_KEYS) {
       if (patch[key] === undefined) continue;
       if (patch[key] === null) delete entry[key];
@@ -643,6 +672,7 @@ async function updateBotCardPrefsInternal(
         streamingCardAutoTitle: entry.streamingCardAutoTitle === true,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
+        silentTurnReceipt: entry.silentTurnReceipt !== false,
         receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
         doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
         suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true,
@@ -718,6 +748,8 @@ async function updateBotCardPrefsInternal(
     currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
     currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
     currentBot.config.topicStartConfirm = committedTopicStartConfirm;
+    currentBot.config.replyFooterCost = committedReplyCost;
+    currentBot.config.silentTurnReceipt = committedSilentTurnReceipt;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;
@@ -777,6 +809,9 @@ async function updateBotCardPrefsInternal(
   if (patch.silentTurnReactions !== undefined) {
     bot.config.silentTurnReactions = patch.silentTurnReactions || undefined;
   }
+  // silentTurnReceipt is published in onCommitted in lock/commit order; writing
+  // it here after unlock could let a delayed older card-prefs request overwrite
+  // a newer /botconfig (or card-prefs) commit (cross-entry overlap regression).
   if (patch.suppressResumeSuccessNotice !== undefined) {
     bot.config.suppressResumeSuccessNotice = patch.suppressResumeSuccessNotice || undefined;
   }
@@ -949,6 +984,7 @@ async function updateBotCardPrefsInternal(
     `streamingCardAutoTitle=${r.result.streamingCardAutoTitle} ` +
     `pinStreamingCard=${r.result.pinStreamingCard} ` +
     `silentTurnReactions=${r.result.silentTurnReactions} ` +
+    `silentTurnReceipt=${r.result.silentTurnReceipt} ` +
     `codexAppCleanInput=${r.result.codexAppCleanInput} ` +
     `codexBrowser=${r.result.codexBrowser} ` +
     `writableTerminalLinkInCard=${r.result.writableTerminalLinkInCard} goalStatusCard=${r.result.goalStatusCard} followUpReply=${r.result.followUpReply} foldBackgroundUpdates=${r.result.foldBackgroundUpdates} privateCard=${r.result.privateCard} ` +

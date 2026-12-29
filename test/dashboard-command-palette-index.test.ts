@@ -78,6 +78,7 @@ const BOT_CONFIG_SOURCE_FILES = [
   'provider-recovery-editor.tsx', 'execution-concurrency-editor.tsx',
   'traex-auto-model-editor.tsx', 'quiet-preset-section.tsx',
   'group-chat-policy-bot-section.tsx',
+  'reply-cost-settings.tsx',
   'wecom-bot-defaults-card.tsx', 'bot-profile-ui.tsx',
 ];
 
@@ -346,6 +347,7 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['botDefaults.mermaidTotal', 'Mermaid 超时输入下方的范围说明，不是独立配置项；输入行标签 botDefaults.mermaidSeconds 已登记'],
   ['botDefaults.mermaidZero', 'Mermaid 缓存输入下方的取值说明，不是独立配置项；输入行标签 botDefaults.mermaidHours 已登记'],
   ['botDefaults.mermaidFullWidth', 'Mermaid 图片宽度下方的全宽说明，输入行标签 botDefaults.mermaidWidth 已登记'],
+  ['botDefaults.turnModel', '本轮费用自定义价格编辑器（仅本机 owner、折叠详情内）的模型名输入标签；搜索入口是已登记的 botDefaults.replyFooterCost，价格字段名由动态拼接生成不进扫描'],
 ]);
 
 const BOT_CONFIG_KEY_NAMESPACES = ['botDefaults.', 'sessionEnv.', 'quietPreset.', 'promptCache.', 'providerRecovery.', 'executionConcurrency.', 'roles.', 'blocked.'];

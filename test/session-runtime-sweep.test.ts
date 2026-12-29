@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -115,6 +115,403 @@ describe('session runtime sweep (#1748)', () => {
     await first;
     await sweep();
     expect(sweepScratch).toHaveBeenCalledTimes(2);
+  });
+
+  it('coordinates across independent daemon sweepers sharing dataDir so only one sweeps at a time', async () => {
+    const data = dataDir();
+    let release!: () => void;
+    const firstScratch = vi.fn(() => new Promise<string[]>(resolve => { release = () => resolve([]); }));
+    const secondScratch = vi.fn(async () => [] as string[]);
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const sweeperA = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      sweepScratch: firstScratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log,
+    });
+    const sweeperB = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      sweepScratch: secondScratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log,
+    });
+
+    const first = sweeperA();
+    await vi.waitFor(() => expect(firstScratch).toHaveBeenCalledTimes(1));
+    await sweeperB();
+    expect(secondScratch).not.toHaveBeenCalled();
+
+    release();
+    await first;
+    // With default minIntervalMs = 0, once the lock is released another sweeper may run.
+    await sweeperB();
+    expect(secondScratch).toHaveBeenCalledTimes(1);
+  });
+
+  it('enforces cross-daemon minIntervalMs cooldown, invalidates on config change, and survives clock rollback', async () => {
+    const data = dataDir();
+    let clock = 1_000_000;
+    let days: number | undefined = 0;
+    let tmpRoot: string | undefined;
+    const scratchA = vi.fn(async () => [] as string[]);
+    const scratchB = vi.fn(async () => [] as string[]);
+    const make = (sweepScratch: typeof scratchA) => createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => days,
+      readSessionTmpRoot: () => tmpRoot,
+      minIntervalMs: 25 * 60_000,
+      now: () => clock,
+      sweepScratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+    const sweeperA = make(scratchA);
+    const sweeperB = make(scratchB);
+
+    await sweeperA();
+    expect(scratchA).toHaveBeenCalledTimes(1);
+
+    // Within cooldown with identical config: second daemon skips immediately.
+    clock += 10 * 60_000;
+    await sweeperB();
+    expect(scratchB).toHaveBeenCalledTimes(0);
+
+    // Operator flips sessionTmpIdleMaxDays: runs immediately without waiting out cooldown.
+    days = 7;
+    await sweeperB();
+    expect(scratchB).toHaveBeenCalledTimes(1);
+
+    // Same new config within cooldown: skips again.
+    clock += 5 * 60_000;
+    await sweeperA();
+    expect(scratchA).toHaveBeenCalledTimes(1);
+
+    // Operator switches sessionTmpRoot: invalidates cooldown immediately.
+    tmpRoot = '/data00/session-tmp';
+    await sweeperA();
+    expect(scratchA).toHaveBeenCalledTimes(2);
+
+    // After minIntervalMs elapses: runs normally.
+    clock += 25 * 60_000;
+    await sweeperB();
+    expect(scratchB).toHaveBeenCalledTimes(2);
+
+    // Clock rollback (now < completedAt): must not suppress future sweeps.
+    clock -= 60_000;
+    await sweeperA();
+    expect(scratchA).toHaveBeenCalledTimes(3);
+  });
+
+  it('reclaims a crashed dead-PID or stale lock, and never lets a displaced holder delete a successor lock', async () => {
+    const data = dataDir();
+    let clock = 10_000_000;
+    const lockDir = join(data, '.runtime-sweep.lock');
+    mkdirSync(lockDir, { mode: 0o700 });
+    writeFileSync(join(lockDir, 'owner'), '999999:dead-token', { mode: 0o600 });
+
+    const scratch = vi.fn(async () => [] as string[]);
+    const sweeper = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      isPidAlive: pid => pid !== 999999,
+      now: () => clock,
+      sweepScratch: scratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+
+    await sweeper();
+    expect(scratch).toHaveBeenCalledTimes(1);
+    expect(existsSync(lockDir)).toBe(false);
+
+    // Stale lock whose holder PID is still reported alive (e.g. hung > lockStaleMs) is also reclaimed.
+    mkdirSync(lockDir, { mode: 0o700 });
+    writeFileSync(join(lockDir, 'owner'), '12345:hung-token', { mode: 0o600 });
+    const veryOld = new Date(clock - 20 * 60_000);
+    utimesSync(lockDir, veryOld, veryOld);
+    await sweeper();
+    expect(scratch).toHaveBeenCalledTimes(2);
+
+    // Displaced holder must stop before subsequent phases, not delete successor lock, and not write cooldown.
+    let releaseFirst!: () => void;
+    const displacedScratch = vi.fn(() => new Promise<string[]>(resolve => { releaseFirst = () => resolve([]); }));
+    const displacedGateway = vi.fn(async () => [] as string[]);
+    const displacedRiff = vi.fn(async () => [] as string[]);
+    const displaced = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      minIntervalMs: 25 * 60_000,
+      now: () => clock,
+      sweepScratch: displacedScratch,
+      sweepGateway: displacedGateway,
+      sweepRiffReceipts: displacedRiff,
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+    const run = displaced();
+    await vi.waitFor(() => expect(displacedScratch).toHaveBeenCalledTimes(1));
+    // Simulate a successor reclaiming the lock while the first holder is stalled.
+    rmSync(lockDir, { recursive: true, force: true });
+    mkdirSync(lockDir, { mode: 0o700 });
+    writeFileSync(join(lockDir, 'owner'), '77777:successor-token', { mode: 0o600 });
+    releaseFirst();
+    await run;
+
+    expect(displacedGateway).not.toHaveBeenCalled();
+    expect(displacedRiff).not.toHaveBeenCalled();
+    expect(existsSync(lockDir)).toBe(true);
+    expect(existsSync(join(data, '.runtime-sweep.last'))).toBe(false);
+    rmSync(lockDir, { recursive: true, force: true });
+  });
+
+  it('recovers when .runtime-sweep.last contains JSON null or a planted symlink', async () => {
+    const data = dataDir();
+    const lastFile = join(data, '.runtime-sweep.last');
+    writeFileSync(lastFile, 'null\n');
+    const scratch = vi.fn(async () => [] as string[]);
+    const log = { info: vi.fn(), warn: vi.fn() };
+    const sweeper = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      minIntervalMs: 25 * 60_000,
+      sweepScratch: scratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log,
+    });
+
+    await sweeper();
+    expect(scratch).toHaveBeenCalledTimes(1);
+    expect(log.warn).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(lastFile, 'utf8'))).toMatchObject({ completedAt: expect.any(Number) });
+
+    // A symlink at .runtime-sweep.last pointing to valid cooldown JSON must not suppress sweeps
+    // and must be replaced atomically without modifying its target.
+    const victim = join(data, 'victim.json');
+    const victimPayload = JSON.stringify({ completedAt: Date.now(), configKey: JSON.stringify({ idleMaxDays: 0, root: '' }) });
+    writeFileSync(victim, victimPayload);
+    rmSync(lastFile, { force: true });
+    symlinkSync(victim, lastFile);
+
+    await sweeper();
+    expect(scratch).toHaveBeenCalledTimes(2);
+    expect(readFileSync(victim, 'utf8')).toBe(victimPayload);
+  });
+
+  it('scales lock heartbeat to lockStaleMs so a healthy slow sweep keeps its lock', async () => {
+    const data = dataDir();
+    let releaseA!: () => void;
+    const scratchA = vi.fn(() => new Promise<string[]>(resolve => { releaseA = () => resolve([]); }));
+    const scratchB = vi.fn(async () => [] as string[]);
+    const make = (sweepScratch: typeof scratchA) => createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      lockStaleMs: 120,
+      sweepScratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+    const sweeperA = make(scratchA);
+    const sweeperB = make(scratchB);
+
+    const runA = sweeperA();
+    await vi.waitFor(() => expect(scratchA).toHaveBeenCalledTimes(1));
+    await new Promise(resolve => setTimeout(resolve, 220));
+    await sweeperB();
+    expect(scratchB).not.toHaveBeenCalled();
+    releaseA();
+    await runA;
+  });
+
+  it('uses a shorter retry backoff when a sub-sweep throws and reclaims future-mtime stale locks', async () => {
+    const data = dataDir();
+    let clock = 50_000_000;
+    const lockDir = join(data, '.runtime-sweep.lock');
+    mkdirSync(lockDir, { mode: 0o700 });
+    writeFileSync(join(lockDir, 'owner'), '12345:future-lock', { mode: 0o600 });
+    const farFuture = new Date(clock + 40 * 60_000);
+    utimesSync(lockDir, farFuture, farFuture);
+
+    const scratch = vi.fn()
+      .mockRejectedValueOnce(new Error('transient io error'))
+      .mockResolvedValueOnce([]);
+    const sweeper = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      minIntervalMs: 25 * 60_000,
+      now: () => clock,
+      isPidAlive: () => true,
+      sweepScratch: scratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+
+    // Future-mtime lock (+40m > 10m staleMs) is reclaimed immediately.
+    await sweeper();
+    expect(scratch).toHaveBeenCalledTimes(1);
+
+    // Within 5m error backoff: skipped.
+    clock += 2 * 60_000;
+    await sweeper();
+    expect(scratch).toHaveBeenCalledTimes(1);
+
+    // After 5m error backoff (still well before 25m normal cooldown): retries and succeeds.
+    clock += 4 * 60_000;
+    await sweeper();
+    expect(scratch).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not delete a normal successor sweep lock acquired between stale recheck and teardown', async () => {
+    const data = dataDir();
+    let clock = 80_000_000;
+    const lockDir = join(data, '.runtime-sweep.lock');
+
+    let active = 0;
+    let maxActive = 0;
+    let releaseOld!: () => void;
+    let oldEntered!: () => void;
+    const oldStarted = new Promise<void>(resolve => { oldEntered = resolve; });
+
+    const makeSweeper = (
+      onScratch: () => Promise<string[]>,
+      onBeforeStaleTeardown?: () => void,
+    ) => createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      now: () => clock,
+      onBeforeStaleTeardown,
+      sweepScratch: vi.fn(onScratch),
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+
+    // Old holder H acquires the real sweep lock.
+    const oldSweeper = makeSweeper(async () => {
+      oldEntered();
+      await new Promise<void>(resolve => { releaseOld = resolve; });
+      return [];
+    });
+    const oldRun = oldSweeper();
+    await oldStarted;
+
+    // Advance clock past stale window so reclaimer R sees H's lock as stale.
+    clock += 15 * 60_000;
+
+    let releaseSuccessor!: () => void;
+    let successorEnteredResolve!: () => void;
+    const successorEntered = new Promise<void>(resolve => { successorEnteredResolve = resolve; });
+    let successorRun: Promise<void> | undefined;
+    let hookRan = false;
+    const successorSweeper = makeSweeper(async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      successorEnteredResolve();
+      await new Promise<void>(resolve => { releaseSuccessor = resolve; });
+      active--;
+      return [];
+    });
+    const reclaimerScratch = vi.fn(async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      active--;
+      return [] as string[];
+    });
+    const reclaimerSweeper = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      now: () => clock,
+      onBeforeStaleTeardown: () => {
+        hookRan = true;
+        // Between R's stale recheck and teardown, H releases and normal
+        // successor S acquires the lock synchronously on the uncontended path.
+        rmSync(lockDir, { recursive: true, force: true });
+        successorRun = successorSweeper();
+      },
+      sweepScratch: reclaimerScratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+
+    // R executes: its teardown must fail cleanly without touching S's live lock.
+    await reclaimerSweeper();
+    await successorEntered;
+    expect(hookRan).toBe(true);
+    expect(reclaimerScratch).not.toHaveBeenCalled();
+    expect(existsSync(lockDir)).toBe(true);
+
+    // Third daemon T tries to sweep while S is still active: must see S's intact lock and skip.
+    const thirdScratch = vi.fn(async () => [] as string[]);
+    const thirdSweeper = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      now: () => clock,
+      sweepScratch: thirdScratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+    await thirdSweeper();
+    expect(thirdScratch).not.toHaveBeenCalled();
+    expect(maxActive).toBe(1);
+
+    releaseSuccessor();
+    releaseOld();
+    await Promise.all([oldRun, successorRun]);
+    expect(maxActive).toBe(1);
+    expect(existsSync(lockDir)).toBe(false);
+  });
+
+  it('does not record cooldown when a round is skipped because stores are unreadable', async () => {
+    const data = dataDir();
+    mkdirSync(join(data, 'session-stores', 'appA'), { recursive: true });
+    writeFileSync(join(data, 'session-stores', 'appA', 'sessions.db'), 'not a db');
+    const scratch = vi.fn(async () => [] as string[]);
+    const sweeper = createSessionRuntimeSweeper({
+      dataDir: data,
+      ownActiveSessionIds: () => [],
+      liveReferences: async () => new Set(),
+      readSessionTmpIdleMaxDays: () => undefined,
+      minIntervalMs: 25 * 60_000,
+      sweepScratch: scratch,
+      sweepGateway: vi.fn(async () => []),
+      sweepRiffReceipts: vi.fn(async () => []),
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+
+    await sweeper();
+    expect(scratch).not.toHaveBeenCalled();
+    expect(existsSync(join(data, '.runtime-sweep.last'))).toBe(false);
   });
 
   describe('rewind backups in the data dir (#3572)', () => {
