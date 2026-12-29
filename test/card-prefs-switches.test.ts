@@ -779,3 +779,52 @@ describe('suppressResumeSuccessNotice quiet resume receipt switch', () => {
     expect(f.read()[0]).not.toHaveProperty('suppressResumeSuccessNotice');
   });
 });
+
+describe('silentTurnReceipt explicit-@ silent turn receipt switch', () => {
+  const fixture = () => createBotsFixture('silent-turn-receipt-prefs-', [
+    { larkAppId: 'cli_receipt_one', larkAppSecret: 'test', cliId: 'claude-code' },
+    { larkAppId: 'cli_receipt_two', larkAppSecret: 'test', cliId: 'claude-code', silentTurnReceipt: false },
+  ]);
+
+  it('defaults on, reads explicit false, and round-trips through card-prefs and payload', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_receipt_one').silentTurnReceipt).toBe(true);
+    expect(getBotCardPrefs('cli_receipt_two').silentTurnReceipt).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_receipt_one' } as any, f.read()[0]).silentTurnReceipt).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_receipt_two' } as any, f.read()[1]).silentTurnReceipt).toBe(false);
+    expect(sparseOverridesFromRawBotConfig(f.read()[1]).silentTurnReceipt).toBe(false);
+
+    // Turning the receipt off persists the explicit false (default-on field).
+    const off = await updateBotCardPrefs('cli_receipt_one', { silentTurnReceipt: false });
+    expect(off.ok).toBe(true);
+    if (off.ok) expect(off.prefs.silentTurnReceipt).toBe(false);
+    expect(f.read()[0].silentTurnReceipt).toBe(false);
+    expect(getBot('cli_receipt_one').config.silentTurnReceipt).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'cli_receipt_one' } as any, f.read()[0]).silentTurnReceipt).toBe(false);
+
+    // Re-enabling (the default side) removes the key.
+    const on = await updateBotCardPrefs('cli_receipt_one', { silentTurnReceipt: true });
+    expect(on.ok).toBe(true);
+    if (on.ok) expect(on.prefs.silentTurnReceipt).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+    expect(getBot('cli_receipt_one').config.silentTurnReceipt).toBeUndefined();
+    expect(getBotCardPrefs('cli_receipt_one').silentTurnReceipt).toBe(true);
+  });
+
+  it('agrees with the /botconfig field spec on and off', async () => {
+    const f = fixture();
+    const field = findConfigField('silentTurnReceipt')!;
+    expect(field).toBeTruthy();
+    expect(field.kind).toBe('boolean');
+    expect(field.effect).toBe('immediate');
+    expect(field.defaultOn).toBe(true);
+
+    expect((await applyConfigField('cli_receipt_one', field, false)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_receipt_one').silentTurnReceipt).toBe(false);
+    expect(f.read()[0].silentTurnReceipt).toBe(false);
+
+    expect((await applyConfigField('cli_receipt_one', field, true)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_receipt_one').silentTurnReceipt).toBe(true);
+    expect(f.read()[0]).not.toHaveProperty('silentTurnReceipt');
+  });
+});

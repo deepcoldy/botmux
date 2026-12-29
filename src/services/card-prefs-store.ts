@@ -19,6 +19,9 @@ import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normali
  *                                  the trigger message in card-off sessions, and
  *                                  suppress Codex App steer acknowledgement
  *                                  messages in any card mode
+ *   • silentTurnReceipt         — drop the explicit-@ 「已处理完毕」 text receipt
+ *                                  when a turn ends with nothing_to_send; the
+ *                                  required-reply-missing warning still sends
  *   • suppressResumeSuccessNotice — omit the ordinary "session resumed" text
  *                                  receipt from the resume button, /resume,
  *                                  /adopt <id> and Dashboard resume; card
@@ -108,6 +111,10 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   streamingCardAutoTitle: boolean;
   pinStreamingCard: boolean;
   silentTurnReactions: boolean;
+  /** Explicit-@ turns ending with BOTMUX_NOTHING_TO_SEND still post the
+   * 「已处理完毕」 text receipt. Default true; only an explicit false persists.
+   *  The required-reply-missing warning is unaffected. */
+  silentTurnReceipt: boolean;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
   /** Suppress the ordinary Feishu "session resumed" success receipt.
@@ -248,6 +255,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       streamingCardAutoTitle: c.streamingCardAutoTitle === true,
       pinStreamingCard: c.pinStreamingCard === true,
       silentTurnReactions: c.silentTurnReactions === true,
+      silentTurnReceipt: c.silentTurnReceipt !== false,
       receivedReactionEmoji: readReactionEmoji(c.receivedReactionEmoji),
       doneReactionEmoji: readReactionEmoji(c.doneReactionEmoji),
       suppressResumeSuccessNotice: c.suppressResumeSuccessNotice === true,
@@ -321,6 +329,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       streamingCardAutoTitle: false,
       pinStreamingCard: false,
       silentTurnReactions: false,
+      silentTurnReceipt: true,
       receivedReactionEmoji: null,
       doneReactionEmoji: null,
       suppressResumeSuccessNotice: false,
@@ -523,6 +532,7 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'streamingCardAutoTitle', patch.streamingCardAutoTitle);
     apply(entry, 'pinStreamingCard', patch.pinStreamingCard);
     apply(entry, 'silentTurnReactions', patch.silentTurnReactions);
+    applyDefaultTrue(entry, 'silentTurnReceipt', patch.silentTurnReceipt);
     for (const key of REACTION_EMOJI_KEYS) {
       if (patch[key] === undefined) continue;
       if (patch[key] === null) delete entry[key];
@@ -643,6 +653,7 @@ async function updateBotCardPrefsInternal(
         streamingCardAutoTitle: entry.streamingCardAutoTitle === true,
         pinStreamingCard: entry.pinStreamingCard === true,
         silentTurnReactions: entry.silentTurnReactions === true,
+        silentTurnReceipt: entry.silentTurnReceipt !== false,
         receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
         doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
         suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true,
@@ -776,6 +787,11 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.silentTurnReactions !== undefined) {
     bot.config.silentTurnReactions = patch.silentTurnReactions || undefined;
+  }
+  if (patch.silentTurnReceipt !== undefined) {
+    // Default ON: only an explicit false is persisted in bots.json; true
+    // (or a re-save of the default) clears the override.
+    bot.config.silentTurnReceipt = patch.silentTurnReceipt === false ? false : undefined;
   }
   if (patch.suppressResumeSuccessNotice !== undefined) {
     bot.config.suppressResumeSuccessNotice = patch.suppressResumeSuccessNotice || undefined;
@@ -949,6 +965,7 @@ async function updateBotCardPrefsInternal(
     `streamingCardAutoTitle=${r.result.streamingCardAutoTitle} ` +
     `pinStreamingCard=${r.result.pinStreamingCard} ` +
     `silentTurnReactions=${r.result.silentTurnReactions} ` +
+    `silentTurnReceipt=${r.result.silentTurnReceipt} ` +
     `codexAppCleanInput=${r.result.codexAppCleanInput} ` +
     `codexBrowser=${r.result.codexBrowser} ` +
     `writableTerminalLinkInCard=${r.result.writableTerminalLinkInCard} goalStatusCard=${r.result.goalStatusCard} followUpReply=${r.result.followUpReply} foldBackgroundUpdates=${r.result.foldBackgroundUpdates} privateCard=${r.result.privateCard} ` +
