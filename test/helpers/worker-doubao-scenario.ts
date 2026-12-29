@@ -64,7 +64,7 @@ afterEach(async () => {
 
 export const pause = (ms: number) => new Promise(done => setTimeout(done, ms));
 
-export function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: number; fresh?: boolean; exportOnly?: boolean; backend?: 'tmux' | 'pty'; handoff?: boolean; localSync?: boolean } = {}) {
+export function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: number; fresh?: boolean; exportOnly?: boolean; backend?: 'tmux' | 'pty'; handoff?: boolean; localSync?: boolean; exportDeadlineMs?: number } = {}) {
   root = mkdtempSync(join(tmpdir(), 'doubao-late-start-'));
   const dataDir = join(root, 'data');
   mkdirSync(dataDir);
@@ -97,6 +97,9 @@ export function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: num
     ...tmuxEnv, HOME: root, USERPROFILE: root, XDG_DATA_HOME: join(root, '.local', 'share'),
     SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, BOTMUX_NO_CLAIM: '1',
     LARK_APP_ID: 'app_doubao', LARK_APP_SECRET: 'test-only',
+    // Held input is released by this re-check; the scenarios wait for it, not for its length.
+    BOTMUX_TEST_SUBMIT_DEFERRED_RECHECK_MS: '3000',
+    ...(opts.exportDeadlineMs ? { BOTMUX_TEST_DOUBAO_EXPORT_DEADLINE_MS: String(opts.exportDeadlineMs) } : {}),
   };
   const init = {
     type: 'init', sessionId, daemonBootId: 'doubao-late-start-boot', chatId: 'oc_test', chatType: 'group',

@@ -43,11 +43,16 @@ export async function runUserPromptHook(): Promise<void> {
 
   let prompt: string | undefined;
   let rolloutPath: string | undefined;
+  let codexSubmissionId: string | undefined;
   let nativeWakeTaskIds: string[] | undefined;
   try {
     const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0]
-      & { hook_event_name?: unknown; transcript_path?: unknown } | null;
+      & { hook_event_name?: unknown; transcript_path?: unknown; session_id?: unknown; turn_id?: unknown } | null;
     if (typeof p?.transcript_path === 'string') rolloutPath = p.transcript_path;
+    if (p?.hook_event_name === 'UserPromptSubmit' && rolloutPath
+      && typeof p.session_id === 'string' && typeof p.turn_id === 'string') {
+      codexSubmissionId = `${p.session_id}:${p.turn_id}`;
+    }
     // Codex SessionStart(compact): the compaction just dropped the fixed
     // declarations an earlier hook delivered.
     if (p?.hook_event_name === 'SessionStart') {
@@ -67,6 +72,18 @@ export async function runUserPromptHook(): Promise<void> {
     }
   } catch { /* 非 JSON → no-op */ }
   if (!prompt) process.exit(0);
+
+  // Codex can start two independent hooks for the same prompt: its own
+  // CODEX_HOME hook and a working-directory copy. Both may claim context.
+  // Tell the daemon which copy this is so the first to arrive reports the
+  // submission even if the other never runs.
+  let extraCopy = false;
+  if (rolloutPath && !nativeWakeTaskIds) {
+    try {
+      const { isExtraHookCopy } = await import('./codex-session-rules.js');
+      extraCopy = await isExtraHookCopy(rolloutPath);
+    } catch { /* Unknown provenance: keep reporting the submission. */ }
+  }
 
   // One id for this whole hook invocation: every retry the daemon sees belongs
   // to the same wake, so the daemon answers from the one attempt it already
@@ -140,6 +157,7 @@ export async function runUserPromptHook(): Promise<void> {
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             ...body,
+            ...(codexSubmissionId && !nativeWakeTaskIds ? { codexSubmissionId, codexExtraCopy: extraCopy } : {}),
             ...(nativeWakeTaskIds ? { nativeWakeTaskIds, nativeWakeRequestId, nativeWakeDeadlineAt } : {}),
           }),
         } satisfies RequestInit;
@@ -181,12 +199,12 @@ export async function runUserPromptHook(): Promise<void> {
   if (!nativeWakeTaskIds) {
     let context = claimed;
     try {
-      const { isExtraHookCopy, keptSessionRules, withSessionRules } = await import('./codex-session-rules.js');
+      const { keptSessionRules, withSessionRules } = await import('./codex-session-rules.js');
       context = await withSessionRules({
         sessionId, rolloutPath, prompt, claimed, kept: keptSessionRules(sessionId, resolveBotmuxDataDir()),
         // Codex names its thread to the commands it runs, never to its own hooks.
         nested: !!process.env.CODEX_THREAD_ID,
-        extraCopy: await isExtraHookCopy(rolloutPath),
+        extraCopy,
       });
     } catch { /* fail open with what was claimed */ }
     if (context) return writeAdditionalContext('UserPromptSubmit', context);

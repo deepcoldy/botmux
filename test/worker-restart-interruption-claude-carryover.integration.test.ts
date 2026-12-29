@@ -130,6 +130,10 @@ setInterval(() => {
     env: {
       ...process.env, HOME: root, SESSION_DATA_DIR: dataDir,
       BOTMUX_SESSION_ID: sid, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'test-only',
+      // The CLI dies on purpose here: confirm the missing pane quickly.
+      BOTMUX_TEST_LIFECYCLE_SETBACK_BASE_MS: '100',
+      // Only a CLI that withholds its prompt waits out this soft timeout.
+      ...(opts.delayedPrompt ? { BOTMUX_TEST_FIRST_PROMPT_TIMEOUT_MS: '5000' } : {}),
     },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
@@ -145,6 +149,8 @@ setInterval(() => {
   const readies = () => messages.filter(msg => msg.type === 'prompt_ready').length;
   const pidMarkers = () => (logs.join('').match(/CLI PID marker written/g) ?? []).length;
   const crashCli = () => writeFileSync(crashFlag, '1');
+  /** Soft first-prompt timeouts so far, across every CLI generation. */
+  const softTimeouts = () => logs.join('').split('First prompt timeout — enabling screen updates').length - 1;
   /** Crash the CLI inside this worker, as the daemon's auto-restart answers. */
   const crashAndResume = async (): Promise<void> => {
     await waitUntil(() => readies() > 0, logs);
@@ -160,7 +166,7 @@ setInterval(() => {
     (existsSync(inputLog) ? readFileSync(inputLog, 'utf8').split('--- start\n').slice(1) : [])[n];
   const showPrompt = () => writeFileSync(join(root!, 'show-prompt'), '');
   const hidePrompt = () => rmSync(join(root!, 'show-prompt'), { force: true });
-  return { transcript, messages, logs, notices, readies, pidMarkers, crashAndResume, crashCli, processInput, showPrompt, hidePrompt };
+  return { transcript, messages, logs, notices, readies, pidMarkers, crashAndResume, crashCli, softTimeouts, processInput, showPrompt, hidePrompt };
 }
 describe('worker restart interruption notice (real worker, fake Claude Code)', () => {
   it('keeps a started input for fresh re-delivery when the timeout-settled resume crashes before its prompt', async () => {
@@ -180,13 +186,14 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
 
     // First crash: the consumed turn's input is tracked as started carry-over.
     w.hidePrompt();
+    const softTimeouts = w.softTimeouts();
     let exits = w.messages.filter(message => message.type === 'claude_exit').length;
     w.crashCli();
     await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
 
     // The resumed CLI never shows a prompt; its soft timeout settles the note.
-    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates'), w.logs, 30_000);
+    await waitUntil(() => w.softTimeouts() > softTimeouts, w.logs, 30_000);
     await waitUntil(() => w.notices().length > 0, w.logs, 10_000);
 
     // Second crash before any confirmed prompt → restart count 2 → tier-2 FRESH.
@@ -223,13 +230,14 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
 
     // CLI#0 crashes → restart → CLI#1 resume (restart count 1), delayed prompt.
     w.hidePrompt();
+    const softTimeouts = w.softTimeouts();
     let exits = w.messages.filter(message => message.type === 'claude_exit').length;
     w.crashCli();
     await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
     child!.send({ type: 'restart', reason: 'cli_crash' } satisfies DaemonToWorker);
 
     // CLI#1 hits the soft timeout and settles the interruption notice.
-    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates'), w.logs, 30_000);
+    await waitUntil(() => w.softTimeouts() > softTimeouts, w.logs, 30_000);
     await waitUntil(() => w.notices().length > 0, w.logs, 10_000);
 
     // CLI#1 then confirms its real prompt: the started carry must be retired.
@@ -288,6 +296,7 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
 
     // CLI#0 crashes → CLI#1 resume with the gate armed and no prompt marker.
     w.hidePrompt();
+    const softTimeouts = w.softTimeouts();
     let exits = w.messages.filter(message => message.type === 'claude_exit').length;
     w.crashCli();
     await waitUntil(() => w.messages.filter(message => message.type === 'claude_exit').length > exits, w.logs);
@@ -296,7 +305,7 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
 
     // CLI#1 soft timeout while the gate still holds: the marker is retained and
     // the timeout settlement is skipped.
-    await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates'), w.logs, 30_000);
+    await waitUntil(() => w.softTimeouts() > softTimeouts, w.logs, 30_000);
 
     // SessionStart opens the gate and the real prompt is shown. The gate
     // settle publishes ready via the marker branch; the screen idle edge must
