@@ -29,6 +29,8 @@ import { resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
+import { readGlobalConfigBestEffort } from '../../global-config.js';
+import { normalizeBrand, type Brand } from './lark-hosts.js';
 import type Token from 'markdown-it/lib/token.mjs';
 import StateInline from 'markdown-it/lib/rules_inline/state_inline.mjs';
 import { t, type Locale } from '../../i18n/index.js';
@@ -48,7 +50,7 @@ import type { StatuslineQuota } from '../../services/statusline-snapshot.js';
 export type { CardCostCurrency, CardCostSnapshot };
 import type { CompletionProposalRecord } from '../../core/completion-proposal.js';
 import type { ReplyCardHeader } from './reply-card-style.js';
-import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
+import { buildTableFromTokens } from './table-style.js';
 import {
   DEGRADED_TABLE_MAX_ROWS,
   VEGA_LITE_FENCE_LANGS,
@@ -1525,61 +1527,6 @@ function containsReplyCardFooterId(value: unknown): boolean {
     || containsReplyCardFooterId(record.extra);
 }
 
-/** Build a Feishu native `table` element from a `table_open … table_close` token slice. */
-function buildTableFromTokens(tokens: Token[]): any | null {
-  const headerCells: string[] = [];
-  const bodyRows: string[][] = [];
-  let inHead = false;
-  let inBody = false;
-  let currentRow: string[] | null = null;
-  let inCell = false;
-
-  for (const t of tokens) {
-    switch (t.type) {
-      case 'thead_open': inHead = true; break;
-      case 'thead_close': inHead = false; break;
-      case 'tbody_open': inBody = true; break;
-      case 'tbody_close': inBody = false; break;
-      case 'tr_open': currentRow = []; break;
-      case 'tr_close':
-        if (inBody && currentRow) bodyRows.push(currentRow);
-        currentRow = null;
-        break;
-      case 'th_open':
-      case 'td_open': inCell = true; break;
-      case 'th_close':
-      case 'td_close': inCell = false; break;
-      case 'inline':
-        if (inCell) {
-          if (inHead) headerCells.push(t.content);
-          else if (currentRow) currentRow.push(t.content);
-        }
-        break;
-    }
-  }
-
-  if (headerCells.length === 0) return null;
-
-  const columns = headerCells.map((h, i) => ({
-    name: `c${i}`,
-    display_name: h || ' ',
-    data_type: 'lark_md',
-    width: 'auto',
-  }));
-  const rows = bodyRows.map(r => {
-    const o: Record<string, string> = {};
-    for (let i = 0; i < headerCells.length; i++) o[`c${i}`] = r[i] ?? '';
-    return o;
-  });
-  return {
-    tag: 'table',
-    page_size: Math.min(10, Math.max(1, rows.length || 1)),
-    ...TABLE_AUTO_ROW_STYLE,
-    columns,
-    rows,
-  };
-}
-
 function sliceLines(lines: string[], map: [number, number]): string {
   return lines.slice(map[0], map[1]).join('\n');
 }
@@ -1922,6 +1869,7 @@ export function buildCardBodyElements(
   imageMode = 'fit_horizontal',
   diagnostics?: CardRenderDiagnostic[],
   mermaidWidths?: ReadonlyMap<string, number>,
+  larkBrand?: Brand,
 ): any[] {
   if (!input) return [];
   // JSON is data, including its quotes and URL delimiters. Feishu's Markdown
@@ -1947,7 +1895,13 @@ export function buildCardBodyElements(
   // Protect HTTP(S) URLs with Markdown-special characters (both explicit
   // `[title](url)` destinations and bare URLs) so Feishu does not truncate
   // them or render underscores inside URLs as italics.
-  input = protectCardMarkdownUrls(input);
+  const sidebarDomains = readGlobalConfigBestEffort().dashboard?.sidebarLinkDomains;
+  input = protectCardMarkdownUrls(
+    input,
+    sidebarDomains?.length
+      ? { domains: sidebarDomains, brand: normalizeBrand(larkBrand ?? process.env.BOTMUX_LARK_BRAND) }
+      : undefined,
+  );
   // Pre-pass: a line that is nothing but 2+ images renders as a side-by-side
   // image row (column_set) instead of stacked full-width images. Everything
   // else flows through the markdown element builder unchanged. Fence-aware so
@@ -2538,8 +2492,9 @@ export function buildImageCardElements(
   imageMode?: string,
   diagnostics?: CardRenderDiagnostic[],
   mermaidWidths?: ReadonlyMap<string, number>,
+  larkBrand?: Brand,
 ): any[] {
-  if (imageKeys.length === 0) return md ? buildCardBodyElements(md, cwd, localHomeLinkMode, imageMode, diagnostics, mermaidWidths) : [];
+  if (imageKeys.length === 0) return md ? buildCardBodyElements(md, cwd, localHomeLinkMode, imageMode, diagnostics, mermaidWidths, larkBrand) : [];
 
   const used = new Set<number>();
   const keyAt = (idx: number): string | null =>
@@ -2570,7 +2525,7 @@ export function buildImageCardElements(
   const trailing = imageKeys.map((k, i) => (used.has(i) ? '' : `![](${k})`)).filter(Boolean).join('\n\n');
   if (trailing) resolved = resolved ? `${resolved}\n\n${trailing}` : trailing;
 
-  return buildCardBodyElements(resolved, cwd, localHomeLinkMode, imageMode, diagnostics, mermaidWidths);
+  return buildCardBodyElements(resolved, cwd, localHomeLinkMode, imageMode, diagnostics, mermaidWidths, larkBrand);
 }
 
 /**
@@ -2596,8 +2551,9 @@ export function buildMarkdownCard(
   localHomeLinkMode: LocalHomeLinkMode = 'filesystem',
   usage?: CardUsageSnapshot,
   presentation?: ReplyCardPresentation,
+  larkBrand?: Brand,
 ): string {
-  const elements = md ? buildCardBodyElements(md, workingDir, localHomeLinkMode) : [];
+  const elements = md ? buildCardBodyElements(md, workingDir, localHomeLinkMode, undefined, undefined, undefined, larkBrand) : [];
   const footerElements = buildReplyCardFooterElements({
     brand,
     recipientOpenIds: recipientOpenId ? [recipientOpenId] : [],
@@ -2630,13 +2586,15 @@ export function buildCanonicalFinalReplyCard(opts: {
   waitingDurationMs?: number;
   presentation?: ReplyCardPresentation;
   effortMenu?: ReplyEffortMenu;
+  /** Sending bot platform for sidebar AppLink hosts; distinct from footer `brand`. */
+  larkBrand?: Brand;
   /** Per-bot opt-in reply-card action menu binding. */
   cardActions?: ReplyCardActionBinding;
 }): string {
   const elements = opts.imageKeys?.length
-    ? buildImageCardElements(opts.markdown, opts.imageKeys, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem', undefined, undefined, opts.mermaidWidths)
+    ? buildImageCardElements(opts.markdown, opts.imageKeys, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem', undefined, undefined, opts.mermaidWidths, opts.larkBrand)
     : opts.markdown
-      ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem', undefined, undefined, opts.mermaidWidths)
+      ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem', undefined, undefined, opts.mermaidWidths, opts.larkBrand)
       : [];
   const footerElements = buildReplyCardFooterElements({
     brand: opts.brand,
@@ -2672,6 +2630,7 @@ export function buildBtwReplyCard(opts: {
   locale?: Locale;
   workingDir?: string;
   localHomeLinkMode?: LocalHomeLinkMode;
+  larkBrand?: Brand;
 }): string {
   const question = opts.question.trim() || t('common.empty_paren', undefined, opts.locale);
   const firstLine = question.split(/\r\n?|\n/, 1)[0];
@@ -2716,7 +2675,7 @@ export function buildBtwReplyCard(opts: {
   };
   const elements = [
     expandable ? questionPanel : titleRow,
-    ...buildCardBodyElements(opts.answer, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem'),
+    ...buildCardBodyElements(opts.answer, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem', undefined, undefined, undefined, opts.larkBrand),
   ];
   elements.push(...buildReplyCardFooterElements({
     presentation: opts.presentation,
@@ -2777,6 +2736,7 @@ export function buildContextualReplyCard(opts: {
   waitingDurationMs?: number;
   presentation?: ReplyCardPresentation;
   feedback?: { policy: FeedbackPolicy };
+  larkBrand?: Brand;
   /** Per-bot opt-in reply-card action menu binding. */
   cardActions?: ReplyCardActionBinding;
 }): string {
@@ -2815,7 +2775,7 @@ export function buildContextualReplyCard(opts: {
   });
 
   const bodyElements = assistantText.trim()
-    ? buildCardBodyElements(assistantText, workingDir, localHomeLinkMode, undefined, undefined, opts.mermaidWidths)
+    ? buildCardBodyElements(assistantText, workingDir, localHomeLinkMode, undefined, undefined, opts.mermaidWidths, opts.larkBrand)
     : [{ tag: 'markdown', content: `*${t('common.empty_paren', undefined, locale)}*` }];
   for (const el of bodyElements) elements.push(el);
 

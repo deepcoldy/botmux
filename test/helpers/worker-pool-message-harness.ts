@@ -33,6 +33,21 @@ import { sessionAnchorId } from '../../src/core/types.js';
 import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
+import { getBotBrand } from '../../src/bot-registry.js';
+
+/**
+ * Partial `vi.mock('../src/bot-registry.js')` factories omit getBotBrand;
+ * accessing the missing ESM mock export throws even under `typeof`, so read
+ * it inside try/catch and fall back to the default Feishu brand.
+ */
+function resolveHarnessBotBrand(): (larkAppId: string | undefined) => string {
+  try {
+    if (typeof getBotBrand === 'function') return getBotBrand;
+  } catch {
+    // Missing mock export — inert default keeps sliced clauses executable.
+  }
+  return () => 'feishu';
+}
 import {
   confirmDeliveryAdmission,
   deliveryAttemptCurrent,
@@ -68,6 +83,12 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
   if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
+  // Card/reply builders resolve the sending bot's Lark/Feishu platform brand via
+  // getBotBrand (sidebar AppLink host). Sliced clauses cannot see the module
+  // import; use the test mock when present and a feishu default otherwise.
+  if (!('getBotBrand' in scope)) {
+    scope.getBotBrand = resolveHarnessBotBrand();
+  }
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in
@@ -170,6 +191,11 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('recordLateGuidanceFinal' in scope)) scope.recordLateGuidanceFinal = recordLateGuidanceFinal;
   if (!('recordLateGuidanceFailure' in scope)) scope.recordLateGuidanceFailure = recordLateGuidanceFailure;
   if (!('rejectDutyWaiter' in scope)) scope.rejectDutyWaiter = loadWorkerPoolFunction('rejectDutyWaiter', scope);
+  if (!('SCHEDULED_WAIT_TURNS_MAX' in scope)) scope.SCHEDULED_WAIT_TURNS_MAX = 64;
+  if (!('recordScheduledWaitTurn' in scope)) scope.recordScheduledWaitTurn = loadWorkerPoolFunction('recordScheduledWaitTurn', scope);
+  if (!('getScheduledWaitTurn' in scope)) scope.getScheduledWaitTurn = loadWorkerPoolFunction('getScheduledWaitTurn', scope);
+  if (!('hasAnyScheduledWaitTurns' in scope)) scope.hasAnyScheduledWaitTurns = loadWorkerPoolFunction('hasAnyScheduledWaitTurns', scope);
+  if (!('deleteScheduledWaitTurn' in scope)) scope.deleteScheduledWaitTurn = loadWorkerPoolFunction('deleteScheduledWaitTurn', scope);
   if (!('requiredReplyDisplayDecision' in scope)) scope.requiredReplyDisplayDecision = loadWorkerPoolFunction('requiredReplyDisplayDecision', scope);
   if (!('settleCurrentTurnDisplay' in scope)) scope.settleCurrentTurnDisplay = loadWorkerPoolFunction('settleCurrentTurnDisplay', scope);
   if (!('settleHistoricalTurnDisplay' in scope)) scope.settleHistoricalTurnDisplay = loadWorkerPoolFunction('settleHistoricalTurnDisplay', scope);
@@ -265,6 +291,62 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   }
   if (!('latestTurnOutcomeStatus' in scope)) {
     scope.latestTurnOutcomeStatus = latestTurnOutcomeStatus;
+  }
+  // The turn_terminal / unstarted-expiry clauses release an unanswered
+  // bot-round admitted turn through worker-pool's module-local helper. Sliced
+  // clauses run under a raw `with(scope)` and cannot see module-local
+  // declarations; reply-card fixtures do not enable bot-round SQLite tracking,
+  // so an inert no-op keeps terminal settlement executable (the real release
+  // path is covered end-to-end by test/bot-round-turn-terminal-release.test.ts).
+  if (!('releaseBotRoundAdmittedTurn' in scope)) {
+    scope.releaseBotRoundAdmittedTurn = () => {};
+  }
+  // Personal-substitute final-output and lifecycle seams. Reply-card fixtures
+  // model ordinary Bot turns; provide inert defaults so extracted clauses can
+  // execute without the full worker-pool module graph. Tests that exercise
+  // substitute delivery can inject real spies through `scope`.
+  if (!('personalSubstituteReactions' in scope)) {
+    scope.personalSubstituteReactions = {
+      begin: () => {},
+      delivered: () => {},
+      end: () => {},
+      endWorkerTurn: () => {},
+      endSession: () => {},
+    };
+  }
+  if (!('personalSubstituteReminders' in scope)) {
+    scope.personalSubstituteReminders = {
+      begin: () => {},
+      end: () => {},
+      endSession: () => {},
+    };
+  }
+  if (!('personalFinalFormat' in scope)) scope.personalFinalFormat = () => undefined;
+  if (!('personalReplyPolicy' in scope)) scope.personalReplyPolicy = (policy: unknown) => policy;
+  if (!('isPersonalSubstituteTurn' in scope)) scope.isPersonalSubstituteTurn = () => false;
+  if (!('isSubstituteTurn' in scope)) scope.isSubstituteTurn = () => false;
+  if (!('substituteOwnerDeliveryDecision' in scope)) {
+    scope.substituteOwnerDeliveryDecision = () => 'not_requested';
+  }
+  if (!('resolveEffectiveSubstituteMode' in scope)) scope.resolveEffectiveSubstituteMode = () => undefined;
+  if (!('isPersonalSubstituteChatPaused' in scope)) scope.isPersonalSubstituteChatPaused = () => false;
+  if (!('substituteOwnerTextRequestExceedsLimit' in scope)) {
+    scope.substituteOwnerTextRequestExceedsLimit = () => false;
+  }
+  if (!('sendSubstituteOwnerFinal' in scope)) {
+    scope.sendSubstituteOwnerFinal = async () => ({ messageId: 'om_harness_substitute' });
+  }
+  if (!('SubstituteOwnerSendError' in scope)) {
+    scope.SubstituteOwnerSendError = class extends Error {
+      code = 'harness_substitute_error';
+      uncertain = false;
+    };
+  }
+  if (!('substituteOwnerFailureNoticeKey' in scope)) {
+    scope.substituteOwnerFailureNoticeKey = (code: string) => code;
+  }
+  if (!('terminalSubstituteOwnerSendFailure' in scope)) {
+    scope.terminalSubstituteOwnerSendFailure = () => false;
   }
   const pool = getWorkerPoolSourceFile();
   const clauses: string[] = [];

@@ -27,6 +27,17 @@ beforeEach(async () => {
 });
 afterEach(() => vi.restoreAllMocks());
 
+it('neutralizes at-tag syntax in the shared root title before persistence', () => {
+  const malicious = sharedSpec.parse({
+    ...spec,
+    key: 'review-at',
+    title: '<at user_id="all"></at> 紧急',
+  });
+  const run = createSharedRun('cli_source', 's1', 'oc_chat', malicious);
+  expect(run.title).not.toContain('<at');
+  expect(run.title).toContain('＜at user_id="all"');
+});
+
 it('keeps scope and all creation inputs in the resume contract', async () => {
   expect(parseDispatchArgs(['--shared-thread=review-42', '--bot-app', 'cli_a']).ok).toBe(true);
   expect(parseDispatchArgs(['--shared-thread=a', '--shared-thread=b']).ok).toBe(false);

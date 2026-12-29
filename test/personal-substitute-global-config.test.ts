@@ -26,6 +26,17 @@ describe('personalSubstitute global persistence', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('round-trips the platform reminder and rejects malformed thresholds without overwriting the last choice', () => {
+    for (const sec of [0, 1, 7200]) {
+      writePersonalSubstituteConfig({ enabled: false, progressReminderSec: sec });
+      expect(readGlobalConfig({ fresh: true }).personalSubstitute?.progressReminderSec).toBe(sec);
+    }
+    for (const sec of [-1, 1.2, 7201, NaN, '300', null]) {
+      expect(() => writePersonalSubstituteConfig({ enabled: false, progressReminderSec: sec as number })).toThrow();
+      expect(readGlobalConfig({ fresh: true }).personalSubstitute?.progressReminderSec).toBe(7200);
+    }
+  });
+
   it('atomically replaces known fields while preserving future and unrelated keys', () => {
     const written = writePersonalSubstituteConfig({
       enabled: true,

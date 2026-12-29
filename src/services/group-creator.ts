@@ -306,7 +306,9 @@ export async function createGroupWithBots(opts: CreateGroupOpts): Promise<Create
     initiatorUnionIds: [opts.transferOwnerUnionId].filter((id): id is string => !!id && !invalidOwnerUnionIds.includes(id)),
   }, {
     loadConfigs: loadBotConfigsCached,
-    readAdminUnions: (appId, allowedUsers) => readBotAdminUnions(dataDir, appId, allowedUsers),
+    readAdminUnions: (appId, allowedUsers, ownerConfig) => readBotAdminUnions(dataDir, appId, allowedUsers, {
+      ownerConfig,
+    }),
     lookupUnion: async openId => {
       const found = await resolveUnionIdFromOpenIdStrict(creatorLarkAppId, openId);
       return found.status === 'resolved' ? found.unionId : undefined;

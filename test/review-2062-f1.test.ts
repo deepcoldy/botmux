@@ -108,16 +108,20 @@ describe('F1 — 休眠会话仍能从 dashboard 前门冷启终端', () => {
     expect(wakeCalls).toBe(1);
   });
 
-  it('persisted-active 行（无 proxyPort、本进程无 runtime）显式保持 404，不许诺冷启', async () => {
+  it('persisted-active 行（无 proxyPort、本进程无 runtime）对匿名根文档返回 403，不转发冷启', async () => {
     // composeRowFromPersistedActive：webPort 恒 null、status 恒 dormant、从不写 proxyPort。
-    // 本进程没有这条会话的 DaemonSession，daemon proxy 的 ensureWorkerPort 找不到 owner，
-    // 把流量发过去只会把 404 变成 502/挂起 —— 所以「无本地路由」是有意为之，钉住它。
+    // 本进程没有这条会话的 DaemonSession，前门没有可转发的 daemon proxy 端口。匿名根
+    // 文档与未知会话保持相同的 403 文本，不暴露路由是否存在，也不承诺冷启。
+    let wakeCalls = 0;
     daemonProxy = await startTerminalProxy({
       port: 0,
       host: '127.0.0.1',
       resolvePort: () => undefined,
       // 没有 owner ds 可唤醒：这就是 persisted-active 的真实情形
-      ensureWorkerPort: async () => undefined,
+      ensureWorkerPort: async () => {
+        wakeCalls += 1;
+        return undefined;
+      },
     });
     setTerminalProxyPort(daemonProxy.port);
 
@@ -129,8 +133,10 @@ describe('F1 — 休眠会话仍能从 dashboard 前门冷启终端', () => {
       webPort: null,
     }]);
 
-    await expect(frontDoor(aggregator, 'sess-persisted-active'))
-      .resolves.toBe('404:session terminal not available');
+    const response = await frontDoor(aggregator, 'sess-persisted-active');
+    expect(response.startsWith('403:')).toBe(true);
+    expect(response).toContain('data-botmux-terminal-status="forbidden"');
+    expect(wakeCalls).toBe(0);
   });
 });
 

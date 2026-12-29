@@ -26,7 +26,7 @@ import { currentGatewayCallerOpenId } from '../src/core/gateway-turn-caller.js';
 import { buildDocCommentTurnInput } from '../src/core/doc-comment-prompt.js';
 import { clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
 import { clearOwnerReadTurnDelegations, rememberOwnerReadTurnDelegation, type OwnerReadTurnIdentity } from '../src/core/owner-read-delegation.js';
-import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
+import { adminListFingerprint, adminOwnerConfigFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
 import { Client } from '@larksuiteoapi/node-sdk';
 import { createServer, type Server } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -2720,7 +2720,8 @@ describe('Owner read delegation for collaborating workers', () => {
     managedConfig = { larkAppId: MANAGED_APP, larkAppSecret: 'managed-secret', brand: 'feishu',
       allowedUsers: [OWNER_UNION], openApiBaseUrl: apiBase };
     writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([OWNER_UNION]),
-      admins: [OWNER_UNION], exact: true, owner: OWNER_UNION, updatedAt: Date.now() });
+      admins: [OWNER_UNION], exact: true, owner: OWNER_UNION, ownerOpenId: MANAGED_OWNER,
+      ownerConfigFingerprint: adminOwnerConfigFingerprint(), updatedAt: Date.now() });
     vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', ownerOpenId: OWNER } } as any);
     vi.spyOn(bots, 'getOwnerOpenId').mockImplementation(app => app === 'cli_bound' ? OWNER : undefined);
     vi.spyOn(bots, 'ownerUnionIdVerdict').mockReturnValue('lookup');

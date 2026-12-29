@@ -1,9 +1,12 @@
+import { topicDecision } from './guest-governance/ingress.js';
+import { boundOwner } from './guest-governance/identity.js';
 import { createHash } from 'node:crypto';
 import { getBot, type SubstituteTarget } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import {
   isPersonalSubstituteChatPaused,
   isPersonalSubstituteOwnerMessage,
+  isPersonalSubstituteOwnerOutboundEcho,
   notePersonalSubstituteOwnerSpokeAliases,
   personalSubstituteOwnerSpokeAt,
   setPersonalSubstituteChatPaused,
@@ -11,6 +14,7 @@ import {
 import {
   isActivePersonalSubstitute,
   evaluatePersonalSubstituteGate,
+  matchPersonalSubstitutePrefix,
   isPersonalSubstituteOwnerSender,
   personalSubstituteTargetMatchesSender,
   personalSubstituteTrustAdmission,
@@ -19,7 +23,9 @@ import {
   type PersonalSubstituteGateResult,
   type PersonalSubstituteSenderIdentity,
 } from './personal-substitute-runtime.js';
-import { personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import { planPersonalReply, type PersonalReplyPlan } from './personal-substitute-reply-plan.js';
+import { tieredForScene, personalSubstituteScopeRejection, personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import { personalSubstituteInboundRoute, pluginInboundPolicy, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
 import {
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
@@ -445,7 +451,7 @@ export interface PersonalSubstituteInboundAdmissionDeps {
 }
 
 export type PersonalSubstituteInboundAdmission =
-  | { ok: false; reason: 'invalid_identity' | 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
+  | { ok: false; reason: 'invalid_identity' | 'outbound_echo' | 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'unverified_thread' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
   | { ok: false; reason: PersonalSubstituteGateResult['reason']; gate: PersonalSubstituteGateResult }
   | {
       ok: true;
@@ -454,7 +460,8 @@ export type PersonalSubstituteInboundAdmission =
       customPrompt?: string;
       readOnly: boolean;
       chatId: string;
-      replyTarget: { mode: 'plain' | 'quote' | 'thread'; rootMessageId?: string };
+      replyTarget: PersonalReplyPlan['target'];
+      replyPlan: PersonalReplyPlan;
       senderName?: string;
       /** Roll back only a delivery that failed before durable admission. */
       releaseClaim(): void;
@@ -464,6 +471,32 @@ export type PersonalSubstituteInboundAdmission =
 
 function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], larkAppId: string): boolean {
   return messageIds.some(messageId => chatIds.some(chatId => isPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId)));
+}
+
+function mentionsBridgeTarget(mode: EffectivePersonalSubstituteMode, message: ImUserBridgeInboundMessage,
+  directBotMention = false): boolean {
+  if (!directBotMention && message.chatType === 'group' && usesAllInternalGroups(mode.personalSubstitute)) {
+    const owner = boundOwner(mode.targets);
+    const text = message.text.trimStart();
+    return !!owner && message.mentions.some(mention => {
+      const name = mention.name?.trim();
+      return isVerifiedTargetMention(mode, mention) && nonEmptyId(mention.openId) === owner && !!name && text.startsWith('@' + name) && /^\s/u.test(text.slice(name.length + 1));
+    });
+  }
+  return message.mentions.some(mention => isVerifiedTargetMention(mode, mention));
+}
+
+function bridgeGateEvidence(message: ImUserBridgeInboundMessage, stripped: string) {
+  const selfName = message.ownerSelfChat && message.mentions.find(m =>
+    m.afterPrefix && m.key && m.isSelf && m.openId === message.sender.openId)?.name;
+  return {
+    ...(selfName ? { selfMentionAfterPrefix: '@' + selfName } : {}),
+    external: message.isExternal, chatMode: message.chatMode,
+    ...(message.ownerSelfChat ? { ownerSelfChat: { ...message.ownerSelfChat } } : {}),
+    ...(message.p2pPeer ? { p2pPeer: { ...message.p2pPeer } } : {}),
+    ...(message.forwarded ? { forwarded: true } : {}),
+    ...(message.text.trimStart() !== stripped ? { leadingMention: true } : {}),
+  };
 }
 
 /** Pure routing policy plus injected durable-state adapters. No Bot OpenAPI is
@@ -492,6 +525,16 @@ export function admitPersonalSubstituteInboundMessage(input: {
     .filter((chatId): chatId is string => !!chatId))];
   const messageIds = [...new Set([openMessageId, providerMessageId]
     .filter((messageId): messageId is string => !!messageId))];
+  // A provider receipt is authoritative even if the text lost its signature.
+  // Reject before taking a lease or recording owner presence.
+  const knownOwnerEcho = deps.isKnownOwnerEcho
+    ? deps.isKnownOwnerEcho(chatIds, messageIds)
+    : defaultEcho(chatIds, messageIds, larkAppId);
+  const fingerprint = () => chatIds.some(chat_id => isPersonalSubstituteOwnerOutboundEcho(larkAppId, {
+    chat_id, create_time: String(message.createdAtMs), mentions: message.mentions,
+    message_type: message.postContent ? 'post' : 'text', content: message.postContent ?? JSON.stringify({ text: message.text }),
+  }, { sender_type: message.sender.senderType, sender_id: { open_id: message.sender.openId, union_id: message.sender.unionId } }));
+  if (knownOwnerEcho || fingerprint()) return { ok: false, reason: 'outbound_echo' };
   const sanitizedSender = sanitizeInboundSenderForMode(mode, message.sender);
   const senderId = sanitizedSender.openId ?? sanitizedSender.userId ?? sanitizedSender.unionId
     ?? (sanitizedSender.isSelf ? 'self' : sanitizedSender.name ?? 'unknown');
@@ -513,10 +556,11 @@ export function admitPersonalSubstituteInboundMessage(input: {
 
   try {
     const ownerSender = isVerifiedOwnerSender(mode, message.sender);
-    const knownOwnerEcho = deps.isKnownOwnerEcho
-      ? deps.isKnownOwnerEcho(chatIds, messageIds)
-      : defaultEcho(chatIds, messageIds, larkAppId);
-    const targetMentioned = message.mentions.some(mention => isVerifiedTargetMention(mode, mention));
+    const directBotMention = message.chatType === 'group' && deps.isDirectBotMention?.(message) === true;
+    // A simultaneous verified target remains an explicit hand-off even when the
+    // Bot is named first. Without a direct Bot mention, retain the stricter
+    // leading-owner rule for unified internal groups.
+    const targetMentioned = mentionsBridgeTarget(mode, message, directBotMention);
     const gate = evaluatePersonalSubstituteGate({
       mode,
       chatType: message.chatType,
@@ -531,9 +575,14 @@ export function admitPersonalSubstituteInboundMessage(input: {
         ? deps.ownerSpokeAt(chatIds)
         : resolveLatestOwnerSpokeAt(larkAppId, chatIds),
       now,
-      knownOwnerEcho,
+      bridge: bridgeGateEvidence(message, stripped),
       hasAttachments: message.hasAttachments,
     });
+    // A rejected self DM is neither owner presence nor a pause/resume command.
+    if (!gate.ok && message.chatType === 'p2p' && (message.ownerSelfChat
+        || (ownerSender && mode.personalSubstitute.transport === 'platform'))) {
+      return { ok: false, reason: gate.reason, gate };
+    }
     const withinActiveScope = !SCOPE_OR_DISABLED_REASONS.has(gate.reason);
     if (ownerSender && withinActiveScope) {
       const spokeAt = Number.isFinite(message.createdAtMs) ? message.createdAtMs : now;
@@ -559,15 +608,13 @@ export function admitPersonalSubstituteInboundMessage(input: {
       else for (const chatId of chatIds) setPersonalSubstituteChatPaused(larkAppId, chatId, false);
       return { ok: false, reason: 'resumed', gate };
     }
-    // Direct @Bot is an ordinary identity decision on both transports. Only
-    // the new mentionless/unprefixed mode needs this guard; @Bot + @target
-    // remains an explicit substitute hand-off. Release rather than settle the
-    // bridge lease so the ordinary WS route can claim and deliver exactly once.
+    // Leave direct @Bot traffic to WS. A simultaneous @target remains an
+    // explicit hand-off. Release the lease so ordinary routing can claim it.
     if (message.chatType === 'group'
-        && mode.personalSubstitute.requireMention === false
-        && mode.personalSubstitute.triggerPrefixes?.length === 0
+        && (mode.personalSubstitute.transport === 'platform'
+          || (mode.personalSubstitute.requireMention === false && mode.personalSubstitute.triggerPrefixes?.length === 0))
         && !targetMentioned
-        && deps.isDirectBotMention?.(message) === true) {
+        && directBotMention) {
       claim.release();
       return { ok: false, reason: 'ordinary_bot_mention', gate };
     }
@@ -582,25 +629,21 @@ export function admitPersonalSubstituteInboundMessage(input: {
     const trust = personalSubstituteTrustAdmission(
       mode.personalSubstitute,
       { external: message.isExternal },
-      { ownerSender },
+      { ownerSender, scene: message.chatType },
     );
     if (!trust.allow) {
       claim.complete('ignored');
       return { ok: false, reason: 'external_blocked', gate };
     }
 
-    const rootMessageId = nonEmptyId(message.rootMessageId);
-    const parentMessageId = nonEmptyId(message.parentMessageId);
-    const replyTarget = message.chatMode === 'topic'
-      ? {
-          mode: 'thread' as const,
-          rootMessageId: rootMessageId ?? parentMessageId ?? resolvedMessageId,
-        }
-      : message.chatType === 'p2p' && mode.personalSubstitute.replyMode === 'thread'
-        ? { mode: 'plain' as const }
-        : mode.personalSubstitute.replyMode === 'thread'
-          ? { mode: 'thread' as const, rootMessageId: resolvedMessageId }
-          : { mode: 'quote' as const, rootMessageId: resolvedMessageId };
+    const replyPlan = planPersonalReply(mode.personalSubstitute, {
+      ...message, chatId: resolvedChatId, messageId: resolvedMessageId, ownerSelfChat: !!message.ownerSelfChat,
+      rootMessageId: nonEmptyId(message.rootMessageId), parentMessageId: nonEmptyId(message.parentMessageId),
+    });
+    if (!replyPlan) {
+      logger.warn('[personal-substitute] unverified_thread: missing or conflicting root, delivery suppressed');
+      return { ok: false, reason: 'unverified_thread' };
+    }
     handedOff = true;
     return {
       ok: true,
@@ -609,7 +652,7 @@ export function admitPersonalSubstituteInboundMessage(input: {
       ...(gate.customPrompt ? { customPrompt: gate.customPrompt } : {}),
       readOnly: trust.readOnly,
       chatId: resolvedChatId,
-      replyTarget,
+      replyPlan, replyTarget: replyPlan.target,
       ...(sanitizedSender.name ? { senderName: sanitizedSender.name } : {}),
       releaseClaim: claim.release,
       completeClaim: claim.complete,
@@ -655,6 +698,7 @@ export function personalSubstituteInboundLarkEvent(message: ImUserBridgeInboundM
       chat_id: chatId,
       chat_type: message.chatType,
       message_type: 'text',
+      ...(message.forwarded ? { forwarded: true } : {}),
       content: JSON.stringify({ text: message.text }),
       create_time: String(createdAtMs),
       ...(rootId ? { root_id: rootId } : {}),
@@ -685,6 +729,7 @@ export interface PersonalSubstituteInboundDeliveryOptions {
   larkAppId: string;
   resolveMode(): EffectiveSubstituteMode | undefined;
   ownsSession(anchor: string): boolean;
+  handleGuestDecision?: (id: string | undefined, input: import('./guest-governance/ledger.js').DecisionInput) => Promise<boolean>;
   handleThreadReply(data: any, ctx: RoutingContext): Promise<void>;
   handleNewTopic(data: any, ctx: RoutingContext): Promise<void>;
   admissionDeps?: PersonalSubstituteInboundAdmissionDeps;
@@ -732,9 +777,29 @@ export function createPersonalSubstituteInboundDelivery(
   });
   return async (message, context) => {
     const mode = options.resolveMode();
-    if (!mode?.personalSubstitute || personalSubstituteTransport(mode.personalSubstitute) !== 'plugin') return;
+    if (!mode?.personalSubstitute || personalSubstituteInboundRoute(mode.personalSubstitute, message.chatType) !== 'plugin') return;
+    const target = mode.targets.find(item => !item.appId && (nonEmptyId(item.openId) || nonEmptyId(item.userId) || nonEmptyId(item.unionId)));
+    if (message.ownerSelfChat && context?.self?.openId !== message.ownerSelfChat.peerOpenId) return;
+    if (mode.personalSubstitute.transport === 'platform' && context?.self?.openId
+        && target?.openId && context.self.openId !== target.openId) {
+      throw new Error('personal_inbound_owner_mismatch');
+    }
     if (context?.self && hasContradictingTargetIds(mode.targets, normalizeIdentity(context.self))) {
       return;
+    }
+    if (message.p2pPeer && (!context?.self?.openId || context.self.openId !== boundOwner(mode.targets))) return;
+    const tiered = tieredForScene(mode.personalSubstitute, message.chatType);
+    if (tiered) {
+      if (message.forwarded || message.isExternal !== false || message.sender.senderType !== 'user' || !message.sender.openId) return;
+      if (personalSubstituteScopeRejection(mode.personalSubstitute, message.chatType, message.openChatId ?? message.providerChatId,
+        [message.chatId, message.providerChatId], !!message.ownerSelfChat)) return;
+      const reply = topicDecision(options.larkAppId, personalSubstituteInboundLarkEvent(message));
+      if (reply) {
+        const owner = message.sender.isSelf && isVerifiedOwnerSender(mode, message.sender);
+        if ((!owner && reply.input.decision !== 'cancel') || message.hasAttachments || message.mentions.length
+            || isPersonalSubstituteOwnerMessage(options.larkAppId, reply.input.chatId, reply.input.messageId!)) return;
+        if (await options.handleGuestDecision?.(reply.id, reply.input) || !owner) return;
+      }
     }
     const admission = admitPersonalSubstituteInboundMessage({
       larkAppId: options.larkAppId,
@@ -755,9 +820,6 @@ export function createPersonalSubstituteInboundDelivery(
 
     let ctx: RoutingContext | undefined;
     try {
-      const target = mode.targets.find(
-        item => !item.appId && (nonEmptyId(item.openId) || nonEmptyId(item.userId) || nonEmptyId(item.unionId)),
-      );
       if (!target) {
         admission.completeClaim('ignored');
         return;
@@ -765,18 +827,27 @@ export function createPersonalSubstituteInboundDelivery(
       const openMessageId = nonEmptyId(message.openMessageId);
       const providerMessageId = nonEmptyId(message.providerMessageId);
       const messageId = openMessageId ?? providerMessageId!;
+      const rootMessageId = nonEmptyId(message.rootMessageId);
+      const parentMessageId = nonEmptyId(message.parentMessageId);
       const chatId = admission.chatId;
       const openChatId = nonEmptyId(message.openChatId);
       const providerChatId = nonEmptyId(message.providerChatId) ?? chatId;
       const preferredChatId = nonEmptyId(message.chatId) ?? chatId;
       const gateText = stripLeadingMentionNames(message.text, message.mentions);
+      // Freeze only the authenticated source of a directly authored, prefixed
+      // question. Actual execution admission is checked separately by each lane.
+      const prefixedRequest = mode.personalSubstitute.transport === 'platform' && admission.gate.explicitPrefix
+        && !!matchPersonalSubstitutePrefix(gateText, mode.personalSubstitute.triggerPrefixes)?.text
+        && message.isExternal === false && !message.forwarded && !message.hasAttachments
+        && message.sender.senderType === 'user'
+        && (message.chatType === 'group' || !!message.ownerSelfChat || !!message.p2pPeer);
+      const reactionPluginId = prefixedRequest ? context?.pluginId : undefined;
       // Keep the full event through every daemon routing/classification pass.
       // Only the post-classification execution payload is capped by the daemon.
       const data = personalSubstituteInboundLarkEvent(message);
-      const topic = message.chatMode === 'topic';
-      const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
-      const anchor = topic ? nonEmptyId(admission.replyTarget.rootMessageId) ?? messageId : chatId;
-      const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+      const { scope, anchor } = admission.replyPlan;
+      const topic = scope === 'thread';
+      const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, tiered || !!message.ownerSelfChat);
       const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
       const targetOpenId = nonEmptyId(target.openId);
@@ -803,17 +874,22 @@ export function createPersonalSubstituteInboundDelivery(
         sessionLane,
         personalEvidence: {
           chatType: message.chatType,
-          targetMentioned: message.mentions.some(mention => isVerifiedTargetMention(mode, mention)),
+          targetMentioned: mentionsBridgeTarget(mode, message, isDirectBotMention(message)),
           messageId,
           sender: sanitizedSender,
           gateText,
           keywordText: gateText,
           ...(message.hasAttachments ? { hasAttachments: true } : {}),
           bridge: {
-            external: message.isExternal,
-            chatMode: message.chatMode,
+            ...bridgeGateEvidence(message, gateText),
+            ...(prefixedRequest ? { prefixedRequest: true as const } : {}),
+            ...(reactionPluginId ? { reactionPluginId } : {}),
             ...(message.chatName ? { chatName: message.chatName } : {}),
             providerMessageId: providerMessageId ?? messageId,
+            replyPlan: admission.replyPlan,
+            ...(parentMessageId ? { parentMessageId } : {}),
+            ...(message.threadId ? { threadId: message.threadId } : {}),
+            ...(rootMessageId ? { rootMessageId } : {}),
             ...(openMessageId ? { openMessageId } : {}),
             providerChatId,
             ...(openChatId ? { openChatId } : {}),
@@ -823,6 +899,7 @@ export function createPersonalSubstituteInboundDelivery(
         ownerPolicy: {
           personal: true,
           transport: mode.personalSubstitute.transport ?? 'plugin',
+          ...(prefixedRequest && mode.personalSubstitute.replyFormat ? { replyFormat: mode.personalSubstitute.replyFormat } : {}),
           personalOwner: {
             ...(targetOpenId ? { openId: targetOpenId } : {}),
             ...(targetUnionId ? { unionId: targetUnionId } : {}),
@@ -840,6 +917,8 @@ export function createPersonalSubstituteInboundDelivery(
         larkAppId: options.larkAppId,
         substituteTrigger,
         personalBridgeInbound: true,
+        ...(tiered ? { tieredSubstitute: true as const } : {}),
+        ...(tiered || message.ownerSelfChat ? { personalSubstituteSessionLane: sessionLane } : {}),
         ingressAdmission: { admitted: false },
         ...(!topic && message.chatType === 'group' ? { regularGroupTopLevel: true } : {}),
         ...(!topic && admission.replyTarget.mode !== 'plain' && admission.replyTarget.rootMessageId
@@ -861,14 +940,16 @@ export function createPersonalSubstituteInboundDelivery(
   };
 }
 
+interface InboundDeliveryContext {
+  pluginId: string;
+  self: ImUserBridgeInboundIdentity;
+}
+
 export interface PersonalSubstituteInboundPollerOptions {
   larkAppId: string;
   readConfig(): PersonalSubstituteGlobalConfig | undefined;
   enabledPluginIds(): readonly string[];
-  deliver(message: ImUserBridgeInboundMessage, context: {
-    pluginId: string;
-    self: ImUserBridgeInboundIdentity;
-  }): Promise<void>;
+  deliver(message: ImUserBridgeInboundMessage, context: InboundDeliveryContext): Promise<void>;
   gateway?: ImUserBridgeGateway;
   waitSec?: number;
   reconcileIntervalMs?: number;
@@ -881,7 +962,7 @@ export interface PersonalSubstituteInboundPollerOptions {
 
 interface PendingInboundBatch {
   readonly pluginId: string;
-  readonly targetKey: string;
+  readonly ownerKey: string;
   readonly self: ImUserBridgeInboundIdentity;
   readonly cursor: string;
   readonly capturedAtMs: number;
@@ -899,9 +980,8 @@ function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
   });
 }
 
-/** One selected-Bot daemon owns one long-poller. Cursor `now` is used only when
- * the selected target/plugin set changes; ordinary reconnects retain the last
- * acknowledged cursor and never replay pre-start history. */
+/** One selected-Bot daemon owns one long-poller. Preserve the confirmed
+ * watermark across selection changes, never passing it to a different source. */
 export class PersonalSubstituteInboundPoller {
   private readonly gateway: ImUserBridgeGateway;
   private readonly log: Pick<typeof logger, 'info' | 'warn' | 'error'>;
@@ -916,10 +996,9 @@ export class PersonalSubstituteInboundPoller {
   private running?: Promise<void>;
   private reconcileTimer?: ReturnType<typeof setInterval>;
   private configKey?: string;
-  private targetKey = '';
-  private enabledPluginIdsSnapshot: string[] = [];
   private generation = 0;
-  private cursor = 'now';
+  private confirmed?: { sourceId: string; ownerKey: string; cursor: string; pausedAt?: number };
+  private selection?: { config: PersonalSubstituteGlobalConfig; enabled: readonly string[]; ownerKey: string };
   private pendingBatch?: PendingInboundBatch;
 
   constructor(private readonly options: PersonalSubstituteInboundPollerOptions) {
@@ -951,10 +1030,9 @@ export class PersonalSubstituteInboundPoller {
   }
 
   private launchLoop(): void {
-    this.cursor = 'now';
+    this.confirmed = undefined;
     this.configKey = undefined;
-    this.targetKey = '';
-    this.enabledPluginIdsSnapshot = [];
+    this.selection = undefined;
     this.pendingBatch = undefined;
     const stopController = new AbortController();
     this.stopController = stopController;
@@ -993,35 +1071,44 @@ export class PersonalSubstituteInboundPoller {
 
   reconcile(): void {
     let key = '';
-    let targetKey = '';
-    let enabledIds: string[] = [];
+    let selection: typeof this.selection;
+    let active = false;
     try {
       const personal = this.options.readConfig();
-      const active = isActivePersonalSubstitute(personal) && personal?.targetBotAppId === this.options.larkAppId
-        && personalSubstituteTransport(personal) === 'plugin';
-      if (active) {
-        targetKey = serializePersonalSubstituteTargets(personal?.targets);
-        enabledIds = [...new Set(this.options.enabledPluginIds())].sort();
-        key = `${this.options.larkAppId}\0${targetKey}\0${enabledIds.join('\0')}`;
+      active = isActivePersonalSubstitute(personal) && personal?.targetBotAppId === this.options.larkAppId;
+      if (active && personal && (personalSubstituteInboundRoute(personal, 'group') === 'plugin'
+          || personalSubstituteInboundRoute(personal, 'p2p') === 'plugin')) {
+        const enabled = [...new Set(this.options.enabledPluginIds())].sort();
+        const ownerKey = serializePersonalSubstituteTargets(personal.targets);
+        key = JSON.stringify([personalSubstituteTransport(personal), personal.inboundTransport, enabled, ownerKey, pluginInboundPolicy(personal)]);
+        selection = { config: personal, enabled, ownerKey };
       }
     } catch (error) {
       // Configuration read failures fail closed and abort the old epoch rather
       // than escaping a timer callback or continuing under stale authority.
       this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound reconcile failed error=${error instanceof Error ? error.message : String(error)}`);
     }
-    this.enabledPluginIdsSnapshot = enabledIds;
+    // A brief switch can hand the cursor back to the same reader. Do not
+    // replay a long disabled interval or transfer another owner's backlog.
+    if (this.confirmed) {
+      const readerEnabled = selection?.enabled.includes(this.confirmed.sourceId);
+      if (!readerEnabled) this.confirmed.pausedAt ??= this.now();
+      if (!active || (selection && this.confirmed.ownerKey !== selection.ownerKey)
+          || (this.confirmed.pausedAt !== undefined && this.isExpired(this.confirmed.pausedAt))) {
+        this.confirmed = undefined;
+      } else if (readerEnabled) delete this.confirmed.pausedAt;
+    }
     if (key === this.configKey) return;
+    this.selection = selection;
     this.configKey = key;
-    this.targetKey = targetKey;
     this.generation += 1;
-    this.cursor = 'now';
     this.iterationController?.abort();
   }
 
-  private isPendingBatchExpired(batch: PendingInboundBatch): boolean {
+  private isExpired(capturedAtMs: number): boolean {
     const nowMs = this.now();
-    if (!Number.isFinite(nowMs) || !Number.isFinite(batch.capturedAtMs)) return true;
-    const age = nowMs - batch.capturedAtMs;
+    if (!Number.isFinite(nowMs) || !Number.isFinite(capturedAtMs)) return true;
+    const age = nowMs - capturedAtMs;
     return age < 0 || age > this.pendingBatchMaxAgeMs;
   }
 
@@ -1034,8 +1121,9 @@ export class PersonalSubstituteInboundPoller {
         failures = 0;
         failureGeneration = this.generation;
       }
-      if (!this.configKey) {
-        if (this.pendingBatch && this.isPendingBatchExpired(this.pendingBatch)) {
+      const selection = this.selection;
+      if (!selection) {
+        if (this.pendingBatch && this.isExpired(this.pendingBatch.capturedAtMs)) {
           this.pendingBatch = undefined;
         }
         await this.delay(1_000, stopSignal);
@@ -1043,38 +1131,35 @@ export class PersonalSubstituteInboundPoller {
       }
       const iteration = new AbortController();
       const generation = this.generation;
-      const iterationTargetKey = this.targetKey;
-      const enabledIds = [...this.enabledPluginIdsSnapshot];
       const stale = () => iteration.signal.aborted || stopSignal.aborted || generation !== this.generation;
       this.iterationController = iteration;
       const onStop = () => iteration.abort();
       stopSignal.addEventListener('abort', onStop, { once: true });
       let activeBatch: PendingInboundBatch | undefined;
       try {
-        const snapshot = await this.gateway.probeStatus('lark', enabledIds, { signal: iteration.signal });
+        const { source, count } = await PluginInboundSource.select(
+          this.gateway, selection.enabled, selection.config, iteration.signal,
+        );
         if (stale()) continue;
-        const ready = snapshot.bridges.filter(entry => entry.ready && entry.authenticated
-          && entry.capabilities.includes('send') && entry.capabilities.includes('inbound')
-          && enabledIds.includes(entry.pluginId));
-        if (ready.length !== 1) {
+        if (!source) {
           failures += 1;
           if (failures === 1 || failures % 10 === 0) {
-            this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound bridge unavailable count=${ready.length}`);
+            this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound bridge unavailable count=${count}`);
           }
           await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
           continue;
         }
-        const pluginId = ready[0].pluginId;
+        const pluginId = source.id;
 
         // Re-verify config and plugin enablement after probeStatus so a plugin
         // disabled during the probe is never polled.
         this.reconcile();
-        if (stale() || !this.enabledPluginIdsSnapshot.includes(pluginId)) continue;
+        if (stale() || !this.selection?.enabled.includes(pluginId)) continue;
 
         if (this.pendingBatch) {
-          if (this.isPendingBatchExpired(this.pendingBatch)
+          if (this.isExpired(this.pendingBatch.capturedAtMs)
               || this.pendingBatch.pluginId !== pluginId
-              || this.pendingBatch.targetKey !== iterationTargetKey) {
+              || this.pendingBatch.ownerKey !== selection.ownerKey) {
             this.pendingBatch = undefined;
           } else {
             activeBatch = this.pendingBatch;
@@ -1082,25 +1167,9 @@ export class PersonalSubstituteInboundPoller {
         }
 
         if (!activeBatch) {
-          const outcome = await this.gateway.pollInbound('lark', {
-            platform: 'lark',
-            sessionId: `personal-substitute:${this.options.larkAppId}`,
-            since: this.cursor,
-            waitSec: this.waitSec,
-            limit: 100,
-          }, {
-            enabledPluginIds: enabledIds,
-            bridgePluginId: pluginId,
-            signal: iteration.signal,
-          });
+          const result = await this.poll(source, iteration.signal);
+          this.reconcile();
           if (stale()) continue;
-          if (!outcome.ok) {
-            failures += 1;
-            this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound poll failed code=${outcome.code}`);
-            await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
-            continue;
-          }
-          const result: ImUserBridgeInboundPollResponse = outcome.result;
           const nextCursor = nonEmptyId(result.cursor);
           if (!nextCursor) {
             failures += 1;
@@ -1110,7 +1179,7 @@ export class PersonalSubstituteInboundPoller {
           }
           activeBatch = {
             pluginId,
-            targetKey: iterationTargetKey,
+            ownerKey: selection.ownerKey,
             self: result.self,
             cursor: nextCursor,
             capturedAtMs: this.now(),
@@ -1127,7 +1196,7 @@ export class PersonalSubstituteInboundPoller {
         // If a config epoch switch interrupted delivery mid-batch, never deliver
         // further messages or commit the cursor inside the stale epoch. Carry the
         // batch (remaining tail, or an already-fully-delivered watermark cursor)
-        // into the new epoch, bounded by pendingBatchMaxAgeMs, targetKey, and the
+        // into the new epoch, bounded by pendingBatchMaxAgeMs, ownerKey, and the
         // same pluginId, so it resumes instead of resetting to 'now' and skipping
         // messages that arrived after the batch cursor.
         if (stale()) {
@@ -1138,7 +1207,7 @@ export class PersonalSubstituteInboundPoller {
         }
         const commitCursor = nonEmptyId(activeBatch.cursor);
         if (commitCursor) {
-          this.cursor = commitCursor;
+          this.confirmed = { sourceId: pluginId, cursor: commitCursor, ownerKey: selection.ownerKey };
         }
         this.pendingBatch = undefined;
         failures = 0;
@@ -1155,7 +1224,7 @@ export class PersonalSubstituteInboundPoller {
         // An epoch switch can land while the backoff wait is in flight. The
         // failed message stays at the head (shift runs only after a successful
         // deliver), so hand the batch to the new epoch; otherwise reconcile's
-        // 'now' reset would skip every undelivered head message.
+        // next poll might otherwise miss the unacknowledged tail.
         if (stale()) {
           if (!stopSignal.aborted && activeBatch) {
             this.pendingBatch = activeBatch;
@@ -1167,5 +1236,15 @@ export class PersonalSubstituteInboundPoller {
         if (this.iterationController === iteration) this.iterationController = undefined;
       }
     }
+  }
+
+  private poll(source: PersonalSubstituteInboundSource, signal: AbortSignal): Promise<ImUserBridgeInboundPollResponse> {
+    return source.poll({
+      platform: 'lark',
+      sessionId: `personal-substitute:${this.options.larkAppId}`,
+      since: this.confirmed?.sourceId === source.id ? this.confirmed.cursor : 'now',
+      waitSec: this.waitSec,
+      limit: 100,
+    }, signal);
   }
 }

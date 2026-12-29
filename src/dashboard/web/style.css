@@ -19425,6 +19425,11 @@ form.dashboard-toolbar > input[type="text"]:focus {
   align-items: start;
 }
 
+.personal-substitute-two-column .settings-field-row > .settings-help {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
 .personal-substitute-group {
   min-width: 0;
   margin: 0;
@@ -42477,6 +42482,7 @@ main:has(.page.bot-defaults-page) .page.bot-defaults-page:has(#bd-panel-oncall:n
   padding: 2px 6px; border-radius: 5px; background: var(--bg-soft); color: var(--fg); font-size: 11.5px;
 }
 .bm-mem-proposal-summary { margin: 0; padding: 0 14px 10px; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+.bm-mem-proposal-choice { display: flex; align-items: center; gap: 8px; padding: 0 14px 12px; }
 .bm-mem-diff-badge-create { background: var(--success-soft); color: var(--success); }
 .bm-mem-diff-badge-update { background: var(--accent-soft); color: var(--accent); }
 .bm-mem-diff-stats { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }

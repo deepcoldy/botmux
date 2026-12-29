@@ -218,6 +218,25 @@ async function reopenDm({ agent, page }: BrowserSession, bot: ChatModeBot): Prom
   await openChat(page, agent, bot);
 }
 
+interface SessionGroupRecoveryOps {
+  reopenDm: () => Promise<void>;
+  openGroup: () => Promise<void>;
+}
+
+/** Reload the DM, then reopen the original session group to render late replies. */
+export async function reopenSessionGroup(
+  session: BrowserSession,
+  bot: ChatModeBot,
+  groupName: string,
+  ops: SessionGroupRecoveryOps = {
+    reopenDm: () => reopenDm(session, bot),
+    openGroup: () => openSessionGroup(session, groupName),
+  },
+): Promise<void> {
+  await ops.reopenDm();
+  await ops.openGroup();
+}
+
 async function setDmMode(session: BrowserSession, bot: ChatModeBot, label: string): Promise<void> {
   const { agent, page } = session;
   // `topic` is reported as `new-topic`; `/reply-mode new-topic` is accepted too.
@@ -310,7 +329,7 @@ async function dmThreadMode(session: BrowserSession, bot: ChatModeBot): Promise<
 }
 
 /** group: a DM births a dedicated 1-user + 1-bot group that hosts the session. */
-async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<void> {
+export async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<void> {
   const { agent, page } = session;
   await withDmMode(session, bot, 'group', async () => {
     // The group is named after the first 20 characters of the DM (run-e2e
@@ -322,7 +341,7 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
     await withRestore(
       async () => {
         await openSessionGroup(session, groupName);
-        await waitForReplyLine(page, line(p1), { agent });
+        await waitForReplyLine(page, line(p1), { agent, reopen: () => reopenSessionGroup(session, bot, groupName) });
         await agent.aiAssert(
           `当前打开的是群聊"${groupName}"；群里有一条说明"从私聊发起了本次会话"的消息，` +
             `并且机器人以普通消息回复了包含"${expectedReplyMarker(p1)}"的内容`,
@@ -330,7 +349,7 @@ async function dmGroupMode(session: BrowserSession, bot: ChatModeBot): Promise<v
         // Solo group with a live session: no @ needed, same session continues.
         const p2 = probe(`sg2-${slug(bot)}`);
         await typeChatMessage(agent, page, p2);
-        await waitForReplyLine(page, line(p2, p1), { agent });
+        await waitForReplyLine(page, line(p2, p1), { agent, reopen: () => reopenSessionGroup(session, bot, groupName) });
       },
       () => dismissSessionGroup(session, bot, groupName),
     );
@@ -450,6 +469,10 @@ async function dismissSessionGroup(session: BrowserSession, bot: ChatModeBot, gr
   const { agent, page } = session;
   let uiError: unknown;
   try {
+    // A failed reply recovery may have left the browser in the DM or search
+    // view. /dismiss is group-scoped, so never type it until the exact original
+    // group is open again; if that cannot be proven, let OpenAPI decide cleanup.
+    await openGroupChat(page, agent, groupName, { lease: false, timeoutMs: 90_000 });
     await typeChatMessage(agent, page, '/dismiss');
     const confirm = page.getByText(DISMISS_CONFIRM_LABEL).last();
     const deadline = Date.now() + 60_000;

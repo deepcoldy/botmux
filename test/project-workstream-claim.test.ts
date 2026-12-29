@@ -5,8 +5,15 @@ import { config } from '../src/config.js';
 import * as registry from '../src/bot-registry.js';
 import * as client from '../src/im/lark/client.js';
 import * as sessionStore from '../src/services/session-store.js';
+import * as daemonDiscovery from '../src/utils/daemon-discovery.js';
+import * as daemonIpc from '../src/core/daemon-ipc-auth.js';
+import * as attachments from '../src/services/project-workstream-attachments.js';
 import {
+  consumeOwnerlessProjectSourceClaim,
   localClaimOwnerlessProjectSource,
+  localConsumeOwnerlessProjectSourceClaim,
+  localRollbackOwnerlessProjectSourceClaim,
+  rollbackOwnerlessProjectSourceClaim,
   setProjectWorkstreamPool,
 } from '../src/services/project-workstream-runtime.js';
 
@@ -100,6 +107,120 @@ describe('localClaimOwnerlessProjectSource owner-boundary denial matrix', () => 
     expect(workerSession.ownerOpenId).toBe('ou_worker_human');
     expect(workerDs.ownerOpenId).toBe('ou_worker_human');
     expect(updateSession).toHaveBeenCalledWith(workerSession);
+  });
+
+  it('peer claim 在提交前回查主控权限，拒绝时不写 owner，恢复后可正常认领', async () => {
+    const online = vi.spyOn(daemonDiscovery, 'findOnlineDaemon').mockReturnValue({ ipcPort: 32123 } as any);
+    const ipc = vi.spyOn(daemonIpc, 'fetchDaemonIpc').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, valid: false }), { status: 200 }),
+    );
+    const input = { ...baseInput(), claimAuthoritySnapshot: 'opaque-authority-snapshot' };
+    const denied = await localClaimOwnerlessProjectSource(input);
+    expect(denied).toEqual({ ok: false, error: 'project_attachment_turn_stale' });
+    expect(workerSession.ownerUnionId).toBeUndefined();
+    expect(workerSession.ownerOpenId).toBeUndefined();
+    expect(updateSession).not.toHaveBeenCalled();
+    expect(online).toHaveBeenCalledWith(COORD_APP);
+    expect(ipc).toHaveBeenCalledWith(32123, '/api/project-workstream/claim-authority', expect.any(Object));
+    const wire = JSON.parse(String(ipc.mock.calls[0][2]?.body));
+    expect(wire).toMatchObject({
+      sourceLarkAppId: WORKER_APP,
+      sourceSessionId: SESSION_ID,
+      claimantLarkAppId: COORD_APP,
+      claimAuthoritySnapshot: 'opaque-authority-snapshot',
+      via: 'topic_card_confirm',
+    });
+
+    ipc.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, valid: true }), { status: 200 }));
+    const accepted = await localClaimOwnerlessProjectSource(input);
+    expect(accepted).toMatchObject({ ok: true, alreadyClaimed: false });
+    expect(workerSession.ownerUnionId).toBe('on_same_human');
+    expect(workerSession.ownerOpenId).toBe('ou_worker_human');
+    expect(updateSession).toHaveBeenCalledWith(workerSession);
+  });
+
+  it('本地回调在提交点拒绝时不发起 peer 回查，也不改变 owner', async () => {
+    const online = vi.spyOn(daemonDiscovery, 'findOnlineDaemon');
+    const result = await localClaimOwnerlessProjectSource({
+      ...baseInput(),
+      claimAuthoritySnapshot: 'opaque-authority-snapshot',
+      authorizationStillValid: () => false,
+    });
+    expect(result).toEqual({ ok: false, error: 'project_attachment_turn_stale' });
+    expect(online).not.toHaveBeenCalled();
+    expect(updateSession).not.toHaveBeenCalled();
+    expect(workerSession.ownerUnionId).toBeUndefined();
+    expect(workerSession.ownerOpenId).toBeUndefined();
+  });
+
+  it('claim 回滚按一次性 claimId 做 CAS，旧 token 不得删除后续归属', async () => {
+    const claimId = '00000000-0000-4000-8000-000000000001';
+    const claimed = await localClaimOwnerlessProjectSource({ ...baseInput(), claimId });
+    expect(claimed).toMatchObject({ ok: true, alreadyClaimed: false });
+    expect(workerSession.projectImportClaimId).toBe(claimId);
+
+    const prematureConsume = await localConsumeOwnerlessProjectSourceClaim({ ...baseInput(), claimId });
+    expect(prematureConsume).toEqual({ ok: false, error: 'source_claim_not_attached' });
+    expect(workerSession.ownerUnionId).toBe('on_same_human');
+    expect(workerSession.projectImportClaimId).toBe(claimId);
+
+    const stale = await localRollbackOwnerlessProjectSourceClaim({
+      ...baseInput(), claimId: '00000000-0000-4000-8000-000000000002',
+    });
+    expect(stale).toEqual({ ok: false, error: 'source_claim_cas_conflict' });
+    expect(workerSession.ownerUnionId).toBe('on_same_human');
+    expect(workerSession.ownerOpenId).toBe('ou_worker_human');
+
+    const rolledBack = await localRollbackOwnerlessProjectSourceClaim({ ...baseInput(), claimId });
+    expect(rolledBack).toEqual({ ok: true });
+    expect(workerSession.ownerUnionId).toBeUndefined();
+    expect(workerSession.ownerOpenId).toBeUndefined();
+    expect(workerSession.projectImportClaimId).toBeUndefined();
+  });
+
+  it('匹配 attachment 即使 closed 也永久阻止迟到 rollback 删除恢复后的 owner', async () => {
+    const claimId = '00000000-0000-4000-8000-000000000004';
+    await localClaimOwnerlessProjectSource({ ...baseInput(), claimId });
+    vi.spyOn(attachments, 'readProjectAttachmentRecord').mockReturnValue({
+      phase: 'active',
+      state: 'closed',
+      source: {
+        sessionId: SESSION_ID,
+        larkAppId: WORKER_APP,
+        routeRevision: 2,
+      },
+    } as any);
+    const result = await localRollbackOwnerlessProjectSourceClaim({ ...baseInput(), claimId });
+    expect(result).toEqual({ ok: false, error: 'source_claim_already_attached' });
+    expect(workerSession.ownerUnionId).toBe('on_same_human');
+    expect(workerSession.ownerOpenId).toBe('ou_worker_human');
+    expect(workerSession.projectImportClaimId).toBe(claimId);
+  });
+
+  it('peer rollback/consume IPC 携带同一 claimId 并只接受明确成功响应', async () => {
+    setProjectWorkstreamPool({ findActiveBySessionId: () => undefined });
+    vi.mocked(sessionStore.getOwnedSession).mockReturnValue(undefined);
+    vi.spyOn(daemonDiscovery, 'findOnlineDaemon').mockReturnValue({ ipcPort: 32124 } as any);
+    const ipc = vi.spyOn(daemonIpc, 'fetchDaemonIpc').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    );
+    const claimId = '00000000-0000-4000-8000-000000000003';
+    const result = await rollbackOwnerlessProjectSourceClaim({ ...baseInput(), claimId });
+    expect(result).toEqual({ ok: true });
+    expect(ipc).toHaveBeenCalledWith(32124, '/api/project-workstream/rollback-claim', expect.any(Object));
+    const wire = JSON.parse(String(ipc.mock.calls[0][2]?.body));
+    expect(wire).toMatchObject({
+      sourceLarkAppId: WORKER_APP,
+      sourceSessionId: SESSION_ID,
+      claimantLarkAppId: COORD_APP,
+      claimId,
+    });
+
+    ipc.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    expect(await consumeOwnerlessProjectSourceClaim({ ...baseInput(), claimId })).toEqual({ ok: true });
+    expect(ipc).toHaveBeenNthCalledWith(2, 32124, '/api/project-workstream/consume-claim', expect.any(Object));
+    const consumeWire = JSON.parse(String(ipc.mock.calls[1][2]?.body));
+    expect(consumeWire).toMatchObject({ sourceSessionId: SESSION_ID, claimId });
   });
 
   it('refuses to overwrite a session already owned by a different human (source_owner_already_present) without mutating it', async () => {

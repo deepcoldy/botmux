@@ -47,6 +47,7 @@ import {
 } from './process-identity.js';
 import { logger } from './logger.js';
 import { pidIsSignalable } from './process-alive.js';
+import { resolveDurableConfigMutationPath } from './durable-config-path.js';
 
 const MAX_WAIT_MS = 5_000;
 const RETRY_BASE_MS = 25;
@@ -899,6 +900,7 @@ export async function withFileLock<T>(
   fn: (lease: FileLockLease) => Promise<T>,
   opts: FileLockOptions = {},
 ): Promise<T> {
+  targetPath = resolveDurableConfigMutationPath(targetPath);
   const maxWaitMs = opts.maxWaitMs ?? MAX_WAIT_MS;
   const minStaleAgeMs = opts.minStaleAgeMs ?? MIN_STALE_AGE_MS;
   const lockPath = targetPath + '.lock';
@@ -1107,7 +1109,7 @@ export function withFileLockSync<T>(
   fn: () => T,
   opts: FileLockOptions = {},
 ): T {
-  const lease = acquireFileLockSync(targetPath, opts);
+  const lease = acquireFileLockSync(resolveDurableConfigMutationPath(targetPath), opts);
   try {
     return fn();
   } finally {

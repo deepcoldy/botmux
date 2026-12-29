@@ -1,6 +1,6 @@
 // test/terminal-proxy.test.ts
 import { describe, it, expect, afterEach } from 'vitest';
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, request as httpRequest, type Server, type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect } from 'node:net';
 import { WebSocketServer, WebSocket } from 'ws';
 import { parseTarget, startTerminalProxy, type TerminalProxyHandle } from '../src/core/terminal-proxy.js';
@@ -369,8 +369,9 @@ describe('terminal proxy — on-demand wake (ensureWorkerPort)', () => {
     const res = await fetch(
       `http://127.0.0.1:${proxy.port}/s/sleeping/?viewToken=card-view`,
     );
-    expect(res.status).toBe(503);
-    expect(res.headers.get('content-type')).toContain('text/html');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('text/html; charset=utf-8');
+    expect(res.headers.get('cache-control')).toBe('no-store');
     expect(res.headers.get('retry-after')).toBeNull();
     const html = await res.text();
     expect(html).toContain('Terminal is starting');
@@ -391,7 +392,8 @@ describe('terminal proxy — on-demand wake (ensureWorkerPort)', () => {
     const closed = await fetch(
       `http://127.0.0.1:${proxy.port}/s/closed/?viewToken=card-view`,
     );
-    expect(closed.status).toBe(410);
+    expect(closed.status).toBe(200);
+    expect(closed.headers.get('cache-control')).toBe('no-store');
     const closedHtml = await closed.text();
     expect(closedHtml).toContain('该会话已关闭');
     expect(closedHtml).not.toContain('<button');
@@ -403,17 +405,47 @@ describe('terminal proxy — on-demand wake (ensureWorkerPort)', () => {
     expect(await stale.text()).toContain('终端链接已失效');
   });
 
-  it('renders a not-found page for an unknown session', async () => {
+  it('renders a not-found page for an authorized missing-session result', async () => {
     proxy = await startTerminalProxy({
       port: 0, host: '127.0.0.1',
       resolvePort: () => undefined,
       ensureWorkerPort: async () => undefined,
       resolveSessionState: () => 'not-found',
-      authorizeStatusPage: () => false,
+      authorizeStatusPage: () => true,
     });
     const res = await fetch(`http://127.0.0.1:${proxy.port}/s/missing/`);
-    expect(res.status).toBe(404);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('text/html; charset=utf-8');
     expect(await res.text()).toContain('找不到该会话');
+  });
+
+  it.each([
+    ['starting', 503], ['unavailable', 503], ['closed', 410], ['not-found', 404],
+  ] as const)('returns 200 for an authorized %s document but keeps its WS rejection', async (state, upgradeStatus) => {
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      resolveSessionState: () => state,
+      resolveStatusPageLocale: () => 'en',
+      authorizeStatusPage: () => true,
+    });
+    const page = `http://127.0.0.1:${proxy.port}/s/session/?viewToken=read`;
+    for (const method of ['GET', 'HEAD'] as const) {
+      const response = await fetch(page, { method });
+      expect(response.status).toBe(200);
+      expect(response.headers.get('content-type')).toBe('text/html; charset=utf-8');
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      if (method === 'GET') expect(await response.text()).toContain(`data-botmux-terminal-status="${state}"`);
+      else expect(await response.text()).toBe('');
+    }
+    const ws = new WebSocket(`ws://127.0.0.1:${proxy.port}/s/session/?viewToken=read`);
+    const status = await new Promise<number | undefined>(resolve => {
+      ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+      ws.on('open', () => resolve(101));
+      ws.on('error', () => resolve(undefined));
+    });
+    ws.terminate();
+    expect(status).toBe(upgradeStatus);
   });
 
   it('collapses an ensureWorkerPort error to 502 (not a crash)', async () => {
@@ -504,13 +536,16 @@ describe('terminal proxy — authenticate before waking (#2004)', () => {
       authorizeStatusPage: () => false,
       authorizeWake: () => decision,
     });
-    const denied = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/`);
+    const denied = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/`, {
+      headers: { 'accept-language': 'en' },
+    });
     expect(denied.status).toBe(403);
     expect(await denied.text()).toContain('Terminal link expired');
 
     decision = 'suspended';
     const suspended = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/?viewToken=card`);
-    expect(suspended.status).toBe(503);
+    expect(suspended.status).toBe(200);
+    expect(suspended.headers.get('cache-control')).toBe('no-store');
     const html = await suspended.text();
     expect(html).toContain('Session suspended');
     expect(html).toContain('<html lang="en">');
@@ -551,5 +586,196 @@ describe('terminal proxy — authenticate before waking (#2004)', () => {
     const res = await fetch(`http://127.0.0.1:${proxy.port}/s/live/`);
     expect(res.status).toBe(200);
     expect(asked).toBe(0);
+  });
+});
+
+describe('terminal proxy — suspended reason and recovery', () => {
+  it('renders authorized detail on page navigation while keeping WS upgrades strict', async () => {
+    let detailReads = 0;
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      ensureWorkerPort: async () => undefined,
+      resolveSessionState: () => 'starting',
+      resolveStatusPageLocale: () => 'en',
+      authorizeWake: (_sessionId, request) => request.intent === 'page' ? 'wake-form' : 'suspended',
+      resolveSuspendedStatus: () => {
+        detailReads++;
+        return { reason: 'live_worker_cap', maxLiveWorkers: 4, recovery: 'recoverable' };
+      },
+    });
+    const path = `/s/s1/?token=write`;
+    const page = await fetch(`http://127.0.0.1:${proxy.port}${path}`);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain('data-suspend-reason="known"');
+    expect(detailReads).toBe(1);
+    const head = await fetch(`http://127.0.0.1:${proxy.port}${path}`, { method: 'HEAD' });
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe('');
+    expect(detailReads).toBe(2);
+
+    const ws = new WebSocket(`ws://127.0.0.1:${proxy.port}${path}`);
+    const status = await new Promise<number | undefined>(resolve => {
+      ws.on('unexpected-response', (_req, res) => resolve(res.statusCode));
+      ws.on('open', () => resolve(101));
+      ws.on('error', () => resolve(undefined));
+    });
+    ws.terminate();
+    expect(status).toBe(503);
+    // A background reconnect does not need (and must not receive) host detail.
+    expect(detailReads).toBe(2);
+  });
+
+  it('does not resolve suspend detail for an unauthorized page', async () => {
+    let detailReads = 0;
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      ensureWorkerPort: async () => undefined,
+      resolveSessionState: sessionId => sessionId === 'missing' ? 'not-found' : 'starting',
+      authorizeWake: () => 'deny',
+      resolveSuspendedStatus: () => { detailReads++; return { reason: 'host_pressure' }; },
+    });
+    const response = await fetch(`http://127.0.0.1:${proxy.port}/s/private/`);
+    expect(response.status).toBe(403);
+    const body = await response.text();
+    expect(body).not.toContain('<section class="suspend-reason"');
+    const missing = await fetch(`http://127.0.0.1:${proxy.port}/s/missing/`);
+    expect(missing.status).toBe(403);
+    expect(await missing.text()).toBe(body);
+    expect(detailReads).toBe(0);
+  });
+
+  it('shows read-only guidance when recovery is possible, and a missing-directory page without a form', async () => {
+    let recovery: 'recoverable' | 'missing-working-dir' = 'recoverable';
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      ensureWorkerPort: async () => undefined,
+      resolveSessionState: () => 'starting',
+      authorizeWake: () => 'suspended',
+      resolveSuspendedStatus: () => ({ reason: 'idle_timeout', recovery }),
+    });
+    const page = `http://127.0.0.1:${proxy.port}/s/s1/?viewToken=read`;
+    const readOnly = await fetch(page);
+    expect(readOnly.status).toBe(200);
+    expect(await readOnly.text()).toContain('data-access="read-only"');
+
+    recovery = 'missing-working-dir';
+    const missing = await fetch(page);
+    expect(missing.status).toBe(200);
+    const html = await missing.text();
+    expect(html).toContain('data-recovery="missing-working-dir"');
+    expect(html).not.toContain('<form');
+    expect(html).not.toContain('data-access="read-only"');
+  });
+
+  it('rechecks before an explicit wake and does not fork when the directory is already gone', async () => {
+    let wakes = 0;
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      ensureWorkerPort: async () => { wakes++; return undefined; },
+      resolveSessionState: () => 'starting',
+      authorizeWake: () => 'wake',
+      resolveSuspendedStatus: () => ({ reason: 'idle_ttl', recovery: 'missing-working-dir' }),
+    });
+    const response = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/?token=write`, {
+      method: 'POST', redirect: 'manual',
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('data-recovery="missing-working-dir"');
+    expect(response.headers.get('location')).toBeNull();
+    expect(wakes).toBe(0);
+  });
+
+  it('rechecks after a failed asynchronous start to catch deletion during the click', async () => {
+    let recovery: 'recoverable' | 'missing-working-dir' = 'recoverable';
+    let wakes = 0;
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      ensureWorkerPort: async () => {
+        wakes++;
+        recovery = 'missing-working-dir';
+        return undefined;
+      },
+      resolveSessionState: () => 'starting',
+      authorizeWake: () => 'wake',
+      resolveSuspendedStatus: () => ({ reason: 'idle_ttl', recovery }),
+    });
+    const response = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/?token=write`, {
+      method: 'POST', redirect: 'manual',
+    });
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('data-recovery="missing-working-dir"');
+    expect(html).not.toContain('<form');
+    expect(wakes).toBe(1);
+  });
+
+  it.each(['/xterm.js', '/api/state', '/api/'] as const)(
+    'keeps the strict error status for non-document GET %s',
+    async (path) => {
+      proxy = await startTerminalProxy({
+        port: 0, host: '127.0.0.1',
+        resolvePort: () => undefined,
+        ensureWorkerPort: async () => undefined,
+        resolveSessionState: () => 'unavailable',
+        authorizeWake: () => 'suspended',
+        resolveSuspendedStatus: () => ({ reason: 'idle_timeout', recovery: 'recoverable' }),
+      });
+      const response = await fetch(`http://127.0.0.1:${proxy.port}/s/s1${path}`);
+      expect(response.status).toBe(503);
+      expect(response.headers.get('content-type')).toContain('text/html');
+      expect(await response.text()).toContain('data-botmux-terminal-status="suspended"');
+
+      const head = await fetch(`http://127.0.0.1:${proxy.port}/s/s1${path}`, { method: 'HEAD' });
+      expect(head.status).toBe(503);
+      expect(await head.text()).toBe('');
+    },
+  );
+
+  it('keeps extensionless nested document navigations readable', async () => {
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      ensureWorkerPort: async () => undefined,
+      resolveSessionState: () => 'starting',
+      authorizeWake: () => 'wake-form',
+      resolveSuspendedStatus: () => ({ reason: 'idle_timeout', recovery: 'recoverable' }),
+    });
+    const response = await fetch(`http://127.0.0.1:${proxy.port}/s/s1/nested/page?token=write`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('<form');
+  });
+
+  it('does not let a trailing slash override a non-document fetch destination', async () => {
+    proxy = await startTerminalProxy({
+      port: 0, host: '127.0.0.1',
+      resolvePort: () => undefined,
+      ensureWorkerPort: async () => undefined,
+      resolveSessionState: () => 'unavailable',
+      authorizeWake: () => 'suspended',
+      resolveSuspendedStatus: () => ({ reason: 'idle_timeout', recovery: 'recoverable' }),
+    });
+    const response = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({
+        host: '127.0.0.1',
+        port: proxy!.port,
+        path: '/s/s1/nested/',
+        method: 'GET',
+        headers: { 'sec-fetch-dest': 'script' },
+      }, res => {
+        const chunks: Buffer[] = [];
+        res.on('data', chunk => chunks.push(chunk as Buffer));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }));
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    expect(response.status).toBe(503);
+    expect(response.body).toContain('data-botmux-terminal-status="suspended"');
   });
 });
