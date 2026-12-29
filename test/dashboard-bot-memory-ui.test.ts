@@ -1086,6 +1086,47 @@ const sampleProposal = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
+it('round10 offers only write and never and sends all-never choices to approval', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal() });
+  const card = renderer.root.findByProps({ className: 'bm-mem-proposal' });
+  for (const select of card.findAllByType('select')) {
+    expect(select.findAllByType('option').map(option => option.props.value)).toEqual(['write', 'never']);
+    expect(select.props.value).toBe('write');
+  }
+  expect(text(card)).toContain('不记的内容以后不再提');
+  requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'rejected', submittedChoices: ['never', 'never', 'never'] }),
+    overview: { ...overview, pendingProposal: null } }));
+  await press('allSkip');
+  expect(write('POST', '/proposals/prop-123/approve')).toEqual({ choices: ['never', 'never', 'never'] });
+  expect(toast).toHaveBeenCalledWith(label('proposalNeverRecorded'), { kind: 'success' });
+});
+
+it('round11 offers ignore once for a note-only proposal', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal({ changes: [] }) });
+  const card = renderer.root.findByProps({ className: 'bm-mem-proposal' });
+  expect(text(card)).not.toContain(label('allSkip'));
+  expect(text(card)).toContain('忽略本次');
+  requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'rejected', changes: [] }),
+    overview: { ...overview, pendingProposal: null } }));
+  await click(card.findAllByType('button').find(item => text(item) === '忽略本次')!);
+  expect(write('POST', '/proposals/prop-123/reject')).toEqual({});
+});
+
+it('round10 displays an old saved skip as ignore-once and retries it without rewriting', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal({ submittedChoices: ['skip', 'never', 'write'] }) });
+  const card = renderer.root.findByProps({ className: 'bm-mem-proposal' });
+  const selects = card.findAllByType('select');
+  expect(selects[0]!.props.value).toBe('skip');
+  expect(text(selects[0]!)).toContain('忽略本次');
+  expect(selects.every(select => select.props.disabled)).toBe(true);
+  expect(button('allWrite').props.disabled).toBe(true);
+  expect(button('allSkip').props.disabled).toBe(true);
+  requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'applied', submittedChoices: ['skip', 'never', 'write'] }),
+    overview: { ...overview, pendingProposal: null } }));
+  await press('submitChoices');
+  expect(write('POST', '/proposals/prop-123/approve')).toEqual({ choices: ['skip', 'never', 'write'] });
+});
+
 it('renders pendingProposal with line-level diffs, expand toggle, and disables compile', async () => {
   await mount({ ...overview, pendingProposal: sampleProposal() });
   const card = renderer.root.findByProps({ className: 'bm-mem-proposal' });
@@ -1116,7 +1157,7 @@ it('renders pendingProposal with line-level diffs, expand toggle, and disables c
 it('explains suppression and empty rejection lists and uses the bot-owner error', async () => {
   const suppressed = [{ title: '虚构候选', matches: [{ rejectionId: 'fictional', rejectionTitle: '虚构拒绝' }] }];
   await mount({ ...overview, pendingProposal: sampleProposal({ suppressed }), rejections: [], lastSuppressed: suppressed });
-  expect(text(renderer.root)).toContain('「虚构候选」与以后别记中的「虚构拒绝」意思相同');
+  expect(text(renderer.root)).toContain('「虚构候选」与不记清单中的「虚构拒绝」意思相同');
   expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal-choice' })).toHaveLength(3);
   await press('advanced');
   expect(text(renderer.root)).toContain(label('rejectionsEmpty'));
@@ -1149,17 +1190,17 @@ it('approves, rejects, and reloads on proposal_conflict', async () => {
   expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal' })).toHaveLength(0);
   expect(button('compile').props.disabled).toBe(false);
 
-  // Reject flow
+  // All-never flow
   requests.mockClear();
   await mount({ ...overview, pendingProposal: sampleProposal() });
   requests.mockReturnValueOnce(json({
     ok: true,
-    proposal: sampleProposal({ status: 'rejected' }),
+    proposal: sampleProposal({ status: 'rejected', submittedChoices: ['never', 'never', 'never'] }),
     overview: { ...overview, pendingProposal: null },
   }));
   await press('allSkip');
-  expect(write('POST', '/proposals/prop-123/reject')).toEqual({});
-  expect(toast).toHaveBeenCalledWith(label('proposalRejected'), { kind: 'success' });
+  expect(write('POST', '/proposals/prop-123/approve')).toEqual({ choices: ['never', 'never', 'never'] });
+  expect(toast).toHaveBeenCalledWith(label('proposalNeverRecorded'), { kind: 'success' });
   expect(renderer.root.findAllByProps({ className: 'bm-mem-proposal' })).toHaveLength(0);
 
   // Conflict reloads overview and clears stale pending card
@@ -1184,17 +1225,16 @@ it('submits individual memory choices with a single request', async () => {
   const selects = card.findAllByType('select');
   expect(selects.map((item) => item.props.value)).toEqual(['write', 'write', 'write']);
   await change(selects[1]!, 'never');
-  await change(selects[2]!, 'skip');
+  await change(selects[2]!, 'never');
   requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'applied' }),
     overview: { ...overview, pendingProposal: null } }));
   await press('submitChoices');
-  expect(write('POST', '/proposals/prop-123/approve')).toEqual({ choices: ['write', 'never', 'skip'] });
+  expect(write('POST', '/proposals/prop-123/approve')).toEqual({ choices: ['write', 'never', 'never'] });
 });
 
-it('round9-10 describes the returned rejected status when all individual choices are skipped', async () => {
-  await mount({ ...overview, pendingProposal: sampleProposal() });
-  for (const select of renderer.root.findByProps({ className: 'bm-mem-proposal' }).findAllByType('select')) await change(select, 'skip');
-  requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'rejected' }),
+it('round9-10 describes a restored legacy skip decision as ignored', async () => {
+  await mount({ ...overview, pendingProposal: sampleProposal({ submittedChoices: ['skip', 'skip', 'skip'] }) });
+  requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'rejected', submittedChoices: ['skip', 'skip', 'skip'] }),
     overview: { ...overview, pendingProposal: null } }));
   await press('submitChoices');
   expect(toast).toHaveBeenCalledWith(label('proposalRejected'), { kind: 'success' });
@@ -1203,7 +1243,7 @@ it('round9-10 describes the returned rejected status when all individual choices
 it('round9-10 describes partial writes separately from writing all', async () => {
   await mount({ ...overview, pendingProposal: sampleProposal() });
   const selects = renderer.root.findByProps({ className: 'bm-mem-proposal' }).findAllByType('select');
-  await change(selects[1]!, 'skip');
+  await change(selects[1]!, 'never');
   requests.mockReturnValueOnce(json({ ok: true, proposal: sampleProposal({ status: 'applied' }),
     overview: { ...overview, pendingProposal: null } }));
   await press('submitChoices');

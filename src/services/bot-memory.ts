@@ -195,6 +195,7 @@ export interface BotMemoryAutoCompileConfig {
 }
 
 export type BotMemoryProposalStatus = 'pending' | 'applied' | 'rejected' | 'conflict';
+// `skip` is retained only for previously sent cards and saved choices.
 export type BotMemoryProposalChoice = 'write' | 'skip' | 'never';
 
 export interface BotMemoryProposalChange {
@@ -2298,7 +2299,7 @@ export async function approveBotMemoryProposal(
         verifyProposalCallbackRef(proposal, opts);
 
         const choices = opts?.choices ?? proposal.changes.map(() => 'write' as const);
-        if (!Array.isArray(choices) || choices.length !== proposal.changes.length
+        if ((opts?.choices?.length === 0 && !proposal.submittedChoices) || !Array.isArray(choices) || choices.length !== proposal.changes.length
           || !choices.every((choice) => choice === 'write' || choice === 'skip' || choice === 'never')) {
           throw new BotMemoryError(400, 'invalid_proposal_choices');
         }
@@ -2778,7 +2779,7 @@ export async function approveBotMemoryProposal(
       if (store.pending?.id === proposalId) {
         verifyProposalCallbackRef(store.pending, opts);
         const choices = opts?.choices ?? store.pending.changes.map(() => 'write' as const);
-        if (!Array.isArray(choices) || choices.length !== store.pending.changes.length
+        if ((opts?.choices?.length === 0 && !store.pending.submittedChoices) || !Array.isArray(choices) || choices.length !== store.pending.changes.length
           || !choices.every((choice) => choice === 'write' || choice === 'skip' || choice === 'never')) {
           throw new BotMemoryError(400, 'invalid_proposal_choices');
         }

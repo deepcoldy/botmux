@@ -104,6 +104,11 @@ function statusFooterText(proposal: BotMemoryCardProposal, english: boolean): st
       : '✅ 已确认写入记忆库';
   }
   if (proposal.status === 'rejected') {
+    if (proposal.submittedChoices?.some((choice) => choice === 'never')) {
+      return english
+        ? "Items marked Don't remember were added to the Don't remember list. Formal memory was not modified."
+        : '选择不记的内容已加入不记清单，未修改正式记忆';
+    }
     return english
       ? 'Proposal rejected. Formal memory was not modified.'
       : '已忽略本次提案，未修改正式记忆';
@@ -150,8 +155,8 @@ function dashboardLinkButton(dashboardUrl: string, english: boolean): Record<str
 
 function suppressionText(title: string, rejectionTitle: string, english: boolean): string {
   return english
-    ? `“${markdown(title)}” has the same meaning as “${markdown(rejectionTitle)}” in Do not remember`
-    : `「${markdown(title)}」与以后别记中的「${markdown(rejectionTitle)}」意思相同`;
+    ? `“${markdown(title)}” has the same meaning as “${markdown(rejectionTitle)}” in the Don't remember list`
+    : `「${markdown(title)}」与不记清单中的「${markdown(rejectionTitle)}」意思相同`;
 }
 
 export function buildBotMemoryProposalCard(
@@ -176,23 +181,32 @@ export function buildBotMemoryProposalCard(
     const controls: Array<Record<string, unknown>> = [];
     for (const [index, change] of proposal.changes.entries()) {
       controls.push({ tag: 'markdown', content: `**${markdown(change.title)}**\n${markdown(truncate(change.summary, MAX_SUMMARY_CHARS))}` });
+      const options = [
+        { text: { tag: 'plain_text', content: english ? 'Write' : '写入' }, value: 'write' },
+        { text: { tag: 'plain_text', content: english ? "Don't remember" : '不记' }, value: 'never' },
+      ];
+      const saved = proposal.submittedChoices?.[index];
+      // A saved legacy skip must retain its original ignore-once meaning.
+      const savedOption = saved === 'skip'
+        ? { text: { tag: 'plain_text', content: english ? 'Ignore this time' : '忽略本次' }, value: 'skip' }
+        : options.find(option => option.value === saved);
       controls.push({ tag: 'select_static', name: `memory_choice_${index}`, required: true,
-        initial_index: { write: 1, skip: 2, never: 3 }[proposal.submittedChoices?.[index] ?? 'write'],
-        options: [
-          { text: { tag: 'plain_text', content: english ? 'Write' : '写入' }, value: 'write' },
-          { text: { tag: 'plain_text', content: english ? 'Skip this time' : '这次不记' }, value: 'skip' },
-          { text: { tag: 'plain_text', content: english ? 'Do not remember' : '以后别记' }, value: 'never' },
-        ] });
+        initial_index: 1, options: savedOption ? [savedOption] : options });
     }
-    for (const [decision, label] of [
+    const decisions = proposal.changes.length ? [
       ['submit', english ? 'Submit' : '提交'], ['approve', english ? 'Write all' : '全部写入'],
-      ['reject', english ? 'Skip all this time' : '全部这次不记'],
-    ]) {
+      ['never_all', english ? "Don't remember any" : '全部不记'],
+    ] : [['approve', english ? 'Write all' : '全部写入'], ['reject', english ? 'Ignore this time' : '忽略本次']];
+    for (const [decision, label] of decisions) {
       controls.push({ tag: 'button', name: `memory_${decision}`, type: decision === 'submit' ? 'primary' : 'default',
+        ...(proposal.submittedChoices && decision !== 'submit' && (decision === 'reject' || proposal.submittedChoices.some((choice) =>
+          choice !== (decision === 'approve' ? 'write' : 'never'))) ? { disabled: true } : {}),
         text: { tag: 'plain_text', content: label }, form_action_type: 'submit',
         behaviors: [{ type: 'callback', value: { action: BOT_MEMORY_PROPOSAL_ACTION, decision, proposalId: proposal.id, nonce: proposal.nonce } }] });
     }
-    const bodyElements: Array<Record<string, unknown>> = [{ tag: 'markdown', content: overview }];
+    const bodyElements: Array<Record<string, unknown>> = [{ tag: 'markdown', content: overview }, { tag: 'markdown',
+      content: english ? "Items you don't remember won't be suggested again. Remove them from the Don't remember list in Dashboard."
+        : '不记的内容以后不再提，可在 Dashboard 的不记清单里移除。' }];
     if (proposal.changes.length === 0 && proposal.processedInboxPaths.length) {
       bodyElements.push({ tag: 'markdown', content: proposal.processedInboxPaths.map(inlineCode).join('、') });
     }

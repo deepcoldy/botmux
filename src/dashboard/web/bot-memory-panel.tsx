@@ -517,7 +517,9 @@ function Notebook({ bot, active, patchBot, refreshBot, dirtyRef, onEnabledChange
         );
         apply(result.overview, path);
         const resolvedChoices = result.proposal.submittedChoices ?? choices ?? proposal.submittedChoices;
-        const message = result.proposal.status === 'rejected' ? 'proposalRejected'
+        const message = result.proposal.status === 'rejected'
+          ? resolvedChoices?.length && resolvedChoices.every((choice) => choice === 'never') ? 'proposalNeverRecorded'
+            : resolvedChoices?.some((choice) => choice === 'never') ? 'proposalRejectedMixed' : 'proposalRejected'
           : result.proposal.status === 'applied'
             ? resolvedChoices?.some((choice) => choice !== 'write') ? 'proposalPartiallyApplied' : 'proposalApproved'
             : 'unchanged';
@@ -1016,7 +1018,7 @@ function ProposalCard({
           </div>
         </div>
         <div className="bm-mem-row">
-          <button type="button" className="bm-mem-primary" disabled={blocked} onClick={() => onSubmit(visibleChoices)}>{t('submitChoices')}</button>
+          {proposal.changes.length > 0 && <button type="button" className="bm-mem-primary" disabled={blocked} onClick={() => onSubmit(visibleChoices)}>{t('submitChoices')}</button>}
           <button
             type="button"
             disabled={blocked || !!savedChoices?.some((choice) => choice !== 'write')}
@@ -1024,12 +1026,13 @@ function ProposalCard({
           >
             {t('allWrite')}
           </button>
-          <button type="button" disabled={blocked || !!savedChoices?.some((choice) => choice !== 'skip')}
-            onClick={() => savedChoices ? onSubmit(savedChoices) : onReject()}>
+          {proposal.changes.length > 0 ? <button type="button" disabled={blocked || !!savedChoices?.some((choice) => choice !== 'never')}
+            onClick={() => onSubmit(proposal.changes.map(() => 'never'))}>
             {t('allSkip')}
-          </button>
+          </button> : <button type="button" disabled={blocked || !!savedChoices} onClick={onReject}>{t('choiceSkip')}</button>}
         </div>
       </div>
+      <p>{t('choiceNeverHint')}</p>
       {(proposal.suppressed?.length ?? 0) > 0 && <div>
         <strong>{t('suppressedCount', { n: proposal.suppressed!.length })}</strong>
         {proposal.suppressed!.flatMap((item, index) => item.matches.map((match, matchIndex) => <p key={`${index}-${matchIndex}`}>
@@ -1073,7 +1076,7 @@ function ProposalCard({
                   setChoices((current) => current.map((choice, index) => index === idx ? value : choice));
                 }}>
                   <option value="write">{t('choiceWrite')}</option>
-                  <option value="skip">{t('choiceSkip')}</option>
+                  {savedChoices?.[idx] === 'skip' && <option value="skip">{t('choiceSkip')}</option>}
                   <option value="never">{t('choiceNever')}</option>
                 </select>
               </label>

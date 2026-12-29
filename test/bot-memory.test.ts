@@ -5179,6 +5179,117 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     expect(existsSync(join(enabled.root!, note.path))).toBe(true);
   });
 
+  it('round10 legacy ignore consumes its session without adding to the rejection list', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    const sessionId = 'round10-legacy-ignore';
+    const dir = join(fakeHome, '.botmux', 'oncall-traces', '2026-12-19', sessionId); mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'meta.json'), JSON.stringify({ sessionId, larkAppId: APP_ID, chatId: 'oc_fictional',
+      chatType: 'group', status: 'active', turnCount: 1, createdAt: '2026-12-19T08:00:00Z' }));
+    writeFileSync(join(dir, 'events.jsonl'), JSON.stringify({ type: 'turn', turnId: '1', at: '2026-12-19T08:01:00Z',
+      conversationDelta: { status: 'ok', messages: [{ role: 'user', text: '虚构内容', turnIndex: 0 }] } }) + '\n');
+    const bots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    bots[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    writeFileSync(botsPath, JSON.stringify(bots)); __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    let calls = 0;
+    const opts = makeOpts({ now: () => new Date('2026-12-19T10:00:00Z'), analyzerFactory: () => ({ async analyze() {
+      calls++;
+      return JSON.stringify({ operations: [{ action: 'create', category: 'topic', title: '虚构忽略', body: '虚构正文',
+        sources: [`trace:${sessionId}`] }], consumedInbox: [], consumedTraces: [sessionId], skippedTraces: [] });
+    } }) });
+    const proposal = (await compileBotMemory(APP_ID, opts)).overview.pendingProposal!;
+    await rejectBotMemoryProposal(APP_ID, proposal.id, opts);
+    expect(readMemoryRejections(stateDir, APP_ID)).toEqual([]);
+    expect(readMemoryProgress(stateDir, APP_ID).sessions[sessionId]!.history?.at(-1)?.kind).toBe('ignored');
+    await compileBotMemory(APP_ID, opts);
+    expect(calls).toBe(1);
+  });
+
+  it('round10 all-never records every item and blocks the same meaning in another session', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const bots = JSON.parse(readFileSync(botsPath, 'utf8')) as Array<Record<string, unknown>>;
+    bots[0]!.defaultOncall = { traceDir: '~/.botmux/oncall-traces', traceRetentionDays: 30, traceScope: 'all_chats' };
+    writeFileSync(botsPath, JSON.stringify(bots)); __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    const addSession = (sessionId: string) => {
+      const dir = join(fakeHome, '.botmux', 'oncall-traces', '2026-12-19', sessionId); mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'meta.json'), JSON.stringify({ sessionId, larkAppId: APP_ID, chatId: 'oc_fictional',
+        chatType: 'group', status: 'active', turnCount: 1, createdAt: '2026-12-19T08:00:00Z' }));
+      writeFileSync(join(dir, 'events.jsonl'), JSON.stringify({ type: 'turn', turnId: '1', at: '2026-12-19T08:01:00Z',
+        conversationDelta: { status: 'ok', messages: [{ role: 'user', text: '虚构会话内容', turnIndex: 0 }] } }) + '\n');
+    };
+    addSession('round10-first');
+    let extraction = 0; let checks = 0;
+    const opts = makeOpts({ now: () => new Date('2026-12-19T10:00:00Z'), analyzerFactory: () => ({ async analyze(system) {
+      if (system.includes('比较候选记忆')) {
+        checks++;
+        return JSON.stringify({ matches: [{ candidateIndex: 0, rejectionId: readMemoryRejections(stateDir, APP_ID)[0]!.id }] });
+      }
+      extraction++;
+      const sessionId = extraction === 1 ? 'round10-first' : 'round10-second';
+      const titles = extraction === 1 ? ['虚构甲', '虚构乙', '虚构丙'] : ['虚构换说法'];
+      return JSON.stringify({ operations: titles.map(title => ({ action: 'create', category: 'topic', title,
+        body: `虚构内容 ${title}`, sources: [`trace:${sessionId}`] })), consumedInbox: [], consumedTraces: [sessionId], skippedTraces: [] });
+    } }) });
+    const proposal = (await compileBotMemory(APP_ID, opts)).overview.pendingProposal!;
+    const result = await approveBotMemoryProposal(APP_ID, proposal.id, { ...opts, choices: ['never', 'never', 'never'] });
+    expect(result.proposal.status).toBe('rejected');
+    expect(readMemoryRejections(stateDir, APP_ID)).toHaveLength(3);
+    expect(proposal.changes.every(change => !existsSync(join(enabled.root!, change.path)))).toBe(true);
+    addSession('round10-second');
+    const later = await compileBotMemory(APP_ID, opts);
+    expect(checks).toBe(1);
+    expect(later.overview.pendingProposal).toBeNull();
+    expect(later.overview.lastSuppressed?.[0]?.title).toBe('虚构换说法');
+  });
+
+  it.each([
+    { choices: ['write', 'never', 'never'] as const, saved: false, rejected: ['虚构乙', '虚构丙'] },
+    { choices: ['skip', 'never', 'write'] as const, saved: true, rejected: ['虚构乙'] },
+  ])('round10 settles a mixed or restored legacy selection: $saved', async ({ choices, saved, rejected }) => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '虚构便签', body: '虚构内容。' }, makeOpts());
+    const opts = makeOpts({ analyzerFactory: () => ({ async analyze() { return JSON.stringify({ operations:
+      ['虚构甲', '虚构乙', '虚构丙'].map(title => ({ action: 'create', category: 'topic', title,
+        body: `虚构正文 ${title}`, sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`] })),
+    consumedInbox: [note.path], consumedTraces: [], skippedTraces: [] }); } }) });
+    const proposal = (await compileBotMemory(APP_ID, opts)).overview.pendingProposal!;
+    if (saved) {
+      const file = join(stateDir, `bot-memory-proposal-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+      const store = JSON.parse(readFileSync(file, 'utf8'));
+      Object.assign(store.pending, { submittedChoices: [...choices], submittedAt: '2026-12-19T10:00:00Z', submittedBy: 'dashboard' });
+      writeFileSync(file, JSON.stringify(store));
+      __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    }
+    const result = await approveBotMemoryProposal(APP_ID, proposal.id, { ...opts, choices: [...choices] });
+    expect(result.proposal.status).toBe('applied');
+    expect(proposal.changes.map(change => existsSync(join(enabled.root!, change.path))))
+      .toEqual(choices.map(choice => choice === 'write'));
+    expect(readMemoryRejections(stateDir, APP_ID).map(item => item.title).sort()).toEqual([...rejected].sort());
+  });
+
+  it('round10 recovers an interrupted all-never decision without duplicate or missing entries', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, scheduleMode: 'interval', intervalMinutes: 30 } }, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '虚构恢复便签', body: '虚构内容。' }, makeOpts());
+    const opts = makeOpts({ analyzerFactory: () => ({ async analyze() { return JSON.stringify({ operations:
+      ['虚构甲', '虚构乙', '虚构丙'].map(title => ({ action: 'create', category: 'topic', title, body: `虚构正文 ${title}`,
+        sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`] })),
+    consumedInbox: [note.path], consumedTraces: [], skippedTraces: [] }); } }) });
+    const proposal = (await compileBotMemory(APP_ID, opts)).overview.pendingProposal!;
+    const file = join(stateDir, `bot-memory-proposal-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+    const store = JSON.parse(readFileSync(file, 'utf8'));
+    Object.assign(store.pending, { submittedChoices: ['never', 'never', 'never'], submittedAt: '2026-12-19T10:00:00Z', submittedBy: 'dashboard' });
+    writeFileSync(file, JSON.stringify(store));
+    writeMemoryRejections(stateDir, APP_ID, [{ id: `${proposal.id}:0`, category: 'topic', title: '虚构甲', summary: '',
+      body: '虚构正文 虚构甲', createdAt: '2026-12-19T10:00:00Z', sourceSessions: [] }]);
+    __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    const scheduler = startBotMemoryScheduler({ getAppId: () => APP_ID, getDataDir: () => dataDir, getHomeDir: () => fakeHome,
+      stateDir, analyzerFactory: opts.analyzerFactory });
+    try { await scheduler.tick(); await scheduler.tick(); } finally { await scheduler.stop(); }
+    expect(getBotMemoryProposal(APP_ID, proposal.id, opts)?.status).toBe('rejected');
+    expect(readMemoryRejections(stateDir, APP_ID).map(item => item.id).sort())
+      .toEqual([0, 1, 2].map(index => `${proposal.id}:${index}`).sort());
+  });
+
   it('settles mixed choices together, archives only written notes and classifies a shared session as written', async () => {
     const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
     const sessionId = 'choices-fictional';
@@ -5728,6 +5839,23 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     await compileBotMemory(APP_ID, makeOpts({ now, analyzerFactory }));
     expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).lastScheduledTriggerAt)
       .toBe('2026-12-20T09:00:00.000Z');
+  });
+
+  it('round11 refuses an empty explicit choice and ignores a note-only proposal without archiving', async () => {
+    const enabled = await enableBotMemory(APP_ID, {}, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '虚构便签', body: '虚构内容' }, makeOpts());
+    const result = await compileBotMemory(APP_ID, makeOpts({ analyzerFactory: () => ({
+      async analyze() { return JSON.stringify({ operations: [], consumedInbox: [note.path], consumedTraces: [], skippedTraces: [] }); },
+    }) }));
+    const proposal = result.overview.pendingProposal!;
+    expect(proposal.changes).toEqual([]);
+    await expect(approveBotMemoryProposal(APP_ID, proposal.id, makeOpts({ choices: [] })))
+      .rejects.toMatchObject({ code: 'invalid_proposal_choices' });
+    expect(existsSync(join(enabled.root!, note.path))).toBe(true);
+    const ignored = await rejectBotMemoryProposal(APP_ID, proposal.id, makeOpts());
+    expect(ignored.proposal.status).toBe('rejected');
+    expect(existsSync(join(enabled.root!, note.path))).toBe(true);
+    expect(existsSync(join(enabled.root!, 'inbox', 'archive'))).toBe(false);
   });
 
   it('manual approvalMode holds empty-operations inbox archival in a pending proposal until approved', async () => {

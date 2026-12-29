@@ -2873,7 +2873,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       || !cardMessageId
       || typeof value.proposalId !== 'string'
       || typeof value.nonce !== 'string'
-      || (value.decision !== 'approve' && value.decision !== 'reject' && value.decision !== 'submit')
+      || (value.decision !== 'approve' && value.decision !== 'reject' && value.decision !== 'submit' && value.decision !== 'never_all')
     ) return refused;
     const owner = getStrictOwnerOpenId(larkAppId);
     if (!owner || operatorOpenId !== owner) return refused;
@@ -2893,12 +2893,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       || nonce !== proposal.nonce
     ) return refused;
     let choices: Array<'write' | 'skip' | 'never'> | undefined;
-    if (decision === 'submit') {
+    if (decision === 'never_all') {
+      if (proposal.changes.length === 0) return refused;
+      choices = proposal.changes.map(() => 'never');
+    } else if (decision === 'submit') {
       const form = action?.form_value;
       if (!form || typeof form !== 'object' || Array.isArray(form)) return refused;
       choices = [];
       for (let index = 0; index < proposal.changes.length; index += 1) {
         const choice = form[`memory_choice_${index}`];
+        // `skip` remains valid for old cards and decisions saved before the two-choice UI.
         if (choice !== 'write' && choice !== 'skip' && choice !== 'never') return refused;
         choices.push(choice);
       }

@@ -200,7 +200,7 @@ describe('handleCardAction BOT_MEMORY_PROPOSAL_ACTION', () => {
   function makeEvent(overrides: {
     operatorOpenId?: string;
     messageId?: string;
-    decision?: 'approve' | 'reject' | 'submit';
+    decision?: 'approve' | 'reject' | 'submit' | 'never_all';
     formValue?: Record<string, string>;
     proposalId?: string;
     nonce?: string;
@@ -267,6 +267,37 @@ describe('handleCardAction BOT_MEMORY_PROPOSAL_ACTION', () => {
       cardNonce: baseProposal.nonce,
       cardMessageId: 'om_card_1',
     });
+  });
+
+  it('round10 routes all-never separately from legacy ignore and preserves saved-choice guards', async () => {
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [{}, {}, {}] });
+    const all = await handleCardAction(makeEvent({ decision: 'never_all' }), deps, 'cli_bot');
+    expect(all.toast.type).toBe('info');
+    await all.afterAck();
+    expect(mockApproveBotMemoryProposal).toHaveBeenCalledWith('cli_bot', baseProposal.id,
+      expect.objectContaining({ choices: ['never', 'never', 'never'] }));
+    expect(mockRejectBotMemoryProposal).not.toHaveBeenCalled();
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [{}, {}, {}], submittedChoices: ['never', 'never', 'never'] });
+    const retry = await handleCardAction(makeEvent({ decision: 'never_all' }), deps, 'cli_bot');
+    expect(retry.toast.type).toBe('info');
+    await retry.afterAck();
+    const legacy = await handleCardAction(makeEvent({ decision: 'reject' }), deps, 'cli_bot');
+    expect(legacy.toast.type).toBe('warning');
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [{}, {}, {}] });
+    const oldCard = await handleCardAction(makeEvent({ decision: 'reject' }), deps, 'cli_bot');
+    await oldCard.afterAck();
+    expect(mockRejectBotMemoryProposal).toHaveBeenCalledTimes(1);
+  });
+
+  it('round11 rejects a stale never-all action on a note-only proposal', async () => {
+    mockGetBotMemoryProposal.mockReturnValue({ ...baseProposal, changes: [], processedInboxPaths: ['inbox/fictional.md'] });
+    const result = await handleCardAction(makeEvent({ decision: 'never_all' }), deps, 'cli_bot');
+    expect(result.toast.type).toBe('warning');
+    expect(result.afterAck).toBeUndefined();
+    expect(mockApproveBotMemoryProposal).not.toHaveBeenCalled();
+    const ignore = await handleCardAction(makeEvent({ decision: 'reject' }), deps, 'cli_bot');
+    await ignore.afterAck();
+    expect(mockRejectBotMemoryProposal).toHaveBeenCalledTimes(1);
   });
 
   it('submits the owner form choices and rejects missing or invalid fields', async () => {

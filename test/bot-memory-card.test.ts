@@ -82,6 +82,43 @@ function approvalButtons(card: ParsedCard): CardButton[] {
 }
 
 describe('buildBotMemoryProposalCard', () => {
+  it('round11 offers ignore once for a note-only proposal instead of never-all', () => {
+    const card = parseCard(buildBotMemoryProposalCard(makeProposal({ changes: [] }), { botName: 'Fictional', english: false }));
+    const buttons = allButtons(card);
+    expect(buttons.some(button => button.behaviors?.[0]?.value?.decision === 'never_all')).toBe(false);
+    const ignore = buttons.find(button => button.behaviors?.[0]?.value?.decision === 'reject');
+    expect(ignore?.text?.content).toBe('忽略本次');
+  });
+  it.each([false, true])('round10 renders two choices and a distinct never-all action (english=%s)', (english) => {
+    const card = parseCard(buildBotMemoryProposalCard(makeProposal(), { botName: 'Fictional', english }));
+    const form = card.elements.find(item => item.tag === 'form')!;
+    const selects = form.elements!.filter(item => item.tag === 'select_static');
+    expect(selects.every(item => item.initial_index === 1
+      && item.options?.map(option => option.value).join(',') === 'write,never')).toBe(true);
+    expect(JSON.stringify(card)).toContain(english ? "Don't remember" : '不记的内容以后不再提');
+    const buttons = allButtons(card);
+    expect(buttons.slice(0, 3).map(button => button.behaviors?.[0]?.value?.decision)).toEqual(['submit', 'approve', 'never_all']);
+    expect(buttons[2]!.text!.content).toBe(english ? "Don't remember any" : '全部不记');
+  });
+
+  it('round10 preserves and locks an old skip choice when rendering a saved decision', () => {
+    const card = parseCard(buildBotMemoryProposalCard(makeProposal({ submittedChoices: ['skip', 'never', 'write'] }),
+      { botName: 'Fictional', english: false }));
+    const form = card.elements.find(item => item.tag === 'form')!;
+    const selects = form.elements!.filter(item => item.tag === 'select_static');
+    expect(selects[0]!.options!.map(option => option.value)).toEqual(['skip']);
+    expect(JSON.stringify(selects[0])).toContain('忽略本次');
+    expect(selects.map(item => item.initial_index)).toEqual([1, 1, 1]);
+    expect(allButtons(card).slice(1, 3).every(button => (button as CardButton & { disabled?: boolean }).disabled)).toBe(true);
+  });
+
+  it('round10 reports an all-never decision differently from a legacy rejection', () => {
+    const never = buildBotMemoryProposalCard(makeProposal({ status: 'rejected', submittedChoices: ['never', 'never', 'never'] }),
+      { botName: 'Fictional', english: false });
+    const legacy = buildBotMemoryProposalCard(makeProposal({ status: 'rejected' }), { botName: 'Fictional', english: false });
+    expect(never).toContain('已加入不记清单');
+    expect(legacy).toContain('已忽略本次提案');
+  });
   it.each(['pending', 'applied', 'rejected', 'conflict'] as const)('uses only card 2.0 components for %s', (status) => {
     const card = JSON.parse(buildBotMemoryProposalCard(makeProposal({ status }), {
       botName: 'Fictional Bot', english: false, dashboardUrl: 'https://dashboard.example.test/memory',
@@ -92,7 +129,7 @@ describe('buildBotMemoryProposalCard', () => {
     expect(JSON.stringify(card.body)).not.toMatch(/"tag":"(?:action|note|div)"/);
     if (status === 'conflict') expect(card.body.elements.some((el: { tag: string }) => el.tag === 'button')).toBe(true);
   });
-  it('renders pending card with approve, reject, and valid dashboard link in both locales', () => {
+  it('renders pending card with approve, never-all, and valid dashboard link in both locales', () => {
     const dashboardUrl = 'https://dashboard.example.test/#/bot-memory?bot=ops&proposal=prop_01';
     const proposal = makeProposal();
 
@@ -126,11 +163,11 @@ describe('buildBotMemoryProposalCard', () => {
       const selects = form.elements!.filter((item) => item.tag === 'select_static');
       expect(selects.map((item) => item.name)).toEqual(['memory_choice_0', 'memory_choice_1', 'memory_choice_2']);
       expect(selects.every((item) => item.initial_index === 1
-        && item.options?.map((option) => option.value).join(',') === 'write,skip,never')).toBe(true);
+        && item.options?.map((option) => option.value).join(',') === 'write,never')).toBe(true);
       const buttons = allButtons(card);
       expect(buttons).toHaveLength(4);
       expect(buttons.slice(0, 3).map((button) => button.behaviors?.[0]?.value)).toEqual(
-        ['submit', 'approve', 'reject'].map((decision) => ({ action: BOT_MEMORY_PROPOSAL_ACTION,
+        ['submit', 'approve', 'never_all'].map((decision) => ({ action: BOT_MEMORY_PROPOSAL_ACTION,
           decision, proposalId: proposal.id, nonce: proposal.nonce })));
       expect(buttons[3]?.behaviors?.[0]).toEqual({ type: 'open_url', default_url: dashboardUrl });
     }
@@ -140,8 +177,9 @@ describe('buildBotMemoryProposalCard', () => {
     const proposal = makeProposal({ submittedChoices: ['skip', 'never', 'write'] });
     const card = parseCard(buildBotMemoryProposalCard(proposal, { botName: 'Fictional Bot', english: false }));
     const form = card.elements.find((item) => item.tag === 'form')!;
-    expect(form.elements!.filter((item) => item.tag === 'select_static').map((item) => item.initial_index))
-      .toEqual([2, 3, 1]);
+    const selects = form.elements!.filter((item) => item.tag === 'select_static');
+    expect(selects.map((item) => item.initial_index)).toEqual([1, 1, 1]);
+    expect(selects.map((item) => item.options?.[0]?.value)).toEqual(['skip', 'never', 'write']);
   });
 
   it('renders applied status with green header, optional short commit SHA, and no approval buttons', () => {
@@ -321,6 +359,6 @@ describe('buildBotMemoryProposalCard', () => {
       .map(e => e.content ?? '')
       .join('\n');
     expect(md).toContain('inbox/dup-note.md');
-    expect(allButtons(card)).toHaveLength(3);
+    expect(allButtons(card)).toHaveLength(2);
   });
 });
