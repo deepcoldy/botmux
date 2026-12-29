@@ -176,6 +176,7 @@ import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.
 import { CardBehaviorExample } from './card-behavior-example.js';
 import { ReactionEmojiField } from './reaction-emoji-field.js';
 import { REACTION_EMOJI_KEYS, readReactionEmoji } from '../../core/reaction-emoji.js';
+import { ReplyCostSettings } from './reply-cost-settings.js';
 import { useT } from './react-hooks.js';
 import { MermaidSettingsGroup } from './mermaid-settings.js';
 import { mermaidPatch, type MermaidSettings } from '../../services/reply-mermaid-settings.js';
@@ -11025,7 +11026,7 @@ export function CardBehaviorSection(props: {
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [footerTemplateDraft, setFooterTemplateDraft] = useState(() => bot.replyFooterTemplate ?? '');
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterCost, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
   // Sync the template draft only when the *saved* template changes. Keeping it
   // out of the boolean refresh effect preserves an unsaved draft when another
   // footer toggle is saved and the row is refreshed.
@@ -11598,6 +11599,19 @@ export function CardBehaviorSection(props: {
                 const previous = showTiming; setShowTiming(checked);
                 void savePatch({ showReplyTiming: checked }, 'showReplyTiming', () => setShowTiming(previous));
               }} />
+            {!props.supportedFields && bot.replyFooterCostSupported === true && (
+              <ReplyCostSettings key={bot.larkAppId} value={footerPrefs.replyFooterCost} disabled={busy !== null}
+                visible={footerPrefs.replyFooterEnabled !== false && footerPrefs.replyFooterUsage !== false}
+                onChange={next => {
+                  const previous = footerPrefs;
+                  setFooterPrefs({ ...footerPrefs, replyFooterCost: next });
+                  void savePatch({ replyFooterCost: next }, 'replyFooterCost', () => setFooterPrefs(previous));
+                }}
+                savePrice={ui.authed ? async edit => {
+                  const result = await sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/model-price`, edit);
+                  return result.ok && result.body?.ok === true;
+                } : undefined} />
+            )}
             {supports('replyFooterTemplate') && (
               <div className="bd-field" style={{ marginTop: 8 }}>
                 <FieldTitle help={tr('botDefaults.replyFooterTemplateHelp')}>{tr('botDefaults.replyFooterTemplate')}</FieldTitle>

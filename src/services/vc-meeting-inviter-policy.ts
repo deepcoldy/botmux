@@ -19,7 +19,7 @@ export interface VcMeetingInviterGrant {
 export function isVcMeetingInviterGrant(value: unknown): value is VcMeetingInviterGrant {
   if (!value || typeof value !== 'object') return false;
   const r = value as Record<string, unknown>;
-  return typeof r.openId === 'string' && /^ou_[A-Za-z0-9]+$/.test(r.openId)
+  return typeof r.openId === 'string' && /^ou_[A-Za-z0-9_-]+$/.test(r.openId)
     && (r.unionId === undefined || (typeof r.unionId === 'string' && /^on_[A-Za-z0-9]+$/.test(r.unionId)))
     && typeof r.eventId === 'string' && !!r.eventId.trim()
     && typeof r.invitedAt === 'number' && Number.isSafeInteger(r.invitedAt) && r.invitedAt > 0
