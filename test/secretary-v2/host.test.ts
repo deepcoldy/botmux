@@ -545,7 +545,7 @@ describe('one-shot owner DM delivery', () => {
   });
 
   it.each(['audience', 'recipient'])('refuses %s changes during final destination lookup', async change => {
-    const { world, delivery, execute } = await setup();
+    const { world, delivery, execute } = await setup('去群里跟进一下进度');
     let lookups = 0;
     delivery.listAuthorizedCandidateChats = async () => {
       if (++lookups === 2) {
@@ -560,36 +560,36 @@ describe('one-shot owner DM delivery', () => {
   });
 
   it.each(['external', 'absent', 'failed'])('requires review for %s audience on both entry points', async reason => {
-    for (const args of [[], proposal]) {
-      const { delivery, execute, world } = await setup();
+    for (const [text, args] of [[direct, []], ['去群里跟进一下进度', proposal]] as const) {
+      const { delivery, execute, world } = await setup(text);
       delivery.internalGroup = reason === 'absent' ? undefined : async () => {
         if (reason === 'failed') throw new Error('offline');
         return false;
       };
-      await execute(args);
+      await execute([...args]);
       expect(world.sends.map(send => send.chatId)).toEqual([DM]);
     }
   });
 
   it.each(['ou_self', 'Self', 'ou_other', 'all', '所有人', '@所有人', 'Exec', ''])('rejects invalid or ambiguous recipients: %s', async value => {
-    const { delivery, execute, world } = await setup();
+    const { delivery, execute, world } = await setup('去群里跟进一下进度');
     delivery.chatBotMembers = async () => [executor, { openId: 'ou_second', displayName: 'EXEC' }, { openId: 'ou_self', displayName: 'Self' }];
     await expect(async () => execute([...draft, '--mention', value])).rejects.toThrow();
     expect(world.sends).toEqual([]);
   });
 
   it.each(['<at user_id="ou_other"></at>', '@所有人', '@all', '@_user_1', 'abc\u0007'])('rejects body injection even with confirmation: %s', async text => {
-    const { execute, world } = await setup();
+    const { execute, world } = await setup('去群里跟进一下进度');
     await expect(execute(draft, text)).rejects.toThrow();
     expect(world.sends).toEqual([]);
   });
 
   it.each(['audience', 'removed', 'renamed', 'reassigned'])('rechecks %s at the write boundary', async reason => {
-    const { delivery, execute, world } = await setup();
+    const { delivery, execute, world } = await setup('去群里跟进一下进度');
     if (reason === 'audience') delivery.internalGroup = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false);
     else delivery.chatBotMembers = vi.fn().mockResolvedValueOnce([executor]).mockResolvedValue(reason === 'removed' ? []
       : [reason === 'renamed' ? { ...executor, displayName: 'Other' } : { ...executor, openId: 'ou_other' }]);
-    await expect(execute(['--mention', 'Exec'])).rejects.toThrow();
+    await expect(execute([...proposal, '--mention', 'Exec'])).rejects.toThrow();
     expect(world.sends).toEqual([]);
   });
 
@@ -815,7 +815,7 @@ describe('one-shot owner DM delivery', () => {
     const attempts = await Promise.allSettled([execute(), execute()]);
     expect(attempts.some(result => result.status === 'fulfilled' && result.value.text.includes('om_sent_1'))).toBe(true);
     expect((await execute()).text).toContain('om_sent_1');
-    await expect(execute(draft)).rejects.toThrow();
+    await expect(execute(draft)).rejects.toThrow('secretary_delivery_literal_locked');
     expect(world.sends).toEqual([{ chatId: GROUP, text: '资料已到，开始核对', uuid: expect.any(String) }]);
   });
 

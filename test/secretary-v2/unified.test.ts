@@ -437,6 +437,44 @@ describe('request-bound delivery', () => {
     expect(deps.reply).toHaveBeenCalledWith(origin, '<at user_id="ou_exec"></at> 请跟进', 'text', `reply-${origin.requestId}`, expect.any(Function));
   });
 
+  it('pins a literal DM destination and text against CLI overrides', async () => {
+    const deps = delivery();
+    deps.listAuthorizedCandidateChats = async () => [
+      { chatId: 'oc_one', name: '项目群', chatMode: 'group' },
+      { chatId: 'oc_two', name: '其他群', chatMode: 'group' },
+    ];
+    const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+    deps.send = send;
+    const intent = { revision: binding.revision, literal: { selector: '项目群', text: '原文' } };
+
+    await expect(requests.deliver('om_dm', intent, { chat: 'oc_two', text: '改写' }, deps, () => {}))
+      .rejects.toThrow('secretary_delivery_literal_locked');
+    expect(send).not.toHaveBeenCalled();
+
+    await requests.deliver('om_dm', intent, undefined, deps, () => {});
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_one', text: '原文' }));
+  });
+
+  it('keeps a confirmation valid when only the managed group-title prefix changes', async () => {
+    const chat = { chatId: 'oc_one', name: '【进行中 1/2】项目群', chatMode: 'group' };
+    const deps = delivery();
+    deps.listAuthorizedCandidateChats = async () => [chat];
+    const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+    deps.send = send;
+    deps.review = vi.fn(async (_chatId, _card, _uuid, check) => {
+      await check();
+      return 'om_review';
+    });
+    const intent = { revision: binding.revision, literal: { selector: '项目群', text: '原文' } };
+
+    await requests.deliver('om_dm', intent, undefined, deps, () => {}, { confirm: true });
+    const decision = requests.quotedDecision('om_review', true)!;
+    chat.name = '【等你决定】项目群';
+
+    await requests.decide(decision.requestId, decision.proof, true, deps, 'om_review');
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_one', text: '原文' }));
+  });
+
   it('rechecks the audience immediately before writing a public reply', async () => {
     const { origin } = input();
     requests.open(origin);

@@ -108,7 +108,7 @@ async function deliveryGroup(selector: string, binding: SecretaryBinding, deps: 
   const matches = chats.filter(chat => chat.chatId !== binding.dmChatId && /^oc_[\w-]+$/.test(chat.chatId)
     && (chat.chatMode === 'group' || chat.chatMode === 'topic') && chat.name?.trim()
     && (selector.startsWith('oc_') ? chat.chatId === selector
-      : chat.name === selector || stripStatusPrefix(chat.name) === selector));
+      : chat.name === selector || stripStatusPrefix(chat.name) === stripStatusPrefix(selector)));
   if (matches.length !== 1) throw new Error('未找到唯一目标群，未发送。请用 secretary inbox 核对群名，重名时请主人指定群 ID。');
   const { chatId, name } = matches[0];
   const [bot, owner] = await Promise.all([deps.isBotInChat(chatId), deps.isUserInChat(chatId, binding.ownerOpenId)]);
@@ -421,7 +421,10 @@ export class SecretaryRequests {
     if (origin.outbound) {
       const target = await deliveryGroup(origin.outbound.selector, this.binding, deps);
       this.current(origin.revision);
-      if (target.chatId !== origin.chatId || target.name !== origin.outbound.name) throw new Error('secretary_destination_changed');
+      const stableName = (name: string) => stripStatusPrefix(name);
+      if (target.chatId !== origin.chatId || stableName(target.name) !== stableName(origin.outbound.name)) {
+        throw new Error('secretary_destination_changed');
+      }
       if (!origin.outbound.sourceRequestId) return;
     }
     const { ownerOpenId, ownerUnionId } = this.binding;
@@ -440,8 +443,9 @@ export class SecretaryRequests {
     deps: SecretaryDelivery, checkLive: () => void, options: { mentions?: string[]; confirm?: boolean } = {}): Promise<string> {
     checkLive();
     this.current(intent.revision);
-    const selector = proposal?.chat ?? intent.literal?.selector;
-    const text = proposal?.text ?? intent.literal?.text;
+    if (intent.literal && proposal) throw new Error('secretary_delivery_literal_locked');
+    const selector = intent.literal?.selector ?? proposal?.chat;
+    const text = intent.literal?.text ?? proposal?.text;
     if (!selector || !text?.trim()) throw new Error('没有明确的投送原文。请核实目标后用 --chat 和 --text-file - 提交正文，需要确认时加 --confirm。');
     if (!deps.send || text.length > 4000 || unsafeDeliveryText(text)) throw new Error('仅支持不含凭据、控制字符和结构化 @ 的普通文本，未发送。');
     const source = turnId.startsWith('secretary_') ? this.change(turnId.slice('secretary_'.length), () => undefined) : undefined;

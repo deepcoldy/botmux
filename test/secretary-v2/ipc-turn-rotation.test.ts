@@ -146,11 +146,11 @@ describe('secretary v2 IPC lineage proof', () => {
     rememberSecretaryInbound(APP, turnId, { chatId: ds.chatId, openId: 'ou_owner', unionId: 'on_owner', senderType: 'user',
       deliveryIntent: { revision: binding.revision, literal: { selector: '项目群', text: '开始分析' } } });
     mocks.send.mockReset().mockImplementation(async input => { await input.beforeWrite(); return 'om_group_receipt'; });
-    const output = await runOwnerCli(turnId, ['secretary', 'deliver', ...(mention ? ['--chat', 'oc_group', '--mention', 'Exec', '--text', '请反馈进展'] : [])]);
+    const output = await runOwnerCli(turnId, ['secretary', 'deliver', ...(mention ? ['--mention', 'Exec'] : [])]);
     expect(output).toContain('om_group_receipt');
     expect(mocks.send).toHaveBeenCalledTimes(1);
     expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({ chatId: 'oc_group',
-      text: mention ? '<at user_id="ou_exec"></at> 请反馈进展' : '开始分析', requireExactText: true }));
+      text: mention ? '<at user_id="ou_exec"></at> 开始分析' : '开始分析', requireExactText: true }));
     expect(mocks.send.mock.calls[0][0].topicId).toBeUndefined();
   }, 30000);
 
