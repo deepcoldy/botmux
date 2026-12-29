@@ -11044,6 +11044,7 @@ export function CardBehaviorSection(props: {
   const [followUpReply, setFollowUpReply] = useState(bot.followUpReply === true);
   const [foldBackgroundUpdates, setFoldBackgroundUpdates] = useState(bot.foldBackgroundUpdates !== false);
   const [privateCard, setPrivateCard] = useState(bot.privateCard === true);
+  const [adaptive, setAdaptive] = useState(bot.adaptiveReplies === true);
   const [replyActions, setReplyActions] = useState(bot.replyCardActions === true);
   const [nextStep, setNextStep] = useState(bot.replyCardNextStep !== false);
   const [recap, setRecap] = useState(bot.replyCardRecap ?? bot.replyCardRecapDefault ?? true);
@@ -11081,6 +11082,7 @@ export function CardBehaviorSection(props: {
     setFollowUpReply(bot.followUpReply === true);
     setFoldBackgroundUpdates(bot.foldBackgroundUpdates !== false);
     setPrivateCard(bot.privateCard === true);
+    setAdaptive(bot.adaptiveReplies === true);
     setReplyActions(bot.replyCardActions === true);
     setNextStep(bot.replyCardNextStep !== false);
     setRecap(bot.replyCardRecap ?? bot.replyCardRecapDefault ?? true);
@@ -11090,7 +11092,7 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.adaptiveReplies, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.silentTurnReceipt, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   useEffect(() => {
     setReactionTriggerEnabled(bot.reactionEventTrigger?.enabled === true);
@@ -11257,6 +11259,20 @@ export function CardBehaviorSection(props: {
               <p className="bd-section-note bd-warn" data-reply-card-sandbox-blocked="">{tr('botDefaults.replyCardSandboxBlocked')}</p>
             ) : null}
           </div>
+          {providerOf(bot) === 'lark' && !bot.apiOnly && (
+            <ToggleRow
+              checked={adaptive}
+              disabled={busy !== null || replyMode !== 'legacy'}
+              dataAction="toggle-adaptive-replies"
+              title={tr('botDefaults.adaptiveReplies')}
+              description={tr('botDefaults.adaptiveRepliesDescription')}
+              onChange={checked => {
+                const previous = adaptive;
+                setAdaptive(checked);
+                void savePatch({ adaptiveReplies: checked }, 'adaptive-replies', () => setAdaptive(previous));
+              }}
+            />
+          )}
           <ToggleRow
             className="bd-card-primary-toggle"
             checked={!disableStreaming}

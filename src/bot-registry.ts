@@ -1,3 +1,4 @@
+import { adaptiveRepliesEnabled } from './im/lark/adaptive-reply.js';
 import { normalizeP2pDeniedReply } from './services/p2p-denied-reply.js';
 import { normalizeGuestToolPolicy } from './core/guest-tool-policy.js';
 import { tracePromptOverrides, type TracePrompts } from './utils/oncall-trace-prompts.js';
@@ -2958,6 +2959,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * `/card` group-visible & live.
    */
   privateCard?: boolean;
+  /** Opt in to model-selected Feishu bubbles for ordinary replies. */
+  adaptiveReplies?: boolean;
   /**
    * Per-bot opt-in for the compact overflow action menu (open terminal /
    * switch model / close session) on ordinary reply cards. Default
@@ -6298,7 +6301,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       streamingCardAutoTitle: entry.streamingCardAutoTitle === true || undefined,
       pinStreamingCard: entry.pinStreamingCard === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
-      cotEnabled: normalizeCotEnabled(entry) ? undefined : false,
+      cotEnabled: resolveCotConfig(entry),
       cotShowThinking: entry.cotShowThinking === false ? false : undefined,
       // Default ON, same convention as cotEnabled: an absent key means the
       // <sender> tag is injected, so existing prompts are unchanged.
@@ -6379,6 +6382,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       followUpReply: entry.followUpReply === true || undefined,
       foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
       privateCard: entry.privateCard === true || undefined,
+      adaptiveReplies: entry.adaptiveReplies === true || undefined,
       replyCardActions: entry.replyCardActions === true || undefined,
       // Default ON: only an explicit false is meaningful/persisted (undefined = on).
       replyCardNextStep: entry.replyCardNextStep === false ? false : undefined,
@@ -6578,8 +6582,18 @@ export function readBotSkillPolicy(raw: unknown): BotSkillPolicy | undefined {
  * this compat ships). Removing it restores default-on for any un-migrated
  * key, so bump the floor release if old keys still show up in support.
  */
-export function normalizeCotEnabled(entry?: { cotEnabled?: unknown; thinkingCard?: unknown }): boolean {
-  return typeof entry?.cotEnabled === 'boolean' ? entry.cotEnabled : entry?.thinkingCard !== false;
+type CotSettings = { cotEnabled?: unknown; thinkingCard?: unknown; adaptiveReplies?: boolean; replyCardMode?: string; apiOnly?: boolean };
+export function normalizeCotEnabled(entry?: CotSettings): boolean {
+  if (typeof entry?.cotEnabled === 'boolean') return entry.cotEnabled;
+  if (typeof entry?.thinkingCard === 'boolean') return entry.thinkingCard;
+  return !entry || !adaptiveRepliesEnabled(entry);
+}
+
+// Runtime consumers treat undefined as on. Preserve explicit true when it
+// overrides the adaptive default, including a second dashboard projection.
+export function resolveCotConfig(entry: CotSettings): boolean | undefined {
+  if (!normalizeCotEnabled(entry)) return false;
+  return adaptiveRepliesEnabled(entry) ? true : undefined;
 }
 
 /** Live registry first, disk second, own-bot spawn snapshot for isolated sends. */

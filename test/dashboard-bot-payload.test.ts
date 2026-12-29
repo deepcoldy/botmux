@@ -158,6 +158,25 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, { thinkingCard: true, cotEnabled: false }).cotEnabled).toBe(false);
   });
 
+  it('preserves explicit CoT choices through offline adaptive sparse recovery', () => {
+    for (const raw of [
+      { adaptiveReplies: true, cotEnabled: true },
+      { adaptiveReplies: true, thinkingCard: true },
+      { adaptiveReplies: true, thinkingCard: true, cotEnabled: false },
+      { adaptiveReplies: true },
+      { cotEnabled: false },
+      { thinkingCard: false },
+    ]) {
+      const direct = botDefaultsPayload({ larkAppId: 'app' }, raw).cotEnabled;
+      const offline = botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig(raw)).cotEnabled;
+      expect(offline).toBe(direct);
+    }
+    expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig({ adaptiveReplies: true, cotEnabled: true })).cotEnabled).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, sparseOverridesFromRawBotConfig({ adaptiveReplies: true, thinkingCard: true })).cotEnabled).toBe(true);
+    expect(sparseOverridesFromRawBotConfig({}).cotEnabled).toBeUndefined();
+    expect(sparseOverridesFromRawBotConfig({}).thinkingCard).toBeUndefined();
+  });
+
   it('passes the daemon\'s scratch capability probe through, and null for an older daemon without one', () => {
     const cap = { platform: 'linux', summary: 'disk-only', undecided: [], submountsReadOnly: true, autoInstall: false };
     expect(botDefaultsPayload({ larkAppId: 'app' }, { scratchCapability: cap }).scratchCapability).toEqual(cap);

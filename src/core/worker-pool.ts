@@ -502,6 +502,7 @@ import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
   cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
+import { adaptiveBubble, adaptiveRepliesEnabled } from '../im/lark/adaptive-reply.js';
 import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, interruptSupersededTurnReplyCard, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
 import { computeLarkProgressRateLimitBackoffMs, isLarkRateLimitOrCooldownError } from '../im/lark/api-gate.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
@@ -50757,6 +50758,7 @@ function deliverFinalOutput(
   imageFallback: ReplyImageState & {
     replyFile?: PreparedReplyFile;
     background?: AntigravityBackgroundCarrierState;
+    adaptiveBubble?: { msgType: string; content: string } | null;
     plainTextFallback?: CardPlainTextFallbackState;
     hadUncertainCardAttempt?: boolean;
   } = { omitImages: false },
@@ -51973,14 +51975,35 @@ function deliverFinalOutput(
       if (sendReplyFile) feedbackPolicy = undefined;
       const baseFeedbackCard = feedback && !sendReplyFile ? JSON.parse(cardJson) as Record<string, unknown> : undefined;
 
+      // A retry must not change the wire type under a previously used UUID.
+      // null records a card decision, even if the operator later opts in.
+      if (imageFallback.adaptiveBubble === undefined) {
+        const uuid = outputControl?.publicationUuid;
+        const frozen = uuid && outputControl?.record.sink.kind === 'im'
+          ? outputControl.readTransport?.(`text:${uuid}`) ?? outputControl.readTransport?.(`post:${uuid}:images`)
+            ?? outputControl.readTransport?.(`interactive:${uuid}:images`) : undefined;
+        imageFallback.adaptiveBubble = frozen
+          ? (frozen.msgType === 'text' || frozen.msgType === 'post' ? frozen : null)
+          : adaptiveRepliesEnabled(getBot(ds.larkAppId).config)
+            && !msg.antigravityBackgroundReplyUuid
+            && ds.chatId.startsWith('oc_') && replyTurnId.startsWith('om_') && (!msg.kind || msg.kind === 'bridge')
+            && !managedReceiver && !scheduledOutput && !remoteReply && !msg.turnFailed && !msg.restoredTurn
+            && !privateReplyEnabled(ds.session, replyTurnId) && !ownerTurn?.substituteOwnerDelivery && !ownerTurn?.substitute
+            && !ds.session.workflowNode && !feedback && !sendReplyFile && !runnerBotRecipientOpenId
+            && !privateIntake && !nativeLink && !getBot(ds.larkAppId).config.oncallGroup && !replyCardActionBinding
+            && !handoff && !automaticRequesterIsBot && renderedAssistantText === safeAssistantText
+            && replyCardModeFor(ds, msg.turnId) === 'legacy'
+          ? adaptiveBubble(deliveredAssistantText, undefined, cardRecipientOpenId ? [cardRecipientOpenId] : []) ?? null : null;
+      }
+      const bubble = imageFallback.adaptiveBubble;
       const proposedOutput = {
         targetChatId: ds.chatId,
         ...(imOrigin ? { quoteTargetId: imOrigin.larkMessageId } : {}),
         ...(!imOrigin && listenerOutputOwner
           ? { placement: listenerOutputPlacement }
           : {}),
-        msgType: 'interactive',
-        content: cardJson,
+        msgType: bubble?.msgType ?? 'interactive',
+        content: bubble?.content ?? cardJson,
       };
       const preparedImReply = imOrigin
         ? prepareVcMeetingImReply(config.session.dataDir, imOrigin, proposedOutput)
@@ -52561,7 +52584,8 @@ function deliverFinalOutput(
       // Only the main card can carry effortMenu. Background recovery builds a
       // separate auxiliary card, and file / plain-text replies have no interactive
       // footer; none of them may invalidate the last actually usable reply target.
-      const effortMenuMessageId = (recoveredBackgroundMessageId || sendReplyFile || substituteOwnerDelivery || deliveredAsPlainText) ? undefined : messageId;
+      const nonCardReply = deliveredAsPlainText || !!bubble;
+      const effortMenuMessageId = (recoveredBackgroundMessageId || sendReplyFile || substituteOwnerDelivery || nonCardReply) ? undefined : messageId;
       const priorEffortTarget = ds.replyEffortTarget;
       if (effortMenuMessageId && effortMenu
         && (priorEffortTarget?.sequence === undefined || priorEffortTarget.sequence <= effortMenu.sequence)) {
@@ -52655,7 +52679,7 @@ function deliverFinalOutput(
         }
         recordTurnTerminalCarrier(ds, msg.turnId, {
           messageId,
-          kind: sendReplyFile || substituteOwnerDelivery || deliveredAsPlainText ? 'non_patchable' : 'standard_reply_card',
+          kind: sendReplyFile || substituteOwnerDelivery || nonCardReply ? 'non_patchable' : 'standard_reply_card',
           responseKind: 'final',
         });
       }
@@ -52673,9 +52697,9 @@ function deliverFinalOutput(
             text: explicit?.finalText ?? safeAssistantText,
           });
         }
-        if (!sendReplyFile && !substituteOwnerDelivery && !deliveredAsPlainText) placeReplyCardRowsOnLateFinal(ds, msg.turnId, messageId);
+        if (!sendReplyFile && !substituteOwnerDelivery && !nonCardReply) placeReplyCardRowsOnLateFinal(ds, msg.turnId, messageId);
       }
-      if (!managedReceiver && !staticOwnerReply && !sendReplyFile && !deliveredAsPlainText) {
+      if (!managedReceiver && !staticOwnerReply && !sendReplyFile && !nonCardReply) {
         recordOncallGroupDelivery(config.session.dataDir, {
           appId: ds.larkAppId, chatId: ds.chatId, messageId, sessionId: ds.session.sessionId, rootId: sessionAnchorId(ds),
           questionId: msg.replyTurnId ?? msg.turnId,
@@ -52715,9 +52739,9 @@ function deliverFinalOutput(
         // Normal fallback final only; managed VC receivers have their own
         // delivery accounting and no feedback turn_terminal to correlate to.
         await persistFinalOutputDelivery(ds, msg, explicit?.finalText ?? safeAssistantText, effectiveCliId, messageId,
-          deliveredAsPlainText ? undefined : (explicit ? explicit.feedback?.policy : feedbackPolicy),
-          deliveredAsPlainText ? undefined : (explicit ? (explicit.feedback && explicit.finalCard ? JSON.parse(explicit.finalCard) as Record<string, unknown> : undefined) : baseFeedbackCard),
-          deliveredAsPlainText ? undefined : (explicit ? explicit.feedback?.requesterSubjectId : feedbackRequesterSubjectId),
+          nonCardReply ? undefined : (explicit ? explicit.feedback?.policy : feedbackPolicy),
+          nonCardReply ? undefined : (explicit ? (explicit.feedback && explicit.finalCard ? JSON.parse(explicit.finalCard) as Record<string, unknown> : undefined) : baseFeedbackCard),
+          nonCardReply ? undefined : (explicit ? explicit.feedback?.requesterSubjectId : feedbackRequesterSubjectId),
           getBot(ds.larkAppId).config.feedbackWebhooks?.destinations, t, explicit ? messageId : undefined);
       }
       const deliveredOverflowMessageId = unifiedReply?.record.overflowMessageId ?? activePlainTextFallback?.overflowMessageId;

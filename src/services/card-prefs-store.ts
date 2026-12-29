@@ -60,6 +60,7 @@ import {
   normalizeUsageDisplay,
   normalizeCostDisplay,
   normalizeCotEnabled,
+  resolveCotConfig,
   DEFAULT_USAGE_DISPLAY,
   DEFAULT_COST_DISPLAY,
   type ChatReplyMode,
@@ -147,6 +148,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   /** Fold intermediate waiting updates while watching background tasks. Default TRUE; only explicit false persists. */
   foldBackgroundUpdates: boolean;
   privateCard: boolean;
+  /** Opt in to model-selected Feishu bubbles for ordinary replies. */
+  adaptiveReplies: boolean;
   /** Compact overflow menu (terminal/model/close) on ordinary reply cards.
    *  Default false; only an explicit true enables it. */
   replyCardActions: boolean;
@@ -168,7 +171,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
    *  false = allow foreign-bot messages into the busy-input/steer path. */
   botToBotSerialInput: boolean | null;
   /** In-card activity in unified replies, native CoT in legacy replies.
-   *  Default TRUE (absent = on; only explicit false persists). Per-chat
+   *  Defaults off for adaptive replies, on otherwise. Per-chat
    *  opt-out lives in noCotChats (`/cot off`), not here. */
   cotEnabled: boolean;
   /** Whether CoT messages and unified reply card activity include internal
@@ -280,6 +283,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       followUpReply: c.followUpReply === true,
       foldBackgroundUpdates: c.foldBackgroundUpdates !== false,
       privateCard: c.privateCard === true,
+      adaptiveReplies: c.adaptiveReplies === true,
       replyCardActions: c.replyCardActions === true,
       replyCardNextStep: c.replyCardNextStep !== false,
       replyCardRecap: resolveReplyCardRecap(c),
@@ -355,6 +359,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       followUpReply: false,
       foldBackgroundUpdates: true,
       privateCard: false,
+      adaptiveReplies: false,
       replyCardActions: false,
       replyCardNextStep: true,
       replyCardRecap: true,
@@ -529,6 +534,7 @@ async function updateBotCardPrefsInternal(
   let committedMermaid: MermaidSettings | undefined;
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
   let committedReactionEventTrigger: ReactionEventTriggerConfig | undefined;
+  let committedDisplay: Pick<import('../bot-registry.js').BotConfig, 'adaptiveReplies' | 'replyCardMode' | 'cotEnabled'> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   let committedTopicStartConfirm: boolean | undefined;
   let committedReplyCost: ReplyFooterPreferences['replyFooterCost'];
@@ -602,6 +608,7 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'followUpReply', patch.followUpReply);
     applyDefaultTrue(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
     apply(entry, 'privateCard', patch.privateCard);
+    apply(entry, 'adaptiveReplies', patch.adaptiveReplies);
     apply(entry, 'replyCardActions', patch.replyCardActions);
     // Next step is default-TRUE: false persists, true/absent clears the key.
     applyDefaultTrue(entry, 'replyCardNextStep', patch.replyCardNextStep);
@@ -635,7 +642,8 @@ async function updateBotCardPrefsInternal(
     }
     // [legacy-thinkingCard] 显式拨开关时清旧名（懒迁移）；随 normalizeCotEnabled 一并移除（不早于 v3.33.0）。
     if (patch.cotEnabled !== undefined) delete entry.thinkingCard;
-    applyDefaultTrue(entry, 'cotEnabled', patch.cotEnabled);
+    if (entry.adaptiveReplies === true && patch.cotEnabled !== undefined) entry.cotEnabled = patch.cotEnabled;
+    else applyDefaultTrue(entry, 'cotEnabled', patch.cotEnabled);
     applyDefaultTrue(entry, 'senderTag', patch.senderTag);
     apply(entry, 'senderTagHideEmail', patch.senderTagHideEmail);
     apply(entry, 'hideLocalAddresses', patch.hideLocalAddresses);
@@ -669,6 +677,13 @@ async function updateBotCardPrefsInternal(
       receivedReactionEmoji: readReactionEmoji(entry.receivedReactionEmoji),
       doneReactionEmoji: readReactionEmoji(entry.doneReactionEmoji),
     };
+    if (patch.cotEnabled !== undefined || patch.adaptiveReplies !== undefined || patch.replyCardMode !== undefined) {
+      committedDisplay = {
+        adaptiveReplies: entry.adaptiveReplies === true || undefined,
+        replyCardMode: entry.replyCardMode === 'unified' ? 'unified' : undefined,
+        cotEnabled: resolveCotConfig(entry),
+      };
+    }
     committedClosedCardPrivacy = {
       hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true,
       hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true,
@@ -713,6 +728,7 @@ async function updateBotCardPrefsInternal(
         followUpReply: entry.followUpReply === true,
         foldBackgroundUpdates: entry.foldBackgroundUpdates !== false,
         privateCard: entry.privateCard === true,
+        adaptiveReplies: entry.adaptiveReplies === true,
         replyCardActions: entry.replyCardActions === true,
         replyCardNextStep: entry.replyCardNextStep !== false,
         replyCardRecap: resolveReplyCardRecap(entry),
@@ -761,7 +777,7 @@ async function updateBotCardPrefsInternal(
     // and before the durable coordinator's post-write bookkeeping. A registry
     // reload during the await must update the current bot, not the old object.
     const currentBot = getBot(larkAppId);
-    Object.assign(currentBot.config, committedMermaid);
+    Object.assign(currentBot.config, committedMermaid, committedDisplay);
     if (!committedMermaid?.replyCardMermaid) delete currentBot.config.replyCardMermaid;
     for (const key of REACTION_EMOJI_KEYS) currentBot.config[key] = committedReactionEmojis![key] ?? undefined;
     currentBot.config.reactionEventTrigger = committedReactionEventTrigger;
@@ -806,9 +822,6 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.disableStreamingCard !== undefined) {
     bot.config.disableStreamingCard = patch.disableStreamingCard || undefined;
-  }
-  if (patch.replyCardMode !== undefined) {
-    bot.config.replyCardMode = patch.replyCardMode === 'legacy' ? undefined : patch.replyCardMode;
   }
   if (patch.hiddenStreamingCardButtons !== undefined) {
     bot.config.hiddenStreamingCardButtons = normalizeHiddenStreamingCardButtons(patch.hiddenStreamingCardButtons);
@@ -902,10 +915,6 @@ async function updateBotCardPrefsInternal(
   if (patch.replyCardShowTools !== undefined) {
     // Default true: store false explicitly, clear (→ default show) when true.
     bot.config.replyCardShowTools = patch.replyCardShowTools === false ? false : undefined;
-  }
-  if (patch.cotEnabled !== undefined) {
-    // Default true: store false explicitly, clear (→ default on) when true.
-    bot.config.cotEnabled = patch.cotEnabled === false ? false : undefined;
   }
   if (patch.senderTagHideEmail !== undefined) {
     bot.config.senderTagHideEmail = patch.senderTagHideEmail || undefined;

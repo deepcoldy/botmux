@@ -16,9 +16,10 @@ const repliedAt = new Map<string, number>();
 /**
  * 占住名额再发，没发出去就退回，下一条消息可以重试。
  * 先占后发，保证同一个人连发几条时只回一次。
+ * 名额只在进程内有效，计时用单调时钟，避免系统校时改变 24 小时窗口。
  */
 export async function replyP2pDeniedOnce(
-  larkAppId: string, openId: string, send: () => Promise<unknown>, now: () => number = Date.now,
+  larkAppId: string, openId: string, send: () => Promise<unknown>, now: () => number = () => performance.now(),
 ): Promise<boolean> {
   const at = now();
   for (const [key, claimed] of repliedAt) {
@@ -32,7 +33,8 @@ export async function replyP2pDeniedOnce(
     await send();
     return true;
   } catch (err) {
-    repliedAt.delete(key);
+    // 旧请求失败时，名额可能已经过期并被下一次发送占用。
+    if (repliedAt.get(key) === at) repliedAt.delete(key);
     throw err;
   }
 }
