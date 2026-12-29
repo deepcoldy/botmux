@@ -263,7 +263,7 @@ import {
 import { rawCommandWriteOptionsFor } from './core/raw-command-write-options.js';
 import { classifyRawDispatchFailure, rewrapSubmissionFailure } from './core/raw-dispatch-failure.js';
 import { publishCliSessionIdToDaemon } from './core/cli-session-id-publisher.js';
-import { ActiveTurnAuthority, compatibleAuthorityPrincipal, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
+import { ActiveTurnAuthority, compatibleAuthorityPrincipal, hasQueuedOtherSenderAhead, waitsBehindOtherSender, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
 import { isValidMarkerIdentityTurnId } from './core/turn-id-shape.js';
 import {
   advanceAncestorSessionTurn,
@@ -13090,12 +13090,16 @@ function turnAuthorityIdentity(input: {
   turnId?: string;
   identityTurnId?: string;
   queueAfterActiveTurn?: true;
+  queueIfOtherSender?: true;
   dispatchAttempt?: number;
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): TurnAuthorityIdentity {
+  const queueAfterActiveTurn = input.queueAfterActiveTurn === true
+    || (input.queueIfOtherSender === true
+      && waitsBehindOtherSender(input, activeTurnAuthority.snapshot()));
   return {
-    ...(input.queueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
+    ...(queueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
     ...(input.turnId ? { turnId: input.turnId } : {}),
     ...(input.identityTurnId ? { identityTurnId: input.identityTurnId } : {}),
     ...(input.dispatchAttempt !== undefined
@@ -13137,13 +13141,16 @@ function privateTurnBlocksSuccessor(turnId?: string): boolean {
 function activeTurnBlocks(input: {
   turnId?: string;
   queueAfterActiveTurn?: true;
+  queueIfOtherSender?: true;
   dispatchAttempt?: number;
   trustedCaller?: TrustedCaller;
   trustedController?: TrustedCaller;
 }): boolean {
   if (privateTurnBlocksSuccessor(input.turnId)) return true;
-  // Group FIFO is independent of the experimental cross-principal question gate.
-  if (!input.queueAfterActiveTurn && !crossPrincipalIsolationOn()) return false;
+  // Group FIFO and its conditional mode are independent of the experimental
+  // cross-principal question gate. Re-evaluate the conditional marker against
+  // the principal that owns the actual write edge (including after recovery).
+  if (!input.queueAfterActiveTurn && !input.queueIfOtherSender && !crossPrincipalIsolationOn()) return false;
   return activeTurnAuthority.blocks(turnAuthorityIdentity(input));
 }
 
@@ -36671,6 +36678,69 @@ function applyDisplayMode(mode: DisplayMode): void {
   else stopScreenshotLoop();
 }
 
+/** 冷启动最多等这么久；还没动静，就照常把 ^C 发出去。 */
+const FIRST_PROMPT_STOP_WAIT_MS = 15_000;
+
+/**
+ * CLI 还没画出第一个输入框就点了停止：这时的 ^C 会把它打死，重起后那条消息照样执行。所以只撤下还没写进去的那条，
+ * 不发 ^C，别的照常执行。撤哪条：停止指明了轮次就撤那条，没指明（/stop、状态卡）撤点击之前排在最前的。已经交给 CLI 的，
+ * 等它有输出或开跑了再发 ^C。返回 true 表示已处理完，不用再发。
+ */
+async function stopBeforeFirstPrompt(stopTurnId?: string, laterTurnIds: string[] = []): Promise<boolean> {
+  const target = backend;
+  const lifetime = cliLifetimeNonce;
+  const pastWait = (): boolean => Date.now() - firstWriteSpawnedAtMs >= FIRST_PROMPT_STOP_WAIT_MS;
+  const booting = (): boolean => backend === target && cliLifetimeNonce === lifetime
+    && awaitingFirstPrompt && !spawnArgvTurnStartEvidenceSeen && !ptyOutputSeenThisSpawn
+    && !pastWait();
+  const running = currentBotmuxTurnId;
+  // 点停止的时候这条还没来，不是要停它。
+  if (!stopTurnId && running && laterTurnIds.includes(running)) return true;
+  if (!target || !awaitingFirstPrompt || lastSpawnPersistentReattach || lastInitConfig?.adoptMode) return false;
+  // 合并过的几条是同一轮，点其中任何一条都停这一轮。
+  const turnsOf = (queued: { turnId?: string; structuredSourceTurnIds?: string[] }): string[] =>
+    [...new Set([...(queued.structuredSourceTurnIds ?? []), ...(queued.turnId ? [queued.turnId] : [])])];
+  let item: (typeof pendingRawInputs)[number] | PendingCliInput | undefined;
+  if (stopTurnId) {
+    for (const queue of [pendingRawInputs, pendingMessages]) {
+      const index = queue.findIndex(queued => turnsOf(queued).includes(stopTurnId));
+      if (index >= 0) { item = queue.splice(index, 1)[0]; break; }
+    }
+  }
+  if (!item) {
+    const written = stopTurnId
+      ? !cancelledQueuedTurnIds.has(stopTurnId)
+        && (inflightInputs.hasLiveTurn(stopTurnId) || running === stopTurnId || isFlushing)
+      : inflightInputs.hasUnacked() || (!!running && inflightInputs.hasLiveTurn(running));
+    if (written) {
+      while (booting()) await delay(100);
+      return backend !== target || cliLifetimeNonce !== lifetime
+        || (!!stopTurnId && running === stopTurnId && currentBotmuxTurnId !== stopTurnId);
+    }
+    // 指明的那条已经撤过或不在了：不能改撤别的，也不能打断别的。
+    if (stopTurnId) return true;
+    for (const queue of [pendingRawInputs, pendingMessages]) {
+      const index = queue.findIndex(queued => {
+        const turns = turnsOf(queued);
+        return turns.length === 0 || turns.some(turnId => !laterTurnIds.includes(turnId));
+      });
+      if (index >= 0) { item = queue.splice(index, 1)[0]; break; }
+    }
+  }
+  // 没有东西交给过 CLI：没什么可停的，也不用发。
+  if (!item) return laterTurnIds.length > 0 || !pastWait();
+  if ('content' in item) discardRestoredUnsentInput(item);
+  acknowledgeQueuedActivationToken(item.queuedActivationToken);
+  for (const turnId of turnsOf(item)) {
+    noteCancelledQueuedTurn(turnId);
+    emitTurnTerminal(turnId, 'cancelled', FAILED_TURN_REWIND_STOPPED, 'dispatchAttempt' in item ? item.dispatchAttempt : undefined);
+  }
+  if (typeof refreshAntigravitySharedPredecessorParkAfterHeadChange === 'function') refreshAntigravitySharedPredecessorParkAfterHeadChange();
+  log(`Stop before the first prompt: withdrew the unwritten ${stopTurnId ? 'clicked' : 'head'} input, no ^C sent`);
+  publishWorkerQueueState();
+  return true;
+}
+
 // Quick-action key → real key event for the CLI (tmux send-keys names + PTY ANSI seqs).
 const TMUX_KEY_MAP: Record<TermActionKey, string> = {
   esc: 'Escape', ctrlc: 'C-c', tab: 'Tab', enter: 'Enter', space: 'Space',
@@ -36899,7 +36969,7 @@ async function handleStopActiveTurn({ requestId, deadline, issuedAt, target }: E
   });
 }
 
-async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
+async function handleTermAction(requestedKey: TermActionKey, stopTurnId?: string, laterTurnIds?: string[]): Promise<void> {
   if (isCriticalInterruptKey(requestedKey) && activeTranscriptImagePurge?.cancel()) return;
   if (nativeSessionForkPending()) return;
   if (requestedKey === 'ctrlc') discardScheduledBacklogForStop();
@@ -36945,6 +37015,7 @@ async function handleTermAction(requestedKey: TermActionKey): Promise<void> {
   }
   if ((key === 'ctrlc' || key === 'esc') && stopHeldFailedTurnRewind()) return;
   if (!backend) return;
+  if (requestedKey === 'ctrlc' && typeof stopBeforeFirstPrompt === 'function' && await stopBeforeFirstPrompt(stopTurnId, laterTurnIds)) return;
   const criticalInterrupt = isCriticalInterruptKey(key);
   if (criticalInterrupt && (traexQuotaPending?.failedTurn
     || (requestedKey === 'ctrlc' && traexAutoModelController))) {
@@ -50428,6 +50499,7 @@ function sendToPty(
   opts: {
     scheduledRun?: import('./types.js').Session['scheduledRun'];
     queueAfterActiveTurn?: true;
+    queueIfOtherSender?: true;
     foreignBotInput?: true;
     steeredBotInput?: true;
     displayText?: string;
@@ -50486,6 +50558,7 @@ function sendToPty(
     ...((queueAfterActiveTurn || (traexAutoModelRuntimeEligible()
       && traexAutoModelController?.capacityCurrentlyBlocking()))
       ? { queueAfterActiveTurn: true } : {}),
+    ...(opts.queueIfOtherSender ? { queueIfOtherSender: true as const } : {}),
     ...(opts.foreignBotInput ? { foreignBotInput: true } : {}),
     ...(opts.steeredBotInput ? { steeredBotInput: true } : {}),
     ...(opts.replyTurnId ? { replyTurnId: opts.replyTurnId } : {}),
@@ -69908,10 +69981,18 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
   // than being rejected or adopted into the active turn on either IPC path.
   // Dedicated physical bindings reuse the gated branch below. Older workers
   // ignore the new type instead of mistaking an optional flag for full access.
+  const behindOtherSender = received.type === 'message'
+    && waitsBehindOtherSender(received, activeTurnAuthority.snapshot());
+  const queuedOtherSenderAhead = received.type === 'message'
+    && hasQueuedOtherSenderAhead(received, [
+      ...pendingMessages,
+      ...(cliSubmissionInFlight ? [cliSubmissionInFlight.item] : []),
+    ]);
   const msg = received.type === 'runtime_contract_physical_assigned'
     ? { ...received, type: 'runtime_contract_assigned' as const, mayExecute: true, physicalOnly: true as const }
     : received.type === 'message'
-      && inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller)
+      && (behindOtherSender || queuedOtherSenderAhead
+        || inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller))
       && !received.queueAfterActiveTurn
       ? { ...received, queueAfterActiveTurn: true as const }
       : received;
@@ -71368,6 +71449,10 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           break;
         }
       }
+      if (behindOtherSender) {
+        send({ type: 'user_notify', kind: 'queued_behind_other_sender', turnId: msg.turnId,
+          message: 'Queued behind another sender’s active turn' });
+      }
       if (!msg.eligibilityRecoveryOriginTurnId && typeof releaseAntigravityEligibilityRestartHold === 'function') {
         releaseAntigravityEligibilityRestartHold(true);
       }
@@ -71411,6 +71496,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           && (!crossPrincipalIsolationOn()
             || !activeTurnAuthority.blocks(turnAuthorityIdentity({
               turnId: msg.turnId,
+              queueIfOtherSender: msg.queueIfOtherSender,
               ...(msgQueueAfterActiveTurn ? { queueAfterActiveTurn: true as const } : {}),
               dispatchAttempt: msg.dispatchAttempt,
               trustedCaller: msg.trustedCaller,
@@ -71425,6 +71511,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       // another human can never steer the active turn directly.
       const messageActiveTurnBlocked = activeTurnBlocks({
         turnId: msg.turnId,
+        queueIfOtherSender: msg.queueIfOtherSender,
         dispatchAttempt: msg.dispatchAttempt,
         trustedCaller: msg.trustedCaller,
         trustedController: msg.trustedController,
@@ -71577,6 +71664,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
             displayText: msg.displayText,
             scheduledRun: msg.scheduledRun,
             ...(effectiveQueueAfterActiveTurn ? { queueAfterActiveTurn: true } : {}),
+            ...(msg.queueIfOtherSender ? { queueIfOtherSender: true as const } : {}),
             ...(msg.foreignBotInput ? { foreignBotInput: true } : {}),
             ...(msg.steeredBotInput ? { steeredBotInput: true } : {}),
             codexAppInput,
@@ -73021,7 +73109,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
           noteAntigravityEligibilityInterrupt();
         }
       }
-      await handleTermAction(msg.key);
+      await handleTermAction(msg.key, msg.stopTurnId, msg.laterTurnIds);
       break;
     }
 

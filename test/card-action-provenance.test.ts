@@ -325,17 +325,22 @@ describe('card action provenance store (sqlite)', () => {
       // Contender in its own process: open() runs the zero-budget startup prune,
       // then a steady-state record() write must inherit the restored 30s budget.
       const contenderSource = `
-        import { writeFileSync } from 'node:fs';
+        import { renameSync, writeFileSync } from 'node:fs';
         import { SqliteCardActionProvenanceStore } from './src/core/plugins/card-action-provenance.js';
         const t0 = Date.now();
+        let result;
         try {
           const s = SqliteCardActionProvenanceStore.open(${JSON.stringify(dbPath)});
           const r = s.record({ messageId: 'om_restore', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' });
-          writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ ok: Boolean(r), ms: Date.now() - t0 }));
+          result = { ok: Boolean(r), ms: Date.now() - t0 };
           s.close();
         } catch (e) {
-          writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ ok: false, ms: Date.now() - t0, err: String((e && e.message) || e) }));
+          result = { ok: false, ms: Date.now() - t0, err: String((e && e.message) || e) };
         }
+        // The parent reads as soon as the file exists. Publish either outcome in one rename.
+        const file = ${JSON.stringify(resultFile)};
+        writeFileSync(file + '.tmp', JSON.stringify(result));
+        renameSync(file + '.tmp', file);
       `;
       const contender = spawnTsEvalWithRepoImports(contenderSource, { env, stdio: ['ignore', 'ignore', 'pipe'] });
       const contenderDone = outcomeOf(contender);

@@ -2580,6 +2580,12 @@ function persistRowInner(session: Session, options: {
     if (durable.bytecloudBrokerStrict) session = { ...session, bytecloudBrokerStrict: true };
     if (durable.bytecloudBrokerColdStart) session = { ...session, bytecloudBrokerColdStart: true };
     if (durable.triggerEnvDigest) session = { ...session, triggerEnvDigest: durable.triggerEnvDigest };
+    // A metadata snapshot taken before dispatch admission cannot erase the
+    // only durable proof of ownership if the binding file rename was interrupted.
+    if (durable.dispatchLaunchSpec && !session.dispatchLaunchSpec) {
+      session.dispatchLaunchSpec = durable.dispatchLaunchSpec;
+      session.reasoningEffort = durable.reasoningEffort;
+    }
     // A worker may have allocated the trace after another writer read this row.
     if (durable.oncallTraceDir) {
       session = {
@@ -3348,6 +3354,37 @@ export function createDispatchLaunchSession(input: {
   sessions.set(session.sessionId, session);
   logger.info(`Created dispatch launch session ${session.sessionId} (thread: ${input.rootMessageId})`);
   return session;
+}
+
+/** Called under the dispatch binding lock. A crash after the SQLite commit but
+ *  before the JSON rename leaves the session row as the only ownership proof.
+ *  Include closed rows: closing the first session must not re-arm its launch. */
+export function persistDispatchLaunchBinding(session: Session): boolean {
+  const spec = session.dispatchLaunchSpec;
+  if (!spec || currentAppId !== spec.targetLarkAppId || session.status !== 'active'
+      || session.chatId !== spec.chatId || session.rootMessageId !== spec.rootMessageId) return false;
+  const matches = (prior: Session['dispatchLaunchSpec']) =>
+    prior?.targetLarkAppId === spec.targetLarkAppId && prior.chatId === spec.chatId
+    && prior.rootMessageId === spec.rootMessageId && prior.createdAt === spec.createdAt
+    && prior.expiresAt === spec.expiresAt;
+  const { result, rows } = mutateOwnedSessionsAtomically([session.sessionId], fresh => {
+    const row = fresh.get(session.sessionId)!;
+    if (row.status !== 'active' || row.chatId !== spec.chatId || row.rootMessageId !== spec.rootMessageId) return false;
+    if (row.dispatchLaunchSpec) return matches(row.dispatchLaunchSpec);
+    const others = ownStore!.db.prepare(
+      'SELECT row FROM sessions WHERE root_message_id = ? AND chat_id = ? AND session_id <> ?',
+    ).all(spec.rootMessageId, spec.chatId, session.sessionId) as { row: string }[];
+    if (others.some(other => matches(parseSessionRow(other.row).dispatchLaunchSpec))) return false;
+    // The daemon has already staged the creator, scope and launch settings.
+    Object.assign(row, session);
+    return true;
+  });
+  if (result) {
+    const committed = rows.get(session.sessionId)!;
+    session.dispatchLaunchSpec = committed.dispatchLaunchSpec;
+    session.reasoningEffort = committed.reasoningEffort;
+  }
+  return result;
 }
 
 export function getSession(sessionId: string): Session | undefined {

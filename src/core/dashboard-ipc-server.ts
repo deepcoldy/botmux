@@ -294,7 +294,7 @@ import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
 import { setGroupSerialInput } from '../services/group-serial-input-store.js';
 import { setCardMode } from '../services/card-mode-store.js';
-import { parseGroupSerialInput } from './group-serial-input.js';
+import { parseGroupSerialInput, groupSerialInputOrOff, type GroupSerialInput } from './group-serial-input.js';
 import { setGroupDefaultModels } from '../services/group-default-models-store.js';
 import { parseGroupDefaultModels } from './group-default-models.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
@@ -505,7 +505,7 @@ import {
   updateTaskWithOptionalPrecondition,
   type SchedulePreconditionMutation,
 } from './schedule-precondition-config.js';
-import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
+import { listActiveSessions, findActiveBySessionId, currentCaptureIdentity, closeSession, closeSessionForBackgroundCleanup, getActiveSessionsRegistry, transferSession, deliverWriteLinkCardToOwners, forkWorker, suspendWorker, suspendWorkerAsync, clearPromptInjectionResumeForExternalSuspend, killWorker, requestSessionRestart, isSessionRestartInFlight, hasHeldStartingRestart, getDaemonSessionUsageSnapshot, getDaemonReplyCardUsageSnapshot, getDaemonReplyCardRenderSnapshot, refreshStreamingCardUsage, sessionSupportsWebTerminal, sendWorkerSessionInput, interruptExactWorkerTurn, isSessionTransferring, mojoCloseResidualForRow, getDaemonBootId, CARD_POSTING_SENTINEL, ensureReadonlyTaskContinuationAttached, isSessionEffortChangeInFlight, scheduleActiveRuntimePatch, scheduleStreamingCardTitlePatch, updateHandoffLiveCard, isSessionLifecycleInFlight, hasPendingOrdinaryImDelivery, hasUnacceptedCliInput, manualSuspendWaits, queueManualSuspend, identityStorageModelForDaemonSession, identityDecisionConflict, identityModelRefusalReason, dshRuntimeForSession, resumeProbeEnvForSession, isQoderBypassBlocked, updateQoderMode } from './worker-pool.js';
 import { legacyTMatesResidualForRow } from './legacy-tmates.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import { QODER_PERMISSION_MODES, normalizeQoderModeInput } from '../services/qoder-live-notifications.js';
@@ -11402,8 +11402,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/cd', async (req, res, params) => {
   // A correlated restart is already in flight: its respawn was requested on the
   // OLD cwd, and joining it would not deliver the new one. Refuse BEFORE the
   // repin below so the record never points at a directory the CLI is not
-  // moving to; the caller retries once the restart settles.
-  if (isSessionRestartInFlight(ds)) {
+  // moving to; the caller retries once the restart settles. A restart held
+  // before the worker's first ready is not in the coordinator yet, but it
+  // carries the same hazard (the held request may not carry updateWorkingDir),
+  // so treat it identically.
+  if (isSessionRestartInFlight(ds) || hasHeldStartingRestart(ds)) {
     return jsonRes(res, 409, {
       ok: false,
       error: 'restart_in_progress',
@@ -15871,7 +15874,7 @@ ipcRoute('PUT', '/api/group-idle-close/:chatId', requireBoundBot(async (req, res
 
 ipcRoute('PUT', '/api/group-serial-input/:chatId', requireBoundBot(async (req, res, p) => {
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
-  let enabled: boolean;
+  let enabled: GroupSerialInput;
   try { enabled = parseGroupSerialInput(await readJsonBody(req)); }
   catch (e) { return jsonRes(res, 400, { ok: false, error: e instanceof Error ? e.message : 'bad_json' }); }
   const result = await setGroupSerialInput(cachedLarkAppId, p.chatId, enabled);
@@ -15970,7 +15973,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
     let botConfig: BotConfig | undefined;
     let agentDefaults: { agentCliId?: string; agentModel?: string; agentReasoningEffort?: string; agentServiceTier?: string } = {};
     let groupDefaultModels: Record<string, import('./group-default-models.js').GroupDefaultModels> = {};
-    let groupSerialInput: Record<string, boolean> = {};
+    let groupSerialInput: Record<string, GroupSerialInput> = {};
     let groupIdleClose: Record<string, GroupIdleCloseSettings> = {};
     let pinStreamingCardMasterEnabled = false;
     let noPinStreamingCardChats = new Set<string>();
@@ -16026,7 +16029,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
         ...c,
         oncallChat: oncall ?? null,
         ...agentDefaults,
-        serialInput: groupSerialInput[c.chatId] === true,
+        serialInput: groupSerialInputOrOff(groupSerialInput[c.chatId]),
         idleClose: groupIdleClose[c.chatId] ?? DEFAULT_GROUP_IDLE_CLOSE,
         replyMode: getChatReplyModeStateFromConfig(botConfig, c.chatId),
         groupChatPolicy: getChatGroupChatPolicyState(cachedLarkAppId, c.chatId, {

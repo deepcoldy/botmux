@@ -176,9 +176,9 @@ Common actions:
 
 Both options in **Bot settings** are set per group × bot. Both are off by default and take effect after saving, with no restart.
 
-| Setting | What it does when on |
+| Setting | Modes and behavior |
 |---|---|
-| Process group messages in order | While the bot is working on a turn, new messages in the group (your own included) wait in a queue. Once the turn is done they are handled one by one in arrival order, without interrupting the current turn. Applies only to messages received after saving, and is independent of Oncall. Sessions taken over with `/adopt` are not affected |
+| Process group messages in order | Choose **Off**, **Other people only**, or **Everyone**. With **Everyone**, new messages in the group (including the current sender's) wait for the running turn and are handled one by one in arrival order. With **Other people only**, follow-ups from the current sender keep the ordinary busy-input behavior while nobody else is queued; if other people are already queued, those follow-ups wait behind them in arrival order. Other people's messages are queued, acknowledged, and run automatically under their own identity. Applies only to messages received after saving, and is independent of Oncall. Sessions taken over with `/adopt` are not affected |
 | Automatically close inactive sessions | Sessions in this group (existing and new) are closed automatically once no new message has arrived for the chosen duration. The duration is a positive whole number in **Days** or **Hours**, 1 day by default |
 
 Auto-close only closes sessions that are idle or dormant. These are skipped:
