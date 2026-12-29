@@ -14,7 +14,7 @@ import type {
   GatewaySubstituteSessionReadCapability,
 } from './gateway.js';
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
-import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir, withSessionMcpGatewayLifecycleSync } from './socket-dir.js';
+import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir, withSessionMcpGatewayLifecycleLock } from './socket-dir.js';
 import type { ProtectedMcpWorkerPolicy } from '../../protected-mcp-capabilities.js';
 import { snapshotResultEgressPolicy, type GatewayResultEgressPolicyInput } from './result-egress-policy.js';
 import type { ProtectedMcpCallLifetimeHandler } from './protected-turn-lifetime.js';
@@ -64,7 +64,7 @@ function rotateGatewayAuthToken(socketPath: string): string {
  * The CLI receives only a Unix socket capability and never reads the runtime
  * descriptor snapshot or plugin credentials itself.
  */
-export async function startSessionMcpGatewayHost(opts: {
+interface SessionMcpGatewayHostOptions {
   sessionId: string;
   dataDir: string;
   trustedTurnIdentity?: GatewayTrustedTurnIdentityProvider;
@@ -82,8 +82,32 @@ export async function startSessionMcpGatewayHost(opts: {
   ownerSendSignature?: GatewayOwnerSendSignatureProvider;
   readOnly?: GatewayReadOnlyPolicy;
   substituteSessionRead?: GatewaySubstituteSessionReadCapability;
+  /** Runs inside the lifecycle lock after listen; the worker publishes its
+   *  persistent-pane launch record here rather than outside the lock. */
+  onStarted?: (host: SessionMcpGatewayHost) => void;
   onError?: (error: Error) => void;
-}): Promise<SessionMcpGatewayHost> {
+}
+
+/** Serialize fresh starts and persistent-pane re-serves with logical-close
+ *  retirement. The launch-record callback stays inside this same lock. */
+export async function startSessionMcpGatewayHost(
+  opts: SessionMcpGatewayHostOptions,
+): Promise<SessionMcpGatewayHost> {
+  return withSessionMcpGatewayLifecycleLock(opts.sessionId, opts.dataDir, async () => {
+    const host = await startSessionMcpGatewayHostLocked(opts);
+    try {
+      opts.onStarted?.(host);
+      return host;
+    } catch (error) {
+      await host.close();
+      throw error;
+    }
+  });
+}
+
+async function startSessionMcpGatewayHostLocked(
+  opts: SessionMcpGatewayHostOptions,
+): Promise<SessionMcpGatewayHost> {
   // Workers also import this module for socket paths. Load the SDK only
   // when a session starts a gateway, before changing socket or token files.
   const [{ StdioServerTransport }, { PluginMcpGateway }] = await Promise.all([
@@ -93,14 +117,12 @@ export async function startSessionMcpGatewayHost(opts: {
   const resultEgressPolicy = snapshotResultEgressPolicy(opts.resultEgressPolicy);
   const socketDir = sessionMcpGatewaySocketDir(opts.sessionId, opts.dataDir);
   const socketPath = join(socketDir, 'g.sock');
-  const authToken = withSessionMcpGatewayLifecycleSync(opts.sessionId, opts.dataDir, () => {
-    ensurePrivateGatewayDir(socketDir);
-    // A stale socket file from a dead worker generation blocks bind(); a live
-    // predecessor is impossible (the daemon runs one worker per session), so
-    // removing it unconditionally is safe and makes the fresh host authoritative.
-    rmSync(socketPath, { force: true });
-    return rotateGatewayAuthToken(socketPath);
-  });
+  ensurePrivateGatewayDir(socketDir);
+  // A stale socket file from a dead worker generation blocks bind(); a live
+  // predecessor is impossible (the daemon runs one worker per session), so
+  // removing it unconditionally is safe and makes the fresh host authoritative.
+  rmSync(socketPath, { force: true });
+  const authToken = rotateGatewayAuthToken(socketPath);
 
   const sockets = new Set<Socket>();
   const connectionClosers = new Set<() => Promise<void>>();

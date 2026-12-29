@@ -857,7 +857,7 @@ export const messages: Record<string, string> = {
   'cmd.dismiss.receipt_body_sessions': '已关闭 {count} 个群内会话，飞书群已解散。',
   'cmd.dismiss.keep_receipt_title': '已关闭全群会话并保留群聊',
   'cmd.dismiss.keep_receipt_body': '已关闭全群会话并保留群聊与历史消息；本次没有新关闭的会话，飞书群未解散。',
-  'cmd.dismiss.keep_receipt_body_sessions': '已关闭全群会话并保留群聊与历史消息（本次关闭 {count} 个会话）；飞书群未解散。',
+  'cmd.dismiss.keep_receipt_body_sessions': '已关闭全群会话并保留群聊与历史消息（含此前重试累计关闭 {count} 个会话）；飞书群未解散。',
   'cmd.dismiss.receipt_worktrees_kept': '以下 worktree 未自动删除；符合清理条件的可在下方一键清理。',
   'cmd.dismiss.receipt_worktrees': '这些会话用过的 worktree',
   'cmd.dismiss.receipt_busy': '`{path}`\n仍被 {count} 个活动会话使用，暂不提供清理',

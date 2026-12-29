@@ -21,7 +21,7 @@ import {
   PROTECTED_LOOPBACK_PROC_START,
 } from './protected-loopback-attestation.js';
 import type { ProcessIdentity } from './current-actor-attestation.js';
-import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir, withSessionMcpGatewayLifecycleSync } from './plugins/mcp/socket-dir.js';
+import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir, withSessionMcpGatewayLifecycleLock } from './plugins/mcp/socket-dir.js';
 
 export const PROTECTED_HTTP_EGRESS_SOCKET_ENV = 'BOTMUX_PROTECTED_EGRESS_SOCKET';
 export const PROTECTED_HTTP_EGRESS_PROTOCOL_ENV = 'BOTMUX_PROTECTED_EGRESS_PROTOCOL';
@@ -609,6 +609,18 @@ function resolvedSocketDir(opts: StartSessionProtectedHttpEgressHostOptions): st
 export async function startSessionProtectedHttpEgressHost(
   opts: StartSessionProtectedHttpEgressHostOptions,
 ): Promise<SessionProtectedHttpEgressHost> {
+  // Explicit socketDir fixtures do not necessarily name a session Gateway.
+  // Production session starts share the MCP host/retirement lifecycle lock.
+  if (opts.socketDir || !opts.sessionId || !opts.dataDir) {
+    return startSessionProtectedHttpEgressHostLocked(opts);
+  }
+  return withSessionMcpGatewayLifecycleLock(opts.sessionId, opts.dataDir,
+    () => startSessionProtectedHttpEgressHostLocked(opts));
+}
+
+async function startSessionProtectedHttpEgressHostLocked(
+  opts: StartSessionProtectedHttpEgressHostOptions,
+): Promise<SessionProtectedHttpEgressHost> {
   const policy = normalizeProtectedHttpEgressPolicy(opts.policy);
   if (!policy) throw new Error('invalid_protected_http_egress_policy');
   const actualDigest = protectedHttpEgressPolicyDigest(policy);
@@ -633,16 +645,9 @@ export async function startSessionProtectedHttpEgressHost(
       || !/^[A-Za-z0-9._-]{1,200}$/.test(opts.loopbackProxyAttestation.sessionId))) {
     throw new Error('invalid_protected_loopback_proxy_attestation');
   }
-  const initializeGatewayFiles = (): string => {
-    ensurePrivateGatewayDir(socketDir);
-    rmSync(socketPath, { force: true });
-    return rotateEgressAuthToken(socketPath);
-  };
-  // Production session paths always have both ids. A custom socketDir is a
-  // test seam and may intentionally have no session store behind it.
-  const authToken = opts.sessionId && opts.dataDir
-    ? withSessionMcpGatewayLifecycleSync(opts.sessionId, opts.dataDir, initializeGatewayFiles)
-    : initializeGatewayFiles();
+  ensurePrivateGatewayDir(socketDir);
+  rmSync(socketPath, { force: true });
+  const authToken = rotateEgressAuthToken(socketPath);
   const forward = opts.forward ?? defaultForwarder(frozenAddresses!);
   const loopbackServicesById = new Map(loopbackServices.map(service => [service.id, service]));
   const forwardLoopbackService = opts.forwardLoopbackService

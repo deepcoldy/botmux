@@ -139,6 +139,46 @@ describe('dismissSessionGroup', () => {
     expect(h.disband.mock.calls).toHaveLength(disbandChat ? 1 : 0);
     expect(h.cleanupTemp.mock.calls.flat()).not.toContain('other-chat');
   });
+  it('bounds historical IPC globally and serializes requests per peer', async () => {
+    h.peers = Array.from({ length: 25 }, (_, index) => ({
+      ...peer(`old-${index}`, `cli_peer_${index % 5}`), status: 'closed' as const,
+    }));
+    h.online.mockImplementation(app => ({ larkAppId: app, ipcPort: 4110 + Number(app.slice(-1)) }));
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const byPort = new Map<number, number>();
+    let maxPerPort = 0;
+    h.ipc.mockImplementation(async (port: number) => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const current = (byPort.get(port) ?? 0) + 1;
+      byPort.set(port, current);
+      maxPerPort = Math.max(maxPerPort, current);
+      try {
+        await new Promise(resolve => setTimeout(resolve, 2));
+        return peerReply(200, { ok: true });
+      } finally {
+        inFlight--;
+        byPort.set(port, current - 1);
+      }
+    });
+    const state = await confirmation();
+    expect((await dismissSessionGroup({ ...request, confirmedState: state })).status).toBe('dismissed');
+    expect(h.ipc).toHaveBeenCalledTimes(h.peers.length);
+    const ownerCount = new Set(h.peers.map(session => session.larkAppId)).size;
+    expect(ownerCount).toBeGreaterThan(1);
+    expect(maxInFlight).toBeGreaterThan(0);
+    expect(maxInFlight).toBeLessThan(ownerCount);
+    expect(maxPerPort).toBe(1);
+  });
+  it('stops a peer remaining historical rows after its first network failure without changing success', async () => {
+    h.peers = [0, 1, 2].map(index => ({ ...peer(`old-${index}`), status: 'closed' as const }));
+    h.ipc.mockRejectedValue(new Error('peer connection lost'));
+    const state = await confirmation();
+    expect((await dismissSessionGroup({ ...request, confirmedState: state })).status).toBe('dismissed');
+    expect(h.ipc).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('peer connection lost'));
+  });
   it('keeps a successful keep-chat result when historical cleanup fails', async () => {
     h.rows.push({ ...h.rows[0], sessionId: 'old-own', scope: 'thread', status: 'closed' });
     h.cleanupTemp.mockRejectedValue(new Error('scratch busy'));

@@ -28,6 +28,7 @@ import { logger } from '../utils/logger.js';
 /** A peer daemon that has not answered by then is treated as an unverified close. */
 const PEER_CLOSE_TIMEOUT_MS = 60_000;
 const DISMISS_LOCK_WAIT_MS = 180_000;
+const HISTORICAL_CLEANUP_GROUP_CONCURRENCY = 4;
 
 /** Serialize the whole dismissal across every local daemon sharing a data dir.
  *  Always acquire this BEFORE a per-Bot mutation gate: peer close IPC needs the
@@ -211,29 +212,63 @@ async function cleanupHistoricalClosedSessions(
     const key = keyOf(app, session.sessionId);
     return !activeBefore.has(key) && !activeNow.has(key);
   });
-  await Promise.all(candidates.map(async session => {
+  const byOwner = new Map<string, Session[]>();
+  for (const session of candidates) {
     const app = session.larkAppId ?? request.larkAppId;
-    const id = session.sessionId;
-    try {
+    const group = byOwner.get(app) ?? [];
+    group.push(session);
+    byOwner.set(app, group);
+  }
+  // Bound cross-daemon work and keep each peer serial. Hundreds of historical
+  // topics in one chat must not create hundreds of simultaneous IPC mutations
+  // or repeat a peer-wide network failure once per row.
+  const groups = [...byOwner.entries()];
+  let nextGroup = 0;
+  await Promise.all(Array.from({
+    length: Math.min(HISTORICAL_CLEANUP_GROUP_CONCURRENCY, groups.length),
+  }, async () => {
+    for (;;) {
+      const index = nextGroup++;
+      if (index >= groups.length) return;
+      const [app, sessions] = groups[index]!;
       if (app === request.larkAppId) {
-        await cleanupClosedSessionTemp(id, request.dataDir ?? config.session.dataDir);
-        return;
+        for (const session of sessions) {
+          try {
+            await cleanupClosedSessionTemp(session.sessionId, request.dataDir ?? config.session.dataDir);
+          } catch (error) {
+            logger.warn(`[dismiss] historical session scratch cleanup failed for ${session.sessionId.slice(0, 8)}: ${error}`);
+          }
+        }
+        continue;
       }
-      const peer = findOnlineDaemon(app);
-      if (!peer) return;
-      const path = `/api/sessions/${encodeURIComponent(id)}/cleanup-closed-temp`;
-      const response = await fetchDaemonIpc(peer.ipcPort, path, {
-        method: 'POST',
-        signal: AbortSignal.timeout(PEER_CLOSE_TIMEOUT_MS),
-      });
-      const body = await response.json().catch(() => undefined) as { ok?: unknown; error?: unknown } | undefined;
-      // A resume/retirement race is a safe skip, not a failed dismissal.
-      if (response.status === 409 && body?.error === 'session_not_closed_or_busy') return;
-      if (!response.ok || body?.ok !== true) {
-        throw new Error(typeof body?.error === 'string' ? body.error : `http_${response.status}`);
+      let peer: ReturnType<typeof findOnlineDaemon>;
+      try { peer = findOnlineDaemon(app); }
+      catch (error) {
+        logger.warn(`[dismiss] historical peer discovery failed: ${error}`);
+        continue;
       }
-    } catch (error) {
-      logger.warn(`[dismiss] historical session scratch cleanup failed for ${id.slice(0, 8)}: ${error}`);
+      if (!peer) continue;
+      for (const session of sessions) {
+        const id = session.sessionId;
+        try {
+          const path = `/api/sessions/${encodeURIComponent(id)}/cleanup-closed-temp`;
+          const response = await fetchDaemonIpc(peer.ipcPort, path, {
+            method: 'POST',
+            signal: AbortSignal.timeout(PEER_CLOSE_TIMEOUT_MS),
+          });
+          const body = await response.json().catch(() => undefined) as { ok?: unknown; error?: unknown } | undefined;
+          // A resume/retirement race is per-session and does not poison the
+          // remaining rows owned by this peer.
+          if (response.status === 409 && body?.error === 'session_not_closed_or_busy') continue;
+          if (!response.ok || body?.ok !== true) {
+            logger.warn(`[dismiss] historical peer cleanup rejected for ${id.slice(0, 8)}: ${typeof body?.error === 'string' ? body.error : `http_${response.status}`}`);
+            break;
+          }
+        } catch (error) {
+          logger.warn(`[dismiss] historical peer cleanup failed for ${id.slice(0, 8)}; skipping its remaining rows: ${error}`);
+          break;
+        }
+      }
     }
   }));
 }
@@ -369,13 +404,16 @@ async function recoverDismissedGroup(args: DismissRequest): Promise<DismissResul
   });
 }
 
-type ChatRetentionOutcome = 'retained' | 'disbanded' | 'unconfirmed';
+export type ChatRetentionOutcome = 'retained' | 'disbanded' | 'unconfirmed';
 
-async function probeChatRetention(request: DismissRequest): Promise<ChatRetentionOutcome> {
-  const gone = await probeChatGone(request.larkAppId, request.chatId);
+/** Shared authoritative read-back for core completion and a private fallback
+ *  after the group write failed. Bot removal is not group deletion; dissolution
+ *  stays distinct, while every error/ambiguous state remains unconfirmed. */
+export async function proveChatRetention(larkAppId: string, chatId: string): Promise<ChatRetentionOutcome> {
+  const gone = await probeChatGone(larkAppId, chatId);
   if (gone === 'disbanded') return 'disbanded';
   if (gone === 'bot_removed') return 'retained';
-  return await probeChatRetained(request.larkAppId, request.chatId) === true
+  return await probeChatRetained(larkAppId, chatId) === true
     ? 'retained'
     : 'unconfirmed';
 }
@@ -435,7 +473,7 @@ async function refuseUnrecoveredKeepChat(request: DismissRequest): Promise<Dismi
   if (guard?.phase === 'completed') {
     return retentionFailed({ request, error: 'chat_already_disbanded', ...(pending ? { pending } : {}) });
   }
-  const outcome = await probeChatRetention(request);
+  const outcome = await proveChatRetention(request.larkAppId, request.chatId);
   if (outcome === 'retained') return undefined;
   if (outcome === 'disbanded' && guard?.phase === 'pending') {
     try { guard.complete(); }
@@ -502,7 +540,7 @@ async function finishRetainedDismissal(args: {
 
   let outcome: ChatRetentionOutcome;
   try {
-    outcome = await probeChatRetention(request);
+    outcome = await proveChatRetention(request.larkAppId, request.chatId);
   } catch {
     return failed(abandonTemporaryGuard() ?? 'chat_retention_unconfirmed');
   }

@@ -271,7 +271,7 @@ import {
 } from './cli-runtime-display.js';
 import { isSessionGroup } from '../services/session-groups-store.js';
 import { tagClosedSessionGroup } from '../services/feed-group-tagger.js';
-import { dismissSessionGroup } from './dismiss-command.js';
+import { dismissSessionGroup, proveChatRetention } from './dismiss-command.js';
 import { resumeSuccessMessage } from './resume-result-message.js';
 import { retryCooldownRemaining, markRetryAttempt } from '../services/failed-turn-retry.js';
 import { readGroupCollaborationMode, writeGroupCollaborationMode } from '../services/group-collaboration-mode-store.js';
@@ -4651,8 +4651,18 @@ export async function handleCommand(
               try {
                 await sessionReply(rootId, groupReceipt, 'interactive');
               } catch (groupError) {
-                logger.warn(`[dismiss] retained-group receipt failed, trying private receipt: ${groupError}`);
-                await sendUserMessage(appId, message.senderId, receipt, 'interactive');
+                logger.warn(`[dismiss] retained-group receipt failed, revalidating before private receipt: ${groupError}`);
+                // The group may have changed after finishDismissal's proof.
+                // Never turn an unknown/gone chat into a private success claim.
+                let retention: Awaited<ReturnType<typeof proveChatRetention>> = 'unconfirmed';
+                try { retention = await proveChatRetention(appId, chatId); }
+                catch (error) { logger.warn(`[dismiss] retained-chat private fallback proof failed: ${error}`); }
+                if (retention === 'retained') {
+                  await sendUserMessage(appId, message.senderId, receipt, 'interactive');
+                } else {
+                  await sendUserMessage(appId, message.senderId,
+                    t('cmd.dismiss.retention_failed', undefined, loc), 'text');
+                }
               }
             } else {
               await sendUserMessage(appId, message.senderId, receipt, 'interactive');

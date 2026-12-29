@@ -8,7 +8,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync,
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve as resolvePath } from 'node:path';
-import { withFileLockSync } from '../../../utils/file-lock.js';
+import { withFileLock, withFileLockSync } from '../../../utils/file-lock.js';
 import { clearMcpGatewayLaunchRecord, readMcpGatewayLaunchRecord } from './launch-record.js';
 
 /** Root for every Gateway socket directory.
@@ -91,16 +91,31 @@ function gatewayDirName(sessionId: string, dataDir: string, uid: number): string
  * Daemon retirement and worker MCP/egress initialization share this lock even
  * when they run in different processes. The lock lives under dataDir rather
  * than the socket root so independently pinned tmpdir aliases cannot diverge. */
+function gatewayLifecycleLockTarget(sessionId: string, dataDir: string): string {
+  return join(
+    resolvePath(dataDir),
+    'mcp-gateway-lifecycle',
+    gatewayDirName(sessionId, dataDir, process.getuid?.() ?? 0),
+  );
+}
+
+/** Async host startup must not block the worker event loop while waiting. */
+export async function withSessionMcpGatewayLifecycleLock<T>(
+  sessionId: string,
+  dataDir: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  const target = gatewayLifecycleLockTarget(sessionId, dataDir);
+  mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+  return withFileLock(target, action);
+}
+
 export function withSessionMcpGatewayLifecycleSync<T>(
   sessionId: string,
   dataDir: string,
   action: () => T,
 ): T {
-  const target = join(
-    dataDir,
-    'mcp-gateway-lifecycle',
-    gatewayDirName(sessionId, dataDir, process.getuid?.() ?? 0),
-  );
+  const target = gatewayLifecycleLockTarget(sessionId, dataDir);
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
   return withFileLockSync(target, action);
 }

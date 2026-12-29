@@ -859,7 +859,7 @@ export const messages: Record<string, string> = {
   'cmd.dismiss.receipt_body_sessions': 'Closed {count} session(s) in the group; the Feishu group is disbanded.',
   'cmd.dismiss.keep_receipt_title': 'All sessions closed; chat retained',
   'cmd.dismiss.keep_receipt_body': 'Closed all group sessions and retained the Feishu chat and its message history. No session was newly closed; the group was not disbanded.',
-  'cmd.dismiss.keep_receipt_body_sessions': 'Closed all group sessions and retained the Feishu chat and its message history ({count} session(s) closed this time). The group was not disbanded.',
+  'cmd.dismiss.keep_receipt_body_sessions': 'Closed all group sessions and retained the Feishu chat and its message history ({count} session(s) closed across retries). The group was not disbanded.',
   'cmd.dismiss.receipt_worktrees_kept': 'The worktrees below were not deleted automatically; eligible ones can be cleaned up with one click below.',
   'cmd.dismiss.receipt_worktrees': 'Worktrees used by these sessions',
   'cmd.dismiss.receipt_busy': '`{path}`\nStill used by {count} active session(s); cleanup not offered',
