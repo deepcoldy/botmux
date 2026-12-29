@@ -120,6 +120,23 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sessionWaiting' in scope)) scope.sessionWaiting = () => undefined;
   if (!('publishWaitingStateChange' in scope)) scope.publishWaitingStateChange = () => {};
   if (!('publishWaitingPatch' in scope)) scope.publishWaitingPatch = () => {};
+  // The startup-failure clauses (claude_exit startup_failure / error /
+  // pre-ready exit) append sandbox guidance through this module-local helper.
+  // Sliced clauses run outside the module scope; these IPC fixtures exercise
+  // their own branch logic, so keep the reason byte-identical. The real
+  // guidance is covered by cli-startup-bwrap-sandbox-hint against the full
+  // worker pool.
+  if (!('withStartupSandboxGuidance' in scope)) {
+    scope.withStartupSandboxGuidance = (
+      _ds: unknown,
+      _botCfg: unknown,
+      reason: string,
+    ) => reason;
+  }
+  // The startup-failure clauses pass the closure-local bot config as an
+  // argument; sliced clauses cannot see it. The default guidance passthrough
+  // ignores it, and tests exercising these clauses normally do not inject it.
+  if (!('botCfg' in scope)) scope.botCfg = {};
   if (!('observeDelivery' in scope)) scope.observeDelivery = observeDelivery;
   if (!('deliveryAttemptCurrent' in scope)) scope.deliveryAttemptCurrent = deliveryAttemptCurrent;
   // The turn_input_rejected sliced branch rolls back the admission identity via
