@@ -1614,6 +1614,7 @@ export class SuperAgentStore {
             UPDATE sa_routing_events
             SET path = ?, ticket_id = ?, target_app_id = ?, target_chat_id = ?, target_thread_root = ?,
                 source_preview = COALESCE(?, source_preview),
+                origin_root_message_id = COALESCE(?, origin_root_message_id),
                 recovery_payload = COALESCE(?, recovery_payload),
                 worker_turns = ?,
                 lease_owner = ?, lease_attempt = lease_attempt + 1,
@@ -1627,6 +1628,7 @@ export class SuperAgentStore {
             input.targetChatId ?? null,
             input.targetThreadRoot ?? null,
             input.sourcePreview ?? null,
+            input.originRootMessageId ?? null,
             input.recoveryPayload ?? null,
             workerTurns,
             input.leaseOwner ?? null,

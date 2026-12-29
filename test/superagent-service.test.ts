@@ -5956,4 +5956,41 @@ describe('PR6754 independent adversarial probes', () => {
       expect((child.ticket as { originRootMessageId?: string }).originRootMessageId).toBe(workerRoot);
     } finally { h.service.close(); }
   });
+
+  it('第二轮探针：当前回合无已确认根时不得继承后续话题 B 的根', async () => {
+    const h = setupHarness(unifiedConfig);
+    h.setChatMode('oc_topic_hub', 'unknown');
+    try {
+      await converge(h, { chatId: 'oc_topic_hub', messageId: 'om_unconfirmed_a', routingScope: 'thread' });
+      h.setChatMode('oc_topic_hub', 'topic');
+      await converge(h, { chatId: 'oc_topic_hub', messageId: 'om_confirmed_b', rootId: 'om_topic_b', routingScope: 'thread' });
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'A 的任务', brief: 'A 无确认根', originChatId: 'oc_topic_hub' },
+        homeCaller('sa-converge:om_unconfirmed_a'),
+      );
+      expect((routed.ticket as { originRootMessageId?: string }).originRootMessageId).toBeUndefined();
+    } finally { h.service.close(); }
+  });
+
+  it('第二轮探针：failed converge 在确认 topic 后重领会刷新事件话题根', async () => {
+    const h = setupHarness(unifiedConfig);
+    h.setChatMode('oc_topic_hub', 'unknown');
+    const input = {
+      routerAppId: 'cli_router', chatId: 'oc_topic_hub', chatType: 'group' as const,
+      routingScope: 'thread' as const, messageId: 'om_retry_topic', rootId: 'om_topic_retry',
+      text: '任务', senderOpenId: 'ou_owner', senderIsOwner: true, isSlashCommand: false,
+    };
+    try {
+      h.failNextLocalRouterOnce();
+      const first = await h.service.tryHandleInbound(input);
+      expect(first.handled && first.outcome).toBe('router_converge_failed');
+      h.setChatMode('oc_topic_hub', 'topic');
+      const retried = await h.service.tryHandleInbound(input);
+      expect(retried.handled && retried.outcome).toBe('router_converged');
+      const store = h.rawStore();
+      try {
+        expect(store.getRoutingEvent('cli_router', 'om_retry_topic')?.originRootMessageId).toBe('om_topic_retry');
+      } finally { store.close(); }
+    } finally { h.service.close(); }
+  });
 });

@@ -1230,13 +1230,18 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const turnBoundRouteOriginRootMessageId = unifiedMode && turnOriginChatId === effectiveOriginChatId
       ? turnOriginRootMessageId
       : undefined;
+    const turnOriginMatches = unifiedMode
+      && Boolean(convergeEvent?.path === 'router_converge')
+      && turnOriginChatId === effectiveOriginChatId;
     const stateRouteOriginRootMessageId = req.externalRequestId?.trim() || !unifiedMode
       ? undefined
-      : (turnBoundRouteOriginRootMessageId
-        ?? (routerState?.lastOriginChatId === effectiveOriginChatId
+      : turnOriginMatches
+        // 当前回合已绑定事件：事件没有确认根就是明确的顶层来源，不能再回退到后续全局 state。
+        ? turnBoundRouteOriginRootMessageId
+        : (routerState?.lastOriginChatId === effectiveOriginChatId
           && isValidMessageId(routerState.lastOriginRootMessageId)
           ? routerState.lastOriginRootMessageId.trim()
-          : undefined));
+          : undefined);
     // 新建/认领工单允许使用当前来源；全局最近来源仅在 unified 模式且无当前回合绑定时兜底。
     const routeOriginRootMessageId = callerCreateOriginRootMessageId
       ?? stateRouteOriginRootMessageId;
