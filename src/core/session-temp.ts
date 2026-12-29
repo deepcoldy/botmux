@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
+import { chmod, lstat, readdir, rm } from 'node:fs/promises';
 import type { ChildProcess } from 'node:child_process';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { readSessionTempConfig } from '../global-config.js';
@@ -571,7 +571,7 @@ export async function cleanupSessionTempDir(
   dataDir: string,
   sessionId: string,
   pinnedRoot?: string,
-  options: { beforeRetire?: (heartbeat: () => void) => boolean } = {},
+  options: { beforeRetire?: (heartbeat: () => void) => boolean | Promise<boolean> } = {},
 ): Promise<void> {
   const locations = sessionTempRetentionLocations(readSessionTempConfig(), pinnedRoot);
   const cacheRoots = locations.map(location => location.cacheRoot);
@@ -600,17 +600,58 @@ export async function cleanupSessionTempDir(
   if (errors.length > 1) throw new AggregateError(errors, 'session temp cleanup failed');
 }
 
+const SESSION_TEMP_WALK_YIELD_EVERY = 64;
+const SESSION_TEMP_WALK_HEARTBEAT_EVERY = 256;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve));
+}
+
+function hasMountAtOrUnder(mounts: readonly string[], path: string): boolean {
+  if (mounts.length === 0) return false;
+  const prefix = path.endsWith('/') ? path : `${path}/`;
+  return mounts.some(mp => mp === path || mp.startsWith(prefix));
+}
+
 /** Repair only a tree already selected for deletion. Never follow a symlink
- * into an external tree; read-only snapshot fixtures otherwise survive rm as
- * EACCES/EPERM forever on non-root hosts. */
-function makeSessionTempTreeWritable(path: string): void {
-  let entry;
-  try { entry = lstatSync(path); }
+ * into an external tree and never cross a filesystem boundary; read-only
+ * snapshot fixtures otherwise survive rm as EACCES/EPERM forever on non-root hosts. */
+async function makeSessionTempTreeWritable(path: string): Promise<void> {
+  let rootEntry;
+  try { rootEntry = await lstat(path); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
-  if (entry.isSymbolicLink()) return;
-  chmodSync(path, (entry.mode & 0o7777) | 0o700);
-  if (!entry.isDirectory()) return;
-  for (const name of readdirSync(path)) makeSessionTempTreeWritable(join(path, name));
+  if (rootEntry.isSymbolicLink()) return;
+  const rootDev = rootEntry.dev;
+  await chmod(path, (rootEntry.mode & 0o7777) | 0o700);
+  if (!rootEntry.isDirectory()) return;
+  const stack: string[] = [path];
+  let opsSinceYield = 1;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    let names: string[];
+    try { names = await readdir(current); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+    if (++opsSinceYield >= SESSION_TEMP_WALK_YIELD_EVERY) {
+      opsSinceYield = 0;
+      await yieldToEventLoop();
+    }
+    for (const name of names) {
+      const child = join(current, name);
+      let entry;
+      try { entry = await lstat(child); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+      if (entry.isSymbolicLink()) continue;
+      if (entry.dev !== rootDev) {
+        throw Object.assign(new Error(`session temp tree crosses filesystem boundary during permission repair: ${child}`), { code: 'EBUSY' });
+      }
+      await chmod(child, (entry.mode & 0o7777) | 0o700);
+      if (++opsSinceYield >= SESSION_TEMP_WALK_YIELD_EVERY) {
+        opsSinceYield = 0;
+        await yieldToEventLoop();
+      }
+      if (entry.isDirectory()) stack.push(child);
+    }
+  }
 }
 
 function assertSessionTempTreeUnmounted(path: string): void {
@@ -626,14 +667,119 @@ async function removeSessionTempTree(path: string): Promise<void> {
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'EACCES' && code !== 'EPERM') throw error;
-    makeSessionTempTreeWritable(path);
+    await makeSessionTempTreeWritable(path);
     assertSessionTempTreeUnmounted(path);
     await rm(path, { recursive: true, force: true });
   }
 }
 
 const SESSION_TEMP_CLAIM_LOCK_STALE_MS = 5 * 60_000;
+const SESSION_TEMP_CLAIM_RECLAIM_STALE_MS = 30_000;
 const SESSION_TEMP_CLAIM_OWNER_FILE = 'owner';
+const CLAIM_OWNER_PID_PATTERN = /^(\d+)-[0-9a-f]{24}$/;
+
+function isClaimPidAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function readClaimOwner(ownerFile: string): string | undefined {
+  try { return readFileSync(ownerFile, 'utf8').trim(); } catch { return undefined; }
+}
+
+function isClaimLockStale(
+  lock: string,
+  nowMs: number,
+  staleMs: number = SESSION_TEMP_CLAIM_LOCK_STALE_MS,
+): boolean {
+  let stat;
+  try { stat = lstatSync(lock); } catch { return false; }
+  // Preserve symlinks / non-directories fail-closed; never delete them.
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+  const ageMs = nowMs - stat.mtimeMs;
+  if (ageMs > staleMs) return true;
+  const owner = readClaimOwner(join(lock, SESSION_TEMP_CLAIM_OWNER_FILE));
+  if (!owner) return false;
+  const match = CLAIM_OWNER_PID_PATTERN.exec(owner);
+  if (!match) return false;
+  return !isClaimPidAlive(Number.parseInt(match[1]!, 10));
+}
+
+function tryAcquireClaimLockOnce(lock: string, ownerFile: string, token: string): boolean {
+  try {
+    mkdirSync(lock, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    return false;
+  }
+  try {
+    writeFileSync(ownerFile, token, { mode: 0o600, flag: 'wx' });
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // Never rmSync recursively here: a rival may already hold `lock` with its
+    // own `owner` file. rmdirSync only cleans up an empty dir we just created.
+    try { rmdirSync(lock); } catch { /* non-empty or already replaced */ }
+    if (code === 'EEXIST' || code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+function releaseClaimLock(lock: string, ownerFile: string, token: string, expectedIno?: number): void {
+  try {
+    const stat = lstatSync(lock);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+    if (expectedIno !== undefined && stat.ino !== expectedIno) return;
+  } catch { return; }
+  if (readClaimOwner(ownerFile) !== token) return;
+  try { unlinkSync(ownerFile); } catch { /* already gone */ }
+  try { rmdirSync(lock); } catch { /* non-empty: successor took over */ }
+}
+
+/** Serialize stale `.claim-lock` reclamation so two concurrent claimants cannot
+ * delete each other's newly created successor lock. */
+function tryReclaimStaleClaimLock(
+  lock: string,
+  nowMs: number,
+  staleMs: number = SESSION_TEMP_CLAIM_LOCK_STALE_MS,
+): boolean {
+  const reclaim = `${lock}.reclaim`;
+  const reclaimOwnerFile = join(reclaim, SESSION_TEMP_CLAIM_OWNER_FILE);
+  const reclaimToken = `${process.pid}-${randomBytes(12).toString('hex')}`;
+  let acquired = tryAcquireClaimLockOnce(reclaim, reclaimOwnerFile, reclaimToken);
+  if (!acquired && isClaimLockStale(reclaim, nowMs, SESSION_TEMP_CLAIM_RECLAIM_STALE_MS)) {
+    const staleReclaimOwner = readClaimOwner(reclaimOwnerFile);
+    let staleReclaimIno: number | undefined;
+    try {
+      const stat = lstatSync(reclaim);
+      if (stat.isDirectory() && !stat.isSymbolicLink()) staleReclaimIno = stat.ino;
+    } catch { /* vanished */ }
+    if (staleReclaimIno !== undefined) {
+      if (staleReclaimOwner !== undefined) {
+        releaseClaimLock(reclaim, reclaimOwnerFile, staleReclaimOwner, staleReclaimIno);
+      } else {
+        try { rmdirSync(reclaim); } catch { /* raced or non-empty */ }
+      }
+    }
+    acquired = tryAcquireClaimLockOnce(reclaim, reclaimOwnerFile, reclaimToken);
+  }
+  if (!acquired) return false;
+  let reclaimIno: number | undefined;
+  try { reclaimIno = lstatSync(reclaim).ino; } catch { /* vanished */ }
+  try {
+    if (!isClaimLockStale(lock, nowMs, staleMs)) return false;
+    if (readClaimOwner(reclaimOwnerFile) !== reclaimToken) return false;
+    try { rmSync(lock, { recursive: true, force: true }); } catch { return false; }
+    return true;
+  } finally {
+    releaseClaimLock(reclaim, reclaimOwnerFile, reclaimToken, reclaimIno);
+  }
+}
 
 /** Serialize a normal claim with the final path-based rename. Asynchronous rm
  * happens OUTSIDE it; a final whole-tree scan may hold it, with heartbeat.
@@ -649,69 +795,138 @@ export function withSessionTempClaimLock<T>(path: string, body: (heartbeat: () =
   const lock = `${path}.claim-lock`;
   const ownerFile = join(lock, SESSION_TEMP_CLAIM_OWNER_FILE);
   const token = `${process.pid}-${randomBytes(12).toString('hex')}`;
-  const deadline = Date.now() + SESSION_TEMP_CLAIM_LOCK_STALE_MS;
-  const readOwner = (): string | undefined => {
-    try { return readFileSync(ownerFile, 'utf8').trim(); } catch { return undefined; }
-  };
+  const deadline = performance.now() + SESSION_TEMP_CLAIM_LOCK_STALE_MS;
   for (;;) {
-    try {
-      mkdirSync(lock, { mode: 0o700 });
-      try {
-        writeFileSync(ownerFile, token, { mode: 0o600, flag: 'wx' });
-      } catch (error) {
-        // Another writer won the owner file inside the directory we just made;
-        // drop our empty directory and re-observe the lock.
-        rmSync(lock, { recursive: true, force: true });
-        throw error;
-      }
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      let ageMs = 0;
-      try { ageMs = Date.now() - lstatSync(lock).mtimeMs; } catch { continue; }
-      if (ageMs > SESSION_TEMP_CLAIM_LOCK_STALE_MS) {
-        try { rmSync(lock, { recursive: true, force: true }); } catch { /* raced */ }
-        continue;
-      }
-      if (Date.now() > deadline) throw new Error(`session temp claim is locked: ${lock}`);
+    if (tryAcquireClaimLockOnce(lock, ownerFile, token)) break;
+    let present = true;
+    try { lstatSync(lock); } catch { present = false; }
+    if (present && isClaimLockStale(lock, Date.now())) {
+      if (tryReclaimStaleClaimLock(lock, Date.now())) continue;
+    }
+    if (present) {
+      if (performance.now() > deadline) throw new Error(`session temp claim is locked: ${lock}`);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     }
   }
+  let lockIno: number | undefined;
+  try { lockIno = lstatSync(lock).ino; } catch { /* vanished */ }
   const heartbeat = () => {
     // A disappearing/replaced lock is not a healthy cleanup lease: fail the
     // operation instead of continuing an unprotected final scan or refreshing
     // a successor's lock mtime.
-    if (readOwner() !== token) throw new Error(`session temp claim lock ownership lost: ${lock}`);
+    if (readClaimOwner(ownerFile) !== token) throw new Error(`session temp claim lock ownership lost: ${lock}`);
     utimesSync(lock, new Date(), new Date());
   };
   try { return body(heartbeat); }
   finally {
     // Release only a lock this acquisition still owns. A stale takeover may
     // already have replaced `lock` with a successor's directory/token.
-    if (readOwner() === token) {
-      try { rmSync(lock, { recursive: true, force: true }); } catch { /* next claimant handles a stale lock */ }
-    }
+    releaseClaimLock(lock, ownerFile, token, lockIno);
   }
+}
+
+function renameToRetired(path: string, retiredPath: string): boolean {
+  // Claim the old tree synchronously. A resume during asynchronous removal
+  // recreates `path`, and the remover can only traverse the detached tree.
+  try { renameSync(path, retiredPath); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+/**
+ * Acquire the claim lock without blocking the event loop on contention or async
+ * bodies, while staying synchronous on the uncontended + synchronous-body fast
+ * path so close cleanup detaches the old tree AND releases the lock before its
+ * first `await` (preventing same-process immediate resume from spinning on its
+ * own pending microtask).
+ */
+function withSessionTempClaimLockMaybeAsync<T>(
+  path: string,
+  body: (heartbeat: () => void) => T | Promise<T>,
+): T | Promise<T> {
+  const lock = `${path}.claim-lock`;
+  const ownerFile = join(lock, SESSION_TEMP_CLAIM_OWNER_FILE);
+  const token = `${process.pid}-${randomBytes(12).toString('hex')}`;
+  let lockIno: number | undefined;
+  const heartbeat = () => {
+    if (readClaimOwner(ownerFile) !== token) throw new Error(`session temp claim lock ownership lost: ${lock}`);
+    utimesSync(lock, new Date(), new Date());
+  };
+  const release = () => {
+    releaseClaimLock(lock, ownerFile, token, lockIno);
+  };
+  const runBody = (): T | Promise<T> => {
+    try { lockIno = lstatSync(lock).ino; } catch { /* vanished */ }
+    let result: T | Promise<T>;
+    try { result = body(heartbeat); }
+    catch (error) { release(); throw error; }
+    if (result instanceof Promise) {
+      return result.finally(release);
+    }
+    release();
+    return result;
+  };
+
+  if (tryAcquireClaimLockOnce(lock, ownerFile, token)) {
+    return runBody();
+  }
+
+  return (async () => {
+    const deadline = performance.now() + SESSION_TEMP_CLAIM_LOCK_STALE_MS;
+    for (;;) {
+      if (tryAcquireClaimLockOnce(lock, ownerFile, token)) break;
+      let present = true;
+      try { lstatSync(lock); } catch { present = false; }
+      if (present && isClaimLockStale(lock, Date.now())) {
+        if (tryReclaimStaleClaimLock(lock, Date.now())) continue;
+      }
+      if (present) {
+        if (performance.now() > deadline) throw new Error(`session temp claim is locked: ${lock}`);
+        await new Promise<void>(resolve => setTimeout(resolve, 10));
+      }
+    }
+    return await runBody();
+  })();
+}
+
+/** Async counterpart of {@link withSessionTempClaimLock} for daemon retirement
+ * paths: waits with a timer instead of `Atomics.wait` and allows async
+ * `beforeRetire` verification without freezing the daemon event loop. */
+export async function withSessionTempClaimLockAsync<T>(
+  path: string,
+  body: (heartbeat: () => void) => Promise<T>,
+): Promise<T> {
+  return await withSessionTempClaimLockMaybeAsync(path, body);
 }
 
 async function retireSessionTempPath(
   path: string,
-  beforeRetire?: (heartbeat: () => void) => boolean,
+  beforeRetire?: (heartbeat: () => void) => boolean | Promise<boolean>,
 ): Promise<boolean> {
   const retiredPath = `${path}.retired-${process.pid}-${randomBytes(8).toString('hex')}`;
   let claimed: boolean;
   try {
-    claimed = withSessionTempClaimLock(path, heartbeat => {
+    const claimResult = withSessionTempClaimLockMaybeAsync(path, heartbeat => {
       assertSessionTempTreeUnmounted(path);
-      if (beforeRetire && !beforeRetire(heartbeat)) return false;
-      // Claim the old tree synchronously. A resume during asynchronous removal
-      // recreates `path`, and the remover can only traverse the detached tree.
-      try { renameSync(path, retiredPath); return true; }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
-        throw error;
+      if (!beforeRetire) {
+        return renameToRetired(path, retiredPath);
       }
+      const decision = beforeRetire(heartbeat);
+      if (typeof decision === 'boolean') {
+        return decision ? renameToRetired(path, retiredPath) : false;
+      }
+      return decision.then(allowed => {
+        if (!allowed) return false;
+        // Re-verify lock ownership and mount state synchronously right before
+        // renameSync so no stale takeover or mount can land across the await.
+        heartbeat();
+        assertSessionTempTreeUnmounted(path);
+        return renameToRetired(path, retiredPath);
+      });
     });
+    claimed = claimResult instanceof Promise ? await claimResult : claimResult;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
@@ -769,7 +984,7 @@ export interface SessionTempSweepOptions {
 const SESSION_TEMP_SWEEP_GRACE_MS = 60_000;
 const RETIRED_ENTRY = /\.retired-\d+-[0-9a-f]{16}$/;
 const SESSION_TEMP_PROFILE = /^(?:[0-9a-f]{8}|[0-9a-f]{16})$/;
-const SESSION_TEMP_CLAIM_LOCK = /\.claim-lock$/;
+const SESSION_TEMP_CLAIM_LOCK = /\.claim-lock(?:\.reclaim)?$/;
 
 function isRealDir(path: string): boolean {
   try {
@@ -814,25 +1029,60 @@ function profileDataDirGone(profileDir: string): boolean {
  */
 const SESSION_TEMP_DAY_MS = 24 * 60 * 60_000;
 
-/** Latest mtime anywhere below a scratch leaf. A directory's own mtime does not
- * change when an existing grandchild file is rewritten, so root-only age is not
- * an idle proof. Any unreadable/vanishing entry keeps the session. */
-function sessionTempTreeLatestMtime(path: string, heartbeat?: () => void): number | undefined {
-  let latest = -Infinity;
-  let visited = 0;
-  const visit = (current: string): boolean => {
-    let entry;
-    try { entry = lstatSync(current); } catch { return false; }
-    latest = Math.max(latest, entry.mtimeMs);
-    // A many-GiB tree can spend minutes in this final lock. Refresh only the
-    // adjacent lock (never the scratch tree) so it is not mistaken for a corpse.
-    if (++visited % 256 === 0) heartbeat?.();
-    if (!entry.isDirectory() || entry.isSymbolicLink()) return true;
+/**
+ * True only when every entry at or below `path` (via lstat, never following
+ * symlinks and never crossing a filesystem boundary) is strictly older than
+ * `idleMaxMs` relative to `now`. A directory's own mtime does not change when
+ * an existing grandchild file is rewritten, so root-only age is not an idle
+ * proof.
+ *
+ * Short-circuits immediately on the first fresh entry (including `path` itself
+ * at depth 0), any filesystem boundary crossing (`entry.dev !== rootDev`), or
+ * any unreadable/vanishing entry. Uses async fs + periodic macrotask yields so
+ * a large dormant tree never blocks the daemon event loop.
+ */
+async function isSessionTempTreeIdle(
+  path: string,
+  now: number,
+  idleMaxMs: number,
+  heartbeat?: () => void,
+): Promise<boolean> {
+  let rootEntry;
+  try { rootEntry = await lstat(path); } catch { return false; }
+  if (now - rootEntry.mtimeMs <= idleMaxMs) return false;
+  if (!rootEntry.isDirectory() || rootEntry.isSymbolicLink()) return true;
+  const rootDev = rootEntry.dev;
+  const stack: string[] = [path];
+  let visited = 1;
+  let opsSinceYield = 1;
+  while (stack.length > 0) {
+    const current = stack.pop()!;
     let names: string[];
-    try { names = readdirSync(current); } catch { return false; }
-    return names.every(name => visit(join(current, name)));
-  };
-  return visit(path) ? latest : undefined;
+    try { names = await readdir(current); } catch { return false; }
+    // A many-GiB tree can spend seconds in this walk. Refresh only the adjacent
+    // lock (never the scratch tree) so it is not mistaken for a corpse.
+    if (++visited % SESSION_TEMP_WALK_HEARTBEAT_EVERY === 0) heartbeat?.();
+    if (++opsSinceYield >= SESSION_TEMP_WALK_YIELD_EVERY) {
+      opsSinceYield = 0;
+      await yieldToEventLoop();
+    }
+    for (const name of names) {
+      const child = join(current, name);
+      let entry;
+      try { entry = await lstat(child); } catch { return false; }
+      if (entry.dev !== rootDev) return false;
+      if (now - entry.mtimeMs <= idleMaxMs) return false;
+      if (++visited % SESSION_TEMP_WALK_HEARTBEAT_EVERY === 0) heartbeat?.();
+      if (++opsSinceYield >= SESSION_TEMP_WALK_YIELD_EVERY) {
+        opsSinceYield = 0;
+        await yieldToEventLoop();
+      }
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        stack.push(child);
+      }
+    }
+  }
+  return true;
 }
 
 interface SessionTempCandidate {
@@ -849,42 +1099,55 @@ async function sweepSessionTempRoot(
 ): Promise<string[]> {
   let root: string;
   try { root = realpathSync(location.cacheRoot); } catch { return []; }
+  // Snapshot mounts under this backing root once before scanning entries or
+  // walking any active tree. A mounted tree (e.g. a sandbox overlayfs with
+  // lowerdir=/ or lowerdir=/data00, or a same-fs bind mount) can never be
+  // retired anyway, and descending into it would walk the host filesystem.
+  // Unreadable mountinfo (null) fails closed: neither walk nor retire.
+  const rootMounts = mountsAtOrUnder(root);
+  if (rootMounts === null) return [];
   const now = opts.now ?? Date.now();
   const graceMs = opts.graceMs ?? SESSION_TEMP_SWEEP_GRACE_MS;
   const idleMaxMs = (opts.idleMaxDays ?? 0) * SESSION_TEMP_DAY_MS;
   let profiles: string[];
-  try { profiles = readdirSync(root); } catch { return []; }
+  try { profiles = await readdir(root); } catch { return []; }
   const isOld = (path: string): boolean => {
     try { return now - lstatSync(path).mtimeMs > graceMs; } catch { return false; }
   };
-  const isIdle = (path: string, heartbeat?: () => void): boolean => {
-    const latest = sessionTempTreeLatestMtime(path, heartbeat);
-    return latest !== undefined && now - latest > idleMaxMs;
-  };
+  const isIdle = (path: string, heartbeat?: () => void): Promise<boolean> =>
+    isSessionTempTreeIdle(path, now, idleMaxMs, heartbeat);
   const keepByProfile = new Map<string, Set<string>>([
     [sessionTempProfile(dataDir, 8), new Set([...protectedSessionIds].map(sessionTempKey))],
     [sessionTempProfile(dataDir, 16), new Set([...protectedSessionIds].map(sessionTempSegment))],
   ]);
   const candidates: SessionTempCandidate[] = [];
   const profileDirs: string[] = [];
+  let scannedEntries = 0;
   for (const profile of profiles) {
     if (!SESSION_TEMP_PROFILE.test(profile)) continue;
     const profileDir = join(root, profile);
     if (!isRealDir(profileDir)) continue;
     profileDirs.push(profileDir);
     let entries: string[];
-    try { entries = readdirSync(profileDir); } catch { continue; }
+    try { entries = await readdir(profileDir); } catch { continue; }
     const keep = keepByProfile.get(profile);
     const foreignGone = !keep && profileDataDirGone(profileDir);
     for (const entry of entries) {
+      if (++scannedEntries % SESSION_TEMP_WALK_YIELD_EVERY === 0) await yieldToEventLoop();
       if (entry === PROFILE_DATA_DIR_MARKER || SESSION_TEMP_CLAIM_LOCK.test(entry)) continue;
       const path = join(profileDir, entry);
-      if (!isRealDir(path) || !isOld(path)) continue;
+      let stat;
+      try { stat = await lstat(path); } catch { continue; }
+      if (!stat.isDirectory() || stat.isSymbolicLink() || now - stat.mtimeMs <= graceMs) continue;
+      if (hasMountAtOrUnder(rootMounts, path)) continue;
       if (RETIRED_ENTRY.test(entry)) {
         candidates.push({ path, detached: true, idleActive: false });
       } else if (keep?.has(entry)) {
         // Default OFF: no active tree is walked or considered unless opted in.
-        if (idleMaxMs > 0 && isIdle(path)) candidates.push({ path, detached: false, idleActive: true });
+        // Depth-0 mtime fast-reject avoids walking active trees touched recently.
+        if (idleMaxMs > 0 && now - stat.mtimeMs > idleMaxMs && await isIdle(path)) {
+          candidates.push({ path, detached: false, idleActive: true });
+        }
       } else if (keep || foreignGone) {
         candidates.push({ path, detached: false, idleActive: false });
       }
@@ -907,20 +1170,25 @@ async function sweepSessionTempRoot(
       if (spellings.get(path)!.some(spelling => live!.has(spelling)) || !isOld(path)) continue;
       try {
         const observed = idleActive ? lstatSync(path) : undefined;
+        const rootUnchanged = (): boolean => {
+          if (!observed) return true;
+          const current = lstatSync(path);
+          return current.dev === observed.dev && current.ino === observed.ino && current.mtimeMs === observed.mtimeMs;
+        };
+        const beforeRetire = idleActive
+          ? async (heartbeat: () => void): Promise<boolean> => {
+              // Mount state is checked immediately before this callback and
+              // again synchronously before renameSync. A fresh nested write
+              // must fail a FINAL whole-tree scan, not merely a root mtime
+              // comparison that cannot observe existing-file rewrites.
+              if (!isOld(path) || !rootUnchanged()) return false;
+              if (!(await isIdle(path, heartbeat))) return false;
+              return isOld(path) && rootUnchanged();
+            }
+          : (): boolean => isOld(path);
         const didRemove = detached
           ? await removeSessionTempTree(path).then(() => true)
-          : await retireSessionTempPath(path, heartbeat => {
-              // Mount state is checked immediately before this callback. A fresh
-              // nested write must fail a FINAL whole-tree scan, not merely a root
-              // mtime comparison that cannot observe existing-file rewrites.
-              if (!isOld(path)) return false;
-              if (observed) {
-                const current = lstatSync(path);
-                if (current.dev !== observed.dev || current.ino !== observed.ino || current.mtimeMs !== observed.mtimeMs) return false;
-              }
-              if (idleActive && !isIdle(path, heartbeat)) return false;
-              return true;
-            });
+          : await retireSessionTempPath(path, beforeRetire);
         if (didRemove) removed.push(path);
       } catch { /* best-effort: the next round retries */ }
     }
@@ -930,13 +1198,22 @@ async function sweepSessionTempRoot(
     try { entries = readdirSync(profileDir); } catch { continue; }
     // A crashed claimant cannot run its finally. Fresh locks (including the
     // heartbeat of a long final scan) stay untouched; stale real directories
-    // are reclaimed before deciding whether the profile is now empty.
+    // (including dead-PID locks even across backward clock steps) are reclaimed
+    // through the serialized reclaim guard before deciding emptiness.
     for (const entry of entries) {
       if (!SESSION_TEMP_CLAIM_LOCK.test(entry)) continue;
       const lock = join(profileDir, entry);
       try {
-        if (isRealDir(lock) && now - lstatSync(lock).mtimeMs > SESSION_TEMP_CLAIM_LOCK_STALE_MS) {
-          rmSync(lock, { recursive: true, force: true });
+        if (entry.endsWith('.claim-lock.reclaim')) {
+          if (isClaimLockStale(lock, now, SESSION_TEMP_CLAIM_RECLAIM_STALE_MS)) {
+            const ownerFile = join(lock, SESSION_TEMP_CLAIM_OWNER_FILE);
+            const owner = readClaimOwner(ownerFile);
+            const ino = lstatSync(lock).ino;
+            if (owner !== undefined) releaseClaimLock(lock, ownerFile, owner, ino);
+            else rmdirSync(lock);
+          }
+        } else if (isClaimLockStale(lock, now)) {
+          tryReclaimStaleClaimLock(lock, now);
         }
       } catch { /* vanished or not safely removable; retry next round */ }
     }
