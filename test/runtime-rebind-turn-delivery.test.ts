@@ -293,6 +293,7 @@ describe('turns around a semantic runtime rebind', () => {
     await s.bridge({ type: 'screen_update', content: 'busy', status: 'working', turnId: TURNS[0] });
     await s.answer(TURNS[0], first);
     await vi.waitFor(() => expect(s.replies()).toEqual(answers(TURNS[0])));
+    expect(await waitForFinalOutputDeliveryDrain(s.ds, Date.now() + 10_000)).toBe(true);
     expect(s.ds.lastScreenStatus).toBe('working');
     const candidates = () => selectIdleSuspendCandidates(new Map([[SESSION, s.ds]]), {
       olderThanMs: 60_000, now: Date.now() + 120_000,
@@ -326,6 +327,7 @@ describe('turns around a semantic runtime rebind', () => {
 
       await tick();
       expect(s.ds.lastScreenStatus).toBe('idle');
+      expect(await waitForFinalOutputDeliveryDrain(s.ds, Date.now() + 10_000)).toBe(true);
       expect(candidates().map(item => item.sessionId)).toEqual([SESSION]);
       await tick();
       expect(frames).toBe(2);
