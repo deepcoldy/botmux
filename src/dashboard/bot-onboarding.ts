@@ -5,6 +5,7 @@ import { readBotsJsonOrEmpty, writeBotsJsonAtomic, mutateBotsJsonAtomic } from '
 import { validateBotConfigEntries } from '../setup/bots-config-validation.js';
 import { parseBotConfigsFromText } from '../bot-registry.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { resolveDurableConfigMutationPath } from '../utils/durable-config-path.js';
 import { logger } from '../utils/logger.js';
 import {
   assertUniqueBotProcessNames,
@@ -652,8 +653,13 @@ export class BotOnboardingManager {
   private readonly scopePropagationFlights = new Map<string, Promise<CompleteScopePropagationResult>>();
   private activationStartupReconciliation: Promise<void> = Promise.resolve();
   private permissionRecoveryStateError?: string;
+  private readonly opts: BotOnboardingManagerOptions;
 
-  constructor(private readonly opts: BotOnboardingManagerOptions) {
+  constructor(opts: BotOnboardingManagerOptions) {
+    this.opts = {
+      ...opts,
+      get botsJsonPath() { return resolveDurableConfigMutationPath(opts.botsJsonPath); },
+    };
     this.createApp = opts.createApp ?? createFeishuOpenPlatformApp;
     this.readExistingApp = opts.readExistingApp ?? readFeishuOpenPlatformAppCredential;
     this.listApps = opts.listExistingApps ?? (() => listFeishuOpenPlatformApps());

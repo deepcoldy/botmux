@@ -292,13 +292,33 @@ export interface SubstituteOwnerTurnPolicy {
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
    * default, legacy undefined may inherit the steward signature. */
   ownerSendSignature?: string;
+  /** Rendering is fixed at admission. Old turns retain the legacy payload. */
+  replyFormat?: import('./core/personal-substitute-config.js').PersonalSubstituteReplyFormat;
   /** Exact owner-answer channel selected at admission. Old turns without this
    * field remain on the legacy plugin channel and cannot change mid-turn. */
   transport?: import('./core/personal-substitute-config.js').PersonalSubstituteTransport;
   /** Authenticated owner identity frozen for a platform credential grant. */
   personalOwner?: { openId?: string; unionId?: string };
   /** Provider/open chat aliases persisted for owner-echo evidence. */
-  personalBridge?: { providerChatId: string; openChatId?: string };
+  personalBridge?: {
+    providerChatId: string;
+    openChatId?: string;
+    /** Frozen at admission. Never reinterpret a delayed DM as a group reply. */
+    source?: {
+      chatType: 'group' | 'p2p'; messageId: string; rootMessageId?: string; ownerSelfChat?: true; internal?: true;
+      chatId?: string;
+      chatMode?: 'group' | 'topic' | 'direct';
+      parentMessageId?: string;
+      threadId?: string;
+      senderOpenId?: string;
+      p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
+      replyTarget?: FrozenSessionReplyTarget;
+      /** Only directly authored, authenticated questions with a configured prefix. */
+      prefixedRequest?: true;
+      /** Exact bridge that authenticated a status-eligible original question. */
+      reactionPluginId?: string;
+    };
+  };
 }
 
 /** Structured form of {@link Session.replyTargetsPrunedThrough}. */
@@ -1306,6 +1326,8 @@ export interface Session {
   /** Host-persisted physical association version. Only explicit route/import
    * commits advance this, never a worker restart or ordinary new turn. */
   projectRouteRevision?: number;
+  /** One-shot CAS token for compensating a card claim that never reaches attach. */
+  projectImportClaimId?: string;
   projectImportSource?: 'relay' | 'bind' | 'adopt' | 'resume_import' | 'fork';
   /** Write-ahead recovery marker for an explicitly enabled project import.
    * Cleared only after durable outbox enqueue or a definite disabled policy. */
@@ -1407,6 +1429,14 @@ export interface Session {
    * restart). Local-terminal-created tasks carry turnId null and pin nothing.
    */
   cronTaskReplyAnchors?: Record<string, { turnId: string | null; createdAtMs: number }>;
+  /**
+   * Originating IM turns currently yielded on an Antigravity one-shot
+   * `schedule(DurationSeconds)` timer (`outputDisposition: 'scheduled_wait'`).
+   * Persisted so a daemon restart keeps the exact origin `(turnId, dispatchAttempt)`
+   * binding when the anchored `scheduled-*` wakeup, explicit final, or
+   * cancellation arrives in a later generation. Bounded to 64 entries.
+   */
+  scheduledWaitTurns?: Record<string, { dispatchAttempt?: number; updatedAtMs: number }>;
   /**
    * Durable receiver acknowledgement keyed by the exact inbound Lark
    * message_id. A receipt is written only after the worker has committed that
@@ -2269,9 +2299,20 @@ export interface PersonalSubstituteTurnEvidence {
   bridge?: {
     external: boolean;
     chatMode: 'group' | 'topic' | 'direct';
+    prefixedRequest?: true;
+    selfMentionAfterPrefix?: string;
+    reactionPluginId?: string;
+    ownerSelfChat?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['ownerSelfChat'];
+    p2pPeer?: import('./core/plugins/im-user-bridge/protocol.js').ImUserBridgeInboundMessage['p2pPeer'];
+    threadId?: string;
+    parentMessageId?: string;
+    replyPlan?: import('./core/personal-substitute-reply-plan.js').PersonalReplyPlan;
+    forwarded?: boolean;
+    leadingMention?: boolean;
     chatName?: string;
     providerMessageId: string;
     openMessageId?: string;
+    rootMessageId?: string;
     providerChatId: string;
     openChatId?: string;
     /** Preferred routing alias, retained when openChatId is absent. */
@@ -2851,6 +2892,10 @@ export interface FrozenSessionReplyContext {
   /** Actual authenticated inbound requester; distinct from the quoted author. */
   requesterOpenId?: string;
   requesterIsBot?: boolean;
+  /** Feishu-stamped bot app_id when `requesterIsBot === true` (used for frozen delivery talk re-checks). */
+  requesterAppId?: string;
+  /** Feishu-stamped bot union_id when `requesterIsBot === true` (used for frozen delivery talk re-checks). */
+  requesterUnionId?: string;
   sourceMessageId?: string;
   quoteTargetId?: string;
   replyTargetSenderOpenId?: string;
@@ -3834,6 +3879,10 @@ export type WorkerToDaemonBase =
      *  this supersession so an already-answered turn is not stuck on needs_you. */
     finalSendDelivered?: boolean;
   }
+  /** A one-shot wait was retired before any scheduled fire opened. Settles only
+   *  the exact originating IM attempt: remove its acknowledgement without DONE
+   *  and close its existing TurnResult as unavailable, never mint a new result. */
+  | { type: 'scheduled_wait_cancelled'; sessionId: string; turnId: string; dispatchAttempt?: number }
   /** Transfer-only completion fence. Emitted after the old worker has detached
    * its backend observer and disarmed sandbox teardown, immediately before it
    * exits. The daemon also waits for that child exit before forking replacement. */
@@ -4477,7 +4526,7 @@ export type WorkerToDaemonBase =
        *  RPC-hydration timeout path, which emits `completed` with no
        *  final_output after fs-lag and must NOT be read as silence or as a dead
        *  turn (that would mask a real, still-arriving answer). */
-      outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered';
+      outputDisposition?: 'nothing_to_send' | 'empty_answer' | 'boundary_unobserved' | 'explicit_final_delivered' | 'scheduled_wait';
       /** Wall-clock epoch ms at which the CLI turn actually reached its native
        *  terminal. Absent when the emitter cannot vouch for a real instant, in
        *  which case the recorder falls back to its own write time (which is NOT

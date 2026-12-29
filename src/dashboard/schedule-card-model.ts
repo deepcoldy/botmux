@@ -65,6 +65,92 @@ export interface ScheduleCardTaskInput extends ScheduleSupportInput {
   silent?: boolean;
 }
 
+export interface NormalizedScheduleCardTasks {
+  tasks: ScheduleCardTaskInput[];
+  /** Rows rejected by runtime validation. Callers must surface partial data
+   *  explicitly instead of presenting the remaining rows as a complete list. */
+  droppedCount: number;
+}
+
+function isScheduleRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function safeScheduleString(raw: unknown, fallback = ''): string {
+  if (typeof raw === 'string') return raw;
+  if (typeof raw === 'number' && Number.isFinite(raw)) return String(raw);
+  if (typeof raw === 'boolean') return String(raw);
+  return fallback;
+}
+
+/** Runtime boundary for daemon/aggregator rows. In particular, interval math
+ *  requires a finite positive numeric step; a truthy string must never reach
+ *  `computeNextNRuns` and become an Invalid Date. */
+export function normalizeScheduleCardTaskInput(item: unknown): ScheduleCardTaskInput | undefined {
+  if (!isScheduleRecord(item)) return undefined;
+  if (typeof item.id !== 'string' || item.id.length === 0) return undefined;
+  if (typeof item.enabled !== 'boolean') return undefined;
+  if (!isScheduleRecord(item.parsed)) return undefined;
+  const kind = item.parsed.kind;
+  if (kind !== 'cron' && kind !== 'interval' && kind !== 'once') return undefined;
+  const rawParsed = item.parsed;
+  if (kind === 'interval') {
+    const minutes = rawParsed.minutes;
+    if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) return undefined;
+    const stepMs = minutes * 60_000;
+    if (!Number.isFinite(stepMs) || stepMs <= 0) return undefined;
+  }
+  if (kind === 'cron' && rawParsed.expr !== undefined && typeof rawParsed.expr !== 'string') return undefined;
+  if (kind === 'once' && rawParsed.runAt !== undefined && typeof rawParsed.runAt !== 'string') return undefined;
+  if (item.rootMessageId !== undefined && item.rootMessageId !== null && typeof item.rootMessageId !== 'string') return undefined;
+  if (item.scope !== undefined && item.scope !== 'thread' && item.scope !== 'chat') return undefined;
+  if (item.deliver !== undefined && item.deliver !== 'origin' && item.deliver !== 'local' && item.deliver !== 'new-topic') return undefined;
+  if (
+    item.executionPosition !== undefined
+    && item.executionPosition !== 'top-level'
+    && item.executionPosition !== 'topic'
+    && item.executionPosition !== 'new-topic'
+    && item.executionPosition !== 'task'
+  ) return undefined;
+  if (
+    item.chatIds !== undefined
+    && item.chatIds !== null
+    && (!Array.isArray(item.chatIds) || item.chatIds.some(id => typeof id !== 'string'))
+  ) return undefined;
+  const needsCopy =
+    typeof item.name !== 'string'
+    || typeof item.enabled !== 'boolean'
+    || (item.prompt !== undefined && typeof item.prompt !== 'string')
+    || typeof rawParsed.display !== 'string'
+    || item.rootMessageId === null
+    || item.chatIds === null;
+  if (!needsCopy) return item as unknown as ScheduleCardTaskInput;
+  return {
+    ...(item as unknown as ScheduleCardTaskInput),
+    name: safeScheduleString(item.name),
+    enabled: Boolean(item.enabled),
+    prompt: item.prompt === undefined ? undefined : safeScheduleString(item.prompt),
+    parsed: {
+      ...(rawParsed as unknown as ScheduleCardTaskInput['parsed']),
+      display: safeScheduleString(rawParsed.display),
+    },
+    ...(item.rootMessageId === null ? { rootMessageId: undefined } : {}),
+    ...(item.chatIds === null ? { chatIds: undefined } : {}),
+  };
+}
+
+export function normalizeScheduleCardTaskList(tasks: unknown): NormalizedScheduleCardTasks {
+  if (!Array.isArray(tasks)) return { tasks: [], droppedCount: 0 };
+  const out: ScheduleCardTaskInput[] = [];
+  let droppedCount = 0;
+  for (const item of tasks) {
+    const normalized = normalizeScheduleCardTaskInput(item);
+    if (normalized) out.push(normalized);
+    else droppedCount += 1;
+  }
+  return { tasks: out, droppedCount };
+}
+
 export type ScheduleKind = ParsedSchedule['kind'];
 export type ScheduleDelivery = 'origin' | 'local' | 'new-topic';
 export type ScheduleExecutionPlacement = 'chat' | 'thread' | 'new-topic' | 'task' | 'local';
@@ -348,18 +434,23 @@ export function computeNextNRuns(
   }
 
   if (parsed.kind === 'interval') {
-    const minutes = parsed.minutes ?? 0;
-    if (minutes <= 0) return [];
+    const minutes = typeof parsed.minutes === 'number' ? parsed.minutes : Number.NaN;
+    if (!Number.isFinite(minutes) || minutes <= 0) return [];
     const stepMs = minutes * 60_000;
+    if (!Number.isFinite(stepMs) || stepMs <= 0) return [];
     const lastMs = task.lastRunAt ? Date.parse(task.lastRunAt) : NaN;
     let next = Number.isFinite(lastMs) ? lastMs + stepMs : ctx.nowMs + stepMs;
+    if (!Number.isFinite(next)) return [];
     if (next <= ctx.nowMs) {
       const skipped = Math.floor((ctx.nowMs - next) / stepMs) + 1;
       next += skipped * stepMs;
     }
     const out: string[] = [];
     for (let i = 0; i < n; i++) {
-      out.push(new Date(next).toISOString());
+      if (!Number.isFinite(next)) break;
+      const date = new Date(next);
+      if (!Number.isFinite(date.getTime())) break;
+      out.push(date.toISOString());
       next += stepMs;
     }
     return out;

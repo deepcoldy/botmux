@@ -56,6 +56,33 @@ export function turnResultBinding(
   };
 }
 
+export function scheduledTurnResultBinding(
+  session: DaemonSession,
+  turnId: string,
+  dispatchAttempt?: number,
+  workerGeneration = session.session.workerGeneration,
+  options: { legacyFallback?: boolean } = {},
+): TurnResultBinding | undefined {
+  const runtime = getTurnResultRuntime();
+  const binding = runtime?.binding(
+    session.larkAppId,
+    session.session.sessionId,
+    turnId,
+    dispatchAttempt,
+    workerGeneration,
+  );
+  // Final delivery historically created a binding for pre-TurnResult sessions.
+  // Keep that compatibility only when an omitted attempt has zero eligible
+  // candidates. An existing but unowned candidate, like an ambiguous set, must
+  // never be bypassed by minting a new attemptless result. Cancellation
+  // deliberately does not opt into this fallback.
+  if (binding || options.legacyFallback !== true || dispatchAttempt !== undefined
+    || (runtime?.eligibleBindingCount(session.larkAppId, session.session.sessionId, turnId) ?? 0) > 0) {
+    return binding;
+  }
+  return turnResultBinding(session, turnId, dispatchAttempt, workerGeneration);
+}
+
 export function observeTurnResultTerminal(
   session: DaemonSession,
   terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }>,

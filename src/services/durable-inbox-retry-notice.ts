@@ -92,12 +92,13 @@ export async function durableInboxCanonicalInputCommitEvidence(
   let unknown = false;
   for (const anchor of anchors) {
     // Retry exhaustion can happen after the local Session mirror is gone, so
-    // no persisted lane marker remains here. Probe both process-isolation keys
+    // no persisted lane marker remains here. Probe the process-isolation keys
     // as well as the legacy visible key before inviting the user to rerun.
     for (const runtimeAnchor of [
       anchor,
       personalSubstituteSessionRoutingAnchor(anchor, 'unrestricted'),
       personalSubstituteSessionRoutingAnchor(anchor, 'read-only'),
+      personalSubstituteSessionRoutingAnchor(anchor, 'owner'),
     ]) {
       let record: DurableSessionRecord | undefined;
       try {

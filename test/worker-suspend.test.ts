@@ -280,6 +280,8 @@ describe('suspendWorker', () => {
     // --resume) and persist the suspend intent (→ restore won't zombie-close it).
     expect(ds.hasHistory).toBe(true);
     expect(ds.session.suspendedColdResume).toBe(true);
+    expect(ds.lastSuspendReason).toBe(reason);
+    expect(ds.session).not.toHaveProperty('lastSuspendReason');
     expect(hasFeedbackMaintenanceSessionWork(ds)).toBe(false);
     expect(dashboardEventBus.publish).toHaveBeenCalledWith({
       type: 'session.update',
@@ -324,6 +326,7 @@ describe('suspendWorker', () => {
     expect(worker.send).not.toHaveBeenCalled();
     expect(ds.worker).toBe(worker);
     expect(ds.session.suspendedColdResume).toBeUndefined();
+    expect(ds.lastSuspendReason).toBeUndefined();
     expect(dashboardEventBus.publish).not.toHaveBeenCalled();
     // The retirement tracked before the verifier ran must be rolled back: a
     // still-live worker left in the retiring index biases the VC fence's

@@ -195,7 +195,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
           // selected by the enclosing handler, including explicit absence.
           turnTrustedCaller:replacementCaller,
           stagePendingRepoSetup:(session: any, args: any)=>{session.session.pendingRepoSetup=args;},
-          markIngressAdmitted:noop,ctx:{},sessionReply:async()=>'',tr:(key: string)=>key,
+          markIngressAdmitted:noop, recordInboundMessageAck:noop, ctxChatId:'test-chat', ctx:{}, sessionReply:async()=>'', tr:(key: string)=>key,
           localeForBot:()=> 'en',larkAppId:'test-app',anchor:'root-message',
         })();
         turnId = 'replacement-turn';

@@ -4,6 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync
 import { execFileSync, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { guestDynamicTool } from '../src/services/constrained-invocation/guest-protocol.js';
 import { runIsolatedCodex, isolatedCatalog, isolatedInvocationEnv } from '../src/services/constrained-invocation/codex-runtime.js';
 import { CONSTRAINED_CODEX_CONFIG } from '../src/services/constrained-invocation/codex-profile.js';
 import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
@@ -63,8 +64,9 @@ async function harness(reply: (body: any, index: number) => any, model = 'gpt-5.
   const catalogPath = join(root, 'models.json');
   writeFileSync(catalogPath, JSON.stringify(catalog));
   writeFileSync(join(root, 'codex', 'config.toml'), `model_catalog_json=${JSON.stringify(catalogPath)}\nmodel_provider="fixture"\n${CONSTRAINED_CODEX_CONFIG}\n[model_providers.fixture]\nname="fixture"\nbase_url="http://127.0.0.1:${address.port}/v1"\nwire_api="responses"\nrequires_openai_auth=false\n`);
-  const runInvocation = (request: InvocationRequest, signal = AbortSignal.timeout(request.deadlineMs)) => runIsolatedCodex(request, {
-    executable: executable!, cwd: join(root, 'work'), env: isolatedInvocationEnv(join(root, 'home'), join(root, 'codex'), { PATH: process.env.PATH, NO_PROXY: '127.0.0.1' }),
+  const runInvocation = (request: InvocationRequest, signal = AbortSignal.timeout(request.deadlineMs),
+    dynamic?: (raw: unknown) => Promise<Record<string, unknown>>) => runIsolatedCodex(request, {
+    dynamic, executable: executable!, cwd: join(root, 'work'), env: isolatedInvocationEnv(join(root, 'home'), join(root, 'codex'), { PATH: process.env.PATH, NO_PROXY: '127.0.0.1' }),
   }, signal);
   const run = (prompt: string, signal = AbortSignal.timeout(15_000)) => runInvocation({ requestId: 'fixture', prompt, model, deadlineMs: 15_000, outputSchema: schema }, signal);
   return { run, runInvocation, requests, root };
@@ -91,14 +93,40 @@ it.skipIf(!executable).each([false, true])('real native runtime has no host tool
   for (const request of h.requests) {
     expect(request.tools ?? []).toEqual([]);
     const toolItems = request.input.filter((item: any) => item.type === 'additional_tools');
-    expect(toolItems).toHaveLength(responsesLite ? 1 : 0);
-    expect(toolItems.every((item: any) => item.tools.length === 0)).toBe(true);
+    // Some native versions omit the empty additional_tools envelope.
+    // Assert the effective capability set in both encodings.
+    expect(toolItems.length).toBeLessThanOrEqual(responsesLite ? 1 : 0);
+    for (const item of toolItems) expect(item.tools).toEqual([]);
   }
   expect(existsSync(marker)).toBe(false);
   expect(JSON.stringify(h.requests[1])).toMatch(/unknown|unsupported|unrecognized|not found/i);
   expect(result.usage?.inputTokens).toBe(20);
   expect(result.usage?.outputTokens).toBe(10);
   expect(result.actualModel).toBeNull();
+});
+
+it.skipIf(!executable).each([false, true])('only the scoped guest function reaches the native request (Lite: %s)', async lite => {
+  const h = await harness((_body, step) => step === 1
+    ? { type: 'function_call', call_id: 'fixture-call', name: guestDynamicTool.name,
+        arguments: JSON.stringify({ tool: 'history', target: 'current', parameters: '{}' }) }
+    : assistant({ content: 'done', tool_calls: [] }), 'fixture', lite);
+  const calls: unknown[] = [];
+  const result = await h.runInvocation({ requestId: 'guest', prompt: 'read current context', model: 'fixture',
+    deadlineMs: 15000, outputSchema: schema }, undefined, async raw => {
+    calls.push(raw);
+    return { summary: 'scoped proof' };
+  });
+  expect(result.output).toMatchObject({ content: 'done' });
+  expect(calls).toEqual([{ tool: 'history', target: 'current', parameters: {} }]);
+  expect(h.requests).toHaveLength(2);
+  for (const request of h.requests) {
+    const additional = request.input.filter((item: any) => item.type === 'additional_tools');
+    const tools = [...request.tools ?? [], ...additional.flatMap((item: any) => item.tools)];
+    if (lite) expect(additional).toHaveLength(1);
+    const leaves = tools.flatMap(item => item.type === 'namespace' && item.name === 'functions' ? item.tools : [item]);
+    expect(leaves.map(item => item.name)).toEqual([guestDynamicTool.name]);
+  }
+  expect(JSON.stringify(h.requests[1].input)).toContain('scoped proof');
 });
 
 it.skipIf(!executable)('external tool proposal roundtrip is schema valid and context isolated', async () => {

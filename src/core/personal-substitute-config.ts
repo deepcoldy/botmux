@@ -3,6 +3,12 @@ import { COMMANDS } from './command-schema.js';
 import { normalizeOwnerSendSignature, OWNER_SEND_SIGNATURE_MAX } from './owner-send-signature.js';
 import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.js';
 
+export const DEFAULT_PROGRESS_REMINDER_SEC = 0;
+export const MAX_PROGRESS_REMINDER_SEC = 7200;
+export function validProgressReminderSec(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_PROGRESS_REMINDER_SEC;
+}
+
 export const PERSONAL_SUBSTITUTE_PROMPT_MAX = 4_000;
 export const PERSONAL_SUBSTITUTE_PREFIX_MAX = 32;
 export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
@@ -30,11 +36,66 @@ export interface PersonalSubstituteDutyMode {
 /** Machine-wide owner-identity substitute policy. Missing fields deliberately
  * stay missing on disk; runtime defaults live in personal-substitute-runtime. */
 export type PersonalSubstituteTransport = 'plugin' | 'platform';
+export type PersonalSubstituteInboundTransport = PersonalSubstituteTransport | 'auto';
+export type PersonalSubstituteDmScope = 'inherit' | 'owner_self_only' | 'allowlist' | 'all_internal_human';
+export type PersonalSubstituteDmReplyMode = 'plain' | 'quote' | 'thread';
+export type PersonalSubstituteReplyFormat = 'legacy' | 'post' | 'card';
+
+export function isPersonalSubstituteReplyFormat(value: unknown): value is PersonalSubstituteReplyFormat {
+  return value === 'legacy' || value === 'post' || value === 'card';
+}
+
+export function isPersonalSubstituteDmReplyMode(value: unknown): value is PersonalSubstituteDmReplyMode {
+  return value === 'plain' || value === 'quote' || value === 'thread';
+}
+
+export function missingSelfChat(config: Pick<PersonalSubstituteGlobalConfig, 'enableDm' | 'dmScope' | 'chats'>): boolean {
+  return config.enableDm !== false && config.dmScope === 'owner_self_only' && !config.chats?.length;
+}
+
+export function tieredForScene(config: PersonalSubstituteGlobalConfig, scene: 'group' | 'p2p'): boolean {
+  return config.tieredAccessEnabled === true
+    || (scene === 'p2p' && config.enableDm !== false && config.dmScope === 'all_internal_human');
+}
+
+export function isPersonalSubstituteDmScope(value: unknown): value is PersonalSubstituteDmScope {
+  return value === 'all_internal_human' || value === 'inherit' || value === 'owner_self_only' || value === 'allowlist';
+}
+
+/** Shared by admission, queued work and the final send. The internal
+ * DM scope uses authenticated peer evidence instead of an ID allowlist. */
+export function personalSubstituteScopeRejection(
+  config: PersonalSubstituteGlobalConfig, chatType: 'p2p' | 'group',
+  chatId: string, aliases: readonly string[], ownerSelfChat = false,
+): 'chat_blocked' | 'chat_not_allowed' | undefined {
+  const matches = (ids?: string[]) => ids?.some(id => id === chatId || aliases.includes(id));
+  if (matches(config.excludedChats)) return 'chat_blocked';
+  if (chatType === 'p2p') {
+    if (config.dmScope === 'all_internal_human') return undefined;
+    if (config.dmScope === 'owner_self_only' && !ownerSelfChat) return 'chat_not_allowed';
+    if (config.dmScope === 'allowlist' || config.dmScope === 'owner_self_only') {
+      return matches(config.chats) ? undefined : 'chat_not_allowed';
+    }
+    if (ownerSelfChat && (config.chatScope !== 'allowlist' || !matches(config.chats))) return 'chat_not_allowed';
+  }
+  return config.chatScope === 'allowlist' && !matches(config.chats) ? 'chat_not_allowed' : undefined;
+}
 
 export function personalSubstituteTransport(
   config: Pick<PersonalSubstituteGlobalConfig, 'transport'> | undefined,
 ): PersonalSubstituteTransport {
   return config?.transport ?? 'plugin';
+}
+
+export function isPersonalSubstituteInboundTransport(value: unknown): value is PersonalSubstituteInboundTransport {
+  return value === 'plugin' || value === 'platform' || value === 'auto';
+}
+
+/** Keep absence on disk: legacy platform uses Bot WS, explicit platform requires user reads. */
+export function personalSubstituteInboundTransport(
+  config: Pick<PersonalSubstituteGlobalConfig, 'transport' | 'inboundTransport'> | undefined,
+): PersonalSubstituteInboundTransport {
+  return config?.inboundTransport ?? personalSubstituteTransport(config);
 }
 
 export interface PersonalSubstituteHours {
@@ -63,12 +124,15 @@ export function validPersonalSubstituteHours(value: unknown): value is PersonalS
 
 export interface PersonalSubstituteGlobalConfig {
   enabled: boolean;
-  /** Owner-message transport. Missing is the legacy plugin bridge. */
+  /** Owner-message outbound transport. Missing is the legacy plugin bridge. */
   transport?: PersonalSubstituteTransport;
+  inboundTransport?: PersonalSubstituteInboundTransport;
   targetBotAppId?: string;
   enableGroup?: boolean;
   enableDm?: boolean;
   chatScope?: 'all' | 'allowlist' | 'blocklist';
+  /** Omission retains the shared legacy chat scope. */
+  dmScope?: PersonalSubstituteDmScope;
   chats?: string[];
   /** Exempts groups only from the daily time window, never from scope or mention checks. */
   alwaysOnChats?: string[];
@@ -79,6 +143,11 @@ export interface PersonalSubstituteGlobalConfig {
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
   replyMode?: 'thread' | 'quote';
+  /** Only authenticated prefixed platform replies opt into rich rendering. */
+  replyFormat?: PersonalSubstituteReplyFormat;
+  /** One notice per verified, prefixed platform turn. Zero disables it. */
+  progressReminderSec?: number;
+  dmReplyMode?: PersonalSubstituteDmReplyMode;
   topicGroups?: boolean;
   topicActiveSessionTrigger?: boolean;
   disableControlCard?: boolean;
@@ -99,16 +168,18 @@ export interface PersonalSubstituteGlobalConfig {
   customPrompt?: string;
   ownerSendSignature?: string;
   readOnlyTools?: boolean;
+  /** Opt-in. The previous readOnlyTools preference stays dormant while active. */
+  tieredAccessEnabled?: boolean;
 }
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
-  'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats', 'alwaysOnChats',
-  'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
-  'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
+  'enabled', 'transport', 'inboundTransport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'dmScope', 'chats', 'alwaysOnChats',
+  'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'dmReplyMode', 'topicGroups',
+  'replyFormat', 'progressReminderSec', 'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
   'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
-  'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools',
+  'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools', 'tieredAccessEnabled',
 ] as const;
 
 const RESERVED_COMMANDS = new Set([
@@ -188,6 +259,8 @@ export function normalizePersonalSubstituteConfig(
   read('enabled', typeof input.enabled === 'boolean' ? input.enabled : undefined, value => { out.enabled = value; });
   read<'plugin' | 'platform'>('transport', input.transport === 'plugin' || input.transport === 'platform'
     ? input.transport : undefined, value => { out.transport = value; });
+  read('inboundTransport', isPersonalSubstituteInboundTransport(input.inboundTransport)
+    ? input.inboundTransport : undefined, value => { out.inboundTransport = value; });
   if (!('enabled' in input) && !strict) out.enabled = false;
   read('targetBotAppId', typeof input.targetBotAppId === 'string' && /^cli_[a-z0-9]+$/.test(input.targetBotAppId.trim())
     ? input.targetBotAppId.trim() : undefined, value => { out.targetBotAppId = value; });
@@ -195,12 +268,22 @@ export function normalizePersonalSubstituteConfig(
     'enableGroup', 'enableDm', 'allowExternal', 'topicGroups',
     'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
     'groupRequirePrefix', 'dmRequirePrefix', 'ignoreMentionsBetweenTargets',
-    'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'ownerCommandEnabled',
+    'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'tieredAccessEnabled', 'ownerCommandEnabled',
   ] as const) {
     read(key, typeof input[key] === 'boolean' ? input[key] as boolean : undefined, value => { out[key] = value; });
   }
-  read<'all' | 'allowlist' | 'blocklist'>('chatScope', input.chatScope === 'all' || input.chatScope === 'allowlist' || input.chatScope === 'blocklist'
-    ? input.chatScope : undefined, value => { out.chatScope = value; });
+  // Normalize input aliases at the boundary so every gate and plugin sees the same scope.
+  const chatScope = input.chatScope === 'whitelist' ? 'allowlist' : input.chatScope;
+  const dmScope = input.dmScope === 'follow_chat_scope' ? 'inherit' : input.dmScope;
+  read<'all' | 'allowlist' | 'blocklist'>('chatScope', chatScope === 'all' || chatScope === 'allowlist' || chatScope === 'blocklist'
+    ? chatScope : undefined, value => { out.chatScope = value; });
+  read('dmScope', isPersonalSubstituteDmScope(dmScope) ? dmScope : undefined, value => { out.dmScope = value; });
+  read('progressReminderSec', validProgressReminderSec(input.progressReminderSec) ? input.progressReminderSec : undefined,
+    value => { out.progressReminderSec = value; });
+  read('replyFormat', isPersonalSubstituteReplyFormat(input.replyFormat) ? input.replyFormat : undefined,
+    value => { out.replyFormat = value; });
+  read('dmReplyMode', isPersonalSubstituteDmReplyMode(input.dmReplyMode) ? input.dmReplyMode : undefined,
+    value => { out.dmReplyMode = value; });
   read<'thread' | 'quote'>('replyMode', input.replyMode === 'thread' || input.replyMode === 'quote' ? input.replyMode : undefined,
     value => { out.replyMode = value; });
   for (const key of ['chats', 'alwaysOnChats', 'ownerCommandChats', 'excludedChats', 'keywords'] as const) {

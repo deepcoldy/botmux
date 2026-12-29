@@ -30,7 +30,10 @@ import { __testOnly_activeSessions as activeSessions, __testOnly_sessionReply as
 import { __testOnly_resetLarkGate } from '../src/im/lark/api-gate.js';
 import { createTurnResultRuntime, getTurnResultRuntime, setTurnResultRuntime } from '../src/core/turn-result-runtime.js';
 import { TurnResultStore } from '../src/services/turn-result-store.js';
-import { observeTurnResultTerminal } from '../src/core/turn-result-session.js';
+import { PersistentTurnResultStore } from '../src/services/persistent-turn-result-store.js';
+import { sessionContractStore } from '../src/services/session-contract-store.js';
+import { SessionController } from '../src/core/session-controller.js';
+import { observeTurnResultTerminal, observeTurnResultDelivery, scheduledTurnResultBinding } from '../src/core/turn-result-session.js';
 import { TopicSendError } from '../src/cli/topic-send-guard.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
@@ -1685,6 +1688,38 @@ it.each(['pending', 'unknown'] as const)('durable outbox rechecks a cross-turn u
 });
 
 describe('explicit reply evidence at the real worker handler', () => {
+  async function prepareAmbiguousLegacyScheduledOrigin() {
+    sessionStore.init(APP);
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    ds.workerGeneration = 1;
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: new TurnResultStore(), enabled: () => true, eligible: () => true, owns: () => true,
+    }));
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+    for (const dispatchAttempt of [1, 2]) {
+      worker.emit('message', { type: 'turn_terminal', sessionId: ds.session.sessionId,
+        turnId: 'om_turn_old', dispatchAttempt, status: 'completed', outputDisposition: 'scheduled_wait' });
+    }
+    await waitFor(() => ds.session.scheduledWaitTurns?.om_turn_old?.dispatchAttempt === 2);
+    // A legacy wait has no reliable attempt, while replay left two candidates.
+    ds.scheduledWaitTurns = undefined;
+    ds.session.scheduledWaitTurns = { om_turn_old: { updatedAtMs: Date.now() } };
+    return worker;
+  }
+
+  function expectAmbiguousOriginPreserved() {
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toEqual({ status: 'not_found' });
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 1)).toMatchObject({ status: 'not_ready' });
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2)).toMatchObject({ status: 'not_ready' });
+    expect(ds.session.scheduledWaitTurns?.om_turn_old).toBeDefined();
+  }
+
   function recoveryHandler(turnId: string) {
     const store = new RecoveryOutcomeStore(join(home, 'recovery-outcomes'));
     const record = store.prepare({ appId: APP, sourceSessionId: ds.session.sessionId,
@@ -1777,6 +1812,522 @@ describe('explicit reply evidence at the real worker handler', () => {
       status: 'ready', result: { execution: { status: 'completed' }, deliveries: [
         { status: 'delivered', messages: [{ messageId: 'om_attempt_reply', kind: 'primary' }] },
       ] },
+    });
+  });
+
+  it('closes original om_* TurnResult and pendingAckReactions exactly once when anchored scheduled-* final_output lands after scheduled_wait', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_hand' }];
+    const store = new TurnResultStore();
+    setTurnResultRuntime(createTurnResultRuntime({ store, enabled: () => true, eligible: () => true, owns: () => true }));
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    ds.workerGeneration = 1;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+
+    // 1. Original om_turn_old yields with scheduled_wait: TurnResult stays not_ready and ✋ stays pending.
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed', outputDisposition: 'scheduled_wait',
+    });
+    await waitFor(() => ds.scheduledWaitTurns?.has('om_turn_old') === true);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toMatchObject({ status: 'not_ready' });
+    expect(ds.pendingAckReactions).toHaveLength(1);
+
+    // 2. Anchored scheduled-* wakeup delivers the final answer -> TurnResult becomes ready and ✋ settles once.
+    const first = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'scheduled-cid/task-1@step-4',
+      replyTurnId: 'om_turn_old',
+      lastUuid: 'scheduled-cid/task-1@step-4',
+      content: 'CI 已绿，MR 已合入。',
+    }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, { mode: 'thread', rootMessageId: 'om_source' }));
+    expect(first.owned).toBe(true);
+    expect(ds.scheduledWaitTurns?.has('om_turn_old')).toBe(false);
+    expect(ds.pendingAckReactions).toEqual([]);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toMatchObject({
+      status: 'ready',
+      result: {
+        execution: { status: 'completed' },
+        output: { status: 'available', content: 'CI 已绿，MR 已合入。' },
+      },
+    });
+
+    // 3. A later scheduled-* wakeup on the same anchor does not re-bind or overwrite om_turn_old's settled result.
+    const second = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'scheduled-cid/task-2@step-8',
+      replyTurnId: 'om_turn_old',
+      lastUuid: 'scheduled-cid/task-2@step-8',
+      content: '第二次无关定时消息',
+    }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, { mode: 'thread', rootMessageId: 'om_source' }));
+    expect(second.owned).toBe(true);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toMatchObject({
+      status: 'ready',
+      result: {
+        output: { status: 'available', content: 'CI 已绿，MR 已合入。' },
+      },
+    });
+  });
+
+  it('closes an existing scheduled wait as unavailable without minting a result when its one-shot is cancelled', async () => {
+    sessionStore.init(APP);
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_hand' }];
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: new TurnResultStore(), enabled: () => true, eligible: () => true, owns: () => true,
+    }));
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    ds.workerGeneration = 1;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', status: 'completed', dispatchAttempt: 2, outputDisposition: 'scheduled_wait',
+    });
+    await waitFor(() => ds.scheduledWaitTurns?.get('om_turn_old') === 2);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2)).toEqual({ status: 'not_ready' });
+    expect(ds.pendingAckReactions).toHaveLength(1);
+
+    worker.emit('message', {
+      type: 'scheduled_wait_cancelled', sessionId: ds.session.sessionId, turnId: 'om_turn_old', dispatchAttempt: 2,
+    });
+    await waitFor(() => getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2).status === 'ready');
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2)).toMatchObject({
+      status: 'ready',
+      result: {
+        execution: { status: 'completed' },
+        output: { status: 'unavailable', reason: 'scheduled_wait_cancelled' },
+      },
+    });
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old')).toEqual({ status: 'not_found' });
+    expect(ds.scheduledWaitTurns?.has('om_turn_old')).toBe(false);
+    expect(ds.pendingAckReactions).toEqual([]);
+  });
+
+  it('keeps PersistentTurnResultStore not_ready during scheduled_wait and settles cleanly on wakeup or cancellation across daemon restart', async () => {
+    sessionStore.init(APP);
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    ds.workerGeneration = 1;
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_hand' }];
+
+    const persistentStore = new PersistentTurnResultStore(config.session.dataDir);
+    const owns = (binding: { ref: { botId: string; sessionId: string }; workerGeneration: number }) =>
+      ds.larkAppId === binding.ref.botId
+      && ds.session.sessionId === binding.ref.sessionId
+      && ds.session.workerGeneration === binding.workerGeneration;
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: persistentStore, enabled: () => true, eligible: () => true, owns,
+    }));
+
+    const contract = sessionContractStore(config.session.dataDir, APP);
+    const sessionRef = { appId: APP, sessionId: ds.session.sessionId };
+    const controller = new SessionController(ds, contract);
+    const workerRef = controller.bindWorker(1).worker;
+    const runtimeRef = controller.reserveBinding('binding-sched-wait', workerRef);
+    controller.bindRuntime('binding-sched-wait', workerRef, {
+      backend: 'tmux', physicalId: '101:start1', nativeSessionId: 'agy-1', proof: 'process_start',
+    });
+    const execution = controller.admitInput('om_turn_old', 2);
+    contract.bindQueuedExecution(sessionRef, execution, runtimeRef);
+
+    const worker1 = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker1 as never;
+    __testOnly_setupWorkerHandlers(ds, worker1, undefined, 1);
+
+    // 1. Original om_turn_old (attempt 2) yields with scheduled_wait in workerGeneration 1.
+    const terminalMsg = {
+      type: 'turn_terminal' as const,
+      sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old',
+      dispatchAttempt: 2,
+      status: 'completed' as const,
+      outputDisposition: 'scheduled_wait' as const,
+      sessionContract: {
+        version: 2 as const,
+        session: sessionRef,
+        producer: workerRef,
+        eventId: `${workerRef.workerId}:1`,
+        sequence: 1,
+        scope: { runtime: runtimeRef, execution },
+      },
+    };
+    expect(controller.ingest(terminalMsg, workerRef).kind).toBe('current');
+    worker1.emit('message', terminalMsg);
+    await waitFor(() => ds.session.scheduledWaitTurns?.om_turn_old?.dispatchAttempt === 2);
+
+    // PersistentTurnResultStore MUST stay not_ready (not premature output_not_observed!).
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2)).toEqual({ status: 'not_ready' });
+
+    // 2. Simulate daemon + worker restart (in-memory scheduledWaitTurns wiped, fresh store, workerGeneration = 2).
+    ds.scheduledWaitTurns = undefined;
+    ds.session.workerGeneration = 2;
+    ds.workerGeneration = 2;
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: new PersistentTurnResultStore(config.session.dataDir),
+      enabled: () => true,
+      eligible: () => true,
+      owns,
+    }));
+
+    // 3. Anchored scheduled-* final_output lands in generation 2 -> resolves persisted origin & settles PersistentTurnResultStore.
+    const delivered = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'scheduled-cid/task-restart@step-4',
+      replyTurnId: 'om_turn_old',
+      lastUuid: 'scheduled-cid/task-restart@step-4',
+      content: '重启后定时唤醒：CI 全部通过。',
+    }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, { mode: 'thread', rootMessageId: 'om_source' }));
+    expect(delivered.owned).toBe(true);
+    expect(ds.session.scheduledWaitTurns).toBeUndefined();
+    expect(ds.pendingAckReactions).toEqual([]);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2)).toMatchObject({
+      status: 'ready',
+      result: {
+        execution: { status: 'completed' },
+        output: { status: 'available', content: '重启后定时唤醒：CI 全部通过。' },
+      },
+    });
+  });
+
+  it('preserves scheduled_wait_cancelled reason in PersistentTurnResultStore across workerGeneration restart', async () => {
+    sessionStore.init(APP);
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    ds.workerGeneration = 1;
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_hand' }];
+
+    const owns = (binding: { ref: { botId: string; sessionId: string }; workerGeneration: number }) =>
+      ds.larkAppId === binding.ref.botId
+      && ds.session.sessionId === binding.ref.sessionId
+      && ds.session.workerGeneration === binding.workerGeneration;
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: new PersistentTurnResultStore(config.session.dataDir),
+      enabled: () => true,
+      eligible: () => true,
+      owns,
+    }));
+
+    const contract = sessionContractStore(config.session.dataDir, APP);
+    const sessionRef = { appId: APP, sessionId: ds.session.sessionId };
+    const controller = new SessionController(ds, contract);
+    const workerRef = controller.bindWorker(1).worker;
+    const runtimeRef = controller.reserveBinding('binding-sched-wait', workerRef);
+    controller.bindRuntime('binding-sched-wait', workerRef, {
+      backend: 'tmux', physicalId: '101:start1', nativeSessionId: 'agy-1', proof: 'process_start',
+    });
+    const execution = controller.admitInput('om_turn_old', 2);
+    contract.bindQueuedExecution(sessionRef, execution, runtimeRef);
+
+    const worker1 = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker1 as never;
+    __testOnly_setupWorkerHandlers(ds, worker1, undefined, 1);
+
+    const terminalMsg = {
+      type: 'turn_terminal' as const,
+      sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old',
+      dispatchAttempt: 2,
+      status: 'completed' as const,
+      outputDisposition: 'scheduled_wait' as const,
+      sessionContract: {
+        version: 2 as const,
+        session: sessionRef,
+        producer: workerRef,
+        eventId: `${workerRef.workerId}:1`,
+        sequence: 1,
+        scope: { runtime: runtimeRef, execution },
+      },
+    };
+    expect(controller.ingest(terminalMsg, workerRef).kind).toBe('current');
+    worker1.emit('message', terminalMsg);
+    await waitFor(() => ds.session.scheduledWaitTurns?.om_turn_old?.dispatchAttempt === 2);
+
+    // Restart into workerGeneration 2 and cancel the wait.
+    ds.scheduledWaitTurns = undefined;
+    ds.session.workerGeneration = 2;
+    ds.workerGeneration = 2;
+    const worker2 = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker2 as never;
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: new PersistentTurnResultStore(config.session.dataDir),
+      enabled: () => true,
+      eligible: () => true,
+      owns,
+    }));
+    __testOnly_setupWorkerHandlers(ds, worker2, undefined, 2);
+
+    worker2.emit('message', {
+      type: 'scheduled_wait_cancelled',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old',
+      dispatchAttempt: 2,
+    });
+    await waitFor(() => getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2).status === 'ready');
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 2)).toMatchObject({
+      status: 'ready',
+      result: {
+        execution: { status: 'completed' },
+        output: { status: 'unavailable', reason: 'scheduled_wait_cancelled' },
+      },
+    });
+    expect(ds.session.scheduledWaitTurns).toBeUndefined();
+    expect(ds.pendingAckReactions).toEqual([]);
+  });
+
+  it('settles scheduled_wait origin TurnResult and reactions even when a scheduled-* wakeup completes via handoff replay (handoff.suppressed)', async () => {
+    sessionStore.init(APP);
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    ds.workerGeneration = 1;
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_hand' }];
+
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: new TurnResultStore(), enabled: () => true, eligible: () => true, owns: () => true,
+    }));
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId,
+      turnId: 'om_turn_old', dispatchAttempt: 1, status: 'completed', outputDisposition: 'scheduled_wait',
+    });
+    await waitFor(() => ds.session.scheduledWaitTurns?.om_turn_old?.dispatchAttempt === 1);
+
+    // Pre-populate TurnSendLedger for the scheduled-* turn so handoff replay hits reuseExistingFinal -> handoff.suppressed = true.
+    const schedTurnId = 'scheduled-cid/task-handoff@step-4';
+    const ledger = new TurnSendLedger(config.session.dataDir);
+    const target: FrozenSessionReplyTarget = { mode: 'thread', rootMessageId: 'om_source' };
+    const frozenCard = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'handoff replayed wake' }] } });
+    await ledger.execute(
+      { larkAppId: APP, sessionId: ds.session.sessionId, turnId: schedTurnId },
+      'final',
+      JSON.stringify([target, 'interactive', frozenCard]),
+      async () => 'om_replayed_wake',
+      { fenced: true, providerUuid: 'uuid-handoff-wake', reuseExistingFinal: true },
+    );
+
+    const handoff: any = {
+      record: {
+        intentId: 'intent-handoff-wake',
+        claim: 'claim-1',
+        target,
+        transport: { content: frozenCard, msgType: 'interactive', providerUuid: 'uuid-handoff-wake' },
+      },
+      store: {
+        freezeTransport: () => ({ content: frozenCard, msgType: 'interactive', providerUuid: 'uuid-handoff-wake' }),
+        replaceRejectedTransport: (_id: string, _claim: string, next: any) => next,
+      },
+      control: {
+        owns: () => true,
+        beforeEffect: async () => {},
+      },
+      suppressed: false,
+    };
+
+    const res = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: schedTurnId,
+      replyTurnId: 'om_turn_old',
+      lastUuid: schedTurnId,
+      content: 'handoff replayed wake',
+    }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, target, undefined, undefined, undefined, handoff));
+
+    expect(res).toEqual({ owned: true, messageId: 'om_replayed_wake' });
+    expect(handoff.suppressed).toBe(true);
+    expect(ds.session.scheduledWaitTurns).toBeUndefined();
+    expect(ds.pendingAckReactions).toEqual([]);
+    expect(getTurnResultRuntime()?.read(APP, ds.session.sessionId, 'om_turn_old', 1)).toMatchObject({
+      status: 'ready',
+      result: {
+        execution: { status: 'completed' },
+        output: { status: 'available', content: 'handoff replayed wake' },
+        deliveries: [{ status: 'delivered', messages: [{ kind: 'primary', messageId: 'om_replayed_wake' }] }],
+      },
+    });
+  });
+
+  it('keeps an ambiguous legacy scheduled origin unsettled on final delivery', async () => {
+    await prepareAmbiguousLegacyScheduledOrigin();
+    const res = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+      type: 'final_output', sessionId: ds.session.sessionId,
+      turnId: 'scheduled-cid/task-ambiguous-final@step-4', replyTurnId: 'om_turn_old',
+      lastUuid: 'scheduled-cid/task-ambiguous-final@step-4', content: 'ambiguous wake answer',
+    }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true,
+      { mode: 'thread', rootMessageId: 'om_source' }));
+    expect(res).toMatchObject({ owned: true });
+    expectAmbiguousOriginPreserved();
+  });
+
+  it('keeps an ambiguous legacy scheduled origin unsettled on handoff replay', async () => {
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_ambiguous_handoff' }];
+    await prepareAmbiguousLegacyScheduledOrigin();
+    const schedTurnId = 'scheduled-cid/task-ambiguous-handoff@step-4';
+    const ledger = new TurnSendLedger(config.session.dataDir);
+    const target: FrozenSessionReplyTarget = { mode: 'thread', rootMessageId: 'om_source' };
+    const frozenCard = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'ambiguous replayed wake' }] } });
+    await ledger.execute({ larkAppId: APP, sessionId: ds.session.sessionId, turnId: schedTurnId }, 'final',
+      JSON.stringify([target, 'interactive', frozenCard]), async () => 'om_replayed_ambiguous_wake',
+      { fenced: true, providerUuid: 'uuid-handoff-ambiguous', reuseExistingFinal: true });
+    const handoff: any = {
+      record: { intentId: 'intent-handoff-ambiguous', claim: 'claim-1', target,
+        transport: { content: frozenCard, msgType: 'interactive', providerUuid: 'uuid-handoff-ambiguous' } },
+      store: { freezeTransport: () => ({ content: frozenCard, msgType: 'interactive', providerUuid: 'uuid-handoff-ambiguous' }),
+        replaceRejectedTransport: (_id: string, _claim: string, next: any) => next },
+      control: { owns: () => true, beforeEffect: async () => {} }, suppressed: false,
+    };
+    const res = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+      type: 'final_output', sessionId: ds.session.sessionId, turnId: schedTurnId, replyTurnId: 'om_turn_old',
+      lastUuid: schedTurnId, content: 'ambiguous replayed wake',
+    }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true,
+      target, undefined, undefined, undefined, handoff));
+    expect(res).toMatchObject({ owned: true });
+    expect(handoff.suppressed).toBe(true);
+    expect(ds.pendingAckReactions).toHaveLength(1);
+    expectAmbiguousOriginPreserved();
+  });
+
+  it('keeps an ambiguous legacy scheduled origin unsettled on explicit reply evidence', async () => {
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_ambiguous_explicit' }];
+    const worker = await prepareAmbiguousLegacyScheduledOrigin();
+    ds.session.cronTaskReplyAnchors = { 'cid/task-ambiguous-explicit': { turnId: 'om_turn_old', createdAtMs: 0 } };
+    worker.emit('message', {
+      type: 'explicit_reply_observed', turnId: 'scheduled-cid/task-ambiguous-explicit@step-4',
+      messageId: 'om_explicit_ambiguous', responseKind: 'final', terminalCarrier: 'standard_reply_card',
+      attachmentsExpected: 0, deliveryKind: 'current_session_send', targetChatId: ds.chatId,
+      targetRootMessageId: ds.session.rootMessageId, targetSessionId: ds.session.sessionId,
+      deliveryReceipt: { status: 'delivered', messages: [{ messageId: 'om_explicit_ambiguous', kind: 'primary' }] },
+    });
+    await Promise.resolve();
+    expect(ds.pendingAckReactions).toHaveLength(1);
+    expectAmbiguousOriginPreserved();
+  });
+
+  it('keeps an ambiguous legacy scheduled origin unsettled on cancellation', async () => {
+    ds.pendingAckReactions = [{ messageId: 'om_turn_old', turnId: 'om_turn_old', reactionId: 'rx_ambiguous_cancel' }];
+    const worker = await prepareAmbiguousLegacyScheduledOrigin();
+    worker.emit('message', { type: 'scheduled_wait_cancelled', sessionId: ds.session.sessionId, turnId: 'om_turn_old' });
+    await Promise.resolve();
+    expect(ds.pendingAckReactions).toHaveLength(1);
+    expectAmbiguousOriginPreserved();
+  });
+
+  it.each([{ attempts: [1, 2] }, { attempts: [undefined, 2] }])('refuses to guess the originating attempt when multiple valid bindings exist: $attempts', ({ attempts }) => {
+    sessionStore.init(APP);
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: new PersistentTurnResultStore(config.session.dataDir),
+      enabled: () => true, eligible: () => true, owns: () => true,
+    }));
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: vi.fn(), stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    ds.workerGeneration = 1;
+    __testOnly_setupWorkerHandlers(ds, worker, undefined, 1);
+    for (const dispatchAttempt of attempts) {
+      worker.emit('message', {
+        type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_turn_old',
+        status: 'completed', dispatchAttempt, outputDisposition: 'scheduled_wait',
+      });
+    }
+    expect(getTurnResultRuntime()?.binding(APP, ds.session.sessionId, 'om_turn_old')).toBeUndefined();
+    expect(getTurnResultRuntime()?.binding(APP, ds.session.sessionId, 'om_turn_old', 2)).toMatchObject({
+      ref: { turnId: 'om_turn_old', dispatchAttempt: 2 },
+    });
+
+    // The persistent contract retains both candidates across a store reopen;
+    // attemptless must never become an accidental shortcut around ambiguity.
+    setTurnResultRuntime(undefined);
+    setTurnResultRuntime(createTurnResultRuntime({
+      store: new PersistentTurnResultStore(config.session.dataDir),
+      enabled: () => true, eligible: () => true, owns: () => true,
+    }));
+    expect(getTurnResultRuntime()?.binding(APP, ds.session.sessionId, 'om_turn_old')).toBeUndefined();
+    expect(getTurnResultRuntime()?.binding(APP, ds.session.sessionId, 'om_turn_old', 2)).toMatchObject({
+      ref: { turnId: 'om_turn_old', dispatchAttempt: 2 },
+    });
+  });
+
+  it('does not use legacy fallback to bypass a unique unowned future-generation binding', () => {
+    sessionStore.init(APP);
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'antigravity',
+      turnResults: { enabled: true }, replyCardMode: 'legacy' });
+    ds.session.cliId = 'antigravity';
+    ds.session.workerGeneration = 1;
+    ds.workerGeneration = 1;
+    const store = new PersistentTurnResultStore(config.session.dataDir);
+    setTurnResultRuntime(createTurnResultRuntime({ store, enabled: () => true, eligible: () => true,
+      owns: candidate => candidate.workerGeneration === ds.session.workerGeneration }));
+    // Zero candidates retain the historical pre-TurnResult compatibility path.
+    expect(scheduledTurnResultBinding(ds, 'om_turn_old', undefined, 1, { legacyFallback: true })).toMatchObject({
+      workerGeneration: 1,
+    });
+    store.begin({
+      ref: { botId: APP, sessionId: ds.session.sessionId, turnId: 'om_turn_old' },
+      source: { kind: 'im', platform: 'lark', chatId: ds.chatId, messageId: 'om_turn_old' },
+      workerGeneration: 2,
+    });
+    const resolved = scheduledTurnResultBinding(ds, 'om_turn_old', undefined, 1, { legacyFallback: true });
+    observeTurnResultDelivery(resolved, { status: 'available', content: 'stale generation answer' }, {
+      channel: 'im', platform: 'lark', chatId: ds.chatId, status: 'delivered', messages: [],
+    });
+    expect(resolved).toBeUndefined();
+    expect(sessionContractStore(config.session.dataDir, APP).resultDelivery(
+      { appId: APP, sessionId: ds.session.sessionId }, 'om_turn_old', undefined)).toBeUndefined();
+  });
+
+  it('does not hide a volatile second candidate after a partial persistent binding write', () => {
+    const store = new PersistentTurnResultStore(config.session.dataDir);
+    const contract = sessionContractStore(config.session.dataDir, APP);
+    const makeBinding = (dispatchAttempt: number | undefined, workerGeneration: number) => ({
+      ref: { botId: APP, sessionId: ds.session.sessionId, turnId: 'om_partial_binding',
+        ...(dispatchAttempt === undefined ? {} : { dispatchAttempt }) },
+      source: { kind: 'im' as const, platform: 'lark', chatId: ds.chatId, messageId: 'om_turn_old' },
+      workerGeneration,
+    });
+    store.begin(makeBinding(1, 1));
+    const write = vi.spyOn(contract, 'rememberResultBinding').mockImplementationOnce(() => {
+      throw new Error('injected_binding_write_failure');
+    });
+    try {
+      expect(() => store.begin(makeBinding(undefined, 2))).toThrow('injected_binding_write_failure');
+    } finally {
+      write.mockRestore();
+    }
+    setTurnResultRuntime(createTurnResultRuntime({
+      store, enabled: () => true, eligible: () => true,
+      owns: candidate => candidate.workerGeneration === 2,
+    }));
+    expect(getTurnResultRuntime()?.binding(APP, ds.session.sessionId, 'om_partial_binding', undefined, 2)).toBeUndefined();
+    expect(getTurnResultRuntime()?.binding(APP, ds.session.sessionId, 'om_partial_binding', 1, 2)).toMatchObject({
+      ref: { dispatchAttempt: 1 }, workerGeneration: 2,
     });
   });
 });

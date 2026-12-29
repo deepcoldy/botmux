@@ -47,8 +47,12 @@ export interface StewardJoinInput {
 export interface StewardJoinDeps {
   /** bots.json 里的全部 bot（本机）。 */
   loadConfigs: () => readonly BotConfig[];
-  /** 读某个 bot 发布的管理员 / owner union_id 快照（按它此刻的 allowedUsers 核对指纹）。 */
-  readAdminUnions: (larkAppId: string, allowedUsers: readonly string[] | undefined) => BotAdminUnions | undefined;
+  /** 读某个 bot 发布的管理员 / owner union_id 快照；owner 还需核对显式 owner 代际。 */
+  readAdminUnions: (
+    larkAppId: string,
+    allowedUsers: readonly string[] | undefined,
+    ownerConfig?: Pick<BotConfig, 'ownerOpenId' | 'ownerUnionId'>,
+  ) => BotAdminUnions | undefined;
   /** 用 creator 的凭证把 creator 应用域的 open_id 换成 union_id；换不出来给 undefined。 */
   lookupUnion: (openId: string) => Promise<string | undefined>;
   /** 写「静默加入」标记 / 加群失败时撤掉。 */
@@ -81,7 +85,7 @@ export async function joinStewardsToNewChat(input: StewardJoinInput, deps: Stewa
 
   const owners = new Map<string, string>();
   for (const cfg of candidates) {
-    const owner = deps.readAdminUnions(cfg.larkAppId, cfg.allowedUsers)?.owner;
+    const owner = deps.readAdminUnions(cfg.larkAppId, cfg.allowedUsers, cfg)?.owner;
     if (owner) owners.set(cfg.larkAppId, owner);
     else deps.log('info', `[steward-join] 管家 ${cfg.larkAppId} 的 owner 还没换出 union_id，这次不带`);
   }

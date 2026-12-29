@@ -109,6 +109,7 @@ import {
   resolveAntigravityFoldedSuccessorFinalDelivery,
   shouldDeferAntigravityPreservedFinal,
   shouldEmitAntigravityBackgroundReply,
+  shouldSuppressAntigravityOneShotScheduleFallback,
 } from '../../src/services/antigravity-background-reply.js';
 import { minimaxCompactQueueSuppressesPromptReady } from '../../src/core/inject-queue-policy.js';
 import { inputForcesSerialTurn, resolveInitEffectivePrompt } from '../../src/utils/pending-input-queue.js';
@@ -1017,6 +1018,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'resolveAntigravityFoldedSuccessorFinalDelivery') return resolveAntigravityFoldedSuccessorFinalDelivery;
     if (key === 'shouldDeferAntigravityPreservedFinal') return shouldDeferAntigravityPreservedFinal;
     if (key === 'shouldEmitAntigravityBackgroundReply') return shouldEmitAntigravityBackgroundReply;
+    if (key === 'shouldSuppressAntigravityOneShotScheduleFallback') return shouldSuppressAntigravityOneShotScheduleFallback;
     if (key === 'findCompletedAntigravityTurnIdsPaired') return findCompletedAntigravityTurnIdsPaired;
     if (key === 'antigravityTurnFailedWithoutOutput') return antigravityTurnFailedWithoutOutput;
     if (key === 'antigravityTurnAnsweredInTranscript') return antigravityTurnAnsweredInTranscript;

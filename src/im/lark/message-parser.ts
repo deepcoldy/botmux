@@ -19,6 +19,8 @@ import { extractFeishuCardMarkdownImageKeys } from './card-markdown-image-refere
 import { stripTrailingGroupContextCardPurposeMarker, hasTrailingGroupContextMediaPurposeMarker } from './group-context-card.js';
 import { redactProtectedLarkEvent } from './protected-event.js';
 import { isLabeledReplyFooterRecipients, isUnsignedReplyFooterLine, startsWithReplyFooterSessionName } from '../../services/reply-card-render.js';
+import { unwrapSidebarWebUrlAppLink } from './lark-hosts.js';
+import { unwrapSidebarAppLinksInMarkdown } from './card-markdown-urls.js';
 
 // Event data structure from WSClient im.message.receive_v1
 // sender is at data top-level, NOT inside data.message
@@ -981,6 +983,47 @@ export function postMentionRefs(rawContent: string, topLevel?: unknown): Array<{
 function normalizeApiMessageContent(msgType: string, rawContent: string): string {
   if (msgType !== 'interactive') return rawContent;
   return unwrapUserDslContent(rawContent) ?? rawContent;
+}
+
+export function extractMessageTextForRouting(message: any): string | null {
+  if (!message?.content) return null;
+  try {
+    const obj = JSON.parse(message.content);
+    // text shape: {"text":"..."}. Lark stuffs placeholder keys like "@_user_1"
+    // into obj.text; the human name only lives in message.mentions[].name. We
+    // must resolve keys → @${name} so stripLeadingMentions can strip them
+    // before parseTopicHeader sees the content. Mirrors the
+    // resolveMentions logic in parseEventMessage.
+    if (typeof obj?.text === 'string') {
+      let text: string = unwrapParagraphWrappedText(obj.text);
+      const mentions = message?.mentions;
+      if (Array.isArray(mentions)) {
+        for (const m of mentions) {
+          if (m?.key && m?.name) {
+            text = text.split(m.key).join(`@${m.name}`);
+          }
+        }
+      }
+      return text;
+    }
+    // post shape: {"zh_cn":{"content":[[{tag:"text",text:"..."},{tag:"at",...}]]}}
+    // Post messages keep @mentions as separate `at` nodes (not embedded in
+    // text), so the joined text-node content is already clean of placeholders.
+    const inner = obj?.zh_cn ?? obj?.en_us ?? obj;
+    if (Array.isArray(inner?.content)) {
+      const parts: string[] = [];
+      for (const para of inner.content) {
+        if (!Array.isArray(para)) continue;
+        for (const node of para) {
+          if (node?.tag === 'text' && typeof node.text === 'string') {
+            parts.push(node.text);
+          }
+        }
+      }
+      return parts.length > 0 ? parts.join('') : null;
+    }
+  } catch { /* malformed content — skip */ }
+  return null;
 }
 
 /** Resolve post body from either wrapped {"zh_cn":{title,content}} or unwrapped {title,content} format */
@@ -2648,6 +2691,7 @@ const BOTMUX_INTERNAL_CARD_ACTIONS: ReadonlySet<string> = new Set([
   'config_toggle', 'config_set', 'config_quota', 'config_quota_open',
   'config_quota_save', 'config_text_open', 'config_text_save',
   'grant_chat', 'grant_global', 'grant_deny',
+  'bot_round_continue', 'bot_round_exempt', 'bot_round_stop',
   'relay_search', 'relay_page', 'relay_select', 'relay_confirm',
   // host-overload alert + codex notifier cards
   'overload_noop', 'overload_clean_stopped', 'overload_suspend_idle',
@@ -2699,7 +2743,7 @@ function normalizeCardLinkUrl(value: unknown): string | undefined {
     ) {
       return undefined;
     }
-    return trimmed;
+    return unwrapSidebarWebUrlAppLink(trimmed) ?? trimmed;
   } catch {
     return undefined;
   }
@@ -3234,7 +3278,7 @@ export function cardLinkUrl(value: unknown): string | undefined {
  *  table into extra rows. */
 function cardTableCellText(value: unknown): string {
   const text = nestedCardText(value);
-  return stripTrailingGroupContextCardPurposeMarker(text ?? '')
+  return unwrapSidebarAppLinksInMarkdown(stripTrailingGroupContextCardPurposeMarker(text ?? ''))
     .replace(/\r\n?/g, '\n')
     .replace(/\\/g, '\\\\')
     .replace(/\|/g, '\\|')
@@ -3381,7 +3425,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
       const visibleText = typeof text === 'string'
         ? (isPlainText
           ? stripTrailingGroupContextCardPurposeMarker(text)
-          : resolveCardMarkdownHrefVars(stripTrailingGroupContextCardPurposeMarker(text), el.text?.href ?? el.href))
+          : unwrapSidebarAppLinksInMarkdown(resolveCardMarkdownHrefVars(stripTrailingGroupContextCardPurposeMarker(text), el.text?.href ?? el.href)))
         : text;
       if (visibleText) parts.push(visibleText);
     }
@@ -3407,7 +3451,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
         const strippedField = stripTrailingGroupContextCardPurposeMarker(rawField);
         const visibleField = isPlainField
           ? strippedField
-          : resolveCardMarkdownHrefVars(strippedField, f?.text?.href ?? f?.href ?? el.href);
+          : unwrapSidebarAppLinksInMarkdown(resolveCardMarkdownHrefVars(strippedField, f?.text?.href ?? f?.href ?? el.href));
         if (visibleField) parts.push(visibleField);
       }
     }
@@ -3467,7 +3511,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
           ?? (n?.i18n !== undefined || n?.property !== undefined ? nestedCardText(n) : undefined);
         if (typeof rawNote !== 'string' || !rawNote) return '';
         if (n?.tag === 'plain_text' || n?.text?.tag === 'plain_text') return rawNote;
-        return resolveCardMarkdownHrefVars(rawNote, n?.href ?? n?.text?.href ?? el.href);
+        return unwrapSidebarAppLinksInMarkdown(resolveCardMarkdownHrefVars(rawNote, n?.href ?? n?.text?.href ?? el.href));
       })
       .filter(Boolean);
     if (noteTexts.length) parts.push(noteTexts.join(' '));

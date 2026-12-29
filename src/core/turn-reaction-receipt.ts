@@ -204,7 +204,7 @@ export function startTurnReceivedReaction(
   turnId: string,
   fallbackEmoji?: string,
 ): Promise<string | undefined> | undefined {
-  if (!messageId.startsWith('om_')
+  if (ds.session.substitutePersonalBridge === true || !messageId.startsWith('om_')
     || (ds.session.vcMeetingReceiver && resolveVcMeetingImTurnOrigin(ds.session, messageId))
     || !streamingCardDisabledFor(ds, turnId)
     || silentTurnReactionsFor(ds)

@@ -24,7 +24,9 @@ import {
   findCursorChatIdByPid,
   findCursorTranscriptByChatId,
   findCursorTranscriptByPid,
+  scanCursorAdoptPreambleEvents,
   unwrapCursorUserInput,
+  CURSOR_MAX_DRAIN_BYTES,
 } from '../src/services/cursor-transcript.js';
 import {
   CODEX_CONNECTION_ERROR_CODE,
@@ -1914,11 +1916,70 @@ describe('cursor turn that ends on an error footer (drain + CodexBridgeQueue)', 
         + line(cursorUser('Later blocked question'))
         + errorFooter,
     );
-    const { events } = drainCursorTranscript(path, 0, { adoptMode: true });
+    const events = scanCursorAdoptPreambleEvents(path);
     expect(extractLastCodexTurn(events)).toEqual({
       userText: 'Earlier question',
       assistantText: 'Earlier real answer',
     });
+  });
+
+  it('keeps no-newline EOF and footer-rewrite behavior in the bounded adopt preamble scan', () => {
+    writeFileSync(path, line(cursorUser('EOF question')) + JSON.stringify(assistantFinal('EOF answer')));
+    expect(extractLastCodexTurn(scanCursorAdoptPreambleEvents(path))).toEqual({
+      userText: 'EOF question',
+      assistantText: 'EOF answer',
+    });
+
+    writeFileSync(path, '');
+    writeCursorTurn(path, turnBody('first rewrite', 'first answer'));
+    expect(extractLastCodexTurn(scanCursorAdoptPreambleEvents(path))).toEqual({
+      userText: 'first rewrite',
+      assistantText: 'first answer',
+    });
+    writeCursorTurn(path, turnBody('second rewrite', 'second answer'));
+    expect(extractLastCodexTurn(scanCursorAdoptPreambleEvents(path))).toEqual({
+      userText: 'second rewrite',
+      assistantText: 'second answer',
+    });
+  });
+
+  it('emits the latest adopt preamble through cursorBridgeAttach across bounded windows', () => {
+    const filler = line(assistantStep('x'.repeat(32 * 1024), 'Read'))
+      .repeat(Math.ceil((CURSOR_MAX_DRAIN_BYTES + 128 * 1024) / (32 * 1024)));
+    writeFileSync(path,
+      turnBody('EARLY_QUESTION', 'EARLY_ANSWER') + filler
+      + turnBody('LATEST_QUESTION', 'LATEST_ANSWER') + FOOTER_OK);
+    expect(statSync(path).size).toBeGreaterThan(CURSOR_MAX_DRAIN_BYTES);
+
+    const send = vi.fn();
+    const bridgeAttach = vi.fn();
+    const scope: Record<string, unknown> = {
+      lastInitConfig: { adoptMode: true, adoptRestoredFromMetadata: false },
+      codexBridgePreambleSent: false,
+      currentBotmuxTurnId: 'adopt-large-history',
+      extractLastCodexTurn,
+      truncatePreambleText: (text: string) => text,
+      PREAMBLE_USER_MAX: 10_000,
+      PREAMBLE_ASSISTANT_MAX: 10_000,
+      send,
+      log: () => {},
+      ensureCursorCotReader: () => {},
+      existsSync,
+      drainCursorTranscript,
+      scanCursorAdoptPreambleEvents,
+      codexBridgeAttach: bridgeAttach,
+    };
+    scope.maybeEmitCodexAdoptPreamble = loadWorkerFunction('maybeEmitCodexAdoptPreamble', scope);
+    const attach = loadWorkerFunction<(transcriptPath: string) => void>('cursorBridgeAttach', scope);
+    attach(path);
+
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      type: 'adopt_preamble',
+      turnId: 'adopt-large-history',
+      userText: 'LATEST_QUESTION',
+      assistantText: 'LATEST_ANSWER',
+    }));
+    expect(bridgeAttach).toHaveBeenCalledExactlyOnceWith(path, 'baseline-existing-skip-tail');
   });
 });
 

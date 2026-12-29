@@ -205,6 +205,9 @@ export interface DaemonSession {
   cascadeDeferred?: Array<{ data: unknown; ctx: unknown; parsed?: unknown; resources?: unknown; botSteerRequested?: boolean }>;
   workerPort: number | null;     // HTTP port for xterm.js
   workerToken: string | null;    // write token for xterm.js
+  /** Most recent successful deliberate suspend reason. In-memory only: restored
+   * sessions intentionally show the common-possibilities page after a restart. */
+  lastSuspendReason?: string;
   /** Independent read-only xterm capability. Optional for hydrated/legacy
    * sessions; live workers publish it with their ready event. */
   workerViewToken?: string | null;
@@ -817,6 +820,11 @@ export interface DaemonSession {
     owns?: () => boolean;
     turnId?: string;
   }>;
+  /** Originating turns that yielded with `outputDisposition: 'scheduled_wait'`
+   *  and no explicit final yet, mapped to their `dispatchAttempt`. Consumed once
+   *  when the anchored `scheduled-*` wakeup (or an explicit final) delivers so
+   *  TurnResult and outcome-based reactions close cleanly and never double-fire. */
+  scheduledWaitTurns?: Map<string, number | undefined>;
   /** Card body display mode. Default 'hidden'. When user clicks 显示输出, defaults to 'screenshot'. */
   displayMode?: DisplayMode;
   /** Latest uploaded screenshot image_key for the streaming card. */

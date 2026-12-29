@@ -72,6 +72,8 @@ export function v3ScheduleTurnRelayAuth(input: {
   };
 }
 
+import { hasConfiguredGroupFreeTalk, type GroupChatPolicyConfigInput } from '../../core/group-chat-policy.js';
+
 /** Live owner gate for scheduled turns on the relay, mirroring `canOperate`:
  *  a bot configured with NO allowlist at all is open to every chat member; a
  *  bot that has any restriction admits only its dashboard admins. Removing a
@@ -83,12 +85,13 @@ export function v3RelayScheduleBotHasAllowlist(bot: {
   globalGrants?: unknown[];
   ownerOpenId?: string;
   p2pOpen?: boolean;
-}): boolean {
+} & GroupChatPolicyConfigInput): boolean {
   return (bot.allowedUsers?.length ?? 0) > 0
     || (bot.allowedChatGroups?.length ?? 0) > 0
     || (bot.globalGrants?.length ?? 0) > 0
     || !!bot.ownerOpenId
-    || bot.p2pOpen === true;
+    || bot.p2pOpen === true
+    || hasConfiguredGroupFreeTalk(bot);
 }
 
 /** Live view of the claimed session, provided by the daemon's own registry. */

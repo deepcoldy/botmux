@@ -28,6 +28,7 @@ import {
   buildTuiPromptCard,
 } from '../src/im/lark/card-builder.js';
 import { buildFailedPromptEditCard } from '../src/im/lark/failed-prompt-card.js';
+import { buildBotMemoryProposalCard } from '../src/im/lark/bot-memory-card.js';
 import { buildGroupsDetailCard, buildGroupsRoleCard } from '../src/im/lark/groups-card.js';
 import { buildNextStepElement } from '../src/im/lark/next-step-card.js';
 import { buildOncallFormCard } from '../src/im/lark/oncall-form-card.js';
@@ -113,6 +114,18 @@ const oncallField = () => ({
 });
 
 const CASES: Array<{ id: string; build: () => unknown }> = [
+  {
+    id: 'im/lark/bot-memory-card',
+    build: () => buildBotMemoryProposalCard({
+      id: 'prop_fictional', nonce: 'fictional_nonce', status: 'pending',
+      createdAt: '2026-12-27T00:00:00Z', processedInboxPaths: [], processedTraceSessionIds: [],
+      changes: Array.from({ length: 12 }, (_, index) => ({
+        action: 'create' as const, path: `facts/fictional-${index}.md`, category: 'fact',
+        title: `虚构记忆 ${index}`, summary: '虚构测试内容', diffPreview: '+虚构测试内容',
+        addedLines: 1, removedLines: 0,
+      })),
+    }, { botName: 'Fictional Bot', english: false }),
+  },
   {
     id: 'core/group-create-card',
     build: () => {
@@ -337,6 +350,7 @@ const FORM_SOURCE_COVERAGE: Record<string, string> = {
   'src/core/group-create-card.ts': 'core/group-create-card',
   'src/core/user-authorization-card.ts': 'core/user-authorization-card (loopback form)',
   'src/im/lark/ask-card-look.ts': 'im/lark/ask-form-elements',
+  'src/im/lark/bot-memory-card.ts': 'im/lark/bot-memory-card',
   'src/im/lark/card-builder.ts': 'im/lark/card-builder/grant',
   'src/im/lark/failed-prompt-card.ts': 'im/lark/failed-prompt-card',
   'src/im/lark/groups-card.ts': 'im/lark/groups-card/detail-oncall',

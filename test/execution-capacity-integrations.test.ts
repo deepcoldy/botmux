@@ -68,6 +68,23 @@ describe('approved queue notice and cron integration through production ingress'
     drainExecutionCapacityQueue(); drainExecutionCapacityQueue(); store.init(APP); drainExecutionCapacityQueue();
     await tick(); expect(native.reply).toHaveBeenCalledTimes(2);
   });
+  it('reports capacity waiting through onDeferred so callers must not record consumed', () => {
+    const busy = runtime(0);
+    sendWorkerInput(busy, 'busy', 'busy');
+
+    const waitingLive = runtime(1);
+    const deferredLive = vi.fn();
+    expect(sendWorkerInput(waitingLive, 'waiting-live', 'waiting-live', { onDeferred: deferredLive })).toBe(true);
+    expect(deferredLive).toHaveBeenCalledWith('capacity_waiting');
+
+    const waitingCold = runtime(2);
+    waitingCold.worker = null;
+    (waitingCold.session as any).executionCapacity = { enabled: true };
+    const deferredCold = vi.fn();
+    expect(sendWorkerInput(waitingCold, 'waiting-cold', 'waiting-cold', { onDeferred: deferredCold })).toBe(true);
+    expect(deferredCold).toHaveBeenCalledWith('capacity_waiting');
+  });
+
   it('never blind-replays a queue notice whose provider outcome is unknown after restart/tick', async () => {
     native.reply.mockRejectedValue(new Error('provider ACK lost'));
     const busy = runtime(0), waiting = runtime(1);
