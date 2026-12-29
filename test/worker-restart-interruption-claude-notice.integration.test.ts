@@ -167,9 +167,9 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     const marker = 'check pending tests';
     if (queued) child!.send({ type: 'message', content: marker, turnId: 'om_delayed' } satisfies DaemonToWorker);
     await waitUntil(() => w.logs.join('').includes('First prompt timeout — enabling screen updates and flushing queued messages'), w.logs, 40_000);
-    await waitUntil(() => w.notices().length > 0, w.logs, 2_000);
-    expect(w.notices()).toHaveLength(1);
-    expect(w.notices()[0].message).toContain('bqcj23cgb');
+    // With an input queued, the notice waits until that input carries the note in.
+    await waitUntil(() => queued ? w.logs.join('').includes('note queued for the resumed CLI') : w.notices().length > 0, w.logs, 2_000);
+    expect(w.notices()).toHaveLength(queued ? 0 : 1);
     w.showPrompt();
     if (queued) {
       await waitUntil(() => !!w.processInput(0)?.includes(marker), w.logs, 12_000);
@@ -177,12 +177,15 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
       expect(typed).toContain('bqcj23cgb');
       expect(typed.indexOf('bqcj23cgb')).toBeLessThan(typed.indexOf(marker));
       expect(typed.split(marker)).toHaveLength(2);
-      expect(w.notices()[0].turnId).toBe('om_delayed');
+      await waitUntil(() => w.notices().length > 0, w.logs, 2_000);
+      expect(w.notices()[0]).toMatchObject({ turnId: 'om_delayed', noteDelivered: true });
     } else {
       await waitUntil(() => w.readies() > 0, w.logs, 45_000);
       expect(w.processInput(0) ?? '').not.toContain('bqcj23cgb');
     }
     expect(w.notices()).toHaveLength(1);
+    expect(w.notices()[0].message).toContain('bqcj23cgb');
+    expect(!!w.notices()[0].noteDelivered).toBe(queued);
   }, 90_000);
 
   it('waits for the real ready hook when the first prompt timeout cannot release a queued input', async () => {
@@ -215,11 +218,12 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     await waitUntil(() => w.softTimeouts() > softTimeouts, w.logs, 30_000);
     await waitUntil(() => w.notices().length > 0, w.logs);
     expect(w.notices()[0]).toMatchObject({
-      turnId: 'om_consumed',
       message: restartInterruptionNotice({ turnOpen: true, tasks: [] }, {
         cliName: lookupCliDisplayName('claude-code') ?? 'CLI', noteDelivered: false,
       }),
     });
+    // The daemon refuses a notice naming a turn already submitted once.
+    expect(w.notices()[0].turnId).toBeUndefined();
     const before = w.readies();
     w.showPrompt();
     await waitUntil(() => w.readies() > before, w.logs);
@@ -280,6 +284,17 @@ describe('worker restart interruption notice (real worker, fake Claude Code)', (
     expect(w.notices()).toHaveLength(1);
     expect(w.notices()[0]).toMatchObject({ turnId: 'om_c1' });
   }, 90_000);
+
+  it('tells the next CLI about the same task when this one dies after the note was typed but before it took the turn', async () => {
+    const rows = claudeBackgroundTaskRows({ killedMinutesAgo: 1 });
+    // The turn is still open: every later scan finds unfinished work too, so a second note replaces the first.
+    const w = startClaudeWorker([...rows.slice(0, 3), rows.at(-1)!]);
+    child!.send({ type: 'message', content: 'check pending tests', turnId: 'om_m1' } satisfies DaemonToWorker);
+    await waitUntil(() => !!w.processInput(0)?.includes('check pending tests') && w.notices().length > 0, w.logs, STARTUP_MS);
+    await w.crashAndResume();
+    await waitUntil(() => !!w.processInput(1)?.includes('check pending tests'), w.logs, STARTUP_MS);
+    for (const process of [0, 1]) expect(w.processInput(process)!.split('bqcj23cgb')).toHaveLength(2);
+  }, 180_000);
 
   it('a stop made long before the CLI ended is not reported once the worker has seen that end', async () => {
     // Nothing interrupted when this worker starts. Later the transcript shows

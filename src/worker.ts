@@ -18531,6 +18531,19 @@ let deploymentNote: {
   retry?: ReturnType<typeof setTimeout>;
   notify: (delivered: boolean) => void;
 } | undefined;
+/** The interruption notice, held until the input carrying the note is written:
+ *  a queued note can still be refused at the write edge. */
+let unwrittenRestartNote: {
+  turnId: string | undefined;
+  timer: ReturnType<typeof setInterval>;
+  notify: (delivered: boolean) => void;
+} | undefined;
+const RESTART_NOTE_CHECK_MS = 5_000;
+/** The newest note put on an input. That input queued again means its CLI died
+ *  without taking it, also after the note was typed. */
+let lastRestartNote: { turnId: string; work: InterruptedWork; notify: (delivered: boolean) => void } | undefined;
+/** What people were last asked to continue. A CLI dying on it again needs no second notice. */
+let noticedRestart: string | undefined;
 /** When this worker saw its previous CLI process end (exit callback, or its
  *  own teardown). Lets the scan tell the process's exit kills from a task
  *  stopped long before it (EXIT_KILL_MAX_LAG_MS). Unset in a new worker. */
@@ -19115,18 +19128,36 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
   // A baseline after this CLI's first prompt has nothing of the previous
   // process left to read.
   restartInterruptionScanBeforeMs = undefined;
-  const work = pendingRestartInterruption;
-  if (!work) return;
+  if (!pendingRestartInterruption) return;
+  const earlier = lastRestartNote;
+  const replaced = earlier && pendingMessages.some(input => input.turnId === earlier.turnId) ? earlier.work : undefined;
+  // This note replaces that one on the queued input: tell both in one.
+  const work = mergeInterruptedWork(replaced, pendingRestartInterruption);
   pendingRestartInterruption = undefined;
   for (const task of work.tasks) reportedInterruptedTaskIds.add(task.taskId);
+  if (replaced && unwrittenRestartNote) {
+    clearInterval(unwrittenRestartNote.timer);
+    unwrittenRestartNote = undefined;
+  }
   const note = restartInterruptionNote(work);
   let delivered = false;
   let noticeTurnId: string | undefined;
-  const notify = (noteDelivered: boolean) => send({
-    type: 'user_notify', kind: 'restart_interruption',
-    message: restartInterruptionNotice(work, { cliName: cliName(), noteDelivered }),
-    ...(noticeTurnId ? { turnId: noticeTurnId } : {}),
-  });
+  let turnClosed = false;
+  const notify = (noteDelivered: boolean) => {
+    if (!noteDelivered) {
+      // A turn still queued only passes on an earlier one's notice. Its own interruption is news.
+      const asked = noticeTurnId && `${turnClosed ? 'closed' : 'queued'}:${noticeTurnId}`;
+      if (asked && asked === noticedRestart && work.tasks.length === 0) return;
+      noticedRestart = asked;
+    }
+    send({
+      type: 'user_notify', kind: 'restart_interruption',
+      message: restartInterruptionNotice(work, { cliName: cliName(), noteDelivered }),
+      ...(noteDelivered ? { noteDelivered } : {}),
+      // A refused note's turn is closed: a notice sent as that turn would be refused too.
+      ...(!noticeTurnId ? {} : noteDelivered || !turnClosed ? { turnId: noticeTurnId } : { interruptedTurnId: noticeTurnId }),
+    });
+  };
   const head = pendingMessages[0];
   if (head) {
     noticeTurnId = head.turnId;
@@ -19146,9 +19177,10 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
       delivered = true;
     }
   } else if (!spawnArgvNeedsWorkingSeed && !spawnArgvInitialPromptBusy && lastWrittenCliInput) {
-    noticeTurnId = lastWrittenCliInput.turnId;
     // A type-ahead timeout permits existing input, but cannot initiate a new turn.
     const input = promptConfirmed ? restartNoteInput(lastWrittenCliInput, note) : undefined;
+    noticeTurnId = lastWrittenCliInput.turnId;
+    turnClosed = !input;
     if (input) {
       if (!(typeof input.enqueuedAt === 'number' && Number.isFinite(input.enqueuedAt) && input.enqueuedAt >= 0)) {
         input.enqueuedAt = Date.now();
@@ -19165,7 +19197,43 @@ function deliverRestartInterruptionNote(promptConfirmed = true): void {
     }
   }
   log(`Restart interruption note ${delivered ? 'queued for the resumed CLI' : 'not deliverable — notice only'}`);
-  notify(delivered);
+  if (!delivered) {
+    notify(false);
+    return;
+  }
+  turnClosed = true;
+  settleRestartNote(false);
+  lastRestartNote = noticeTurnId ? { turnId: noticeTurnId, work, notify } : undefined;
+  awaitRestartNoteWrite(noticeTurnId, notify);
+}
+
+function awaitRestartNoteWrite(turnId: string | undefined, notify: (delivered: boolean) => void): void {
+  unwrittenRestartNote = { turnId, timer: setInterval(() => {
+    // Still queued (prompt not up yet) or being written is not lost. Refused or withdrawn is.
+    if (!isFlushing && !pendingMessages.some(input => input.turnId === turnId)) settleRestartNote(false);
+  }, RESTART_NOTE_CHECK_MS).unref(), notify };
+}
+
+/** These inputs were typed, but their CLI died before taking them. The daemon
+ *  refuses a turn that was submitted once, so a note typed with one of them may
+ *  never reach the next CLI: wait for the write again, and post the notice if
+ *  it does not happen. A second write was already reported by the first. */
+function reopenRestartNote(requeued: readonly { turnId?: string }[]): void {
+  const note = lastRestartNote;
+  if (!note || unwrittenRestartNote || !requeued.some(input => input.turnId === note.turnId)) return;
+  awaitRestartNoteWrite(note.turnId, written => {
+    if (written) return;
+    lastRestartNote = undefined;
+    note.notify(false);
+  });
+}
+
+function settleRestartNote(written: boolean): void {
+  const note = unwrittenRestartNote;
+  if (!note) return;
+  unwrittenRestartNote = undefined;
+  clearInterval(note.timer);
+  note.notify(written);
 }
 
 /** A cold-resumed structured bridge may restore the previous process's
@@ -20931,6 +20999,7 @@ function noteCliInputWritten(
   // This input now owns the CLI: a held scheduled write is no longer its writer.
   heldScheduledWrite = undefined;
   lastWrittenCliInput = item;
+  if (typeof unwrittenRestartNote !== 'undefined' && unwrittenRestartNote.turnId === item.turnId) settleRestartNote(true);
   lastWrittenCliInputWebSubmitGen = webTerminalSubmitGeneration;
   lastWrittenCliInputRawGen = rawInputWriteGeneration;
   lastWrittenCliInputSpawnGen = cliSpawnGeneration;
@@ -53138,6 +53207,7 @@ async function spawnCliBody(
     if (carry.length > 0) {
       pendingMessages.unshift(...carry);
       log(`Re-queued ${carry.length} in-flight message(s) lost to CLI exit`);
+      reopenRestartNote(carry);
     }
   }
   // ── Adopt mode: observe the user's existing terminal backend (no attach) ──

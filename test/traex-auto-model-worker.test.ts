@@ -19,7 +19,7 @@ import { join, delimiter } from 'node:path';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
 import { traexCapacityQueueVisible, traexModelProgressVisible, traexQueuedTypeAheadVisible } from '../src/adapters/cli/traex.js';
 import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
-import { restartInterruptionNote, restartInterruptionNotice, restartNoteMayPrefix, prefixRestartNote } from '../src/services/restart-interruption.js';
+import { mergeInterruptedWork, restartInterruptionNote, restartInterruptionNotice, restartNoteMayPrefix, prefixRestartNote } from '../src/services/restart-interruption.js';
 import { codexRpcEligible } from '../src/codex-rpc-lifecycle.js';
 import { sandboxEnabled } from '../src/adapters/backend/sandbox.js';
 import { decideSessionRenameSettlement } from '../src/core/session-rename-settlement.js';
@@ -356,9 +356,14 @@ describe('auto-model Worker admission and original-input retirement', () => {
       restartInterruptionNote, restartInterruptionNotice, restartNoteMayPrefix, prefixRestartNote,
       cliName: () => 'TRAE',
     });
+    Object.assign(h.scope, { unwrittenRestartNote: undefined, lastRestartNote: undefined, noticedRestart: undefined, mergeInterruptedWork, RESTART_NOTE_CHECK_MS: 5_000,
+      settleRestartNote: loadWorkerFunction('settleRestartNote', h.scope),
+      awaitRestartNoteWrite: loadWorkerFunction('awaitRestartNoteWrite', h.scope) });
     expect(h.switchModel(action, { resumeCurrentTurn: true })).toBe(true);
     const recovery = h.scope.pendingMessages[0];
     loadWorkerFunction<() => void>('deliverRestartInterruptionNote', h.scope)();
+    expect(h.scope.send).not.toHaveBeenCalledWith(expect.objectContaining({ kind: 'restart_interruption' }));
+    h.scope.settleRestartNote(true); // the input was written
     expect(h.scope.pendingMessages).toEqual([recovery]);
     expect(recovery).toMatchObject({
       turnId: 'turn', traexAutoModelRecovery: true, noReplay: true,
@@ -368,9 +373,40 @@ describe('auto-model Worker admission and original-input retirement', () => {
     expect(h.scope.send).toHaveBeenLastCalledWith({
       type: 'user_notify', kind: 'restart_interruption', turnId: 'turn',
       message: restartInterruptionNotice(work, { cliName: 'TRAE', noteDelivered: true }),
+      noteDelivered: true,
     });
     expect(h.scope.pendingRestartInterruption).toBeUndefined();
     expect(h.scope.reportedInterruptedTaskIds.has('previous-task')).toBe(true);
+  });
+
+  it.each([
+    ['still queued', false],
+    ['typed, and the input came back', true],
+  ])('keeps both notes in one when a CLI dies again before taking the input that carries it (%s)', (_, typed) => {
+    const send = vi.fn();
+    const scope: Record<string, any> = {
+      pendingMessages: [{ content: 'next', turnId: 'next' }], reportedInterruptedTaskIds: new Set(), send, log: vi.fn(),
+      restartInterruptionNote, restartInterruptionNotice, restartNoteMayPrefix, prefixRestartNote,
+      cliName: () => 'TRAE', isFlushing: false, unwrittenRestartNote: undefined, lastRestartNote: undefined, noticedRestart: undefined, mergeInterruptedWork, RESTART_NOTE_CHECK_MS: 5_000,
+    };
+    scope.settleRestartNote = loadWorkerFunction('settleRestartNote', scope);
+    scope.awaitRestartNoteWrite = loadWorkerFunction('awaitRestartNoteWrite', scope);
+    for (const taskId of ['first-task', 'second-task']) {
+      scope.pendingRestartInterruption = { turnOpen: true, tasks: [{ taskId, kind: 'shell', description: taskId }] };
+      loadWorkerFunction<() => void>('deliverRestartInterruptionNote', scope)();
+      if (typed) scope.settleRestartNote(true);
+    }
+    scope.settleRestartNote(true);
+    expect(send.mock.calls.map(([message]) => message.noteDelivered)).toEqual(typed ? [true, true] : [true]);
+    for (const told of [scope.pendingMessages[0].content, send.mock.lastCall![0].message]) {
+      expect(told.match(/first-task|second-task/g)).toEqual(expect.arrayContaining(['first-task', 'second-task']));
+    }
+    // The next interruption, with that input taken, is its own.
+    scope.pendingMessages = [{ content: 'later', turnId: 'later' }];
+    scope.pendingRestartInterruption = { turnOpen: true, tasks: [{ taskId: 'third-task', kind: 'shell', description: 'third-task' }] };
+    loadWorkerFunction<() => void>('deliverRestartInterruptionNote', scope)();
+    expect(scope.pendingMessages[0].content).toContain('third-task');
+    expect(scope.pendingMessages[0].content).not.toMatch(/first-task|second-task/);
   });
 
   it.each([
