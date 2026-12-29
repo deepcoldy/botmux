@@ -258,19 +258,21 @@ import { firstPositional, unknownFlags } from './cli/arg-utils.js';
 import { defaultStatFile, parseSendInvocation, validateClientSendInvocation, type ClientSendPlan } from './cli/send-invocation.js';
 import { SHARED_ROUTE, authoritativeSharedFailures, invalidSharedTreeQuery, originSnapshotFailure, sharedFailureFromDispatchError, sharedFailureFromLaunch, sharedLaunchStage, type SharedFailure, sharedKey, sharedLaunchId, sharedSpec, sharedStatus, type SharedView } from './core/shared-dispatch.js';
 import { computeInputHash } from './utils/canonical-input-hash.js';
-import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, validateNewTopicRepoDispatchArgs, type DispatchArgs } from './cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, dispatchRelayTimeoutMs, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, unsupportedDirectLaunchOption, validateNewTopicRepoDispatchArgs, type DispatchArgs } from './cli/dispatch-args.js';
 import { renderDispatchTaskTreeText, safeRequirementUrl, type TaskTree } from './core/dispatch-task-tree.js';
 import {
   buildDispatchTaskTreeJsonView, filterDispatchTaskTree, isDispatchTaskTree,
 } from './core/dispatch-task-tree-json.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
 import { createDispatchModelProbe } from './cli/dispatch-model-probe.js';
+import { requestDirectDispatch } from './cli/direct-dispatch.js';
 import { isCodexReasoningEffort, type CodexReasoningEffort } from './services/codex-reasoning-effort.js';
 import { resolveDispatchLaunchSpec } from './core/dispatch-launch-spec.js';
 import {
   canonicalizeDispatchLaunchKickoff,
   createDispatchLaunchId,
   dispatchLaunchInspection,
+  type DispatchLaunchOperationV1,
   type DispatchLaunchPrepareRequestV1,
 } from './core/dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from './core/dispatch-launch-operation-store.js';
@@ -21821,7 +21823,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   新开话题: 发一条顶层「子项目」种子消息，在它线程里把 bot @ 进来各起独立会话。
   --repo:   单 --bot-app 新话题走同机认证 IPC，由目标 daemon 校验 /repo 权限和目录范围并锁定会话目录；
             其它形态仍发送 /repo 预设，spawn 时不弹「选仓库」卡、不用手点。
-  --model / --reasoning-effort: 为唯一 --bot-app 冻结启动规格；新话题使用；与 --into 同用仅限 --start-in 首轮启动，不指定覆盖时由每个目标自行启动。
+  --model / --reasoning-effort: 为唯一 --bot-app 冻结启动规格。新话题要求来源和目标 daemon 都支持三阶段直连派单，
+            结果投递为 relay，不支持 --steer 或委托选项。与 --into 同用仅限 --start-in 首轮启动。
   --standby: 配合 --repo——只把 bot 拉起来定好目录待命（不派简报），之后用 --into 派具体任务。
   --into:   不建种子，直接回到已有话题线程 @ bot 追加一条。
   --session-mode resume|fresh（仅配合 --into）: 该话题里目标 bot 的会话已关闭时怎么接：
@@ -21835,7 +21838,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
             回执里的 primeMessageId / threadRootId 只证明消息已发出；新会话是否起来要事后用
             botmux observe 确认（rootMessageId 等于话题根、closed 为 false、workingDirectory 为目录）。
   返回 JSON：seedMessageId / threadRootId 仍为 om_...；新增 threadId 为 omt_... 或 null。
-  普通群和话题群均在话题回复成功后读取 threadId；--standby 在 /repo 回复后读取，--into 读取已有根消息。
+  直连派单用目标 Bot 从根消息读取 threadId；普通群的根尚无话题回复时可能返回 null。
+  其它派单在话题回复成功后读取 threadId；--standby 在 /repo 回复后读取，--into 读取已有根消息。
   threadId 查询失败、超时或暂不可用时返回 null，不改变派发/接单结果；不要将 om_... 用作话题链接。
   多话题协作关闭时，仅「单 --bot-app + title + brief-file + --result-delivery publish」自动降级为
   legacy-fallback（顶层种子 + 话题内 kickoff）；其它新建话题形态仍按 multi_topic_disabled 拒绝。
@@ -21844,7 +21848,8 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   --title <t>           子项目标题（新开话题时必填）
   --bot-app <spec>      推荐；稳定 App 身份，可重复；spec = larkAppId[:角色]。
                         派单前按双方 receiver 视角建立并回读 talk-only exact chatGrant，
-                        发送后等待目标 session 接单确认；已有话题可用 --repo 启动首轮任务，选仓权限由目标端验证
+                        消息派发会等待目标 session 接单确认。三阶段直连派单在 Worker 启动后返回 awaiting_proof。
+                        已有话题可用 --repo 启动首轮任务，选仓权限由目标端验证。
   --bot <spec>          兼容外部/旧链路；spec = open_id[:名字[:角色]]，不保证本机双向授权
   --brief <text>        子项目简报 / 追加内容；首个语义行写 @steer 可让它进入对方正在跑的这一轮
   --brief-file <path|-> 从文件读取简报；- 读标准输入（正文含反引号、路径、多行时配单引号 heredoc）
@@ -21905,6 +21910,24 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   }
   if (dispatchArgs.into !== undefined && !dispatchArgs.into.trim()) {
     console.error(JSON.stringify({ success: false, errorCode: 'INVALID_INTO_ROOT', detail: '--into 需要非空的话题根消息 id（om_…）。' }));
+    process.exit(2);
+  }
+  const unsupportedOption = !process.env.BOTMUX_SEND_RELAY && unsupportedDirectLaunchOption(dispatchArgs);
+  if (unsupportedOption) {
+    let zeroInjection = false;
+    if (unsupportedOption === '--result-delivery') {
+      const { loadBotConfigs } = await import('./bot-registry.js');
+      const targets = dispatchArgs.botApps.map(spec => spec.split(':', 1)[0]?.trim());
+      try {
+        zeroInjection = loadBotConfigs().some(cfg => targets.includes(cfg.larkAppId) && cfg.promptInjection === 'none');
+      } catch { /* Unknown target configuration still rejects the unsupported combination. */ }
+    }
+    console.error(JSON.stringify({
+      success: false, option: unsupportedOption, transportState: 'failed', acceptanceState: 'not_requested',
+      errorCode: zeroInjection ? 'RESULT_DELIVERY_TARGET_UNSUPPORTED' : 'CONFLICTING_OPTIONS',
+      detail: zeroInjection ? '零注入目标只支持自动回传（--result-delivery relay）。'
+        : `新话题启动规格不支持此选项组合：${unsupportedOption}。`,
+    }));
     process.exit(2);
   }
   const multiTopicEnabled = dispatchArgs.into ? true : isMultiTopicOrchestrationEnabled();
@@ -22036,10 +22059,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   }
   if (hasLaunchOverride && botSpecs.length > 1) {
     console.error('--model/--reasoning-effort 只允许一个 Worker 目标。');
-    process.exit(1);
-  }
-  if (hasLaunchOverride && repo && !topicStart && !newTopicRepoLaunch && botSpecs.length !== 1) {
-    console.error('--repo 与 launch spec 同用时仍需一个 --bot open_id 走既有 operate 授权入口。');
     process.exit(1);
   }
   if (dispatchArgs.model !== undefined && !requestedModel) {
@@ -22207,38 +22226,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`加载 bot 配置失败: ${err?.message ?? err}`);
     process.exit(1);
   }
-  for (const cfg of botConfigs) {
-    if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
-    try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
-  }
-  // The env-pinned Riff identity is an authorization pin: if it cannot register
-  // we must NOT continue under a stale App identity. Keep this fatal (unlike the
-  // best-effort bulk rows above).
-  if (envPinnedRiffBot) {
-    try {
-      registerBot(envPinnedRiffBot);
-    } catch (err: any) {
-      console.error(`加载 bot 配置失败: ${err?.message ?? err}`);
-      process.exit(1);
-    }
-  }
-  const { resolveCurrentChatBotOpenIdsByLarkAppIds, replyMessage, lookupMessageChatId } = await import('./im/lark/client.js');
   const appId = s.larkAppId!;
-
-  // Silent listener tasks may only orchestrate inside other groups: their
-  // seed/prime messages and task-tree cards must never land in the source
-  // group. --into derives its chat from a real message id, so resolve the
-  // actual destination instead of trusting a --chat-id-only view.
-  const silentDispatchSources = [dispatchOrigin, s].filter(source => isSilentMessageListenerSession(source));
-  if (silentDispatchSources.length > 0) {
-    const dispatchDestination = intoRoot
-      ? await lookupMessageChatId(appId, intoRoot)
-      : targetChatId;
-    if (silentDispatchSources.some(source => messageListenerSendBlocked(source, dispatchDestination ?? undefined))) {
-      throw new Error('silent_message_listener: 来源群已设置静默执行，不能在来源群派发话题或更新任务树；请显式指定其他目标群。');
-    }
-  }
-
   const parsedBotApps: Array<{ appId: string; role?: string }> = [];
   for (const raw of botAppSpecs) {
     const [targetAppIdRaw, roleRaw] = raw.split(':', 2);
@@ -22257,6 +22245,46 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       process.exit(1);
     }
     if (!parsedBotApps.some(item => item.appId === targetAppId)) parsedBotApps.push({ appId: targetAppId, role });
+  }
+
+  const directLaunch = newTopicRepoLaunch || (hasLaunchOverride && !topicStart && !intoRoot && !repo);
+  if (directLaunch) {
+    const missing = [appId, parsedBotApps[0]!.appId].filter(id => findDaemon(id)?.dispatchDirectOrchestrationProtocol !== 'v1');
+    if (missing.length) {
+      console.error(JSON.stringify({ success: false, taskSent: false, errorCode: 'DISPATCH_PROTOCOL_UPGRADE_REQUIRED',
+        detail: `请升级并运行支持三阶段直连派单的 daemon：${missing.join(', ')}。` }));
+      process.exit(2);
+    }
+  }
+  for (const cfg of botConfigs) {
+    if ((cfg as { disabled?: unknown } | null | undefined)?.disabled === true) continue;
+    try { registerBot(cfg); } catch (regErr) { console.warn?.('[bot-registry] skip bot', (cfg as { larkAppId?: string })?.larkAppId ?? '(unknown)', regErr instanceof Error ? regErr.message : String(regErr)); }
+  }
+  // The env-pinned Riff identity is an authorization pin: if it cannot register
+  // we must NOT continue under a stale App identity. Keep this fatal (unlike the
+  // best-effort bulk rows above).
+  if (envPinnedRiffBot) {
+    try {
+      registerBot(envPinnedRiffBot);
+    } catch (err: any) {
+      console.error(`加载 bot 配置失败: ${err?.message ?? err}`);
+      process.exit(1);
+    }
+  }
+  const { resolveCurrentChatBotOpenIdsByLarkAppIds, replyMessage, lookupMessageChatId } = await import('./im/lark/client.js');
+
+  // Silent listener tasks may only orchestrate inside other groups: their
+  // seed/prime messages and task-tree cards must never land in the source
+  // group. --into derives its chat from a real message id, so resolve the
+  // actual destination instead of trusting a --chat-id-only view.
+  const silentDispatchSources = [dispatchOrigin, s].filter(source => isSilentMessageListenerSession(source));
+  if (silentDispatchSources.length > 0) {
+    const dispatchDestination = intoRoot
+      ? await lookupMessageChatId(appId, intoRoot)
+      : targetChatId;
+    if (silentDispatchSources.some(source => messageListenerSendBlocked(source, dispatchDestination ?? undefined))) {
+      throw new Error('silent_message_listener: 来源群已设置静默执行，不能在来源群派发话题或更新任务树；请显式指定其他目标群。');
+    }
   }
 
   const dispatchRoute = (path: string, body: Record<string, unknown>) => postCurrentSessionDaemonRoute({
@@ -22352,7 +22380,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
   }
 
   let requestedLaunch: { model?: string; reasoningEffort?: CodexReasoningEffort } | undefined;
-  let effectiveRuntime: { model: string; reasoningEffort?: CodexReasoningEffort } | undefined;
   if (hasLaunchOverride) {
     const target = botConfigs.find(cfg => cfg.larkAppId === parsedBotApps[0]!.appId)!;
     const adapter = createCliAdapterSync(
@@ -22375,7 +22402,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     });
     if (!resolved.ok) { console.error(resolved.error); process.exit(1); }
     requestedLaunch = resolved.requested;
-    effectiveRuntime = resolved.effective;
   }
 
   try {
@@ -22415,7 +22441,14 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
   };
 
-  const launchTarget = async (target: { appId: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
+  const syncTaskTree = (dispatchRoot: string) => syncDispatchTaskTreeAfterDispatch({
+    originClaim: dispatchOriginClaim, sessionId: sid, larkAppId: appId, dispatchRoot,
+    ...(dispatchArgs.kind === 'review' || dispatchArgs.kind === 'task' ? { kind: dispatchArgs.kind } : {}),
+    ...(dispatchArgs.taskId ? { taskId: dispatchArgs.taskId } : {}),
+    ...(dispatchArgs.taskUrl ? { taskUrl: dispatchArgs.taskUrl } : {}),
+  });
+
+  const launchTarget = async (target: { appId: string; openId?: string; role?: string }, shared?: { runId: string; root: string; brief: string; launchedAt: number }) => {
     const startTopic = shared ? { rootMessageId: shared.root, workingDir: repo!, shared: true as const } : topicStart;
     const requestedWorkingDir = !startTopic && newTopicRepoLaunch ? repo : undefined;
     const requiresDirectoryProof = Boolean(startTopic || requestedWorkingDir);
@@ -22425,7 +22458,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     }
     const origin = findAncestorSessionContext();
     const sourceTurnId = origin?.turnId;
-    if (!sourceTurnId || (requiresDirectoryProof && origin?.sessionId !== sid)) {
+    if (!sourceTurnId || origin?.sessionId !== sid) {
       throw new Error('launch spec 需要当前受管 turn 身份；请从本轮 Bot 会话内调用。');
     }
     if (requiresDirectoryProof) await assertDispatchOriginLive();
@@ -22433,6 +22466,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     const request: DispatchLaunchPrepareRequestV1 = {
       schemaVersion: 1,
       protocol: 'v1',
+      ...(directLaunch ? { directProtocol: 'v1' as const } : {}),
       dispatchId,
       source: { larkAppId: appId, sessionId: sid, turnId: sourceTurnId },
       targetLarkAppId: target.appId,
@@ -22447,39 +22481,52 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       requestedOverride: requestedLaunch ?? null,
       expiresAt: new Date((shared?.launchedAt ?? Date.now()) + 10 * 60_000).toISOString(),
     };
-    const sourceConfig = botConfigs.find(cfg => cfg.larkAppId === appId);
-    // Older targets accept ordinary hosted launches without the optional proof.
-    const sourceAppCredential = resolveCliDispatchSourceCredential(
-      resolveDataDir(),
-      sourceConfig,
-      requiresDirectoryProof,
-    );
-    const coordinator = createDispatchLaunchSourceCoordinator({
-      sourceLarkAppId: appId,
-      ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
-      store: createDispatchLaunchOperationStore({ dataDir: resolveDataDir(), ownerLarkAppId: appId }),
-      targetDaemon,
-      now: () => new Date(),
-    });
-    const prepared = await coordinator.prepare(request);
-    if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
-    if (requiresDirectoryProof) await assertDispatchOriginLive();
+    let operation: DispatchLaunchOperationV1;
+    let preparedState: string | undefined;
     const sentAtMs = performance.timeOrigin + performance.now();
-    const started = await coordinator.start(dispatchId);
-    if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
-    const operation = started.operation;
+    if (directLaunch) {
+      const result = await requestDirectDispatch(() => dispatchRoute(`/api/sessions/${encodeURIComponent(sid)}/dispatch-direct`, {
+        request, targetOpenId: target.openId,
+      }));
+      if (!result.ok) {
+        return { success: false, ...(result.uncertain ? {} : { taskSent: false }), targetAppIds: [target.appId],
+          dispatchId, errorCode: result.errorCode, message: result.message };
+      }
+      operation = result.operation;
+    } else {
+      const sourceConfig = botConfigs.find(cfg => cfg.larkAppId === appId);
+      // Older targets accept ordinary hosted launches without the optional proof.
+      const sourceAppCredential = resolveCliDispatchSourceCredential(
+        resolveDataDir(),
+        sourceConfig,
+        requiresDirectoryProof,
+      );
+      const coordinator = createDispatchLaunchSourceCoordinator({
+        sourceLarkAppId: appId,
+        ...(sourceAppCredential ? { sourceCredential: { larkAppId: appId, secret: sourceAppCredential } } : {}),
+        store: createDispatchLaunchOperationStore({ dataDir: resolveDataDir(), ownerLarkAppId: appId }),
+        targetDaemon,
+        now: () => new Date(),
+      });
+      const prepared = await coordinator.prepare(request);
+      if (!prepared.ok) return { success: false, taskSent: false, targetAppIds: [target.appId], dispatchId, stage: 'prepare' as const, ...prepared };
+      if (requiresDirectoryProof) await assertDispatchOriginLive();
+      const started = await coordinator.start(dispatchId);
+      if (!started.ok) return { success: false, targetAppIds: [target.appId], dispatchId, stage: 'start' as const, ...started };
+      operation = started.operation;
+      preparedState = prepared.operation.state;
+    }
     // Direct launches bypass the daemon kickoff post. Their only Lark anchor
-    // is the topic root (kickoffTurnId belongs to the source conversation).
+    // is the topic root. The follow binding belongs to the source turn.
     if ((operation.state === 'awaiting_proof' || operation.state === 'delivery_unknown') && operation.rootMessageId) {
       // Attribute the binding to the exact turn put into the launch request;
       // never borrow the caller's turn across an explicit --session-id.
-      const launchBindingTurnId = origin.sessionId === sid ? sourceTurnId : undefined;
-      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId }, launchBindingTurnId);
+      followDirectDispatch(sentAtMs, operation.rootMessageId, { dispatchId }, sourceTurnId);
     }
-    const launchStage = sharedLaunchStage(prepared.operation.state, operation.state);
+    const launchStage = sharedLaunchStage(preparedState, operation.state);
     return {
       success: operation.state === 'awaiting_proof',
-      taskSent: operation.state === 'awaiting_proof',
+      ...(directLaunch && operation.state === 'delivery_unknown' ? {} : { taskSent: operation.state === 'awaiting_proof' }),
       mode: startTopic ? 'topic-start' : 'dispatch',
       sourceSessionId: sid,
       targetAppIds: [target.appId],
@@ -22628,7 +22675,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     try {
       const appIds = parsedBotApps.map(item => item.appId);
       const resolvedBots = await resolveLocalBots(appIds);
-      await ensureLocalBotCollaboration(targetChatId, [appId, ...appIds]);
+      if (!directLaunch) await ensureLocalBotCollaboration(targetChatId, [appId, ...appIds]);
       appBots = resolvedBots.map(bot => ({
         openId: bot.openId,
         name: bot.name,
@@ -22684,10 +22731,23 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     console.error(`dispatch 构建失败: ${err.message}`);
     process.exit(1);
   }
-  if ((requestedLaunch && effectiveRuntime && (!repo || newTopicRepoLaunch)) || newTopicRepoLaunch) {
-    const receipt = await launchTarget(parsedBotApps[0]!);
-    console.log(JSON.stringify(receipt));
-    if (!receipt.success) process.exitCode = 1;
+  if (directLaunch) {
+    const target = parsedBotApps[0]!;
+    const receipt = await launchTarget({ ...target, openId: appBots[0]!.openId });
+    if (!receipt.success || !('threadRootId' in receipt) || !receipt.threadRootId) {
+      console.log(JSON.stringify(receipt));
+      process.exitCode = 1;
+      return;
+    }
+    const dispatchRoot = receipt.threadRootId;
+    await syncTaskTree(dispatchRoot);
+    const projectSynced = await trySyncProjectDispatch({
+      originClaim: dispatchOriginClaim, sessionId: sid, larkAppId: appId,
+      action: { ...buildProjectDispatchSyncAction({ existingDispatch: false, dispatchRoot, title: title.trim(), purpose: brief,
+        owners: bots.map(bot => bot.name ?? bot.openId), status: 'in_progress', progress: 0 }), directPhase: 'start' },
+    });
+    // The target posted R and can read it even when the source cannot. Use the one bounded lookup there.
+    console.log(JSON.stringify({ ...receipt, projectSynced, threadId: await resolveDispatchThreadId(target.appId, dispatchRoot) }));
     return;
   }
   // The kickoff is rebuilt per root: an exact-root dispatch posts the brief
@@ -22810,15 +22870,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         acceptedBotAppIds: acceptance?.acceptedBotAppIds,
         missingBotAppIds: acceptance?.missingBotAppIds,
       });
-      await syncDispatchTaskTreeAfterDispatch({
-        originClaim: dispatchOriginClaim,
-        sessionId: sid,
-        larkAppId: s.larkAppId,
-        dispatchRoot: intoRoot,
-        ...(dispatchArgs.kind === 'review' || dispatchArgs.kind === 'task' ? { kind: dispatchArgs.kind } : {}),
-        ...(dispatchArgs.taskId ? { taskId: dispatchArgs.taskId } : {}),
-        ...(dispatchArgs.taskUrl ? { taskUrl: dispatchArgs.taskUrl } : {}),
-      });
+      await syncTaskTree(intoRoot);
       const projectSynced = await trySyncProjectDispatch({
         originClaim: dispatchOriginClaim,
         sessionId: sid,
@@ -22870,10 +22922,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       bots: built.mentionedOpenIds,
       purpose: brief,
       owners: bots.map(bot => bot.name ?? bot.openId),
-      ...(requestedLaunch && effectiveRuntime ? {
-        requestedLaunch,
-        effectiveRuntime,
-      } : {}),
     });
     const registrationBody: any = await registration.json().catch(() => ({}));
     if (!registration.ok || registrationBody?.ok !== true) {
@@ -22943,15 +22991,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         acceptedBotAppIds: acceptance?.acceptedBotAppIds,
         missingBotAppIds: acceptance?.missingBotAppIds,
       });
-    await syncDispatchTaskTreeAfterDispatch({
-      originClaim: dispatchOriginClaim,
-      sessionId: sid,
-      larkAppId: s.larkAppId,
-      dispatchRoot: seedId,
-      ...(dispatchArgs.kind === 'review' || dispatchArgs.kind === 'task' ? { kind: dispatchArgs.kind } : {}),
-      ...(dispatchArgs.taskId ? { taskId: dispatchArgs.taskId } : {}),
-      ...(dispatchArgs.taskUrl ? { taskUrl: dispatchArgs.taskUrl } : {}),
-    });
+    await syncTaskTree(seedId);
     const projectSynced = await trySyncProjectDispatch({
         originClaim: dispatchOriginClaim,
       sessionId: sid,
@@ -22984,10 +23024,6 @@ async function cmdDispatch(rest: string[]): Promise<void> {
       bots: built.mentionedOpenIds,
       collaborationReady: parsedBotApps.length > 0,
       projectSynced,
-      ...(requestedLaunch && effectiveRuntime ? {
-        requestedLaunch,
-        effectiveRuntime,
-      } : {}),
       ...(acceptance ? {
         accepted,
         acceptedBotAppIds: acceptance.acceptedBotAppIds,
@@ -23018,15 +23054,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
         acceptanceState: 'failed',
         errorCode: 'TRANSPORT_FAILED',
       });
-      await syncDispatchTaskTreeAfterDispatch({
-        originClaim: dispatchOriginClaim,
-        sessionId: sid,
-        larkAppId: s.larkAppId,
-        dispatchRoot: dispatchRootForLifecycle,
-        ...(dispatchArgs.kind === 'review' || dispatchArgs.kind === 'task' ? { kind: dispatchArgs.kind } : {}),
-        ...(dispatchArgs.taskId ? { taskId: dispatchArgs.taskId } : {}),
-        ...(dispatchArgs.taskUrl ? { taskUrl: dispatchArgs.taskUrl } : {}),
-      });
+      await syncTaskTree(dispatchRootForLifecycle);
       await trySyncProjectDispatch({
         originClaim: dispatchOriginClaim,
         sessionId: sid,

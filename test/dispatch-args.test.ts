@@ -7,6 +7,7 @@ import {
   isNewTopicRepoDispatch,
   parseDispatchArgs,
   topicDispatchDirectory,
+  unsupportedDirectLaunchOption,
   validateNewTopicRepoDispatchArgs,
 } from '../src/cli/dispatch-args.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
@@ -253,6 +254,20 @@ describe('new-topic --repo IPC dispatch option guards', () => {
     // Multiple --bot-app or legacy --bot does not enter the single-target IPC new-topic repo path.
     expect(isNewTopicRepoDispatch(parse(['--bot-app', 'cli_a', '--bot-app', 'cli_b', '--repo', '/workspace/proj']))).toBe(false);
     expect(isNewTopicRepoDispatch(parse(['--bot', 'ou_1', '--repo', '/workspace/proj']))).toBe(false);
+  });
+
+  it.each(['--model', '--reasoning-effort'])('guards unsupported new-topic combinations for %s', spec => {
+    const args = ['--bot-app', 'cli_target', spec, spec === '--model' ? 'm' : 'high'];
+    for (const flags of [
+      ['--result-delivery', 'publish'], ['--result-delivery', 'publish-and-relay'], ['--result-delivery', 'reply'],
+      ['--delegate', 'schedule:create'], ['--no-delegate', 'schedule:create'], ['--steer'],
+      ['--bot', 'ou_target', '--repo', '/work'], ['--standby', '--repo', '/work'],
+    ]) {
+      expect(unsupportedDirectLaunchOption(parse([...args, ...flags]))).toBe(flags[0]);
+    }
+    expect(unsupportedDirectLaunchOption(parse([...args, '--result-delivery', 'relay']))).toBeUndefined();
+    expect(unsupportedDirectLaunchOption(parse([...args, '--kind', 'review', '--task-id', 'TASK']))).toBeUndefined();
+    expect(unsupportedDirectLaunchOption(parse(['--bot', 'ou_target', '--repo', '/work']))).toBeUndefined();
   });
 
   it('rejects relative --repo and options not carried by the direct IPC launch request before side effects', () => {

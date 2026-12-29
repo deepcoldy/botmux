@@ -155,6 +155,7 @@ export interface DispatchLaunchIdentityV1 {
 }
 
 export interface DispatchLaunchPrepareRequestV1 {
+  directProtocol?: 'v1';
   schemaVersion: typeof DISPATCH_LAUNCH_SCHEMA_VERSION;
   protocol: typeof DISPATCH_LAUNCH_PROTOCOL;
   dispatchId: string;
@@ -214,6 +215,7 @@ export const DISPATCH_LAUNCH_OPERATION_STATES = [
   'created',
   'preparing',
   'prepared',
+  'root_reserved',
   'starting',
   'awaiting_proof',
   'failed',
@@ -224,6 +226,7 @@ export const DISPATCH_LAUNCH_OPERATION_STATES = [
 export type DispatchLaunchOperationState = typeof DISPATCH_LAUNCH_OPERATION_STATES[number];
 
 interface DispatchLaunchOperationBaseV1 {
+  directProtocol?: 'v1';
   schemaVersion: typeof DISPATCH_LAUNCH_OPERATION_SCHEMA_VERSION;
   dispatchId: string;
   owner: 'source' | 'target';
@@ -251,6 +254,12 @@ type DispatchLaunchPreparedOperationV1 = DispatchLaunchOperationBaseV1 & {
   state: 'prepared';
   effectiveOverride: DispatchLaunchEffectiveOverride | null;
   launchIdentity: DispatchLaunchIdentityV1;
+};
+
+type DispatchLaunchRootReservedOperation = Omit<DispatchLaunchPreparedOperationV1, 'state'> & {
+  state: 'root_reserved';
+  directProtocol: 'v1';
+  rootMessageId: string;
 };
 
 type DispatchLaunchStartingOperationV1 = DispatchLaunchOperationBaseV1 & {
@@ -291,9 +300,16 @@ type DispatchLaunchUnsuccessfulOperationV1 = DispatchLaunchOperationBaseV1 & {
 export type DispatchLaunchOperationV1 =
   | DispatchLaunchPreAdmissionOperationV1
   | DispatchLaunchPreparedOperationV1
+  | DispatchLaunchRootReservedOperation
   | DispatchLaunchStartingOperationV1
   | DispatchLaunchAwaitingProofOperationV1
   | DispatchLaunchUnsuccessfulOperationV1;
+
+export function dispatchLaunchRequiresSourceProof(
+  launch: Pick<DispatchLaunchOperationV1, 'directProtocol' | 'kickoff'>,
+): boolean {
+  return launch.directProtocol === 'v1' || dispatchLaunchHasDirectoryOverride(launch.kickoff.payload);
+}
 
 export interface DispatchLaunchAdmissionReceiptV1 {
   schemaVersion: typeof DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION;
@@ -411,6 +427,9 @@ export const DispatchLaunchPrepareRequestSchema = z.object({
   requestedOverride: requestedOverrideSchema.nullable(),
   expiresAt: timestampSchema,
 }).strict();
+
+const directProtocolShape = { directProtocol: z.literal('v1') } as const;
+const directPrepareRequestSchema = DispatchLaunchPrepareRequestSchema.extend(directProtocolShape);
 
 export const DispatchLaunchStartRequestSchema = z.object({
   schemaVersion: z.literal(DISPATCH_LAUNCH_SCHEMA_VERSION),
@@ -541,7 +560,25 @@ export const DispatchLaunchOperationSchema = z.discriminatedUnion('state', [
   dispatchLaunchFailedSchema,
   dispatchLaunchCancelledSchema,
   dispatchLaunchDeliveryUnknownSchema,
-]).superRefine((value, context) => {
+]).superRefine(validateOperationFields);
+
+const directOperationSchema = z.discriminatedUnion('state', [
+  dispatchLaunchCreatedSchema.extend(directProtocolShape),
+  dispatchLaunchPreparingSchema.extend(directProtocolShape),
+  dispatchLaunchPreparedSchema.extend(directProtocolShape),
+  dispatchLaunchPreparedSchema.extend({ ...directProtocolShape, state: z.literal('root_reserved'), rootMessageId: topicStartSchema.shape.rootMessageId }),
+  dispatchLaunchStartingSchema.extend({ ...directProtocolShape, rootMessageId: topicStartSchema.shape.rootMessageId }),
+  dispatchLaunchAwaitingProofSchema.extend(directProtocolShape),
+  dispatchLaunchFailedSchema.extend(directProtocolShape),
+  dispatchLaunchCancelledSchema.extend(directProtocolShape),
+  dispatchLaunchDeliveryUnknownSchema.extend(directProtocolShape),
+]).superRefine(validateOperationFields);
+
+function validateOperationFields(value: DispatchLaunchOperationV1, context: z.RefinementCtx): void {
+  if (value.directProtocol && (value.kickoff.payload.topicStart
+      || ('kickoffTurnId' in value && value.kickoffTurnId !== undefined && value.kickoffTurnId !== value.rootMessageId))) {
+    context.addIssue({ code: z.ZodIssueCode.custom, message: 'direct launch requires a new topic and a root-anchored kickoff' });
+  }
   const effectiveOverride = 'effectiveOverride' in value ? value.effectiveOverride : undefined;
   const launchIdentity = 'launchIdentity' in value ? value.launchIdentity : undefined;
   const targetDefaults = value.requestedOverride === null;
@@ -572,7 +609,7 @@ export const DispatchLaunchOperationSchema = z.discriminatedUnion('state', [
       && (value.errorCode === 'CANCELLED' || value.errorCode === 'DELIVERY_UNKNOWN')) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['errorCode'], message: 'failed has a contradictory terminal error code' });
   }
-});
+}
 
 export const DispatchLaunchAdmissionReceiptSchema = z.object({
   schemaVersion: z.literal(DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION),
@@ -803,7 +840,9 @@ function parsedOrThrow<T>(schema: z.ZodType<T>, raw: unknown, label: string): T 
 }
 
 export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperationV1 {
-  const parsed = parsedOrThrow(DispatchLaunchOperationSchema, raw, 'dispatch launch operation');
+  const schema = raw && typeof raw === 'object' && 'directProtocol' in raw
+    ? directOperationSchema : DispatchLaunchOperationSchema;
+  const parsed = parsedOrThrow<DispatchLaunchOperationV1>(schema, raw, 'dispatch launch operation');
   const recomputed = canonicalizeDispatchLaunchKickoff({
     topicStart: parsed.kickoff.payload.topicStart,
     workingDir: parsed.kickoff.payload.workingDir,
@@ -832,7 +871,12 @@ export function parseDispatchLaunchOperation(raw: unknown): DispatchLaunchOperat
 }
 
 export function parseDispatchLaunchPrepareRequest(raw: unknown): DispatchLaunchPrepareRequestV1 {
-  const parsed = parsedOrThrow(DispatchLaunchPrepareRequestSchema, raw, 'dispatch launch prepare request');
+  const schema = raw && typeof raw === 'object' && 'directProtocol' in raw
+    ? directPrepareRequestSchema : DispatchLaunchPrepareRequestSchema;
+  const parsed = parsedOrThrow<DispatchLaunchPrepareRequestV1>(schema, raw, 'dispatch launch prepare request');
+  if (parsed.directProtocol && parsed.kickoff.payload.topicStart) {
+    throw new Error('direct launch requires a new topic');
+  }
   if (parsed.requestedOverride === null && (!dispatchLaunchHasDirectoryOverride(parsed.kickoff.payload) || parsed.source.callerUnionId)) {
     throw new Error('target defaults require a topic start without delegated caller identity');
   }

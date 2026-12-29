@@ -95,6 +95,32 @@ function receipt(): DispatchLaunchAdmissionReceiptV1 {
 }
 
 describe('dispatch launch operation store', () => {
+  it('keeps direct operations in the sixth directory from the first create through reservation', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-'));
+    const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_source' });
+    const make = (state: 'created' | 'preparing' | 'prepared') => {
+      const op = operation(state);
+      return { ...op, directProtocol: 'v1' as const, kickoff: canonicalizeDispatchLaunchKickoff({
+        ...op.kickoff.payload, workingDir: '/repo',
+      }) };
+    };
+    const created = make('created');
+    const owner = createHash('sha256').update('cli_source').digest('hex');
+    const directory = join(dataDir, 'dispatch-launch', 'operations-v2', owner);
+    const onlyDirectRecord = () => {
+      expect(readdirSync(directory)).toEqual(['direct-orchestration']);
+      expect(readdirSync(join(directory, 'direct-orchestration'))).toEqual([`${DISPATCH_ID}.json`]);
+      expect(readdirSync(join(dataDir, 'dispatch-launch', 'operations', owner))).toEqual([]);
+    };
+    store.create(created);
+    onlyDirectRecord();
+    expect(() => store.create({ ...created, directProtocol: undefined })).toThrow();
+    store.transition({ dispatchId: DISPATCH_ID, expectedState: 'created', next: make('preparing') });
+    store.transition({ dispatchId: DISPATCH_ID, expectedState: 'preparing', next: make('prepared') });
+    expect(store.listRecoverable()).toEqual([make('prepared')]);
+    onlyDirectRecord();
+  });
+
   it('creates idempotently, persists CAS transitions, and separates pre-launch from launched operations', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-'));
     const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_source' });
@@ -509,5 +535,23 @@ describe('dispatch launch admission store', () => {
     store.authorize(receipt());
     expect(() => store.authorize({ ...receipt(), workingDir: '/other' }))
       .toThrow(DispatchLaunchAdmissionConflictError);
+  });
+});
+
+describe('direct admission rollback', () => {
+  it('protects an authorized receipt from an older orphan sweep until the source can resume', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-admission-'));
+    const createStore = () => createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' });
+    const admission = receipt();
+    createStore().authorize(admission, 'v1');
+    const owner = createHash('sha256').update('cli_target').digest('hex');
+    const directory = join(dataDir, 'dispatch-launch', 'admissions', owner);
+    for (const legacy of [directory, join(directory, 'target-defaults')]) {
+      expect(existsSync(legacy) && readdirSync(legacy).some(file => file.endsWith('.json'))).toBe(false);
+    }
+    const restarted = createStore();
+    expect(restarted.listAuthorized()).toEqual([admission]);
+    expect(restarted.commit(admission.dispatchId, LATER)).toMatchObject({ state: 'committed' });
+    expect(restarted.listAuthorized()).toEqual([]);
   });
 });

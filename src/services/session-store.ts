@@ -3302,6 +3302,7 @@ export function createDispatchLaunchSession(input: {
   workingDir: string;
   larkAppId: string;
   sandbox: import('../bot-registry.js').BotConfig['sandbox'];
+  promptInjection?: Session['promptInjection'];
   requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | null;
   effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | null;
   createdAt: string;
@@ -3316,6 +3317,7 @@ export function createDispatchLaunchSession(input: {
     chatType: input.chatType, rootMessageId: input.rootMessageId, scope: 'thread',
     title: input.title, status: 'active', createdAt: new Date().toISOString(),
     workingDir: input.workingDir, larkAppId: input.larkAppId,
+    ...(input.promptInjection ? { promptInjection: input.promptInjection } : {}),
   };
   if (input.effectiveOverride && input.requestedOverride) {
     session.reasoningEffort = input.effectiveOverride.reasoningEffort;
