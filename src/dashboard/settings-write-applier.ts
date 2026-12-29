@@ -77,6 +77,7 @@ import {
   missingSelfChat,
   normalizePersonalSubstituteConfig,
   nextPersonalSubstituteNativeP2pEpoch,
+  personalSubstituteNativeP2pActive,
   personalSubstituteNativeP2pOwner,
   PERSONAL_SUBSTITUTE_CONFIG_KEYS,
   type PersonalSubstituteGlobalConfig,
@@ -1138,13 +1139,17 @@ export async function applySettingsWrite(
       const nativeAuthorityChanged = currentBlock.targetBotAppId !== merged.targetBotAppId
         || nativeOwner(currentBlock) !== nativeOwner(merged);
       // This is server-managed activation authority. Ignore a stale browser value,
-      // then increment only for an actual opt-in or Bot/owner transition.
+      // then increment on an actual activation edge or active Bot/owner transition.
       if (currentBlock.nativeP2pEpoch !== undefined) merged.nativeP2pEpoch = currentBlock.nativeP2pEpoch;
       else delete merged.nativeP2pEpoch;
-      const nativeActive = (block: Record<string, unknown>): boolean => block.enabled === true
-        && block.nativeP2pEnabled === true && block.enableDm !== false;
-      if (nativeActive(merged)
-          && (!nativeActive(currentBlock) || nativeAuthorityChanged)) {
+      const nativeActive = (block: Record<string, unknown>): boolean =>
+        personalSubstituteNativeP2pActive(block as unknown as PersonalSubstituteGlobalConfig);
+      const wasNativeActive = nativeActive(currentBlock);
+      const isNativeActive = nativeActive(merged);
+      // Both edges are authority transitions. Advancing on disable makes an
+      // interrupted write/old cursor unusable before a later re-enable; an
+      // unchanged active generation survives unrelated edits and restarts.
+      if (isNativeActive !== wasNativeActive || (isNativeActive && nativeAuthorityChanged)) {
         merged.nativeP2pEpoch = nextPersonalSubstituteNativeP2pEpoch(currentBlock.nativeP2pEpoch);
       }
       for (const [key, value] of Object.entries(incoming)) {
