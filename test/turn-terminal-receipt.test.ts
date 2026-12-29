@@ -382,10 +382,12 @@ describe('independent turn terminal receipt', () => {
       'progress', 'progress', async () => 'om_already_visible');
     // Default on; flip only after the warning route has started, inside the
     // simulated transport beforeWrite hook.
+    let sent = 0;
     sessionReplyMock.mockImplementation(async (...args: any[]) => {
       const opts = args[5] as { beforeWrite?: () => void } | undefined;
       botConfig.silentTurnReceipt = false;
       opts?.beforeWrite?.(); // must stay allowed for requiresReply
+      sent += 1; // only reached if the write boundary accepts the send
       return 'om_warning';
     });
     __testOnly_setupWorkerHandlers(ds, ds.worker as any);
@@ -394,6 +396,9 @@ describe('independent turn terminal receipt', () => {
     await deliver(ds, terminal);
     await settle(ds);
 
+    // The mock is entered even when beforeWrite suppresses the write, so the
+    // post-boundary send count is the positive control that the warning landed.
+    expect(sent).toBe(1);
     expect(sessionReplyMock).toHaveBeenCalledExactlyOnceWith(expect.anything(),
       expect.stringMatching(/未生成可交付答复|without an answer to deliver/), 'text', appId, turnId,
       expect.objectContaining({ replyTarget: target, sourceSessionId: sessionId }));
