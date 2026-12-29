@@ -410,14 +410,6 @@ export function parseNativeOwnerSendConfirmBody(raw: unknown): {
   };
 }
 
-function sortedNameMultiset(names: readonly string[]): string {
-  return JSON.stringify([...names].sort());
-}
-
-function sortedBotIdSet(ids: readonly string[]): string {
-  return JSON.stringify([...new Set(ids)].sort());
-}
-
 function computeOperationKey(input: {
   appId: string;
   sessionId: string;
@@ -529,6 +521,7 @@ function mapSendFailureStatus(code: string, providerAttempted: boolean): number 
     || code === 'mention_bot_ambiguous'
     || code === 'mention_bot_identity_mismatch'
     || code === 'target_bot_binding_unavailable'
+    || code === 'platform_cross_app_bot_dispatch_unsupported'
   ) {
     return 409;
   }
@@ -919,8 +912,11 @@ export class NativeOwnerSendService {
       let platformAppId: string | undefined;
       let platformBotId: string | undefined;
       if (channel === 'platform') {
-        // Bind the verified source target to its platform-app-scoped `bot_id`
-        // without comparing `open_id` values across different Feishu apps.
+        // Feishu `/members/bots` returns only app-scoped `open_id` (`ou_`) and
+        // display name with no cross-app Bot ID. Only same-app platform grants
+        // (`platformAppId === bot.larkAppId`) share an `open_id` namespace and
+        // can prove exact target Bot identity; cross-app platform `@Bot`
+        // dispatch MUST fail closed before preview/send.
         const platRoster = await fetchOwnerPlatformBotRoster({
           bot,
           owner: { openId: owner.openId, unionId: owner.unionId },
@@ -939,50 +935,25 @@ export class NativeOwnerSendService {
           );
         }
         platformAppId = platRoster.platformAppId;
-        if (platformAppId === bot.larkAppId) {
-          // Same Feishu app namespace: exact `bot_id` comparison is authoritative.
-          const sameAppMatch = platRoster.bots.find(b => b.id === match.targetBotId);
-          const sameAppNameMatches = platRoster.bots.filter(b => b.name === match.displayName);
-          if (!sameAppMatch || sameAppMatch.name !== match.displayName) {
-            throw new NativeOwnerSendError('target_bot_not_in_chat', 409, { providerAttempted: false });
-          }
-          if (sameAppNameMatches.length !== 1) {
-            throw new NativeOwnerSendError('mention_bot_ambiguous', 409, { providerAttempted: false });
-          }
-          platformBotId = sameAppMatch.id;
-        } else {
-          // Cross-app platform view: never compare source `ou_` vs platform `ou_`.
-          // Require unambiguous match in platform's complete roster AND A-B-A
-          // post-fetch source roster bracket proving membership stability and
-          // identical complete bot-name multisets across both views.
-          const platNameMatches = platRoster.bots.filter(b => b.name === match.displayName);
-          if (platNameMatches.length === 0) {
-            throw new NativeOwnerSendError('target_bot_not_in_chat', 409, { providerAttempted: false });
-          }
-          if (platNameMatches.length > 1) {
-            throw new NativeOwnerSendError('mention_bot_ambiguous', 409, { providerAttempted: false });
-          }
-          const candidatePlatformId = platNameMatches[0]!.id;
-          if (!isUsableOpenId(candidatePlatformId)) {
-            throw new NativeOwnerSendError('target_bot_binding_unavailable', 409, { providerAttempted: false });
-          }
-          const sourceBracket = await this.fetchCompleteSourceBotRoster(chatId, options.signal);
-          if (!sourceBracket.ok) {
-            throw new NativeOwnerSendError('target_bot_binding_unavailable', 409, { providerAttempted: false });
-          }
-          const sourceAfterTarget = sourceBracket.rawItems.find(b => b.botId === match.targetBotId);
-          const sourceAfterNameMatches = sourceBracket.rawItems.filter(b => b.botName === match.displayName);
-          if (
-            !sourceAfterTarget
-            || sourceAfterTarget.botName !== match.displayName
-            || sourceAfterNameMatches.length !== 1
-            || sortedBotIdSet(roster.rawItems.map(b => b.botId)) !== sortedBotIdSet(sourceBracket.rawItems.map(b => b.botId))
-            || sortedNameMultiset(sourceBracket.rawItems.map(b => b.botName)) !== sortedNameMultiset(platRoster.bots.map(b => b.name))
-          ) {
-            throw new NativeOwnerSendError('target_bot_binding_unavailable', 409, { providerAttempted: false });
-          }
-          platformBotId = candidatePlatformId;
+        if (!platformAppId) {
+          throw new NativeOwnerSendError('target_bot_binding_unavailable', 409, { providerAttempted: false });
         }
+        if (platformAppId !== bot.larkAppId) {
+          throw new NativeOwnerSendError('platform_cross_app_bot_dispatch_unsupported', 409, {
+            providerAttempted: false,
+            availablePaths: ['private_bot_direct', 'reply_origin_topic', 'copy_draft'],
+          });
+        }
+        // Same Feishu app namespace: exact `bot_id` comparison is authoritative.
+        const sameAppMatch = platRoster.bots.find(b => b.id === match.targetBotId);
+        const sameAppNameMatches = platRoster.bots.filter(b => b.name === match.displayName);
+        if (!sameAppMatch || sameAppMatch.name !== match.displayName) {
+          throw new NativeOwnerSendError('target_bot_not_in_chat', 409, { providerAttempted: false });
+        }
+        if (sameAppNameMatches.length !== 1) {
+          throw new NativeOwnerSendError('mention_bot_ambiguous', 409, { providerAttempted: false });
+        }
+        platformBotId = sameAppMatch.id;
       }
 
       verifiedTargetBot = {
@@ -1114,7 +1085,14 @@ export class NativeOwnerSendService {
         chatMode: resolvedChatMode,
         deliveryScope: parsed.mode === 'reply_origin_topic' ? 'thread' : 'chat_top_level',
         ...(resolved.rootMessageId ? { originRootMessageId: resolved.rootMessageId } : {}),
-        ...(verifiedTargetBot ? { targetBot: verifiedTargetBot } : {}),
+        ...(verifiedTargetBot ? {
+          targetBot: {
+            targetBotId: verifiedTargetBot.targetBotId,
+            displayName: verifiedTargetBot.displayName,
+            ...(verifiedTargetBot.localBotAppId ? { localBotAppId: verifiedTargetBot.localBotAppId } : {}),
+            sameMachineAckSupported: verifiedTargetBot.sameMachineAckSupported,
+          },
+        } : {}),
       },
       ...(parsed.sourceMessageId ? { sourceMessageId: parsed.sourceMessageId } : {}),
       bodyText: safeBodyText,
@@ -1216,6 +1194,21 @@ export class NativeOwnerSendService {
           };
         }
         // Persisted uncertain attempt across daemon restart: never persisted plaintext on disk.
+        // Reject any historical cross-app platform @Bot dispatch record before retry/send.
+        if (persisted.channel === 'platform' && persisted.mode === 'dispatch_group_bot') {
+          const tb = persisted.targetBot;
+          if (!tb?.platformAppId || !tb?.platformBotId) {
+            this.ledger.revokeTicket(tokenHash, this.now());
+            throw new NativeOwnerSendError('target_bot_binding_unavailable', 409, { providerAttempted: false });
+          }
+          if (tb.platformAppId !== persisted.appId || tb.platformBotId !== tb.targetBotId) {
+            this.ledger.revokeTicket(tokenHash, this.now());
+            throw new NativeOwnerSendError('platform_cross_app_bot_dispatch_unsupported', 409, {
+              providerAttempted: false,
+              availablePaths: ['private_bot_direct', 'reply_origin_topic', 'copy_draft'],
+            });
+          }
+        }
         // Verify live switch and token revocation epoch before allowing retry.
         const gate = evaluateNativeOwnerSendGate(liveBot, 'dashboard_session');
         if (!gate.allowed) {
@@ -1418,6 +1411,20 @@ export class NativeOwnerSendService {
         if (record.channel === 'platform' && match.nameAmbiguous) {
           throw new NativeOwnerSendError('mention_bot_ambiguous', 409, { providerAttempted: false });
         }
+        if (record.channel === 'platform') {
+          if (!record.targetBot.platformAppId || !record.targetBot.platformBotId) {
+            throw new NativeOwnerSendError('target_bot_binding_unavailable', 409, { providerAttempted: false });
+          }
+          if (
+            record.targetBot.platformAppId !== record.appId
+            || record.targetBot.platformBotId !== record.targetBot.targetBotId
+          ) {
+            throw new NativeOwnerSendError('platform_cross_app_bot_dispatch_unsupported', 409, {
+              providerAttempted: false,
+              availablePaths: ['private_bot_direct', 'reply_origin_topic', 'copy_draft'],
+            });
+          }
+        }
       }
 
       const liveBot = assertLiveAuthority();
@@ -1581,6 +1588,15 @@ export class NativeOwnerSendService {
         if (dispatchTarget && (!dispatchTarget.platformAppId || !dispatchTarget.platformBotId)) {
           throw new NativeOwnerSendError('target_bot_binding_unavailable', 409, { providerAttempted: false });
         }
+        if (
+          dispatchTarget
+          && (dispatchTarget.platformAppId !== record.appId || dispatchTarget.platformBotId !== dispatchTarget.targetBotId)
+        ) {
+          throw new NativeOwnerSendError('platform_cross_app_bot_dispatch_unsupported', 409, {
+            providerAttempted: false,
+            availablePaths: ['private_bot_direct', 'reply_origin_topic', 'copy_draft'],
+          });
+        }
         const outcome = await sendPlatform({
           bot: liveBot,
           owner: { openId: record.ownerOpenId, unionId: record.ownerUnionId },
@@ -1602,21 +1618,20 @@ export class NativeOwnerSendService {
               expectedPlatformAppId: dispatchTarget.platformAppId,
               expectedPlatformBotId: dispatchTarget.platformBotId,
             }],
-            verifyBotMentions: async ({ platformAppId, roster, resolvedMentions }) => {
-              // Post-platform-roster re-verification against Source Bot's live
-              // roster right before POST: blocks same-name replacements, source
-              // view drift, platform view drift, and cross-roster divergence.
-              if (
-                !platformAppId
-                || platformAppId !== dispatchTarget.platformAppId
-                || resolvedMentions.length !== 1
-                || resolvedMentions[0]!.platformBotId !== dispatchTarget.platformBotId
-              ) {
-                throw Object.assign(new Error('mention_bot_identity_mismatch'), {
-                  code: 'mention_bot_identity_mismatch',
+            verifyBotMentions: async ({ platformAppId, resolvedMentions }) => {
+              // Post-platform-roster re-verification right before POST: require
+              // live grant app === source Bot app (same open_id namespace), exact
+              // bot_id match, and live Source Bot roster confirmation.
+              if (!platformAppId || platformAppId !== record.appId) {
+                throw Object.assign(new Error('platform_cross_app_bot_dispatch_unsupported'), {
+                  code: 'platform_cross_app_bot_dispatch_unsupported',
                 });
               }
-              if (platformAppId === record.appId && resolvedMentions[0]!.platformBotId !== dispatchTarget.targetBotId) {
+              if (
+                platformAppId !== dispatchTarget.platformAppId
+                || resolvedMentions.length !== 1
+                || resolvedMentions[0]!.platformBotId !== dispatchTarget.targetBotId
+              ) {
                 throw Object.assign(new Error('mention_bot_identity_mismatch'), {
                   code: 'mention_bot_identity_mismatch',
                 });
@@ -1632,11 +1647,6 @@ export class NativeOwnerSendService {
               }
               if (liveNameMatches.length !== 1) {
                 throw Object.assign(new Error('mention_bot_ambiguous'), { code: 'mention_bot_ambiguous' });
-              }
-              if (sortedNameMultiset(liveSource.rawItems.map(b => b.botName)) !== sortedNameMultiset(roster.map(b => b.name))) {
-                throw Object.assign(new Error('mention_bot_identity_mismatch'), {
-                  code: 'mention_bot_identity_mismatch',
-                });
               }
             },
           } : {}),
@@ -1748,7 +1758,8 @@ export class NativeOwnerSendService {
           ? error.code
           : (error as { code?: string })?.code ?? 'native_owner_send_failed';
         const terminalAuthority = code === 'native_owner_send_disabled' || code === 'native_owner_send_not_enabled'
-          || code === 'owner_changed' || code === 'authorization_revoked' || code === 'session_not_current';
+          || code === 'owner_changed' || code === 'authorization_revoked' || code === 'session_not_current'
+          || code === 'platform_cross_app_bot_dispatch_unsupported';
         if (this.ledger && claimedClientRequestId) {
           this.ledger.releaseNotDelivered(
             claimedClientRequestId,

@@ -48,6 +48,16 @@ function errorLabel(code: string, tr: ReturnType<typeof useT>): string {
       return tr('nativeOwnerSend.err.inProgress');
     case 'target_bot_not_in_chat':
       return tr('nativeOwnerSend.err.targetBotMissing');
+    case 'platform_cross_app_bot_dispatch_unsupported':
+      return tr('nativeOwnerSend.err.platformCrossAppDispatchUnsupported');
+    case 'target_bot_binding_unavailable':
+    case 'mention_bot_identity_mismatch':
+      return tr('nativeOwnerSend.err.targetBotBindingUnavailable');
+    case 'mention_bot_ambiguous':
+      return tr('nativeOwnerSend.err.targetBotAmbiguous');
+    case 'provenance_unavailable':
+    case 'native_owner_send_ledger_unavailable':
+      return tr('nativeOwnerSend.err.storageUnavailable');
     case 'dispatch_regular_group_only':
       return tr('nativeOwnerSend.err.regularGroupOnly');
     case 'private_chat_unsupported':
@@ -120,6 +130,7 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
   const [result, setResult] = useState<NativeOwnerSendConfirmResult | null>(null);
   const [refreshingAck, setRefreshingAck] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const confirmingRef = useRef(false);
@@ -136,6 +147,7 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
     setUncertainPreview(null);
     setResult(null);
     setErrorText(null);
+    setErrorCode(null);
     setCopied(false);
     setPreviewing(false);
     setConfirming(false);
@@ -195,6 +207,7 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
     if (preview) setPreview(null);
     if (uncertainPreview) setUncertainPreview(null);
     if (errorText) setErrorText(null);
+    if (errorCode) setErrorCode(null);
   };
 
   async function handleCopyDraft(): Promise<void> {
@@ -213,6 +226,7 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
     const epoch = draftEpochRef.current;
     setPreviewing(true);
     setErrorText(null);
+    setErrorCode(null);
     setResult(null);
     setUncertainPreview(null);
     try {
@@ -239,12 +253,15 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
       if (epoch !== draftEpochRef.current) return;
       const body = res.body as { ok?: boolean; error?: string; preview?: NativeOwnerSendPreview } | null;
       if (!res.ok || body?.ok !== true || !body.preview) {
-        setErrorText(errorLabel(body?.error ?? `HTTP_${res.status}`, tr));
+        const code = body?.error ?? `HTTP_${res.status}`;
+        setErrorCode(code);
+        setErrorText(errorLabel(code, tr));
         return;
       }
       setPreview(body.preview);
     } catch (error) {
       if (epoch !== draftEpochRef.current) return;
+      setErrorCode(null);
       setErrorText(error instanceof Error ? error.message : String(error));
     } finally {
       if (epoch === draftEpochRef.current) setPreviewing(false);
@@ -257,6 +274,7 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
     confirmingRef.current = true;
     setConfirming(true);
     setErrorText(null);
+    setErrorCode(null);
     try {
       const res = await sendJson(
         'POST',
@@ -283,11 +301,14 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
           // Clear preview so the dedicated same-request-key retry button surfaces immediately.
           setPreview(null);
           setUncertainPreview(activePreview);
+          setErrorCode(body?.error ?? 'outcome_unknown');
           setErrorText(tr('nativeOwnerSend.err.outcomeUnknown'));
         } else {
           setPreview(null);
           setUncertainPreview(null);
-          setErrorText(errorLabel(body?.error ?? `HTTP_${res.status}`, tr));
+          const code = body?.error ?? `HTTP_${res.status}`;
+          setErrorCode(code);
+          setErrorText(errorLabel(code, tr));
         }
         return;
       }
@@ -504,8 +525,18 @@ export function NativeOwnerSendPanel(props: NativeOwnerSendPanelProps): React.JS
       </div>
 
       {errorText ? (
-        <div className="nos-banner nos-banner-err" role="alert" data-nos-error>
-          {errorText}
+        <div className="nos-banner nos-banner-err" role="alert" data-nos-error data-nos-error-code={errorCode ?? undefined}>
+          <span>{errorText}</span>
+          {errorCode === 'platform_cross_app_bot_dispatch_unsupported' ? (
+            <a
+              href={settingsHref}
+              className="nos-settings-link"
+              data-action="nos-open-settings-from-error"
+              onClick={() => props.onNavigateSettings?.()}
+            >
+              {tr('nativeOwnerSend.openBotSettings')}
+            </a>
+          ) : null}
         </div>
       ) : null}
 

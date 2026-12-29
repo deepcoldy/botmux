@@ -33,6 +33,7 @@ let browser: Browser;
 let origin: string;
 const sentCalls: SentFeishuCall[] = [];
 let failNextSendAsUncertain = false;
+let failNextPreviewAsCrossAppPlatform = false;
 let restartOwnerSendService!: () => void;
 
 function readBots(): BotConfig[] {
@@ -296,6 +297,14 @@ beforeAll(async () => {
             return new Response(JSON.stringify({ ok: true, context }), { status: 200 });
           }
           if (method === 'POST' && dUrl.pathname === '/api/sessions/sess_demo_1/native-owner-send/preview') {
+            if (failNextPreviewAsCrossAppPlatform) {
+              failNextPreviewAsCrossAppPlatform = false;
+              return new Response(JSON.stringify({
+                ok: false,
+                error: 'platform_cross_app_bot_dispatch_unsupported',
+                providerAttempted: false,
+              }), { status: 409 });
+            }
             const preview = await ownerSendService.createPreview('sess_demo_1', parsedBody);
             return new Response(JSON.stringify({ ok: true, preview }), { status: 200 });
           }
@@ -445,6 +454,18 @@ describe('Native Feishu send_as_user Dashboard UI end-to-end (isolated Chromium)
       expect(sentCalls).toHaveLength(3);
       expect(sentCalls[2]?.clientRequestId).toBe(sentCalls[1]?.clientRequestId);
       expect(sentCalls[2]?.providerUuid).toBe(uncertainUuid);
+
+      // 2c. Cross-app platform @Bot dispatch blocked -> renders clear guidance + Bot Settings link, 0 POSTs, draft stays editable/copyable!
+      await panel.locator('input[type="radio"][value="dispatch_group_bot"]').check();
+      await textarea.fill('跨应用平台派单必须阻断并引导私有 Bot 直连。');
+      failNextPreviewAsCrossAppPlatform = true;
+      await panel.locator('[data-action="nos-preview-send"]').click();
+      const crossAppBanner = panel.locator('[data-nos-error-code="platform_cross_app_bot_dispatch_unsupported"]');
+      await crossAppBanner.waitFor({ state: 'visible' });
+      expect(await crossAppBanner.textContent()).toContain('不同飞书应用');
+      expect(await crossAppBanner.locator('[data-action="nos-open-settings-from-error"]').isVisible()).toBe(true);
+      expect(await panel.locator('[data-action="nos-copy-draft"]').isEnabled()).toBe(true);
+      expect(sentCalls).toHaveLength(3);
 
       // 3. Toggle switch OFF -> reload confirms persisted OFF -> Session History preserves editable & copyable draft fallback with zero sends!
       await page.locator('[data-tab="bot-settings"]').click();

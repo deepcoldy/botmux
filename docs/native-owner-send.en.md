@@ -51,5 +51,6 @@ Each Feishu/Lark Bot has an independent tri-state setting `nativeOwnerSendEnable
 ## Known Limitations
 
 - Feishu Bot mentions require top-level messages (not inside threads), so Bot dispatch is limited to regular groups as top-level messages; topic groups and DMs/session groups fall back to supported modes or draft copying.
+- Feishu `/members/bots` returns only app-scoped `open_id` values and display names without a cross-app Bot ID; when the platform channel belongs to a different Feishu app from the Bot, the server conservatively blocks cross-app platform `@Bot` dispatch (never stripping mentions or rerouting). Authorize `im:message.send_as_user` on the private Bot for direct dispatch, or use Reply in origin topic / Copy draft; same-app exact-ID platform dispatch and private-Bot direct dispatch remain fully supported.
 - Without `application:application:self_manage`, Feishu provides no read-only endpoint to inspect app-level scopes; the probe reports **Unconfirmed** until verified in the developer console or via live owner OAuth.
 - Same-machine ACK is only available when the target Bot runs on the same Botmux host; remote Bots only report Feishu acceptance.

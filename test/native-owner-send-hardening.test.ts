@@ -249,10 +249,11 @@ describe('Hardening #2: platform dispatch target Bot binding across source and p
     sourceAppId?: string;
     platformAppId?: string | null;
     channel?: 'platform' | 'private-bot';
+    ledgerDataDir?: string;
     sourceRoster: () => RosterBot[];
     platformRoster?: () => Array<{ bot_id: string; bot_name: string }>;
   }) {
-    const dataDir = makeTempDir('botmux-plat-bind-');
+    const dataDir = options.ledgerDataDir ?? makeTempDir('botmux-plat-bind-');
     const sourceAppId = options.sourceAppId ?? 'cli_source_bot';
     let currentPlatformAppId: string | null = options.platformAppId === undefined
       ? 'cli_platform_app'
@@ -400,175 +401,302 @@ describe('Hardening #2: platform dispatch target Bot binding across source and p
     };
   }
 
-  it('blocks platform dispatch BEFORE POST when a same-name replacement swaps in the platform view after source confirm check', async () => {
-    let platformSwapped = false;
-    const h = makePlatformDispatchHarness({
+  it('blocks ALL cross-app platform @Bot dispatches (pre-preview A vs B, string-equal open_id across apps, and historical persisted cross-app ledger tickets) with 0 POSTs', async () => {
+    // 1. Pre-preview persistent split-brain: Source ALWAYS returns A, Platform ALWAYS returns B,
+    //    unique display name and identical multiset across two different Feishu apps.
+    const hSplit = makePlatformDispatchHarness({
+      sourceAppId: 'cli_source_bot',
+      platformAppId: 'cli_platform_app',
       sourceRoster: () => [
         { botId: 'ou_src_self', botName: 'Sender Bot' },
-        { botId: 'ou_src_original', botName: 'Shared Name' },
+        { botId: 'ou_src_A', botName: 'Shared Name' },
       ],
       platformRoster: () => [
         { bot_id: 'ou_plat_self', bot_name: 'Sender Bot' },
-        { bot_id: platformSwapped ? 'ou_plat_replacement' : 'ou_plat_original', bot_name: 'Shared Name' },
+        { bot_id: 'ou_plat_B', bot_name: 'Shared Name' },
       ],
     });
-
-    const preview = await h.service.createPreview('sess_bind_1', {
+    await expect(hSplit.service.createPreview('sess_bind_1', {
       mode: 'dispatch_group_bot',
-      text: 'Please handle this task',
-      targetBotId: 'ou_src_original',
+      text: 'Must never misroute to B',
+      targetBotId: 'ou_src_A',
       targetBotName: 'Shared Name',
-    });
-    expect(preview.channel).toBe('platform');
-
-    // Original bot leaves and same-name replacement joins in platform view while source still sees original.
-    platformSwapped = true;
-    await expect(h.service.confirmSend('sess_bind_1', {
-      confirmationToken: preview.confirmationToken,
-      clientRequestId: preview.clientRequestId,
-      payloadDigest: preview.payloadDigest,
     })).rejects.toMatchObject({
+      code: 'platform_cross_app_bot_dispatch_unsupported',
       status: 409,
       details: { providerAttempted: false },
     });
-    expect(h.postCalls).toHaveLength(0);
+    expect(hSplit.postCalls).toHaveLength(0);
+
+    // 2. Even if two different apps happen to return the exact same open_id string,
+    //    cross-app open_id string equality NEVER proves same Bot identity.
+    const hEqualStr = makePlatformDispatchHarness({
+      sourceAppId: 'cli_source_bot',
+      platformAppId: 'cli_platform_app',
+      sourceRoster: () => [
+        { botId: 'ou_src_self', botName: 'Sender Bot' },
+        { botId: 'ou_equal_str_target', botName: 'Reviewer Bot' },
+      ],
+      platformRoster: () => [
+        { bot_id: 'ou_src_self', bot_name: 'Sender Bot' },
+        { bot_id: 'ou_equal_str_target', bot_name: 'Reviewer Bot' },
+      ],
+    });
+    await expect(hEqualStr.service.createPreview('sess_bind_1', {
+      mode: 'dispatch_group_bot',
+      text: 'Cross-app string-equal open_id must still be blocked',
+      targetBotId: 'ou_equal_str_target',
+      targetBotName: 'Reviewer Bot',
+    })).rejects.toMatchObject({
+      code: 'platform_cross_app_bot_dispatch_unsupported',
+      status: 409,
+      details: { providerAttempted: false },
+    });
+    expect(hEqualStr.postCalls).toHaveLength(0);
+
+    // 3. Historical persisted cross-app uncertain ledger ticket (created prior to this guard)
+    //    must be rejected BEFORE POST on post-restart confirmSend and retired immediately.
+    const legacyDir = makeTempDir('botmux-legacy-xapp-');
+    const hLegacy = makePlatformDispatchHarness({
+      sourceAppId: 'cli_source_bot',
+      platformAppId: 'cli_platform_app',
+      ledgerDataDir: legacyDir,
+      sourceRoster: () => [
+        { botId: 'ou_src_self', botName: 'Sender Bot' },
+        { botId: 'ou_src_A', botName: 'Shared Name' },
+      ],
+      platformRoster: () => [
+        { bot_id: 'ou_plat_self', bot_name: 'Sender Bot' },
+        { bot_id: 'ou_plat_B', bot_name: 'Shared Name' },
+      ],
+    });
+    const { createHash } = await import('node:crypto');
+    const legacyToken = 'd'.repeat(64);
+    const legacyBody = 'Legacy uncertain cross-app dispatch retry';
+    const legacyDigest = createHash('sha256').update(JSON.stringify([
+      'native-owner-send-v1',
+      'cli_source_bot',
+      'sess_bind_1',
+      'ou_owner_src',
+      'on_owner_shared',
+      1,
+      'platform',
+      'dispatch_group_bot',
+      'oc_regular_group',
+      'om_origin_root_1',
+      'ou_src_A',
+      'Shared Name',
+      'cli_platform_app',
+      'ou_plat_B',
+      legacyBody,
+    ])).digest('hex');
+    const legacyTokenHash = createHash('sha256').update(legacyToken).digest('hex');
+    const now = Date.now();
+    writeFileSync(join(legacyDir, 'native-owner-send-ledger.json'), JSON.stringify({
+      schemaVersion: 1,
+      records: {
+        nos_legacy_xapp_1: {
+          clientRequestId: 'nos_legacy_xapp_1',
+          providerUuid: `bm1_${'2'.repeat(46)}`,
+          operationKey: 'e'.repeat(64),
+          appId: 'cli_source_bot',
+          sessionId: 'sess_bind_1',
+          ownerOpenId: 'ou_owner_src',
+          ownerUnionId: 'on_owner_shared',
+          authEpoch: 1,
+          channel: 'platform',
+          mode: 'dispatch_group_bot',
+          chatId: 'oc_regular_group',
+          chatMode: 'group',
+          originRootMessageId: 'om_origin_root_1',
+          targetBot: {
+            targetBotId: 'ou_src_A',
+            displayName: 'Shared Name',
+            sameMachineAckSupported: false,
+            platformAppId: 'cli_platform_app',
+            platformBotId: 'ou_plat_B',
+          },
+          tickets: {
+            [legacyTokenHash]: {
+              payloadDigest: legacyDigest,
+              authEpoch: 1,
+              expiresAt: now + 60_000,
+            },
+          },
+          state: 'uncertain',
+          createdAt: now,
+          retentionExpiresAt: now + 600_000,
+          updatedAt: now,
+        },
+      },
+    }), 'utf8');
+    await expect(hLegacy.service.confirmSend('sess_bind_1', {
+      confirmationToken: legacyToken,
+      clientRequestId: 'nos_legacy_xapp_1',
+      payloadDigest: legacyDigest,
+      bodyText: legacyBody,
+    })).rejects.toMatchObject({
+      code: 'platform_cross_app_bot_dispatch_unsupported',
+      status: 409,
+      details: { providerAttempted: false },
+    });
+    expect(hLegacy.postCalls).toHaveLength(0);
   });
 
-  it('blocks platform dispatch when source roster swaps to a same-name replacement AFTER platform lookup, or when platform app view changes', async () => {
-    // 1. Source swaps after platform lookup (caught by post-platform-roster source recheck before POST).
+  it('blocks same-app platform swaps (pre-preview divergence, post-preview swap, post-lookup source swap, and app view drift) with 0 POSTs', async () => {
+    // 1. Same-app pre-preview divergence (Source sees A, Platform sees B from first preview).
+    const hPreDiv = makePlatformDispatchHarness({
+      sourceAppId: 'cli_shared_app',
+      platformAppId: 'cli_shared_app',
+      sourceRoster: () => [
+        { botId: 'ou_src_self', botName: 'Sender Bot' },
+        { botId: 'ou_same_A', botName: 'Shared Name' },
+      ],
+      platformRoster: () => [
+        { bot_id: 'ou_src_self', bot_name: 'Sender Bot' },
+        { bot_id: 'ou_same_B', bot_name: 'Shared Name' },
+      ],
+    });
+    await expect(hPreDiv.service.createPreview('sess_bind_1', {
+      mode: 'dispatch_group_bot',
+      text: 'Same-app pre-preview divergence',
+      targetBotId: 'ou_same_A',
+      targetBotName: 'Shared Name',
+    })).rejects.toMatchObject({ code: 'target_bot_not_in_chat', status: 409, details: { providerAttempted: false } });
+    expect(hPreDiv.postCalls).toHaveLength(0);
+
+    // 2. Same-app post-preview platform swap (preview sees original, confirm platform sees replacement).
+    let platformSwapped = false;
+    const hPlatSwap = makePlatformDispatchHarness({
+      sourceAppId: 'cli_shared_app',
+      platformAppId: 'cli_shared_app',
+      sourceRoster: () => [
+        { botId: 'ou_src_self', botName: 'Sender Bot' },
+        { botId: 'ou_same_original', botName: 'Shared Name' },
+      ],
+      platformRoster: () => [
+        { bot_id: 'ou_src_self', bot_name: 'Sender Bot' },
+        { bot_id: platformSwapped ? 'ou_same_replacement' : 'ou_same_original', bot_name: 'Shared Name' },
+      ],
+    });
+    const pSwap = await hPlatSwap.service.createPreview('sess_bind_1', {
+      mode: 'dispatch_group_bot',
+      text: 'Same-app post-preview swap test',
+      targetBotId: 'ou_same_original',
+      targetBotName: 'Shared Name',
+    });
+    platformSwapped = true;
+    await expect(hPlatSwap.service.confirmSend('sess_bind_1', {
+      confirmationToken: pSwap.confirmationToken,
+      clientRequestId: pSwap.clientRequestId,
+      payloadDigest: pSwap.payloadDigest,
+    })).rejects.toMatchObject({ code: 'mention_bot_identity_mismatch', status: 409, details: { providerAttempted: false } });
+    expect(hPlatSwap.postCalls).toHaveLength(0);
+
+    // 3. Same-app post-platform-lookup source swap (caught by verifyBotMentions before POST).
     let sourceCalls = 0;
     const hSrcSwap = makePlatformDispatchHarness({
+      sourceAppId: 'cli_shared_app',
+      platformAppId: 'cli_shared_app',
       sourceRoster: () => {
         sourceCalls += 1;
-        // Preview fetches source (calls 1..2), confirm pre-check (call 3) still sees original,
-        // post-platform-roster verification (call 4+) sees replacement!
+        // Call 1: preview; Call 2: confirm pre-check; Call 3: verifyBotMentions sees swap!
         return [
           { botId: 'ou_src_self', botName: 'Sender Bot' },
-          { botId: sourceCalls >= 4 ? 'ou_src_replacement' : 'ou_src_original', botName: 'Shared Name' },
+          { botId: sourceCalls >= 3 ? 'ou_same_replacement' : 'ou_same_original', botName: 'Shared Name' },
         ];
       },
       platformRoster: () => [
-        { bot_id: 'ou_plat_self', bot_name: 'Sender Bot' },
-        { bot_id: 'ou_plat_original', bot_name: 'Shared Name' },
+        { bot_id: 'ou_src_self', bot_name: 'Sender Bot' },
+        { bot_id: 'ou_same_original', bot_name: 'Shared Name' },
       ],
     });
-    const p1 = await hSrcSwap.service.createPreview('sess_bind_1', {
+    const pSrc = await hSrcSwap.service.createPreview('sess_bind_1', {
       mode: 'dispatch_group_bot',
       text: 'Post-platform source swap test',
-      targetBotId: 'ou_src_original',
+      targetBotId: 'ou_same_original',
       targetBotName: 'Shared Name',
     });
     await expect(hSrcSwap.service.confirmSend('sess_bind_1', {
-      confirmationToken: p1.confirmationToken,
-      clientRequestId: p1.clientRequestId,
-      payloadDigest: p1.payloadDigest,
-    })).rejects.toMatchObject({
-      status: 409,
-      details: { providerAttempted: false },
-    });
+      confirmationToken: pSrc.confirmationToken,
+      clientRequestId: pSrc.clientRequestId,
+      payloadDigest: pSrc.payloadDigest,
+    })).rejects.toMatchObject({ status: 409, details: { providerAttempted: false } });
     expect(hSrcSwap.postCalls).toHaveLength(0);
 
-    // 2. Platform app identity view changes between preview (cli_platform_a) and confirm (cli_platform_b).
+    // 4. Platform app drifts at confirm from cli_shared_app to cli_other_platform -> blocked with 0 POSTs.
     const hAppDrift = makePlatformDispatchHarness({
-      platformAppId: 'cli_platform_a',
+      sourceAppId: 'cli_shared_app',
+      platformAppId: 'cli_shared_app',
       sourceRoster: () => [
         { botId: 'ou_src_self', botName: 'Sender Bot' },
-        { botId: 'ou_src_original', botName: 'Shared Name' },
+        { botId: 'ou_same_original', botName: 'Shared Name' },
       ],
       platformRoster: () => [
-        { bot_id: 'ou_plat_self', bot_name: 'Sender Bot' },
-        { bot_id: 'ou_plat_original', bot_name: 'Shared Name' },
+        { bot_id: 'ou_src_self', bot_name: 'Sender Bot' },
+        { bot_id: 'ou_same_original', bot_name: 'Shared Name' },
       ],
     });
-    const p2 = await hAppDrift.service.createPreview('sess_bind_1', {
+    const pDrift = await hAppDrift.service.createPreview('sess_bind_1', {
       mode: 'dispatch_group_bot',
-      text: 'Platform app view change test',
-      targetBotId: 'ou_src_original',
+      text: 'Platform app view drift test',
+      targetBotId: 'ou_same_original',
       targetBotName: 'Shared Name',
     });
-    hAppDrift.setPlatformAppId('cli_platform_b');
+    hAppDrift.setPlatformAppId('cli_other_platform');
     await expect(hAppDrift.service.confirmSend('sess_bind_1', {
-      confirmationToken: p2.confirmationToken,
-      clientRequestId: p2.clientRequestId,
-      payloadDigest: p2.payloadDigest,
-    })).rejects.toMatchObject({
-      status: 409,
-      details: { providerAttempted: false },
-    });
+      confirmationToken: pDrift.confirmationToken,
+      clientRequestId: pDrift.clientRequestId,
+      payloadDigest: pDrift.payloadDigest,
+    })).rejects.toMatchObject({ status: 409, details: { providerAttempted: false } });
     expect(hAppDrift.postCalls).toHaveLength(0);
   });
 
-  it('blocks ambiguous or unbindable platform rosters, and succeeds for verifiable cross-app, same-app, and private-bot direct dispatch', async () => {
-    // 1. Ambiguous display name in platform view -> blocked at preview with 0 POSTs.
+  it('blocks ambiguity or missing platform app identity, and preserves same-app exact-ID dispatch, private-bot direct dispatch, and cross-app platform reply_origin_topic', async () => {
+    // 1. Ambiguous display name in same-app platform view -> blocked at preview with 0 POSTs.
     const hAmbig = makePlatformDispatchHarness({
+      sourceAppId: 'cli_shared_app',
+      platformAppId: 'cli_shared_app',
       sourceRoster: () => [
         { botId: 'ou_src_self', botName: 'Sender Bot' },
-        { botId: 'ou_src_target', botName: 'Shared Name' },
+        { botId: 'ou_same_target', botName: 'Shared Name' },
       ],
       platformRoster: () => [
-        { bot_id: 'ou_plat_self', bot_name: 'Sender Bot' },
-        { bot_id: 'ou_plat_1', bot_name: 'Shared Name' },
-        { bot_id: 'ou_plat_2', bot_name: 'Shared Name' },
+        { bot_id: 'ou_src_self', bot_name: 'Sender Bot' },
+        { bot_id: 'ou_same_target', bot_name: 'Shared Name' },
+        { bot_id: 'ou_same_dup', bot_name: 'Shared Name' },
       ],
     });
     await expect(hAmbig.service.createPreview('sess_bind_1', {
       mode: 'dispatch_group_bot',
       text: 'Ambiguous test',
-      targetBotId: 'ou_src_target',
+      targetBotId: 'ou_same_target',
       targetBotName: 'Shared Name',
-    })).rejects.toMatchObject({ status: 409, details: { providerAttempted: false } });
+    })).rejects.toMatchObject({ code: 'mention_bot_ambiguous', status: 409, details: { providerAttempted: false } });
     expect(hAmbig.postCalls).toHaveLength(0);
 
     // 2. Missing LARKSUITE_CLI_APP_ID -> cannot prove platform identity view -> blocked with 0 POSTs.
     const hNoApp = makePlatformDispatchHarness({
+      sourceAppId: 'cli_shared_app',
       platformAppId: null,
       sourceRoster: () => [
         { botId: 'ou_src_self', botName: 'Sender Bot' },
-        { botId: 'ou_src_target', botName: 'Reviewer Bot' },
+        { botId: 'ou_same_target', botName: 'Reviewer Bot' },
       ],
       platformRoster: () => [
-        { bot_id: 'ou_plat_self', bot_name: 'Sender Bot' },
-        { bot_id: 'ou_plat_target', bot_name: 'Reviewer Bot' },
+        { bot_id: 'ou_src_self', bot_name: 'Sender Bot' },
+        { bot_id: 'ou_same_target', bot_name: 'Reviewer Bot' },
       ],
     });
     await expect(hNoApp.service.createPreview('sess_bind_1', {
       mode: 'dispatch_group_bot',
       text: 'Missing app id test',
-      targetBotId: 'ou_src_target',
+      targetBotId: 'ou_same_target',
       targetBotName: 'Reviewer Bot',
-    })).rejects.toMatchObject({ status: 409, details: { providerAttempted: false } });
+    })).rejects.toMatchObject({ code: 'target_bot_binding_unavailable', status: 409, details: { providerAttempted: false } });
     expect(hNoApp.postCalls).toHaveLength(0);
 
-    // 3. Verifiable cross-app target (different open_ids: ou_src_target vs ou_plat_target) -> succeeds with platform open_id!
-    const hCrossOk = makePlatformDispatchHarness({
-      sourceAppId: 'cli_source_bot',
-      platformAppId: 'cli_platform_app',
-      sourceRoster: () => [
-        { botId: 'ou_src_self', botName: 'Sender Bot' },
-        { botId: 'ou_src_target', botName: 'Reviewer Bot' },
-      ],
-      platformRoster: () => [
-        { bot_id: 'ou_plat_self', bot_name: 'Sender Bot' },
-        { bot_id: 'ou_plat_target', bot_name: 'Reviewer Bot' },
-      ],
-    });
-    const pCross = await hCrossOk.service.createPreview('sess_bind_1', {
-      mode: 'dispatch_group_bot',
-      text: 'Legitimate cross-app dispatch',
-      targetBotId: 'ou_src_target',
-      targetBotName: 'Reviewer Bot',
-    });
-    const resCross = await hCrossOk.service.confirmSend('sess_bind_1', {
-      confirmationToken: pCross.confirmationToken,
-      clientRequestId: pCross.clientRequestId,
-      payloadDigest: pCross.payloadDigest,
-    });
-    expect(resCross.sent).toBe(true);
-    expect(hCrossOk.postCalls).toHaveLength(1);
-    expect(JSON.stringify(hCrossOk.postCalls[0]!.body)).toContain('ou_plat_target');
-    expect(JSON.stringify(hCrossOk.postCalls[0]!.body)).not.toContain('ou_src_target');
-
-    // 3b. Verifiable same-app target (platformAppId === sourceAppId) -> binds exact open_id directly!
+    // 3. Positive: same-app platform exact-ID dispatch succeeds with exact open_id.
     const hSameApp = makePlatformDispatchHarness({
       sourceAppId: 'cli_shared_app',
       platformAppId: 'cli_shared_app',
@@ -596,7 +724,7 @@ describe('Hardening #2: platform dispatch target Bot binding across source and p
     expect(hSameApp.postCalls).toHaveLength(1);
     expect(JSON.stringify(hSameApp.postCalls[0]!.body)).toContain('ou_same_target');
 
-    // 4. Verifiable private-bot direct dispatch remains intact with exact source open_id.
+    // 4. Positive: private-bot direct dispatch remains intact with exact source open_id.
     const hDirect = makePlatformDispatchHarness({
       channel: 'private-bot',
       sourceRoster: () => [
@@ -618,6 +746,28 @@ describe('Hardening #2: platform dispatch target Bot binding across source and p
     expect(resDirect.sent).toBe(true);
     expect(hDirect.postCalls).toHaveLength(1);
     expect(JSON.stringify(hDirect.postCalls[0]!.body)).toContain('ou_src_target');
+
+    // 5. Positive: cross-app platform reply_origin_topic remains fully supported (no @Bot mention).
+    const hTopic = makePlatformDispatchHarness({
+      sourceAppId: 'cli_source_bot',
+      platformAppId: 'cli_platform_app',
+      sourceRoster: () => [
+        { botId: 'ou_src_self', botName: 'Sender Bot' },
+      ],
+    });
+    const pTopic = await hTopic.service.createPreview('sess_bind_1', {
+      mode: 'reply_origin_topic',
+      text: 'Cross-app platform topic reply stays allowed',
+    });
+    expect(pTopic.channel).toBe('platform');
+    const resTopic = await hTopic.service.confirmSend('sess_bind_1', {
+      confirmationToken: pTopic.confirmationToken,
+      clientRequestId: pTopic.clientRequestId,
+      payloadDigest: pTopic.payloadDigest,
+    });
+    expect(resTopic.sent).toBe(true);
+    expect(hTopic.postCalls).toHaveLength(1);
+    expect(hTopic.postCalls[0]!.url).toContain('/messages/om_origin_root_1/reply');
   });
 });
 

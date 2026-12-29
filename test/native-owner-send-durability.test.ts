@@ -219,7 +219,8 @@ function createHarness(options: {
             tool: 'lark-cli' as const,
             unionId: 'on_owner_a',
             variables: {
-              LARKSUITE_CLI_APP_ID: 'cli_platform_app',
+              // Same-app platform grant shares the source Bot open_id namespace for verifiable @Bot dispatch.
+              LARKSUITE_CLI_APP_ID: 'cli_sender_bot',
               LARKSUITE_CLI_USER_ACCESS_TOKEN: 'u-platform-tok',
             },
             expiresAt: Date.now() + 600_000,
@@ -232,9 +233,9 @@ function createHarness(options: {
             code: 0,
             data: {
               items: [
-                { bot_id: 'ou_platform_self', bot_name: 'Sender Bot' },
-                { bot_id: 'ou_platform_reviewer', bot_name: 'Reviewer Bot' },
-                { bot_id: 'ou_platform_deploy', bot_name: 'Deploy Bot' },
+                { bot_id: 'ou_self_bot', bot_name: 'Sender Bot' },
+                { bot_id: 'ou_worker_bot_1', bot_name: 'Reviewer Bot' },
+                { bot_id: 'ou_worker_bot_2', bot_name: 'Deploy Bot' },
               ],
               has_more: false,
             },
