@@ -6031,7 +6031,7 @@ function historyMessageSender(message: any): {
   const senderIdType = sender.open_bot_id ? 'open_id' : rawIdType;
   const inferredType = sender.sender_type
     ?? message?.sender_type
-    ?? (rawIdType === 'app_id' ? 'app' : undefined);
+    ?? ((rawIdType === 'app_id' || senderAppId) ? 'app' : undefined);
   return {
     senderOpenId: typeof senderId === 'string' ? senderId : undefined,
     senderAppId: typeof senderAppId === 'string' ? senderAppId : undefined,
@@ -6074,7 +6074,10 @@ function larkReceiveEventFromHistoryMessage(
   // handleNewTopic owner/quote target, --mention-back) reads sender_id.open_id
   // ONLY. Putting an ou_ into { app_id } both mislabels the field and drops the
   // identity (senderId becomes ''). Choose the key by domain, not by type.
-  const isBotSenderType = senderIdType === 'app_id' || senderTypeRaw === 'app' || senderTypeRaw === 'bot';
+  const isBotSenderType = senderIdType === 'app_id'
+    || Boolean(senderAppId)
+    || senderTypeRaw === 'app'
+    || senderTypeRaw === 'bot';
   const isOpenIdDomain = senderIdType === 'open_id'
     || (typeof senderOpenId === 'string' && senderOpenId.startsWith('ou_'));
   const effectiveSenderUnionId = options.preserveBotSenderIdentity === true && isBotSenderType

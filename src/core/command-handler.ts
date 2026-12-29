@@ -114,6 +114,7 @@ import { createReplyCard } from '../im/lark/md-card.js';
 import { chatAppLink, threadAppLink, normalizeBrand } from '../im/lark/lark-hosts.js';
 import { claimPairing } from '../services/pairing-store.js';
 import { logger } from '../utils/logger.js';
+import { isNonHumanResourceSender } from '../utils/lark-sender.js';
 import { isStoreFileUnavailableError } from '../utils/json-file.js';
 import { buildRestartStatusCard, restartStatusCardNotifier } from './restart-status-card.js';
 import { normalizeBotsInfoRouteEntries } from '../services/bots-info-shape.js';
@@ -12084,6 +12085,14 @@ export async function startForkSubtopicSession(
   const chatId = parentDs.chatId;
   const brand = normalizeBrand(botCfg.brand);
   const senderIsBot = message.senderType === 'app' || message.senderType === 'bot';
+  const downloadSenderIsBot = isNonHumanResourceSender({
+    senderType: message.senderType,
+    senderOpenId: message.senderId,
+    senderAppId: message.senderAppId,
+    selfBotOpenId: bot.botOpenId,
+    senderIsBot: !!message.senderId
+      && isKnownPeerBot(config.session.dataDir, appId, message.senderId),
+  });
   const triggerSender: ResolvedSender = {
     openId: message.senderId,
     type: senderIsBot ? 'bot' : 'user',
@@ -12176,7 +12185,15 @@ export async function startForkSubtopicSession(
       : chatAppLink(chatId, brand);
 
     const presentation = await prepareForkTopic(taskText, message, {
-      download: resources => downloadResources(appId, message.messageId, resources, message.senderId),
+      download: resources => downloadResources(
+        appId,
+        message.messageId,
+        resources,
+        message.senderId,
+        undefined,
+        'host',
+        { senderType: message.senderType, senderIsBot: downloadSenderIsBot },
+      ),
       upload: path => uploadImage(appId, path),
       imageUnavailable: t('cmd.fork.image_unavailable', undefined, loc),
       fallbackTitle: t('cmd.fork.task_title', undefined, loc),

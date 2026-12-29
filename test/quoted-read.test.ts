@@ -18,6 +18,55 @@ describe('quoted read execution', () => {
     expect(result.messages[0]).toMatchObject({ messageId: 'om_img', attachments: [{ path: '/attachments/img.jpg' }], needLogin: true, rawContent: '{"image_key":"image_key"}' });
     expect(d.downloadResources).toHaveBeenCalledTimes(1);
   });
+  it('passes parsed sender identity to resource download dependencies', async () => {
+    const d = deps();
+    d.getMessageDetail.mockResolvedValueOnce({
+      items: [{
+        message_id: 'om_bot_img',
+        msg_type: 'image',
+        create_time: '1700000000000',
+        chat_id: 'oc_current',
+        sender: {
+          id: 'ou_bot',
+          id_type: 'open_id',
+          sender_type: 'app',
+          app_id: 'cli_bot',
+        },
+        body: { content: '{"image_key":"image_key"}' },
+      }],
+    });
+
+    await readQuotedMessages('app', { messageIds: ['om_bot_img'], batch: false, raw: false, download: true }, d);
+
+    expect(d.downloadResources).toHaveBeenCalledWith(
+      'app',
+      'om_bot_img',
+      [{ type: 'image', key: 'image_key', name: 'image_key.jpg' }],
+      { senderType: 'app', senderId: 'ou_bot', senderAppId: 'cli_bot' },
+    );
+  });
+  it('treats an app-domain sender id as bot identity despite contradictory user type', async () => {
+    const d = deps();
+    d.getMessageDetail.mockResolvedValueOnce({
+      items: [{
+        message_id: 'om_app_sender',
+        msg_type: 'image',
+        create_time: '1700000000000',
+        chat_id: 'oc_current',
+        sender: { id: 'cli_app', id_type: 'app_id', sender_type: 'user' },
+        body: { content: '{"image_key":"image_key"}' },
+      }],
+    });
+
+    await readQuotedMessages('app', { messageIds: ['om_app_sender'], batch: false, raw: false, download: true }, d);
+
+    expect(d.downloadResources).toHaveBeenCalledWith(
+      'app',
+      'om_app_sender',
+      [{ type: 'image', key: 'image_key', name: 'image_key.jpg' }],
+      expect.objectContaining({ senderType: 'user', senderAppId: 'cli_app' }),
+    );
+  });
   it('reads resources without downloading any bytes when requested', async () => {
     const d = deps();
     const result = await readQuotedMessages('app', { messageIds: ['om_img'], batch: false, raw: false, download: false }, d);
