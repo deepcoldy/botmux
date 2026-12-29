@@ -25,9 +25,11 @@ import {
   stripCommandLaneMentions,
   stripLeadingMentions,
 } from '../src/im/lark/message-parser.js';
+import { classifySlash } from '../src/core/command-router.js';
 import { renderQuoteTranscript } from '../src/services/quote-transcript.js';
 import { groupChatMessagesIntoTopics } from '../src/services/quote-topic-picker.js';
 import {
+  buildStructuredHistoryMessage,
   handleSessionHistoryGet,
   parsePostParts,
   parseInlineTextParts,
@@ -662,5 +664,212 @@ describe('Feishu history read-back preserves mentions of the reading bot', () =>
     expect(stored.__botmux_card_text__).toBe('请 确认');
     expect(stored.__botmux_card_mention_names__).toEqual([]);
     expect(String(stored.__botmux_card_text__)).not.toContain('@Scout');
+  });
+
+  it('aligns Dashboard content and parts across custom keys, prefix overlaps, @_all literal vs mention, nameless entries, code, and URLs', async () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+
+    const renderPartsText = (parts: any[]): string => parts.map(p => {
+      if (p.type === 'text') return p.text;
+      if (p.type === 'link') return p.text || p.href;
+      if (p.type === 'mention') return `@${p.name}`;
+      if (p.type === 'paragraph') return renderPartsText(p.children ?? []);
+      if (p.type === 'br') return '\n';
+      return `[${p.type}]`;
+    }).join('');
+
+    // 1) Plain literal @_all without an @_all mention must stay plain text in BOTH content and parts.
+    const literalAllMsg = restMessage('om_dash_literal_all', 'text', { text: '请 @_all 确认' });
+    const literalAll = buildStructuredHistoryMessage(literalAllMsg, { larkAppId: APP_ID });
+    expect(literalAll.content).toBe('请 @_all 确认');
+    expect(renderPartsText(literalAll.parts!)).toBe('请 @_all 确认');
+    expect(literalAll.parts).toEqual([{ type: 'text', text: '请 @_all 确认' }]);
+
+    // 2) Real @_all broadcast mention (even without name) resolves consistently with isAll:true.
+    const realAllMsg = restMessage('om_dash_real_all', 'text', { text: '请 @_all 确认' }, {
+      mentions: [{ key: '@_all', id: 'all', id_type: 'open_id' }],
+    });
+    const realAll = buildStructuredHistoryMessage(realAllMsg, { larkAppId: APP_ID });
+    expect(realAll.content).toBe('请 @所有人 确认');
+    expect(realAll.parts).toEqual([
+      { type: 'text', text: '请 ' },
+      { type: 'mention', key: '@_all', name: '所有人', id: 'all', isAll: true },
+      { type: 'text', text: ' 确认' },
+    ]);
+
+    // 3) Custom key with parentheses/Unicode filled locally + regex metacharacters + prefix overlap.
+    const customMsg = restMessage(
+      'om_dash_custom_combo',
+      'text',
+      { text: '请 @Botmux开发者(Claude)、@ext.+[v1]*? 看 @extXX[v1] 与 @Bot(Claude) @Bot 以及 @_user_、@_user_10！@_user_1000' },
+      {
+        mentions: [
+          { key: '@Botmux开发者(Claude)', id: BOT_OPEN_ID, id_type: 'open_id', name: '' },
+          { key: '@ext.+[v1]*?', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+          { key: '@Bot', id: 'ou_short', id_type: 'open_id', name: 'ShortBot' },
+          { key: '@Bot(Claude)', id: 'ou_long', id_type: 'open_id', name: 'LongBot' },
+          { key: '@_user_', id: 'ou_ext', id_type: 'open_id', name: '扩展' },
+          { key: '@_user_10', id: 'ou_aming', id_type: 'open_id', name: '阿明' },
+        ],
+      },
+    );
+    const customStructured = buildStructuredHistoryMessage(customMsg, { larkAppId: APP_ID });
+    expect(customStructured.content).toBe('请 @Scout、@Alice 看 @extXX[v1] 与 @LongBot @ShortBot 以及 @扩展、@阿明！');
+    expect(renderPartsText(customStructured.parts!)).toBe(customStructured.content);
+
+    // 4) Non-@ keys and nameless custom keys must never corrupt plain text or emit empty "@" mentions.
+    expect(parseInlineTextParts('check status now', [{ key: 'status', name: 'Ignored' } as any]))
+      .toEqual([{ type: 'text', text: 'check status now' }]);
+    expect(parseInlineTextParts('请 @Ghost(Bot) 确认', [{ key: '@Ghost(Bot)', name: '' } as any]))
+      .toEqual([{ type: 'text', text: '请 @Ghost(Bot) 确认' }]);
+
+    // 5) Leading, middle, trailing, and standalone nameless @_user_1 align exactly with content.
+    for (const [rawText, expected] of [
+      ['@_user_1 审核', '审核'],
+      ['请 @_user_1 审核', '请 审核'],
+      ['审核 @_user_1', '审核'],
+      ['@_user_1', ''],
+    ] as const) {
+      const s = buildStructuredHistoryMessage(
+        restMessage(`om_dash_edge_${rawText.length}`, 'text', { text: rawText }, {
+          mentions: [{ key: '@_user_1', id: 'ou_unknown_guest', id_type: 'open_id' }],
+        }),
+        { larkAppId: APP_ID },
+      );
+      expect(s.content).toBe(expected);
+      expect(renderPartsText(s.parts!)).toBe(expected);
+    }
+
+    // 6) Code spans, post style:['code'], and URLs stay literal for custom keys, @_all, and @_user_1.
+    const protectedMsg = restMessage(
+      'om_dash_custom_protected',
+      'text',
+      {
+        text: '请 `@Botmux开发者(Claude)`、https://example.com/@Botmux开发者(Claude)?k=@_all&u=@_user_1 与 @Botmux开发者(Claude) @_all @_user_1 确认',
+      },
+      {
+        mentions: [
+          { key: '@Botmux开发者(Claude)', id: BOT_OPEN_ID, id_type: 'open_id', name: '' },
+          { key: '@_all', id: 'all', id_type: 'open_id' },
+          { key: '@_user_1', id: 'ou_unknown_guest', id_type: 'open_id' },
+        ],
+      },
+    );
+    const protectedStructured = buildStructuredHistoryMessage(protectedMsg, { larkAppId: APP_ID });
+    expect(protectedStructured.content).toBe(
+      '请 `@Botmux开发者(Claude)`、https://example.com/@Botmux开发者(Claude)?k=@_all&u=@_user_1 与 @Scout @所有人 确认',
+    );
+    expect(renderPartsText(protectedStructured.parts!)).toBe(protectedStructured.content);
+
+    const postCodeCustom = restMessage(
+      'om_dash_post_custom_code',
+      'post',
+      {
+        zh_cn: {
+          content: [[
+            { tag: 'text', text: '@Botmux开发者(Claude)', style: ['code'] },
+            { tag: 'text', text: ' 请 @Botmux开发者(Claude) 确认' },
+          ]],
+        },
+      },
+      { mentions: [{ key: '@Botmux开发者(Claude)', id: BOT_OPEN_ID, id_type: 'open_id', name: '' }] },
+    );
+    const postStructured = buildStructuredHistoryMessage(postCodeCustom, { larkAppId: APP_ID });
+    expect(postStructured.content).toBe('@Botmux开发者(Claude) 请 @Scout 确认');
+    expect(renderPartsText(postStructured.parts!)).toBe(postStructured.content);
+  });
+
+  it('blocks new local backfill (including mentionNames on <at>) when enableLocalFill:false while preserving explicit names, legacy <at>, live post routing, and resolveMentions:false', async () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+
+    const explicitNamed = restMessage('om_explicit_named_keep', 'text', { text: '@_user_1 /status' }, {
+      mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id', name: 'ExplicitScout' }],
+    });
+    expect(parseApiMessage(explicitNamed, undefined, {
+      resolveMentions: true,
+      larkAppId: APP_ID,
+      enableLocalFill: false,
+    }).content).toBe('@ExplicitScout /status');
+
+    // Explicit mentionNames backfill on <at id=...> is blocked when enableLocalFill:false,
+    // while legacy single-bot <at id=ou_scout_self> lookup remains unchanged.
+    const mapOnlyAt = restMessage('om_map_only_at', 'text', { text: '<at id=ou_map_only></at> /status' }, { mentions: [] });
+    expect(parseApiMessage(mapOnlyAt, undefined, {
+      resolveMentions: true,
+      mentionNames: new Map([['ou_map_only', 'MapOnly']]),
+      enableLocalFill: false,
+    }).content).toBe('/status');
+    const legacyAt = restMessage('om_legacy_at', 'text', { text: '<at id=ou_scout_self></at> /status' }, { mentions: [] });
+    expect(parseApiMessage(legacyAt, undefined, {
+      resolveMentions: true,
+      enableLocalFill: false,
+    }).content).toBe('@Scout /status');
+
+    // Post messages honor enableLocalFill:false while normal history read-back still resolves.
+    const postNameless = restMessage('om_post_no_fill', 'post', {
+      zh_cn: { content: [[{ tag: 'at', user_id: BOT_OPEN_ID }, { tag: 'text', text: ' @_user_1 /status' }]] },
+    }, {
+      mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id', name: 'Scout' }],
+    });
+    expect(parseApiMessage(postNameless, undefined, {
+      resolveMentions: true,
+      larkAppId: APP_ID,
+      enableLocalFill: false,
+    }).content).toBe('@unknown @_user_1 /status');
+    const historyOut = await readHistoryMessages(
+      APP_ID,
+      [postNameless],
+      parseHistoryReadOptions([]),
+      false,
+      {
+        resolveMergedCard: vi.fn(async () => null),
+        expandMergeForward: vi.fn<ExpandMergeForwardFn>(async () => ({ extraResources: [] })),
+      },
+    );
+    expect(historyOut.messages.map(m => m.content)).toEqual(['@Scout @Scout /status']);
+
+    // resolveMentions:false still overrides enableLocalFill:true.
+    expect(parseApiMessage(explicitNamed, undefined, {
+      resolveMentions: false,
+      larkAppId: APP_ID,
+      mentionNames: new Map([[BOT_OPEN_ID, 'Scout']]),
+      enableLocalFill: true,
+    }).content).toBe('/status');
+
+    // Live flattened post command routing stays forward/no_slash, and multi-bot app isolation holds.
+    const liveFlatPost = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_live_flat_post',
+        chat_id: CHAT_ID,
+        chat_type: 'group',
+        message_type: 'post',
+        create_time: '1700000012000',
+        content: JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: '@_user_1 /status' }]] } }),
+        mentions: [{ key: '@_user_1', name: 'Scout', id: { open_id: BOT_OPEN_ID } }],
+      },
+    } as any).parsed;
+    const lane = stripCommandLaneMentions(liveFlatPost.content, liveFlatPost.mentions, {
+      botOpenId: BOT_OPEN_ID,
+      larkAppId: APP_ID,
+    });
+    expect(lane).toBe('@_user_1 /status');
+    expect(classifySlash({
+      text: lane,
+      context: 'thread',
+      phase: 'ready',
+      passthrough: new Set(),
+      coldStartPassthrough: new Set(),
+      senderIsBot: false,
+      acceptSlashFromBots: false,
+    })).toEqual({ kind: 'forward', reason: 'no_slash' });
+
+    registerLocalBot({ appId: OTHER_APP_ID, openId: OTHER_BOT_OPEN_ID, botName: 'OtherBot' });
+    const otherAt = restMessage('om_other_at', 'text', { text: '<at id=ou_other_bot_scope></at> /status' }, { mentions: [] });
+    expect(parseApiMessage(otherAt, undefined, {
+      resolveMentions: true,
+      larkAppId: APP_ID,
+      enableLocalFill: false,
+    }).content).toBe('/status');
   });
 });

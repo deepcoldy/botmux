@@ -32,9 +32,10 @@ export interface MentionNameResolutionOptions {
   /** Reading bot's larkAppId so open_id fallback stays scoped to this app. */
   larkAppId?: string;
   /**
-   * Local name backfill is only for read-only history renders. Live event
-   * parsing disables it so command-lane output stays identical to the
-   * platform payload (no local registry invention on the event path).
+   * Controls new local display-name backfill (nameless mentions, post text/at
+   * fill, and batch `mentionNames`). Live event parsing disables it so command
+   * routing stays aligned with legacy platform rendering while keeping legacy
+   * direct `<at id=...>` lookup intact.
    */
   enableLocalFill?: boolean;
 }

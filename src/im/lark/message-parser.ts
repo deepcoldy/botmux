@@ -1459,7 +1459,7 @@ export function resolveMentions(
         }
 
         if (tag.id) {
-          const knownName = options?.mentionNames?.get(tag.id)?.trim()
+          const knownName = (options?.enableLocalFill !== false ? options?.mentionNames?.get(tag.id)?.trim() : undefined)
             || lookupBotDisplayName(tag.id, options?.larkAppId);
           if (knownName) {
             tag.resolved = `@${knownName}`;

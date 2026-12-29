@@ -57,60 +57,118 @@ export function describeAxiosErr(err: any): string {
  * Shared between XML prompt rendering (`buildForwardedTree`) and the Dashboard
  * structured session-history viewer.
  */
-/** Stable identity for matching mention entries across the list payload and
- *  the per-card refetch: key first, then the platform id (string or object). */
-function mentionIdentityKey(m: unknown): string | undefined {
-  if (!m || typeof m !== 'object') return undefined;
+/** Extract typed identifiers (`kind:value`) from either Feishu mention shape. */
+function mentionTypedIds(m: unknown): string[] {
+  if (!m || typeof m !== 'object') return [];
   const entry = m as Record<string, unknown>;
-  const id = entry.id;
-  if (typeof id === 'string' && id) return `id:${id}`;
-  if (id && typeof id === 'object') {
-    const obj = id as Record<string, unknown>;
-    for (const k of ['open_id', 'app_id', 'union_id', 'user_id']) {
-      const v = obj[k];
-      if (typeof v === 'string' && v) return `id:${v}`;
-    }
+  const ids: string[] = [];
+  const push = (kind: string, val: unknown): void => {
+    if (typeof val === 'string' && val.trim()) ids.push(`${kind}:${val.trim()}`);
+  };
+  push('open_id', entry.openId ?? entry.open_id);
+  push('app_id', entry.appId ?? entry.app_id);
+  push('user_id', entry.userId ?? entry.user_id);
+  push('union_id', entry.unionId ?? entry.union_id);
+  const rawId = entry.id;
+  if (rawId && typeof rawId === 'object') {
+    const obj = rawId as Record<string, unknown>;
+    push('open_id', obj.open_id);
+    push('app_id', obj.app_id);
+    push('user_id', obj.user_id);
+    push('union_id', obj.union_id);
+  } else if (typeof rawId === 'string' && rawId.trim()) {
+    const rawType = typeof entry.id_type === 'string' ? entry.id_type.trim()
+      : typeof entry.idType === 'string' ? entry.idType.trim()
+      : '';
+    const kind = rawType || (rawId.trim().startsWith('cli_') ? 'app_id' : 'open_id');
+    push(kind, rawId);
   }
-  for (const k of ['open_id', 'app_id', 'union_id', 'user_id']) {
-    const v = entry[k];
-    if (typeof v === 'string' && v) return `id:${v}`;
-  }
-  return undefined;
+  return [...new Set(ids)];
 }
 
-/** Merge outer-list mentions with refetched metadata by key/id. Outer entries
- *  win for non-empty names; blank names are filled and unseen entries appended.
- *  Returns undefined only when both sides are empty. */
+function splitTypedId(typedId: string): [string, string] {
+  const sep = typedId.indexOf(':');
+  return [typedId.slice(0, sep), typedId.slice(sep + 1)];
+}
+
+/** Merge outer-list mentions with per-card refetched metadata safely:
+ *  - Missing/empty outer list adopts refetched entries.
+ *  - Non-empty outer names are never overwritten.
+ *  - Nameless outer entries fill names only on unambiguous typed-ID match (no
+ *    conflicting ID of the same kind) or, when outer carries no ID at all, an
+ *    unambiguous exact key match.
+ *  - Truly unseen refetched entries (neither key nor typed ID already in the
+ *    merged list) are appended without duplicating or overriding conflicting keys. */
 function mergeMentionMetadata(outer: unknown, refetched: unknown): unknown[] | undefined {
-  const base = Array.isArray(outer) ? outer.filter(Boolean) : [];
-  const extra = Array.isArray(refetched) ? refetched.filter(Boolean) : [];
+  const base = Array.isArray(outer) ? outer.filter(m => m && typeof m === 'object') : [];
+  const extra = Array.isArray(refetched) ? refetched.filter(m => m && typeof m === 'object') : [];
   if (extra.length === 0) return base.length > 0 ? base : undefined;
-  const merged = base.map(m => ({ ...(m as Record<string, unknown>) }));
-  const byKey = new Map<string, number>();
-  const byId = new Map<string, number>();
-  const indexEntry = (i: number, entry: Record<string, unknown>): void => {
-    if (typeof entry.key === 'string' && entry.key) byKey.set(entry.key, i);
-    const idk = mentionIdentityKey(entry);
-    if (idk) byId.set(idk, i);
-  };
-  merged.forEach((m, i) => indexEntry(i, m));
-  for (const raw of extra) {
-    const e = raw as Record<string, unknown>;
-    let idx = typeof e.key === 'string' && e.key ? byKey.get(e.key) : undefined;
-    if (idx === undefined) {
-      const idk = mentionIdentityKey(e);
-      if (idk) idx = byId.get(idk);
+  if (base.length === 0) return extra.map(m => ({ ...(m as Record<string, unknown>) }));
+
+  const namedExtra = (extra as Record<string, unknown>[]).filter(
+    r => typeof r.name === 'string' && r.name.trim().length > 0,
+  );
+
+  const merged = (base as Record<string, unknown>[]).map((rawOuter) => {
+    const entry = { ...rawOuter };
+    if (typeof entry.name === 'string' && entry.name.trim().length > 0) return entry;
+
+    const outerKey = typeof entry.key === 'string' && entry.key.trim() ? entry.key.trim() : undefined;
+    const outerIds = mentionTypedIds(entry);
+
+    let candidates: Record<string, unknown>[] = [];
+    if (outerIds.length > 0) {
+      const idMatches = namedExtra.filter((r) => {
+        const rIds = mentionTypedIds(r);
+        if (rIds.length === 0) return false;
+        if (!outerIds.some(id => rIds.includes(id))) return false;
+        for (const oid of outerIds) {
+          const [kind, val] = splitTypedId(oid);
+          for (const rid of rIds) {
+            const [rKind, rVal] = splitTypedId(rid);
+            if (kind === rKind && val !== rVal) return false;
+          }
+        }
+        return true;
+      });
+      if (outerKey) {
+        const exactKeyAndId = idMatches.filter(r => typeof r.key === 'string' && r.key.trim() === outerKey);
+        candidates = exactKeyAndId.length > 0 ? exactKeyAndId : idMatches;
+      } else {
+        candidates = idMatches;
+      }
+    } else if (outerKey) {
+      candidates = namedExtra.filter(r => typeof r.key === 'string' && r.key.trim() === outerKey);
     }
-    if (idx === undefined) {
-      const i = merged.length;
-      merged.push({ ...e });
-      indexEntry(i, e);
-      continue;
+
+    const distinctNames = [...new Set(candidates.map(r => String(r.name).trim()).filter(Boolean))];
+    if (distinctNames.length !== 1) return entry;
+
+    entry.name = distinctNames[0]!;
+    if (outerIds.length === 0 && candidates.length === 1 && candidates[0]!.id !== undefined && entry.id === undefined) {
+      entry.id = candidates[0]!.id;
+      if (candidates[0]!.id_type !== undefined && entry.id_type === undefined) {
+        entry.id_type = candidates[0]!.id_type;
+      }
     }
-    const cur = merged[idx]!;
-    const name = typeof e.name === 'string' ? e.name.trim() : '';
-    if (name && !(typeof cur.name === 'string' && cur.name.trim())) cur.name = e.name;
+    return entry;
+  });
+
+  const seenKeys = new Set<string>();
+  const seenIds = new Set<string>();
+  for (const entry of merged) {
+    if (typeof entry.key === 'string' && entry.key.trim()) seenKeys.add(entry.key.trim());
+    for (const tid of mentionTypedIds(entry)) seenIds.add(tid);
   }
+  for (const raw of extra as Record<string, unknown>[]) {
+    const key = typeof raw.key === 'string' && raw.key.trim() ? raw.key.trim() : undefined;
+    const tids = mentionTypedIds(raw);
+    if ((key && seenKeys.has(key)) || tids.some(tid => seenIds.has(tid))) continue;
+    merged.push({ ...raw });
+    if (key) seenKeys.add(key);
+    for (const tid of tids) seenIds.add(tid);
+  }
+
   return merged;
 }
 

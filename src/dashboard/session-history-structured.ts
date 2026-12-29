@@ -214,20 +214,19 @@ function escapeMentionKeyRegExp(value: string): string {
 }
 
 /**
- * Match every mention token that can occur in inline text: the standard
- * `@_user_N` placeholders, the broadcast token, and any custom keys carried by
- * the enriched mention metadata (e.g. a display-name key). Alternatives are
- * ordered longest-first so a custom key containing `@_user_1` is matched whole.
+ * Match every mention token that can occur in inline text: standard `@_user_N`
+ * placeholders plus any custom keys (including `@_all`) carried by resolved
+ * mention metadata. Raw custom keys are sorted longest-first before escaping,
+ * and `@_user_\d+` stays first so numeric placeholders match whole even when a
+ * shorter custom prefix like `@_user_` is also present (mirroring resolveMentions).
  */
-function buildMentionTokenRegex(mentions: readonly HistoryMention[]): RegExp {
-  const keys = new Set<string>(['@_user_\\d+', '@_all']);
-  for (const m of mentions) {
-    if (typeof m.key === 'string' && m.key.startsWith('@') && m.key.length > 1
-      && !/^@_user_\d+$/.test(m.key) && m.key !== '@_all') {
-      keys.add(escapeMentionKeyRegExp(m.key));
-    }
-  }
-  const alternatives = [...keys].sort((a, b) => b.length - a.length);
+function buildMentionTokenRegex(mentionByKey: ReadonlyMap<string, HistoryMention>): RegExp {
+  const customKeys = [...mentionByKey.keys()].filter(key => !/^@_user_\d+$/.test(key));
+  if (customKeys.length === 0) return /@_user_\d+/g;
+  const alternatives = [
+    '@_user_\\d+',
+    ...customKeys.sort((a, b) => b.length - a.length).map(escapeMentionKeyRegExp),
+  ];
   return new RegExp(alternatives.join('|'), 'g');
 }
 const ALLOWED_STYLES = new Set<HistoryTextStyle>(['bold', 'italic', 'underline', 'lineThrough', 'code']);
@@ -642,9 +641,13 @@ export function parseInlineTextParts(
   const mentionByKey = new Map<string, HistoryMention>();
   const mentionById = new Map<string, HistoryMention>();
   for (const m of mentions) {
-    if (m.key) mentionByKey.set(m.key, m);
+    const cleanName = typeof m.name === 'string' ? m.name.trim() : '';
+    if (!cleanName) continue;
+    if (typeof m.key === 'string' && m.key.startsWith('@') && m.key.length > 1 && !mentionByKey.has(m.key)) {
+      mentionByKey.set(m.key, m);
+    }
     for (const id of [m.id, m.openId, m.appId, m.userId, m.unionId]) {
-      if (id) mentionById.set(id, m);
+      if (id && !mentionById.has(id)) mentionById.set(id, m);
     }
   }
 
@@ -652,44 +655,33 @@ export function parseInlineTextParts(
     start: number;
     end: number;
     part?: HistoryMessagePart;
-    /** Unresolved platform placeholder: content rendering strips it, so the
-     *  structured parts must omit it too to stay aligned. */
-    delete?: boolean;
   }
   const protectedSpans = findProtectedMentionSpans(text);
   const insideProtectedSpan = (start: number, end: number): boolean =>
     protectedSpans.some(span => start < span.end && end > span.start);
   const spans: MatchSpan[] = [];
 
-  const mentionTokenRe = buildMentionTokenRegex(mentions);
+  const mentionTokenRe = buildMentionTokenRegex(mentionByKey);
   let m: RegExpExecArray | null;
   while ((m = mentionTokenRe.exec(text)) !== null) {
     const key = m[0];
     if (insideProtectedSpan(m.index, m.index + key.length)) continue;
     const resolved = mentionByKey.get(key);
     if (resolved) {
+      const isAll = resolved.id?.toLowerCase() === 'all' || key.toLowerCase() === '@_all';
       spans.push({
         start: m.index,
         end: m.index + key.length,
         part: {
           type: 'mention',
           key,
-          name: resolved.name,
+          name: resolved.name.trim(),
           ...(resolved.id ? { id: resolved.id } : {}),
-          ...(resolved.id === 'all' || key === '@_all' ? { isAll: true } : {}),
+          ...(isAll ? { isAll: true } : {}),
         },
       });
-    } else if (key === '@_all') {
-      spans.push({
-        start: m.index,
-        end: m.index + key.length,
-        part: { type: 'mention', name: '所有人', isAll: true },
-      });
     } else if (/^@_user_\d+$/.test(key)) {
-      // Mirror resolveMentions' unmatched-key removal + adjacent-space collapse.
-      let end = m.index + key.length;
-      if (text[m.index - 1] === ' ' && text[end] === ' ') end += 1;
-      spans.push({ start: m.index, end, delete: true });
+      spans.push({ start: m.index, end: m.index + key.length });
     }
   }
 
@@ -720,18 +712,41 @@ export function parseInlineTextParts(
 
   spans.sort((a, b) => a.start - b.start);
   const parts: HistoryMessagePart[] = [];
+  let pendingText = '';
   let cursor = 0;
+  const flushPendingText = (): void => {
+    if (!pendingText) return;
+    pushTextWithLinksAndBreaks(parts, pendingText, style, linkify);
+    pendingText = '';
+  };
   for (const span of spans) {
     if (span.start < cursor) continue;
     if (span.start > cursor) {
-      pushTextWithLinksAndBreaks(parts, text.slice(cursor, span.start), style, linkify);
+      pendingText += text.slice(cursor, span.start);
     }
-    if (span.part) parts.push(span.part);
-    cursor = span.end;
+    if (span.part) {
+      flushPendingText();
+      parts.push(span.part);
+      cursor = span.end;
+    } else {
+      let nextCursor = span.end;
+      const atLineStart = (parts.length === 0 && pendingText.length === 0) || pendingText.endsWith('\n');
+      const prevIsSpace = pendingText.endsWith(' ');
+      const nextIsSpace = text[nextCursor] === ' ';
+      if (prevIsSpace && nextIsSpace) {
+        nextCursor++;
+      } else if (atLineStart && nextIsSpace) {
+        nextCursor++;
+      } else if (prevIsSpace && (nextCursor === text.length || text[nextCursor] === '\n')) {
+        pendingText = pendingText.slice(0, -1);
+      }
+      cursor = nextCursor;
+    }
   }
   if (cursor < text.length) {
-    pushTextWithLinksAndBreaks(parts, text.slice(cursor), style, linkify);
+    pendingText += text.slice(cursor);
   }
+  flushPendingText();
   return parts;
 }
 
@@ -772,9 +787,11 @@ export function parsePostParts(
   const mentionByKey = new Map<string, HistoryMention>();
   const mentionById = new Map<string, HistoryMention>();
   for (const m of mentions) {
-    if (m.key) mentionByKey.set(m.key, m);
+    const cleanName = typeof m.name === 'string' ? m.name.trim() : '';
+    if (!cleanName) continue;
+    if (m.key && !mentionByKey.has(m.key)) mentionByKey.set(m.key, m);
     for (const id of [m.id, m.openId, m.appId, m.userId, m.unionId]) {
-      if (id) mentionById.set(id, m);
+      if (id && !mentionById.has(id)) mentionById.set(id, m);
     }
   }
 
@@ -808,14 +825,17 @@ export function parsePostParts(
         }
       } else if (tag === 'at') {
         const userId = typeof node.user_id === 'string' ? node.user_id.trim() : '';
-        const isAll = userId.toLowerCase() === 'all';
         const known = userId ? (mentionByKey.get(userId) ?? mentionById.get(userId)) : undefined;
-        const resolvedId = known?.id ?? (userId && !userId.startsWith('@_user_') ? userId : undefined);
+        const isAll = userId.toLowerCase() === 'all'
+          || userId.toLowerCase() === '@_all'
+          || known?.id?.toLowerCase() === 'all'
+          || known?.key?.toLowerCase() === '@_all';
+        const resolvedId = known?.id ?? (userId && !userId.startsWith('@') ? userId : (isAll ? 'all' : undefined));
         const name = isAll
           ? '所有人'
           : (typeof node.user_name === 'string' && node.user_name.trim()
             ? node.user_name.trim()
-            : known?.name || (userId ? mentionNames?.get(userId)?.trim() : undefined) || 'unknown');
+            : known?.name.trim() || (userId ? mentionNames?.get(userId)?.trim() : undefined) || 'unknown');
         inlineChildren.push({
           type: 'mention',
           name,
