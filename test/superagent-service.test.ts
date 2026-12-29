@@ -5993,4 +5993,65 @@ describe('PR6754 independent adversarial probes', () => {
       } finally { store.close(); }
     } finally { h.service.close(); }
   });
+
+  it('第三轮探针：同话题群 route --new 在原话题 A 内发回执并登记锚点', async () => {
+    const h = setupHarness({
+      ...unifiedConfig, routerSessionMode: 'per_chat', routerHomeChatId: undefined,
+      globalChatIds: ['oc_topic_hub'], defaultWorkerChatId: 'oc_topic_hub',
+    });
+    h.setChatMode('oc_topic_hub', 'topic');
+    try {
+      const routed = await h.service.handleCli(
+        { action: 'route', isNew: true, title: '同群新任务', brief: 'A 发起，B 执行' },
+        {
+          sessionId: 'sess_router_a', larkAppId: 'cli_router', chatId: 'oc_topic_hub', chatType: 'group',
+          scope: 'thread', rootMessageId: 'om_origin_a', ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner',
+        },
+      );
+      const receipt = h.repliedCards.find(card => card.targetMessageId === 'om_origin_a');
+      expect({ receiptMessageId: routed.receiptMessageId, originReplied: Boolean(receipt) }).toEqual({
+        receiptMessageId: expect.any(String), originReplied: true,
+      });
+      expect(routed.receiptMessageId).not.toBe(String(routed.threadRoot));
+      const store = h.rawStore();
+      try {
+        const ticketId = String((routed.ticket as { ticketId: string }).ticketId);
+        const anchors = store.listSubscriptionsForTicket('cli_router', ticketId)
+          .filter(sub => sub.kind === 'anchor_msg' && sub.chatId === 'oc_topic_hub');
+        expect(anchors.some(sub => sub.refId === routed.receiptMessageId)).toBe(true);
+      } finally { store.close(); }
+    } finally { h.service.close(); }
+  });
+
+  it('第三轮探针：同话题群 adopt 话题 B 也在原话题 A 内发回执', async () => {
+    const h = setupHarness({
+      ...unifiedConfig, routerSessionMode: 'per_chat', routerHomeChatId: undefined,
+      globalChatIds: ['oc_topic_hub'], defaultWorkerChatId: 'oc_topic_hub',
+    });
+    h.setChatMode('oc_topic_hub', 'topic');
+    h.setPeerSessions([{
+      sessionId: 'sess_worker_b', larkAppId: 'cli_router', botName: 'Worker', chatId: 'oc_topic_hub',
+      chatType: 'group', scope: 'thread', rootMessageId: 'om_worker_b', title: 'B 工作会话', status: 'active',
+    }]);
+    try {
+      const adopted = await h.service.handleCli(
+        { action: 'route', adoptSessionId: 'sess_worker_b', brief: '从 A 认领 B' },
+        {
+          sessionId: 'sess_router_a', larkAppId: 'cli_router', chatId: 'oc_topic_hub', chatType: 'group',
+          scope: 'thread', rootMessageId: 'om_origin_a', ownerOpenId: 'ou_owner', callerOpenId: 'ou_owner',
+        },
+      );
+      const receipt = h.repliedCards.find(card => card.targetMessageId === 'om_origin_a');
+      expect({ receiptMessageId: adopted.receiptMessageId, originReplied: Boolean(receipt) }).toEqual({
+        receiptMessageId: expect.any(String), originReplied: true,
+      });
+      const store = h.rawStore();
+      try {
+        const ticketId = String((adopted.ticket as { ticketId: string }).ticketId);
+        const anchors = store.listSubscriptionsForTicket('cli_router', ticketId)
+          .filter(sub => sub.kind === 'anchor_msg' && sub.chatId === 'oc_topic_hub');
+        expect(anchors.some(sub => sub.refId === adopted.receiptMessageId)).toBe(true);
+      } finally { store.close(); }
+    } finally { h.service.close(); }
+  });
 });

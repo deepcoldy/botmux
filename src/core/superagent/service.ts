@@ -1410,7 +1410,10 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       const latestTicket = db.getTicket(deps.larkAppId, ticket.ticketId) ?? ticket;
       const adoptedLabel = [target.botName ?? target.larkAppId, target.chatName ?? target.chatId].filter(Boolean).join(' · ');
       let receiptMessageId: string | undefined;
-      if (target.chatId !== effectiveOriginChatId && !finalOnlyOrigin) {
+      const adoptSameChatDifferentTopic = target.chatId === effectiveOriginChatId
+        && Boolean(latestTicket.originRootMessageId)
+        && latestTicket.originRootMessageId !== targetRoot;
+      if (!finalOnlyOrigin && (target.chatId !== effectiveOriginChatId || adoptSameChatDifferentTopic)) {
         try {
           const fallbackText = `🔗 已中途桥接至已有工作会话（${adoptedLabel}）：**${latestTicket.ticketId} · ${latestTicket.title}**\n后续直接引用本消息或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通。`;
           const cardJson = buildSuperAgentReceiptCard({
@@ -1517,10 +1520,13 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       ].join('\n');
       const threadRoot = await deps.sendText(workerChatId, seedText);
       const workerThreadId = await tryResolveThreadId(threadRoot);
+      const sameChatDifferentOriginTopic = workerChatId === effectiveOriginChatId
+        && Boolean(routeOriginRootMessageId)
+        && routeOriginRootMessageId !== threadRoot;
       const initialSubs: Array<{ kind: 'thread' | 'anchor_msg' | 'external'; chatId: string; refId: string }> = [
         { kind: 'thread', chatId: workerChatId, refId: threadRoot },
       ];
-      if (workerChatId === effectiveOriginChatId && !finalOnlyOrigin) {
+      if (workerChatId === effectiveOriginChatId && !finalOnlyOrigin && !sameChatDifferentOriginTopic) {
         initialSubs.push({ kind: 'anchor_msg', chatId: effectiveOriginChatId, refId: threadRoot });
       }
       if (req.externalChatId?.trim() && req.externalRefId?.trim()) {
@@ -1622,8 +1628,16 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           }) ?? latestTicket;
         }
       }
-      let receiptMessageId: string | undefined = !finalOnlyOrigin && workerChatId === effectiveOriginChatId ? threadRoot : undefined;
-      if (workerChatId !== effectiveOriginChatId && !finalOnlyOrigin) {
+      const originRootMessageId = latestTicket.originRootMessageId;
+      const receiptSameChatDifferentTopic = workerChatId === effectiveOriginChatId
+        && Boolean(originRootMessageId)
+        && originRootMessageId !== threadRoot;
+      let receiptMessageId: string | undefined = !finalOnlyOrigin
+        && workerChatId === effectiveOriginChatId
+        && !receiptSameChatDifferentTopic
+        ? threadRoot
+        : undefined;
+      if (!finalOnlyOrigin && (workerChatId !== effectiveOriginChatId || receiptSameChatDifferentTopic)) {
         try {
           const fallbackText = createdGroup
             ? `🆕 已新建跟进群「${createdGroupName ?? latestTicket.title}」并路由工单 **${latestTicket.ticketId}** · ${latestTicket.title}\n后续直接**引用本消息**或发送 \`#${latestTicket.ticketId} ...\` 即可零延迟直通该子线程。`
@@ -1636,7 +1650,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
             createdGroup,
             groupName: createdGroupName,
           });
-          receiptMessageId = await sendOrReplyOriginCard(effectiveOriginChatId, latestTicket.originRootMessageId, cardJson, fallbackText);
+          receiptMessageId = await sendOrReplyOriginCard(effectiveOriginChatId, originRootMessageId, cardJson, fallbackText);
           db.subscribe(deps.larkAppId, latestTicket.ticketId, 'anchor_msg', effectiveOriginChatId, receiptMessageId, now());
         } catch (err) {
           const receiptWarn = `receipt_post_failed: ${err instanceof Error ? err.message : String(err)}`;
