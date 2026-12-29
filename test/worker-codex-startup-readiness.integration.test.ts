@@ -12,8 +12,6 @@ import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/back
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
-/** Hard cap for slow-resume, which waits it out; past the 15s first recheck. */
-const SLOW_RESUME_HARD_CAP_SECONDS = 20;
 for (const mode of ['banner', 'resume', 'resumed-context', 'slow-resume', 'tmux-resume', 'coloured-resume']) {
   const backendType = 'tmux';
   it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
@@ -98,7 +96,9 @@ setInterval(() => {}, 1000);
       cwd: resolve('.'),
       env: privateTmuxEnv(root, {
         SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret',
-        ...(mode === 'slow-resume' ? { BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: String(SLOW_RESUME_HARD_CAP_SECONDS * 1000) } : {}),
+        // This scenario waits the hard cap out; keep it past the 15s first recheck.
+        // The notice names the production cap whatever the test sets here.
+        ...(mode === 'slow-resume' ? { BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: '20000' } : {}),
       }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     };
@@ -129,7 +129,7 @@ setInterval(() => {}, 1000);
     expect(messages.some(m => m.type === 'prompt_ready')).toBe(false);
     expect(messages.some(m => m.type === 'turn_input_committed')).toBe(false);
     if (mode === 'slow-resume') {
-      await waitFor(() => messages.some(m => m.type === 'user_notify' && m.message.includes(`${SLOW_RESUME_HARD_CAP_SECONDS} 秒`)), 95_000);
+      await waitFor(() => messages.some(m => m.type === 'user_notify' && m.message.includes('90 秒')), 95_000);
       expect(existsSync(inputFile), logs.join('')).toBe(false);
       expect(messages.some(m => m.type === 'turn_input_committed')).toBe(false);
     }
