@@ -7,6 +7,12 @@ export interface InboundTrustedCallerInput {
   senderIsBot?: boolean;
   /** Exact signed inbound Lark message that opened the turn. */
   messageId?: string;
+  /** Skip the Bot-token message GET used to repair a missing union_id.
+   * Authenticated user-token/native-P2P ingress may come from a human P2P chat
+   * the Bot is not a member of: the lookup deterministically fails with
+   * 230002 ("Bot/User can NOT be out of the chat"), and the bridge/poller
+   * envelope is already the identity authority for that turn. */
+  skipMessageUnionRepair?: boolean;
 }
 
 export interface InboundTrustedCallerDeps {
@@ -37,6 +43,7 @@ export async function trustedCallerFromInbound(
 ): Promise<TrustedCaller | undefined> {
   let unionId = input.senderUnionId;
   if (!unionId
+    && !input.skipMessageUnionRepair
     && input.senderIsBot === false
     && input.senderOpenId
     && input.messageId?.startsWith('om_')) {
