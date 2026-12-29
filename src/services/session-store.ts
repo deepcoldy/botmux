@@ -3140,17 +3140,18 @@ function buildNewSession(
     const ordinaryGuestPolicyRestricted = !intent.substituteTrigger && !personalLane
       && (bot?.guestToolPolicy === 'readonly' || bot?.guestToolPolicy === 'tiered');
     const personalReadOnly = personalLane === 'read-only';
-    // An explicit Bot policy supersedes the legacy sandbox even for personal
-    // lanes. Only an absent policy may fall back to sandbox:"readonly".
-    const legacySandboxReadOnly = bot?.guestToolPolicy === undefined && bot?.sandbox === 'readonly';
+    // Explicit Bot policy owns personal lanes. Ordinary traffic always keeps
+    // the legacy floor; personal lanes keep it only until that explicit policy exists.
+    const legacyReadOnlyFloor = bot?.sandbox === 'readonly'
+      && (!personalLane || bot?.guestToolPolicy === undefined);
     const botReadOnly = intent.botReadOnly
       ?? (personalReadOnly
         ? { active: true as const, readOnly: true, lane: 'read-only' as const }
-        : ((legacySandboxReadOnly || ordinaryGuestPolicyRestricted)
+        : ((legacyReadOnlyFloor || ordinaryGuestPolicyRestricted)
           ? { active: true as const, readOnly: true, lane: 'read-only' as const }
           : undefined));
     freezeBotReadOnlySessionPolicy(session, botReadOnly);
-    if (botReadOnly && (legacySandboxReadOnly
+    if (botReadOnly && (legacyReadOnlyFloor
       || ordinaryGuestPolicyRestricted || personalReadOnly)) {
       session.readOnlyTools = effectiveReadOnlyToolOptions(bot?.readOnlyTools);
       session.readOnlyExtensions = structuredClone(bot?.readOnlyExtensions ?? []);
