@@ -408,7 +408,7 @@ describe('request-bound delivery', () => {
     const approval = requests.quotedDecision('om_review', true)!;
     await requests.decide(approval.requestId, approval.proof, true, deps, 'om_review');
     expect(deps.reply).toHaveBeenCalledWith(expect.objectContaining({ topicId: 'om_root', messageId: 'om_question' }),
-      `<at user_id="ou_exec"></at> ${text}`, 'text', `reply-${approval.requestId}`, expect.any(Function));
+      `<at user_id="ou_exec"></at> ${text}`, 'text', `reply-${approval.requestId}`, expect.any(Function), { crossPrincipalAs: 'independent' });
     expect(deps.send).not.toHaveBeenCalled();
   });
 
@@ -436,7 +436,7 @@ describe('request-bound delivery', () => {
     expect(deps.reply).not.toHaveBeenCalled();
     const approval = requests.quotedDecision('om_review', true)!;
     await requests.decide(origin.requestId, approval.proof, true, deps, 'om_review');
-    expect(deps.reply).toHaveBeenCalledWith(origin, '<at user_id="ou_exec"></at> 请跟进', 'text', `reply-${origin.requestId}`, expect.any(Function));
+    expect(deps.reply).toHaveBeenCalledWith(origin, '<at user_id="ou_exec"></at> 请跟进', 'text', `reply-${origin.requestId}`, expect.any(Function), { crossPrincipalAs: 'independent' });
   });
 
   it('pins a literal DM destination and text against CLI overrides', async () => {
@@ -491,6 +491,66 @@ describe('request-bound delivery', () => {
     expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_one', text: '原文' }));
   });
 
+  it('rejects a sent-receipt replay that changes target', async () => {
+    const deps = delivery();
+    const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+    deps.send = send;
+    deps.listAuthorizedCandidateChats = async () => [
+      { chatId: 'oc_one', name: '项目群', chatMode: 'group' },
+      { chatId: 'oc_two', name: '另一个群', chatMode: 'group' },
+    ];
+    const intent = { revision: binding.revision };
+    await requests.deliver('om_dm', intent, { chat: 'oc_one', text: '原文' }, deps, () => {});
+    await expect(requests.deliver('om_dm', intent, { chat: 'oc_two', text: '原文' }, deps, () => {}))
+      .rejects.toThrow('本轮投送已锁定');
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_one' }));
+  });
+
+  it('accepts legacy colon mention syntax when replaying a sent receipt', async () => {
+    const deps = delivery();
+    const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+    deps.send = send;
+    deps.selfOpenId = () => 'ou_self';
+    deps.chatBotMembers = async () => [{ openId: 'ou_exec', displayName: 'Exec' }];
+    deps.listAuthorizedCandidateChats = async () => [{ chatId: 'oc_one', name: '项目群', chatMode: 'group' }];
+    const intent = { revision: binding.revision };
+    const options = { mentions: ['ou_exec:Exec'] };
+    await requests.deliver('om_dm', intent, { chat: 'oc_one', text: '原文' }, deps, () => {}, options);
+    await requests.deliver('om_dm', intent, { chat: 'oc_one', text: '原文' }, deps, () => {}, options);
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: '<at user_id="ou_exec"></at> 原文',
+    }));
+  });
+
+  it('allows an unnamed group when addressed by its exact chat id', async () => {
+    const deps = delivery();
+    const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+    deps.send = send;
+    deps.listAuthorizedCandidateChats = async () => [{ chatId: 'oc_empty', name: '', chatMode: 'group' }];
+    const intent = { revision: binding.revision };
+    await requests.deliver('om_dm', intent, { chat: 'oc_empty', text: '原文' }, deps, () => {});
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ chatId: 'oc_empty' }));
+  });
+
+  it('blocks an internal review draft when the group becomes external before approval', async () => {
+    const deps = delivery();
+    const send = vi.fn(async input => { await input.beforeWrite(); return 'om_sent'; });
+    deps.send = send;
+    deps.listAuthorizedCandidateChats = async () => [{ chatId: 'oc_one', name: '项目群', chatMode: 'group' }];
+    deps.internalGroup = async () => true;
+    deps.review = vi.fn(async (_chatId, _card, _uuid, check) => {
+      await check();
+      return 'om_review';
+    });
+    const intent = { revision: binding.revision, literal: { selector: '项目群', text: '原文' } };
+    await requests.deliver('om_dm', intent, undefined, deps, () => {}, { confirm: true });
+    const decision = requests.quotedDecision('om_review', true)!;
+    deps.internalGroup = async () => false;
+    const decided = requests.decide(decision.requestId, decision.proof, true, deps, 'om_review');
+    await expect(decided).rejects.toThrow('secretary_audience_changed');
+    await expect(send.mock.results[0]?.value).rejects.toThrow('secretary_audience_changed');
+  });
+
   it('hashes the server-computed confirmation state for a forced review', async () => {
     const chat = { chatId: 'oc_one', name: '项目群', chatMode: 'group' };
     const deps = delivery();
@@ -515,7 +575,7 @@ describe('request-bound delivery', () => {
     deps.selfOpenId = () => 'ou_self';
     deps.chatBotMembers = async () => [{ openId: 'ou_exec', displayName: 'Exec' }];
     await requests.publish(origin.requestId, '测试', deps, () => true, ['ou_exec:Exec']);
-    expect(deps.reply).toHaveBeenCalledWith(origin, '<at user_id="ou_exec"></at> 测试', 'text', expect.any(String), expect.any(Function));
+    expect(deps.reply).toHaveBeenCalledWith(origin, '<at user_id="ou_exec"></at> 测试', 'text', expect.any(String), expect.any(Function), { crossPrincipalAs: 'independent' });
   });
 
   it('rechecks the audience immediately before writing a public reply', async () => {

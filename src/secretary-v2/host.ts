@@ -117,6 +117,7 @@ export interface SecretaryV2HostDeps {
     chatId: string;
     topicId?: string;
     requireExactText?: boolean;
+    crossPrincipalAs?: 'independent' | 'suggestion';
     text: string;
     uuid: string;
     beforeWrite: () => void | Promise<void>;
@@ -1578,48 +1579,64 @@ export async function executeSecretaryV2Action(
       const intent = claim.intent;
       const claimId = intent.claimId;
       if (!claimId || !intent.claimedAt) err('secretary_state_corrupt', `claimed nudge ${intent.requestKey} lacks claim identity`);
-      const body = `${mentions.length ? `${mentionMarkup(mentions)} ` : ''}${neutralizeMentions(text)}`;
+      let body = `${mentions.length ? `${mentionMarkup(mentions)} ` : ''}${neutralizeMentions(text)}`;
       // 越过发送边界的标记：beforeWrite 全部通过后才置位；之前的任何异常都说明消息确定没发。
       let crossed = false;
-      let messageId: string;
+      let messageId = '';
+      const sendNudge = (outboundText: string, hasMentions: boolean) => deps.send({
+        chatId: node.chatId,
+        ...(node.topicId ? { topicId: node.topicId } : {}),
+        text: outboundText,
+        uuid: intent.uuid,
+        requireExactText: hasMentions,
+        beforeWrite: async () => {
+          // 顺序：先核执行者（身份映射 + 在群），再实时复验主人与秘书在目标群——这是最后一次异步检查。
+          await assertRecipientsInChat();
+          await run.verifyTargets([node.chatId]);
+          // 最后一次异步检查之后，活体回合仍有效；claim 代次、绑定、批次与落点由锁内越界提交统一复核。
+          run.host();
+          markNudgeCrossed(run.ctx, {
+            requestKey: intent.requestKey, claimId,
+            expectedBindingRevision: run.token.bindingRevision, expectedTaskBatchId: task.taskBatchId,
+          });
+          crossed = true;
+        },
+      });
       try {
-        messageId = await deps.send({
-          chatId: node.chatId,
-          ...(node.topicId ? { topicId: node.topicId } : {}),
-          text: body,
-          uuid: intent.uuid,
-          requireExactText: mentions.length > 0,
-          beforeWrite: async () => {
-            // 顺序：先核执行者（身份映射 + 在群），再实时复验主人与秘书在目标群——这是最后一次异步检查。
-            await assertRecipientsInChat();
-            await run.verifyTargets([node.chatId]);
-            // 最后一次异步检查之后，活体回合仍有效；claim 代次、绑定、批次与落点由锁内越界提交统一复核。
-            run.host();
-            markNudgeCrossed(run.ctx, {
-              requestKey: intent.requestKey, claimId,
-              expectedBindingRevision: run.token.bindingRevision, expectedTaskBatchId: task.taskBatchId,
-            });
-            crossed = true;
-          },
-        });
+        messageId = await sendNudge(body, mentions.length > 0);
       } catch (error) {
-        if (!crossed) {
-          // 没越过发送边界，消息确定没发。出站前重验明确拒绝：记失败；
-          // 其余（发送函数在调用 beforeWrite 之前就失败、预检里的查询异常）撤销领取，同一 request-id 可重试。
-          if (error instanceof SecretaryV2Error) {
-            failNudgeSend(run.ctx, { requestKey: intent.requestKey, claimId, errorCode: error.code });
-            throw error;
+        let handledError = error;
+        if (autoMention && !crossed && error instanceof SecretaryV2Error
+          && error.code === 'nudge_mention_out_of_scope') {
+          // 最终写前发现执行者退群/映射变化：第一次调用未越过发送边界，改用无 @ 模板再发一次。
+          mentions = [];
+          executorOpenId = undefined;
+          body = neutralizeMentions(text);
+          try {
+            messageId = await sendNudge(body, false);
+          } catch (fallbackError) {
+            handledError = fallbackError;
           }
-          releaseNudgeClaim(run.ctx, { requestKey: intent.requestKey, claimId });
-          err('nudge_send_failed', `nudge was not sent (failed before reaching Feishu: ${error instanceof Error ? error.message : String(error)}); retry with the same --request-id`);
         }
-        // 已越线：只有飞书明确的业务拒绝才记失败；无码（网络/超时）或「正在发送」这类码结果不明，保持 sent_unknown。
-        const code = deps.larkErrorCode(error);
-        if (code !== undefined && !NUDGE_OUTCOME_UNKNOWN_LARK_CODES.has(code)) {
-          failNudgeSend(run.ctx, { requestKey: intent.requestKey, claimId, errorCode: String(code) });
-          err('nudge_send_failed', `feishu rejected nudge: ${String(code)}`);
+        if (!messageId) {
+          if (!crossed) {
+            // 没越过发送边界，消息确定没发。出站前重验明确拒绝：记失败；
+            // 其余（发送函数在调用 beforeWrite 之前就失败、预检里的查询异常）撤销领取，同一 request-id 可重试。
+            if (handledError instanceof SecretaryV2Error) {
+              failNudgeSend(run.ctx, { requestKey: intent.requestKey, claimId, errorCode: handledError.code });
+              throw handledError;
+            }
+            releaseNudgeClaim(run.ctx, { requestKey: intent.requestKey, claimId });
+            err('nudge_send_failed', `nudge was not sent (failed before reaching Feishu: ${handledError instanceof Error ? handledError.message : String(handledError)}); retry with the same --request-id`);
+          }
+          // 已越线：只有飞书明确的业务拒绝才记失败；无码（网络/超时）或「正在发送」这类码结果不明，保持 sent_unknown。
+          const code = deps.larkErrorCode(handledError);
+          if (code !== undefined && !NUDGE_OUTCOME_UNKNOWN_LARK_CODES.has(code)) {
+            failNudgeSend(run.ctx, { requestKey: intent.requestKey, claimId, errorCode: String(code) });
+            err('nudge_send_failed', `feishu rejected nudge: ${String(code)}`);
+          }
+          err('delivery_unknown', `delivery result unknown for ${intent.requestKey} (uuid ${intent.uuid}); check the chat before retrying with a new --request-id`);
         }
-        err('delivery_unknown', `delivery result unknown for ${intent.requestKey} (uuid ${intent.uuid}); check the chat before retrying with a new --request-id`);
       }
       if (!messageId?.trim()) {
         err('delivery_unknown', `empty delivery receipt for ${intent.requestKey} (uuid ${intent.uuid}); check the chat before retrying with a new --request-id`);

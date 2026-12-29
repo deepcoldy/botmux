@@ -30,6 +30,8 @@ import { listAllFederatedDeployments } from '../services/federation-store.js';
 import { FEDERATION_STALE_MS } from '../services/federation-roster.js';
 import { getSessionGroup } from '../services/session-groups-store.js';
 import { secretaryInboundFor, type SecretaryTurnFacts, type SecretaryV2HostDeps } from './host.js';
+import { embedCrossPrincipalAsToken } from '../core/cross-principal-choice.js';
+import { config } from '../config.js';
 import { readGroupContextPolicyFromStore } from './inbox.js';
 import { SecretaryV2Error } from './types.js';
 
@@ -82,10 +84,15 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
       }
     },
     groupContextReadState: chatId => readGroupContextPolicyFromStore(larkAppId, chatId, dataDir),
-    send: ({ chatId, topicId, text, uuid, beforeWrite, requireExactText }) => topicId
+    send: ({ chatId, topicId, text, uuid, beforeWrite, requireExactText, crossPrincipalAs }) => {
+      const outboundText = crossPrincipalAs && config.crossPrincipalInterruption
+        ? embedCrossPrincipalAsToken(text, crossPrincipalAs)
+        : text;
       // 话题里回复进线程；不带 groupContextAuthorOrigin，消息照常进群时间线、不算下级已读。
-      ? replyMessage(larkAppId, topicId, text, 'text', true, uuid, { chatId }, { singleAttempt: true, beforeWrite, requireExactText })
-      : sendMessage(larkAppId, chatId, text, 'text', uuid, undefined, { singleAttempt: true, beforeWrite, requireExactText }),
+      return topicId
+        ? replyMessage(larkAppId, topicId, outboundText, 'text', true, uuid, { chatId }, { singleAttempt: true, beforeWrite, requireExactText })
+        : sendMessage(larkAppId, chatId, outboundText, 'text', uuid, undefined, { singleAttempt: true, beforeWrite, requireExactText });
+    },
     larkErrorCode: error => getLarkErrorCode(error),
     botAppIdForUnionId: unionId => uniqueBotAppIdForUnionId(unionId, {
       // 本机全部候选（不先压成一个值），与联邦候选合并后再判唯一。

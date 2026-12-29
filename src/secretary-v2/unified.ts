@@ -42,17 +42,24 @@ interface Ticket {
   claimedAt?: number;
   publicDigest?: string;
   publicMentions?: DeliveryMention[];
+  audience?: 'internal' | 'external';
   resultId?: string;
 }
 
 type Access = Pick<SecretaryV2HostDeps, 'isBotInChat' | 'isUserInChat' | 'canOperate' | 'topicRoot' | 'listAuthorizedCandidateChats'>;
+
+function canonicalMentionSelector(selector: string): string {
+  return /^ou_[\w-]+:/u.test(selector) ? selector.split(':', 1)[0]! : selector;
+}
+
 export type SecretaryDelivery = Access & {
   review?: (chatId: string, card: string, uuid: string, check: () => Promise<void>) => Promise<string>;
   internalGroup?: (chatId: string) => Promise<boolean>;
   selfOpenId?: SecretaryV2HostDeps['selfOpenId'];
   chatBotMembers?: SecretaryV2HostDeps['chatBotMembers'];
   send?: SecretaryV2HostDeps['send'];
-  reply: (origin: SecretaryOrigin, text: string, kind: 'interactive' | 'text', uuid: string, check: () => Promise<void>) => Promise<string>;
+  reply: (origin: SecretaryOrigin, text: string, kind: 'interactive' | 'text', uuid: string, check: () => Promise<void>,
+    options?: { crossPrincipalAs?: 'independent' | 'suggestion' }) => Promise<string>;
   update: (id: string, card: string, check: () => Promise<void>) => Promise<void>;
 };
 
@@ -79,7 +86,7 @@ async function resolveDeliveryMentions(selectors: string[], binding: SecretaryBi
   const normalize = (name: string) => name.normalize('NFKC').trim().toLowerCase();
   const seen = new Set<string>();
   return selectors.map(rawSelector => {
-    const selector = /^ou_[\w-]+:/u.test(rawSelector) ? rawSelector.split(':', 1)[0]! : rawSelector;
+    const selector = canonicalMentionSelector(rawSelector);
     const key = normalize(selector);
     if (!key || /^(?:@|all$|所有人$|全体成员$)/u.test(key)) throw new Error('不允许 @ 所有人，请指定在群 Bot 或主人 ID。');
     const matches = selector === binding.ownerOpenId ? [{ openId: selector, displayName: '主人' }]
@@ -103,18 +110,25 @@ function deliveryIntent(text: string, revision: number): DeliveryIntent {
   return Object.freeze({ revision, literal: Object.freeze({ selector, text: body }) });
 }
 
-async function deliveryGroup(selector: string, binding: SecretaryBinding, deps: Access) {
+async function resolveDeliveryChat(selector: string, binding: SecretaryBinding, deps: Access) {
   if (!deps.listAuthorizedCandidateChats) throw new Error('secretary_group_list_unavailable');
   const chats = await deps.listAuthorizedCandidateChats(AbortSignal.timeout(8000));
   const matches = chats.filter(chat => chat.chatId !== binding.dmChatId && /^oc_[\w-]+$/.test(chat.chatId)
-    && (chat.chatMode === 'group' || chat.chatMode === 'topic') && chat.name?.trim()
-    && (selector.startsWith('oc_') ? chat.chatId === selector
-      : chat.name === selector || stripStatusPrefix(chat.name) === stripStatusPrefix(selector)));
+    && (chat.chatMode === 'group' || chat.chatMode === 'topic')
+    && (selector.startsWith('oc_')
+      ? chat.chatId === selector
+      : !!chat.name?.trim()
+        && (chat.name === selector || stripStatusPrefix(chat.name) === stripStatusPrefix(selector))));
   if (matches.length !== 1) throw new Error('未找到唯一目标群，未发送。请用 secretary inbox 核对群名，重名时请主人指定群 ID。');
   const { chatId, name } = matches[0];
-  const [bot, owner] = await Promise.all([deps.isBotInChat(chatId), deps.isUserInChat(chatId, binding.ownerOpenId)]);
+  return { chatId, name: name ?? chatId };
+}
+
+async function deliveryGroup(selector: string, binding: SecretaryBinding, deps: Access) {
+  const target = await resolveDeliveryChat(selector, binding, deps);
+  const [bot, owner] = await Promise.all([deps.isBotInChat(target.chatId), deps.isUserInChat(target.chatId, binding.ownerOpenId)]);
   if (!bot || !owner || !deps.canOperate(binding.ownerOpenId, binding.ownerUnionId)) throw new Error('secretary_destination_unavailable');
-  return { chatId, name: name! };
+  return target;
 }
 
 export function unifiedBinding(dataDir: string, appId: string) {
@@ -466,9 +480,15 @@ export class SecretaryRequests {
     const requestId = sha256Hex(JSON.stringify(['outbound', this.binding.secretaryAppId, intent.revision, turnId])).slice(0, 24);
     const saved = this.readTicket(requestId);
     if (saved?.state === 'sent' && saved.resultId && saved.origin.outbound) {
-      const savedSelectors = saved.origin.outbound.mentions?.map(member => member.selector) ?? [];
-      const currentSelectors = options.mentions ?? [];
-      if (saved.publicDigest !== sha256Hex(text) || JSON.stringify(savedSelectors) !== JSON.stringify(currentSelectors)) {
+      const target = await resolveDeliveryChat(selector, this.binding, deps);
+      const savedRecipients = saved.origin.outbound.mentions ?? [];
+      const currentSelectors = (options.mentions ?? []).map(canonicalMentionSelector);
+      const sameRecipients = savedRecipients.length === currentSelectors.length
+        && savedRecipients.every((member, index) =>
+          currentSelectors[index] === member.selector || currentSelectors[index] === member.openId);
+      if (target.chatId !== saved.origin.chatId
+        || saved.publicDigest !== sha256Hex(text)
+        || !sameRecipients) {
         throw new Error('本轮投送已锁定，不能更换目标、正文或收件人。');
       }
       // 已取得确定回执后的精确重放只读持久状态；群名前缀或 Bot 显示名变化不应让回执无法恢复。
@@ -476,8 +496,9 @@ export class SecretaryRequests {
     }
     const { chatId, name } = await deliveryGroup(selector, this.binding, deps);
     const mentions = await resolveDeliveryMentions(options.mentions ?? [], this.binding, chatId, deps);
-    const confirm = options.confirm === true || (source && !source.origin.allowPublicReply)
-      || await deps.internalGroup?.(chatId).catch(() => false) !== true;
+    const internalGroup = await deps.internalGroup?.(chatId).catch(() => false) === true;
+    const confirm = options.confirm === true || (source && !source.origin.allowPublicReply) || !internalGroup;
+    const audience = internalGroup ? 'internal' as const : 'external' as const;
     checkLive();
     const digest = sha256Hex(JSON.stringify([selector, chatId, name, text, !!proposal, ...(mentions.length ? [mentions] : []), ...(confirm ? [true] : [])]));
     const origin: SecretaryOrigin = { requestId, revision: intent.revision, chatId, messageId: source?.origin.messageId ?? turnId,
@@ -492,6 +513,7 @@ export class SecretaryRequests {
       }
       if (confirm) {
         current.state = 'draft';
+        current.audience = audience;
         current.draft = { text, nonce: randomBytes(16).toString('hex') };
       } else {
         current.state = 'sending';
@@ -570,15 +592,15 @@ export class SecretaryRequests {
     const ticket = this.change(requestId, () => undefined);
     const { origin } = ticket;
     if (origin.outbound || origin.chatId === this.binding.dmChatId || !ticket.admitted) throw new Error('secretary_public_invalid_target');
-    if (ticket.state !== 'draft' && this.publicTarget(requestId, text, selectors)
-      && await deps.internalGroup?.(origin.chatId).catch(() => false) === true) {
+    const internalGroup = await deps.internalGroup?.(origin.chatId).catch(() => false) === true;
+    if (ticket.state !== 'draft' && this.publicTarget(requestId, text, selectors) && internalGroup) {
       if (!isLive()) throw new Error('secretary_public_turn_invalid');
       return;
     }
     const mentions = await resolveDeliveryMentions(selectors, this.binding, origin.chatId, deps);
     await this.verify(origin, deps);
     if (!isLive()) throw new Error('secretary_public_turn_invalid');
-    return this.preview(requestId, text, mentions);
+    return this.preview(requestId, text, mentions, internalGroup ? 'internal' : 'external');
   }
 
   async publish(requestId: string, text: string, deps: SecretaryDelivery, isLive: () => boolean, selectors: string[] = []): Promise<string> {
@@ -612,16 +634,24 @@ export class SecretaryRequests {
       && !['cancelled', 'failed', 'unknown'].includes(ticket.state);
   }
 
-  preview(requestId: string, text: string, preparedMentions?: DeliveryMention[]): string {
+  preview(requestId: string, text: string, preparedMentions?: DeliveryMention[], audience?: 'internal' | 'external'): string {
     if (!validReplyText(text)) throw new Error('secretary_text_required');
     const ticket = this.change(requestId, current => {
       if (current.origin.outbound || !['waiting', 'working', 'draft'].includes(current.state)) throw new Error('secretary_request_closed');
       const mentions = preparedMentions?.length ? preparedMentions : undefined;
       if (current.state === 'draft') {
-        if (current.draft?.text === text && JSON.stringify(current.publicMentions) === JSON.stringify(mentions)) return;
-        if (preparedMentions) throw new Error('secretary_request_closed');
+        if (current.draft?.text === text && JSON.stringify(current.publicMentions) === JSON.stringify(mentions)) {
+          if (audience === undefined || current.audience === audience) return;
+          // 外部确认卡已生成后受众变为内部：升级为内部草稿仍可复用；反向变化必须重新确认。
+          if (current.audience === 'external' && audience === 'internal') {
+            current.audience = 'internal';
+            return;
+          }
+        }
+        if (preparedMentions || audience !== undefined) throw new Error('secretary_request_closed');
       }
       current.state = 'draft';
+      if (audience !== undefined) current.audience = audience;
       current.publicMentions = mentions;
       delete current.reviewId;
       current.draft = { text, nonce: randomBytes(16).toString('hex') };
@@ -740,7 +770,9 @@ export class SecretaryRequests {
         const live = await resolveDeliveryMentions(mentions.map(member => member.selector), this.binding, ticket.origin.chatId, deps);
         if (JSON.stringify(live) !== JSON.stringify(mentions)) throw new Error('secretary_recipients_changed');
       }
-      if (!ticket.draft && await deps.internalGroup?.(ticket.origin.chatId) !== true) throw new Error('secretary_audience_changed');
+      const currentInternal = await deps.internalGroup?.(ticket.origin.chatId).catch(() => false) === true;
+      if (ticket.audience === 'internal' && !currentInternal) throw new Error('secretary_audience_changed');
+      if (!ticket.draft && !currentInternal) throw new Error('secretary_audience_changed');
       withDirLock(boardDirFor(this.dataDir, this.binding.secretaryAppId, this.binding.ownerUnionId), () => {
         const checked = this.change(requestId, current => {
           checkLive();
@@ -767,6 +799,8 @@ export class SecretaryRequests {
         if (!checked.writeStarted) throw new Error('secretary_duplicate_notice');
       });
     };
+    const hasBotMention = mentions.some(member => member.openId !== this.binding.ownerOpenId);
+    const crossPrincipalAs = hasBotMention ? 'independent' as const : undefined;
     let id: string;
     try {
       const prefix = mentionMarkup(mentions.map(member => member.openId));
@@ -774,9 +808,11 @@ export class SecretaryRequests {
       if (ticket.origin.outbound && !ticket.origin.outbound.sourceRequestId) {
         if (!deps.send) throw new Error('secretary_delivery_unavailable');
         id = await deps.send({ chatId: ticket.origin.chatId, text: body,
-          uuid: `deliver-${requestId}`, beforeWrite: check, requireExactText: true });
+          uuid: `deliver-${requestId}`, beforeWrite: check, requireExactText: true,
+          ...(crossPrincipalAs ? { crossPrincipalAs } : {}) });
       } else {
-        id = await deps.reply(ticket.origin, body, 'text', `reply-${requestId}`, check);
+        id = await deps.reply(ticket.origin, body, 'text', `reply-${requestId}`, check,
+          ...(crossPrincipalAs ? [{ crossPrincipalAs }] : []));
       }
       if (!id) throw new Error('secretary_no_receipt');
     } catch (error) {

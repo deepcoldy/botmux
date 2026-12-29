@@ -197,6 +197,34 @@ describe('secretary v2 turn injection', () => {
     expect(world.sends[1].text).not.toContain('<at');
   });
 
+  it('falls back to the no-mention template when the executor leaves during the final write fence', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    const facts = ownerFacts(GROUP, TOPIC);
+    const groupTask = await run(world, facts, { action: 'task.new', title: 'private task', assignee: EXEC_APP });
+    const ref = String(groupTask.data!.ref);
+    let attempts = 0;
+    world.sendImpl = async input => {
+      attempts += 1;
+      if (attempts === 1) {
+        world.chatBots.clear();
+        await input.beforeWrite();
+        throw new Error('write fence should reject the removed executor');
+      }
+      await input.beforeWrite();
+      world.sends.push({ chatId: input.chatId, topicId: input.topicId, text: input.text, uuid: input.uuid });
+      return `om_sent_${attempts}`;
+    };
+    const scheduledFacts = scheduleFacts();
+    const result = await codeOf(executeSecretaryV2Action({
+      deps: world.deps, sessionChatId: DM, liveFacts: () => scheduledFacts,
+    }, { action: 'nudge', ref, text: 'remind' }));
+    expect(result).toBe('ok');
+    expect(attempts).toBe(2);
+    expect(world.sends).toHaveLength(1);
+    expect(world.sends[0]!.text).toBe(`请更新任务 ${ref} 的进展。`);
+  });
+
   it('keeps full ledger write semantics in assistant mode even from the bound DM session', async () => {
     const world = makeWorld(makeDataDir());
     bind(world);

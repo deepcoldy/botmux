@@ -1365,6 +1365,7 @@ import {
   crossPrincipalOwnerPrompt,
   crossPrincipalWaitOptions,
   crossPrincipalWaitPrompt,
+  embedCrossPrincipalAsToken,
   isCrossPrincipalChoiceOnlyText,
   parseCrossPrincipalChoiceText,
   parseCrossPrincipalControlNotice,
@@ -37452,8 +37453,13 @@ function secretaryDelivery(appId: string): SecretaryDelivery {
       if (!item || item.deleted !== false || !item.chat_id) return null;
       return { chatId: item.chat_id, threadId: item.thread_id || undefined, rootId: item.root_id || undefined };
     },
-    reply: (source, body, kind, uuid, beforeWrite) => replyMessage(appId, source.messageId, body, kind,
-      !!source.topicId, uuid, { chatId: source.chatId }, { singleAttempt: true, beforeWrite, requireExactText: kind === 'text' }),
+    reply: (source, body, kind, uuid, beforeWrite, options) => {
+      const outboundBody = options?.crossPrincipalAs && config.crossPrincipalInterruption
+        ? embedCrossPrincipalAsToken(body, options.crossPrincipalAs)
+        : body;
+      return replyMessage(appId, source.messageId, outboundBody, kind,
+        !!source.topicId, uuid, { chatId: source.chatId }, { singleAttempt: true, beforeWrite, requireExactText: kind === 'text' });
+    },
     update: (id, card, beforeWrite) => updateMessage(appId, id, card, { beforeWrite }),
   };
 }
