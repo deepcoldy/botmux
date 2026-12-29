@@ -121,6 +121,92 @@ describe('dispatch launch target coordinator', () => {
     expect(effects.worker).not.toHaveBeenCalled();
   });
 
+  it('expires an unreconciled source starting checkpoint as delivery-unknown without another worker attempt', async () => {
+    const { coordinator, effects, now, operationStore } = setup();
+    const { req } = directRequest();
+    operationStore.create({
+      schemaVersion: 1, directProtocol: 'v1', owner: 'source', sourceLarkAppId: 'cli_target',
+      targetLarkAppId: 'cli_child', sourceSessionId: 'parent', sourceTurnId: 'om_turn', dispatchId: req.dispatchId,
+      createdAt: now().toISOString(), updatedAt: now().toISOString(), expiresAt: req.expiresAt,
+      chatId: req.chatId, requestedOverride: req.requestedOverride, effectiveOverride: req.requestedOverride,
+      kickoff: canonicalizeDispatchLaunchKickoff({ ...req.kickoff.payload, targetLarkAppId: 'cli_child' }),
+      launchIdentity: identity, state: 'starting', rootMessageId: 'om_child', targetSessionId: 'child-session',
+    });
+    await coordinator.recover();
+    expect(operationStore.get(req.dispatchId)?.state).toBe('starting');
+    now.mockReturnValue(new Date(req.expiresAt));
+    await coordinator.recover();
+    expect(operationStore.get(req.dispatchId)).toMatchObject({ state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' });
+    expect(effects.settleFailure).toHaveBeenCalledWith(expect.objectContaining({ state: 'delivery_unknown' }));
+    expect(effects.worker).not.toHaveBeenCalled();
+  });
+
+  it('settles a lost direct worker before the terminal CAS and replays an interrupted parent write', async () => {
+    const { coordinator, effects, now, isLaunchSessionActive } = setup();
+    const { req, advance } = directRequest();
+    await coordinator.prepare(req, { sourceProofVerified: true });
+    await coordinator.reserveRoot(advance);
+    effects.worker.mockResolvedValue({ kickoffTurnId: 'om_root', workerGeneration: 1 });
+    await coordinator.start(advance);
+    expect(coordinator.query(req.dispatchId)?.state).toBe('awaiting_proof');
+    now.mockReturnValue(new Date(req.expiresAt));
+    isLaunchSessionActive.mockReturnValue(false);
+    effects.settleFailure.mockImplementationOnce(async () => {
+      expect(coordinator.query(req.dispatchId)?.state).toBe('awaiting_proof');
+      throw new Error('parent write interrupted');
+    });
+    await coordinator.recover();
+    expect(coordinator.query(req.dispatchId)?.state).toBe('awaiting_proof');
+    await coordinator.recover();
+    expect(coordinator.query(req.dispatchId)).toMatchObject({ state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' });
+    expect(effects.settleFailure).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['root_reserved', 'awaiting_proof'] as const)(
+    'finishes direct parent settlement when a terminal %s cancellation is replayed', async checkpoint => {
+      const { coordinator, effects } = setup();
+      const { req, advance } = directRequest();
+      await coordinator.prepare(req, { sourceProofVerified: true });
+      await coordinator.reserveRoot(advance);
+      if (checkpoint === 'awaiting_proof') {
+        effects.worker.mockResolvedValue({ kickoffTurnId: 'om_root', workerGeneration: 1 });
+        await coordinator.start(advance);
+      }
+      effects.settleFailure.mockRejectedValueOnce(new Error('parent write interrupted'));
+      await expect(coordinator.cancel(req.dispatchId)).rejects.toThrow('parent write interrupted');
+      expect(coordinator.query(req.dispatchId)?.state).toBe('cancelled');
+      await expect(coordinator.cancel(req.dispatchId)).resolves.toMatchObject({ ok: true, operation: { state: 'cancelled' } });
+      expect(effects.settleFailure).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(['source', 'target'] as const)(
+    'replays %s terminal parent settlement after a crash that followed the operation CAS', async owner => {
+      const { coordinator, effects, now, operationStore } = setup();
+      const { req } = directRequest();
+      const sourceLarkAppId = owner === 'source' ? 'cli_target' : 'cli_source';
+      const targetLarkAppId = owner === 'source' ? 'cli_child' : 'cli_target';
+      operationStore.create({
+        schemaVersion: 1, directProtocol: 'v1', owner, sourceLarkAppId, targetLarkAppId,
+        sourceSessionId: 'parent', sourceTurnId: 'om_turn', dispatchId: req.dispatchId,
+        createdAt: now().toISOString(), updatedAt: now().toISOString(), expiresAt: req.expiresAt,
+        chatId: req.chatId, requestedOverride: req.requestedOverride, effectiveOverride: req.requestedOverride,
+        kickoff: canonicalizeDispatchLaunchKickoff({ ...req.kickoff.payload, targetLarkAppId }),
+        launchIdentity: identity, state: 'failed', errorCode: 'CAPACITY_UNAVAILABLE', rootMessageId: 'om_child',
+      });
+      effects.settleFailure.mockRejectedValueOnce(new Error('parent write interrupted'));
+      await coordinator.recover();
+      expect(operationStore.get(req.dispatchId)?.state).toBe('failed');
+      await coordinator.recover();
+      expect(effects.settleFailure).toHaveBeenCalledTimes(2);
+      expect(effects.settleFailure).toHaveBeenLastCalledWith(expect.objectContaining({
+        owner, state: 'failed', rootMessageId: 'om_child', errorCode: 'CAPACITY_UNAVAILABLE',
+      }));
+      expect(operationStore.get(req.dispatchId)?.state).toBe('failed');
+      expect(effects.worker).not.toHaveBeenCalled();
+    },
+  );
+
   it.each(['prepared', 'root_reserved'] as const)('waits at %s on restart and expires without starting', async state => {
     const { coordinator, effects, now, admissionStore } = setup();
     const { req, advance } = directRequest();

@@ -130,18 +130,18 @@ describe('authenticated direct dispatch registration', () => {
     const initial = registry();
     await pending;
     try {
-      await settleDirectDispatchFailure(dataDir, failed);
+      await expect(settleDirectDispatchFailure(dataDir, failed)).resolves.toBe(false);
       expect(registry()).toEqual(initial);
     } finally {
       release('om_next');
       await replacement;
     }
-    await settleDirectDispatchFailure(dataDir, failed);
+    await expect(settleDirectDispatchFailure(dataDir, failed)).resolves.toBe(false);
     expect(registry()).toEqual(initial);
     Object.assign(initial[root], { status: 'accepted', acceptanceState: 'accepted',
       lastReport: { status: 'completed', line: 'new task', at: new Date().toISOString() } });
     writeFileSync(join(dataDir, 'orchestrate-dispatch.json'), JSON.stringify(initial));
-    await settleDirectDispatchFailure(dataDir, failed);
+    await expect(settleDirectDispatchFailure(dataDir, failed)).resolves.toBe(false);
     expect(registry()).toEqual(initial);
   });
 
@@ -152,21 +152,70 @@ describe('authenticated direct dispatch registration', () => {
     const initial = registry();
     const reported = { ...initial[root], lastReport: { line: 'received', at: new Date().toISOString() } };
     writeFileSync(join(dataDir, 'orchestrate-dispatch.json'), JSON.stringify({ [root]: reported }));
-    await settleDirectDispatchFailure(dataDir, failed);
+    await expect(settleDirectDispatchFailure(dataDir, failed)).resolves.toBe(false);
     expect(registry()[root]).toEqual(reported);
     writeFileSync(join(dataDir, 'orchestrate-dispatch.json'), JSON.stringify(initial));
-    await settleDirectDispatchFailure(dataDir, failed);
+    await expect(settleDirectDispatchFailure(dataDir, failed)).resolves.toBe(true);
     expect(registry()[root]).toMatchObject({ status: 'failed', errorCode: 'OPERATION_EXPIRED' });
+    await expect(settleDirectDispatchFailure(dataDir, failed)).resolves.toBe(true);
   });
 
-  it.each([['failed', 'failed', 'failed'], ['delivery_unknown', 'timed_out', 'dispatched']] as const)(
-    'settles %s without reporting acceptance', async (state, status, transportState) => {
+  it('uses the source attempt fence without confusing a recovering target timestamp with it', async () => {
+    vi.stubEnv('BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED', 'true');
+    await register();
+    expect(registry()[root].attemptAt).toBe(operation.createdAt);
+    const wrongSource: DispatchLaunchOperationV1 = { ...operation, state: 'failed', errorCode: 'OPERATION_EXPIRED',
+      createdAt: '2026-09-03T10:00:01.000Z' };
+    await expect(settleDirectDispatchFailure(dataDir, wrongSource)).resolves.toBe(false);
+    expect(registry()[root].status).toBe('dispatched');
+
+    const target: DispatchLaunchOperationV1 = { ...wrongSource, owner: 'target' };
+    await expect(settleDirectDispatchFailure(dataDir, target)).resolves.toBe(true);
+    expect(registry()[root]).toMatchObject({ status: 'failed', errorCode: 'OPERATION_EXPIRED', attemptAt: operation.createdAt });
+  });
+
+  it.each(['existing-failure', 'unknown-then-target-failure'] as const)(
+    'separates registry revision from project failure authorization: %s', async scenario => {
       await register();
-      const failed: DispatchLaunchOperationV1 = { ...operation, state, errorCode: state === 'failed' ? 'POLICY_DENIED' : 'DELIVERY_UNKNOWN' };
-      await settleDirectDispatchFailure(dataDir, failed);
+      const unknown: DispatchLaunchOperationV1 = { ...operation, state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' };
+      if (scenario === 'existing-failure') {
+        const cancelled: DispatchLaunchOperationV1 = { ...operation, owner: 'target', state: 'cancelled', errorCode: 'CANCELLED',
+          createdAt: '2026-09-03T10:00:01.000Z' };
+        await expect(settleDirectDispatchFailure(dataDir, cancelled)).resolves.toBe(true);
+        const expired: DispatchLaunchOperationV1 = { ...operation, state: 'failed', errorCode: 'OPERATION_EXPIRED' };
+        await expect(settleDirectDispatchFailure(dataDir, expired)).resolves.toBe(true);
+        const settled = registry()[root];
+        expect(settled).toMatchObject({ status: 'failed', errorCode: 'CANCELLED' });
+        // An uncertain replay must not erase that certain failure, but the source
+        // may still use it to finish an interrupted project write.
+        await expect(settleDirectDispatchFailure(dataDir, unknown)).resolves.toBe(true);
+        expect(registry()[root]).toEqual(settled);
+      } else {
+        await expect(settleDirectDispatchFailure(dataDir, unknown)).resolves.toBe(false);
+        expect(registry()[root]).toMatchObject({ status: 'timed_out', errorCode: 'DELIVERY_UNKNOWN' });
+        const targetFailure: DispatchLaunchOperationV1 = { ...operation, owner: 'target', state: 'failed',
+          errorCode: 'OPERATION_EXPIRED', createdAt: '2026-09-03T10:00:01.000Z' };
+        await expect(settleDirectDispatchFailure(dataDir, targetFailure)).resolves.toBe(true);
+        const settled = registry()[root];
+        expect(settled).toMatchObject({ status: 'failed', acceptanceState: 'failed', errorCode: 'OPERATION_EXPIRED' });
+        await expect(settleDirectDispatchFailure(dataDir, unknown)).resolves.toBe(true);
+        expect(registry()[root]).toEqual(settled);
+      }
+    },
+  );
+
+  it.each([
+    ['failed', 'failed', 'failed', true], ['cancelled', 'failed', 'failed', true],
+    ['delivery_unknown', 'timed_out', 'dispatched', false],
+  ] as const)(
+    'settles %s without reporting acceptance', async (state, status, transportState, settleProject) => {
+      await register();
+      const failed: DispatchLaunchOperationV1 = { ...operation, state,
+        errorCode: state === 'failed' ? 'POLICY_DENIED' : state === 'cancelled' ? 'CANCELLED' : 'DELIVERY_UNKNOWN' };
+      await expect(settleDirectDispatchFailure(dataDir, failed)).resolves.toBe(settleProject);
       const entry = registry()[root];
       expect(entry).toMatchObject({ status, acceptanceState: status, transportState, errorCode: failed.errorCode });
-      await settleDirectDispatchFailure(dataDir, failed);
+      await expect(settleDirectDispatchFailure(dataDir, failed)).resolves.toBe(settleProject);
       expect(registry()[root]).toEqual(entry);
     },
   );

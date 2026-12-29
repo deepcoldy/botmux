@@ -8,6 +8,7 @@ import { recordDispatchInputCommit } from '../../src/core/dispatch.js';
 
 const [app, dataDir, scenario] = process.argv.slice(2);
 const target = app === 'cli_target';
+const projectScenario = scenario.startsWith('project');
 const names = ['cli_source', 'cli_target'];
 const openId = (id: string) => id.replace(/^cli_/, 'ou_');
 const bootInstanceId = (target ? 'T' : 'S').repeat(43);
@@ -20,6 +21,9 @@ mock.module('../../src/im/lark/client.js', () => ({
     ({ ok: true, mappings: ids.map(id => ({ larkAppId: id, subjectOpenId: openId(id), botName: id })) }),
   listCurrentChatBotMembers: async () => names.map(id => ({ openId: openId(id), name: id })),
   getChatModeStrict: async () => 'group',
+  updateMessage: async () => {},
+  pinMessage: async () => true,
+  unpinMessage: async () => true,
   sendMessage: async (bot: string, chat: string, _text: string, _type: string, uuid: string) => {
     if (_type === 'interactive') return 'om_project_card';
     observations('seeds', { bot, chat, uuid });
@@ -34,6 +38,12 @@ mock.module('../../src/core/worker-pool.js', () => ({
   ...pool,
   forkWorker(ds: DaemonSession, input: unknown, context: { turnId: string }, options: { onAdmission(s: string): void }) {
     if (!target) throw new Error('unexpected fork on the source');
+    if (scenario === 'project-delivery-unknown') {
+      options.onAdmission('rejected');
+      observations('forks', { input, turnId: context.turnId, committed: false, initialStartPending: ds.initialStartPending,
+        session: ds.session });
+      return false;
+    }
     ds.workerGeneration = ds.session.workerGeneration = 1;
     ds.worker = { killed: false } as DaemonSession['worker'];
     ds.managedTurnOrigin = { turnId: context.turnId, capability: 'a'.repeat(64), dispatchAttempt: 1 };
@@ -45,6 +55,31 @@ mock.module('../../src/core/worker-pool.js', () => ({
   sendWorkerInput(ds: DaemonSession, input: unknown) {
     observations('parent-inputs', { sessionId: ds.session.sessionId, input });
     return true;
+  },
+}));
+
+const launchTarget = { ...await import('../../src/core/dispatch-launch-target.js') };
+let rootReserved = false;
+mock.module('../../src/core/dispatch-launch-target.js', () => ({
+  ...launchTarget,
+  createDispatchLaunchTargetCoordinator(deps: Parameters<typeof launchTarget.createDispatchLaunchTargetCoordinator>[0]) {
+    const coordinator = launchTarget.createDispatchLaunchTargetCoordinator({
+      ...deps,
+      capacityAvailable: () => scenario === 'project-capacity-failure' && rootReserved ? false : deps.capacityAvailable(),
+      resolveRequestedWorkingDir: (operation, sourceOpenId, chatType) =>
+        scenario === 'project-refusal-failure' && rootReserved
+          ? Promise.resolve({ ok: false as const, errorCode: 'POLICY_DENIED' as const,
+            message: 'directory permission withdrawn after reserve' })
+          : deps.resolveRequestedWorkingDir!(operation, sourceOpenId, chatType),
+    });
+    return {
+      ...coordinator,
+      async reserveRoot(request: Parameters<typeof coordinator.reserveRoot>[0]) {
+        const result = await coordinator.reserveRoot(request);
+        if (result.ok && result.operation.state === 'root_reserved') rootReserved = true;
+        return result;
+      },
+    };
   },
 }));
 
@@ -82,7 +117,7 @@ if (target) {
     },
   } });
 } else {
-  const scope = scenario === 'project' ? 'chat' : 'thread';
+  const scope = projectScenario ? 'chat' : 'thread';
   const session = store.createSession('oc_parent', scope === 'chat' ? 'oc_parent' : 'om_parent', 'orchestrator', 'group', scope, { larkAppId: app });
   sessionId = session.sessionId;
   const ds = {

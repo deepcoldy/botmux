@@ -554,13 +554,19 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
   const cancel = async (dispatchId: string): Promise<DispatchLaunchTargetResult> => {
     const operation = deps.operationStore.get(dispatchId);
     if (!operation) return fail('OPERATION_NOT_FOUND', 'operation does not exist');
-    if (terminal(operation)) return { ok: true, operation };
+    if (terminal(operation)) {
+      // A previous cancellation may have become durable before its parent
+      // settlement failed. Replaying cancel must finish that parent write.
+      if (operation.directProtocol) await deps.settleDirectFailure?.(operation);
+      return { ok: true, operation };
+    }
     if (operation.state === 'awaiting_proof') {
       if (deps.cancelSession) await deps.cancelSession(dispatchId, operation.targetSessionId);
       const cancelled = deps.operationStore.transition({
         dispatchId, expectedState: 'awaiting_proof',
         next: { ...operation, state: 'cancelled', errorCode: 'CANCELLED', updatedAt: deps.now().toISOString() },
       });
+      if (cancelled.directProtocol) await deps.settleDirectFailure?.(cancelled);
       return { ok: true, operation: cancelled };
     }
     const admission = deps.admissionStore.get(dispatchId);
@@ -572,6 +578,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       dispatchId, expectedState: operation.state,
       next: { ...operation, state: 'cancelled', errorCode: 'CANCELLED', updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1,
     });
+    if (cancelled.directProtocol) await deps.settleDirectFailure?.(cancelled);
     return { ok: true, operation: cancelled };
   };
 
@@ -581,18 +588,29 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     }
     for (const operation of deps.operationStore.listRecoverable()) {
       try {
+        if (operation.directProtocol && terminal(operation)) {
+          // The operation CAS may have committed just before a crash, leaving the
+          // registry/project write untouched. Terminal rows therefore retain one
+          // idempotent recovery obligation even though they never start again.
+          await deps.settleDirectFailure?.(operation);
+          continue;
+        }
         if (operation.directProtocol) {
           // Neither side can have started the direct worker from a pre-start source
           // checkpoint. The source may have crashed between the two registry writes.
           const source = operation.owner === 'source';
           if (source || operation.state === 'prepared' || operation.state === 'root_reserved') {
-            if (operation.state !== 'starting' && expired(operation, deps.now())) {
-              const next = { ...operation, state: 'failed' as const, errorCode: 'OPERATION_EXPIRED' as const,
-                updatedAt: deps.now().toISOString() };
-              // Project first so a crash before the terminal CAS can replay this settlement.
+            if (expired(operation, deps.now())) {
+              // A source `starting` checkpoint may have sent start before the
+              // crash. Never auto-fork it here, but do not leave it forever:
+              // expiry is delivery-unknown unless the target later proves more.
+              const errorCode = operation.state === 'starting' ? 'DELIVERY_UNKNOWN' as const : 'OPERATION_EXPIRED' as const;
+              const next = { ...operation, state: errorCode === 'DELIVERY_UNKNOWN' ? 'delivery_unknown' as const : 'failed' as const,
+                errorCode, updatedAt: deps.now().toISOString() } as DispatchLaunchOperationV1;
+              // Parent projections first so a crash before the terminal CAS can replay this settlement.
               await deps.settleDirectFailure?.(next);
               if (source) deps.operationStore.transition({ dispatchId: operation.dispatchId, expectedState: operation.state, next });
-              else failOperation(operation, 'OPERATION_EXPIRED');
+              else failOperation(operation, errorCode);
             }
             continue;
           }
@@ -637,6 +655,13 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       try {
         if (operation.directProtocol && operation.owner === 'source') continue;
         if (deps.isLaunchSessionActive?.(operation) === false && expired(operation, deps.now())) {
+          if (operation.directProtocol) {
+            const next = { ...operation, state: 'delivery_unknown' as const, errorCode: 'DELIVERY_UNKNOWN' as const,
+              updatedAt: deps.now().toISOString() };
+            // Settle the parent before the terminal CAS; otherwise a crash in
+            // between removes this row from every future recovery scan.
+            await deps.settleDirectFailure?.(next);
+          }
           failOperation(operation, 'DELIVERY_UNKNOWN');
         }
       } catch (error) {

@@ -106,6 +106,8 @@ export interface DispatchLaunchOperationStore {
     /** Source-only adoption of a target snapshot that already advanced durably. */
     allowPostPreparedReconcile?: boolean;
   }): DispatchLaunchOperationV1;
+  /** Non-terminal work plus direct terminal rows whose independently stored
+   * parent projections may still need an idempotent settlement replay. */
   listRecoverable(): DispatchLaunchOperationV1[];
   listAwaitingProof(): Array<Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>>;
   listRecoveryConflicts(): Array<{ dispatchId: string; error: DispatchLaunchOperationConflictError }>;
@@ -313,7 +315,8 @@ export function createDispatchLaunchOperationStore(input: {
       });
     },
     listRecoverable() {
-      return listMatching(operation => !TERMINAL_STATES.has(operation.state) && operation.state !== 'awaiting_proof');
+      return listMatching(operation => (operation.directProtocol && TERMINAL_STATES.has(operation.state))
+        || (!TERMINAL_STATES.has(operation.state) && operation.state !== 'awaiting_proof'));
     },
     listAwaitingProof() {
       return listMatching(operation => operation.state === 'awaiting_proof') as Array<Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>>;

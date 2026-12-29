@@ -2,7 +2,7 @@ import type { BotConfig } from '../bot-registry.js';
 import { ensureBotChatGrantMatrix } from '../cli/exact-chat-grant-client.js';
 import { findOnlineDaemon } from '../utils/daemon-discovery.js';
 import { loadDaemonIpcSecret } from './daemon-ipc-auth.js';
-import type { DispatchLaunchPrepareRequestV1 } from './dispatch-launch-contract.js';
+import type { DispatchLaunchOperationV1, DispatchLaunchPrepareRequestV1 } from './dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from './dispatch-launch-operation-store.js';
 import { createDispatchLaunchSourceCoordinator } from './dispatch-launch-source.js';
 import { dispatchLaunchSourceSecret } from './dispatch-launch-source-secret.js';
@@ -16,6 +16,7 @@ export async function orchestrateDirectDispatch(input: {
   sourceBot: BotConfig;
   parent: { chatId: string; scope: 'chat' | 'thread'; rootMessageId?: string };
   registerProject?(rootMessageId: string): Promise<void>;
+  settleProject?(operation: DispatchLaunchOperationV1): Promise<void>;
   assertSourceTurn(): void;
 }) {
   const { dataDir, assertSourceTurn } = input;
@@ -37,6 +38,9 @@ export async function orchestrateDirectDispatch(input: {
     sourceLarkAppId: sourceApp, targetDaemon, sourceCredential: { larkAppId: sourceApp, secret }, store,
     now: () => new Date(),
   });
+  const settleFailure = async (operation: DispatchLaunchOperationV1) => {
+    if (await settleDirectDispatchFailure(dataDir, operation)) await input.settleProject?.(operation);
+  };
   // On replay use the testimony frozen by this source daemon on the first attempt.
   // The live interactive caller may have cleared while the same managed turn continues.
   const existing = store.get(request.dispatchId);
@@ -59,7 +63,7 @@ export async function orchestrateDirectDispatch(input: {
   if (!reserved.ok) return { ...reserved, stage: 'reserve-root' };
   if (reserved.operation.state === 'awaiting_proof') return reserved;
   if (['failed', 'cancelled', 'delivery_unknown'].includes(reserved.operation.state)) {
-    await settleDirectDispatchFailure(dataDir, reserved.operation);
+    await settleFailure(reserved.operation);
     return reserved;
   }
   await registerDirectDispatch({
@@ -73,6 +77,6 @@ export async function orchestrateDirectDispatch(input: {
   }
   const started = await coordinator.start(request.dispatchId);
   const finalOperation = started.ok ? started.operation : store.get(request.dispatchId);
-  if (finalOperation) await settleDirectDispatchFailure(dataDir, finalOperation);
+  if (finalOperation) await settleFailure(finalOperation);
   return started.ok ? started : { ...started, stage: 'start' };
 }

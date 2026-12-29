@@ -1117,7 +1117,7 @@ import {
   resolveDispatchReportContinuation,
 } from './core/dispatch-report-binding.js';
 import { buildDispatchHandoffRequest, resolveDispatchHandoffThreadRoot } from './core/dispatch-handoff.js';
-import { recordDispatchRegistryEntry, updateDispatchRegistry, updateDispatchRegistrySync } from './core/dispatch-registry.js';
+import { readDispatchRegistry, recordDispatchRegistryEntry, updateDispatchRegistry, updateDispatchRegistrySync } from './core/dispatch-registry.js';
 import { recordDispatchLastReport } from './core/dispatch-task-tree.js';
 import { initialDispatchLifecycle } from './core/dispatch-lifecycle.js';
 import { evaluateDispatchLaunchBindingApplication, registerDispatchLaunchBinding } from './core/dispatch-launch-binding.js';
@@ -1302,6 +1302,7 @@ import {
   DISPATCH_LAUNCH_ID_RE,
   parseDispatchLaunchPrepareRequest,
   type DispatchLaunchPrepareRequestV1,
+  type DispatchLaunchOperationV1,
   effectiveOverrideSchema,
   requestedOverrideSchema,
 } from './core/dispatch-launch-contract.js';
@@ -11587,6 +11588,30 @@ function workflowDaemonMutationRoute<K extends WorkflowDaemonMutation>(
   });
 }
 
+/** A direct launch that certainly failed before its first accepted turn must not
+ * leave the project workstream pending forever. The registry settlement has
+ * already rejected progress evidence and superseded kickoffs; the coordinator's
+ * direct-phase guard repeats that protection against an early project report. */
+async function settleDirectProjectFailure(dataDir: string, operation: DispatchLaunchOperationV1): Promise<void> {
+  const dispatchRoot = 'rootMessageId' in operation ? operation.rootMessageId : undefined;
+  if (!dispatchRoot) return;
+  const raw = readDispatchRegistry(join(dataDir, 'orchestrate-dispatch.json'))[dispatchRoot];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const entry = raw as Record<string, unknown>;
+  if (entry.directDispatchId !== operation.dispatchId || entry.orchSessionId !== operation.sourceSessionId
+    || typeof entry.orchChatId !== 'string') return;
+  const chatId = entry.orchChatId;
+  const project = readProjectGroup(dataDir, chatId);
+  const workstream = project?.workstreams.find(item => item.dispatchRoot === dispatchRoot);
+  if (!project || project.larkAppId !== operation.sourceLarkAppId || !workstream) return;
+  await projectCoordinator.run({
+    dataDir, chatId, larkAppId: project.larkAppId, coordinatorSessionId: project.coordinatorSessionId,
+  }, {
+    action: 'dispatch', directPhase: 'start', dispatchRoot, title: workstream.title,
+    purpose: workstream.purpose, owners: workstream.owners, status: 'failed', progress: 0,
+  });
+}
+
 export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunchTargetCoordinator {
   const operationStore = createDispatchLaunchOperationStore({
     dataDir: config.session.dataDir, ownerLarkAppId: cfg.larkAppId,
@@ -11727,7 +11752,13 @@ export function createDaemonDispatchLaunchTarget(cfg: BotConfig): DispatchLaunch
         `📋 子项目：${neutralizeDispatchAtTags(operation.kickoff.payload.title)}`, 'text', providerUuid,
       );
     },
-    settleDirectFailure: operation => settleDirectDispatchFailure(config.session.dataDir, operation),
+    settleDirectFailure: async operation => {
+      const settleProject = await settleDirectDispatchFailure(config.session.dataDir, operation);
+      // Only the source daemon owns its project coordinator and publication identity.
+      if (settleProject && operation.owner === 'source' && operation.sourceLarkAppId === cfg.larkAppId) {
+        await settleDirectProjectFailure(config.session.dataDir, operation);
+      }
+    },
     verifyDirectBinding: (operation, rootMessageId) =>
       !!readDirectDispatchContext(config.session.dataDir, operation, rootMessageId),
     readDirectWorkerGeneration: operation => {
@@ -12052,6 +12083,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/dispatch-direct', async (req, res, { 
             purpose: request.kickoff.payload.brief, owners: [request.targetLarkAppId], status: 'pending', progress: 0,
           }, assertSourceTurn);
         },
+        settleProject: operation => settleDirectProjectFailure(config.session.dataDir, operation),
         assertSourceTurn,
       }));
     return jsonRes(res, result.ok ? 200 : 409, result);

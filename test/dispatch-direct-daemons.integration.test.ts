@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { once } from 'node:events';
 import { expect, it } from 'vitest';
 import { canonicalizeDispatchLaunchKickoff, createDispatchLaunchId, type DispatchLaunchOperationV1 } from '../src/core/dispatch-launch-contract.js';
+import { createDispatchLaunchOperationStore } from '../src/core/dispatch-launch-operation-store.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
 import { deliverWithDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
 import { readDispatchReportBindingSecret } from '../src/core/dispatch-report-binding.js';
@@ -11,8 +12,15 @@ import { readProjectGroup } from '../src/services/project-group-store.js';
 import { REPORT_SESSION_RELAY_ROUTE } from '../src/core/report-session-relay.js';
 import { spawnBunScript } from './helpers/ts-runner.js';
 
-it.each(['cross-chat', 'project', 'repo-defaults'])('%s delivers reports before start returns and rejects the superseded kickoff', async scenario => {
-  const chatId = scenario === 'project' ? 'oc_parent' : 'oc_child';
+it.each([
+  'cross-chat', 'project', 'repo-defaults',
+  'project-capacity-failure', 'project-refusal-failure', 'project-delivery-unknown',
+])('%s orchestrates through real source and target daemons', async scenario => {
+  const projectScenario = scenario.startsWith('project');
+  const failureScenario = scenario === 'project-capacity-failure' || scenario === 'project-refusal-failure'
+    || scenario === 'project-delivery-unknown';
+  const directoryDefaults = scenario === 'repo-defaults' || scenario === 'project-refusal-failure';
+  const chatId = projectScenario ? 'oc_parent' : 'oc_child';
   const root = mkdtempSync(join(tmpdir(), 'botmux-direct-daemons-'));
   const dataDir = join(root, 'data');
   const secret = 'test-dashboard-secret';
@@ -21,9 +29,9 @@ it.each(['cross-chat', 'project', 'repo-defaults'])('%s delivers reports before 
   mkdirSync(join(dataDir, 'dashboard-daemons'), { recursive: true });
   const bots = ['cli_source', 'cli_target'].map(app => ({
     name: app, larkAppId: app, larkAppSecret: 'test-' + app, cliId: 'codex', backendType: 'tmux',
-    workingDir: root, defaultWorkingDir: root, allowedUsers: app === 'cli_target' && scenario === 'repo-defaults'
+    workingDir: root, defaultWorkingDir: root, allowedUsers: app === 'cli_target' && directoryDefaults
       ? ['ou_owner', 'ou_source'] : ['ou_owner'], model: 'default-model', codexRpcInput: false,
-    ...(app === 'cli_target' && scenario !== 'repo-defaults' ? { dispatchLaunchPolicy: { schemaVersion: 1, enabled: true,
+    ...(app === 'cli_target' && !directoryDefaults ? { dispatchLaunchPolicy: { schemaVersion: 1, enabled: true,
       allowedSourceAppIds: ['cli_source'], allowedModels: ['chosen-model'], allowedReasoningEfforts: ['high'] } } : {}),
   }));
   const cfg = join(root, 'bots.json');
@@ -58,9 +66,9 @@ it.each(['cross-chat', 'project', 'repo-defaults'])('%s delivers reports before 
       source: { larkAppId: 'cli_source', sessionId: source.sessionId, turnId: 'om_parentturn' },
       targetLarkAppId: 'cli_target', chatId,
       kickoff: canonicalizeDispatchLaunchKickoff({ title: 'child', brief: 'run task',
-        sourceDisplay: 'source', targetLarkAppId: 'cli_target', ...(scenario === 'repo-defaults' ? { workingDir: root } : {}) }),
+        sourceDisplay: 'source', targetLarkAppId: 'cli_target', ...(directoryDefaults ? { workingDir: root } : {}) }),
       expiresAt: new Date(Date.now() + 600_000).toISOString(),
-      requestedOverride: scenario === 'repo-defaults' ? null : { model: 'chosen-model', reasoningEffort: 'high' },
+      requestedOverride: directoryDefaults ? null : { model: 'chosen-model', reasoningEffort: 'high' },
     };
     const path = '/api/sessions/' + source.sessionId + '/dispatch-direct';
     const body = { sessionId: source.sessionId, request, targetOpenId: 'ou_target' };
@@ -70,8 +78,43 @@ it.each(['cross-chat', 'project', 'repo-defaults'])('%s delivers reports before 
     expect(existsSync(join(dataDir, 'seeds.jsonl'))).toBe(false);
     const stale = await post(source.port, path, { ...body, request: { ...request, source: { ...request.source, turnId: 'om_old' } } });
     expect(stale.status).toBe(403);
-    const held = once(nodes[1].child, 'message');
     const start = post(source.port, path, body).then(r => r.json());
+    if (failureScenario) {
+      const receipt = await start;
+      const rootId = 'om_reserved';
+      const state = scenario === 'project-delivery-unknown' ? 'delivery_unknown' : 'failed';
+      if (scenario === 'project-refusal-failure') {
+        expect(receipt).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', stage: 'start' });
+      } else {
+        expect(receipt).toMatchObject({ ok: true, operation: { state, rootMessageId: rootId } });
+      }
+      for (const ownerLarkAppId of ['cli_source', 'cli_target']) {
+        expect(createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId }).get(dispatchId)).toMatchObject({
+          state, rootMessageId: rootId,
+        });
+      }
+      const registry = JSON.parse(readFileSync(join(dataDir, 'orchestrate-dispatch.json'), 'utf8'))[rootId];
+      expect(registry).toMatchObject({
+        status: state === 'failed' ? 'failed' : 'timed_out',
+        acceptanceState: state === 'failed' ? 'failed' : 'timed_out',
+      });
+      const project = readProjectGroup(dataDir, chatId)!;
+      expect(project.workstreams).toMatchObject([{ dispatchRoot: rootId,
+        status: state === 'failed' ? 'failed' : 'pending', progress: 0 }]);
+      expect(project.card?.messageId).toBe(state === 'failed' ? 'om_project_card' : undefined);
+
+      // Replaying either the 200 terminal operation or the definite 409 refusal
+      // reconciles the same records without replacing the root or starting a worker.
+      await expect(post(source.port, path, body).then(r => r.json())).resolves.toMatchObject({
+        ok: true, operation: { state, rootMessageId: rootId },
+      });
+      expect(readProjectGroup(dataDir, chatId)!.workstreams).toMatchObject([{ dispatchRoot: rootId,
+        status: state === 'failed' ? 'failed' : 'pending' }]);
+      expect(lines('seeds')).toHaveLength(1);
+      expect(existsSync(join(dataDir, 'forks.jsonl'))).toBe(scenario === 'project-delivery-unknown');
+      return;
+    }
+    const held = once(nodes[1].child, 'message');
     const [op] = await Promise.race([
       held as Promise<[Extract<DispatchLaunchOperationV1, { state: 'awaiting_proof' }>]>,
       start.then(r => { throw new Error('start returned before report: ' + JSON.stringify(r)); }),
@@ -95,7 +138,7 @@ it.each(['cross-chat', 'project', 'repo-defaults'])('%s delivers reports before 
     const registry = JSON.parse(readFileSync(join(dataDir, 'orchestrate-dispatch.json'), 'utf8'))[rootId];
     expect(registry).toMatchObject({ targetChatId: chatId, acceptanceState: 'requested', status: 'dispatched',
       targetAppIds: ['cli_target'], bots: ['ou_target'], reportBinding: { payload: {
-        targetChatId: 'oc_parent', targetSessionId: source.sessionId, targetLarkAppId: 'cli_source', targetScope: scenario === 'project' ? 'chat' : 'thread',
+        targetChatId: 'oc_parent', targetSessionId: source.sessionId, targetLarkAppId: 'cli_source', targetScope: projectScenario ? 'chat' : 'thread',
       } } });
     expect(registry.effectiveRuntime).toBeUndefined();
 
@@ -118,13 +161,13 @@ it.each(['cross-chat', 'project', 'repo-defaults'])('%s delivers reports before 
       const receipt = JSON.parse(stdout.trim().split('\n').at(-1)!);
       expect(receipt).toMatchObject({ success: true, delivery: 'orchestrator-session', viaRegistry: true,
         reportedTo: source.sessionId, recipient: { botAppId: 'cli_source', sessionId: source.sessionId } });
-      if (scenario === 'project') expect(receipt.projectSynced, JSON.stringify(receipt)).toBe(true);
+      if (projectScenario) expect(receipt.projectSynced, JSON.stringify(receipt)).toBe(true);
     }
     expect(lines('parent-inputs').map(entry => entry.sessionId)).toEqual(Array(3).fill(source.sessionId));
     nodes[1].child.send('release');
     expect(await start).toMatchObject({ ok: true, operation: { state: 'awaiting_proof', rootMessageId: rootId } });
     expect(await (await post(source.port, path, body)).json()).toMatchObject({ ok: true, operation: { rootMessageId: rootId } });
-    if (scenario === 'project') {
+    if (projectScenario) {
       const projectSync = await post(source.port, '/api/sessions/' + source.sessionId + '/project', {
         action: 'dispatch', dispatchRoot: rootId, title: 'child', directPhase: 'start', status: 'in_progress',
       });

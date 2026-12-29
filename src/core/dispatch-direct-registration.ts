@@ -105,21 +105,43 @@ export function directDispatchOpeningInput(
   };
 }
 
-export async function settleDirectDispatchFailure(dataDir: string, op: DispatchLaunchOperationV1): Promise<void> {
+/**
+ * Settle the registry for an exact direct launch. The return value is a replay-safe
+ * authorization to settle a still-pending project workstream as failed. An unknown
+ * replay may reuse an already-certain peer failure, but cannot create one itself;
+ * progress evidence and superseded kickoffs always block that project write.
+ */
+export async function settleDirectDispatchFailure(dataDir: string, op: DispatchLaunchOperationV1): Promise<boolean> {
   if (op.directProtocol !== 'v1' || (op.state !== 'failed' && op.state !== 'delivery_unknown' && op.state !== 'cancelled')
-    || !op.rootMessageId) return;
+    || !op.rootMessageId) return false;
   const rootId = op.rootMessageId;
   const secret = readDispatchReportBindingSecret(dataDir);
-  if (!secret) return;
-  await updateDispatchRegistrySync(registryPath(dataDir), registry => {
+  if (!secret) return false;
+  return updateDispatchRegistrySync(registryPath(dataDir), registry => {
     const entry = registry[rootId] as Record<string, unknown> | undefined;
-    if (!entry || entry.status !== 'dispatched' || entry.acceptanceState !== 'requested' || entry.lastReport
-      || (entry.attemptAt !== undefined && entry.attemptAt !== op.createdAt)
+    if (!entry || entry.lastReport
+      // attemptAt is the source attempt's timestamp. A recovering target has its
+      // own durable createdAt; dispatchId/sourceTurnId and the signed binding are
+      // the cross-daemon identity, not two processes' wall-clock observations.
+      || (op.owner === 'source' && entry.attemptAt !== undefined && entry.attemptAt !== op.createdAt)
       || !registeredBinding(entry, secret, op, rootId)
-      || !canSettleDirectDispatchKickoff(kickoffIdentity(dataDir, secret, op, rootId))) return;
+      || !canSettleDirectDispatchKickoff(kickoffIdentity(dataDir, secret, op, rootId))) return false;
     const status = op.state === 'delivery_unknown' ? 'timed_out' : 'failed';
+    const transportState = status === 'failed' ? 'failed' : 'dispatched';
+    const existingCertainFailure = entry.status === 'failed' && entry.transportState === 'failed'
+      && entry.acceptanceState === 'failed' && typeof entry.failedAt === 'string';
+    // A cancellation or another definite failure already recorded by the peer is
+    // stronger than this replay's local expiry/unknown observation. Preserve its
+    // reason, but let the source finish a project write interrupted after that CAS.
+    if (existingCertainFailure) return true;
+    const existingUnknown = entry.status === 'timed_out' && entry.transportState === 'dispatched'
+      && entry.acceptanceState === 'timed_out';
+    const initial = entry.status === 'dispatched' && entry.acceptanceState === 'requested';
+    // A later certain target observation can upgrade source-side unknown delivery.
+    // Unknown-on-unknown and every accepted/reported state remain untouched.
+    if (!initial && !(existingUnknown && op.state !== 'delivery_unknown')) return false;
     const now = new Date().toISOString();
-    Object.assign(entry, { status, transportState: status === 'failed' ? 'failed' : 'dispatched',
-      acceptanceState: status, errorCode: op.errorCode, failedAt: now, updatedAt: now });
+    Object.assign(entry, { status, transportState, acceptanceState: status, errorCode: op.errorCode, failedAt: now, updatedAt: now });
+    return op.state !== 'delivery_unknown';
   });
 }

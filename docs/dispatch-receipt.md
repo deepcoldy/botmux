@@ -75,6 +75,7 @@ launch-model 与 reasoning compatibility 校验。catalog 不可读、模型不�
 
 单独指定 `--repo` 时回执的 `requestedLaunch` 为 `null`。`awaiting_proof` 不会产生 `accepted` 或 `effectiveRuntime`。
 父会话有项目卡时，来源 daemon 在启动 Worker 前登记待办工作流。收到 `awaiting_proof` 后刷新任务树和项目卡，尚无回报的工作流进入 `in_progress`。如果子任务已经回报，刷新会保留该回报、状态和进度。
+根消息预留后若 `start` 确定失败或取消，来源 daemon 将尚无回报的项目工作流结算为 `failed`；重试可补齐中断的项目写入，但不能覆盖已有回报或后继 `--into` kickoff。单独的 `delivery_unknown` 保持 `pending` 等待对账；对端已有或后来确认的确定失败优先，取消原因不被本地到期/unknown 重放改写。来源恢复不会自动重放开工：`prepared` / `root_reserved` 到期记为失败，可能已经发出 `start` 的 `starting` 到期记为 `delivery_unknown`。
 
 要确认 Worker 真正在跑的 model/effort，需要向目标 daemon 的
 `GET /api/sessions/:sessionId`（或 sessions 只读列表）二次查询。该接口只有在 Worker

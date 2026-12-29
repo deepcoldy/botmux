@@ -121,6 +121,34 @@ describe('dispatch launch operation store', () => {
     onlyDirectRecord();
   });
 
+  it('rejects reserved-root replacement or removal while allowing the same root to advance', () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-root-'));
+    const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_source' });
+    const preparing = { ...operation('preparing'), directProtocol: 'v1' as const };
+    const prepared = { ...operation('prepared'), directProtocol: 'v1' as const,
+      updatedAt: '2026-09-03T10:00:01.000Z' };
+    const reserved: DispatchLaunchOperationV1 = { ...prepared, state: 'root_reserved', rootMessageId: 'om_reserved',
+      updatedAt: '2026-09-03T10:00:02.000Z' };
+    store.create(preparing);
+    store.transition({ dispatchId: DISPATCH_ID, expectedState: 'preparing', next: prepared });
+    store.transition({ dispatchId: DISPATCH_ID, expectedState: 'prepared', next: reserved });
+
+    const { rootMessageId: _reservedRoot, ...withoutRoot } = reserved;
+    for (const next of [
+      { ...reserved, state: 'starting' as const, rootMessageId: 'om_replaced', updatedAt: '2026-09-03T10:00:03.000Z' },
+      { ...withoutRoot, state: 'failed' as const, errorCode: 'POLICY_DENIED' as const,
+        updatedAt: '2026-09-03T10:00:03.000Z' },
+    ]) {
+      expect(() => store.transition({ dispatchId: DISPATCH_ID, expectedState: 'root_reserved', next }))
+        .toThrow('transition changed reserved root');
+      expect(store.get(DISPATCH_ID)).toEqual(reserved);
+    }
+
+    const starting: DispatchLaunchOperationV1 = { ...reserved, state: 'starting', updatedAt: '2026-09-03T10:00:03.000Z' };
+    store.transition({ dispatchId: DISPATCH_ID, expectedState: 'root_reserved', next: starting });
+    expect(store.get(DISPATCH_ID)).toEqual(starting);
+  });
+
   it('creates idempotently, persists CAS transitions, and separates pre-launch from launched operations', () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-'));
     const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_source' });
