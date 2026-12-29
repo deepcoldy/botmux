@@ -296,6 +296,90 @@ export function mergeCardFooterExtensionSegments<T extends { extensionSegments?:
   }
 }
 
+export interface CardFooterExtensionTarget {
+  ctx: CardFooterExtensionContext;
+  extension: CardFooterExtensionConfig | undefined;
+}
+
+export interface CardFooterExtensionPollerOptions {
+  runner?: CardFooterExtensionRunner;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+}
+
+/** 定时器提前 1~5ms 唤醒时的最小补齐间隔，避免错过整轮 refreshSeconds。 */
+const POLLER_MIN_RESCHEDULE_MS = 50;
+
+/**
+ * 在 daemon 生命周期内后台预热并按各 bot 的 `refreshSeconds` 定时保活
+ * `cardFooterExtension` 缓存。
+ *
+ * `getCardFooterExtensionSegments` 本身是只读缓存 + 惰性触发：对于关闭流式进度卡
+ * （`disableStreamingCard: true`）或两次发卡间隔超过 `STALE_MS`（10 分钟）的低频
+ * bot，仅靠发卡瞬间触发会先命中冷缓存/陈旧门槛返回 `undefined`，后台跑完时卡片
+ * 已发出。启动时立即预热一次，并按最近到期时间自调度 `setTimeout`（已 `unref`），
+ * 没有 bot 配置扩展时不挂定时器；返回的 `stop()` 幂等且可安全在 shutdown / exit 调用。
+ */
+export function startCardFooterExtensionPoller(
+  getTargets: () => readonly CardFooterExtensionTarget[],
+  opts?: CardFooterExtensionPollerOptions,
+): () => void {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const tick = () => {
+    timer = undefined;
+    if (stopped) return;
+
+    let targets: readonly CardFooterExtensionTarget[];
+    try {
+      targets = getTargets();
+    } catch {
+      return;
+    }
+
+    const now = opts?.now ? opts.now() : Date.now();
+    let nextDelayMs: number | undefined;
+
+    for (const target of targets) {
+      getCardFooterExtensionSegments(target.ctx, target.extension, {
+        now,
+        runner: opts?.runner,
+        env: opts?.env,
+      });
+      if (!target.extension) continue;
+      const rawRefreshSec = target.extension.refreshSeconds;
+      const refreshSec = typeof rawRefreshSec === 'number' && Number.isFinite(rawRefreshSec)
+        ? Math.min(MAX_REFRESH_SECONDS, Math.max(MIN_REFRESH_SECONDS, Math.round(rawRefreshSec)))
+        : DEFAULT_REFRESH_SECONDS;
+      const refreshMs = refreshSec * 1000;
+      const entry = cache.get(target.ctx.larkAppId);
+      const remaining = entry?.attemptAt !== undefined
+        ? refreshMs - (now - entry.attemptAt)
+        : refreshMs;
+      const targetDelay = remaining > 0 ? Math.max(POLLER_MIN_RESCHEDULE_MS, remaining) : refreshMs;
+      if (nextDelayMs === undefined || targetDelay < nextDelayMs) {
+        nextDelayMs = targetDelay;
+      }
+    }
+
+    if (!stopped && nextDelayMs !== undefined) {
+      timer = setTimeout(tick, nextDelayMs);
+      timer.unref?.();
+    }
+  };
+
+  tick();
+
+  return () => {
+    stopped = true;
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+}
+
 /** 测试用：清空缓存；返回进行中的刷新，便于 await。 */
 export function __testOnly_cardFooterExtensionCache(): {
   reset: () => void;

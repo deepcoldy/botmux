@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, type spawn } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer, connect, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
@@ -18,10 +18,12 @@ import {
   normalizeCardFooterExtension,
   parseCardFooterExtensionOutput,
   runCardFooterExtensionCommand,
+  startCardFooterExtensionPoller,
   COMMAND_TIMEOUT_MS,
   EXIT_DRAIN_MS,
   STALE_MS,
   type CardFooterExtensionRunner,
+  type CardFooterExtensionTarget,
 } from '../src/services/card-footer-extension.js';
 import { cardUsageFooterSegment, buildReplyCardFooter } from '../src/im/lark/md-card.js';
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
@@ -353,5 +355,117 @@ describe('extension segments on the card', () => {
     });
     // 页脚只剩扩展段一个内容源：用量关掉后整段页脚都不存在。
     expect(hidden).toBeNull();
+  });
+});
+
+describe('startCardFooterExtensionPoller', () => {
+  beforeEach(() => cache.reset());
+
+  it('warms cold cache on startup so the very first card read already sees segments', async () => {
+    vi.useFakeTimers();
+    try {
+      let runs = 0;
+      const runner: CardFooterExtensionRunner = async () => `remain #${++runs}`;
+      const ext = { command: 'q', refreshSeconds: 60 };
+      const stop = startCardFooterExtensionPoller(() => [{ ctx, extension: ext }], { runner });
+      try {
+        await cache.pending(ctx.larkAppId);
+        // 首次发卡读取即可直接命中，不再因为冷缓存返回 undefined。
+        expect(getCardFooterExtensionSegments(ctx, ext, { runner })).toEqual(['remain #1']);
+        expect(runs).toBe(1);
+      } finally {
+        stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps cached segments fresh across idle gaps longer than STALE_MS (e.g. disableStreamingCard bots)', async () => {
+    vi.useFakeTimers();
+    try {
+      let runs = 0;
+      const runner: CardFooterExtensionRunner = async () => `remain #${++runs}`;
+      const ext = { command: 'q', refreshSeconds: 60 };
+      const stop = startCardFooterExtensionPoller(() => [{ ctx, extension: ext }], { runner });
+      try {
+        await cache.pending(ctx.larkAppId);
+        expect(runs).toBe(1);
+        // 模拟 15 分钟没有任何发卡/流式读取（超过 STALE_MS = 10 分钟）。
+        await vi.advanceTimersByTimeAsync(STALE_MS + 5 * 60_000);
+        await cache.pending(ctx.larkAppId);
+        expect(runs).toBeGreaterThanOrEqual(15);
+        expect(getCardFooterExtensionSegments(ctx, ext, { runner })).toEqual([`remain #${runs}`]);
+      } finally {
+        stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('schedules multiple bots at their independent refreshSeconds and stops cleanly', async () => {
+    vi.useFakeTimers();
+    try {
+      const counts = new Map<string, number>();
+      const runner: CardFooterExtensionRunner = async (command) => {
+        const next = (counts.get(command) ?? 0) + 1;
+        counts.set(command, next);
+        return `${command}:${next}`;
+      };
+      const ctxFast = { larkAppId: 'cli_fast', cliId: 'traex', botName: 'fast' };
+      const ctxSlow = { larkAppId: 'cli_slow', cliId: 'codex', botName: 'slow' };
+      const targets: CardFooterExtensionTarget[] = [
+        { ctx: ctxFast, extension: { command: 'fast', refreshSeconds: 20 } },
+        { ctx: ctxSlow, extension: { command: 'slow', refreshSeconds: 60 } },
+      ];
+      const stop = startCardFooterExtensionPoller(() => targets, { runner });
+      await cache.pending(ctxFast.larkAppId);
+      await cache.pending(ctxSlow.larkAppId);
+      expect(counts.get('fast')).toBe(1);
+      expect(counts.get('slow')).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await cache.pending(ctxFast.larkAppId);
+      await cache.pending(ctxSlow.larkAppId);
+      expect(counts.get('fast')).toBe(4);
+      expect(counts.get('slow')).toBe(2);
+
+      stop();
+      stop(); // idempotent
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(counts.get('fast')).toBe(4);
+      expect(counts.get('slow')).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('schedules no timer when no bot configures cardFooterExtension', async () => {
+    vi.useFakeTimers();
+    try {
+      let polls = 0;
+      const runner = vi.fn(async () => 'unused');
+      const stop = startCardFooterExtensionPoller(
+        () => {
+          polls++;
+          return [{ ctx, extension: undefined }];
+        },
+        { runner },
+      );
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(polls).toBe(1);
+      expect(runner).not.toHaveBeenCalled();
+      stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('wires daemon startup and both shutdown/exit cleanup hooks', () => {
+    const daemonSource = readFileSync(new URL('../src/daemon.ts', import.meta.url), 'utf8');
+    expect(daemonSource).toContain('startCardFooterExtensionPoller(');
+    const stopMatches = daemonSource.match(/stopCardFooterExtensionPoller\(\);/g) ?? [];
+    expect(stopMatches.length).toBeGreaterThanOrEqual(2);
   });
 });

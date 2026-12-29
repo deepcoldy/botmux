@@ -242,6 +242,7 @@ import { settleTurnReplyCards, sweepInterruptedReplyCards, sweepSettledReplyCard
 import { resolveBrowserTargets, detectRunningBrowsers } from './core/browser-restart.js';
 import { countHostOverload } from './im/lark/card-handler.js';
 import { startOncallHandoffRecovery } from './im/lark/oncall-group.js';
+import { startCardFooterExtensionPoller } from './services/card-footer-extension.js';
 import { startOncallImprovement } from './services/oncall-improvement/runtime.js';
 import { startOwnerGroupFollow } from './services/owner-group-follow-runtime.js';
 import { startMaintenance, stopMaintenance, globalInstallUpdateLockTarget } from './core/maintenance.js';
@@ -47502,6 +47503,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const ownerGroupFollower = cfg.apiOnly ? undefined : startOwnerGroupFollow(cfg.larkAppId, config.session.dataDir);
   let docCommentPollTimer: ReturnType<typeof setInterval> | undefined;
   const stopOncallHandoffRecovery = cfg.apiOnly ? undefined : startOncallHandoffRecovery(cfg.larkAppId);
+  // 后台预热并按 refreshSeconds 保活 bots.json `cardFooterExtension`：
+  // 关闭流式卡片或发卡间隔超过 STALE_MS（10 分钟）的 bot，仅靠发卡时惰性触发
+  // 会先返回空段；启动即预热并定时保活，未配置扩展的 bot 不挂定时器。
+  const stopCardFooterExtensionPoller = startCardFooterExtensionPoller(() =>
+    getAllBots().map(bot => ({
+      ctx: { larkAppId: bot.config.larkAppId, cliId: bot.config.cliId, botName: bot.config.name },
+      extension: bot.config.cardFooterExtension,
+    })),
+  );
   if (!cfg.apiOnly) {
     // 文档订阅恢复：重启后订阅可能已失效，给仍活跃的会话重订阅；会话没恢复
     // （已关/丢失）的订阅则退订 + 清表，避免「命中订阅但无会话」的孤儿。
@@ -49619,6 +49629,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     ownerGroupFollower?.stop();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();
+    stopCardFooterExtensionPoller();
     for (const session of vcMeetingSessions.values()) cleanupVcMeetingDaemonSession(session, 'daemon-shutdown');
     vcMeetingSessions.clear();
     for (const closing of vcMeetingClosingConsumerSessions.values()) {
@@ -49956,6 +49967,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     stopPluginObservationDispatcher();
     clearInterval(docCommentPollTimer);
     stopOncallHandoffRecovery?.();
+    stopCardFooterExtensionPoller();
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);
     setDurableBridgeFinalOutputHandler(undefined);
     setDurableSessionSendHandler(null);
