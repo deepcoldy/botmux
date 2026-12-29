@@ -4,6 +4,8 @@ import { getMessageDetail, type LarkRequestOptions } from './client.js';
 import { logger } from '../../utils/logger.js';
 import {
   buildHistoryMentionNames,
+  buildMentionKeyRegex,
+  collectNumericPrefixedMentionKeys,
   fillMissingMentionNames,
   findProtectedMentionSpans,
   resolveLocalBotDisplayName,
@@ -1361,12 +1363,13 @@ export function resolveMentions(
         byKey.set(mention.key, mention);
       }
     }
-    // Feishu numbers are one token: a missing @_user_10 must never match @_user_1.
-    // Other structured keys are literal and may contain regexp punctuation.
-    const customKeys = [...byKey.keys()].filter(key => !/^@_user_\d+$/.test(key));
-    const keys = customKeys.length
-      ? new RegExp(['@_user_\\d+', ...customKeys.sort((a, b) => b.length - a.length).map(escapeRegExp)].join('|'), 'g')
-      : /@_user_\d+/g;
+    // Feishu numbers are one token: a missing @_user_10 must never match @_user_1,
+    // while declared numeric-prefix custom keys (e.g. @_user_1a, named or nameless)
+    // match whole so their prefix is never truncated or misattributed.
+    const keys = buildMentionKeyRegex([
+      ...byKey.keys(),
+      ...collectNumericPrefixedMentionKeys(enrichedMentions),
+    ]);
     const renderKeys = (raw: string) => {
       const spans: string[] = [];
       let cursor = 0;
@@ -1558,13 +1561,11 @@ function renderPostCodeBlock(node: any): string {
 function resolvePostTextMentionKeys(
   raw: string,
   byKey: ReadonlyMap<string, string>,
+  declaredNumericKeys: readonly string[],
   onMentionName?: (name: string) => void,
 ): string {
   if (!raw) return raw;
-  const customKeys = [...byKey.keys()].filter(key => !/^@_user_\d+$/.test(key));
-  const pattern = customKeys.length
-    ? new RegExp(['@_user_\\d+', ...customKeys.sort((a, b) => b.length - a.length).map(escapeRegExp)].join('|'), 'g')
-    : /@_user_\d+/g;
+  const pattern = buildMentionKeyRegex([...byKey.keys(), ...declaredNumericKeys]);
   return withProtectedSpansMasked(raw, [...byKey.values()], (source) => {
     const spans: string[] = [];
     let cursor = 0;
@@ -1592,6 +1593,7 @@ function renderPostNode(
   postMentions?: {
     enriched: readonly any[];
     byKey: ReadonlyMap<string, string>;
+    declaredNumericKeys: readonly string[];
     options?: MentionNameResolutionOptions;
   },
 ): string {
@@ -1599,7 +1601,7 @@ function renderPostNode(
     const raw = node.text ?? '';
     const isCodeStyled = Array.isArray(node.style) && node.style.includes('code');
     return !isCodeStyled && postMentions
-      ? resolvePostTextMentionKeys(raw, postMentions.byKey, onMentionName)
+      ? resolvePostTextMentionKeys(raw, postMentions.byKey, postMentions.declaredNumericKeys, onMentionName)
       : raw;
   }
   if (node.tag === 'a') {
@@ -1736,7 +1738,12 @@ function extractTextContent(
         }
       }
       const postMentions = fillEnabled && (mentions !== undefined || mentionOptions !== undefined)
-        ? { enriched, byKey, options: mentionOptions }
+        ? {
+          enriched,
+          byKey,
+          declaredNumericKeys: collectNumericPrefixedMentionKeys(enriched),
+          options: mentionOptions,
+        }
         : undefined;
       const body = content
         .map((paragraph: any[]) => {

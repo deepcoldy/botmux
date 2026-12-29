@@ -872,4 +872,150 @@ describe('Feishu history read-back preserves mentions of the reading bot', () =>
       enableLocalFill: false,
     }).content).toBe('/status');
   });
+
+  it('matches declared numeric-prefix custom keys (@_user_1a, @_user_1ab, regex punctuation) without breaking short @_user_, numeric overlap, code/URL, @_all, opt-out, or live routing', async () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+
+    const renderPartsText = (parts: any[]): string => parts.map(p => {
+      if (p.type === 'text') return p.text;
+      if (p.type === 'link') return p.text || p.href;
+      if (p.type === 'mention') return `@${p.name}`;
+      if (p.type === 'paragraph') return renderPartsText(p.children ?? []);
+      if (p.type === 'br') return '\n';
+      return `[${p.type}]`;
+    }).join('');
+
+    // 1) Declared numeric-prefix + suffix custom keys (including nested lengths and regex punctuation)
+    // alongside short prefix @_user_, overlapping numeric keys @_user_1 / @_user_10 / @_user_100,
+    // unresolved @_user_1000, real @_all, inline code, and URL literals.
+    const comboMentions = [
+      { key: '@_user_1a', id: BOT_OPEN_ID, id_type: 'open_id', name: '' },
+      { key: '@_user_1ab', id: 'ou_ab', id_type: 'open_id', name: 'ScoutAB' },
+      { key: '@_user_10a', id: 'ou_ten_a', id_type: 'open_id', name: 'TenA' },
+      { key: '@_user_1(x)+[1].*', id: 'ou_meta', id_type: 'open_id', name: 'MetaBot' },
+      { key: '@_user_', id: 'ou_ext', id_type: 'open_id', name: '扩展' },
+      { key: '@_user_1', id: 'ou_one', id_type: 'open_id', name: '一号' },
+      { key: '@_user_10', id: 'ou_ten', id_type: 'open_id', name: '十号' },
+      { key: '@_user_100', id: 'ou_hundred', id_type: 'open_id', name: '百号' },
+      { key: '@_all', id: 'all', id_type: 'open_id' },
+    ];
+    const comboText = [
+      '请 @_user_1a、@_user_1ab、@_user_10a、@_user_1(x)+[1].*、@_user_、@_user_1、@_user_10、@_user_100、@_user_1000 与 @_all',
+      '核对 `@_user_1a` 和 https://example.com/@_user_1a?k=@_all',
+    ].join(' ');
+    const expectedCombo = [
+      '请 @Scout、@ScoutAB、@TenA、@MetaBot、@扩展、@一号、@十号、@百号、 与 @所有人',
+      '核对 `@_user_1a` 和 https://example.com/@_user_1a?k=@_all',
+    ].join(' ');
+
+    const textMsg = restMessage('om_num_prefix_text', 'text', { text: comboText }, { mentions: comboMentions });
+    const postMsg = restMessage('om_num_prefix_post', 'post', {
+      zh_cn: {
+        content: [[
+          { tag: 'text', text: comboText + ' ' },
+          { tag: 'text', text: '@_user_1a', style: ['code'] },
+        ]],
+      },
+    }, { mentions: comboMentions });
+
+    // Normal history CLI read-back path:
+    const historyRes = await readHistoryMessages(
+      APP_ID,
+      [textMsg, postMsg],
+      parseHistoryReadOptions([]),
+      false,
+      {
+        resolveMergedCard: vi.fn(async () => null),
+        expandMergeForward: vi.fn<ExpandMergeForwardFn>(async () => ({ extraResources: [] })),
+      },
+    );
+    expect(historyRes.messages[0]?.content).toBe(expectedCombo);
+    expect(historyRes.messages[1]?.content).toBe(`${expectedCombo} @_user_1a`);
+
+    // Dashboard structured content & parts alignment (both text and post):
+    const dashText = buildStructuredHistoryMessage(textMsg, { larkAppId: APP_ID });
+    expect(dashText.content).toBe(expectedCombo);
+    expect(renderPartsText(dashText.parts ?? [])).toBe(expectedCombo);
+    expect(dashText.parts?.some(p => p.type === 'mention' && p.key === '@_user_1a' && p.name === 'Scout')).toBe(true);
+    expect(dashText.parts?.some(p => p.type === 'mention' && p.key === '@_user_1ab' && p.name === 'ScoutAB')).toBe(true);
+    expect(dashText.parts?.some(p => p.type === 'mention' && p.key === '@_all' && p.isAll === true)).toBe(true);
+    expect(dashText.parts?.some(p => p.type === 'link' && p.href === 'https://example.com/@_user_1a?k=@_all')).toBe(true);
+
+    const dashPost = buildStructuredHistoryMessage(postMsg, { larkAppId: APP_ID });
+    expect(dashPost.content).toBe(`${expectedCombo} @_user_1a`);
+    expect(renderPartsText(dashPost.parts ?? [])).toBe(dashPost.content);
+
+    // 2) Negative controls: no-metadata @_user_1a and literal @_all do not invent mentions.
+    const noMetaMsg = restMessage('om_num_prefix_nometa', 'text', { text: '请 @_user_1a 和 @_all 确认' }, { mentions: [] });
+    const noMetaDash = buildStructuredHistoryMessage(noMetaMsg, { larkAppId: APP_ID });
+    expect(noMetaDash.content).toBe('请 a 和 @_all 确认');
+    expect(renderPartsText(noMetaDash.parts ?? [])).toBe('请 a 和 @_all 确认');
+
+    // 3) Declared nameless @_user_1a alongside named @_user_1 must strip whole without
+    // truncating to @Alicea or orphan "a", aligned across text, post, and Dashboard parts.
+    const namelessOverlapMentions = [
+      { key: '@_user_1', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+      { key: '@_user_1a', id: 'ou_unknown_guest', id_type: 'open_id', name: '' },
+    ];
+    const namelessOverlapText = restMessage(
+      'om_num_prefix_nameless_text',
+      'text',
+      { text: '请 @_user_1 和 @_user_1a 确认' },
+      { mentions: namelessOverlapMentions },
+    );
+    const namelessOverlapPost = restMessage(
+      'om_num_prefix_nameless_post',
+      'post',
+      { zh_cn: { content: [[{ tag: 'text', text: '请 @_user_1 和 @_user_1a 确认' }]] } },
+      { mentions: namelessOverlapMentions },
+    );
+    expect(parseApiMessage(namelessOverlapText, undefined, { resolveMentions: true, larkAppId: APP_ID }).content)
+      .toBe('请 @Alice 和 确认');
+    expect(parseApiMessage(namelessOverlapPost, undefined, { resolveMentions: true, larkAppId: APP_ID }).content)
+      .toBe('请 @Alice 和 确认');
+    const namelessDashText = buildStructuredHistoryMessage(namelessOverlapText, { larkAppId: APP_ID });
+    expect(namelessDashText.content).toBe('请 @Alice 和 确认');
+    expect(renderPartsText(namelessDashText.parts ?? [])).toBe('请 @Alice 和 确认');
+    const namelessDashPost = buildStructuredHistoryMessage(namelessOverlapPost, { larkAppId: APP_ID });
+    expect(namelessDashPost.content).toBe('请 @Alice 和 确认');
+    expect(renderPartsText(namelessDashPost.parts ?? [])).toBe('请 @Alice 和 确认');
+
+    // 4) enableLocalFill:false blocks local backfill for nameless @_user_1a (strips whole cleanly),
+    // and live post routing stays unchanged.
+    const namelessCustom = restMessage('om_num_prefix_nofill', 'text', { text: '@_user_1a /status' }, {
+      mentions: [{ key: '@_user_1a', id: BOT_OPEN_ID, id_type: 'open_id', name: '' }],
+    });
+    expect(parseApiMessage(namelessCustom, undefined, {
+      resolveMentions: true,
+      larkAppId: APP_ID,
+      enableLocalFill: false,
+    }).content).toBe('/status');
+
+    const livePost = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_live_num_prefix_post',
+        chat_id: CHAT_ID,
+        chat_type: 'group',
+        message_type: 'post',
+        create_time: '1700000013000',
+        content: JSON.stringify({ zh_cn: { content: [[{ tag: 'text', text: '@_user_1a /status' }]] } }),
+        mentions: [{ key: '@_user_1a', name: 'Scout', id: { open_id: BOT_OPEN_ID } }],
+      },
+    } as any).parsed;
+    const liveLane = stripCommandLaneMentions(livePost.content, livePost.mentions, {
+      botOpenId: BOT_OPEN_ID,
+      larkAppId: APP_ID,
+    });
+    expect(liveLane).toBe('@_user_1a /status');
+    expect(classifySlash({
+      text: liveLane,
+      context: 'thread',
+      phase: 'ready',
+      passthrough: new Set(),
+      coldStartPassthrough: new Set(),
+      senderIsBot: false,
+      acceptSlashFromBots: false,
+    })).toEqual({ kind: 'forward', reason: 'no_slash' });
+  });
 });

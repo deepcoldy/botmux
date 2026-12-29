@@ -37,6 +37,8 @@ import {
 } from '../im/lark/message-parser.js';
 import {
   buildHistoryMentionNames,
+  buildMentionKeyRegex,
+  collectNumericPrefixedMentionKeys,
   fillMissingMentionNames,
   findProtectedMentionSpans,
   type MentionNameResolutionOptions,
@@ -208,27 +210,6 @@ const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 const RESOURCE_KEY_RE = /^[A-Za-z0-9._-]{1,256}$/;
 const URL_IN_TEXT_RE = /\bhttps?:\/\/[^\s<>"'`]+/gi;
 const AT_TAG_RE = /<at\b([^>]*?)(?:\/>|>((?:(?!<at\b)[\s\S])*?)<\/at>)/gi;
-
-function escapeMentionKeyRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-/**
- * Match every mention token that can occur in inline text: standard `@_user_N`
- * placeholders plus any custom keys (including `@_all`) carried by resolved
- * mention metadata. Raw custom keys are sorted longest-first before escaping,
- * and `@_user_\d+` stays first so numeric placeholders match whole even when a
- * shorter custom prefix like `@_user_` is also present (mirroring resolveMentions).
- */
-function buildMentionTokenRegex(mentionByKey: ReadonlyMap<string, HistoryMention>): RegExp {
-  const customKeys = [...mentionByKey.keys()].filter(key => !/^@_user_\d+$/.test(key));
-  if (customKeys.length === 0) return /@_user_\d+/g;
-  const alternatives = [
-    '@_user_\\d+',
-    ...customKeys.sort((a, b) => b.length - a.length).map(escapeMentionKeyRegExp),
-  ];
-  return new RegExp(alternatives.join('|'), 'g');
-}
 const ALLOWED_STYLES = new Set<HistoryTextStyle>(['bold', 'italic', 'underline', 'lineThrough', 'code']);
 
 export const MAX_MEDIA_PROXY_BYTES = 25 * 1024 * 1024; // 25 MiB
@@ -631,6 +612,7 @@ export function parseInlineTextParts(
   mentions: readonly HistoryMention[] = [],
   style?: HistoryTextStyle[],
   linkify: boolean = true,
+  declaredNumericKeys?: readonly string[],
 ): HistoryMessagePart[] {
   if (!text) return [];
   if (style && style.includes('code')) {
@@ -661,7 +643,11 @@ export function parseInlineTextParts(
     protectedSpans.some(span => start < span.end && end > span.start);
   const spans: MatchSpan[] = [];
 
-  const mentionTokenRe = buildMentionTokenRegex(mentionByKey);
+  const mentionTokenRe = buildMentionKeyRegex([
+    ...mentionByKey.keys(),
+    ...collectNumericPrefixedMentionKeys(mentions),
+    ...(declaredNumericKeys ?? []),
+  ]);
   let m: RegExpExecArray | null;
   while ((m = mentionTokenRe.exec(text)) !== null) {
     const key = m[0];
@@ -680,7 +666,7 @@ export function parseInlineTextParts(
           ...(isAll ? { isAll: true } : {}),
         },
       });
-    } else if (/^@_user_\d+$/.test(key)) {
+    } else if (/^@_user_\d+/.test(key)) {
       spans.push({ start: m.index, end: m.index + key.length });
     }
   }
@@ -759,12 +745,13 @@ export function parsePostParts(
   rawContent: string,
   mentions: readonly HistoryMention[] = [],
   mentionNames?: ReadonlyMap<string, string>,
+  declaredNumericKeys?: readonly string[],
 ): HistoryMessagePart[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawContent);
   } catch {
-    return rawContent ? parseInlineTextParts(rawContent, mentions) : [];
+    return rawContent ? parseInlineTextParts(rawContent, mentions, undefined, true, declaredNumericKeys) : [];
   }
   if (!isPlainObject(parsed)) return [];
   const legacy = resolvePostBody(parsed);
@@ -813,7 +800,7 @@ export function parsePostParts(
         const text = typeof node.text === 'string' ? node.text : '';
         if (!text) continue;
         const style = normalizeStyles(node.style);
-        inlineChildren.push(...parseInlineTextParts(text, mentions, style, true));
+        inlineChildren.push(...parseInlineTextParts(text, mentions, style, true, declaredNumericKeys));
       } else if (tag === 'a') {
         const href = typeof node.href === 'string' ? node.href.trim() : '';
         const text = typeof node.text === 'string' && node.text ? node.text : href;
@@ -1288,6 +1275,7 @@ export function buildStructuredHistoryMessage(
     : undefined;
 
   const mentions = extractHistoryMentions(rawMsg, mentionOptions);
+  const declaredNumericKeys = collectNumericPrefixedMentionKeys(rawMsg?.mentions);
   let content = parsed.content;
   let card: HistoryCardData | undefined;
   let parts: HistoryMessagePart[] = [];
@@ -1300,9 +1288,9 @@ export function buildStructuredHistoryMessage(
       const obj = JSON.parse(rawContent);
       if (typeof obj?.text === 'string') text = obj.text;
     } catch { /* raw text fallback */ }
-    parts = parseInlineTextParts(text, mentions, undefined, true);
+    parts = parseInlineTextParts(text, mentions, undefined, true, declaredNumericKeys);
   } else if (msgType === 'post') {
-    parts = parsePostParts(rawContent, mentions, options.mentionNames);
+    parts = parsePostParts(rawContent, mentions, options.mentionNames, declaredNumericKeys);
   } else if (msgType === 'image') {
     try {
       const obj = JSON.parse(rawContent);

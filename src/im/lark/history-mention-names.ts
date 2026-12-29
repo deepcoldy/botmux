@@ -270,6 +270,64 @@ export function fillMissingMentionNames<T extends Record<string, any>>(
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
 const URL_MASK_STOP_RE = /[\s\u0000-\u001f\u007f<>"'`，。、；：！？【】《》〈〉「」『』“”‘’]/u;
 
+function escapeMentionKeyRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Collect declared custom keys that start with `@_user_<digits>` and carry an
+ * extra suffix (e.g. `@_user_1a`), including nameless entries, so matchers can
+ * handle the full token instead of letting generic `@_user_\d+` truncate or
+ * misattribute the prefix.
+ */
+export function collectNumericPrefixedMentionKeys(mentions: unknown): string[] {
+  if (!Array.isArray(mentions)) return [];
+  const out: string[] = [];
+  for (const m of mentions) {
+    const key = typeof (m as any)?.key === 'string' ? (m as any).key : '';
+    if (key && /^@_user_\d+/.test(key) && !/^@_user_\d+$/.test(key)) {
+      out.push(key);
+    }
+  }
+  return out;
+}
+
+/**
+ * Build a linear-time mention key matcher shared by plain-text, post, and
+ * Dashboard structured-part rendering:
+ * 1. Declared custom keys starting with `@_user_<digits>` (e.g. `@_user_1a`)
+ *    come BEFORE generic `@_user_\d+`, sorted longest-first by raw length, so
+ *    numeric placeholder matching never truncates them.
+ * 2. Generic `@_user_\d+` matches all numeric placeholders whole before any
+ *    shorter custom prefix (e.g. `@_user_`) can steal `@_user_10`/`@_user_1000`.
+ * 3. Remaining custom keys (`@_all`, `@_user_`, display-name keys) follow
+ *    `@_user_\d+`, sorted longest-first by raw length.
+ */
+export function buildMentionKeyRegex(keys: Iterable<string>): RegExp {
+  const numericPrefixed: string[] = [];
+  const otherCustom: string[] = [];
+  const seen = new Set<string>();
+  for (const key of keys) {
+    if (!key || seen.has(key) || /^@_user_\d+$/.test(key)) continue;
+    seen.add(key);
+    if (/^@_user_\d+/.test(key)) numericPrefixed.push(key);
+    else otherCustom.push(key);
+  }
+  if (numericPrefixed.length === 0 && otherCustom.length === 0) {
+    return /@_user_\d+/g;
+  }
+  numericPrefixed.sort((a, b) => b.length - a.length);
+  otherCustom.sort((a, b) => b.length - a.length);
+  return new RegExp(
+    [
+      ...numericPrefixed.map(escapeMentionKeyRegExp),
+      '@_user_\\d+',
+      ...otherCustom.map(escapeMentionKeyRegExp),
+    ].join('|'),
+    'g',
+  );
+}
+
 /**
  * Find non-overlapping literal spans that mention resolution must never rewrite
  * or strip: fenced code blocks (backtick or tilde fences with a matching closing
