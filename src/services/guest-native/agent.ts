@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { publicText } from '../../core/guest-governance/policy.js';
+import { publicAnswer, publicText } from '../../core/guest-governance/policy.js';
 import { guestProfile } from '../../core/guest-governance/capabilities.js';
 import type { GuestAgentRequest } from '../../core/guest-governance/workflow.js';
 import { matchesActualModel } from '../constrained-invocation/guest-agent.js';
@@ -251,7 +251,7 @@ async function runProcess(request: GuestAgentRequest, runtime: GuestRuntime, hom
     try { result = JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')); }
     catch {
       if (mode === 'text' || driver === 'dsh' || /^[{[]/.test(text.trim())) throw new Error('guest_invalid_answer');
-      return publicText(text);
+      return publicAnswer(text, request.origin);
     }
     if (!result || typeof result.answer !== 'string') throw new Error('guest_invalid_answer');
     if (result.pending !== undefined && (!Array.isArray(result.pending) || result.pending.length > 16 ||
@@ -269,7 +269,7 @@ async function runProcess(request: GuestAgentRequest, runtime: GuestRuntime, hom
       }
     }
     for (const attempt of result.pending ?? []) guard(attempt, 'plan', true);
-    return publicText(result.answer);
+    return publicAnswer(result.answer, request.origin);
   } finally { bridge.close(); }
 }
 

@@ -1,3 +1,10 @@
+import { createHash } from 'node:crypto';
+import { config } from '../config.js';
+import { PersonalSubstituteReminders, reminderEligible } from './personal-substitute-reminder.js';
+import { sanitizePersonalAnswer, signedPersonalText } from './personal-substitute-sanitize.js';
+import { personalFlatMarkdown } from './personal-substitute-card.js';
+import { outputDeliveryJournal, type PersonalDeliveryPhase } from '../services/output-delivery-journal.js';
+import { matchesPersonalPeer, planPersonalReply, samePersonalTarget } from './personal-substitute-reply-plan.js';
 import type { BotConfig } from '../bot-registry.js';
 import type { GlobalConfig } from '../global-config.js';
 import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
@@ -10,14 +17,21 @@ import {
 import { logger } from '../utils/logger.js';
 import type { OutputProviderEffectHooks, OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from './personal-substitute-config.js';
-import { notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
+import {
+  DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
+  DEFAULT_PROGRESS_REMINDER_SEC,
+  personalSubstituteScopeRejection,
+  personalSubstituteTransport,
+  tieredForScene,
+  validProgressReminderSec,
+} from './personal-substitute-config.js';
+import { isPersonalSubstituteChatPaused, notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
 import { isSubstituteEnabledForChat } from '../services/substitute-chat-toggle-store.js';
 import {
   sendSubstituteOwnerPlatform,
   type SubstituteOwnerPlatformSendDeps,
 } from './substitute-owner-platform-send.js';
-import { personalSubstituteTransport } from './personal-substitute-config.js';
+import { personalSubstituteInboundRoute, usesAllInternalGroups } from './personal-substitute-inbound-source.js';
 import { boundOwner } from './guest-governance/identity.js';
 import { ownerSendReady, probeLarkCapabilities } from '../platform/lark-capabilities-client.js';
 import {
@@ -29,6 +43,7 @@ import { personalSubstituteNativeP2pOwner } from './personal-substitute-config.j
 export class SubstituteOwnerSendError extends Error {
   readonly code: string;
   readonly pluginId?: string;
+  uncertain = false;
 
   constructor(code: string, pluginId?: string) {
     super(`substitute_owner_send_failed:${code}`);
@@ -49,6 +64,7 @@ export interface SubstituteOwnerFinalInput {
   /** Frozen per-turn authority; old persisted turns without it use legacy config. */
   ownerPolicy?: SubstituteOwnerTurnPolicy;
   clientRequestId: string;
+  phase?: PersonalDeliveryPhase;
   gateway?: ImUserBridgeGateway;
   /** Injectable platform transport seams; production uses the real grant/HTTP clients. */
   platform?: Partial<SubstituteOwnerPlatformSendDeps> & { probe?: typeof probeLarkCapabilities };
@@ -76,6 +92,11 @@ function substituteOwnerSendSignature(input: SubstituteOwnerFinalInput): string 
 
 function ownerSendPayload(input: SubstituteOwnerFinalInput): ImUserBridgeSendRequest {
   const target = input.target;
+  const signature = substituteOwnerSendSignature(input);
+  const policy = input.ownerPolicy;
+  const parts = policy?.personal ? sanitizePersonalAnswer(input.text, signature,
+    [policy.personalOwner?.openId, policy.personalOwner?.unionId, policy.personalBridge?.source?.senderOpenId]
+      .filter((id): id is string => !!id)) : undefined;
   return {
     platform: 'lark',
     sessionId: input.sessionId,
@@ -83,7 +104,8 @@ function ownerSendPayload(input: SubstituteOwnerFinalInput): ImUserBridgeSendReq
     scope: target.mode === 'thread' ? 'thread' : 'chat',
     ...(target.mode === 'thread' ? { rootMessageId: target.rootMessageId } : {}),
     ...(target.mode === 'quote' ? { replyToMessageId: target.rootMessageId } : {}),
-    text: appendOwnerSendSignature(input.text, substituteOwnerSendSignature(input)),
+    text: parts ? signedPersonalText({ ...parts, body: personalFlatMarkdown(parts.body, 'text') })
+      : appendOwnerSendSignature(input.text, signature),
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     editorType: 'simple',
     clientRequestId: input.clientRequestId,
@@ -108,6 +130,18 @@ function assertOwnerSendEnabled(
   global: Pick<GlobalConfig, 'plugins' | 'personalSubstitute'>,
 ): void {
   const personal = global.personalSubstitute;
+  if (input.phase === 'reminder') {
+    const sender = input.ownerPolicy?.personalBridge?.source?.senderOpenId;
+    const reminderSec = personal?.progressReminderSec ?? DEFAULT_PROGRESS_REMINDER_SEC;
+    if (!reminderEligible(input.ownerPolicy) || !validProgressReminderSec(reminderSec) || reminderSec === 0
+        || input.attachments?.length || !sender || personal?.ignoredSenderOpenIds?.includes(sender)) {
+      throw new SubstituteOwnerSendError('reminder_not_enabled');
+    }
+  }
+  if (input.ownerPolicy?.personalBridge?.source?.ownerSelfChat
+      && (!input.ownerPolicy.personal || input.ownerPolicy.transport !== 'platform')) {
+    throw new SubstituteOwnerSendError('transport_changed');
+  }
   if (input.ownerPolicy?.personal === true) {
     if (personal?.enabled !== true || !personal.targetBotAppId
         || personal.targetBotAppId !== input.bot.larkAppId) {
@@ -135,7 +169,18 @@ function assertOwnerSendEnabled(
     } else if (personalSubstituteTransport(personal) !== (input.ownerPolicy.transport ?? 'plugin')) {
       throw new SubstituteOwnerSendError('transport_changed');
     }
-    // Platform sends are group-only. A grant can outlive a chat policy edit.
+    // A grant can outlive a scene, ingress or chat policy edit.
+    const bridge = input.ownerPolicy.personalBridge;
+    const source = bridge?.source;
+    const chatIds = [...new Set([input.chatId, bridge?.providerChatId, bridge?.openChatId]
+      .filter((id): id is string => !!id))];
+    const separateDm = personal.dmScope !== undefined && personal.dmScope !== 'inherit';
+    if (bridge && separateDm && !source) throw new SubstituteOwnerSendError('inbound_changed');
+    if ((input.ownerPolicy.transport === 'platform' || (bridge && separateDm))
+        && (personalSubstituteScopeRejection(personal, source?.chatType ?? 'group', input.chatId, chatIds, source?.ownerSelfChat === true)
+          || (source?.chatType === 'group' && usesAllInternalGroups(personal) && source.internal !== true))) {
+      throw new SubstituteOwnerSendError('not_enabled');
+    }
     if (input.ownerPolicy.transport === 'platform') {
       const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
       if (personal.tieredAccessEnabled || input.global.personalSubstitute?.tieredAccessEnabled) {
@@ -146,20 +191,60 @@ function assertOwnerSendEnabled(
           throw new SubstituteOwnerSendError('owner_identity_unavailable');
         }
       }
-      const bridge = input.ownerPolicy.personalBridge;
-      const chatIds = new Set([input.chatId, bridge?.providerChatId, bridge?.openChatId]
-        .filter((id): id is string => typeof id === 'string' && id.length > 0));
-      const matches = (configured: readonly string[] | undefined) =>
-        configured?.some(chatId => chatIds.has(chatId)) === true;
+      const route = personalSubstituteInboundRoute(personal, source?.chatType ?? 'group');
+      if (source ? route !== 'plugin' : route !== 'bot-ws') {
+        throw new SubstituteOwnerSendError('inbound_changed');
+      }
+      if (source) {
+        const owner = input.ownerPolicy.personalOwner;
+        if (!owner?.unionId || !targets.some(t => !t.appId && t.unionId === owner.unionId
+            && (!owner.openId || t.openId === owner.openId))) {
+          throw new SubstituteOwnerSendError('owner_identity_unavailable');
+        }
+        if (source.replyTarget) {
+          const planned = source.chatMode && planPersonalReply(personal, {
+            ...source, chatId: input.chatId, chatMode: source.chatMode,
+          });
+          if (!planned || source.chatId !== input.chatId || input.chatId !== (bridge.openChatId ?? bridge.providerChatId)
+              || !samePersonalTarget(planned.target, source.replyTarget) || !samePersonalTarget(source.replyTarget, input.target)) {
+            throw new SubstituteOwnerSendError('reply_target_mismatch');
+          }
+        }
+        if (source.p2pPeer || (source.chatType === 'p2p' && personal.dmScope === 'all_internal_human' && !source.ownerSelfChat)) {
+          const dmPeerScopeAllowed = source.ownerSelfChat === true
+            || personal.dmScope === 'all_internal_human'
+            || personal.dmScope === 'allowlist'
+            || personal.dmScope === undefined
+            || personal.dmScope === 'inherit';
+          if (source.chatType !== 'p2p' || !source.internal || bridge.providerChatId !== input.chatId
+              || (bridge.openChatId && bridge.openChatId !== input.chatId)
+              || boundOwner(targets) !== owner.openId || !dmPeerScopeAllowed
+              || !matchesPersonalPeer(source.p2pPeer, input.chatId, source.senderOpenId, owner.openId, !!source.ownerSelfChat)) {
+            throw new SubstituteOwnerSendError('not_enabled');
+          }
+        }
+        if (source.ownerSelfChat) {
+          if (!owner.openId || boundOwner(targets) !== owner.openId) throw new SubstituteOwnerSendError('owner_identity_unavailable');
+          if (personal.dmScope !== 'all_internal_human' && personal.enableDm === false) throw new SubstituteOwnerSendError('not_enabled');
+          if (source.chatType !== 'p2p' || (!source.replyTarget && input.target.mode !== (personal.dmReplyMode ?? 'plain'))
+              || (input.target.mode === 'plain' && input.target.chatId !== input.chatId)
+              || bridge.providerChatId !== input.chatId || (bridge.openChatId && bridge.openChatId !== input.chatId)) {
+            throw new SubstituteOwnerSendError('reply_target_mismatch');
+          }
+        }
+      }
+      if (source?.chatType === 'p2p' ? personal.enableDm === false : personal.enableGroup === false) {
+        throw new SubstituteOwnerSendError('not_enabled');
+      }
       for (const chatId of chatIds) {
-        if (personal.enableGroup === false || !isSubstituteEnabledForChat(input.bot.larkAppId, chatId)
-            || matches(personal.excludedChats)
-            || (personal.chatScope === 'allowlist' && !matches(personal.chats))) {
+        if (!isSubstituteEnabledForChat(input.bot.larkAppId, chatId)
+            || (source && isPersonalSubstituteChatPaused(input.bot.larkAppId, chatId))) {
           throw new SubstituteOwnerSendError('not_enabled');
         }
       }
       if (input.ownerPolicy.ownerCommand) {
-        if ((!personal.tieredAccessEnabled && personal.readOnlyTools === false) || personal.ownerCommandEnabled === false || !matches(personal.ownerCommandChats)
+        if ((!personal.tieredAccessEnabled && personal.readOnlyTools === false) || personal.ownerCommandEnabled === false
+            || !personal.ownerCommandChats?.some(id => chatIds.includes(id))
             || personal.ignoreMentionsBetweenTargets === true
             || targets.length !== 1 || !targets[0].openId || targets[0].appId
             || personal.ignoredSenderOpenIds?.includes(targets[0].openId)
@@ -169,6 +254,9 @@ function assertOwnerSendEnabled(
       }
     }
   } else {
+    if (personal?.enabled && personal.transport === 'platform' && personal.inboundTransport !== undefined) {
+      throw new SubstituteOwnerSendError('turn_policy_unavailable');
+    }
     if (input.bot.substituteMode?.replyAsOwner !== true) throw new SubstituteOwnerSendError('not_enabled');
     if (personal?.enabled === true && personal.targetBotAppId
         && input.bot.larkAppId !== personal.targetBotAppId) {
@@ -177,8 +265,62 @@ function assertOwnerSendEnabled(
   }
 }
 
+export function personalOwnerDeliveryRequestId(
+  appId: string, ownerUnionId: string, chatId: string, sourceMessageId: string, phase: PersonalDeliveryPhase,
+): string {
+  return createHash('sha256').update(JSON.stringify([appId, ownerUnionId, chatId, sourceMessageId, phase])).digest('hex');
+}
+
 export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput): Promise<{ messageId: string; pluginId?: string }> {
+  const source = input.ownerPolicy?.personalBridge?.source;
+  const phase = input.phase ?? 'final';
+  if (phase !== 'reminder' && source) personalSubstituteReminders.end(input.bot.larkAppId, input.chatId, source.messageId);
   assertOwnerSendEnabled(input, input.global);
+  // outputControl.effect is already the sole receipt authority for guarded worker
+  // outputs. Writing a second personal receipt here would leave two commit points
+  // whose recovery cannot be joined atomically. Guest/reminder sends without
+  // effectHooks keep using the independent personal outbox.
+  const journal = input.ownerPolicy?.personal && input.ownerPolicy.transport === 'platform' && source && !input.effectHooks
+    ? outputDeliveryJournal(config.session.dataDir, input.bot.larkAppId) : undefined;
+  const target = JSON.stringify(input.target.mode === 'plain'
+    ? ['plain', input.target.chatId] : [input.target.mode, input.target.rootMessageId]);
+  const uncertain = (reason: string) => {
+    const failure = new SubstituteOwnerSendError(reason);
+    failure.uncertain = true;
+    logger.error(`[personal-substitute] phase=${phase} delivery=uncertain code=${reason}`);
+    return failure;
+  };
+  let substantiveIds: [string, string] | undefined;
+  if (source && input.ownerPolicy?.personal && input.ownerPolicy.transport === 'platform') {
+    // The worker's publication UUID and a guest task ID are replaceable.
+    // The authenticated source + phase identify a single provider effect. Keep
+    // this identity even when output_effects is authoritative: legacy versions
+    // wrote both journals, so recovery must reproduce their exact provider UUID.
+    const phaseId = (kind: PersonalDeliveryPhase) => personalOwnerDeliveryRequestId(input.bot.larkAppId,
+      input.ownerPolicy?.personalOwner?.unionId ?? '', input.chatId, source.messageId, kind);
+    const requestId = phaseId(phase);
+    if (journal && phase === 'reminder') {
+      substantiveIds = [phaseId('draft'), phaseId('final')];
+      if (substantiveIds.some(id => journal.personalDelivery(id))) throw new SubstituteOwnerSendError('answer_started');
+    }
+    input = { ...input, clientRequestId: requestId };
+    const prior = journal?.personalDelivery(requestId);
+    if (prior) {
+      if (phase === 'reminder') throw new SubstituteOwnerSendError('reminder_already_claimed');
+      if (prior.state === 'attempting') journal?.uncertainPersonalDelivery(requestId, 'interrupted_post');
+      if (prior.state !== 'delivered' || !prior.messageId) throw uncertain(prior.reason || 'interrupted_post');
+      if (prior.target !== target) throw new SubstituteOwnerSendError('reply_target_mismatch');
+      input.assertCurrent?.();
+      assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
+      return { messageId: prior.messageId };
+    }
+  }
+  let attempted = false;
+  const ambiguous = (code: string) => {
+    try { journal?.uncertainPersonalDelivery(input.clientRequestId, code); }
+    catch { logger.error('[personal-substitute] could not settle uncertain delivery'); }
+    return uncertain(code);
+  };
   let nonDeliveryReported = false;
   const reportNotDelivered = (): void => {
     if (nonDeliveryReported) return;
@@ -187,6 +329,9 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
   };
   const assertDeliveryCurrent = (): void => {
     input.assertCurrent?.();
+    if (journal && (journal.personalDelivery(input.clientRequestId) || substantiveIds?.some(id => journal.personalDelivery(id)))) {
+      throw new SubstituteOwnerSendError('concurrent_delivery');
+    }
     assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
   };
   const beforeSend = (identity?: OutputProviderRequestIdentity): void => {
@@ -201,13 +346,21 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     }
     // From this point every upstream HTTP status is ambiguous: the provider may
     // have accepted the owner message even when it answers 401/409/429/503.
+    if (journal) {
+      if (!journal.beginPersonalDelivery(input.clientRequestId, input.chatId, phase, target, substantiveIds)) {
+        throw new SubstituteOwnerSendError('concurrent_delivery');
+      }
+      attempted = true;
+    }
     // Direct Lark user-token senders supply a retry identity. Plugin bridges
     // call this hook without one and keep the journal's strict uncertainty fence.
     input.effectHooks?.providerRequestStarted(identity);
   };
 
   let delivered: { messageId: string; pluginId?: string };
-  let messageIds: string[];
+  let openMessageId: string | undefined;
+  let receiptFailed = false;
+  let aliasesRecorded = false;
   if (input.ownerPolicy?.personal === true && input.ownerPolicy.transport === 'private-bot') {
     const openId = input.ownerPolicy.personalOwner?.openId;
     if (!openId) {
@@ -254,18 +407,18 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
       throw new SubstituteOwnerSendError(outcome.code);
     }
     delivered = { messageId: outcome.messageId };
-    messageIds = [outcome.messageId];
     logger.info(`[substitute] private Bot owner send succeeded chat=${input.chatId} session=${input.sessionId} message=${outcome.messageId}`);
   } else if (input.ownerPolicy?.personal === true && (input.ownerPolicy.transport ?? 'plugin') === 'platform') {
     let outcome: Awaited<ReturnType<typeof sendSubstituteOwnerPlatform>>;
     try {
       // An outbox reply can outlive the authorization checked on save. Probe
       // the frozen owner, then still require the exact scoped grant below.
-      if (input.global.personalSubstitute?.tieredAccessEnabled) {
+      const checkCapabilities = input.global.personalSubstitute
+        && tieredForScene(input.global.personalSubstitute, source?.chatType ?? 'group') ? async () => {
         assertDeliveryCurrent();
         const transport = input.bot.larkTransport;
         const probe = await (input.platform?.probe ?? probeLarkCapabilities)({
-          unionId: input.ownerPolicy.personalOwner!.unionId,
+          unionId: input.ownerPolicy!.personalOwner!.unionId,
         }, {
           ...(transport?.mode === 'hosted' ? { platformUrl: transport.platformUrl } : {}),
           signal: input.signal,
@@ -273,9 +426,11 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         if (!ownerSendReady(probe)) {
           throw new SubstituteOwnerSendError(probe.reason ? 'platform_unavailable' : 'owner_not_authorized');
         }
-      }
+      } : undefined;
       outcome = await sendSubstituteOwnerPlatform({
         bot: input.bot,
+        phase,
+        checkCapabilities,
         ownerPolicy: input.ownerPolicy,
         sessionId: input.sessionId,
         chatId: input.chatId,
@@ -296,18 +451,32 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
       }, input.platform);
     } catch (error) {
       if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
+      if (attempted) throw ambiguous(errorCodeForPlatformFailure(error));
       reportNotDelivered();
       throw error instanceof SubstituteOwnerSendError
         ? error
         : new SubstituteOwnerSendError(errorCodeForPlatformFailure(error));
     }
     if (!outcome.ok) {
-      if (!outcome.providerAttempted) reportNotDelivered();
+      if (outcome.providerAttempted) throw ambiguous(outcome.code);
+      if (journal && attempted) {
+        // A final pre-POST deadline/cancellation fence is definite evidence that
+        // no provider effect started. Roll back both journals only while the
+        // personal row is still attempting; an observer's uncertain row wins.
+        if (!journal.cancelPersonalDelivery(input.clientRequestId)) throw ambiguous(outcome.code);
+        attempted = false;
+      }
+      reportNotDelivered();
       logger.error(`[substitute] platform owner send failed code=${outcome.code} chat=${input.chatId} session=${input.sessionId}`);
       throw new SubstituteOwnerSendError(outcome.code);
     }
+    if (journal) {
+      try { journal.confirmPersonalDelivery(input.clientRequestId, outcome.messageId, outcome.openMessageId); }
+      catch { receiptFailed = true; } // Still fence the returned aliases below.
+    }
     delivered = { messageId: outcome.messageId };
-    messageIds = [outcome.messageId];
+    openMessageId = outcome.openMessageId;
+    aliasesRecorded = outcome.ownerAliasesRecorded === true;
     logger.info(`[substitute] platform owner send succeeded chat=${input.chatId} session=${input.sessionId} message=${outcome.messageId}`);
   } else {
     const gateway = input.gateway ?? createImUserBridgeGateway();
@@ -322,26 +491,28 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
       throw new SubstituteOwnerSendError(outcome.code, outcome.pluginId);
     }
     delivered = { messageId: outcome.result.messageId, pluginId: outcome.pluginId };
-    messageIds = [...new Set([outcome.result.messageId, outcome.result.openMessageId]
-      .filter((messageId): messageId is string => !!messageId))];
+    openMessageId = outcome.result.openMessageId;
     logger.info(`[substitute] owner send succeeded plugin=${outcome.pluginId} chat=${input.chatId} session=${input.sessionId} message=${outcome.result.messageId}`);
   }
-  if (input.ownerPolicy?.personal === true) {
+  // A legacy plugin reply can echo after a switch to personal mode. Record
+  // every accepted owner receipt, but only settle the originating personal outbox.
+  if (!aliasesRecorded) {
     try {
-      const chatIds = [...new Set([
-        input.chatId,
-        input.ownerPolicy.personalBridge?.providerChatId,
-        input.ownerPolicy.personalBridge?.openChatId,
-      ].filter((chatId): chatId is string => !!chatId))];
-      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds, Date.now(), input.clientRequestId);
+      const bridge = input.ownerPolicy?.personalBridge;
+      const chatIds = [input.chatId, bridge?.providerChatId, bridge?.openChatId].filter((id): id is string => !!id);
+      const messageIds = openMessageId ? [delivered.messageId, openMessageId] : [delivered.messageId];
+      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds, Date.now(),
+        input.ownerPolicy?.personal ? input.clientRequestId : undefined);
     } catch (error) {
-      // The provider has already accepted the message; never turn a bookkeeping
-      // failure into an ambiguous retry that could duplicate the owner answer.
+      // The provider has already accepted the message. Never retry on bookkeeping failure.
       logger.warn(`[personal-substitute] failed to persist echo evidence chat=${input.chatId} message=${delivered.messageId}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  if (receiptFailed) throw ambiguous('receipt_persist_failed');
   return delivered;
 }
+
+export const personalSubstituteReminders = new PersonalSubstituteReminders(sendSubstituteOwnerFinal);
 
 function errorCodeForPlatformFailure(error: unknown): string {
   // Dependency implementations are injectable, but no raw exception message is

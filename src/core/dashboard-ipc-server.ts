@@ -23,6 +23,7 @@ import { SensitiveTargetContentError } from '../services/oncall-improvement/anal
 import { normalizeOncallSelfImprovementConfig } from '../services/oncall-improvement/policy.js';
 import { requireInternalTaskLocalBot } from '../services/internal-task-local-bot.js';
 import { getStrictOwnerOpenId, ownerUnionIdVerdict } from '../bot-registry.js';
+import { BOT_MEMORY_SETTINGS_PUT_MAX_BYTES } from '../services/bot-memory-rules.js';
 import { normalizeDocCommentEditPolicy, parseDocCommentEditPolicy } from './doc-comment-edit-authority.js';
 import { modelRemovalObservation, shouldInterruptRemovedModel, type ModelRemovalTarget } from './model-removal-interrupt.js';
 import { turnResultBinding, observeTurnResultDelivery } from './turn-result-session.js';
@@ -627,6 +628,7 @@ import {
   addBotMemoryNote,
   approveBotMemoryProposal,
   BOT_MEMORY_APP_HEADER,
+  BOT_MEMORY_ACTOR_HEADER,
   BotMemoryError,
   deleteBotMemoryPage,
   disableBotMemory,
@@ -21621,11 +21623,28 @@ async function botMemoryRequest(
   if (bot.apiOnly) {
     return jsonRes(res, 404, { ok: false, error: 'feature_unavailable' });
   }
+  let authorizedOwner: string | undefined;
+  const requireMemoryOwner = async (): Promise<boolean> => {
+    const actor = req.headers[BOT_MEMORY_ACTOR_HEADER];
+    if (actor === 'legacy') return true;
+    if (typeof actor !== 'string' || !/^on_[A-Za-z0-9]+$/.test(actor)) return false;
+    const owner = getStrictOwnerOpenId(appId);
+    if (!owner) return false;
+    const verdict = ownerUnionIdVerdict(appId, owner, actor);
+    let matches = verdict === 'match';
+    if (verdict === 'lookup') {
+      const resolved = await larkClient.resolveUnionIdFromOpenIdStrict(appId, owner);
+      matches = resolved.status === 'resolved' && resolved.unionId === actor;
+    }
+    if (!matches || getStrictOwnerOpenId(appId) !== owner) return false;
+    authorizedOwner = owner;
+    return true;
+  };
   const opts: BotMemoryOptions = {
     dataDir: config.session.dataDir,
     current: () => {
       if (cachedLarkAppId !== appId) return false;
-      try { return getBot(appId).config === bot; } catch { return false; }
+      try { return getBot(appId).config === bot && (!authorizedOwner || getStrictOwnerOpenId(appId) === authorizedOwner); } catch { return false; }
     },
     listSessions: () => sessionStore.listSessionsStrict(),
     analyzerFactory: requestBotMemoryAnalyzerFactories.get(req),
@@ -21655,6 +21674,8 @@ async function botMemoryRequest(
     const maxBytes =
       action === 'page' && method === 'PUT'
         ? BOT_MEMORY_PAGE_PUT_MAX_BYTES
+        : action === 'settings' && method === 'PUT'
+          ? BOT_MEMORY_SETTINGS_PUT_MAX_BYTES
         : action === 'notes' && method === 'POST'
           ? BOT_MEMORY_NOTES_POST_MAX_BYTES
           : BOT_MEMORY_DEFAULT_BODY_MAX_BYTES;
@@ -21671,7 +21692,10 @@ async function botMemoryRequest(
       return jsonRes(res, 200, await saveBotMemoryPage(appId, body, opts));
     }
     if (action === 'notes' && method === 'POST') {
-      return jsonRes(res, 200, await addBotMemoryNote(appId, body, opts));
+      const isOwner = await requireMemoryOwner();
+      return jsonRes(res, 200, await addBotMemoryNote(appId, body, {
+        ...opts, ownerNoteVerified: isOwner && !!authorizedOwner,
+      }));
     }
     if (action === 'compile' && method === 'POST') {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -21695,6 +21719,8 @@ async function botMemoryRequest(
       return jsonRes(res, result.started ? 202 : 200, result);
     }
     if (action === 'settings' && method === 'PUT') {
+      if (body && typeof body === 'object' && !Array.isArray(body) && 'removeRejectionId' in body
+        && !(await requireMemoryOwner())) return jsonRes(res, 403, { ok: false, error: 'bot_owner_required' });
       return jsonRes(res, 200, await updateBotMemorySettings(appId, body, opts));
     }
     if (action === 'lint' && method === 'POST') {
@@ -21704,6 +21730,7 @@ async function botMemoryRequest(
       return jsonRes(res, 200, await rollbackBotMemory(appId, body, opts));
     }
     if ((action === 'proposal-approve' || action === 'proposal-reject') && method === 'POST') {
+      if (!(await requireMemoryOwner())) return jsonRes(res, 403, { ok: false, error: 'bot_owner_required' });
       let proposalId = '';
       try {
         proposalId = decodeURIComponent(rawProposalId ?? '');
@@ -21713,8 +21740,14 @@ async function botMemoryRequest(
       if (!proposalId) {
         return jsonRes(res, 400, { ok: false, error: 'invalid_proposal_id' });
       }
+      const choices = body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as { choices?: unknown }).choices : undefined;
+      if (choices !== undefined && (!Array.isArray(choices)
+        || !choices.every((choice) => choice === 'write' || choice === 'skip' || choice === 'never'))) {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_proposal_choices' });
+      }
       const result = action === 'proposal-approve'
-        ? await approveBotMemoryProposal(appId, proposalId, { ...opts, resolvedBy: 'dashboard' })
+        ? await approveBotMemoryProposal(appId, proposalId, { ...opts, resolvedBy: 'dashboard', choices })
         : await rejectBotMemoryProposal(appId, proposalId, { ...opts, resolvedBy: 'dashboard' });
       return jsonRes(res, 200, result);
     }

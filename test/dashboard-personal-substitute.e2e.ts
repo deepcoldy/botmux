@@ -1,11 +1,17 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { build } from 'esbuild';
 import { createServer, type Server } from 'node:http';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
 import { chromium, type Browser, type Page } from 'playwright';
 import { botPersonalSubstituteOwnerTarget } from '../src/dashboard/personal-substitute-owner-defaults.js';
+import { zh } from '../src/dashboard/web/i18n-zh.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from '../src/core/personal-substitute-config.js';
+import { loadOrCreatePersistedToken } from '../src/dashboard/auth.js';
+import { spawnTsScript } from './helpers/ts-runner.js';
+import { releaseWecomCorePorts, reserveWecomCorePort } from './helpers/wecom-core-port.js';
 
 // 非文本断言：真实 SettingsPage + 生产 CSS 在 Chromium 中渲染；只断言行为、几何、
 // 控件状态与计算对比度，并将脱敏页面写入显式指定的截图目录。
@@ -71,6 +77,89 @@ afterAll(async () => {
 });
 
 describe('AI Twin settings visual evidence', () => {
+  it('round-trips reply format through real loopback GET and PUT at 390px', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-format-'));
+    const dir = join(home, '.botmux');
+    const data = join(dir, 'data');
+    mkdirSync(data, { recursive: true });
+    const bots = join(dir, 'bots.json');
+    const config = join(dir, 'config.json');
+    const html = join(home, 'index.html');
+    writeFileSync(bots, '[]');
+    writeFileSync(join(dir, '.env'), '');
+    writeFileSync(config, JSON.stringify({ personalSubstitute: {
+      enabled: false, transport: 'platform', triggerPrefixes: ['ask'], targets: [{ openId: 'ou_fixture', unionId: 'on_fixture' }],
+    } }));
+    writeFileSync(html, await (await fetch(origin)).text());
+    const token = loadOrCreatePersistedToken(join(dir, '.dashboard-token'));
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
+    const child = spawnTsScript(resolve('test/helpers/dashboard-with-fixture-index.ts'), [], {
+      env: { ...process.env, HOME: home, USERPROFILE: home, SESSION_DATA_DIR: data, BOTS_CONFIG: bots,
+        BOTMUX_GLOBAL_CONFIG_FILE: config, BOTMUX_ONBOARDING_TEST_INDEX: html,
+        BOTMUX_DASHBOARD_HOST: '127.0.0.1', BOTMUX_DASHBOARD_PORT: String(await reserveWecomCorePort()) },
+      stdio: 'ignore',
+    });
+    try {
+      const portFile = join(dir, '.dashboard-port');
+      await expect.poll(() => existsSync(portFile), { timeout: 20_000 }).toBe(true);
+      const base = 'http://127.0.0.1:' + readFileSync(portFile, 'utf8').trim();
+      await page.context().addCookies([{ name: 'botmux_dashboard_token', value: token, url: base }]);
+      await page.route('**/*', async route => {
+        const url = new URL(route.request().url());
+        if (url.origin !== base) return route.abort();
+        if (url.pathname === '/fixture.js') return route.fulfill({ response: await page.request.get(origin + '/fixture.js') });
+        return route.continue();
+      });
+      const format = page.getByTestId('personal-substitute-reply-format');
+      const reminder = page.getByTestId('personal-substitute-progress-reminder');
+      const load = async (expected: string, first = false) => {
+        // A save can trigger its own refresh in the outgoing document.
+        // Read an independent GET and verify the new page renders that value.
+        if (first) await page.goto(base + '/?loopback=1');
+        else await page.reload();
+        const response = await page.request.get(base + '/api/settings');
+        expect((await response.json()).settings.personalSubstitute.replyFormat).toBe(expected);
+        await forceAllContentVisible(page);
+        await expect.poll(() => format.inputValue({ timeout: 5000 })).toBe(expected);
+      };
+      await load('legacy', true);
+      expect(await reminder.inputValue()).toBe('0');
+      await reminder.fill('7201');
+      expect(await page.getByTestId('personal-substitute-save').isDisabled()).toBe(true);
+      for (const [value, seconds] of [['card', '300'], ['post', '0'], ['legacy', '7200']]) {
+        await reminder.fill(seconds);
+        await format.selectOption(value);
+        expect(await format.inputValue()).toBe(value);
+        const [saved] = await Promise.all([
+          page.waitForResponse(r => r.url() === base + '/api/settings' && r.request().method() === 'PUT'),
+          page.getByTestId('personal-substitute-save').click({ timeout: 5000 }),
+        ]);
+        expect(saved.status(), (await saved.json()).error).toBe(200);
+        expect(JSON.parse(readFileSync(config, 'utf8')).personalSubstitute.replyFormat).toBe(value);
+        await load(value);
+        expect(await reminder.inputValue()).toBe(seconds);
+        expect(JSON.parse(readFileSync(config, 'utf8')).personalSubstitute.progressReminderSec).toBe(Number(seconds));
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+        expect(await format.evaluate(el => el.getBoundingClientRect().right)).toBeLessThanOrEqual(390);
+        const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+        if (value === 'card' && output) {
+          mkdirSync(output, { recursive: true });
+          await reminder.locator('..').screenshot({ path: join(output, 'reminder_settings.png') });
+          await format.locator('..').screenshot({ path: join(output, 'reply-format.png') });
+        }
+      }
+    } finally {
+      await page.close();
+      if (child.exitCode === null && child.signalCode === null) {
+        const closed = once(child, 'close');
+        child.kill('SIGTERM');
+        await closed;
+      }
+      await releaseWecomCorePorts();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it('refreshes owner settings on focus without overwriting an edited signature', async () => {
     const page = await browser.newPage({ viewport: { width: 1500, height: 1100 } });
     try {
@@ -120,8 +209,12 @@ describe('AI Twin settings visual evidence', () => {
       expect(await page.locator('[data-testid="personal-substitute-custom-prompt"]').isVisible()).toBe(false);
       expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-count')).toBe('1');
       expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-inbound-count')).toBe('1');
-      await expect.poll(() => page.locator('[data-testid="personal-substitute-advanced-summary"]').textContent())
-        .toContain('引用回复 · 全部群聊 · @ + 前缀 · 只读');
+      // With inherited DM scope, the summary must describe all conversations.
+      const summary = await page.getByTestId('personal-substitute-advanced-summary').textContent();
+      for (const label of [zh['settings.personalSubstituteReplyModeQuote'], zh['settings.personalSubstituteChatScopeAllShort'],
+        zh['settings.personalSubstituteAdvancedMentionPrefix'], zh['settings.personalSubstituteAdvancedReadOnly']]) {
+        expect(summary).toContain(label);
+      }
 
       const audit = await card.evaluate(element => {
         const rect = element.getBoundingClientRect();

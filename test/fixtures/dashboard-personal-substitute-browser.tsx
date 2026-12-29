@@ -125,6 +125,7 @@ const pendingOwnerRefreshes: Array<{
     settings: { personalSubstitute: { ...personalSubstitute, botOptions } },
   }));
 };
+const localFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(typeof input === 'string' ? input : input.url);
   if (url.startsWith('/api/settings/personal-substitute/private-bot-p2p-status')) {
@@ -155,6 +156,7 @@ window.fetch = async (input, init) => {
       ],
     });
   }
+  if (url === '/api/settings' && fixtureParams.has('loopback')) return localFetch(input, init);
   if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
     const unsupported = fixtureParams.get('scenario') === 'platform-unsupported';
     return Response.json({

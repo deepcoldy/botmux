@@ -75,6 +75,34 @@ function harness(overrides: Partial<GuestServices> = {}) {
     receive: (input = origin) => workflow.receive(input, 'guest', 'question', []) };
 }
 
+it('retains long public answers to prefixed requests before and after approval while keeping the disclosure filter', async () => {
+  const target = { mode: 'thread', rootMessageId: origin.rootId } as const;
+  const input: TaskOrigin = { ...origin, delivery: { target, ownerPolicy: {
+    personal: true, transport: 'platform', replyFormat: 'card', personalOwner: { openId: origin.ownerId },
+    personalBridge: { providerChatId: origin.chatId, source: {
+      prefixedRequest: true, internal: true, messageId: origin.messageId, chatType: origin.chatType, replyTarget: target,
+    } },
+  } } };
+  const answer = '合成'.repeat(7200) + '末尾';
+  const h = harness({ async agent(request) {
+    if (request.origin.messageId === 'om_hidden') return answer + ' PRIV_SENTINEL';
+    if (request.origin.messageId === 'om_approved') {
+      if (request.lane !== 'guest') await request.call(check);
+      await request.call(edit);
+      if (request.lane === 'guest') return 'draft';
+    }
+    return answer;
+  } });
+  await h.receive(input);
+  expect(h.answers).toEqual([answer]);
+  const row = await h.receive({ ...input, messageId: 'om_approved' });
+  expect(h.answers.at(-1)).toBe('draft');
+  await h.workflow.decide(row.id, owner);
+  expect(h.answers.at(-1)).toContain(answer);
+  await h.receive({ ...input, messageId: 'om_hidden' });
+  expect(h.answers.at(-1)).not.toMatch(/合成|PRIV_SENTINEL/);
+});
+
 it('takes privilege only from authenticated app-local sender facts', () => {
   expect(tieredRole(targets, event, true, '@ou_owner /ok')).toBe('guest');
   const own = { ...event, sender: { sender_type: 'user', sender_id: { open_id: 'ou_owner' } } };

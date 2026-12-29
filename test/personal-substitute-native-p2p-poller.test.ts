@@ -17,6 +17,7 @@ import {
 } from '../src/core/personal-substitute-runtime.js';
 import {
   createPersonalSubstituteInboundDelivery,
+  admitPersonalSubstituteInboundMessage,
   PersonalSubstituteMessageDedupLedger,
 } from '../src/core/personal-substitute-inbound.js';
 import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
@@ -966,5 +967,73 @@ describe('native P2P shared admission', () => {
       ownerPolicy: { personal: true, transport: 'private-bot' },
       personalEvidence: { bridge: { nativeP2p: true } },
     });
+  });
+
+  it('keeps native thread reply mode plain even when the P2P message carries a root', () => {
+    const rooted = message('om_native_rooted', 'rooted native question');
+    rooted.rootMessageId = 'om_previous_root';
+    const result = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_native',
+      message: rooted,
+      mode: nativeMode({ dmTriggerPrefixes: [], replyMode: 'thread', dmReplyMode: 'quote' }),
+      nativeP2p: true,
+      deps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, now: () => NOW,
+      },
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      replyTarget: { mode: 'plain', chatId: 'oc_direct' },
+      replyPlan: { scope: 'chat', anchor: 'oc_direct', target: { mode: 'plain', chatId: 'oc_direct' } },
+    });
+  });
+
+  it('keeps native legacy quote mode when the generic DM preference is thread', () => {
+    const rooted = message('om_native_quote_rooted', 'rooted quote question');
+    rooted.rootMessageId = 'om_quote_root';
+    const result = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_native',
+      message: rooted,
+      mode: nativeMode({ dmTriggerPrefixes: [], replyMode: 'quote', dmReplyMode: 'thread' }),
+      nativeP2p: true,
+      deps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, now: () => NOW,
+      },
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      replyTarget: { mode: 'quote', rootMessageId: 'om_native_quote_rooted' },
+      replyPlan: { scope: 'chat', anchor: 'oc_direct' },
+    });
+  });
+
+  it.each([
+    { transport: 'plugin' as const },
+    { transport: 'platform' as const, inboundTransport: 'plugin' as const },
+  ])('accepts an internal native guest without weakening generic peer evidence (%s)', async transport => {
+    const mode = nativeMode({
+      dmScope: 'all_internal_human', dmRequirePrefix: false, replyMode: 'thread', ...transport,
+    });
+    const admission = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_native', message: message('om_internal_guest', '/ai internal guest question'),
+      mode, nativeP2p: true,
+      deps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, now: () => NOW,
+      },
+    });
+    expect(admission).toMatchObject({ ok: true, replyTarget: { mode: 'plain', chatId: 'oc_direct' } });
+
+    const generic = admitPersonalSubstituteInboundMessage({
+      larkAppId: 'cli_native', message: message('om_generic_without_peer', '/ai same generic question'),
+      mode,
+      deps: {
+        dedup: new PersonalSubstituteMessageDedupLedger(), isKnownOwnerEcho: () => false,
+        isPaused: () => false, now: () => NOW,
+      },
+    });
+    expect(generic).toMatchObject({ ok: false, reason: 'chat_not_allowed' });
   });
 });

@@ -50,7 +50,7 @@ import type { StatuslineQuota } from '../../services/statusline-snapshot.js';
 export type { CardCostCurrency, CardCostSnapshot };
 import type { CompletionProposalRecord } from '../../core/completion-proposal.js';
 import type { ReplyCardHeader } from './reply-card-style.js';
-import { TABLE_AUTO_ROW_STYLE } from './table-style.js';
+import { buildTableFromTokens } from './table-style.js';
 import {
   DEGRADED_TABLE_MAX_ROWS,
   VEGA_LITE_FENCE_LANGS,
@@ -1525,61 +1525,6 @@ function containsReplyCardFooterId(value: unknown): boolean {
     || containsReplyCardFooterId(record.columns)
     || containsReplyCardFooterId(record.actions)
     || containsReplyCardFooterId(record.extra);
-}
-
-/** Build a Feishu native `table` element from a `table_open … table_close` token slice. */
-function buildTableFromTokens(tokens: Token[]): any | null {
-  const headerCells: string[] = [];
-  const bodyRows: string[][] = [];
-  let inHead = false;
-  let inBody = false;
-  let currentRow: string[] | null = null;
-  let inCell = false;
-
-  for (const t of tokens) {
-    switch (t.type) {
-      case 'thead_open': inHead = true; break;
-      case 'thead_close': inHead = false; break;
-      case 'tbody_open': inBody = true; break;
-      case 'tbody_close': inBody = false; break;
-      case 'tr_open': currentRow = []; break;
-      case 'tr_close':
-        if (inBody && currentRow) bodyRows.push(currentRow);
-        currentRow = null;
-        break;
-      case 'th_open':
-      case 'td_open': inCell = true; break;
-      case 'th_close':
-      case 'td_close': inCell = false; break;
-      case 'inline':
-        if (inCell) {
-          if (inHead) headerCells.push(t.content);
-          else if (currentRow) currentRow.push(t.content);
-        }
-        break;
-    }
-  }
-
-  if (headerCells.length === 0) return null;
-
-  const columns = headerCells.map((h, i) => ({
-    name: `c${i}`,
-    display_name: h || ' ',
-    data_type: 'lark_md',
-    width: 'auto',
-  }));
-  const rows = bodyRows.map(r => {
-    const o: Record<string, string> = {};
-    for (let i = 0; i < headerCells.length; i++) o[`c${i}`] = r[i] ?? '';
-    return o;
-  });
-  return {
-    tag: 'table',
-    page_size: Math.min(10, Math.max(1, rows.length || 1)),
-    ...TABLE_AUTO_ROW_STYLE,
-    columns,
-    rows,
-  };
 }
 
 function sliceLines(lines: string[], map: [number, number]): string {

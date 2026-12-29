@@ -478,6 +478,39 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner'));
   });
 
+  it.each(['minimax', 'claude-code'])('leaves complete platform owner text for local wire sizing (%s)', async cliId => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = ds.session.scope = 'chat';
+    ds.session.larkAppId = 'app_test';
+    ds.session.cliId = cliId;
+    ds.session.replyTargets = {
+      'turn-1': { rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true,
+        substituteOwnerPolicy: { personal: true, transport: 'platform', replyFormat: 'card', personalOwner: { openId: 'ou_owner' },
+          personalBridge: { providerChatId: ds.chatId, source: { internal: true, prefixedRequest: true, chatType: 'group',
+            messageId: 'om_root', replyTarget: { mode: 'thread', rootMessageId: 'om_root' } } } },
+        updatedAt: new Date().toISOString() },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', cliId }, resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_owner' });
+    const sessionReply = vi.fn();
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const complete = vi.fn();
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const content = '合成'.repeat(23_000) + '结束';
+    deliver(ds, { ...finalOutputMsg(), content }, 'tag', 0, complete);
+    await vi.runAllTimersAsync();
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner'), { timeout: 10_000 });
+    expect(substituteOwnerMocks.send).toHaveBeenCalledOnce();
+    const input = substituteOwnerMocks.send.mock.calls[0][0];
+    expect(input.text).toBe(content);
+    expect(input.attachments).toBeUndefined();
+    expect(uploadReplyFile).not.toHaveBeenCalled();
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
   it.each(['minimax', 'claude-code'])('delivers an oversized substitute owner final as a reply.md attachment without a Bot upload (%s)', async cliId => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
