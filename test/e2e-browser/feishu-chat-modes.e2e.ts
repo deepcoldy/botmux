@@ -420,7 +420,7 @@ export async function openSessionGroup({ agent, page }: BrowserSession, groupNam
     await agent.aiAct(`点击机器人回复的那张群名片（群名为"${groupName}"或以它开头）或其中的群链接，进入该群聊`);
     const confirmMs = Math.min(TITLE_TIMEOUT_MS, deadline - Date.now());
     if (confirmMs <= 0) throw new Error('card deadline expired before title confirmation');
-    await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: 3_000 });
+    await agent.aiWaitFor(opened, { timeoutMs: confirmMs, checkIntervalMs: Math.min(3_000, confirmMs) });
   };
 
   const waitViaVision = async (timeoutMs: number): Promise<void> => {
