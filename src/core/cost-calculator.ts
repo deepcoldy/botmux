@@ -1638,13 +1638,8 @@ function readCodexTokenAggregateCached(
   const sameFrontier = sameOpenFileAsCache && cached.offset > 0 && fdStat.size >= cached.offset;
   const history = sameFrontier ? cached.codexHistory ?? [] : [];
   const oversized = fdStat.size > MAX_USAGE_TRANSCRIPT_BYTES;
-  // A changed file with no new bytes can have acquired an earlier mixed
-  // turn even if the previous scan had no unresolved attribution at all.
-  // A short mixed transcript may also have moved its governing model
-  // before the old replay start. A model-less sample alone has no such pair.
-  const revisitModels = history.length > 0 && previousAgg?.model && fdStat.size <= CODEX_USAGE_REPLAY_BYTES;
   const metricsStart = sameFrontier && fdStat.size > cached.size
-    && !revisitModels && cached.canReadIncrementally && !modelRecoveryPending
+    && cached.canReadIncrementally && !modelRecoveryPending
     ? earliestCodexReplaySourceOffset(previousAgg)
     : null;
   // Replay the original evidence as well as the latest metrics when it
@@ -1989,10 +1984,11 @@ function readSessionTokenAggregateCached(
   }
 
   if (kind === 'codex') {
-    // Verification requests can afford to replay a whole small file even
-    // when the previous generation was clean and had no history probes.
-    const verifyWhole = opts?.verifyContent && st.size <= CODEX_USAGE_REPLAY_BYTES;
-    return readCodexTokenAggregateCached(key, path, st, verifyWhole ? undefined : cached, now);
+    // Growth on the same inode can hide an earlier model switch even
+    // when the tracked lines still match. If the entire file fits the
+    // replay budget, reconstruct attribution from the beginning.
+    const replayCache = st.size > CODEX_USAGE_REPLAY_BYTES ? cached : undefined;
+    return readCodexTokenAggregateCached(key, path, st, replayCache, now);
   }
 
   const cachedPrefixVerified = !opts?.verifyContent || !cached || cached.offset <= 0 || !canReuseUsageCache(cached, st)

@@ -40147,6 +40147,7 @@ async function handleThreadReplyAdmittedInner(
     }
     fillNativeTopicId(session, scope, parsed.threadId);
     const launchBindingOutcome = evaluateDispatchLaunchBindingApplication(
+      sessionStore.persistDispatchLaunchBinding,
       config.session.dataDir,
       session,
       larkAppId,
@@ -42618,6 +42619,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         session.scope = scope;
         fillNativeTopicId(session, scope, parsed.threadId);
         const launchBindingOutcome = evaluateDispatchLaunchBindingApplication(
+          sessionStore.persistDispatchLaunchBinding,
           config.session.dataDir,
           session,
           larkAppId,

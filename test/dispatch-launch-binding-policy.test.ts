@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
-  evaluateDispatchLaunchBindingApplication,
+  evaluateDispatchLaunchBindingApplication as applyBinding,
   registerDispatchLaunchBinding,
   type DispatchLaunchBinding,
 } from '../src/core/dispatch-launch-binding.js';
@@ -25,6 +25,8 @@ import {
 import { config } from '../src/config.js';
 import { logger } from '../src/utils/logger.js';
 import type { Session } from '../src/types.js';
+
+const evaluateDispatchLaunchBindingApplication = applyBinding.bind(undefined, () => true);
 
 const basePolicy: DispatchLaunchPolicyV1 = {
   schemaVersion: 1,
@@ -463,6 +465,25 @@ describe('evaluateDispatchLaunchBindingApplication target BotConfig re-validatio
     } finally {
       config.daemon.backendType = previousBackend;
     }
+  });
+
+  it('rejects a removed working root without consuming the binding', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-launch-roots-'));
+    const original = targetBot({ workingDir: '/default', workingDirs: ['/default', '/other'] });
+    registerDispatchLaunchBinding(dir, goodBinding({
+      policyDigest: dispatchLaunchPolicyDigest(basePolicy),
+      bindingConfigDigest: dispatchLaunchBindingConfigDigest(original),
+    }));
+
+    const first = session();
+    const current = { ...original, workingDirs: ['/default'] };
+    expect(evaluateDispatchLaunchBindingApplication(dir, first, 'cli_target', current)).toMatchObject({
+      status: 'rejected',
+      reason: 'binding_config_digest_mismatch',
+    });
+    expect(first.dispatchLaunchSpec).toBeUndefined();
+    const retry = { ...session(), sessionId: 'retry' };
+    expect(evaluateDispatchLaunchBindingApplication(dir, retry, 'cli_target', original).status).toBe('applied');
   });
 
   it('binds Path B consumption to the registering source app and ignores the field on legacy bindings', () => {
