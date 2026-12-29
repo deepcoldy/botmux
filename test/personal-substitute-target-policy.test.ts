@@ -132,4 +132,13 @@ describe('personal substitute target policy', () => {
     expect(loosensGuestAccess(dmOnly, dmOnly)).toBe(false);
     expect(loosensGuestAccess(dmOnly, { ...dmOnly, tieredAccessEnabled: true })).toBe(true);
   });
+
+  it('requires consent for unrestricted target moves and legacy DM-to-group tiered expansion', () => {
+    const off = { enabled: true, targetBotAppId: 'cli_a', readOnlyTools: false, dmScope: 'inherit' } as const;
+    expect(loosensGuestAccess(off, { ...off, targetBotAppId: 'cli_b' })).toBe(true);
+
+    const dmOnly = { enabled: true, targetBotAppId: 'cli_a', enableDm: true,
+      dmScope: 'all_internal_human' as const, tieredAccessEnabled: false, readOnlyTools: true };
+    expect(loosensGuestAccess(dmOnly, { ...dmOnly, tieredAccessEnabled: true })).toBe(true);
+  });
 });

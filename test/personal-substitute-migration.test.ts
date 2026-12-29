@@ -309,11 +309,38 @@ it('requires confirmation before migrating legacy readonly replies to an explici
   expect(h.calls).toEqual(['global', 'clear:cli_a']);
 });
 
-it('does not mistake an enabled targetless placeholder for an active migration base', async () => {
-  const target = bot('cli_a', true);
+it('requires confirmation when an enabled global block without a target hides legacy read-only', async () => {
+  const target = bot('cli_a', true, { guestToolPolicy: 'off' });
   target.substituteMode.readOnlyTools = true;
   const h = harness([target]);
-  h.deps.writeGlobal({ enabled: true, readOnlyTools: false });
-  const result = await migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps);
-  expect(result.config).toMatchObject({ enabled: true, targetBotAppId: 'cli_a', readOnlyTools: true });
+  h.deps.readCurrent = () => ({ enabled: true, readOnlyTools: false });
+
+  await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+    .rejects.toThrow('personalSubstitute_confirm_access_expansion');
+  expect(h.calls).toEqual([]);
+  expect(target.substituteMode.replyAsOwner).toBe(true);
+});
+
+it('requires confirmation when the current target has no matchable owner targets', async () => {
+  const target = bot('cli_a', true, { guestToolPolicy: 'off' });
+  target.substituteMode.readOnlyTools = true;
+  const h = harness([target]);
+  h.deps.readCurrent = () => ({ enabled: true, targetBotAppId: 'cli_a', targets: [], readOnlyTools: false });
+
+  await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+    .rejects.toThrow('personalSubstitute_confirm_access_expansion');
+  expect(h.calls).toEqual([]);
+  expect(target.substituteMode.replyAsOwner).toBe(true);
+});
+
+it('requires confirmation before activating unrestricted replies suppressed by empty global targets', async () => {
+  const target = bot('cli_a', true, { guestToolPolicy: 'off' });
+  target.substituteMode.readOnlyTools = false;
+  const h = harness([target]);
+  h.deps.readCurrent = () => ({ enabled: true, targetBotAppId: 'cli_a', targets: [], readOnlyTools: false });
+
+  await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a' }, h.deps))
+    .rejects.toThrow('personalSubstitute_confirm_access_expansion');
+  expect(h.calls).toEqual([]);
+  expect(target.substituteMode.replyAsOwner).toBe(true);
 });

@@ -107,6 +107,29 @@ describe('Bot readonly session birth persistence', () => {
     expect(restored.substituteReadOnly).toBeUndefined();
   });
 
+  it('does not revive a legacy readonly sandbox for an explicit off personal lane', () => {
+    registry.registerBot({ ...botConfig(), sandbox: 'readonly', guestToolPolicy: 'off' });
+    const created = store.createSession('oc_chat', 'om_personal_off', 'personal off task', 'group', 'thread', {
+      source: 'ordinary-feishu', personalSubstituteSessionLane: 'unrestricted',
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId)!;
+    expect(restored.personalSubstituteSessionLane).toBe('unrestricted');
+    expect(restored.readOnlySessionLane).toBeUndefined();
+    expect(restored.substituteReadOnly).toBeUndefined();
+  });
+
+  it('keeps the legacy readonly floor for an ordinary session despite explicit off', () => {
+    registry.registerBot({ ...botConfig(), sandbox: 'readonly', guestToolPolicy: 'off' });
+    const created = store.createSession('oc_chat', 'om_ordinary_off', 'ordinary off task', 'group', 'thread', {
+      source: 'ordinary-feishu',
+    });
+    store.init(APP_ID);
+    const restored = store.getSessionFresh(created.sessionId)!;
+    expect(restored.readOnlySessionLane).toBe('read-only');
+    expect(restored.substituteReadOnly).toMatchObject({ schemaVersion: 1, external: false, trust: 'internal' });
+  });
+
   it('does not revive default grants when readonly shares an oncall sandbox', () => {
     registry.registerBot({ ...botConfig(), sandbox: true, guestToolPolicy: 'readonly' });
     const created = store.createSession('oc_chat', 'om_guest_oncall', 'member task', 'group', 'thread', { source: 'ordinary-feishu' });
