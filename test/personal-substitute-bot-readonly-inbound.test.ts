@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +12,7 @@ import {
 } from '../src/core/personal-substitute-runtime.js';
 import {
   botReadOnlySessionLaneMatches,
+  botReadOnlySessionRoutingAnchor,
   botReadOnlyTurnDecision,
   freezeBotReadOnlySessionPolicy,
 } from '../src/core/bot-read-only-admission.js';
@@ -21,6 +22,7 @@ import {
   substituteReadOnlySupportReason,
 } from '../src/core/substitute-mode-policy.js';
 import { resolveBotCodexRpcInput } from '../src/services/codex-rpc-input-policy.js';
+import * as sessionStore from '../src/services/session-store.js';
 import {
   getBot,
   getStrictOwnerOpenId,
@@ -28,7 +30,7 @@ import {
   __testOnly_resetBotRegistry,
 } from '../src/bot-registry.js';
 import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
-import type { DaemonSession } from '../src/core/types.js';
+import { storedRuntimeSessionAnchorId, type DaemonSession } from '../src/core/types.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
 
@@ -145,23 +147,39 @@ interface CapturedTurn {
   ctx: any;
 }
 
+interface DeliverOptions {
+  ownsSession?: (anchor: string) => boolean;
+  handleNewTopic?: (data: any, ctx: any) => Promise<void>;
+  handleThreadReply?: (data: any, ctx: any) => Promise<void>;
+  dedup?: PersonalSubstituteMessageDedupLedger;
+}
+
 async function deliver(
   message: ImUserBridgeInboundMessage,
   context?: Record<string, unknown>,
   modePatch: Record<string, unknown> = {},
+  options: DeliverOptions = {},
 ): Promise<CapturedTurn> {
   let captured: CapturedTurn | undefined;
+  const captureNewTopic = async (data: any, ctx: any) => {
+    captured = { data, ctx };
+    await options.handleNewTopic?.(data, ctx);
+  };
+  const captureThreadReply = async (data: any, ctx: any) => {
+    captured = { data, ctx };
+    await options.handleThreadReply?.(data, ctx);
+  };
   const deliver = createPersonalSubstituteInboundDelivery({
     larkAppId: APP,
     resolveMode: () => mode(modePatch),
-    ownsSession: () => false,
-    handleThreadReply: async () => {},
-    handleNewTopic: async (data, ctx) => {
+    ownsSession: options.ownsSession ?? (() => false),
+    handleThreadReply: captureThreadReply,
+    handleNewTopic: options.handleNewTopic ? captureNewTopic : async (data, ctx) => {
       captured = { data, ctx };
       ctx.ingressAdmission!.admitted = true;
     },
     admissionDeps: {
-      dedup: new PersonalSubstituteMessageDedupLedger(),
+      dedup: options.dedup ?? new PersonalSubstituteMessageDedupLedger(),
       isKnownOwnerEcho: () => false,
       isPaused: () => false,
       ownerSpokeAt: () => undefined,
@@ -278,6 +296,57 @@ describe('personal substitute inbound fills Bot read-only routing evidence', () 
     freezeBotReadOnlySessionPolicy(session as any, decision);
     expect(session.readOnlySessionLane).toBe('read-only');
     expect(botReadOnlySessionLaneMatches(session.readOnlySessionLane as any, decision!.lane)).toBe(true);
+  });
+
+  it.each([
+    ['native guest', COLLEAGUE],
+    ['native owner', OWNER],
+  ] as const)('keeps continuation on the restored bot-readonly anchor (%s)', async (_label, sender) => {
+    sessionStore.init(APP);
+    const dedup = new PersonalSubstituteMessageDedupLedger();
+    let restoredAnchor: string | undefined;
+    let newTopicCount = 0;
+    const threadReply = vi.fn(async () => {});
+    const handleNewTopic = vi.fn(async (_data: unknown, ctx: any) => {
+      newTopicCount += 1;
+      ctx.ingressAdmission.admitted = true;
+      const session = sessionStore.createSession(
+        ctx.chatId,
+        ctx.anchor,
+        'readonly inbound regression',
+        ctx.chatType,
+        ctx.scope,
+        {
+          source: 'test',
+          substituteTrigger: ctx.substituteTrigger,
+          botReadOnly: ctx.botReadOnly,
+          personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+        } as any,
+      );
+      // Simulate daemon restart: reopen the durable store and derive the key
+      // from the persisted lane, without carrying the in-memory ctx anchor.
+      sessionStore.init(APP);
+      const restored = sessionStore.getSession(session.sessionId);
+      expect(restored).toBeDefined();
+      restoredAnchor = storedRuntimeSessionAnchorId(restored!);
+    });
+    const context = { nativeP2p: true, self: { openId: OWNER } };
+    const options = {
+      ownsSession: (anchor: string) => anchor === restoredAnchor,
+      handleNewTopic,
+      handleThreadReply: threadReply,
+      dedup,
+    };
+
+    const first = await deliver(dmMessage(sender, { native: true }), context, {}, options);
+    expect(restoredAnchor).toBe(
+      botReadOnlySessionRoutingAnchor(first.ctx.anchor, first.ctx.botReadOnly.lane),
+    );
+    const second = await deliver(dmMessage(sender, { native: true }), context, {}, options);
+
+    expect(newTopicCount).toBe(1);
+    expect(threadReply).toHaveBeenCalledTimes(1);
+    expect(second.ctx.runtimeRoutingAnchor).toBe(restoredAnchor);
   });
 });
 

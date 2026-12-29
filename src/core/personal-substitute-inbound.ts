@@ -37,6 +37,9 @@ import {
 import { planPersonalReplyForAdmission, type PersonalReplyPlan } from './personal-substitute-reply-plan.js';
 import { personalSubstituteInboundRoute, pluginInboundPolicy, PluginInboundSource, usesAllInternalGroups, type PersonalSubstituteInboundSource } from './personal-substitute-inbound-source.js';
 import {
+  botReadOnlySessionRoutingAnchor,
+} from './bot-read-only-admission.js';
+import {
   personalSubstituteSessionLaneForReadOnly,
   personalSubstituteSessionRoutingAnchor,
 } from './personal-substitute-session-lane.js';
@@ -908,7 +911,7 @@ export function createPersonalSubstituteInboundDelivery(
       const { scope, anchor } = admission.replyPlan;
       const topic = scope === 'thread';
       const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly, tiered || !!message.ownerSelfChat);
-      const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
+      const personalRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const targetName = nonEmptyId(target.name);
       const targetOpenId = nonEmptyId(target.openId);
       const targetUserId = nonEmptyId(target.userId);
@@ -927,6 +930,12 @@ export function createPersonalSubstituteInboundDelivery(
         admission.readOnly,
         true,
       );
+      // Session restore derives the active key from persisted readOnlySessionLane
+      // before the personal-substitute lane. Use the same anchor here so a
+      // restarted session is owned by the continuation path, not born again.
+      const runtimeRoutingAnchor = botReadOnly
+        ? botReadOnlySessionRoutingAnchor(anchor, botReadOnly.lane)
+        : personalRoutingAnchor;
       const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
         target: {
           ...(targetName ? { name: targetName } : {}),
