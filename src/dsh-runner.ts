@@ -120,6 +120,11 @@ interface PendingTurn extends TurnCapture {
   /** Notifications buffered until the spliced receipt for messageId arrives. */
   pending: Array<{ method: string; params: Record<string, unknown> }>;
   receiptReceived: boolean;
+  /** Buffer the complete notification stream until the prompt ACK installs
+   *  messageId. A coalesced chunk can otherwise route a new user's events to the
+   *  autonomous channel before the ACK continuation has run. Web events are
+   *  delivered directly and do not use this boundary. */
+  promptAckPending: boolean;
   webRequestId?: string;
   webLifetime?: AbortController;
 }
@@ -131,9 +136,18 @@ interface AutonomousTurn extends TurnCapture {
   startedAtMs: number;
   timer?: NodeJS.Timeout;
   hardTimer?: NodeJS.Timeout;
+  /** Absolute cap inherited by every candidate merged into this autonomous chain. */
+  hardDeadlineAtMs?: number;
   ended: boolean;
   idleSeen: boolean;
   abandoned: boolean;
+  /** A root idle with descendants uses the same native quiescence fence as an
+   *  ordinary turn. The capture and usage survive later summary turn starts. */
+  quiescenceRequested?: boolean;
+  quiescenceCompleted?: boolean;
+  /** Previous capture waiting on the same native wait. Merge it only after a
+   *  Goal user/message proves this candidate is that chain's continuation. */
+  quiescenceParent?: AutonomousTurn;
   /** Until user/message identifies the native turn's owner, keep its events
    *  buffered instead of assigning a queued user's receipt to an older Goal. */
   ownershipResolved: boolean;
@@ -563,8 +577,16 @@ let client: DshJsonRpcClient;
 let webSession: DshWebSession | undefined;
 let activeTurn: PendingTurn | undefined;
 let autonomousTurn: AutonomousTurn | undefined;
-let continuationOwner: { turnId: string; finalEmitted: boolean } | undefined;
+/** The live session/wait operation and the capture currently owning it. The
+ *  capture can move to a proven Goal summary without losing the RPC boundary. */
+let autonomousQuiescence: { turn: AutonomousTurn } | undefined;
+let continuationOwner: { turnId: string } | undefined;
 const autonomousOutbox: DshFollowUp[] = [];
+/** Original Botmux turns whose first final is already on the wire. Autonomous
+ *  Goal output may legitimately target an older turn after newer prompts settle. */
+const finalEmittedTurnIds = new Set<string>();
+const goalOwners = new Map<string, string>();
+let autonomousStatePath: string | undefined;
 const activeSubagentIds = new Set<string>();
 let highestNativeTurn = 0;
 let shuttingDown = false;
@@ -621,6 +643,40 @@ function recordNativeSessionMayExist(): void {
     mode: 0o600, durable: true, followTargetSymlink: false,
   });
   unstartedMarker = undefined;
+}
+
+function persistAutonomousState(): void {
+  if (!autonomousStatePath) return;
+  try {
+    atomicWriteFileSync(autonomousStatePath, JSON.stringify({
+      version: 1,
+      goalOwners: Object.fromEntries([...goalOwners.entries()].sort(([a], [b]) => a.localeCompare(b))),
+      finalEmittedTurnIds: [...finalEmittedTurnIds].sort(),
+    }), { mode: 0o600, durable: true, followTargetSymlink: false });
+  } catch (error) {
+    // A later resume must fail closed for unknown owners; never turn a transient
+    // persistence failure into a reply anchored to the wrong user message.
+    output.error(`[dsh] could not persist autonomous ownership state: ${errorMessage(error)}\n`);
+  }
+}
+
+function restoreAutonomousState(path: string): void {
+  autonomousStatePath = path;
+  const state = readJsonRecord(path);
+  if (!state || state.version !== 1) {
+    if (existsSync(path)) output.error('[dsh] autonomous ownership state is unreadable; unknown Goals stay unassigned\n');
+    return;
+  }
+  const owners = state.goalOwners;
+  if (isRecord(owners)) {
+    for (const [goalId, turnId] of Object.entries(owners)) {
+      if (goalId && typeof turnId === 'string' && turnId) goalOwners.set(goalId, turnId);
+    }
+  }
+  const finals = state.finalEmittedTurnIds;
+  if (Array.isArray(finals)) {
+    for (const turnId of finals) if (typeof turnId === 'string' && turnId) finalEmittedTurnIds.add(turnId);
+  }
 }
 
 type DshTestRpcOperation = () => Promise<unknown>;
@@ -724,7 +780,9 @@ function tryClaimReceipt(turn: PendingTurn): void {
   turn.receiptReceived = true;
   const queued = turn.pending.splice(idx + 1);
   turn.pending.length = 0;
-  for (const item of queued) processTurnNotification(turn, item.method, item.params);
+  // Replay through the full router: a buffered old Goal continuation can precede
+  // this prompt's own user/message in the same ACK-coalesced chunk.
+  for (const item of queued) handleNotification(item.method, item.params);
 }
 
 function handleSessionEvent(turn: TurnCapture, event: unknown, emitCot = true): void {
@@ -793,7 +851,7 @@ function settleActiveTurn(turn: PendingTurn): void {
   clearTimeout(turn.timer);
   clearTimeout(turn.hardTimer);
   activeSubagentIds.clear();
-  if (!webSession && turn.turnId) continuationOwner = { turnId: turn.turnId, finalEmitted: false };
+  if (!webSession && turn.turnId) continuationOwner = { turnId: turn.turnId };
   turn.resolve();
 }
 
@@ -831,6 +889,17 @@ function waitForNativeQuiescence(turn: PendingTurn): void {
   });
 }
 
+function rememberGoalCreation(event: unknown, ownerTurnId: string): void {
+  if (!event || typeof event !== 'object') return;
+  const ev = event as { type?: unknown; data?: { operation?: unknown; goal?: { id?: unknown } } };
+  if (ev.type !== 'goal/change' || ev.data?.operation !== 'create') return;
+  const goalId = ev.data.goal?.id;
+  if (typeof goalId === 'string' && goalId.length > 0) {
+    goalOwners.set(goalId, ownerTurnId);
+    persistAutonomousState();
+  }
+}
+
 function processTurnNotification(turn: PendingTurn, method: string, p: Record<string, unknown>): void {
   if (method === 'session.event') {
     const event = p.event as { type?: unknown; seq?: unknown; data?: Record<string, unknown> } | undefined;
@@ -851,6 +920,7 @@ function processTurnNotification(turn: PendingTurn, method: string, p: Record<st
     if (type === 'tool/call' || type === 'tool/result' || type === 'assistant/message') {
       refreshTurnIdleWatchdog(turn);
     }
+    if (turn.turnId) rememberGoalCreation(p.event, turn.turnId);
     handleSessionEvent(turn, p.event);
     if (type === 'turn/end') turn.nativeTurnEnded = true;
     return;
@@ -884,9 +954,10 @@ function clearAutonomousWatchdog(turn: AutonomousTurn): void {
 }
 
 function timeoutAutonomous(turn: AutonomousTurn, timeoutMs: number, hardLimit: boolean): void {
-  if (autonomousTurn !== turn || shuttingDown) return;
+  if ((autonomousTurn !== turn && autonomousQuiescence?.turn !== turn) || shuttingDown) return;
   clearAutonomousWatchdog(turn);
-  autonomousTurn = undefined;
+  if (autonomousTurn === turn) autonomousTurn = undefined;
+  if (autonomousQuiescence?.turn === turn) autonomousQuiescence = undefined;
   autonomousOutbox.length = 0;
   continuationOwner = undefined;
   activeSubagentIds.clear();
@@ -897,8 +968,19 @@ function timeoutAutonomous(turn: AutonomousTurn, timeoutMs: number, hardLimit: b
   setTimeout(() => process.exit(1), 100);
 }
 
+function armAutonomousHardTimeout(turn: AutonomousTurn): void {
+  if (args.turnTimeoutMs === undefined) return;
+  const timeoutMs = Math.min(MAX_TURN_TIMEOUT_MS, args.turnTimeoutMs * MAX_TURN_DURATION_MULTIPLIER);
+  turn.hardDeadlineAtMs ??= Date.now() + timeoutMs;
+  clearTimeout(turn.hardTimer);
+  // Re-arm from the inherited absolute deadline; merging native turns never
+  // gives a chatty autonomous chain a fresh total-duration budget.
+  const remainingMs = Math.max(0, turn.hardDeadlineAtMs - Date.now());
+  turn.hardTimer = setTimeout(() => timeoutAutonomous(turn, timeoutMs, true), remainingMs);
+}
+
 function refreshAutonomousIdleWatchdog(turn: AutonomousTurn): void {
-  if (autonomousTurn !== turn || args.turnTimeoutMs === undefined) return;
+  if ((autonomousTurn !== turn && autonomousQuiescence?.turn !== turn) || args.turnTimeoutMs === undefined) return;
   clearTimeout(turn.timer);
   const timeoutMs = args.turnTimeoutMs;
   const timer = setTimeout(() => {
@@ -908,21 +990,70 @@ function refreshAutonomousIdleWatchdog(turn: AutonomousTurn): void {
 }
 
 function flushAutonomousOutbox(): void {
-  if (!continuationOwner?.finalEmitted || autonomousTurn) return;
+  if (autonomousTurn) return;
   while (autonomousOutbox.length > 0) {
-    const followUp = autonomousOutbox.shift()!;
-    if (followUp.turnId !== continuationOwner.turnId) continue;
+    const followUp = autonomousOutbox[0];
+    // Preserve native order, but do not discard an older Goal merely because a
+    // newer user prompt has become the current continuationOwner.
+    if (!finalEmittedTurnIds.has(followUp.turnId)) {
+      if (args.resume && activeTurn?.turnId !== followUp.turnId) {
+        // The original final may have reached IM before a crash without its
+        // second persistence update. Never misdeliver or block other owners:
+        // make the unrecoverable loss explicit and keep draining the queue.
+        autonomousOutbox.shift();
+        output.error(`[dsh] dropped autonomous continuation ${followUp.followUpId}: original final proof unavailable after resume\n`);
+        continue;
+      }
+      break;
+    }
+    autonomousOutbox.shift();
     emitMarker('follow_up', followUp);
   }
   void drainQueue();
 }
 
+function waitForAutonomousQuiescence(turn: AutonomousTurn): void {
+  if (turn.quiescenceRequested) return;
+  turn.quiescenceRequested = true;
+  const wait = { turn };
+  autonomousQuiescence = wait;
+  refreshAutonomousIdleWatchdog(turn);
+  void client.request<unknown>('session/wait', { sessionId: dshSessionId }).then(() => {
+    if (autonomousQuiescence !== wait) return;
+    wait.turn.quiescenceCompleted = true;
+    maybeFinishAutonomous(wait.turn);
+  }, (error: unknown) => {
+    if (autonomousQuiescence !== wait) return;
+    const current = wait.turn;
+    if (error instanceof DshRpcError && error.rpcCode === -32601) {
+      // Legacy servers retain the old transitional + summary follow-up behavior.
+      current.quiescenceCompleted = true;
+      maybeFinishAutonomous(current);
+      return;
+    }
+    current.failureCode = 'execution_failed';
+    current.turnError = error instanceof Error ? error.message : String(error);
+    current.quiescenceCompleted = true;
+    maybeFinishAutonomous(current);
+  });
+}
+
 function maybeFinishAutonomous(turn: AutonomousTurn): void {
-  if (autonomousTurn !== turn || !turn.ended || !turn.idleSeen) return;
-  autonomousTurn = undefined;
+  const current = autonomousTurn === turn;
+  const waiting = autonomousQuiescence?.turn === turn;
+  if ((!current && !waiting) || !turn.ended || !turn.idleSeen) return;
+  if (!turn.abandoned && !turn.quiescenceCompleted
+    && (activeSubagentIds.size > 0 || turn.quiescenceRequested)) {
+    // Once requested, later summary idles still wait for the RPC response; an
+    // observed child finish is not itself proof that the whole tree is quiet.
+    if (current) waitForAutonomousQuiescence(turn);
+    return;
+  }
+  if (current) autonomousTurn = undefined;
+  if (waiting) autonomousQuiescence = undefined;
   clearAutonomousWatchdog(turn);
-  activeSubagentIds.clear();
-  if (!turn.abandoned && continuationOwner?.turnId === turn.ownerTurnId) {
+  if (!activeTurn && !autonomousTurn) activeSubagentIds.clear();
+  if (!turn.abandoned && turn.ownerTurnId) {
     const completedAtMs = Date.now();
     const content = turn.failureCode && turn.turnError
       ? turn.turnError
@@ -939,8 +1070,39 @@ function maybeFinishAutonomous(turn: AutonomousTurn): void {
         completedAtMs,
       });
     }
+  } else if (!turn.abandoned) {
+    output.error(`[dsh] ignored autonomous continuation ${turn.nativeTurn}: original owner is unavailable\n`);
   }
   flushAutonomousOutbox();
+}
+
+function mergeAutonomousQuiescenceParent(turn: AutonomousTurn): void {
+  const parent = turn.quiescenceParent;
+  if (!parent) return;
+  turn.quiescenceParent = undefined;
+  if (autonomousQuiescence?.turn !== parent) {
+    // The older wait already settled independently. Keep this native turn as a
+    // new effect rather than duplicating the older follow-up identity.
+    turn.followUpId = `${dshSessionId}:${turn.nativeTurn}`;
+    return;
+  }
+  turn.usage = parent.usage
+    ? turn.usage ? addUsage(parent.usage, turn.usage) : parent.usage
+    : turn.usage;
+  for (const [callId, name] of parent.toolNames) {
+    if (!turn.toolNames.has(callId)) turn.toolNames.set(callId, name);
+  }
+  turn.turnError ??= parent.turnError;
+  turn.failureCode ??= parent.failureCode;
+  turn.startedAtMs = parent.startedAtMs;
+  turn.followUpId = parent.followUpId;
+  turn.ownerTurnId = parent.ownerTurnId;
+  turn.quiescenceRequested = true;
+  turn.quiescenceCompleted = parent.quiescenceCompleted;
+  turn.hardDeadlineAtMs = parent.hardDeadlineAtMs;
+  armAutonomousHardTimeout(turn);
+  autonomousQuiescence.turn = turn;
+  clearAutonomousWatchdog(parent);
 }
 
 function resolveAutonomousCandidate(turn: AutonomousTurn): void {
@@ -1000,10 +1162,13 @@ function processAutonomousNotification(method: string, p: Record<string, unknown
     if (autonomousTurn?.nativeTurn === nativeTurn) return;
     if (autonomousTurn && autonomousTurn.nativeTurn > nativeTurn) return;
     if (!autonomousTurn && nativeTurn <= highestNativeTurn) return;
-    if (!continuationOwner) return;
-    if (autonomousTurn) {
+    const quiescenceParent = autonomousTurn?.quiescenceRequested
+      ? autonomousTurn : autonomousQuiescence?.turn;
+    if (!continuationOwner && !args.resume && !quiescenceParent) return;
+    if (autonomousTurn && !autonomousTurn.quiescenceRequested) {
       // A newer start before the previous terminal is protocol drift. Drop the
       // unfinished capture rather than mixing two native turns into one reply.
+      // A waiting Goal capture instead stays alive beside this new candidate.
       clearAutonomousWatchdog(autonomousTurn);
       autonomousTurn = undefined;
     }
@@ -1011,8 +1176,8 @@ function processAutonomousNotification(method: string, p: Record<string, unknown
     const startedAtMs = Date.now();
     const turn: AutonomousTurn = {
       nativeTurn,
-      followUpId: `${dshSessionId}:${nativeTurn}`,
-      ownerTurnId: continuationOwner.turnId,
+      followUpId: quiescenceParent?.followUpId ?? `${dshSessionId}:${nativeTurn}`,
+      ownerTurnId: quiescenceParent?.ownerTurnId ?? continuationOwner?.turnId ?? '',
       startedAtMs,
       textBuffer: '',
       toolNames: new Map(),
@@ -1021,14 +1186,16 @@ function processAutonomousNotification(method: string, p: Record<string, unknown
       abandoned: false,
       ownershipResolved: activeTurn === undefined,
       pending: [],
+      ...(quiescenceParent ? { quiescenceParent } : {}),
     };
     autonomousTurn = turn;
     if (!turn.ownershipResolved) turn.pending.push({ method, params: p });
     if (args.turnTimeoutMs !== undefined) {
       const timeoutMs = args.turnTimeoutMs;
-      const hardTimeoutMs = Math.min(MAX_TURN_TIMEOUT_MS, timeoutMs * MAX_TURN_DURATION_MULTIPLIER);
       turn.timer = setTimeout(() => timeoutAutonomous(turn, timeoutMs, false), timeoutMs);
-      turn.hardTimer = setTimeout(() => timeoutAutonomous(turn, hardTimeoutMs, true), hardTimeoutMs);
+      turn.hardDeadlineAtMs = startedAtMs
+        + Math.min(MAX_TURN_TIMEOUT_MS, timeoutMs * MAX_TURN_DURATION_MULTIPLIER);
+      armAutonomousHardTimeout(turn);
     }
     writeLine(`[dsh] autonomous continuation turn ${nativeTurn}...`);
     return;
@@ -1037,6 +1204,22 @@ function processAutonomousNotification(method: string, p: Record<string, unknown
   if (!turn) return;
   if (event.type === 'user/message') {
     const messageId = event.data?.id;
+    const source = event.data?.source as { kind?: unknown; goalId?: unknown } | undefined;
+    const goalId = source?.kind === 'goal' && typeof source.goalId === 'string' && source.goalId.length > 0
+      ? source.goalId : undefined;
+    if (goalId) {
+      const knownOwner = goalOwners.get(goalId);
+      if (knownOwner) turn.ownerTurnId = knownOwner;
+      else if (args.resume) {
+        // A resumed session must never infer a persistent Goal's owner from the
+        // newest unrelated prompt. Suppress it unless creation state proves one.
+        turn.ownerTurnId = '';
+      } else {
+        goalOwners.set(goalId, turn.ownerTurnId);
+        persistAutonomousState();
+      }
+    }
+    if (goalId) mergeAutonomousQuiescenceParent(turn);
     const userTurn = activeTurn;
     if (userTurn?.receiptReceived && userTurn.nativeTurn === undefined && messageId === userTurn.messageId) {
       if (!turn.ownershipResolved) turn.pending.push({ method, params: p });
@@ -1069,6 +1252,7 @@ function processAutonomousNotification(method: string, p: Record<string, unknown
     return;
   }
   if (turn.ended) return;
+  rememberGoalCreation(event, turn.ownerTurnId);
   if (event.type === 'tool/call' || event.type === 'tool/result' || event.type === 'assistant/message') {
     refreshAutonomousIdleWatchdog(turn);
     handleSessionEvent(turn, event, false);
@@ -1078,6 +1262,20 @@ function processAutonomousNotification(method: string, p: Record<string, unknown
 function handleNotification(method: string, params: unknown): void {
   if (!params || typeof params !== 'object') return;
   const p = params as Record<string, unknown>;
+  const sessionNotification = method === 'session.event' || method === 'session.status';
+  // Apply the same addressing boundary before buffering and before replay:
+  // foreign traffic must never consume this session's bounded ACK capacity.
+  if (sessionNotification ? p.sessionId !== dshSessionId : p.parentSessionId !== dshSessionId) return;
+  const pendingAck = activeTurn;
+  if (pendingAck?.promptAckPending) {
+    // Keep one ordered stream across session and subagent notifications until
+    // the ACK supplies messageId. Never drop an early receipt on this path:
+    // reject the turn explicitly instead of leaving it permanently unsettled.
+    if (!appendPendingNotification(pendingAck.pending, { method, params: p }, { dropOldest: false })) {
+      rejectActiveTurn(pendingAck, new Error('dsh prompt ACK notification buffer exceeded its capacity'));
+    }
+    return;
+  }
   if (method === 'session.event' || method === 'session.status') {
     if (p.sessionId !== dshSessionId) return;
     const event = method === 'session.event'
@@ -1216,6 +1414,7 @@ async function deliverSdkPrompt(
   // already be buffered (they can precede the response), and a late idle
   // from the previous turn must not settle this one.
   if (activeTurn === turn) {
+    turn.promptAckPending = false;
     turn.messageId = messageId;
     tryClaimReceipt(turn);
   }
@@ -1225,9 +1424,9 @@ async function deliverSdkPrompt(
 }
 
 function markContinuationFinalEmitted(turn: PendingTurn): void {
-  const owner = continuationOwner;
-  if (!turn.turnId || owner?.turnId !== turn.turnId) return;
-  owner.finalEmitted = true;
+  if (!turn.turnId) return;
+  finalEmittedTurnIds.add(turn.turnId);
+  if (goalOwners.size > 0) persistAutonomousState();
   flushAutonomousOutbox();
 }
 
@@ -1257,6 +1456,7 @@ async function runTurn({ content, turnId, requestId, startPromptAck }: DshQueued
       toolNames: new Map(),
       pending: [],
       receiptReceived: false,
+      promptAckPending: !args.webGateway,
       ...(args.webGateway ? { webRequestId: requestId, webLifetime: new AbortController() } : {}),
     };
     activeTurn = turn;
@@ -1409,6 +1609,7 @@ async function main(): Promise<void> {
     ? join(resolveBotmuxDataDir(), 'dsh-web', args.sessionId)
     : join(dshHomeDir(), 'sessions', 'botmux', args.sessionId);
   const newRoot = mkdirSync(sessionRoot, { recursive: true });
+  restoreAutonomousState(join(sessionRoot, '.botmux-autonomous-state.json'));
   const markerPath = join(sessionRoot, UNSTARTED_MARKER);
   // Missing history for a legacy or previously attempted session is not
   // evidence of a first launch. Only a newly created root starts this state.
@@ -1469,6 +1670,8 @@ async function main(): Promise<void> {
     if (activeTurn) rejectActiveTurn(activeTurn, new Error(message));
     if (autonomousTurn) clearAutonomousWatchdog(autonomousTurn);
     autonomousTurn = undefined;
+    if (autonomousQuiescence?.turn) clearAutonomousWatchdog(autonomousQuiescence.turn);
+    autonomousQuiescence = undefined;
     autonomousOutbox.length = 0;
     continuationOwner = undefined;
     activeSubagentIds.clear();
@@ -1586,6 +1789,8 @@ async function stopRunner(code: number): Promise<void> {
   queue.length = 0;
   if (autonomousTurn) clearAutonomousWatchdog(autonomousTurn);
   autonomousTurn = undefined;
+  if (autonomousQuiescence?.turn) clearAutonomousWatchdog(autonomousQuiescence.turn);
+  autonomousQuiescence = undefined;
   autonomousOutbox.length = 0;
   continuationOwner = undefined;
   activeSubagentIds.clear();
