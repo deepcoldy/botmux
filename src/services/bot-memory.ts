@@ -9305,6 +9305,14 @@ export async function updateBotMemorySettings(
       writeMemoryExtractionRules(resolved.stateDir, appId, req.extractionRules ?? null);
     }
     if (hasRemoveRejection) {
+      const store = readBotMemoryProposalStore(resolved.stateDir, appId);
+      if (store.pending?.retryResetPending) {
+        finishProposalRetryReset(resolved.stateDir, appId, store);
+      } else if (store.pending?.submittedChoices && !store.pending.rejectionsRecorded) {
+        persistProposalRejections(resolved.stateDir, appId, store.pending);
+        store.pending.rejectionsRecorded = true;
+        writeBotMemoryProposalStore(resolved.stateDir, appId, store);
+      }
       const entries = readMemoryRejections(resolved.stateDir, appId);
       writeMemoryRejections(resolved.stateDir, appId, entries.filter((entry) => entry.id !== req.removeRejectionId));
     }

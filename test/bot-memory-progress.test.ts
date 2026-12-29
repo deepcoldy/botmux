@@ -252,6 +252,32 @@ describe('round7 bounded progress history', () => {
 });
 
 describe('incremental trace records', () => {
+  function round11Event(turnId: string, from: number, count: number, extras: Record<string, unknown> = {}) {
+    return JSON.stringify({ type: 'turn', turnId, at: '2026-01-01T00:00:00Z', senderOpenId: 'ou_owner',
+      conversationDelta: { status: 'ok', fromOffset: from, throughOffset: from + count, ...extras,
+        messages: Array.from({ length: count }, (_, i) => ({ role: 'user', text: '好', turnIndex: from + i })) } });
+  }
+
+  it('round11 keeps the old replay window after a partial reset and complete continuation', () => {
+    const parsed = parseMemoryTraceTurns([
+      round11Event('old', 0, 100), round11Event('partial', 0, 50, { partial: true }),
+      round11Event('complete', 50, 50), round11Event('new', 100, 1), '',
+    ].join('\n'));
+    expect(parsed.turns[1]!.messages).toHaveLength(0);
+    expect(parsed.turns[2]!.messages).toHaveLength(0);
+    expect(parsed.turns[3]!.messages.map(message => message.text)).toEqual(['好']);
+  });
+
+  it('round11 replaces an unfinished marked window when a later partial reset occurs', () => {
+    const parsed = parseMemoryTraceTurns([
+      round11Event('old', 0, 100), round11Event('marked', 0, 50, { replayThrough: 80 }),
+      round11Event('partial', 0, 20, { partial: true }), round11Event('continuation', 20, 80),
+      round11Event('new', 100, 1), '',
+    ].join('\n'));
+    expect(parsed.turns.slice(1, 4).flatMap(turn => turn.messages)).toHaveLength(0);
+    expect(parsed.turns[4]!.messages.map(message => message.text)).toEqual(['好']);
+  });
+
   function event(turnId: string, fromOffset: number, texts: Array<{ text: string; turnIndex: number }>, senderOpenId = 'ou_owner') {
     return JSON.stringify({
       type: 'turn', turnId, at: `2026-01-01T00:00:0${fromOffset}Z`, senderOpenId,

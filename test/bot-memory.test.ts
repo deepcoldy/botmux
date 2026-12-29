@@ -10,6 +10,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -4913,8 +4914,8 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     for (let i = 0; i < 64; i++) {
       const sessionId = `retry-empty-fictional-${String(i).padStart(3, '0')}`;
       const dir = join(fakeHome, '.botmux', 'oncall-traces', '2026-12-19', sessionId);
-      directories.push(dir);
       mkdirSync(dir, { recursive: true });
+      directories.push(realpathSync(dir));
       writeFileSync(join(dir, 'meta.json'), JSON.stringify({ sessionId, larkAppId: APP_ID, chatId: 'oc_fictional',
         chatType: 'group', status: 'active', turnCount: 1, createdAt: '2026-12-19T08:00:00Z' }));
       writeFileSync(join(dir, 'events.jsonl'), JSON.stringify({ type: 'turn_redacted', turnId: '1', at: '2026-12-19T08:01:00Z' }) + '\n');
@@ -5840,6 +5841,35 @@ describe('Bot memory scheduling & approval proposal lifecycle', () => {
     expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).lastScheduledTriggerAt)
       .toBe('2026-12-20T09:00:00.000Z');
   });
+
+  it('round11 removal survives interrupted rejection recording and concurrent recovery', async () => {
+    await enableBotMemory(APP_ID, {}, makeOpts());
+    await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true, scheduleMode: 'interval', intervalMinutes: 30 } }, makeOpts());
+    const note = await addBotMemoryNote(APP_ID, { title: '虚构恢复便签', body: '虚构内容。' }, makeOpts());
+    const opts = makeOpts({ now: () => new Date('2026-12-19T10:00:00Z'), analyzerFactory: () => ({ async analyze() { return JSON.stringify({ operations:
+      ['虚构甲', '虚构乙', '虚构丙'].map(title => ({ action: 'create', category: 'topic', title, body: `虚构正文 ${title}`,
+        sources: [`inbox:${note.path.replace(/^inbox\/|\.md$/g, '')}`] })),
+    consumedInbox: [note.path], consumedTraces: [], skippedTraces: [] }); } }) });
+    const proposal = (await compileBotMemory(APP_ID, opts)).overview.pendingProposal!;
+    const file = join(stateDir, `bot-memory-proposal-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`);
+    const store = JSON.parse(readFileSync(file, 'utf8'));
+    Object.assign(store.pending, { submittedChoices: ['never', 'never', 'never'], submittedAt: '2026-12-19T10:00:00Z', submittedBy: 'dashboard' });
+    writeFileSync(file, JSON.stringify(store));
+    writeMemoryRejections(stateDir, APP_ID, ['虚构甲', '虚构乙', '虚构丙'].map((title, index) => ({
+      id: `${proposal.id}:${index}`, category: 'topic', title, summary: '',
+      body: `虚构正文 ${title}`, createdAt: '2026-12-19T10:00:00Z', sourceSessions: [] })));
+    __testOnly_resetBotRegistry(); for (const bot of loadBotConfigs()) registerBot(bot);
+    const scheduler = startBotMemoryScheduler({ getAppId: () => APP_ID, getDataDir: () => dataDir, getHomeDir: () => fakeHome,
+      stateDir, now: () => new Date('2026-12-19T10:00:00Z'), analyzerFactory: opts.analyzerFactory });
+    await updateBotMemorySettings(APP_ID, { removeRejectionId: `${proposal.id}:0` }, opts);
+    expect(readMemoryRejections(stateDir, APP_ID).map(item => item.id).sort())
+      .toEqual([1, 2].map(index => `${proposal.id}:${index}`).sort());
+    try { await Promise.all([scheduler.tick(), scheduler.tick()]); } finally { await scheduler.stop(); }
+    expect(getBotMemoryProposal(APP_ID, proposal.id, opts)?.status).toBe('rejected');
+    expect(readMemoryRejections(stateDir, APP_ID).map(item => item.id).sort())
+      .toEqual([1, 2].map(index => `${proposal.id}:${index}`).sort());
+  });
+
 
   it('round11 refuses an empty explicit choice and ignores a note-only proposal without archiving', async () => {
     const enabled = await enableBotMemory(APP_ID, {}, makeOpts());

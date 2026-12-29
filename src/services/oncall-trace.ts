@@ -1350,6 +1350,7 @@ function traceConversationRange(
 ) {
   const available = projection?.messages ?? [];
   let offset = previous?.transcript === transcript ? previous.offset : 0;
+  let reset = !!previous && previous.transcript !== transcript;
   let cursor = previous;
   let prefixSha256: string | undefined;
   let messages = available;
@@ -1368,18 +1369,18 @@ function traceConversationRange(
       cursor = { transcript, offset, prefixSha256 };
       gapCleared = true;
     }
-    return { cursor, offset, messages, prefixSha256, gapCleared };
+    return { cursor, offset, messages, prefixSha256, gapCleared, replayThrough: undefined };
   }
   if (offset > 0 && projection?.status === 'ok') {
     if (available.length < offset) {
-      if (!projection.partial) offset = 0;
+      if (!projection.partial) { offset = 0; reset = true; }
       else {
         messages = [];
         prefixSha256 = previous?.prefixSha256;
       }
     } else {
       const candidate = stablePrefixSha256(available.slice(0, offset));
-      if (previous?.prefixSha256 !== candidate) offset = 0;
+      if (previous?.prefixSha256 !== candidate) { offset = 0; reset = true; }
       else {
         prefixSha256 = candidate;
         messages = available.slice(offset);
@@ -1389,7 +1390,8 @@ function traceConversationRange(
   if (projection?.status === 'ok' && (!projection.partial || projection.total > offset)) {
     cursor = { transcript, offset, ...(prefixSha256 ? { prefixSha256 } : {}) };
   }
-  return { cursor, offset, messages, prefixSha256, gapCleared };
+  const replayThrough = reset && projection?.status === 'ok' && !projection.partial ? available.length : undefined;
+  return { cursor, offset, messages, prefixSha256, gapCleared, replayThrough };
 }
 
 export async function recordOncallTraceTurn({
@@ -1549,8 +1551,9 @@ export async function recordOncallTraceTurn({
             }
 
             let currentMeta = meta;
+            let replayThrough = range.replayThrough;
             while (messages.length || firstHeader) {
-              const batchDelta = { ...delta, fromOffset: offset };
+              const batchDelta = { ...delta, fromOffset: offset, ...(replayThrough !== undefined ? { replayThrough } : {}) };
               const batch = firstHeader
                 ? turnWithSkills(firstHeader, hashes, batchDelta, messages, gap)
                 : encodeTurn(turnHeader, batchDelta, messages, false);
@@ -1568,6 +1571,7 @@ export async function recordOncallTraceTurn({
               // receipt. Retried continuations never reassign native tools.
               const progress = { ...progressBase, messageCursor: cursor };
               appendEvent(files, fd, currentMeta, batch.event, progress);
+              replayThrough = undefined;
               if (firstHeader && repoLeaf) repoReferenced = true;
               currentMeta = { ...currentMeta, ...progress };
               firstHeader = undefined;

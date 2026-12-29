@@ -14,6 +14,7 @@ import type { DaemonSession } from '../src/core/types.js';
 import { __testOnly_resetBotRegistry, getBotClient, loadBotConfigs, registerBot, type BotConfig } from '../src/bot-registry.js';
 import { getCachedChatName, getChatNameAndMode } from '../src/im/lark/client.js';
 import { oncallReportHint } from '../src/im/lark/oncall-trace-origin.js';
+import { runTraceCommand, type TraceBundleV1 } from '../src/cli/trace-command.js';
 import { DEFAULT_TRACE_GROUP_NAME_REGEX } from '../src/utils/trace-group-regex.js';
 import {
   __testOnly_setBeforeOpenCreatedSessionTraceDir,
@@ -2680,6 +2681,163 @@ describe('Oncall session trace files', () => {
     });
   });
 
+  it('round11 retains an identical new message after a real transcript shrink', async () => {
+    session.chatDisplayName = 'replayThrough';
+    const path = prepare();
+    appendTranscript(Array.from({ length: 100 }, () => user('好')));
+    await record('om_old');
+    writeFileSync(transcript, Array.from({ length: 3 }, () => JSON.stringify(user('好'))).join('\n') + '\n');
+    await record('om_shrink');
+    appendTranscript([user('好')]);
+    await record('om_new');
+    const events = readEvents(path);
+    expect(events[1]?.conversationDelta).toMatchObject({ fromOffset: 0, throughOffset: 3, replayThrough: 3 });
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'om_shrink')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'om_new')!.messages.map(message => message.text)).toEqual(['好']);
+    for (const line of readFileSync(join(path, 'events.jsonl'), 'utf8').trim().split('\n')) {
+      expect(Buffer.byteLength(line + '\n')).toBeLessThanOrEqual(64 * 1024);
+    }
+    expect(await readOncallTraces(bot, [session], protection, session.sessionId)).toMatchObject({ row: { sessionId: session.sessionId } });
+    const out = join(dir, 'fictional-trace-export.json');
+    const result = await runTraceCommand(['export', '--dir', join(dir, 'trace'), '--out', out, '--json'], {
+      isBlockedInSession: false, stdout: () => {}, stderr: () => {}, salt: Buffer.alloc(32, 4),
+    });
+    expect(result).toBe(0);
+    const bundle = JSON.parse(readFileSync(out, 'utf8')) as TraceBundleV1;
+    expect(bundle.redacted).toBe(true);
+    expect(bundle.traces[0]!.events.some(event =>
+      (event.conversationDelta as { replayThrough?: number } | undefined)?.replayThrough === 3)).toBe(true);
+  });
+
+  it('round11 resumes a multi-record replay after an interrupted write', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 300 }, () => user('好')));
+    await record('om_long_old');
+    const old = readFileSync(join(path, 'events.jsonl'), 'utf8');
+    writeFileSync(transcript, Array.from({ length: 201 }, () => JSON.stringify(user('好'))).join('\n') + '\n');
+    await record('om_long_reset');
+    const finalMeta = readMeta(path) as OncallTraceMeta & { messageCursor: { transcript: string; offset: number; prefixSha256?: string } };
+    const newLines = readFileSync(join(path, 'events.jsonl'), 'utf8').slice(old.length).trim().split('\n');
+    expect(newLines.length).toBeGreaterThan(1);
+    const first = JSON.parse(newLines[0]!).conversationDelta as {
+      fromOffset: number; throughOffset: number; replayThrough: number;
+      messages: Array<{ id: string; text?: string; event?: { kind: string; intent?: object } }>;
+    };
+    expect(first).toMatchObject({ fromOffset: 0, replayThrough: 201 });
+    let anchor = 'oncall-trace-prefix-v1';
+    for (const message of first.messages) {
+      const hash = createHash('sha256').update(JSON.stringify([message.id, message.text, message.event?.kind, message.event?.intent])).digest('hex');
+      anchor = createHash('sha256').update(`${anchor}:${hash}`).digest('hex');
+    }
+    writeFileSync(join(path, 'events.jsonl'), old + newLines[0] + '\n');
+    writeFileSync(join(path, 'meta.json'), JSON.stringify({ ...finalMeta,
+      messageCursor: { ...finalMeta.messageCursor, offset: first.throughOffset, prefixSha256: anchor } }));
+    await record('om_long_reset');
+    appendTranscript([user('好')]);
+    await record('om_long_new');
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'om_long_reset')!.messages).toHaveLength(0);
+    expect(turns.find(turn => turn.turnId === 'om_long_new')!.messages.map(message => message.text)).toEqual(['好']);
+  });
+
+  it('round11 budgets the reset marker within each bounded UTF-8 event', async () => {
+    const path = prepare();
+    const text = '虚'.repeat(400);
+    appendTranscript(Array.from({ length: 200 }, () => user(text)));
+    await record('om_budget_old');
+    const before = readEvents(path).length;
+    writeFileSync(transcript, Array.from({ length: 150 }, () => JSON.stringify(user(text))).join('\n') + '\n');
+    await record('om_budget_reset');
+    const lines = readFileSync(join(path, 'events.jsonl'), 'utf8').trim().split('\n').slice(before);
+    expect(lines.length).toBeGreaterThan(1);
+    for (const line of lines) expect(Buffer.byteLength(line + '\n')).toBeLessThanOrEqual(64 * 1024);
+    const deltas = lines.map(line => JSON.parse(line).conversationDelta as { replayThrough?: number; throughOffset: number });
+    expect(deltas[0]!.replayThrough).toBe(150);
+    expect(deltas.slice(1).every(delta => delta.replayThrough === undefined)).toBe(true);
+    expect(deltas.at(-1)!.throughOffset).toBe(150);
+  });
+
+  it('round11 leaves partial resets unmarked and keeps older messages out after the rest is read', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 100 }, () => user('好')));
+    await record('om_partial_old');
+    const originalTranscript = transcript;
+    const workingDir = join(dir, 'partial-project');
+    mkdirSync(workingDir);
+    transcript = join(homedir(), '.claude', 'projects', workingDir.replace(/[^A-Za-z0-9-]/g, '-'), `${session.cliSessionId}.jsonl`);
+    try {
+      appendTranscript(Array.from({ length: 50 }, () => user('好')));
+      appendFileSync(transcript, '{"unfinished":');
+      const moved = { ...session, workingDir };
+      await record('om_partial_reset', 1, moved);
+      const delta = readEvents(path).at(-1)!.conversationDelta as Record<string, unknown>;
+      expect(delta).toMatchObject({ status: 'ok', partial: true, fromOffset: 0, throughOffset: 50 });
+      expect(delta).not.toHaveProperty('replayThrough');
+      writeFileSync(transcript, Array.from({ length: 100 }, () => JSON.stringify(user('好'))).join('\n') + '\n');
+      await record('om_partial_rest', 1, moved);
+      appendTranscript([user('新消息')]);
+      await record('om_partial_new', 1, moved);
+      const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+      expect(turns.find(turn => turn.turnId === 'om_partial_reset')!.messages).toHaveLength(0);
+      expect(turns.find(turn => turn.turnId === 'om_partial_rest')!.messages).toHaveLength(0);
+      expect(turns.find(turn => turn.turnId === 'om_partial_new')!.messages.map(message => message.text)).toEqual(['新消息']);
+    } finally { rmSync(dirname(originalTranscript), { recursive: true, force: true }); }
+  });
+
+  it('round11 preserves older messages across interrupted replay and partial reset', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 300 }, () => user('虚构')));
+    await record('fiction_old');
+    const old = readFileSync(join(path, 'events.jsonl'), 'utf8');
+    writeFileSync(transcript, Array.from({ length: 201 }, () => JSON.stringify(user('虚构'))).join('\n') + '\n');
+    await record('fiction_marked');
+    const finalMeta = readMeta(path) as OncallTraceMeta & { messageCursor: { transcript: string; offset: number; prefixSha256?: string } };
+    const firstLine = readFileSync(join(path, 'events.jsonl'), 'utf8').slice(old.length).trim().split('\n')[0]!;
+    const first = JSON.parse(firstLine).conversationDelta;
+    expect(first.replayThrough).toBe(201);
+    expect(first.throughOffset).toBeLessThan(201);
+    let anchor = 'oncall-trace-prefix-v1';
+    for (const message of first.messages) {
+      const hash = createHash('sha256').update(JSON.stringify([message.id, message.text, message.event?.kind, message.event?.intent])).digest('hex');
+      anchor = createHash('sha256').update(`${anchor}:${hash}`).digest('hex');
+    }
+    writeFileSync(join(path, 'events.jsonl'), old + firstLine + '\n');
+    writeFileSync(join(path, 'meta.json'), JSON.stringify({ ...finalMeta, messageCursor: { ...finalMeta.messageCursor, offset: first.throughOffset, prefixSha256: anchor } }));
+    const originalTranscript = transcript;
+    const workingDir = join(dir, 'fiction-project');
+    mkdirSync(workingDir);
+    transcript = join(homedir(), '.claude', 'projects', workingDir.replace(/[^A-Za-z0-9-]/g, '-'), `${session.cliSessionId}.jsonl`);
+    try {
+      appendTranscript(Array.from({ length: 50 }, () => user('虚构')));
+      appendFileSync(transcript, '{"unfinished":');
+      const moved = { ...session, workingDir };
+      await record('fiction_partial', 1, moved);
+      writeFileSync(transcript, Array.from({ length: 201 }, () => JSON.stringify(user('虚构'))).join('\n') + '\n');
+      await record('fiction_complete', 1, moved);
+      const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+      expect(turns.find(turn => turn.turnId === 'fiction_complete')!.messages).toHaveLength(0);
+    } finally { rmSync(dirname(originalTranscript), { recursive: true, force: true }); }
+  });
+
+
+  it('round11 marks consecutive complete shrinks independently', async () => {
+    const path = prepare();
+    appendTranscript(Array.from({ length: 10 }, () => user('好')));
+    await record('om_two_old');
+    writeFileSync(transcript, Array.from({ length: 6 }, () => JSON.stringify(user('好'))).join('\n') + '\n');
+    await record('om_two_first');
+    writeFileSync(transcript, Array.from({ length: 3 }, () => JSON.stringify(user('好'))).join('\n') + '\n');
+    await record('om_two_second');
+    appendTranscript([user('好')]);
+    await record('om_two_new');
+    const events = readEvents(path);
+    expect(events.find(event => event.turnId === 'om_two_first')!.conversationDelta).toMatchObject({ replayThrough: 6 });
+    expect(events.find(event => event.turnId === 'om_two_second')!.conversationDelta).toMatchObject({ replayThrough: 3 });
+    const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+    expect(turns.find(turn => turn.turnId === 'om_two_new')!.messages.map(message => message.text)).toEqual(['好']);
+  });
+
   it('replays a transcript that shrank within the same resolved path', async () => {
     const path = prepare();
     appendTranscript([user('old first'), user('old second'), user('old third')]);
@@ -2788,13 +2946,16 @@ describe('Oncall session trace files', () => {
       await record('om_sandbox');
       expect(readEvents(path)[1]).toMatchObject({
         conversationDelta: {
-          fromOffset: 0, throughOffset: 4,
+          fromOffset: 0, throughOffset: 4, replayThrough: 4,
           messages: [
             expect.objectContaining({ text: 'global first' }), expect.objectContaining({ text: 'global second' }),
             expect.objectContaining({ text: 'sandbox third' }), expect.objectContaining({ text: 'sandbox fourth' }),
           ],
         },
       });
+      const turns = parseMemoryTraceTurns(readFileSync(join(path, 'events.jsonl'), 'utf8')).turns;
+      expect(turns.find(turn => turn.turnId === 'om_sandbox')!.messages.map(message => message.text))
+        .toEqual(['sandbox third', 'sandbox fourth']);
     } finally { rmSync(dirname(originalTranscript), { recursive: true, force: true }); }
   });
 

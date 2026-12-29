@@ -98,7 +98,9 @@ export function parseMemoryTraceTurns(jsonl: string): MemoryTraceTurns {
   const turns: MemoryTraceTurn[] = [];
   const previousMessages = new Map<number, string>();
   let previousThrough: number | undefined;
+  let maxRecordedThrough = 0;
   let replayUntil: number | undefined;
+  let markedReplayWindow = false;
   let replayMessages: Map<number, string> | undefined;
   let previousKey: string | undefined;
   let offset = 0;
@@ -147,8 +149,18 @@ export function parseMemoryTraceTurns(jsonl: string): MemoryTraceTurns {
       && Number(delta.fromOffset) >= 0 && Number.isSafeInteger(delta.throughOffset)
       && delta.throughOffset === Number(delta.fromOffset) + rawMessages.length
       ? Number(delta.fromOffset) : undefined;
-    if (from !== undefined && previousThrough !== undefined && from < previousThrough) {
-      replayUntil = Math.max(replayUntil ?? 0, previousThrough);
+    const markedReplay = from === 0 && delta?.partial !== true && Number.isSafeInteger(delta?.replayThrough)
+      && Number(delta!.replayThrough) >= Number(delta!.throughOffset);
+    if (markedReplay) {
+      replayUntil = Number(delta!.replayThrough);
+      markedReplayWindow = true;
+      replayMessages = new Map(previousMessages);
+    } else if (from !== undefined && previousThrough !== undefined && from < previousThrough) {
+      // A partial reset supersedes a marked window, but may still replay any
+      // older recorded position beyond the last completed chunk.
+      replayUntil = delta?.partial === true && markedReplayWindow
+        ? maxRecordedThrough : Math.max(replayUntil ?? 0, previousThrough);
+      markedReplayWindow = false;
       replayMessages = new Map(previousMessages);
     }
     for (const [messageIndex, message] of rawMessages.entries()) {
@@ -169,9 +181,12 @@ export function parseMemoryTraceTurns(jsonl: string): MemoryTraceTurns {
       if (position !== undefined) previousMessages.set(position, messageKey);
     }
     turn.messages.push(...record.messages);
-    if (from !== undefined) previousThrough = Number(delta!.throughOffset);
+    if (from !== undefined) {
+      previousThrough = Number(delta!.throughOffset);
+      maxRecordedThrough = Math.max(maxRecordedThrough, previousThrough);
+    }
     if (replayUntil !== undefined && previousThrough !== undefined && previousThrough >= replayUntil) {
-      replayUntil = undefined; replayMessages = undefined;
+      replayUntil = undefined; replayMessages = undefined; markedReplayWindow = false;
     }
   }
   return { turns, complete };
