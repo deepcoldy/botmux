@@ -3948,7 +3948,8 @@ describe('handleCommand', () => {
         expect(vi.mocked(replyMessage).mock.calls.filter(([, target]) => target === 'card-msg-id')).toEqual([]);
       }
       expect(downloadResources).toHaveBeenLastCalledWith(LARK_APP_ID, 'msg_001',
-        [{ type: 'image', key: 'img_source', name: 'img_source.jpg' }], 'ou_sender');
+        [{ type: 'image', key: 'img_source', name: 'img_source.jpg' }], 'ou_sender', undefined, 'host',
+        expect.objectContaining({ senderType: 'user', senderIsBot: false }));
       const options = vi.mocked(forkSession).mock.calls[0][5]!;
       options.buildInitialPrompt?.('child-sess-1');
       expect(vi.mocked(buildNewTopicCliInput).mock.calls.at(-1)?.[4]).toEqual(attachments);

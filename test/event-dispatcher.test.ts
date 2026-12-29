@@ -7262,6 +7262,43 @@ describe('message listener polling backfill', () => {
     expect(dispatchedData.sender.sender_type).toBe('app');
   });
 
+  it('infers bot sender_type from app_id when history rows omit sender_type', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      messageListeners: {
+        chat_listener: {
+          enabled: true,
+          prompt: '监听所有 bot',
+          senderPolicy: { mode: 'all_except_excluded', includeSenderTypes: ['bot'] },
+          messagePolicy: { includeMsgTypes: ['interactive'], scope: 'top_level' },
+          replyPolicy: { mode: 'thread', sessionMode: 'per_message' },
+        },
+      },
+    });
+    handlers = makeHandlers();
+    const card = makeHistoryMessage({
+      senderAppId: 'cli_argos',
+      senderOpenBotId: 'ou_argos_open',
+      messageType: 'interactive',
+      messageId: 'msg-openbotid-missing-type',
+      chatId: 'chat_listener',
+      content: JSON.stringify({ title: 'Argos平台报警', elements: [[{ tag: 'text', text: 'x' }]] }),
+      createTime: String(Date.now()),
+    });
+    card.sender.app_id = 'cli_argos';
+    card.sender.id_type = 'open_id';
+    delete card.sender.sender_type;
+    mockListChatMessagesUntil.mockResolvedValueOnce([card]);
+
+    await __pollMessageListenersOnceForTest(MY_APP_ID, handlers);
+    await flushEventWork();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    const [dispatchedData] = handlers.handleNewTopic.mock.calls[0];
+    expect(dispatchedData.sender.sender_type).toBe('app');
+    expect(dispatchedData.sender.sender_id.open_id).toBe('ou_argos_open');
+  });
+
   it('fails closed on the polled path for an unresolvable third-party bot excluded by open_id', async () => {
     setupBotState({
       allowedUsers: [USER_OPEN_ID],

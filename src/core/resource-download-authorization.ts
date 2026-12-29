@@ -5,6 +5,7 @@ import { syncHostedOAuthTransport } from '../im/lark/hosted/hosted-oauth-client.
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { hostedOAuthTransportFor } from '../utils/hosted-oauth-transport.js';
 import { isUsableOpenId } from '../utils/open-id.js';
+import { isNonHumanResourceSender } from '../utils/lark-sender.js';
 import { RESOURCE_DOWNLOAD_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
 import { logger } from '../utils/logger.js';
 import { requestUserAuthorization } from '../utils/user-token.js';
@@ -19,6 +20,12 @@ export type ResourceDownloadAuthorizationStatus = 'delivered' | 'throttled' | 'c
 export interface ResourceDownloadAuthorizationInput {
   appId: string;
   senderOpenId?: string;
+  /** Raw Lark sender_type; any non-user value is rejected as a human OAuth target. */
+  senderType?: string;
+  /** Positive bot classification, including known peer bots mislabeled as user. */
+  senderIsBot?: boolean;
+  /** Platform-stamped app id, used as a defense-in-depth bot signal. */
+  senderAppId?: string;
   chatId: string;
   privateChat: boolean;
   kind: ResourceDownloadAuthorizationKind;
@@ -78,6 +85,16 @@ function oauthAuthorityFingerprint(authority: Record<string, unknown>): string {
 export async function offerResourceDownloadAuthorization(
   input: ResourceDownloadAuthorizationInput,
 ): Promise<ResourceDownloadAuthorizationStatus> {
+  // Defense in depth: resource OAuth belongs to a human. A bot/app open_id is
+  // app-scoped to the sender's application and cannot be authorized against
+  // this receiver app; issuing a card here only creates an out-of-range loop.
+  let selfBotOpenId: string | undefined;
+  try {
+    selfBotOpenId = getBot(input.appId).botOpenId;
+  } catch {
+    // Unregistered app falls back to caller-provided classification below.
+  }
+  if (isNonHumanResourceSender({ ...input, selfBotOpenId })) return 'cancelled';
   if (!isUsableOpenId(input.senderOpenId)) return 'unavailable';
   const senderOpenId = input.senderOpenId;
   let bot: ReturnType<typeof getBot>;

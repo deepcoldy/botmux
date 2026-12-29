@@ -49,12 +49,14 @@ import {
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import {
+  ResourceAppTokenPermissionError,
   ResourceDownloadRefusedError,
   cloneSanitizedAttachmentRefusals,
   type LarkResourceRefusalReason,
   type ResourceDownloadRefusal,
 } from '../im/lark/lark-errors.js';
 import { logger } from '../utils/logger.js';
+import { isNonHumanLarkSender } from '../utils/lark-sender.js';
 import { reconcileExecutionCapacityBeforeRestore, resumeExecutionCapacityQueue } from './worker-pool.js';
 import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, withWorkerSpawnRetry, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
@@ -912,6 +914,19 @@ export interface DownloadResourcesResult {
   refusals?: ResourceDownloadRefusal[];
 }
 
+export interface DownloadResourcesOptions {
+  /**
+   * Whether the sender's OAuth token may be used after the app token fails.
+   * Defaults to true for human callers. Bot/app senders are forced to false
+   * even if a caller explicitly passes true.
+   */
+  allowUserTokenFallback?: boolean;
+  /** Raw Lark sender_type from the triggering event. */
+  senderType?: string;
+  /** Positive bot classification, including a known peer mislabeled as user. */
+  senderIsBot?: boolean;
+}
+
 export async function downloadResources(
   larkAppId: string,
   messageId: string,
@@ -919,6 +934,7 @@ export async function downloadResources(
   senderOpenId?: string,
   assistantOwnerOpenId?: string,
   storage: 'host' | 'shared' = 'host',
+  options: DownloadResourcesOptions = {},
 ): Promise<DownloadResourcesResult> {
   if (resources.length === 0) return { attachments: [], needLogin: false };
 
@@ -941,6 +957,11 @@ export async function downloadResources(
   }
   let needLogin = false;
   const refusals: ResourceDownloadRefusal[] = [];
+  const senderIsBot = isNonHumanLarkSender({
+    senderType: options.senderType,
+    senderIsBot: options.senderIsBot,
+  });
+  const allowUserTokenFallback = options.allowUserTokenFallback !== false && !senderIsBot;
   let imgIndex = 0, fileIndex = 0, videoIndex = 0;
 
   for (const res of resources) {
@@ -953,6 +974,8 @@ export async function downloadResources(
       // attributed to them rather than to whoever happens to be logged in.
       await downloadMessageResource(larkAppId, resMessageId, res.key, res.type, savePath, senderOpenId,
         { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(),
+          allowUserTokenFallback,
+          ...(senderIsBot ? { classifyPermissionDenied: true } : {}),
           ...(process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' ? { realRootAnchor: config.session.dataDir } : {}),
           ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
       const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key, index };
@@ -964,8 +987,20 @@ export async function downloadResources(
         attachments.push(attachment);
       }
     } catch (err: any) {
-      // Per-failure log stays at info to aid retries.
-      logger.info(`Failed to download ${res.type} ${res.key}: ${err.message}`);
+      // Per-failure log stays at info to aid retries. Bot/app senders can own
+      // card images or cross-app resources that the receiving app token cannot
+      // read; never borrow a human token or flag this as a human /login task.
+      logger.info('resource_download_failed', {
+        event: 'resource_download_failed',
+        appId: larkAppId,
+        messageId,
+        resourceType: res.type,
+        resourceKey: res.key,
+        senderType: options.senderType ?? null,
+        senderIsBot,
+        allowUserTokenFallback,
+        error: err instanceof Error ? err.message : String(err),
+      });
       // A strict substitute root is a security boundary, not an optional
       // best-effort bucket: containment/symlink/provider failures must reach the
       // structured MCP error path instead of looking like "no attachments".
@@ -973,18 +1008,30 @@ export async function downloadResources(
       // (234009 external group / 234038 restricted mode) retain their
       // structured DTO fields (`needLogin` / `refusals`) below so readable text
       // and available sibling attachments stay intact.
-      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1'
+      // A strict substitute root is a security boundary, not an optional
+      // best-effort bucket: containment/symlink/provider failures must reach the
+      // structured MCP error path instead of looking like "no attachments".
+      // Missing user authorization and deterministic policy refusals retain
+      // their structured DTOs below. For non-human senders the App-Token-only
+      // download is denied by the provider (classified permission error): skip
+      // just that resource and keep siblings/text, matching the human
+      // UserTokenMissingError exemption. Local/containment errors and
+      // transient/ownership failures (503, 234003) are not this error type.
+      const strictRootFailure = process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1'
         && !(err instanceof UserTokenMissingError)
-        && !(err instanceof ResourceDownloadRefusedError)) {
+        && !(err instanceof ResourceDownloadRefusedError)
+        && !(senderIsBot && err instanceof ResourceAppTokenPermissionError);
+      if (strictRootFailure) {
         throw err;
       }
       // Only prompt /login when the token is genuinely missing or rejected
-      // (UserTokenMissingError). A plain download failure — cross-tenant /
-      // card-image / withdrawn resource that 4xx/5xx's even WITH a valid token
-      // — must NOT be misreported as "missing User Token". (Previously this was
-      // a substring match on the error message, which caught downloadWithUserToken's
-      // own "User Token download failed" text and produced a false /login prompt.)
-      if (err instanceof UserTokenMissingError) {
+      // (UserTokenMissingError) and a human sender may authorize it. A plain
+      // download failure — cross-tenant / card-image / withdrawn resource that
+      // 4xx/5xx's even WITH a valid token — must NOT be misreported as "missing
+      // User Token". (Previously this was a substring match on the error
+      // message, which caught downloadWithUserToken's own "User Token download
+      // failed" text and produced a false /login prompt.)
+      if (err instanceof UserTokenMissingError && allowUserTokenFallback) {
         needLogin = true;
       } else if (err instanceof ResourceDownloadRefusedError) {
         refusals.push({ type: res.type, index, reason: err.reason, code: err.code });

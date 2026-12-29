@@ -900,6 +900,9 @@ function resourceAuthReplySuppressed(appId: string, anchor: string, silentMessag
 async function offerDaemonResourceDownloadAuthorization(input: {
   appId: string;
   senderOpenId?: string;
+  senderType?: string;
+  senderIsBot?: boolean;
+  senderAppId?: string;
   chatId: string;
   privateChat: boolean;
   anchor: string;
@@ -918,6 +921,9 @@ async function offerDaemonResourceDownloadAuthorization(input: {
     return await offerResourceDownloadAuthorization({
       appId: input.appId,
       senderOpenId: input.senderOpenId,
+      ...(input.senderType !== undefined ? { senderType: input.senderType } : {}),
+      ...(input.senderIsBot !== undefined ? { senderIsBot: input.senderIsBot } : {}),
+      ...(input.senderAppId !== undefined ? { senderAppId: input.senderAppId } : {}),
       chatId: input.chatId,
       privateChat: input.privateChat,
       kind: input.kind,
@@ -970,6 +976,9 @@ async function tryDispatchSuperAgentInbound(
     threadId?: string;
     text: string;
     senderOpenId?: string;
+    senderType?: string;
+    senderIsBot?: boolean;
+    senderAppId?: string;
     resources?: MessageResource[];
     preDownloadedAttachments?: LarkAttachment[];
     preDownloadedRefusals?: ResourceDownloadRefusal[];
@@ -1014,13 +1023,21 @@ async function tryDispatchSuperAgentInbound(
     : hasResources
       ? async () => {
           const assistantSpawn = resolveAssistantSpawn(input.larkAppId, input.chatId, input.chatType, input.senderOpenId);
+          const downloadOptions = {
+            senderType: input.senderType,
+            senderIsBot: input.senderIsBot,
+            senderAppId: input.senderAppId,
+          };
           const downloaded = assistantSpawn.kind === 'owner'
-            ? await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId, assistantSpawn.openId)
-            : await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId);
+            ? await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId, assistantSpawn.openId, 'host', downloadOptions)
+            : await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId, undefined, 'host', downloadOptions);
           if (downloaded.needLogin) {
             const authorization = await offerDaemonResourceDownloadAuthorization({
               appId: input.larkAppId,
               senderOpenId: input.senderOpenId,
+              senderType: input.senderType,
+              senderIsBot: input.senderIsBot,
+              senderAppId: input.senderAppId,
               chatId: input.chatId,
               privateChat: input.chatType === 'p2p',
               anchor: ctx.runtimeRoutingAnchor ?? ctx.anchor,
@@ -34262,7 +34279,11 @@ async function resolveForwardSeedForTurn(
   larkAppId: string,
   numberer: ImgNumberer,
   audioReply: (text: string) => Promise<string>,
-  audioAuthorization: (senderOpenId?: string) => Promise<ResourceDownloadAuthorizationStatus>,
+  audioAuthorization: (
+    senderOpenId?: string,
+    senderType?: string,
+    senderIsBot?: boolean,
+  ) => Promise<ResourceDownloadAuthorizationStatus>,
 ): Promise<{
   content: string;
   resources: MessageResource[];
@@ -34281,6 +34302,19 @@ async function resolveForwardSeedForTurn(
     seedResult.resources.push(...extraResources);
   }
   if (seedResult.parsed.msgType === 'audio' && seedMessageId) {
+    const seedSenderType = seedResult.parsed.senderType ?? seedData.sender?.sender_type;
+    const seedSenderOpenId = seedResult.parsed.senderId || seedData.sender?.sender_id?.open_id;
+    const seedSenderIdentity = resolveInboundReplySenderIdentity({
+      senderType: seedSenderType,
+      senderOpenId: seedSenderOpenId,
+      senderAppId: seedResult.parsed.senderAppId ?? seedData.sender?.sender_id?.app_id,
+      senderUnionId: seedResult.parsed.senderUnionId ?? seedData.sender?.sender_id?.union_id,
+      knownPeerBot: !!seedSenderOpenId
+        && isKnownPeerBot(config.session.dataDir, larkAppId, seedSenderOpenId),
+      selfBotOpenId: getBot(larkAppId).botOpenId,
+      selfAppId: larkAppId,
+    });
+    const seedSenderIsBot = seedSenderIdentity.resourceSenderIsBot;
     const audioOutcome = await resolveInboundAudio(
       larkAppId,
       seedMessageId,
@@ -34289,7 +34323,11 @@ async function resolveForwardSeedForTurn(
       seedResult.parsed.content,
       audioReply,
       seedResult.parsed.senderId,
-      { requestAuthorization: () => audioAuthorization(seedResult.parsed.senderId) },
+      {
+        senderType: seedSenderType,
+        senderIsBot: seedSenderIsBot,
+        requestAuthorization: () => audioAuthorization(seedSenderOpenId, seedSenderType, seedSenderIsBot),
+      },
     );
     if (audioOutcome.kind === 'transcribed') {
       seedResult.parsed.content = audioOutcome.text;
@@ -34791,9 +34829,15 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     logger.debug(`[message-listener] silent task kept audio notice local: ${text}`);
     return Promise.resolve('');
   };
-  const newTopicAudioAuthorization = (senderOpenId?: string) => offerDaemonResourceDownloadAuthorization({
+  const newTopicAudioAuthorization = (
+    senderOpenId?: string,
+    senderType?: string,
+    senderIsBot?: boolean,
+  ) => offerDaemonResourceDownloadAuthorization({
     appId: larkAppId,
     senderOpenId,
+    senderType,
+    senderIsBot,
     chatId,
     privateChat: chatType === 'p2p',
     anchor,
@@ -34835,6 +34879,22 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // the contact API. Must run before any await on the sender resolver.
   learnFromMentions(larkAppId, parsed.mentions);
 
+  // Resolve sender kind before audio/resource preparation so bot senders never
+  // fall through to human im:resource OAuth.
+  const senderOpenId: string | undefined = data.sender?.sender_id?.open_id;
+  const newTopicInboundSender = resolveInboundReplySenderIdentity({
+    senderType: parsed.senderType ?? data.sender?.sender_type,
+    senderOpenId,
+    senderAppId: parsed.senderAppId ?? data.sender?.sender_id?.app_id,
+    senderUnionId: parsed.senderUnionId ?? data.sender?.sender_id?.union_id,
+    knownPeerBot: !!senderOpenId && isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
+    selfBotOpenId: getBot(larkAppId).botOpenId,
+    selfAppId: larkAppId,
+  });
+  const isBotSenderType = newTopicInboundSender.isBotSenderType;
+  const isForeignBotSender = newTopicInboundSender.isForeignBot;
+  const newTopicSenderIsBot = newTopicInboundSender.resourceSenderIsBot;
+
   // 语音消息转写：下载 opus → ASR → 用转写文本替换 '[语音]' 占位符。
   // 必须在 followupContent 之前——命令识别、标题生成、会话创建都读它。
   // 转写失败（未配置/下载失败/空结果）已回复用户，直接返回不留孤儿会话。
@@ -34848,7 +34908,15 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       // A silent listener task keeps transcription progress and failures out of the source group.
       newTopicAudioReply,
       parsed.senderId,
-      { requestAuthorization: () => newTopicAudioAuthorization(parsed.senderId) },
+      {
+        senderType: parsed.senderType ?? data.sender?.sender_type,
+        senderIsBot: newTopicSenderIsBot,
+        requestAuthorization: () => newTopicAudioAuthorization(
+          parsed.senderId,
+          parsed.senderType ?? data.sender?.sender_type,
+          newTopicSenderIsBot,
+        ),
+      },
     );
     if (audioOutcome.kind === 'transcribed') {
       parsed.content = audioOutcome.text;
@@ -34885,18 +34953,6 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   }
   const groupAutoTitlePending = groupAutoTitleEligible(data, larkAppId, chatId, chatType);
 
-  const senderOpenId: string | undefined = data.sender?.sender_id?.open_id;
-  const newTopicInboundSender = resolveInboundReplySenderIdentity({
-    senderType: parsed.senderType ?? data.sender?.sender_type,
-    senderOpenId,
-    senderAppId: parsed.senderAppId ?? data.sender?.sender_id?.app_id,
-    senderUnionId: parsed.senderUnionId ?? data.sender?.sender_id?.union_id,
-    knownPeerBot: !!senderOpenId && isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
-    selfBotOpenId: getBot(larkAppId).botOpenId,
-    selfAppId: larkAppId,
-  });
-  const isBotSenderType = newTopicInboundSender.isBotSenderType;
-  const isForeignBotSender = newTopicInboundSender.isForeignBot;
   // `@steer` is a generic bot-to-bot transport directive, not model content.
   // Consume it only from a positively classified bot sender; a human writing
   // the same text keeps the literal body (human turns are already steerable).
@@ -35292,6 +35348,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       text: content,
       senderOpenId,
+      senderType: parsed.senderType ?? data.sender?.sender_type,
+      senderIsBot: newTopicSenderIsBot,
+      senderAppId: parsed.senderAppId ?? data.sender?.sender_id?.app_id,
       resources,
     })
   ) {
@@ -35314,9 +35373,14 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   // Download attachments
   // 个人助理模式：附件落主人的桶（只在助理模式下多传这一参）
+  const downloadSenderOptions = {
+    senderType: parsed.senderType ?? data.sender?.sender_type,
+    senderIsBot: newTopicSenderIsBot,
+    senderAppId: parsed.senderAppId ?? data.sender?.sender_id?.app_id,
+  };
   const { attachments, needLogin, refusals } = assistantSpawn.kind === 'owner'
-    ? await downloadResources(larkAppId, messageId, resources, senderOpenId, assistantSpawn.openId)
-    : await downloadResources(larkAppId, messageId, resources, senderOpenId);
+    ? await downloadResources(larkAppId, messageId, resources, senderOpenId, assistantSpawn.openId, 'host', downloadSenderOptions)
+    : await downloadResources(larkAppId, messageId, resources, senderOpenId, undefined, 'host', downloadSenderOptions);
   if (attachments.length > 0) {
     parsed.attachments = attachments;
   }
@@ -35324,6 +35388,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     const authorization = await offerDaemonResourceDownloadAuthorization({
       appId: larkAppId,
       senderOpenId,
+      ...downloadSenderOptions,
       chatId,
       privateChat: chatType === 'p2p',
       anchor,
@@ -37875,13 +37940,29 @@ async function handleThreadReplyAdmittedInner(
   let parsed: LarkMessage;
   let resources: MessageResource[];
   let followupMentions: import('./types.js').LarkMention[] | undefined;
-  const threadAudioReply = (text: string) =>
-    replyMessage(larkAppId, scope === 'chat' ? ctx.messageId : anchor, text, 'text');
+  // The raw Lark reply transport has no listener-silence gate, while the
+  // authorization offer below suppresses via resourceAuthReplySuppressed.
+  // Apply the same predicate so transcription progress/failure notices in a
+  // silent listener task never reach the source group (mirrors
+  // newTopicAudioReply).
+  const threadAudioReply = (text: string) => {
+    if (resourceAuthReplySuppressed(larkAppId, anchor, ctx.messageListener?.replyMode === 'none')) {
+      logger.debug(`[message-listener] silent task kept audio notice local: ${text}`);
+      return Promise.resolve('');
+    }
+    return replyMessage(larkAppId, scope === 'chat' ? ctx.messageId : anchor, text, 'text');
+  };
   const threadInboundAuthorizationCurrent = () => crossChatFollowUpIsCurrent(ctx)
     && (effortSessionIsCurrent?.() ?? true);
-  const threadAudioAuthorization = (senderOpenId?: string) => offerDaemonResourceDownloadAuthorization({
+  const threadAudioAuthorization = (
+    senderOpenId?: string,
+    senderType?: string,
+    senderIsBot?: boolean,
+  ) => offerDaemonResourceDownloadAuthorization({
     appId: larkAppId,
     senderOpenId,
+    senderType,
+    senderIsBot,
     chatId: ctxChatId,
     privateChat: ctxChatType === 'p2p',
     anchor,
@@ -37931,6 +38012,25 @@ async function handleThreadReplyAdmittedInner(
     resources = parsedResult.resources;
     followupMentions = parsed.mentions;
   }
+
+  // Resolve sender kind before audio/resource preparation so bot senders never
+  // fall through to human im:resource OAuth.
+  const senderOpenIdForPrefix = parsed.senderId || data?.sender?.sender_id?.open_id;
+  const senderAppIdForPrefix = parsed.senderAppId || data?.sender?.sender_id?.app_id;
+  const senderUnionIdForPrefix = parsed.senderUnionId || data?.sender?.sender_id?.union_id;
+  const selfBotOpenId = getBot(larkAppId).botOpenId;
+  const threadInboundSender = resolveInboundReplySenderIdentity({
+    senderType: parsed.senderType ?? data?.sender?.sender_type,
+    senderOpenId: senderOpenIdForPrefix,
+    senderAppId: senderAppIdForPrefix,
+    senderUnionId: senderUnionIdForPrefix,
+    knownPeerBot: !!senderOpenIdForPrefix && isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenIdForPrefix),
+    selfBotOpenId,
+    selfAppId: larkAppId,
+  });
+  const isBotSenderType = threadInboundSender.isBotSenderType;
+  const isForeignBot = threadInboundSender.isForeignBot;
+  const threadSenderIsBot = threadInboundSender.resourceSenderIsBot;
 
   // dispatcher 的路由预览对 post 会忽略标题，而这里才是命令/控制面的权威正文。
   // ask-only 在任何 callback / workflow / slash 副作用之前再判一次：标题藏多行
@@ -37985,7 +38085,15 @@ async function handleThreadReplyAdmittedInner(
       parsed.content,
       threadAudioReply,
       parsed.senderId,
-      { requestAuthorization: () => threadAudioAuthorization(parsed.senderId) },
+      {
+        senderType: parsed.senderType ?? data?.sender?.sender_type,
+        senderIsBot: threadSenderIsBot,
+        requestAuthorization: () => threadAudioAuthorization(
+          parsed.senderId,
+          parsed.senderType ?? data?.sender?.sender_type,
+          threadSenderIsBot,
+        ),
+      },
     );
     if (audioOutcome.kind === 'transcribed') {
       parsed.content = audioOutcome.text;
@@ -38028,21 +38136,7 @@ async function handleThreadReplyAdmittedInner(
   //   2) sender 的 open_id 在我们本 app 的 cross-ref（bot-openids-<appId>.json）
   //      里能匹配到一个 botmux 同伴名字 —— 兜底覆盖 sender_type 又变其他取值
   //      或者全无的边角情况，前提是之前已通过 @mention 学习链路记录过对方。
-  const senderOpenIdForPrefix = parsed.senderId || data?.sender?.sender_id?.open_id;
-  const senderAppIdForPrefix = parsed.senderAppId || data?.sender?.sender_id?.app_id;
-  const senderUnionIdForPrefix = parsed.senderUnionId || data?.sender?.sender_id?.union_id;
-  const selfBotOpenId = getBot(larkAppId).botOpenId;
-  const threadInboundSender = resolveInboundReplySenderIdentity({
-    senderType: parsed.senderType ?? data?.sender?.sender_type,
-    senderOpenId: senderOpenIdForPrefix,
-    senderAppId: senderAppIdForPrefix,
-    senderUnionId: senderUnionIdForPrefix,
-    knownPeerBot: !!senderOpenIdForPrefix && isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenIdForPrefix),
-    selfBotOpenId,
-    selfAppId: larkAppId,
-  });
-  const isBotSenderType = threadInboundSender.isBotSenderType;
-  const isForeignBot = threadInboundSender.isForeignBot;
+  // Sender identity was resolved before audio/resource preparation.
   maybeBackfillLegacyStewardSessionOwner({
     data, ctx, parsed, replay: !!replay, runtimeSessionKey,
     knownBot: isBotSenderType || senderOpenIdForPrefix === selfBotOpenId || isForeignBot,
@@ -38941,6 +39035,9 @@ async function handleThreadReplyAdmittedInner(
       ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       text: parsed.content,
       senderOpenId: quotaSenderOpenId,
+      senderType: parsed.senderType ?? data?.sender?.sender_type,
+      senderIsBot: threadSenderIsBot,
+      senderAppId: senderAppIdForPrefix,
       resources,
       ...(prepared?.attachments ? { preDownloadedAttachments: prepared.attachments } : {}),
       ...(prepared?.downloadRefusals ? { preDownloadedRefusals: prepared.downloadRefusals } : {}),
@@ -39229,6 +39326,11 @@ async function handleThreadReplyAdmittedInner(
   // Same value the turn record below is built from; read here because the
   // user-token fallback for a download should use the SENDER's own credentials.
   const inboundSenderOpenId = parsed.senderId || data?.sender?.sender_id?.open_id;
+  const downloadSenderOptions = {
+    senderType: parsed.senderType ?? data?.sender?.sender_type,
+    senderIsBot: threadSenderIsBot,
+    senderAppId: senderAppIdForPrefix,
+  };
   let attachments: LarkAttachment[];
   let downloadRefusals: ResourceDownloadRefusal[] | undefined;
   if (prepared) {
@@ -39239,8 +39341,8 @@ async function handleThreadReplyAdmittedInner(
     const attachmentOwner = ds?.session.assistantOwnerOpenId
       ?? assistantOwnerForChat(effectiveAppId, ctxChatId ?? data?.message?.chat_id ?? '', ctxChatType, inboundSenderOpenId);
     const downloaded = attachmentOwner
-      ? await downloadResources(effectiveAppId, parsed.messageId, resources, inboundSenderOpenId, attachmentOwner)
-      : await downloadResources(effectiveAppId, parsed.messageId, resources, inboundSenderOpenId);
+      ? await downloadResources(effectiveAppId, parsed.messageId, resources, inboundSenderOpenId, attachmentOwner, 'host', downloadSenderOptions)
+      : await downloadResources(effectiveAppId, parsed.messageId, resources, inboundSenderOpenId, undefined, 'host', downloadSenderOptions);
     attachments = downloaded.attachments;
     downloadRefusals = downloaded.refusals;
     if (workflowHandoff) attachments = [...attachments, ...workflowNodeDaemon.stageInbound(workflowHandoff, parsed.messageId)];
@@ -39251,6 +39353,7 @@ async function handleThreadReplyAdmittedInner(
       const authorization = await offerDaemonResourceDownloadAuthorization({
         appId: effectiveAppId,
         senderOpenId: inboundSenderOpenId,
+        ...downloadSenderOptions,
         chatId: ctxChatId ?? data?.message?.chat_id ?? '',
         privateChat: (ctxChatType ?? data?.message?.chat_type) === 'p2p',
         anchor,
