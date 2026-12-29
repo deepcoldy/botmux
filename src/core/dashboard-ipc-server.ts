@@ -15809,9 +15809,12 @@ ipcRoute('PUT', '/api/group-chat-policy/:chatId', requireBoundBot(async (req, re
   return jsonRes(res, 200, { ok: true, ...result.state });
 }, NOT_BOUND_BODY.okFalse));
 
-// Per-chat @ policy companion to /api/group-reply-mode. Host clients and local
-// E2E teardown can restore a baseline without another fragile round of browser
-// commands. Same HMAC, topology and hot-write path as /mention-mode.
+// Per-chat @ policy companion to the regular-group reply-mode route. Host
+// clients and local E2E teardown can restore a baseline without another
+// fragile round of browser commands. Same HMAC and hot-write path as
+// /mention-mode; regular groups and topic groups both read this per-chat policy
+// (topic groups use it for no-@ continuation/ambient rules), while DMs and
+// unconfirmed topology stay rejected.
 ipcRoute('PUT', '/api/group-mention-mode/:chatId', async (req, res, p) => {
   if (!cachedLarkAppId) return jsonRes(res, 503, { ok: false, error: 'larkAppId_not_set' });
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
@@ -15821,7 +15824,7 @@ ipcRoute('PUT', '/api/group-mention-mode/:chatId', async (req, res, p) => {
   if (!mode) return jsonRes(res, 400, { ok: false, error: 'invalid_mode' });
   const chatMode = await getChatModeStrict(cachedLarkAppId, p.chatId);
   if (chatMode === 'unknown') return jsonRes(res, 503, { ok: false, error: 'chat_mode_unconfirmed' });
-  if (chatMode !== 'group') return jsonRes(res, 409, { ok: false, error: 'regular_group_required' });
+  if (chatMode !== 'group' && chatMode !== 'topic') return jsonRes(res, 409, { ok: false, error: 'regular_group_required' });
   if (isSessionGroup(p.chatId)) return jsonRes(res, 409, { ok: false, error: 'session_group_not_configurable' });
   const result = await setChatMentionMode(cachedLarkAppId, p.chatId, mode);
   if (!result.ok) return jsonRes(res, 500, { ok: false, error: result.reason });

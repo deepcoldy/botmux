@@ -1,6 +1,6 @@
 # Mention Policy (`mention-mode`)
 
-In a regular group, the bot by default answers only messages that **explicitly @-mention it**. The mention policy decides when you can skip the @.
+In group chats (regular and topic groups), the bot by default answers only messages that **explicitly @-mention it**. The mention policy decides when you can skip the @.
 
 It only decides "is this message calling this bot?" — it **does not grant permissions**. Skipping the @ never skips authorization: people without talk access are still blocked (see [Permissions & Authorization](/en/permissions)).
 
@@ -24,14 +24,14 @@ There are two levels, and **the per-group setting wins**:
 
 | Level | Scope | Where to change it |
 |------|------|------|
-| Bot default | Every regular group this bot is in | Dashboard **Bot Config → Sessions → Group reply conditions**, or `regularGroupMentionMode` in [bots.json](/en/bots-json) |
+| Bot default | Every group chat this bot is in (regular and topic) | Dashboard **Bot Config → Sessions → Group reply conditions**, or `regularGroupMentionMode` in [bots.json](/en/bots-json) |
 | Single group | Only the current group | Send `/mention-mode` in the group (written to `chatMentionModes` in bots.json) |
 
 ![The "Group reply conditions" setting in the Dashboard](/img/mention-mode-dashboard.png)
 
 ### Change it with a command in the group
 
-Send in a regular group (in a multi-bot group, @ the specific bot):
+Send in the group (regular and topic groups both work; in a multi-bot group, @ the specific bot):
 
 ```text
 @bot /mention-mode status     # show the mode this group uses
@@ -48,10 +48,10 @@ Send in a regular group (in a multi-bot group, @ the specific bot):
 
 ### Which groups support it
 
-Only **regular groups**:
+**Regular groups and topic groups** both support it:
 
 - DMs: never need an @.
-- Topic groups: already topic-shaped; the command replies "no need to set it here".
+- Topic groups: they read the same per-group mention policy (no-@ continuation inside topics, `ambient` yielding, etc. all apply).
 - Session groups created by `/group`: managed by the bot itself; changes are rejected.
 
 ## Mode is `always` — why does it still answer without an @?
