@@ -16,6 +16,7 @@ import {
 import { FEISHU_SCENARIOS } from './e2e-browser/midscene-suite.js';
 import { CHAT_MODE_SCENARIOS, parseChatModeScenario } from './e2e-browser/chat-mode-scenarios.js';
 import { FEISHU_PHASE_SCENARIOS } from './e2e-browser/feishu-report-phases.js';
+import { SCENARIO_CLEANUP_TIMEOUT_MS } from './e2e-browser/scenario-lifecycle.js';
 import {
   feishuLaneProject,
   isFeishuLaneProject,
@@ -153,5 +154,15 @@ describe('Feishu Midscene lane concurrency', () => {
     for (const project of config.projects) {
       expect(project.maxConcurrentFiles).toBe(1);
     }
+  });
+
+  it('lets a lane finish both serial browser teardown stages before the runner quarantines it', async () => {
+    const config = (await import('./e2e-browser/midscene.config.js')).default as {
+      test: { teardownTimeout: number };
+    };
+    // Midscene 1.21's 30s default equals one graceful close. A context close
+    // followed by a wedged Chromium close needs its own fallback window too;
+    // otherwise the runner aborts every queued lane before forced cleanup runs.
+    expect(config.test.teardownTimeout).toBeGreaterThan(2 * SCENARIO_CLEANUP_TIMEOUT_MS);
   });
 });

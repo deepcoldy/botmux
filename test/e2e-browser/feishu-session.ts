@@ -108,7 +108,7 @@ async function closeLaneBrowser(laneKey: string, lane: LaneBrowser): Promise<voi
   // launch closes itself when it returns and must not hold the retry hostage.
   markLaneClosed(laneKey, lane);
   await releaseAll([
-    () => lane.context?.close(),
+    () => boundedCleanup('Feishu lane context close', async () => { await lane.context?.close(); }),
     () => lane.browser?.close(),
   ]);
 }

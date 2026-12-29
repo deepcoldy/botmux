@@ -1,4 +1,4 @@
-import { runWithScenarioLifecycle } from './scenario-lifecycle.js';
+import { runWithScenarioLifecycle, SCENARIO_CLEANUP_TIMEOUT_MS } from './scenario-lifecycle.js';
 import { defineNode, z } from '@midscene/test';
 import { defineTestProject } from '@midscene/test/config';
 import { runWithE2EVideoLabel } from './e2e-video.js';
@@ -115,6 +115,11 @@ export default defineTestProject({
     // Global file semaphore; matching the project cap preserves one file per
     // lane running concurrently. A lower value serializes every lane.
     maxConcurrentFiles: concurrency,
+    // Midscene 1.21 quarantines a project whose teardown exceeds 30s and then
+    // blocks every queued file. Lane teardown may serially spend 30s closing
+    // its context and another 30s closing Chromium before the owned-process
+    // kill fallback runs; retain scheduling margin beyond both bounded stages.
+    teardownTimeout: 3 * SCENARIO_CLEANUP_TIMEOUT_MS,
     // Mode cases may wait for a chat lease (chat-lease.ts) before they start.
     testTimeout: 30 * 60_000,
   },
