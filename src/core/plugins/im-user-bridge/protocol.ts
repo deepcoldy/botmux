@@ -1125,6 +1125,15 @@ export function parseImUserBridgeInboundMessage(
   };
 }
 
+/** Wire-valid trigger token for v1 effective policies. Reserved approval
+ * commands and invisible control/format characters cannot be prefixes. */
+export function isValidEffectivePolicyPrefix(value: unknown): value is string {
+  return typeof value === 'string'
+    && /^\S{1,32}$/u.test(value)
+    && !/[\p{Cc}\p{Cf}]/u.test(value)
+    && !/^\/(ok|reject|cancel)$/i.test(value);
+}
+
 export function parseImUserBridgeInboundPollRequest(raw: unknown): ImUserBridgeInboundPollRequest {
   if (!isPlainObject(raw) || !isValidImUserBridgePlatform(raw.platform)) {
     throw new Error('invalid_plugin_im_user_bridge_inbound_request');
@@ -1146,8 +1155,7 @@ export function parseImUserBridgeInboundPollRequest(raw: unknown): ImUserBridgeI
     const chatIds = (value: unknown): value is string[] => Array.isArray(value)
       && value.every(id => typeof id === 'string' && /^oc_[\w-]{1,251}$/.test(id));
     const prefixes = (value: unknown): value is string[] => Array.isArray(value)
-      && value.every(v => typeof v === 'string' && /^\S{1,32}$/u.test(v)
-        && !/[\p{Cc}\p{Cf}]/u.test(v) && !/^\/(ok|reject|cancel)$/i.test(v));
+      && value.every(isValidEffectivePolicyPrefix);
     if (!isPlainObject(p) || p.version !== 1
         || (p.groupScope !== 'allowlist' && p.groupScope !== 'all_internal' && p.groupScope !== 'disabled')
         || (p.dmScope !== 'owner_self_only' && p.dmScope !== 'allowlist' && p.dmScope !== 'all_internal_human'

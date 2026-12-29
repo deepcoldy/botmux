@@ -3,7 +3,6 @@ import {
   effectivePersonalSubstituteSceneTriggerPrefixes,
   personalSubstituteInboundTransport,
   personalSubstituteTransport,
-  requiresPersonalSubstitutePrefix,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 import type { ImUserBridgeGateway } from './plugins/im-user-bridge/gateway.js';
@@ -13,6 +12,7 @@ import type {
   ImUserBridgeInboundPollRequest,
   ImUserBridgeInboundPollResponse,
 } from './plugins/im-user-bridge/protocol.js';
+import { isValidEffectivePolicyPrefix } from './plugins/im-user-bridge/protocol.js';
 
 type Scene = ImUserBridgeInboundMessage['chatType'];
 type ReadCapabilities = Pick<LarkCapabilitiesProbe, 'readGroupAsUserSupported' | 'readP2pAsUserSupported'>;
@@ -66,8 +66,14 @@ export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectiv
   // include the array, even when the other scene is open or disabled.
   const needsList = (config.enableGroup !== false && groupScope === 'allowlist')
     || dmScope === 'allowlist' || dmScope === 'owner_self_only';
-  const group = effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group');
-  const dm = effectivePersonalSubstituteSceneTriggerPrefixes(config, 'p2p');
+  // Historical strict-saved configs may contain the approval commands
+  // (/ok, /reject, /cancel) or other tokens the v1 wire parser rejects.
+  // Drop them at the policy boundary so one legacy value cannot make the
+  // whole long-poll request fail after upgrade. The host gate still reads the
+  // stored config; only the plugin subscription is sanitized.
+  const wirePrefixes = (values: readonly string[]) => values.filter(isValidEffectivePolicyPrefix);
+  const group = wirePrefixes(effectivePersonalSubstituteSceneTriggerPrefixes(config, 'group'));
+  const dm = wirePrefixes(effectivePersonalSubstituteSceneTriggerPrefixes(config, 'p2p'));
   const split = config.groupTriggerPrefixes !== undefined || config.dmTriggerPrefixes !== undefined;
   return {
     version: 1,
@@ -82,8 +88,8 @@ export function inboundPolicy(config: InboundPolicyConfig): ImUserBridgeEffectiv
       ...(dmScope === 'disabled' ? [] : dm),
     ])],
     ...(split ? { groupTriggerPrefixes: group, dmTriggerPrefixes: dm } : {}),
-    groupRequirePrefix: requiresPersonalSubstitutePrefix(config, 'group'),
-    dmRequirePrefix: requiresPersonalSubstitutePrefix(config, 'p2p'),
+    groupRequirePrefix: group.length > 0 && config.groupRequirePrefix !== false,
+    dmRequirePrefix: dm.length > 0 && config.dmRequirePrefix !== false,
   };
 }
 

@@ -10,7 +10,7 @@ import {
 import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import { admitPersonalSubstituteInboundMessage, createPersonalSubstituteInboundDelivery,
   PersonalSubstituteMessageDedupLedger } from '../src/core/personal-substitute-inbound.js';
-import { parseImUserBridgeInboundPollResponse, type ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
+import { parseImUserBridgeInboundPollRequest, parseImUserBridgeInboundPollResponse, type ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
 import { sendSubstituteOwnerFinal, type SubstituteOwnerFinalInput } from '../src/core/substitute-owner-reply.js';
 import { ownerPlatformMessageUuid } from '../src/core/owner-platform-send.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, type PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
@@ -550,6 +550,25 @@ it('freezes the format and reaction source for matched prefixes and verified bar
     expect(ctx.substituteTrigger.personalEvidence.bridge.prefixedRequest).toBeUndefined();
     expect(ctx.substituteTrigger.personalEvidence.bridge).toMatchObject({ unprefixedRequest: true, reactionPluginId: 'fixture' });
   }
+});
+
+it('keeps valid prefix intake alive next to a legacy approval-command prefix', async () => {
+  const handler = vi.fn();
+  const current = mode({ triggerPrefixes: ['/ok', '/ai'], groupTriggerPrefixes: ['/ok', '/ai'] });
+  const deliver = createPersonalSubstituteInboundDelivery({ larkAppId: app, ownsSession: () => false,
+    resolveMode: () => current,
+    handleNewTopic: handler, handleThreadReply: handler, admissionDeps: { noteOwnerSpoke: vi.fn() } });
+  const policy = inboundPolicy(current.personalSubstitute);
+  expect(policy.triggerPrefixes).toEqual(['/ai']);
+  expect(() => parseImUserBridgeInboundPollRequest({
+    platform: 'lark', sessionId: 's', since: 'now', waitSec: 20, effectivePolicy: policy,
+  })).not.toThrow();
+  const context = { pluginId: 'fixture', self: owner, effectivePolicy: policy };
+  await deliver({ ...message(false, false), text: '@Owner /ai 查一下' }, context);
+  expect(handler).toHaveBeenCalledOnce();
+  expect(handler.mock.calls[0][1].substituteTrigger.personalEvidence.bridge).toMatchObject({
+    prefixedRequest: true, reactionPluginId: 'fixture',
+  });
 });
 
 it.each(['all', 'allowlist'] as const)('keeps identity, scope and echo checks for bare questions in %s', async chatScope => {

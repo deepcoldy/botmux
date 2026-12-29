@@ -9,10 +9,12 @@ import {
   stripLeadingMentionNames,
 } from '../src/core/personal-substitute-inbound.js';
 import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
+import { normalizePersonalSubstituteConfig } from '../src/core/personal-substitute-config.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
 import { inboundPolicy, personalSubstituteInboundRoute, PlatformReadInboundSource, PluginInboundSource } from '../src/core/personal-substitute-inbound-source.js';
 import {
   parseImUserBridgeInboundMessage,
+  parseImUserBridgeInboundPollRequest,
   PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
 } from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
@@ -1667,6 +1669,26 @@ describe('inbound effective policy', () => {
       .toMatchObject({ triggerPrefixes: ['group'], dmScope: 'disabled' });
     expect(inboundPolicy({ enableGroup: false, dmTriggerPrefixes: [] }))
       .toMatchObject({ triggerPrefixes: [], groupScope: 'disabled' });
+  });
+
+  it.each(['/ok', '/reject', '/cancel'])('keeps a legacy strict-saved %s prefix from breaking poll policy output', token => {
+    // Non-strict read preserves the historical value (strict saves now reject
+    // it); the policy boundary must sanitize it before the wire parser.
+    const hot = normalizePersonalSubstituteConfig({
+      enabled: true, targetBotAppId: 'cli_target', targets: [{ openId: 'ou_owner' }],
+      triggerPrefixes: [token, '/ai'], groupTriggerPrefixes: [token, '/ai'],
+      dmTriggerPrefixes: [token, '/ai'],
+    });
+    expect(hot?.triggerPrefixes).toEqual([token, '/ai']);
+    const policy = inboundPolicy(hot!);
+    expect(policy.triggerPrefixes).toEqual(['/ai']);
+    expect(policy.groupTriggerPrefixes).toEqual(['/ai']);
+    expect(policy.dmTriggerPrefixes).toEqual(['/ai']);
+    expect(policy.groupRequirePrefix).toBe(true);
+    expect(policy.dmRequirePrefix).toBe(true);
+    expect(() => parseImUserBridgeInboundPollRequest({
+      platform: 'lark', sessionId: 's', since: 'now', waitSec: 20, effectivePolicy: policy,
+    })).not.toThrow();
   });
 
   it.each([
