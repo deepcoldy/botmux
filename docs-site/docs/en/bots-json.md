@@ -74,6 +74,7 @@ Two bots, one on Claude Code and one on Codex:
 | Limit which files the agent can read and write | `sandbox` (see [File sandbox](/en/sandbox)) |
 | The live card is too noisy | `disableStreamingCard`, `hiddenStreamingCardButtons` |
 | Keep host paths and local addresses out of replies for a bot others use | `hideLocalAddresses` (see [Hide development host addresses](#hide-local-addresses)) |
+| Let the model choose plain text, rich text or a card | `adaptiveReplies: true` |
 | One card per turn for both progress and answer | `replyCardMode: "unified"` |
 | Start working without being @-mentioned | `autoStartOnNewTopic`, `autoStartOnGroupJoin` |
 | DM the owner a welcome message when the bot first comes online | `welcomeMessage` (see [Welcome message](#welcome-message)) |
@@ -599,6 +600,7 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 | `replyCardMermaidTimeoutSeconds` | Shared render and upload deadline, 1–60 seconds. Default 10. |
 | `replyCardMermaidCacheHours` | Image key lifetime, 0–720 hours. Default 168. Zero disables caching. |
 | `replyCardMermaidMaxWidth` | Default 360 px. 278–580 px for Mermaid images in Feishu cards. Set to 0 for full width. Click to preview. Width changes reuse cached images. The durable primary outbox stores a single layout and always uses full-width images |
+| `adaptiveReplies` | Off by default. Set to `true` to prefer chat bubbles in Lark default mode and let the model choose rich text or cards when needed. Has no effect in dynamic single-card mode. |
 | `replyCardMode` | `legacy` (default): progress and answer are sent separately; `unified`: a turn's progress, tool calls and final answer all update one card. Works for non-sandboxed Claude Code / Codex / Grok / TraeX / Pi / Kimi sessions, from the next turn |
 | `replyCardShowTools` | `unified` only: `false` hides tool calls on the card; thinking summaries and progress still show |
 | `replyCardFinalAsNewMessageAfterMs` | `unified` only, off by default: once a turn has run this long since its question, the final answer goes out as a new message instead of being edited into the card already on screen, because Lark does not notify anyone when a card is edited. Milliseconds, range 0 to 7 days, for example `300000` (5 minutes); `0` always sends a new message. Faster turns keep the answer on the card. The wait starts at each question, queued follow-ups included, and a daemon restart does not reset it. The original card stays behind as a one-line status plus the collapsed activity, unless `settledReplyCardProcess` says otherwise: `strip` later removes the activity and `recall` withdraws the card. If Lark permanently refuses an answer's card update (for example the card is past its edit window), that answer goes out as a new message even before the wait is over. Failure notices still update the card. Applies to both `botmux send --response-kind final` and answers botmux forwards on its own. Also settable with `/botconfig set replyCardFinalAsNewMessageAfterMs 300000` |

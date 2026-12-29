@@ -11,13 +11,29 @@ Botmux 在飞书里用卡片告诉你 CLI 正在干什么，也让你在手机�
 | **终端状态卡** | 每轮一张、实时刷新终端截图的主卡片，带会话控制按钮 | bot 级 `disableStreamingCard`，或本群 `/card off` |
 | **思考过程（CoT）** | CLI 工作时的思考文字和工具调用，用飞书原生 CoT 消息流式展示 | bot 级 `cotEnabled: false`，或本群 `/cot off` |
 | **消息状态标记** | 只在关掉状态卡的群出现：开工时在你的消息上贴「冲!」表情，结束时换成 ✅ | bot 级 `silentTurnReactions: true` |
-| **回复消息** | agent 用 `botmux send` 发的答复、图片、文件、卡片 | 按需发送，没有开关 |
+| **回复消息** | agent 用 `botmux send` 发的答复、图片、文件、卡片 | 按需发送，格式可由 `adaptiveReplies` 控制 |
 
 几点说明：
 
 - 状态标记和状态卡**二选一**：开着状态卡就不贴表情；关了状态卡，表情就是唯一的轻量进度信号。两个表情可以用 `receivedReactionEmoji` / `doneReactionEmoji` 换成别的（见 [bots.json](/bots-json)）。
 - 思考过程需要飞书客户端 PC ≥ 7.70、移动端 ≥ 7.74，只有能输出思考内容的 CLI（Claude Code、Codex、TraeX、Pi、Kimi 等）才有。
 - 想换成「一轮只一张卡」的展示方式，见下文「动态单卡」一节。
+
+## 让模型选择回复格式
+
+在控制面板选中一个飞书机器人，打开 **消息卡片**，将回答展示方式设为 **默认模式**，再开启 **让模型选择回复格式**。这个开关默认关闭，只影响当前机器人。动态单卡模式仍把答复写回同一张卡，终端状态卡由单独的开关控制。
+
+开启后，简短答复默认用普通聊天气泡，列表、强调和链接可以用富文本。表格、图表和需要操作按钮的消息仍用卡片。普通气泡没有卡片页脚和操作菜单。
+
+模型调用 `botmux send` 时，可以用 `--reply-format` 指定格式。自动转发或省略参数时，Botmux 根据正文排版选择格式。
+
+```sh
+botmux send --response-kind final --reply-format text '已完成。'
+botmux send --response-kind final --reply-format post '**结果** 已通过全部检查。'
+botmux send --response-kind final --reply-format card '请选择下一步操作。'
+```
+
+每条命令是独立示例。指定 `card` 只选择展示方式，交互按钮仍需通过原有卡片功能配置。
 
 ## 终端状态卡
 
