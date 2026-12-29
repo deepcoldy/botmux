@@ -201,6 +201,9 @@ export function secretaryFactsForInbound(input: {
   chatId: string;
   scope: 'chat' | 'thread';
   anchor: string;
+  /** 宿主按 cross-ref 等权威信号归一化的「外 Bot」判定。飞书偶尔把已知 peer bot 盖成 sender_type=user，
+   *  原始字段不能作为唯一依据，否则未授权 Bot 回合拿不到角色提示。 */
+  senderIsBot?: boolean;
 }): SecretaryTurnFacts {
   const message = input.data?.message ?? {};
   const sender = input.data?.sender ?? {};
@@ -211,8 +214,9 @@ export function secretaryFactsForInbound(input: {
   const mentionedBots = (Array.isArray(message.mentions) ? message.mentions : [])
     .map((m: any) => ({ appId: mentionAppId(m), openId: mentionOpenId(m) }))
     .filter((m: { appId?: string; openId?: string }): m is { appId: string; openId: string } => !!m.appId && !!m.openId);
-  const senderType = sender.sender_type === 'user' ? 'user'
+  const rawSenderType = sender.sender_type === 'user' ? 'user'
     : sender.sender_type === 'app' || sender.sender_type === 'bot' ? 'bot' : undefined;
+  const senderType = input.senderIsBot === true ? 'bot' : rawSenderType;
   return {
     sessionId: '',
     turnId: String(message.message_id ?? ''),

@@ -7268,7 +7268,7 @@ async function secretaryV2ApplicationContext(larkAppId: string, chatId: string, 
   try {
     return await secretaryBoardContextForTurn(
       createSecretaryV2Deps(larkAppId, config.session.dataDir),
-      secretaryFactsForInbound({ data, chatId, scope, anchor }),
+      secretaryFactsForInbound({ data, chatId, scope, anchor, senderIsBot: isForeignBot }),
       { inject: !zeroInjection, groupBotSender: isForeignBot && data.message?.chat_type === 'group' },
     );
   } catch (error) {

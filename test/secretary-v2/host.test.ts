@@ -280,6 +280,31 @@ describe('secretary v2 turn injection', () => {
     expect(unavailable).not.toContain('<secretary_board>');
   });
 
+  it('normalizes a known peer bot stamped as user before the role fallback', async () => {
+    const world = makeWorld(makeDataDir());
+    bind(world);
+    await run(world, ownerFacts(DM), { action: 'task.new', title: 'private job', assignee: EXEC_APP, chat: GROUP, topic: TOPIC });
+    const event = {
+      message: { message_id: 'om_mislabeled', chat_id: GROUP, chat_type: 'group', thread_id: 'omt_x', root_id: SIBLING_TOPIC },
+      sender: { sender_type: 'user', sender_id: { union_id: 'on_unknown_peer', open_id: 'ou_unknown_peer' } },
+    };
+    const raw = secretaryFactsForInbound({ data: event, chatId: GROUP, scope: 'thread', anchor: SIBLING_TOPIC });
+    expect(raw.caller?.senderType).toBe('user');
+    const facts = secretaryFactsForInbound({
+      data: event, chatId: GROUP, scope: 'thread', anchor: SIBLING_TOPIC, senderIsBot: true,
+    });
+    expect(facts.caller?.senderType).toBe('bot');
+    const prompt = await secretaryBoardContextForTurn(world.deps, facts, { groupBotSender: true });
+    expect(prompt).toContain('<secretary_rules>');
+    expect(prompt).toContain('BOTMUX_NOTHING_TO_SEND');
+    expect(prompt).toContain(`botmux send --mention ${OWNER_OPEN}`);
+    expect(prompt).not.toContain('<secretary_board>');
+    expect(prompt).not.toContain('private job');
+    expect(prompt).not.toContain(DM);
+    expect(prompt).not.toContain(OWNER_UNION);
+    expect(await codeOf(run(world, facts, { action: 'node.show' }))).toBe('secretary_unauthorized');
+  });
+
   it('keeps the group bot fallback out of DMs, human turns and zero-injection mode', async () => {
     const world = makeWorld(makeDataDir());
     const opts = { groupBotSender: true };
