@@ -107,6 +107,18 @@ export function waitsBehindOtherSender(
     && !sameTrustedPrincipal(active.caller, input.trustedCaller);
 }
 
+/** A same-principal follow-up can arrive behind another sender's serial item.
+ * Keep it inside the FIFO boundary instead of letting it type-ahead into the
+ * turn that eventually owns the queue head. */
+export function hasQueuedOtherSenderAhead(
+  input: { queueIfOtherSender?: true; trustedCaller?: TrustedCaller },
+  pending: ReadonlyArray<{ queueAfterActiveTurn?: true; trustedCaller?: TrustedCaller }>,
+): boolean {
+  return input.queueIfOtherSender === true
+    && pending.some(item => item.queueAfterActiveTurn === true
+      && !sameTrustedPrincipal(item.trustedCaller, input.trustedCaller));
+}
+
 /**
  * One immutable authority tuple for the turn that currently owns the CLI.
  *

@@ -260,7 +260,7 @@ import {
 import { rawCommandWriteOptionsFor } from './core/raw-command-write-options.js';
 import { classifyRawDispatchFailure, rewrapSubmissionFailure } from './core/raw-dispatch-failure.js';
 import { publishCliSessionIdToDaemon } from './core/cli-session-id-publisher.js';
-import { ActiveTurnAuthority, compatibleAuthorityPrincipal, waitsBehindOtherSender, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
+import { ActiveTurnAuthority, compatibleAuthorityPrincipal, hasQueuedOtherSenderAhead, waitsBehindOtherSender, type TurnAuthorityIdentity } from './core/active-turn-authority.js';
 import { isValidMarkerIdentityTurnId } from './core/turn-id-shape.js';
 import {
   advanceAncestorSessionTurn,
@@ -69657,10 +69657,13 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
   // ignore the new type instead of mistaking an optional flag for full access.
   const behindOtherSender = received.type === 'message'
     && waitsBehindOtherSender(received, activeTurnAuthority.snapshot());
+  const queuedOtherSenderAhead = received.type === 'message'
+    && hasQueuedOtherSenderAhead(received, pendingMessages);
   const msg = received.type === 'runtime_contract_physical_assigned'
     ? { ...received, type: 'runtime_contract_assigned' as const, mayExecute: true, physicalOnly: true as const }
     : received.type === 'message'
-      && (behindOtherSender || inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller))
+      && (behindOtherSender || queuedOtherSenderAhead
+        || inputForcesSerialTurn(received, activeTurnAuthority.snapshot()?.caller))
       && !received.queueAfterActiveTurn
       ? { ...received, queueAfterActiveTurn: true as const }
       : received;

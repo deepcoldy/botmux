@@ -26,7 +26,7 @@ function running(caller?: TrustedCaller): ActiveTurnAuthority {
 }
 
 /** Drive the worker's real message handler up to its queue decision. */
-async function receive(authority: ActiveTurnAuthority, message: Record<string, unknown>) {
+async function receive(authority: ActiveTurnAuthority, message: Record<string, unknown>, pendingMessages: any[] = []) {
   const sent: any[] = [];
   let queued: boolean | undefined;
   const handle = loadWorkerFunction<(raw: unknown) => Promise<void>>('handleContractDaemonMessage', {
@@ -34,7 +34,7 @@ async function receive(authority: ActiveTurnAuthority, message: Record<string, u
     fatalWorkerErrorPending: false, lastInitConfig: { cliId: 'claude-code' }, restoredDeploymentTurnId: undefined,
     backend: {}, crashDiagnosticStopped: false, applyLaunchSettingsFromIpc: () => {},
     isOrdinaryImTurnId: () => true, finalHandoffAdmissionEnabled: false, receiveOrdinaryImTurn: () => undefined,
-    pendingMessages: [], activeTurnBlocks: () => false, privateTurnBlocksSuccessor: () => false,
+    pendingMessages, activeTurnBlocks: () => false, privateTurnBlocksSuccessor: () => false,
     releaseAntigravityEligibilityRestartHold: () => {}, backgroundAuthorityHold: undefined,
     reattachOpenTurnGate: false, remoteRunnerRecoveredTurnInFlight: false, log: () => {},
     send: (value: unknown) => sent.push(value),
@@ -98,6 +98,27 @@ describe("groupSerialInput 'others'", () => {
     const { queued, notices } = await receive(running(person('a')), { queueIfOtherSender: true, trustedCaller: person('a') });
     expect(queued).toBe(false);
     expect(notices).toEqual([]);
+  });
+
+  it('keeps the sender supplement behind an already queued other sender', async () => {
+    const pending = [{
+      turnId: 'om_b', queueAfterActiveTurn: true as const, trustedCaller: person('b'),
+    }];
+    const { queued, notices } = await receive(running(person('a')), {
+      queueIfOtherSender: true, turnId: 'om_a2', trustedCaller: person('a'),
+    }, pending);
+    expect(queued).toBe(true);
+    expect(notices).toEqual([]);
+  });
+
+  it('does not queue behind the sender’s own queued input', async () => {
+    const pending = [{
+      turnId: 'om_a1', queueAfterActiveTurn: true as const, trustedCaller: person('a'),
+    }];
+    const { queued } = await receive(running(person('a')), {
+      queueIfOtherSender: true, turnId: 'om_a2', trustedCaller: person('a'),
+    }, pending);
+    expect(queued).toBe(false);
   });
 
   it('does not queue an input that belongs to the active turn itself', async () => {
