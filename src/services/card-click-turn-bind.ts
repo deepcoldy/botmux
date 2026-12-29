@@ -414,7 +414,15 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       if (steerable) input.codexAppSteerable = true;
       sendAttempted = true;
       sent = live
-        ? sendWorkerInput(ds, input, turnId, { trustedCaller, ...(steerable ? { codexAppSteerable: true } : {}) })
+        ? sendWorkerInput(ds, input, turnId, {
+          trustedCaller,
+          // A swallowed transport failure could mean the worker already
+          // accepted the payload. Preserve it so the catch below classifies
+          // the outcome as delivery_unknown and keeps the nonce consumed
+          // instead of treating it as a provable pre-IPC rejection.
+          throwOnSendError: true,
+          ...(steerable ? { codexAppSteerable: true } : {}),
+        })
         : forkWorker(ds, input, { resume: openingResume, turnId, trustedCaller });
       if (!sent) {
         rollback();

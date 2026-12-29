@@ -627,7 +627,7 @@ describe('card click turn binder', () => {
     expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the nonce consumed when the worker handoff throws after being attempted', async () => {
+  it('keeps the nonce consumed when the live-worker handoff throws an uncertain transport error', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'card-click-postipc-'));
     dirs.push(dataDir);
     const ds = session();
@@ -640,7 +640,14 @@ describe('card click turn binder', () => {
         requestUserOpenId: openId, requestLarkAppId: 'cli_app', senderType: 'user' as const,
       }),
     });
-    mocks.sendWorkerInput.mockImplementationOnce(() => { throw new Error('ipc socket lost after write'); });
+    // The real worker-pool rethrows a possibly-accepted transport error only
+    // because the card path opts into throwOnSendError.
+    // Mirror worker-pool's contract: without throwOnSendError a possibly-
+    // accepted transport failure is swallowed into false; with it, it throws.
+    mocks.sendWorkerInput.mockImplementationOnce((_ds: unknown, _input: unknown, _turnId: unknown, opts?: { throwOnSendError?: boolean }) => {
+      if (opts?.throwOnSendError === true) throw new Error('ipc socket lost after write');
+      return false;
+    });
     const issued = issueCardClickTurn({
       secret: 'secret', larkAppId: 'cli_app', prompt: 'do the thing', chatId: 'oc_chat',
       workingDir: '/tmp', now: Date.now(), nonce: 'nonce-postipc-throw-1',
@@ -651,10 +658,53 @@ describe('card click turn binder', () => {
     expect(accepted.ok).toBe(true);
     if (!accepted.ok) return;
     expect(await accepted.run()).toEqual({ ok: false, reason: 'delivery_unknown' });
+    expect(mocks.sendWorkerInput).toHaveBeenCalledWith(
+      expect.anything(), expect.anything(), expect.anything(),
+      expect.objectContaining({ throwOnSendError: true }),
+    );
 
     // Uncertain handoff must not be replayable: the token stays consumed.
     const replay = await binder.accept(input);
     expect(replay).toEqual({ ok: false, reason: 'replayed' });
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not recharge or redeliver after an uncertain p2p live-worker send', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'card-click-postipc-p2p-'));
+    dirs.push(dataDir);
+    const ds = session({ chatType: 'p2p', scope: 'chat' });
+    const enforceTurnQuota = vi.fn(async () => true);
+    const binder = createCardClickTurnBinder({
+      activeSessions: new Map([['oc_chat::cli_app', ds]]),
+      dataDir: () => dataDir,
+      noteTurnReceived: async () => undefined,
+      beginNewTurn: () => undefined,
+      enforceTurnQuota,
+      trustedCallerForInboundTurn: async (_app, openId) => ({
+        requestUserOpenId: openId, requestLarkAppId: 'cli_app', senderType: 'user' as const,
+      }),
+    });
+    mocks.sendWorkerInput.mockImplementationOnce((_ds: unknown, _input: unknown, _turnId: unknown, opts?: { throwOnSendError?: boolean }) => {
+      if (opts?.throwOnSendError === true) throw new Error('uncertain after peer read');
+      return false;
+    });
+    const issued = issueCardClickTurn({
+      secret: 'secret', larkAppId: 'cli_app', prompt: 'do the thing',
+      chatId: 'oc_chat', sessionId: 'sess-id-1', chatType: 'p2p', purpose: 'next_step',
+      now: Date.now(), nonce: 'nonce-postipc-p2p-1',
+    });
+    if (!issued.ok) throw new Error(issued.error);
+    const input = { larkAppId: 'cli_app', operatorOpenId: 'ou_guest', callbackChatId: 'oc_chat', payload: issued.payload, sig: issued.sig };
+    const accepted = await binder.accept(input);
+    expect(accepted.ok).toBe(true);
+    if (!accepted.ok) return;
+    expect(await accepted.run()).toEqual({ ok: false, reason: 'delivery_unknown' });
+
+    // Second click is a replay: no second quota gate, no second worker send.
+    const replay = await binder.accept(input);
+    expect(replay).toEqual({ ok: false, reason: 'replayed' });
+    expect(enforceTurnQuota).toHaveBeenCalledTimes(1);
+    expect(mocks.sendWorkerInput).toHaveBeenCalledTimes(1);
   });
 
   it('rolls back a failed delivery so the session has no ghost turn', async () => {
