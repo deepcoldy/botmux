@@ -12,7 +12,7 @@ import {
 } from '../src/core/turn-reaction-receipt.js';
 import { registerBot } from '../src/bot-registry.js';
 import { PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES } from '../src/utils/lark-scope-catalog.js';
-import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
+import { isPersonalSubstituteOwnerMessage, isPersonalSubstituteOwnerOutboundEcho, notePersonalSubstituteOwnerOutbound } from '../src/services/personal-substitute-state-store.js';
 import type { OwnerBotUserDeps } from '../src/core/owner-bot-user-send.js';
 import type { DaemonSession } from '../src/core/types.js';
 
@@ -96,11 +96,17 @@ function nativeDs(): DaemonSession {
 }
 
 describe('native private-Bot P2P final delivery', () => {
-  it('sends a signed post reply as the owner, registers echo evidence, and persists the answer id', async () => {
-    const post = vi.fn(async () => ({
-      status: 200, json: { code: 0, data: { message_id: 'om_native_answer' } },
-    }));
-    const deps = privateBotDeps(post);
+  it('sends a signed Markdown post reply as the owner and suppresses its exact echo', async () => {
+    let deps!: OwnerBotUserDeps;
+    const post = vi.fn(async (_url: string, body: any) => {
+      expect(isPersonalSubstituteOwnerOutboundEcho(APP, {
+        message_type: body.msg_type, chat_id: 'oc_direct', content: body.content,
+        create_time: String(Date.now()),
+      }, { sender_type: 'user', sender_id: { open_id: OWNER.openId } })).toBe(true);
+      return { status: 200, json: { code: 0, data: { message_id: 'om_native_answer' } } };
+    });
+    deps = privateBotDeps(post);
+    deps.noteOutbound = vi.fn(notePersonalSubstituteOwnerOutbound);
     const effectHooks = {
       beforeProviderEffect: vi.fn(),
       providerRequestStarted: vi.fn(),
@@ -112,7 +118,7 @@ describe('native private-Bot P2P final delivery', () => {
       sessionId: 'sess_native',
       chatId: 'oc_direct',
       target: { mode: 'quote', rootMessageId: 'om_trigger' },
-      text: 'final answer',
+      text: '**final** answer',
       ownerPolicy,
       clientRequestId: 'native-final-request',
       privateBot: deps,
@@ -124,7 +130,7 @@ describe('native private-Bot P2P final delivery', () => {
     expect(url).toContain('/open-apis/im/v1/messages/om_trigger/reply');
     expect(body).toMatchObject({ msg_type: 'post', reply_in_thread: false });
     const content = JSON.parse(body.content);
-    expect(content.zh_cn.content[0][0]).toMatchObject({ tag: 'text', text: 'final answer' });
+    expect(content.zh_cn.content[0][0]).toMatchObject({ tag: 'md', text: '**final** answer' });
     expect(content.zh_cn.content[1][0]).toMatchObject({ tag: 'md', text: '> 本条消息由AI回答' });
     expect(options.headers.authorization).toBe('Bearer fixture-user-token');
     expect(deps.noteOutbound).toHaveBeenCalledWith(
@@ -135,6 +141,32 @@ describe('native private-Bot P2P final delivery', () => {
     }));
     expect(effectHooks.providerRequestNotDelivered).not.toHaveBeenCalled();
     expect(isPersonalSubstituteOwnerMessage(APP, 'oc_direct', 'om_native_answer')).toBe(true);
+  });
+
+  it('suppresses reference-link Markdown echoes from both raw WS and GET compatibility bodies', async () => {
+    let deps!: OwnerBotUserDeps;
+    const post = vi.fn(async (_url: string, body: any) => {
+      const event = {
+        message_type: 'post', chat_id: 'oc_direct', create_time: String(Date.now()),
+      };
+      const sender = { sender_type: 'user', sender_id: { open_id: OWNER.openId } };
+      expect(isPersonalSubstituteOwnerOutboundEcho(APP, { ...event, content: body.content }, sender)).toBe(true);
+      const projected = JSON.stringify({ content: [
+        [{ tag: 'a', text: 'x', href: 'https://example.com/first' }],
+        [{ tag: 'text', text: '本条消息由AI回答' }],
+      ] });
+      expect(isPersonalSubstituteOwnerOutboundEcho(APP, { ...event, content: projected }, sender)).toBe(true);
+      return { status: 200, json: { code: 0, data: { message_id: 'om_native_reference' } } };
+    });
+    deps = privateBotDeps(post);
+    deps.noteOutbound = vi.fn(notePersonalSubstituteOwnerOutbound);
+    await expect(sendSubstituteOwnerFinal({
+      bot, global: globalConfig, sessionId: 'sess_native', chatId: 'oc_direct',
+      target: { mode: 'quote', rootMessageId: 'om_trigger' },
+      text: '[x]: https://example.com/first\n\n[x]', ownerPolicy,
+      clientRequestId: 'native-reference-link', privateBot: deps,
+    })).resolves.toEqual({ messageId: 'om_native_reference' });
+    expect(post).toHaveBeenCalledOnce();
   });
 
   it('keeps the final post independent from a failed processing reaction and removes only that marker', async () => {

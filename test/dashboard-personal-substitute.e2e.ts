@@ -122,7 +122,7 @@ describe('AI Twin settings visual evidence', () => {
         await forceAllContentVisible(page);
         await expect.poll(() => format.inputValue({ timeout: 5000 })).toBe(expected);
       };
-      await load('legacy', true);
+      await load('post', true);
       expect(await reminder.inputValue()).toBe('0');
       await reminder.fill('7201');
       expect(await page.getByTestId('personal-substitute-save').isDisabled()).toBe(true);
@@ -185,6 +185,24 @@ describe('AI Twin settings visual evidence', () => {
       if (output) await card.screenshot({ path: join(output, 'owner-conflict.png') });
       await card.locator('[data-action=reset-personal-substitute]').click();
       expect(await signature.inputValue()).toBe('latest');
+    } finally {
+      await page.close();
+    }
+  });
+  it.each(['light', 'dark'] as const)('defaults the platform reply format to Markdown post in %s theme', async theme => {
+    const page = await browser.newPage({ viewport: { width: 1500, height: 1100 }, reducedMotion: 'reduce' });
+    try {
+      await page.goto(origin + '/?scenario=platform-ready');
+      await forceAllContentVisible(page);
+      const format = page.getByTestId('personal-substitute-reply-format');
+      await format.waitFor({ state: 'visible' });
+      await expect.poll(() => format.inputValue()).toBe('post');
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+      if (output) {
+        mkdirSync(output, { recursive: true });
+        await format.locator('..').screenshot({ path: join(output, `reply-format-default-${theme}.png`), animations: 'disabled' });
+      }
     } finally {
       await page.close();
     }

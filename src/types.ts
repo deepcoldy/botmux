@@ -292,7 +292,7 @@ export interface SubstituteOwnerTurnPolicy {
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
    * default, legacy undefined may inherit the steward signature. */
   ownerSendSignature?: string;
-  /** Rendering is fixed at admission. Old turns retain the legacy payload. */
+  /** Explicit rendering is frozen at admission; an eligible missing value uses the Markdown-post default. */
   replyFormat?: import('./core/personal-substitute-config.js').PersonalSubstituteReplyFormat;
   /** Exact owner-answer channel selected at admission. Old turns without this
    * field remain on the legacy plugin channel and cannot change mid-turn. */
