@@ -56581,6 +56581,11 @@ async function spawnCliBody(
     launchPath: launchEnv?.PATH,
     traceEnv: identityShellEnv,
   });
+  const wrapperCliConfigured = !!cfg.wrapperCli && !!cfg.wrapperCli.trim();
+  const wrapperInsideSandbox = wrapperCliConfigured && sandboxRequested
+    && (effectiveBackendType === 'tmux' || effectiveBackendType === 'hc');
+  const piLauncher = cfg.cliId === 'pi' && wrapperCliConfigured && (!sandboxRequested || wrapperInsideSandbox)
+    ? wrapperIdentityTokens(cfg.wrapperCli) : [];
   const args = cliAdapter.buildArgs({
     sessionId: effectiveAdapterSessionId,
     resume: effectiveResume,
@@ -56640,6 +56645,7 @@ async function spawnCliBody(
     leadOnly: cfg.leadOnly,
     locale: cfg.locale,
     model: ttadkGateway ? undefined : cfg.model,
+    ...(piLauncher[0] === 'cjadk' && piLauncher[1] === 'pi' ? { piLauncher: 'cjadk' } : {}),
     modelProviderBaseUrlOverride: codexProtectedProviderBridge
       ? {
           providerId: codexProtectedProviderBridge.providerId,
@@ -57681,9 +57687,6 @@ async function spawnCliBody(
     }
     return { applied: !!launch.bin, aidenCodexShimDir };
   };
-  const wrapperCliConfigured = !!cfg.wrapperCli && !!cfg.wrapperCli.trim();
-  const wrapperInsideSandbox = wrapperCliConfigured && sandboxRequested
-    && (effectiveBackendType === 'tmux' || effectiveBackendType === 'hc');
   let sandboxWrapperLaunch: SandboxWrapperLaunch | undefined;
   sandboxWrapperAwaitingFirstPrompt = undefined;
   if (buildsSandboxWrapperLaunch({
