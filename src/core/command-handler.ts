@@ -107,6 +107,7 @@ import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { addReaction, deleteMessage, sendMessage, sendUserMessage, sendEphemeralCard, replyMessage, listChatBotMembers, listChatMemberOpenIds, resolveUserUnionId, getChatModeStrict, getMessageThreadId, getMessageDetail, uploadImage, UserTokenMissingError, forwardMessage, getChatName } from '../im/lark/client.js';
 import type { OutboundMessageOptions } from '../im/lark/client.js';
 import { RECEIVED_REACTION_EMOJI_TYPE } from './pending-response.js';
+import { logTurnReactionAddFailure } from './turn-reaction-receipt.js';
 import { assertSendTopicsAvailable, TopicSendError } from '../cli/topic-send-guard.js';
 import { prepareForkTopic } from '../im/lark/fork-topic.js';
 import { createReplyCard } from '../im/lark/md-card.js';
@@ -3961,8 +3962,15 @@ export async function handleCommand(
         const { silentTurnReactions, receivedReactionEmoji } = getBot(ds.larkAppId).config;
         if (!silentTurnReactions) {
           // This receipt belongs to the side question's message, independently of the main turn.
-          void addReaction(ds.larkAppId, message.messageId, receivedReactionEmoji || RECEIVED_REACTION_EMOJI_TYPE)
-            .catch(error => logger.debug(`[${logTag}] /btw receipt reaction failed: ${String(error)}`));
+          const btwEmoji = receivedReactionEmoji || RECEIVED_REACTION_EMOJI_TYPE;
+          void addReaction(ds.larkAppId, message.messageId, btwEmoji)
+            .catch(error => logTurnReactionAddFailure({
+              larkAppId: ds.larkAppId,
+              messageId: message.messageId,
+              stage: 'btw',
+              emojiType: btwEmoji,
+              error,
+            }));
         }
         break;
       }

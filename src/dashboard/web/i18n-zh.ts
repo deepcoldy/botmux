@@ -9240,6 +9240,7 @@ export const zh = {
   'bridge.link.urlLabel': '链接地址',
   'bridge.reaction.listAria': '表情回复',
   'bridge.reaction.failed': '表情回复失败：{detail}',
+  'bridge.reaction.invalidType': '飞书不支持该表情回应（emoji_type 区分大小写，可改用 THUMBSUP、ThumbsDown、Fire、Hundred 等飞书表情名）',
   'bridge.reaction.addedNoRemoveAria': '已添加 {emoji} 表情回复，当前桥接不支持取消',
   'bridge.reaction.addedNoRemoveCountAria': '已添加 {emoji} 表情回复，当前桥接不支持取消，当前 {count} 次',
   'bridge.reaction.removeAria': '移除 {emoji} 表情回复',

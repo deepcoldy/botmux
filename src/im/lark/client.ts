@@ -49,7 +49,9 @@ import {
   LARK_CODE_MESSAGE_RECALL_EXPIRED,
   LARK_CODE_MESSAGE_UPDATE_EXPIRED,
   LARK_CODE_MESSAGE_WITHDRAWN,
+  LARK_CODE_REACTION_TYPE_INVALID,
   LARK_CODE_USER_SCOPE_MISSING,
+  LarkInvalidReactionError,
   ResourceDownloadRefusedError,
   classifyLarkResourceRefusalCode,
   larkApiError,
@@ -273,7 +275,7 @@ export function getLarkErrorCode(err: any): number | undefined {
 }
 
 // 具名业务码的单一来源是 lark-errors.ts；此处再导出保持 client.ts 的老出口。
-export { LARK_CODE_EPHEMERAL_NOT_GROUP };
+export { LARK_CODE_EPHEMERAL_NOT_GROUP, LARK_CODE_REACTION_TYPE_INVALID, LarkInvalidReactionError };
 // Capability cache for the undocumented `/members/bots` endpoint. It prevents
 // repeated hits while the tenant/gateway cannot serve the API, but per-request
 // business errors (bad chat id, permission denial) must not poison other chats.
@@ -1173,11 +1175,29 @@ export async function addReaction(larkAppId: string, messageId: string, emojiTyp
   return executeWithLarkGate(larkAppId, 'addReaction', async () => {
     await assertMessageWriteAllowed(larkAppId, messageId);
     const c = getBotClient(larkAppId);
-    const res = await (c as any).im.v1.messageReaction.create({
-      path: { message_id: messageId },
-      data: { reaction_type: { emoji_type: emojiType } },
-    });
+    let res: any;
+    try {
+      res = await (c as any).im.v1.messageReaction.create({
+        path: { message_id: messageId },
+        data: { reaction_type: { emoji_type: emojiType } },
+      });
+    } catch (err: any) {
+      if (getLarkErrorCode(err) === LARK_CODE_REACTION_TYPE_INVALID) {
+        const httpStatus = err?.response?.status ?? err?.status;
+        const larkMsg = err?.response?.data?.msg ?? err?.msg;
+        throw new LarkInvalidReactionError(emojiType, {
+          larkMsg: typeof larkMsg === 'string' ? larkMsg : undefined,
+          httpStatus: typeof httpStatus === 'number' ? httpStatus : undefined,
+        });
+      }
+      throw err;
+    }
     if (res.code !== 0) {
+      if (res.code === LARK_CODE_REACTION_TYPE_INVALID) {
+        throw new LarkInvalidReactionError(emojiType, {
+          larkMsg: typeof res.msg === 'string' ? res.msg : undefined,
+        });
+      }
       throw larkApiError('add reaction', res);
     }
     const reactionId = res.data?.reaction_id;
