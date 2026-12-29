@@ -1854,12 +1854,17 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         const searchPath = currentPath ?? pty.claudeJsonlPath;
         if (!searchPath) return false;
         const queued = probeQueuedSubmit(searchPath);
+        const queueDequeueAtMs = probeQueuedSubmit.dequeueAtMs();
         if (queued === 'absorbed') return true;
         // The fan-out reads every recently written transcript, and a queue can
         // hold for many rechecks: past the first few, run it every sixth time.
+        // A dequeue can make the worker consider a definite local rejection, so
+        // never skip the full receipt search while that evidence is present.
         if (queued === 'queued') {
           queuedLooks += 1;
-          if (queuedLooks > 3 && queuedLooks % 6 !== 0) return { submitted: false, maybeQueued: true };
+          if (queuedLooks > 3 && queuedLooks % 6 !== 0 && queueDequeueAtMs === undefined) {
+            return { submitted: false, maybeQueued: true };
+          }
         }
         const matched = findJsonlAcrossProjectsRoot(searchPath, submitFullContent, {
           minMtimeMs: submitSearchMinMtime,
@@ -1870,7 +1875,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
           candidateMatcher: submitPayloadMatches,
         });
         if (matched) return true;
-        return queued === 'queued' ? { submitted: false, maybeQueued: true } : false;
+        if (queued === 'queued' || queueDequeueAtMs !== undefined) {
+          return {
+            submitted: false,
+            ...(queued === 'queued' ? { maybeQueued: true } : {}),
+            ...(queueDequeueAtMs !== undefined ? { queueDequeueAtMs } : {}),
+          };
+        }
+        return false;
       };
       const unconfirmed = () => ({ ...buildResult(false), recheck });
       // Transport delimiters are not user input. Sanitizers can remove the

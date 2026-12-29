@@ -29,6 +29,7 @@ import type { TraexAutoModelConfig } from '../services/traex-auto-model.js';
 import { readGlobalConfig } from '../global-config.js';
 import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
 import { resolveBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
+import { normalizeGroupChatPolicyConfig, type GroupChatPolicyConfig } from '../core/group-chat-policy.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
 import { mermaidSettings } from '../services/reply-mermaid-settings.js';
 import { replyCardRecapDefaultOn, resolveReplyCardRecap } from '../services/reply-card-recap-policy.js';
@@ -478,6 +479,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     promptCache: j?.promptCache && typeof j.promptCache === 'object' ? j.promptCache : null,
     providerRecovery: j?.providerRecovery && typeof j.providerRecovery === 'object' ? j.providerRecovery : null,
     botLoopBreaker: j?.botLoopBreaker && typeof j.botLoopBreaker === 'object' ? j.botLoopBreaker : null,
+    groupChatPolicy: normalizeGroupChatPolicyConfig(j?.groupChatPolicy) ?? null,
     restrictGrantCommands: j?.restrictGrantCommands === true,
     autoGrantRequestCards: j?.autoGrantRequestCards !== false,
     p2pOpen: j?.p2pOpen === true,
@@ -486,6 +488,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     workflowAutoApproveHumanGates: j?.workflowAutoApproveHumanGates === true,
     autoApprovePermissionRequests: j?.autoApprovePermissionRequests === true,
     grantRequestToOwnerDm: j?.grantRequestToOwnerDm === true,
+    p2pDeniedReply: typeof j?.p2pDeniedReply === 'string' ? j.p2pDeniedReply : null,
     trustSameOwnerBots: j?.trustSameOwnerBots !== false,
     grantDelegateBots: Array.isArray(j?.grantDelegateBots)
       ? j.grantDelegateBots.filter((x: unknown): x is string => typeof x === 'string')
@@ -608,6 +611,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   taskProgressMinSteps: number | undefined;
   botToBotSerialInput: boolean | undefined;
   botLoopBreaker: { enabled?: boolean; limit?: number } | null;
+  groupChatPolicy: GroupChatPolicyConfig | null;
   taskRouting: unknown;
   oncallSelfImprovement: OncallSelfImprovementConfig | null;
   superAgent: unknown;
@@ -696,6 +700,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     botLoopBreaker: rawEntry?.botLoopBreaker && typeof rawEntry.botLoopBreaker === 'object'
       ? rawEntry.botLoopBreaker
       : null,
+    groupChatPolicy: normalizeGroupChatPolicyConfig(rawEntry?.groupChatPolicy) ?? null,
     // 离线 bot 也带回已保存的任务分配画像，避免 daemon 离线时 Bot 配置页把画像显示为空。
     taskRouting: rawEntry?.taskRouting,
     oncallSelfImprovement: oncallImprovementConfig(rawEntry?.oncallSelfImprovement),

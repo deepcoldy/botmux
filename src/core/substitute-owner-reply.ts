@@ -8,7 +8,7 @@ import {
   type ImUserBridgeGateway,
 } from './plugins/im-user-bridge/gateway.js';
 import { logger } from '../utils/logger.js';
-import type { OutputProviderEffectHooks } from '../services/output-delivery-journal.js';
+import type { OutputProviderEffectHooks, OutputProviderRequestIdentity } from '../services/output-delivery-journal.js';
 import { PLUGIN_IM_USER_BRIDGE_REQUEST_MAX_BYTES, type ImUserBridgeAttachment, type ImUserBridgeSendRequest } from './plugins/im-user-bridge/protocol.js';
 import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE } from './personal-substitute-config.js';
 import { notePersonalSubstituteOwnerMessageAliases } from '../services/personal-substitute-state-store.js';
@@ -18,6 +18,8 @@ import {
   type SubstituteOwnerPlatformSendDeps,
 } from './substitute-owner-platform-send.js';
 import { personalSubstituteTransport } from './personal-substitute-config.js';
+import { boundOwner } from './guest-governance/identity.js';
+import { ownerSendReady, probeLarkCapabilities } from '../platform/lark-capabilities-client.js';
 
 export class SubstituteOwnerSendError extends Error {
   readonly code: string;
@@ -44,7 +46,7 @@ export interface SubstituteOwnerFinalInput {
   clientRequestId: string;
   gateway?: ImUserBridgeGateway;
   /** Injectable platform transport seams; production uses the real grant/HTTP clients. */
-  platform?: Partial<SubstituteOwnerPlatformSendDeps>;
+  platform?: Partial<SubstituteOwnerPlatformSendDeps> & { probe?: typeof probeLarkCapabilities };
   effectHooks?: OutputProviderEffectHooks;
   /** Production passes a fresh global reader so the provider-effect fence also
    * rejects a target switch that happened while the gateway was waiting. */
@@ -114,6 +116,15 @@ function assertOwnerSendEnabled(
     }
     // Platform sends are group-only. A grant can outlive a chat policy edit.
     if (input.ownerPolicy.transport === 'platform') {
+      const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
+      if (personal.tieredAccessEnabled || input.global.personalSubstitute?.tieredAccessEnabled) {
+        const owner = input.ownerPolicy.personalOwner;
+        if (!personal.tieredAccessEnabled || !input.global.personalSubstitute?.tieredAccessEnabled
+            || !owner?.openId || boundOwner(targets) !== owner.openId
+            || !owner.unionId || targets[0].unionId !== owner.unionId) {
+          throw new SubstituteOwnerSendError('owner_identity_unavailable');
+        }
+      }
       const bridge = input.ownerPolicy.personalBridge;
       const chatIds = new Set([input.chatId, bridge?.providerChatId, bridge?.openChatId]
         .filter((id): id is string => typeof id === 'string' && id.length > 0));
@@ -127,8 +138,7 @@ function assertOwnerSendEnabled(
         }
       }
       if (input.ownerPolicy.ownerCommand) {
-        const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
-        if (personal.readOnlyTools === false || personal.ownerCommandEnabled === false || !matches(personal.ownerCommandChats)
+        if ((!personal.tieredAccessEnabled && personal.readOnlyTools === false) || personal.ownerCommandEnabled === false || !matches(personal.ownerCommandChats)
             || personal.ignoreMentionsBetweenTargets === true
             || targets.length !== 1 || !targets[0].openId || targets[0].appId
             || personal.ignoredSenderOpenIds?.includes(targets[0].openId)
@@ -158,7 +168,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     input.assertCurrent?.();
     assertOwnerSendEnabled(input, input.readLiveGlobal?.() ?? input.global);
   };
-  const beforeSend = (): void => {
+  const beforeSend = (identity?: OutputProviderRequestIdentity): void => {
     try {
       assertDeliveryCurrent();
       input.effectHooks?.beforeProviderEffect();
@@ -170,7 +180,9 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
     }
     // From this point every upstream HTTP status is ambiguous: the provider may
     // have accepted the owner message even when it answers 401/409/429/503.
-    input.effectHooks?.providerRequestStarted();
+    // Only the native platform sender supplies a retry identity. Plugin bridges
+    // call this hook without one and keep the journal's strict uncertainty fence.
+    input.effectHooks?.providerRequestStarted(identity);
   };
 
   let delivered: { messageId: string; pluginId?: string };
@@ -178,6 +190,21 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
   if (input.ownerPolicy?.personal === true && (input.ownerPolicy.transport ?? 'plugin') === 'platform') {
     let outcome: Awaited<ReturnType<typeof sendSubstituteOwnerPlatform>>;
     try {
+      // An outbox reply can outlive the authorization checked on save. Probe
+      // the frozen owner, then still require the exact scoped grant below.
+      if (input.global.personalSubstitute?.tieredAccessEnabled) {
+        assertDeliveryCurrent();
+        const transport = input.bot.larkTransport;
+        const probe = await (input.platform?.probe ?? probeLarkCapabilities)({
+          unionId: input.ownerPolicy.personalOwner!.unionId,
+        }, {
+          ...(transport?.mode === 'hosted' ? { platformUrl: transport.platformUrl } : {}),
+          signal: input.signal,
+        });
+        if (!ownerSendReady(probe)) {
+          throw new SubstituteOwnerSendError(probe.reason ? 'platform_unavailable' : 'owner_not_authorized');
+        }
+      }
       outcome = await sendSubstituteOwnerPlatform({
         bot: input.bot,
         ownerPolicy: input.ownerPolicy,
@@ -199,6 +226,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         beforeSend,
       }, input.platform);
     } catch (error) {
+      if (error instanceof Error && error.message.startsWith('output_effect_')) throw error;
       reportNotDelivered();
       throw error instanceof SubstituteOwnerSendError
         ? error

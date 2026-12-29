@@ -6,7 +6,6 @@ import {
   parseProcessStat,
   parseSmapsRollupPss,
   parseSystemCpuTimes,
-  parseSystemStat,
   sampleProcfs,
   sampleProcfsAsync,
   selectPssPids,
@@ -82,10 +81,6 @@ describe.runIf(platform() === 'linux')('procfs sampling (live host)', () => {
 });
 
 describe('resource procfs parsers', () => {
-  it('parses host cpu ticks from /proc/stat', () => {
-    expect(parseSystemStat('cpu  10 20 30 40 5 6 7 8 9 10\n')).toBe(145);
-  });
-
   it('parses host idle ticks from /proc/stat', () => {
     expect(parseSystemCpuTimes('cpu  10 20 30 40 5 6 7 8 9 10\n')).toEqual({
       total: 145,

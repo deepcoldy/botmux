@@ -6,6 +6,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { canonicalJson, computeInputHash } from '../utils/canonical-input-hash.js';
 import { renderDispatchTaskTreeCard, reportDisplayLine, type TaskTreeNodeState } from './dispatch-task-tree.js';
+import { neutralizeDispatchAtTags } from './dispatch.js';
 import type { Brand } from '../im/lark/lark-hosts.js';
 
 export const SHARED_ROUTE = '/api/shared-dispatch';
@@ -223,7 +224,7 @@ export function sharedLaunchId(run: string, target: string) { return 'dl_' + eff
 export function createSharedRun(sourceApp: string, sourceSession: string, chat: string, spec: SharedSpec): SharedRun {
   if (!app.test(sourceApp)) throw new Error('invalid_source');
   const id = sourceApp + '.' + effectId(sourceSession, chat, spec.key);
-  return { version: 1, id, sourceApp, sourceSession, chat, title: spec.title, repo: spec.repo,
+  return { version: 1, id, sourceApp, sourceSession, chat, title: neutralizeDispatchAtTags(spec.title), repo: spec.repo,
     delivery: spec.delivery, digest: computeInputHash(spec), root: { at: Date.now() }, cardGeneration: 0,
     rows: spec.targets.map(t => ({ target: t.id, role: t.role, reports: [] })) };
 }

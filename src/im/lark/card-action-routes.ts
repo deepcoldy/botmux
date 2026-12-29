@@ -20,6 +20,7 @@
 import { localeForBot, type Locale } from '../../i18n/index.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { TOPIC_START_ACTION } from './topic-start-card.js';
+import { SESSION_ROTATE_CANCEL_ACTION, SESSION_ROTATE_CONFIRM_ACTION } from '../../core/session-rotate.js';
 import type { CardActionData, CardHandlerDeps } from './card-handler.js';
 import {
   handleV3GateAction,
@@ -283,6 +284,9 @@ const NO_META: SensitiveCardActionMeta = {};
 export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta> = new Map<string, SensitiveCardActionMeta>([
   ['restart', NO_META],
   ['close', { sessionOwnerException: true }],
+  // 换新会话的副作用就是关闭本会话，因此与 close 同一道门（含话题会话发起人例外），不另放宽。
+  [SESSION_ROTATE_CONFIRM_ACTION, { sessionOwnerException: true, denyToastKey: 'card.session_rotate.no_permission' }],
+  [SESSION_ROTATE_CANCEL_ACTION, { sessionOwnerException: true, denyToastKey: 'card.session_rotate.no_permission' }],
   ['resume', NO_META],
   // 会话关闭卡「清理 worktree」（#698）：删目录前还会在 handler 里按会话所在群复核一次。
   [CLEANUP_SESSION_WORKTREE_ACTION, { denyToastKey: 'card.worktree_cleanup.no_permission' }],

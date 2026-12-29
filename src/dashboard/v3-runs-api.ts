@@ -19,10 +19,10 @@
  * handler-level guard as defense in depth in addition to dashboard/auth.ts.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { createReadStream, lstatSync, statSync } from 'node:fs';
+import { closeSync, createReadStream, lstatSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { jsonRes } from './http.js';
-import { isValidRunId, listRuns, projectRunById, ptyLogPathFor } from '../workflows/v3/ops-projection.js';
+import { isValidRunId, listRuns, openPtyLogFor, projectRunById, type OpenPtyLog } from '../workflows/v3/ops-projection.js';
 import { workflowDaemonMutationPath } from '../workflows/v3/daemon-ipc-client.js';
 import { readRunEnvelope, V3_RUN_ENVELOPE_FILE } from '../workflows/v3/run-envelope.js';
 import { readGrillState } from '../workflows/v3/grill-state.js';
@@ -35,6 +35,8 @@ export type V3RunsApiDeps = {
   proxyToDaemon: (larkAppId: string, daemonPath: string, init: RequestInit) => Promise<Response>;
   /** Feishu display name for a bot app id, used for the per-node bot label. */
   botName?: (larkAppId: string) => string | undefined;
+  /** Injectable stream boundary for deterministic path-swap regression tests. */
+  createReadStream?: typeof createReadStream;
 };
 
 /** Cap a single pty-log response so a runaway log can't exhaust the dashboard. */
@@ -158,12 +160,12 @@ export async function handleV3RunsApi(
     }
     const runId = decodeURIComponent(m[1]!);
     const nodeId = decodeURIComponent(m[2]!);
-    const path = ptyLogPathFor(deps.runsDir, runId, nodeId);
-    if (!path) {
+    const log = openPtyLogFor(deps.runsDir, runId, nodeId);
+    if (!log) {
       jsonRes(res, 404, { error: 'no_pty_log' });
       return true;
     }
-    streamPtyLog(res, path);
+    streamPtyLog(res, log, deps.createReadStream ?? createReadStream);
     return true;
   }
 
@@ -214,24 +216,45 @@ function resolveV3RunOwner(runsDir: string, runId: string): V3RunOwnerResolution
   return larkAppId ? { kind: 'ok', larkAppId } : { kind: 'unroutable' };
 }
 
-function streamPtyLog(res: ServerResponse, path: string): void {
-  let bytes = 0;
-  try {
-    bytes = statSync(path).size;
-  } catch {
-    jsonRes(res, 404, { error: 'no_pty_log' });
-    return;
-  }
+function streamPtyLog(
+  res: ServerResponse,
+  log: OpenPtyLog,
+  openStream: typeof createReadStream,
+): void {
+  const bytes = log.size;
   // Serve the TAIL when the log is larger than the cap (the recent activity is
   // what a viewer wants); advertise the real size + whether we truncated.
   const start = bytes > PTY_LOG_MAX_BYTES ? bytes - PTY_LOG_MAX_BYTES : 0;
-  res.writeHead(200, {
-    'content-type': 'text/plain; charset=utf-8',
-    'x-botmux-log-bytes': String(bytes),
-    'x-botmux-served-bytes': String(bytes - start),
-    'x-botmux-truncated': start > 0 ? '1' : '0',
-  });
-  createReadStream(path, { start })
-    .on('error', () => { try { res.end(); } catch { /* already ended */ } })
-    .pipe(res);
+  let headed = false;
+  let streamCreated = false;
+  try {
+    res.writeHead(200, {
+      'content-type': 'text/plain; charset=utf-8',
+      'x-botmux-log-bytes': String(bytes),
+      'x-botmux-served-bytes': String(bytes - start),
+      'x-botmux-truncated': start > 0 ? '1' : '0',
+    });
+    headed = true;
+    if (bytes === 0) {
+      closeSync(log.fd);
+      streamCreated = true;
+      res.end();
+      return;
+    }
+    // Passing the already validated fd is the security boundary: `path` is only
+    // a label here and is never reopened by the HTTP layer. Pinning `end` to the
+    // fstat snapshot also prevents later appends from exceeding the 4 MiB cap.
+    const stream = openStream(log.path, { fd: log.fd, start, end: bytes - 1, autoClose: true });
+    streamCreated = true;
+    // The stream owns and closes the descriptor from this point onward.
+    stream.on('error', () => { try { res.end(); } catch { /* already ended */ } }).pipe(res);
+  } catch {
+    if (!streamCreated) {
+      try { closeSync(log.fd); } catch { /* best effort */ }
+    }
+    if (!headed) jsonRes(res, 404, { error: 'no_pty_log' });
+    else {
+      try { res.end(); } catch { /* already ended */ }
+    }
+  }
 }

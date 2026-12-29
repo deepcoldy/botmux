@@ -23,6 +23,7 @@ Usage:
   botmux session bind <session-id> --chat-id <oc_xxx> [--into <om_xxx>] [--json]
   botmux session publish <session-id> --create-group --name "任务名" [--json]
   botmux session publish <session-id> --chat-id <oc_xxx> [--name "任务名"] [--json]
+  botmux session rotate --handoff-file <path>   (current Lark topic session only)
 
 Notes:
   session is the stable automation-facing wrapper over BotMux headless sessions.

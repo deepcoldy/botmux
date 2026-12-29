@@ -1,11 +1,14 @@
 /** Internal process-isolation lanes for the machine-wide personal substitute.
  * The visible Lark anchor remains unchanged; this suffix is routing identity only. */
-export type PersonalSubstituteSessionLane = 'unrestricted' | 'read-only';
+export type PersonalSubstituteSessionLane = 'unrestricted' | 'read-only' | 'owner';
 
 export function personalSubstituteSessionLaneForReadOnly(
   readOnly: boolean,
+  tiered = false,
 ): PersonalSubstituteSessionLane {
-  return readOnly ? 'read-only' : 'unrestricted';
+  // A legacy unrestricted pane may contain pre-switch colleague traffic.
+  // A tiered owner can never resume one, even on cold restore.
+  return readOnly ? 'read-only' : tiered ? 'owner' : 'unrestricted';
 }
 
 /** Missing or mismatched durable proof is never compatible with an admitted

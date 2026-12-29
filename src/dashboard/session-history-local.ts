@@ -58,6 +58,8 @@ export function readLocalSessionHistory(
   const conversation = buildSafeInsightConversation({
     sessionId: session.sessionId, cliId: session.cliId ?? 'unknown',
     cliSessionId: session.cliSessionId, cwd: session.workingDir, larkAppId: session.larkAppId,
+    ...(session.backendType ? { backendType: session.backendType } : {}),
+    ...(session.traeHome ? { traeHome: session.traeHome } : {}),
   }, {
     returnAll: true, maxTranscriptBytes: 8 * 1024 * 1024,
     ...(options.transcriptResolution !== undefined

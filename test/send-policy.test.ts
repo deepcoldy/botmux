@@ -250,6 +250,16 @@ describe('managedVcSendPayloadError', () => {
     expect(neutralizeLarkAtTags('hello <atlas>')).toBe('hello <atlas>');
   });
 
+  it('detects and neutralizes slash-separated and self-closing at tags', () => {
+    for (const raw of ['<at/id=all>x</at>', '<at/>', '<at id=all/>', '<AT\nid=all>x']) {
+      expect(containsLarkAtTag(raw), raw).toBe(true);
+      const safe = neutralizeLarkAtTags(raw);
+      expect(containsLarkAtTag(safe), safe).toBe(false);
+      expect(safe).not.toMatch(/<\/?at(?:\s|>|\/)/i);
+    }
+    expect(containsLarkAtTag('<atlas>')).toBe(false);
+  });
+
   it('does not change ordinary attachment behavior', () => {
     expect(managedVcSendPayloadError({
       ...safe,

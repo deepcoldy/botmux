@@ -322,7 +322,7 @@ function url(port: number, path: string) {
 const postForm = /<form\b[^>]*\bmethod=["']post["']/i;
 
 async function wakeFormTarget(response: Response): Promise<string> {
-  expect(response.status).toBe(503);
+  expect(response.status).toBe(200);
   const form = (await response.text()).match(/<form\b[^>]*>/i)?.[0] ?? '';
   expect(form).toMatch(postForm);
   const action = form.match(/\baction=["']([^"']*)["']/i)?.[1] ?? '';
@@ -386,7 +386,7 @@ describe('explicit terminal wake', () => {
       });
       proxies.push(proxy);
       if (method === 'GET') {
-        expect((await fetch(url(proxy.port, cardLink))).status).toBe(503);
+        expect((await fetch(url(proxy.port, cardLink))).status).toBe(200);
       } else {
         expect(await rawUpgrade(proxy.port, cardLink)).toMatch(/^HTTP\/1\.1 503 /);
       }
@@ -405,9 +405,10 @@ describe('explicit terminal wake', () => {
     const page = url(port, path);
     const headers = cookie ? { cookie } : {};
     const loaded = await fetch(page, { headers });
-    expect(loaded.status).toBe(503);
+    expect(loaded.status).toBe(200);
+    expect(loaded.headers.get('cache-control')).toBe('no-store');
     expect(await loaded.text()).toMatch(postForm);
-    expect((await fetch(page, { method: 'HEAD', headers })).status).toBe(503);
+    expect((await fetch(page, { method: 'HEAD', headers })).status).toBe(200);
     const handshake = await rawUpgrade(port, path, cookie);
     expect(handshake).toMatch(/^HTTP\/1\.1 503 /);
     expect(handshake).not.toMatch(/<form\b/i);
@@ -434,16 +435,20 @@ describe('explicit terminal wake', () => {
       } else if (kind === 'none' || kind === 'stale') {
         path = terminal + (kind === 'none' ? '' : '?token=stale');
       }
-      const status = kind === 'none' || kind === 'stale' ? 403 : 503;
+      const pageStatus = kind === 'none' || kind === 'stale' ? 403 : 200;
+      const upgradeStatus = kind === 'none' || kind === 'stale' ? 403 : 503;
       const page = url(port, path);
       const loaded = await fetch(page);
-      expect(loaded.status).toBe(status);
+      expect(loaded.status).toBe(pageStatus);
       const html = await loaded.text();
-      expect(html).toContain(status === 403 ? '终端链接已失效' : '会话已挂起');
+      expect(html).toContain(pageStatus === 403
+        ? 'data-botmux-terminal-status="forbidden"'
+        : 'data-botmux-terminal-status="suspended"');
+      if (pageStatus === 200) expect(html).toContain('data-access="read-only"');
       expect(html).not.toMatch(/<form\b/i);
-      expect((await fetch(page, { method: 'HEAD' })).status).toBe(status);
+      expect((await fetch(page, { method: 'HEAD' })).status).toBe(pageStatus);
       const handshake = await rawUpgrade(port, path);
-      expect(handshake).toMatch(new RegExp(`^HTTP/1\\.1 ${status} `));
+      expect(handshake).toMatch(new RegExp(`^HTTP/1\\.1 ${upgradeStatus} `));
       expect(handshake).not.toMatch(/<form\b/i);
       expect((await submit(page)).status).toBe(403);
       expect(session.state.wakes).toBe(0);
@@ -462,7 +467,7 @@ describe('explicit terminal wake', () => {
   ] as const)('checks the current state if the session became $phase after page load', async ({ phase, status }) => {
     const { port, state } = await sessionProxy();
     const page = url(port, terminal + writeQuery);
-    expect((await fetch(page)).status).toBe(503);
+    expect((await fetch(page)).status).toBe(200);
     state.phase = phase;
     const response = await submit(page);
     expect(response.status).toBe(status);
@@ -503,7 +508,7 @@ describe('explicit terminal wake', () => {
     const frontPort = await dashboardFront(port, actor);
     const page = url(frontPort, path);
     const loaded = await fetch(page);
-    expect(loaded.status).toBe(503);
+    expect(loaded.status).toBe(200);
     expect(await loaded.text()).toMatch(postForm);
     expect(await rawUpgrade(frontPort, path)).toMatch(/^HTTP\/1\.1 503 /);
     expect(state.wakes).toBe(0);
@@ -551,4 +556,21 @@ describe('explicit terminal wake', () => {
     }
     expect(state.wakes).toBe(1);
   });
+
+  it.each(['dashboard-cookie', 'front-proxy-proof'] as const)(
+    'keeps an authenticated %s request authorized when cold recovery fails', async via => {
+      const { port, state } = await sessionProxy('restored');
+      state.starts = false;
+      const frontPort = via === 'front-proxy-proof' ? await dashboardFront(port, signedIn) : port;
+      const cookie = via === 'dashboard-cookie' ? dashboardCookie : undefined;
+      const headers = cookie ? { cookie } : {};
+      const page = url(frontPort, terminal);
+
+      const response = await fetch(page, { headers });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain('data-botmux-terminal-status="starting"');
+      expect(await rawUpgrade(frontPort, terminal, cookie)).toMatch(/^HTTP\/1\.1 503 /);
+      expect(state.wakes).toBe(2);
+    },
+  );
 });

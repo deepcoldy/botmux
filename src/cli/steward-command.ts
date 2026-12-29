@@ -9,7 +9,7 @@ export const STEWARD_CLI_USAGE = `botmux steward — 当前管家会话的 owner
       [--chat-id <oc_...>] [--thread]
       [--mention <on_union_id:name|user_id:name|ou_open_id:name|bot:机器人名> ...]
       (--text <正文> | --content-file <path|-> | stdin)
-      [--client-request-id <幂等键>] [--json]
+      [--client-request-id <幂等键>] [--wait-ack] [--wait-ack-timeout <ms>] [--json]
   botmux steward sessions [--all-machines | --machine <id>]
       [--bot <appId>] [--status <status[,status...]> ...] [--query <关键词>] [--json]
   botmux steward session-messages --session-id <目标会话>
@@ -25,6 +25,10 @@ im:message.send_as_user 短效授权发送；仅 @Bot 时额外按需申请 im:c
 botmux 机器人）用 --mention "bot:<机器人显示名>"，按完整名称精确匹配，找不到或重名
 都会拒绝发送。Bot 提及仅支持 --chat-id 顶层发消息，不能与 --reply-to 同用。
 重试结果不确定的发送时必须沿用同一个 --client-request-id，且不能修改正文或目标。
+--wait-ack 在飞书发送成功后轮询同机同 owner 目标 Bot daemon 的内存消费回执
+（consumed/buffered/ignored/rejected/no_local_daemon/unconfirmed_timeout），
+--wait-ack-timeout 取值 500..30000 毫秒（默认 10000）。回执只是附加观测：
+即使 buffered 或超时，发送仍算成功并返回 messageId，切勿据此重发。
 sessions 默认读本机所有 Bot；--all-machines 读同 owner 机器聚合，旧平台不支持时
 明确降级为本机结果。--machine <id> 只查询指定远端机器，不用本机结果冒充。
 session-messages 复用各所属 daemon 的标准只读 history，返回白名单、脱敏、有界页面。
@@ -48,15 +52,26 @@ export interface StewardCommandDeps {
   timeoutMs?: number;
 }
 
+export const STEWARD_ACK_DEFAULT_TIMEOUT_MS = 10_000;
+export const STEWARD_ACK_MIN_TIMEOUT_MS = 500;
+export const STEWARD_ACK_MAX_TIMEOUT_MS = 30_000;
+/** 在默认 IPC 发送等待之外，为回执轮询预留的客户端 headroom。 */
+export const STEWARD_ACK_CLI_HEADROOM_MS = 10_000;
+
 const VALUE_FLAGS = new Set([
   '--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id',
   '--machine', '--bot', '--status', '--query', '--session-id', '--limit',
+  '--wait-ack-timeout',
+  '--expect-binding-app', '--expect-binding-dir',
 ]);
-const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--json']);
+const BOOL_FLAGS = new Set(['--thread', '--all-machines', '--json', '--wait-ack']);
 const ACTION_FLAGS: Record<ParsedCommand['action'], { value: Set<string>; bool: Set<string> }> = {
   'send-as-owner': {
-    value: new Set(['--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id']),
-    bool: new Set(['--thread', '--json']),
+    value: new Set([
+      '--chat-id', '--reply-to', '--mention', '--text', '--content-file', '--client-request-id',
+      '--wait-ack-timeout', '--expect-binding-app', '--expect-binding-dir',
+    ]),
+    bool: new Set(['--thread', '--json', '--wait-ack']),
   },
   sessions: {
     value: new Set(['--machine', '--bot', '--status', '--query']), bool: new Set(['--all-machines', '--json']),
@@ -157,6 +172,32 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
     if (replyToMessageId && parsedMentions.some(mention => mention.botName !== undefined)) {
       throw new StewardArgumentError(BOT_MENTION_REPLY_UNSUPPORTED);
     }
+    const waitAck = parsed.flags.has('--wait-ack');
+    let waitAckTimeoutMs: number | undefined;
+    const timeoutRaw = one(parsed, '--wait-ack-timeout');
+    if (timeoutRaw !== undefined) {
+      if (!waitAck) {
+        throw new StewardArgumentError('--wait-ack-timeout 仅在传入 --wait-ack 时有效');
+      }
+      if (!/^\d+$/.test(timeoutRaw)) {
+        throw new StewardArgumentError(
+          `--wait-ack-timeout 必须是 ${STEWARD_ACK_MIN_TIMEOUT_MS}..${STEWARD_ACK_MAX_TIMEOUT_MS} 的正整数毫秒`,
+        );
+      }
+      const value = Number(timeoutRaw);
+      if (!Number.isInteger(value)
+        || value < STEWARD_ACK_MIN_TIMEOUT_MS || value > STEWARD_ACK_MAX_TIMEOUT_MS) {
+        throw new StewardArgumentError(
+          `--wait-ack-timeout 必须在 ${STEWARD_ACK_MIN_TIMEOUT_MS}..${STEWARD_ACK_MAX_TIMEOUT_MS} 毫秒之间`,
+        );
+      }
+      waitAckTimeoutMs = value;
+    }
+    const expectedBindingApp = one(parsed, '--expect-binding-app');
+    const expectedBindingDir = one(parsed, '--expect-binding-dir');
+    if (!!expectedBindingApp !== !!expectedBindingDir) {
+      throw new Error('--expect-binding-app 与 --expect-binding-dir 必须同时提供');
+    }
     return {
       action: parsed.action,
       text,
@@ -164,7 +205,12 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
       ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
       replyInThread: parsed.flags.has('--thread'),
       mentions: parsedMentions,
+      ...(expectedBindingApp && expectedBindingDir ? {
+        expectedBinding: { larkAppId: expectedBindingApp, workingDir: expectedBindingDir },
+      } : {}),
       clientRequestId: one(parsed, '--client-request-id') ?? deps.newClientRequestId?.() ?? `steward:${randomUUID()}`,
+      ...(waitAck ? { waitAck: true } : {}),
+      ...(waitAckTimeoutMs !== undefined ? { waitAckTimeoutMs } : {}),
     };
   }
   if (parsed.action === 'sessions') {
@@ -194,9 +240,38 @@ function displayTime(value: unknown): string {
   return typeof value === 'number' && Number.isFinite(value) ? new Date(value).toISOString() : '-';
 }
 
+function printAckLine(ack: unknown, write: (text: string) => void): void {
+  if (!ack || typeof ack !== 'object') return;
+  const row = ack as Record<string, unknown>;
+  const waited = typeof row.waitedMs === 'number' ? `${row.waitedMs}ms` : '-';
+  const target = [row.botAppId, row.sessionId ? `session=${row.sessionId}` : undefined]
+    .filter(Boolean).join(' ');
+  switch (row.status) {
+    case 'consumed':
+      write(`✓ 目标 Bot 已消费回执：consumed${target ? `（${target}）` : ''} stage=${String(row.stage ?? 'unknown')}，${waited}\n`);
+      return;
+    case 'buffered':
+      write(`⚠ 飞书已发送成功，但目标 Bot 仍在缓冲排队：buffered reason=${String(row.reason ?? 'unknown')}${target ? `（${target}）` : ''}，${waited}；发送本身成功，请勿重发\n`);
+      return;
+    case 'ignored':
+    case 'rejected':
+      write(`⚠ 目标 Bot 明确未消费：${String(row.status)} reason=${String(row.reason ?? 'unknown')}${target ? `（${target}）` : ''}，${waited}；消息已发出，请勿盲目重发\n`);
+      return;
+    case 'no_local_daemon':
+      write(`… 本机未发现同 owner 在线目标 daemon（checkedDaemons=${String(row.checkedDaemons ?? 0)}），无法取得消费回执；消息已发送成功，${waited}\n`);
+      return;
+    case 'unconfirmed_timeout':
+      write(`… ${waited} 内未观测到目标 daemon 的消费记录（checkedDaemons=${String(row.checkedDaemons ?? 0)}）；消息已发送且可能仍在处理，请勿因回执超时重发\n`);
+      return;
+    default:
+      write(`… 消费回执状态未知：${String(row.status ?? 'unknown')}\n`);
+  }
+}
+
 function printHuman(body: Record<string, unknown>, write: (text: string) => void): void {
   if (body.messageId) {
     write(`✓ 已以 owner 身份发送：${String(body.messageId)}${body.replayed === true ? '（幂等重放）' : ''}\n`);
+    printAckLine(body.ack, write);
     return;
   }
   if (Array.isArray(body.sessions)) {
@@ -265,7 +340,17 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
     ? body.clientRequestId : undefined;
   try {
     const session = await deps.resolveSession();
-    const response = await deps.post(session.ipcPort, session.sessionId, body, AbortSignal.timeout(deps.timeoutMs ?? STEWARD_IPC_TIMEOUT_MS));
+    // Wait-ack adds daemon-side polling after the send; extend the client
+    // deadline by exactly that budget plus margin so a successful send is not
+    // cut off before the receipt comes back.
+    const baseTimeoutMs = deps.timeoutMs ?? STEWARD_IPC_TIMEOUT_MS;
+    const ackTimeoutMs = body.waitAck === true
+      ? (typeof body.waitAckTimeoutMs === 'number' ? body.waitAckTimeoutMs : STEWARD_ACK_DEFAULT_TIMEOUT_MS)
+      : 0;
+    const ipcTimeoutMs = body.waitAck === true
+      ? baseTimeoutMs + ackTimeoutMs + STEWARD_ACK_CLI_HEADROOM_MS
+      : baseTimeoutMs;
+    const response = await deps.post(session.ipcPort, session.sessionId, body, AbortSignal.timeout(ipcTimeoutMs));
     const result = await response.json().catch(() => ({})) as Record<string, unknown>;
     if (!response.ok || result.ok !== true) {
       const validFailureVerdict = result.ok === false && typeof result.error === 'string';

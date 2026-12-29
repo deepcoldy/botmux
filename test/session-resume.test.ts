@@ -55,6 +55,9 @@ const wp = vi.hoisted(() => ({ registry: null as Map<string, any> | null }));
 vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn((): 'official' | 'tui' | undefined => undefined),
   forkWorker: vi.fn(),
+  // takeOverDurableActiveRemoteSession wraps forkWorker with the spawn-retry
+  // seam; the mocked fork owns admission reporting, so run it once directly.
+  withWorkerSpawnRetry: vi.fn(async (_ds: any, operation: (attempt: number) => any) => operation(0)),
   forkAdoptWorker: vi.fn(),
   adoptSandboxBlocked: vi.fn((botCfg: any, session?: any) =>
     botCfg?.sandbox === true || botCfg?.readIsolation === true || session?.sandbox === true || process.env.BOTMUX_SANDBOX === '1'),

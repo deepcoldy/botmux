@@ -120,7 +120,8 @@ type DiskMeta = OncallTraceMeta & TraceCursors & {
 
 type TraceSession = Pick<Session, 'larkAppId' | 'closedAt' | 'lastTurn' | 'sessionId' | 'chatId' | 'chatType' | 'chatDisplayName' | 'title'
   | 'createdAt' | 'rootMessageId' | 'scope' | 'workingDir' | 'cliId' | 'cliSessionId'
-  | 'cliLaunchSnapshot' | 'model' | 'protectedResults' | 'oncallTraceDir' | 'oncallTraceRoot' | 'status'>;
+  | 'cliLaunchSnapshot' | 'model' | 'protectedResults' | 'oncallTraceDir' | 'oncallTraceRoot' | 'status' | 'backendType'>
+  & { /** Non-persisted live launch projection supplied by worker-pool. */ traeHome?: string };
 type Protection = Pick<ProtectedResultStore, 'sessionHasProtection'>
   & Partial<Pick<ProtectedResultStore, 'withTraceProtectionFence'>>;
 type TraceContext = {
@@ -1144,7 +1145,9 @@ function encodeTurn(
 }
 
 function traceQuery(bot: BotConfig, session: TraceSession, cliId: BotConfig['cliId'], cwd?: string) {
-  return { sessionId: session.sessionId, larkAppId: bot.larkAppId, cliId, cliSessionId: session.cliSessionId, cwd, fresh: true };
+  return { sessionId: session.sessionId, larkAppId: bot.larkAppId, cliId, cliSessionId: session.cliSessionId, cwd, fresh: true,
+    ...(session.backendType ? { backendType: session.backendType } : {}),
+    ...(session.traeHome ? { traeHome: session.traeHome } : {}) };
 }
 
 type ToolFile = { seq: number; callId?: string; toolName: string; file: string; truncated: boolean };

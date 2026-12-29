@@ -1,3 +1,5 @@
+import { boundOwner } from '../../core/guest-governance/identity.js';
+import { guestProfiles, guestProfile, guestCredentialNotice, loosensGuestAccess } from '../../core/guest-governance/capabilities.js';
 import type React from 'react';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { FieldTitle, ToggleRow } from './dashboard-components.js';
@@ -30,12 +32,15 @@ export interface PersonalSubstituteBotOption {
   online: boolean;
   legacyReplyAsOwner: boolean;
   readOnlySupported: boolean;
+  guestLaunchSupported?: boolean;
+  sandbox?: string | boolean;
   ownerGroupFollow: { enabled: boolean };
   defaultOwnerTarget?: SubstituteTarget;
 }
 
 export type PersonalSubstituteSaveConfig = Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
   targetBotAppId: string | null;
+  confirmAccessExpansion?: true;
 };
 
 export type PersonalSubstituteSettingsValue = Required<Omit<
@@ -125,6 +130,8 @@ function parseBotOptions(raw: unknown): PersonalSubstituteBotOption[] {
       online: source.online === true,
       legacyReplyAsOwner: source.legacyReplyAsOwner === true,
       readOnlySupported: source.readOnlySupported === true,
+      ...(typeof source.guestLaunchSupported === 'boolean' ? { guestLaunchSupported: source.guestLaunchSupported } : {}),
+      ...(typeof source.sandbox === 'string' || typeof source.sandbox === 'boolean' ? { sandbox: source.sandbox } : {}),
       ownerGroupFollow: {
         enabled: !!source.ownerGroupFollow
           && typeof source.ownerGroupFollow === 'object'
@@ -218,6 +225,7 @@ export function parsePersonalSubstituteSettings(raw: unknown): PersonalSubstitut
       ? source.ownerSendSignature
       : DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
     readOnlyTools: source.readOnlyTools !== false,
+    tieredAccessEnabled: source.tieredAccessEnabled === true,
     botOptions: parseBotOptions(source.botOptions),
     defaultOwnerTarget: parseTargets([source.defaultOwnerTarget])[0] ?? null,
     legacyOwnerBotAppIds: stringList(source.legacyOwnerBotAppIds).filter(Boolean),
@@ -304,6 +312,7 @@ export function personalSubstituteConfigForSave(
     customPrompt: value.customPrompt,
     ownerSendSignature: normalizeOwnerSendSignature(value.ownerSendSignature),
     readOnlyTools: value.readOnlyTools,
+    tieredAccessEnabled: value.tieredAccessEnabled,
   };
 }
 
@@ -690,6 +699,16 @@ export function PersonalSubstituteSettingsEditor(props: {
     commandError = error instanceof Error ? error.message : String(error);
   }
   const selectedBot = draft.botOptions.find(bot => bot.larkAppId === draft.targetBotAppId);
+  const profile = selectedBot && guestProfile(selectedBot.cliId);
+  const guestCapabilityText = (id: string, reason: string) => {
+    const notice = guestCredentialNotice(id);
+    const detail = tr(`settings.guestCapability.${reason}`);
+    return notice ? detail + ' ' + tr(`settings.guestCapability.${notice}`) : detail;
+  };
+  const unavailable = profile?.strategy === 'unsupported' || selectedBot?.guestLaunchSupported === false;
+  const capability = selectedBot && profile ? guestCapabilityText(selectedBot.cliId,
+    selectedBot.guestLaunchSupported === false && profile.strategy !== 'unsupported'
+      ? 'launch' : profile.reason) : '';
   const hasMatchableTarget = (candidate.targets ?? [])
     .some(target => !!(target.openId || target.userId || target.unionId));
   const hasUnresolvedEmail = targetRows.some(row =>
@@ -735,9 +754,15 @@ export function PersonalSubstituteSettingsEditor(props: {
           ? 'resolving'
           : candidate.enabled && hasUnresolvedEmail
             ? 'targetResolution'
+            : candidate.enabled && candidate.tieredAccessEnabled && !boundOwner(candidate.targets ?? [])
+              ? 'uniqueOwner'
             : candidate.enabled && !hasMatchableTarget
               ? 'targets'
-              : candidate.enabled && candidate.readOnlyTools !== false && selectedBot?.readOnlySupported === false
+              : candidate.enabled && candidate.tieredAccessEnabled && selectedBot?.sandbox === 'readonly'
+                ? 'tieredReadonlySandbox'
+              : candidate.enabled && candidate.tieredAccessEnabled && unavailable
+                ? 'guestLaunch'
+              : candidate.enabled && !candidate.tieredAccessEnabled && candidate.readOnlyTools !== false && selectedBot?.readOnlySupported === false
                 ? 'readOnly'
                 : commandError
                   ? 'commands'
@@ -793,7 +818,7 @@ export function PersonalSubstituteSettingsEditor(props: {
         : groupPrefixEffective
           ? 'settings.personalSubstituteAdvancedPrefix'
           : 'settings.personalSubstituteAdvancedNoMentionPrefix'),
-    tr(draft.readOnlyTools
+    tr(draft.tieredAccessEnabled ? 'settings.personalSubstituteTiered' : draft.readOnlyTools
       ? 'settings.personalSubstituteAdvancedReadOnly'
       : 'settings.personalSubstituteAdvancedReadOnlyOff'),
   ].join(' · ');
@@ -1130,10 +1155,25 @@ export function PersonalSubstituteSettingsEditor(props: {
               <span className={selectedBot.online ? 'is-ready' : 'is-warning'}>
                 {selectedBot.online ? tr('settings.personalSubstituteOnline') : tr('settings.personalSubstituteOffline')}
               </span>
-              <span>{selectedBot.readOnlySupported ? tr('settings.personalSubstituteReadOnlySupported') : tr('settings.personalSubstituteReadOnlyUnsupported')}</span>
+              {!draft.tieredAccessEnabled && <span>{selectedBot.readOnlySupported ? tr('settings.personalSubstituteReadOnlySupported') : tr('settings.personalSubstituteReadOnlyUnsupported')}</span>}
               {selectedBot.legacyReplyAsOwner ? <span>{tr('settings.personalSubstituteLegacyShort')}</span> : null}
             </div>
           ) : null}
+          <ToggleRow title={tr('settings.personalSubstituteTiered')} help={tr('settings.personalSubstituteTieredHelp')}
+            checked={draft.tieredAccessEnabled} disabled={controlsDisabled} dataAction="personal-substitute-tiered"
+            onChange={tieredAccessEnabled => patch({ tieredAccessEnabled })} />
+          {profile && <p className="settings-help" data-testid="personal-substitute-guest-capability"
+            data-strategy={unavailable ? 'unsupported' : profile.strategy}>
+            {profile.label} · {capability}
+            {draft.tieredAccessEnabled && !unavailable && <> {tr('settings.guestCapability.risk')}</>}
+          </p>}
+          {draft.tieredAccessEnabled && <details className="settings-help">
+            <summary>{tr('settings.guestCapability.entries')}</summary>
+            <ul>{Object.entries(guestProfiles).map(([id, profile]) =>
+              <li key={id} data-guest-entry={id} data-strategy={profile.strategy}>
+                <strong>{profile.label}</strong> ({id}) · {guestCapabilityText(id, profile.reason)}
+              </li>)}</ul>
+          </details>}
           <div className="personal-substitute-transport" data-testid="personal-substitute-transport" role="radiogroup" aria-label={tr('settings.personalSubstituteTransportGroup')}>
             <FieldTitle help={tr('settings.personalSubstituteTransportGroupHelp')}>{tr('settings.personalSubstituteTransportGroup')}</FieldTitle>
             <div className="personal-substitute-transport-options">
@@ -1789,11 +1829,13 @@ export function PersonalSubstituteSettingsEditor(props: {
               patch({ customPrompt: nextValue });
             }} />
           </label>
+          {!draft.tieredAccessEnabled && <>
           <ToggleRow title={tr('settings.personalSubstituteReadOnlyTools')} help={tr('settings.personalSubstituteReadOnlyToolsHelp')} checked={draft.readOnlyTools} disabled={controlsDisabled} dataAction="personal-substitute-read-only" onChange={readOnlyTools => patch({ readOnlyTools })} />
           {draft.readOnlyTools ? <p className="settings-help">{tr('settings.personalSubstituteExternalReadOnlyHelp')}</p> : null}
           {draft.readOnlyTools && selectedBot && !selectedBot.readOnlySupported ? (
             <p className="hint-warn-inline" data-testid="personal-substitute-read-only-warning">{tr('settings.personalSubstituteReadOnlyTargetWarning')}</p>
           ) : null}
+          </>}
         </fieldset>
           </div>
         </div>
@@ -1806,6 +1848,9 @@ export function PersonalSubstituteSettingsEditor(props: {
       </ModalDialog>
 
       <div className="personal-substitute-validation" data-testid="personal-substitute-validation" data-validation={validation ?? 'valid'} aria-live="polite">
+        {validation === 'uniqueOwner' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_unique_owner_required')}</p>}
+        {validation === 'tieredReadonlySandbox' && <p className="hint-warn-inline">{tr('settings.saveError.personalSubstitute_tiered_readonly_sandbox_unsupported')}</p>}
+        {validation === 'guestLaunch' && <p className="hint-warn-inline">{tr('settings.guestCapability.launch')}</p>}
         {validation === 'presence' ? <p className="hint-warn-inline">{tr('settings.personalSubstitutePresenceInvalid', { max: PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES })}</p> : null}
         {validation === 'openIds' ? <p className="hint-warn-inline">{tr('settings.personalSubstituteOpenIdsInvalid')}</p> : null}
         {conflict && <p role="alert" className="hint-warn-inline">{tr('settings.ownerDraftConflict')}</p>}
@@ -1852,7 +1897,11 @@ export function PersonalSubstituteSettingsEditor(props: {
           disabled={controlsDisabled || conflict || !dirty || validation !== null || targetsResolving}
           onClick={() => {
             if (!controlsDisabled && !conflict && dirty && validation === null && !targetsResolving) {
-              void props.onSave({ ...candidate, revision: base.revision });
+              const expansion = loosensGuestAccess(savedConfig, candidate);
+              if (expansion && !window.confirm(candidate.tieredAccessEnabled
+                ? [profile?.label, capability, tr('settings.guestCapability.risk'), tr('settings.guestCapability.confirm')].join('\n')
+                : tr('settings.personalSubstituteConfirmExpansion'))) return;
+              void props.onSave({ ...candidate, revision: base.revision, ...(expansion ? { confirmAccessExpansion: true } : {}) });
             }
           }}
         >

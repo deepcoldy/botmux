@@ -1666,6 +1666,22 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
     expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
   });
 
+  it('accepts the released positive-finite threshold range shared with the daemon resolver', async () => {
+    const deps = makeDeps({
+      readGlobalConfig: vi.fn(() => ({
+        hostOverloadAlert: { enabled: true, targetBotAppId: 'cli_notify' },
+      })) as any,
+    });
+    for (const body of [
+      { enterLoadRatio: 1e-7 },
+      { enterLoadRatio: 10_000_000 },
+      { enterMemUsedFrac: 1e-7 },
+    ]) {
+      const r = await applySettingsWrite({ hostOverloadAlert: body }, deps);
+      expect(r.ok).toBe(true);
+    }
+  });
+
   it('rejects a non-object / empty patch', async () => {
     const deps = makeDeps();
     expect(await applySettingsWrite({ hostOverloadAlert: null } as any, deps))
@@ -1707,6 +1723,31 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
 });
 
 describe('applySettingsWrite — personalSubstitute', () => {
+  it('requires fresh consent on enabling tiered access and changing its single target', async () => {
+    for (const current of [{ enabled: true }, { enabled: true, targetBotAppId: 'cli_other', tieredAccessEnabled: true }]) {
+      const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: current }) });
+      const patch = { enabled: true, targetBotAppId: 'cli_target', tieredAccessEnabled: true };
+      expect(await applySettingsWrite({ personalSubstitute: patch }, deps)).toMatchObject({
+        ok: false, error: 'personalSubstitute_confirm_access_expansion',
+      });
+      expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+      expect((await applySettingsWrite({ personalSubstitute: { ...patch, confirmAccessExpansion: true } }, deps)).ok).toBe(true);
+      expect(composedLockedBlock(deps, 'personalSubstitute')).not.toHaveProperty('confirmAccessExpansion');
+    }
+  });
+
+  it('preserves the prior read-only preference and rejects stale expansion without persisting consent', async () => {
+    const original = { enabled: true, targetBotAppId: 'cli_target', readOnlyTools: false, tieredAccessEnabled: true };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    const update = (personalSubstitute: object) => applySettingsWrite({ personalSubstitute }, deps);
+    expect((await update({ tieredAccessEnabled: false })).ok).toBe(false);
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect((await update({ readOnlyTools: true })).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual(original);
+    expect((await update({ tieredAccessEnabled: false, confirmAccessExpansion: true })).ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual({ ...original, tieredAccessEnabled: false });
+  });
+
   it('requires an explicit switch to remove the daily restriction and keeps it on unrelated edits', async () => {
     const activeHours = { enabled: true, start: '21:00', end: '10:00' };
     const original = { enabled: false, activeHours };
