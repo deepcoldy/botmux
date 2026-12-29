@@ -11395,35 +11395,33 @@ export function CardBehaviorSection(props: {
                 help={tr('botDefaults.reactionEventTriggerHelp')}
                 onChange={checked => void saveReactionTrigger(checked, reactionTriggerEmojis)}
               />
-              {reactionTriggerEnabled && (
-                <div className="bd-reaction-fields">
-                  <label className="bd-field" data-reaction-trigger-emojis>
-                    <FieldTitle>{tr('botDefaults.reactionEventTriggerEmojis')}</FieldTitle>
-                    <input
-                      type="text"
-                      value={reactionTriggerEmojis}
-                      disabled={busy !== null}
-                      placeholder="OK, THUMBSUP"
-                      onChange={event => setReactionTriggerEmojis(event.target.value)}
-                      onKeyDown={event => {
-                        if (event.key === 'Enter') {
-                          event.preventDefault();
-                          void saveReactionTrigger(true, reactionTriggerEmojis);
-                        }
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="primary"
-                    data-action="save-reaction-event-trigger-emojis"
-                    disabled={busy !== null}
-                    onClick={() => void saveReactionTrigger(true, reactionTriggerEmojis)}
-                  >
-                    {tr('botDefaults.save')}
-                  </button>
-                </div>
-              )}
+              <div className="bd-reaction-fields">
+                <label className="bd-field" data-reaction-trigger-emojis>
+                  <FieldTitle>{tr('botDefaults.reactionEventTriggerEmojis')}</FieldTitle>
+                  <input
+                    type="text"
+                    value={reactionTriggerEmojis}
+                    disabled={busy !== null || !reactionTriggerEnabled}
+                    placeholder="OK, THUMBSUP"
+                    onChange={event => setReactionTriggerEmojis(event.target.value)}
+                    onKeyDown={event => {
+                      if (event.key === 'Enter' && reactionTriggerEnabled) {
+                        event.preventDefault();
+                        void saveReactionTrigger(true, reactionTriggerEmojis);
+                      }
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="primary"
+                  data-action="save-reaction-event-trigger-emojis"
+                  disabled={busy !== null || !reactionTriggerEnabled}
+                  onClick={() => void saveReactionTrigger(true, reactionTriggerEmojis)}
+                >
+                  {tr('botDefaults.save')}
+                </button>
+              </div>
               <p className="bd-section-note" data-reaction-trigger-note>
                 {tr('botDefaults.reactionEventTriggerNote')}
               </p>
