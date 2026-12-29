@@ -19,6 +19,7 @@ import {
   messageMentionsBot,
   parseApiMessage,
   parseEventMessage,
+  resolveEventCard,
   resolveMergedCardContent,
   stripBotMentions,
   stripCommandLaneMentions,
@@ -29,6 +30,7 @@ import { groupChatMessagesIntoTopics } from '../src/services/quote-topic-picker.
 import {
   handleSessionHistoryGet,
   parsePostParts,
+  parseInlineTextParts,
   type SessionHistoryRouteDeps,
   type SessionHistorySessionRecord,
 } from '../src/dashboard/session-history-structured.js';
@@ -503,5 +505,127 @@ describe('Feishu history read-back preserves mentions of the reading bot', () =>
       { type: 'text', text: ' ' },
       { type: 'mention', key: '@_user_1', name: 'Scout', id: BOT_OPEN_ID },
     ]);
+  });
+
+  it('does not backfill local names on the live event path (flat text and post at nodes)', () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+
+    // Flat custom-key mention with a blank platform name: the registry name must
+    // not rewrite the event payload, otherwise the command lane gains a leading
+    // @Scout that strips to a slash command.
+    const flatEvent = {
+      sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_live_flat', chat_id: CHAT_ID, chat_type: 'group', message_type: 'text',
+        create_time: '1700000000000',
+        content: JSON.stringify({ text: '@Botmux开发者(Claude) /status' }),
+        mentions: [{ key: '@Botmux开发者(Claude)', id: { open_id: BOT_OPEN_ID }, name: '' }],
+      },
+    };
+    const flat = parseEventMessage(flatEvent as any);
+    expect(flat.parsed.content).toBe('@Botmux开发者(Claude) /status');
+    expect(flat.parsed.content).not.toContain('@Scout');
+    const flatLane = stripCommandLaneMentions(
+      flat.parsed.content,
+      flat.parsed.mentions as any,
+      { botOpenId: BOT_OPEN_ID, larkAppId: APP_ID },
+    );
+    expect(flatLane).not.toMatch(/^\/status/);
+
+    // Post `at` node without user_name stays `@unknown` on the event path.
+    const postEvent = {
+      sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_live_post', chat_id: CHAT_ID, chat_type: 'group', message_type: 'post',
+        create_time: '1700000000000',
+        content: JSON.stringify({ zh_cn: { content: [[
+          { tag: 'at', user_id: BOT_OPEN_ID },
+          { tag: 'text', text: ' /status' },
+        ]] } }),
+        mentions: [{ key: '@_user_1', id: { open_id: BOT_OPEN_ID }, name: '' }],
+      },
+    };
+    const post = parseEventMessage(postEvent as any);
+    expect(post.parsed.content).toBe('@unknown /status');
+    expect(post.parsed.content).not.toContain('Scout');
+    const postLane = stripCommandLaneMentions(
+      post.parsed.content,
+      post.parsed.mentions as any,
+      { botOpenId: BOT_OPEN_ID, larkAppId: APP_ID },
+    );
+    expect(postLane).not.toMatch(/^\/status/);
+  });
+
+  it('fails closed on app-scoped open_id without larkAppId when multiple bots are registered', () => {
+    registerLocalBot({ appId: OTHER_APP_ID, openId: OTHER_BOT_OPEN_ID, botName: 'OtherBot' });
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+
+    const crossApp = parseApiMessage(
+      restMessage('om_cross_no_app', 'text', { text: '问 @_user_1' }, {
+        mentions: [{ key: '@_user_1', id: OTHER_BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+    );
+    expect(crossApp.content).toBe('问');
+    expect(crossApp.content).not.toContain('OtherBot');
+
+    // A single-bot registry is unambiguous even without app context.
+    __testOnly_resetBotRegistry();
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    const single = parseApiMessage(
+      restMessage('om_single_no_app', 'text', { text: '@_user_1' }, {
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+    );
+    expect(single.content).toBe('@Scout');
+  });
+
+  it('strips unresolved placeholders from history post text nodes and aligns Dashboard parts', () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    const parsed = parseApiMessage(
+      restMessage('om_post_unknown', 'post', {
+        zh_cn: { content: [[{ tag: 'text', text: '请 @_user_1 确认' }]] },
+      }, {
+        mentions: [{ key: '@_user_1', id: 'ou_unknown_guest', id_type: 'open_id' }],
+      }),
+      undefined,
+      { resolveMentions: true, larkAppId: APP_ID },
+    );
+    expect(parsed.content).toBe('请 确认');
+    expect(parsed.content).not.toContain('@_user_');
+
+    // Dashboard structured parts must not retain the raw placeholder either.
+    const parts = parseInlineTextParts('请 @_user_1 确认', []);
+    expect(JSON.stringify(parts)).not.toContain('@_user_1');
+    expect(parts.every(p => p.type === 'text')).toBe(true);
+    expect(parts.map(p => (p as any).text).join('')).toBe('请 确认');
+  });
+
+  it('does not let the live card resolver borrow names from REST-detail mentions', async () => {
+    const cardContent = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '请 @_user_1 确认' }] },
+    });
+    const readDetail = vi.fn(async () => ({
+      items: [{
+        message_id: 'om_live_card',
+        msg_type: 'interactive',
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id', name: 'Release Scout' }],
+        body: { content: cardContent },
+      }],
+    }));
+    const data: any = {
+      sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_live_card', chat_id: CHAT_ID, message_type: 'interactive',
+        create_time: '1700000000000', content: cardContent,
+      },
+    };
+    await resolveEventCard(data, APP_ID, readDetail as any);
+    const stored = JSON.parse(String(data.message.content));
+    // The resolved text key is what parseEventMessage consumes; the raw card
+    // JSON intentionally retains its original markdown for resource extraction.
+    expect(stored.__botmux_card_text__).toBe('请 确认');
+    expect(stored.__botmux_card_mention_names__).toEqual([]);
+    expect(String(stored.__botmux_card_text__)).not.toContain('@Scout');
   });
 });

@@ -17,7 +17,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   getMessageDetail: (...args: any[]) => getMessageDetailMock(...args),
 }));
 
-import { expandMergeForward } from '../src/im/lark/merge-forward.js';
+import { expandMergeForward, fetchMergeForwardItems } from '../src/im/lark/merge-forward.js';
 import { createImgNumberer } from '../src/im/lark/message-parser.js';
 import type { LarkMessage } from '../src/types.js';
 
@@ -540,6 +540,40 @@ describe('expandMergeForward: card_link from the second parent representation', 
     expect(parsed.content).toContain('更多资料(https://example.invalid/more/7)');
     expect(parsed.content).not.toContain('javascript:');
     expect(parsed.content).not.toContain('cb_secret');
+  });
+});
+
+describe('expandMergeForward: mention metadata', () => {
+  beforeEach(() => getMessageDetailMock.mockReset());
+
+  it('accepts refetched mentions when the outer item carries an empty array', async () => {
+    const fallbackCard = JSON.stringify({
+      elements: [{ tag: 'div', text: { content: '请升级至最新版本客户端，以查看内容' } }],
+    });
+    const realCard = JSON.stringify({
+      elements: [{ tag: 'markdown', content: '请 @_user_1 确认' }],
+    });
+    const parent = {
+      items: [{
+        message_id: 'om_card', upper_message_id: 'om_root', msg_type: 'interactive',
+        sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+        mentions: [],
+        body: { content: fallbackCard },
+      }],
+    };
+    const cardDetail = {
+      items: [{
+        message_id: 'om_card', msg_type: 'interactive',
+        mentions: [{ key: '@_user_1', id: 'ou_scout', id_type: 'open_id', name: 'Release Scout' }],
+        body: { content: realCard },
+      }],
+    };
+    getMessageDetailMock.mockImplementation(async (_app: string, messageId: string) =>
+      messageId === 'om_card' ? cardDetail : parent);
+
+    const items = await fetchMergeForwardItems('app_test', 'om_root');
+    expect(items[0]?.mentions).toHaveLength(1);
+    expect(items[0]?.mentions[0]?.name).toBe('Release Scout');
   });
 });
 

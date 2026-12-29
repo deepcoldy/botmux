@@ -31,6 +31,12 @@ export interface MentionNameResolutionOptions {
   mentionNames?: ReadonlyMap<string, string>;
   /** Reading bot's larkAppId so open_id fallback stays scoped to this app. */
   larkAppId?: string;
+  /**
+   * Local name backfill is only for read-only history renders. Live event
+   * parsing disables it so command-lane output stays identical to the
+   * platform payload (no local registry invention on the event path).
+   */
+  enableLocalFill?: boolean;
 }
 
 interface ExtractedMentionIds {
@@ -121,6 +127,11 @@ export function resolveLocalBotDisplayName(id: string, larkAppId?: string): stri
       }
       return undefined;
     }
+    // No app context: `ou_*` is app-scoped, so an unscoped fleet-wide match can
+    // borrow another app's bot name. Only the unambiguous single-bot registry
+    // (or a global `cli_*` app_id) is allowed.
+    const looksLikeOpenId = trimmed.startsWith('ou_');
+    if (looksLikeOpenId && list.length !== 1) return undefined;
     const matched = list.find(bot => bot?.botOpenId === trimmed || bot?.config?.larkAppId === trimmed);
     if (matched) {
       const name = effectiveBotDisplayName(matched, '').trim();
@@ -228,6 +239,9 @@ export function fillMissingMentionNames<T extends Record<string, any>>(
   options?: MentionNameResolutionOptions,
 ): T[] | undefined {
   if (!mentions) return undefined;
+  // Live event ingestion opts out of local backfill to preserve command-lane
+  // rendering exactly as delivered by the platform.
+  if (options?.enableLocalFill === false) return mentions as T[];
   let changed = false;
   const out = mentions.map((m) => {
     if (!m || typeof m !== 'object') return m;

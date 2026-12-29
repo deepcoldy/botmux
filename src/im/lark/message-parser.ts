@@ -820,6 +820,9 @@ export function parseEventMessage(
     message.mentions ?? [],
     numberer,
     name => { if (name.trim()) renderedMentionNames.push(name.trim()); },
+    // Live events must render exactly as delivered: no local registry name
+    // backfill that could change the command lane (see PR #6746 review P1).
+    { enableLocalFill: false },
   );
   const parsed: LarkMessage = {
     messageId: message.message_id,
@@ -1551,7 +1554,7 @@ function resolvePostTextMentionKeys(
   byKey: ReadonlyMap<string, string>,
   onMentionName?: (name: string) => void,
 ): string {
-  if (!raw || byKey.size === 0) return raw;
+  if (!raw) return raw;
   const customKeys = [...byKey.keys()].filter(key => !/^@_user_\d+$/.test(key));
   const pattern = customKeys.length
     ? new RegExp(['@_user_\\d+', ...customKeys.sort((a, b) => b.length - a.length).map(escapeRegExp)].join('|'), 'g')
@@ -1562,12 +1565,16 @@ function resolvePostTextMentionKeys(
     for (const match of source.matchAll(pattern)) {
       const key = match[0];
       const name = byKey.get(key);
-      if (!name) continue;
-      spans.push(source.slice(cursor, match.index), `@${name}`);
-      onMentionName?.(name);
+      spans.push(source.slice(cursor, match.index));
       cursor = match.index + key.length;
+      if (name) {
+        spans.push(`@${name}`);
+        onMentionName?.(name);
+      } else if (source[match.index - 1] === ' ' && source[cursor] === ' ') {
+        // Match resolveMentions' unmatched-key space collapse.
+        cursor++;
+      }
     }
-    if (cursor === 0) return source;
     return spans.join('') + source.slice(cursor);
   });
 }
@@ -1585,7 +1592,7 @@ function renderPostNode(
   if (node.tag === 'text') {
     const raw = node.text ?? '';
     const isCodeStyled = Array.isArray(node.style) && node.style.includes('code');
-    return !isCodeStyled && postMentions && postMentions.byKey.size > 0
+    return !isCodeStyled && postMentions
       ? resolvePostTextMentionKeys(raw, postMentions.byKey, onMentionName)
       : raw;
   }
@@ -1598,6 +1605,11 @@ function renderPostNode(
       : (text || node.href || '');
   }
   if (node.tag === 'at') {
+    if (!postMentions) {
+      // Live event path: exact legacy rendering (no local name backfill).
+      if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
+      return `@${node.user_name ?? 'unknown'}`;
+    }
     const inlineName = typeof node.user_name === 'string' ? node.user_name.trim() : '';
     if (inlineName) {
       onMentionName?.(inlineName);
@@ -1705,14 +1717,19 @@ function extractTextContent(
     if (msgType === 'post') {
       const parsed = JSON.parse(rawContent);
       const { title, content } = resolvePostBody(parsed);
-      const enriched = fillMissingMentionNames(mentions, mentionOptions) ?? [];
+      const fillEnabled = mentionOptions?.enableLocalFill !== false;
+      // Live event rendering keeps the legacy post output (raw text nodes and
+      // `user_name ?? 'unknown'` at nodes); local backfill is history-only.
+      const enriched = fillEnabled
+        ? (fillMissingMentionNames(mentions, mentionOptions) ?? [])
+        : (mentions ?? []);
       const byKey = new Map<string, string>();
       for (const m of enriched) {
-        if (typeof m?.key === 'string' && m.key.startsWith('@') && typeof m?.name === 'string' && m.name.trim() && !byKey.has(m.key)) {
+        if (fillEnabled && typeof m?.key === 'string' && m.key.startsWith('@') && typeof m?.name === 'string' && m.name.trim() && !byKey.has(m.key)) {
           byKey.set(m.key, m.name.trim());
         }
       }
-      const postMentions = (mentions !== undefined || mentionOptions !== undefined)
+      const postMentions = fillEnabled && (mentions !== undefined || mentionOptions !== undefined)
         ? { enriched, byKey, options: mentionOptions }
         : undefined;
       const body = content
@@ -2764,17 +2781,22 @@ export async function resolveMergedCardContent(
   const structuredContent = (bContent ?? aContent)!;
   const structuredMessage = bContent != null ? bItem : aItem;
   const updateTime = Number(structuredMessage?.update_time);
-  const apiMentionsA = Array.isArray(aItem?.mentions) && aItem.mentions.length > 0 ? aItem.mentions : undefined;
-  const apiMentionsB = Array.isArray(bItem?.mentions) && bItem.mentions.length > 0 ? bItem.mentions : undefined;
+  const fillEnabled = mentionOptions?.enableLocalFill !== false;
+  // Live event path keeps the base behavior: only the event's own mentions are
+  // used; REST-detail mention fallback and local name maps are history-only.
+  const apiMentionsA = fillEnabled && Array.isArray(aItem?.mentions) && aItem.mentions.length > 0 ? aItem.mentions : undefined;
+  const apiMentionsB = fillEnabled && Array.isArray(bItem?.mentions) && bItem.mentions.length > 0 ? bItem.mentions : undefined;
   const mentionsA = (mentions && mentions.length > 0 ? mentions : undefined) ?? apiMentionsA ?? apiMentionsB ?? [];
   const mentionsB = (mentions && mentions.length > 0 ? mentions : undefined) ?? apiMentionsB ?? apiMentionsA ?? [];
-  const effectiveMentionOptions: MentionNameResolutionOptions = {
-    larkAppId: mentionOptions?.larkAppId ?? larkAppId,
-    mentionNames: mentionOptions?.mentionNames ?? buildHistoryMentionNames(
-      larkAppId,
-      [aItem, bItem].filter(Boolean),
-    ),
-  };
+  const effectiveMentionOptions: MentionNameResolutionOptions = fillEnabled
+    ? {
+      larkAppId: mentionOptions?.larkAppId ?? larkAppId,
+      mentionNames: mentionOptions?.mentionNames ?? buildHistoryMentionNames(
+        larkAppId,
+        [aItem, bItem].filter(Boolean),
+      ),
+    }
+    : { enableLocalFill: false };
   // Resources BEFORE text so the shared numberer assigns [图片 N] in attachment
   // order and the text extraction below reuses those numbers (same ordering
   // contract as parseEventMessage / buildForwardedTree). Callers that don't
@@ -2820,7 +2842,10 @@ export async function resolveEventCard(
     : undefined;
   let resolved: Awaited<ReturnType<typeof resolveMergedCardContent>> = null;
   try {
-    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id, undefined, undefined, readDetail, eventMentions);
+    resolved = await resolveMergedCardContent(
+      larkAppId, data.message.message_id, undefined, undefined, readDetail, eventMentions,
+      { enableLocalFill: false },
+    );
   } catch { /* fall through to local unwrap */ }
   if (resolved) {
     const structured = (() => { try { return JSON.parse(resolved!.structuredContent); } catch { return {}; } })();

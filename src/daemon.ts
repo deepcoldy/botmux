@@ -32096,7 +32096,7 @@ async function runPassthroughCascade(args: {
       const bodyMentionNames: string[] = [];
       const bodyContent = resolveMentions(item.text, parsed.mentions, name => {
         if (name.trim()) bodyMentionNames.push(name.trim());
-      });
+      }, { enableLocalFill: false });
       await handleThreadReply(bodyData, { ...ctx, cascadeBodyReentry: true }, undefined, {
         parsed: { ...bodyParsed, msgType: 'text', content: bodyContent,
           ...(bodyMentionNames.length > 0 ? { renderedMentionNames: [...new Set(bodyMentionNames)] } : {}) },

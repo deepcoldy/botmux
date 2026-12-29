@@ -630,7 +630,10 @@ export function parseInlineTextParts(
   interface MatchSpan {
     start: number;
     end: number;
-    part: HistoryMessagePart;
+    part?: HistoryMessagePart;
+    /** Unresolved platform placeholder: content rendering strips it, so the
+     *  structured parts must omit it too to stay aligned. */
+    delete?: boolean;
   }
   const protectedSpans = findProtectedMentionSpans(text);
   const insideProtectedSpan = (start: number, end: number): boolean =>
@@ -655,6 +658,11 @@ export function parseInlineTextParts(
           ...(resolved.id === 'all' ? { isAll: true } : {}),
         },
       });
+    } else {
+      // Mirror resolveMentions' unmatched-key removal + adjacent-space collapse.
+      let end = m.index + key.length;
+      if (text[m.index - 1] === ' ' && text[end] === ' ') end += 1;
+      spans.push({ start: m.index, end, delete: true });
     }
   }
 
@@ -691,7 +699,7 @@ export function parseInlineTextParts(
     if (span.start > cursor) {
       pushTextWithLinksAndBreaks(parts, text.slice(cursor, span.start), style, linkify);
     }
-    parts.push(span.part);
+    if (span.part) parts.push(span.part);
     cursor = span.end;
   }
   if (cursor < text.length) {

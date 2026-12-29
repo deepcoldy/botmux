@@ -123,8 +123,13 @@ export async function fetchMergeForwardItems(
           const content = realItem?.body?.content;
           if (content && !isPureCardUpgradeFallback(content)) {
             m.body = { ...(m.body ?? {}), content };
-            if (!Array.isArray(m.mentions) && Array.isArray(realItem?.mentions)) {
-              m.mentions = realItem.mentions;
+            // An explicit empty array is a placeholder, not authoritative
+            // metadata: accept the refetched mentions when the outer list has
+            // no usable entries.
+            const outerMentions = Array.isArray(m.mentions) ? m.mentions : undefined;
+            const refetchedMentions = Array.isArray(realItem?.mentions) ? realItem.mentions : undefined;
+            if ((!outerMentions || outerMentions.length === 0) && refetchedMentions && refetchedMentions.length > 0) {
+              m.mentions = refetchedMentions;
             }
           }
         } catch (err) {
