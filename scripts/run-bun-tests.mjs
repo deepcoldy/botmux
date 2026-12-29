@@ -101,6 +101,8 @@ const TEST_DIR = 'test';
  */
 const compileCache = mkdtempSync(join(realTmpdir(), 'botmux-bun-cache-'));
 const tsxCache = join(compileCache, 'tsx');
+/** dist/worker.js of this run's snapshot once precompileWorker() has published it. */
+let compiledWorker;
 mkdirSync(tsxCache);
 process.once('exit', () => {
   // Published worker snapshots are read-only trees; a non-root rm needs the bits back.
@@ -155,6 +157,7 @@ function mintFencedEnv() {
   env.BUN_RUNTIME_TRANSPILER_CACHE_PATH = join(compileCache, 'bun');
   env.NODE_COMPILE_CACHE = join(compileCache, 'node');
   env.BOTMUX_TEST_WORKER_SNAPSHOT_DIR = join(compileCache, 'worker');
+  if (compiledWorker) env.BOTMUX_TEST_COMPILED_WORKER = compiledWorker;
   // tsx has no cache-location setting; it always uses <tmpdir>/tsx-<uid>.
   if (process.platform !== 'win32') symlinkSync(tsxCache, join(childTmp, `tsx-${process.geteuid()}`));
   // Keep the tmux socket topology short on POSIX: the child's fence root is
@@ -1034,6 +1037,42 @@ function runFiles(files) {
     });
   });
 }
+
+/**
+ * Emit the worker snapshot before the pool starts.
+ *
+ * Tests start src/worker.ts under Node hundreds of times, and tsx spends seconds
+ * loading it each time. With the emitted worker ready up front, spawnNodeTsScript
+ * runs that instead, and no test spends its own time budget on the compile.
+ * A failed emit is not a verdict: the tests then run the source, as they do in a
+ * small targeted run, and report the real error.
+ */
+async function precompileWorker() {
+  const helper = './test/helpers/worker-module-snapshot.mjs';
+  if (!existsSync(helper)) return;
+  const { scratch, env } = mintFencedEnv();
+  try {
+    const probe = [
+      `const { sharedWorkerSnapshot } = await import('${helper}');`,
+      "const { resolveNodeExecutable } = await import('./test/helpers/ts-runner.ts');",
+      'const { root } = sharedWorkerSnapshot(process.env.BOTMUX_TEST_WORKER_SNAPSHOT_DIR, process.cwd(), resolveNodeExecutable());',
+      'process.stdout.write(root);',
+    ].join('\n');
+    const child = spawn('bun', ['-e', probe], { env, stdio: ['ignore', 'pipe', 'inherit'], detached: process.platform !== 'win32' });
+    liveChildren.set(child, scratch);
+    let root = '';
+    child.stdout.on('data', chunk => { root += chunk; });
+    const code = await new Promise((done, reject) => { child.on('error', reject); child.on('close', done); });
+    liveChildren.delete(child);
+    if (code === 0 && root) compiledWorker = join(root, 'dist', 'worker.js');
+    else console.error(`[runner] worker precompile exited ${code}; worker tests run from source`);
+  } finally {
+    removeScratch(scratch);
+  }
+}
+
+// A handful of targeted files costs less from source than the compile does.
+if (runnable.length >= 32) await precompileWorker();
 
 const queue = [...groups];
 const failures = [];

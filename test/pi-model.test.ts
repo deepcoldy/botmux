@@ -183,6 +183,23 @@ describe('pi model qualification', () => {
     });
   });
 
+  it.each([
+    ['example-model', 'example-model'],
+    ['explicit/example-model', 'explicit/example-model'],
+    [undefined, undefined],
+  ])('keeps the configured model for the CJADK Pi launcher (%s)', (model, expected) => {
+    const home = makeHome({ defaultProvider: 'local-provider' });
+    const adapter = createPiAdapter('/usr/bin/pi', () => '/tmp/boundary.js');
+    for (const resume of [false, true]) {
+      const args = adapter.buildArgs({
+        sessionId: 'sess-pi', resume, model, piLauncher: 'cjadk',
+        env: { PI_CODING_AGENT_DIR: join(home, '.pi', 'agent') },
+      });
+      const flags = args.flatMap((arg, index) => arg === '--model' ? [args[index + 1]] : []);
+      expect(flags).toEqual(expected ? [expected] : []);
+    }
+  });
+
   it('adapter.buildArgs qualifies against the per-bot child env and logs it', () => {
     const home = makeHome({ defaultProvider: 'team-gateway' });
     const daemonHome = makeHome({ defaultProvider: 'daemon-provider' });

@@ -537,7 +537,7 @@ import {
   recordedSessionWorkerAlive,
   signalRecordedSessionWorker,
 } from './core/session-worker-identity.js';
-import { DEFAULT_MAX_LIVE_WORKERS } from './core/idle-worker-sweeper.js';
+import { DEFAULT_MAX_LIVE_WORKERS } from './core/live-worker-cap.js';
 import {
   createWhiteboard,
   ensureDefaultWhiteboard,
