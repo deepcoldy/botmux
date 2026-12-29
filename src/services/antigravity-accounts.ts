@@ -1148,14 +1148,16 @@ export function saveAntigravityAccount(
       ? syncLiveTokenBackLocked(paths, state)
       : undefined;
     const onValidationFailure = (): void => {
-      // 仅校验拒绝时清理本次独立导入的副本；状态损坏、写入或回滚失败仍需恢复。
-      if (synced) clearIndependentSourceRecoveryBestEffort(paths, id, sourcePath);
-      if (!synced?.syncedBackId) return;
-      try {
-        writeStateLocked(paths, state);
-      } catch {
-        /* preserve the validation error */
+      // 先尽力落盘已回存的元数据；落盘失败时保留本次 recovery 副本，
+      // 原始校验错误照常抛出。状态损坏、写入或回滚失败同样不会走到清理。
+      if (synced?.syncedBackId) {
+        try {
+          writeStateLocked(paths, state);
+        } catch {
+          return;
+        }
       }
+      if (synced) clearIndependentSourceRecoveryBestEffort(paths, id, sourcePath);
     };
 
     const existingVaultToken = existingById

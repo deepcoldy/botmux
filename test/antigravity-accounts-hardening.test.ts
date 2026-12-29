@@ -554,6 +554,53 @@ describe('antigravity-accounts security & reconcile hardening', () => {
       expect(existsSync(target)).toBe(true);
       expect(lstatSync(join(recovery, 'acc1.json'), { throwIfNoEntry: false })).toBeUndefined();
     });
+
+    it('keeps the recovery copy when synced metadata persistence fails after rejection', async () => {
+      const rec = await runNodeFaultScript<{ err: string; recoveryKept: boolean; sourceKept: boolean }>(root, `
+        import fs from 'node:fs';
+        import { syncBuiltinESMExports } from 'node:module';
+        const statePath = ${JSON.stringify(statePath)};
+        const recoveryPath = ${JSON.stringify(join(vaultDir, 'recovery', 'acc2.json'))};
+        const sourcePath = ${JSON.stringify(join(root, 'acc2-source.json'))};
+        const oldToken = ${JSON.stringify(makeTokenJson({ email: 'a@example.com', expiry: '2026-12-20T13:00:00Z' }))};
+        const freshToken = ${JSON.stringify(makeTokenJson({ email: 'a@example.com', accessToken: 'FRESH_A', expiry: '2026-12-20T15:00:00Z' }))};
+        const duplicateToken = ${JSON.stringify(makeTokenJson({ email: 'a@example.com', accessToken: 'ISOLATED_A', expiry: '2026-12-20T16:00:00Z' }))};
+        fs.mkdirSync(${JSON.stringify(dirname(liveTokenPath))}, { recursive: true, mode: 0o700 });
+        fs.writeFileSync(${JSON.stringify(liveTokenPath)}, oldToken, { mode: 0o600 });
+        const svc = await import(${JSON.stringify(SERVICE_IMPORT_URL)});
+        const opts = { ...${JSON.stringify(storeOpts)}, now: () => ${nowMs} };
+        svc.saveAntigravityAccount('acc1', opts);
+        // A later live refresh is synced back before the duplicate check.
+        fs.writeFileSync(${JSON.stringify(liveTokenPath)}, freshToken, { mode: 0o600 });
+        fs.writeFileSync(sourcePath, duplicateToken, { mode: 0o600 });
+
+        const originalRename = fs.renameSync;
+        const realStatePath = fs.realpathSync(statePath);
+        fs.renameSync = function (from, to) {
+          if (String(to) === realStatePath) {
+            throw Object.assign(new Error('injected state rename EIO'), { code: 'EIO' });
+          }
+          return originalRename(from, to);
+        };
+        syncBuiltinESMExports();
+
+        let err = '';
+        try {
+          svc.saveAntigravityAccount('acc2', { ...opts, sourceTokenPath: sourcePath });
+        } catch (e) {
+          err = e instanceof Error ? e.message : String(e);
+        }
+        console.log(JSON.stringify({
+          err,
+          recoveryKept: fs.existsSync(recoveryPath),
+          sourceKept: fs.existsSync(sourcePath),
+        }));
+      `);
+      expect(rec.err).toMatch(/已托管/);
+      expect(rec.sourceKept).toBe(true);
+      // Metadata write failed: the pre-written recovery copy must survive.
+      expect(rec.recoveryKept).toBe(true);
+    });
   });
 
   describe('reconcileActiveAntigravityToken convergence, rollback & unified self-heal', () => {
