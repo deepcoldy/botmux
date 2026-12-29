@@ -186,6 +186,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('hc-herdr-tabs'),
   // card-prefs：任意子集的 per-bot 行为布尔 / prompt 字符串。
   putBotConfig('card-prefs'),
+  // A price override also affects ledger and budget calculations.
+  { ...putBotConfig('model-price'), legacyOwnerOnly: true },
   { method: 'POST', path: botPath('mermaid-check'), upstream: '/api/bot-mermaid-check', body: NO_BODY },
   // quota-fallback-chain：`{ enabled, kinds, steps: [{ cliId, model? }] }`，同 Bot 额度耗尽切换 CLI / 模型。
   putBotConfig('quota-fallback-chain', { kind: 'json', maxBytes: 16 * 1024 }),

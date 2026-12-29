@@ -32441,7 +32441,15 @@ button.skills-issue-badge:hover {
   text-overflow: ellipsis; white-space: nowrap; font-weight: 500;
 }
 .vc-bot-policy-cell { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; opacity: .92; }
-.vc-bot-policy-select { font-size: 12px; padding: 2px 6px; border-radius: 4px; }
+.vc-bot-policy-select {
+  width: max-content;
+  min-width: var(--dropdown-trigger-width);
+  max-width: 100%;
+  flex: 0 1 auto;
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 4px;
+}
 .vc-bot-policy-rtv input { accent-color: var(--accent, #4c8dff); }
 .vc-bot-policy-effective { font-size: 11px; white-space: nowrap; }
 .vc-bot-policy-warn { font-style: normal; margin-left: 6px; cursor: help; opacity: .85; }
@@ -45941,3 +45949,17 @@ span.group-label-list > span.group-label-item > span.group-label-sep {
   text-overflow: clip;
   white-space: pre;
 }
+
+.bd-turn-cost { display: grid; gap: 12px; min-width: 0; }
+.bd-turn-cost summary { color: var(--muted); cursor: pointer; font-size: 13px; }
+.bd-turn-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.bd-turn-cost details .bd-turn-fields { margin-top: 12px; }
+.bd-turn-fields label, .bd-turn-cost details > label, .bd-turn-preview {
+  display: grid; gap: 6px; font-size: 12px; color: var(--muted); min-width: 0;
+}
+.bd-turn-fields select, .bd-turn-cost details input {
+  width: 100%; min-width: 0; box-sizing: border-box; border: 1px solid var(--border);
+  border-radius: 8px; padding: 8px; color: var(--text); background: var(--surface);
+}
+.bd-turn-preview { padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.bd-turn-preview output { font-size: 13px; line-height: 1.6; color: var(--text); overflow-wrap: anywhere; }

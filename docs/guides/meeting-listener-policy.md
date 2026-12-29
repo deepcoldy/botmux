@@ -65,6 +65,28 @@ botmux vc-agent share-summary --content "纪要正文"
 
 每条真人授权只允许一个目标和一个正文哈希，写入前保存 pending 回执；成功后重复调用返回同一 message ID，不重复发布。网络超时、进程中断或成功回执落盘失败属于**结果未知**，自动重试不会再次发送；先到目标群核对，确认没有发布后再发起新的真人指令。不要通过删回执强制重放。只有收到 `ok: true` 的回执才能告知用户已发送。
 
+## 监听群初始邀请对象与群主转让（`listenerChatPolicy`）
+
+未配置固定 `listenerChatId` 时，Bot 进会会自动创建 `会议监听-<会议主题>` 群。可在 `bots.json` 对应 Bot 的 `vcMeetingAgent.listenerChatPolicy` 中配置初始拉人范围与群主转让策略（也可通过 `PUT /api/vc-meeting/consumer-profiles` 的 `botOutputPolicies[].listenerChatPolicy` 设置，传 `null` 重置为默认）：
+
+```json
+{
+  "vcMeetingAgent": {
+    "listenerChatPolicy": {
+      "invitees": ["inviter", "meeting_host"],
+      "ownerMode": "inviter"
+    }
+  }
+}
+```
+
+| 字段 | 默认值 | 可选值与说明 |
+|---|---|---|
+| `invitees` | `["bot_owner"]` | 非空数组，按需组合去重：`bot_owner`（Bot Owner / `attentionTargetOpenId`）、`inviter`（会议邀请人，已过滤黑名单）、`meeting_host`（会议主持人，已过滤黑名单）。所有已选角色都无法解析出 `open_id` 时，整体按 `inviter -> meeting_host -> bot_owner` 回落；默认仅选 `bot_owner` 且没有可用 Owner/允许用户时保持旧行为：不创建监听群并报错。 |
+| `ownerMode` | `"bot_owner"` | 单选群主转让目标：`bot_owner`、`inviter`、`meeting_host` 或 `none`（不转让，由 Bot 保留群主）。`bot_owner` 缺少可用身份时不会改选邀请人，而是由 Bot 保留群主。非 `none` 时会确保群主目标在 `invitees` 最终名单内。 |
+
+监听群创建按 Bot 与实际会议 ID 使用稳定的飞书幂等 UUID；创建响应丢失后的自动重试会恢复原创建操作，不会再建一个逻辑群。补建计划及初次启动/观察到重新入会的完成状态会持久化，重启后继续未完成的启动通知、角色选择与邀请人同步；已结束会议只进入 final close。监听 Bot 的 join/leave 以持久化代际 fencing 排序，较慢的旧 join 恢复不能覆盖更新的 leave。同一会议的 start、重试与恢复共用 single-flight；会议结束屏障会先等待已接纳的 start/恢复操作完成，再执行 final flush 与清理，避免旧完成路径在关闭后重新发布或落盘。
+
 ## 升级与验证边界
 
 - 缺省配置保持原行为；既有会议不会因新默认值而突然静默、汇总或开放跨群权限。
