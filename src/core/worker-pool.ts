@@ -29934,6 +29934,7 @@ export function promoteQueuedActivationTail(
       }
     }
     const promotedParkedQoderSeq = ds.crashDiagnosticParked ? stageParkedQoderLaunchIntent(ds) : undefined;
+    if (head.turnId && ds.startingWorker?.worker === ds.worker) ds.startingWorker?.noteInput(head.turnId);
     ds.worker!.send({
       type: 'message',
       content: exactInput.content,

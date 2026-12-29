@@ -125,6 +125,17 @@ describe('会话进程还在启动', () => {
     expect(sent('term_action').map((message: any) => message.laterTurnIds)).toEqual([['om_b', 'om_c'], ['om_c']]);
   });
 
+  it('点完停止才来的私聊先落盘排队、再发给会话，也算点完之后的，不撤它', async () => {
+    const { ds, worker, sent } = startWorker();
+    ds.session.replyTargets = { om_dm: { substituteOwnerDelivery: true, substituteOwnerPolicy: { transport: 'private-bot' } } } as any;
+    stop(ds);
+    workerPool.sendWorkerInput(ds, '私聊', 'om_dm', { trustedCaller: { requestUserOpenId: 'ou_a', requestLarkAppId: APP, senderType: 'user' } as any });
+    expect(sent('message')).toMatchObject([{ turnId: 'om_dm', queuedActivationToken: expect.any(String) }]);
+    worker.emit('message', ready);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(sent('term_action').map((message: any) => message.laterTurnIds)).toEqual([['om_dm']]);
+  });
+
   it('接管外面在跑的 CLI、输入框比 ready 先报到的，都不算在启动', async () => {
     const adopted = startWorker();
     adopted.ds.adoptedFrom = { cliId: 'claude-code', source: 'tmux' } as any;
