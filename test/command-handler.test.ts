@@ -666,6 +666,13 @@ vi.mock('../src/core/zellij-adopt-discovery.js', () => ({
   validateZellijAdoptTarget: vi.fn(() => true),
 }));
 
+// Keep the final /adopt discovery backend isolated too. On Linux the
+// executable named orca can be a desktop screen reader that never exits.
+vi.mock('../src/core/orca-adopt-discovery.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/core/orca-adopt-discovery.js')>(),
+  discoverAdoptableOrcaSessions: vi.fn(async () => []),
+}));
+
 vi.mock('../src/services/codex-app-threads.js', () => ({
   listCodexAppThreads: vi.fn(async () => []),
 }));
