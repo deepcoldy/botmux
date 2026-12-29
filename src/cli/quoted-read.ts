@@ -101,8 +101,13 @@ export async function readQuotedMessages(
         delete message.mergedStructuredContent;
         if (message.resources.length) {
           if (options.download) {
+            // Use the raw platform sender_type, not the display parser's
+            // 'unknown' sentinel: a missing type must stay "unknown identity"
+            // so resource policy keeps the human fallback (an absent type is
+            // not proof of a non-human sender).
+            const rawSenderType = rawMessage.sender?.sender_type ?? rawMessage.sender_type;
             const downloaded = await deps.downloadResources(appId, messageId, message.resources, {
-              senderType: message.senderType,
+              senderType: rawSenderType,
               senderId: message.senderId,
               senderAppId: rawMessage.sender?.app_id
                 ?? (rawMessage.sender?.id_type === 'app_id' ? rawMessage.sender?.id : undefined)

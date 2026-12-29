@@ -45,6 +45,47 @@ describe('quoted read execution', () => {
       { senderType: 'app', senderId: 'ou_bot', senderAppId: 'cli_bot' },
     );
   });
+  it('keeps the raw sender_type undefined when history rows omit it instead of the unknown sentinel', async () => {
+    const d = deps();
+    d.getMessageDetail.mockResolvedValueOnce({
+      items: [{
+        message_id: 'om_missing_type_human',
+        msg_type: 'image',
+        create_time: '1700000000000',
+        chat_id: 'oc_current',
+        sender: { id: 'ou_human', id_type: 'open_id' },
+        body: { content: '{"image_key":"image_key"}' },
+      }],
+    });
+
+    await readQuotedMessages('app', { messageIds: ['om_missing_type_human'], batch: false, raw: false, download: true }, d);
+
+    const sender = d.downloadResources.mock.calls[0]?.[3];
+    expect(sender?.senderType).toBeUndefined();
+    expect(sender?.senderId).toBe('ou_human');
+    expect(sender?.senderAppId).toBeUndefined();
+  });
+
+  it('still extracts app id for a missing-type app-domain sender', async () => {
+    const d = deps();
+    d.getMessageDetail.mockResolvedValueOnce({
+      items: [{
+        message_id: 'om_missing_type_app',
+        msg_type: 'image',
+        create_time: '1700000000000',
+        chat_id: 'oc_current',
+        sender: { id: 'cli_app', id_type: 'app_id' },
+        body: { content: '{"image_key":"image_key"}' },
+      }],
+    });
+
+    await readQuotedMessages('app', { messageIds: ['om_missing_type_app'], batch: false, raw: false, download: true }, d);
+
+    const sender = d.downloadResources.mock.calls[0]?.[3];
+    expect(sender?.senderType).toBeUndefined();
+    expect(sender?.senderAppId).toBe('cli_app');
+  });
+
   it('treats an app-domain sender id as bot identity despite contradictory user type', async () => {
     const d = deps();
     d.getMessageDetail.mockResolvedValueOnce({
