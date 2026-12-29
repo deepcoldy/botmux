@@ -1104,8 +1104,9 @@ export interface Session {
   queuedActivationResume?: boolean;
   /** A Claude-local slash-command rejection observed by the current worker.
    * Persisted before the activation ACK so a restart reconciles the exact head
-   * instead of replaying it. Cleared atomically with the activation journal. */
-  queuedActivationLocalRejection?: { command: string; rejectionKey: string };
+   * instead of replaying it. The token scopes the proof to that exact journal;
+   * it is cleared atomically with the activation journal. */
+  queuedActivationLocalRejection?: { activationToken: string; command: string; rejectionKey: string };
   /** Durable FIFO of exact turns accepted while an activation/setup gate owns
    * the route. Entries are removed only when promoted into the tokened journal. */
   queuedActivationTail?: QueuedActivationTailEntry[];

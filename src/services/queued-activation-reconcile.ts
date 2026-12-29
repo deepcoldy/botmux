@@ -125,6 +125,20 @@ export type QueuedActivationInitPlan =
   | { action: 'probe_submission'; hint: ReconcileQueuedActivationHint }
   | { action: 'reconcile_already_submitted'; hint: ReconcileQueuedActivationHint };
 
+function hasCurrentLocalRejectionProof(input: {
+  queuedActivationToken?: string;
+  hasLocalRejectionProof?: boolean;
+  localRejectionActivationToken?: string;
+}): boolean {
+  // A proof survives only for its exact journal head. Cleanup paths should drop
+  // it with the head, but token matching keeps a missed cleanup from settling a
+  // promoted successor. Rows written by an intermediate build without the token
+  // receive no new reconcile authority.
+  return input.hasLocalRejectionProof === true
+    && !!input.queuedActivationToken
+    && input.localRejectionActivationToken === input.queuedActivationToken;
+}
+
 export function classifyQueuedActivationInitPlan(input: {
   queuedActivationPending: boolean;
   queuedActivationToken?: string;
@@ -139,11 +153,13 @@ export function classifyQueuedActivationInitPlan(input: {
   contractPhase?: ExecutionPhase;
   /** Durable proof that the retained head was rejected locally, not accepted. */
   hasLocalRejectionProof?: boolean;
+  /** Activation token persisted inside that proof; must match this head. */
+  localRejectionActivationToken?: string;
 }): QueuedActivationInitPlan {
   if (!input.queuedActivationPending || !input.queuedActivationToken) {
     return { action: 'none' };
   }
-  if (input.hasLocalRejectionProof && !input.isCodexApp) {
+  if (hasCurrentLocalRejectionProof(input) && !input.isCodexApp) {
     return {
       action: 'reconcile_already_submitted',
       hint: {
@@ -197,6 +213,7 @@ export function classifyQueuedActivationInitPlan(input: {
 
 export function classifyOfflineColdRestoreSettlement(input: {
   queuedActivationPending: boolean;
+  queuedActivationToken?: string;
   isCodexApp: boolean;
   isRemoteBackend: boolean;
   isDurableArgvCli?: boolean;
@@ -208,11 +225,13 @@ export function classifyOfflineColdRestoreSettlement(input: {
   deploymentActivationConsumed?: boolean;
   /** Exact local rejection already persisted before the activation ACK. */
   hasLocalRejectionProof?: boolean;
+  /** Activation token persisted inside that proof; must match this head. */
+  localRejectionActivationToken?: string;
 }): 'settle_offline' | 'defer_to_fork' {
   if (!input.queuedActivationPending || input.isCodexApp || input.isRemoteBackend) {
     return 'defer_to_fork';
   }
-  if (input.hasLocalRejectionProof && input.backingMode === 'cold_restore') {
+  if (hasCurrentLocalRejectionProof(input) && input.backingMode === 'cold_restore') {
     return 'settle_offline';
   }
   if (input.backingMode !== 'cold_restore') {

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as bots from '../src/bot-registry.js';
+import * as globalConfig from '../src/global-config.js';
 import { BridgeTurnQueue } from '../src/services/bridge-turn-queue.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { unwrapCursorUserInput } from '../src/services/cursor-transcript.js';
@@ -896,6 +897,7 @@ describe('#3748 Scenario 2: partial submission, short fingerprint, provisional s
       updateSession: s => sessionStore.updateSession(s),
     })).toBe(true);
     expect(d.disk().queuedActivationLocalRejection).toEqual({
+      activationToken: 'tok-act-001',
       command: '/worktree',
       rejectionKey: rejectionProof.rejectionKey,
     });
@@ -1682,6 +1684,94 @@ describe('#3748 Scenario 4: late ACK after worker generation swap / close / kill
 
     await vi.advanceTimersByTimeAsync(1_000);
     expect(d.worker.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a legacy LinkRef config read failure after ACK without duplicating worker IPC', async () => {
+    vi.useFakeTimers();
+    const d = createDaemonActivationHarness();
+    d.session.queuedActivationTail = [{
+      id: 'tail-legacy-linkref',
+      order: 1,
+      userPrompt: 'legacy LinkRef M2',
+      cliInput: {
+        content: 'legacy LinkRef M2',
+        // Rows admitted before mode freezing have sources but no frozen mode;
+        // promotion must resolve live config inside the retryable pre-IPC seam.
+        linkRefs: { sources: [{ sourceType: 'user_message', kind: 'text', text: 'legacy source' }] } as any,
+      },
+      turnId: 'om_legacy_linkref_m2',
+    }];
+    d.session.queuedActivationTailNextOrder = 2;
+    sessionStore.updateSession(d.session);
+    const originalReadGlobalConfig = globalConfig.readGlobalConfig;
+    let failOnce = true;
+    vi.spyOn(globalConfig, 'readGlobalConfig').mockImplementation((options) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient global config reload');
+      }
+      return originalReadGlobalConfig(options);
+    });
+    const releaseNext = vi.fn(() => workerPool.promoteQueuedActivationTail(d.ds));
+
+    expect(await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: { sessionId: d.session.sessionId, activationToken: 'tok-act-001' },
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    })).toBe(true);
+    expect(releaseNext).toHaveBeenCalledTimes(1);
+    expect(d.worker.send).not.toHaveBeenCalled();
+    expect(d.disk().queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_legacy_linkref_m2']);
+    expect(d.ds.initialStartPending).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(100);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+    expect(d.worker.send.mock.calls[0][0]).toMatchObject({
+      type: 'message',
+      turnId: 'om_legacy_linkref_m2',
+      content: 'legacy LinkRef M2',
+    });
+    expect(d.disk().queuedActivationTurnId).toBe('om_legacy_linkref_m2');
+    expect(d.disk().queuedActivationTail).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces a stale persisted rejection when the current activation rejects locally', async () => {
+    const d = createDaemonActivationHarness();
+    d.session.queuedActivationLocalRejection = {
+      activationToken: 'tok-stale-predecessor', command: '/old', rejectionKey: '1:old',
+    };
+    sessionStore.updateSession(d.session);
+    const msg = {
+      type: 'queued_activation_local_rejection' as const,
+      sessionId: d.session.sessionId,
+      activationToken: 'tok-act-001',
+      command: '/worktree',
+      rejectionKey: '2:current',
+    };
+    expect(workerPool.handleQueuedActivationLocalRejection({
+      ds: d.ds,
+      msg,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+    })).toBe(true);
+    expect(d.disk().queuedActivationLocalRejection).toEqual({
+      activationToken: 'tok-act-001', command: '/worktree', rejectionKey: '2:current',
+    });
+    // Re-delivery of the exact current proof remains idempotent.
+    expect(workerPool.handleQueuedActivationLocalRejection({
+      ds: d.ds,
+      msg,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+    })).toBe(true);
   });
 
   it('killWorker and retireWorkerProcessOnly release initialStartPending when queuedActivationPending is true so recovery refork is never wedged', () => {

@@ -27291,6 +27291,7 @@ function rollbackWorkerForkPreInit(
     // marker/token are rolled back with the fenced child.
     ds.session.queuedActivationPending = undefined;
     ds.session.queuedActivationToken = undefined;
+    ds.session.queuedActivationLocalRejection = undefined;
     ds.session.queuedActivationInput = exactActivationInput;
     ds.session.queuedActivationTurnId = exactActivationTurnId;
     ds.session.queuedActivationDispatchAttempt = exactActivationDispatchAttempt;
@@ -29707,15 +29708,27 @@ export function promoteQueuedActivationTail(
   // admitted. This prevents stale, never-delivered group URLs entering the
   // companion/ledger while keeping rollout changes from mutating queued work.
   commitGroupContextDispatch(ds, exactInput, head.turnId);
-  const admittedLinkRefs = exactInput.linkRefs
-    ? prepareAdmittedLinkRefPayload({
-        ds,
-        payload: exactInput,
-        turnId: head.turnId,
-        dispatchAttempt: head.dispatchAttempt,
-        frozenMode: exactInput.linkRefs.mode,
-      })
-    : { payload: exactInput, mode: 'disabled' as const };
+  let admittedLinkRefs: ReturnType<typeof prepareAdmittedLinkRefPayload>;
+  try {
+    admittedLinkRefs = exactInput.linkRefs
+      ? prepareAdmittedLinkRefPayload({
+          ds,
+          payload: exactInput,
+          turnId: head.turnId,
+          dispatchAttempt: head.dispatchAttempt,
+          frozenMode: exactInput.linkRefs.mode,
+        })
+      : { payload: exactInput, mode: 'disabled' as const };
+  } catch (err) {
+    // Legacy source-bearing entries may still need live bot/global LinkRef
+    // configuration here. This is before journal mutation and worker IPC, so the
+    // established false-result retry can safely re-run the exact promotion.
+    logger.warn(
+      `[${tag(ds)}] Failed to prepare activation tail LinkRefs; `
+      + `retrying without resending: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return false;
+  }
   exactInput = freezeAdmittedPayloadInPlace(exactInput, admittedLinkRefs.payload);
   codexAppInput = cloneFrozenCodexAppInput(exactInput.codexAppInput, head.turnId);
 
@@ -30133,10 +30146,11 @@ export function handleQueuedActivationLocalRejection(deps: {
     return false;
   }
   const previous = ds.session.queuedActivationLocalRejection;
-  if (previous) {
+  if (previous?.activationToken === msg.activationToken) {
     return previous.command === msg.command && previous.rejectionKey === msg.rejectionKey;
   }
   ds.session.queuedActivationLocalRejection = {
+    activationToken: msg.activationToken,
     command: msg.command,
     rejectionKey: msg.rejectionKey,
   };
@@ -30360,6 +30374,7 @@ export function settleOfflineReconciledQueuedActivation(
     const contract = readPersistedExecutionContract(ds, effective.turnId, effective.dispatchAttempt);
     const decision = classifyOfflineColdRestoreSettlement({
       queuedActivationPending: ds.session.queuedActivationPending === true,
+      queuedActivationToken: ds.session.queuedActivationToken,
       isCodexApp: opts.isCodexApp,
       isRemoteBackend: opts.isRemoteBackend,
       isDurableArgvCli: opts.isDurableArgvCli,
@@ -30371,6 +30386,7 @@ export function settleOfflineReconciledQueuedActivation(
       turnId: effective.turnId,
       contractPhase: contract.phase,
       hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (decision !== 'settle_offline') {
       return settledAny ? 'promoted_replay' : 'not_applicable';
@@ -33183,6 +33199,7 @@ function forkWorkerPrepared(
       hasContract: activationContract.hasContract,
       contractPhase: activationContract.phase,
       hasLocalRejectionProof: ds.session.queuedActivationLocalRejection !== undefined,
+      localRejectionActivationToken: ds.session.queuedActivationLocalRejection?.activationToken,
     });
     if (activationPlan.action === 'reconcile_already_submitted' || activationPlan.action === 'probe_submission') {
       const submittedText = effectiveActivation.isRawInput
