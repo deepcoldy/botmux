@@ -1066,7 +1066,11 @@ export class SuperAgentStore {
           workingDir: input.workingDir,
           originChatId: input.originChatId,
           originMessageId: input.originMessageId,
-          originRootMessageId: input.originRootMessageId ?? null,
+          originRootMessageId: input.originRootMessageId !== undefined
+            ? input.originRootMessageId
+            : (existing.originChatId === input.originChatId
+              ? existing.originRootMessageId
+              : null),
           lastRoutedAt: now,
           now,
         })!;

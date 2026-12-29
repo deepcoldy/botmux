@@ -566,4 +566,119 @@ describe('SuperAgentStore (SQLite 持久层)', () => {
     }, 5000);
     expect(store.getRouterState('cli_r')?.lastOriginRootMessageId).toBeUndefined();
   });
+
+  it('v12 升级到 v13 时为已有工单和 Router 状态补充话题根列并保留旧数据', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-sa-store-v12-'));
+    tempDirs.push(dir);
+    const dbPath = superAgentDbPath(dir);
+    const legacy = openDatabaseSyncOrThrow(dbPath);
+    try {
+      legacy.exec(`
+        PRAGMA user_version = 12;
+        CREATE TABLE sa_tickets (
+          router_app_id TEXT NOT NULL,
+          ticket_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL,
+          origin_chat_id TEXT NOT NULL,
+          origin_message_id TEXT,
+          owner_open_id TEXT,
+          worker_app_id TEXT,
+          worker_chat_id TEXT,
+          worker_thread_root TEXT,
+          worker_thread_id TEXT,
+          worker_session_id TEXT,
+          working_dir TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          last_routed_at INTEGER NOT NULL,
+          handback_count INTEGER NOT NULL DEFAULT 0,
+          active_worker_generation INTEGER NOT NULL DEFAULT 0,
+          active_worker_turn_id TEXT,
+          completed_worker_generation INTEGER,
+          PRIMARY KEY (router_app_id, ticket_id)
+        );
+        CREATE TABLE sa_router_state (
+          router_app_id TEXT PRIMARY KEY,
+          home_chat_id TEXT,
+          last_origin_chat_id TEXT,
+          last_origin_message_id TEXT,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO sa_tickets (
+          router_app_id, ticket_id, seq, title, status, origin_chat_id, origin_message_id,
+          created_at, updated_at, last_routed_at
+        ) VALUES ('cli_r', 'T-1', 1, '旧工单', 'running', 'oc_topic_hub', 'om_old_msg', 1, 1, 1);
+        INSERT INTO sa_router_state (
+          router_app_id, home_chat_id, last_origin_chat_id, last_origin_message_id, updated_at
+        ) VALUES ('cli_r', 'oc_dm_home', 'oc_topic_hub', 'om_old_msg', 1);
+      `);
+    } finally {
+      legacy.close();
+    }
+
+    const store = new SuperAgentStore(dbPath);
+    try {
+      expect(store.getTicket('cli_r', 'T-1')).toMatchObject({
+        originChatId: 'oc_topic_hub',
+        originMessageId: 'om_old_msg',
+      });
+      expect(store.getTicket('cli_r', 'T-1')?.originRootMessageId).toBeUndefined();
+      expect(store.getRouterState('cli_r')).toMatchObject({
+        lastOriginChatId: 'oc_topic_hub',
+        lastOriginMessageId: 'om_old_msg',
+      });
+      expect(store.getRouterState('cli_r')?.lastOriginRootMessageId).toBeUndefined();
+
+      store.upsertRouterState('cli_r', { lastOriginRootMessageId: 'om_topic_root' }, 2);
+      expect(store.getRouterState('cli_r')?.lastOriginRootMessageId).toBe('om_topic_root');
+    } finally {
+      store.close();
+    }
+
+    const verify = openDatabaseSyncOrThrow(dbPath);
+    try {
+      expect((verify.prepare('PRAGMA user_version').get() as { user_version: number }).user_version).toBe(13);
+      const ticketCols = verify.prepare('PRAGMA table_info(sa_tickets)').all() as Array<{ name: string }>;
+      expect(ticketCols.some(col => col.name === 'origin_root_message_id')).toBe(true);
+      const stateCols = verify.prepare('PRAGMA table_info(sa_router_state)').all() as Array<{ name: string }>;
+      expect(stateCols.some(col => col.name === 'last_origin_root_message_id')).toBe(true);
+    } finally {
+      verify.close();
+    }
+  });
+
+  it('adoptWorkerBinding 复用同工单且未提供新锚点时保留 originRootMessageId', () => {
+    const { store } = createTempStore();
+    const input = {
+      routerAppId: 'cli_r',
+      title: '话题工单',
+      originChatId: 'oc_topic_hub',
+      originRootMessageId: 'om_topic_root',
+      workerAppId: 'cli_worker',
+      workerChatId: 'oc_worker_pool',
+      workerThreadRoot: 'om_worker_root',
+      workerSessionId: 'sess_worker',
+      now: 1000,
+    };
+
+    const first = store.adoptWorkerBinding(input);
+    expect(first.ok).toBe(true);
+
+    const second = store.adoptWorkerBinding({ ...input, originRootMessageId: undefined, now: 2000 });
+    expect(second.ok).toBe(true);
+    expect(second.ticket.originRootMessageId).toBe('om_topic_root');
+
+    const switched = store.adoptWorkerBinding({
+      ...input,
+      originChatId: 'oc_regular_group',
+      originRootMessageId: undefined,
+      now: 3000,
+    });
+    expect(switched.ok).toBe(true);
+    expect(switched.ticket.originChatId).toBe('oc_regular_group');
+    expect(switched.ticket.originRootMessageId).toBeUndefined();
+  });
 });
