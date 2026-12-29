@@ -2123,6 +2123,9 @@ export const messages: Record<string, string> = {
   'ai.cursor.background_task_note': 'Cursor 会把超过等待时限仍未结束的 shell 命令转成后台任务，任务完成后会自动注入一条形如「Briefly inform the user about the task result and perform any follow-up actions」的合成提示再开一轮——它不是飞书用户的新消息。收到它时：若任务结果已在之前的回复里覆盖、或对用户没有新信息，不要再 botmux send，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才发一条 progress。能等完的命令请同步等完（适当加大等待时限），别让它落到后台。',
   'ai.cursor.background_task_note_transcript': 'Cursor 会把超过等待时限仍未结束的 shell 命令转成后台任务，任务完成后会自动注入一条形如「Briefly inform the user about the task result and perform any follow-up actions」的合成提示再开一轮——它不是飞书用户的新消息。收到它时：若任务结果已在之前的回复里覆盖、或对用户没有新信息，让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才简短作答。能等完的命令请同步等完（适当加大等待时限），别让它落到后台。',
   'ai.claude.background_task_note_transcript': '后台任务（`run_in_background` 的命令、后台 Agent、Monitor）结束或产生事件时，Claude Code 会注入一条后台任务通知再开一轮——它不是飞书用户的新消息，但这一轮的最终 assistant message 会照常转发到飞书。例行事件（仍在运行、监视器重启、无新结论的中间状态）让最终 assistant message 只输出 `BOTMUX_NOTHING_TO_SEND`；只有结果有实质新信息（如构建/测试的最终结论）才简短作答。若必须等用户输入、授权或拍板才能继续，优先用原生 AskUserQuestion；不用提问工具时，在写清卡点和所需操作的最终回复末尾另起一行输出 `BOTMUX_NEEDS_INPUT`，该回复会作为普通消息送达且标记不会显示。不要把该标记用于例行等待；已经用 `--attention` 发出求助时不要再用它，按既有静默规则避免重复。',
+  // silentTurnRecheck：真人直接发来的一轮被判静默后，再问一次；{name} {turnId} 必填
+  'ai.silent_recheck': '[BOTMUX_SILENT_RECHECK] 你刚才以 BOTMUX_NOTHING_TO_SEND 结束了一轮，对方什么都没收到。那条消息（{turnId}）是 {name} 直接发给你的，不是旁听到的。请再看一遍它：要回，就现在用 botmux send --response-kind final --mention-back 回；确认真的不用回，最终回复只输出 BOTMUX_NOTHING_TO_SEND，不会再问。已经做完的操作不要重做，也不要向对方提起这次提醒。',
+  'ai.silent_recheck_transcript': '[BOTMUX_SILENT_RECHECK] 你刚才以 BOTMUX_NOTHING_TO_SEND 结束了一轮，对方什么都没收到。那条消息（{turnId}）是 {name} 直接发给你的，不是旁听到的。请再看一遍它：要回，就现在把答复写在最终回复里；确认真的不用回，最终回复只输出 BOTMUX_NOTHING_TO_SEND，不会再问。已经做完的操作不要重做，也不要向对方提起这次提醒。',
   'ai.bridge.attachments_label': '[附件]',
   'ai.bridge.mentions_label': '[@提及]',
 

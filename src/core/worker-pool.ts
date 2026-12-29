@@ -321,6 +321,7 @@ import { nativeP2pAdmissionWrite } from './personal-substitute-native-p2p-admiss
 import { isPersonalSubstituteChatPaused } from '../services/personal-substitute-state-store.js';
 import { updateMessage, deleteMessage, listChatMessages, listThreadMessages, pinMessage, unpinMessage, listChatPins, sendEphemeralCard, sendUserMessage, addReaction, removeReaction, getMessageChatId, resolveCurrentChatBotOpenIdsByLarkAppIds, MessageWithdrawnError, MessageUpdateExpiredError, type LarkPinRecord } from '../im/lark/client.js';
 import { logTurnReactionAddFailure } from './turn-reaction-receipt.js';
+import { recheckSilentTurn, silentRecheckTurnId } from './silent-turn-recheck.js';
 import {
   externalAuthorizationTerminalReceiptKindFor,
   notifyExternalAuthorizationWaitCard,
@@ -4688,6 +4689,10 @@ function trimOldest(set: Set<string>, max: number): void {
  *  unconsumed) but now covers 64 genuinely-pending @'d turns. */
 export function recordTurnExplicitMention(ds: DaemonSession, turnId: string, explicitMention: boolean): void {
   if (!turnId) return;
+  ds.directlyAddressedTurns?.delete(turnId);
+  if (explicitMention || ds.chatType === 'p2p') {
+    trimOldest((ds.directlyAddressedTurns ??= new Set()).add(turnId), TURN_EXPLICIT_MENTION_MAX);
+  }
   if (!explicitMention) {
     // Re-dispatch of the same turn without an @ must not inherit a stale yes.
     ds.turnExplicitMentions?.delete(turnId);
@@ -23982,6 +23987,8 @@ export function sendWorkerSessionInput(
     // A stopped turn must not be re-sent by a waiting quota-chain retry.
     if (ds.quotaFallbackChainRetries?.timer) clearTimeout(ds.quotaFallbackChainRetries.timer);
     ds.quotaFallbackChainRetries = undefined;
+    // Nor may the stopped turn come back as a silent-turn recheck.
+    ds.directlyAddressedTurns = undefined;
     const stopCliId = sessionCliId(ds, getBot(ds.larkAppId).config);
     ds.preparingInteractiveTurn = undefined;
     if (codexCapacityRecoveryCli(stopCliId)) {
@@ -24159,6 +24166,7 @@ export function interruptCodexAppTurn(
   ds: DaemonSession,
   target = ds.codexAppInterruptTarget,
 ): Promise<CodexAppInterruptStatus> {
+  ds.directlyAddressedTurns = undefined; // a stopped turn gets no silent-turn recheck
   return requestCodexTurnControl(ds, target);
 }
 
@@ -25555,6 +25563,7 @@ export function stopActiveWorkerTurn(
 ): Promise<ActiveTurnStopResult> {
   const worker = ds.worker;
   if (!worker || worker.killed) return Promise.resolve({ outcome: 'no_active_turn' });
+  ds.directlyAddressedTurns = undefined; // a stopped turn gets no silent-turn recheck
   const requestId = randomUUID();
   const deadline = Date.now() + Math.max(1_000, budgetMs - STOP_TERMINAL_RESERVE_MS);
   return new Promise(resolve => {
@@ -46546,6 +46555,16 @@ function setupWorkerHandlers(
         // footerless by design (and no claim is left behind).
         const awaitInterimFinalCarrier = !requiresReply && interimCarrierOnly
           && terminalReceiptRouteEligible && !msg.backgroundTasks;
+        // silentTurnRecheck (opt-in): a person addressed this turn to the bot
+        // and it ended silent without any send, so the model looks once more.
+        // The 「no reply needed」 surfaces below wait for that turn to start; its
+        // own terminal then settles them, or they post as usual if it did not.
+        const silentRecheck = !requiresReply && msg.status === 'completed'
+          && msg.outputDisposition === 'nothing_to_send'
+          && !visibleCarrier && !msg.backgroundTasks && !absorbedHost && !recoveryHandled
+          && !managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)
+          && !ownFinalAlreadyDelivered()
+          ? recheckSilentTurn(ds, msg.turnId) : undefined;
         // Deliberate-silence closure (positive evidence only — the same
         // 'nothing_to_send' contract as the async settle above):
         //   ① mark the session so every idle-card rebuild renders
@@ -46670,16 +46689,24 @@ function setupWorkerHandlers(
           // would advertise 「已处理 · 判定无需回复」 over a turn that is still
           // working — and beginNewTurn has already passed, so nothing clears it.
           // Unknown lineage (HTTP/async-only sessions) stays trusted.
-          if (!ownFinalAlreadyDelivered()
-            && !silentTurnAlreadyAnswered
-            && (!ds.currentTurnId || sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId))) {
-            ds.silentIdleTurnId = msg.turnId;
-            if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
-          }
-          // A dispatched task's silence is reported only when no final already
-          // answered this position and this is not an internal cross-chat peer
-          // update (which must stay silent).
-          if (explicitMention && !shouldPostTerminalReceipt && !silentTurnAlreadyAnswered) postSilentTextReceipt();
+          const settleSilence = (): void => {
+            if (!ownFinalAlreadyDelivered()
+              && !silentTurnAlreadyAnswered
+              && (!ds.currentTurnId || sameMergedTurnGroup(ds, ds.currentTurnId, msg.turnId))) {
+              ds.silentIdleTurnId = msg.turnId;
+              if (ds.lastScreenStatus === 'idle') scheduleActiveRuntimePatch(ds);
+            }
+            // A dispatched task's silence is reported only when no final already
+            // answered this position and this is not an internal cross-chat peer
+            // update (which must stay silent).
+            if (explicitMention && !shouldPostTerminalReceipt && !silentTurnAlreadyAnswered) postSilentTextReceipt();
+          };
+          if (!silentRecheck) settleSilence();
+          else void silentRecheck.then(taken => {
+            // The recheck turn answers for the @ from here on.
+            if (taken) { if (explicitMention) recordTurnExplicitMention(ds, silentRecheckTurnId(msg.turnId), true); }
+            else if (ownsTerminalLifecycle()) settleSilence();
+          });
         }
         // Daemon-owned auto terminal state for ordinary Lark turns in the
         // legacy/send UI. The presentation follows the last visible carrier:
@@ -46919,6 +46946,7 @@ function setupWorkerHandlers(
                   // ordered terminal IPC arrives. Never settle the UI before its
                   // delivery has either succeeded or exhausted retries.
                   await waitForTurnFinalOutputDeliveryDrain(ds, msg.turnId);
+                  if (silentRecheck && await silentRecheck) return;
                   if (!ownsTerminalLifecycle()) return;
                   const outcome = await routeAfterDrain(terminalReceiptKind);
                   // Human and unknown requesters still get the explicit-@

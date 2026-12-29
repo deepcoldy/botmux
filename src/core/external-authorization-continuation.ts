@@ -59,6 +59,9 @@ export interface ExternalAuthorizationContinuationDeps {
   validateInternalCaller?(ds: DaemonSession, caller: TrustedCaller, turnId: string): boolean;
   continuationTurnId?(admittedTurnId: string): string;
   prepareIdentity?(ds: DaemonSession, turnId: string): Promise<void>;
+  /** In a chat-scope session, a source turn without a topic root keeps none, so
+   * the answer goes to that message instead of the session's first one. */
+  keepRootlessChatTurn?: boolean;
 }
 
 function defaultExternalAuthorizationCaller(ds: DaemonSession, turnId: string): TrustedCaller | undefined {
@@ -243,12 +246,13 @@ export async function continueAfterExternalAuthorization(
 
     const priorReply = pickTurnReplyTarget(ds.session, completion.turnId)
       ?? pickTurnReplyTarget(ds.session, admittedTurnId);
-    const rootMessageId = priorReply?.rootMessageId ?? ds.session.rootMessageId;
+    const rootMessageId = priorReply?.rootMessageId
+      ?? (deps.keepRootlessChatTurn && ds.scope === 'chat' ? undefined : ds.session.rootMessageId);
     ds.session.replyTargets = {
       ...ds.session.replyTargets,
       [turnId]: {
         ...priorReply,
-        rootMessageId,
+        ...(rootMessageId ? { rootMessageId } : {}),
         senderOpenId: caller!.requestUserOpenId,
         participants: priorReply?.participants ?? (caller!.requestUserOpenId ? [{ openId: caller!.requestUserOpenId, isBot: caller!.senderType !== 'user' }] : []),
         updatedAt: now,
@@ -258,7 +262,7 @@ export async function continueAfterExternalAuthorization(
       inheritExternalAuthorizationReplyContext(ds.session, admittedTurnId, turnId);
     }
     ds.activeInteractiveTurn = { turnId, caller: { ...caller! }, userPrompt: prompt! };
-    ds.currentReplyTarget = ds.scope === 'chat' ? { rootMessageId, turnId, updatedAt: now } : undefined;
+    ds.currentReplyTarget = ds.scope === 'chat' && rootMessageId ? { rootMessageId, turnId, updatedAt: now } : undefined;
     ds.session.currentReplyTarget = ds.currentReplyTarget ? { ...ds.currentReplyTarget } : undefined;
     const preparedWorker = ds.worker;
     const checkBeforeSend = (): ExternalAuthorizationContinuationOutcome | undefined => {

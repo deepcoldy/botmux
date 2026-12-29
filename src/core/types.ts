@@ -1054,6 +1054,12 @@ export interface DaemonSession {
    *  Read at turn_terminal to decide whether a deliberately-silent turn owes an
    *  auto receipt. In-memory only: a daemon restart mid-turn skips the receipt. */
   turnExplicitMentions?: Set<string>;
+  /** Turns a person addressed to this bot directly: an @, or a DM with it.
+   *  An un-@'d topic message does not count: several bots in that topic may
+   *  all receive it. Written next to turnExplicitMentions, so
+   *  only model turns of inbound IM messages are in it; a stop drops it. Read
+   *  by silentTurnRecheck (core/silent-turn-recheck.ts). In-memory only. */
+  directlyAddressedTurns?: Set<string>;
   /** Set when the LAST completed turn ended as deliberate silence (worker
    *  terminal outputDisposition 'nothing_to_send'). Drives the idle-card label
    *  「已处理 · 判定无需回复」 instead of 「等待输入」 so users can tell "chose
