@@ -1583,11 +1583,10 @@ function dedentMarkdownFragment(text: string): string {
     .join('\n');
 }
 
-const LIST_MARKER_PREFIX = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/;
+const LIST_MARKER_PREFIX = /^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)+/;
 
-/** Return a list marker that shares a line with a block (for example a table).
- *  The block token map only covers its own lines, so the marker must be
- *  emitted separately to keep ordered-list numbering in the card. */
+/** A lifted block can share its line with several nested markers (e.g.
+ *  `1. 2. > quote`). Emit the full prefix separately to preserve numbering. */
 function leadingListMarker(line: string): string | null {
   const match = LIST_MARKER_PREFIX.exec(line);
   if (!match) return null;

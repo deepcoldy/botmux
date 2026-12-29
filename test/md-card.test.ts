@@ -564,6 +564,29 @@ describe('buildCardBodyElements', () => {
       expect(indentedCodeBlocks(out)).toHaveLength(0);
     });
 
+    it.each([
+      ['1. 2.', '2. next'],
+      ['1) 3. +', '2) next'],
+      ['1.\t2.', '2. next'],
+    ])('preserves compact nested list markers before a lifted quote (%s)', (markers, next) => {
+      const out = buildCardBodyElements(`${markers} > quote\n\n${next}`);
+      expect(markdownContents(out)).toEqual([markers, '> quote', next]);
+    });
+
+    it('preserves compact nested list markers before a lifted table', () => {
+      const out = buildCardBodyElements([
+        '1. 2. | A |',
+        '      | - |',
+        '      | x |',
+        '2. next',
+      ].join('\n'));
+      expect(out).toMatchObject([
+        { tag: 'markdown', content: '1. 2.' },
+        { tag: 'table', rows: [{ c0: 'x' }] },
+        { tag: 'markdown', content: '2. next' },
+      ]);
+    });
+
     it('keeps a nested list when a tab crosses the dedent boundary', () => {
       const input = '- Outer\n  > Quote\n  - B\n\t  - C';
       const out = buildCardBodyElements(input);
