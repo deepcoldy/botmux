@@ -485,6 +485,7 @@ import { setUsageLedgerPricingResolver, setUsageLedgerProviderResolver, setUsage
 import { trackBudgetSpend, formatBudgetAlert } from './services/budget-tracker.js';
 import { resolvePricingConfig } from './services/model-pricing.js';
 import { createImgNumberer, extractPostAtParticipants, isPlaceholderOnlyText, messageMentionsBot, parseApiMessage, parseEventMessage, resolveNonsupportMessage, resolveMentions, steerDirectiveMentionNames, stripBotMentions, stripCommandLaneMentions, stripLeadingMentions, type ImgNumberer, type MessageResource } from './im/lark/message-parser.js';
+import { buildHistoryMentionNames } from './im/lark/history-mention-names.js';
 import { getGroupContextSettings, groupContextReadPolicy, listEnabledGroupContextChatIds } from './services/group-context-settings-store.js';
 import { setGroupContextSettingsResolver } from './services/group-context-ingest.js';
 import { prepareGroupContextForTurn } from './services/group-context-runtime.js';
@@ -30535,8 +30536,13 @@ async function buildIndependentPublicContext(ds: DaemonSession): Promise<string>
     const raw = ds.scope === 'thread'
       ? await listThreadMessages(ds.larkAppId, ds.chatId, ds.session.rootMessageId, CROSS_PRINCIPAL_PUBLIC_CONTEXT_LIMIT)
       : await listChatMessages(ds.larkAppId, ds.chatId, CROSS_PRINCIPAL_PUBLIC_CONTEXT_LIMIT);
+    const mentionNames = buildHistoryMentionNames(ds.larkAppId, raw);
     const rows = raw
-      .map(item => parseApiMessage(item))
+      .map(item => parseApiMessage(item, undefined, {
+        resolveMentions: true,
+        larkAppId: ds.larkAppId,
+        mentionNames,
+      }))
       // Only human-authored, publicly visible text is copied. Bot/card output
       // can contain CLI/tool results and is deliberately excluded even though
       // it is visible in Lark.

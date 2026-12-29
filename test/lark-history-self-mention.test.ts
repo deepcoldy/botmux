@@ -1,0 +1,456 @@
+/**
+ * Regression suite: preserve mentions of the reading bot (and other participants)
+ * across Feishu read-only history / quoted / topic / dashboard paths, including
+ * inline mentions, standalone mentions, missing display names filled from local
+ * app-scoped bot metadata, interactive cards, rich posts, link/code protection,
+ * privacy boundaries, and live-waking negative controls.
+ */
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
+import { config } from '../src/config.js';
+import { parseHistoryReadOptions, readHistoryMessages } from '../src/cli/history-read.js';
+import { renderQuotedMessage, type ExpandMergeForwardFn } from '../src/cli/quoted-render.js';
+import {
+  extractPostAtParticipants,
+  messageMentionsBot,
+  parseApiMessage,
+  parseEventMessage,
+  resolveMergedCardContent,
+  stripBotMentions,
+  stripCommandLaneMentions,
+  stripLeadingMentions,
+} from '../src/im/lark/message-parser.js';
+import { renderQuoteTranscript } from '../src/services/quote-transcript.js';
+import { groupChatMessagesIntoTopics } from '../src/services/quote-topic-picker.js';
+import {
+  handleSessionHistoryGet,
+  type SessionHistoryRouteDeps,
+  type SessionHistorySessionRecord,
+} from '../src/dashboard/session-history-structured.js';
+
+const APP_ID = 'cli_scout_app';
+const BOT_OPEN_ID = 'ou_scout_self';
+const OTHER_APP_ID = 'cli_other_app';
+const OTHER_BOT_OPEN_ID = 'ou_other_bot_scope';
+const CHAT_ID = 'oc_release_room';
+
+const originalDataDir = config.session.dataDir;
+const tempDirs: string[] = [];
+
+function useTempDataDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'botmux-history-mention-'));
+  tempDirs.push(dir);
+  config.session.dataDir = dir;
+  return dir;
+}
+
+function registerLocalBot(opts: {
+  appId: string;
+  openId?: string;
+  botName?: string;
+  displayName?: string;
+}) {
+  const state = registerBot({
+    larkAppId: opts.appId,
+    larkAppSecret: 'test-secret',
+    cliId: 'claude-code',
+    ...(opts.displayName ? { displayName: opts.displayName } : {}),
+  });
+  if (opts.openId) state.botOpenId = opts.openId;
+  if (opts.botName) state.botName = opts.botName;
+  return state;
+}
+
+function restMessage(
+  id: string,
+  msgType: string,
+  content: unknown,
+  extra: Record<string, unknown> = {},
+) {
+  return {
+    message_id: id,
+    msg_type: msgType,
+    create_time: '1700000000000',
+    root_id: 'om_root',
+    sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+    body: { content: typeof content === 'string' ? content : JSON.stringify(content) },
+    ...extra,
+  };
+}
+
+function makeMockRes() {
+  let statusCode = 0;
+  let body = Buffer.alloc(0);
+  const res = {
+    writeHead(status: number) {
+      statusCode = status;
+      return res;
+    },
+    end(chunk?: string | Buffer) {
+      if (chunk !== undefined) {
+        body = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+      }
+      return res;
+    },
+  } as unknown as ServerResponse;
+  return {
+    res,
+    get status() { return statusCode; },
+    json() { return JSON.parse(body.toString('utf8')); },
+  };
+}
+
+afterEach(() => {
+  __testOnly_resetBotRegistry();
+  config.session.dataDir = originalDataDir;
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('Feishu history read-back preserves mentions of the reading bot', () => {
+  it('keeps inline and standalone self-mentions in botmux history (full, index, and query), filling missing names from local bot identity', async () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    const raw = [
+      restMessage('om_ask', 'text', { text: '发布前请先问 @_user_1 确认一下' }, {
+        create_time: '1700000001000',
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id', name: 'Release Scout' }],
+      }),
+      restMessage('om_ping_nameless', 'text', { text: '@_user_1' }, {
+        create_time: '1700000002000',
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+      restMessage('om_inline_nameless', 'text', { text: '让 @_user_1 和 @_user_2 一起核对' }, {
+        create_time: '1700000003000',
+        mentions: [
+          { key: '@_user_1', id: APP_ID, id_type: 'app_id', name: '' },
+          { key: '@_user_2', id: 'ou_bob', id_type: 'open_id', name: 'Bob' },
+        ],
+      }),
+    ];
+    const deps = {
+      expandMergeForward: vi.fn<ExpandMergeForwardFn>(async () => ({ extraResources: [] })),
+      resolveMergedCard: vi.fn(async () => null),
+    };
+
+    const full = await readHistoryMessages(APP_ID, raw, parseHistoryReadOptions([]), false, deps);
+    expect(full.messages.map(m => m.content)).toEqual([
+      '发布前请先问 @Release Scout 确认一下',
+      '@Scout',
+      '让 @Scout 和 @Bob 一起核对',
+    ]);
+
+    const indexed = await readHistoryMessages(APP_ID, raw, parseHistoryReadOptions(['--view', 'index']), false, deps);
+    expect(indexed.messages.map(m => (m as any).preview)).toEqual([
+      '发布前请先问 @Release Scout 确认一下',
+      '@Scout',
+      '让 @Scout 和 @Bob 一起核对',
+    ]);
+
+    const queried = await readHistoryMessages(APP_ID, raw, parseHistoryReadOptions(['--query', 'Release Scout']), false, deps);
+    expect(queried.messages.map(m => m.messageId)).toEqual(['om_ask']);
+  });
+
+  it('fills missing self-mention display names from local bots-info.json when in-memory bot registry has no botName (CLI subprocess path)', async () => {
+    const dir = useTempDataDir();
+    writeFileSync(join(dir, 'bots-info.json'), JSON.stringify([
+      { larkAppId: APP_ID, botOpenId: BOT_OPEN_ID, botName: 'Release Helper', cliId: 'claude-code' },
+    ]));
+    const raw = [
+      restMessage('om_cli_ping', 'text', { text: '@_user_1' }, {
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+    ];
+    const deps = {
+      expandMergeForward: vi.fn<ExpandMergeForwardFn>(async () => ({ extraResources: [] })),
+      resolveMergedCard: vi.fn(async () => null),
+    };
+
+    const result = await readHistoryMessages(APP_ID, raw, parseHistoryReadOptions([]), false, deps);
+    expect(result.messages[0]?.content).toBe('@Release Helper');
+  });
+
+  it('preserves mentions in botmux quoted for text, post, and merged interactive cards without leaking raw IDs or <at> tags', async () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    const noExpand = vi.fn<ExpandMergeForwardFn>(async () => ({ extraResources: [] }));
+
+    const textOut = await renderQuotedMessage(
+      APP_ID,
+      restMessage('om_q_text', 'text', { text: '请先找 @_user_1 复核' }, {
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+      noExpand,
+    );
+    expect(textOut.content).toBe('请先找 @Scout 复核');
+
+    const postOut = await renderQuotedMessage(
+      APP_ID,
+      restMessage('om_q_post', 'post', {
+        zh_cn: {
+          title: '发布检查',
+          content: [[
+            { tag: 'text', text: '请 ' },
+            { tag: 'at', user_id: '@_user_1', user_name: '' },
+            { tag: 'text', text: ' 确认' },
+          ]],
+        },
+      }, {
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+      noExpand,
+    );
+    expect(postOut.content).toBe('发布检查\n请 @Scout 确认');
+
+    const formatA = {
+      title: '发布卡',
+      elements: [[{ tag: 'text', text: '请 @_user_1 确认发布' }]],
+    };
+    const formatB = {
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '发布卡' } },
+      body: {
+        elements: [{ tag: 'markdown', content: '请 <at id=ou_sender_scoped_scout></at> 确认发布' }],
+      },
+    };
+    const readDetail = vi.fn(async (_appId: string, _mid: string, opts?: { userCardContent?: boolean }) => ({
+      items: [{
+        message_id: 'om_q_card',
+        msg_type: 'interactive',
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+        body: { content: JSON.stringify(opts?.userCardContent === false ? formatA : formatB) },
+      }],
+    }));
+    const cardOut = await renderQuotedMessage(
+      APP_ID,
+      restMessage('om_q_card', 'interactive', formatA, {
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+      noExpand,
+      (appId, messageId, numberer) =>
+        resolveMergedCardContent(appId, messageId, numberer, undefined, readDetail as any),
+    );
+    expect(cardOut.content).toBe('[卡片: 发布卡]\n请 @Scout 确认发布');
+    expect(cardOut.content).not.toContain('<at');
+    expect(cardOut.content).not.toContain('ou_sender_scoped_scout');
+  });
+
+  it('preserves inline and standalone self-mentions in /quote topic picker titles and transcripts', () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    const raw = [
+      restMessage('om_topic_root', 'text', { text: '@_user_1 发布前检查清单' }, {
+        thread_id: 'omt_release',
+        root_id: undefined,
+        create_time: '1700000001000',
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id', name: 'Release Scout' }],
+      }),
+      restMessage('om_topic_ping', 'text', { text: '@_user_1' }, {
+        thread_id: 'omt_release',
+        root_id: 'om_topic_root',
+        create_time: '1700000002000',
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+      restMessage('om_topic_inline', 'text', { text: '已经交给 @_user_1 跟进' }, {
+        thread_id: 'omt_release',
+        root_id: 'om_topic_root',
+        create_time: '1700000003000',
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+    ];
+
+    const topics = groupChatMessagesIntoTopics(raw, [], APP_ID);
+    expect(topics[0]?.title).toBe('@Release Scout 发布前检查清单');
+
+    const transcript = renderQuoteTranscript(raw, topics[0]!.title, undefined, false, APP_ID);
+    expect(transcript.rendered).toBe(3);
+    expect(transcript.text).toContain('Alice: @Release Scout 发布前检查清单');
+    expect(transcript.text).toContain('Alice: @Scout');
+    expect(transcript.text).toContain('Alice: 已经交给 @Scout 跟进');
+  });
+
+  it('fills nameless self-mention in Dashboard structured history content, parts, and mentions without extra API calls', async () => {
+    const session: SessionHistorySessionRecord = {
+      sessionId: 'sess_1',
+      chatId: CHAT_ID,
+      rootMessageId: 'om_root',
+      scope: 'thread',
+      larkAppId: APP_ID,
+    };
+    const getUserProfile = vi.fn(async () => null);
+    const listChatBotMembers = vi.fn(async () => []);
+    const deps: SessionHistoryRouteDeps = {
+      findSessionRecord: () => session,
+      resolveAppId: () => APP_ID,
+      isTransportEnabled: () => true,
+      readBotInfosRaw: () => [],
+      getSelfIdentity: () => ({ botOpenId: BOT_OPEN_ID, botName: 'Scout' }),
+      errorText: err => String(err),
+      listSessionMessagesPage: vi.fn(async () => ({
+        messages: [
+          restMessage('om_dash_ping', 'text', { text: '@_user_1' }, {
+            mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+          }),
+          restMessage('om_dash_ask', 'text', { text: '请 @_user_1 先看下变更' }, {
+            mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+          }),
+        ],
+        hasMore: false,
+      })) as any,
+      getUserProfile: getUserProfile as any,
+      listChatBotMembers: listChatBotMembers as any,
+      redactMessage: raw => raw,
+    };
+
+    const res = makeMockRes();
+    await handleSessionHistoryGet(
+      { url: '/api/sessions/sess_1/history', method: 'GET', headers: {} } as IncomingMessage,
+      res.res,
+      'sess_1',
+      deps,
+    );
+
+    expect(res.status).toBe(200);
+    const body = res.json();
+    expect(body.messages[0]).toMatchObject({
+      content: '@Scout',
+      parts: [{ type: 'mention', key: '@_user_1', name: 'Scout', id: BOT_OPEN_ID }],
+      mentions: [expect.objectContaining({ key: '@_user_1', name: 'Scout', openId: BOT_OPEN_ID })],
+    });
+    expect(body.messages[1].content).toBe('请 @Scout 先看下变更');
+    expect(body.messages[1].parts).toEqual([
+      { type: 'text', text: '请 ' },
+      { type: 'mention', key: '@_user_1', name: 'Scout', id: BOT_OPEN_ID },
+      { type: 'text', text: ' 先看下变更' },
+    ]);
+    // Must not issue a user profile lookup for the bot mention target.
+    expect(getUserProfile).not.toHaveBeenCalledWith(APP_ID, BOT_OPEN_ID);
+  });
+
+  it('protects HTTP(S) URLs, inline code spans, and fenced code blocks while resolving visible mentions', () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    const rawText = [
+      '```json',
+      '{"text": "@_user_1", "tag": "<at id=ou_scout_self></at>"}',
+      '```',
+      '示例 `@_user_1` 和 `<at id=ou_scout_self></at>` 不要改，文档见 https://example.com/docs/@_user_1?ref=1 ，请 @_user_1 确认。',
+    ].join('\n');
+
+    const parsed = parseApiMessage(
+      restMessage('om_code_url', 'text', { text: rawText }, {
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+      undefined,
+      { resolveMentions: true, larkAppId: APP_ID },
+    );
+
+    expect(parsed.content).toBe([
+      '```json',
+      '{"text": "@_user_1", "tag": "<at id=ou_scout_self></at>"}',
+      '```',
+      '示例 `@_user_1` 和 `<at id=ou_scout_self></at>` 不要改，文档见 https://example.com/docs/@_user_1?ref=1 ，请 @Scout 确认。',
+    ].join('\n'));
+
+    // Rich post: flattened @_user_1 in normal text resolves while style:['code'] stays literal.
+    const postParsed = parseApiMessage(
+      restMessage('om_post_code_style', 'post', {
+        zh_cn: {
+          title: '',
+          content: [[
+            { tag: 'text', text: '占位符 ' },
+            { tag: 'text', text: '@_user_1', style: ['code'] },
+            { tag: 'text', text: ' 保持原样，请 @_user_1 查看 https://example.com/@_user_1' },
+          ]],
+        },
+      }, {
+        mentions: [{ key: '@_user_1', id: BOT_OPEN_ID, id_type: 'open_id' }],
+      }),
+      undefined,
+      { resolveMentions: true, larkAppId: APP_ID },
+    );
+    expect(postParsed.content).toBe('占位符 @_user_1 保持原样，请 @Scout 查看 https://example.com/@_user_1');
+  });
+
+  it('enforces privacy and app-scoped open_id boundaries: never leaks raw IDs or cross-app bot names', () => {
+    // Another bot has a different app scope, and the reading bot itself has NO displayName/botName.
+    registerLocalBot({ appId: OTHER_APP_ID, openId: OTHER_BOT_OPEN_ID, botName: 'OtherBot' });
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID });
+
+    const crossAppMsg = parseApiMessage(
+      restMessage('om_cross_scope', 'text', { text: '问 @_user_1 和 @_user_2' }, {
+        mentions: [
+          { key: '@_user_1', id: OTHER_BOT_OPEN_ID, id_type: 'open_id' },
+          { key: '@_user_2', id: BOT_OPEN_ID, id_type: 'open_id' },
+        ],
+      }),
+      undefined,
+      { resolveMentions: true, larkAppId: APP_ID },
+    );
+    expect(crossAppMsg.content).toBe('问 和');
+    expect(crossAppMsg.content).not.toContain('OtherBot');
+    expect(crossAppMsg.content).not.toContain(APP_ID);
+    expect(crossAppMsg.content).not.toContain(BOT_OPEN_ID);
+    expect(crossAppMsg.content).not.toContain(OTHER_BOT_OPEN_ID);
+    expect(crossAppMsg.content).not.toContain('@_user_');
+
+    // Nameless unknown user in a cross-app card must not steal the next person's name.
+    const cardWithNameless = {
+      schema: '2.0',
+      body: {
+        elements: [{
+          tag: 'markdown',
+          content: '<at id=ou_sender_unknown></at> 和 <at id=ou_sender_alice>Alice</at>',
+        }],
+      },
+    };
+    const parsedCard = parseApiMessage(
+      restMessage('om_no_steal', 'interactive', cardWithNameless, {
+        mentions: [
+          { key: '@_user_1', id: 'ou_unknown_user', id_type: 'open_id' },
+          { key: '@_user_2', id: 'ou_alice', id_type: 'open_id', name: 'Alice' },
+        ],
+      }),
+      undefined,
+      { resolveMentions: true, larkAppId: APP_ID },
+    );
+    expect(parsedCard.content).toBe('和 @Alice');
+    expect(parsedCard.content).not.toContain('@Alice 和 @Alice');
+  });
+
+  it('negative control: preserves live waking, @-gating, and command-lane stripping semantics unchanged', () => {
+    registerLocalBot({ appId: APP_ID, openId: BOT_OPEN_ID, botName: 'Scout' });
+    const liveEvent = {
+      sender: { sender_id: { open_id: 'ou_alice' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_live_cmd',
+        chat_id: CHAT_ID,
+        chat_type: 'group',
+        message_type: 'text',
+        create_time: '1700000005000',
+        content: JSON.stringify({ text: '@_user_1 /status 请保留 `@_user_1`' }),
+        mentions: [{ key: '@_user_1', name: 'Scout', id: { open_id: BOT_OPEN_ID } }],
+      },
+    };
+
+    expect(messageMentionsBot(liveEvent.message, APP_ID, BOT_OPEN_ID)).toBe(true);
+    const { parsed } = parseEventMessage(liveEvent);
+    expect(parsed.content).toBe('@Scout /status 请保留 `@_user_1`');
+    expect(stripLeadingMentions(parsed.content, parsed.mentions)).toBe('/status 请保留 `@_user_1`');
+    expect(stripCommandLaneMentions(parsed.content, parsed.mentions, { botOpenId: BOT_OPEN_ID, larkAppId: APP_ID }))
+      .toBe('/status 请保留 `@_user_1`');
+    expect(stripBotMentions('请帮我处理 @Scout', parsed.mentions, { botOpenId: BOT_OPEN_ID, larkAppId: APP_ID }))
+      .toBe('请帮我处理');
+
+    // Post inline at-participant extraction remains unchanged.
+    const postParticipants = extractPostAtParticipants({
+      content: JSON.stringify({
+        zh_cn: { content: [[{ tag: 'at', user_id: BOT_OPEN_ID, user_name: 'Scout' }]] },
+      }),
+    });
+    expect(postParticipants).toEqual([
+      expect.objectContaining({ openId: BOT_OPEN_ID, name: 'Scout' }),
+    ]);
+  });
+});

@@ -77,6 +77,30 @@ describe('expandMergeForward: flat tree', () => {
     expect(parsed.content).toContain('<p id="A" open_id="ou_alice" type="user" name="爱丽丝" />');
     expect(parsed.content).toContain('<p id="B" open_id="ou_bot" type="app" name="CoCo" />');
   });
+
+  it('preserves inline and standalone mentions (including nameless bot mentions filled from the same forward tree)', async () => {
+    getMessageDetailMock.mockResolvedValueOnce({
+      items: [
+        { message_id: 'om_bot_msg', upper_message_id: 'om_root', msg_type: 'text',
+          sender: { id: 'ou_scout', sender_type: 'app', sender_name: 'Scout' },
+          body: { content: JSON.stringify({ text: '已就绪' }) } },
+        { message_id: 'om_ask', upper_message_id: 'om_root', msg_type: 'text',
+          sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+          mentions: [{ key: '@_user_1', id: 'ou_scout', id_type: 'open_id', name: 'Release Scout' }],
+          body: { content: JSON.stringify({ text: '发布前先问 @_user_1 确认' }) } },
+        { message_id: 'om_ping', upper_message_id: 'om_root', msg_type: 'text',
+          sender: { id: 'ou_alice', sender_type: 'user', sender_name: 'Alice' },
+          mentions: [{ key: '@_user_1', id: 'ou_scout', id_type: 'open_id' }],
+          body: { content: JSON.stringify({ text: '@_user_1' }) } },
+      ],
+    });
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain('<msg from="B">发布前先问 @Release Scout 确认</msg>');
+    expect(parsed.content).toContain('<msg from="B">@Scout</msg>');
+  });
 });
 
 describe('expandMergeForward: nested merge_forward', () => {

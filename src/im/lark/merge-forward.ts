@@ -9,6 +9,7 @@ import {
   cardLinkUrl,
   type MessageResource,
 } from './message-parser.js';
+import { buildHistoryMentionNames } from './history-mention-names.js';
 import { renderForwardedXml, type ForwardedNode } from './forwarded-renderer.js';
 import type { LarkMessage } from '../../types.js';
 import { logger } from '../../utils/logger.js';
@@ -118,9 +119,13 @@ export async function fetchMergeForwardItems(
       .map(async (m: any) => {
         try {
           const real = await getMessageDetail(larkAppId, m.message_id, { userCardContent: true });
-          const content = real?.items?.[0]?.body?.content;
+          const realItem = real?.items?.[0];
+          const content = realItem?.body?.content;
           if (content && !isPureCardUpgradeFallback(content)) {
             m.body = { ...(m.body ?? {}), content };
+            if (!Array.isArray(m.mentions) && Array.isArray(realItem?.mentions)) {
+              m.mentions = realItem.mentions;
+            }
           }
         } catch (err) {
           logger.debug(`[merge_forward] per-sub card refetch failed for ${m.message_id}: ${describeAxiosErr(err)}`);
@@ -179,6 +184,7 @@ export async function buildForwardedTree(
   initialDetailFormat?: InitialDetailFormat,
 ): Promise<{ nodes: ForwardedNode[]; extraResources: MessageResource[] }> {
   const allItems = await fetchMergeForwardItems(larkAppId, rootMessageId, initialDetail, initialDetailFormat);
+  const mentionNames = buildHistoryMentionNames(larkAppId, allItems);
   const extraResources: MessageResource[] = [];
   const resourcesByKey = new Map<string, MessageResource & { fallbackMessageIds: string[] }>();
 
@@ -240,7 +246,11 @@ export async function buildForwardedTree(
         const inner = walk(msg.message_id, depth + 1, [parentId, ...ancestors]);
         nodes.push({ senderOpenId, senderType, ...(senderName ? { senderName } : {}), children: inner });
       } else {
-        const sub = parseApiMessage(msg, numberer);
+        const sub = parseApiMessage(msg, numberer, {
+          resolveMentions: true,
+          larkAppId,
+          mentionNames,
+        });
         nodes.push({ senderOpenId, senderType, ...(senderName ? { senderName } : {}), content: sub.content });
       }
     }
