@@ -1665,8 +1665,8 @@ function BotSettingsPane(props: {
       </SettingBlock>
       <SettingBlock title={tr('groups.serialInput')} help={tr('groups.serialInputHelp')}>
         <GroupSerialInputRow
-          chatId={chat.chatId} appId={member.larkAppId} botName={botName} label={tr('groups.enable')}
-          enabled={member.serialInput === true} disabled={props.disabled}
+          chatId={chat.chatId} appId={member.larkAppId} botName={botName} label={tr('groups.serialInputMode')}
+          enabled={member.serialInput ?? false} disabled={props.disabled}
           onSaved={props.onSaved}
         />
       </SettingBlock>

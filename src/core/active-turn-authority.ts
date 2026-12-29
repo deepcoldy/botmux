@@ -95,6 +95,18 @@ export function sameTrustedPrincipal(
     && left.requestUserOpenId === right.requestUserOpenId;
 }
 
+/** Group "queue other people's messages" rule: an input marked by the daemon
+ * waits when the running turn belongs to a different principal. An unknown
+ * owner counts as different, so nobody's request runs under a borrowed identity. */
+export function waitsBehindOtherSender(
+  input: { queueIfOtherSender?: true; turnId?: string; trustedCaller?: TrustedCaller },
+  active: Pick<ActiveTurnAuthoritySnapshot, 'turnId' | 'caller'> | undefined,
+): boolean {
+  return input.queueIfOtherSender === true
+    && !!active && active.turnId !== input.turnId
+    && !sameTrustedPrincipal(active.caller, input.trustedCaller);
+}
+
 /**
  * One immutable authority tuple for the turn that currently owns the CLI.
  *

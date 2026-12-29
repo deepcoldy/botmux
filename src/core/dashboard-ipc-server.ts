@@ -292,7 +292,7 @@ import { setGroupIdleClose } from '../services/group-idle-close-store.js';
 import { DEFAULT_GROUP_IDLE_CLOSE, parseGroupIdleClose, type GroupIdleCloseSettings } from './group-idle-close.js';
 import { setGroupSerialInput } from '../services/group-serial-input-store.js';
 import { setCardMode } from '../services/card-mode-store.js';
-import { parseGroupSerialInput } from './group-serial-input.js';
+import { parseGroupSerialInput, type GroupSerialInput } from './group-serial-input.js';
 import { setGroupDefaultModels } from '../services/group-default-models-store.js';
 import { parseGroupDefaultModels } from './group-default-models.js';
 import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-store.js';
@@ -15815,7 +15815,7 @@ ipcRoute('PUT', '/api/group-idle-close/:chatId', requireBoundBot(async (req, res
 
 ipcRoute('PUT', '/api/group-serial-input/:chatId', requireBoundBot(async (req, res, p) => {
   if (!/^oc_[a-zA-Z0-9_-]+$/.test(p.chatId)) return jsonRes(res, 400, { ok: false, error: 'invalid_chat_id' });
-  let enabled: boolean;
+  let enabled: GroupSerialInput;
   try { enabled = parseGroupSerialInput(await readJsonBody(req)); }
   catch (e) { return jsonRes(res, 400, { ok: false, error: e instanceof Error ? e.message : 'bad_json' }); }
   const result = await setGroupSerialInput(cachedLarkAppId, p.chatId, enabled);
@@ -15914,7 +15914,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
     let botConfig: BotConfig | undefined;
     let agentDefaults: { agentCliId?: string; agentModel?: string; agentReasoningEffort?: string; agentServiceTier?: string } = {};
     let groupDefaultModels: Record<string, import('./group-default-models.js').GroupDefaultModels> = {};
-    let groupSerialInput: Record<string, boolean> = {};
+    let groupSerialInput: Record<string, GroupSerialInput> = {};
     let groupIdleClose: Record<string, GroupIdleCloseSettings> = {};
     let pinStreamingCardMasterEnabled = false;
     let noPinStreamingCardChats = new Set<string>();
@@ -15970,7 +15970,7 @@ ipcRoute('GET', '/api/groups', requireBoundBot(async (req, res) => {
         ...c,
         oncallChat: oncall ?? null,
         ...agentDefaults,
-        serialInput: groupSerialInput[c.chatId] === true,
+        serialInput: groupSerialInput[c.chatId] ?? false,
         idleClose: groupIdleClose[c.chatId] ?? DEFAULT_GROUP_IDLE_CLOSE,
         replyMode: getChatReplyModeStateFromConfig(botConfig, c.chatId),
         groupChatPolicy: getChatGroupChatPolicyState(cachedLarkAppId, c.chatId, {

@@ -1908,7 +1908,7 @@ import { PROVIDER_RETRY_HINT_MAX_AHEAD_MS } from '../services/provider-retry-hin
 import { publishAttentionPatch, publishClosedSessionPatch, raiseDaemonAttention } from './session-activity.js';
 import { publishSessionCliTitlePreview, publishSessionRuntimePreview } from './session-display-preview.js';
 import { isOrdinaryImTurnId } from './ordinary-im-turn.js';
-import { codexAppFollowUpModeState, foreignBotInputWaitsForActiveTurn, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
+import { codexAppFollowUpModeState, foreignBotInputWaitsForActiveTurn, isOtherSenderSerialGroupInput, isSerialGroupInput, shouldQueueAfterActiveTurn, trustedSessionController } from './trusted-session-controller.js';
 import {
   attachOrdinaryTurnRecovery,
   beginOrdinaryTurnRecovery,
@@ -29026,6 +29026,9 @@ function sendWorkerInputUnmetered(
     // separate principal and must reach the worker as an independent turn,
     // even while the experimental cross-principal gate is disabled.
     ...(explicitSerialInput || activeTurnQueue ? { queueAfterActiveTurn: true as const } : {}),
+    ...(!explicitSerialInput && !activeTurnQueue && opts.dispatchAttempt === undefined
+      && isOtherSenderSerialGroupInput(ds, opts.trustedCaller, opts)
+      ? { queueIfOtherSender: true as const } : {}),
     ...(foreignBotInput ? { foreignBotInput: true as const } : {}),
     ...(steeredBotInput ? { steeredBotInput: true as const } : {}),
     ...(vcMeetingImTurnOrigin
@@ -44378,6 +44381,19 @@ function setupWorkerHandlers(
           } catch (error) {
             // No ACK: the worker keeps and retries its pendingNotice journal.
             logger.warn(`[${t}] Structured notice remains pending worker ACK: ${String(error)}`);
+          }
+          break;
+        }
+        if (msg.kind === 'queued_behind_other_sender') {
+          // Good news for the person waiting, not an attention event: no hook.
+          if (managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
+          try {
+            await sendTurnNotice(ds, {
+              kind: 'user_notify', turnId: fallbackTurnId(ds, msg.turnId), msgType: 'text',
+              content: tr('worker.queued_behind_other_sender', undefined, loc),
+            });
+          } catch (err) {
+            logger.warn(`[${t}] Could not deliver the queued notice: ${err instanceof Error ? err.message : String(err)}`);
           }
           break;
         }

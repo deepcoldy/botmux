@@ -1,0 +1,100 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ActiveTurnAuthority, waitsBehindOtherSender } from '../src/core/active-turn-authority.js';
+import { __testOnly_resetBotRegistry, parseBotConfigsFromText, registerBot } from '../src/bot-registry.js';
+import {
+  codexAppFollowUpModeState, isOtherSenderSerialGroupInput, isSerialGroupInput, shouldQueueAfterActiveTurn,
+} from '../src/core/trusted-session-controller.js';
+import { inputForcesSerialTurn } from '../src/utils/pending-input-queue.js';
+import type { TrustedCaller } from '../src/types.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
+
+const APP = 'cli_others';
+const person = (id: string): TrustedCaller => ({
+  requestUserOpenId: `ou_${id}`, requestUserUnionId: `on_${id}`, requestLarkAppId: APP, senderType: 'user',
+});
+
+function ds(chatId = 'oc_others', chatType = 'group'): any {
+  return { larkAppId: APP, chatId, chatType, session: { cliId: 'claude-code', backendType: 'pty' }, initConfig: {} };
+}
+
+function running(caller?: TrustedCaller): ActiveTurnAuthority {
+  const authority = new ActiveTurnAuthority();
+  authority.reserve({ turnId: 'om_a', ...(caller ? { caller } : {}) });
+  authority.markStarted({ turnId: 'om_a', ...(caller ? { caller } : {}) });
+  return authority;
+}
+
+/** Drive the worker's real message handler up to its queue decision. */
+async function receive(authority: ActiveTurnAuthority, message: Record<string, unknown>) {
+  const sent: any[] = [];
+  let queued: boolean | undefined;
+  const handle = loadWorkerFunction<(raw: unknown) => Promise<void>>('handleContractDaemonMessage', {
+    activeTurnAuthority: authority, waitsBehindOtherSender, inputForcesSerialTurn,
+    fatalWorkerErrorPending: false, lastInitConfig: { cliId: 'claude-code' }, restoredDeploymentTurnId: undefined,
+    backend: {}, crashDiagnosticStopped: false, applyLaunchSettingsFromIpc: () => {},
+    isOrdinaryImTurnId: () => true, finalHandoffAdmissionEnabled: false, receiveOrdinaryImTurn: () => undefined,
+    pendingMessages: [], activeTurnBlocks: () => false, privateTurnBlocksSuccessor: () => false,
+    releaseAntigravityEligibilityRestartHold: () => {}, backgroundAuthorityHold: undefined,
+    reattachOpenTurnGate: false, remoteRunnerRecoveredTurnInFlight: false, log: () => {},
+    send: (value: unknown) => sent.push(value),
+    decidePromotedActivationMessageHandling: (input: { explicitQueueAfterActiveTurn: boolean }) => {
+      queued = input.explicitQueueAfterActiveTurn;
+      throw new Error('stop-at-queue-decision');
+    },
+  });
+  await expect(handle({ type: 'message', content: 'x', turnId: 'om_b', ...message })).rejects.toThrow('stop-at-queue-decision');
+  return { queued, notices: sent.filter(value => value.type === 'user_notify') };
+}
+
+describe("groupSerialInput 'others'", () => {
+  afterEach(() => { __testOnly_resetBotRegistry(); vi.restoreAllMocks(); });
+
+  function seed() {
+    __testOnly_resetBotRegistry();
+    parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: APP, larkAppSecret: 's', cliId: 'claude-code', groupSerialInput: { oc_others: 'others', oc_all: true },
+    }])).forEach(registerBot);
+  }
+
+  it('marks the message without turning on the everyone-waits rule', () => {
+    seed();
+    expect(isOtherSenderSerialGroupInput(ds(), person('b'))).toBe(true);
+    expect(isSerialGroupInput(ds(), person('b'))).toBe(false);
+    expect(shouldQueueAfterActiveTurn(ds(), { caller: person('b') })).toBe(false);
+    expect(codexAppFollowUpModeState(
+      { ...ds(), session: { cliId: 'codex-app' } }, 'codex-app')?.groupLocked).toBe(false);
+  });
+
+  it('stays out of other groups, private chats, schedules, adopted sessions and an explicit bot @steer', () => {
+    seed();
+    expect(isOtherSenderSerialGroupInput(ds('oc_all'), person('b'))).toBe(false);
+    expect(isOtherSenderSerialGroupInput(ds('oc_unset'), person('b'))).toBe(false);
+    expect(isOtherSenderSerialGroupInput(ds('oc_others', 'p2p'), person('b'))).toBe(false);
+    expect(isOtherSenderSerialGroupInput(ds(), undefined)).toBe(false);
+    expect(isOtherSenderSerialGroupInput(ds(), { ...person('b'), source: 'schedule_creator' })).toBe(false);
+    expect(isOtherSenderSerialGroupInput({ ...ds(), adoptedFrom: {} }, person('b'))).toBe(false);
+    expect(isOtherSenderSerialGroupInput(ds(), person('b'), { foreignBotSender: true, botSteerRequested: true })).toBe(false);
+  });
+
+  it('queues another person and tells them once', async () => {
+    const { queued, notices } = await receive(running(person('a')), { queueIfOtherSender: true, trustedCaller: person('b') });
+    expect(queued).toBe(true);
+    expect(notices).toEqual([expect.objectContaining({ kind: 'queued_behind_other_sender', turnId: 'om_b' })]);
+  });
+
+  it('lets the same person add to their own running turn', async () => {
+    const { queued, notices } = await receive(running(person('a')), { queueIfOtherSender: true, trustedCaller: person('a') });
+    expect(queued).toBe(false);
+    expect(notices).toEqual([]);
+  });
+
+  it('starts at once when nothing is running, and ignores unmarked messages', async () => {
+    expect(await receive(new ActiveTurnAuthority(), { queueIfOtherSender: true, trustedCaller: person('b') }))
+      .toEqual({ queued: false, notices: [] });
+    expect(await receive(running(person('a')), { trustedCaller: person('b') })).toEqual({ queued: false, notices: [] });
+  });
+
+  it('treats a running turn with an unknown owner as someone else', async () => {
+    expect((await receive(running(), { queueIfOtherSender: true, trustedCaller: person('b') })).queued).toBe(true);
+  });
+});
