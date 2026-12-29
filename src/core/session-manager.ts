@@ -48,6 +48,7 @@ import {
 import * as messageQueue from '../services/message-queue.js';
 import { downloadMessageResource, listChatBotMembers, UserTokenMissingError } from '../im/lark/client.js';
 import {
+  ResourceAppTokenPermissionError,
   ResourceDownloadRefusedError,
   cloneSanitizedAttachmentRefusals,
   type LarkResourceRefusalReason,
@@ -1005,9 +1006,20 @@ export async function downloadResources(
       // (234009 external group / 234038 restricted mode) retain their
       // structured DTO fields (`needLogin` / `refusals`) below so readable text
       // and available sibling attachments stay intact.
-      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1'
+      // A strict substitute root is a security boundary, not an optional
+      // best-effort bucket: containment/symlink/provider failures must reach the
+      // structured MCP error path instead of looking like "no attachments".
+      // Missing user authorization and deterministic policy refusals retain
+      // their structured DTOs below. For non-human senders the App-Token-only
+      // download is denied by the provider (classified permission error): skip
+      // just that resource and keep siblings/text, matching the human
+      // UserTokenMissingError exemption. Local/containment errors and
+      // transient/ownership failures (503, 234003) are not this error type.
+      const strictRootFailure = process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1'
         && !(err instanceof UserTokenMissingError)
-        && !(err instanceof ResourceDownloadRefusedError)) {
+        && !(err instanceof ResourceDownloadRefusedError)
+        && !(senderIsBot && err instanceof ResourceAppTokenPermissionError);
+      if (strictRootFailure) {
         throw err;
       }
       // Only prompt /login when the token is genuinely missing or rejected
