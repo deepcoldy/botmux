@@ -459,6 +459,93 @@ describe('getSessionTokenUsage', () => {
     vi.mocked(readFileSync).mockReturnValue(content);
   }
 
+  const replyQuery = {
+    sessionId: 'turn-demo', cwd: '/tmp', fresh: true,
+    replyQuote: { startedAtMs: 100, settings: { enabled: true, currency: 'usd', mode: 'compact', showSessionTotal: true } },
+    pricing: { usdCny: 8, overrides: { models: {
+      'demo-a': { input: 2, output: 4, cacheRead: 1, cacheWrite: 3 },
+      'demo-b': { input: 5, output: 6 },
+    } } },
+  } as const;
+
+  it('quotes only the current Claude prompt, settling revisions against their original prompt', () => {
+    const prompt = JSON.stringify({ type: 'user', timestamp: 100, message: { role: 'user', content: 'example' } });
+    const revision = (id: string, input: number, terminal: boolean) => JSON.stringify({
+      type: 'assistant', message: { id, model: 'demo-a', stop_reason: terminal ? 'end_turn' : null, usage: { input_tokens: input } },
+    });
+    setupJsonl([
+      revision('prior', 500, false), prompt, revision('current', 300, false),
+      revision('prior', 200, true), revision('current', 100, true),
+      assistantLine({ model: 'demo-b', output: 20 }),
+      assistantLine({ model: 'demo-a', cacheRead: 50, cacheCreate: 10 }),
+    ].join('\n'));
+    const query = { ...replyQuery, cliId: 'claude-code' as const };
+    const quote = getSessionUsageSnapshot(query).replyCost;
+    expect(quote).toMatchObject({ input: 160, output: 20, cacheRead: 50 });
+    expect(quote?.amount).toBeCloseTo(400 / 1e6, 9);
+    expect(quote?.sessionAmount).toBeCloseTo(800 / 1e6, 9);
+    expect(getSessionUsageSnapshot({ ...query, replyQuote: undefined }).replyCost).toBeUndefined();
+    expect(getSessionUsageSnapshot({ ...query, replyQuote: { ...query.replyQuote, startedAtMs: 101 } }).replyCost).toBeUndefined();
+  });
+
+  it('does not price unsettled Claude input or a newer prompt after delayed delivery', () => {
+    const query = { ...replyQuery, cliId: 'claude-code' as const, sessionId: 'late-example' };
+    const prompt = JSON.stringify({ type: 'user', timestamp: 500, message: { role: 'user', content: 'demo' } });
+    const provisional = JSON.stringify({ type: 'assistant', message: {
+      id: 'pending', model: 'demo-a', stop_reason: null, usage: { input_tokens: 1200 },
+    } });
+    setupJsonl([prompt, provisional].join('\n'));
+    expect(getSessionUsageSnapshot(query).replyCost).toBeUndefined();
+    setupJsonl([prompt, provisional, prompt, assistantLine({ model: 'demo-a', output: 200 })].join('\n'));
+    const next = getSessionUsageSnapshot(query).replyCost;
+    expect(next?.amount).toBeGreaterThan(0);
+    expect(next?.sessionAmount).toBeUndefined();
+    setupJsonl([prompt, assistantLine({ model: 'demo-a', output: 200 })].join('\n'));
+    expect(getSessionUsageSnapshot({ ...query, replyQuote: { ...query.replyQuote, completedAtMs: 300 } }).replyCost).toBeUndefined();
+    expect(getSessionUsageSnapshot(query).replyCost?.output).toBe(200);
+  });
+
+  it('keeps token counts but never partially prices a mixed unpriced turn', () => {
+    setupJsonl([
+      JSON.stringify({ type: 'user', timestamp: 100, message: { role: 'user', content: 'hello' } }),
+      assistantLine({ model: 'demo-a', input: 200 }), assistantLine({ model: 'unknown-demo', output: 50 }),
+    ].join('\n'));
+    const quote = getSessionUsageSnapshot({ ...replyQuery, cliId: 'claude-code' }).replyCost;
+    expect(quote).toMatchObject({ input: 200, output: 50 });
+    expect(quote).not.toHaveProperty('amount');
+    expect(quote).not.toHaveProperty('sessionAmount');
+  });
+
+  it('aggregates Pi by model, excluding repeated message IDs and using the selected currency', () => {
+    vi.mocked(findPiTranscriptBySessionId).mockReturnValue('/tmp/pi-example.jsonl');
+    const row = (id: string, model: string) => JSON.stringify({
+      type: 'message', message: { id, model, role: 'assistant', usage: { input: 100, output: 30, cacheRead: 20 } },
+    });
+    setupJsonl([row('prior', 'demo-b'), JSON.stringify({ type: 'message', message: { role: 'user', timestamp: 110 } }),
+      row('a', 'demo-a'), row('a', 'demo-a'), row('b', 'demo-b')].join('\n'));
+    const quote = getSessionUsageSnapshot({ ...replyQuery, cliId: 'pi', cliSessionId: 'pi-example',
+      replyQuote: { startedAtMs: 100, settings: { ...replyQuery.replyQuote.settings, currency: 'cny' } } }).replyCost;
+    expect(quote).toMatchObject({ input: 240, output: 60, cacheRead: 40, currency: 'cny' });
+    expect(quote?.amount).toBeCloseTo(1120 * 8 / 1e6, 9);
+    expect(quote?.sessionAmount).toBeCloseTo(1900 * 8 / 1e6, 9);
+  });
+
+  it('subtracts a known Codex baseline and omits the quote after a counter reset', () => {
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/tmp/demo-rollout.jsonl');
+    const sample = (n: number) => JSON.stringify({ type: 'event_msg', payload: { type: 'token_count', info: {
+      total_token_usage: { input_tokens: 10 * n, output_tokens: n, cached_input_tokens: 4 * n },
+    } } });
+    const rows = [JSON.stringify({ type: 'turn_context', payload: { model: 'demo-a' } }), sample(100),
+      JSON.stringify({ type: 'event_msg', timestamp: 120, payload: { type: 'user_message' } }), sample(120), sample(130)];
+    const query = { ...replyQuery, cliId: 'codex' as const, cliSessionId: 'demo-rollout' };
+    setupJsonl(rows.join('\n'));
+    const quote = getSessionUsageSnapshot(query).replyCost;
+    expect(quote).toMatchObject({ input: 300, output: 30, cacheRead: 120 });
+    expect(quote?.amount).toBeCloseTo(600 / 1e6, 9);
+    setupJsonl([...rows, sample(2), sample(140)].join('\n'));
+    expect(getSessionUsageSnapshot(query).replyCost).toBeUndefined();
+  });
+
   it('reports dashboard token in/out from native Claude usage, including cache input tokens', () => {
     setupJsonl([
       assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5, model: 'claude-sonnet-4-20250514' }),
