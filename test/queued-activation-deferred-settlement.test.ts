@@ -822,21 +822,38 @@ describe('#3748 Scenario 2: partial submission, short fingerprint, provisional s
     expect(h.notifyMessages()[0].message).toBe('worker.activation_submit_unconfirmed');
   });
 
-  it('cleans up a Claude local unknown-command rejection without a second timeout notice', async () => {
+  it('cleans up a Claude local unknown-command rejection and releases the durable FIFO without replaying it', async () => {
     vi.useFakeTimers();
     const screen = [
-      '● Earlier turn finished.',
-      '────────────────────────────────────────',
       '∷ Unknown command: /worktree',
-      '∷ Args from unknown skill: /tmp/example-repo',
-      '────────────────────────────────────────',
-      '❯ ',
-      '────────────────────────────────────────',
+      '',
+      '∷ Args from unknown skill: /some/path',
+      '                                                                     new task? /clear to save 436.7k tokens',
+      '─────────────────────────────────────────────────────────────────────────────── 会话标题文本 ─',
+      '❯',
+      '────────────────────────────────────────────────────────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
     ].join('\n');
+    const d = createDaemonActivationHarness();
     const h = createActivationSubmitHarness({
       cliId: 'claude-code',
-      item: { turnId: 'om_unknown_command', content: '/worktree /tmp/example-repo' },
+      item: { turnId: 'om_unknown_command', content: '/worktree /some/path' },
     });
+    h.scope.sessionId = d.session.sessionId;
+    d.session.queuedActivationTurnId = h.item.turnId;
+    d.session.queuedActivationInput = { content: h.item.content };
+    sessionStore.updateSession(d.session);
+    for (const [turnId, content] of [
+      ['om_followup_m2', 'second message M2'],
+      ['om_followup_m3', 'third message M3'],
+    ] as const) {
+      const reservation = workerPool.reserveQueuedActivationTailAdmission(d.ds);
+      workerPool.admitQueuedActivationTail(d.ds, {
+        userPrompt: content,
+        cliInput: { content },
+        turnId,
+      }, reservation);
+    }
     modelWriteScreens(h, screen);
     h.scope.diagnoseBackendSubmitFailure = diagnoseBackendSubmitFailure;
     // Even fresh PTY activity must not postpone the decisive local rejection.
@@ -857,9 +874,102 @@ describe('#3748 Scenario 2: partial submission, short fingerprint, provisional s
       false,
       true,
     );
+    const ackUnknown = h.ackMessages()[0];
+    const workerEvents = h.scope.send.mock.calls.map(([message]: [any]) => message);
+    const rejectionProof = workerEvents.find(message => message.type === 'queued_activation_local_rejection');
+    expect(rejectionProof).toMatchObject({
+      sessionId: d.session.sessionId,
+      activationToken: 'tok-act-001',
+      command: '/worktree',
+      rejectionKey: expect.any(String),
+    });
+    // The existing notice is attempted before the durable proof. Thus any proof
+    // recovered after a crash never needs a second user-facing rejection notice.
+    expect(workerEvents.findIndex(message => message.type === 'user_notify'))
+      .toBeLessThan(workerEvents.indexOf(rejectionProof));
+    expect(workerEvents.indexOf(rejectionProof)).toBeLessThan(workerEvents.indexOf(ackUnknown));
+    expect(await workerPool.handleQueuedActivationLocalRejection({
+      ds: d.ds,
+      msg: rejectionProof,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+    })).toBe(true);
+    expect(d.disk().queuedActivationLocalRejection).toEqual({
+      command: '/worktree',
+      rejectionKey: rejectionProof.rejectionKey,
+    });
+
+    const releaseNext = () => {
+      if (!d.ds.session.queuedActivationTail?.length && !d.ds.session.queuedActivationPending) {
+        d.ds.initialStartPending = false;
+        return true;
+      }
+      return workerPool.promoteQueuedActivationTail(d.ds);
+    };
+    expect(await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: ackUnknown,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    })).toBe(true);
+    expect(d.disk().queuedActivationLocalRejection).toBeUndefined();
+
+    // The rejected command itself is settled, not replayed. The first real user
+    // message advances with a fresh token while M3 retains its FIFO position.
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+    expect(d.worker.send.mock.calls[0][0]).toMatchObject({
+      type: 'message',
+      turnId: 'om_followup_m2',
+      content: 'second message M2',
+    });
+    expect(d.worker.send.mock.calls[0][0].queuedActivationToken).not.toBe('tok-act-001');
+    expect(d.disk().queuedActivationTurnId).toBe('om_followup_m2');
+    expect(d.disk().queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_followup_m3']);
+
+    expect(await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: ackUnknown,
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    })).toBe(false);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+
+    const token2 = d.worker.send.mock.calls[0][0].queuedActivationToken as string;
+    await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: { sessionId: d.session.sessionId, activationToken: token2 },
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    });
+    expect(d.worker.send).toHaveBeenCalledTimes(2);
+    expect(d.worker.send.mock.calls[1][0]).toMatchObject({
+      type: 'message',
+      turnId: 'om_followup_m3',
+      content: 'third message M3',
+    });
+    const token3 = d.worker.send.mock.calls[1][0].queuedActivationToken as string;
+    await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: { sessionId: d.session.sessionId, activationToken: token3 },
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    });
+    expect(d.disk().queuedActivationPending).toBeUndefined();
+    expect(d.disk().queuedActivationTail).toBeUndefined();
+    expect(d.ds.initialStartPending).toBe(false);
 
     await vi.advanceTimersByTimeAsync(120_000);
     expect(h.notifyMessages()).toHaveLength(1);
+    expect(d.worker.send).toHaveBeenCalledTimes(2);
   });
 
   it('does not classify stale unknown-command history for a later queued /bar input', async () => {
@@ -1528,6 +1638,50 @@ describe('#3748 Scenario 4: late ACK after worker generation swap / close / kill
     expect(onSubmitted).not.toHaveBeenCalled();
     expect(d.disk().queuedActivationPending).toBe(true);
     expect(d.ds.initialStartPending).toBe(true);
+  });
+
+  it.each([1, 2, 3, 4])('recovers after ACK when pre-IPC promotion config read %s throws once', async (failAt) => {
+    vi.useFakeTimers();
+    const d = createDaemonActivationHarness();
+    const reservation = workerPool.reserveQueuedActivationTailAdmission(d.ds);
+    workerPool.admitQueuedActivationTail(d.ds, {
+      userPrompt: 'tail M2 after transient config failure',
+      cliInput: { content: 'tail M2 after transient config failure' },
+      turnId: `om_retry_config_m2_${failAt}`,
+    }, reservation);
+    const bot = bots.getBot(d.ds.larkAppId);
+    let configReads = 0;
+    vi.mocked(bots.getBot).mockImplementation(() => {
+      configReads += 1;
+      if (configReads === failAt) throw new Error('transient registry reload');
+      return bot;
+    });
+    const releaseNext = vi.fn(() => workerPool.promoteQueuedActivationTail(d.ds));
+
+    expect(await workerPool.handleQueuedActivationSubmittedAck({
+      ds: d.ds,
+      msg: { sessionId: d.session.sessionId, activationToken: 'tok-act-001' },
+      tag: d.session.sessionId.slice(0, 8),
+      ownsLifecycleMutation: () => true,
+      updateSession: s => sessionStore.updateSession(s),
+      onQueuedActivationSubmitted: releaseNext,
+    })).toBe(true);
+
+    // Every formerly separate pre-journal/pre-IPC read must converge safely,
+    // whether it is deduplicated or converted to the established retry result.
+    await vi.advanceTimersByTimeAsync(100);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
+    expect(d.worker.send.mock.calls[0][0]).toMatchObject({
+      type: 'message',
+      turnId: `om_retry_config_m2_${failAt}`,
+      content: 'tail M2 after transient config failure',
+    });
+    expect(d.disk().queuedActivationTurnId).toBe(`om_retry_config_m2_${failAt}`);
+    expect(d.disk().queuedActivationTail).toBeUndefined();
+    expect(d.worker.kill).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(d.worker.send).toHaveBeenCalledTimes(1);
   });
 
   it('killWorker and retireWorkerProcessOnly release initialStartPending when queuedActivationPending is true so recovery refork is never wedged', () => {

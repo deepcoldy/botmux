@@ -137,9 +137,20 @@ export function classifyQueuedActivationInitPlan(input: {
   dispatchAttempt?: number;
   hasContract: boolean;
   contractPhase?: ExecutionPhase;
+  /** Durable proof that the retained head was rejected locally, not accepted. */
+  hasLocalRejectionProof?: boolean;
 }): QueuedActivationInitPlan {
   if (!input.queuedActivationPending || !input.queuedActivationToken) {
     return { action: 'none' };
+  }
+  if (input.hasLocalRejectionProof && !input.isCodexApp) {
+    return {
+      action: 'reconcile_already_submitted',
+      hint: {
+        turnId: input.turnId ?? input.queuedActivationToken,
+        phase: 'failed',
+      },
+    };
   }
   // Codex App is governed exclusively by codexAppDispatchLedger ('accepted' vs
   // 'prepared'). Never reconcile via ExecutionContract because an 'untouched'
@@ -195,9 +206,14 @@ export function classifyOfflineColdRestoreSettlement(input: {
   turnId?: string;
   contractPhase?: ExecutionPhase;
   deploymentActivationConsumed?: boolean;
+  /** Exact local rejection already persisted before the activation ACK. */
+  hasLocalRejectionProof?: boolean;
 }): 'settle_offline' | 'defer_to_fork' {
   if (!input.queuedActivationPending || input.isCodexApp || input.isRemoteBackend) {
     return 'defer_to_fork';
+  }
+  if (input.hasLocalRejectionProof && input.backingMode === 'cold_restore') {
+    return 'settle_offline';
   }
   if (input.backingMode !== 'cold_restore') {
     return 'defer_to_fork';

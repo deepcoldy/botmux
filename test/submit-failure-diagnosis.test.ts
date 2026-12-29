@@ -205,6 +205,153 @@ describe('Claude Code unknown slash command rejection', () => {
     });
   });
 
+  it('recognizes the live Claude 2.1 capture with a titled composer rule and context hint', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '',
+      '∷ Args from unknown skill: /some/path',
+      '                                                                     new task? /clear to save 436.7k tokens',
+      '─────────────────────────────────────────────────────────────────────────────── 会话标题文本 ─',
+      '❯',
+      '────────────────────────────────────────────────────────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      currentViewportSize: { cols: 92, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/worktree /some/path',
+      nowMs: NOW,
+    });
+    expect(d).toMatchObject({ reason: 'unknown_command', command: '/worktree' });
+  });
+
+  it('accepts a wrapped unknown-skill argument and blank lines before a titled composer rule', () => {
+    const argumentRow = '∷ Args from unknown skill: /some/long/path/that/reaches/the/viewport/edge';
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '',
+      argumentRow,
+      '  and/then/continues/on/the/next/visual/row',
+      '',
+      ' '.repeat(24) + 'new task? /clear to save 1.2M tokens',
+      '━━━━━━ session title ━',
+      '❯',
+      '────────────────────────────────────────',
+      '  ? for shortcuts',
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      currentViewportSize: { cols: argumentRow.length, rows: 24 },
+      cliId: 'claude-code',
+      submittedInput: '/worktree /some/long/path/that/reaches/the/viewport/edge/and/then/continues/on/the/next/visual/row',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown_command');
+  });
+
+  it('does not treat later assistant prose or a column-0 hint quotation as Claude chrome', () => {
+    for (const laterOutput of [
+      '● The assistant suggests new task? /clear to save 436.7k tokens in its explanation.',
+      'new task? /clear to save 436.7k tokens',
+    ]) {
+      const screenText = [
+        '∷ Unknown command: /worktree',
+        '∷ Args from unknown skill: /some/path',
+        laterOutput,
+        '──────────────────────── 会话标题文本 ─',
+        '❯',
+        '────────────────────────────────────────',
+        '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+      ].join('\n');
+      const d = diagnoseSubmitFailure({
+        screenText,
+        baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+        cliId: 'claude-code',
+        submittedInput: '/worktree /some/path',
+        nowMs: NOW,
+      });
+      expect(d.reason).toBe('unknown');
+    }
+  });
+
+  it('requires horizontal runs on both sides of a titled composer rule', () => {
+    for (const invalidRule of [
+      '──────────────────────── 会话标题文本',
+      '会话标题文本 ────────────────────────',
+      '── 会话标题文本 ─',
+    ]) {
+      const screenText = [
+        '∷ Unknown command: /worktree',
+        '∷ Args from unknown skill: /some/path',
+        ' '.repeat(24) + 'new task? /clear to save 436.7k tokens',
+        invalidRule,
+        '❯',
+        '────────────────────────────────────────',
+        '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+      ].join('\n');
+      expect(diagnoseSubmitFailure({
+        screenText,
+        baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+        cliId: 'claude-code',
+        submittedInput: '/worktree /some/path',
+        nowMs: NOW,
+      }).reason).toBe('unknown');
+    }
+  });
+
+  it('does not accept a chrome-shaped assistant row after the rejection block closes', () => {
+    const screenText = [
+      '∷ Unknown command: /worktree',
+      '────────────────────────────────────────',
+      '  new task? /clear to save 436.7k tokens',
+      '──────────────────────── 会话标题文本 ─',
+      '❯',
+      '────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+    ].join('\n');
+    expect(diagnoseSubmitFailure({
+      screenText,
+      baselineScreen: '● Previous turn finished.\n────────────────────────────────────────\n❯ ',
+      cliId: 'claude-code',
+      submittedInput: '/worktree /some/path',
+      nowMs: NOW,
+    }).reason).toBe('unknown');
+  });
+
+  it('does not let a changing context hint make a baseline rejection look new', () => {
+    const rejection = [
+      '∷ Unknown command: /worktree',
+      '∷ Args from unknown skill: /some/path',
+      '──────────────────────── 会话标题文本 ─',
+      '❯',
+      '────────────────────────────────────────',
+      '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+    ];
+    const baselineScreen = [
+      rejection[0],
+      rejection[1],
+      ' '.repeat(24) + 'new task? /clear to save 400.1k tokens',
+      ...rejection.slice(2),
+    ].join('\n');
+    const screenText = [
+      rejection[0],
+      rejection[1],
+      ' '.repeat(24) + 'new task? /clear to save 436.7k tokens',
+      ...rejection.slice(2),
+    ].join('\n');
+    const d = diagnoseSubmitFailure({
+      screenText,
+      baselineScreen,
+      cliId: 'claude-code',
+      submittedInput: '/worktree /some/path',
+      nowMs: NOW,
+    });
+    expect(d.reason).toBe('unknown');
+  });
+
   it('accepts leading whitespace before the slash command', () => {
     const d = diagnoseSubmitFailure({
       screenText: claudeScreen,
