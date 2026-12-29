@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { dirname, join, relative, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { SOURCE_WORKER_BOOTSTRAP, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { waitForWorkerMessage } from './helpers/worker-ipc-waiter.js';
@@ -108,14 +108,6 @@ exec node ${quote(recorder)} "$@"
     symlinkSync(target, cli);
   }
   if (kind === 'sibling-resource') writeFileSync(join(binDir, 'entry.conf'), 'export FIXTURE_RESOURCE=from-entry-directory\n');
-  const bootstrap = join(root, 'bootstrap.ts');
-  writeFileSync(bootstrap, `
-(async () => {
-await import(${JSON.stringify(resolve('src/worker-ipc-preload.ts'))});
-await import(${JSON.stringify(resolve('src/worker.ts'))});
-process.send?.({ type: 'worker_ipc_ready' });
-})().catch(error => { console.error(error); process.exitCode = 1; });
-`);
   const env = privateTmuxEnv(root, {
     HOME: root, CODEX_HOME: join(root, '.codex'), SESSION_DATA_DIR: dataDir,
     BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'cli_test', LARK_APP_SECRET: 'fixture-only',
@@ -124,7 +116,7 @@ process.send?.({ type: 'worker_ipc_ready' });
   const messages: WorkerToDaemon[] = [];
   let child: ChildProcess | undefined;
   try {
-    child = spawnNodeTsScript(bootstrap, [], { cwd: resolve('.'), env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    child = spawnNodeTsScript(SOURCE_WORKER_BOOTSTRAP, [], { cwd: resolve('.'), env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stdout?.on('data', b => logs.push(b.toString()));
     child.stderr?.on('data', b => logs.push(b.toString()));

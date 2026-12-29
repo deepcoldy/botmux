@@ -55,6 +55,7 @@ export type PersonalSubstituteInboundTransport = PersonalSubstituteTransport | '
 export type PersonalSubstituteDmScope = 'inherit' | 'owner_self_only' | 'allowlist' | 'all_internal_human';
 export type PersonalSubstituteDmReplyMode = 'plain' | 'quote' | 'thread';
 export type PersonalSubstituteReplyFormat = 'legacy' | 'post' | 'card';
+export const DEFAULT_PERSONAL_SUBSTITUTE_REPLY_FORMAT = 'post' satisfies PersonalSubstituteReplyFormat;
 
 export function isPersonalSubstituteReplyFormat(value: unknown): value is PersonalSubstituteReplyFormat {
   return value === 'legacy' || value === 'post' || value === 'card';
@@ -69,6 +70,7 @@ export function missingSelfChat(config: Pick<PersonalSubstituteGlobalConfig, 'en
 }
 
 export function tieredForScene(config: PersonalSubstituteGlobalConfig, scene: 'group' | 'p2p'): boolean {
+  if (config.effectiveGuestToolPolicy !== undefined) return config.effectiveGuestToolPolicy === 'tiered';
   return config.tieredAccessEnabled === true
     || (scene === 'p2p' && config.enableDm !== false && config.dmScope === 'all_internal_human');
 }
@@ -100,6 +102,28 @@ export function personalSubstituteTransport(
   config: Pick<PersonalSubstituteGlobalConfig, 'transport'> | undefined,
 ): PersonalSubstituteTransport {
   return config?.transport ?? 'plugin';
+}
+
+/** Platform mode has no native P2P reader of its own: enabling DMs selects the
+ * private-Bot reader automatically. The legacy flag remains the explicit
+ * optional switch only for plugin mode, where native reads otherwise would
+ * compete with the plugin bridge. Missing/false flags on old platform configs
+ * therefore stay readable but no longer suppress activation. */
+export function personalSubstituteNativeP2pActive(
+  config: Pick<PersonalSubstituteGlobalConfig,
+    'enabled' | 'enableDm' | 'transport' | 'nativeP2pEnabled'> | undefined,
+): boolean {
+  if (config?.enabled !== true || config.enableDm === false) return false;
+  return personalSubstituteTransport(config) === 'platform' || config.nativeP2pEnabled === true;
+}
+
+/** Native intake and owner delivery are independent choices. Platform mode
+ * reuses its approved send_as_user grant; only plugin/native direct mode needs
+ * the private Bot's own high-sensitivity send grant. */
+export function personalSubstituteNativeP2pOwnerTransport(
+  config: Pick<PersonalSubstituteGlobalConfig, 'transport'> | undefined,
+): 'platform' | 'private-bot' {
+  return personalSubstituteTransport(config) === 'platform' ? 'platform' : 'private-bot';
 }
 
 export function isPersonalSubstituteInboundTransport(value: unknown): value is PersonalSubstituteInboundTransport {
@@ -158,7 +182,7 @@ export interface PersonalSubstituteGlobalConfig {
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
   replyMode?: 'thread' | 'quote';
-  /** Only authenticated prefixed platform replies opt into rich rendering. */
+  /** Eligible platform replies default to Markdown post; legacy remains an explicit opt-out. */
   replyFormat?: PersonalSubstituteReplyFormat;
   /** One notice per verified, prefixed platform turn. Zero disables it. */
   progressReminderSec?: number;
@@ -172,11 +196,12 @@ export interface PersonalSubstituteGlobalConfig {
   dmTriggerPrefixes?: string[];
   groupRequirePrefix?: boolean;
   dmRequirePrefix?: boolean;
-  /** Opt-in local user-token poller. Missing/false preserves legacy DM routing. */
+  /** Plugin-mode opt-in for the local user-token poller. Platform mode follows
+   * enableDm automatically; historical true/false values remain readable. */
   nativeP2pEnabled?: boolean;
   /** Managed monotonic activation generation; 0/missing is the legacy draft. */
   nativeP2pEpoch?: number;
-  /** Default ON only while nativeP2pEnabled is true; never enables the poller. */
+  /** Default ON for active native P2P; never enables the poller by itself. */
   nativeP2pReactionReceipts?: boolean;
   nativeP2pReactionEmoji?: string;
   keywords?: string[];
@@ -192,8 +217,10 @@ export interface PersonalSubstituteGlobalConfig {
   customPrompt?: string;
   ownerSendSignature?: string;
   readOnlyTools?: boolean;
-  /** Opt-in. The previous readOnlyTools preference stays dormant while active. */
+  /** Opt-in legacy switch. A configured target Bot policy takes precedence. */
   tieredAccessEnabled?: boolean;
+  /** Runtime-only projection; never accepted from or written to global config. */
+  effectiveGuestToolPolicy?: import('./guest-tool-policy.js').GuestToolPolicy;
 }
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [

@@ -56,22 +56,45 @@ export const GROUP_MSG_GET_AS_USER_OAUTH_SCOPES: readonly string[] = [
   'im:message.group_msg:get_as_user',
 ];
 
+const PRIVATE_BOT_P2P_READ_OAUTH_SCOPES: readonly string[] = [
+  'im:chat:read',
+  ...P2P_MSG_GET_AS_USER_OAUTH_SCOPES,
+];
+
 /**
- * 用户私有 Bot「原生私聊 AI 分身」代发与表情回执所需的显式授权包：
+ * 私有 Bot 原生私聊的收件与表情回执权限包（不含高敏代发权限）：
  *
  * - `im:chat:read`：读取会话信息（已在应用默认清单中，但默认 /login 不申请）；
  * - {@link P2P_MSG_GET_AS_USER_OAUTH_SCOPES}：以用户身份读取私聊消息；
- * - {@link SEND_AS_USER_OAUTH_SCOPES}：以用户本人身份发送 text/post；
  * - `im:message.reactions:write_only`：以用户本人身份贴/撤表情回执。
  *
- * 这是显式授权入口的申请集合，不进默认 `/login`，也不因此改动新建 Bot 的审批面。
+ * 平台出站模式只申请这三项，最终回复复用中心平台已审批的 send_as_user。
+ */
+export const PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES: readonly string[] = [
+  ...PRIVATE_BOT_P2P_READ_OAUTH_SCOPES,
+  'im:message.reactions:write_only',
+];
+
+/**
+ * 私有 Bot 自己代发时的完整显式授权包。只有不经过中心平台出站的纯私有
+ * Bot 原生私聊才额外申请 {@link SEND_AS_USER_OAUTH_SCOPES}。
+ *
+ * 两种入口都不进默认 `/login`，也不因此改动新建 Bot 的审批面。
  */
 export const PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES: readonly string[] = [
-  'im:chat:read',
-  ...P2P_MSG_GET_AS_USER_OAUTH_SCOPES,
+  ...PRIVATE_BOT_P2P_READ_OAUTH_SCOPES,
   ...SEND_AS_USER_OAUTH_SCOPES,
   'im:message.reactions:write_only',
 ];
+
+/** Select the private Bot grant from the frozen native-turn outbound channel. */
+export function privateBotP2pSubstituteScopes(
+  transport: 'platform' | 'private-bot',
+): readonly string[] {
+  return transport === 'platform'
+    ? PRIVATE_BOT_P2P_READ_AND_REACT_OAUTH_SCOPES
+    : PRIVATE_BOT_P2P_SUBSTITUTE_OAUTH_SCOPES;
+}
 
 /**
  * 按需授权的用户权限：不进 /login 默认集；旧 token 里随默认集带来的不随后续授权延续，

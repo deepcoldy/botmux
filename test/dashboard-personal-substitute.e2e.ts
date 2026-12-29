@@ -122,7 +122,7 @@ describe('AI Twin settings visual evidence', () => {
         await forceAllContentVisible(page);
         await expect.poll(() => format.inputValue({ timeout: 5000 })).toBe(expected);
       };
-      await load('legacy', true);
+      await load('post', true);
       expect(await reminder.inputValue()).toBe('0');
       await reminder.fill('7201');
       expect(await page.getByTestId('personal-substitute-save').isDisabled()).toBe(true);
@@ -189,6 +189,24 @@ describe('AI Twin settings visual evidence', () => {
       await page.close();
     }
   });
+  it.each(['light', 'dark'] as const)('defaults the platform reply format to Markdown post in %s theme', async theme => {
+    const page = await browser.newPage({ viewport: { width: 1500, height: 1100 }, reducedMotion: 'reduce' });
+    try {
+      await page.goto(origin + '/?scenario=platform-ready');
+      await forceAllContentVisible(page);
+      const format = page.getByTestId('personal-substitute-reply-format');
+      await format.waitFor({ state: 'visible' });
+      await expect.poll(() => format.inputValue()).toBe('post');
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+      if (output) {
+        mkdirSync(output, { recursive: true });
+        await format.locator('..').screenshot({ path: join(output, `reply-format-default-${theme}.png`), animations: 'disabled' });
+      }
+    } finally {
+      await page.close();
+    }
+  });
 
 
   it.each(['light', 'dark'] as const)('renders compact main controls and a scrollable advanced dialog in %s theme', async theme => {
@@ -207,6 +225,12 @@ describe('AI Twin settings visual evidence', () => {
         .toBe(DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE);
       await expect.poll(() => page.locator('[data-testid="personal-substitute-legacy-warning"]').isVisible()).toBe(true);
       expect(await page.locator('[data-testid="personal-substitute-custom-prompt"]').isVisible()).toBe(false);
+      expect(await page.locator('[data-action="personal-substitute-tiered"]').count()).toBe(0);
+      expect(await page.locator('[data-action="personal-substitute-read-only"]').count()).toBe(0);
+      const policySummary = page.locator('[data-testid="personal-substitute-guest-policy"]:visible').first();
+      await expect.poll(() => policySummary.getAttribute('data-policy')).toBe('readonly');
+      expect(await policySummary.locator('[data-testid="personal-substitute-guest-policy-open"]').getAttribute('href'))
+        .toBe('#/bot-defaults?bot=cli_demo_target&tab=security&section=guest-tool-policy');
       expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-count')).toBe('1');
       expect(await page.locator('[data-testid="personal-substitute-bridge"]').getAttribute('data-bridge-inbound-count')).toBe('1');
       // With inherited DM scope, the summary must describe all conversations.
@@ -258,6 +282,7 @@ describe('AI Twin settings visual evidence', () => {
       if (output) {
         mkdirSync(output, { recursive: true });
         await card.screenshot({ path: join(output, `ai-twin-main-${theme}.png`) });
+        await policySummary.screenshot({ path: join(output, `ai-twin-policy-readonly-${theme}.png`) });
       }
 
       const dialog = await openAdvanced(page);
@@ -287,11 +312,55 @@ describe('AI Twin settings visual evidence', () => {
       expect(advancedAudit.internallyScrollable).toBe(true);
       expect(advancedAudit.groups).toEqual(['scopes', 'triggers', 'duty', 'safety']);
       if (output) await dialog.screenshot({ path: join(output, `ai-twin-advanced-${theme}.png`) });
+      if (output) {
+        const safety = dialog.locator('fieldset[data-group="safety"]');
+        await safety.scrollIntoViewIfNeeded();
+        await expect.poll(() => safety.locator('[data-testid="personal-substitute-guest-policy"]').isVisible()).toBe(true);
+        await safety.screenshot({ path: join(output, `ai-twin-advanced-policy-${theme}.png`) });
+      }
       await page.locator('[data-action="close-personal-substitute-advanced-footer"]').click();
       await dialog.waitFor({ state: 'hidden' });
       expect(errors).toEqual([]);
     } finally {
       await page.close();
+    }
+  });
+
+  it.each(['light', 'dark'] as const)('renders off/tiered inherited-policy summaries with contrast in %s theme', async theme => {
+    const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+    if (output) mkdirSync(output, { recursive: true });
+    for (const policy of ['off', 'tiered'] as const) {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, reducedMotion: 'reduce' });
+      const errors: string[] = [];
+      page.on('pageerror', error => errors.push(error.message));
+      try {
+        await page.goto(`${origin}/?policy=${policy}`);
+        await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+        const summary = page.locator('[data-testid="personal-substitute-guest-policy"]:visible').first();
+        await summary.waitFor({ state: 'visible' });
+        expect(await summary.getAttribute('data-policy')).toBe(policy);
+        expect(await summary.getAttribute('data-policy-source')).toBe('configured');
+        expect(await summary.textContent()).toContain(zh[policy === 'off'
+          ? 'settings.personalSubstituteGuestPolicyOff' : 'settings.personalSubstituteGuestPolicyTiered']);
+        const audit = await summary.evaluate(element => {
+          const channels = (value: string) => (value.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+          const luminance = (rgb: number[]) => rgb.map(value => {
+            const c = value / 255;
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+          }).reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index]!, 0);
+          const style = getComputedStyle(element);
+          const a = luminance(channels(style.color));
+          const b = luminance(channels(style.backgroundColor));
+          return {
+            contrast: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05),
+            overflow: element.scrollWidth > element.clientWidth + 1,
+          };
+        });
+        expect(audit.overflow).toBe(false);
+        expect(audit.contrast).toBeGreaterThanOrEqual(4.5);
+        if (output) await summary.screenshot({ path: join(output, `ai-twin-policy-${policy}-${theme}.png`) });
+        expect(errors).toEqual([]);
+      } finally { await page.close(); }
     }
   });
 
@@ -447,7 +516,7 @@ describe('AI Twin settings visual evidence', () => {
 
 describe('AI Twin native private-Bot DM visual evidence', () => {
   const cases = (['light', 'dark'] as const).flatMap(theme => [
-    { scenario: 'native-ready', state: 'ready', granted: 4, theme, label: 'desktop', width: 1440, height: 1100 },
+    { scenario: 'native-ready', state: 'ready', granted: 3, theme, label: 'desktop', width: 1440, height: 1100 },
     { scenario: 'native-unauthorized', state: 'missing', granted: 2, theme, label: 'narrow', width: 390, height: 844 },
   ] as const);
 
@@ -461,15 +530,20 @@ describe('AI Twin native private-Bot DM visual evidence', () => {
       await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
       await forceAllContentVisible(page);
       const card = page.locator('#settings-personal-substitute');
-      const status = page.locator(`[data-testid="personal-substitute-native-p2p-status"][data-native-p2p-state="${state}"]`);
+      const status = page.locator('[data-testid="personal-substitute-native-p2p-status"]');
       await status.waitFor({ state: 'visible' });
+      await expect.poll(() => status.getAttribute('data-native-p2p-state')).toBe(state);
       await expect.poll(() => page.locator('[data-testid="personal-substitute-groupTriggerPrefixes"]').inputValue()).toBe('/group-ai');
       await expect.poll(() => page.locator('[data-testid="personal-substitute-dmTriggerPrefixes"]').inputValue()).toBe('/dm-ai');
-      expect(await page.locator('[data-action="personal-substitute-native-p2p"]').isChecked()).toBe(true);
+      expect(await page.locator('[data-action="personal-substitute-native-p2p"]').count()).toBe(0);
+      expect(await page.locator('[data-action="personal-substitute-enable-dm"]').isChecked()).toBe(true);
       expect(await page.locator('[data-action="personal-substitute-native-p2p-reactions"]').isChecked()).toBe(true);
-      expect(await status.locator('[data-scope]').count()).toBe(4);
+      expect(await status.locator('[data-scope]').count()).toBe(3);
       expect(await status.locator('[data-scope].is-ready').count()).toBe(granted);
       expect(await status.textContent()).toContain('im:message.p2p_msg:get_as_user');
+      expect(await status.locator('[data-scope="im:message.send_as_user"]').count()).toBe(0);
+      expect(await status.textContent()).toContain('平台模式仅需 3 项零审批的读取/表情权限');
+      expect(await status.textContent()).toContain('复用上方中心化平台已授权的 im:message.send_as_user');
       expect(await card.textContent()).toContain('原生私聊不发送 Bot 流式/进度状态卡');
 
       if (scenario === 'native-unauthorized') {
@@ -501,7 +575,7 @@ describe('AI Twin native private-Bot DM visual evidence', () => {
         const fullHeight = await card.evaluate(element => element.getBoundingClientRect().height);
         await page.setViewportSize({ width, height: Math.ceil(fullHeight + 120) });
         await card.screenshot({
-          path: join(output, `personal-substitute-${scenario}-${theme}.png`),
+          path: join(output, `personal-substitute-${scenario.replace('native-', 'native-p2p-')}-${theme}.png`),
           animations: 'disabled',
         });
       }

@@ -519,10 +519,25 @@ export class ProtectedResultStore {
   }
   /** No card body, resource key, filename or raw structured content survives. */
   redactMessage(raw: any, fallbackChatId?: string): any {
+    const records = this.indices().flatMap(index => Object.values(index.deliveries));
+    return this.redactMessageFromRecords(raw, fallbackChatId, records);
+  }
+
+  /**
+   * Capture one durable ledger snapshot for a synchronous batch of redaction
+   * decisions. Callers must not hold the returned closure across an await: its
+   * purpose is to keep a whole response on one consistent snapshot without
+   * re-reading every ledger file once per message.
+   */
+  messageRedactorSnapshot(): (raw: any, fallbackChatId?: string) => any {
+    const records = this.indices().flatMap(index => Object.values(index.deliveries));
+    return (raw: any, fallbackChatId?: string) => this.redactMessageFromRecords(raw, fallbackChatId, records);
+  }
+
+  private redactMessageFromRecords(raw: any, fallbackChatId: string | undefined, records: ProtectedResultRecord[]): any {
     const messageId = raw?.message_id;
     const chatId = raw?.chat_id ?? fallbackChatId;
     const body = typeof raw?.body?.content === 'string' ? raw.body.content : '';
-    const records = this.indices().flatMap(index => Object.values(index.deliveries));
     const fenced = records.some(record => this.pendingFence(record, chatId)
       || ['pending', 'unknown'].includes(record.status) && (record.resources.some(resource => body.includes(resource))
         || this.objectMatches(record, { kind: 'message', id: messageId, chatId })));

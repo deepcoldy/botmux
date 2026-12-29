@@ -159,6 +159,7 @@ import { boundOwner } from '../../core/guest-governance/identity.js';
 import { tryHandlePersonalSubstituteCommand } from './personal-substitute-command.js';
 import {
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteNativeOwnerSender,
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
   matchUnifiedOwnerGroupQuestion,
@@ -274,7 +275,12 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { LARK_CODE_APP_SCOPE_MISSING, larkChatUnavailableCode } from './lark-errors.js';
 import { larkThreadReply, larkTopicReply, type LarkTopicReply } from './thread-placement.js';
 import { isNativeTopicId } from '../../core/native-topic-id.js';
-import { effectivePersonalSubstituteSceneTriggerPrefixes, personalSubstituteNativeP2pOwner } from '../../core/personal-substitute-config.js';
+import {
+  effectivePersonalSubstituteSceneTriggerPrefixes,
+  personalSubstituteNativeP2pActive,
+  personalSubstituteNativeP2pOwner,
+  personalSubstituteScopeRejection,
+} from '../../core/personal-substitute-config.js';
 import {
   frequencyLimitBackoffMs,
   isLarkFrequencyLimited,
@@ -3416,9 +3422,15 @@ export function resolveRoutingBotReadOnly(
   senderOpenId: string | undefined,
   senderType: string | undefined,
   substituteReadOnly: boolean,
+  personalSubstituteLane = false,
 ) {
+  const botConfig = getBot(larkAppId).config;
+  // An explicit Bot policy owns the personal-substitute lane. Legacy configs
+  // without that field keep the old Bot sandbox floor until migration.
+  if (personalSubstituteLane && botConfig.guestToolPolicy !== undefined) return undefined;
   const decision = botReadOnlyTurnDecision({
-    sandbox: getBot(larkAppId).config.sandbox,
+    sandbox: botConfig.sandbox,
+    guestToolPolicy: botConfig.guestToolPolicy,
     strictOwnerOpenId: getStrictOwnerOpenId(larkAppId),
     senderOpenId,
     senderType,
@@ -6071,7 +6083,7 @@ function historyMessageSender(message: any): {
   const senderIdType = sender.open_bot_id ? 'open_id' : rawIdType;
   const inferredType = sender.sender_type
     ?? message?.sender_type
-    ?? (rawIdType === 'app_id' ? 'app' : undefined);
+    ?? ((rawIdType === 'app_id' || senderAppId) ? 'app' : undefined);
   return {
     senderOpenId: typeof senderId === 'string' ? senderId : undefined,
     senderAppId: typeof senderAppId === 'string' ? senderAppId : undefined,
@@ -6114,7 +6126,10 @@ function larkReceiveEventFromHistoryMessage(
   // handleNewTopic owner/quote target, --mention-back) reads sender_id.open_id
   // ONLY. Putting an ou_ into { app_id } both mislabels the field and drops the
   // identity (senderId becomes ''). Choose the key by domain, not by type.
-  const isBotSenderType = senderIdType === 'app_id' || senderTypeRaw === 'app' || senderTypeRaw === 'bot';
+  const isBotSenderType = senderIdType === 'app_id'
+    || Boolean(senderAppId)
+    || senderTypeRaw === 'app'
+    || senderTypeRaw === 'bot';
   const isOpenIdDomain = senderIdType === 'open_id'
     || (typeof senderOpenId === 'string' && senderOpenId.startsWith('ou_'));
   const effectiveSenderUnionId = options.preserveBotSenderIdentity === true && isBotSenderType
@@ -11780,7 +11795,8 @@ export function createLarkEventDispatcherRuntime(
       const nativeP2pConfig = substituteCfg?.personalSubstitute;
       if (isAllowed && substituteCfg && nativeP2pConfig
           && chatType === 'p2p' && sender?.sender_type === 'user'
-          && nativeP2pConfig.nativeP2pEnabled === true && nativeP2pConfig.enableDm !== false
+          && personalSubstituteNativeP2pActive(nativeP2pConfig)
+          && !personalSubstituteScopeRejection(nativeP2pConfig, 'p2p', chatId, [chatId], false)
           && personalSubstituteNativeP2pOwner({ targets: substituteCfg.targets })?.openId
           && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)) {
         const nativeP2pText = stripLeadingMentions(
@@ -11794,13 +11810,11 @@ export function createLarkEventDispatcherRuntime(
           senderType: sender.sender_type,
         };
         // Prefix-required mode preserves ordinary direct-Bot chat until the
-        // sender shows personal intent. Native no-prefix mode owns the same
-        // text/post candidates that its poller can admit. An owner echo with an
-        // explicitly empty prefix list remains on the ordinary Bot route because
-        // the native gate deliberately treats it as presence, not a model turn.
-        const nativeCatchAll = nativeP2pPrefixes.length === 0
-          ? !isPersonalSubstituteOwnerSender(substituteCfg, nativeIdentity)
-          : nativeP2pConfig.dmRequirePrefix === false;
+        // sender shows personal intent. Native no-prefix mode owns only guest
+        // candidates: an owner's ordinary DM always needs an explicit prefix,
+        // even when dmRequirePrefix is relaxed for colleagues.
+        const nativeCatchAll = !isPersonalSubstituteNativeOwnerSender(substituteCfg, nativeIdentity)
+          && (nativeP2pPrefixes.length === 0 || nativeP2pConfig.dmRequirePrefix === false);
         if (nativeCatchAll || matchPersonalSubstitutePrefix(nativeP2pText, nativeP2pPrefixes)) {
           logger.info(`[personal-substitute:${larkAppId}] native P2P owns Bot WS DM msg=${messageId}`);
           return;
@@ -12027,6 +12041,7 @@ export function createLarkEventDispatcherRuntime(
         const botDecision = resolveRoutingBotReadOnly(
           larkAppId, senderOpenId, sender?.sender_type,
           lane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+          lane !== undefined,
         );
         if (botDecision) return botReadOnlySessionRoutingAnchor(routing.anchor, botDecision.lane);
         return lane ? personalSubstituteSessionRoutingAnchor(routing.anchor, lane) : routing.anchor;
@@ -12308,9 +12323,23 @@ export function createLarkEventDispatcherRuntime(
       // can't be cache-stale) or when chatType is p2p (DMs always thread).
       // Runs BEFORE /t override so a `@bot /t …` in a now-flat 普通群 still
       // gets the explicit topic seed it asked for.
+      //
+      // Source gate: the {thread, anchor=messageId} shape is also produced by
+      // a regular group's deliberate `new-topic` reply mode
+      // (decision.source === 'regular-group-thread'), not only by a stale
+      // cached topic-chat. Without this check every admitted top-level message
+      // in such a group paid a redundant forceRefresh chat.get and logged a
+      // bogus 'topic' → 'group' flip. Only cached topic seeds are eligible —
+      // mirroring the bot-sender auto-start branch (seedDecision.source).
+      // messageListener and substitute sessions are excluded explicitly;
+      // rootless-topic recovery only applies to native-topic messages that
+      // carry thread_id, which the !message.thread_id clause also excludes.
+      // Hence routingSource is still decision.source here and the two are
+      // equivalent under these conditions.
       let chatModeFallback = decision.chatModeFallback === true;
       if (
         !messageListener && !substituteTopicSession &&
+        routingSource === 'topic-chat' &&
         routing.scope === 'thread' &&
         routing.anchor === messageId &&
         !message.thread_id &&
@@ -12320,16 +12349,26 @@ export function createLarkEventDispatcherRuntime(
         const fresh = await resolveChatModeWithFallbackCompat(larkAppId, chatId, { forceRefresh: true });
         if (fresh.mode === 'group') {
           const rerouted = regularGroupRouting(larkAppId, messageId, chatId);
+          // new-topic mode returns the same {thread, anchor=messageId} shape,
+          // so "rerouting as X-scope" would describe a change that did not
+          // happen. Only phrase it as a reroute when scope/anchor actually
+          // differ (chat/chat-topic modes flatten to chat-scope).
+          const routingChanged = rerouted.scope !== routing.scope
+            || rerouted.anchor !== routing.anchor;
+          const routingOutcome = routingChanged
+            ? `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`
+            : `keeping ${routing.scope}-scope routing for msg=${messageId.substring(0, 12)} `
+              + '(regular-group new-topic mode keeps this fresh-topic seed)';
           if (fresh.fallback) {
             chatModeFallback = true;
             logger.warn(
               `[chat-mode-fallback] ${chatId.substring(0, 12)} forceRefresh fell back to unconfirmed 'group'; ` +
-              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+              routingOutcome,
             );
           } else {
             logger.info(
               `[chat-mode-converted] ${chatId.substring(0, 12)} chat_mode flipped 'topic' → 'group'; ` +
-              `rerouting msg=${messageId.substring(0, 12)} as ${rerouted.scope}-scope`,
+              routingOutcome,
             );
           }
           routing.scope = rerouted.scope;
@@ -13146,6 +13185,7 @@ export function createLarkEventDispatcherRuntime(
       const botReadOnly = resolveRoutingBotReadOnly(
         larkAppId, senderOpenId, sender?.sender_type,
         finalPersonalSubstituteSessionLane === 'read-only' || (!!substituteTrigger && substituteCfg?.readOnlyTools === true),
+        finalPersonalSubstituteSessionLane !== undefined,
       );
       const botReadOnlyRuntimeRoutingAnchor = botReadOnly
         ? botReadOnlySessionRoutingAnchor(routing.anchor, botReadOnly.lane)

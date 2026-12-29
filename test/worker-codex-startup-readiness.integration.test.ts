@@ -4,7 +4,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { expect, it } from 'vitest';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { SOURCE_WORKER_BOOTSTRAP, spawnNodeTsScript } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
@@ -83,14 +83,6 @@ setInterval(() => {}, 1000);
   chmodSync(fakeCli, 0o755);
   const messages: WorkerToDaemon[] = [];
   const logs: string[] = [];
-  const workerScript = join(root, 'worker-bootstrap.ts');
-  writeFileSync(workerScript, `
-(async () => {
-await import(${JSON.stringify(resolve('src/worker-ipc-preload.ts'))});
-await import(${JSON.stringify(resolve('src/worker.ts'))});
-process.send?.({ type: 'worker_ipc_ready' });
-})().catch(error => { console.error(error); process.exitCode = 1; });
-`);
   let child: ChildProcess | undefined;
   const waitFor = async (condition: () => boolean, timeoutMs = 12_000) => {
     const deadline = Date.now() + timeoutMs;
@@ -102,12 +94,17 @@ process.send?.({ type: 'worker_ipc_ready' });
   try {
     const spawnOptions: SpawnOptions = {
       cwd: resolve('.'),
-      env: privateTmuxEnv(root, { SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret' }),
+      env: privateTmuxEnv(root, {
+        SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId, LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'secret',
+        // This scenario waits the hard cap out; keep it past the 15s first recheck.
+        // The notice names the production cap whatever the test sets here.
+        ...(mode === 'slow-resume' ? { BOTMUX_TEST_FIRST_PROMPT_HARD_TIMEOUT_MS: '20000' } : {}),
+      }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     };
     child = process.env.BOTMUX_TEST_WORKER_BINARY
       ? spawn(process.env.BOTMUX_TEST_WORKER_BINARY, ['__worker'], spawnOptions)
-      : spawnNodeTsScript(workerScript, [], spawnOptions);
+      : spawnNodeTsScript(SOURCE_WORKER_BOOTSTRAP, [], spawnOptions);
     child.on('message', m => messages.push(m as WorkerToDaemon));
     child.stdout?.on('data', b => logs.push(b.toString()));
     child.stderr?.on('data', b => logs.push(b.toString()));

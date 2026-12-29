@@ -149,7 +149,7 @@ async function loadRemoteRoster(appId: string, chatId: string, deps: SessionMemb
       value => ({ ok: true as const, value }),
       () => ({ ok: false as const, value: [] as ChatUserMember[] }),
     ),
-    Promise.resolve().then(() => fetchBots(appId, chatId)).then(
+    Promise.resolve().then(() => fetchBots(appId, chatId, { cache: true })).then(
       value => ({ ok: true as const, value }),
       () => ({ ok: false as const, value: [] as ChatBotMember[] }),
     ),

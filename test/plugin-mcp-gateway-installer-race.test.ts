@@ -103,7 +103,7 @@ describe('plugin MCP Gateway registry reconciliation interleavings', () => {
       registryReadControl.onRead = () => {
         registryReadControl.onRead = undefined;
         child = spawnTsEvalWithRepoImports(`
-          import { writeFileSync } from 'node:fs';
+          import { renameSync, writeFileSync } from 'node:fs';
           import { writePluginRegistry } from ${JSON.stringify(resolve('src/services/plugin-registry-store.ts'))};
           import { syncGatewayEntry } from ${JSON.stringify(resolve('src/core/plugins/mcp/gateway-installer.ts'))};
           writeFileSync(${JSON.stringify(startedPath)}, 'started');
@@ -120,7 +120,10 @@ describe('plugin MCP Gateway registry reconciliation interleavings', () => {
             },
           });
           const report = syncGatewayEntry(${JSON.stringify(adapter)}, { entry: ${JSON.stringify(entry)} });
-          writeFileSync(${JSON.stringify(donePath)}, JSON.stringify(report));
+          // The reader treats existence as completion. Publish the whole report at once.
+          const done = ${JSON.stringify(donePath)};
+          writeFileSync(done + '.tmp', JSON.stringify(report));
+          renameSync(done + '.tmp', done);
         `, { cwd: resolve('.'), env: { ...process.env }, stdio: ['ignore', 'pipe', 'pipe'] });
         child.stdout?.on('data', chunk => { logs += chunk.toString(); });
         child.stderr?.on('data', chunk => { logs += chunk.toString(); });

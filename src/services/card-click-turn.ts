@@ -15,6 +15,20 @@ export const CARD_CLICK_TURN_ACTION = 'card_click_turn';
 const SIGNING_DOMAIN = 'botmux-card-click-turn-v1:';
 const CLAIMS_VERSION = 1;
 
+/**
+ * Signed purpose marker for a reply card's「下一步」continuation button.
+ *
+ * The unsigned `notice: 'next_step'` field on the card value only selects the
+ * in-thread acknowledgement UI; it MUST NOT be used for authorization. The
+ * purpose here is covered by the HMAC and is what lets the p2pOpen talk-only
+ * path distinguish a bound continuation from a generic click-turn card.
+ *
+ * Tokens without this field (and without the legacy `responseToTurnId` slot)
+ * are generic and keep the full canOperate gate.
+ */
+export const CARD_CLICK_TURN_PURPOSE_NEXT_STEP = 'next_step';
+export type CardClickTurnPurpose = typeof CARD_CLICK_TURN_PURPOSE_NEXT_STEP;
+
 export const CARD_CLICK_TURN_DEFAULT_TTL_MS = 60 * 60 * 1000;
 export const CARD_CLICK_TURN_MIN_TTL_MS = 60 * 1000;
 export const CARD_CLICK_TURN_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -43,6 +57,8 @@ export interface CardClickTurnClaims {
   chatType?: CardClickChatType;
   /** When present, the click must submit editable text for this completed turn. */
   responseToTurnId?: string;
+  /** Signed marker that this token is a reply-card「下一步」continuation. */
+  purpose?: CardClickTurnPurpose;
   nonce: string;
   /** Absolute expiry, epoch milliseconds. */
   exp: number;
@@ -62,18 +78,24 @@ export function admitCardClickSender(input: {
   talk: { allowed: boolean; reason?: string };
   canOperate: boolean;
   grantBlocked: boolean;
+  /**
+   * The default (true) is the generic card-click gate: canOperate is required.
+   * Only a cryptographically bound「下一步」continuation on the clicker's own
+   * p2p session may pass false, after the chat-boundary checks in the runtime.
+   */
+  requireOperate?: boolean;
 }): { ok: true; senderOpenId: string } | { ok: false; reason: CardClickAdmitReason } {
   if (!input.openId) return { ok: false, reason: 'no_identity' };
   if (input.isBotOrApp) return { ok: false, reason: 'bot_or_app' };
   if (!input.talk.allowed && input.talk.reason === 'blocked') return { ok: false, reason: 'blocked' };
   if (!input.talk.allowed) return { ok: false, reason: 'not_allowed' };
   if (input.grantBlocked) return { ok: false, reason: 'grant_blocked' };
-  if (!input.canOperate) return { ok: false, reason: 'cannot_operate' };
+  if (input.requireOperate !== false && !input.canOperate) return { ok: false, reason: 'cannot_operate' };
   return { ok: true, senderOpenId: input.openId };
 }
 
 export function canonicalCardClickTurnPayload(claims: CardClickTurnClaims): string {
-  return JSON.stringify([
+  const payload: Array<string | number> = [
     claims.v,
     claims.larkAppId,
     claims.prompt,
@@ -83,8 +105,15 @@ export function canonicalCardClickTurnPayload(claims: CardClickTurnClaims): stri
     claims.chatType ?? '',
     claims.nonce,
     claims.exp,
-    ...(claims.responseToTurnId !== undefined ? [claims.responseToTurnId] : []),
-  ]);
+  ];
+  if (claims.purpose === CARD_CLICK_TURN_PURPOSE_NEXT_STEP) {
+    // Purpose tokens always carry both trailing slots, with an empty turn id
+    // for the non-editable button, so the signed array is fixed-length.
+    payload.push(claims.responseToTurnId ?? '', claims.purpose);
+  } else if (claims.responseToTurnId !== undefined) {
+    payload.push(claims.responseToTurnId);
+  }
+  return JSON.stringify(payload);
 }
 
 export function signCardClickTurnPayload(payload: string, secret: string): string {
@@ -120,6 +149,7 @@ export function issueCardClickTurn(input: {
   now?: number;
   nonce?: string;
   responseToTurnId?: string;
+  purpose?: CardClickTurnPurpose;
 }): { ok: true; claims: CardClickTurnClaims; payload: string; sig: string }
   | { ok: false; error: string } {
   if (!input.secret) return { ok: false, error: 'missing_secret' };
@@ -128,7 +158,17 @@ export function issueCardClickTurn(input: {
   if (!prompt || prompt.length > CARD_CLICK_TURN_MAX_PROMPT_CHARS) return { ok: false, error: 'invalid_prompt' };
   const chatId = input.chatId?.trim() ?? '';
   const sessionId = input.sessionId?.trim() ?? '';
-  if (!!chatId === !!sessionId) return { ok: false, error: 'target_required' };
+  const purpose = input.purpose;
+  if (purpose !== undefined && purpose !== CARD_CLICK_TURN_PURPOSE_NEXT_STEP) {
+    return { ok: false, error: 'invalid_purpose' };
+  }
+  if (purpose === CARD_CLICK_TURN_PURPOSE_NEXT_STEP) {
+    // A「下一步」button is bound to one existing session and the chat it was
+    // sent in. It never creates a session or assigns a working directory.
+    if (!chatId || !sessionId) return { ok: false, error: 'target_required' };
+  } else if (!!chatId === !!sessionId) {
+    return { ok: false, error: 'target_required' };
+  }
   if (chatId && !CHAT_ID_RE.test(chatId)) return { ok: false, error: 'invalid_chat' };
   if (sessionId && !SESSION_ID_RE.test(sessionId)) return { ok: false, error: 'invalid_session' };
   const responseToTurnId = input.responseToTurnId;
@@ -137,7 +177,13 @@ export function issueCardClickTurn(input: {
   }
   const workingDir = input.workingDir?.trim() ?? '';
   if (workingDir && !isAbsoluteNormalizedDir(workingDir)) return { ok: false, error: 'invalid_working_dir' };
+  if (purpose === CARD_CLICK_TURN_PURPOSE_NEXT_STEP && workingDir) {
+    return { ok: false, error: 'invalid_working_dir' };
+  }
   if (input.chatType && input.chatType !== 'group' && input.chatType !== 'p2p') {
+    return { ok: false, error: 'invalid_chat_type' };
+  }
+  if (purpose === CARD_CLICK_TURN_PURPOSE_NEXT_STEP && !input.chatType) {
     return { ok: false, error: 'invalid_chat_type' };
   }
   const ttlMs = input.ttlMs ?? CARD_CLICK_TURN_DEFAULT_TTL_MS;
@@ -155,6 +201,7 @@ export function issueCardClickTurn(input: {
     ...(sessionId ? { sessionId } : {}),
     ...(workingDir ? { workingDir } : {}),
     ...(input.chatType ? { chatType: input.chatType } : {}),
+    ...(purpose ? { purpose } : {}),
     nonce,
     exp: now + ttlMs,
     ...(responseToTurnId !== undefined ? { responseToTurnId } : {}),
@@ -174,8 +221,10 @@ export function readCardClickTurnClaims(
   if (!signaturesMatch(sig, expected)) return { ok: false, reason: 'bad_signature' };
   let parsed: unknown;
   try { parsed = JSON.parse(payload); } catch { return { ok: false, reason: 'bad_signature' }; }
-  if (!Array.isArray(parsed) || (parsed.length !== 9 && parsed.length !== 10)) return { ok: false, reason: 'bad_signature' };
-  const [v, larkAppId, prompt, chatId, sessionId, workingDir, chatType, nonce, exp, responseToTurnId] = parsed;
+  if (!Array.isArray(parsed) || (parsed.length !== 9 && parsed.length !== 10 && parsed.length !== 11)) {
+    return { ok: false, reason: 'bad_signature' };
+  }
+  const [v, larkAppId, prompt, chatId, sessionId, workingDir, chatType, nonce, exp, responseToTurnId, purpose] = parsed;
   if (v !== CLAIMS_VERSION || typeof larkAppId !== 'string' || typeof prompt !== 'string'
     || typeof chatId !== 'string' || typeof sessionId !== 'string' || typeof workingDir !== 'string'
     || typeof chatType !== 'string' || typeof nonce !== 'string' || typeof exp !== 'number') {
@@ -185,7 +234,22 @@ export function readCardClickTurnClaims(
     || !NONCE_RE.test(nonce) || !Number.isSafeInteger(exp)) {
     return { ok: false, reason: 'bad_signature' };
   }
-  if (!!chatId === !!sessionId) return { ok: false, reason: 'bad_signature' };
+  const purposeClaim = parsed.length === 11
+    ? (purpose === CARD_CLICK_TURN_PURPOSE_NEXT_STEP ? CARD_CLICK_TURN_PURPOSE_NEXT_STEP : undefined)
+    : undefined;
+  if (parsed.length === 11 && purposeClaim === undefined) return { ok: false, reason: 'bad_signature' };
+  if (purposeClaim === CARD_CLICK_TURN_PURPOSE_NEXT_STEP) {
+    // Signed「下一步」tokens are bound to both the chat and the existing
+    // session; they cannot create a session or carry a working directory.
+    if (!chatId || !sessionId || workingDir !== '') return { ok: false, reason: 'bad_signature' };
+    if (chatType !== 'p2p' && chatType !== 'group') return { ok: false, reason: 'bad_signature' };
+    if (typeof responseToTurnId !== 'string'
+      || (responseToTurnId !== '' && !TURN_ID_RE.test(responseToTurnId))) {
+      return { ok: false, reason: 'bad_signature' };
+    }
+  } else if (!!chatId === !!sessionId) {
+    return { ok: false, reason: 'bad_signature' };
+  }
   if (chatId && !CHAT_ID_RE.test(chatId)) return { ok: false, reason: 'bad_signature' };
   if (parsed.length === 10 && (!sessionId || typeof responseToTurnId !== 'string' || !TURN_ID_RE.test(responseToTurnId))) {
     return { ok: false, reason: 'bad_signature' };
@@ -201,9 +265,10 @@ export function readCardClickTurnClaims(
     ...(sessionId ? { sessionId } : {}),
     ...(workingDir ? { workingDir } : {}),
     ...(chatType === 'group' || chatType === 'p2p' ? { chatType } : {}),
+    ...(purposeClaim ? { purpose: purposeClaim } : {}),
     nonce,
     exp,
-    ...(responseToTurnId !== undefined ? { responseToTurnId } : {}),
+    ...(typeof responseToTurnId === 'string' && responseToTurnId !== '' ? { responseToTurnId } : {}),
   };
   if (canonicalCardClickTurnPayload(claims) !== payload) return { ok: false, reason: 'bad_signature' };
   if (now >= exp) return { ok: false, reason: 'expired' };

@@ -2847,6 +2847,8 @@ export interface SessionBirthIntent extends SessionCreationIntent {
   /** Substitute launch/delivery authority frozen in the same transaction as the
    * initial row; a later updateSession is not part of the safety boundary. */
   substituteTrigger?: Pick<SubstituteTrigger, 'readOnly' | 'replyAsOwner' | 'ownerPolicy'>;
+  /** Authenticated personal-substitute lane selected before session birth. */
+  personalSubstituteSessionLane?: import('../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
   /** Generic Bot read-only launch authority. Missing while sandbox=readonly
    * deliberately means restricted, so an unannotated cold start cannot run unrestricted. */
   botReadOnly?: import('../core/bot-read-only-admission.js').BotReadOnlyTurnDecision;
@@ -3133,13 +3135,25 @@ function buildNewSession(
       ? structuredClone(intent.inherit!.readOnlyExtensions) : undefined;
     session.substituteTranscriptDelivery = intent.inherit!.substituteTranscriptDelivery;
   } else {
-    const botReadOnly = intent.botReadOnly ?? (bot?.sandbox === 'readonly'
-      ? { active: true as const, readOnly: true, lane: 'read-only' as const }
-      : undefined);
+    const personalLane = intent.personalSubstituteSessionLane;
+    if (personalLane) session.personalSubstituteSessionLane = personalLane;
+    const ordinaryGuestPolicyRestricted = !intent.substituteTrigger && !personalLane
+      && (bot?.guestToolPolicy === 'readonly' || bot?.guestToolPolicy === 'tiered');
+    const personalReadOnly = personalLane === 'read-only';
+    // Explicit Bot policy owns personal lanes. Ordinary traffic always keeps
+    // the legacy floor; personal lanes keep it only until that explicit policy exists.
+    const legacyReadOnlyFloor = bot?.sandbox === 'readonly'
+      && (!personalLane || bot?.guestToolPolicy === undefined);
+    const botReadOnly = intent.botReadOnly
+      ?? (personalReadOnly
+        ? { active: true as const, readOnly: true, lane: 'read-only' as const }
+        : ((legacyReadOnlyFloor || ordinaryGuestPolicyRestricted)
+          ? { active: true as const, readOnly: true, lane: 'read-only' as const }
+          : undefined));
     freezeBotReadOnlySessionPolicy(session, botReadOnly);
-    if (botReadOnly && bot?.sandbox === 'readonly') {
-      session.readOnlyTools = effectiveReadOnlyToolOptions(bot.readOnlyTools);
-      session.readOnlyExtensions = structuredClone(bot.readOnlyExtensions ?? []);
+    if (botReadOnly || intent.substituteTrigger?.readOnly) {
+      session.readOnlyTools = effectiveReadOnlyToolOptions(bot?.readOnlyTools);
+      session.readOnlyExtensions = structuredClone(bot?.readOnlyExtensions ?? []);
     }
   }
   freezeSubstituteSessionPolicy(session, intent.substituteTrigger);
@@ -3302,13 +3316,16 @@ export function createDispatchLaunchSession(input: {
   workingDir: string;
   larkAppId: string;
   sandbox: import('../bot-registry.js').BotConfig['sandbox'];
+  guestToolPolicy?: import('../core/guest-tool-policy.js').GuestToolPolicy;
   requestedOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | null;
   effectiveOverride: import('../core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | null;
   createdAt: string;
   expiresAt: string;
 }): Session {
-  if (input.sandbox === 'readonly') {
-    throw new Error('dispatch launch does not support readonly sandbox sessions');
+  if (input.sandbox === 'readonly'
+      || input.guestToolPolicy === 'readonly'
+      || input.guestToolPolicy === 'tiered') {
+    throw new Error('dispatch launch does not support readonly or tiered guest tool policy sessions');
   }
   loadForWrite();
   const session: Session = {
@@ -5847,7 +5864,7 @@ const PRINCIPAL_LANE_RUNTIME_KEYS = [
   'cliId', 'promptInjection', 'cliLaunchSnapshot', 'cliInstanceBinding', 'cliRuntime', 'cliPathOverride',
   'codexProfile', 'codexProfileHome', 'cliConfigDir', 'wrapperCli', 'agentFrozen', 'model', 'modelPin', 'reasoningEffort', 'qoderEffortIntent', 'qoderMode', 'modelBackendVariant',
   'backendType', 'mojoIdentity', 'mojoIdentityHostDefault',
-  'sandbox', 'sandboxPaths', 'sandboxHidePaths',
+  'sandbox', 'guestToolPolicy', 'sandboxPaths', 'sandboxHidePaths',
   'readOnlyTools', 'readOnlyExtensions',
   'sandboxReadonlyPaths', 'sandboxNetwork', 'sandboxNetworkPolicy', 'sandboxWithholdBotSecret', 'protectedResults', 'protectedResultTools',
   'protectedHttpEgressPolicy', 'bytecloudBrokerStrict', 'bytecloudBrokerColdStart',
@@ -5864,6 +5881,7 @@ function copyPrincipalLaneRuntimeConfig(source: Session, target: Session): void 
 function principalLaneReadOnlyDecision(source: Session, targetOpenId: string | undefined) {
   return botReadOnlyTurnDecision({
     sandbox: source.sandbox,
+    guestToolPolicy: source.guestToolPolicy,
     strictOwnerOpenId: getStrictOwnerOpenId(source.larkAppId ?? currentAppId!),
     senderOpenId: targetOpenId,
     senderType: 'user',
@@ -7895,6 +7913,36 @@ export function findActiveSessionsByChatStrict(chatId: string): Session[] {
         const stamped = { ...session, larkAppId: ref.appId ?? session.larkAppId };
         matches.set(keyOf(stamped.larkAppId, session.sessionId), stamped);
       }
+    }
+  }
+  return [...matches.values()];
+}
+
+/** Durable closed rows in one chat across every local Bot store. This is a
+ * destructive-cleanup inventory, so unreadable and known-unmigrated stores fail
+ * closed rather than silently narrowing the candidates. Only fresh disk rows
+ * count: an in-memory closed projection is not deletion authority. */
+export function findClosedSessionsByChatStrict(chatId: string): Session[] {
+  load();
+  if (loadFailure) throw new SessionStoreUnavailableError(loadFailure);
+  const dataDir = config.session.dataDir;
+  const pending = listUnmigratedAppIds(dataDir).filter(id => id && id !== currentAppId);
+  if (pending.length > 0) {
+    const known = knownBotAppIds({ dataDir, strict: true });
+    const unmigrated = pending.filter(id => known.has(id));
+    if (unmigrated.length > 0) {
+      throw new SessionStoreUnmigratedError(
+        `会话库尚未迁移到 SQLite（${unmigrated.map(id => storeJsonFileName(id)).join('、')} 仍在，对应 sessions.db 不存在）`,
+      );
+    }
+  }
+  const matches = new Map<string, Session>();
+  for (const ref of listStoreRefs(dataDir, { strict: true })) {
+    for (const [, session] of readStoreEntries(ref, true)) {
+      if (session.chatId !== chatId || session.status !== 'closed') continue;
+      // The store directory owns rows written before larkAppId persistence.
+      const stamped = { ...session, larkAppId: ref.appId ?? session.larkAppId };
+      matches.set(`${stamped.larkAppId ?? ''}\0${session.sessionId}`, stamped);
     }
   }
   return [...matches.values()];
