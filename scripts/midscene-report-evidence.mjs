@@ -1,4 +1,4 @@
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 export function normalizeJsonControlCharacters(source) {
@@ -46,15 +46,48 @@ function reportArtifactPath(root, candidate) {
   return resolved;
 }
 
+class ReportArtifactEscapeError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ReportArtifactEscapeError';
+    this.code = 'MIDSCENE_ARTIFACT_PATH_ESCAPE';
+  }
+}
+
+// Lexical checks alone are insufficient: readFile follows symlinks, including
+// symlinked intermediate directories. Resolve the real target (and, for a
+// missing file, its parent directory) before the file is read.
+async function resolveInsideReport(root, resolved) {
+  const realRoot = await realpath(root);
+  let realTarget;
+  try {
+    realTarget = await realpath(resolved);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+    realTarget = path.join(await realpath(path.dirname(resolved)), path.basename(resolved));
+  }
+  const relative = path.relative(realRoot, realTarget);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    throw new ReportArtifactEscapeError(
+      `Midscene report artifact path escapes the report directory: ${resolved}`,
+    );
+  }
+  return realTarget;
+}
+
 async function readReportJson(root, candidate) {
-  const source = await readFile(reportArtifactPath(root, candidate), 'utf8');
+  const resolved = reportArtifactPath(root, candidate);
+  const realPath = await resolveInsideReport(root, resolved);
+  const source = await readFile(realPath, 'utf8');
   return JSON.parse(normalizeJsonControlCharacters(source));
 }
 
 async function externalReportManifest(reportFile) {
   const root = path.dirname(reportFile);
+  const manifestPath = path.join(root, 'report.json');
   try {
-    const manifest = JSON.parse(await readFile(path.join(root, 'report.json'), 'utf8'));
+    const realManifest = await resolveInsideReport(root, manifestPath);
+    const manifest = JSON.parse(await readFile(realManifest, 'utf8'));
     return { root, manifest };
   } catch (error) {
     if (error?.code === 'ENOENT') return null;
@@ -154,12 +187,25 @@ async function reportData(html, reportFile) {
   // screenshot UUID. Follow storage:file refs in the dumps instead of guessing
   // that the filename is the id, or every directory-mode preview disappears.
   const reportDir = path.dirname(reportFile);
+  // Missing or unreadable screenshots must not discard the whole report: the
+  // case results and every other image still publish. A containment failure
+  // (symlink escaping the report directory) stays fail-closed and propagates.
+  const readArtifactImage = async (filePath, extension) => {
+    try {
+      const realPath = await resolveInsideReport(reportDir, filePath);
+      return { extension, bytes: await readFile(realPath) };
+    } catch (error) {
+      if (error instanceof ReportArtifactEscapeError) throw error;
+      return null;
+    }
+  };
+
   const externalImages = new Map();
   for (const { dump } of dumps) collectExternalImages(dump, reportDir, externalImages);
   for (const [id, image] of externalImages) {
-    if (!images.has(id)) {
-      images.set(id, { extension: image.extension, bytes: await readFile(image.file) });
-    }
+    if (images.has(id)) continue;
+    const loaded = await readArtifactImage(image.file, image.extension);
+    if (loaded) images.set(id, loaded);
   }
 
   const screenshots = path.join(reportDir, 'screenshots');
@@ -173,12 +219,12 @@ async function reportData(html, reportFile) {
     const extension = name.split('.').at(-1)?.toLowerCase();
     const id = name.slice(0, name.lastIndexOf('.'));
     if (!id || !['jpg', 'jpeg', 'png', 'webp'].includes(extension)) continue;
-    if (!images.has(id)) {
-      images.set(id, {
-        extension: extension === 'jpeg' ? 'jpg' : extension,
-        bytes: await readFile(path.join(screenshots, name)),
-      });
-    }
+    if (images.has(id)) continue;
+    const loaded = await readArtifactImage(
+      path.join(screenshots, name),
+      extension === 'jpeg' ? 'jpg' : extension,
+    );
+    if (loaded) images.set(id, loaded);
   }
   return { dumps, images };
 }
