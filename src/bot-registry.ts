@@ -1797,6 +1797,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    * 按会话冻结（`Session.cliConfigDir`），改动只影响新会话。
    */
   cliConfigDir?: string;
+  /** Optional Codex home for /adopt history; never used to configure a worker. */
+  codexAdoptHistoryDir?: string;
   /**
    * 通用启动前缀（按空格拆 token）：worker spawn 时把启动命令拼成
    * `<wrapperCli> <CLI 参数>`（首 token 当 bin 走 PATH 解析），无需 wrapper 脚本、跨系统。
@@ -6003,6 +6005,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // loader requires an exact match so every accepted config is rollback-safe.
       cliPathOverride: entry.cliPathOverride,
       cliConfigDir,
+      codexAdoptHistoryDir: entryCliId === 'codex' ? normalizeCliConfigDir(entry.codexAdoptHistoryDir) : undefined,
       wrapperCli: typeof entry.wrapperCli === 'string' && entry.wrapperCli.trim()
         ? entry.wrapperCli.trim()
         : undefined,

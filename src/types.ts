@@ -1733,6 +1733,8 @@ export interface Session {
    * process-local rollback closure, this snapshot survives daemon restart and
    * lets the final prepared-fork settle a changed/missing target safely. */
   pendingSharedResumeImportPrevious?: {
+    /** Check the selected history root again if admission is deferred or restored. Not a launch setting. */
+    selectedCodexHistoryHome?: string | null;
     workingDir: string;
     cliSessionId?: string;
     cliConfigDir?: string;
